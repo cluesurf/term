@@ -1,6 +1,6 @@
 // Minimal single-level asynchronous directory wrapper for Swift over FileManager + POSIX fstatat
 // handed back through `aio.handBack`. Recursive traversal and depth limits live once in pure Term
-// (`@term/base/file/asynchronous/walk`).
+// (`@fate/base/file/asynchronous/walk`).
 import Foundation
 
 enum walkFile {

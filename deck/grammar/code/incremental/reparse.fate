@@ -1,0 +1,1594 @@
+# Lossless indentation-aware concrete syntax tree parser and
+# incremental subtree re-parser.
+#
+# Guarantees:
+#
+# - `render(parse-lossless(source)) == source` for every input
+# - `render(edit(tree, start, end, replacement).tree) == edited`
+# - `tree-equals(edit(tree, start, end, replacement).tree, parse-lossless(edited))`
+# - Unchanged prefix, suffix, and sibling `green-node` subtrees
+#   are reused directly without re-lexing or re-parsing.
+
+load @fate/base/list
+  find list
+  find get
+  find length
+  find push
+
+load @fate/base/text
+  find rune-count
+
+load @fate/base/text/unicode
+  find to-runes
+
+load @fate/base/text-builder
+  find make-text-builder
+
+load @fate/grammar/cst/green
+  find syntax-kind
+  find green-tree
+  find green-builder
+  find is-same-kind
+  find make-builder
+  find make-token
+  find push-token
+  find push-node
+  find copy-subtree
+  find subtree-count
+  find build-tree
+  find element-at
+  find element-kind
+  find element-width
+  find render
+  find is-equal-tree
+
+# Classification of a single physical source line.
+form line-kind, mark hide
+  case line-blank
+  case line-comment
+  case line-content
+
+# Lossless span and indentation metadata for one physical line.
+form source-line, mark hide
+  link start, like number
+  link body-end, like number
+  link end, like number
+  link content-start, like number
+  link indent, like number
+  link kind, like line-kind
+
+# Result of an incremental CST edit carrying the updated tree
+# and honest reused versus reparsed element counts.
+form edit-result
+  link tree, like green-tree
+  link reused-node-count, like number
+  link reparsed-node-count, like number
+
+# Top-level child span metadata used for incremental reuse
+# bounds.
+form child-range, mark hide
+  link arena-index, like number
+  link start, like number
+  link end, like number
+  link kind, like syntax-kind
+  link indent, like number
+  link ends-with-newline, like boolean
+
+# Shared indentation-stack state for single-pass block grouping.
+form block-stack
+  mark hide
+  mark shared
+  link open-indents, like list, like number
+  link open-frames, like list, like list, like number
+  link top-children, like list, like number
+
+# Shared accumulator for incremental subtree reuse and splicing.
+form splice-state
+  mark hide
+  mark shared
+  link out-children, like list, like number
+  link reused-count, like number
+  link reparsed-count, like number
+
+task slice-runes-text, mark private
+  take runes, like list, like number
+  take start, like number
+  take end, like number
+  like text
+
+  firm output, make-text-builder()
+  flex cursor, start
+
+  walk case, is-below(cursor, end)
+    fall subtract(end, cursor)
+    output.append-rune(get(runes, cursor))
+
+    save cursor, add(cursor, 1)
+
+  back output.finish()
+
+task is-horizontal-space, mark private
+  take code, like number
+  like boolean
+
+  back or(is-equal(code, 32), is-equal(code, 9))
+
+task is-digit-code, mark private
+  take code, like number
+  like boolean
+
+  back and(is-minimum(code, 48), is-maximum(code, 57))
+
+task is-identifier-start, mark private
+  take code, like number
+  like boolean
+
+  back
+    or
+      and is-minimum(code, 65), is-maximum(code, 90)
+      and is-minimum(code, 97), is-maximum(code, 122)
+      is-equal(code, 95)
+      is-minimum(code, 128)
+
+task is-identifier-part, mark private
+  take code, like number
+  like boolean
+
+  back
+    or
+      is-identifier-start(code)
+      is-digit-code(code)
+
+task matching-closer, mark private
+  take code, like number
+  like number
+
+  case is-equal(code, 40)
+    back 41
+  case is-equal(code, 91)
+    back 93
+  case is-equal(code, 123)
+    back 125
+
+  back -1
+
+task is-closer-code, mark private
+  take code, like number
+  like boolean
+
+  back
+    or
+      is-equal(code, 41)
+      is-equal(code, 93)
+      is-equal(code, 125)
+
+task split-source-lines, mark private
+  take runes, like list, like number
+  take range-start, like number
+  take range-end, like number
+  like list, like source-line
+
+  flex lines, like list, like source-line
+    make list
+  flex cursor, range-start
+  flex outer-budget, add(subtract(range-end, range-start), 1)
+
+  walk case
+    fall outer-budget
+    and
+      is-below(cursor, range-end)
+      is-above(outer-budget, 0)
+
+    save outer-budget, subtract(outer-budget, 1)
+    firm line-start, cursor
+    flex body-end, cursor
+    flex scanning, true
+    flex scan-budget, add(subtract(range-end, cursor), 1)
+
+    walk case
+      fall scan-budget
+      and
+        scanning
+        is-below(cursor, range-end)
+        is-above(scan-budget, 0)
+
+      save scan-budget, subtract(scan-budget, 1)
+      firm code, get(runes, cursor)
+
+      fork
+        case is-equal(code, 10)
+          save body-end, cursor
+          save cursor, add(cursor, 1)
+          save scanning, false
+        miss
+          fork
+            case is-equal(code, 13)
+              save body-end, cursor
+              save cursor, add(cursor, 1)
+
+              case
+                and
+                  is-below(cursor, range-end)
+                  is-equal(get(runes, cursor), 10)
+
+                save cursor, add(cursor, 1)
+
+              save scanning, false
+            miss
+              save cursor, add(cursor, 1)
+              save body-end, cursor
+
+    firm line-end, cursor
+    flex indent-cursor, line-start
+    flex indent-width, 0
+
+    walk case
+      fall subtract(body-end, indent-cursor)
+      and
+        is-below(indent-cursor, body-end)
+        is-horizontal-space(get(runes, indent-cursor))
+
+      firm space-code, get(runes, indent-cursor)
+
+      fork
+        case is-equal(space-code, 32)
+          save indent-width, add(indent-width, 1)
+        miss
+          save indent-width, add(indent-width, 2)
+
+      save indent-cursor, add(indent-cursor, 1)
+
+    flex detected-kind, like line-kind
+      make line-content
+
+    fork
+      case is-equal(indent-cursor, body-end)
+        save detected-kind, make line-blank
+      miss
+        case is-equal(get(runes, indent-cursor), 35)
+          save detected-kind, make line-comment
+
+    firm entry
+      make source-line
+        bind start, line-start
+        bind body-end, body-end
+        bind end, line-end
+        bind content-start, indent-cursor
+        bind indent, indent-width
+        bind kind, detected-kind
+
+    lines.push(entry)
+
+  back lines
+
+task emit-token-slice, mark private
+  take builder, like green-builder
+  take runes, like list, like number
+  take kind, like syntax-kind
+  take start, like number
+  take end, like number
+  like number
+
+  firm content
+    slice-runes-text
+      bind runes, runes
+      bind start, start
+      bind end, end
+  firm token, make-token(kind, content)
+
+  back push-token(builder, token)
+
+task parse-statement-body, mark private
+  take builder, like green-builder
+  take runes, like list, like number
+  take body-start, like number
+  take body-end, like number
+  like list, like number
+
+  flex pending, like list, like number
+    make list
+  flex open-closers, like list, like number
+    make list
+  flex frame-starts, like list, like number
+    make list
+  flex cursor, body-start
+  flex outer-budget, add(subtract(body-end, body-start), 1)
+
+  walk case
+    fall outer-budget
+    and
+      is-below(cursor, body-end)
+      is-above(outer-budget, 0)
+
+    save outer-budget, subtract(outer-budget, 1)
+    firm token-start, cursor
+    firm code, get(runes, cursor)
+
+    fork
+      case is-horizontal-space(code)
+        save cursor, add(cursor, 1)
+
+        walk case
+          fall subtract(body-end, cursor)
+          and
+            is-below(cursor, body-end)
+            is-horizontal-space(get(runes, cursor))
+
+          save cursor, add(cursor, 1)
+
+        firm ws-index
+          emit-token-slice
+            bind builder, builder
+            bind runes, runes
+            bind kind, make trivia-whitespace
+            bind start, token-start
+            bind end, cursor
+
+        pending.push(ws-index)
+      miss
+        fork
+          case is-equal(code, 35)
+            save cursor, body-end
+            firm comment-index
+              emit-token-slice
+                bind builder, builder
+                bind runes, runes
+                bind kind, make trivia-comment
+                bind start, token-start
+                bind end, body-end
+
+            pending.push(comment-index)
+          miss
+            fork
+              case or(is-equal(code, 39), is-equal(code, 34))
+                firm quote-code, code
+                save cursor, add(cursor, 1)
+                flex closed, false
+                flex escaped, false
+
+                walk case, and(not(closed), is-below(cursor, body-end))
+                  fall subtract(body-end, cursor)
+                  firm current-code, get(runes, cursor)
+                  save cursor, add(cursor, 1)
+
+                  fork
+                    case escaped
+                      save escaped, false
+                    miss
+                      fork
+                        case is-equal(current-code, 92)
+                          save escaped, true
+                        miss
+                          case is-equal(current-code, quote-code)
+                            save closed, true
+
+                flex string-kind, like syntax-kind
+                  make token-error
+
+                case closed
+                  save string-kind, make token-string
+
+                firm string-index
+                  emit-token-slice
+                    bind builder, builder
+                    bind runes, runes
+                    bind kind, string-kind
+                    bind start, token-start
+                    bind end, cursor
+
+                pending.push(string-index)
+              miss
+                fork
+                  case is-digit-code(code)
+                    save cursor, add(cursor, 1)
+                    flex num-scanning, true
+                    flex seen-dot, false
+                    flex num-budget, add(subtract(body-end, cursor), 1)
+
+                    walk case
+                      fall num-budget
+                      and
+                        num-scanning
+                        is-below(cursor, body-end)
+                        is-above(num-budget, 0)
+
+                      save num-budget, subtract(num-budget, 1)
+                      firm current-code, get(runes, cursor)
+
+                      fork
+                        case is-digit-code(current-code)
+                          save cursor, add(cursor, 1)
+                        miss
+                          firm next-pos, add(cursor, 1)
+
+                          fork
+                            case
+                              and
+                                not(seen-dot)
+                                is-equal(current-code, 46)
+                                is-below(next-pos, body-end)
+                                is-digit-code(get(runes, next-pos))
+
+                              save seen-dot, true
+                              save cursor, add(cursor, 1)
+                            miss
+                              save num-scanning, false
+
+                    firm num-index
+                      emit-token-slice
+                        bind builder, builder
+                        bind runes, runes
+                        bind kind, make token-number
+                        bind start, token-start
+                        bind end, cursor
+
+                    pending.push(num-index)
+                  miss
+                    fork
+                      case is-identifier-start(code)
+                        save cursor, add(cursor, 1)
+                        flex id-scanning, true
+                        flex id-budget, add(subtract(body-end, cursor), 1)
+
+                        walk case
+                          fall id-budget
+                          and
+                            id-scanning
+                            is-below(cursor, body-end)
+                            is-above(id-budget, 0)
+
+                          save id-budget, subtract(id-budget, 1)
+                          firm current-code, get(runes, cursor)
+
+                          fork
+                            case is-identifier-part(current-code)
+                              save cursor, add(cursor, 1)
+                            miss
+                              firm next-pos, add(cursor, 1)
+
+                              fork
+                                case
+                                  and
+                                    is-equal(current-code, 45)
+                                    is-below(next-pos, body-end)
+                                    is-identifier-part(get(runes, next-pos))
+
+                                  save cursor, add(cursor, 1)
+                                miss
+                                  save id-scanning, false
+
+                        firm id-index
+                          emit-token-slice
+                            bind builder, builder
+                            bind runes, runes
+                            bind kind, make token-identifier
+                            bind start, token-start
+                            bind end, cursor
+
+                        pending.push(id-index)
+                      miss
+                        save cursor, add(cursor, 1)
+                        firm punct-index
+                          emit-token-slice
+                            bind builder, builder
+                            bind runes, runes
+                            bind kind, make token-punctuation
+                            bind start, token-start
+                            bind end, cursor
+
+                        pending.push(punct-index)
+
+                        firm closer, matching-closer(code)
+
+                        fork
+                          case is-above(closer, 0)
+                            open-closers.push(closer)
+                            frame-starts.push(subtract(length(pending), 1))
+                          miss
+                            case
+                              and
+                                is-closer-code(code)
+                                is-above(length(open-closers), 0)
+
+                              firm top-slot, subtract(length(open-closers), 1)
+                              firm expected-closer, get(open-closers, top-slot)
+
+                              case is-equal(expected-closer, code)
+                                open-closers.pop()
+
+                                firm group-start, frame-starts.pop()
+                                firm pending-end, length(pending)
+                                flex group-children, like list, like number
+                                  make list
+                                flex copy-pos, group-start
+
+                                walk case, is-below(copy-pos, pending-end)
+                                  fall subtract(pending-end, copy-pos)
+                                  group-children.push(get(pending, copy-pos))
+
+                                  save copy-pos, add(copy-pos, 1)
+
+                                firm pop-count, subtract(pending-end, group-start)
+                                flex popped, 0
+
+                                walk case, is-below(popped, pop-count)
+                                  fall subtract(pop-count, popped)
+                                  pending.pop()
+
+                                  save popped, add(popped, 1)
+
+                                firm group-node
+                                  push-node
+                                    bind builder, builder
+                                    bind kind, make node-group
+                                    bind children, group-children
+
+                                pending.push(group-node)
+
+  back pending
+
+task parse-single-line, mark private
+  take builder, like green-builder
+  take runes, like list, like number
+  take entry, like source-line
+  like number
+
+  flex children, like list, like number
+    make list
+
+  sift entry.kind
+    case line-blank
+      case is-below(entry.start, entry.body-end)
+        firm ws-index
+          emit-token-slice
+            bind builder, builder
+            bind runes, runes
+            bind kind, make trivia-whitespace
+            bind start, entry.start
+            bind end, entry.body-end
+
+        children.push(ws-index)
+
+      case is-below(entry.body-end, entry.end)
+        firm nl-index
+          emit-token-slice
+            bind builder, builder
+            bind runes, runes
+            bind kind, make trivia-newline
+            bind start, entry.body-end
+            bind end, entry.end
+
+        children.push(nl-index)
+
+      back
+        push-node
+          bind builder, builder
+          bind kind, make node-blank-line
+          bind children, children
+
+    case line-comment
+      case is-below(entry.start, entry.content-start)
+        firm ws-index
+          emit-token-slice
+            bind builder, builder
+            bind runes, runes
+            bind kind, make trivia-whitespace
+            bind start, entry.start
+            bind end, entry.content-start
+
+        children.push(ws-index)
+
+      firm comment-index
+        emit-token-slice
+          bind builder, builder
+          bind runes, runes
+          bind kind, make trivia-comment
+          bind start, entry.content-start
+          bind end, entry.body-end
+
+      children.push(comment-index)
+
+      case is-below(entry.body-end, entry.end)
+        firm nl-index
+          emit-token-slice
+            bind builder, builder
+            bind runes, runes
+            bind kind, make trivia-newline
+            bind start, entry.body-end
+            bind end, entry.end
+
+        children.push(nl-index)
+
+      back
+        push-node
+          bind builder, builder
+          bind kind, make node-comment-line
+          bind children, children
+
+    case line-content
+      case is-below(entry.start, entry.content-start)
+        firm ws-index
+          emit-token-slice
+            bind builder, builder
+            bind runes, runes
+            bind kind, make trivia-whitespace
+            bind start, entry.start
+            bind end, entry.content-start
+
+        children.push(ws-index)
+
+      firm body-items
+        parse-statement-body
+          bind builder, builder
+          bind runes, runes
+          bind body-start, entry.content-start
+          bind body-end, entry.body-end
+
+      walk body-items
+        take item-index
+        children.push(item-index)
+
+      case is-below(entry.body-end, entry.end)
+        firm nl-index
+          emit-token-slice
+            bind builder, builder
+            bind runes, runes
+            bind kind, make trivia-newline
+            bind start, entry.body-end
+            bind end, entry.end
+
+        children.push(nl-index)
+
+      back
+        push-node
+          bind builder, builder
+          bind kind, make node-statement
+          bind children, children
+
+task close-top-block, mark private
+  take builder, like green-builder
+  take stack, like block-stack
+  like void
+
+  stack.open-indents.pop()
+
+  firm frame, stack.open-frames.pop()
+  flex closed-index, -1
+
+  fork
+    case is-equal(length(frame), 1)
+      save closed-index, get(frame, 0)
+    miss
+      save closed-index
+        push-node
+          bind builder, builder
+          bind kind, make node-block
+          bind children, frame
+
+  fork
+    case is-above(length(stack.open-frames), 0)
+      firm parent-frame, get(stack.open-frames, subtract(length(stack.open-frames), 1))
+
+      parent-frame.push(closed-index)
+    miss
+      stack.top-children.push(closed-index)
+
+task append-to-active-container, mark private
+  take stack, like block-stack
+  take item-index, like number
+  like void
+
+  fork
+    case is-above(length(stack.open-frames), 0)
+      firm parent-frame, get(stack.open-frames, subtract(length(stack.open-frames), 1))
+
+      parent-frame.push(item-index)
+    miss
+      stack.top-children.push(item-index)
+
+task parse-lines-into-nodes, mark private
+  take builder, like green-builder
+  take runes, like list, like number
+  take range-start, like number
+  take range-end, like number
+  like list, like number
+
+  firm lines
+    split-source-lines
+      bind runes, runes
+      bind range-start, range-start
+      bind range-end, range-end
+
+  flex top-children, like list, like number
+    make list
+  flex pending-blanks, like list, like number
+    make list
+  flex open-indents, like list, like number
+    make list
+  flex open-frames, like list, like list, like number
+    make list
+  firm stack
+    make block-stack
+      bind open-indents, open-indents
+      bind open-frames, open-frames
+      bind top-children, top-children
+
+  walk lines
+    take line-entry
+    firm line-node
+      parse-single-line
+        bind builder, builder
+        bind runes, runes
+        bind entry, line-entry
+
+    sift line-entry.kind
+      case line-blank
+        pending-blanks.push(line-node)
+
+      case line-comment
+        firm close-limit, length(stack.open-indents)
+        flex close-steps, 0
+        flex closing, true
+
+        walk case
+          fall subtract(close-limit, close-steps)
+          and
+            closing
+            is-below(close-steps, close-limit)
+            is-above(length(stack.open-indents), 0)
+
+          firm top-indent
+            get(stack.open-indents, subtract(length(stack.open-indents), 1))
+
+          fork
+            case is-minimum(top-indent, line-entry.indent)
+              close-top-block(builder, stack)
+            miss
+              save closing, false
+
+          save close-steps, add(close-steps, 1)
+
+        walk pending-blanks
+          take blank-index
+          append-to-active-container(stack, blank-index)
+
+        save pending-blanks, make list
+
+        append-to-active-container(stack, line-node)
+
+      case line-content
+        firm close-limit, length(stack.open-indents)
+        flex close-steps, 0
+        flex closing, true
+
+        walk case
+          fall subtract(close-limit, close-steps)
+          and
+            closing
+            is-below(close-steps, close-limit)
+            is-above(length(stack.open-indents), 0)
+
+          firm top-indent
+            get(stack.open-indents, subtract(length(stack.open-indents), 1))
+
+          fork
+            case is-minimum(top-indent, line-entry.indent)
+              close-top-block(builder, stack)
+            miss
+              save closing, false
+
+          save close-steps, add(close-steps, 1)
+
+        walk pending-blanks
+          take blank-index
+          append-to-active-container(stack, blank-index)
+
+        save pending-blanks, make list
+        flex frame, like list, like number
+          make list
+
+        frame.push(line-node)
+        stack.open-indents.push(line-entry.indent)
+        stack.open-frames.push(frame)
+
+  firm remaining-open, length(stack.open-indents)
+  flex unwind-step, 0
+
+  walk case, is-below(unwind-step, remaining-open)
+    fall subtract(remaining-open, unwind-step)
+    close-top-block(builder, stack)
+
+    save unwind-step, add(unwind-step, 1)
+
+  walk pending-blanks
+    take blank-index
+    stack.top-children.push(blank-index)
+
+  back stack.top-children
+
+# Parse `source` into an immutable, content-hashed lossless
+# `green-tree` preserving every whitespace, comment, newline,
+# and delimiter token verbatim.
+task parse-lossless
+  take source, like text
+  like green-tree
+
+  firm runes, to-runes(source)
+  firm builder, make-builder()
+  firm top-children
+    parse-lines-into-nodes
+      bind builder, builder
+      bind runes, runes
+      bind range-start, 0
+      bind range-end, length(runes)
+  firm root-index
+    push-node
+      bind builder, builder
+      bind kind, make node-document
+      bind children, top-children
+
+  back build-tree(builder, root-index)
+
+task apply-single-text-edit, mark private
+  take runes, like list, like number
+  take start, like number
+  take end, like number
+  take replacement, like text
+  like text
+
+  firm total, length(runes)
+  firm output, make-text-builder()
+  flex cursor, 0
+
+  walk case, is-below(cursor, start)
+    fall subtract(start, cursor)
+    output.append-rune(get(runes, cursor))
+
+    save cursor, add(cursor, 1)
+
+  output.append(replacement)
+
+  save cursor, end
+
+  walk case, is-below(cursor, total)
+    fall subtract(total, cursor)
+    output.append-rune(get(runes, cursor))
+
+    save cursor, add(cursor, 1)
+
+  back output.finish()
+
+task measure-indent-at, mark private
+  take runes, like list, like number
+  take offset, like number
+  like number
+
+  firm total, length(runes)
+
+  flex cursor, offset
+  flex width, 0
+
+  walk case
+    fall subtract(total, cursor)
+    and
+      is-below(cursor, total)
+      is-horizontal-space(get(runes, cursor))
+
+    firm code, get(runes, cursor)
+
+    fork
+      case is-equal(code, 32)
+        save width, add(width, 1)
+      miss
+        save width, add(width, 2)
+
+    save cursor, add(cursor, 1)
+
+  back width
+
+task first-non-blank-indent-from, mark private
+  take runes, like list, like number
+  take start-offset, like number
+  take end-offset, like number
+  like number
+
+  firm lines
+    split-source-lines
+      bind runes, runes
+      bind range-start, start-offset
+      bind range-end, end-offset
+
+  walk lines
+    take line-entry
+
+    sift line-entry.kind
+      case line-blank
+        void
+      case line-comment
+        back line-entry.indent
+      case line-content
+        back line-entry.indent
+
+  back -1
+
+task minimum-content-indent-in, mark private
+  take runes, like list, like number
+  take start-offset, like number
+  take end-offset, like number
+  like number
+
+  firm lines
+    split-source-lines
+      bind runes, runes
+      bind range-start, start-offset
+      bind range-end, end-offset
+  flex minimum-indent, -1
+
+  walk lines
+    take line-entry
+
+    sift line-entry.kind
+      case line-blank
+      case line-comment
+        void
+      case line-content
+        case
+          or
+            is-below(minimum-indent, 0)
+            is-below(line-entry.indent, minimum-indent)
+
+          save minimum-indent, line-entry.indent
+
+  back minimum-indent
+
+task all-lines-deeper-than, mark private
+  take runes, like list, like number
+  take start-offset, like number
+  take end-offset, like number
+  take base-indent, like number
+  like boolean
+
+  firm lines
+    split-source-lines
+      bind runes, runes
+      bind range-start, start-offset
+      bind range-end, end-offset
+  flex has-non-blank, false
+
+  walk lines
+    take line-entry
+
+    sift line-entry.kind
+      case line-blank
+        void
+      case line-comment
+        save has-non-blank, true
+
+        case not(is-above(line-entry.indent, base-indent))
+          back false
+      case line-content
+        save has-non-blank, true
+
+        case not(is-above(line-entry.indent, base-indent))
+          back false
+
+  back has-non-blank
+
+task collect-child-ranges, mark private
+  take tree, like green-tree
+  take old-runes, like list, like number
+  take child-indices, like list, like number
+  take base-offset, like number
+  like list, like child-range
+
+  flex ranges, like list, like child-range
+    make list
+  flex offset, base-offset
+
+  walk child-indices
+    take arena-index
+
+    sift element-at(tree, arena-index)
+      case none
+
+      case some
+        take value, name entry
+        firm width, element-width(entry)
+        firm end-offset, add(offset, width)
+        firm kind, element-kind(entry)
+        flex indent, -1
+
+        case
+          or
+            is-same-kind(kind, make node-statement)
+            is-same-kind(kind, make node-block)
+
+          save indent, measure-indent-at(old-runes, offset)
+
+        flex has-nl, false
+
+        case is-above(width, 0)
+          firm last-code, get(old-runes, subtract(end-offset, 1))
+          save has-nl
+            or
+              is-equal(last-code, 10)
+              is-equal(last-code, 13)
+
+        firm range-item
+          make child-range
+            bind arena-index, arena-index
+            bind start, offset
+            bind end, end-offset
+            bind kind, kind
+            bind indent, indent
+            bind ends-with-newline, has-nl
+
+        ranges.push(range-item)
+
+        save offset, end-offset
+
+  back ranges
+
+task compute-dirty-bounds, mark private
+  take ranges, like list, like child-range
+  take new-runes, like list, like number
+  take start, like number
+  take end, like number
+  take delta, like number
+  take region-start, like number
+  take region-end-new, like number
+  like list, like number
+
+  firm count, length(ranges)
+
+  flex dirty-first, count
+  flex scan-index, 0
+
+  walk case, is-below(scan-index, count)
+    fall subtract(count, scan-index)
+    firm item, get(ranges, scan-index)
+    firm touches-start
+      or
+        is-above(item.end, start)
+        and is-equal(item.end, start), not(item.ends-with-newline)
+
+    case and(is-equal(dirty-first, count), touches-start)
+      save dirty-first, scan-index
+
+    save scan-index, add(scan-index, 1)
+
+  flex dirty-last, dirty-first
+  flex finding-end, true
+  flex end-scan, dirty-first
+
+  walk case, and(finding-end, is-below(end-scan, count))
+    fall subtract(count, end-scan)
+    firm item, get(ranges, end-scan)
+
+    fork
+      case is-minimum(item.start, end)
+        save dirty-last, end-scan
+        save finding-end, false
+      miss
+        save dirty-last, add(end-scan, 1)
+
+    save end-scan, add(end-scan, 1)
+
+  back
+    expand-dirty-bounds
+      bind ranges, ranges
+      bind new-runes, new-runes
+      bind dirty-first, dirty-first
+      bind dirty-last, dirty-last
+      bind delta, delta
+      bind region-start, region-start
+      bind region-end-new, region-end-new
+
+task expand-dirty-bounds, mark private
+  take ranges, like list, like child-range
+  take new-runes, like list, like number
+  take dirty-first, like number
+  take dirty-last, like number
+  take delta, like number
+  take region-start, like number
+  take region-end-new, like number
+  like list, like number
+
+  firm count, length(ranges)
+
+  flex left-bound, dirty-first
+  flex right-bound, dirty-last
+  flex backing-up, true
+  flex left-steps, 0
+  firm left-limit, add(count, 1)
+
+  walk case
+    fall subtract(left-limit, left-steps)
+    and
+      backing-up
+      is-below(left-steps, left-limit)
+      is-above(left-bound, 0)
+
+    save left-steps, add(left-steps, 1)
+    firm prev-index, subtract(left-bound, 1)
+    firm prev, get(ranges, prev-index)
+
+    fork
+      case
+        or
+          is-same-kind(prev.kind, make node-blank-line)
+          not(prev.ends-with-newline)
+
+        save left-bound, prev-index
+      miss
+        fork
+          case is-minimum(prev.indent, 0)
+            firm after-indent
+              first-non-blank-indent-from
+                bind runes, new-runes
+                bind start-offset, prev.end
+                bind end-offset, region-end-new
+
+            fork
+              case is-above(after-indent, prev.indent)
+                save left-bound, prev-index
+              miss
+                save backing-up, false
+          miss
+            save backing-up, false
+
+  flex dirty-new-start, region-start
+
+  case is-above(left-bound, 0)
+    save dirty-new-start, get(ranges, subtract(left-bound, 1)).end
+
+  flex advancing, true
+  flex right-steps, 0
+  firm right-limit, add(count, 1)
+
+  walk case
+    fall subtract(right-limit, right-steps)
+    and
+      advancing
+      is-below(right-steps, right-limit)
+      is-below(right-bound, count)
+
+    save right-steps, add(right-steps, 1)
+    firm next-item, get(ranges, right-bound)
+    firm dirty-new-end, add(next-item.start, delta)
+    flex must-expand, false
+
+    case is-above(dirty-new-end, dirty-new-start)
+      firm tail-code, get(new-runes, subtract(dirty-new-end, 1))
+
+      case
+        not
+          or(is-equal(tail-code, 10), is-equal(tail-code, 13))
+
+        save must-expand, true
+
+    case not(must-expand)
+      firm min-dirty-indent
+        minimum-content-indent-in
+          bind runes, new-runes
+          bind start-offset, dirty-new-start
+          bind end-offset, dirty-new-end
+
+      case is-minimum(min-dirty-indent, 0)
+        firm suffix-indent
+          first-non-blank-indent-from
+            bind runes, new-runes
+            bind start-offset, dirty-new-end
+            bind end-offset, region-end-new
+
+        case is-above(suffix-indent, min-dirty-indent)
+          save must-expand, true
+
+    fork
+      case must-expand
+        save right-bound, add(right-bound, 1)
+      miss
+        save advancing, false
+
+  flex pair-out, like list, like number
+    make list
+
+  pair-out.push(left-bound)
+  pair-out.push(right-bound)
+
+  back pair-out
+
+task incremental-splice-sequence, mark private
+  take builder, like green-builder
+  take old-tree, like green-tree
+  take ranges, like list, like child-range
+  take new-runes, like list, like number
+  take left-bound, like number
+  take right-bound, like number
+  take delta, like number
+  take region-start, like number
+  take region-end-new, like number
+  take state, like splice-state
+  like void
+
+  firm count, length(ranges)
+  flex prefix-pos, 0
+
+  walk case, is-below(prefix-pos, left-bound)
+    fall subtract(left-bound, prefix-pos)
+    firm prefix-item, get(ranges, prefix-pos)
+    firm copied
+      copy-subtree
+        bind builder, builder
+        bind source-tree, old-tree
+        bind source-index, prefix-item.arena-index
+
+    state.out-children.push(copied)
+
+    save state.reused-count
+      add(state.reused-count, subtree-count(old-tree, prefix-item.arena-index))
+    save prefix-pos, add(prefix-pos, 1)
+
+  flex dirty-new-start, region-start
+
+  case is-above(left-bound, 0)
+    save dirty-new-start, get(ranges, subtract(left-bound, 1)).end
+
+  flex dirty-new-end, region-end-new
+
+  case is-below(right-bound, count)
+    save dirty-new-end, add(get(ranges, right-bound).start, delta)
+
+  firm before-parse-count, length(builder.elements)
+  firm reparsed-nodes
+    parse-lines-into-nodes
+      bind builder, builder
+      bind runes, new-runes
+      bind range-start, dirty-new-start
+      bind range-end, dirty-new-end
+  save state.reparsed-count
+    add(state.reparsed-count, subtract(length(builder.elements), before-parse-count))
+
+  walk reparsed-nodes
+    take node-index
+    state.out-children.push(node-index)
+
+  flex suffix-pos, right-bound
+
+  walk case, is-below(suffix-pos, count)
+    fall subtract(count, suffix-pos)
+    firm suffix-item, get(ranges, suffix-pos)
+    firm copied
+      copy-subtree
+        bind builder, builder
+        bind source-tree, old-tree
+        bind source-index, suffix-item.arena-index
+
+    state.out-children.push(copied)
+
+    save state.reused-count
+      add(state.reused-count, subtree-count(old-tree, suffix-item.arena-index))
+    save suffix-pos, add(suffix-pos, 1)
+
+task try-reuse-inside-block, mark private
+  take builder, like green-builder
+  take old-tree, like green-tree
+  take old-runes, like list, like number
+  take new-runes, like list, like number
+  take block-range, like child-range
+  take start, like number
+  take end, like number
+  take delta, like number
+  take parent-state, like splice-state
+  like number
+
+  case not(is-same-kind(block-range.kind, make node-block))
+    back -1
+
+  sift element-at(old-tree, block-range.arena-index)
+    case none
+      back -1
+
+    case some
+      take value, name entry
+
+      sift entry
+        case element-token
+          back -1
+
+        case element-node
+          take node
+          firm child-count, length(node.children)
+
+          case is-below(child-count, 2)
+            back -1
+
+          firm header-index, get(node.children, 0)
+          firm header-ranges
+            collect-child-ranges
+              bind tree, old-tree
+              bind old-runes, old-runes
+              bind child-indices, node.children
+              bind base-offset, block-range.start
+          firm header-range, get(header-ranges, 0)
+
+          case
+            or
+              is-below(start, header-range.end)
+              not(header-range.ends-with-newline)
+
+            back -1
+
+          firm body-start, header-range.end
+          firm body-end-new, add(block-range.end, delta)
+
+          case is-below(body-end-new, body-start)
+            back -1
+
+          firm stays-indented
+            all-lines-deeper-than
+              bind runes, new-runes
+              bind start-offset, body-start
+              bind end-offset, body-end-new
+              bind base-indent, header-range.indent
+
+          case not(stays-indented)
+            back -1
+
+          flex body-ranges, like list, like child-range
+            make list
+          flex slot, 1
+
+          walk case, is-below(slot, child-count)
+            fall subtract(child-count, slot)
+            body-ranges.push(get(header-ranges, slot))
+
+            save slot, add(slot, 1)
+
+          firm inner-bounds
+            compute-dirty-bounds
+              bind ranges, body-ranges
+              bind new-runes, new-runes
+              bind start, start
+              bind end, end
+              bind delta, delta
+              bind region-start, body-start
+              bind region-end-new, body-end-new
+          firm inner-left, get(inner-bounds, 0)
+          firm inner-right, get(inner-bounds, 1)
+          flex rebuilt-children, like list, like number
+            make list
+          firm copied-header
+            copy-subtree
+              bind builder, builder
+              bind source-tree, old-tree
+              bind source-index, header-index
+
+          rebuilt-children.push(copied-header)
+
+          firm inner-state
+            make splice-state
+              bind out-children, rebuilt-children
+              bind reused-count, subtree-count(old-tree, header-index)
+              bind reparsed-count, 0
+
+          incremental-splice-sequence
+            bind builder, builder
+            bind old-tree, old-tree
+            bind ranges, body-ranges
+            bind new-runes, new-runes
+            bind left-bound, inner-left
+            bind right-bound, inner-right
+            bind delta, delta
+            bind region-start, body-start
+            bind region-end-new, body-end-new
+            bind state, inner-state
+
+          firm rebuilt-block
+            push-node
+              bind builder, builder
+              bind kind, make node-block
+              bind children, inner-state.out-children
+          save parent-state.reused-count
+            add(parent-state.reused-count, inner-state.reused-count)
+          save parent-state.reparsed-count
+            add(parent-state.reparsed-count, add(inner-state.reparsed-count, 1))
+
+          back rebuilt-block
+
+# Incrementally apply a text replacement
+# `[start, end) -> replacement` to `tree`, reusing unchanged
+# prefix, suffix, and inner-block sibling `green-node` subtrees
+# by range and structural hash.
+task edit
+  take tree, like green-tree
+  take start, like number
+  take end, like number
+  take replacement, like text
+  like edit-result
+
+  firm old-source, render(tree)
+  firm old-runes, to-runes(old-source)
+  firm old-length, length(old-runes)
+  flex clamped-start, start
+
+  case is-below(clamped-start, 0)
+    save clamped-start, 0
+
+  case is-above(clamped-start, old-length)
+    save clamped-start, old-length
+
+  flex clamped-end, end
+
+  case is-below(clamped-end, clamped-start)
+    save clamped-end, clamped-start
+
+  case is-above(clamped-end, old-length)
+    save clamped-end, old-length
+
+  firm edited-source
+    apply-single-text-edit
+      bind runes, old-runes
+      bind start, clamped-start
+      bind end, clamped-end
+      bind replacement, replacement
+  firm new-runes, to-runes(edited-source)
+  firm new-length, length(new-runes)
+  firm delta, subtract(rune-count(replacement), subtract(clamped-end, clamped-start))
+
+  sift element-at(tree, tree.root-index)
+    case none
+      firm full-tree, parse-lossless(edited-source)
+
+      back
+        make edit-result
+          bind tree, full-tree
+          bind reused-node-count, 0
+          bind reparsed-node-count, length(full-tree.elements)
+
+    case some
+      take value, name root-entry
+
+      sift root-entry
+        case element-token
+          firm full-tree, parse-lossless(edited-source)
+
+          back
+            make edit-result
+              bind tree, full-tree
+              bind reused-node-count, 0
+              bind reparsed-node-count, length(full-tree.elements)
+
+        case element-node
+          take root-node
+          firm ranges
+            collect-child-ranges
+              bind tree, tree
+              bind old-runes, old-runes
+              bind child-indices, root-node.children
+              bind base-offset, 0
+          firm bounds
+            compute-dirty-bounds
+              bind ranges, ranges
+              bind new-runes, new-runes
+              bind start, clamped-start
+              bind end, clamped-end
+              bind delta, delta
+              bind region-start, 0
+              bind region-end-new, new-length
+          firm left-bound, get(bounds, 0)
+          firm right-bound, get(bounds, 1)
+          firm builder, make-builder()
+          flex doc-children, like list, like number
+            make list
+          firm state
+            make splice-state
+              bind out-children, doc-children
+              bind reused-count, 0
+              bind reparsed-count, 0
+          firm single-block-dirty, is-equal(subtract(right-bound, left-bound), 1)
+
+          fork
+            case single-block-dirty
+              flex prefix-pos, 0
+
+              walk case, is-below(prefix-pos, left-bound)
+                fall subtract(left-bound, prefix-pos)
+                firm prefix-item, get(ranges, prefix-pos)
+                firm copied
+                  copy-subtree
+                    bind builder, builder
+                    bind source-tree, tree
+                    bind source-index, prefix-item.arena-index
+
+                state.out-children.push(copied)
+
+                save state.reused-count
+                  add state.reused-count, subtree-count(tree, prefix-item.arena-index)
+                save prefix-pos, add(prefix-pos, 1)
+
+              firm dirty-item, get(ranges, left-bound)
+              firm reused-block
+                try-reuse-inside-block
+                  bind builder, builder
+                  bind old-tree, tree
+                  bind old-runes, old-runes
+                  bind new-runes, new-runes
+                  bind block-range, dirty-item
+                  bind start, clamped-start
+                  bind end, clamped-end
+                  bind delta, delta
+                  bind parent-state, state
+
+              fork
+                case is-minimum(reused-block, 0)
+                  state.out-children.push(reused-block)
+                miss
+                  firm block-new-end, add(dirty-item.end, delta)
+                  firm before-count, length(builder.elements)
+                  firm reparsed-nodes
+                    parse-lines-into-nodes
+                      bind builder, builder
+                      bind runes, new-runes
+                      bind range-start, dirty-item.start
+                      bind range-end, block-new-end
+                  save state.reparsed-count
+                    add state.reparsed-count
+                      subtract(length(builder.elements), before-count)
+
+                  walk reparsed-nodes
+                    take node-index
+                    state.out-children.push(node-index)
+
+              firm total-top, length(ranges)
+              flex suffix-pos, right-bound
+
+              walk case, is-below(suffix-pos, total-top)
+                fall subtract(total-top, suffix-pos)
+                firm suffix-item, get(ranges, suffix-pos)
+                firm copied
+                  copy-subtree
+                    bind builder, builder
+                    bind source-tree, tree
+                    bind source-index, suffix-item.arena-index
+
+                state.out-children.push(copied)
+
+                save state.reused-count
+                  add state.reused-count, subtree-count(tree, suffix-item.arena-index)
+                save suffix-pos, add(suffix-pos, 1)
+            miss
+              incremental-splice-sequence
+                bind builder, builder
+                bind old-tree, tree
+                bind ranges, ranges
+                bind new-runes, new-runes
+                bind left-bound, left-bound
+                bind right-bound, right-bound
+                bind delta, delta
+                bind region-start, 0
+                bind region-end-new, new-length
+                bind state, state
+
+          firm new-root
+            push-node
+              bind builder, builder
+              bind kind, make node-document
+              bind children, state.out-children
+          save state.reparsed-count, add(state.reparsed-count, 1)
+          firm updated-tree, build-tree(builder, new-root)
+
+          back
+            make edit-result
+              bind tree, updated-tree
+              bind reused-node-count, state.reused-count
+              bind reparsed-node-count, state.reparsed-count
+
+# Return true when two green trees have identical structure,
+# hashes, kinds, and lossless token text.
+task tree-equals
+  take left, like green-tree
+  take right, like green-tree
+  like boolean
+
+  back is-equal-tree(left, right)

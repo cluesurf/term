@@ -1,0 +1,1417 @@
+# Declarative, injection-safe subprocess execution runtime for
+# `send tool` / `tool` and `command` blocks across Node, Rust,
+# Swift, and Kotlin. Reuses `@fate/base/process/run` and
+# `@fate/base/process/child` with zero duplicate host shims.
+#
+# Enforces two-layer command safety:
+#
+# - Layer 1 (`shell: false`, default): direct argv array with
+#   fail-closed NUL-byte validation (`unsafe-command-argument`)
+#   across program, arguments, directory, and environment.
+# - Layer 2 (`shell: true`, opt-in): automatic POSIX single-quote
+#   escaping (`escape-posix-shell`) and Windows CRT argument
+#   escaping (`escape-windows-argument`) on every non-raw
+#   argument before spawning the platform shell.
+mark stable
+
+load @fate/base/environment/variable
+  find all-variables
+
+load @fate/base/exception
+  find defect
+  find exception-time
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/process
+  find child
+  find platform
+
+load @fate/base/process/child
+  find close, name close-child
+  find read-any-line
+  find send, name send-child-signal
+  find start, name start-child
+  find stop, name stop-child
+  find wait, name wait-child
+  find write, name write-child
+
+load @fate/base/process/run
+  find run-attached
+  find run-result
+  find run-with-input
+
+load @fate/base/text
+  find contains
+  find replace-all
+  find split
+  find substring
+  find trim, name trim-text
+
+load @fate/base/text/unicode
+  find from-runes
+  find to-runes
+
+# ---- Base Option & Result Forms ----
+
+form stdio-mode
+  case ignore
+  case capture
+  case inherit
+  case pipe
+
+form buffer-overflow-mode
+  case truncate
+  case error
+  case drop-oldest
+
+form process-priority
+  case low
+  case below-normal
+  case normal
+  case above-normal
+  case high
+
+form command-hooks
+  link on-start, like maybe, like task, like void
+    fall make none
+  link on-output
+    like maybe
+      like task
+        take chunk, like text
+        like void
+    fall make none
+  link on-error-output
+    like maybe
+      like task
+        take chunk, like text
+        like void
+    fall make none
+  link on-output-line
+    like maybe
+      like task
+        take line, like text
+        like void
+    fall make none
+  link on-error-line
+    like maybe
+      like task
+        take line, like text
+        like void
+    fall make none
+  link on-fault
+    like maybe
+      like task
+        take problem, like text
+        like void
+    fall make none
+  link on-timeout, like maybe, like task, like void
+    fall make none
+  link on-exit
+    like maybe
+      like task
+        take code, like number
+        like void
+    fall make none
+  link on-close, like maybe, like task, like void
+    fall make none
+
+form command-options
+  link directory, like text
+    fall ''
+  link shell, like boolean
+    fall false
+  link wait-for-exit, like boolean
+    fall true
+  link background, like boolean
+    fall false
+  link detached, like boolean
+    fall false
+  link interactive, like boolean
+    fall false
+  link environment
+    like hash
+      like text
+      like text
+    fall make hash
+  link inherit-environment, like boolean
+    fall true
+  link input, like stdio-mode
+    fall make ignore
+  link input-text, like text
+    fall ''
+  link output, like stdio-mode
+    fall make capture
+  link error, like stdio-mode
+    fall make capture
+  link encoding, like text
+    fall 'utf-8'
+  link buffer-limit, like number
+    fall 16777216
+  link buffer-overflow, like buffer-overflow-mode
+    fall make truncate
+  link trim, like boolean
+    fall false
+  link merge-output, like boolean
+    fall false
+  link timeout-milliseconds, like number
+    fall 0
+  link idle-timeout-milliseconds, like number
+    fall 0
+  link kill-signal, like text
+    fall 'SIGTERM'
+  link kill-delay-milliseconds, like number
+    fall 5000
+  link kill-tree, like boolean
+    fall true
+  link success-codes, like list, like number
+    fall make list
+  link throw-on-error, like boolean
+    fall true
+  link user, like maybe, like number
+    fall make none
+  link group, like maybe, like number
+    fall make none
+  link priority, like process-priority
+    fall make normal
+  link hooks, like command-hooks
+    fall make command-hooks
+
+form command-spec
+  link program, like text
+  link arguments, like list, like text
+    fall make list
+  link raw-indices, like list, like number
+    fall make list
+  link options, like command-options
+    fall make command-options
+
+form command-pipeline
+  link stages, like list, like command-spec
+  link pipefail, like boolean
+    fall true
+
+form command-result
+  link program, like text
+  link arguments, like list, like text
+  link code, like number
+  link signal, like text
+  link output, like text
+  link error-output, like text
+  link timed-out, like boolean
+  link truncated, like boolean
+  link duration-milliseconds, like number
+
+form command-process
+  link child, like child
+  link program, like text
+  link arguments, like list, like text
+  link options, like command-options
+  link started-at, like number
+
+form shell-fragment
+  case escaped-fragment
+    link value, like text
+  case raw-fragment
+    link value, like text
+
+# ---- Structured Mold Errors ----
+
+mold command-failed, like defect
+  bind note, 'Command exited with non-zero status'
+  bind mark, 500
+  link program, like text
+  link arguments, like list, like text
+  link exit-code, like number
+  link signal, like text
+  link output, like text
+  link error-output, like text
+  link timed-out, like boolean
+
+mold unsafe-command-argument, like defect
+  bind note, 'Command argument or environment value contains a NUL byte'
+  bind mark, 400
+  link program, like text
+  link argument, like text
+  link reason, like text
+
+mold command-buffer-exceeded, like defect
+  bind note, 'Command output exceeded buffer-limit'
+  bind mark, 400
+  link program, like text
+  link limit, like number
+  link actual, like number
+
+# ---- Duration & Size Helpers ----
+
+task milliseconds
+  take value, like number
+  like number
+
+  back value
+
+task seconds
+  take value, like number
+  like number
+
+  back multiply(value, 1000)
+
+task minutes
+  take value, like number
+  like number
+
+  back multiply(value, 60000)
+
+task kilobytes
+  take value, like number
+  like number
+
+  back multiply(value, 1024)
+
+task megabytes
+  take value, like number
+  like number
+
+  back multiply(value, 1048576)
+
+task gigabytes
+  take value, like number
+  like number
+
+  back multiply(value, 1073741824)
+
+# Explicit opt-out wrapper for `shell: true` fragments that must
+# be emitted verbatim without shell quoting.
+task raw
+  take value, like text
+  like shell-fragment
+
+  back make raw-fragment, bind value, value
+
+# ---- Layer 1 & Layer 2 Escaping ----
+
+task nul-text, mark private
+  like text
+
+  flex codes, make list
+  codes.push(0)
+
+  back from-runes(codes)
+
+task contains-nul-byte
+  take value, like text
+  like boolean
+
+  back contains(value, nul-text())
+
+# Fail-closed Layer 1 check: reject any NUL byte across program,
+# arguments, directory, or environment entries.
+task validate-command-safety
+  take spec, like command-spec
+  like void
+
+  case contains-nul-byte(spec.program)
+    halt unsafe-command-argument
+      bind thing, 'program'
+      bind program, spec.program
+      bind argument, spec.program
+      bind reason, 'program path contains a NUL byte'
+
+  walk spec.arguments
+    take argument
+
+    case contains-nul-byte(argument)
+      halt unsafe-command-argument
+        bind thing, 'argument'
+        bind program, spec.program
+        bind argument, argument
+        bind reason, 'command argument contains a NUL byte'
+
+  case contains-nul-byte(spec.options.directory)
+    halt unsafe-command-argument
+      bind thing, 'directory'
+      bind program, spec.program
+      bind argument, spec.options.directory
+      bind reason, 'working directory contains a NUL byte'
+
+  walk spec.options.environment.keys()
+    take variable-name
+
+    case contains-nul-byte(variable-name)
+      halt unsafe-command-argument
+        bind thing, 'environment'
+        bind program, spec.program
+        bind argument, variable-name
+        bind reason, 'environment variable name contains a NUL byte'
+
+    firm variable-value, spec.options.environment.get-or(variable-name, '')
+
+    case contains-nul-byte(variable-value)
+      halt unsafe-command-argument
+        bind thing, 'environment'
+        bind program, spec.program
+        bind argument, variable-value
+        bind reason, 'environment variable value contains a NUL byte'
+
+# POSIX shell single-quote escaping: empty string becomes `''`,
+# every single quote becomes `'\''`, and the result is wrapped
+# in single quotes so no metacharacter can ever expand.
+task escape-posix-shell
+  take value, like text
+  like text
+
+  case is-absent(value)
+    back '\'\''
+
+  firm escaped, replace-all(value, '\'', '\'\\\'\'')
+  back '\'{escaped}\''
+
+task count-trailing-backslashes, mark private
+  take piece, like text
+  like number
+
+  firm total, to-runes(piece).length
+
+  flex count, 0
+  flex step, 0
+
+  walk case, is-below(step, total)
+    firm position, subtract(subtract(total, 1), step)
+
+    fork
+      case is-equal(substring(piece, position, add(position, 1)), '\\')
+        save count, add(count, 1)
+      miss
+        back count
+
+    save step, add(step, 1)
+
+  back count
+
+task repeat-backslash, mark private
+  take count, like number
+  like text
+
+  flex pieces, make list
+  flex index, 0
+
+  walk case, is-below(index, count)
+    pieces.push('\\')
+
+    save index, add(index, 1)
+
+  back pieces.join('')
+
+task needs-windows-quoting, mark private
+  take value, like text
+  like boolean
+
+  case is-absent(value)
+    back true
+
+  back
+    or
+      contains(value, ' ')
+      contains(value, '\t')
+      contains(value, '\n')
+      contains(value, '\r')
+      contains(value, '"')
+      contains(value, '&')
+      contains(value, '|')
+      contains(value, '<')
+      contains(value, '>')
+      contains(value, '^')
+      contains(value, '%')
+
+# Microsoft CRT / Windows argument escaping: wraps values
+# containing whitespace or shell metacharacters in double quotes
+# and doubles backslashes before quotes and at the end.
+task escape-windows-argument
+  take value, like text
+  like text
+
+  case is-absent(value)
+    back '""'
+  case not(needs-windows-quoting(value))
+    back value
+
+  firm segments, split(value, '"')
+  firm segment-count, segments.length
+
+  flex rendered, make list
+  flex index, 0
+
+  rendered.push('"')
+
+  walk case, is-below(index, segment-count)
+    firm segment, segments.get(index)
+    firm trailing, count-trailing-backslashes(segment)
+
+    rendered.push(segment)
+    rendered.push(repeat-backslash(trailing))
+
+    case is-below(add(index, 1), segment-count)
+      rendered.push('\\"')
+
+    save index, add(index, 1)
+
+  rendered.push('"')
+  back rendered.join('')
+
+task format-shell-fragment
+  take fragment, like shell-fragment
+  take target-windows, like boolean
+    fall false
+  like text
+
+  sift fragment
+    case raw-fragment
+      take value
+      back value
+    case escaped-fragment
+      take value
+
+      fork
+        case target-windows
+          back escape-windows-argument(value)
+        miss
+          back escape-posix-shell(value)
+
+task index-in-list, mark private
+  take target, like number
+  take items, like list, like number
+  like boolean
+
+  walk items
+    take item
+
+    case is-equal(item, target)
+      back true
+
+  back false
+
+task build-shell-command-line
+  take program, like text
+  take arguments, like list, like text
+  take raw-indices, like list, like number
+    fall make list
+  take target-windows, like boolean
+    fall false
+  like text
+
+  flex parts, make list
+
+  fork
+    case target-windows
+      parts.push(escape-windows-argument(program))
+    miss
+      parts.push(escape-posix-shell(program))
+
+  flex index, 0
+
+  walk arguments
+    take argument
+
+    fork
+      case index-in-list(index, raw-indices)
+        parts.push(argument)
+      miss
+        fork
+          case target-windows
+            parts.push(escape-windows-argument(argument))
+          miss
+            parts.push(escape-posix-shell(argument))
+
+    save index, add(index, 1)
+
+  back parts.join(' ')
+
+# Render a copy-paste-safe POSIX shell command string for logs,
+# previews, and diagnostics.
+task render-shell-preview
+  take spec, like command-spec
+  like text
+
+  back
+    build-shell-command-line
+      bind program, spec.program
+      bind arguments, spec.arguments
+      bind raw-indices, spec.raw-indices
+      bind target-windows, false
+
+# ---- Internal Runtime Helpers ----
+
+task signal-name-from-number, mark private
+  take signal-number, like number
+  like text
+
+  sift signal-number
+    case 0
+      back ''
+    case 1
+      back 'SIGHUP'
+    case 2
+      back 'SIGINT'
+    case 9
+      back 'SIGKILL'
+    case 15
+      back 'SIGTERM'
+    miss back 'SIG{signal-number}'
+
+task child-signal-word, mark private
+  take signal-name, like text
+  like text
+
+  sift signal-name
+    case 'SIGINT'
+      back 'interrupt'
+    case 'SIGHUP'
+      back 'hangup'
+    case 'SIGKILL'
+      back 'kill'
+    case 'SIGTERM'
+      back 'terminate'
+    case 'interrupt'
+      back 'interrupt'
+    case 'hangup'
+      back 'hangup'
+    case 'kill'
+      back 'kill'
+    miss back 'terminate'
+
+task code-is-accepted, mark private
+  take code, like number
+  take success-codes, like list, like number
+  like boolean
+
+  case is-equal(success-codes.length, 0)
+    back is-equal(code, 0)
+
+  walk success-codes
+    take allowed
+
+    case is-equal(code, allowed)
+      back true
+
+  back false
+
+task has-stream-hooks, mark private
+  take hooks, like command-hooks
+  like boolean
+
+  flex active, false
+
+  sift hooks.on-output
+    case some
+      save active, true
+    case none
+      void
+
+  sift hooks.on-error-output
+    case some
+      save active, true
+    case none
+      void
+
+  sift hooks.on-output-line
+    case some
+      save active, true
+    case none
+      void
+
+  sift hooks.on-error-line
+    case some
+      save active, true
+    case none
+      void
+
+  back active
+
+task is-stdio-ignore, mark private
+  take mode, like stdio-mode
+  like boolean
+
+  sift mode
+    case ignore
+      back true
+    miss back false
+
+task is-stdio-inherit, mark private
+  take mode, like stdio-mode
+  like boolean
+
+  sift mode
+    case inherit
+      back true
+    miss back false
+
+task is-stdio-pipe, mark private
+  take mode, like stdio-mode
+  like boolean
+
+  sift mode
+    case pipe
+      back true
+    miss back false
+
+task fire-start-hook, mark private
+  take hooks, like command-hooks
+  like void
+
+  sift hooks.on-start
+    case some
+      take handler
+      call handler
+    case none
+      void
+
+task fire-output-hooks, mark private
+  take hooks, like command-hooks
+  take line, like text
+  like void
+
+  sift hooks.on-output
+    case some
+      take handler
+      handler(line)
+    case none
+      void
+
+  sift hooks.on-output-line
+    case some
+      take handler
+      handler(line)
+    case none
+      void
+
+task fire-error-hooks, mark private
+  take hooks, like command-hooks
+  take line, like text
+  like void
+
+  sift hooks.on-error-output
+    case some
+      take handler
+      handler(line)
+    case none
+      void
+
+  sift hooks.on-error-line
+    case some
+      take handler
+      handler(line)
+    case none
+      void
+
+task fire-fault-hook, mark private
+  take hooks, like command-hooks
+  take problem, like text
+  like void
+
+  sift hooks.on-fault
+    case some
+      take handler
+      handler(problem)
+    case none
+      void
+
+task fire-timeout-hook, mark private
+  take hooks, like command-hooks
+  like void
+
+  sift hooks.on-timeout
+    case some
+      take handler
+      call handler
+    case none
+      void
+
+task fire-exit-hook, mark private
+  take hooks, like command-hooks
+  take code, like number
+  like void
+
+  sift hooks.on-exit
+    case some
+      take handler
+      handler(code)
+    case none
+      void
+
+task fire-close-hook, mark private
+  take hooks, like command-hooks
+  like void
+
+  sift hooks.on-close
+    case some
+      take handler
+      call handler
+    case none
+      void
+
+form buffer-result, mark hide
+  link text, like text
+  link truncated, like boolean
+
+task enforce-buffer-limit, mark private
+  take program, like text
+  take captured, like text
+  take limit, like number
+  take mode, like buffer-overflow-mode
+  like buffer-result
+
+  case not(is-above(limit, 0))
+    back
+      make buffer-result
+        bind text, captured
+        bind truncated, false
+
+  firm actual, to-runes(captured).length
+
+  case not(is-above(actual, limit))
+    back
+      make buffer-result
+        bind text, captured
+        bind truncated, false
+
+  sift mode
+    case truncate
+      back
+        make buffer-result
+          bind text, substring(captured, 0, limit)
+          bind truncated, true
+
+    case drop-oldest
+      firm start-index, subtract(actual, limit)
+
+      back
+        make buffer-result
+          bind text, substring(captured, start-index, actual)
+          bind truncated, true
+
+    case error
+      halt command-buffer-exceeded
+        bind thing, program
+        bind program, program
+        bind limit, limit
+        bind actual, actual
+
+form spawn-target, mark hide
+  link executable, like text
+  link argument-list, like list, like text
+
+task resolve-spawn-target, mark private
+  take spec, like command-spec
+  like spawn-target
+
+  case not(spec.options.shell)
+    back
+      make spawn-target
+        bind executable, spec.program
+        bind argument-list, spec.arguments
+
+  firm is-windows, is-equal(platform(), 'windows')
+  firm command-line
+    build-shell-command-line
+      bind program, spec.program
+      bind arguments, spec.arguments
+      bind raw-indices, spec.raw-indices
+      bind target-windows, is-windows
+
+  case is-windows
+    flex windows-args, make list
+
+    windows-args.push('/d')
+    windows-args.push('/s')
+    windows-args.push('/c')
+    windows-args.push(command-line)
+
+    back
+      make spawn-target
+        bind executable, 'cmd.exe'
+        bind argument-list, windows-args
+
+  flex posix-args, make list
+
+  posix-args.push('-c')
+  posix-args.push(command-line)
+
+  back
+    make spawn-target
+      bind executable, '/bin/sh'
+      bind argument-list, posix-args
+
+task resolve-without-environment, mark private
+  take options, like command-options
+  like list, like text
+
+  case options.inherit-environment
+    back make list
+
+  firm ambient, all-variables()
+  back ambient.keys()
+
+task effective-timeout, mark private
+  take options, like command-options
+  like number
+
+  case is-above(options.timeout-milliseconds, 0)
+    back options.timeout-milliseconds
+  case is-above(options.idle-timeout-milliseconds, 0)
+    back options.idle-timeout-milliseconds
+
+  back 0
+
+# ---- Background Process Handle API (`wait false`) ----
+
+task start-command, mark async
+  take spec, like command-spec
+  like command-process
+
+  validate-command-safety(spec)
+
+  firm options, spec.options
+  firm target, resolve-spawn-target(spec)
+  firm without-list, resolve-without-environment(options)
+  firm limit, effective-timeout(options)
+  firm group-flag, or(options.kill-tree, options.detached)
+  firm started-at, exception-time()
+
+  fire-start-hook(options.hooks)
+
+  firm handle
+    start-child target.executable
+      target.argument-list
+      options.directory
+      options.environment
+      limit
+      group-flag
+      options.interactive
+      without-list
+      is-stdio-inherit(options.input)
+      wait true
+
+  fork
+    case is-present(options.input-text)
+      write-child(handle, options.input-text, wait true)
+      close-child(handle, wait true)
+    miss
+      case
+        and
+          not(is-stdio-pipe(options.input))
+          not(options.interactive)
+
+        close-child(handle, wait true)
+
+  back
+    make command-process
+      bind child, handle
+      bind program, spec.program
+      bind arguments, spec.arguments
+      bind options, options
+      bind started-at, started-at
+
+task write-command-input, mark async
+  take process, like command-process
+  take data, like text
+  like void
+
+  write-child(process.child, data, wait true)
+
+task close-command-input, mark async
+  take process, like command-process
+  like void
+
+  close-child(process.child, wait true)
+
+task kill-command
+  take process, like command-process
+  take signal-name, like text
+    fall ''
+  like void
+
+  flex chosen, signal-name
+
+  case is-absent(chosen)
+    save chosen, process.options.kill-signal
+
+  send-child-signal(process.child, child-signal-word(chosen))
+
+task finalize-command-result, mark private
+  take spec, like command-spec
+  take code, like number
+  take signal-text, like text
+  take raw-output, like text
+  take raw-error, like text
+  take timed-out, like boolean
+  take started-at, like number
+  like command-result
+
+  firm options, spec.options
+
+  flex combined-output, raw-output
+  flex combined-error, raw-error
+
+  case is-stdio-ignore(options.output)
+    save combined-output, ''
+
+  case is-stdio-ignore(options.error)
+    save combined-error, ''
+
+  case options.merge-output
+    case is-present(combined-error)
+      fork
+        case is-present(combined-output)
+          save combined-output, '{combined-output}{combined-error}'
+        miss
+          save combined-output, combined-error
+
+    save combined-error, ''
+
+  firm out-checked
+    enforce-buffer-limit
+      bind program, spec.program
+      bind captured, combined-output
+      bind limit, options.buffer-limit
+      bind mode, options.buffer-overflow
+  firm err-checked
+    enforce-buffer-limit
+      bind program, spec.program
+      bind captured, combined-error
+      bind limit, options.buffer-limit
+      bind mode, options.buffer-overflow
+
+  flex final-output, out-checked.text
+  flex final-error, err-checked.text
+
+  case options.trim
+    save final-output, trim-text(final-output)
+    save final-error, trim-text(final-error)
+
+  firm was-truncated, or(out-checked.truncated, err-checked.truncated)
+  firm elapsed, subtract(exception-time(), started-at)
+
+  fire-exit-hook(options.hooks, code)
+  fire-close-hook(options.hooks)
+
+  case
+    and
+      options.throw-on-error
+      or
+        timed-out
+        not(code-is-accepted(code, options.success-codes))
+
+    halt command-failed
+      bind thing, spec.program
+      bind program, spec.program
+      bind arguments, spec.arguments
+      bind exit-code, code
+      bind signal, signal-text
+      bind output, final-output
+      bind error-output, final-error
+      bind timed-out, timed-out
+
+  back
+    make command-result
+      bind program, spec.program
+      bind arguments, spec.arguments
+      bind code, code
+      bind signal, signal-text
+      bind output, final-output
+      bind error-output, final-error
+      bind timed-out, timed-out
+      bind truncated, was-truncated
+      bind duration-milliseconds, elapsed
+
+task wait-command
+  mark async
+  mark roam
+  take process, like command-process
+  like command-result
+
+  firm options, process.options
+  firm spec
+    make command-spec
+      bind program, process.program
+      bind arguments, process.arguments
+      bind options, options
+
+  flex output-lines, make list
+  flex error-lines, make list
+  flex merged-lines, make list
+  flex streaming, true
+
+  walk case, streaming
+    firm entry, read-any-line(process.child, wait true)
+
+    fork
+      case entry.ended
+        save streaming, false
+      miss
+        fork
+          case is-equal(entry.kind, 'error')
+            fire-error-hooks(options.hooks, entry.line)
+
+            fork
+              case options.merge-output
+                merged-lines.push(entry.line)
+              miss
+                error-lines.push(entry.line)
+          miss
+            fire-output-hooks(options.hooks, entry.line)
+
+            fork
+              case options.merge-output
+                merged-lines.push(entry.line)
+              miss
+                output-lines.push(entry.line)
+
+  flex exit-code, 0
+  flex signal-text, ''
+  flex timed-out, false
+
+  fork
+    mark unsafe
+    firm raw, wait-child(process.child, wait true)
+    save exit-code, raw.code
+    save signal-text, signal-name-from-number(raw.signal)
+
+  halt take
+    take problem
+
+    fork
+      case is-equal(problem.form, 'command-timeout')
+        save timed-out, true
+        save exit-code, 124
+        save signal-text, options.kill-signal
+
+        fire-timeout-hook(options.hooks)
+      miss
+        fire-fault-hook(options.hooks, problem.note)
+        fire-close-hook(options.hooks)
+
+        halt command-failed
+          bind thing, process.program
+          bind program, process.program
+          bind arguments, process.arguments
+          bind exit-code, -1
+          bind signal, ''
+          bind output, output-lines.join('\n')
+          bind error-output, problem.note
+          bind timed-out, false
+
+  flex captured-output, output-lines.join('\n')
+  flex captured-error, error-lines.join('\n')
+
+  case options.merge-output
+    save captured-output, merged-lines.join('\n')
+    save captured-error, ''
+
+  back
+    finalize-command-result
+      bind spec, spec
+      bind code, exit-code
+      bind signal-text, signal-text
+      bind raw-output, captured-output
+      bind raw-error, captured-error
+      bind timed-out, timed-out
+      bind started-at, process.started-at
+
+# ---- Primary Execution API ----
+
+task run-command
+  mark async
+  mark roam
+  take spec, like command-spec
+  like command-result
+
+  validate-command-safety(spec)
+
+  firm options, spec.options
+  firm needs-child
+    or
+      has-stream-hooks(options.hooks)
+      not(options.inherit-environment)
+      options.detached
+      is-stdio-pipe(options.input)
+
+  case needs-child
+    firm process, start-command(spec)
+    back wait-command(process)
+
+  firm target, resolve-spawn-target(spec)
+  firm limit, effective-timeout(options)
+  firm started-at, exception-time()
+
+  fire-start-hook(options.hooks)
+
+  case options.interactive
+    flex attached-code, 0
+    flex attached-timed-out, false
+
+    fork
+      mark unsafe
+      save attached-code
+        run-attached target.executable
+          target.argument-list
+          options.directory
+          options.environment
+          limit
+          wait true
+
+    halt take
+      take problem
+
+      fork
+        case is-equal(problem.form, 'command-timeout')
+          save attached-timed-out, true
+          save attached-code, 124
+
+          fire-timeout-hook(options.hooks)
+        miss
+          fire-fault-hook(options.hooks, problem.note)
+          fire-close-hook(options.hooks)
+
+          halt command-failed
+            bind thing, spec.program
+            bind program, spec.program
+            bind arguments, spec.arguments
+            bind exit-code, -1
+            bind signal, ''
+            bind output, ''
+            bind error-output, problem.note
+            bind timed-out, false
+
+    back
+      finalize-command-result
+        bind spec, spec
+        bind code, attached-code
+        bind signal-text, ''
+        bind raw-output, ''
+        bind raw-error, ''
+        bind timed-out, attached-timed-out
+        bind started-at, started-at
+
+  flex raw-code, 0
+  flex raw-signal, ''
+  flex raw-output, ''
+  flex raw-error, ''
+  flex timed-out, false
+
+  fork
+    mark unsafe
+    flex raw
+      make run-result
+        bind code, 0
+        bind output, ''
+        bind error, ''
+        bind signal, 0
+    save raw
+      run-with-input target.executable
+        target.argument-list
+        options.input-text
+        options.directory
+        options.environment
+        limit
+        options.kill-tree
+        wait true
+    save raw-code, raw.code
+    save raw-signal, signal-name-from-number(raw.signal)
+    save raw-output, raw.output
+    save raw-error, raw.error
+
+  halt take
+    take problem
+
+    fork
+      case is-equal(problem.form, 'command-timeout')
+        save timed-out, true
+        save raw-code, 124
+        save raw-signal, options.kill-signal
+
+        fire-timeout-hook(options.hooks)
+      miss
+        fire-fault-hook(options.hooks, problem.note)
+        fire-close-hook(options.hooks)
+
+        halt command-failed
+          bind thing, spec.program
+          bind program, spec.program
+          bind arguments, spec.arguments
+          bind exit-code, -1
+          bind signal, ''
+          bind output, ''
+          bind error-output, problem.note
+          bind timed-out, false
+
+  back
+    finalize-command-result
+      bind spec, spec
+      bind code, raw-code
+      bind signal-text, raw-signal
+      bind raw-output, raw-output
+      bind raw-error, raw-error
+      bind timed-out, timed-out
+      bind started-at, started-at
+
+# Execute a multi-stage OS pipeline (`command A | command B`),
+# passing each stage's output into the next stage's standard
+# input with zero `/bin/sh` and POSIX `pipefail` semantics.
+task run-pipeline
+  mark async
+  mark roam
+  take pipeline, like command-pipeline
+  like command-result
+
+  case is-equal(pipeline.stages.length, 0)
+    halt command-failed
+      bind thing, 'pipeline'
+      bind program, ''
+      bind arguments, make list
+      bind exit-code, 1
+      bind signal, ''
+      bind output, ''
+      bind error-output, 'command pipeline has no stages'
+      bind timed-out, false
+
+  firm started-at, exception-time()
+
+  flex carried-input, ''
+  flex failed-found, false
+  flex failed-stage, pipeline.stages.get(0)
+  flex failed-result
+    make command-result
+      bind program, ''
+      bind arguments, make list
+      bind code, 0
+      bind signal, ''
+      bind output, ''
+      bind error-output, ''
+      bind timed-out, false
+      bind truncated, false
+      bind duration-milliseconds, 0
+  flex last-stage, pipeline.stages.get(0)
+  flex last-result, failed-result
+  flex stage-index, 0
+
+  walk pipeline.stages
+    take stage
+    firm base-options, stage.options
+    flex stage-input, carried-input
+
+    case is-equal(stage-index, 0)
+      save stage-input, base-options.input-text
+
+    firm stage-options
+      make command-options
+        bind directory, base-options.directory
+        bind shell, base-options.shell
+        bind wait-for-exit, true
+        bind background, false
+        bind detached, base-options.detached
+        bind interactive, base-options.interactive
+        bind environment, base-options.environment
+        bind inherit-environment, base-options.inherit-environment
+        bind input, base-options.input
+        bind input-text, stage-input
+        bind output, make capture
+        bind error, base-options.error
+        bind encoding, base-options.encoding
+        bind buffer-limit, base-options.buffer-limit
+        bind buffer-overflow, base-options.buffer-overflow
+        bind trim, base-options.trim
+        bind merge-output, base-options.merge-output
+        bind timeout-milliseconds, base-options.timeout-milliseconds
+        bind idle-timeout-milliseconds, base-options.idle-timeout-milliseconds
+        bind kill-signal, base-options.kill-signal
+        bind kill-delay-milliseconds, base-options.kill-delay-milliseconds
+        bind kill-tree, base-options.kill-tree
+        bind success-codes, base-options.success-codes
+        bind throw-on-error, false
+        bind user, base-options.user
+        bind group, base-options.group
+        bind priority, base-options.priority
+        bind hooks, base-options.hooks
+    firm stage-spec
+      make command-spec
+        bind program, stage.program
+        bind arguments, stage.arguments
+        bind raw-indices, stage.raw-indices
+        bind options, stage-options
+    firm stage-outcome, run-command(stage-spec)
+    save carried-input, stage-outcome.output
+    save last-stage, stage
+    save last-result, stage-outcome
+
+    case
+      or
+        stage-outcome.timed-out
+        not(code-is-accepted(stage-outcome.code, base-options.success-codes))
+
+      save failed-found, true
+      save failed-stage, stage
+      save failed-result, stage-outcome
+
+    save stage-index, add(stage-index, 1)
+
+  firm total-elapsed, subtract(exception-time(), started-at)
+
+  case and(pipeline.pipefail, failed-found)
+    case failed-stage.options.throw-on-error
+      halt command-failed
+        bind thing, failed-stage.program
+        bind program, failed-stage.program
+        bind arguments, failed-stage.arguments
+        bind exit-code, failed-result.code
+        bind signal, failed-result.signal
+        bind output, last-result.output
+        bind error-output, failed-result.error-output
+        bind timed-out, failed-result.timed-out
+
+    back
+      make command-result
+        bind program, failed-stage.program
+        bind arguments, failed-stage.arguments
+        bind code, failed-result.code
+        bind signal, failed-result.signal
+        bind output, last-result.output
+        bind error-output, failed-result.error-output
+        bind timed-out, failed-result.timed-out
+        bind truncated, last-result.truncated
+        bind duration-milliseconds, total-elapsed
+
+  case
+    and
+      last-stage.options.throw-on-error
+      or
+        last-result.timed-out
+        not(code-is-accepted(last-result.code, last-stage.options.success-codes))
+
+    halt command-failed
+      bind thing, last-stage.program
+      bind program, last-stage.program
+      bind arguments, last-stage.arguments
+      bind exit-code, last-result.code
+      bind signal, last-result.signal
+      bind output, last-result.output
+      bind error-output, last-result.error-output
+      bind timed-out, last-result.timed-out
+
+  back
+    make command-result
+      bind program, last-result.program
+      bind arguments, last-result.arguments
+      bind code, last-result.code
+      bind signal, last-result.signal
+      bind output, last-result.output
+      bind error-output, last-result.error-output
+      bind timed-out, last-result.timed-out
+      bind truncated, last-result.truncated
+      bind duration-milliseconds, total-elapsed

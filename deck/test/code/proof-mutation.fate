@@ -1,0 +1,775 @@
+# Proof and contract mutation testing engine (`@fate/test/proof-mutation`).
+#
+# Mutates executable lines of verified Term modules while leaving
+# comments and specification clauses (`lead`, `land`, `fall`, `hold`,
+# `rule`, `have`, `must`) intact, then evaluates whether the
+# proof/contract oracle catches the injected fault.
+#
+# Enforces a fail-closed kill-rate threshold (default 95%) so vacuous
+# specifications such as `land true` fail immediately rather than
+# passing verification silently.
+
+load @fate/base/float
+  find round-down
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find join
+  find list
+
+load @fate/base/text
+  find contains
+  find index-of
+  find rune-count
+  find split
+  find starts-with
+  find substring
+  find trim
+
+load @fate/base/text/unicode
+  find from-runes
+
+# ---- 1. Structured mutation operators & report types ----
+
+form proof-mutation-operator
+  mark tag, name kind
+  case flip-strict-bound
+  case off-by-one
+  case drop-guard
+  case swap-branch
+  case weaken-equality
+
+form mutant-verdict
+  mark tag, name kind
+  case killed
+  case survived
+  case equivalent
+
+form proof-mutant
+  link identifier, like text
+  link operator, like proof-mutation-operator
+  link operator-name, like text
+  link line-number, like number
+  link original-line, like text
+  link mutated-line, like text
+  link mutated-source, like text
+  link is-equivalent, like boolean
+
+form mutant-evaluation
+  link mutant, like proof-mutant
+  link verdict, like mutant-verdict
+  link reason, like text
+
+form proof-mutation-report
+  link module-name, like text
+  link total-mutants, like number
+  link killed-count, like number
+  link survived-count, like number
+  link equivalent-count, like number
+  link effective-mutants, like number
+  link kill-rate-percent, like number
+  link threshold-percent, like number
+  link passed, like boolean
+  link survivors, like list, like mutant-evaluation
+  link summary, like text
+
+# ---- 2. Operator metadata ----
+
+task proof-mutation-operator-name
+  take operator, like proof-mutation-operator
+  like text
+
+  sift operator
+    case flip-strict-bound
+      back 'flip-strict-bound'
+    case off-by-one
+      back 'off-by-one'
+    case drop-guard
+      back 'drop-guard'
+    case swap-branch
+      back 'swap-branch'
+    case weaken-equality
+      back 'weaken-equality'
+
+task all-proof-mutation-operators
+  like list, like proof-mutation-operator
+
+  flex operators, like list, like proof-mutation-operator
+    make list
+
+  operators.push(make proof-mutation-operator.flip-strict-bound)
+  operators.push(make proof-mutation-operator.off-by-one)
+  operators.push(make proof-mutation-operator.drop-guard)
+  operators.push(make proof-mutation-operator.swap-branch)
+  operators.push(make proof-mutation-operator.weaken-equality)
+
+  back operators
+
+task mutant-verdict-name
+  take verdict, like mutant-verdict
+  like text
+
+  sift verdict
+    case killed
+      back 'killed'
+    case survived
+      back 'survived'
+    case equivalent
+      back 'equivalent'
+
+# ---- 3. Line inspection & safe single-site rewriting ----
+
+task newline-text
+  mark private
+  like text
+
+  back from-runes(make list, 10)
+
+task leading-spaces
+  mark private
+  take line, like text
+  like number
+
+  firm total, rune-count(line)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm current, substring(line, index, add(index, 1))
+
+    case is-unequal(current, ' ')
+      back index
+
+    save index, add(index, 1)
+
+  back index
+
+task spaces-of
+  mark private
+  take count, like number
+  like text
+
+  flex output, ''
+  flex index, 0
+
+  walk case, is-below(index, count)
+    save output, '{output} '
+    save index, add(index, 1)
+
+  back output
+
+task is-non-body-line
+  mark private
+  take line, like text
+  like boolean
+
+  firm trimmed, line.trim()
+
+  case is-absent(trimmed)
+    back true
+
+  case starts-with(trimmed, '#')
+    back true
+
+  back
+    or
+      starts-with(trimmed, 'load ')
+      starts-with(trimmed, 'find ')
+      starts-with(trimmed, 'form ')
+      starts-with(trimmed, 'link ')
+      starts-with(trimmed, 'task ')
+      starts-with(trimmed, 'take ')
+      starts-with(trimmed, 'like ')
+      starts-with(trimmed, 'mark ')
+      starts-with(trimmed, 'lead ')
+      starts-with(trimmed, 'land ')
+      starts-with(trimmed, 'fall ')
+      starts-with(trimmed, 'hold ')
+      starts-with(trimmed, 'rule ')
+      starts-with(trimmed, 'have ')
+      starts-with(trimmed, 'must ')
+      is-equal(trimmed, 'lead')
+      is-equal(trimmed, 'land')
+      is-equal(trimmed, 'hold')
+
+task replace-at-offset
+  mark private
+  take line, like text
+  take offset, like number
+  take old-length, like number
+  take replacement, like text
+  like text
+
+  firm before, substring(line, 0, offset)
+  firm after, substring(line, add(offset, old-length), rune-count(line))
+
+  back '{before}{replacement}{after}'
+
+task replace-line-in-source
+  mark private
+  take lines, like list, like text
+  take target-index, like number
+  take mutated-line, like text
+  like text
+
+  flex rebuilt, like list, like text
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, lines.length)
+    fork
+      case is-equal(index, target-index)
+        rebuilt.push(mutated-line)
+      miss
+        rebuilt.push(lines.get(index))
+
+    save index, add(index, 1)
+
+  back join(rebuilt, newline-text())
+
+task append-site-mutations
+  mark private
+  mark roam
+  take source, like text
+  take lines, like list, like text
+  take line-index, like number
+  take operator, like proof-mutation-operator
+  take needle, like text
+  take replacement, like text
+  take results, like list, like proof-mutant
+  like list, like proof-mutant
+
+  firm line, lines.get(line-index)
+  firm needle-length, rune-count(needle)
+  firm line-length, rune-count(line)
+  flex output, results
+  flex cursor, 0
+
+  walk case, is-below(cursor, line-length)
+    firm found, index-of(line, needle, cursor)
+
+    case is-below(found, 0)
+      back output
+
+    firm mutated-line
+      replace-at-offset
+        bind line, line
+        bind offset, found
+        bind old-length, needle-length
+        bind replacement, replacement
+
+    firm mutated-source
+      replace-line-in-source
+        bind lines, lines
+        bind target-index, line-index
+        bind mutated-line, mutated-line
+
+    firm operator-name, proof-mutation-operator-name(operator)
+    firm line-number, add(line-index, 1)
+    firm identifier, '{operator-name}:line-{line-number}:col-{found}'
+
+    output.push
+      make proof-mutant
+        bind identifier, identifier
+        bind operator, operator
+        bind operator-name, operator-name
+        bind line-number, line-number
+        bind original-line, line
+        bind mutated-line, mutated-line
+        bind mutated-source, mutated-source
+        bind is-equivalent, is-equal(mutated-source, source)
+
+    save cursor, add(found, needle-length)
+
+  back output
+
+task append-off-by-one-mutations
+  mark private
+  mark roam
+  take source, like text
+  take lines, like list, like text
+  take line-index, like number
+  take results, like list, like proof-mutant
+  like list, like proof-mutant
+
+  firm line, lines.get(line-index)
+  firm has-arithmetic
+    or
+      line.contains('add(')
+      line.contains('subtract(')
+
+  case not(has-arithmetic)
+    back results
+
+  back
+    append-site-mutations
+      bind source, source
+      bind lines, lines
+      bind line-index, line-index
+      bind operator, make proof-mutation-operator.off-by-one
+      bind needle, ', 1)'
+      bind replacement, ', 0)'
+      bind results, results
+
+task append-drop-guard-mutations
+  mark private
+  take source, like text
+  take lines, like list, like text
+  take line-index, like number
+  take results, like list, like proof-mutant
+  like list, like proof-mutant
+
+  firm line, lines.get(line-index)
+  firm trimmed, line.trim()
+
+  case not(starts-with(trimmed, 'case '))
+    back results
+
+  firm condition, substring(trimmed, 5, rune-count(trimmed))
+
+  case is-equal(condition, 'false')
+    back results
+
+  case not(condition.contains('('))
+    back results
+
+  firm indent, spaces-of(leading-spaces(line))
+  firm mutated-line, '{indent}case false'
+  firm mutated-source
+    replace-line-in-source
+      bind lines, lines
+      bind target-index, line-index
+      bind mutated-line, mutated-line
+
+  firm line-number, add(line-index, 1)
+  flex output, results
+
+  output.push
+    make proof-mutant
+      bind identifier, 'drop-guard:line-{line-number}'
+      bind operator, make proof-mutation-operator.drop-guard
+      bind operator-name, 'drop-guard'
+      bind line-number, line-number
+      bind original-line, line
+      bind mutated-line, mutated-line
+      bind mutated-source, mutated-source
+      bind is-equivalent, is-equal(mutated-source, source)
+
+  back output
+
+task block-end-index
+  mark private
+  take lines, like list, like text
+  take header-index, like number
+  take header-indent, like number
+  like number
+
+  firm total-lines, lines.length
+  flex cursor, add(header-index, 1)
+
+  walk case, is-below(cursor, total-lines)
+    firm current, lines.get(cursor)
+    firm trimmed, current.trim()
+
+    case is-present(trimmed)
+      firm current-indent, leading-spaces(current)
+
+      case is-maximum(current-indent, header-indent)
+        back cursor
+
+    save cursor, add(cursor, 1)
+
+  back cursor
+
+task build-swapped-branch-source
+  mark private
+  take lines, like list, like text
+  take case-index, like number
+  take miss-index, like number
+  take miss-end, like number
+  take miss-line, like text
+  like text
+
+  flex rebuilt, like list, like text
+    make list
+
+  firm head-limit, add(case-index, 1)
+  firm total-lines, lines.length
+  flex row, 0
+
+  walk case, is-below(row, head-limit)
+    rebuilt.push(lines.get(row))
+    save row, add(row, 1)
+
+  flex miss-row, add(miss-index, 1)
+
+  walk case, is-below(miss-row, miss-end)
+    rebuilt.push(lines.get(miss-row))
+    save miss-row, add(miss-row, 1)
+
+  rebuilt.push(miss-line)
+
+  flex case-row, add(case-index, 1)
+
+  walk case, is-below(case-row, miss-index)
+    rebuilt.push(lines.get(case-row))
+    save case-row, add(case-row, 1)
+
+  flex tail-row, miss-end
+
+  walk case, is-below(tail-row, total-lines)
+    rebuilt.push(lines.get(tail-row))
+    save tail-row, add(tail-row, 1)
+
+  back join(rebuilt, newline-text())
+
+task append-swap-branch-mutations
+  mark private
+  take source, like text
+  take lines, like list, like text
+  take results, like list, like proof-mutant
+  like list, like proof-mutant
+
+  firm total-lines, lines.length
+  flex output, results
+  flex index, 0
+
+  walk case, is-below(index, total-lines)
+    firm line, lines.get(index)
+    firm trimmed, line.trim()
+
+    case is-equal(trimmed, 'fork')
+      firm fork-indent, leading-spaces(line)
+      firm case-index, add(index, 1)
+
+      case is-below(case-index, total-lines)
+        firm case-line, lines.get(case-index)
+        firm case-trimmed, case-line.trim()
+        firm case-indent, leading-spaces(case-line)
+
+        case
+          and
+            starts-with(case-trimmed, 'case ')
+            is-above(case-indent, fork-indent)
+
+          firm miss-index
+            block-end-index
+              bind lines, lines
+              bind header-index, case-index
+              bind header-indent, case-indent
+
+          case is-below(miss-index, total-lines)
+            firm miss-line, lines.get(miss-index)
+            firm miss-trimmed, miss-line.trim()
+            firm miss-indent, leading-spaces(miss-line)
+
+            case
+              and
+                is-equal(miss-trimmed, 'miss')
+                is-equal(miss-indent, case-indent)
+
+              firm miss-end
+                block-end-index
+                  bind lines, lines
+                  bind header-index, miss-index
+                  bind header-indent, miss-indent
+
+              firm mutated-source
+                build-swapped-branch-source
+                  bind lines, lines
+                  bind case-index, case-index
+                  bind miss-index, miss-index
+                  bind miss-end, miss-end
+                  bind miss-line, miss-line
+
+              firm line-number, add(index, 1)
+
+              output.push
+                make proof-mutant
+                  bind identifier, 'swap-branch:line-{line-number}'
+                  bind operator, make proof-mutation-operator.swap-branch
+                  bind operator-name, 'swap-branch'
+                  bind line-number, line-number
+                  bind original-line, case-line
+                  bind mutated-line, '{case-line} [swapped with miss]'
+                  bind mutated-source, mutated-source
+                  bind is-equivalent, is-equal(mutated-source, source)
+
+    save index, add(index, 1)
+
+  back output
+
+task has-operator
+  mark private
+  take operators, like list, like proof-mutation-operator
+  take target-name, like text
+  like boolean
+
+  walk operators
+    take operator
+
+    case is-equal(proof-mutation-operator-name(operator), target-name)
+      back true
+
+  back false
+
+# Generates deterministic single-site mutants across all requested
+# proof-mutation operators without modifying comments or contracts.
+task generate-proof-mutants
+  mark roam
+  take source, like text
+  take operators, like list, like proof-mutation-operator
+  like list, like proof-mutant
+
+  firm lines, split(source, newline-text())
+  flex results, like list, like proof-mutant
+    make list
+
+  firm use-flip, has-operator(operators, 'flip-strict-bound')
+  firm use-off-by-one, has-operator(operators, 'off-by-one')
+  firm use-drop-guard, has-operator(operators, 'drop-guard')
+  firm use-swap-branch, has-operator(operators, 'swap-branch')
+  firm use-weaken-equality, has-operator(operators, 'weaken-equality')
+  flex line-index, 0
+
+  walk case, is-below(line-index, lines.length)
+    firm line, lines.get(line-index)
+
+    case not(is-non-body-line(line))
+      case use-flip
+        save results
+          append-site-mutations
+            bind source, source
+            bind lines, lines
+            bind line-index, line-index
+            bind operator, make proof-mutation-operator.flip-strict-bound
+            bind needle, 'is-below('
+            bind replacement, 'is-maximum('
+            bind results, results
+
+        save results
+          append-site-mutations
+            bind source, source
+            bind lines, lines
+            bind line-index, line-index
+            bind operator, make proof-mutation-operator.flip-strict-bound
+            bind needle, 'is-maximum('
+            bind replacement, 'is-below('
+            bind results, results
+
+        save results
+          append-site-mutations
+            bind source, source
+            bind lines, lines
+            bind line-index, line-index
+            bind operator, make proof-mutation-operator.flip-strict-bound
+            bind needle, 'is-above('
+            bind replacement, 'is-minimum('
+            bind results, results
+
+        save results
+          append-site-mutations
+            bind source, source
+            bind lines, lines
+            bind line-index, line-index
+            bind operator, make proof-mutation-operator.flip-strict-bound
+            bind needle, 'is-minimum('
+            bind replacement, 'is-above('
+            bind results, results
+
+      case use-off-by-one
+        save results
+          append-off-by-one-mutations
+            bind source, source
+            bind lines, lines
+            bind line-index, line-index
+            bind results, results
+
+      case use-drop-guard
+        save results
+          append-drop-guard-mutations
+            bind source, source
+            bind lines, lines
+            bind line-index, line-index
+            bind results, results
+
+      case use-weaken-equality
+        save results
+          append-site-mutations
+            bind source, source
+            bind lines, lines
+            bind line-index, line-index
+            bind operator, make proof-mutation-operator.weaken-equality
+            bind needle, 'is-equal('
+            bind replacement, 'is-unequal('
+            bind results, results
+
+        save results
+          append-site-mutations
+            bind source, source
+            bind lines, lines
+            bind line-index, line-index
+            bind operator, make proof-mutation-operator.weaken-equality
+            bind needle, 'is-unequal('
+            bind replacement, 'is-equal('
+            bind results, results
+
+    save line-index, add(line-index, 1)
+
+  case use-swap-branch
+    save results
+      append-swap-branch-mutations
+        bind source, source
+        bind lines, lines
+        bind results, results
+
+  back results
+
+# ---- 4. Fail-closed kill-rate computation & report aggregation ----
+
+task compute-kill-rate-percent
+  take killed-count, like number
+  take effective-mutants, like number
+  like number
+
+  have is-minimum(killed-count, 0)
+  have is-minimum(effective-mutants, 0)
+  have is-maximum(killed-count, effective-mutants)
+  must is-minimum(read(back), 0)
+  must is-maximum(read(back), 100)
+
+  case is-equal(effective-mutants, 0)
+    back 0
+
+  firm scaled, to-decimal(multiply(killed-count, 100))
+  firm divisor, to-decimal(effective-mutants)
+  firm ratio, divide(scaled, divisor)
+  firm raw, to-number(round-down(ratio))
+
+  case is-below(raw, 0)
+    back 0
+
+  case is-above(raw, 100)
+    back 100
+
+  back raw
+
+task summarize-proof-mutations
+  take module-name, like text
+  take evaluations, like list, like mutant-evaluation
+  take threshold-percent, like number
+    fall 95
+  like proof-mutation-report
+
+  flex killed-count, 0
+  flex survived-count, 0
+  flex equivalent-count, 0
+  flex survivors, like list, like mutant-evaluation
+    make list
+
+  walk evaluations
+    take entry
+
+    sift entry.verdict
+      case killed
+        save killed-count, add(killed-count, 1)
+      case survived
+        save survived-count, add(survived-count, 1)
+        survivors.push(entry)
+      case equivalent
+        save equivalent-count, add(equivalent-count, 1)
+
+  firm effective-mutants, add(killed-count, survived-count)
+  firm kill-rate-percent
+    compute-kill-rate-percent
+      bind killed-count, killed-count
+      bind effective-mutants, effective-mutants
+
+  firm passed
+    and
+      is-above(effective-mutants, 0)
+      is-minimum(kill-rate-percent, threshold-percent)
+
+  flex status-label, 'FAIL'
+
+  case passed
+    save status-label, 'PASS'
+
+  firm summary
+    '{status-label} ({module-name}): {kill-rate-percent}% kill rate ({killed-count}/{effective-mutants} killed, {survived-count} survived, {equivalent-count} equivalent, threshold >= {threshold-percent}%)'
+
+  back
+    make proof-mutation-report
+      bind module-name, module-name
+      bind total-mutants, evaluations.length
+      bind killed-count, killed-count
+      bind survived-count, survived-count
+      bind equivalent-count, equivalent-count
+      bind effective-mutants, effective-mutants
+      bind kill-rate-percent, kill-rate-percent
+      bind threshold-percent, threshold-percent
+      bind passed, passed
+      bind survivors, survivors
+      bind summary, summary
+
+# Runs proof mutation testing against a caller-supplied oracle task
+# that verifies each mutated module and returns a `mutant-evaluation`.
+task run-proof-mutation-suite
+  mark roam
+  take module-name, like text
+  take source, like text
+  take operators, like list, like proof-mutation-operator
+  take threshold-percent, like number
+  take evaluate-mutant
+    like task
+      take mutant, like proof-mutant
+      like mutant-evaluation
+  like proof-mutation-report
+
+  firm mutants, generate-proof-mutants(source, operators)
+  flex evaluations, like list, like mutant-evaluation
+    make list
+
+  walk mutants
+    take mutant
+
+    fork
+      case mutant.is-equivalent
+        evaluations.push
+          make mutant-evaluation
+            bind mutant, mutant
+            bind verdict, make mutant-verdict.equivalent
+            bind reason, 'syntactically equivalent to original source'
+      miss
+        evaluations.push(evaluate-mutant(mutant))
+
+  back
+    summarize-proof-mutations
+      bind module-name, module-name
+      bind evaluations, evaluations
+      bind threshold-percent, threshold-percent
+
+task format-proof-mutation-report
+  take report, like proof-mutation-report
+  like text
+
+  flex lines, like list, like text
+    make list
+
+  lines.push('Proof Mutation Report: {report.module-name}')
+  lines.push('  Summary    : {report.summary}')
+  lines.push('  Mutants    : total={report.total-mutants} effective={report.effective-mutants} killed={report.killed-count} survived={report.survived-count} equivalent={report.equivalent-count}')
+  lines.push('  Kill Rate  : {report.kill-rate-percent}% (required >= {report.threshold-percent}%)')
+
+  case is-above(report.survivors.length, 0)
+    lines.push('  Survivors  :')
+
+    walk report.survivors
+      take survivor
+
+      firm mutant, survivor.mutant
+
+      lines.push('    - [{mutant.identifier}] line {mutant.line-number}: {mutant.original-line.trim()} -> {mutant.mutated-line.trim()} ({survivor.reason})')
+
+  back join(lines, newline-text())

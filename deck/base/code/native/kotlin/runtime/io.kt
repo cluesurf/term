@@ -1,6 +1,6 @@
 import java.io.File
 
-// `kotlin.Exception` in full: a program that loads @term/base/exception declares its own `Exception`, the stdlib
+// `kotlin.Exception` in full: a program that loads @fate/base/exception declares its own `Exception`, the stdlib
 // form, in the same file this shim is prepended to, and a bare `Exception` here then named it and did not compile
 object io {
     fun fileRead(path: String): String = try { File(path).readText() } catch (e: kotlin.Exception) { "" }

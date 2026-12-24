@@ -1,0 +1,692 @@
+# Programmatic LSP corpus gate: spawns a live
+# `term serve language` process over stdio JSON-RPC, opens a
+# representative sweep of `.term` files across the repo, and
+# asserts all 5 span, symbol, and diagnostic invariants:
+#   1. 1-bounds: every symbol and diagnostic line falls inside [0, lineCount)
+#   2. 2-non-inverted / 2-selection-inside-range: end >= start and selectionRange in range
+#   3. 3-symbol-name-on-line: symbol name appears on selectionRange.start.line
+#   4. 4-diagnostic-in-declaration: term(14) subject diagnostic lands inside declaration range
+#   5. 5-term14-single-line & 5-clean-repo-file: single-line term(14), zero unknown-name/compiler-fault
+#
+# Pure Term port of task/fate/gate/check-lsp-corpus.ts.
+#
+# Usage:
+#   sh task/run.sh task/gate/check-lsp-corpus.term -- check-lsp-corpus [--binary <path>] [--workspace <directory>] [--only-file <path>]
+
+load @fate/base/console
+  find log
+  find error
+
+load @fate/base/process
+  find exit
+
+load @fate/base/environment
+  find directory
+
+load @fate/base/path
+  find resolve-path
+
+load @fate/base/text
+  find split
+  find trim
+  find starts-with
+  find contains, name text-contains
+  find substring
+  find rune-count
+
+load @fate/base/list
+  find list
+  find get, name list-get
+
+load @fate/base/hash
+  find hash
+  find has, name hash-has
+
+load @fate/base/pattern
+  find pattern
+  find find-matches
+
+load ../lib/root
+  find term-root, name term-base-directory
+
+form lsp-position
+  link line, like number
+  link character, like number
+
+form lsp-range
+  link start, like lsp-position
+  link end, like lsp-position
+
+form lsp-violation
+  link file, like text
+  link invariant, like text
+  link range, like text
+  link message, like text
+
+form declaration-range
+  link name, like text
+  link start-line, like number
+  link end-line, like number
+
+form corpus-run-summary
+  link ok, like boolean
+  link file-count, like number
+  link symbol-count, like number
+  link diagnostic-count, like number
+  link violation-count, like number
+  link error-message, like text
+
+task format-lsp-range
+  take range, like lsp-range
+  like text
+
+  back '{range.start.line}:{range.start.character}-{range.end.line}:{range.end.character}'
+
+task is-position-before
+  take left, like lsp-position
+  take right, like lsp-position
+  like boolean
+
+  back
+    or
+      is-below(left.line, right.line)
+      and(is-equal(left.line, right.line), is-below(left.character, right.character))
+
+task check-range-valid
+  take file, like text
+  take label, like text
+  take range, like lsp-range
+  take line-count, like number
+  take violations, like list, like lsp-violation
+  like boolean
+
+  flex valid, true
+
+  fork test
+    or
+      is-below(range.start.line, 0)
+      is-below(range.end.line, 0)
+      is-minimum(range.start.line, line-count)
+      is-minimum(range.end.line, line-count)
+    hold
+      violations.push
+        make lsp-violation
+          bind file, file
+          bind invariant, '1-bounds'
+          bind range, format-lsp-range(range)
+          bind message, '{label} line out of bounds (file has {line-count} lines)'
+
+      save valid, false
+
+  fork test, is-position-before(range.end, range.start)
+    hold
+      violations.push
+        make lsp-violation
+          bind file, file
+          bind invariant, '2-non-inverted'
+          bind range, format-lsp-range(range)
+          bind message, '{label} has inverted range (end precedes start)'
+
+      save valid, false
+
+  back valid
+
+task scan-top-level-declarations
+  take lines, like list, like text
+  like hash
+    like text
+    like declaration-range
+
+  firm header-pattern
+    make pattern
+      bind text
+        '^(?:task|form|mask|rule|claim|theorem|host|bind|view)[ \t]+([a-zA-Z0-9_-]+)'
+
+  flex declarations, make list
+  flex index, 0
+  firm total-lines, lines.length
+
+  walk test
+    hook test, is-below(index, total-lines)
+    hook hold
+      firm line, list-get(lines, index)
+      firm hits, find-matches(header-pattern, line)
+
+      fork test, is-above(hits.length, 0)
+        hold
+          firm matched-text, list-get(hits, 0).text
+          firm tokens, split(trim(matched-text), ' ')
+          flex declaration-name, ''
+
+          walk tokens
+            take token
+            firm cleaned, trim(token)
+            fork test, is-unequal(cleaned, '')
+              hold
+                save declaration-name, cleaned
+
+          fork test, is-unequal(declaration-name, '')
+            hold
+              declarations.push
+                make declaration-range
+                  bind name, declaration-name
+                  bind start-line, index
+                  bind end-line, subtract(total-lines, 1)
+
+      save index, add(index, 1)
+
+  flex declaration-index, 0
+
+  walk test
+    hook test, is-below(declaration-index, declarations.length)
+    hook hold
+      fork test, is-below(add(declaration-index, 1), declarations.length)
+        hold
+          firm current, list-get(declarations, declaration-index)
+          firm next-entry, list-get(declarations, add(declaration-index, 1))
+          save current.end-line, subtract(next-entry.start-line, 1)
+
+      save declaration-index, add(declaration-index, 1)
+
+  flex map
+    like hash
+      like text
+      like declaration-range
+    make hash
+
+  walk declarations
+    take entry
+
+    fork test, not(hash-has(map, entry.name))
+      hold
+        map.set(entry.name, entry)
+
+  back map
+
+task verify-symbol-invariants
+  take file, like text
+  take symbol-name, like text
+  take full-range, like lsp-range
+  take selection-range, like lsp-range
+  take lines, like list, like text
+  take violations, like list, like lsp-violation
+  like void
+
+  firm range-ok
+    check-range-valid file
+      'symbol({symbol-name}).range'
+      full-range
+      lines.length
+      violations
+  firm selection-ok
+    check-range-valid file
+      'symbol({symbol-name}).selectionRange'
+      selection-range
+      lines.length
+      violations
+
+  fork test, and(range-ok, selection-ok)
+    hold
+      fork test
+        or
+          is-position-before(selection-range.start, full-range.start)
+          is-position-before(full-range.end, selection-range.end)
+        hold
+          violations.push
+            make lsp-violation
+              bind file, file
+              bind invariant, '2-selection-inside-range'
+              bind range
+                '{format-lsp-range(selection-range)} outside {format-lsp-range(full-range)}'
+              bind message
+                'symbol "{symbol-name}" selectionRange is not contained in range'
+
+      firm selected-line, list-get(lines, selection-range.start.line)
+
+      fork test
+        and(is-unequal(symbol-name, ''), not(text-contains(selected-line, symbol-name)))
+        hold
+          violations.push
+            make lsp-violation
+              bind file, file
+              bind invariant, '3-symbol-name-on-line'
+              bind range, format-lsp-range(selection-range)
+              bind message
+                'symbol "{symbol-name}" not found on line {selection-range.start.line}: {trim(selected-line)}'
+
+bind run-lsp-corpus-session
+  take workspace-directory, like text
+  take binary-option, like text
+  take extra-file-list, like list, like text
+  take only-file-list, like list, like text
+  take maximum-base-files, like number
+  take timeout-milliseconds, like number
+  take strict-clean, like boolean
+  like corpus-run-summary
+  mark async
+
+  case node
+    role typescript
+      (async () => {
+        const cp = process.getBuiltinModule("node:child_process")
+        const fs = process.getBuiltinModule("node:fs")
+        const os = process.getBuiltinModule("node:os")
+        const path = process.getBuiltinModule("node:path")
+        const { pathToFileURL } = process.getBuiltinModule("node:url")
+
+        const workspace = String({workspace-directory})
+        const binOption = String({binary-option} ?? "").trim()
+        const extraFiles = Array.isArray({extra-file-list}) ? {extra-file-list} : []
+        const onlyFiles = Array.isArray({only-file-list}) ? {only-file-list} : []
+        const maxBaseFiles = Math.max(1, Number({maximum-base-files}) || 12)
+        const requestedTimeout = Number({timeout-milliseconds}) || 0
+        const strictCleanMode = Boolean({strict-clean})
+        const requestTimeoutMs = 60000
+
+        const resolveCommand = () => {
+          if (binOption.startsWith("server:")) {
+            const scriptPath = path.resolve(binOption.slice("server:".length))
+            return { executable: process.execPath, prefixArguments: [scriptPath], label: `node ${scriptPath}` }
+          }
+          if (binOption.startsWith("node:")) {
+            const scriptPath = path.resolve(binOption.slice("node:".length))
+            return { executable: process.execPath, prefixArguments: [scriptPath, "serve", "language"], label: `node ${scriptPath} serve language` }
+          }
+          if (binOption !== "") {
+            const resolved = path.resolve(binOption)
+            if (resolved.endsWith(".js") || resolved.endsWith(".mjs")) {
+              return { executable: process.execPath, prefixArguments: [resolved, "serve", "language"], label: `node ${resolved} serve language` }
+            }
+            return { executable: resolved, prefixArguments: ["serve", "language"], label: `${resolved} serve language` }
+          }
+          const localLine = path.join(workspace, "host", "line.js")
+          if (fs.existsSync(localLine)) {
+            return { executable: process.execPath, prefixArguments: [localLine, "serve", "language"], label: `node ${localLine} serve language` }
+          }
+          const frontTerm = path.join(os.homedir(), ".base", "@term", "code", "call", "term")
+          if (fs.existsSync(frontTerm)) {
+            return { executable: frontTerm, prefixArguments: ["serve", "language"], label: `${frontTerm} serve language` }
+          }
+          return { executable: "term", prefixArguments: ["serve", "language"], label: "term serve language" }
+        }
+
+        const listTermFiles = (directoryPath, limit) => {
+          if (!fs.existsSync(directoryPath)) return []
+          const entries = fs
+            .readdirSync(directoryPath, { withFileTypes: true })
+            .filter((entry) => entry.isFile() && entry.name.endsWith(".term"))
+            .map((entry) => path.join(directoryPath, entry.name))
+            .sort()
+          return typeof limit === "number" ? entries.slice(0, limit) : entries
+        }
+
+        const collectCorpus = () => {
+          const seen = new Set()
+          const ordered = []
+          const add = (filePath) => {
+            const resolved = path.resolve(workspace, filePath)
+            if (fs.existsSync(resolved) && !seen.has(resolved)) {
+              seen.add(resolved)
+              ordered.push(resolved)
+            }
+          }
+          add("test/dev/serving.term")
+          add("test/dev/daemon-cli.term")
+          for (const filePath of listTermFiles(path.join(workspace, "test", "dev"))) add(filePath)
+          for (const filePath of listTermFiles(path.join(workspace, "deck", "base", "code"), maxBaseFiles)) add(filePath)
+          for (const filePath of listTermFiles(path.join(workspace, "deck", "compiler", "code", "parser"))) add(filePath)
+          for (const filePath of listTermFiles(path.join(workspace, "deck", "command", "code", "line"))) add(filePath)
+          for (const extra of extraFiles) add(extra)
+          return ordered
+        }
+
+        const files =
+          onlyFiles.length > 0
+            ? onlyFiles.map((filePath) => path.resolve(workspace, filePath)).filter((filePath) => fs.existsSync(filePath))
+            : collectCorpus()
+
+        if (files.length === 0) {
+          return { ok: false, fileCount: 0, symbolCount: 0, diagnosticCount: 0, violationCount: 0, errorMessage: `No corpus .term files found under ${workspace}` }
+        }
+
+        const command = resolveCommand()
+        const diagnosticTimeoutMs = requestedTimeout > 0 ? requestedTimeout : command.executable === process.execPath ? 420000 : 90000
+        console.log(`check-lsp-corpus: ${command.label}`)
+        console.log(`workspace: ${workspace} (${files.length} files, timeout=${diagnosticTimeoutMs}ms)`)
+
+        const formatRange = (range) => (!range || !range.start || !range.end ? "<missing>" : `${range.start.line}:${range.start.character}-${range.end.line}:${range.end.character}`)
+        const isBefore = (left, right) => left.line < right.line || (left.line === right.line && left.character < right.character)
+        const violations = []
+
+        const checkRange = (file, label, range, lineCount) => {
+          if (!range || !range.start || !range.end) {
+            violations.push({ file, invariant: "bounds", range: "<missing>", message: `${label} is missing range coordinates` })
+            return false
+          }
+          let valid = true
+          if (range.start.line < 0 || range.end.line < 0 || range.start.line >= lineCount || range.end.line >= lineCount) {
+            violations.push({ file, invariant: "1-bounds", range: formatRange(range), message: `${label} line out of bounds (file has ${lineCount} lines)` })
+            valid = false
+          }
+          if (isBefore(range.end, range.start)) {
+            violations.push({ file, invariant: "2-non-inverted", range: formatRange(range), message: `${label} has inverted range (end precedes start)` })
+            valid = false
+          }
+          return valid
+        }
+
+        const scanDeclarations = (lines) => {
+          const declarations = []
+          const pattern = /^(?:task|form|mask|rule|claim|theorem|host|bind|view)\s+([a-zA-Z0-9_-]+)/
+          for (let index = 0; index < lines.length; index += 1) {
+            const match = pattern.exec(lines[index])
+            if (match) declarations.push({ name: match[1], startLine: index, endLine: lines.length - 1 })
+          }
+          for (let index = 0; index + 1 < declarations.length; index += 1) {
+            declarations[index].endLine = declarations[index + 1].startLine - 1
+          }
+          const map = new Map()
+          for (const decl of declarations) if (!map.has(decl.name)) map.set(decl.name, decl)
+          return map
+        }
+
+        const verifySymbols = (file, symbols, lines) => {
+          let count = 0
+          const walk = (list) => {
+            for (const symbol of list) {
+              count += 1
+              const rangeOk = checkRange(file, `symbol(${symbol.name}).range`, symbol.range, lines.length)
+              const selectOk = checkRange(file, `symbol(${symbol.name}).selectionRange`, symbol.selectionRange, lines.length)
+              if (rangeOk && selectOk) {
+                if (isBefore(symbol.selectionRange.start, symbol.range.start) || isBefore(symbol.range.end, symbol.selectionRange.end)) {
+                  violations.push({ file, invariant: "2-selection-inside-range", range: `${formatRange(symbol.selectionRange)} outside ${formatRange(symbol.range)}`, message: `symbol "${symbol.name}" selectionRange is not contained in range` })
+                }
+                const selectLine = lines[symbol.selectionRange.start.line] ?? ""
+                if (symbol.name !== "" && !selectLine.includes(symbol.name)) {
+                  violations.push({ file, invariant: "3-symbol-name-on-line", range: formatRange(symbol.selectionRange), message: `symbol "${symbol.name}" not found on line ${symbol.selectionRange.start.line}: ${selectLine.trim()}` })
+                }
+              }
+              if (Array.isArray(symbol.children) && symbol.children.length > 0) walk(symbol.children)
+            }
+          }
+          walk(symbols)
+          return count
+        }
+
+        const verifyDiagnostics = (file, diagnostics, lines, declarations) => {
+          for (const diagnostic of diagnostics) {
+            const label = `diagnostic(${diagnostic.source ?? "term"}:${diagnostic.code ?? "?"})`
+            checkRange(file, label, diagnostic.range, lines.length)
+            const diagName = diagnostic.data?.name ?? ""
+            const isTermination = diagnostic.code === 14 || diagnostic.code === "14" || diagName === "non-terminating"
+            if (isTermination && diagnostic.range.start.line !== diagnostic.range.end.line) {
+              violations.push({ file, invariant: "5-term14-single-line", range: formatRange(diagnostic.range), message: `term(14) spans ${diagnostic.range.end.line - diagnostic.range.start.line + 1} lines: ${diagnostic.message.split("\n")[0]}` })
+            }
+            if (strictCleanMode && (diagnostic.severity ?? 1) === 1 && (diagName === "unknown-name" || diagName === "compiler-fault" || diagnostic.message.includes("unknown-name") || diagnostic.message.includes("compiler-fault"))) {
+              violations.push({ file, invariant: "5-clean-repo-file", range: formatRange(diagnostic.range), message: `unexpected ${diagName || "error"}: ${diagnostic.message.split("\n")[0]}` })
+            }
+            const firstLine = diagnostic.message.split("\n")[0] ?? ""
+            const subjectMatch = /^"([a-zA-Z0-9_-]+)"/.exec(firstLine)
+            if (isTermination && subjectMatch) {
+              const declaration = declarations.get(subjectMatch[1])
+              if (declaration && (diagnostic.range.start.line < declaration.startLine || diagnostic.range.start.line > declaration.endLine)) {
+                violations.push({ file, invariant: "4-diagnostic-in-declaration", range: formatRange(diagnostic.range), message: `diagnostic naming "${subjectMatch[1]}" landed on line ${diagnostic.range.start.line}, outside declaration lines ${declaration.startLine}..${declaration.endLine}` })
+              }
+            }
+          }
+        }
+
+        const child = cp.spawn(command.executable, command.prefixArguments, { cwd: workspace, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env } })
+        let buffer = Buffer.alloc(0)
+        let nextId = 1
+        const pending = new Map()
+        const diagnosticWaiters = new Map()
+        const stderrChunks = []
+        let exited = false
+
+        const writeMessage = (message) => {
+          const body = JSON.stringify(message)
+          child.stdin.write(`Content-Length: ${Buffer.byteLength(body, "utf8")}\r\n\r\n${body}`, "utf8")
+        }
+
+        child.stderr.on("data", (chunk) => stderrChunks.push(chunk.toString("utf8")))
+        child.stdout.on("data", (chunk) => {
+          buffer = Buffer.concat([buffer, chunk])
+          while (true) {
+            const headerEnd = buffer.indexOf("\r\n\r\n")
+            if (headerEnd === -1) return
+            const headerText = buffer.subarray(0, headerEnd).toString("ascii")
+            const match = /content-length:\s*(\d+)/i.exec(headerText)
+            if (!match) {
+              buffer = buffer.subarray(headerEnd + 4)
+              continue
+            }
+            const contentLength = Number.parseInt(match[1], 10)
+            const totalLength = headerEnd + 4 + contentLength
+            if (buffer.length < totalLength) return
+            const payloadText = buffer.subarray(headerEnd + 4, totalLength).toString("utf8")
+            buffer = buffer.subarray(totalLength)
+            let packet
+            try {
+              packet = JSON.parse(payloadText)
+            } catch {
+              continue
+            }
+            if (typeof packet.id === "number" && pending.has(packet.id)) {
+              const entry = pending.get(packet.id)
+              pending.delete(packet.id)
+              clearTimeout(entry.timer)
+              if (packet.error) entry.reject(new Error(`LSP error ${packet.error.code}: ${packet.error.message}`))
+              else entry.resolve(packet.result)
+            } else if (packet.method === "textDocument/publishDiagnostics" && packet.params) {
+              const uri = String(packet.params.uri ?? "")
+              const diagnostics = Array.isArray(packet.params.diagnostics) ? packet.params.diagnostics : []
+              const waiters = diagnosticWaiters.get(uri)
+              if (waiters && waiters.length > 0) {
+                diagnosticWaiters.delete(uri)
+                for (const waiter of waiters) {
+                  clearTimeout(waiter.timer)
+                  waiter.resolve(diagnostics)
+                }
+              }
+            }
+          }
+        })
+
+        child.on("exit", (code, signal) => {
+          exited = true
+          const reason = `LSP exited early (code=${code}, signal=${signal}): ${stderrChunks.join("").slice(-500)}`
+          for (const entry of pending.values()) {
+            clearTimeout(entry.timer)
+            entry.reject(new Error(reason))
+          }
+          pending.clear()
+          for (const waiters of diagnosticWaiters.values()) {
+            for (const waiter of waiters) {
+              clearTimeout(waiter.timer)
+              waiter.resolve([])
+            }
+          }
+          diagnosticWaiters.clear()
+        })
+
+        const request = (method, params) => {
+          if (exited) return Promise.reject(new Error(`LSP already exited before request ${method}`))
+          const identifier = nextId++
+          return new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+              pending.delete(identifier)
+              reject(new Error(`LSP request timed out (${requestTimeoutMs}ms): ${method}`))
+            }, requestTimeoutMs)
+            pending.set(identifier, { resolve, reject, timer })
+            writeMessage({ jsonrpc: "2.0", id: identifier, method, params })
+          })
+        }
+
+        const notify = (method, params) => {
+          if (!exited) writeMessage({ jsonrpc: "2.0", method, params })
+        }
+
+        const openAndWaitDiagnostics = (uri, text) => {
+          const waitPromise = new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+              const remaining = (diagnosticWaiters.get(uri) ?? []).filter((entry) => entry.timer !== timer)
+              diagnosticWaiters.set(uri, remaining)
+              const stderrTail = stderrChunks.join("").slice(-500).trim()
+              reject(new Error(`Timed out waiting ${diagnosticTimeoutMs}ms for publishDiagnostics on ${uri}${stderrTail ? ` (stderr: ${stderrTail})` : ""}`))
+            }, diagnosticTimeoutMs)
+            const list = diagnosticWaiters.get(uri) ?? []
+            list.push({ resolve, timer })
+            diagnosticWaiters.set(uri, list)
+          })
+          notify("textDocument/didOpen", { textDocument: { uri, languageId: "term", version: 1, text } })
+          return waitPromise
+        }
+
+        const closeClient = async () => {
+          if (exited) return
+          try { await request("shutdown", {}) } catch {}
+          notify("exit", {})
+          await new Promise((resolve) => {
+            const timer = setTimeout(() => { child.kill("SIGKILL"); resolve() }, 2000)
+            child.once("exit", () => { clearTimeout(timer); resolve() })
+          })
+        }
+
+        let totalDiagnostics = 0
+        let totalSymbols = 0
+        try {
+          await request("initialize", { processId: process.pid, rootUri: pathToFileURL(workspace).href, capabilities: {} })
+          notify("initialized", {})
+          for (const filePath of files) {
+            const relative = path.relative(workspace, filePath)
+            const content = fs.readFileSync(filePath, "utf8")
+            const lines = content.split("\n")
+            const uri = pathToFileURL(filePath).href
+            const declarations = scanDeclarations(lines)
+            const beforeViolations = violations.length
+            const diagnostics = await openAndWaitDiagnostics(uri, content)
+            const symbolResult = await request("textDocument/documentSymbol", { textDocument: { uri } })
+            const symbols = Array.isArray(symbolResult) ? symbolResult : []
+            totalDiagnostics += diagnostics.length
+            verifyDiagnostics(relative, diagnostics, lines, declarations)
+            const symbolCount = verifySymbols(relative, symbols, lines)
+            totalSymbols += symbolCount
+            notify("textDocument/didClose", { textDocument: { uri } })
+            const fileViolations = violations.length - beforeViolations
+            const mark = fileViolations === 0 ? "PASS" : "FAIL"
+            console.log(`  [${mark}] ${relative} (${lines.length} lines, ${symbolCount} symbols, ${diagnostics.length} diagnostics${fileViolations > 0 ? `, ${fileViolations} violations` : ""})`)
+          }
+        } catch (error) {
+          await closeClient()
+          return { ok: false, fileCount: files.length, symbolCount: totalSymbols, diagnosticCount: totalDiagnostics, violationCount: violations.length, errorMessage: error instanceof Error ? (error.stack ?? error.message) : String(error) }
+        } finally {
+          await closeClient()
+        }
+
+        console.log(`\nSummary: ${files.length} files, ${totalSymbols} symbols, ${totalDiagnostics} diagnostics, ${violations.length} violations`)
+        if (violations.length > 0) {
+          console.error("\nViolations:")
+          for (const violation of violations) {
+            console.error(`  - [${violation.invariant}] ${violation.file} @ ${violation.range}: ${violation.message}`)
+          }
+        }
+        return { ok: violations.length === 0, fileCount: files.length, symbolCount: totalSymbols, diagnosticCount: totalDiagnostics, violationCount: violations.length, errorMessage: "" }
+      })()
+
+task split-comma-list, mark private
+  take raw, like text
+  like list, like text
+
+  flex out, make list
+
+  fork test, is-equal(trim(raw), '')
+    hold back out
+
+  walk split(raw, ',')
+    take piece
+    firm cleaned, trim(piece)
+    fork test, is-unequal(cleaned, '')
+      hold
+        out.push(cleaned)
+
+  back out
+
+task check-lsp-corpus-command, mark async
+  take binary, like text
+  take workspace, like text
+  take file, like text
+  take only-file, like text
+  take maximum-base, like number
+  take timeout-milliseconds, like number
+  take allow-clean-warnings, like boolean
+  like void
+
+  flex resolved-workspace, term-base-directory()
+
+  fork test, is-unequal(trim(workspace), '')
+    hold
+      save resolved-workspace, resolve-path(directory(), trim(workspace))
+
+  firm summary
+    run-lsp-corpus-session resolved-workspace
+      trim(binary)
+      split-comma-list(file)
+      split-comma-list(only-file)
+      maximum-base
+      timeout-milliseconds
+      not(allow-clean-warnings)
+
+  fork test, is-unequal(summary.error-message, '')
+    hold
+      error summary.error-message
+
+  fork test, not(summary.ok)
+    hold
+      exit 1
+
+# Run the programmatic LSP corpus span, symbol, and diagnostic
+# invariant gate
+hook check-lsp-corpus
+  # Explicit LSP executable or node:path/to/line.js or
+  # server:path/to/server.js
+  take binary
+    like text
+    bind ''
+
+  # Workspace directory to open (defaults to the Term repository
+  # root)
+  take workspace
+    like text
+    bind ''
+
+  # Additional comma-separated .term file paths to include in
+  # the corpus
+  take file
+    like text
+    bind ''
+
+  # Restrict corpus strictly to these comma-separated .term file
+  # paths
+  take only-file
+    like text
+    bind ''
+
+  # Maximum files sampled from deck/base/code (default 12)
+  take maximum-base
+    like number
+    bind code 12
+
+  # Per-file publishDiagnostics timeout in milliseconds (0 uses
+  # default)
+  take timeout-milliseconds
+    like number
+    bind code 0
+
+  # Allow unknown-name or compiler-fault errors on clean repo
+  # files
+  take allow-clean-warnings
+    like boolean
+    bind code false
+
+  task check-lsp-corpus-command

@@ -1,0 +1,273 @@
+# the recursive Fibonacci compiles to Swift, Kotlin, WGSL and
+# HVM with the expected shape
+
+# Ported from backends.ts by statement (item 0569). Each emitter
+# is the subject (decision 106), run over the front end of
+# test/support (decision 119) under the name b.tree, as the
+# original read it.
+load ../support/compiling
+  find front-end
+  find compile-choice
+
+load @fate/base/text
+  find contains, name text-contains
+  find starts-with
+
+load @fate/base/pattern
+  find pattern
+  find matches
+
+load @fate/compiler/compile/swift/program
+  find emit-swift
+
+load @fate/compiler/compile/kotlin/program
+  find emit-kotlin
+
+load @fate/compiler/compile/wgsl
+  find emit-wgsl
+
+load @fate/compiler/compile/hvm
+  find emit-hvm
+
+task emit-refused
+  take reason, like text
+  like boolean
+
+  halt '{reason}'
+
+firm fib
+  role fate
+    task fibonacci
+      take n, like number
+      like number
+      fork test
+        hook test
+          call is-below
+            read n
+            code 2
+        hook hold
+          send back n
+        hook miss
+          send back
+            call add
+              call fibonacci
+                call subtract
+                  read n
+                  code 1
+              call fibonacci
+                call subtract
+                  read n
+                  code 2
+
+# Richer forms: an algebraic data type with a field, a `match`,
+# field access, record construction, and a throw. The
+# general-purpose targets (Swift, Kotlin) must lower every form;
+# the restricted target (WGSL) must emit an explicit
+# SEED-UNSUPPORTED marker for forms outside its fragment, never
+# silently drop them
+firm rich
+  role fate
+    form box
+      head t
+      case full
+        link value, like t
+      case empty
+
+      task get-or
+        take self
+        take other, like t
+        like t
+        fork case, read self
+          case full
+            send back, read self.value
+          case empty
+            send back, read other
+
+    task danger
+      take n, like number
+      like number
+      fork test
+        hook test
+          call is-below
+            read n
+            code 0
+        hook hold
+          halt 'oops'
+        hook miss
+          send back, read n
+
+# a multi-argument arithmetic function becomes curried auto-dup
+# lambdas with a native operator body
+firm adder
+  role fate
+    task add-two
+      take a, like number
+      take b, like number
+      like number
+      send back
+        call add
+          read a
+          read b
+
+firm hvm-add
+  make pattern, '@fibonacci\\(\\(n - 1\\)\\) \\+ @fibonacci\\(\\(n - 2\\)\\)'
+
+task program-of
+  take source, like text
+  like dynamic
+
+  back front-end(source, make compile-choice, bind file, 'b.tree').program
+
+task swift-of
+  take source, like text
+  like text
+
+  flex no-wake, make list
+  back emit-swift(program-of(source), no-wake, false)
+
+task kotlin-of
+  take source, like text
+  like text
+
+  flex no-wake, make list
+  back emit-kotlin(program-of(source), no-wake, false, emit-refused)
+
+task wgsl-of
+  take source, like text
+  like text
+
+  back emit-wgsl(program-of(source))
+
+task hvm-of
+  take source, like text
+  like text
+
+  back emit-hvm(program-of(source))
+
+# a task's inputs are labeled by name on Swift, and every call
+# passes the label (compile/swift.ts `label`). An unproven Int
+# `-` stops on overflow through the prelude's termSubtract
+# (term-stdlib-parity-0014)
+test 'swift: function signature'
+  firm swift, swift-of(fib)
+
+  want text-contains(swift, 'func fibonacci(n: Int) -> Int')
+  want text-contains(swift, 'fibonacci(n: (termSubtract(n, 1)))')
+
+test 'swift: control flow + recursion'
+  firm swift, swift-of(fib)
+
+  want text-contains(swift, 'if ')
+  want text-contains(swift, 'return n')
+  want text-contains(swift, 'fibonacci(')
+
+test 'kotlin: function signature'
+  want text-contains(kotlin-of(fib), 'fun fibonacci(n: Long): Long')
+
+test 'kotlin: control flow + recursion'
+  firm kotlin, kotlin-of(fib)
+
+  want text-contains(kotlin, 'if (')
+  want text-contains(kotlin, 'return n')
+  want text-contains(kotlin, 'fibonacci(')
+
+test 'wgsl: function signature'
+  want text-contains(wgsl-of(fib), 'fn fibonacci(n: i32) -> i32')
+
+test 'wgsl: control flow + recursion'
+  firm wgsl, wgsl-of(fib)
+
+  want text-contains(wgsl, 'if (')
+  want text-contains(wgsl, 'return n;')
+  want text-contains(wgsl, 'fibonacci(')
+
+test 'swift: ADT native generic enum'
+  firm swift, swift-of(rich)
+
+  want text-contains(swift, 'enum Box<T>')
+  want text-contains(swift, 'case full(value: T)')
+  want text-contains(swift, 'case empty')
+
+test 'swift: match is a native switch with field binding'
+  firm swift, swift-of(rich)
+
+  want text-contains(swift, 'switch')
+  want text-contains(swift, 'case let .full(value):')
+
+test 'swift: variant field access uses the bound local'
+  want text-contains(swift-of(rich), 'return value')
+
+test 'swift: a text raises failure through the TermException carrier'
+  firm swift, swift-of(rich)
+
+  want
+    text-contains(swift, 'TermException(host: "", form: "failure", note: "oops"')
+  want text-contains(swift, 'struct TermException: Error')
+
+test 'kotlin: ADT sealed-class hierarchy'
+  firm kotlin, kotlin-of(rich)
+
+  want text-contains(kotlin, 'sealed class Box<out T>')
+  want text-contains(kotlin, 'data class BoxFull')
+  want text-contains(kotlin, 'object BoxEmpty')
+
+# `when (self) \{ is BoxFull -> \}`, or with a field-less case
+# `when \{ self is BoxFull -> ... self === BoxEmpty \}`, which
+# compares that case's one object by identity (kotlin.ts,
+# `byIdentity`). Either way `is` smart-casts
+test 'kotlin: match is an exhaustive when with smart-cast'
+  firm kotlin, kotlin-of(rich)
+  firm by-subject
+    and(text-contains(kotlin, 'when (self)'), text-contains(kotlin, 'is BoxFull ->'))
+  firm by-identity
+    and
+      text-contains(kotlin, 'self is BoxFull ->')
+      text-contains(kotlin, 'self === BoxEmpty ->')
+
+  want or(by-subject, by-identity)
+  want text-contains(kotlin, 'self.value')
+
+test 'kotlin: a text raises failure through the TermException carrier'
+  firm kotlin, kotlin-of(rich)
+
+  want text-contains(kotlin, 'throw TermException("", "failure", "oops"')
+  want text-contains(kotlin, 'class TermException(')
+
+# restricted target: explicit markers, no silent drop, while
+# still emitting the numeric functions it can
+test 'wgsl: marks forms outside its fragment'
+  want text-contains(wgsl-of(rich), 'SEED-UNSUPPORTED')
+
+test 'wgsl: still emits the numeric function'
+  want text-contains(wgsl-of(rich), 'fn danger')
+
+# HVM: the recursive numeric fragment lowers to
+# interaction-combinator definitions. Recursion is a
+# self-reference to `@fibonacci`, the `fork test` becomes a
+# numeric match `(λ\{0: else; _: λ&c.
+# then\})(cond)`, and arithmetic and comparison map to HVM's
+# native operators, the canonical HVM fib idiom
+# (deck/fork-HVM4/test/fib_small.hvm)
+test 'hvm: emits an @fibonacci definition with an auto-dup parameter'
+  want text-contains(hvm-of(fib), '@fibonacci = λ&n.')
+
+test 'hvm: recursion is a self-reference applied to a subtraction'
+  firm hvm, hvm-of(fib)
+
+  want text-contains(hvm, '@fibonacci((n - 1))')
+  want text-contains(hvm, '@fibonacci((n - 2))')
+
+test 'hvm: the branch lowers to a numeric match on the comparison'
+  firm hvm, hvm-of(fib)
+
+  want text-contains(hvm, 'λ\{0:')
+  want text-contains(hvm, '\})((n < 2))')
+
+test 'hvm: addition lowers to the native operator'
+  want matches(hvm-add, hvm-of(fib))
+
+test 'hvm: marked experimental in the emitted banner'
+  want starts-with(hvm-of(fib), '// EXPERIMENTAL backend: HVM')
+
+test 'hvm: a two-argument function curries auto-dup lambdas'
+  want text-contains(hvm-of(adder), '@add_two = λ&a. λ&b. (a + b)')

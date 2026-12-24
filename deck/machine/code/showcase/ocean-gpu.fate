@@ -1,0 +1,992 @@
+# Unified GPU compute kernel showcase for `term-ocean`.
+#
+# Builds ONE portable multi-octave Gerstner + Fresnel + Rayleigh/Mie
+# sky + sun specular glint + whitecap foam + RGB8 framebuffer
+# compute kernel in `@fate/machine`'s shared GPU IR and compiles it
+# in a single call to all four Tier D GPU backends:
+#
+# - Khronos SPIR-V 1.6 binary module
+# - WebGPU WGSL compute shader
+# - Apple Metal Shading Language 3.0 kernel
+# - NVIDIA PTX 8.0 (`sm_80`) virtual assembly
+
+mark stable
+
+load @fate/base/list
+  find list
+
+load @fate/machine/isa/gpu/kernel
+  find gpu-access
+  find gpu-binary
+  find gpu-binary-op
+  find gpu-buffer
+  find gpu-builtin
+  find gpu-builtin-expr
+  find gpu-expr
+  find gpu-f32
+  find gpu-kernel
+  find gpu-lane
+  find gpu-load
+  find gpu-ref
+  find gpu-stmt
+  find gpu-ternary
+  find gpu-ternary-op
+  find gpu-type
+  find gpu-u32
+  find gpu-unary
+  find gpu-unary-op
+  find make-gpu-buffer
+  find make-gpu-kernel
+
+load @fate/machine/isa/msl/emit
+  find emit-msl
+
+load @fate/machine/isa/ptx/emit
+  find emit-ptx
+
+load @fate/machine/isa/spirv/encode
+  find emit-spirv-module
+  find spirv-module
+  find spirv-validate-binary
+  find spirv-validation
+
+load @fate/machine/isa/wgsl/emit
+  find emit-wgsl
+
+# Complete four-target GPU compilation artifact produced from one
+# shared `term_ocean_render` compute kernel.
+form ocean-gpu-bundle
+  link kernel, like gpu-kernel
+  link spirv, like spirv-module
+  link spirv-validation, like spirv-validation
+  link wgsl, like text
+  link msl, like text
+  link ptx, like text
+
+# ---- Compact typed GPU expression helpers ----
+
+task ref-f32, mark private
+  take name, like text
+  like gpu-expr
+
+  back gpu-ref(name, make gpu-type.f32)
+
+task ref-u32, mark private
+  take name, like text
+  like gpu-expr
+
+  back gpu-ref(name, make gpu-type.u32)
+
+task ref-vec4, mark private
+  take name, like text
+  like gpu-expr
+
+  back gpu-ref(name, make gpu-type.vec4f)
+
+task f32-add, mark private
+  take left, like gpu-expr
+  take right, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-binary
+      bind op, make gpu-binary-op.add
+      bind left, left
+      bind right, right
+      bind value-type, make gpu-type.f32
+
+task f32-sub, mark private
+  take left, like gpu-expr
+  take right, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-binary
+      bind op, make gpu-binary-op.sub
+      bind left, left
+      bind right, right
+      bind value-type, make gpu-type.f32
+
+task f32-mul, mark private
+  take left, like gpu-expr
+  take right, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-binary
+      bind op, make gpu-binary-op.mul
+      bind left, left
+      bind right, right
+      bind value-type, make gpu-type.f32
+
+task f32-div, mark private
+  take left, like gpu-expr
+  take right, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-binary
+      bind op, make gpu-binary-op.div
+      bind left, left
+      bind right, right
+      bind value-type, make gpu-type.f32
+
+task f32-max, mark private
+  take left, like gpu-expr
+  take right, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-binary
+      bind op, make gpu-binary-op.max
+      bind left, left
+      bind right, right
+      bind value-type, make gpu-type.f32
+
+task f32-fma, mark private
+  take first, like gpu-expr
+  take second, like gpu-expr
+  take third, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-ternary
+      bind op, make gpu-ternary-op.fma
+      bind first, first
+      bind second, second
+      bind third, third
+      bind value-type, make gpu-type.f32
+
+task f32-clamp, mark private
+  take value, like gpu-expr
+  take low, like gpu-expr
+  take high, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-ternary
+      bind op, make gpu-ternary-op.clamp
+      bind first, value
+      bind second, low
+      bind third, high
+      bind value-type, make gpu-type.f32
+
+task f32-mix, mark private
+  take left, like gpu-expr
+  take right, like gpu-expr
+  take factor, like gpu-expr
+  like gpu-expr
+
+  back f32-fma(f32-sub(right, left), factor, left)
+
+task push-let-f32, mark private
+  take target, like list, like gpu-stmt
+  take name, like text
+  take value, like gpu-expr
+  like number
+
+  target.push
+    make gpu-stmt.let-local
+      bind name, name
+      bind value-type, make gpu-type.f32
+      bind value, value
+
+  back 0
+
+task push-var-f32, mark private
+  take target, like list, like gpu-stmt
+  take name, like text
+  take value, like gpu-expr
+  like number
+
+  target.push
+    make gpu-stmt.var-local
+      bind name, name
+      bind value-type, make gpu-type.f32
+      bind value, value
+
+  back 0
+
+task push-assign, mark private
+  take target, like list, like gpu-stmt
+  take name, like text
+  take value, like gpu-expr
+  like number
+
+  target.push
+    make gpu-stmt.assign-local
+      bind name, name
+      bind value, value
+
+  back 0
+
+task push-let-u32, mark private
+  take target, like list, like gpu-stmt
+  take name, like text
+  take value, like gpu-expr
+  like number
+
+  target.push
+    make gpu-stmt.let-local
+      bind name, name
+      bind value-type, make gpu-type.u32
+      bind value, value
+
+  back 0
+
+task u32-bin, mark private
+  take op, like gpu-binary-op
+  take left, like gpu-expr
+  take right, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-binary
+      bind op, op
+      bind left, left
+      bind right, right
+      bind value-type, make gpu-type.u32
+
+# Build the sky-shading branch statements (`ray_y >= 0.0`).
+task build-sky-branch, mark private
+  like list, like gpu-stmt
+
+  flex sky-stmts, like list, like gpu-stmt
+    make list
+
+  push-let-f32
+    bind target, sky-stmts
+    bind name, 'sky_t'
+    bind value
+      f32-clamp
+        bind value, f32-mul(ref-f32('ray_y'), gpu-f32(2.4))
+        bind low, gpu-f32(0.0)
+        bind high, gpu-f32(1.0)
+
+  push-let-f32
+    bind target, sky-stmts
+    bind name, 'sky_base_r'
+    bind value
+      f32-mix
+        bind left, gpu-f32(0.74)
+        bind right, gpu-f32(0.09)
+        bind factor, ref-f32('sky_t')
+
+  push-let-f32
+    bind target, sky-stmts
+    bind name, 'sky_base_g'
+    bind value
+      f32-mix
+        bind left, gpu-f32(0.84)
+        bind right, gpu-f32(0.26)
+        bind factor, ref-f32('sky_t')
+
+  push-let-f32
+    bind target, sky-stmts
+    bind name, 'sky_base_b'
+    bind value
+      f32-mix
+        bind left, gpu-f32(0.93)
+        bind right, gpu-f32(0.56)
+        bind factor, ref-f32('sky_t')
+
+  push-let-f32
+    bind target, sky-stmts
+    bind name, 'sky_sun_dot'
+    bind value
+      f32-max
+        f32-fma
+          bind first, ref-f32('ray_z')
+          bind second, ref-f32('sun_z')
+          bind third
+            f32-fma
+              bind first, ref-f32('ray_x')
+              bind second, ref-f32('sun_x')
+              bind third, f32-mul(ref-f32('ray_y'), ref-f32('sun_y'))
+        gpu-f32(0.0)
+
+  push-let-f32(sky-stmts, 'sd2', f32-mul(ref-f32('sky_sun_dot'), ref-f32('sky_sun_dot')))
+  push-let-f32(sky-stmts, 'sd4', f32-mul(ref-f32('sd2'), ref-f32('sd2')))
+  push-let-f32(sky-stmts, 'sd8', f32-mul(ref-f32('sd4'), ref-f32('sd4')))
+  push-let-f32(sky-stmts, 'sd16', f32-mul(ref-f32('sd8'), ref-f32('sd8')))
+  push-let-f32(sky-stmts, 'sd32', f32-mul(ref-f32('sd16'), ref-f32('sd16')))
+  push-let-f32(sky-stmts, 'sd64', f32-mul(ref-f32('sd32'), ref-f32('sd32')))
+  push-let-f32(sky-stmts, 'sky_glow', f32-mul(ref-f32('sd8'), gpu-f32(0.42)))
+
+  push-assign
+    bind target, sky-stmts
+    bind name, 'out_r'
+    bind value
+      f32-fma
+        bind first, ref-f32('sd64')
+        bind second, gpu-f32(1.2)
+        bind third, f32-add(ref-f32('sky_base_r'), ref-f32('sky_glow'))
+
+  push-assign
+    bind target, sky-stmts
+    bind name, 'out_g'
+    bind value
+      f32-fma
+        bind first, ref-f32('sd64')
+        bind second, gpu-f32(1.05)
+        bind third
+          f32-fma
+            bind first, ref-f32('sky_glow')
+            bind second, gpu-f32(0.78)
+            bind third, ref-f32('sky_base_g')
+
+  push-assign
+    bind target, sky-stmts
+    bind name, 'out_b'
+    bind value
+      f32-fma
+        bind first, ref-f32('sd64')
+        bind second, gpu-f32(0.72)
+        bind third
+          f32-fma
+            bind first, ref-f32('sky_glow')
+            bind second, gpu-f32(0.48)
+            bind third, ref-f32('sky_base_b')
+
+  back sky-stmts
+
+# Build the multi-octave Gerstner wave accumulation loop body.
+task build-wave-loop-body, mark private
+  like list, like gpu-stmt
+
+  flex loop-stmts, like list, like gpu-stmt
+    make list
+
+  loop-stmts.push
+    make gpu-stmt.let-local
+      bind name, 'wave'
+      bind value-type, make gpu-type.vec4f
+      bind value
+        gpu-load
+          bind buffer, 'waves'
+          bind index, ref-u32('wave_idx')
+          bind element-type, make gpu-type.vec4f
+
+  push-let-f32(loop-stmts, 'dir_x', gpu-lane(ref-vec4('wave'), 0))
+  push-let-f32(loop-stmts, 'dir_z', gpu-lane(ref-vec4('wave'), 1))
+  push-let-f32(loop-stmts, 'steep', gpu-lane(ref-vec4('wave'), 2))
+  push-let-f32(loop-stmts, 'wlen', f32-max(gpu-lane(ref-vec4('wave'), 3), gpu-f32(0.25)))
+  push-let-f32(loop-stmts, 'wave_k', f32-div(gpu-f32(6.2831855), ref-f32('wlen')))
+  push-let-f32
+    bind target, loop-stmts
+    bind name, 'speed'
+    bind value
+      gpu-unary
+        bind op, make gpu-unary-op.sqrt
+        bind operand, f32-div(ref-f32('gravity'), ref-f32('wave_k'))
+        bind value-type, make gpu-type.f32
+
+  push-let-f32(loop-stmts, 'amp', f32-div(ref-f32('steep'), ref-f32('wave_k')))
+  push-let-f32
+    bind target, loop-stmts
+    bind name, 'dot_xz'
+    bind value
+      f32-fma
+        bind first, ref-f32('dir_x')
+        bind second, ref-f32('wx')
+        bind third, f32-mul(ref-f32('dir_z'), ref-f32('wz'))
+
+  push-let-f32
+    bind target, loop-stmts
+    bind name, 'phase'
+    bind value
+      f32-mul
+        ref-f32('wave_k')
+        f32-sub(ref-f32('dot_xz'), f32-mul(ref-f32('speed'), ref-f32('time')))
+
+  push-let-f32
+    bind target, loop-stmts
+    bind name, 's_val'
+    bind value
+      gpu-unary
+        bind op, make gpu-unary-op.sin
+        bind operand, ref-f32('phase')
+        bind value-type, make gpu-type.f32
+
+  push-let-f32
+    bind target, loop-stmts
+    bind name, 'c_val'
+    bind value
+      gpu-unary
+        bind op, make gpu-unary-op.cos
+        bind operand, ref-f32('phase')
+        bind value-type, make gpu-type.f32
+
+  push-assign
+    bind target, loop-stmts
+    bind name, 'height_acc'
+    bind value
+      f32-fma
+        bind first, ref-f32('amp')
+        bind second, ref-f32('s_val')
+        bind third, ref-f32('height_acc')
+
+  push-let-f32(loop-stmts, 'steep_c', f32-mul(ref-f32('steep'), ref-f32('c_val')))
+
+  push-assign
+    bind target, loop-stmts
+    bind name, 'slope_x'
+    bind value
+      f32-fma
+        bind first, ref-f32('steep_c')
+        bind second, ref-f32('dir_x')
+        bind third, ref-f32('slope_x')
+
+  push-assign
+    bind target, loop-stmts
+    bind name, 'slope_z'
+    bind value
+      f32-fma
+        bind first, ref-f32('steep_c')
+        bind second, ref-f32('dir_z')
+        bind third, ref-f32('slope_z')
+
+  push-let-f32
+    bind target, loop-stmts
+    bind name, 'crest_part'
+    bind value, f32-max(f32-sub(ref-f32('s_val'), gpu-f32(0.35)), gpu-f32(0.0))
+
+  push-assign
+    bind target, loop-stmts
+    bind name, 'foam_acc'
+    bind value
+      f32-fma
+        bind first, ref-f32('crest_part')
+        bind second, ref-f32('steep')
+        bind third, ref-f32('foam_acc')
+
+  back loop-stmts
+
+# Build the ocean surface shading branch (`ray_y < 0.0`):
+# Gerstner wave sum, analytic normal, Schlick Fresnel, sky
+# reflection, deep-water scatter, sun specular glint, whitecap
+# crest foam, and horizon fog.
+task build-sea-branch, mark private
+  like list, like gpu-stmt
+
+  flex sea-stmts, like list, like gpu-stmt
+    make list
+
+  push-let-f32
+    bind target, sea-stmts
+    bind name, 'dist'
+    bind value
+      f32-clamp
+        bind value
+          f32-div
+            gpu-unary
+              bind op, make gpu-unary-op.neg
+              bind operand, ref-f32('camera_height')
+              bind value-type, make gpu-type.f32
+            ref-f32('ray_y')
+        bind low, gpu-f32(0.5)
+        bind high, gpu-f32(180.0)
+
+  push-let-f32(sea-stmts, 'wx', f32-mul(ref-f32('ray_x'), ref-f32('dist')))
+  push-let-f32(sea-stmts, 'wz', f32-mul(ref-f32('ray_z'), ref-f32('dist')))
+
+  push-var-f32(sea-stmts, 'height_acc', gpu-f32(0.0))
+  push-var-f32(sea-stmts, 'slope_x', gpu-f32(0.0))
+  push-var-f32(sea-stmts, 'slope_z', gpu-f32(0.0))
+  push-var-f32(sea-stmts, 'foam_acc', gpu-f32(0.0))
+
+  sea-stmts.push
+    make gpu-stmt.for-range
+      bind index-name, 'wave_idx'
+      bind start, gpu-u32(0)
+      bind end, ref-u32('wave_count')
+      bind body, build-wave-loop-body()
+
+  push-let-f32
+    bind target, sea-stmts
+    bind name, 'atten'
+    bind value
+      f32-div
+        gpu-f32(1.0)
+        f32-fma
+          bind first, ref-f32('dist')
+          bind second, gpu-f32(0.018)
+          bind third, gpu-f32(1.0)
+
+  push-let-f32
+    bind target, sea-stmts
+    bind name, 'nx0'
+    bind value
+      gpu-unary
+        bind op, make gpu-unary-op.neg
+        bind operand, f32-mul(ref-f32('slope_x'), ref-f32('atten'))
+        bind value-type, make gpu-type.f32
+
+  push-let-f32
+    bind target, sea-stmts
+    bind name, 'nz0'
+    bind value
+      gpu-unary
+        bind op, make gpu-unary-op.neg
+        bind operand, f32-mul(ref-f32('slope_z'), ref-f32('atten'))
+        bind value-type, make gpu-type.f32
+
+  push-let-f32
+    bind target, sea-stmts
+    bind name, 'n_inv'
+    bind value
+      f32-div
+        gpu-f32(1.0)
+        gpu-unary
+          bind op, make gpu-unary-op.sqrt
+          bind operand
+            f32-fma
+              bind first, ref-f32('nz0')
+              bind second, ref-f32('nz0')
+              bind third
+                f32-fma
+                  bind first, ref-f32('nx0')
+                  bind second, ref-f32('nx0')
+                  bind third, gpu-f32(1.0)
+          bind value-type, make gpu-type.f32
+
+  push-let-f32(sea-stmts, 'nx', f32-mul(ref-f32('nx0'), ref-f32('n_inv')))
+  push-let-f32(sea-stmts, 'ny', ref-f32('n_inv'))
+  push-let-f32(sea-stmts, 'nz', f32-mul(ref-f32('nz0'), ref-f32('n_inv')))
+
+  push-let-f32
+    bind target, sea-stmts
+    bind name, 'ndotv'
+    bind value
+      f32-clamp
+        bind value
+          gpu-unary
+            bind op, make gpu-unary-op.neg
+            bind operand
+              f32-fma
+                bind first, ref-f32('nz')
+                bind second, ref-f32('ray_z')
+                bind third
+                  f32-fma
+                    bind first, ref-f32('nx')
+                    bind second, ref-f32('ray_x')
+                    bind third, f32-mul(ref-f32('ny'), ref-f32('ray_y'))
+            bind value-type, make gpu-type.f32
+        bind low, gpu-f32(0.0)
+        bind high, gpu-f32(1.0)
+
+  push-let-f32(sea-stmts, 'omv', f32-sub(gpu-f32(1.0), ref-f32('ndotv')))
+  push-let-f32(sea-stmts, 'omv2', f32-mul(ref-f32('omv'), ref-f32('omv')))
+  push-let-f32(sea-stmts, 'omv4', f32-mul(ref-f32('omv2'), ref-f32('omv2')))
+  push-let-f32
+    bind target, sea-stmts
+    bind name, 'fresnel'
+    bind value
+      f32-fma
+        bind first, f32-mul(ref-f32('omv4'), ref-f32('omv'))
+        bind second, gpu-f32(0.98)
+        bind third, gpu-f32(0.02)
+
+  push-let-f32(sea-stmts, 'two_ndv', f32-mul(gpu-f32(2.0), ref-f32('ndotv')))
+  push-let-f32
+    bind target, sea-stmts
+    bind name, 'rx_ref'
+    bind value, f32-fma(ref-f32('two_ndv'), ref-f32('nx'), ref-f32('ray_x'))
+
+  push-let-f32
+    bind target, sea-stmts
+    bind name, 'ry_ref'
+    bind value
+      f32-clamp
+        bind value, f32-fma(ref-f32('two_ndv'), ref-f32('ny'), ref-f32('ray_y'))
+        bind low, gpu-f32(0.02)
+        bind high, gpu-f32(1.0)
+
+  push-let-f32
+    bind target, sea-stmts
+    bind name, 'rz_ref'
+    bind value, f32-fma(ref-f32('two_ndv'), ref-f32('nz'), ref-f32('ray_z'))
+
+  push-let-f32
+    bind target, sea-stmts
+    bind name, 'ref_t'
+    bind value
+      f32-clamp
+        bind value, f32-mul(ref-f32('ry_ref'), gpu-f32(2.4))
+        bind low, gpu-f32(0.0)
+        bind high, gpu-f32(1.0)
+
+  push-let-f32(sea-stmts, 'ref_r', f32-mix(gpu-f32(0.74), gpu-f32(0.09), ref-f32('ref_t')))
+  push-let-f32(sea-stmts, 'ref_g', f32-mix(gpu-f32(0.84), gpu-f32(0.26), ref-f32('ref_t')))
+  push-let-f32(sea-stmts, 'ref_b', f32-mix(gpu-f32(0.93), gpu-f32(0.56), ref-f32('ref_t')))
+
+  push-let-f32
+    bind target, sea-stmts
+    bind name, 'sss'
+    bind value
+      f32-clamp
+        bind value
+          f32-mul(f32-add(ref-f32('height_acc'), gpu-f32(0.5)), gpu-f32(0.55))
+        bind low, gpu-f32(0.0)
+        bind high, gpu-f32(1.0)
+
+  push-let-f32(sea-stmts, 'sea_r', f32-fma(ref-f32('sss'), gpu-f32(0.025), gpu-f32(0.015)))
+  push-let-f32(sea-stmts, 'sea_g', f32-fma(ref-f32('sss'), gpu-f32(0.145), gpu-f32(0.095)))
+  push-let-f32(sea-stmts, 'sea_b', f32-fma(ref-f32('sss'), gpu-f32(0.155), gpu-f32(0.165)))
+
+  push-let-f32(sea-stmts, 'col_r0', f32-mix(ref-f32('sea_r'), ref-f32('ref_r'), ref-f32('fresnel')))
+  push-let-f32(sea-stmts, 'col_g0', f32-mix(ref-f32('sea_g'), ref-f32('ref_g'), ref-f32('fresnel')))
+  push-let-f32(sea-stmts, 'col_b0', f32-mix(ref-f32('sea_b'), ref-f32('ref_b'), ref-f32('fresnel')))
+
+  push-let-f32
+    bind target, sea-stmts
+    bind name, 'spec_dot'
+    bind value
+      f32-max
+        f32-fma
+          bind first, ref-f32('rz_ref')
+          bind second, ref-f32('sun_z')
+          bind third
+            f32-fma
+              bind first, ref-f32('rx_ref')
+              bind second, ref-f32('sun_x')
+              bind third, f32-mul(ref-f32('ry_ref'), ref-f32('sun_y'))
+        gpu-f32(0.0)
+
+  push-let-f32(sea-stmts, 'sp2', f32-mul(ref-f32('spec_dot'), ref-f32('spec_dot')))
+  push-let-f32(sea-stmts, 'sp4', f32-mul(ref-f32('sp2'), ref-f32('sp2')))
+  push-let-f32(sea-stmts, 'sp8', f32-mul(ref-f32('sp4'), ref-f32('sp4')))
+  push-let-f32(sea-stmts, 'sp16', f32-mul(ref-f32('sp8'), ref-f32('sp8')))
+  push-let-f32(sea-stmts, 'spec_val', f32-mul(f32-mul(ref-f32('sp16'), ref-f32('sp16')), gpu-f32(1.45)))
+
+  push-let-f32(sea-stmts, 'col_r1', f32-add(ref-f32('col_r0'), ref-f32('spec_val')))
+  push-let-f32(sea-stmts, 'col_g1', f32-fma(ref-f32('spec_val'), gpu-f32(0.9), ref-f32('col_g0')))
+  push-let-f32(sea-stmts, 'col_b1', f32-fma(ref-f32('spec_val'), gpu-f32(0.68), ref-f32('col_b0')))
+
+  push-let-f32
+    bind target, sea-stmts
+    bind name, 'foam_amt'
+    bind value
+      f32-mul
+        f32-clamp
+          bind value
+            f32-mul(f32-sub(ref-f32('foam_acc'), gpu-f32(0.22)), gpu-f32(2.6))
+          bind low, gpu-f32(0.0)
+          bind high, gpu-f32(0.92)
+        ref-f32('atten')
+
+  push-let-f32(sea-stmts, 'col_r2', f32-mix(ref-f32('col_r1'), gpu-f32(0.9), ref-f32('foam_amt')))
+  push-let-f32(sea-stmts, 'col_g2', f32-mix(ref-f32('col_g1'), gpu-f32(0.94), ref-f32('foam_amt')))
+  push-let-f32(sea-stmts, 'col_b2', f32-mix(ref-f32('col_b1'), gpu-f32(0.97), ref-f32('foam_amt')))
+
+  push-let-f32
+    bind target, sea-stmts
+    bind name, 'fog_amt'
+    bind value
+      f32-clamp
+        bind value, f32-mul(ref-f32('dist'), gpu-f32(0.0085))
+        bind low, gpu-f32(0.0)
+        bind high, gpu-f32(0.85)
+
+  push-assign(sea-stmts, 'out_r', f32-mix(ref-f32('col_r2'), gpu-f32(0.74), ref-f32('fog_amt')))
+  push-assign(sea-stmts, 'out_g', f32-mix(ref-f32('col_g2'), gpu-f32(0.84), ref-f32('fog_amt')))
+  push-assign(sea-stmts, 'out_b', f32-mix(ref-f32('col_b2'), gpu-f32(0.93), ref-f32('fog_amt')))
+
+  back sea-stmts
+
+# Build the complete portable `term_ocean_render` GPU compute
+# kernel (16x16 workgroups, 4 storage buffers, full Gerstner +
+# Fresnel + specular + foam + RGB8 framebuffer packing).
+task build-term-ocean-gpu-kernel
+  like gpu-kernel
+
+  firm ty-f32, make gpu-type.f32
+  firm ty-u32, make gpu-type.u32
+  firm ty-vec4f, make gpu-type.vec4f
+  firm ro, make gpu-access.read-only
+  firm rw, make gpu-access.read-write
+
+  flex buffers, like list, like gpu-buffer
+    make list
+
+  buffers.push
+    make-gpu-buffer
+      bind name, 'waves'
+      bind binding, 0
+      bind element-type, ty-vec4f
+      bind access, ro
+
+  buffers.push
+    make-gpu-buffer
+      bind name, 'params'
+      bind binding, 1
+      bind element-type, ty-f32
+      bind access, ro
+
+  buffers.push
+    make-gpu-buffer
+      bind name, 'dims'
+      bind binding, 2
+      bind element-type, ty-u32
+      bind access, ro
+
+  buffers.push
+    make-gpu-buffer
+      bind name, 'framebuffer'
+      bind binding, 3
+      bind element-type, ty-u32
+      bind access, rw
+
+  flex guard-body, like list, like gpu-stmt
+    make list
+
+  guard-body.push(make gpu-stmt.return-stmt)
+
+  flex body, like list, like gpu-stmt
+    make list
+
+  push-let-u32(body, 'gx', gpu-builtin-expr(make gpu-builtin.global-id-x))
+  push-let-u32(body, 'gy', gpu-builtin-expr(make gpu-builtin.global-id-y))
+  push-let-u32(body, 'width', gpu-load('dims', gpu-u32(0), ty-u32))
+  push-let-u32(body, 'height', gpu-load('dims', gpu-u32(1), ty-u32))
+  push-let-u32(body, 'wave_count', gpu-load('dims', gpu-u32(2), ty-u32))
+
+  body.push
+    make gpu-stmt.if-stmt
+      bind condition
+        gpu-binary
+          bind op, make gpu-binary-op.logic-or
+          bind left
+            gpu-binary
+              bind op, make gpu-binary-op.ge
+              bind left, ref-u32('gx')
+              bind right, ref-u32('width')
+              bind value-type, make gpu-type.bool
+          bind right
+            gpu-binary
+              bind op, make gpu-binary-op.ge
+              bind left, ref-u32('gy')
+              bind right, ref-u32('height')
+              bind value-type, make gpu-type.bool
+          bind value-type, make gpu-type.bool
+      bind then-body, guard-body
+      bind else-body, make list
+
+  push-let-f32(body, 'time', gpu-load('params', gpu-u32(0), ty-f32))
+  push-let-f32(body, 'camera_height', gpu-load('params', gpu-u32(1), ty-f32))
+  push-let-f32(body, 'gravity', gpu-load('params', gpu-u32(2), ty-f32))
+  push-let-f32(body, 'horizon_ratio', gpu-load('params', gpu-u32(3), ty-f32))
+  push-let-f32(body, 'sun_x', gpu-load('params', gpu-u32(4), ty-f32))
+  push-let-f32(body, 'sun_y', gpu-load('params', gpu-u32(5), ty-f32))
+  push-let-f32(body, 'sun_z', gpu-load('params', gpu-u32(6), ty-f32))
+
+  push-let-f32
+    bind target, body
+    bind name, 'wf'
+    bind value
+      gpu-unary
+        bind op, make gpu-unary-op.u32-to-f32
+        bind operand, ref-u32('width')
+        bind value-type, ty-f32
+
+  push-let-f32
+    bind target, body
+    bind name, 'hf'
+    bind value
+      gpu-unary
+        bind op, make gpu-unary-op.u32-to-f32
+        bind operand, ref-u32('height')
+        bind value-type, ty-f32
+
+  push-let-f32
+    bind target, body
+    bind name, 'screen_u'
+    bind value
+      f32-sub
+        f32-div
+          f32-add
+            gpu-unary
+              bind op, make gpu-unary-op.u32-to-f32
+              bind operand, ref-u32('gx')
+              bind value-type, ty-f32
+            gpu-f32(0.5)
+          ref-f32('wf')
+        gpu-f32(0.5)
+
+  push-let-f32
+    bind target, body
+    bind name, 'screen_v'
+    bind value
+      f32-sub
+        ref-f32('horizon_ratio')
+        f32-div
+          f32-add
+            gpu-unary
+              bind op, make gpu-unary-op.u32-to-f32
+              bind operand, ref-u32('gy')
+              bind value-type, ty-f32
+            gpu-f32(0.5)
+          ref-f32('hf')
+
+  push-let-f32(body, 'raw_x', f32-mul(ref-f32('screen_u'), gpu-f32(1.6)))
+  push-let-f32(body, 'raw_y', ref-f32('screen_v'))
+  push-let-f32
+    bind target, body
+    bind name, 'inv_ray'
+    bind value
+      f32-div
+        gpu-f32(1.0)
+        gpu-unary
+          bind op, make gpu-unary-op.sqrt
+          bind operand
+            f32-fma
+              bind first, ref-f32('raw_y')
+              bind second, ref-f32('raw_y')
+              bind third
+                f32-fma
+                  bind first, ref-f32('raw_x')
+                  bind second, ref-f32('raw_x')
+                  bind third, gpu-f32(1.0)
+          bind value-type, ty-f32
+
+  push-let-f32(body, 'ray_x', f32-mul(ref-f32('raw_x'), ref-f32('inv_ray')))
+  push-let-f32(body, 'ray_y', f32-mul(ref-f32('raw_y'), ref-f32('inv_ray')))
+  push-let-f32(body, 'ray_z', ref-f32('inv_ray'))
+
+  push-var-f32(body, 'out_r', gpu-f32(0.0))
+  push-var-f32(body, 'out_g', gpu-f32(0.0))
+  push-var-f32(body, 'out_b', gpu-f32(0.0))
+
+  body.push
+    make gpu-stmt.if-stmt
+      bind condition
+        gpu-binary
+          bind op, make gpu-binary-op.ge
+          bind left, ref-f32('ray_y')
+          bind right, gpu-f32(0.0)
+          bind value-type, make gpu-type.bool
+      bind then-body, build-sky-branch()
+      bind else-body, build-sea-branch()
+
+  push-let-u32
+    bind target, body
+    bind name, 'byte_r'
+    bind value
+      gpu-unary
+        bind op, make gpu-unary-op.f32-to-u32
+        bind operand
+          gpu-unary
+            bind op, make gpu-unary-op.floor
+            bind operand
+              f32-mul
+                f32-clamp(ref-f32('out_r'), gpu-f32(0.0), gpu-f32(1.0))
+                gpu-f32(255.0)
+            bind value-type, ty-f32
+        bind value-type, ty-u32
+
+  push-let-u32
+    bind target, body
+    bind name, 'byte_g'
+    bind value
+      gpu-unary
+        bind op, make gpu-unary-op.f32-to-u32
+        bind operand
+          gpu-unary
+            bind op, make gpu-unary-op.floor
+            bind operand
+              f32-mul
+                f32-clamp(ref-f32('out_g'), gpu-f32(0.0), gpu-f32(1.0))
+                gpu-f32(255.0)
+            bind value-type, ty-f32
+        bind value-type, ty-u32
+
+  push-let-u32
+    bind target, body
+    bind name, 'byte_b'
+    bind value
+      gpu-unary
+        bind op, make gpu-unary-op.f32-to-u32
+        bind operand
+          gpu-unary
+            bind op, make gpu-unary-op.floor
+            bind operand
+              f32-mul
+                f32-clamp(ref-f32('out_b'), gpu-f32(0.0), gpu-f32(1.0))
+                gpu-f32(255.0)
+            bind value-type, ty-f32
+        bind value-type, ty-u32
+
+  push-let-u32
+    bind target, body
+    bind name, 'packed_rgb8'
+    bind value
+      u32-bin
+        bind op, make gpu-binary-op.bit-or
+        bind left
+          u32-bin
+            bind op, make gpu-binary-op.bit-or
+            bind left, gpu-u32(4278190080)
+            bind right
+              u32-bin
+                bind op, make gpu-binary-op.shl
+                bind left, ref-u32('byte_r')
+                bind right, gpu-u32(16)
+        bind right
+          u32-bin
+            bind op, make gpu-binary-op.bit-or
+            bind left
+              u32-bin
+                bind op, make gpu-binary-op.shl
+                bind left, ref-u32('byte_g')
+                bind right, gpu-u32(8)
+            bind right, ref-u32('byte_b')
+
+  push-let-u32
+    bind target, body
+    bind name, 'pixel_idx'
+    bind value
+      u32-bin
+        bind op, make gpu-binary-op.add
+        bind left
+          u32-bin
+            bind op, make gpu-binary-op.mul
+            bind left, ref-u32('gy')
+            bind right, ref-u32('width')
+        bind right, ref-u32('gx')
+
+  body.push
+    make gpu-stmt.buffer-store
+      bind buffer, 'framebuffer'
+      bind index, ref-u32('pixel_idx')
+      bind value, ref-u32('packed_rgb8')
+      bind element-type, ty-u32
+
+  back
+    make-gpu-kernel
+      bind name, 'term_ocean_render'
+      bind workgroup-x, 16
+      bind workgroup-y, 16
+      bind workgroup-z, 1
+      bind buffers, buffers
+      bind body, body
+
+# Compile `term_ocean_render` in one call to SPIR-V 1.6 binary,
+# WebGPU WGSL, Apple Metal MSL 3.0, and NVIDIA PTX 8.0 (`sm_80`).
+task compile-ocean-gpu-targets
+  like ocean-gpu-bundle
+
+  firm kernel, build-term-ocean-gpu-kernel()
+  firm spirv, emit-spirv-module(kernel)
+  firm validation, spirv-validate-binary(spirv.data)
+  firm wgsl, emit-wgsl(kernel)
+  firm msl, emit-msl(kernel)
+  firm ptx, emit-ptx(kernel)
+
+  back
+    make ocean-gpu-bundle
+      bind kernel, kernel
+      bind spirv, spirv
+      bind spirv-validation, validation
+      bind wgsl, wgsl
+      bind msl, msl
+      bind ptx, ptx

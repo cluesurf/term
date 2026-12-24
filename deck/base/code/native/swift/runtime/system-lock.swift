@@ -8,7 +8,7 @@ import Darwin
 // Swift advisory file lock runtime shim over POSIX `flock(2)` and Foundation
 // file descriptors. Returns `fd + 1` as the handle id so `0` remains reserved
 // for `busy` and `-1` for OS errors. Reached only through
-// `@term/base/system/lock`.
+// `@fate/base/system/lock`.
 enum systemLock {
     static func tryAcquireLock(
         _ path: String,

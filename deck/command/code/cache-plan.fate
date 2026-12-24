@@ -1,0 +1,154 @@
+# The compiler cache's decisions
+# (call/code/work/cache/entry-layout.term,
+# `<kind>/<version>/<shard>/<key>.json`): the byte budget of
+# each kind, which version namespaces are dead, and which
+# entries go when a namespace is over its budget. Everything a
+# cache holds is rebuildable, so none of this can change a
+# result: the worst case is a slower next build.
+#
+# Ported from deck/command/code/cache-store.ts (self-hosting,
+# 2026-10-06), which stays as the face: it lists and stats the
+# folders, and removes what this module names, through a task it
+# hands in, so an entry that cannot be removed is not counted as
+# freed. A key's shard stays there: it is the key's first two
+# UTF-16 units, which can be half a pair.
+load @fate/base/list
+  find list
+  find get
+  find sort
+
+load @fate/base/ordering
+  find ordering
+
+# the byte budget per kind, enforced against the CURRENT
+# version's directory. Generous on purpose: a project that trips
+# it is doing something the author should hear about rather than
+# something routine.
+#
+# In MiB: 4 GiB for mill and unit and 2 GiB for output while
+# entries were gzip, each times 6.0793, the measured ratio of the
+# plain text entries to the gzip ones on one `deck/base` build (2,
+# 993 entries, 34, 646, 123 bytes against 5, 699, 002), so the
+# same working set fits
+task budget-for
+  take kind, like text
+  like number
+
+  case is-equal(kind, 'mill')
+    back multiply(24900, multiply(1024, 1024))
+
+  # the separate build's units, machine-wide, the standard
+  # library's shared by every project
+  case is-equal(kind, 'unit')
+    back multiply(24900, multiply(1024, 1024))
+
+  back multiply(12450, multiply(1024, 1024))
+
+form namespace
+  link name, like text
+  link when, like float
+
+task newest-first, mark private
+  take a, like namespace
+  take b, like namespace
+  like ordering
+
+  case is-above(a.when, b.when)
+    back make less
+  case is-below(a.when, b.when)
+    back make greater
+
+  back make equal
+
+# the version namespaces to remove: every one but `current` and
+# the newest `keep - 1` of the rest, newest first
+task doomed-versions
+  take versions, like list, like namespace
+  take current, like text
+  take keep, like number
+  like list, like text
+
+  flex others, make list
+
+  walk versions
+    take one
+
+    case is-unequal(one.name, current)
+      others.push(one)
+
+  flex skip, subtract(keep, 1)
+
+  case is-below(skip, 0)
+    save skip, 0
+
+  flex out, make list
+  flex at, 0
+
+  walk sort(others, newest-first)
+    take one
+
+    case not(is-below(at, skip))
+      out.push(one.name)
+
+    save at, add(at, 1)
+
+  back out
+
+form cache-entry
+  link file, like text
+  link size, like number
+  link when, like float
+
+form evicted
+  link removed, like number
+  link freed, like number
+
+task oldest-first, mark private
+  take a, like cache-entry
+  take b, like cache-entry
+  like ordering
+
+  case is-below(a.when, b.when)
+    back make less
+  case is-above(a.when, b.when)
+    back make greater
+
+  back make equal
+
+# Hold a namespace under its byte budget by dropping the least
+# recently used first. `remove` answers whether the entry went;
+# one that did not is neither counted nor subtracted
+task evict
+  take entries, like list, like cache-entry
+  take budget, like number
+  take remove
+    like task
+      take file, like text
+      like boolean
+  like evicted
+
+  flex total, 0
+
+  walk entries
+    take entry
+    save total, add(total, entry.size)
+
+  flex removed, 0
+  flex freed, 0
+
+  case is-above(total, budget)
+    walk sort(entries, oldest-first)
+      take entry
+
+      case not(is-above(total, budget))
+        halt
+
+      case remove(entry.file)
+        save total, subtract(total, entry.size)
+        save freed, add(freed, entry.size)
+        save removed, add(removed, 1)
+
+  back
+    make evicted
+      bind removed, removed
+      bind freed, freed

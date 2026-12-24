@@ -163,10 +163,10 @@ Supported checks: `rule`, `hide`, `sole`, `private`, and `tier 0`. Missing `laws
 
 ## Lean 4 export (`term prove --lean`)
 
-A **claim** is a `rule` with no `show` line whose proof is a pure terminating `task` (or inline `back <term>`) constructing a value of that dependent type (such as `equal` proofs from `@term/base/proof/equal`, using `sift` convoy elaboration or manual convoy helpers). A **`show` theorem** is a `rule` whose `hold` goal is closed by automatic solvers or explicit proof steps.
+A **claim** is a `rule` with no `show` line whose proof is a pure terminating `task` (or inline `back <term>`) constructing a value of that dependent type (such as `equal` proofs from `@fate/base/proof/equal`, using `sift` convoy elaboration or manual convoy helpers). A **`show` theorem** is a `rule` whose `hold` goal is closed by automatic solvers or explicit proof steps.
 
 ```term
-load @term/base/proof/equal
+load @fate/base/proof/equal
   find equal
 
 rule symmetry-claim
@@ -201,7 +201,7 @@ term prove --lean
 ```
 
 - **Claim rules vs `show` theorems**: `symmetry-claim` has no `show`, so `task symmetry-claim` proves it by building an `equal a y x` term (short proofs can write `back <term>` inline on `rule`). Executable code calling a `mark open` claim fails (`open-claim-used`), and `term prove` fails while any claim stays open.
-- **Lean 4 export**: exports BOTH pure kernel claims AND discharged `show` theorems (together with their pure terminating helper definitions and `CertificateReplay.lean` replay bridge for certified linear, SOS, Sturm, and CAD proofs) into `.base/@term/code/lean/hold.lean`, then invokes Lean (`TERM_LEAN`, else `lean` on `PATH`).
+- **Lean 4 export**: exports BOTH pure kernel claims AND discharged `show` theorems (together with their pure terminating helper definitions and `CertificateReplay.lean` replay bridge for certified linear, SOS, Sturm, and CAD proofs) into `.base/@fate/code/lean/hold.lean`, then invokes Lean (`TERM_LEAN`, else `lean` on `PATH`).
 - **Strict axiom policy**: runs `#print axioms` on every exported claim and `show` theorem. Verdicts: `checked` (accepted with empty axioms, OR resting solely on Lean's canonical `Quot.sound` when the exported Term module explicitly uses `Quot`, with `Quot.sound` transparently recorded in the axiom audit), `checked, rests on <axioms>` (FAILS gate), `refused` (FAILS gate), `declined` (FAILS gate). `sorryAx`, `Classical.choice`, `propext`, and any custom `axiom` ALWAYS fail closed.
 - **Current export scope**: exports pure kernel claims and discharged `show` theorems (arithmetic, ring, SOS, Sturm, CAD, `fold`, `sift`, `link`, and `CertificateReplay.lean` replay witnesses), drops native `dock` loads, and checks types rather than quantities.
 

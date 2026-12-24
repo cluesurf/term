@@ -1,0 +1,1609 @@
+# soundness of mark sole and scoped loan checks across branches,
+# loops, returns, containers, and await suspension points
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains, name text-contains
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse, name parse-tree
+
+load @fate/compiler/parser/diagnostic
+  find position
+  find span
+  find diagnostic
+  find severity
+
+load @fate/compiler/compile/templates
+  find expand-templates
+
+load @fate/compiler/compile/minting
+  find mill, name mill-tree
+
+load @fate/compiler/check/checker-switches
+  find checker-switches
+
+load @fate/compiler/check/resolving
+  find resolve-program
+
+load @fate/compiler/check/inferring/main
+  find infer-program
+
+load @fate/compiler/compile/node
+  find expression
+  find statement
+  find type
+  find map-entry
+  find binding
+
+load @fate/compiler/check/sole/spending
+  find check-sole-uses
+  find check-sole-generics
+
+# ---- shared prelude and front-end harness ----
+
+form check-outcome
+  link ok, like boolean
+  link frontend-errors, like number
+  link diagnostics, like list, like diagnostic
+
+firm loan-prelude
+  role fate
+    form loan
+      head a
+      link value, like a
+
+    form loan-mutable
+      head a
+      link value, like a
+
+    form permit
+      mark sole
+      link note, like text
+
+    form holder
+      head a
+      link item, like a
+
+    form choice
+      case left
+      case right
+
+    task grant
+      take note, like text
+      like permit
+      send back
+        make permit
+          bind note, read note
+
+    task spend
+      take permit-value, like permit
+      like text
+      send back, read permit-value.note
+
+    task peek
+      take borrowed, like loan, like permit
+      like text
+      send back, read borrowed.value.note
+
+    task mutate-it
+      take borrowed, like loan-mutable, like permit
+      like text
+      send back, read borrowed.value.note
+
+    task pause
+      take label, like text
+      like text
+      mark async
+      send back, read label
+
+    task async-peek
+      take borrowed, like loan, like permit
+      like text
+      mark async
+      send back, read borrowed.value.note
+
+task default-switches
+  like checker-switches
+
+  back
+    make checker-switches
+      bind await-outside, true
+      bind seam, false
+      bind strict, false
+      bind ambiguous, true
+      bind widths, false
+
+task check-program
+  take source-body, like text
+  like check-outcome
+
+  firm file-name, '/pkg/code/main.term'
+  firm combined, '{loan-prelude}\n{source-body}'
+  firm parsed
+    parse-tree
+      make token-source
+        bind file, file-name
+        bind text, combined
+
+  case not(parsed.ok)
+    back
+      make check-outcome
+        bind ok, false
+        bind frontend-errors, parsed.diagnostics.length
+        bind diagnostics, parsed.diagnostics
+
+  flex no-templates, make hash
+  flex no-enums, make hash
+  flex no-problems, make list
+  firm expanded, expand-templates(parsed.tree, no-templates, no-enums, no-problems)
+  firm no-role, make none
+  firm built, mill-tree(expanded, file-name, no-role, false)
+
+  case not(built.ok)
+    back
+      make check-outcome
+        bind ok, false
+        bind frontend-errors, built.diagnostics.length
+        bind diagnostics, built.diagnostics
+
+  flex no-groups, make hash
+  firm no-scope, make none
+  firm no-only, make none
+  firm resolved, resolve-program(built.program, file-name, no-groups, no-scope, no-only)
+  firm no-profile, make none
+  flex infer-groups, make hash
+  firm checked
+    infer-program built.program
+      file-name
+      false
+      no-only
+      default-switches()
+      no-profile
+      infer-groups
+  flex front-errors, 0
+
+  walk resolved
+    take item
+
+    case is-unequal(item.severity, make severity.warning)
+      save front-errors, add(front-errors, 1)
+
+  walk checked.diagnostics
+    take item
+
+    case is-unequal(item.severity, make severity.warning)
+      save front-errors, add(front-errors, 1)
+
+  case is-above(front-errors, 0)
+    back
+      make check-outcome
+        bind ok, false
+        bind frontend-errors, front-errors
+        bind diagnostics, checked.diagnostics
+
+  firm sole-diagnostics, check-sole-uses(checked.program, file-name)
+
+  walk check-sole-generics(checked.program, file-name)
+    take generic-diagnostic
+    sole-diagnostics.push(generic-diagnostic)
+
+  back
+    make check-outcome
+      bind ok, is-equal(sole-diagnostics.length, 0)
+      bind frontend-errors, 0
+      bind diagnostics, sole-diagnostics
+
+task refused-with
+  take outcome, like check-outcome
+  take diagnostic-code, like text
+  like boolean
+
+  case is-above(outcome.frontend-errors, 0)
+    back false
+
+  walk outcome.diagnostics
+    take item
+
+    case is-equal(item.name, diagnostic-code)
+      back true
+
+  back false
+
+task first-diagnostic-message
+  take outcome, like check-outcome
+  take diagnostic-code, like text
+  like text
+
+  walk outcome.diagnostics
+    take item
+
+    case is-equal(item.name, diagnostic-code)
+      back item.message
+
+  back ''
+
+task has-diagnostic-containing
+  take diagnostics, like list, like diagnostic
+  take fragment, like text
+  like boolean
+
+  walk diagnostics
+    take item
+
+    fork test, text-contains(item.message, fragment)
+      hold back true
+
+  back false
+
+task line-span
+  take line-number, like number
+  like span
+
+  firm start-position
+    make position
+      bind line, line-number
+      bind column, 0
+
+  back
+    make span
+      bind start, start-position
+      bind end, start-position
+      bind file, make some, 'soundness.term'
+
+# ==============================================================================
+# 1. PREMATURE NLL LOAN RELEASE INSIDE BRANCHES, LOOPS, AND JOIN-PATHS-CHECKED
+# ==============================================================================
+
+test 'branch continuation: consuming owner inside fork arm while loan is used after fork is refused'
+  firm source
+    role fate
+      task run
+        take flag, like boolean
+        like text
+        flex permit-value, grant('gold')
+        flex borrowed
+          make loan
+            bind value, read permit-value
+        flex ignored, ''
+        fork test, read flag
+          hold
+            save ignored, spend(permit-value)
+          miss
+            save ignored, 'other'
+        send back, peek(borrowed)
+  firm outcome, check-program(source)
+
+  want refused-with(outcome, 'sole-reused')
+  want text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'loan')
+
+test 'branch continuation: mutable loan inside fork arm while outer shared loan is used after fork is refused'
+  firm source
+    role fate
+      task run
+        take flag, like boolean
+        like text
+        flex permit-value, grant('gold')
+        flex borrowed
+          make loan
+            bind value, read permit-value
+        flex scratch, ''
+        fork test, read flag
+          hold
+            save scratch, 'skip'
+          miss
+            flex exclusive
+              make loan-mutable
+                bind value, read permit-value
+            save scratch, mutate-it(exclusive)
+        send back, peek(borrowed)
+  firm outcome, check-program(source)
+
+  want refused-with(outcome, 'sole-reused')
+  want text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'loan')
+
+test 'branch continuation: consuming owner inside sift arm while loan is used after sift is refused'
+  firm source
+    role fate
+      task run
+        take pick, like choice
+        like text
+        flex permit-value, grant('gold')
+        flex borrowed
+          make loan
+            bind value, read permit-value
+        flex scratch, ''
+        sift pick
+          case left
+            save scratch, spend(permit-value)
+          case right
+            save scratch, 'kept'
+        send back, peek(borrowed)
+  firm outcome, check-program(source)
+
+  want refused-with(outcome, 'sole-reused')
+  want text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'loan')
+
+test 'loop back-edge: mutable loan inside walk body while outer shared loan is read each iteration is refused'
+  firm source
+    role fate
+      task run
+        take labels, like list, like text
+        like text
+        flex permit-value, grant('gold')
+        flex borrowed
+          make loan
+            bind value, read permit-value
+        flex latest, ''
+        walk labels
+          take label
+          save latest, peek(borrowed)
+          flex exclusive
+            make loan-mutable
+              bind value, read permit-value
+          save latest, mutate-it(exclusive)
+        send back, latest
+  firm outcome, check-program(source)
+
+  want refused-with(outcome, 'sole-reused')
+  want text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'loan')
+
+test 'loop back-edge: mutable loan inside while body while outer shared loan is read in loop condition is refused'
+  firm source
+    role fate
+      task run
+        like text
+        flex permit-value, grant('gold')
+        flex borrowed
+          make loan
+            bind value, read permit-value
+        flex latest, ''
+        walk test
+          hook test, is-unequal(peek(borrowed), '')
+          hook hold
+            flex exclusive
+              make loan-mutable
+                bind value, read permit-value
+            save latest, mutate-it(exclusive)
+        send back, latest
+  firm outcome, check-program(source)
+
+  want refused-with(outcome, 'sole-reused')
+  want text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'loan')
+
+test 'join-paths-checked: loan rebound to second owner on one branch locks second owner after join'
+  firm source
+    role fate
+      task run
+        take flag, like boolean
+        like text
+        flex first-permit, grant('gold')
+        flex second-permit, grant('silver')
+        flex borrowed
+          make loan
+            bind value, read first-permit
+        fork test, read flag
+          hold
+            flex seen, peek(borrowed)
+          miss
+            save borrowed
+              make loan
+                bind value, read second-permit
+        flex gone, spend(second-permit)
+        send back, peek(borrowed)
+  firm outcome, check-program(source)
+
+  want refused-with(outcome, 'sole-reused')
+  want text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'loan')
+
+test 'guard continuation: consuming owner inside guard body while loan is read in handler is refused'
+  firm source
+    role fate
+      task run
+        like text
+        flex permit-value, grant('gold')
+        flex borrowed
+          make loan
+            bind value, read permit-value
+        flex result, ''
+        fork
+          mark unsafe
+          save result, spend(permit-value)
+        halt take
+          take problem
+          save result, peek(borrowed)
+        send back, result
+  firm outcome, check-program(source)
+
+  want refused-with(outcome, 'sole-reused')
+  want text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'loan')
+
+test 'valid control: loan used inside both fork arms then released allows spend after fork'
+  firm source
+    role fate
+      task run
+        take flag, like boolean
+        like text
+        flex permit-value, grant('gold')
+        flex borrowed
+          make loan
+            bind value, read permit-value
+        flex seen, ''
+        fork test, read flag
+          hold
+            save seen, peek(borrowed)
+          miss
+            save seen, peek(borrowed)
+        send back, spend(permit-value)
+  firm outcome, check-program(source)
+
+  want is-equal(outcome.frontend-errors, 0)
+  want outcome.ok
+
+test 'valid control: per-iteration fresh permit and loan inside walk loop passes'
+  firm source
+    role fate
+      task run
+        take labels, like list, like text
+        like text
+        flex latest, ''
+        walk labels
+          take label
+          flex permit-value, grant(label)
+          flex borrowed
+            make loan
+              bind value, read permit-value
+          flex seen, peek(borrowed)
+          save latest, spend(permit-value)
+        send back, latest
+  firm outcome, check-program(source)
+
+  want is-equal(outcome.frontend-errors, 0)
+  want outcome.ok
+
+test 'valid control: loop-local shared loan released before loop-local mutable loan passes'
+  firm source
+    role fate
+      task run
+        take labels, like list, like text
+        like text
+        flex permit-value, grant('gold')
+        flex latest, ''
+        walk labels
+          take label
+          flex borrowed
+            make loan
+              bind value, read permit-value
+          flex seen, peek(borrowed)
+          flex exclusive
+            make loan-mutable
+              bind value, read permit-value
+          save latest, mutate-it(exclusive)
+        send back, spend(permit-value)
+  firm outcome, check-program(source)
+
+  want is-equal(outcome.frontend-errors, 0)
+  want outcome.ok
+
+# ==============================================================================
+# 2. DANGLING BORROW ESCAPE VIA RETURN (`back`) AND CONTAINERS
+# ==============================================================================
+
+test 'dangling return: returning direct make loan of local owner is refused'
+  firm source
+    role fate
+      task escape-shared
+        like loan, like permit
+        flex permit-value, grant('gold')
+        send back
+          make loan
+            bind value, read permit-value
+  firm outcome, check-program(source)
+
+  want refused-with(outcome, 'sole-reused')
+  want
+    text-contains first-diagnostic-message(outcome, 'sole-reused')
+      'cannot return scoped'
+
+test 'dangling return: returning direct make loan-mutable of local owner is refused'
+  firm source
+    role fate
+      task escape-mutable
+        like loan-mutable, like permit
+        flex permit-value, grant('gold')
+        send back
+          make loan-mutable
+            bind value, read permit-value
+  firm outcome, check-program(source)
+
+  want refused-with(outcome, 'sole-reused')
+  want
+    text-contains first-diagnostic-message(outcome, 'sole-reused')
+      'cannot return scoped'
+
+test 'dangling return: returning local loan variable tied to local owner is refused'
+  firm source
+    role fate
+      task escape-binding
+        like loan, like permit
+        flex permit-value, grant('gold')
+        flex borrowed
+          make loan
+            bind value, read permit-value
+        send back, read borrowed
+  firm outcome, check-program(source)
+
+  want refused-with(outcome, 'sole-reused')
+  want
+    text-contains first-diagnostic-message(outcome, 'sole-reused')
+      'cannot return scoped'
+
+test 'dangling return: returning loan of owned parameter is refused'
+  firm source
+    role fate
+      task escape-owned-parameter
+        take permit-value, like permit
+        like loan, like permit
+        send back
+          make loan
+            bind value, read permit-value
+  firm outcome, check-program(source)
+
+  want refused-with(outcome, 'sole-reused')
+  want
+    text-contains first-diagnostic-message(outcome, 'sole-reused')
+      'cannot return scoped'
+
+test 'dangling return: returning loan of temporary expression is refused'
+  firm source
+    role fate
+      task escape-temporary
+        like loan, like permit
+        send back
+          make loan
+            bind value, grant('ephemeral')
+  firm outcome, check-program(source)
+
+  want refused-with(outcome, 'sole-reused')
+  want
+    text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'temporary')
+
+test 'dangling return: smuggling local loan through forwarding helper is refused'
+  firm source
+    role fate
+      task forward-loan
+        take borrowed, like loan, like permit
+        like loan, like permit
+        send back, read borrowed
+
+      task smuggle
+        like loan, like permit
+        flex permit-value, grant('gold')
+        flex borrowed
+          make loan
+            bind value, read permit-value
+        send back, forward-loan(borrowed)
+  firm outcome, check-program(source)
+
+  want refused-with(outcome, 'sole-reused')
+  want
+    text-contains first-diagnostic-message(outcome, 'sole-reused')
+      'cannot return scoped'
+
+test 'interprocedural loan alias: forwarded local loan still locks owner until alias dies'
+  firm source
+    role fate
+      task forward-loan
+        take borrowed, like loan, like permit
+        like loan, like permit
+        send back, read borrowed
+
+      task run
+        like text
+        flex permit-value, grant('gold')
+        flex borrowed
+          make loan
+            bind value, read permit-value
+        flex alias, forward-loan(borrowed)
+        flex gone, spend(permit-value)
+        send back, peek(alias)
+  firm outcome, check-program(source)
+
+  want refused-with(outcome, 'sole-reused')
+  want text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'loan')
+
+test 'container escape: storing make loan inside list literal is refused'
+  firm source
+    role fate
+      task stash-in-list
+        like text
+        flex permit-value, grant('gold')
+        flex items
+          make list
+            make loan
+              bind value, read permit-value
+        send back, 'done'
+  firm outcome, check-program(source)
+
+  want refused-with(outcome, 'sole-reused')
+  want text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'list')
+
+test 'container escape: pushing make loan into list via push method is refused'
+  firm source
+    role fate
+      task push-into-list
+        like text
+        flex permit-value, grant('gold')
+        flex items, make list
+        items.push
+          make loan
+            bind value, read permit-value
+        send back, 'done'
+  firm outcome, check-program(source)
+
+  want refused-with(outcome, 'sole-reused')
+  want text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'list')
+
+test 'container escape: storing make loan inside record field is refused'
+  firm source
+    role fate
+      task stash-in-record
+        like text
+        flex permit-value, grant('gold')
+        flex boxed
+          make holder
+            bind item
+              make loan
+                bind value, read permit-value
+        send back, 'done'
+  firm outcome, check-program(source)
+
+  want refused-with(outcome, 'sole-reused')
+  want text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'record')
+
+test 'container escape: storing local loan variable inside record field is refused'
+  firm source
+    role fate
+      task stash-binding-in-record
+        like text
+        flex permit-value, grant('gold')
+        flex borrowed
+          make loan
+            bind value, read permit-value
+        flex boxed
+          make holder
+            bind item, read borrowed
+        send back, 'done'
+  firm outcome, check-program(source)
+
+  want refused-with(outcome, 'sole-reused')
+  want text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'record')
+
+test 'container escape: storing make loan into hash table via member assignment is refused'
+  firm source
+    role fate
+      task stash-in-hash
+        like text
+        flex permit-value, grant('gold')
+        flex table, make hash
+        flex slot-key, 'first'
+        save table.\{slot-key\}
+          make loan
+            bind value, read permit-value
+        send back, 'done'
+  firm outcome, check-program(source)
+
+  want refused-with(outcome, 'sole-reused')
+  want
+    text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'container')
+
+test 'direct AST escape: loan(local) returned or placed in map expression is refused'
+  flex permit-type
+    make type.named
+      bind name, 'permit'
+      bind args, make list
+  flex loan-type
+    make type.named
+      bind name, 'loan'
+      bind args, make list, permit-type
+  flex span-one, line-span(1)
+  flex span-two, line-span(2)
+  flex span-three, line-span(3)
+  flex permit-record
+    make statement.record-type
+      bind name, 'permit'
+      bind params, make list
+      bind fields, make list
+      bind variants, make list
+      bind sole, true
+      bind span, span-one
+  flex local-binding, make binding.local
+  flex local-variable
+    make expression.variable
+      bind name, 'local-permit'
+      bind span, span-two
+      bind type, make some, permit-type
+      bind binding, make some, local-binding
+  flex loan-callee
+    make expression.variable
+      bind name, 'loan'
+      bind span, span-two
+  flex loan-call
+    make expression.call
+      bind callee, loan-callee
+      bind args, make list, local-variable
+      bind span, span-two
+      bind type, make some, loan-type
+  flex declare-local
+    make statement.let
+      bind name, 'local-permit'
+      bind init
+        make expression.unit
+          bind span, span-one
+          bind type, make some, permit-type
+      bind mutable, false
+      bind span, span-one
+      bind type, make some, permit-type
+  flex return-loan
+    make statement.return
+      bind value, make some, loan-call
+      bind span, span-three
+  flex bad-return-function
+    make statement.function
+      bind name, 'return-loan-call'
+      bind params, make list
+      bind body, make list, declare-local, return-loan
+      bind result, make some, loan-type
+      bind generics, make list
+      bind span, span-one
+  flex return-program, make list, permit-record, bad-return-function
+  flex return-diagnostics, check-sole-uses(return-program, 'soundness.term')
+
+  want has-diagnostic-containing(return-diagnostics, 'cannot return scoped')
+
+  flex map-key
+    make expression.string
+      bind value, 'slot'
+      bind span, span-two
+  flex map-literal
+    make expression.map
+      bind entries
+        make list
+          make map-entry
+            bind key, map-key
+            bind value, loan-call
+      bind span, span-two
+  flex map-statement
+    make statement.expression
+      bind expr, map-literal
+      bind span, span-two
+  flex bad-map-function
+    make statement.function
+      bind name, 'store-loan-in-map'
+      bind params, make list
+      bind body, make list, declare-local, map-statement
+      bind result, make none
+      bind generics, make list
+      bind span, span-one
+  flex map-program, make list, permit-record, bad-map-function
+  flex map-diagnostics, check-sole-uses(map-program, 'soundness.term')
+
+  want has-diagnostic-containing(map-diagnostics, 'cannot be stored in a map')
+
+test 'valid control: returning a borrowed loan parameter directly passes'
+  firm source
+    role fate
+      task forward-loan
+        take borrowed, like loan, like permit
+        like loan, like permit
+        send back, read borrowed
+  firm outcome, check-program(source)
+
+  want is-equal(outcome.frontend-errors, 0)
+  want outcome.ok
+
+test 'valid control: reborrowing and returning a borrowed loan parameter passes'
+  firm source
+    role fate
+      task reborrow-loan
+        take borrowed, like loan, like permit
+        like loan, like permit
+        send back
+          make loan
+            bind value, read borrowed.value
+  firm outcome, check-program(source)
+
+  want is-equal(outcome.frontend-errors, 0)
+  want outcome.ok
+
+test 'valid control: storing an owned sole permit in a record and consuming it once passes'
+  firm source
+    role fate
+      task run
+        like text
+        flex permit-value, grant('gold')
+        flex boxed
+          make holder
+            bind item, read permit-value
+        send back, spend(read boxed.item)
+  firm outcome, check-program(source)
+
+  want is-equal(outcome.frontend-errors, 0)
+  want outcome.ok
+
+# ==============================================================================
+# 3. ACTIVE BORROWS ACROSS `await` SUSPENSION POINTS
+# ==============================================================================
+
+test 'await suspension: holding active shared loan across explicit wait is refused'
+  firm source
+    role fate
+      task run
+        like text
+        mark async
+        flex permit-value, grant('gold')
+        flex borrowed
+          make loan
+            bind value, read permit-value
+        flex waited, wait pause('tick')
+        send back, peek(borrowed)
+  firm outcome, check-program(source)
+
+  want refused-with(outcome, 'sole-reused')
+  want text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'await')
+
+test 'await suspension: holding active mutable loan-mutable across explicit wait is refused'
+  firm source
+    role fate
+      task run
+        like text
+        mark async
+        flex permit-value, grant('gold')
+        flex exclusive
+          make loan-mutable
+            bind value, read permit-value
+        flex waited, wait pause('tick')
+        send back, mutate-it(exclusive)
+  firm outcome, check-program(source)
+
+  want refused-with(outcome, 'sole-reused')
+  want text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'loan-mutable')
+  want text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'await')
+
+test 'await suspension: holding active loan across implicit await-by-default async call is refused'
+  firm source
+    role fate
+      task run
+        like text
+        mark async
+        flex permit-value, grant('gold')
+        flex borrowed
+          make loan
+            bind value, read permit-value
+        flex waited, pause('tick')
+        send back, peek(borrowed)
+  firm outcome, check-program(source)
+
+  want refused-with(outcome, 'sole-reused')
+  want text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'await')
+
+test 'await suspension: active loan held across wait inside fork arm when loan used after fork is refused'
+  firm source
+    role fate
+      task run
+        take flag, like boolean
+        like text
+        mark async
+        flex permit-value, grant('gold')
+        flex borrowed
+          make loan
+            bind value, read permit-value
+        flex scratch, ''
+        fork test, read flag
+          hold
+            save scratch, wait pause('branch-tick')
+          miss
+            save scratch, 'sync'
+        send back, peek(borrowed)
+  firm outcome, check-program(source)
+
+  want refused-with(outcome, 'sole-reused')
+  want text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'await')
+
+test 'await suspension: holding borrowed loan parameter across wait is refused'
+  firm source
+    role fate
+      task run
+        take borrowed, like loan, like permit
+        like text
+        mark async
+        flex waited, wait pause('tick')
+        send back, peek(borrowed)
+  firm outcome, check-program(source)
+
+  want refused-with(outcome, 'sole-reused')
+  want text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'await')
+
+test 'await suspension: passing inline make loan into awaited async call is refused'
+  firm source
+    role fate
+      task run
+        like text
+        mark async
+        flex permit-value, grant('gold')
+        flex seen
+          wait
+            async-peek
+              make loan
+                bind value, read permit-value
+        send back, spend(permit-value)
+  firm outcome, check-program(source)
+
+  want refused-with(outcome, 'sole-reused')
+  want text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'await')
+
+test 'valid control: finishing loan before explicit wait and consuming owner afterward passes'
+  firm source
+    role fate
+      task run
+        like text
+        mark async
+        flex permit-value, grant('gold')
+        flex borrowed
+          make loan
+            bind value, read permit-value
+        flex snapshot, peek(borrowed)
+        flex waited, wait pause(snapshot)
+        send back, spend(permit-value)
+  firm outcome, check-program(source)
+
+  want is-equal(outcome.frontend-errors, 0)
+  want outcome.ok
+
+test 'valid control: finishing loan before implicit async call and consuming owner afterward passes'
+  firm source
+    role fate
+      task run
+        like text
+        mark async
+        flex permit-value, grant('gold')
+        flex borrowed
+          make loan
+            bind value, read permit-value
+        flex snapshot, peek(borrowed)
+        flex waited, pause(snapshot)
+        send back, spend(permit-value)
+  firm outcome, check-program(source)
+
+  want is-equal(outcome.frontend-errors, 0)
+  want outcome.ok
+
+# ==============================================================================
+# 4. BACKWARD COMPATIBILITY REGRESSION SUITE (SOLE, LINEAR, LOANS, CLOSURES)
+# ==============================================================================
+
+test 'regression: double spend, read-after-move, per-arm spend, and loop capture rules hold'
+  firm double-spend
+    role fate
+      task run
+        like text
+        flex permit-value, grant('n1')
+        flex first, spend(permit-value)
+        send back, spend(permit-value)
+
+  want refused-with(check-program(double-spend), 'sole-reused')
+
+  firm read-after-move
+    role fate
+      task keep
+        take permit-value, like permit
+        like permit
+        send back, read permit-value
+
+      task run
+        like text
+        flex permit-value, grant('n1')
+        flex moved, keep(permit-value)
+        send back, read permit-value.note
+
+  want refused-with(check-program(read-after-move), 'sole-reused')
+
+  firm per-arm-valid
+    role fate
+      task pick
+        take flag, like boolean
+        like text
+        flex permit-value, grant('n1')
+        fork test, read flag
+          hold
+            send back, spend(permit-value)
+        send back, spend(permit-value)
+  firm per-arm-outcome, check-program(per-arm-valid)
+
+  want is-equal(per-arm-outcome.frontend-errors, 0)
+  want per-arm-outcome.ok
+
+  firm outer-loop-spend
+    role fate
+      task run
+        take notes, like list, like text
+        like text
+        flex permit-value, grant('n1')
+        flex latest, 'none'
+        walk notes
+          take note-value
+          save latest, spend(permit-value)
+        send back, latest
+
+  want refused-with(check-program(outer-loop-spend), 'sole-reused')
+
+test 'regression: scoped loan multiple reads, active-loan conflict, mutable alias conflict, and param move refusal hold'
+  firm valid-reads-then-spend
+    role fate
+      task run
+        like text
+        flex permit-value, grant('gold')
+        flex borrowed
+          make loan
+            bind value, read permit-value
+        flex first, peek(borrowed)
+        flex second, peek(borrowed)
+        send back, spend(permit-value)
+  firm valid-outcome, check-program(valid-reads-then-spend)
+
+  want is-equal(valid-outcome.frontend-errors, 0)
+  want valid-outcome.ok
+
+  firm active-loan-spend
+    role fate
+      task run
+        like text
+        flex permit-value, grant('gold')
+        flex borrowed
+          make loan
+            bind value, read permit-value
+        flex gone, spend(permit-value)
+        flex bad, peek(borrowed)
+        send back, bad
+
+  want refused-with(check-program(active-loan-spend), 'sole-reused')
+
+  firm mutable-alias-conflict
+    role fate
+      task run
+        like text
+        flex permit-value, grant('gold')
+        flex first-mut
+          make loan-mutable
+            bind value, read permit-value
+        flex second-mut
+          make loan-mutable
+            bind value, read permit-value
+        flex first, mutate-it(first-mut)
+        flex second, mutate-it(second-mut)
+        send back, spend(permit-value)
+
+  want refused-with(check-program(mutable-alias-conflict), 'sole-reused')
+
+  firm steal-loan-field
+    role fate
+      task steal
+        take borrowed, like loan, like permit
+        like text
+        send back, spend(read borrowed.value)
+
+  want refused-with(check-program(steal-loan-field), 'sole-reused')
+
+test 'regression: strict linear mult-1 once carrier, one-shot closure, and shared generic container refusal hold'
+  firm linear-ok
+    role fate
+      form once
+        head a
+        mark sole
+        link value, like a
+
+      task make-ticket
+        take tag, like text
+        like once, like text
+        send back
+          make once
+            bind value, read tag
+
+      task consume-ticket
+        take ticket, like once, like text
+        like text
+        send back, read ticket.value
+
+      task run
+        like text
+        flex ticket, make-ticket('k1')
+        send back, consume-ticket(ticket)
+  firm linear-ok-outcome, check-program(linear-ok)
+
+  want is-equal(linear-ok-outcome.frontend-errors, 0)
+  want linear-ok-outcome.ok
+
+  firm linear-dropped
+    role fate
+      form once
+        head a
+        mark sole
+        link value, like a
+
+      task make-ticket
+        take tag, like text
+        like once, like text
+        send back
+          make once
+            bind value, read tag
+
+      task run
+        like text
+        flex ticket, make-ticket('k1')
+        send back, 'ignored'
+
+  want refused-with(check-program(linear-dropped), 'sole-reused')
+
+  firm oneshot-twice
+    role fate
+      task run
+        like text
+        flex permit-value, grant('twice-bad')
+        flex closure-task
+          task
+            like text
+            send back, spend(permit-value)
+        flex first, closure-task()
+        send back, closure-task()
+
+  want refused-with(check-program(oneshot-twice), 'sole-reused')
+
+  firm shared-generic-refused
+    role fate
+      form shared-box
+        head a
+        mark shared
+        link item, like a
+
+      task stash
+        take boxed, like shared-box, like permit
+        like number
+        send back, 0
+
+  want refused-with(check-program(shared-generic-refused), 'sole-generic')
+
+test 'regression: inline loan aliasing, multi-owner local loans, and in-place list mutations under active loans'
+  firm inline-mut-alias
+    role fate
+      task swap-two
+        take first, like loan-mutable, like permit
+        take second, like loan-mutable, like permit
+        like text
+        send back, read first.value.note
+
+      task run
+        like text
+        flex permit-value, grant('a')
+        send back
+          swap-two
+            make loan-mutable
+              bind value, read permit-value
+            make loan-mutable
+              bind value, read permit-value
+
+  want refused-with(check-program(inline-mut-alias), 'sole-reused')
+
+  firm inline-shared-and-mut
+    role fate
+      task read-and-write
+        take shared-ref, like loan, like permit
+        take mutable-ref, like loan-mutable, like permit
+        like text
+        send back, read shared-ref.value.note
+
+      task run
+        like text
+        flex permit-value, grant('a')
+        send back
+          read-and-write
+            make loan
+              bind value, read permit-value
+            make loan-mutable
+              bind value, read permit-value
+
+  want refused-with(check-program(inline-shared-and-mut), 'sole-reused')
+
+  firm inline-borrow-and-move
+    role fate
+      task borrow-and-move
+        take shared-ref, like loan, like permit
+        take owned, like permit
+        like text
+        send back, read owned.note
+
+      task run
+        like text
+        flex permit-value, grant('a')
+        send back
+          borrow-and-move
+            make loan
+              bind value, read permit-value
+            read permit-value
+
+  want refused-with(check-program(inline-borrow-and-move), 'sole-reused')
+
+  firm inline-mut-and-move
+    role fate
+      task mut-and-move
+        take mutable-ref, like loan-mutable, like permit
+        take owned, like permit
+        like text
+        send back, read owned.note
+
+      task run
+        like text
+        flex permit-value, grant('a')
+        send back
+          mut-and-move
+            make loan-mutable
+              bind value, read permit-value
+            read permit-value
+
+  want refused-with(check-program(inline-mut-and-move), 'sole-reused')
+
+  firm distinct-inline-mut-ok
+    role fate
+      task swap-two
+        take first, like loan-mutable, like permit
+        take second, like loan-mutable, like permit
+        like text
+        send back, read first.value.note
+
+      task run
+        like text
+        flex first-permit, grant('a')
+        flex second-permit, grant('b')
+        send back
+          swap-two
+            make loan-mutable
+              bind value, read first-permit
+            make loan-mutable
+              bind value, read second-permit
+  firm distinct-outcome, check-program(distinct-inline-mut-ok)
+
+  want is-equal(distinct-outcome.frontend-errors, 0)
+  want distinct-outcome.ok
+
+  firm multi-owner-second-conflict
+    role fate
+      task borrow-and-move
+        take shared-ref, like loan, like permit
+        take owned, like permit
+        like text
+        send back, read owned.note
+
+      task run
+        take pick-first, like boolean
+        like text
+        flex first-permit, grant('a')
+        flex second-permit, grant('b')
+        flex chosen
+          make loan
+            bind value, read first-permit
+        fork test, read pick-first
+          hold
+            save chosen
+              make loan
+                bind value, read first-permit
+          miss
+            save chosen
+              make loan
+                bind value, read second-permit
+        send back, borrow-and-move(chosen, second-permit)
+
+  want refused-with(check-program(multi-owner-second-conflict), 'sole-reused')
+
+  firm mutate-list-under-loan
+    role fate
+      task run
+        like number
+        flex items, make list(1, 2)
+        flex borrowed
+          make loan
+            bind value, read items
+        items.push(3)
+        send back, read borrowed.value.length
+
+  want refused-with(check-program(mutate-list-under-loan), 'sole-reused')
+
+  firm mutate-list-after-loan-ok
+    role fate
+      task run
+        like number
+        flex items, make list(1, 2)
+        flex borrowed
+          make loan
+            bind value, read items
+        flex before-count, read borrowed.value.length
+        items.push(3)
+        send back, add(before-count, read items.length)
+  firm after-loan-outcome, check-program(mutate-list-after-loan-ok)
+
+  want is-equal(after-loan-outcome.frontend-errors, 0)
+  want after-loan-outcome.ok
+
+test 'regression: silent linear drops via bare expression, guard/catch, throwing calls, and shadowing'
+  firm bare-expression-drop
+    role fate
+      form once
+        head a
+        mark sole
+        link value, like a
+
+      task make-ticket
+        take tag, like text
+        like once, like text
+        send back
+          make once
+            bind value, read tag
+
+      task run
+        like number
+        make-ticket('dropped')
+        send back, 1
+
+  want refused-with(check-program(bare-expression-drop), 'sole-reused')
+
+  firm guard-catch-drops-linear
+    role fate
+      form once
+        head a
+        mark sole
+        link value, like a
+
+      task make-ticket
+        take tag, like text
+        like once, like text
+        send back
+          make once
+            bind value, read tag
+
+      task consume-ticket
+        take ticket, like once, like text
+        like text
+        send back, read ticket.value
+
+      task may-fail
+        like void
+        halt 'boom'
+
+      task run
+        like text
+        flex ticket, make-ticket('k1')
+        flex result-text, 'fallback'
+        fork
+          mark unsafe
+          may-fail()
+          save result-text, consume-ticket(ticket)
+        halt take
+          take problem
+          save result-text, 'caught'
+        send back, result-text
+
+  want refused-with(check-program(guard-catch-drops-linear), 'sole-reused')
+
+  firm guard-catch-consumes-linear-ok
+    role fate
+      form once
+        head a
+        mark sole
+        link value, like a
+
+      task make-ticket
+        take tag, like text
+        like once, like text
+        send back
+          make once
+            bind value, read tag
+
+      task consume-ticket
+        take ticket, like once, like text
+        like text
+        send back, read ticket.value
+
+      task may-fail
+        like void
+        halt 'boom'
+
+      task run
+        like text
+        flex ticket, make-ticket('k1')
+        flex result-text, 'fallback'
+        fork
+          mark unsafe
+          may-fail()
+          save result-text, consume-ticket(ticket)
+        halt take
+          take problem
+          save result-text, consume-ticket(ticket)
+        send back, result-text
+  firm guard-ok-outcome, check-program(guard-catch-consumes-linear-ok)
+
+  want is-equal(guard-ok-outcome.frontend-errors, 0)
+  want guard-ok-outcome.ok
+
+  firm guard-consumes-before-throw-ok
+    role fate
+      form once
+        head a
+        mark sole
+        link value, like a
+
+      task make-ticket
+        take tag, like text
+        like once, like text
+        send back
+          make once
+            bind value, read tag
+
+      task consume-ticket
+        take ticket, like once, like text
+        like text
+        send back, read ticket.value
+
+      task may-fail
+        like void
+        halt 'boom'
+
+      task run
+        like text
+        flex ticket, make-ticket('k1')
+        flex result-text, 'fallback'
+        fork
+          mark unsafe
+          save result-text, consume-ticket(ticket)
+          may-fail()
+        halt take
+          take problem
+          save result-text, 'caught-after-consume'
+        send back, result-text
+  firm guard-pre-outcome, check-program(guard-consumes-before-throw-ok)
+
+  want is-equal(guard-pre-outcome.frontend-errors, 0)
+  want guard-pre-outcome.ok
+
+  firm throwing-call-drops-linear
+    role fate
+      form once
+        head a
+        mark sole
+        link value, like a
+
+      task make-ticket
+        take tag, like text
+        like once, like text
+        send back
+          make once
+            bind value, read tag
+
+      task consume-ticket
+        take ticket, like once, like text
+        like text
+        send back, read ticket.value
+
+      task may-fail
+        like void
+        halt 'boom'
+
+      task run
+        like text
+        flex ticket, make-ticket('k1')
+        may-fail()
+        send back, consume-ticket(ticket)
+
+  want refused-with(check-program(throwing-call-drops-linear), 'sole-reused')
+
+  firm overwrite-linear-drops
+    role fate
+      form once
+        head a
+        mark sole
+        link value, like a
+
+      task make-ticket
+        take tag, like text
+        like once, like text
+        send back
+          make once
+            bind value, read tag
+
+      task consume-ticket
+        take ticket, like once, like text
+        like text
+        send back, read ticket.value
+
+      task run
+        like text
+        flex ticket, make-ticket('outer')
+        save ticket, make-ticket('inner')
+        send back, consume-ticket(ticket)
+  firm overwrite-outcome, check-program(overwrite-linear-drops)
+
+  want is-equal(overwrite-outcome.frontend-errors, 0)
+  want refused-with(overwrite-outcome, 'sole-reused')
+
+  # direct AST shadowing `let` over an unconsumed outer linear
+  # binding
+  flex text-type, make type.string
+  flex once-type
+    make type.named
+      bind name, 'once'
+      bind args, make list, text-type
+  flex span-one, line-span(1)
+  flex span-two, line-span(2)
+  flex span-three, line-span(3)
+  flex unit-once-one
+    make expression.unit
+      bind span, span-one
+      bind type, make some, once-type
+  flex unit-once-two
+    make expression.unit
+      bind span, span-two
+      bind type, make some, once-type
+  flex outer-ticket-let
+    make statement.let
+      bind name, 'ticket'
+      bind init, unit-once-one
+      bind mutable, false
+      bind span, span-one
+      bind type, make some, once-type
+  flex inner-ticket-let
+    make statement.let
+      bind name, 'ticket'
+      bind init, unit-once-two
+      bind mutable, false
+      bind span, span-two
+      bind type, make some, once-type
+  flex return-inner-ticket
+    make statement.return
+      bind value
+        make some
+          make expression.variable
+            bind name, 'ticket'
+            bind span, span-three
+            bind type, make some, once-type
+            bind binding, make some, make binding.local
+      bind span, span-three
+  flex shadow-function
+    make statement.function
+      bind name, 'shadow-linear'
+      bind params, make list
+      bind body
+        make list
+          outer-ticket-let
+          inner-ticket-let
+          return-inner-ticket
+      bind result, make some, once-type
+      bind generics, make list
+      bind span, span-one
+  flex once-form
+    make statement.record-type
+      bind name, 'once'
+      bind params, make list
+      bind fields, make list
+      bind variants, make list
+      bind sole, true
+      bind span, span-one
+  flex shadow-program, make list, once-form, shadow-function
+  flex shadow-diagnostics, check-sole-uses(shadow-program, 'soundness.term')
+
+  want
+    has-diagnostic-containing(shadow-diagnostics, 'shadowed before being consumed')

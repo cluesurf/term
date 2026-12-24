@@ -1,5 +1,5 @@
 // Minimal raw byte buffer wrapper over Rust (`Vec<u8>`).
-// Hex and Base64 codecs live once in pure Term (`@term/base/encoding/{hex,base64}`).
+// Hex and Base64 codecs live once in pure Term (`@fate/base/encoding/{hex,base64}`).
 mod bytes {
     pub fn from_text(text: impl AsRef<str>) -> Vec<u8> {
         text.as_ref().as_bytes().to_vec()

@@ -1,4 +1,4 @@
-// The copy of one file's bytes of @term/base/file/copy for the rust target, over `std::fs`, never awaiting. It answers
+// The copy of one file's bytes of @fate/base/file/copy for the rust target, over `std::fs`, never awaiting. It answers
 // a list of text, the refusal (refusal.rs: the code name, empty when carried out, the step and the host text), which
 // the public module raises as `failure` worded in Term (term/compiler decision 021 points 2, 4 and 1b).
 //

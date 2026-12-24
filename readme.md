@@ -7,7 +7,7 @@
 <br/>
 
 <p align='center'>
-  <img src='https://github.com/cluesurf/term/blob/make/view/term.svg?raw=true' height='192'>
+  <img src='https://github.com/cluesurf/fate/blob/make/view/term.svg?raw=true' height='192'>
 </p>
 
 <h3 align='center'>
@@ -34,20 +34,20 @@
 
 Documentation, the live compiler playground, and the signed package index live on the web.
 
-- **[term.surf](https://term.surf)** for the overview and documentation
-- **[term.surf/guides](https://term.surf/guides)** for guides, runnable examples, language reference, and compiler architecture
-- **[term.surf/~explore](https://term.surf/~explore)** for the live browser playground compiling `.term` to all four targets as you type
-- **[term.surf/packages](https://term.surf/packages)** for the signed package index with versions, checksums, and signing keys
+- **[fate.surf](https://fate.surf)** for the overview and documentation
+- **[fate.surf/guides](https://fate.surf/guides)** for guides, runnable examples, language reference, and compiler architecture
+- **[fate.surf/~explore](https://fate.surf/~explore)** for the live browser playground compiling `.term` to all four targets as you type
+- **[fate.surf/packages](https://fate.surf/packages)** for the signed package index with versions, checksums, and signing keys
 - **[Term for VS Code](https://marketplace.visualstudio.com/items?itemName=cluesurf.term-code)** for `.term` syntax highlighting, snippets, diagnostics, and Proof View (`cluesurf.term-code`)
 - **[case/](./case/readme.md)** for four complete runnable reference apps: [`note`](./case/note) (full-stack Todo REST API), [`seek`](./case/seek) (grep CLI search tool), [`flux`](./case/flux) (Game of Life cellular automata), and [`code`](./case/code) (advanced shorthand, math, and embedded grammar showcase)
-- **[note/](./note/readme.md)** for concise AI-ready specs covering syntax, types, proofs, stdlib, apps, parsers, interop, and CLI (point any coding agent at `https://github.com/cluesurf/term/blob/make/note/readme.md` or `https://term.surf/llms.txt`)
+- **[note/](./note/readme.md)** for concise AI-ready specs covering syntax, types, proofs, stdlib, apps, parsers, interop, and CLI (point any coding agent at `https://github.com/cluesurf/fate/blob/make/note/readme.md` or `https://fate.surf/llms.txt`)
 
 ## Install
 
 Install `term` on macOS or Linux with one shell command (updates `PATH` in the current shell immediately):
 
 ```sh
-eval "$(curl -fsSL https://term.surf/load | sh)"
+eval "$(curl -fsSL https://fate.surf/load | sh)"
 ```
 
 Or with Homebrew:
@@ -56,15 +56,15 @@ Or with Homebrew:
 brew install cluesurf/tool/term
 ```
 
-Other platforms use the same signed release (`@term/code` from `ghcr.io/cluesurf/term/code`, built for `darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`, `windows-x64`, and `windows-arm64`):
+Other platforms use the same signed release (`@fate/code` from `ghcr.io/cluesurf/fate/code`, built for `darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`, `windows-x64`, and `windows-arm64`):
 
 | platform | install |
 | --- | --- |
-| Windows PowerShell | `irm https://term.surf/load.ps1 \| iex` |
-| Debian or Ubuntu | signed `apt` repo at `https://term.surf/apt/term.list` |
-| Fedora or RHEL | signed `dnf` repo at `https://term.surf/rpm/term.repo` |
+| Windows PowerShell | `irm https://fate.surf/load.ps1 \| iex` |
+| Debian or Ubuntu | signed `apt` repo at `https://fate.surf/apt/term.list` |
+| Fedora or RHEL | signed `dnf` repo at `https://fate.surf/rpm/term.repo` |
 
-The shell and PowerShell installers (`term.surf/load` and `load.ps1`) verify the release SHA-256 checksum and signature against the `@term` key set before placing the standalone native `term` binary on your `PATH` under `~/.base/@term/code/call/term` (set `TERM_LOAD_PATH=0` to skip shell profile edits), while Homebrew, `apt`, and `dnf` install into their standard system paths. Term installs and runs with zero Node.js required (Node.js 22.3+ is only needed if you choose to run emitted TypeScript/Node output).
+The shell and PowerShell installers (`fate.surf/load` and `load.ps1`) verify the release SHA-256 checksum and signature against the `@term` key set before placing the standalone native `term` binary on your `PATH` under `~/.base/@fate/code/call/term` (set `TERM_LOAD_PATH=0` to skip shell profile edits), while Homebrew, `apt`, and `dnf` install into their standard system paths. Term installs and runs with zero Node.js required (Node.js 22.3+ is only needed if you choose to run emitted TypeScript/Node output).
 
 Manage multiple versions side by side per project:
 
@@ -75,7 +75,7 @@ term upgrade            # upgrade to the newest verified release (or --check)
 term show versions      # list installed releases and active pins
 ```
 
-See [Install](https://term.surf/guides/basics/install) for full `apt`, `dnf`, and Windows steps.
+See [Install](https://fate.surf/guides/basics/install) for full `apt`, `dnf`, and Windows steps.
 
 ## Built for humans and coding agents
 
@@ -158,7 +158,7 @@ task area
       back multiply(width, height)
 ```
 
-`term build --emit <node|rust|swift|kotlin> <file.term>` prints each platform's own source (`node` emits TypeScript), and [Explore](https://term.surf/~explore) compiles a program to all four targets in the browser as you type. Every target halts on integer overflow rather than wrapping silently.
+`term build --emit <node|rust|swift|kotlin> <file.term>` prints each platform's own source (`node` emits TypeScript), and [Explore](https://fate.surf/~explore) compiles a program to all four targets in the browser as you type. Every target halts on integer overflow rather than wrapping silently.
 
 TypeScript emits a discriminated union and a branch on `form`:
 
@@ -358,7 +358,7 @@ hello/
 └── host/            compiled output (host/code/, host/deck/, gitignored)
 ```
 
-`deck.term` declares the package metadata, entry point, and dependencies (see [case/note](./case/note) for a full runnable todo app with tests and proofs, or [Project layout](https://term.surf/guides/basics/project) for workspaces, custom dialects, and manifest fields):
+`deck.term` declares the package metadata, entry point, and dependencies (see [case/note](./case/note) for a full runnable todo app with tests and proofs, or [Project layout](https://fate.surf/guides/basics/project) for workspaces, custom dialects, and manifest fields):
 
 ```term
 deck hello
@@ -369,7 +369,7 @@ deck hello
 A program starts at `task boot` inside `code/boot.term` (text literals sit inside `'...'` with `{name}` interpolation, and `mark async` lets `boot` run asynchronous work):
 
 ```term
-load @term/base/console
+load @fate/base/console
   find log
 
 task greet
@@ -434,7 +434,7 @@ Translating familiar concepts from TypeScript, Rust, or Python:
 | loop | `walk`, `walk case`, `walk size` | `walk items` / `take x` |
 | throw and try/catch | `mold`, `halt`, `fork` + `mark unsafe` + `halt take` | `halt absence` / `bind thing, 'id'` |
 | test assertions | `test`, `want` | `want is-equal(actual, expected)` |
-| import | `load`, `find` | `load @term/base/list` / `find length` |
+| import | `load`, `find` | `load @fate/base/list` / `find length` |
 | generics and traits | `suit`, `mask`, `wear`, `need` | `suit t, need scorer` |
 | async and spawn | `mark async`, `tick` | `tick write-log(line)` |
 | single-use ownership and visibility | `mark sole`, `mark hide`, `mark private` | `mark sole` |
@@ -442,7 +442,7 @@ Translating familiar concepts from TypeScript, Rust, or Python:
 | serialization | `lace` | `lace render-item` |
 | compile-time templates | `tree`, `fuse` | `fuse is-tag, green, 1` |
 
-Concise spelling (shown above) is the default everywhere in Term. Explicit **Base** spelling (`mark base` inside `role code`) writes every tree node verbosely (`flex sum, code 0`, `send back, read sum`). Both compile to identical output. See [Syntax](https://term.surf/guides/language/syntax).
+Concise spelling (shown above) is the default everywhere in Term. Explicit **Base** spelling (`mark base` inside `role code`) writes every tree node verbosely (`flex sum, code 0`, `send back, read sum`). Both compile to identical output. See [Syntax](https://fate.surf/guides/language/syntax).
 
 ## How the compiler works
 
@@ -451,7 +451,7 @@ Every `.term` file moves through five stages:
 ```
 .term source
     ↓
-@term/compiler: parse -> mill -> resolve -> check -> emit
+@fate/compiler: parse -> mill -> resolve -> check -> emit
     ├─→ TypeScript   Node, browsers, Cloudflare Workers
     ├─→ Rust         macOS, Linux, Windows, native CLIs
     ├─→ Swift        macOS AppKit, iOS UIKit
@@ -472,7 +472,7 @@ Every `.term` file moves through five stages:
 
 The compiler, CLI, package manager, language server, and standard library implementations live in `.term` down to the thin platform boundary (native host bindings, editor glue, foreign package manifests, external reference tests, and thin TypeScript interop faces), and every test suite under `test/` and the workspace decks (`deck.term`) runs as pure `.term` under `term test`.
 
-The compiler compiles itself to both TypeScript and a standalone native Rust CLI binary (`host/native/term`) that runs without Node underneath and starts in ~2 to 8 ms (versus ~130 ms on Node). In a bootstrapped checkout (with compiled workspace ports and the pinned stage0 compiler available under `~/.base/@term/code/stage0/`), verify the self-hosting fixpoint (that the compiler reproduces itself byte for byte) with:
+The compiler compiles itself to both TypeScript and a standalone native Rust CLI binary (`host/native/term`) that runs without Node underneath and starts in ~2 to 8 ms (versus ~130 ms on Node). In a bootstrapped checkout (with compiled workspace ports and the pinned stage0 compiler available under `~/.base/@fate/code/stage0/`), verify the self-hosting fixpoint (that the compiler reproduces itself byte for byte) with:
 
 ```sh
 pnpm term:boot            # fetch and verify the signed stage0 release in boot.term and run the full fixpoint chain
@@ -489,22 +489,22 @@ This repository is a monorepo of modular decks under `deck/`. Each workspace dec
 ```
 .
 ├── deck/
-│   ├── base/             @term/base             standard library (collections, text, numbers, IO, async, crypto, proofs)
-│   ├── compiler/         @term/compiler         parser, mill, type checker, proof kernel, IR optimizer, target emitters
-│   ├── command/          @term/command          command-line interface, build driver, dev server, test & prove runners
-│   ├── package/          @term/package          package manager, manifests, lockfiles, signed container-registry (OCI) bundles, registry client
-│   ├── language-server/  @term/language-server  LSP server and VS Code extension (diagnostics, hover, Proof View)
-│   ├── grammar/          @term/grammar          single-grammar multi-mode mills, text/binary format readers, ahead-of-time grammar compiler
-│   ├── data/             @term/data             tree data dialect, JSON & binary codecs, typed encode/decode (fill/melt)
-│   ├── math/             @term/math             symbolic math, linear algebra, and numeric libraries
-│   ├── proof/            @term/proof            proof libraries, tactics, and certified solver bridges
-│   ├── runtime/          @term/runtime          shared execution runtime helpers across backends
-│   ├── device/           @term/device           typed hardware, sensor, and OS device interfaces
-│   ├── native/           @term/native           native desktop & mobile webview shell (window, bridge, device APIs)
-│   ├── platform/         @term/platform         typed host API bindings (browser DOM, Node, Apple, Android, Rust)
-│   ├── test/             @term/test             testing, property checks, differential compiler fuzzing, constraint-solver (SMT) helpers
-│   ├── benchmark/        @term/benchmark        the `term benchmark compare` cross-backend benchmark runner
-│   └── audit/            @term/audit            dependency, code, and security advisory scanning
+│   ├── base/             @fate/base             standard library (collections, text, numbers, IO, async, crypto, proofs)
+│   ├── compiler/         @fate/compiler         parser, mill, type checker, proof kernel, IR optimizer, target emitters
+│   ├── command/          @fate/command          command-line interface, build driver, dev server, test & prove runners
+│   ├── package/          @fate/package          package manager, manifests, lockfiles, signed container-registry (OCI) bundles, registry client
+│   ├── language-server/  @fate/language-server  LSP server and VS Code extension (diagnostics, hover, Proof View)
+│   ├── grammar/          @fate/grammar          single-grammar multi-mode mills, text/binary format readers, ahead-of-time grammar compiler
+│   ├── data/             @fate/data             tree data dialect, JSON & binary codecs, typed encode/decode (fill/melt)
+│   ├── math/             @fate/math             symbolic math, linear algebra, and numeric libraries
+│   ├── proof/            @fate/proof            proof libraries, tactics, and certified solver bridges
+│   ├── runtime/          @fate/runtime          shared execution runtime helpers across backends
+│   ├── device/           @fate/device           typed hardware, sensor, and OS device interfaces
+│   ├── native/           @fate/native           native desktop & mobile webview shell (window, bridge, device APIs)
+│   ├── platform/         @fate/platform         typed host API bindings (browser DOM, Node, Apple, Android, Rust)
+│   ├── test/             @fate/test             testing, property checks, differential compiler fuzzing, constraint-solver (SMT) helpers
+│   ├── benchmark/        @fate/benchmark        the `term benchmark compare` cross-backend benchmark runner
+│   └── audit/            @fate/audit            dependency, code, and security advisory scanning
 ├── test/                 cross-cutting .term test suites (parser, check, compile, cli, native, server)
 ├── task/                 bootstrap, fixpoint, floor, native build, and release scripts
 ├── host/                 generated CLI bundles (line.js, workers) and native binary (host/native/term)
@@ -516,7 +516,7 @@ Framework and domain packages (web SSR/routing, UI components, 2D/3D graphics, s
 
 ## Editor support
 
-`@term/language-server` speaks the Language Server Protocol over stdio and runs the exact same compiler pipeline as `term build`, so diagnostics in the editor match build failures identically. Features include live diagnostics with lint rule codes, hover types, path and export completion, interactive type holes, go-to-definition, find references, rename, code actions, and a live `Term: Show Proof` panel in VS Code ([Term for VS Code](https://marketplace.visualstudio.com/items?itemName=cluesurf.term-code), `cluesurf.term-code`).
+`@fate/language-server` speaks the Language Server Protocol over stdio and runs the exact same compiler pipeline as `term build`, so diagnostics in the editor match build failures identically. Features include live diagnostics with lint rule codes, hover types, path and export completion, interactive type holes, go-to-definition, find references, rename, code actions, and a live `Term: Show Proof` panel in VS Code ([Term for VS Code](https://marketplace.visualstudio.com/items?itemName=cluesurf.term-code), `cluesurf.term-code`).
 
 Install from the [Visual Studio Code Marketplace](https://marketplace.visualstudio.com/items?itemName=cluesurf.term-code):
 
@@ -534,7 +534,7 @@ pnpm --dir deck/language-server make
 pnpm --dir deck/language-server bind
 ```
 
-See [Editor support](https://term.surf/guides/basics/editor).
+See [Editor support](https://fate.surf/guides/basics/editor).
 
 ## Current limits
 
@@ -552,7 +552,7 @@ See [Editor support](https://term.surf/guides/basics/editor).
 
 Working on Term itself requires [Node.js](https://nodejs.org/en/download) 22.18 or newer, [pnpm](https://pnpm.io/installation), and [Rust](https://rustup.rs/) (`rustup` and `cargo`) for the native CLI, plus whichever target toolchains you plan to test: [Swift](https://www.swift.org/install/) and [Xcode](https://developer.apple.com/xcode/) (macOS/iOS), [JDK](https://adoptium.net/), [Kotlin](https://kotlinlang.org/docs/command-line.html), and [Maven](https://maven.apache.org/install.html), the [Android SDK](https://developer.android.com/studio), and optionally [Lean 4](https://lean-lang.org/install/) for `--lean` suites.
 
-Building the compiler from source (`pnpm make:cli`) requires the pinned stage0 compiler at `~/.base/@term/code/stage0/<id>/compile.mjs` matching `task/stage0.json`. On a cold fresh clone without stage0 cached yet, place `term/host/compile.mjs` from the matching signed `@term/code` release tarball at that path (in an already-bootstrapped checkout with compiled workspace ports, `pnpm term:boot --install` or `pnpm stage0:pin` installs it directly).
+Building the compiler from source (`pnpm make:cli`) requires the pinned stage0 compiler at `~/.base/@fate/code/stage0/<id>/compile.mjs` matching `task/stage0.json`. On a cold fresh clone without stage0 cached yet, place `term/host/compile.mjs` from the matching signed `@fate/code` release tarball at that path (in an already-bootstrapped checkout with compiled workspace ports, `pnpm term:boot --install` or `pnpm stage0:pin` installs it directly).
 
 Development commands from the repository root:
 
@@ -572,21 +572,21 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for coding conventions and pull request r
 
 ## Guides
 
-Full documentation, runnable examples, and compiler architecture guides live at [term.surf/guides](https://term.surf/guides):
+Full documentation, runnable examples, and compiler architecture guides live at [fate.surf/guides](https://fate.surf/guides):
 
 | section | covers |
 | --- | --- |
-| [Basics](https://term.surf/guides/basics) | installation, first program, tour, project layout, editor setup |
-| [Language](https://term.surf/guides/language) | syntax, values, tasks, forms, matching, errors, modules, async, templates, dialects |
-| [Types](https://term.surf/guides/types) | annotations, generics, inference, masks, gradual types, dependent kernel |
-| [Proofs](https://term.surf/guides/proofs) | `term prove`, contracts, theorems, induction, indexed families, Lean 4 export |
-| [Tests](https://term.surf/guides/tests) | unit tests, laws, property checks, fuzzing, benchmarks |
-| [Library](https://term.surf/guides/library) | `@term/base` module by module |
-| [Applications](https://term.surf/guides/applications) | web apps, `@tool/*`, `@term/native`, Compose, UIKit, terminal, backends |
-| [Parsers](https://term.surf/guides/parsers) | `@term/grammar` text and binary format readers and compiled grammars |
-| [Packages](https://term.surf/guides/packages) | `deck.term`, `lock.term`, signed OCI bundles, publishing |
-| [Commands](https://term.surf/guides/commands) | one reference page per `term` command |
-| [Architecture](https://term.surf/guides/architecture) | compiler internals, kernel, IR passes, emitters, and runtime design |
+| [Basics](https://fate.surf/guides/basics) | installation, first program, tour, project layout, editor setup |
+| [Language](https://fate.surf/guides/language) | syntax, values, tasks, forms, matching, errors, modules, async, templates, dialects |
+| [Types](https://fate.surf/guides/types) | annotations, generics, inference, masks, gradual types, dependent kernel |
+| [Proofs](https://fate.surf/guides/proofs) | `term prove`, contracts, theorems, induction, indexed families, Lean 4 export |
+| [Tests](https://fate.surf/guides/tests) | unit tests, laws, property checks, fuzzing, benchmarks |
+| [Library](https://fate.surf/guides/library) | `@fate/base` module by module |
+| [Applications](https://fate.surf/guides/applications) | web apps, `@tool/*`, `@fate/native`, Compose, UIKit, terminal, backends |
+| [Parsers](https://fate.surf/guides/parsers) | `@fate/grammar` text and binary format readers and compiled grammars |
+| [Packages](https://fate.surf/guides/packages) | `deck.term`, `lock.term`, signed OCI bundles, publishing |
+| [Commands](https://fate.surf/guides/commands) | one reference page per `term` command |
+| [Architecture](https://fate.surf/guides/architecture) | compiler internals, kernel, IR passes, emitters, and runtime design |
 
 ## License
 

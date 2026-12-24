@@ -1,0 +1,445 @@
+# Declarative streaming `lace, mark bytes` binary serializers for `term/rack` v1.
+# Emits the fixed 128-byte `RACK` header, Internal/Root pointer nodes,
+# AoS fixed-stride Leaf nodes, Columnar SoA Leaf nodes (with ZigZag64
+# delta-encoded payload offsets), and Per-Leaf Split-Block Bloom Sections.
+mark stable
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+
+load @fate/base/bytes
+  find bytes
+  find length, name bytes-length
+
+load @fate/base/lace/bytes
+  find byte-sink
+  find finish-bytes
+  find make-byte-sink
+  find write-bytes
+  find write-u16-le
+  find write-u32-le
+  find write-u8
+
+load @fate/base/list
+  find list
+
+load @fate/base/format/common
+  find compute-xxh64
+  find make-word-64
+  find word-64
+  find word-64-subtract
+  find zigzag-encode-64
+
+load ./form
+  find rack-bloom-descriptor
+  find rack-header
+  find rack-header-flags
+  find rack-leaf-entry
+  find rack-pointer-entry
+
+# ---- Declarative Binary `lace` Emitters ----
+
+# Emit a portable `word-64` in little-endian wire order (low u32 then high u32).
+lace rack-word-64-le-bytes, mark bytes
+  take value, like word-64
+
+  u32-le value.low
+  u32-le value.high
+
+# Emit the first 120 bytes of the fixed 128-byte `.rack` header (`0..120`).
+lace rack-header-prefix-bytes, mark bytes
+  take header, like rack-header
+  take flags-word, like number
+
+  bytes 'RACK'
+  u16-le header.format-version
+  u16-le flags-word
+  u8 header.key-kind
+  u8 header.key-bytes
+  u8 header.directory-levels
+  u8 header.alignment-shift
+  u32-le header.generator-version
+  lace rack-word-64-le-bytes(header.world-seed)
+  lace rack-word-64-le-bytes(header.schema-hash)
+  lace rack-word-64-le-bytes(header.slot-count)
+  u32-le header.root-directory-compressed-length
+  u32-le header.root-directory-uncompressed-length
+  lace rack-word-64-le-bytes(header.compacted-through-sequence)
+  lace rack-word-64-le-bytes(header.file-byte-length)
+  lace rack-word-64-le-bytes(header.zstd-dictionary-identifier)
+  bytes header.domain-metadata
+  lace rack-word-64-le-bytes(header.lineage-root-xxh64)
+  lace rack-word-64-le-bytes(header.leaf-bloom-offset)
+  lace rack-word-64-le-bytes(header.leaf-bloom-length)
+  lace rack-word-64-le-bytes(header.root-directory-xxh64)
+
+# Emit the complete 128-byte `.rack` header (120-byte prefix + 8-byte `header-xxh64`).
+lace rack-header-bytes, mark bytes
+  take prefix-120, like bytes
+  take header-checksum, like word-64
+
+  bytes prefix-120
+  lace rack-word-64-le-bytes(header-checksum)
+
+# Emit one spatial `domain-metadata` 16-byte block (bytes `72..88`, trailing u32 reserved zero).
+lace rack-spatial-domain-metadata-bytes, mark bytes
+  take micrometers-per-unit, like number
+  take region-axis-bits, like number
+  take local-axis-bits, like number
+  take coordinate-reference-system-epsg, like number
+
+  u32-le micrometers-per-unit
+  u16-le region-axis-bits
+  u16-le local-axis-bits
+  u32-le coordinate-reference-system-epsg
+  u32-le 0
+
+# Emit one Internal / Root B+tree pointer entry (`K + 32` bytes; Section 5.1).
+lace rack-pointer-entry-bytes, mark bytes
+  take entry, like rack-pointer-entry
+  take child-flags-word, like number
+
+  bytes entry.minimum-key
+  lace rack-word-64-le-bytes(entry.child-offset)
+  u32-le entry.child-compressed-length
+  u32-le entry.child-uncompressed-length
+  u32-le entry.child-entry-count
+  u32-le child-flags-word
+  lace rack-word-64-le-bytes(entry.child-xxh64)
+
+# Emit one AoS fixed-stride Leaf slot entry (`K + 40` bytes; Section 5.2).
+lace rack-aos-leaf-entry-bytes, mark bytes
+  take entry, like rack-leaf-entry
+  take slot-flags-word, like number
+
+  bytes entry.key
+  lace rack-word-64-le-bytes(entry.secondary-key)
+  u8 entry.level
+  u8 entry.payload-kind
+  u16-le slot-flags-word
+  u32-le entry.error-or-metadata
+  lace rack-word-64-le-bytes(entry.payload-offset)
+  lace rack-word-64-le-bytes(entry.payload-length)
+  lace rack-word-64-le-bytes(entry.payload-xxh64)
+
+# Emit the 8-byte Columnar SoA Leaf Directory header (Section 5.3).
+lace rack-soa-leaf-header-bytes, mark bytes
+  take entry-count, like number
+  take present-columns-mask, like number
+
+  u32-le entry-count
+  u32-le present-columns-mask
+
+# Emit the 8-byte Per-Leaf Bloom Section header (Section 5.4).
+lace rack-bloom-section-header-bytes, mark bytes
+  take entry-count, like number
+
+  u32-le entry-count
+  u32-le 0
+
+# Emit one Per-Leaf Bloom descriptor (`K + 12` bytes; Section 5.4).
+lace rack-bloom-descriptor-bytes, mark bytes
+  take minimum-key, like bytes
+  take filter-relative-offset, like number
+  take bloom-byte-length, like number
+  take hash-count, like number
+
+  bytes minimum-key
+  u32-le filter-relative-offset
+  u32-le bloom-byte-length
+  u8 hash-count
+  u8 0
+  u8 0
+  u8 0
+
+# Emit the 8-byte trailing Bloom Section XXH64 checksum (Section 5.4).
+lace rack-bloom-section-footer-bytes, mark bytes
+  take section-checksum, like word-64
+
+  lace rack-word-64-le-bytes(section-checksum)
+
+# Emit a `zstd-raw` payload (`u64` LE uncompressed length followed by compressed frame bytes).
+lace rack-zstd-raw-payload-bytes, mark bytes
+  take uncompressed-length, like word-64
+  take compressed-frame, like bytes
+
+  lace rack-word-64-le-bytes(uncompressed-length)
+  bytes compressed-frame
+
+# ---- Flag Bit Packers ----
+
+# Pack `rack-header-flags` into the 16-bit header flags word (bits 6..15 guaranteed zero).
+task pack-rack-header-flags
+  take flags, like rack-header-flags
+  like number
+
+  flex raw, 0
+
+  case flags.canonical
+    save raw, bitwise-or(raw, 1)
+
+  case flags.root-directory-zstd
+    save raw, bitwise-or(raw, 2)
+
+  case flags.has-secondary-key
+    save raw, bitwise-or(raw, 4)
+
+  case flags.has-slot-checksums
+    save raw, bitwise-or(raw, 8)
+
+  case flags.leaf-columnar-soa
+    save raw, bitwise-or(raw, 16)
+
+  case flags.has-leaf-blooms
+    save raw, bitwise-or(raw, 32)
+
+  back raw
+
+# Pack slot entry flags into the 16-bit slot flags word (bits 11..15 guaranteed zero).
+task pack-rack-slot-flags
+  take tombstone, like boolean
+  take has-checksum, like boolean
+  take is-key-run, like boolean
+  take user-flags, like number
+  like number
+
+  flex raw, 0
+
+  case tombstone
+    save raw, bitwise-or(raw, 1)
+
+  case has-checksum
+    save raw, bitwise-or(raw, 2)
+
+  case is-key-run
+    save raw, bitwise-or(raw, 4)
+
+  firm masked-user, bitwise-and(user-flags, 255)
+  save raw, bitwise-or(raw, shift-left(masked-user, 3))
+
+  back raw
+
+# Pack Columnar SoA present-columns mask (bits 3..31 guaranteed zero).
+task pack-rack-soa-columns-mask
+  take has-secondary-key, like boolean
+  take has-slot-checksums, like boolean
+  take zigzag-delta-offsets, like boolean
+  like number
+
+  flex mask, 0
+
+  case has-secondary-key
+    save mask, bitwise-or(mask, 1)
+
+  case has-slot-checksums
+    save mask, bitwise-or(mask, 2)
+
+  case zigzag-delta-offsets
+    save mask, bitwise-or(mask, 4)
+
+  back mask
+
+# ---- Streaming Node & Header Serializers ----
+
+# Serialize a 128-byte `.rack` header and automatically compute `header-xxh64` over bytes `0..120`.
+task serialize-rack-header
+  take header, like rack-header
+  like bytes
+
+  firm flags-word, pack-rack-header-flags(header.flags)
+  firm prefix-120, lace rack-header-prefix-bytes(header, flags-word)
+  firm checksum, compute-xxh64(prefix-120)
+
+  back lace rack-header-bytes(prefix-120, checksum)
+
+# Serialize an Internal or Root B+tree pointer node using declarative `lace`.
+task serialize-rack-internal-node
+  take pointers, like list, like rack-pointer-entry
+  like bytes
+
+  firm sink, make-byte-sink()
+
+  walk pointers
+    take pointer-entry
+
+    flex child-flags-word, 0
+
+    case pointer-entry.child-zstd
+      save child-flags-word, 1
+
+    write-bytes(sink, lace rack-pointer-entry-bytes(pointer-entry, child-flags-word))
+
+  back finish-bytes(sink)
+
+# Serialize an AoS fixed-stride Leaf Directory node using declarative `lace`.
+task serialize-rack-aos-leaf-node
+  take entries, like list, like rack-leaf-entry
+  like bytes
+
+  firm sink, make-byte-sink()
+
+  walk entries
+    take slot-entry
+
+    firm slot-flags-word
+      pack-rack-slot-flags
+        bind tombstone, slot-entry.tombstone
+        bind has-checksum, slot-entry.has-checksum
+        bind is-key-run, slot-entry.is-key-run
+        bind user-flags, slot-entry.user-flags
+
+    write-bytes(sink, lace rack-aos-leaf-entry-bytes(slot-entry, slot-flags-word))
+
+  back finish-bytes(sink)
+
+# Serialize a Columnar SoA Leaf Directory node (Section 5.3), applying normative
+# ZigZag64 signed delta encoding on non-tombstone payload offsets when enabled.
+task serialize-rack-soa-leaf-node
+  take entries, like list, like rack-leaf-entry
+  take has-secondary-key, like boolean
+  take has-slot-checksums, like boolean
+  take zigzag-delta-offsets, like boolean
+  like bytes
+
+  firm sink, make-byte-sink()
+  firm mask, pack-rack-soa-columns-mask(has-secondary-key, has-slot-checksums, zigzag-delta-offsets)
+
+  write-bytes(sink, lace rack-soa-leaf-header-bytes(entries.length, mask))
+
+  # 1. keys: entry-count * K bytes (big-endian)
+  walk entries
+    take slot-entry
+    write-bytes(sink, slot-entry.key)
+
+  # 2. levels: entry-count * u8
+  walk entries
+    take slot-entry
+    write-u8(sink, slot-entry.level)
+
+  # 3. payload-kinds: entry-count * u8
+  walk entries
+    take slot-entry
+    write-u8(sink, slot-entry.payload-kind)
+
+  # 4. flags: entry-count * u16 LE
+  walk entries
+    take slot-entry
+
+    firm slot-flags-word
+      pack-rack-slot-flags
+        bind tombstone, slot-entry.tombstone
+        bind has-checksum, slot-entry.has-checksum
+        bind is-key-run, slot-entry.is-key-run
+        bind user-flags, slot-entry.user-flags
+
+    write-u16-le(sink, slot-flags-word)
+
+  # 5. error-or-metadata: entry-count * u32 LE
+  walk entries
+    take slot-entry
+    write-u32-le(sink, slot-entry.error-or-metadata)
+
+  # 6. payload-offsets: entry-count * u64 LE (absolute or ZigZag64 signed delta)
+  flex seen-non-tombstone, false
+  flex previous-offset, make-word-64(0, 0)
+
+  walk entries
+    take slot-entry
+
+    fork
+      case not(zigzag-delta-offsets)
+        write-bytes(sink, lace rack-word-64-le-bytes(slot-entry.payload-offset))
+      case slot-entry.tombstone
+        # Tombstones MUST store wire value 0 when zigzag-delta-offsets == 1.
+        write-bytes(sink, lace rack-word-64-le-bytes(make-word-64(0, 0)))
+      case not(seen-non-tombstone)
+        # First non-tombstone stores raw absolute u64 offset.
+        write-bytes(sink, lace rack-word-64-le-bytes(slot-entry.payload-offset))
+        save previous-offset, slot-entry.payload-offset
+        save seen-non-tombstone, true
+      miss
+        firm signed-delta, word-64-subtract(slot-entry.payload-offset, previous-offset)
+        firm encoded-delta, zigzag-encode-64(signed-delta)
+        write-bytes(sink, lace rack-word-64-le-bytes(encoded-delta))
+        save previous-offset, slot-entry.payload-offset
+
+  # 7. payload-lengths: entry-count * u64 LE
+  walk entries
+    take slot-entry
+    write-bytes(sink, lace rack-word-64-le-bytes(slot-entry.payload-length))
+
+  # 8. Optional secondary-keys: entry-count * u64 LE
+  case has-secondary-key
+    walk entries
+      take slot-entry
+      write-bytes(sink, lace rack-word-64-le-bytes(slot-entry.secondary-key))
+
+  # 9. Optional payload-xxh64s: entry-count * u64 LE
+  case has-slot-checksums
+    walk entries
+      take slot-entry
+      write-bytes(sink, lace rack-word-64-le-bytes(slot-entry.payload-xxh64))
+
+  back finish-bytes(sink)
+
+# Serialize the Per-Leaf Split-Block Bloom Filter Section (Section 5.4) with
+# computed relative filter offsets and trailing `section-xxh64`.
+task serialize-rack-bloom-section
+  take descriptors, like list, like rack-bloom-descriptor
+  take key-bytes, like number
+  like bytes
+
+  firm entry-count, descriptors.length
+  firm descriptor-stride, add(key-bytes, 12)
+  firm header-and-table-bytes, add(8, multiply(entry-count, descriptor-stride))
+
+  firm prefix-sink, make-byte-sink()
+  write-bytes(prefix-sink, lace rack-bloom-section-header-bytes(entry-count))
+
+  flex body-cursor, header-and-table-bytes
+
+  walk descriptors
+    take item
+
+    fork
+      case item.disabled
+        write-bytes(prefix-sink, lace rack-bloom-descriptor-bytes(item.minimum-key, 0, 0, 0))
+      miss
+        firm filter-length, bytes-length(item.filter-bytes)
+        write-bytes(prefix-sink, lace rack-bloom-descriptor-bytes(item.minimum-key, body-cursor, filter-length, item.hash-count))
+        save body-cursor, add(body-cursor, filter-length)
+
+  walk descriptors
+    take item
+
+    case not(item.disabled)
+      write-bytes(prefix-sink, item.filter-bytes)
+
+  firm section-prefix, finish-bytes(prefix-sink)
+  firm section-checksum, compute-xxh64(section-prefix)
+
+  firm full-sink, make-byte-sink()
+  write-bytes(full-sink, section-prefix)
+  write-bytes(full-sink, lace rack-bloom-section-footer-bytes(section-checksum))
+
+  back finish-bytes(full-sink)
+
+task serialize-rack-zstd-raw-payload
+  take uncompressed-length, like word-64
+  take compressed-payload, like bytes
+  like bytes
+
+  firm encoded, lace rack-zstd-raw-payload-bytes(uncompressed-length, compressed-payload)
+  back encoded
+
+task serialize-rack-spatial-domain-metadata
+  take epoch-seconds, like number
+  take tile-extent-code, like number
+  take maximum-level, like number
+  take coordinate-reference-system, like number
+  like bytes
+
+  firm encoded, lace rack-spatial-domain-metadata-bytes(epoch-seconds, tile-extent-code, maximum-level, coordinate-reference-system)
+  back encoded

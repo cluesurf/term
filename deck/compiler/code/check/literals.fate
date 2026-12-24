@@ -1,0 +1,1370 @@
+# A number literal is one the backends can hold.
+#
+# `back 9007199254740993` built, and TypeScript emitted it as written, which
+# JavaScript reads as 9007199254740992
+# (guides: language/values, 2026-10-03). `number` is a 64-bit integer on Rust, Swift
+# and Kotlin and a safe integer
+# (below 2^53) on TypeScript, so:
+#
+#   past the 64-bit range      refused: no backend holds it
+# past 2^53, inside 64 bits a warning naming the value TypeScript reads instead. The
+# 64-bit integer module
+# writes such literals on purpose, for the native backends
+#
+# Only the file being compiled is read, and a `float` literal is not a `number`.
+#
+# Ported from check/literals.ts (self-hosting, 2026-10-05). It walked the file's
+# statements by reflection; here it
+# reads compile/node-walk's expressions. A literal's exact value is a `big-integer`
+# read from its digits, and the value
+# TypeScript reads instead is those digits parsed as a float, which rounds as
+# `Number` of a bigint does.
+load @fate/base/list
+  find list
+  find get
+  find contains
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find starts-with
+  find substring
+
+load @fate/base/integer/big
+  find big-integer
+  find make-big-integer
+  find big-from-number
+  find big-compare
+
+load @fate/base/text/number
+  find host-parse-float
+
+load @fate/compiler/parser/diagnostic
+  find diagnostic
+  find diagnose
+  find diagnostic-input
+  find span
+
+load @fate/compiler/compile/node
+  find binary-op
+  find unary-op
+  find expression
+  find expression-span
+  find expression-type
+  find statement
+  find statement-span
+  find type
+
+load @fate/compiler/compile/node/walk
+  find expressions-in
+  find statements-in
+
+load ./checker-switches
+  find width-limit
+  find width-limits
+  find width-limit-of
+  find runtime-width-limit-of
+  find is-javascript-target
+
+load @fate/compiler/parser/span-files
+  find is-in-file
+
+form literal-findings
+  link errors, like list, like diagnostic
+  link warnings, like list, like diagnostic
+
+# `mark shared` collector so helper writes share one list across all backends (D1)
+form width-diagnostic-sink, mark shared
+  link items, like list, like diagnostic
+
+# the width-typed parameters of one task: every parameter's name, and its width or
+# `<>`
+form width-task
+  link name, like text
+  link params, like list, like text
+  link widths, like list, like text
+
+task width-hint-for
+  mark private
+  take width, like text
+
+  like text
+
+  case or(is-equal(width, 'u128'), is-equal(width, 'i128'))
+    back 'use `@fate/base/integer/big` (`make-big-integer(\'...\')`) or `@fate/base/integer/128` for 128-bit values'
+  back 'use `@fate/base/integer/big` (`make-big-integer(\'...\')`) for values outside runtime `number` bounds'
+
+task index-of-text
+  mark private
+  take values, like list, like text
+  take value, like text
+
+  like number
+
+  walk values
+    take one
+    take index
+    case is-equal(one, value)
+      back index
+  back -1
+
+task mismatch
+  mark private
+  take file, like text
+  take at, like span
+  take message, like text
+  take hint, like text
+
+  like diagnostic
+
+  flex given-hint, make none
+
+  case is-present(hint)
+    save given-hint, make some, hint
+  firm input
+    make diagnostic-input
+      bind file, file
+      bind span, at
+      bind message, make some, message
+      bind hint, given-hint
+  firm name, make type-mismatch
+  back diagnose(name, input)
+
+# A literal argument to a width-typed parameter is inside the width. `like u8` is a
+# `number`, so a `u8` parameter
+# took `300` with no message (guides: types/annotations, 2026-10-03). A computed
+# value is not checked: that needs a
+# range type, which the language does not have yet
+task check-widths
+  mark private
+  take program, like list, like statement
+  take file, like text
+  take env, like text
+
+  like list, like diagnostic
+
+  # every task with a width-typed parameter, the last of a name winning, as a map
+  # keyed by name kept it
+  flex tasks, make list
+  # and every width-typed field, `<form>/<field>` to its width, a case's under the
+  # case's name, which is the name its
+  # construction carries. `bind os, code 300` into a `u8` field was taken with no
+  # message, as an argument once was
+  # (NOT `fields`: a `record-type` arm binds its own `fields`, which would hide it)
+  flex field-table
+    like hash
+      like text
+      like text
+    make hash
+  flex any-field, false
+
+  walk program
+    take one
+    sift one
+      case record-type
+        walk fields
+          take field
+          case note-field-width(field-table, '{name}/{field.name}', field.width)
+            save any-field, true
+        walk variants
+          take variant
+          walk variant.fields
+            take field
+            case note-field-width(field-table, '{variant.name}/{field.name}', field.width)
+              save any-field, true
+      case function
+        flex names, make list
+        flex widths, make list
+        flex any, false
+        walk params
+          take param
+          names.push(param.name)
+          widths.push(param.width)
+          case is-present(param.width)
+            save any, true
+        case any
+          firm entry
+            make width-task
+              bind name, name
+              bind params, names
+              bind widths, widths
+          tasks.push(entry)
+      miss turn next
+  firm sink
+    make width-diagnostic-sink
+      bind items, make list
+
+  # Check scalar, list, map, return, assign, closure, and fall
+  # default literals across every top-level statement in `file`.
+  walk program
+    take one
+    sift one
+      case let
+        case not(is-in-file(span, file))
+          turn next
+        check-typed-value(type, name, init, file, env, sink)
+      case function
+        case not(is-in-file(span, file))
+          turn next
+        walk params
+          take param
+          sift param.fallback
+            case some
+              take fallback
+              fork
+                case is-present(param.width)
+                  check-in-width(param.width, param.name, fallback, file, env, sink)
+                miss
+                  check-typed-value(param.type, param.name, fallback, file, env, sink)
+            case none
+              firm no-fallback, 0
+        check-body-widths(body, result, file, env, sink)
+      miss turn next
+  walk program
+    take one
+    sift one
+      case function
+        case not(is-in-file(span, file))
+          turn next
+        walk expressions-in(body)
+          take expression
+          sift expression
+            case call
+              sift callee
+                case variable
+                  take name, name called
+                  # a `need false` list, copied where it is read: handed to a call
+                  # it was written into the call
+                  flex arg-names, make list
+                  walk names
+                    take arg-name
+                    arg-names.push(arg-name)
+                  check-call(tasks, called, args, arg-names, file, env, sink)
+                miss
+                  check-callee-type-args(callee, args, file, env, sink)
+            case record
+              case any-field
+                walk fields
+                  take field
+                  check-field field-table
+                    '{name}/{field.name}'
+                    field.name
+                    field.value
+                    file
+                    env
+                    sink
+            case closure
+              check-body-widths(body, result, file, env, sink)
+            miss turn next
+      miss turn next
+  back sink.items
+
+# one key of the field table, answering whether the width is one. Two definitions
+# that give one key different widths
+# leave it the empty text, which checks nothing, the rule check/contracts.tree keeps
+task note-field-width
+  mark private
+  take table
+    like hash
+      like text
+      like text
+  take key, like text
+  take width, like text
+
+  like boolean
+
+  flex known, false
+
+  walk width-limits()
+    take limit
+    case is-equal(limit.width, width)
+      save known, true
+  case known
+    fork
+      case table.has(key)
+        case is-unequal(table.get(key), width)
+          save table.{key}, ''
+      miss
+        save table.{key}, width
+  back known
+
+# a literal put in a width-typed field is inside the width
+task check-field
+  mark private
+  take table
+    like hash
+      like text
+      like text
+  take key, like text
+  take field-name, like text
+  take given, like expression
+  take file, like text
+  take env, like text
+  take sink, like width-diagnostic-sink
+
+  like void
+
+  flex width, ''
+
+  case table.has(key)
+    save width, table.get(key)
+  case is-present(width)
+    check-in-width(width, field-name, given, file, env, sink)
+
+# a literal is inside both the mathematical width AND the honest runtime-backed
+# range of `width` on `env`, so checked programs never silently truncate `u64`,
+# `u128`, or `i128` at runtime
+task check-in-width
+  mark private
+  take width, like text
+  take name, like text
+  take given, like expression
+  take file, like text
+  take env, like text
+  take sink, like width-diagnostic-sink
+
+  like void
+
+  sift given
+    case integer
+      firm exact, exact-of(value, digits)
+      check-exact-in-width(width, name, exact, span, file, env, sink)
+    case unary
+      sift op
+        case negate
+          sift operand
+            case integer
+              firm exact, negate-big-integer(exact-of(value, digits))
+              check-exact-in-width(width, name, exact, span, file, env, sink)
+            miss firm nothing, 0
+        miss firm nothing, 0
+    miss firm nothing, 0
+
+task check-exact-in-width
+  mark private
+  take width, like text
+  take name, like text
+  take exact, like big-integer
+  take at, like span
+  take file, like text
+  take env, like text
+  take sink, like width-diagnostic-sink
+
+  like void
+
+  sift width-limit-of(width)
+    case some
+      take math-limit
+      firm math-low, make-big-integer(math-limit.low)
+      firm math-high, make-big-integer(math-limit.high)
+      case
+        or
+          is-below(big-compare(exact, math-low), 0)
+          is-above(big-compare(exact, math-high), 0)
+
+        firm shown, exact.text()
+        sink.items.push
+          mismatch(file, at, '{shown} is outside `{width}` ({math-limit.low} to {math-limit.high}), the width of "{name}"', '')
+        back
+      sift runtime-width-limit-of(width, env)
+        case some
+          take runtime-limit
+          firm runtime-low, make-big-integer(runtime-limit.low)
+          firm runtime-high, make-big-integer(runtime-limit.high)
+          case
+            or
+              is-below(big-compare(exact, runtime-low), 0)
+              is-above(big-compare(exact, runtime-high), 0)
+
+            firm shown, exact.text()
+            firm cap-hint, width-hint-for(width)
+            sink.items.push
+              mismatch file
+                at
+                '{shown} exceeds the runtime-representable `{width}` range ({runtime-limit.low} to {runtime-limit.high}) of "{name}"'
+                cap-hint
+        case none
+          firm no-runtime-limit, 0
+    case none
+      firm no-math-limit, 0
+
+task negate-big-integer
+  mark private
+  take value, like big-integer
+
+  like big-integer
+
+  firm shown, value.text()
+  case is-equal(shown, '0')
+    back value
+  case starts-with(shown, '-')
+    back make-big-integer(substring(shown, 1, shown.length))
+  back make-big-integer('-{shown}')
+
+task scalar-width
+  mark private
+  take given, like maybe, like type
+
+  like text
+
+  sift given
+    case some
+      take known
+      sift known
+        case number
+          back width
+        miss back ''
+    case none
+      back ''
+
+task map-key-width
+  mark private
+  take given, like maybe, like type
+
+  like text
+
+  sift given
+    case some
+      take known
+      sift known
+        case map
+          sift key
+            case number
+              back width
+            miss back ''
+        miss back ''
+    case none
+      back ''
+
+task map-value-width
+  mark private
+  take given, like maybe, like type
+
+  like text
+
+  sift given
+    case some
+      take known
+      sift known
+        case map
+          sift value
+            case number
+              back width
+            miss back ''
+        miss back ''
+    case none
+      back ''
+
+task check-typed-value
+  mark private
+  take given-type, like maybe, like type
+  take name, like text
+  take given, like expression
+  take file, like text
+  take env, like text
+  take sink, like width-diagnostic-sink
+
+  like void
+
+  firm direct-width, scalar-width(given-type)
+  case is-present(direct-width)
+    check-in-width(direct-width, name, given, file, env, sink)
+    back
+  firm element-width, list-width(given-type)
+  case is-present(element-width)
+    check-list-items(element-width, name, given, file, env, sink)
+    back
+  firm key-width, map-key-width(given-type)
+  firm value-width, map-value-width(given-type)
+  case or(is-present(key-width), is-present(value-width))
+    sift given
+      case map
+        walk entries
+          take entry
+          case is-present(key-width)
+            check-in-width(key-width, name, entry.key, file, env, sink)
+          case is-present(value-width)
+            check-in-width(value-width, name, entry.value, file, env, sink)
+      miss firm nothing, 0
+
+task check-body-widths
+  mark private
+  take body, like list, like statement
+  take result-type, like maybe, like type
+  take file, like text
+  take env, like text
+  take sink, like width-diagnostic-sink
+
+  like void
+
+  walk statements-in(body)
+    take inner
+    sift inner
+      case let
+        check-typed-value(type, name, init, file, env, sink)
+      case assign
+        check-typed-value(expression-type(target), 'the assigned target', value, file, env, sink)
+      case return
+        sift value
+          case some
+            take returned
+            check-typed-value(result-type, 'the result', returned, file, env, sink)
+          case none
+            firm nothing, 0
+      miss turn next
+
+task check-callee-type-args
+  mark private
+  take callee, like expression
+  take args, like list, like expression
+  take file, like text
+  take env, like text
+  take sink, like width-diagnostic-sink
+
+  like void
+
+  sift expression-type(callee)
+    case some
+      take callee-type
+      sift callee-type
+        case function
+          walk args
+            take arg
+            take index
+            case is-below(index, params.length)
+              firm param-type, get(params, index)
+              flex param-label, 'argument'
+              case is-below(index, param-names.length)
+                firm named-param, get(param-names, index)
+                case is-present(named-param)
+                  save param-label, named-param
+              firm wrapped-param, make some, param-type
+              check-typed-value(wrapped-param, param-label, arg, file, env, sink)
+        miss firm nothing, 0
+    case none
+      firm nothing, 0
+
+# the width of a list type's element when it is a number of a width (`like list,
+# like u8`), else the empty text
+task list-width
+  mark private
+  take given, like maybe, like type
+
+  like text
+
+  sift given
+    case some
+      take known
+      sift known
+        case array
+          sift element
+            case number
+              back width
+            miss back ''
+        miss back ''
+    case none
+      back ''
+
+# each literal item of a list literal built as a list of a width is inside the width
+task check-list-items
+  mark private
+  take width, like text
+  take name, like text
+  take given, like expression
+  take file, like text
+  take env, like text
+  take sink, like width-diagnostic-sink
+
+  like void
+
+  case is-absent(width)
+    back
+  sift given
+    case array
+      walk items
+        take item
+        check-in-width(width, name, item, file, env, sink)
+    miss firm nothing, 0
+
+task check-call
+  mark private
+  take tasks, like list, like width-task
+  take called, like text
+  take args, like list, like expression
+  take labels, like list, like text
+  take file, like text
+  take env, like text
+  take sink, like width-diagnostic-sink
+
+  like void
+
+  flex found, -1
+
+  walk tasks
+    take one
+    take index
+    case is-equal(one.name, called)
+      save found, index
+  case is-below(found, 0)
+    back
+  firm target, get(tasks, found)
+  flex position, 0
+
+  walk args
+    take arg
+    take i
+    flex label, ''
+    case is-below(i, labels.length)
+      save label, get(labels, i)
+    flex index, position
+    fork
+      case is-present(label)
+        save index, index-of-text(target.params, label)
+      miss
+        save position, add(position, 1)
+    case or(is-below(index, 0), is-minimum(index, target.widths.length))
+      turn next
+    flex width, get(target.widths, index)
+    case is-absent(width)
+      turn next
+    firm param-name, get(target.params, index)
+    check-in-width(width, param-name, arg, file, env, sink)
+
+# a literal's exact value: its digits when it has them (past 2^53 too), else its
+# number
+task exact-of
+  mark private
+  take value, like number
+  take digits, like text
+
+  like big-integer
+
+  case is-present(digits)
+    back make-big-integer(digits)
+  back big-from-number(value)
+
+# `env` is the build's: on a JavaScript one (node, browser, a worker; or none given)
+# a literal past 2^53 is not the
+# number written, so it is refused there, where natively it is held exactly and only
+# warned of. A test of rationals
+# past i64 met it on 2026-10-05: `4611686018427387903` ran as `...904` on
+# TypeScript, with the warning nobody reads
+task check-literals
+  take program, like list, like statement
+  take file, like text
+  take env, like text, fall ''
+
+  like literal-findings
+
+  firm javascript, is-javascript-target(env)
+  flex errors, make list
+  flex warnings, make list
+  firm past-safe, make-big-integer('9007199254740991')
+  firm below-safe, make-big-integer('-9007199254740991')
+  firm past-64, make-big-integer('9223372036854775807')
+  firm below-64, make-big-integer('-9223372036854775808')
+  firm hint, 'use `@fate/base/integer/big` for an integer this large'
+  flex in-file, make list
+
+  walk program
+    take one
+    case is-in-file(statement-span(one), file)
+      in-file.push(one)
+  walk expressions-in(in-file)
+    take expression
+    sift expression
+      case integer
+        # a number the parser already could not hold exactly: no digits, and not a
+        # safe integer
+        case
+          and
+            is-absent(digits)
+            or(is-above(value, 9007199254740991), is-below(value, -9007199254740991))
+
+          errors.push
+            mismatch(file, span, 'this number literal is past every backend\'s range for `number`', hint)
+          turn next
+        firm exact, exact-of(value, digits)
+        firm shown, exact.text()
+        case
+          or
+            is-above(big-compare(exact, past-64), 0)
+            is-below(big-compare(exact, below-64), 0)
+
+          errors.push
+            mismatch(file, span, '{shown} is past the 64-bit range every native backend holds a `number` in', hint)
+          turn next
+        case
+          or
+            is-above(big-compare(exact, past-safe), 0)
+            is-below(big-compare(exact, below-safe), 0)
+
+          firm read-as, host-parse-float(shown)
+          flex found
+            mismatch file
+              span
+              '{shown} is past 2^53, so TypeScript reads it as {read-as}. Rust, Swift and Kotlin hold it exactly'
+              'use `@fate/base/integer/big` (`make-big-integer(\'...\')`) for a whole number this large where it must be exact everywhere'
+          fork
+            case javascript
+              errors.push(found)
+            miss
+              # a warning is a warning: carried with its severity, never failing
+              # the build
+              save found.severity, make warning
+              warnings.push(found)
+      miss turn next
+  walk check-widths(program, file, env)
+    take one
+    errors.push(one)
+  back
+    make literal-findings
+      bind errors, errors
+      bind warnings, warnings
+
+# ---- canonical numeric modes (`mark arithmetic` and `mark deterministic`) ----
+# Explicit mode options allowing callers or tests to enforce exact arithmetic or
+# deterministic mode on named tasks in addition to inline `mark arithmetic` /
+# `mark deterministic` / `need arithmetic` / `need deterministic` annotations.
+form numeric-mode-options
+  link arithmetic-tasks, like list, like text
+  link deterministic-tasks, like list, like text
+  link target, like text
+
+task default-numeric-mode-options
+  take target, like text, fall ''
+
+  like numeric-mode-options
+
+  back
+    make numeric-mode-options
+      bind arithmetic-tasks, make list
+      bind deterministic-tasks, make list
+      bind target, target
+
+task task-is-arithmetic
+  take function-node, like statement
+  take explicit-tasks, like list, like text
+
+  like boolean
+
+  sift function-node
+    case function
+      take name
+      take declared-capabilities
+      take twin-sort
+      case contains(explicit-tasks, name)
+        back true
+      case contains(declared-capabilities, 'arithmetic')
+        back true
+      back
+        or(is-equal(twin-sort, 'arithmetic'), is-equal(twin-sort, 'exact-arithmetic'))
+    miss back false
+
+task task-is-deterministic
+  take function-node, like statement
+  take explicit-tasks, like list, like text
+
+  like boolean
+
+  sift function-node
+    case function
+      take name
+      take declared-capabilities
+      take twin-sort
+      case contains(explicit-tasks, name)
+        back true
+      case contains(declared-capabilities, 'deterministic')
+        back true
+      back is-equal(twin-sort, 'deterministic')
+    miss back false
+
+task is-nondeterministic-clock-name
+  take name, like text
+
+  like boolean
+
+  case
+    or
+      is-equal(name, 'now')
+      is-equal(name, 'current-time')
+      is-equal(name, 'clock-now')
+      is-equal(name, 'system-time')
+
+    back true
+  case
+    or
+      is-equal(name, 'monotonic-now')
+      is-equal(name, 'epoch-ms')
+      is-equal(name, 'epoch-nanos')
+      is-equal(name, 'unix-time')
+
+    back true
+  back
+    or
+      is-equal(name, 'instant-now')
+      is-equal(name, 'date-now')
+      is-equal(name, 'performance-now')
+      is-equal(name, 'inferring-clock-ms')
+
+task is-nondeterministic-random-name
+  take name, like text
+
+  like boolean
+
+  case
+    or
+      is-equal(name, 'random')
+      is-equal(name, 'random-number')
+      is-equal(name, 'random-float')
+      is-equal(name, 'random-bytes')
+
+    back true
+  case
+    or
+      is-equal(name, 'random-uuid')
+      is-equal(name, 'uuid-v4')
+      is-equal(name, 'make-uuid')
+      is-equal(name, 'crypto-random')
+
+    back true
+  back
+    or
+      is-equal(name, 'math-random')
+      or(is-equal(name, 'shuffle'), is-equal(name, 'sample'))
+
+task is-noncanonical-float-call
+  take name, like text
+
+  like boolean
+
+  case
+    or
+      is-equal(name, 'sin')
+      is-equal(name, 'cos')
+      is-equal(name, 'tan')
+      is-equal(name, 'sqrt')
+
+    back true
+  case
+    or
+      is-equal(name, 'pow')
+      is-equal(name, 'exp')
+      is-equal(name, 'log')
+      is-equal(name, 'atan2')
+
+    back true
+  back
+    or
+      is-equal(name, 'parse-float')
+      or(is-equal(name, 'host-parse-float'), is-equal(name, 'to-float'))
+
+task is-wrapping-arithmetic-call
+  take name, like text
+
+  like boolean
+
+  case
+    or
+      is-equal(name, 'wrapping-add')
+      is-equal(name, 'wrapping-subtract')
+      is-equal(name, 'wrapping-multiply')
+
+    back true
+  back
+    or
+      is-equal(name, 'unsafe-add')
+      is-equal(name, 'bit-shift-left')
+      is-equal(name, 'bit-shift-right')
+
+task type-contains-float
+  mark private
+  mark roam
+  take given, like type
+
+  like boolean
+
+  sift given
+    case float
+      back true
+    case array
+      take element
+      back type-contains-float(element)
+    case map
+      take key
+      take value
+      back or(type-contains-float(key), type-contains-float(value))
+    case named
+      take name
+      take args
+      case or(is-equal(name, 'float'), or(is-equal(name, 'f32'), is-equal(name, 'f64')))
+        back true
+      walk args
+        take argument-type
+        case type-contains-float(argument-type)
+          back true
+      back false
+    case function
+      take params
+      take result
+      walk params
+        take parameter-type
+        case type-contains-float(parameter-type)
+          back true
+      back type-contains-float(result)
+    miss back false
+
+task expression-is-map-type
+  mark private
+  take node, like expression
+
+  like boolean
+
+  sift expression-type(node)
+    case some
+      take found-type
+      sift found-type
+        case map
+          back true
+        case named
+          take name
+          back is-equal(name, 'hash')
+        miss back false
+    case none
+      back false
+
+task expression-is-float-type
+  mark private
+  take node, like expression
+
+  like boolean
+
+  sift expression-type(node)
+    case some
+      take found-type
+      back type-contains-float(found-type)
+    case none
+      back false
+
+task is-unsorted-hash-enumeration
+  mark private
+  take node, like expression
+
+  like boolean
+
+  sift node
+    case call
+      take callee
+      sift callee
+        case member
+          take target
+          take name, name method-name
+          case
+            or
+              is-equal(method-name, 'keys')
+              is-equal(method-name, 'values')
+              is-equal(method-name, 'entries')
+
+            back expression-is-map-type(target)
+          back false
+        miss back false
+    miss back expression-is-map-type(node)
+
+task called-symbol-name
+  mark private
+  take callee, like expression
+
+  like text
+
+  sift callee
+    case variable
+      take name
+      back name
+    case member
+      take name
+      back name
+    miss back ''
+
+# Enforces exact overflow-checked / arbitrary-precision arithmetic mode
+# (`mark arithmetic`) by refusing approximate floats, wrapping bit ops, and
+# integer literals exceeding exact 53-bit safe range without `make-big-integer`.
+task check-arithmetic-mode
+  take program, like list, like statement
+  take file, like text
+  take options, like numeric-mode-options
+
+  like list, like diagnostic
+
+  flex errors, make list
+  firm past-safe, make-big-integer('9007199254740991')
+  firm below-safe, make-big-integer('-9007199254740991')
+
+  walk program
+    take one
+    case not(is-in-file(statement-span(one), file))
+      turn next
+    case not(task-is-arithmetic(one, options.arithmetic-tasks))
+      turn next
+    sift one
+      case function
+        take name, name task-name
+        take params, name task-parameters
+        take result, name task-result
+        take body, name task-body
+        take span, name task-span
+
+        walk task-parameters
+          take parameter
+          sift parameter.type
+            case some
+              take parameter-type
+              case type-contains-float(parameter-type)
+                errors.push
+                  mismatch file
+                    task-span
+                    'exact arithmetic task "{task-name}" cannot accept approximate `float` parameter "{parameter.name}"'
+                    'use `big-integer`, `big-decimal`, or `rational` from `@fate/base/arithmetic` in `mark arithmetic` tasks'
+            case none
+              firm untyped-parameter, 0
+
+        sift task-result
+          case some
+            take result-type
+            case type-contains-float(result-type)
+              errors.push
+                mismatch file
+                  task-span
+                  'exact arithmetic task "{task-name}" cannot return approximate `float`'
+                  'use `big-integer`, `big-decimal`, or `rational` in `mark arithmetic` tasks'
+          case none
+            firm untyped-result, 0
+
+        walk expressions-in(task-body)
+          take expression-node
+          sift expression-node
+            case float
+              take span, name float-span
+              errors.push
+                mismatch file
+                  float-span
+                  'exact arithmetic task "{task-name}" forbids approximate floating-point literals'
+                  'use `big-decimal` or `rational` instead of raw float literals in `mark arithmetic` mode'
+            case integer
+              take value, name integer-value
+              take digits, name integer-digits
+              take span, name integer-span
+              firm exact, exact-of(integer-value, integer-digits)
+              case
+                or
+                  is-above(big-compare(exact, past-safe), 0)
+                  is-below(big-compare(exact, below-safe), 0)
+
+                errors.push
+                  mismatch file
+                    integer-span
+                    'exact arithmetic task "{task-name}" forbids integer literal {exact.text()} outside exact 53-bit safe range'
+                    'construct exact large integers via `make-big-integer(\'{exact.text()}\')`'
+            case call
+              take callee, name call-callee
+              take span, name call-span
+              firm symbol-name, called-symbol-name(call-callee)
+              case is-noncanonical-float-call(symbol-name)
+                errors.push
+                  mismatch file
+                    call-span
+                    'exact arithmetic task "{task-name}" forbids approximate floating-point operation "{symbol-name}"'
+                    'replace "{symbol-name}" with an exact `@fate/base/arithmetic` operation'
+              case is-wrapping-arithmetic-call(symbol-name)
+                errors.push
+                  mismatch file
+                    call-span
+                    'exact arithmetic task "{task-name}" forbids unchecked wrapping operation "{symbol-name}"'
+                    'use overflow-checked arithmetic or `big-integer` in `mark arithmetic` mode'
+            miss turn next
+      miss turn next
+  back errors
+
+# Enforces `mark deterministic` mode by rejecting nondeterministic clocks,
+# randomness/UUIDs, unordered hash iteration, and non-canonical raw float ops,
+# both directly and transitively through the program call graph.
+task check-deterministic-mode
+  take program, like list, like statement
+  take file, like text
+  take options, like numeric-mode-options
+
+  like list, like diagnostic
+
+  flex errors, make list
+  flex direct-reason
+    like hash
+      like text
+      like text
+    make hash
+  flex calls
+    like hash
+      like text
+      like list, like text
+    make hash
+  flex callers-of
+    like hash
+      like text
+      like list, like text
+    make hash
+  flex callers-index
+    like hash
+      like text
+      like hash
+        like text
+        like boolean
+    make hash
+  flex function-names, make list
+  flex known-functions
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk program
+    take one
+    sift one
+      case function
+        take name
+        function-names.push(name)
+        save known-functions.{name}, true
+      miss turn next
+
+  # Pass 1: detect direct nondeterminism and build call graph edges.
+  walk program
+    take one
+    sift one
+      case function
+        take name, name task-name
+        take body, name task-body
+        take declared-capabilities, name task-capabilities
+        take span, name task-span
+
+        firm is-checked
+          and
+            is-in-file(task-span, file)
+            task-is-deterministic(one, options.deterministic-tasks)
+
+        walk task-capabilities
+          take capability-name
+          case or(is-equal(capability-name, 'clock'), is-equal(capability-name, 'random'))
+            case not(direct-reason.has(task-name))
+              save direct-reason.{task-name}, 'capability "{capability-name}"'
+
+            case is-checked
+              errors.push
+                mismatch file
+                  task-span
+                  'deterministic task "{task-name}" cannot require nondeterministic capability "{capability-name}"'
+                  'pass timestamps or seeded pseudo-random state as explicit inputs instead'
+
+        flex task-callees, make list
+        flex callee-seen
+          like hash
+            like text
+            like boolean
+          make hash
+
+        walk statements-in(task-body)
+          take inner-statement
+          sift inner-statement
+            case for-each
+              take iterable
+              take span, name loop-span
+              case is-unsorted-hash-enumeration(iterable)
+                case not(direct-reason.has(task-name))
+                  save direct-reason.{task-name}, 'unordered hash iteration'
+                case is-checked
+                  errors.push
+                    mismatch file
+                      loop-span
+                      'deterministic task "{task-name}" cannot iterate an unsorted `hash` directly'
+                      'sort keys with `sort(table.keys(), from-texts)` before iterating'
+            miss turn next
+
+        walk expressions-in(task-body)
+          take expression-node
+          sift expression-node
+            case call
+              take callee, name call-callee
+              take span, name call-span
+              firm symbol-name, called-symbol-name(call-callee)
+              case is-nondeterministic-clock-name(symbol-name)
+                case not(direct-reason.has(task-name))
+                  save direct-reason.{task-name}, 'clock call "{symbol-name}"'
+                case is-checked
+                  errors.push
+                    mismatch file
+                      call-span
+                      'deterministic task "{task-name}" forbids nondeterministic clock call "{symbol-name}"'
+                      'accept time values as explicit parameters for deterministic replay'
+              case is-nondeterministic-random-name(symbol-name)
+                case not(direct-reason.has(task-name))
+                  save direct-reason.{task-name}, 'random call "{symbol-name}"'
+                case is-checked
+                  errors.push
+                    mismatch file
+                      call-span
+                      'deterministic task "{task-name}" forbids nondeterministic random call "{symbol-name}"'
+                      'pass a deterministic seeded generator as an explicit parameter'
+              case is-noncanonical-float-call(symbol-name)
+                case not(direct-reason.has(task-name))
+                  save direct-reason.{task-name}
+                    'non-canonical float operation "{symbol-name}"'
+                case is-checked
+                  errors.push
+                    mismatch file
+                      call-span
+                      'deterministic task "{task-name}" forbids non-canonical float operation "{symbol-name}"'
+                      'use `@fate/base/float-deterministic` canonical IEEE-754 operations instead'
+              sift call-callee
+                case variable
+                  take name, name direct-callee
+                  case and(known-functions.has(direct-callee), not(callee-seen.has(direct-callee)))
+                    save callee-seen.{direct-callee}, true
+                    task-callees.push(direct-callee)
+                    case not(callers-of.has(direct-callee))
+                      flex empty-callers, make list
+                      flex empty-caller-index, make hash
+                      save callers-of.{direct-callee}, empty-callers
+                      save callers-index.{direct-callee}, empty-caller-index
+                    case not(callers-index.get(direct-callee).has(task-name))
+                      firm caller-map, callers-index.get(direct-callee)
+                      save caller-map.{task-name}, true
+                      callers-of.get(direct-callee).push(task-name)
+                miss firm not-direct-callee, 0
+            case binary
+              take op, name binary-operator
+              take left, name binary-left
+              take right, name binary-right
+              take span, name binary-span
+              case or(expression-is-float-type(binary-left), expression-is-float-type(binary-right))
+                sift binary-operator
+                  case plus
+                    case not(direct-reason.has(task-name))
+                      save direct-reason.{task-name}, 'raw float arithmetic'
+                    case is-checked
+                      errors.push
+                        mismatch
+                          file
+                          binary-span
+                          'deterministic task "{task-name}" forbids raw float arithmetic'
+                          'use `det-add`, `det-sub`, `det-mul`, `det-div` from `@fate/base/float-deterministic`'
+                  case minus
+                    case not(direct-reason.has(task-name))
+                      save direct-reason.{task-name}, 'raw float arithmetic'
+                    case is-checked
+                      errors.push
+                        mismatch
+                          file
+                          binary-span
+                          'deterministic task "{task-name}" forbids raw float arithmetic'
+                          'use `det-add`, `det-sub`, `det-mul`, `det-div` from `@fate/base/float-deterministic`'
+                  case times
+                    case not(direct-reason.has(task-name))
+                      save direct-reason.{task-name}, 'raw float arithmetic'
+                    case is-checked
+                      errors.push
+                        mismatch
+                          file
+                          binary-span
+                          'deterministic task "{task-name}" forbids raw float arithmetic'
+                          'use `det-add`, `det-sub`, `det-mul`, `det-div` from `@fate/base/float-deterministic`'
+                  case divide
+                    case not(direct-reason.has(task-name))
+                      save direct-reason.{task-name}, 'raw float arithmetic'
+                    case is-checked
+                      errors.push
+                        mismatch
+                          file
+                          binary-span
+                          'deterministic task "{task-name}" forbids raw float arithmetic'
+                          'use `det-add`, `det-sub`, `det-mul`, `det-div` from `@fate/base/float-deterministic`'
+                  miss firm allowed-comparison, 0
+            miss turn next
+        save calls.{task-name}, task-callees
+      miss turn next
+
+  # Pass 2: propagate nondeterminism transitively via reverse-caller worklist.
+  flex transitive-reason
+    like hash
+      like text
+      like text
+    make hash
+  flex worklist, make list
+  flex in-worklist
+    like hash
+      like text
+      like boolean
+    make hash
+  walk direct-reason.keys()
+    take tainted-name
+    save transitive-reason.{tainted-name}, direct-reason.get(tainted-name)
+    worklist.push(tainted-name)
+    save in-worklist.{tainted-name}, true
+
+  flex cursor, 0
+  walk case, is-below(cursor, worklist.length)
+    firm current, get(worklist, cursor)
+    save cursor, add(cursor, 1)
+    in-worklist.remove(current)
+    case callers-of.has(current)
+      firm why, transitive-reason.get(current)
+      walk callers-of.get(current)
+        take caller
+        case not(transitive-reason.has(caller))
+          save transitive-reason.{caller}, 'call to "{current}" ({why})'
+          case not(in-worklist.has(caller))
+            save in-worklist.{caller}, true
+            worklist.push(caller)
+
+  # Pass 3: report transitive violations on deterministic tasks that had no direct violation.
+  walk program
+    take one
+    case not(is-in-file(statement-span(one), file))
+      turn next
+    case not(task-is-deterministic(one, options.deterministic-tasks))
+      turn next
+    sift one
+      case function
+        take name, name task-name
+        take span, name task-span
+        case and(not(direct-reason.has(task-name)), transitive-reason.has(task-name))
+          errors.push
+            mismatch file
+              task-span
+              'deterministic task "{task-name}" transitively depends on nondeterministic {transitive-reason.get(task-name)}'
+              'remove the nondeterministic dependency or pass deterministic inputs explicitly'
+      miss turn next
+  back errors
+
+# Combined canonical numeric mode checker (`mark arithmetic` and `mark deterministic`)
+# using explicit `numeric-mode-options`.
+task check-numeric-modes-with
+  take program, like list, like statement
+  take file, like text
+  take options, like numeric-mode-options
+
+  like list, like diagnostic
+
+  flex errors, make list
+  walk check-arithmetic-mode(program, file, options)
+    take arithmetic-diagnostic
+    errors.push(arithmetic-diagnostic)
+  walk check-deterministic-mode(program, file, options)
+    take deterministic-diagnostic
+    errors.push(deterministic-diagnostic)
+  back errors
+
+# Combined canonical numeric mode checker using default options.
+task check-numeric-modes
+  take program, like list, like statement
+  take file, like text
+
+  like list, like diagnostic
+
+  back check-numeric-modes-with(program, file, default-numeric-mode-options(''))

@@ -1,0 +1,762 @@
+# Bit-exact MOS 6502 and WDC 65C02 instruction encoder built on
+# `@fate/base/lace/bytes`, supporting all 15 addressing modes, the
+# 6-byte hardware vector table (`$FFFA..$FFFF`), the 16-byte iNES
+# header (`NES\x1A`), and complete NROM `.nes` cartridge ROM assembly.
+mark stable
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+
+load @fate/base/bytes
+  find byte-at-or
+  find bytes
+  find length, name bytes-length
+
+load @fate/base/exception
+  find defect
+
+load @fate/base/lace/bytes
+  find byte-sink
+  find finish-bytes
+  find make-byte-sink
+  find write-bytes
+  find write-u16-le
+  find write-u8
+
+load @fate/base/list
+  find list
+
+# Structured error raised when a 6502/65C02 addressing mode or operand
+# violates hardware encoding rules.
+mold mos6502-encode-error, like defect
+  bind note, 'invalid MOS 6502 or WDC 65C02 instruction operand'
+  bind mark, 400
+  link detail, like text
+
+# Every MOS 6502 and WDC 65C02 addressing mode with its operand value.
+form mos6502-mode
+  case mode-implied
+  case mode-accumulator
+  case mode-immediate
+    link value, like number
+  case mode-zero-page
+    link address, like number
+  case mode-zero-page-x
+    link address, like number
+  case mode-zero-page-y
+    link address, like number
+  case mode-absolute
+    link address, like number
+  case mode-absolute-x
+    link address, like number
+  case mode-absolute-y
+    link address, like number
+  case mode-indirect
+    link address, like number
+  case mode-indexed-indirect-x
+    link address, like number
+  case mode-indirect-indexed-y
+    link address, like number
+  case mode-relative
+    link offset, like number
+  case mode-zero-page-indirect
+    link address, like number
+  case mode-absolute-indexed-indirect-x
+    link address, like number
+
+# Complete MOS 6502 + WDC 65C02 mnemonic selector.
+form mos6502-op
+  case op-lda
+  case op-ldx
+  case op-ldy
+  case op-sta
+  case op-stx
+  case op-sty
+  case op-stz
+  case op-adc
+  case op-sbc
+  case op-and
+  case op-ora
+  case op-eor
+  case op-cmp
+  case op-cpx
+  case op-cpy
+  case op-bit
+  case op-inc
+  case op-dec
+  case op-inx
+  case op-iny
+  case op-dex
+  case op-dey
+  case op-asl
+  case op-lsr
+  case op-rol
+  case op-ror
+  case op-tax
+  case op-txa
+  case op-tay
+  case op-tya
+  case op-tsx
+  case op-txs
+  case op-pha
+  case op-pla
+  case op-php
+  case op-plp
+  case op-phx
+  case op-plx
+  case op-phy
+  case op-ply
+  case op-jmp
+  case op-jsr
+  case op-rts
+  case op-rti
+  case op-beq
+  case op-bne
+  case op-bcc
+  case op-bcs
+  case op-bmi
+  case op-bpl
+  case op-bvc
+  case op-bvs
+  case op-bra
+  case op-clc
+  case op-sec
+  case op-sei
+  case op-cli
+  case op-clv
+  case op-cld
+  case op-sed
+  case op-nop
+  case op-brk
+
+# Complete MOS 6502 / WDC 65C02 instruction AST.
+form mos6502-inst
+  case label
+    link name, like text
+  case inst
+    link operation, like mos6502-op
+    link mode, like mos6502-mode
+
+# iNES 1.0 cartridge header metadata (`16 bytes`, `NES\x1A`).
+form ines-header-configuration
+  link prg-rom-banks, like number
+  link chr-rom-banks, like number
+    fall 0
+  link mapper, like number
+    fall 0
+  link vertical-mirroring, like boolean
+    fall false
+  link has-battery-ram, like boolean
+    fall false
+  link has-trainer, like boolean
+    fall false
+  link four-screen-vram, like boolean
+    fall false
+  link prg-ram-banks, like number
+    fall 0
+
+# Validate an unsigned 8-bit immediate or zero-page address (`0..255`).
+task require-6502-u8, mark private
+  take value, like number
+  like number
+
+  case or(is-below(value, 0), is-above(value, 255))
+    halt mos6502-encode-error
+      bind detail, 'MOS 6502 8-bit operand must be between 0 and 255'
+
+  back value
+
+# Validate an unsigned 16-bit address (`0..65535`).
+task require-6502-u16, mark private
+  take value, like number
+  like number
+
+  case or(is-below(value, 0), is-above(value, 65535))
+    halt mos6502-encode-error
+      bind detail, 'MOS 6502 16-bit address must be between 0 and 65535'
+
+  back value
+
+# Validate a signed 8-bit branch offset (`-128..127`).
+task require-6502-rel8, mark private
+  take offset, like number
+  like number
+
+  case or(is-below(offset, subtract(0, 128)), is-above(offset, 127))
+    halt mos6502-encode-error
+      bind detail, 'MOS 6502 branch offset must be between -128 and 127'
+
+  back bitwise-and(offset, 0xFF)
+
+# Helper raising an illegal addressing-mode error.
+task reject-mode, mark private
+  take message, like text
+  like number
+
+  halt mos6502-encode-error
+    bind detail, message
+
+  back 0
+
+# Resolve opcode byte for Group 1 ALU / accumulator memory ops
+# (`ora`, `and`, `eor`, `adc`, `sta`, `lda`, `cmp`, `sbc`).
+task lookup-group1-opcode, mark private
+  take base, like number
+  take mode, like mos6502-mode
+  take allow-immediate, like boolean
+  like number
+
+  sift mode
+    case mode-indexed-indirect-x
+      back add(base, 0x01)
+    case mode-zero-page
+      back add(base, 0x05)
+    case mode-immediate
+      fork
+        case allow-immediate
+          back add(base, 0x09)
+        miss
+          back reject-mode('immediate mode is not valid for sta')
+    case mode-absolute
+      back add(base, 0x0D)
+    case mode-indirect-indexed-y
+      back add(base, 0x11)
+    case mode-zero-page-indirect
+      back add(base, 0x12)
+    case mode-zero-page-x
+      back add(base, 0x15)
+    case mode-absolute-y
+      back add(base, 0x19)
+    case mode-absolute-x
+      back add(base, 0x1D)
+    miss
+      back reject-mode('unsupported addressing mode for Group 1 6502 instruction')
+
+# Resolve opcode byte for shift/rotate ops (`asl`, `rol`, `lsr`, `ror`).
+task lookup-shift-opcode, mark private
+  take base, like number
+  take mode, like mos6502-mode
+  like number
+
+  sift mode
+    case mode-zero-page
+      back add(base, 0x06)
+    case mode-accumulator
+      back add(base, 0x0A)
+    case mode-absolute
+      back add(base, 0x0E)
+    case mode-zero-page-x
+      back add(base, 0x16)
+    case mode-absolute-x
+      back add(base, 0x1E)
+    miss
+      back reject-mode('unsupported addressing mode for 6502 shift/rotate')
+
+# Enforce `mode-implied` and return `opcode`.
+task require-implied, mark private
+  take mode, like mos6502-mode
+  take opcode, like number
+  like number
+
+  sift mode
+    case mode-implied
+      back opcode
+    miss
+      back reject-mode('instruction requires implied addressing mode')
+
+# Enforce `mode-relative` and return `opcode`.
+task require-relative, mark private
+  take mode, like mos6502-mode
+  take opcode, like number
+  like number
+
+  sift mode
+    case mode-relative
+      back opcode
+    miss
+      back reject-mode('branch instruction requires relative addressing mode')
+
+# Look up the exact 8-bit MOS 6502 / WDC 65C02 opcode for `(operation, mode)`.
+task lookup-mos6502-opcode
+  take operation, like mos6502-op
+  take mode, like mos6502-mode
+  like number
+
+  sift operation
+    case op-ora
+      back lookup-group1-opcode(0x00, mode, true)
+    case op-and
+      back lookup-group1-opcode(0x20, mode, true)
+    case op-eor
+      back lookup-group1-opcode(0x40, mode, true)
+    case op-adc
+      back lookup-group1-opcode(0x60, mode, true)
+    case op-sta
+      back lookup-group1-opcode(0x80, mode, false)
+    case op-lda
+      back lookup-group1-opcode(0xA0, mode, true)
+    case op-cmp
+      back lookup-group1-opcode(0xC0, mode, true)
+    case op-sbc
+      back lookup-group1-opcode(0xE0, mode, true)
+
+    case op-asl
+      back lookup-shift-opcode(0x00, mode)
+    case op-rol
+      back lookup-shift-opcode(0x20, mode)
+    case op-lsr
+      back lookup-shift-opcode(0x40, mode)
+    case op-ror
+      back lookup-shift-opcode(0x60, mode)
+
+    case op-ldx
+      sift mode
+        case mode-immediate
+          back 0xA2
+        case mode-zero-page
+          back 0xA6
+        case mode-zero-page-y
+          back 0xB6
+        case mode-absolute
+          back 0xAE
+        case mode-absolute-y
+          back 0xBE
+        miss
+          back reject-mode('unsupported addressing mode for ldx')
+
+    case op-ldy
+      sift mode
+        case mode-immediate
+          back 0xA0
+        case mode-zero-page
+          back 0xA4
+        case mode-zero-page-x
+          back 0xB4
+        case mode-absolute
+          back 0xAC
+        case mode-absolute-x
+          back 0xBC
+        miss
+          back reject-mode('unsupported addressing mode for ldy')
+
+    case op-stx
+      sift mode
+        case mode-zero-page
+          back 0x86
+        case mode-zero-page-y
+          back 0x96
+        case mode-absolute
+          back 0x8E
+        miss
+          back reject-mode('unsupported addressing mode for stx')
+
+    case op-sty
+      sift mode
+        case mode-zero-page
+          back 0x84
+        case mode-zero-page-x
+          back 0x94
+        case mode-absolute
+          back 0x8C
+        miss
+          back reject-mode('unsupported addressing mode for sty')
+
+    case op-stz
+      sift mode
+        case mode-zero-page
+          back 0x64
+        case mode-zero-page-x
+          back 0x74
+        case mode-absolute
+          back 0x9C
+        case mode-absolute-x
+          back 0x9E
+        miss
+          back reject-mode('unsupported addressing mode for 65C02 stz')
+
+    case op-cpx
+      sift mode
+        case mode-immediate
+          back 0xE0
+        case mode-zero-page
+          back 0xE4
+        case mode-absolute
+          back 0xEC
+        miss
+          back reject-mode('unsupported addressing mode for cpx')
+
+    case op-cpy
+      sift mode
+        case mode-immediate
+          back 0xC0
+        case mode-zero-page
+          back 0xC4
+        case mode-absolute
+          back 0xCC
+        miss
+          back reject-mode('unsupported addressing mode for cpy')
+
+    case op-bit
+      sift mode
+        case mode-zero-page
+          back 0x24
+        case mode-absolute
+          back 0x2C
+        case mode-immediate
+          back 0x89
+        case mode-zero-page-x
+          back 0x34
+        case mode-absolute-x
+          back 0x3C
+        miss
+          back reject-mode('unsupported addressing mode for bit')
+
+    case op-inc
+      sift mode
+        case mode-accumulator
+          back 0x1A
+        case mode-zero-page
+          back 0xE6
+        case mode-zero-page-x
+          back 0xF6
+        case mode-absolute
+          back 0xEE
+        case mode-absolute-x
+          back 0xFE
+        miss
+          back reject-mode('unsupported addressing mode for inc')
+
+    case op-dec
+      sift mode
+        case mode-accumulator
+          back 0x3A
+        case mode-zero-page
+          back 0xC6
+        case mode-zero-page-x
+          back 0xD6
+        case mode-absolute
+          back 0xCE
+        case mode-absolute-x
+          back 0xDE
+        miss
+          back reject-mode('unsupported addressing mode for dec')
+
+    case op-jmp
+      sift mode
+        case mode-absolute
+          back 0x4C
+        case mode-indirect
+          back 0x6C
+        case mode-absolute-indexed-indirect-x
+          back 0x7C
+        miss
+          back reject-mode('jmp requires absolute, indirect, or 65C02 ($nnnn,X) mode')
+
+    case op-jsr
+      sift mode
+        case mode-absolute
+          back 0x20
+        miss
+          back reject-mode('jsr requires absolute addressing mode')
+
+    case op-bpl
+      back require-relative(mode, 0x10)
+    case op-bmi
+      back require-relative(mode, 0x30)
+    case op-bvc
+      back require-relative(mode, 0x50)
+    case op-bvs
+      back require-relative(mode, 0x70)
+    case op-bra
+      back require-relative(mode, 0x80)
+    case op-bcc
+      back require-relative(mode, 0x90)
+    case op-bcs
+      back require-relative(mode, 0xB0)
+    case op-bne
+      back require-relative(mode, 0xD0)
+    case op-beq
+      back require-relative(mode, 0xF0)
+
+    case op-brk
+      back require-implied(mode, 0x00)
+    case op-php
+      back require-implied(mode, 0x08)
+    case op-clc
+      back require-implied(mode, 0x18)
+    case op-plp
+      back require-implied(mode, 0x28)
+    case op-sec
+      back require-implied(mode, 0x38)
+    case op-rti
+      back require-implied(mode, 0x40)
+    case op-pha
+      back require-implied(mode, 0x48)
+    case op-cli
+      back require-implied(mode, 0x58)
+    case op-phy
+      back require-implied(mode, 0x5A)
+    case op-rts
+      back require-implied(mode, 0x60)
+    case op-pla
+      back require-implied(mode, 0x68)
+    case op-sei
+      back require-implied(mode, 0x78)
+    case op-ply
+      back require-implied(mode, 0x7A)
+    case op-dey
+      back require-implied(mode, 0x88)
+    case op-txa
+      back require-implied(mode, 0x8A)
+    case op-tya
+      back require-implied(mode, 0x98)
+    case op-txs
+      back require-implied(mode, 0x9A)
+    case op-tay
+      back require-implied(mode, 0xA8)
+    case op-tax
+      back require-implied(mode, 0xAA)
+    case op-clv
+      back require-implied(mode, 0xB8)
+    case op-tsx
+      back require-implied(mode, 0xBA)
+    case op-iny
+      back require-implied(mode, 0xC8)
+    case op-dex
+      back require-implied(mode, 0xCA)
+    case op-cld
+      back require-implied(mode, 0xD8)
+    case op-phx
+      back require-implied(mode, 0xDA)
+    case op-inx
+      back require-implied(mode, 0xE8)
+    case op-nop
+      back require-implied(mode, 0xEA)
+    case op-sed
+      back require-implied(mode, 0xF8)
+    case op-plx
+      back require-implied(mode, 0xFA)
+
+# Write operand payload byte(s) for `mode` into `sink`.
+task write-mode-operand, mark private
+  take sink, like byte-sink
+  take mode, like mos6502-mode
+  like byte-sink
+
+  sift mode
+    case mode-implied
+      back sink
+    case mode-accumulator
+      back sink
+    case mode-immediate
+      take value
+      back write-u8(sink, require-6502-u8(value))
+    case mode-zero-page
+      take address
+      back write-u8(sink, require-6502-u8(address))
+    case mode-zero-page-x
+      take address
+      back write-u8(sink, require-6502-u8(address))
+    case mode-zero-page-y
+      take address
+      back write-u8(sink, require-6502-u8(address))
+    case mode-indexed-indirect-x
+      take address
+      back write-u8(sink, require-6502-u8(address))
+    case mode-indirect-indexed-y
+      take address
+      back write-u8(sink, require-6502-u8(address))
+    case mode-zero-page-indirect
+      take address
+      back write-u8(sink, require-6502-u8(address))
+    case mode-relative
+      take offset
+      back write-u8(sink, require-6502-rel8(offset))
+    case mode-absolute
+      take address
+      back write-u16-le(sink, require-6502-u16(address))
+    case mode-absolute-x
+      take address
+      back write-u16-le(sink, require-6502-u16(address))
+    case mode-absolute-y
+      take address
+      back write-u16-le(sink, require-6502-u16(address))
+    case mode-indirect
+      take address
+      back write-u16-le(sink, require-6502-u16(address))
+    case mode-absolute-indexed-indirect-x
+      take address
+      back write-u16-le(sink, require-6502-u16(address))
+
+# Encode one MOS 6502 or WDC 65C02 instruction into `sink`.
+task write-mos6502-instruction
+  take sink, like byte-sink
+  take instruction, like mos6502-inst
+  like byte-sink
+
+  sift instruction
+    case label
+      back sink
+
+    case inst
+      take operation
+      take mode
+
+      firm opcode, lookup-mos6502-opcode(operation, mode)
+      write-u8(sink, opcode)
+      write-mode-operand(sink, mode)
+
+      back sink
+
+# Encode one 6502/65C02 instruction into a standalone `bytes` buffer.
+task encode-mos6502-instruction
+  take instruction, like mos6502-inst
+  like bytes
+
+  firm sink, make-byte-sink()
+  write-mos6502-instruction(sink, instruction)
+
+  back finish-bytes(sink)
+
+# Encode a sequence of 6502/65C02 instructions into a `bytes` buffer.
+task encode-mos6502-program
+  take instructions, like list, like mos6502-inst
+  like bytes
+
+  firm sink, make-byte-sink()
+
+  walk instructions
+    take instruction
+
+    write-mos6502-instruction(sink, instruction)
+
+  back finish-bytes(sink)
+
+# Build the 6-byte MOS 6502 hardware vector table placed at
+# `$FFFA..$FFFF`: NMI (`$FFFA`), RESET (`$FFFC`), and IRQ/BRK (`$FFFE`).
+task build-6502-vector-table
+  take nmi-address, like number
+  take reset-address, like number
+  take irq-address, like number
+  like bytes
+
+  firm sink, make-byte-sink()
+  write-u16-le(sink, require-6502-u16(nmi-address))
+  write-u16-le(sink, require-6502-u16(reset-address))
+  write-u16-le(sink, require-6502-u16(irq-address))
+
+  back finish-bytes(sink)
+
+# Build the 16-byte iNES 1.0 ROM header (`NES\x1A`) for NES cartridges.
+task build-ines-header
+  take configuration, like ines-header-configuration
+  like bytes
+
+  case or(is-below(configuration.prg-rom-banks, 1), is-above(configuration.prg-rom-banks, 255))
+    halt mos6502-encode-error
+      bind detail, 'iNES prg-rom-banks must be between 1 and 255'
+
+  case or(is-below(configuration.chr-rom-banks, 0), is-above(configuration.chr-rom-banks, 255))
+    halt mos6502-encode-error
+      bind detail, 'iNES chr-rom-banks must be between 0 and 255'
+
+  case or(is-below(configuration.mapper, 0), is-above(configuration.mapper, 255))
+    halt mos6502-encode-error
+      bind detail, 'iNES mapper number must be between 0 and 255'
+
+  flex flags6, shift-left(bitwise-and(configuration.mapper, 0x0F), 4)
+
+  case configuration.vertical-mirroring
+    save flags6, bitwise-or(flags6, 0x01)
+
+  case configuration.has-battery-ram
+    save flags6, bitwise-or(flags6, 0x02)
+
+  case configuration.has-trainer
+    save flags6, bitwise-or(flags6, 0x04)
+
+  case configuration.four-screen-vram
+    save flags6, bitwise-or(flags6, 0x08)
+
+  firm flags7, bitwise-and(configuration.mapper, 0xF0)
+
+  firm sink, make-byte-sink()
+  write-u8(sink, 0x4E)
+  write-u8(sink, 0x45)
+  write-u8(sink, 0x53)
+  write-u8(sink, 0x1A)
+  write-u8(sink, configuration.prg-rom-banks)
+  write-u8(sink, configuration.chr-rom-banks)
+  write-u8(sink, flags6)
+  write-u8(sink, flags7)
+  write-u8(sink, bitwise-and(configuration.prg-ram-banks, 0xFF))
+  write-u8(sink, 0x00)
+  write-u8(sink, 0x00)
+  write-u8(sink, 0x00)
+  write-u8(sink, 0x00)
+  write-u8(sink, 0x00)
+  write-u8(sink, 0x00)
+  write-u8(sink, 0x00)
+
+  back finish-bytes(sink)
+
+# Build a complete NES NROM cartridge binary (16-byte iNES header +
+# `16 KiB * prg-rom-banks` PRG-ROM with `$FFFA..$FFFF` vectors at the
+# end + optional `8 KiB * chr-rom-banks` CHR-ROM).
+task build-nes-nrom-rom
+  take configuration, like ines-header-configuration
+  take prg-code, like bytes
+  take chr-rom, like bytes
+  take nmi-address, like number
+  take reset-address, like number
+  take irq-address, like number
+  like bytes
+
+  firm prg-size, multiply(configuration.prg-rom-banks, 16384)
+  firm maximum-code-size, subtract(prg-size, 6)
+  firm code-length, bytes-length(prg-code)
+
+  case is-above(code-length, maximum-code-size)
+    halt mos6502-encode-error
+      bind detail, 'NES PRG-ROM code exceeds allocated PRG-ROM minus 6 vector bytes'
+
+  firm chr-expected, multiply(configuration.chr-rom-banks, 8192)
+  firm chr-length, bytes-length(chr-rom)
+
+  case is-above(chr-length, chr-expected)
+    halt mos6502-encode-error
+      bind detail, 'NES CHR-ROM payload exceeds allocated CHR-ROM banks'
+
+  firm header, build-ines-header(configuration)
+  firm vectors
+    build-6502-vector-table
+      bind nmi-address, nmi-address
+      bind reset-address, reset-address
+      bind irq-address, irq-address
+
+  firm sink, make-byte-sink()
+  write-bytes(sink, header)
+  write-bytes(sink, prg-code)
+
+  firm prg-pad, subtract(maximum-code-size, code-length)
+  flex pad-index, 0
+
+  walk case, is-below(pad-index, prg-pad)
+    write-u8(sink, 0xEA)
+    save pad-index, add(pad-index, 1)
+
+  write-bytes(sink, vectors)
+
+  case is-above(chr-expected, 0)
+    write-bytes(sink, chr-rom)
+
+    firm chr-pad, subtract(chr-expected, chr-length)
+    flex chr-index, 0
+
+    walk case, is-below(chr-index, chr-pad)
+      write-u8(sink, 0x00)
+      save chr-index, add(chr-index, 1)
+
+  back finish-bytes(sink)

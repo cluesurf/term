@@ -1,10 +1,10 @@
 #!/bin/sh
-# term's Fedora half, run inside task/distro/fedora.dockerfile by task/distro.tree. Two modes:
+# fate's Fedora half, run inside task/distro/fedora.dockerfile by task/distro.fate. Two modes:
 #
-#   build   /in/term-linux-{x64,arm64}.tar.gz (the release payloads) -> /out/term-<VERSION>-1.{x86_64,aarch64}.rpm
+#   build   /in/fate-linux-{x64,arm64}.tar.gz (the release payloads) -> /out/fate-<VERSION>-1.{x86_64,aarch64}.rpm
 #   index   /repo, a dnf repository whose <version>/ folders hold every .rpm it lists -> its repodata/. The host signs
-#           repomd.xml (repomd.xml.asc): the key never enters a container. Only repodata/ is published: term.surf
-#           redirects each <version>/ path to the GitHub release (mesh/site/term.surf/home/site/tool/release-redirect.ts)
+#           repomd.xml (repomd.xml.asc): the key never enters a container. Only repodata/ is published: fate.surf
+#           redirects each <version>/ path to the GitHub release (mesh/site/fate.surf/home/site/tool/release-redirect.ts)
 #
 # Both architectures build on whichever this container runs on: the spec compiles nothing, so `--target` only names
 # the architecture the package is for.
@@ -20,16 +20,16 @@ if [ "$mode" = build ]; then
 
     rm -rf "$source" /tmp/rpm
     mkdir -p "$source"
-    tar -xzf "/in/term-linux-$from.tar.gz" -C "$source"
+    tar -xzf "/in/fate-linux-$from.tar.gz" -C "$source"
 
     rpmbuild -bb --quiet --target "$arch" \
       --define "_topdir /tmp/rpm" \
       --define "_sourcedir $source" \
       --define "version $VERSION" \
       --define "summary $SUMMARY" \
-      /task/term.spec >/dev/null
+      /task/fate.spec >/dev/null
 
-    cp /tmp/rpm/RPMS/"$arch"/term-"$VERSION"-1."$arch".rpm /out/
+    cp /tmp/rpm/RPMS/"$arch"/fate-"$VERSION"-1."$arch".rpm /out/
   done
 
   exit 0

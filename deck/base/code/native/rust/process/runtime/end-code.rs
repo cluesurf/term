@@ -1,4 +1,4 @@
-// The code a program ends with once it ends by itself (@term/base process/ending, item 1779): node's process.exitCode.
+// The code a program ends with once it ends by itself (@fate/base process/ending, item 1779): node's process.exitCode.
 // The C library's exit runs every atexit handler, whoever called it, so the handler applies the kept code only when
 // the main thread calls it after the entry's thread has ended: the main's own return. An exit the program calls, and
 // the exit 1 of a raise nothing caught, run on the entry's thread, and keep their own code. A signal's handler that

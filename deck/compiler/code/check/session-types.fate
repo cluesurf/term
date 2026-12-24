@@ -1,0 +1,2586 @@
+# QTT Grade-1 binary session types and multiparty session types (MPST).
+#
+# Models linear communication protocols as first-class types whose endpoints
+# carry multiplicity 1:
+#
+# - Binary session protocols (`protocol-send`, `protocol-receive`,
+#   `protocol-offer`, `protocol-select`, `protocol-end`, `protocol-mu`,
+#   `protocol-var`) with exact structural duality involution
+#   (`dual(dual(S)) == S`) and linear endpoint consumption checking.
+# - Multiparty session types (global choreographies projected onto per-role
+#   local session types via full merge compatibility, plus symbolic progress
+#   and deadlock-freedom verification across all roles).
+# - Program AST gate (`check-session-types`) checking Grade-1 session endpoint
+#   bindings in parsed Term modules without false positives on normal code.
+load @fate/base/list
+  find list
+  find get
+  find join
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/compiler/parser/diagnostic
+  find diagnostic
+  find diagnose
+  find diagnostic-input
+  find diagnostic-name
+  find position
+  find span
+
+load @fate/compiler/compile/node
+  find statement
+  find statement-span
+  find expression
+  find expression-span
+  find expression-type
+  find type
+  find function-param
+
+load @fate/compiler/compile/node/reach
+  find reach-statements
+
+# ---- synthetic span helper ----
+task zero-span
+  take file, like text
+
+  like span
+
+  mark private
+
+  firm origin
+    make position
+      bind line, 0
+      bind column, 0
+  back
+    make span
+      bind start, origin
+      bind end, origin
+      bind file, make some, bind value, file
+
+task report-session-error
+  take kind, like diagnostic-name
+  take file, like text
+  take at, like span
+  take message, like text
+  take hint, like text
+
+  like diagnostic
+
+  mark private
+
+  back
+    diagnose kind
+      make diagnostic-input
+        bind file, file
+        bind span, at
+        bind message, make some, bind value, message
+        bind hint, make some, bind value, hint
+
+# ---- binary session protocol types ----
+form session-branch
+  link label, like text
+  link payload-type, like text
+  link next, like session-type
+
+form session-type
+  case protocol-send
+    link payload-type, like text
+    link next, like session-type
+  case protocol-receive
+    link payload-type, like text
+    link next, like session-type
+  case protocol-offer
+    link branches, like list, like session-branch
+  case protocol-select
+    link branches, like list, like session-branch
+  case protocol-end
+  case protocol-mu
+    link variable, like text
+    link body, like session-type
+  case protocol-var
+    link variable, like text
+
+form session-offer-arm
+  link label, like text
+  link actions, like list, like session-action
+
+form session-action
+  case action-send
+    link payload-type, like text
+    link span, like span
+  case action-receive
+    link payload-type, like text
+    link span, like span
+  case action-select
+    link label, like text
+    link payload-type, like text
+    link span, like span
+  case action-offer
+    link arms, like list, like session-offer-arm
+    link span, like span
+  case action-close
+    link span, like span
+
+form session-check-result
+  link ok, like boolean
+  link residual, like session-type
+  link diagnostics, like list, like diagnostic
+
+# ---- exact binary duality ----
+task dual-branch
+  take branch, like session-branch
+
+  like session-branch
+
+  mark private
+
+  back
+    make session-branch
+      bind label, branch.label
+      bind payload-type, branch.payload-type
+      bind next, dual(branch.next)
+
+# Exact structural duality on binary session protocols:
+#
+# - `dual(send T S) = receive T (dual S)`
+# - `dual(receive T S) = send T (dual S)`
+# - `dual(offer branches) = select (map dual branches)`
+# - `dual(select branches) = offer (map dual branches)`
+# - `dual(end) = end`
+# - `dual(mu X S) = mu X (dual S)`
+# - `dual(var X) = var X`
+task dual
+  take protocol, like session-type
+
+  like session-type
+
+  sift protocol
+    case protocol-send
+      back
+        make protocol-receive
+          bind payload-type, payload-type
+          bind next, dual(next)
+    case protocol-receive
+      back
+        make protocol-send
+          bind payload-type, payload-type
+          bind next, dual(next)
+    case protocol-offer
+      flex inverted, make list
+      walk branches
+        take branch
+        inverted.push(dual-branch(branch))
+      back
+        make protocol-select
+          bind branches, inverted
+    case protocol-select
+      flex inverted, make list
+      walk branches
+        take branch
+        inverted.push(dual-branch(branch))
+      back
+        make protocol-offer
+          bind branches, inverted
+    case protocol-end
+      back make protocol-end
+    case protocol-mu
+      back
+        make protocol-mu
+          bind variable, variable
+          bind body, dual(body)
+    case protocol-var
+      back
+        make protocol-var
+          bind variable, variable
+
+task find-session-branch
+  take branches, like list, like session-branch
+  take target-label, like text
+
+  like maybe, like session-branch
+
+  mark private
+
+  walk branches
+    take branch
+    case is-equal(branch.label, target-label)
+      back make some, bind value, branch
+  back make none
+
+task branches-equal
+  take left, like list, like session-branch
+  take right, like list, like session-branch
+
+  like boolean
+
+  mark private
+
+  case is-unequal(left.length, right.length)
+    back false
+  walk left
+    take left-branch
+    sift find-session-branch(right, left-branch.label)
+      case none
+        back false
+      case some
+        take right-branch
+        case is-unequal(left-branch.payload-type, right-branch.payload-type)
+          back false
+        case not(sessions-equal(left-branch.next, right-branch.next))
+          back false
+  back true
+
+# Structural equality on binary session protocols (order-independent over labels).
+task sessions-equal
+  take left, like session-type
+  take right, like session-type
+
+  like boolean
+
+  sift left
+    case protocol-send
+      take payload-type, name left-payload
+      take next, name left-next
+      sift right
+        case protocol-send
+          back and(is-equal(left-payload, payload-type), sessions-equal(left-next, next))
+        miss back false
+    case protocol-receive
+      take payload-type, name left-payload
+      take next, name left-next
+      sift right
+        case protocol-receive
+          back and(is-equal(left-payload, payload-type), sessions-equal(left-next, next))
+        miss back false
+    case protocol-offer
+      take branches, name left-branches
+      sift right
+        case protocol-offer
+          back branches-equal(left-branches, branches)
+        miss back false
+    case protocol-select
+      take branches, name left-branches
+      sift right
+        case protocol-select
+          back branches-equal(left-branches, branches)
+        miss back false
+    case protocol-end
+      sift right
+        case protocol-end
+          back true
+        miss back false
+    case protocol-mu
+      take variable, name left-variable
+      take body, name left-body
+      sift right
+        case protocol-mu
+          back and(is-equal(left-variable, variable), sessions-equal(left-body, body))
+        miss back false
+    case protocol-var
+      take variable, name left-variable
+      sift right
+        case protocol-var
+          back is-equal(left-variable, variable)
+        miss back false
+
+# True iff `right` is the exact dual of `left`.
+task are-dual
+  take left, like session-type
+  take right, like session-type
+
+  like boolean
+
+  back sessions-equal(dual(left), right)
+
+# Capture-avoiding substitution for recursive session variables.
+task substitute-session
+  take protocol, like session-type
+  take target-variable, like text
+  take replacement, like session-type
+
+  like session-type
+
+  sift protocol
+    case protocol-send
+      back
+        make protocol-send
+          bind payload-type, payload-type
+          bind next, substitute-session(next, target-variable, replacement)
+    case protocol-receive
+      back
+        make protocol-receive
+          bind payload-type, payload-type
+          bind next, substitute-session(next, target-variable, replacement)
+    case protocol-offer
+      flex updated, make list
+      walk branches
+        take branch
+        updated.push
+          make session-branch
+            bind label, branch.label
+            bind payload-type, branch.payload-type
+            bind next, substitute-session(branch.next, target-variable, replacement)
+      back
+        make protocol-offer
+          bind branches, updated
+    case protocol-select
+      flex updated, make list
+      walk branches
+        take branch
+        updated.push
+          make session-branch
+            bind label, branch.label
+            bind payload-type, branch.payload-type
+            bind next, substitute-session(branch.next, target-variable, replacement)
+      back
+        make protocol-select
+          bind branches, updated
+    case protocol-end
+      back make protocol-end
+    case protocol-mu
+      case is-equal(variable, target-variable)
+        back protocol
+      back
+        make protocol-mu
+          bind variable, variable
+          bind body, substitute-session(body, target-variable, replacement)
+    case protocol-var
+      case is-equal(variable, target-variable)
+        back replacement
+      back protocol
+
+# Unfold leading guarded `mu` binders once to expose the next communication action.
+task unfold-session
+  take protocol, like session-type
+
+  like session-type
+
+  flex current, protocol
+  flex limit, 16
+  flex step, 0
+  walk case, is-below(step, limit)
+    sift current
+      case protocol-mu
+        take variable
+        take body
+        sift body
+          case protocol-var
+            take inner-variable
+            case is-equal(inner-variable, variable)
+              back current
+          miss
+            flex nothing, 0
+        save current, substitute-session(body, variable, current)
+        save step, add(step, 1)
+      miss
+        back current
+  back current
+
+task show-session-branches
+  take branches, like list, like session-branch
+
+  like text
+
+  mark private
+
+  flex parts, make list
+  walk branches
+    take branch
+    parts.push('{branch.label}({branch.payload-type}).{show-session-type(branch.next)}')
+  back join(parts, ', ')
+
+task show-session-type
+  take protocol, like session-type
+
+  like text
+
+  sift protocol
+    case protocol-send
+      back 'send<{payload-type}>.{show-session-type(next)}'
+    case protocol-receive
+      back 'receive<{payload-type}>.{show-session-type(next)}'
+    case protocol-offer
+      back 'offer<{show-session-branches(branches)}>'
+    case protocol-select
+      back 'select<{show-session-branches(branches)}>'
+    case protocol-end
+      back 'end'
+    case protocol-mu
+      back 'mu {variable}.{show-session-type(body)}'
+    case protocol-var
+      back variable
+
+task validate-session-inner
+  take protocol, like session-type
+  take bound-variables
+    like hash
+      like text
+      like boolean
+  take unguarded-variables
+    like hash
+      like text
+      like boolean
+  take file, like text
+  take diagnostics, like list, like diagnostic
+
+  like void
+
+  mark private
+
+  firm fallback, zero-span(file)
+
+  sift protocol
+    case protocol-send
+      flex fresh-unguarded, make hash
+      validate-session-inner(next, bound-variables, fresh-unguarded, file, diagnostics)
+    case protocol-receive
+      flex fresh-unguarded, make hash
+      validate-session-inner(next, bound-variables, fresh-unguarded, file, diagnostics)
+    case protocol-offer
+      case is-equal(branches.length, 0)
+        diagnostics.push
+          report-session-error
+            make type-mismatch
+            file
+            fallback
+            'session `offer` protocol must declare at least one branch label'
+            'add at least one labeled branch to the `offer` protocol'
+      flex seen-labels, make hash
+      flex fresh-unguarded, make hash
+      walk branches
+        take branch
+        case seen-labels.has(branch.label)
+          diagnostics.push
+            report-session-error
+              make type-mismatch
+              file
+              fallback
+              'duplicate branch label "{branch.label}" in session `offer` protocol'
+              'give every branch in `offer` a unique label'
+        save seen-labels.{branch.label}, true
+        validate-session-inner(branch.next, bound-variables, fresh-unguarded, file, diagnostics)
+    case protocol-select
+      case is-equal(branches.length, 0)
+        diagnostics.push
+          report-session-error
+            make type-mismatch
+            file
+            fallback
+            'session `select` protocol must declare at least one branch label'
+            'add at least one labeled branch to the `select` protocol'
+      flex seen-labels, make hash
+      flex fresh-unguarded, make hash
+      walk branches
+        take branch
+        case seen-labels.has(branch.label)
+          diagnostics.push
+            report-session-error
+              make type-mismatch
+              file
+              fallback
+              'duplicate branch label "{branch.label}" in session `select` protocol'
+              'give every branch in `select` a unique label'
+        save seen-labels.{branch.label}, true
+        validate-session-inner(branch.next, bound-variables, fresh-unguarded, file, diagnostics)
+    case protocol-end
+      back
+    case protocol-mu
+      flex next-bound, make hash
+      walk bound-variables.keys()
+        take key
+        save next-bound.{key}, true
+      save next-bound.{variable}, true
+      flex next-unguarded, make hash
+      walk unguarded-variables.keys()
+        take key
+        save next-unguarded.{key}, true
+      save next-unguarded.{variable}, true
+      validate-session-inner(body, next-bound, next-unguarded, file, diagnostics)
+    case protocol-var
+      case not(bound-variables.has(variable))
+        diagnostics.push
+          report-session-error
+            make type-mismatch
+            file
+            fallback
+            'unbound recursive session variable "{variable}"'
+            'bind "{variable}" with an enclosing `mu` protocol'
+      case unguarded-variables.has(variable)
+        diagnostics.push
+          report-session-error
+            make type-mismatch
+            file
+            fallback
+            'unguarded recursive session variable "{variable}" does not pass through a send, receive, offer, or select'
+            'guard recursive `mu` protocols with at least one communication step before recursing'
+
+# Validate contractivity, closedness, and branch-label uniqueness of a binary session protocol.
+task validate-session-well-formed
+  take protocol, like session-type
+  take file, like text
+
+  like list, like diagnostic
+
+  flex diagnostics, make list
+  flex bound-variables, make hash
+  flex unguarded-variables, make hash
+  validate-session-inner(protocol, bound-variables, unguarded-variables, file, diagnostics)
+  back diagnostics
+
+# ---- Grade-1 linear binary endpoint checking ----
+form endpoint-state
+  link residual, like session-type
+  link closed, like boolean
+
+task find-offer-arm
+  take arms, like list, like session-offer-arm
+  take target-label, like text
+
+  like maybe, like session-offer-arm
+
+  mark private
+
+  walk arms
+    take arm
+    case is-equal(arm.label, target-label)
+      back make some, bind value, arm
+  back make none
+
+task step-binary-actions
+  take channel-name, like text
+  take initial-state, like endpoint-state
+  take actions, like list, like session-action
+  take file, like text
+  take diagnostics, like list, like diagnostic
+
+  like endpoint-state
+
+  mark private
+
+  flex state, initial-state
+
+  walk actions
+    take action
+    flex action-span, zero-span(file)
+    sift action
+      case action-send
+        save action-span, span
+      case action-receive
+        save action-span, span
+      case action-select
+        save action-span, span
+      case action-offer
+        save action-span, span
+      case action-close
+        save action-span, span
+
+    case state.closed
+      diagnostics.push
+        report-session-error
+          make sole-reused
+          file
+          action-span
+          'session endpoint "{channel-name}" was already closed and cannot be used again'
+          'stop using a Grade-1 session endpoint once it has been closed'
+      turn next
+
+    flex unfolded, unfold-session(state.residual)
+
+    sift action
+      case action-send
+        take payload-type, name sent-type
+        take span, name step-span
+        sift unfolded
+          case protocol-send
+            case is-unequal(payload-type, sent-type)
+              diagnostics.push
+                report-session-error
+                  make type-mismatch
+                  file
+                  step-span
+                  'session "{channel-name}" expects to send "{payload-type}", got "{sent-type}"'
+                  'send a value whose type matches the protocol payload "{payload-type}"'
+            save state
+              make endpoint-state
+                bind residual, next
+                bind closed, false
+          case protocol-end
+            diagnostics.push
+              report-session-error
+                make sole-reused
+                file
+                step-span
+                'session "{channel-name}" has already reached `end` and cannot send "{sent-type}"'
+                'close the finished session endpoint instead of sending again'
+          miss
+            diagnostics.push
+              report-session-error
+                make type-mismatch
+                file
+                step-span
+                'protocol mismatch on "{channel-name}": attempted `send<{sent-type}>` while protocol expects `{show-session-type(unfolded)}`'
+                'match the next step declared by the channel session type'
+      case action-receive
+        take payload-type, name expected-type
+        take span, name step-span
+        sift unfolded
+          case protocol-receive
+            case is-unequal(payload-type, expected-type)
+              diagnostics.push
+                report-session-error
+                  make type-mismatch
+                  file
+                  step-span
+                  'session "{channel-name}" receives "{payload-type}", cannot bind as "{expected-type}"'
+                  'receive into a binding of type "{payload-type}"'
+            save state
+              make endpoint-state
+                bind residual, next
+                bind closed, false
+          case protocol-end
+            diagnostics.push
+              report-session-error
+                make sole-reused
+                file
+                step-span
+                'session "{channel-name}" has already reached `end` and cannot receive "{expected-type}"'
+                'close the finished session endpoint instead of receiving again'
+          miss
+            diagnostics.push
+              report-session-error
+                make type-mismatch
+                file
+                step-span
+                'protocol mismatch on "{channel-name}": attempted `receive<{expected-type}>` while protocol expects `{show-session-type(unfolded)}`'
+                'match the next step declared by the channel session type'
+      case action-select
+        take label, name chosen-label
+        take payload-type, name chosen-payload
+        take span, name step-span
+        sift unfolded
+          case protocol-select
+            sift find-session-branch(branches, chosen-label)
+              case none
+                diagnostics.push
+                  report-session-error
+                    make type-mismatch
+                    file
+                    step-span
+                    'session "{channel-name}" cannot select unknown branch "{chosen-label}" on `{show-session-type(unfolded)}`'
+                    'select one of the labels declared in the protocol `select` type'
+              case some
+                take matched-branch
+                case is-unequal(matched-branch.payload-type, chosen-payload)
+                  diagnostics.push
+                    report-session-error
+                      make type-mismatch
+                      file
+                      step-span
+                      'branch "{chosen-label}" on "{channel-name}" expects payload "{matched-branch.payload-type}", got "{chosen-payload}"'
+                      'pass a payload of type "{matched-branch.payload-type}" when selecting "{chosen-label}"'
+                save state
+                  make endpoint-state
+                    bind residual, matched-branch.next
+                    bind closed, false
+          case protocol-end
+            diagnostics.push
+              report-session-error
+                make sole-reused
+                file
+                step-span
+                'session "{channel-name}" has already reached `end` and cannot select "{chosen-label}"'
+                'close the finished session endpoint instead of selecting a branch'
+          miss
+            diagnostics.push
+              report-session-error
+                make type-mismatch
+                file
+                step-span
+                'protocol mismatch on "{channel-name}": attempted `select({chosen-label})` while protocol expects `{show-session-type(unfolded)}`'
+                'only select on a channel whose current session type is `select`'
+      case action-offer
+        take arms, name offered-arms
+        take span, name step-span
+        sift unfolded
+          case protocol-offer
+            flex arm-residuals, make list
+            flex all-closed, true
+            flex any-closed, false
+
+            # verify every protocol branch is handled
+            walk branches
+              take branch
+              sift find-offer-arm(offered-arms, branch.label)
+                case none
+                  diagnostics.push
+                    report-session-error
+                      make type-mismatch
+                      file
+                      step-span
+                      'session `offer` on "{channel-name}" is missing handler arm for branch "{branch.label}"'
+                      'handle every offered branch label in the protocol'
+                case some
+                  take arm
+                  flex branch-start
+                    make endpoint-state
+                      bind residual, branch.next
+                      bind closed, false
+                  flex branch-end
+                    step-binary-actions(channel-name, branch-start, arm.actions, file, diagnostics)
+                  arm-residuals.push(branch-end.residual)
+                  fork
+                    case branch-end.closed
+                      save any-closed, true
+                    miss
+                      save all-closed, false
+
+            # reject undeclared arms
+            walk offered-arms
+              take arm
+              sift find-session-branch(branches, arm.label)
+                case none
+                  diagnostics.push
+                    report-session-error
+                      make type-mismatch
+                      file
+                      step-span
+                      'session `offer` on "{channel-name}" handles undeclared branch "{arm.label}"'
+                      'remove "{arm.label}" or declare it in the protocol `offer` type'
+                case some
+                  flex nothing, 0
+
+            case is-above(arm-residuals.length, 0)
+              flex first-residual, get(arm-residuals, 0)
+              flex branch-index, 1
+              walk case, is-below(branch-index, arm-residuals.length)
+                flex other-residual, get(arm-residuals, branch-index)
+                case not(sessions-equal(first-residual, other-residual))
+                  diagnostics.push
+                    report-session-error
+                      make type-mismatch
+                      file
+                      step-span
+                      'offer branches on "{channel-name}" disagree on continuation: `{show-session-type(first-residual)}` vs `{show-session-type(other-residual)}`'
+                      'leave every `offer` branch at the same residual protocol state (or `end`)'
+                save branch-index, add(branch-index, 1)
+              case and(any-closed, not(all-closed))
+                diagnostics.push
+                  report-session-error
+                    make sole-reused
+                    file
+                    step-span
+                    'offer branches on "{channel-name}" disagree on whether the endpoint was closed'
+                    'close the endpoint in every branch or close it once after the offer joins'
+              save state
+                make endpoint-state
+                  bind residual, first-residual
+                  bind closed, all-closed
+          miss
+            diagnostics.push
+              report-session-error
+                make type-mismatch
+                file
+                step-span
+                'protocol mismatch on "{channel-name}": attempted `offer` while protocol expects `{show-session-type(unfolded)}`'
+                'only offer branches when the channel session type is `offer`'
+      case action-close
+        take span, name step-span
+        sift unfolded
+          case protocol-end
+            save state
+              make endpoint-state
+                bind residual, make protocol-end
+                bind closed, true
+          miss
+            diagnostics.push
+              report-session-error
+                make sole-reused
+                file
+                step-span
+                'cannot close unfinished session "{channel-name}" with remaining protocol `{show-session-type(unfolded)}`'
+                'complete every remaining protocol step until `end` before closing "{channel-name}"'
+
+  back state
+
+# Verify a linear Grade-1 binary session endpoint against a trace of actions.
+# Rejects protocol direction/payload mismatches, double-use after close/end,
+# and dropped unfinished endpoints that do not reach `end`.
+task check-binary-session
+  take channel-name, like text
+  take initial-protocol, like session-type
+  take actions, like list, like session-action
+  take file, like text
+
+  like session-check-result
+
+  flex diagnostics, validate-session-well-formed(initial-protocol, file)
+  flex start-state
+    make endpoint-state
+      bind residual, initial-protocol
+      bind closed, false
+  flex final-state, step-binary-actions(channel-name, start-state, actions, file, diagnostics)
+  flex final-unfolded, unfold-session(final-state.residual)
+
+  sift final-unfolded
+    case protocol-end
+      flex nothing, 0
+    miss
+      diagnostics.push
+        report-session-error
+          make sole-reused
+          file
+          zero-span(file)
+          'unfinished Grade-1 session endpoint "{channel-name}" dropped with remaining protocol `{show-session-type(final-unfolded)}`'
+          'drive "{channel-name}" all the way to `end` so its peer cannot deadlock'
+
+  back
+    make session-check-result
+      bind ok, is-equal(diagnostics.length, 0)
+      bind residual, final-state.residual
+      bind diagnostics, diagnostics
+
+# Verify a paired binary channel: exact duality of both endpoints plus linear
+# protocol completion on each side.
+task check-dual-pair
+  take left-name, like text
+  take left-protocol, like session-type
+  take left-actions, like list, like session-action
+  take right-name, like text
+  take right-protocol, like session-type
+  take right-actions, like list, like session-action
+  take file, like text
+
+  like session-check-result
+
+  flex diagnostics, make list
+
+  case not(are-dual(left-protocol, right-protocol))
+    diagnostics.push
+      report-session-error
+        make type-mismatch
+        file
+        zero-span(file)
+        'binary session endpoints "{left-name}" (`{show-session-type(left-protocol)}`) and "{right-name}" (`{show-session-type(right-protocol)}`) are not duals'
+        'ensure "{right-name}" uses the exact dual protocol `{show-session-type(dual(left-protocol))}` to prevent deadlock'
+
+  flex left-result, check-binary-session(left-name, left-protocol, left-actions, file)
+  walk left-result.diagnostics
+    take item
+    diagnostics.push(item)
+
+  flex right-result, check-binary-session(right-name, right-protocol, right-actions, file)
+  walk right-result.diagnostics
+    take item
+    diagnostics.push(item)
+
+  back
+    make session-check-result
+      bind ok, is-equal(diagnostics.length, 0)
+      bind residual, left-result.residual
+      bind diagnostics, diagnostics
+
+# ---- multiparty session types (MPST) ----
+form global-branch
+  link label, like text
+  link payload-type, like text
+  link next, like global-protocol
+
+form global-protocol
+  case global-message
+    link sender, like text
+    link receiver, like text
+    link label, like text
+    link payload-type, like text
+    link next, like global-protocol
+  case global-choice
+    link sender, like text
+    link receiver, like text
+    link branches, like list, like global-branch
+  case global-mu
+    link variable, like text
+    link body, like global-protocol
+  case global-var
+    link variable, like text
+  case global-end
+
+form mpst-local-branch
+  link label, like text
+  link payload-type, like text
+  link next, like mpst-local-type
+
+form mpst-local-type
+  case local-send
+    link target, like text
+    link label, like text
+    link payload-type, like text
+    link next, like mpst-local-type
+  case local-receive
+    link source, like text
+    link label, like text
+    link payload-type, like text
+    link next, like mpst-local-type
+  case local-select
+    link target, like text
+    link branches, like list, like mpst-local-branch
+  case local-offer
+    link source, like text
+    link branches, like list, like mpst-local-branch
+  case local-mu
+    link variable, like text
+    link body, like mpst-local-type
+  case local-var
+    link variable, like text
+  case local-end
+
+form local-role-projection
+  link role, like text
+  link protocol, like mpst-local-type
+
+form projection-result
+  link ok, like boolean
+  link protocol, like mpst-local-type
+  link diagnostics, like list, like diagnostic
+
+form mpst-check-result
+  link ok, like boolean
+  link roles, like list, like text
+  link projections, like list, like local-role-projection
+  link diagnostics, like list, like diagnostic
+
+task show-local-branches
+  take branches, like list, like mpst-local-branch
+
+  like text
+
+  mark private
+
+  flex parts, make list
+  walk branches
+    take branch
+    parts.push('{branch.label}({branch.payload-type}).{show-local-session(branch.next)}')
+  back join(parts, ', ')
+
+task show-local-session
+  take protocol, like mpst-local-type
+
+  like text
+
+  sift protocol
+    case local-send
+      back '{target}!{label}({payload-type}).{show-local-session(next)}'
+    case local-receive
+      back '{source}?{label}({payload-type}).{show-local-session(next)}'
+    case local-select
+      back '{target}!<{show-local-branches(branches)}>'
+    case local-offer
+      back '{source}?<{show-local-branches(branches)}>'
+    case local-mu
+      back 'mu {variable}.{show-local-session(body)}'
+    case local-var
+      back variable
+    case local-end
+      back 'end'
+
+task find-local-branch
+  take branches, like list, like mpst-local-branch
+  take target-label, like text
+
+  like maybe, like mpst-local-branch
+
+  mark private
+
+  walk branches
+    take branch
+    case is-equal(branch.label, target-label)
+      back make some, bind value, branch
+  back make none
+
+task local-branches-equal
+  take left, like list, like mpst-local-branch
+  take right, like list, like mpst-local-branch
+
+  like boolean
+
+  mark private
+
+  case is-unequal(left.length, right.length)
+    back false
+  walk left
+    take left-branch
+    sift find-local-branch(right, left-branch.label)
+      case none
+        back false
+      case some
+        take right-branch
+        case is-unequal(left-branch.payload-type, right-branch.payload-type)
+          back false
+        case not(local-sessions-equal(left-branch.next, right-branch.next))
+          back false
+  back true
+
+task local-sessions-equal
+  take left, like mpst-local-type
+  take right, like mpst-local-type
+
+  like boolean
+
+  sift left
+    case local-send
+      take target, name left-target
+      take label, name left-label
+      take payload-type, name left-payload
+      take next, name left-next
+      sift right
+        case local-send
+          back
+            and is-equal(left-target, target)
+              and is-equal(left-label, label)
+                and(is-equal(left-payload, payload-type), local-sessions-equal(left-next, next))
+        miss back false
+    case local-receive
+      take source, name left-source
+      take label, name left-label
+      take payload-type, name left-payload
+      take next, name left-next
+      sift right
+        case local-receive
+          back
+            and is-equal(left-source, source)
+              and is-equal(left-label, label)
+                and(is-equal(left-payload, payload-type), local-sessions-equal(left-next, next))
+        miss back false
+    case local-select
+      take target, name left-target
+      take branches, name left-branches
+      sift right
+        case local-select
+          back and(is-equal(left-target, target), local-branches-equal(left-branches, branches))
+        miss back false
+    case local-offer
+      take source, name left-source
+      take branches, name left-branches
+      sift right
+        case local-offer
+          back and(is-equal(left-source, source), local-branches-equal(left-branches, branches))
+        miss back false
+    case local-mu
+      take variable, name left-variable
+      take body, name left-body
+      sift right
+        case local-mu
+          back and(is-equal(left-variable, variable), local-sessions-equal(left-body, body))
+        miss back false
+    case local-var
+      take variable, name left-variable
+      sift right
+        case local-var
+          back is-equal(left-variable, variable)
+        miss back false
+    case local-end
+      sift right
+        case local-end
+          back true
+        miss back false
+
+task collect-global-roles-inner
+  take protocol, like global-protocol
+  take roles, like list, like text
+
+  like void
+
+  mark private
+
+  sift protocol
+    case global-message
+      case not(roles.contains(sender))
+        roles.push(sender)
+      case not(roles.contains(receiver))
+        roles.push(receiver)
+      collect-global-roles-inner(next, roles)
+    case global-choice
+      case not(roles.contains(sender))
+        roles.push(sender)
+      case not(roles.contains(receiver))
+        roles.push(receiver)
+      walk branches
+        take branch
+        collect-global-roles-inner(branch.next, roles)
+    case global-mu
+      collect-global-roles-inner(body, roles)
+    case global-var
+      back
+    case global-end
+      back
+
+# Extract every participating role name in declaration order from a global choreography.
+task global-roles
+  take protocol, like global-protocol
+
+  like list, like text
+
+  flex roles, make list
+  collect-global-roles-inner(protocol, roles)
+  back roles
+
+task role-participates
+  take protocol, like global-protocol
+  take role, like text
+
+  like boolean
+
+  mark private
+
+  back global-roles(protocol).contains(role)
+
+# Full merge operator for uninvolved roles during MPST global-to-local projection:
+#
+# - `local-offer` (and single `local-receive` from the same source) merges by
+#   unioning disjoint labels and recursively merging shared labels.
+# - `local-send` and `local-select` require identical peer, labels, payloads,
+#   and mergeable continuations because an uninvolved role cannot distinguish
+#   which branch other roles selected.
+task merge-local-sessions
+  take left, like mpst-local-type
+  take right, like mpst-local-type
+  take file, like text
+
+  like projection-result
+
+  flex diagnostics, make list
+  firm fallback, zero-span(file)
+
+  sift left
+    case local-end
+      sift right
+        case local-end
+          back
+            make projection-result
+              bind ok, true
+              bind protocol, make local-end
+              bind diagnostics, diagnostics
+        miss
+          diagnostics.push
+            report-session-error
+              make type-mismatch
+              file
+              fallback
+              'cannot merge incompatible MPST local projections: `end` vs `{show-local-session(right)}`'
+              'ensure uninvolved roles behave consistently or receive a distinguishing branch message'
+          back
+            make projection-result
+              bind ok, false
+              bind protocol, make local-end
+              bind diagnostics, diagnostics
+    case local-var
+      take variable, name left-variable
+      sift right
+        case local-var
+          case is-equal(left-variable, variable)
+            back
+              make projection-result
+                bind ok, true
+                bind protocol, left
+                bind diagnostics, diagnostics
+        miss
+          flex nothing, 0
+      diagnostics.push
+        report-session-error
+          make type-mismatch
+          file
+          fallback
+          'cannot merge recursive local variable "{left-variable}" with `{show-local-session(right)}`'
+          'align recursive continuations across all global choice branches'
+      back
+        make projection-result
+          bind ok, false
+          bind protocol, left
+          bind diagnostics, diagnostics
+    case local-mu
+      take variable, name left-variable
+      take body, name left-body
+      sift right
+        case local-mu
+          case is-equal(left-variable, variable)
+            flex merged-body, merge-local-sessions(left-body, body, file)
+            back
+              make projection-result
+                bind ok, merged-body.ok
+                bind protocol
+                  make local-mu
+                    bind variable, left-variable
+                    bind body, merged-body.protocol
+                bind diagnostics, merged-body.diagnostics
+        miss
+          flex nothing, 0
+      diagnostics.push
+        report-session-error
+          make type-mismatch
+          file
+          fallback
+          'cannot merge recursive local session `{show-local-session(left)}` with `{show-local-session(right)}`'
+          'align recursive binders across all branches of a multiparty choice'
+      back
+        make projection-result
+          bind ok, false
+          bind protocol, left
+          bind diagnostics, diagnostics
+    case local-send
+      take target, name left-target
+      take label, name left-label
+      take payload-type, name left-payload
+      take next, name left-next
+      sift right
+        case local-send
+          case
+            and is-equal(left-target, target)
+              and(is-equal(left-label, label), is-equal(left-payload, payload-type))
+
+            flex merged-next, merge-local-sessions(left-next, next, file)
+            back
+              make projection-result
+                bind ok, merged-next.ok
+                bind protocol
+                  make local-send
+                    bind target, left-target
+                    bind label, left-label
+                    bind payload-type, left-payload
+                    bind next, merged-next.protocol
+                bind diagnostics, merged-next.diagnostics
+        miss
+          flex nothing, 0
+      diagnostics.push
+        report-session-error
+          make type-mismatch
+          file
+          fallback
+          'uninvolved role cannot send differently across branches: `{show-local-session(left)}` vs `{show-local-session(right)}`'
+          'notify the role with an incoming branch message before it sends different messages'
+      back
+        make projection-result
+          bind ok, false
+          bind protocol, left
+          bind diagnostics, diagnostics
+    case local-select
+      take target, name left-target
+      take branches, name left-branches
+      sift right
+        case local-select
+          case and(is-equal(left-target, target), is-equal(left-branches.length, branches.length))
+            flex merged-branches, make list
+            flex all-ok, true
+            walk left-branches
+              take left-branch
+              sift find-local-branch(branches, left-branch.label)
+                case none
+                  save all-ok, false
+                  diagnostics.push
+                    report-session-error
+                      make type-mismatch
+                      file
+                      fallback
+                      'cannot merge `select` branches: label "{left-branch.label}" missing from sibling branch'
+                      'keep identical `select` label sets when a role does not observe the earlier choice'
+                case some
+                  take right-branch
+                  case is-unequal(left-branch.payload-type, right-branch.payload-type)
+                    save all-ok, false
+                    diagnostics.push
+                      report-session-error
+                        make type-mismatch
+                        file
+                        fallback
+                        'cannot merge `select` label "{left-branch.label}": payload "{left-branch.payload-type}" vs "{right-branch.payload-type}"'
+                        'use the same payload type for identical `select` labels across branches'
+                  flex merged-next, merge-local-sessions(left-branch.next, right-branch.next, file)
+                  walk merged-next.diagnostics
+                    take item
+                    diagnostics.push(item)
+                  case not(merged-next.ok)
+                    save all-ok, false
+                  merged-branches.push
+                    make mpst-local-branch
+                      bind label, left-branch.label
+                      bind payload-type, left-branch.payload-type
+                      bind next, merged-next.protocol
+            back
+              make projection-result
+                bind ok, all-ok
+                bind protocol
+                  make local-select
+                    bind target, left-target
+                    bind branches, merged-branches
+                bind diagnostics, diagnostics
+        miss
+          flex nothing, 0
+      diagnostics.push
+        report-session-error
+          make type-mismatch
+          file
+          fallback
+          'cannot merge `select` projection `{show-local-session(left)}` with `{show-local-session(right)}`'
+          'inform the role of the branch before it makes a different internal selection'
+      back
+        make projection-result
+          bind ok, false
+          bind protocol, left
+          bind diagnostics, diagnostics
+    case local-receive
+      take source, name left-source
+      take label, name left-label
+      take payload-type, name left-payload
+      take next, name left-next
+      flex left-list, make list
+      left-list.push
+        make mpst-local-branch
+          bind label, left-label
+          bind payload-type, left-payload
+          bind next, left-next
+      sift right
+        case local-receive
+          case is-equal(left-source, source)
+            case is-equal(left-label, label)
+              case is-unequal(left-payload, payload-type)
+                diagnostics.push
+                  report-session-error
+                    make type-mismatch
+                    file
+                    fallback
+                    'cannot merge `receive` label "{left-label}" from "{left-source}": payload "{left-payload}" vs "{payload-type}"'
+                    'give identical labels the same payload type'
+                back
+                  make projection-result
+                    bind ok, false
+                    bind protocol, left
+                    bind diagnostics, diagnostics
+              flex merged-next, merge-local-sessions(left-next, next, file)
+              back
+                make projection-result
+                  bind ok, merged-next.ok
+                  bind protocol
+                    make local-receive
+                      bind source, left-source
+                      bind label, left-label
+                      bind payload-type, left-payload
+                      bind next, merged-next.protocol
+                  bind diagnostics, merged-next.diagnostics
+            # distinct labels from the same sender widen cleanly into an offer
+            flex right-branch
+              make mpst-local-branch
+                bind label, label
+                bind payload-type, payload-type
+                bind next, next
+            left-list.push(right-branch)
+            back
+              make projection-result
+                bind ok, true
+                bind protocol
+                  make local-offer
+                    bind source, left-source
+                    bind branches, left-list
+                bind diagnostics, diagnostics
+        case local-offer
+          case is-equal(left-source, source)
+            back merge-offer-branches(left-source, left-list, branches, file)
+        miss
+          flex nothing, 0
+      diagnostics.push
+        report-session-error
+          make type-mismatch
+          file
+          fallback
+          'cannot merge incoming receive `{show-local-session(left)}` with `{show-local-session(right)}`'
+          'receive from the same sender across all branches of an unobserved choice'
+      back
+        make projection-result
+          bind ok, false
+          bind protocol, left
+          bind diagnostics, diagnostics
+    case local-offer
+      take source, name left-source
+      take branches, name left-branches
+      sift right
+        case local-offer
+          case is-equal(left-source, source)
+            back merge-offer-branches(left-source, left-branches, branches, file)
+        case local-receive
+          case is-equal(left-source, source)
+            flex right-list, make list
+            right-list.push
+              make mpst-local-branch
+                bind label, label
+                bind payload-type, payload-type
+                bind next, next
+            back merge-offer-branches(left-source, left-branches, right-list, file)
+        miss
+          flex nothing, 0
+      diagnostics.push
+        report-session-error
+          make type-mismatch
+          file
+          fallback
+          'cannot merge `offer` projection `{show-local-session(left)}` with `{show-local-session(right)}`'
+          'receive from the same sender across all branches of an unobserved choice'
+      back
+        make projection-result
+          bind ok, false
+          bind protocol, left
+          bind diagnostics, diagnostics
+
+task merge-offer-branches
+  take source, like text
+  take left-branches, like list, like mpst-local-branch
+  take right-branches, like list, like mpst-local-branch
+  take file, like text
+
+  like projection-result
+
+  mark private
+
+  flex diagnostics, make list
+  flex merged, make list
+  flex all-ok, true
+  firm fallback, zero-span(file)
+
+  walk left-branches
+    take left-branch
+    sift find-local-branch(right-branches, left-branch.label)
+      case none
+        merged.push(left-branch)
+      case some
+        take right-branch
+        case is-unequal(left-branch.payload-type, right-branch.payload-type)
+          save all-ok, false
+          diagnostics.push
+            report-session-error
+              make type-mismatch
+              file
+              fallback
+              'cannot merge `offer` label "{left-branch.label}" from "{source}": payload "{left-branch.payload-type}" vs "{right-branch.payload-type}"'
+              'give shared offer labels matching payload types across branches'
+        flex merged-next, merge-local-sessions(left-branch.next, right-branch.next, file)
+        walk merged-next.diagnostics
+          take item
+          diagnostics.push(item)
+        case not(merged-next.ok)
+          save all-ok, false
+        merged.push
+          make mpst-local-branch
+            bind label, left-branch.label
+            bind payload-type, left-branch.payload-type
+            bind next, merged-next.protocol
+
+  walk right-branches
+    take right-branch
+    sift find-local-branch(left-branches, right-branch.label)
+      case none
+        merged.push(right-branch)
+      case some
+        flex nothing, 0
+
+  back
+    make projection-result
+      bind ok, all-ok
+      bind protocol
+        make local-offer
+          bind source, source
+          bind branches, merged
+      bind diagnostics, diagnostics
+
+# Project a global multiparty choreography onto a single participant role.
+task project-role
+  take protocol, like global-protocol
+  take role, like text
+  take file, like text
+
+  like projection-result
+
+  flex diagnostics, make list
+  firm fallback, zero-span(file)
+
+  sift protocol
+    case global-message
+      case is-equal(sender, receiver)
+        diagnostics.push
+          report-session-error
+            make type-mismatch
+            file
+            fallback
+            'global protocol role "{sender}" cannot send message "{label}" to itself'
+            'use two distinct roles for sender and receiver'
+        back
+          make projection-result
+            bind ok, false
+            bind protocol, make local-end
+            bind diagnostics, diagnostics
+      flex projected-next, project-role(next, role, file)
+      walk projected-next.diagnostics
+        take item
+        diagnostics.push(item)
+      case is-equal(role, sender)
+        back
+          make projection-result
+            bind ok, projected-next.ok
+            bind protocol
+              make local-send
+                bind target, receiver
+                bind label, label
+                bind payload-type, payload-type
+                bind next, projected-next.protocol
+            bind diagnostics, diagnostics
+      case is-equal(role, receiver)
+        back
+          make projection-result
+            bind ok, projected-next.ok
+            bind protocol
+              make local-receive
+                bind source, sender
+                bind label, label
+                bind payload-type, payload-type
+                bind next, projected-next.protocol
+            bind diagnostics, diagnostics
+      back
+        make projection-result
+          bind ok, projected-next.ok
+          bind protocol, projected-next.protocol
+          bind diagnostics, diagnostics
+    case global-choice
+      case is-equal(sender, receiver)
+        diagnostics.push
+          report-session-error
+            make type-mismatch
+            file
+            fallback
+            'global choice sender and receiver cannot both be role "{sender}"'
+            'use two distinct roles for choice sender and receiver'
+        back
+          make projection-result
+            bind ok, false
+            bind protocol, make local-end
+            bind diagnostics, diagnostics
+      case is-equal(branches.length, 0)
+        diagnostics.push
+          report-session-error
+            make type-mismatch
+            file
+            fallback
+            'global choice from "{sender}" to "{receiver}" must have at least one branch'
+            'add at least one labeled branch to the global choice'
+        back
+          make projection-result
+            bind ok, false
+            bind protocol, make local-end
+            bind diagnostics, diagnostics
+      case or(is-equal(role, sender), is-equal(role, receiver))
+        flex projected-branches, make list
+        flex all-ok, true
+        walk branches
+          take branch
+          flex sub, project-role(branch.next, role, file)
+          walk sub.diagnostics
+            take item
+            diagnostics.push(item)
+          case not(sub.ok)
+            save all-ok, false
+          projected-branches.push
+            make mpst-local-branch
+              bind label, branch.label
+              bind payload-type, branch.payload-type
+              bind next, sub.protocol
+        case is-equal(role, sender)
+          back
+            make projection-result
+              bind ok, all-ok
+              bind protocol
+                make local-select
+                  bind target, receiver
+                  bind branches, projected-branches
+              bind diagnostics, diagnostics
+        back
+          make projection-result
+            bind ok, all-ok
+            bind protocol
+              make local-offer
+                bind source, sender
+                bind branches, projected-branches
+            bind diagnostics, diagnostics
+      # uninvolved role: project every branch and merge them
+      flex first-branch, get(branches, 0)
+      flex accumulated, project-role(first-branch.next, role, file)
+      walk accumulated.diagnostics
+        take item
+        diagnostics.push(item)
+      flex all-ok, accumulated.ok
+      flex merged-protocol, accumulated.protocol
+      flex branch-index, 1
+      walk case, is-below(branch-index, branches.length)
+        flex next-branch, get(branches, branch-index)
+        flex sub, project-role(next-branch.next, role, file)
+        walk sub.diagnostics
+          take item
+          diagnostics.push(item)
+        case not(sub.ok)
+          save all-ok, false
+        flex merged, merge-local-sessions(merged-protocol, sub.protocol, file)
+        walk merged.diagnostics
+          take item
+          diagnostics.push(item)
+        case not(merged.ok)
+          save all-ok, false
+        save merged-protocol, merged.protocol
+        save branch-index, add(branch-index, 1)
+      back
+        make projection-result
+          bind ok, all-ok
+          bind protocol, merged-protocol
+          bind diagnostics, diagnostics
+    case global-mu
+      case not(role-participates(body, role))
+        back
+          make projection-result
+            bind ok, true
+            bind protocol, make local-end
+            bind diagnostics, diagnostics
+      flex sub, project-role(body, role, file)
+      sift sub.protocol
+        case local-var
+          back
+            make projection-result
+              bind ok, sub.ok
+              bind protocol, make local-end
+              bind diagnostics, sub.diagnostics
+        case local-end
+          back
+            make projection-result
+              bind ok, sub.ok
+              bind protocol, make local-end
+              bind diagnostics, sub.diagnostics
+        miss
+          back
+            make projection-result
+              bind ok, sub.ok
+              bind protocol
+                make local-mu
+                  bind variable, variable
+                  bind body, sub.protocol
+              bind diagnostics, sub.diagnostics
+    case global-var
+      back
+        make projection-result
+          bind ok, true
+          bind protocol
+            make local-var
+              bind variable, variable
+          bind diagnostics, diagnostics
+    case global-end
+      back
+        make projection-result
+          bind ok, true
+          bind protocol, make local-end
+          bind diagnostics, diagnostics
+
+# ---- MPST deadlock-freedom / progress checker ----
+task substitute-local
+  take protocol, like mpst-local-type
+  take target-variable, like text
+  take replacement, like mpst-local-type
+
+  like mpst-local-type
+
+  mark private
+
+  sift protocol
+    case local-send
+      back
+        make local-send
+          bind target, target
+          bind label, label
+          bind payload-type, payload-type
+          bind next, substitute-local(next, target-variable, replacement)
+    case local-receive
+      back
+        make local-receive
+          bind source, source
+          bind label, label
+          bind payload-type, payload-type
+          bind next, substitute-local(next, target-variable, replacement)
+    case local-select
+      flex updated, make list
+      walk branches
+        take branch
+        updated.push
+          make mpst-local-branch
+            bind label, branch.label
+            bind payload-type, branch.payload-type
+            bind next, substitute-local(branch.next, target-variable, replacement)
+      back
+        make local-select
+          bind target, target
+          bind branches, updated
+    case local-offer
+      flex updated, make list
+      walk branches
+        take branch
+        updated.push
+          make mpst-local-branch
+            bind label, branch.label
+            bind payload-type, branch.payload-type
+            bind next, substitute-local(branch.next, target-variable, replacement)
+      back
+        make local-offer
+          bind source, source
+          bind branches, updated
+    case local-mu
+      case is-equal(variable, target-variable)
+        back protocol
+      back
+        make local-mu
+          bind variable, variable
+          bind body, substitute-local(body, target-variable, replacement)
+    case local-var
+      case is-equal(variable, target-variable)
+        back replacement
+      back protocol
+    case local-end
+      back make local-end
+
+task unfold-local
+  take protocol, like mpst-local-type
+
+  like mpst-local-type
+
+  mark private
+
+  flex current, protocol
+  flex step, 0
+  walk case, is-below(step, 16)
+    sift current
+      case local-mu
+        take variable
+        take body
+        sift body
+          case local-var
+            take inner-variable
+            case is-equal(inner-variable, variable)
+              back current
+          miss
+            flex nothing, 0
+        save current, substitute-local(body, variable, current)
+        save step, add(step, 1)
+      miss
+        back current
+  back current
+
+task configuration-signature
+  take roles, like list, like text
+  take states
+    like hash
+      like text
+      like mpst-local-type
+
+  like text
+
+  mark private
+
+  flex parts, make list
+  walk roles
+    take role
+    parts.push('{role}:{show-local-session(states.get(role))}')
+  back join(parts, ' | ')
+
+task clone-role-states
+  take roles, like list, like text
+  take states
+    like hash
+      like text
+      like mpst-local-type
+
+  like hash
+    like text
+    like mpst-local-type
+
+  mark private
+
+  flex copy, make hash
+  walk roles
+    take role
+    save copy.{role}, states.get(role)
+  back copy
+
+task all-roles-ended
+  take roles, like list, like text
+  take states
+    like hash
+      like text
+      like mpst-local-type
+
+  like boolean
+
+  mark private
+
+  walk roles
+    take role
+    sift states.get(role)
+      case local-end
+        turn next
+      miss
+        back false
+  back true
+
+task verify-progress-step
+  take roles, like list, like text
+  take states
+    like hash
+      like text
+      like mpst-local-type
+  take visited
+    like hash
+      like text
+      like boolean
+  take depth, like number
+  take file, like text
+  take diagnostics, like list, like diagnostic
+
+  like boolean
+
+  mark private
+
+  flex unfolded, make hash
+  walk roles
+    take role
+    save unfolded.{role}, unfold-local(states.get(role))
+
+  case all-roles-ended(roles, unfolded)
+    back true
+
+  flex signature, configuration-signature(roles, unfolded)
+  case visited.has(signature)
+    # reached a previously verified productive cycle
+    back true
+  case is-minimum(depth, 64)
+    back true
+
+  flex next-visited, make hash
+  walk visited.keys()
+    take key
+    save next-visited.{key}, true
+  save next-visited.{signature}, true
+
+  # look for any matched sender/receiver transition
+  walk roles
+    take sender-role
+    flex sender-state, unfolded.get(sender-role)
+    sift sender-state
+      case local-send
+        take target, name sender-target
+        take label, name sender-label
+        take payload-type, name sender-payload
+        take next, name sender-next
+        case unfolded.has(sender-target)
+          flex receiver-state, unfolded.get(sender-target)
+          sift receiver-state
+            case local-receive
+              case
+                and is-equal(source, sender-role)
+                  and(is-equal(label, sender-label), is-equal(payload-type, sender-payload))
+
+                flex next-states, clone-role-states(roles, unfolded)
+                save next-states.{sender-role}, sender-next
+                save next-states.{sender-target}, next
+                back verify-progress-step(roles, next-states, next-visited, add(depth, 1), file, diagnostics)
+            case local-offer
+              case is-equal(source, sender-role)
+                sift find-local-branch(branches, sender-label)
+                  case some
+                    take matched
+                    case is-equal(matched.payload-type, sender-payload)
+                      flex next-states, clone-role-states(roles, unfolded)
+                      save next-states.{sender-role}, sender-next
+                      save next-states.{sender-target}, matched.next
+                      back verify-progress-step(roles, next-states, next-visited, add(depth, 1), file, diagnostics)
+                  case none
+                    flex nothing, 0
+            miss
+              flex nothing, 0
+      case local-select
+        take target
+        take branches, name select-branches
+        case unfolded.has(target)
+          flex receiver-state, unfolded.get(target)
+          sift receiver-state
+            case local-offer
+              case is-equal(source, sender-role)
+                # every selectable label must be accepted by the receiver's offer
+                flex all-match, true
+                walk select-branches
+                  take chosen
+                  sift find-local-branch(branches, chosen.label)
+                    case none
+                      save all-match, false
+                    case some
+                      take offered
+                      case is-unequal(offered.payload-type, chosen.payload-type)
+                        save all-match, false
+                case all-match
+                  flex branches-ok, true
+                  walk select-branches
+                    take chosen
+                    sift find-local-branch(branches, chosen.label)
+                      case some
+                        take offered
+                        flex next-states, clone-role-states(roles, unfolded)
+                        save next-states.{sender-role}, chosen.next
+                        save next-states.{target}, offered.next
+                        case not(verify-progress-step(roles, next-states, next-visited, add(depth, 1), file, diagnostics))
+                          save branches-ok, false
+                      case none
+                        save branches-ok, false
+                  back branches-ok
+            case local-receive
+              case and(is-equal(source, sender-role), is-equal(select-branches.length, 1))
+                flex sole-branch, get(select-branches, 0)
+                case and(is-equal(sole-branch.label, label), is-equal(sole-branch.payload-type, payload-type))
+                  flex next-states, clone-role-states(roles, unfolded)
+                  save next-states.{sender-role}, sole-branch.next
+                  save next-states.{target}, next
+                  back verify-progress-step(roles, next-states, next-visited, add(depth, 1), file, diagnostics)
+            miss
+              flex nothing, 0
+      miss
+        turn next
+
+  # no matched pair can make progress while active roles remain: deadlock!
+  flex stuck, make list
+  walk roles
+    take role
+    sift unfolded.get(role)
+      case local-end
+        turn next
+      miss
+        stuck.push('{role} waiting on `{show-local-session(unfolded.get(role))}`')
+
+  firm joined-stuck, join(stuck, ', ')
+  diagnostics.push
+    report-session-error
+      make type-mismatch
+      file
+      zero-span(file)
+      'MPST deadlock detected with no progress transition: {joined-stuck}'
+      'reorder sends and receives or project all roles from a single well-formed global choreography'
+  back false
+
+# Verify deadlock-freedom and communication progress across per-role local session types.
+task verify-mpst-progress
+  take projections, like list, like local-role-projection
+  take file, like text
+
+  like list, like diagnostic
+
+  flex diagnostics, make list
+  flex roles, make list
+  flex states, make hash
+
+  walk projections
+    take item
+    roles.push(item.role)
+    save states.{item.role}, item.protocol
+
+  flex visited, make hash
+  verify-progress-step(roles, states, visited, 0, file, diagnostics)
+  back diagnostics
+
+task validate-global-inner
+  take protocol, like global-protocol
+  take bound-variables
+    like hash
+      like text
+      like boolean
+  take unguarded-variables
+    like hash
+      like text
+      like boolean
+  take file, like text
+  take diagnostics, like list, like diagnostic
+
+  like void
+
+  mark private
+
+  firm fallback, zero-span(file)
+
+  sift protocol
+    case global-message
+      case is-equal(sender, receiver)
+        diagnostics.push
+          report-session-error
+            make type-mismatch
+            file
+            fallback
+            'global message "{label}" cannot have identical sender and receiver "{sender}"'
+            'send between two distinct roles'
+      flex fresh-unguarded, make hash
+      validate-global-inner(next, bound-variables, fresh-unguarded, file, diagnostics)
+    case global-choice
+      case is-equal(sender, receiver)
+        diagnostics.push
+          report-session-error
+            make type-mismatch
+            file
+            fallback
+            'global choice cannot have identical sender and receiver "{sender}"'
+            'use distinct sender and receiver roles'
+      case is-equal(branches.length, 0)
+        diagnostics.push
+          report-session-error
+            make type-mismatch
+            file
+            fallback
+            'global choice from "{sender}" to "{receiver}" has no branches'
+            'declare at least one labeled branch'
+      flex seen-labels, make hash
+      flex fresh-unguarded, make hash
+      walk branches
+        take branch
+        case seen-labels.has(branch.label)
+          diagnostics.push
+            report-session-error
+              make type-mismatch
+              file
+              fallback
+              'duplicate global choice label "{branch.label}" from "{sender}" to "{receiver}"'
+              'give every global choice branch a distinct label'
+        save seen-labels.{branch.label}, true
+        validate-global-inner(branch.next, bound-variables, fresh-unguarded, file, diagnostics)
+    case global-mu
+      flex next-bound, make hash
+      walk bound-variables.keys()
+        take key
+        save next-bound.{key}, true
+      save next-bound.{variable}, true
+      flex next-unguarded, make hash
+      walk unguarded-variables.keys()
+        take key
+        save next-unguarded.{key}, true
+      save next-unguarded.{variable}, true
+      validate-global-inner(body, next-bound, next-unguarded, file, diagnostics)
+    case global-var
+      case not(bound-variables.has(variable))
+        diagnostics.push
+          report-session-error
+            make type-mismatch
+            file
+            fallback
+            'unbound global recursion variable "{variable}"'
+            'bind "{variable}" with an enclosing `global-mu`'
+      case unguarded-variables.has(variable)
+        diagnostics.push
+          report-session-error
+            make type-mismatch
+            file
+            fallback
+            'unguarded global recursion variable "{variable}"'
+            'place at least one global message or choice before recursing'
+    case global-end
+      back
+
+# Full MPST verification pipeline: validate global choreography, project onto
+# every participating role with merge checking, and verify deadlock-freedom.
+task check-global-protocol
+  take protocol, like global-protocol
+  take file, like text
+
+  like mpst-check-result
+
+  flex diagnostics, make list
+  flex bound-variables, make hash
+  flex unguarded-variables, make hash
+  validate-global-inner(protocol, bound-variables, unguarded-variables, file, diagnostics)
+
+  flex roles, global-roles(protocol)
+  flex projections, make list
+
+  walk roles
+    take role
+    flex projected, project-role(protocol, role, file)
+    walk projected.diagnostics
+      take item
+      diagnostics.push(item)
+    projections.push
+      make local-role-projection
+        bind role, role
+        bind protocol, projected.protocol
+
+  case is-equal(diagnostics.length, 0)
+    flex progress-diagnostics, verify-mpst-progress(projections, file)
+    walk progress-diagnostics
+      take item
+      diagnostics.push(item)
+
+  back
+    make mpst-check-result
+      bind ok, is-equal(diagnostics.length, 0)
+      bind roles, roles
+      bind projections, projections
+      bind diagnostics, diagnostics
+
+# ---- program AST gate entry point for program-gate.term ----
+task session-kind-from-type
+  take maybe-type, like maybe, like type
+
+  like text
+
+  mark private
+
+  sift maybe-type
+    case none
+      back ''
+    case some
+      take held
+      sift held
+        case named
+          take name
+          case
+            or is-equal(name, 'session-send')
+              or is-equal(name, 'session-receive')
+                or is-equal(name, 'session-offer')
+                  or is-equal(name, 'session-select')
+                    or(is-equal(name, 'session-end'), is-equal(name, 'session-endpoint'))
+
+            back name
+          back ''
+        miss back ''
+
+task call-name-of
+  take callee, like expression
+
+  like text
+
+  mark private
+
+  sift callee
+    case variable
+      back name
+    case member
+      back name
+    miss back ''
+
+task identifier-name-of
+  take node, like expression
+
+  like text
+
+  mark private
+
+  sift node
+    case variable
+      back name
+    miss back ''
+
+task endpoint-from-call
+  take callee, like expression
+  take arguments, like list, like expression
+
+  like text
+
+  mark private
+
+  sift callee
+    case member
+      take target
+      flex receiver-name, identifier-name-of(target)
+      case is-present(receiver-name)
+        back receiver-name
+    miss
+      flex nothing, 0
+
+  case is-above(arguments.length, 0)
+    back identifier-name-of(get(arguments, 0))
+  back ''
+
+task action-kind-of-call
+  take called, like text
+
+  like text
+
+  mark private
+
+  case or(is-equal(called, 'session-send'), or(is-equal(called, 'session-send-step'), is-equal(called, 'send')))
+    back 'send'
+  case or(is-equal(called, 'session-receive'), or(is-equal(called, 'session-receive-step'), is-equal(called, 'receive')))
+    back 'receive'
+  case or(is-equal(called, 'session-select'), or(is-equal(called, 'session-select-step'), is-equal(called, 'select')))
+    back 'select'
+  case or(is-equal(called, 'session-offer'), or(is-equal(called, 'session-offer-step'), is-equal(called, 'offer')))
+    back 'offer'
+  case or(is-equal(called, 'session-close'), or(is-equal(called, 'session-close-step'), is-equal(called, 'close')))
+    back 'close'
+  back ''
+
+task kind-matches-action
+  take endpoint-kind, like text
+  take action-kind, like text
+
+  like boolean
+
+  mark private
+
+  case is-equal(endpoint-kind, 'session-endpoint')
+    back true
+  case is-equal(endpoint-kind, 'session-send')
+    back is-equal(action-kind, 'send')
+  case is-equal(endpoint-kind, 'session-receive')
+    back is-equal(action-kind, 'receive')
+  case is-equal(endpoint-kind, 'session-select')
+    back is-equal(action-kind, 'select')
+  case is-equal(endpoint-kind, 'session-offer')
+    back is-equal(action-kind, 'offer')
+  case is-equal(endpoint-kind, 'session-end')
+    back is-equal(action-kind, 'close')
+  back true
+
+task expression-has-session-let, mark private
+  take node, like expression
+  like boolean
+
+  sift node
+    case binary
+      back or(expression-has-session-let(left), expression-has-session-let(right))
+    case unary
+      back expression-has-session-let(operand)
+    case call
+      case expression-has-session-let(callee)
+        back true
+
+      walk args
+        take argument
+        case expression-has-session-let(argument)
+          back true
+
+      back false
+    case array
+      walk items
+        take item
+        case expression-has-session-let(item)
+          back true
+
+      back false
+    case map
+      walk entries
+        take entry
+        case
+          or
+            expression-has-session-let(entry.key)
+            expression-has-session-let(entry.value)
+
+          back true
+
+      back false
+    case record
+      walk fields
+        take field
+        case expression-has-session-let(field.value)
+          back true
+
+      walk positional
+        take item
+        case expression-has-session-let(item)
+          back true
+
+      back false
+    case member
+      case expression-has-session-let(target)
+        back true
+
+      sift index
+        case some
+          take index-expression
+          back expression-has-session-let(index-expression)
+        case none
+          back false
+    case template
+      walk parts
+        take part
+        sift part
+          case value
+            case expression-has-session-let(value)
+              back true
+          case chunk
+            turn next
+
+      back false
+    case await
+      back expression-has-session-let(expr)
+    case conditional
+      walk branches
+        take branch
+        case
+          or
+            expression-has-session-let(branch.cond)
+            expression-has-session-let(branch.value)
+
+          back true
+
+      sift otherwise
+        case some
+          take fallback-expression
+          back expression-has-session-let(fallback-expression)
+        case none
+          back false
+    case closure
+      back statements-have-session-let(body)
+    miss back false
+
+task statements-have-session-let, mark private
+  take statements, like list, like statement
+  like boolean
+
+  walk statements
+    take item
+
+    sift item
+      case let
+        case is-unequal(session-kind-from-type(type), '')
+          back true
+        case is-unequal(session-kind-from-type(expression-type(init)), '')
+          back true
+        case expression-has-session-let(init)
+          back true
+      case assign
+        case
+          or
+            expression-has-session-let(target)
+            expression-has-session-let(value)
+
+          back true
+      case expression
+        case expression-has-session-let(expr)
+          back true
+      case if
+        walk branches
+          take branch
+          case
+            or
+              expression-has-session-let(branch.cond)
+              statements-have-session-let(branch.body)
+
+            back true
+
+        sift otherwise
+          case some
+            take else-body
+            case statements-have-session-let(else-body)
+              back true
+          case none
+            flex nothing, 0
+      case match
+        case expression-has-session-let(subject)
+          back true
+
+        walk cases
+          take match-arm
+          case statements-have-session-let(match-arm.body)
+            back true
+
+        sift otherwise
+          case some
+            take miss-body
+            case statements-have-session-let(miss-body)
+              back true
+          case none
+            flex nothing, 0
+      case while
+        case
+          or
+            expression-has-session-let(cond)
+            statements-have-session-let(body)
+
+          back true
+      case for-each
+        case
+          or
+            expression-has-session-let(iterable)
+            statements-have-session-let(body)
+
+          back true
+      case return
+        sift value
+          case some
+            take returned-expression
+            case expression-has-session-let(returned-expression)
+              back true
+          case none
+            flex nothing, 0
+      case guard
+        case statements-have-session-let(body)
+          back true
+
+        walk catches
+          take clause
+
+          case statements-have-session-let(clause.body)
+            back true
+
+        sift finally
+          case some
+            take finally-body
+
+            case statements-have-session-let(finally-body)
+              back true
+          case none
+            flex nothing, 0
+      case throw
+        case expression-has-session-let(value)
+          back true
+      case function
+        case not(stub)
+          case statements-have-session-let(body)
+            back true
+      miss turn next
+
+  back false
+
+# Gate-callable AST audit for Grade-1 session endpoints declared in Term tasks.
+# Verifies protocol direction compatibility, linear single-step consumption,
+# and completion before scope exit.
+task check-session-types
+  take program, like list, like statement
+  take file, like text
+
+  like list, like diagnostic
+
+  flex diagnostics, make list
+  flex empty-skips, make list
+
+  walk program
+    take top-statement
+    sift top-statement
+      case function
+        take name, name task-name
+        take params, name task-parameters
+        take body, name task-body
+        take stub, name is-stub
+        take span, name task-span
+        case or(is-stub, is-unequal(action-kind-of-call(task-name), ''))
+          turn next
+
+        flex has-session-param, false
+
+        walk task-parameters
+          take parameter
+          case is-unequal(session-kind-from-type(parameter.type), '')
+            save has-session-param, true
+            halt
+
+        case
+          and
+            not(has-session-param)
+            not(statements-have-session-let(task-body))
+
+          turn next
+
+        flex from, file
+        sift task-span.file
+          case some
+            take written
+            save from, written
+          case none
+            flex nothing, 0
+
+        flex endpoint-kinds, make hash
+        flex endpoint-spans, make hash
+        flex endpoint-uses, make hash
+
+        walk task-parameters
+          take parameter
+          flex kind, session-kind-from-type(parameter.type)
+          case is-present(kind)
+            save endpoint-kinds.{parameter.name}, kind
+            save endpoint-spans.{parameter.name}, task-span
+            save endpoint-uses.{parameter.name}, 0
+
+        flex reached, reach-statements(task-body, empty-skips)
+
+        walk reached.statements
+          take inner-statement
+          sift inner-statement
+            case let
+              flex kind, session-kind-from-type(type)
+              case is-absent(kind)
+                save kind, session-kind-from-type(expression-type(init))
+              case is-present(kind)
+                save endpoint-kinds.{name}, kind
+                save endpoint-spans.{name}, span
+                save endpoint-uses.{name}, 0
+            miss turn next
+
+        case is-equal(endpoint-kinds.keys().length, 0)
+          turn next
+
+        flex returned-endpoints, make hash
+        walk reached.statements
+          take inner-statement
+          sift inner-statement
+            case return
+              take value, name return-maybe
+              sift return-maybe
+                case some
+                  take returned-expression
+                  flex returned-name, identifier-name-of(returned-expression)
+                  case endpoint-kinds.has(returned-name)
+                    save returned-endpoints.{returned-name}, true
+                case none
+                  turn next
+            miss turn next
+
+        walk reached.expressions
+          take inner-expression
+          sift inner-expression
+            case call
+              take callee
+              take args, name call-arguments
+              take span, name call-span
+              flex called, call-name-of(callee)
+              flex action-kind, action-kind-of-call(called)
+              case is-present(action-kind)
+                flex target-name, endpoint-from-call(callee, call-arguments)
+                case endpoint-kinds.has(target-name)
+                  flex expected-kind, endpoint-kinds.get(target-name)
+                  flex previous-uses, endpoint-uses.get(target-name)
+                  case is-above(previous-uses, 0)
+                    diagnostics.push
+                      report-session-error
+                        make sole-reused
+                        from
+                        call-span
+                        'Grade-1 session endpoint "{target-name}" was already stepped and cannot be used twice'
+                        'bind and step the returned continuation endpoint instead of reusing "{target-name}"'
+                  case not(kind-matches-action(expected-kind, action-kind))
+                    diagnostics.push
+                      report-session-error
+                        make type-mismatch
+                        from
+                        call-span
+                        'session protocol mismatch on "{target-name}": `{action-kind}` is invalid on `{expected-kind}`'
+                        'perform the protocol step matching `{expected-kind}`'
+                  save endpoint-uses.{target-name}, add(previous-uses, 1)
+            miss turn next
+
+        walk endpoint-kinds.keys()
+          take endpoint-name
+          flex kind, endpoint-kinds.get(endpoint-name)
+          flex uses, endpoint-uses.get(endpoint-name)
+          flex requires-step
+            and is-equal(uses, 0)
+              and not(returned-endpoints.has(endpoint-name))
+                is-unequal(kind, 'session-end')
+          case requires-step
+            diagnostics.push
+              report-session-error
+                make sole-reused
+                from
+                endpoint-spans.get(endpoint-name)
+                'unfinished Grade-1 session endpoint "{endpoint-name}" (`{kind}`) was dropped without stepping its protocol'
+                'step "{endpoint-name}" or return it so the session reaches `session-end`'
+      miss turn next
+
+  back diagnostics

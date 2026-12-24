@@ -1,0 +1,1167 @@
+# Dual-decoder differential WebAssembly validator for
+# `@fate/machine`.
+#
+# Runs BOTH `decode-primary.term` and `decode-secondary.term`
+# over every binary and refuses any module where the two
+# independent decoders disagree on a single section, type,
+# import, export, opcode, immediate, or byte offset, in addition
+# to enforcing target-profile contracts, structural index
+# bounds, and optional 5-byte padded LEB128 slot headers.
+mark stable
+
+load @fate/base/bytes
+  find bytes
+  find length, name bytes-length
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/machine/isa/wasm/encode
+  find wasm-field-type
+  find wasm-instruction
+  find wasm-storage-type
+  find wasm-value-type
+
+load @fate/machine/isa/wasm/module
+  find wasm-composite-type
+  find wasm-data-segment
+  find wasm-export-kind
+  find wasm-function-type
+  find wasm-import-kind
+  find wasm-local-declaration
+  find wasm-memory-spec
+
+load @fate/machine/isa/wasm/print
+  find wasm-storage-type-text
+  find wasm-value-type-text
+
+load ./decode-primary
+  find decode-wasm-primary
+  find decoded-wasm-body
+  find decoded-wasm-instruction
+  find decoded-wasm-module
+  find decoded-wasm-section
+
+load ./decode-secondary
+  find decode-wasm-secondary
+  find secondary-body-record
+  find secondary-export-summary
+  find secondary-import-summary
+  find secondary-instruction-record
+  find secondary-section-summary
+  find secondary-wasm-report
+
+load ./profile
+  find is-import-allowed-for-profile
+  find is-instruction-allowed-for-profile-with-gc
+  find wasm-instruction-immediate-summary
+  find wasm-instruction-mnemonic
+  find wasm-profile-contract-for
+  find wasm-profile-name
+  find wasm-target-profile
+
+# Configuration options for differential WebAssembly validation.
+form wasm-validation-options
+  link profile, like wasm-target-profile
+
+  link require-padded-slots, like boolean
+    fall false
+
+  link strict-minimal-leb, like boolean
+    fall false
+
+  link require-zero-custom-sections, like boolean
+    fall false
+
+  link allow-gc, like boolean
+    fall false
+
+# Complete validation outcome combining primary, secondary,
+# differential, slot-padding, and profile checks.
+form wasm-validation-result
+  link ok, like boolean
+  link profile-name, like text
+  link primary-ok, like boolean
+  link secondary-ok, like boolean
+  link decoders-agree, like boolean
+  link padded-slots-valid, like boolean
+  link section-count, like number
+  link function-count, like number
+  link instruction-count, like number
+  link disagreements, like list, like text
+  link errors, like list, like text
+  link primary-module, like decoded-wasm-module
+
+# Construct default validation options for `profile`.
+task default-wasm-validation-options
+  take profile, like wasm-target-profile
+  like wasm-validation-options
+
+  firm contract, wasm-profile-contract-for(profile)
+
+  back
+    make wasm-validation-options
+      bind profile, profile
+      bind require-padded-slots, false
+      bind strict-minimal-leb, false
+      bind require-zero-custom-sections, false
+      bind allow-gc, contract.allow-gc
+
+task minimal-uleb-width, mark private
+  take value, like number
+  like number
+
+  case is-below(value, 128)
+    back 1
+  case is-below(value, 16384)
+    back 2
+  case is-below(value, 2097152)
+    back 3
+  case is-below(value, 268435456)
+    back 4
+
+  back 5
+
+task format-primary-type-signature, mark private
+  take function-type, like wasm-function-type
+  like text
+
+  flex parameters, like list, like text
+    make list
+
+  walk function-type.parameters
+    take parameter-type
+
+    parameters.push(wasm-value-type-text(parameter-type))
+
+  flex results, like list, like text
+    make list
+
+  walk function-type.results
+    take result-type
+
+    results.push(wasm-value-type-text(result-type))
+
+  firm left, parameters.join(',')
+  firm right, results.join(',')
+
+  back '({left})->({right})'
+
+task format-primary-field-label, mark private
+  take field-type, like wasm-field-type
+  like text
+
+  firm storage-text, wasm-storage-type-text(field-type.storage-type)
+
+  case field-type.is-mutable
+    back 'mut:{storage-text}'
+
+  back storage-text
+
+task format-primary-composite-signature, mark private
+  take composite, like wasm-composite-type
+  like text
+
+  sift composite
+    case composite-func
+      take function-type
+      back format-primary-type-signature(function-type)
+    case composite-struct
+      take fields
+
+      flex field-labels, like list, like text
+        make list
+
+      walk fields
+        take field-type
+
+        field-labels.push(format-primary-field-label(field-type))
+
+      firm joined, field-labels.join(',')
+
+      back 'struct({joined})'
+    case composite-array
+      take element
+      back 'array({format-primary-field-label(element)})'
+
+task check-gc-struct-field, mark private
+  take composite-types, like list, like wasm-composite-type
+  take type-index, like number
+  take field-index, like number
+  take require-mutable, like boolean
+  take body-index, like number
+  take mnemonic, like text
+  take errors, like list, like text
+  like void
+
+  case is-minimum(type-index, composite-types.length)
+    errors.push 'function {body-index}: {mnemonic} type {type-index} out of bounds'
+    back
+
+  sift composite-types.get(type-index)
+    case composite-struct
+      take fields
+
+      fork
+        case is-minimum(field-index, fields.length)
+          errors.push 'function {body-index}: {mnemonic} field {field-index} out of bounds for type {type-index}'
+        miss
+          firm field-def, fields.get(field-index)
+
+          case and(require-mutable, not(field-def.is-mutable))
+            errors.push 'function {body-index}: {mnemonic} targets immutable field {field-index} on type {type-index}'
+
+    miss
+      errors.push 'function {body-index}: {mnemonic} type {type-index} is not a struct type'
+
+task check-gc-array-type, mark private
+  take composite-types, like list, like wasm-composite-type
+  take type-index, like number
+  take require-mutable, like boolean
+  take body-index, like number
+  take mnemonic, like text
+  take errors, like list, like text
+  like void
+
+  case is-minimum(type-index, composite-types.length)
+    errors.push 'function {body-index}: {mnemonic} type {type-index} out of bounds'
+    back
+
+  sift composite-types.get(type-index)
+    case composite-array
+      take element
+
+      case and(require-mutable, not(element.is-mutable))
+        errors.push 'function {body-index}: {mnemonic} targets immutable array type {type-index}'
+
+    miss
+      errors.push 'function {body-index}: {mnemonic} type {type-index} is not an array type'
+
+task format-primary-limits, mark private
+  take minimum-value, like number
+  take has-maximum, like boolean
+  take maximum-value, like number
+  like text
+
+  fork
+    case has-maximum
+      back '{minimum-value}..{maximum-value}'
+    miss back '{minimum-value}..unbound'
+
+task format-primary-locals, mark private
+  take locals, like list, like wasm-local-declaration
+  like text
+
+  flex parts, like list, like text
+    make list
+
+  walk locals
+    take local-decl
+
+    parts.push '{local-decl.count}x{wasm-value-type-text(local-decl.type)}'
+
+  back parts.join(',')
+
+task primary-export-kind-name, mark private
+  take kind, like wasm-export-kind
+  like text
+
+  sift kind
+    case export-func
+      back 'func'
+    case export-table
+      back 'table'
+    case export-memory
+      back 'memory'
+    case export-global
+      back 'global'
+
+# Compare the primary decoded module and secondary report
+# exhaustively. Any discrepancy in status, header, sections,
+# types, imports, exports, locals, opcodes, immediates, or byte
+# offsets is returned as an error.
+task compare-primary-and-secondary
+  take primary, like decoded-wasm-module
+  take secondary, like secondary-wasm-report
+  like list, like text
+
+  flex disagreements, like list, like text
+    make list
+
+  case is-unequal(primary.ok, secondary.ok)
+    disagreements.push 'decoder status disagreement: primary ok={primary.ok}, secondary ok={secondary.ok}'
+
+  case is-unequal(primary.magic-valid, secondary.magic-valid)
+    disagreements.push('magic validity disagreement')
+
+  case is-unequal(primary.version, secondary.version)
+    disagreements.push 'version disagreement: primary {primary.version} vs secondary {secondary.version}'
+
+  case is-unequal(primary.sections.length, secondary.sections.length)
+    disagreements.push 'section count disagreement: primary {primary.sections.length} vs secondary {secondary.sections.length}'
+
+  flex section-index, 0
+
+  walk case
+    and
+      is-below(section-index, primary.sections.length)
+      is-below(section-index, secondary.sections.length)
+
+    firm primary-section, primary.sections.get(section-index)
+    firm secondary-section, secondary.sections.get(section-index)
+
+    case
+      is-unequal(primary-section.section-id, secondary-section.section-id)
+      disagreements.push 'section[{section-index}] id mismatch: {primary-section.section-id} vs {secondary-section.section-id}'
+
+    case
+      is-unequal primary-section.payload-offset
+        secondary-section.payload-offset
+
+      disagreements.push 'section[{section-index}] offset mismatch: {primary-section.payload-offset} vs {secondary-section.payload-offset}'
+
+    case
+      is-unequal(primary-section.payload-size, secondary-section.payload-size)
+      disagreements.push 'section[{section-index}] size mismatch: {primary-section.payload-size} vs {secondary-section.payload-size}'
+
+    case
+      is-unequal primary-section.size-leb-length
+        secondary-section.size-leb-length
+
+      disagreements.push 'section[{section-index}] LEB width mismatch: {primary-section.size-leb-length} vs {secondary-section.size-leb-length}'
+
+    save section-index, add(section-index, 1)
+
+  firm spec, primary.module-spec
+
+  case is-unequal(primary.has-gc-types, secondary.has-gc-types)
+    disagreements.push 'gc type presence mismatch: primary {primary.has-gc-types} vs secondary {secondary.has-gc-types}'
+
+  firm primary-type-count
+    fork
+      case is-above(primary.composite-types.length, 0)
+        primary.composite-types.length
+      miss
+        spec.types.length
+
+  case is-unequal(primary-type-count, secondary.type-signatures.length)
+    disagreements.push 'type count mismatch: primary {primary-type-count} vs secondary {secondary.type-signatures.length}'
+
+  flex type-index, 0
+
+  walk case
+    and
+      is-below(type-index, primary-type-count)
+      is-below(type-index, secondary.type-signatures.length)
+
+    flex left-sig, ''
+
+    fork
+      case is-above(primary.composite-types.length, 0)
+        save left-sig
+          format-primary-composite-signature(primary.composite-types.get(type-index))
+      miss
+        save left-sig
+          format-primary-type-signature(spec.types.get(type-index))
+
+    firm right-sig, secondary.type-signatures.get(type-index)
+
+    case is-unequal(left-sig, right-sig)
+      disagreements.push 'type[{type-index}] mismatch: {left-sig} vs {right-sig}'
+
+    save type-index, add(type-index, 1)
+
+  case is-unequal(spec.imports.length, secondary.imports.length)
+    disagreements.push 'import count mismatch: primary {spec.imports.length} vs secondary {secondary.imports.length}'
+
+  flex import-index, 0
+
+  walk case
+    and
+      is-below(import-index, spec.imports.length)
+      is-below(import-index, secondary.imports.length)
+
+    firm left-import, spec.imports.get(import-index)
+    firm right-import, secondary.imports.get(import-index)
+
+    case is-unequal(left-import.module-name, right-import.module-name)
+      disagreements.push 'import[{import-index}] module mismatch: {left-import.module-name} vs {right-import.module-name}'
+
+    case is-unequal(left-import.field-name, right-import.field-name)
+      disagreements.push 'import[{import-index}] field mismatch: {left-import.field-name} vs {right-import.field-name}'
+
+    flex left-kind, ''
+    flex left-detail, ''
+
+    sift left-import.kind
+      case import-func
+        take type-index
+
+        save left-kind, 'func'
+        save left-detail, 'type={type-index}'
+
+      case import-table
+        take table
+
+        save left-kind, 'table'
+
+        save left-detail
+          '{wasm-value-type-text(table.element-type)}:{format-primary-limits(table.minimum-elements, table.has-maximum, table.maximum-elements)}'
+
+      case import-memory
+        take memory
+
+        save left-kind, 'memory'
+
+        save left-detail
+          format-primary-limits memory.minimum-pages
+            memory.has-maximum
+            memory.maximum-pages
+
+      case import-global
+        take value-type
+        take is-mutable
+
+        save left-kind, 'global'
+        flex mut-flag, 0
+
+        case is-mutable
+          save mut-flag, 1
+
+        save left-detail, '{wasm-value-type-text(value-type)}:mut={mut-flag}'
+
+    case is-unequal(left-kind, right-import.kind-name)
+      disagreements.push 'import[{import-index}] kind mismatch: {left-kind} vs {right-import.kind-name}'
+
+    case is-unequal(left-detail, right-import.detail)
+      disagreements.push 'import[{import-index}] detail mismatch: {left-detail} vs {right-import.detail}'
+
+    save import-index, add(import-index, 1)
+
+  case is-unequal(spec.exports.length, secondary.exports.length)
+    disagreements.push 'export count mismatch: primary {spec.exports.length} vs secondary {secondary.exports.length}'
+
+  flex export-index, 0
+
+  walk case
+    and
+      is-below(export-index, spec.exports.length)
+      is-below(export-index, secondary.exports.length)
+
+    firm left-export, spec.exports.get(export-index)
+    firm right-export, secondary.exports.get(export-index)
+    firm left-kind-name, primary-export-kind-name(left-export.kind)
+
+    case
+      or
+        is-unequal(left-export.name, right-export.name)
+        is-unequal(left-kind-name, right-export.kind-name)
+        is-unequal(left-export.index, right-export.index)
+
+      disagreements.push 'export[{export-index}] mismatch: {left-export.name}/{left-kind-name}/{left-export.index} vs {right-export.name}/{right-export.kind-name}/{right-export.index}'
+
+    save export-index, add(export-index, 1)
+
+  case
+    or
+      is-unequal(spec.has-start-function, secondary.has-start)
+      is-unequal(spec.start-function-index, secondary.start-index)
+
+    disagreements.push 'start section mismatch between primary and secondary decoders'
+
+  case
+    or
+      is-unequal(primary.has-data-count, secondary.has-data-count)
+      is-unequal(primary.data-count, secondary.data-count)
+
+    disagreements.push 'data count section mismatch between primary and secondary decoders'
+
+  case
+    is-unequal(spec.data-segments.length, secondary.data-summaries.length)
+    disagreements.push 'data segment count mismatch: primary {spec.data-segments.length} vs secondary {secondary.data-summaries.length}'
+
+  case is-unequal(primary.function-bodies.length, secondary.bodies.length)
+    disagreements.push 'function body count mismatch: primary {primary.function-bodies.length} vs secondary {secondary.bodies.length}'
+
+  flex body-index, 0
+
+  walk case
+    and
+      is-below(body-index, primary.function-bodies.length)
+      is-below(body-index, secondary.bodies.length)
+
+    firm left-body, primary.function-bodies.get(body-index)
+    firm right-body, secondary.bodies.get(body-index)
+
+    case
+      is-unequal(left-body.size-header-offset, right-body.size-header-offset)
+      disagreements.push 'body[{body-index}] header offset mismatch: {left-body.size-header-offset} vs {right-body.size-header-offset}'
+
+    case
+      is-unequal(left-body.size-header-length, right-body.size-header-length)
+      disagreements.push 'body[{body-index}] header LEB width mismatch: {left-body.size-header-length} vs {right-body.size-header-length}'
+
+    case is-unequal(left-body.body-offset, right-body.body-offset)
+      disagreements.push 'body[{body-index}] offset mismatch: {left-body.body-offset} vs {right-body.body-offset}'
+
+    case is-unequal(left-body.body-size, right-body.body-size)
+      disagreements.push 'body[{body-index}] size mismatch: {left-body.body-size} vs {right-body.body-size}'
+
+    firm left-locals, format-primary-locals(left-body.locals)
+
+    case is-unequal(left-locals, right-body.local-summary)
+      disagreements.push 'body[{body-index}] locals mismatch: {left-locals} vs {right-body.local-summary}'
+
+    case
+      is-unequal left-body.instructions.length, right-body.instructions.length
+      disagreements.push 'body[{body-index}] instruction count mismatch: {left-body.instructions.length} vs {right-body.instructions.length}'
+
+    flex inst-index, 0
+
+    walk case
+      and
+        is-below(inst-index, left-body.instructions.length)
+        is-below(inst-index, right-body.instructions.length)
+
+      firm left-inst, left-body.instructions.get(inst-index)
+      firm right-inst, right-body.instructions.get(inst-index)
+      firm left-mnemonic, wasm-instruction-mnemonic(left-inst.instruction)
+
+      firm left-immediates
+        wasm-instruction-immediate-summary(left-inst.instruction)
+
+      case is-unequal(left-inst.byte-offset, right-inst.byte-offset)
+        disagreements.push 'body[{body-index}] inst[{inst-index}] offset mismatch: {left-inst.byte-offset} vs {right-inst.byte-offset}'
+
+      case is-unequal(left-inst.byte-length, right-inst.byte-length)
+        disagreements.push 'body[{body-index}] inst[{inst-index}] length mismatch: {left-inst.byte-length} vs {right-inst.byte-length}'
+
+      case is-unequal(left-mnemonic, right-inst.mnemonic)
+        disagreements.push 'body[{body-index}] inst[{inst-index}] opcode mismatch: {left-mnemonic} vs {right-inst.mnemonic}'
+
+      case is-unequal(left-immediates, right-inst.immediates)
+        disagreements.push 'body[{body-index}] inst[{inst-index}] immediates mismatch: {left-immediates} vs {right-inst.immediates}'
+
+      save inst-index, add(inst-index, 1)
+
+    save body-index, add(body-index, 1)
+
+  back disagreements
+
+# Validate a pre-decoded `(primary, secondary)` pair against
+# `options`. Useful both internally and for differential-refusal
+# tests.
+task validate-decoded-pair
+  take primary, like decoded-wasm-module
+  take secondary, like secondary-wasm-report
+  take options, like wasm-validation-options
+  like wasm-validation-result
+
+  firm contract, wasm-profile-contract-for(options.profile)
+  firm disagreements, compare-primary-and-secondary(primary, secondary)
+  firm decoders-agree, is-equal(disagreements.length, 0)
+
+  flex errors, like list, like text
+    make list
+
+  walk primary.errors
+    take item
+
+    errors.push('primary: {item}')
+
+  walk secondary.errors
+    take item
+
+    errors.push('secondary: {item}')
+
+  walk disagreements
+    take item
+
+    errors.push('differential: {item}')
+
+  flex instruction-count, 0
+
+  walk primary.function-bodies
+    take body
+
+    save instruction-count, add(instruction-count, body.instructions.length)
+
+  firm padded-slots-valid
+    and
+      primary.code-section-size-padded-5
+      primary.all-function-slots-padded-5
+
+  case
+    and
+      options.require-padded-slots
+      is-above(primary.function-bodies.length, 0)
+      not(padded-slots-valid)
+
+    errors.push 'module does not use 5-byte padded LEB128 code section and function slot headers'
+
+  case options.strict-minimal-leb
+    case primary.has-non-minimal-leb
+      errors.push 'module contains non-minimal LEB128 encoding under strict minimal mode'
+
+    case not(options.require-padded-slots)
+      walk primary.sections
+        take section
+
+        firm minimal-width, minimal-uleb-width(section.payload-size)
+
+        case is-above(section.size-leb-length, minimal-width)
+          errors.push 'section {section.section-id} uses non-minimal size LEB128 ({section.size-leb-length} bytes vs minimal {minimal-width})'
+
+      walk primary.function-bodies
+        take body
+
+        firm minimal-width, minimal-uleb-width(body.body-size)
+
+        case is-above(body.size-header-length, minimal-width)
+          errors.push 'function body {body.function-index} uses non-minimal size LEB128 ({body.size-header-length} bytes vs minimal {minimal-width})'
+
+  case
+    and
+      options.require-zero-custom-sections
+      is-above(primary.custom-section-count, 0)
+
+    errors.push 'module contains {primary.custom-section-count} custom sections under zero-custom policy'
+
+  firm gc-allowed, or(contract.allow-gc, options.allow-gc)
+
+  case and(primary.has-gc-types, not(gc-allowed))
+    errors.push 'module uses WasmGC types disallowed by profile {contract.name}'
+
+  case
+    and
+      primary.ok
+      secondary.ok
+      decoders-agree
+
+    firm spec, primary.module-spec
+    flex imported-func-count, 0
+    flex imported-table-count, 0
+    flex imported-memory-count, 0
+    flex imported-global-count, 0
+
+    flex global-mutability, like list, like boolean
+      make list
+
+    flex all-func-types, like list, like number
+      make list
+
+    walk spec.imports
+      take entry
+
+      case
+        not
+          is-import-allowed-for-profile(options.profile, entry.module-name, entry.field-name)
+
+        errors.push 'import "{entry.module-name}"."{entry.field-name}" is disallowed by profile {contract.name}'
+
+      sift entry.kind
+        case import-func
+          take type-index
+
+          save imported-func-count, add(imported-func-count, 1)
+
+          all-func-types.push(type-index)
+
+          case is-minimum(type-index, spec.types.length)
+            errors.push 'import function "{entry.field-name}" references out-of-bounds type {type-index}'
+
+        case import-table
+          save imported-table-count, add(imported-table-count, 1)
+
+        case import-memory
+          take memory
+
+          save imported-memory-count, add(imported-memory-count, 1)
+
+          case is-above(memory.minimum-pages, contract.maximum-memory-pages)
+            errors.push 'imported memory minimum pages ({memory.minimum-pages}) exceeds profile limit ({contract.maximum-memory-pages})'
+
+        case import-global
+          take is-mutable
+
+          save imported-global-count, add(imported-global-count, 1)
+
+          global-mutability.push(is-mutable)
+
+    walk spec.functions
+      take function-def
+
+      all-func-types.push(function-def.index)
+
+    walk spec.memories
+      take memory
+
+      case is-above(memory.minimum-pages, contract.maximum-memory-pages)
+        errors.push 'memory minimum pages ({memory.minimum-pages}) exceeds profile limit ({contract.maximum-memory-pages})'
+
+      case
+        and
+          memory.has-maximum
+          is-above(memory.maximum-pages, contract.maximum-memory-pages)
+
+        errors.push 'memory maximum pages ({memory.maximum-pages}) exceeds profile limit ({contract.maximum-memory-pages})'
+
+    walk spec.globals
+      take global-spec
+
+      global-mutability.push(global-spec.is-mutable)
+
+    firm total-funcs, add(imported-func-count, spec.functions.length)
+    firm total-tables, add(imported-table-count, spec.tables.length)
+    firm total-memories, add(imported-memory-count, spec.memories.length)
+    firm total-globals, add(imported-global-count, spec.globals.length)
+
+    flex seen-exports
+      like hash
+        like text
+        like boolean
+      make hash
+
+    walk spec.exports
+      take entry
+
+      case seen-exports.has(entry.name)
+        errors.push('duplicate export name "{entry.name}"')
+
+      seen-exports.set(entry.name, true)
+
+      sift entry.kind
+        case export-func
+          case is-minimum(entry.index, total-funcs)
+            errors.push 'export "{entry.name}" references out-of-bounds function {entry.index}'
+        case export-table
+          case is-minimum(entry.index, total-tables)
+            errors.push 'export "{entry.name}" references out-of-bounds table {entry.index}'
+        case export-memory
+          case is-minimum(entry.index, total-memories)
+            errors.push 'export "{entry.name}" references out-of-bounds memory {entry.index}'
+        case export-global
+          case is-minimum(entry.index, total-globals)
+            errors.push 'export "{entry.name}" references out-of-bounds global {entry.index}'
+
+    case spec.has-start-function
+      fork
+        case
+          or
+            is-below(spec.start-function-index, 0)
+            is-minimum(spec.start-function-index, total-funcs)
+
+          errors.push 'start function index {spec.start-function-index} is out of bounds'
+        miss
+          firm start-type-index, all-func-types.get(spec.start-function-index)
+
+          fork
+            case is-minimum(start-type-index, spec.types.length)
+              errors.push 'start function references out-of-bounds type {start-type-index}'
+            miss
+              firm start-type, spec.types.get(start-type-index)
+
+              case
+                or
+                  is-above(start-type.parameters.length, 0)
+                  is-above(start-type.results.length, 0)
+
+                errors.push('start function must have empty signature [] -> []')
+
+    walk spec.elements
+      take element-segment
+
+      case is-minimum(element-segment.table-index, total-tables)
+        errors.push 'element segment references out-of-bounds table {element-segment.table-index}'
+
+      walk element-segment.function-indices
+        take function-index
+
+        case is-minimum(function-index, total-funcs)
+          errors.push 'element segment references out-of-bounds function {function-index}'
+
+    flex body-index, 0
+
+    walk case
+      and
+        is-below(body-index, spec.functions.length)
+        is-below(body-index, primary.function-bodies.length)
+
+      firm function-def, spec.functions.get(body-index)
+      firm body, primary.function-bodies.get(body-index)
+
+      case is-minimum(function-def.index, spec.types.length)
+        errors.push 'function {body-index} references out-of-bounds type {function-def.index}'
+
+      firm has-composites, is-below(function-def.index, primary.composite-types.length)
+
+      case has-composites
+        sift primary.composite-types.get(function-def.index)
+          case composite-func
+            save body-index, body-index
+          miss
+            errors.push 'function {body-index} references non-function GC type {function-def.index}'
+
+      flex total-locals, 0
+
+      case is-below(function-def.index, spec.types.length)
+        save total-locals
+          spec.types.get(function-def.index).parameters.length
+
+      walk body.locals
+        take local-decl
+
+        save total-locals, add(total-locals, local-decl.count)
+
+      flex control-depth, 1
+
+      walk body.instructions
+        take decoded-inst
+
+        firm instruction, decoded-inst.instruction
+
+        case
+          not(is-instruction-allowed-for-profile-with-gc(options.profile, instruction, gc-allowed))
+          errors.push 'function {body-index} offset {decoded-inst.byte-offset}: instruction "{wasm-instruction-mnemonic(instruction)}" disallowed by profile {contract.name}'
+
+        sift instruction
+          case op-block
+            save control-depth, add(control-depth, 1)
+          case op-loop
+            save control-depth, add(control-depth, 1)
+          case op-if
+            save control-depth, add(control-depth, 1)
+          case op-end
+            save control-depth, subtract(control-depth, 1)
+
+          case op-br
+            take depth
+
+            case is-minimum(depth, control-depth)
+              errors.push 'function {body-index}: br depth {depth} exceeds control depth {control-depth}'
+
+          case op-br-if
+            take depth
+
+            case is-minimum(depth, control-depth)
+              errors.push 'function {body-index}: br_if depth {depth} exceeds control depth {control-depth}'
+
+          case op-br-table
+            take targets
+            take default-target
+
+            case is-minimum(default-target, control-depth)
+              errors.push 'function {body-index}: br_table default depth {default-target} exceeds control depth {control-depth}'
+
+            walk targets
+              take target-depth
+
+              case is-minimum(target-depth, control-depth)
+                errors.push 'function {body-index}: br_table target depth {target-depth} exceeds control depth {control-depth}'
+
+          case op-call
+            take function-index
+
+            case is-minimum(function-index, total-funcs)
+              errors.push 'function {body-index}: call target {function-index} out of bounds'
+
+          case op-return-call
+            take function-index
+
+            case is-minimum(function-index, total-funcs)
+              errors.push 'function {body-index}: return_call target {function-index} out of bounds'
+
+          case op-call-indirect
+            take type-index
+            take table-index
+
+            case is-minimum(type-index, spec.types.length)
+              errors.push 'function {body-index}: call_indirect type {type-index} out of bounds'
+
+            case is-minimum(table-index, total-tables)
+              errors.push 'function {body-index}: call_indirect table {table-index} out of bounds'
+
+          case op-return-call-indirect
+            take type-index
+            take table-index
+
+            case is-minimum(type-index, spec.types.length)
+              errors.push 'function {body-index}: return_call_indirect type {type-index} out of bounds'
+
+            case is-minimum(table-index, total-tables)
+              errors.push 'function {body-index}: return_call_indirect table {table-index} out of bounds'
+
+          case op-local-get
+            take index
+
+            case is-minimum(index, total-locals)
+              errors.push 'function {body-index}: local.get {index} out of bounds ({total-locals})'
+
+          case op-local-set
+            take index
+
+            case is-minimum(index, total-locals)
+              errors.push 'function {body-index}: local.set {index} out of bounds ({total-locals})'
+
+          case op-local-tee
+            take index
+
+            case is-minimum(index, total-locals)
+              errors.push 'function {body-index}: local.tee {index} out of bounds ({total-locals})'
+
+          case op-global-get
+            take index
+
+            case is-minimum(index, total-globals)
+              errors.push 'function {body-index}: global.get {index} out of bounds ({total-globals})'
+
+          case op-global-set
+            take index
+
+            fork
+              case is-minimum(index, total-globals)
+                errors.push 'function {body-index}: global.set {index} out of bounds ({total-globals})'
+              miss
+                case not(global-mutability.get(index))
+                  errors.push 'function {body-index}: global.set {index} targets immutable global'
+
+          case op-memory-init
+            take data-index
+
+            case not(primary.has-data-count)
+              errors.push 'function {body-index}: memory.init requires DataCount section'
+
+            case is-minimum(data-index, spec.data-segments.length)
+              errors.push 'function {body-index}: memory.init data index {data-index} out of bounds'
+
+          case op-data-drop
+            take data-index
+
+            case not(primary.has-data-count)
+              errors.push 'function {body-index}: data.drop requires DataCount section'
+
+            case is-minimum(data-index, spec.data-segments.length)
+              errors.push 'function {body-index}: data.drop data index {data-index} out of bounds'
+
+          case op-struct-new
+            take type-index
+
+            fork
+              case is-minimum(type-index, primary.composite-types.length)
+                errors.push 'function {body-index}: struct.new type {type-index} out of bounds'
+              miss
+                sift primary.composite-types.get(type-index)
+                  case composite-struct
+                    save control-depth, control-depth
+                  miss
+                    errors.push 'function {body-index}: struct.new type {type-index} is not a struct type'
+
+          case op-struct-new-default
+            take type-index
+
+            fork
+              case is-minimum(type-index, primary.composite-types.length)
+                errors.push 'function {body-index}: struct.new_default type {type-index} out of bounds'
+              miss
+                sift primary.composite-types.get(type-index)
+                  case composite-struct
+                    save control-depth, control-depth
+                  miss
+                    errors.push 'function {body-index}: struct.new_default type {type-index} is not a struct type'
+
+          case op-struct-get
+            take type-index
+            take field-index
+
+            check-gc-struct-field
+              bind composite-types, primary.composite-types
+              bind type-index, type-index
+              bind field-index, field-index
+              bind require-mutable, false
+              bind body-index, body-index
+              bind mnemonic, 'struct.get'
+              bind errors, errors
+
+          case op-struct-get-s
+            take type-index
+            take field-index
+
+            check-gc-struct-field
+              bind composite-types, primary.composite-types
+              bind type-index, type-index
+              bind field-index, field-index
+              bind require-mutable, false
+              bind body-index, body-index
+              bind mnemonic, 'struct.get_s'
+              bind errors, errors
+
+          case op-struct-get-u
+            take type-index
+            take field-index
+
+            check-gc-struct-field
+              bind composite-types, primary.composite-types
+              bind type-index, type-index
+              bind field-index, field-index
+              bind require-mutable, false
+              bind body-index, body-index
+              bind mnemonic, 'struct.get_u'
+              bind errors, errors
+
+          case op-struct-set
+            take type-index
+            take field-index
+
+            check-gc-struct-field
+              bind composite-types, primary.composite-types
+              bind type-index, type-index
+              bind field-index, field-index
+              bind require-mutable, true
+              bind body-index, body-index
+              bind mnemonic, 'struct.set'
+              bind errors, errors
+
+          case op-array-new
+            take type-index
+
+            check-gc-array-type
+              bind composite-types, primary.composite-types
+              bind type-index, type-index
+              bind require-mutable, false
+              bind body-index, body-index
+              bind mnemonic, 'array.new'
+              bind errors, errors
+
+          case op-array-new-default
+            take type-index
+
+            check-gc-array-type
+              bind composite-types, primary.composite-types
+              bind type-index, type-index
+              bind require-mutable, false
+              bind body-index, body-index
+              bind mnemonic, 'array.new_default'
+              bind errors, errors
+
+          case op-array-new-fixed
+            take type-index
+
+            check-gc-array-type
+              bind composite-types, primary.composite-types
+              bind type-index, type-index
+              bind require-mutable, false
+              bind body-index, body-index
+              bind mnemonic, 'array.new_fixed'
+              bind errors, errors
+
+          case op-array-get
+            take type-index
+
+            check-gc-array-type
+              bind composite-types, primary.composite-types
+              bind type-index, type-index
+              bind require-mutable, false
+              bind body-index, body-index
+              bind mnemonic, 'array.get'
+              bind errors, errors
+
+          case op-array-get-s
+            take type-index
+
+            check-gc-array-type
+              bind composite-types, primary.composite-types
+              bind type-index, type-index
+              bind require-mutable, false
+              bind body-index, body-index
+              bind mnemonic, 'array.get_s'
+              bind errors, errors
+
+          case op-array-get-u
+            take type-index
+
+            check-gc-array-type
+              bind composite-types, primary.composite-types
+              bind type-index, type-index
+              bind require-mutable, false
+              bind body-index, body-index
+              bind mnemonic, 'array.get_u'
+              bind errors, errors
+
+          case op-array-set
+            take type-index
+
+            check-gc-array-type
+              bind composite-types, primary.composite-types
+              bind type-index, type-index
+              bind require-mutable, true
+              bind body-index, body-index
+              bind mnemonic, 'array.set'
+              bind errors, errors
+
+          case op-ref-test
+            take heap-type
+
+            firm oob-ref-test
+              and
+                is-minimum(heap-type, 0)
+                is-minimum(heap-type, spec.types.length)
+
+            case oob-ref-test
+              errors.push 'function {body-index}: ref.test heap type {heap-type} out of bounds'
+
+          case op-ref-cast
+            take heap-type
+
+            firm oob-ref-cast
+              and
+                is-minimum(heap-type, 0)
+                is-minimum(heap-type, spec.types.length)
+
+            case oob-ref-cast
+              errors.push 'function {body-index}: ref.cast heap type {heap-type} out of bounds'
+
+          case op-ref-null
+            take heap-type
+
+            firm oob-ref-null
+              and
+                is-minimum(heap-type, 0)
+                is-minimum(heap-type, spec.types.length)
+
+            case oob-ref-null
+              errors.push 'function {body-index}: ref.null heap type {heap-type} out of bounds'
+
+          miss save control-depth, control-depth
+
+      save body-index, add(body-index, 1)
+
+  back
+    make wasm-validation-result
+      bind ok, is-equal(errors.length, 0)
+      bind profile-name, contract.name
+      bind primary-ok, primary.ok
+      bind secondary-ok, secondary.ok
+      bind decoders-agree, decoders-agree
+      bind padded-slots-valid, padded-slots-valid
+      bind section-count, primary.sections.length
+      bind function-count, primary.function-bodies.length
+      bind instruction-count, instruction-count
+      bind disagreements, disagreements
+      bind errors, errors
+      bind primary-module, primary
+
+# Validate a raw `.wasm` binary against `options` using BOTH
+# independent decoders (`decode-primary` and
+# `decode-secondary`).
+task validate-wasm-module, mark roam
+  take binary, like bytes
+  take options, like wasm-validation-options
+  like wasm-validation-result
+
+  firm primary, decode-wasm-primary(binary)
+  firm secondary, decode-wasm-secondary(binary)
+
+  back validate-decoded-pair(primary, secondary, options)

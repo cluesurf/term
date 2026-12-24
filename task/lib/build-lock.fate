@@ -1,0 +1,1619 @@
+# Cross-process build lock for Term toolchain runs.
+#
+# Pure Term port of task/fate/line-lock.ts using @fate/base/*.
+# Run via
+# `term run task/lib/build-lock.tree -- show|take|free|run|prove [options]`.
+#
+# show who holds the lock, or `free`, and the waiting line in
+# order take --by <item> hold the lock by hand (waits); again by
+# the same item renews it
+#   free --by <item>                 release the lock; exits 3 if held by another
+# run [--by <item>] -- <cmd...> hold the lock while a command
+# runs, passing TERM_LINE_LOCK=<token> prove self-test the lock
+# on a throwaway temp root (`status: PASS`)
+load @fate/base/console
+  find log
+  find error
+
+load @fate/base/process
+  find exit
+
+load @fate/base/process/current
+  find read, name read-current-process
+
+load @fate/base/process/probe
+  find is-alive
+
+load @fate/base/process/run
+  find run-attached
+
+load @fate/base/environment
+  find variable
+  find has-variable
+  find set-variable
+  find remove-variable
+
+load @fate/base/environment/path
+  find known-directory
+
+load @fate/base/path
+  find join, name path-join
+  find directory, name path-directory
+
+load @fate/base/file/blocking
+  find read, name read-file
+  find exists, name path-exists
+  find stat, name path-stat-of
+  find list, name list-dir
+  find rename-path
+  find write-path
+
+load @fate/base/file/create
+  find make-folder
+  find make-new-folder
+
+load @fate/base/file/remove
+  find remove-all
+
+load @fate/base/time
+  find now-instant, name epoch-now
+
+load @fate/base/date
+  find now-text
+
+load @fate/base/calendar
+  find parse, name parse-rfc-3339
+  find format, name format-rfc-3339
+
+load @fate/base/clock
+  find sleep
+
+load @fate/base/uuid
+  find version4
+
+load @fate/base/float
+  find round
+  find to-decimal
+  find to-number
+
+load @fate/base/text
+  find ends-with
+  find substring
+  find pad-left
+  find trim
+
+load @fate/base/text/number
+  find parse-integer
+  find parse-float
+
+load @fate/base/list
+  find list
+  find get, name list-get
+  find join, name list-join
+  find sort, name list-sort
+
+load @fate/base/ordering
+  find ordering
+  find from-texts
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/json
+  find parse, name json-parse
+  find get-field
+  find is-null
+  find as-number
+  find as-boolean
+  find field-text
+  find make-object
+  find set-field
+  find from-text
+  find from-number
+  find from-boolean
+
+load @fate/base/json/indent
+  find stringify-indented
+
+load ./root
+  find term-root
+
+# ---- helpers & constants ----
+task noop, mark private
+  like void
+
+  back
+
+task token-env
+  like text
+
+  back 'TERM_LINE_LOCK'
+
+task by-env
+  like text
+
+  back 'TERM_LINE_LOCK_BY'
+
+task default-wait-seconds
+  like number
+
+  back 3600
+
+task default-hours
+  like float
+
+  back divide(1.0, 3.0)
+
+task hand-cap-ms
+  like number
+
+  back 900000
+
+task half-made-ms
+  like number
+
+  back 30000
+
+task break-held-ms
+  like number
+
+  back 10000
+
+task ticket-live-ms
+  like number
+
+  back 120000
+
+task head-poll-ms
+  like number
+
+  back 100
+
+task queue-poll-ms
+  like number
+
+  back 1000
+
+task refused-by
+  like text
+
+  back 'none-held'
+
+# ---- records ----
+form lock-holder
+  link by, like text
+  link pid, like number
+  link at, like text
+  link token, like text
+  link manual, like boolean
+  link host, like text
+  link taken, like text
+
+form lock-ticket
+  link name, like text
+  link by, like text
+  link pid, like number
+  link arrived, like text
+  link live, like boolean
+  link why, like text
+
+form lock-options
+  link term, like text
+  link by, like text
+  link wait, like number
+  link manual, like boolean
+  link hours, like float
+  link quiet, like boolean
+
+form lock-outcome
+  link ok, like boolean
+  link owned, like boolean
+  link token, like text
+  link message, like text
+  link code, like number
+
+# ---- path helpers ----
+task lock-path
+  take term, like text
+  like text
+
+  back
+    path-join path-join(path-join(path-join(term, '.base'), '@term'), 'code')
+      'line-lock'
+
+task break-path
+  take term, like text
+  like text
+
+  back '{lock-path(term)}.break'
+
+task waiters-path
+  take term, like text
+  like text
+
+  back '{lock-path(term)}.waiters'
+
+task current-pid, mark private
+  like number
+
+  firm info, read-current-process()
+  back info.id
+
+task current-host, mark private
+  like text
+
+  fork test, has-variable('HOSTNAME')
+    hold back variable('HOSTNAME')
+
+  back ''
+
+task read-env-text, mark private
+  take name, like text
+  like text
+
+  fork test, has-variable(name)
+    hold back variable(name)
+
+  back ''
+
+task parse-time-ms, mark private
+  take stamp, like text
+  like number
+
+  fork
+    mark unsafe
+    back parse-rfc-3339(stamp)
+
+  halt take
+    take problem
+    back 0
+
+task format-one-decimal, mark private
+  take value, like float
+  like text
+
+  firm tenths, to-number(round(multiply(value, 10.0)))
+
+  flex neg, false
+  flex abs-t, tenths
+
+  fork test, is-below(abs-t, 0)
+    hold
+      save neg, true
+      save abs-t, subtract(0, abs-t)
+
+  firm frac, modulo(abs-t, 10)
+  firm whole, divide(subtract(abs-t, frac), 10)
+
+  fork test, neg
+    hold back '-{whole}.{frac}'
+
+  back '{whole}.{frac}'
+
+# ---- holder I/O ----
+task read-holder
+  take term, like text
+  like maybe, like lock-holder
+
+  firm file, path-join(lock-path(term), 'holder.json')
+
+  fork
+    mark unsafe
+    firm raw, read-file(file)
+    firm doc, json-parse(raw)
+    firm by, field-text(doc, 'by')
+    flex at, field-text(doc, 'at')
+    firm token, field-text(doc, 'token')
+    firm host, field-text(doc, 'host')
+    firm taken-raw, field-text(doc, 'taken')
+    flex taken, taken-raw
+    fork test, is-equal(taken, '')
+      hold
+        save taken, at
+    firm pid-field, get-field(doc, 'pid')
+    flex pid, 0
+    fork test, not(is-null(pid-field))
+      hold
+        save pid, to-number(as-number(pid-field))
+    firm manual-field, get-field(doc, 'manual')
+    flex manual, false
+    fork test, not(is-null(manual-field))
+      hold
+        save manual, as-boolean(manual-field)
+    firm holder
+      make lock-holder
+        bind by, by
+        bind pid, pid
+        bind at, at
+        bind token, token
+        bind manual, manual
+        bind host, host
+        bind taken, taken
+    back make some, holder
+
+  halt take
+    take problem
+    back make none
+
+task write-holder
+  take term, like text
+  take holder, like lock-holder
+  like boolean
+
+  firm file, path-join(lock-path(term), 'holder.json')
+  firm temp, '{file}.{current-pid()}'
+
+  flex rec, make-object()
+  save rec, set-field(rec, 'by', from-text(holder.by))
+  save rec, set-field(rec, 'pid', from-number(holder.pid))
+  save rec, set-field(rec, 'at', from-text(holder.at))
+  save rec, set-field(rec, 'taken', from-text(holder.taken))
+  save rec, set-field(rec, 'token', from-text(holder.token))
+  save rec, set-field(rec, 'manual', from-boolean(holder.manual))
+  save rec, set-field(rec, 'host', from-text(holder.host))
+  firm body, '{stringify-indented(rec, 2)}\n'
+
+  fork test, not(write-path(temp, body))
+    hold back false
+
+  back rename-path(temp, file)
+
+task hand-age
+  take holder, like lock-holder
+  like number
+
+  flex origin, holder.taken
+
+  fork test, is-equal(origin, '')
+    hold
+      save origin, holder.at
+
+  back subtract(epoch-now().to-epoch-milliseconds(), parse-time-ms(origin))
+
+task stale-reason
+  take term, like text
+  take hours, like float
+  like maybe, like text
+
+  firm dir, lock-path(term)
+  firm holder-opt, read-holder(term)
+
+  sift holder-opt
+    case none
+      fork
+        mark unsafe
+        firm st, path-stat-of(dir)
+        firm age, subtract(epoch-now().to-epoch-milliseconds(), to-number(st.changed))
+        fork test, is-above(age, half-made-ms())
+          hold
+            firm secs, to-number(round(divide(to-decimal(age), 1000.0)))
+            firm msg, 'no holder for {secs} s'
+
+            back make some, msg
+        back make none
+
+      halt take
+        take problem
+        firm gone, 'gone'
+
+        back make some, gone
+
+    case some
+      take holder
+
+      fork test, holder.manual
+        hold
+          firm held, hand-age(holder)
+
+          fork test, is-above(held, hand-cap-ms())
+            hold
+              firm mins, to-number(round(divide(to-decimal(held), 60000.0)))
+              firm msg, 'taken by hand {mins} min ago, past the 15 min cap'
+
+              back make some, msg
+
+          firm age
+            subtract(epoch-now().to-epoch-milliseconds(), parse-time-ms(holder.at))
+          firm limit-ms, multiply(hours, 3600000.0)
+
+          fork test, is-above(to-decimal(age), limit-ms)
+            hold
+              firm hrs, format-one-decimal(divide(to-decimal(age), 3600000.0))
+              firm msg, 'taken by hand {hrs} h ago, not renewed'
+
+              back make some, msg
+
+          back make none
+
+      fork test, is-alive(holder.pid)
+        hold back make none
+
+      firm dead-msg, 'pid {holder.pid} is dead'
+      back make some, dead-msg
+
+task describe-holder
+  take holder-opt, like maybe, like lock-holder
+  like text
+
+  sift holder-opt
+    case none
+      back 'being taken'
+    case some
+      take holder
+
+      fork test, holder.manual
+        hold back '{holder.by} (by hand, since {holder.at})'
+
+      back '{holder.by} (pid {holder.pid}, since {holder.at})'
+
+task same-holder
+  take a, like maybe, like lock-holder
+  take b, like maybe, like lock-holder
+  like boolean
+
+  sift a
+    case none
+      sift b
+        case none
+          back true
+        case some
+          take bh
+          back false
+
+    case some
+      take ah
+
+      sift b
+        case none
+          back false
+
+        case some
+          take bh
+          back
+            and
+              is-equal(ah.token, bh.token)
+              is-equal(ah.pid, bh.pid)
+              is-equal(ah.at, bh.at)
+              is-equal(ah.by, bh.by)
+
+# ---- compare-and-break mutex ----
+task acquire-break, mark private
+  take term, like text
+  like boolean
+
+  firm bp, break-path(term)
+  flex made, false
+
+  fork
+    mark unsafe
+    save made, make-new-folder(bp)
+
+  halt take
+    take problem
+    back false
+
+  fork test, made
+    hold back true
+
+  fork
+    mark unsafe
+    firm st, path-stat-of(bp)
+    firm age, subtract(epoch-now().to-epoch-milliseconds(), to-number(st.changed))
+    fork test, is-above(age, break-held-ms())
+      hold
+        remove-all bp
+
+  halt take
+    take problem
+    noop()
+
+  back false
+
+task release-break, mark private
+  take term, like text
+  like void
+
+  fork
+    mark unsafe
+    remove-all break-path(term)
+
+  halt take
+    take problem
+    noop()
+
+task acquire-break-waiting
+  mark async
+  mark private
+  take term, like text
+  like boolean
+
+  flex tries, 0
+
+  walk test
+    hook test, is-below(tries, 4000)
+    hook hold
+      fork test, acquire-break(term)
+        hold back true
+
+      sleep 5
+
+      save tries, add(tries, 1)
+
+  back false
+
+task remove-lock-dir, mark private
+  take term, like text
+  like void
+
+  firm nonce, substring(version4(), 0, 8)
+  firm aside, '{lock-path(term)}.stale-{current-pid()}-{nonce}'
+
+  fork test, not(rename-path(lock-path(term), aside))
+    hold back
+
+  fork
+    mark unsafe
+    remove-all aside
+
+  halt take
+    take problem
+    noop()
+
+task break-stale, mark private
+  take term, like text
+  take judged, like maybe, like lock-holder
+  take hours, like float
+  like boolean
+
+  fork test, not(acquire-break(term))
+    hold back false
+
+  flex broke, false
+
+  fork test
+    and
+      path-exists(lock-path(term))
+      same-holder(read-holder(term), judged)
+    hold
+      sift stale-reason(term, hours)
+        case some
+          take reason
+          remove-lock-dir term
+
+          save broke, true
+        case none
+          noop()
+
+  release-break term
+  back broke
+
+task renew-hand
+  mark async
+  mark private
+  take term, like text
+  take holder, like lock-holder
+  like boolean
+
+  fork test, not(acquire-break-waiting(term))
+    hold back false
+
+  flex ok, false
+  firm expected, make some, holder
+
+  fork test, same-holder(read-holder(term), expected)
+    hold
+      flex orig-taken, holder.taken
+
+      fork test, is-equal(orig-taken, '')
+        hold
+          save orig-taken, holder.at
+
+      firm renewed
+        make lock-holder
+          bind by, holder.by
+          bind pid, holder.pid
+          bind at, now-text()
+          bind token, holder.token
+          bind manual, holder.manual
+          bind host, holder.host
+          bind taken, orig-taken
+      save ok, write-holder(term, renewed)
+
+  release-break term
+  back ok
+
+# ---- waiters queue ----
+task ticket-name
+  take arrived, like number
+  take pid, like number
+  take nonce, like text
+  like text
+
+  firm a-pad, pad-left('{arrived}', 15, '0')
+  firm p-pad, pad-left('{pid}', 10, '0')
+
+  back '{a-pad}-{p-pad}-{nonce}.json'
+
+task read-queue
+  take term, like text
+  take clear, like boolean
+  like list, like lock-ticket
+
+  flex out, make list
+  firm wp, waiters-path(term)
+
+  fork test, not(path-exists(wp))
+    hold back out
+
+  flex names, make list
+
+  fork
+    mark unsafe
+    walk list-dir(wp)
+      take entry
+
+      fork test, ends-with(entry.name, '.json')
+        hold
+          names.push entry.name
+
+  halt take
+    take problem
+    back out
+
+  firm sorted, list-sort(names, from-texts)
+
+  walk sorted
+    take name
+    firm file, path-join(wp, name)
+    fork
+      mark unsafe
+      firm raw, read-file(file)
+      firm st, path-stat-of(file)
+      firm doc, json-parse(raw)
+      firm by, field-text(doc, 'by')
+      firm arrived, field-text(doc, 'arrived')
+      firm pid-field, get-field(doc, 'pid')
+      flex pid, 0
+      fork test, not(is-null(pid-field))
+        hold
+          save pid, to-number(as-number(pid-field))
+      firm touched, to-number(st.changed)
+      firm age, subtract(epoch-now().to-epoch-milliseconds(), touched)
+      flex why, ''
+      fork test, not(is-alive(pid))
+        hold
+          save why, 'pid {pid} is dead'
+        miss
+          fork test, is-above(age, ticket-live-ms())
+            hold
+              firm secs, to-number(round(divide(to-decimal(age), 1000.0)))
+              save why, 'not touched for {secs} s'
+      firm live, is-equal(why, '')
+      fork test, and(not(live), clear)
+        hold
+          remove-all file
+      out.push
+        make lock-ticket
+          bind name, name
+          bind by, by
+          bind pid, pid
+          bind arrived, arrived
+          bind live, live
+          bind why, why
+
+    halt take
+      take problem
+      turn next
+
+  back out
+
+task stamp-ticket, mark private
+  take term, like text
+  take file, like text
+  take by, like text
+  take arrived, like number
+  like void
+
+  fork
+    mark unsafe
+    make-folder waiters-path(term)
+    flex rec, make-object()
+    save rec, set-field(rec, 'by', from-text(by))
+    save rec, set-field(rec, 'pid', from-number(current-pid()))
+    save rec, set-field(rec, 'arrived', from-text(format-rfc-3339(arrived)))
+    save rec, set-field(rec, 'host', from-text(current-host()))
+    firm part, '{file}.part'
+    firm written, write-path(part, '{stringify-indented(rec, 2)}\n')
+    fork test, written
+      hold
+        rename-path part, file
+
+  halt take
+    take problem
+    noop()
+
+task remove-ticket, mark private
+  take file, like text
+  like void
+
+  fork
+    mark unsafe
+    remove-all file
+
+  halt take
+    take problem
+    noop()
+
+task tickets-ahead, mark private
+  take term, like text
+  take my-name, like text
+  like list, like lock-ticket
+
+  flex out, make list
+
+  walk read-queue(term, true)
+    take ticket
+
+    fork test, ticket.live
+      hold
+        sift from-texts(ticket.name, my-name)
+          case less
+            out.push ticket
+          case equal
+            noop()
+          case greater
+            noop()
+
+  back out
+
+# ---- acquire & release ----
+form attempt-result
+  link done, like boolean
+  link outcome, like lock-outcome
+  link told, like text
+
+task try-take-once
+  mark async
+  mark private
+  take opts, like lock-options
+  take my-name, like text
+  take ticket-file, like text
+  take inherited, like text
+  take hand-by, like text
+  take arrived, like number
+  take until, like number
+  take prev-told, like text
+  like attempt-result
+
+  firm empty-outcome
+    make lock-outcome
+      bind ok, false
+      bind owned, false
+      bind token, ''
+      bind message, ''
+      bind code, 0
+  firm ahead, tickets-ahead(opts.term, my-name)
+  flex made, false
+
+  fork test, is-equal(ahead.length, 0)
+    hold
+      fork
+        mark unsafe
+        save made, make-new-folder(lock-path(opts.term))
+
+      halt take
+        take problem
+        remove-ticket ticket-file
+
+        firm err-out
+          make lock-outcome
+            bind ok, false
+            bind owned, false
+            bind token, ''
+            bind message, 'line lock: could not create lock directory'
+            bind code, 1
+
+        back
+          make attempt-result
+            bind done, true
+            bind outcome, err-out
+            bind told, prev-told
+
+  fork test, made
+    hold
+      firm token, version4()
+      firm stamp, now-text()
+      flex pid-val, current-pid()
+
+      fork test, opts.manual
+        hold
+          save pid-val, 0
+
+      firm holder
+        make lock-holder
+          bind by, opts.by
+          bind pid, pid-val
+          bind at, stamp
+          bind token, token
+          bind manual, opts.manual
+          bind host, current-host()
+          bind taken, stamp
+
+      fork test, write-holder(opts.term, holder)
+        hold
+          remove-ticket ticket-file
+
+          firm win-out
+            make lock-outcome
+              bind ok, true
+              bind owned, true
+              bind token, token
+              bind message, ''
+              bind code, 0
+
+          back
+            make attempt-result
+              bind done, true
+              bind outcome, win-out
+              bind told, prev-told
+
+      back
+        make attempt-result
+          bind done, false
+          bind outcome, empty-outcome
+          bind told, prev-told
+
+  firm holder-opt, read-holder(opts.term)
+
+  sift holder-opt
+    case some
+      take holder
+      firm own-hand
+        and
+          holder.manual
+          or
+            is-equal(holder.by, opts.by)
+            and(is-unequal(hand-by, ''), is-equal(holder.by, hand-by))
+      firm capped
+        and
+          own-hand
+          is-above(hand-age(holder), hand-cap-ms())
+
+      fork test, and(capped, opts.manual)
+        hold
+          firm mins, to-number(round(divide(to-decimal(hand-age(holder)), 60000.0)))
+
+          remove-ticket ticket-file
+
+          firm cap-out
+            make lock-outcome
+              bind ok, false
+              bind owned, false
+              bind token, ''
+              bind message
+                'line lock: renew refused, held by {describe-holder(holder-opt)}, {mins} min from its take, past the 15 min cap. It is stale to every other taker: free it (free --by {holder.by}) and take it anew'
+              bind code, 3
+
+          back
+            make attempt-result
+              bind done, true
+              bind outcome, cap-out
+              bind told, prev-told
+
+      firm matches-token
+        and
+          is-unequal(inherited, '')
+          is-equal(holder.token, inherited)
+
+      fork test, or(matches-token, and(own-hand, not(capped)))
+        hold
+          fork test, holder.manual
+            hold
+              fork test, not(renew-hand(opts.term, holder))
+                hold
+                  back
+                    make attempt-result
+                      bind done, false
+                      bind outcome, empty-outcome
+                      bind told, prev-told
+
+          remove-ticket ticket-file
+
+          firm pass-out
+            make lock-outcome
+              bind ok, true
+              bind owned, false
+              bind token, holder.token
+              bind message, ''
+              bind code, 0
+
+          back
+            make attempt-result
+              bind done, true
+              bind outcome, pass-out
+              bind told, prev-told
+
+    case none
+      noop()
+
+  firm present, path-exists(lock-path(opts.term))
+  firm check-stale, or(present, is-equal(ahead.length, 0))
+
+  fork test, check-stale
+    hold
+      sift stale-reason(opts.term, opts.hours)
+        case some
+          take why
+
+          fork test, break-stale(opts.term, holder-opt, opts.hours)
+            hold
+              fork test, not(opts.quiet)
+                hold
+                  error 'line lock: broke a stale lock of {describe-holder(holder-opt)}: {why}'
+            miss
+              sleep 5
+
+          back
+            make attempt-result
+              bind done, false
+              bind outcome, empty-outcome
+              bind told, prev-told
+
+        case none
+          noop()
+
+  flex line-note, ''
+
+  fork test, is-above(ahead.length, 0)
+    hold
+      firm first-ticket, list-get(ahead, 0)
+      save line-note, ', {ahead.length} waiting ahead (first {first-ticket.by})'
+
+  fork test, is-minimum(epoch-now().to-epoch-milliseconds(), until)
+    hold
+      remove-ticket ticket-file
+
+      flex wait-msg
+        'line lock: free but not this waiter\'s turn{line-note}, still held after {opts.wait} s ({lock-path(opts.term)})'
+
+      fork test, present
+        hold
+          save wait-msg
+            'line lock: held by {describe-holder(holder-opt)}{line-note}, still held after {opts.wait} s ({lock-path(opts.term)})'
+
+      firm late-out
+        make lock-outcome
+          bind ok, false
+          bind owned, false
+          bind token, ''
+          bind message, wait-msg
+          bind code, 3
+
+      back
+        make attempt-result
+          bind done, true
+          bind outcome, late-out
+          bind told, prev-told
+
+  flex who, 'the line'
+
+  fork test, present
+    hold
+      save who, describe-holder(holder-opt)
+
+  firm status-line, '{who}{line-note}'
+  flex next-told, prev-told
+
+  fork test
+    and
+      not(opts.quiet)
+      is-unequal(status-line, prev-told)
+    hold
+      error 'line lock: waiting for {status-line}'
+
+      save next-told, status-line
+
+  stamp-ticket opts.term, ticket-file, opts.by, arrived
+
+  fork test, is-equal(ahead.length, 0)
+    hold
+      sleep head-poll-ms()
+    miss
+      sleep queue-poll-ms()
+
+  back
+    make attempt-result
+      bind done, false
+      bind outcome, empty-outcome
+      bind told, next-told
+
+task take-line-lock, mark async
+  take opts, like lock-options
+  like lock-outcome
+
+  fork test, is-equal(opts.by, refused-by())
+    hold
+      back
+        make lock-outcome
+          bind ok, false
+          bind owned, false
+          bind token, ''
+          bind message
+            'line lock: refused, no item is named {refused-by()}: take it under your item\'s id'
+          bind code, 2
+
+  firm parent-dir, path-directory(lock-path(opts.term))
+
+  fork
+    mark unsafe
+    make-folder parent-dir
+
+  halt take
+    take problem
+    back
+      make lock-outcome
+        bind ok, false
+        bind owned, false
+        bind token, ''
+        bind message, 'line lock: could not create {parent-dir}'
+        bind code, 1
+
+  firm inherited, read-env-text(token-env())
+  firm hand-by, read-env-text(by-env())
+  firm arrived, epoch-now().to-epoch-milliseconds()
+  firm until, add(arrived, multiply(opts.wait, 1000))
+  firm my-name, ticket-name(arrived, current-pid(), substring(version4(), 0, 8))
+  firm ticket-file, path-join(waiters-path(opts.term), my-name)
+
+  flex told, ''
+  flex ticks, 0
+  firm max-ticks, add(multiply(opts.wait, 20), 1000)
+
+  walk test
+    hook test, is-below(ticks, max-ticks)
+    hook hold
+      firm res
+        try-take-once opts
+          my-name
+          ticket-file
+          inherited
+          hand-by
+          arrived
+          until
+          told
+
+      fork test, res.done
+        hold back res.outcome
+
+      save told, res.told
+      save ticks, add(ticks, 1)
+
+  remove-ticket ticket-file
+
+  back
+    make lock-outcome
+      bind ok, false
+      bind owned, false
+      bind token, ''
+      bind message, 'line lock: timed out waiting for lock ({lock-path(opts.term)})'
+      bind code, 3
+
+task release-held-lock, mark private
+  take repository-root, like text
+  take lock-token, like text
+  take holder-name, like text
+  like boolean
+
+  flex freed, false
+
+  fork
+    case not(path-exists(lock-path(repository-root)))
+      save freed, true
+    miss
+      sift read-holder(repository-root)
+        case some
+          take holder
+          firm match-token
+            and
+              is-unequal(lock-token, '')
+              is-equal(holder.token, lock-token)
+          firm match-holder
+            and
+              is-unequal(holder-name, '')
+              is-equal(holder.by, holder-name)
+
+          case or(match-token, match-holder)
+            remove-lock-dir repository-root
+
+            save freed, true
+
+        case none
+          noop()
+
+  release-break repository-root
+  back freed
+
+task free-line-lock, mark async
+  take term, like text
+  take token, like text
+  take by, like text
+  like boolean
+
+  case not(acquire-break-waiting(term))
+    back false
+
+  back
+    release-held-lock
+      bind repository-root, term
+      bind lock-token, token
+      bind holder-name, by
+
+task free-line-lock-now
+  take repository-root, like text
+  take lock-token, like text
+  take holder-name, like text
+  like boolean
+
+  flex acquired, false
+  flex attempts, 0
+
+  walk case
+    and
+      not(acquired)
+      is-below(attempts, 500)
+    save acquired, acquire-break(repository-root)
+    save attempts, add(attempts, 1)
+
+  case not(acquired)
+    back false
+
+  back
+    release-held-lock
+      bind repository-root, repository-root
+      bind lock-token, lock-token
+      bind holder-name, holder-name
+
+# ---- proof self-test ----
+task check-assertion, mark private
+  take label, like text
+  take holds, like boolean
+  like number
+
+  fork test, holds
+    hold
+      log 'ok   {label}'
+      back 0
+
+  log 'FAIL {label}'
+  back 1
+
+task prove-lock, mark async
+  like void
+
+  firm root
+    path-join known-directory('temporary')
+      'term-build-lock-prove-{current-pid()}-{substring(version4(), 0, 8)}'
+  flex failed, 0
+
+  make-folder lock-path(root)
+  write-holder root
+    make lock-holder
+      bind by, 'ghost'
+      bind pid, 999999
+      bind at, now-text()
+      bind token, 'x'
+      bind manual, false
+      bind host, ''
+      bind taken, now-text()
+
+  flex dead-stale, false
+
+  sift stale-reason(root, default-hours())
+    case some
+      take why
+      save dead-stale, true
+    case none
+      save dead-stale, false
+
+  save failed, add(failed, check-assertion('a dead pid is stale', dead-stale))
+  firm first
+    take-line-lock
+      make lock-options
+        bind term, root
+        bind by, 'one'
+        bind wait, 0
+        bind manual, false
+        bind hours, default-hours()
+        bind quiet, true
+  flex first-holder-ok, false
+
+  sift read-holder(root)
+    case some
+      take h
+      save first-holder-ok, is-equal(h.by, 'one')
+    case none
+      save first-holder-ok, false
+
+  save failed
+    add failed
+      check-assertion 'the stale lock is broken and taken'
+        and
+          first.ok
+          first.owned
+          first-holder-ok
+  firm second
+    take-line-lock
+      make lock-options
+        bind term, root
+        bind by, 'two'
+        bind wait, 0
+        bind manual, false
+        bind hours, default-hours()
+        bind quiet, true
+  save failed
+    add(failed, check-assertion('a live holder refuses a second taker', not(second.ok)))
+  firm saved-tok, read-env-text(token-env())
+
+  set-variable token-env(), first.token
+
+  firm pass-thru
+    take-line-lock
+      make lock-options
+        bind term, root
+        bind by, 'child'
+        bind wait, 0
+        bind manual, false
+        bind hours, default-hours()
+        bind quiet, true
+
+  fork test, is-equal(saved-tok, '')
+    hold
+      remove-variable token-env()
+    miss
+      set-variable token-env(), saved-tok
+
+  save failed
+    add failed
+      check-assertion 'the holder token passes through'
+        and(pass-thru.ok, not(pass-thru.owned))
+  firm freed-first, free-line-lock(root, first.token, '')
+  save failed
+    add failed
+      check-assertion('freed', and(freed-first, not(path-exists(lock-path(root)))))
+  firm hand-take
+    take-line-lock
+      make lock-options
+        bind term, root
+        bind by, 'hand'
+        bind wait, 0
+        bind manual, true
+        bind hours, default-hours()
+        bind quiet, true
+  firm hand-pass
+    take-line-lock
+      make lock-options
+        bind term, root
+        bind by, 'hand'
+        bind wait, 0
+        bind manual, false
+        bind hours, default-hours()
+        bind quiet, true
+  save failed
+    add failed
+      check-assertion 'a hand lock passes its own item through'
+        and
+          hand-take.ok
+          hand-pass.ok
+          not(hand-pass.owned)
+  firm refused-other, free-line-lock(root, '', 'other')
+  firm freed-hand, free-line-lock(root, '', 'hand')
+  save failed
+    add failed
+      check-assertion('freed by its item only', and(not(refused-other), freed-hand))
+  firm bad-id
+    take-line-lock
+      make lock-options
+        bind term, root
+        bind by, refused-by()
+        bind wait, 0
+        bind manual, true
+        bind hours, default-hours()
+        bind quiet, true
+  save failed
+    add failed
+      check-assertion 'a take under none-held is refused'
+        and(not(bad-id.ok), is-equal(bad-id.code, 2))
+
+  fork
+    mark unsafe
+    remove-all root
+
+  halt take
+    take problem
+    noop()
+
+  fork test, is-equal(failed, 0)
+    hold
+      log 'status: PASS'
+    miss
+      log 'status: FAIL ({failed})'
+      exit 1
+
+# ---- CLI command ----
+task parse-wait-arg, mark private
+  take raw, like text
+  like number
+
+  fork test, is-equal(trim(raw), '')
+    hold back default-wait-seconds()
+
+  fork
+    mark unsafe
+    back parse-integer(trim(raw))
+
+  halt take
+    take problem
+    back default-wait-seconds()
+
+task parse-hours-arg, mark private
+  take raw, like text
+  like float
+
+  fork test, is-equal(trim(raw), '')
+    hold back default-hours()
+
+  fork
+    mark unsafe
+    back parse-float(trim(raw))
+
+  halt take
+    take problem
+    back default-hours()
+
+task build-lock-command, mark async
+  take args, like list, like text
+  take by, like text
+  take root-arg, like text
+  take wait-arg, like text
+  take hours-arg, like text
+  take script, like text
+  like void
+
+  flex verb, ''
+  flex cmd, make list
+  flex at, 0
+
+  walk args
+    take item
+
+    fork test, is-equal(at, 0)
+      hold
+        save verb, item
+      miss
+        cmd.push item
+
+    save at, add(at, 1)
+
+  firm script-name, trim(script)
+
+  fork test
+    and
+      is-equal(verb, 'run')
+      is-equal(cmd.length, 0)
+      is-unequal(script-name, '')
+    hold
+      cmd.push 'pnpm'
+      cmd.push 'run'
+      cmd.push script-name
+
+  flex repository-root, term-root()
+
+  fork test, is-unequal(trim(root-arg), '')
+    hold
+      save repository-root, trim(root-arg)
+
+  flex effective-by, trim(by)
+
+  fork test, is-equal(effective-by, '')
+    hold
+      save effective-by, read-env-text(by-env())
+
+  firm wait-secs, parse-wait-arg(wait-arg)
+  firm hours-val, parse-hours-arg(hours-arg)
+
+  fork test, is-equal(verb, 'prove')
+    hold
+      prove-lock()
+      back
+
+  fork test, or(is-equal(verb, 'show'), is-equal(verb, ''))
+    hold
+      firm holder-opt, read-holder(repository-root)
+
+      fork test, not(path-exists(lock-path(repository-root)))
+        hold
+          log 'line lock: free'
+        miss
+          flex stale-note, ''
+
+          sift stale-reason(repository-root, hours-val)
+            case some
+              take why
+              save stale-note, ' (stale: {why})'
+            case none
+              noop()
+
+          log 'line lock: held by {describe-holder(holder-opt)}{stale-note}'
+
+      flex place, 0
+
+      walk read-queue(repository-root, false)
+        take ticket
+
+        fork test, ticket.live
+          hold
+            save place, add(place, 1)
+
+            log '  {place}. {ticket.by} (pid {ticket.pid}, waiting since {ticket.arrived})'
+          miss
+            log '  -  {ticket.by} (pid {ticket.pid}, dead: {ticket.why}, cleared by the next waiter)'
+
+      back
+
+  fork test, is-equal(verb, 'take')
+    hold
+      fork test, is-equal(effective-by, '')
+        hold
+          error 'line lock: take needs --by <item>'
+          exit 2
+
+      fork test, is-equal(effective-by, refused-by())
+        hold
+          error 'line lock: refused, no item is named {refused-by()}: take it under your item\'s id'
+          exit 2
+
+      firm res
+        take-line-lock
+          make lock-options
+            bind term, repository-root
+            bind by, effective-by
+            bind wait, wait-secs
+            bind manual, true
+            bind hours, hours-val
+            bind quiet, false
+
+      fork test, not(res.ok)
+        hold
+          error res.message
+          exit res.code
+
+      fork test, res.owned
+        hold
+          log 'line lock: taken by {effective-by}'
+        miss
+          log 'line lock: renewed by {effective-by}'
+
+      back
+
+  fork test, is-equal(verb, 'free')
+    hold
+      fork test, is-equal(effective-by, '')
+        hold
+          error 'line lock: free needs --by <item>'
+          exit 2
+
+      fork test, free-line-lock(repository-root, '', effective-by)
+        hold
+          log 'line lock: free'
+          back
+
+      error 'line lock: not freed, held by {describe-holder(read-holder(repository-root))}'
+      exit 3
+
+  fork test, is-equal(verb, 'run')
+    hold
+      fork test, is-equal(cmd.length, 0)
+        hold
+          error 'line lock: run needs -- <command...>'
+          exit 2
+
+      flex run-by, effective-by
+
+      fork test, is-equal(run-by, '')
+        hold
+          firm joined, list-join(cmd, ' ')
+          save run-by, substring(joined, 0, 120)
+
+      firm res
+        take-line-lock
+          make lock-options
+            bind term, repository-root
+            bind by, run-by
+            bind wait, wait-secs
+            bind manual, false
+            bind hours, hours-val
+            bind quiet, false
+
+      fork test, not(res.ok)
+        hold
+          error res.message
+          exit res.code
+
+      firm prog, list-get(cmd, 0)
+      flex child-args, make list
+      firm cmd-len, cmd.length
+      flex idx, 1
+
+      walk test
+        hook test, is-below(idx, cmd-len)
+        hook hold
+          child-args.push list-get(cmd, idx)
+
+          save idx, add(idx, 1)
+
+      flex child-env, make hash
+
+      child-env.set token-env(), res.token
+
+      flex child-code, 1
+
+      fork
+        mark unsafe
+        save child-code, run-attached(prog, child-args, '', child-env, 0)
+
+      halt take
+        take problem
+        error 'line lock: could not start {prog}'
+
+        save child-code, 1
+
+      fork test, res.owned
+        hold
+          free-line-lock repository-root, res.token, ''
+
+      fork test, is-unequal(child-code, 0)
+        hold
+          exit child-code
+
+      back
+
+  error 'usage: build-lock show | take --by <item> | free --by <item> | prove | run [--by <item>] -- <command...>'
+  exit 2
+
+# Cross-process build lock for Term toolchain runs
+hook build-lock
+  # Verb (show, take, free, run, prove) followed by optional
+  # command arguments for run
+  slot args, like list, like text
+
+  # Holder identifier (or TERM_LINE_LOCK_BY)
+  take by
+    like text
+    bind ''
+
+  # Override Term repository root
+  take root
+    like text
+    bind ''
+
+  # Maximum seconds to wait for the lock (default 3600)
+  take wait
+    like text
+    bind ''
+
+  # Hours before an unrenewed hand lock is considered stale
+  # (default 0.333)
+  take hours
+    like text
+    bind ''
+
+  # Package.json script name to run via `pnpm run <script>`
+  # under the lock
+  take script
+    like text
+    bind ''
+
+  task build-lock-command

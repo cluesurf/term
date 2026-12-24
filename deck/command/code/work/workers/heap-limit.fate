@@ -1,0 +1,176 @@
+# THE HEAP ONE BUILD WORKER MAY HOLD. Ported from call/code/worker-heap.ts.
+#
+# `TERM_WORKER_HEAP_MB` sets the limit outright. Otherwise three
+# quarters of the machine's memory is shared between the
+# workers, never under 2048 MB, so a pool of eight on a 48 GB
+# machine gives each 4.5 GB.
+#
+# Surface: `TERM_WORKER_HEAP_MB` is read through
+# @fate/base/environment and parsed in pure Term. `heap-share-mb`
+# reads physical memory through @fate/base/machine
+# `read-total-memory`, and `is-out-of-memory` checks text errors
+# in pure Term (zero node docks, zero binds).
+load @fate/base/environment
+  find has-variable
+  find variable
+
+load @fate/base/float
+  find is-finite
+  find round-down
+  find to-decimal
+  find to-number
+
+load @fate/base/json
+  find as-text
+  find get-field
+  find is-object
+  find is-text
+
+load @fate/base/machine
+  find read-total-memory
+
+load @fate/base/math
+  find maximum
+
+load @fate/base/text
+  find rune-count
+  find contains
+  find ends-with, name text-ends-with
+  find replace, name text-replace
+  find starts-with, name text-starts-with
+  find substring
+  find trim, name text-trim
+
+load @fate/base/text/number
+  find parse-float
+
+# the limit `TERM_WORKER_HEAP_MB` gives, as JavaScript's
+# `Number(...)` reads it: a finite number above zero, floored;
+# else -1
+task heap-given-mb, mark private
+  like number
+
+  case not(has-variable('TERM_WORKER_HEAP_MB'))
+    back -1
+
+  flex written, text-trim(variable('TERM_WORKER_HEAP_MB'))
+
+  case is-absent(written)
+    back -1
+
+  case text-starts-with(written, '+')
+    save written, substring(written, 1)
+
+  case text-starts-with(written, '.')
+    save written, '0{written}'
+
+  save written, text-replace(written, '.e', 'e')
+  save written, text-replace(written, '.E', 'E')
+
+  case text-ends-with(written, '.')
+    save written, substring(written, 0, subtract(rune-count(written), 1))
+
+  fork
+    mark unsafe
+    firm value, parse-float(written)
+    case and(is-finite(value), is-above(value, 0.0))
+      back to-number(round-down(value))
+    back -1
+
+  halt take
+    take problem
+    back -1
+
+# three quarters of the machine's memory shared between the
+# workers, in whole MB, never under the floor
+task heap-share-mb, mark private
+  take workers, like number
+  like number
+
+  firm total-bytes, to-decimal(read-total-memory())
+  firm count, to-decimal(maximum(1, workers))
+  firm share, divide(divide(multiply(total-bytes, 0.75), count), 1048576.0)
+
+  back maximum(2048, to-number(round-down(share)))
+
+form heap-place
+  link line, like number
+  link column, like number
+
+form heap-span
+  link start, like heap-place
+  link end, like heap-place
+
+form heap-marker
+  link span, like heap-span
+
+form heap-diagnostic
+  link code, like number
+  link name, like text
+  link message, like text
+  link file, like text
+  link span, like heap-span
+  link markers, like list, like heap-marker
+  link hint, like text
+  link severity, like text
+
+task worker-heap-mb
+  take workers, like number
+  like number
+
+  firm given, heap-given-mb()
+
+  case is-above(given, -1)
+    back given
+
+  back heap-share-mb(workers)
+
+# a worker's death by its heap limit, told apart from any other
+# crash
+task is-out-of-memory
+  take error, like dynamic
+  like boolean
+
+  case is-text(error)
+    back contains(as-text(error), 'ERR_WORKER_OUT_OF_MEMORY')
+
+  case is-object(error)
+    firm code, get-field(error, 'code')
+
+    case is-text(code)
+      back is-equal(as-text(code), 'ERR_WORKER_OUT_OF_MEMORY')
+
+  back false
+
+# the one diagnostic an out-of-memory unit is reported by,
+# framed at the top of its file
+task out-of-memory-diagnostic
+  take file, like text
+  take limit-mb, like number
+  like heap-diagnostic
+
+  firm span
+    make heap-span
+      bind start
+        make heap-place
+          bind line, 0
+          bind column, 0
+      bind end
+        make heap-place
+          bind line, 0
+          bind column, 0
+  flex markers, make list
+
+  markers.push make heap-marker, bind span, span
+
+  back
+    make heap-diagnostic
+      bind code, 0
+      bind name, 'out-of-memory'
+      bind message
+        'the build worker compiling this file ran out of memory at its {limit-mb} MB heap limit'
+      bind file, file
+      bind span, span
+      bind markers, markers
+      bind hint, 'raise TERM_WORKER_HEAP_MB, or split the file\'s rules'
+      bind severity, 'error'

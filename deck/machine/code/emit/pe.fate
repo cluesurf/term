@@ -1,0 +1,1667 @@
+# Pure-Term Windows PE32+ (64-bit) and PE32 (32-bit) executable
+# writer with DOS stub, COFF/Optional headers, strict W^X
+# `.text`/`.rdata` sections, and a minimal `.idata` Import
+# Address Table (IAT) for `kernel32.dll` (`ExitProcess`,
+# `WriteFile`, `GetStdHandle`, `VirtualAlloc`) built directly on
+# `@fate/base/lace/bytes`.
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+  find unsigned-shift-right
+
+load @fate/base/byte-builder
+  find make-byte-builder
+
+load @fate/base/bytes
+  find bytes
+  find byte-at-or
+  find from-text
+  find length, name bytes-length
+  find slice, name pe-bytes-slice
+  find to-text, name pe-bytes-to-text
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/lace/bytes
+  find byte-sink
+  find make-byte-sink
+  find write-u8
+  find write-u16-le
+  find write-u32-le
+  find write-u64-le
+  find write-bytes
+  find write-utf8
+  find finish-bytes
+
+load @fate/base/list
+  find list
+
+# Supported Windows PE target architectures.
+form pe-architecture
+  case x86-64
+  case aarch64
+  case x86-32
+
+# Windows PE subsystem selector (`CUI = 3`, `GUI = 2`).
+form pe-subsystem
+  case console
+  case graphical
+
+# Section owning an internal PE symbol definition.
+form pe-section-kind
+  case text
+  case rdata
+  case data
+
+# Relocation kinds resolved directly into `.text`.
+form pe-relocation-kind
+  case x86-64-relative-32
+  case x86-64-absolute-64
+
+# Internal PE symbol definition for relocation resolution.
+form pe-symbol
+  link name, like text
+  link section, like pe-section-kind
+  link offset, like number
+
+# Internal relocation patched into `.text`.
+form pe-relocation
+  link kind, like pe-relocation-kind
+  link at-offset, like number
+  link target-symbol, like text
+  link addend, like number
+    fall 0
+
+# Input specification for emitting a PE32+ or PE32 executable.
+form pe-image-input
+  link architecture, like pe-architecture
+  link subsystem, like pe-subsystem
+    fall make console
+  link text-bytes, like bytes
+  link rdata-bytes, like bytes
+  link data-bytes, like bytes
+  link entry-offset, like number
+    fall 0
+  link import-dll, like text
+    fall 'kernel32.dll'
+  link import-symbols, like list, like text
+  link symbols, like list, like pe-symbol
+    fall make list
+  link relocations, like list, like pe-relocation
+    fall make list
+
+# Emitted PE binary plus resolved section RVAs and IAT slot
+# RVAs.
+form pe-emit-result
+  link binary, like bytes
+  link is-pe32-plus, like boolean
+  link image-base, like number
+  link entry-rva, like number
+  link text-rva, like number
+  link rdata-rva, like number
+  link data-rva, like number
+    fall 0
+  link idata-rva, like number
+  link iat-rva, like number
+  link iat-size, like number
+  link iat-slot-rvas
+    like hash
+      like text
+      like number
+  link ok, like boolean
+    fall true
+  link diagnostics, like list, like text
+    fall make list
+
+# Internal result of applying PE text relocations.
+form pe-relocation-result, mark hide
+  link patched-text, like bytes
+  link diagnostics, like list, like text
+
+# PE/COFF format constants.
+firm pe-dos-header-size, 64
+
+firm pe-lfanew-offset, 128
+
+firm pe-machine-amd64, 34404
+
+firm pe-machine-arm64, 43620
+
+firm pe-machine-i386, 332
+
+firm pe-magic-pe32, 267
+
+firm pe-magic-pe32-plus, 523
+
+firm pe-optional-size-pe32, 224
+
+firm pe-optional-size-pe32-plus, 240
+
+firm pe-characteristics-64, 34
+
+firm pe-characteristics-32, 258
+
+firm pe-dll-characteristics-64, 33120
+
+firm pe-dll-characteristics-32, 33088
+
+firm pe-image-base-64, 5368709120
+
+firm pe-image-base-32, 4194304
+
+firm pe-section-alignment, 4096
+
+firm pe-file-alignment, 512
+
+# Section characteristics: .text: CNT_CODE | MEM_EXECUTE |
+# MEM_READ = 0x60000020 (strict W^X)
+firm pe-sec-text-flags, 1610612768
+
+# .rdata: CNT_INITIALIZED_DATA | MEM_READ = 0x40000040
+firm pe-sec-rdata-flags, 1073741888
+
+# .idata / .data: CNT_INITIALIZED_DATA | MEM_READ | MEM_WRITE =
+# 0xC0000040
+firm pe-sec-rwdata-flags, 3221225536
+
+# Round `value` upward to a multiple of `alignment`.
+task pe-align-up, mark private
+  take value, like number
+  take alignment, like number
+  like number
+
+  case is-maximum(alignment, 1)
+    back value
+
+  firm remainder, modulo(value, alignment)
+
+  case is-equal(remainder, 0)
+    back value
+
+  back add(value, subtract(alignment, remainder))
+
+# Write `count` zero bytes into `sink`.
+task pe-write-zeros, mark private
+  take sink, like byte-sink
+  take count, like number
+  like byte-sink
+
+  flex index, 0
+
+  walk case, is-below(index, count)
+    write-u8(sink, 0)
+    save index, add(index, 1)
+
+  back sink
+
+# Pad `sink` with zero bytes until `sink.offset` reaches
+# `target`.
+task pe-pad-to, mark private
+  take sink, like byte-sink
+  take target, like number
+  like byte-sink
+
+  case is-above(target, sink.offset)
+    pe-write-zeros(sink, subtract(target, sink.offset))
+
+  back sink
+
+# Write an 8-byte NUL-padded PE section name.
+task write-pe-section-name, mark private
+  take sink, like byte-sink
+  take name, like text
+  like byte-sink
+
+  firm raw, from-text(name)
+  firm raw-length, bytes-length(raw)
+  flex copy-length, raw-length
+
+  case is-above(copy-length, 8)
+    save copy-length, 8
+
+  flex index, 0
+
+  walk case, is-below(index, copy-length)
+    write-u8(sink, byte-at-or(raw, index, 0))
+    save index, add(index, 1)
+
+  pe-write-zeros(sink, subtract(8, copy-length))
+  back sink
+
+# Write one 40-byte `IMAGE_SECTION_HEADER`.
+task write-pe-section-header, mark private
+  take sink, like byte-sink
+  take name, like text
+  take virtual-size, like number
+  take virtual-address, like number
+  take raw-data-size, like number
+  take raw-data-pointer, like number
+  take characteristics, like number
+  like byte-sink
+
+  write-pe-section-name(sink, name)
+  write-u32-le(sink, virtual-size)
+  write-u32-le(sink, virtual-address)
+  write-u32-le(sink, raw-data-size)
+  write-u32-le(sink, raw-data-pointer)
+  write-u32-le(sink, 0)
+  write-u32-le(sink, 0)
+  write-u16-le(sink, 0)
+  write-u16-le(sink, 0)
+  write-u32-le(sink, characteristics)
+
+  back sink
+
+# Default minimal `kernel32.dll` imports when caller passes
+# none.
+task default-kernel32-symbol-names
+  like list, like text
+
+  firm names
+    make list
+      'ExitProcess'
+      'WriteFile'
+      'GetStdHandle'
+      'VirtualAlloc'
+
+  back names
+
+# Internal container for assembled `.idata` bytes and IAT RVA
+# lookup.
+form idata-layout, mark hide
+  link section-bytes, like bytes
+  link import-directory-size, like number
+  link iat-relative-offset, like number
+  link iat-byte-size, like number
+  link slot-rvas
+    like hash
+      like text
+      like number
+
+# Build the complete `.idata` section containing
+# `IMAGE_IMPORT_DESCRIPTOR`, ILT, IAT, DLL name, and Hint/Name
+# entries.
+task build-pe-idata-section, mark private
+  take idata-rva, like number
+  take dll-name, like text
+  take symbol-names, like list, like text
+  take is-pe32-plus, like boolean
+  like idata-layout
+
+  firm symbol-count, symbol-names.length
+  flex thunk-bytes, 4
+
+  case is-pe32-plus
+    save thunk-bytes, 8
+
+  # Two 20-byte descriptors: 1 active DLL + 1 NUL terminator =
+  # 40 bytes.
+  firm import-directory-size, 40
+  firm ilt-offset, pe-align-up(import-directory-size, thunk-bytes)
+  firm thunk-table-size, multiply(add(symbol-count, 1), thunk-bytes)
+  firm iat-offset, add(ilt-offset, thunk-table-size)
+  firm dll-name-offset, add(iat-offset, thunk-table-size)
+  firm dll-name-raw, from-text(dll-name)
+  firm hint-names-start
+    pe-align-up(add(dll-name-offset, add(bytes-length(dll-name-raw), 1)), 2)
+
+  # Precompute each Hint/Name entry offset and IAT slot RVA.
+  flex hint-name-offsets, like list, like number
+    make list
+  flex slot-rvas
+    like hash
+      like text
+      like number
+    make hash
+  flex cursor, hint-names-start
+  flex sym-index, 0
+
+  walk case, is-below(sym-index, symbol-count)
+    firm sym-name, symbol-names.get(sym-index)
+    firm sym-bytes, from-text(sym-name)
+    firm slot-rva, add(add(idata-rva, iat-offset), multiply(sym-index, thunk-bytes))
+    hint-name-offsets.push(cursor)
+    slot-rvas.set(sym-name, slot-rva)
+    save cursor, pe-align-up(add(add(cursor, 2), add(bytes-length(sym-bytes), 1)), 2)
+    save sym-index, add(sym-index, 1)
+
+  firm sink, make-byte-sink()
+
+  # IMAGE_IMPORT_DESCRIPTOR[0] (20 bytes)
+  write-u32-le(sink, add(idata-rva, ilt-offset))
+  write-u32-le(sink, 0)
+  write-u32-le(sink, 0)
+  write-u32-le(sink, add(idata-rva, dll-name-offset))
+  write-u32-le(sink, add(idata-rva, iat-offset))
+
+  # Null IMAGE_IMPORT_DESCRIPTOR terminator (20 bytes)
+  pe-write-zeros(sink, 20)
+
+  # Import Lookup Table (ILT)
+  pe-pad-to(sink, ilt-offset)
+
+  flex ilt-index, 0
+
+  walk case, is-below(ilt-index, symbol-count)
+    firm hn-rva, add(idata-rva, hint-name-offsets.get(ilt-index))
+    fork
+      case is-pe32-plus
+        write-u64-le(sink, hn-rva)
+      miss
+        write-u32-le(sink, hn-rva)
+    save ilt-index, add(ilt-index, 1)
+
+  pe-write-zeros(sink, thunk-bytes)
+
+  # Import Address Table (IAT, mirrors ILT before loader
+  # binding)
+  pe-pad-to(sink, iat-offset)
+
+  flex iat-index, 0
+
+  walk case, is-below(iat-index, symbol-count)
+    firm hn-rva, add(idata-rva, hint-name-offsets.get(iat-index))
+    fork
+      case is-pe32-plus
+        write-u64-le(sink, hn-rva)
+      miss
+        write-u32-le(sink, hn-rva)
+    save iat-index, add(iat-index, 1)
+
+  pe-write-zeros(sink, thunk-bytes)
+
+  # DLL name string
+  pe-pad-to(sink, dll-name-offset)
+  write-bytes(sink, dll-name-raw)
+  write-u8(sink, 0)
+
+  # Hint/Name entries
+  flex hn-index, 0
+
+  walk case, is-below(hn-index, symbol-count)
+    firm target-offset, hint-name-offsets.get(hn-index)
+    firm sym-name, symbol-names.get(hn-index)
+    pe-pad-to(sink, target-offset)
+    write-u16-le(sink, 0)
+    write-utf8(sink, sym-name)
+    write-u8(sink, 0)
+    save hn-index, add(hn-index, 1)
+
+  back
+    make idata-layout
+      bind section-bytes, finish-bytes(sink)
+      bind import-directory-size, import-directory-size
+      bind iat-relative-offset, iat-offset
+      bind iat-byte-size, thunk-table-size
+      bind slot-rvas, slot-rvas
+
+# Resolve a PE symbol's RVA from section RVAs.
+task resolve-pe-symbol-rva, mark private
+  take symbol, like pe-symbol
+  take text-rva, like number
+  take rdata-rva, like number
+  take data-rva, like number
+  like number
+
+  sift symbol.section
+    case text
+      back add(text-rva, symbol.offset)
+    case rdata
+      back add(rdata-rva, symbol.offset)
+    case data
+      back add(data-rva, symbol.offset)
+
+# Look up a PE symbol's RVA by name across internal sections and
+# IAT slots, returning `-1` if missing.
+task lookup-pe-symbol-rva, mark private
+  take symbols, like list, like pe-symbol
+  take iat-slot-rvas
+    like hash
+      like text
+      like number
+  take target-name, like text
+  take text-rva, like number
+  take rdata-rva, like number
+  take data-rva, like number
+  like number
+
+  walk symbols
+    take entry
+
+    case is-equal(entry.name, target-name)
+      back
+        resolve-pe-symbol-rva
+          bind symbol, entry
+          bind text-rva, text-rva
+          bind rdata-rva, rdata-rva
+          bind data-rva, data-rva
+
+  case iat-slot-rvas.has(target-name)
+    back iat-slot-rvas.get(target-name)
+
+  back -1
+
+# Patch internal `.rdata`/`.data`/`.text` RIP-relative and abs64
+# relocations into a copy of `text-bytes`.
+task apply-pe-relocations, mark private
+  take text-bytes, like bytes
+  take image-base, like number
+  take text-rva, like number
+  take rdata-rva, like number
+  take data-rva, like number
+  take iat-slot-rvas
+    like hash
+      like text
+      like number
+  take symbols, like list, like pe-symbol
+  take relocations, like list, like pe-relocation
+  like pe-relocation-result
+
+  flex diagnostics, like list, like text
+    make list
+
+  case is-equal(relocations.length, 0)
+    back
+      make pe-relocation-result
+        bind patched-text, text-bytes
+        bind diagnostics, diagnostics
+
+  firm builder, make-byte-builder()
+
+  builder.append(text-bytes)
+
+  walk relocations
+    take relocation
+    firm target-rva
+      lookup-pe-symbol-rva
+        bind symbols, symbols
+        bind iat-slot-rvas, iat-slot-rvas
+        bind target-name, relocation.target-symbol
+        bind text-rva, text-rva
+        bind rdata-rva, rdata-rva
+        bind data-rva, data-rva
+
+    fork
+      case is-below(target-rva, 0)
+        diagnostics.push 'unresolved PE relocation symbol "{relocation.target-symbol}" at .text+{relocation.at-offset}'
+      miss
+        firm patch-rva, add(text-rva, relocation.at-offset)
+        firm resolved-rva, add(target-rva, relocation.addend)
+
+        sift relocation.kind
+          case x86-64-relative-32
+            firm delta, subtract(resolved-rva, add(patch-rva, 4))
+            firm delta-u32, bitwise-and(delta, 4294967295)
+
+            builder.set-byte(relocation.at-offset, bitwise-and(delta-u32, 255))
+            builder.set-byte add(relocation.at-offset, 1)
+              bitwise-and(unsigned-shift-right(delta-u32, 8), 255)
+            builder.set-byte add(relocation.at-offset, 2)
+              bitwise-and(unsigned-shift-right(delta-u32, 16), 255)
+            builder.set-byte add(relocation.at-offset, 3)
+              bitwise-and(unsigned-shift-right(delta-u32, 24), 255)
+
+          case x86-64-absolute-64
+            firm resolved-va, add(image-base, resolved-rva)
+
+            builder.set-byte(relocation.at-offset, bitwise-and(resolved-va, 255))
+            builder.set-byte add(relocation.at-offset, 1)
+              bitwise-and(unsigned-shift-right(resolved-va, 8), 255)
+            builder.set-byte add(relocation.at-offset, 2)
+              bitwise-and(unsigned-shift-right(resolved-va, 16), 255)
+            builder.set-byte add(relocation.at-offset, 3)
+              bitwise-and(unsigned-shift-right(resolved-va, 24), 255)
+            builder.set-byte add(relocation.at-offset, 4)
+              bitwise-and(unsigned-shift-right(resolved-va, 32), 255)
+            builder.set-byte add(relocation.at-offset, 5)
+              bitwise-and(unsigned-shift-right(resolved-va, 40), 255)
+            builder.set-byte add(relocation.at-offset, 6)
+              bitwise-and(unsigned-shift-right(resolved-va, 48), 255)
+            builder.set-byte add(relocation.at-offset, 7)
+              bitwise-and(unsigned-shift-right(resolved-va, 56), 255)
+
+  back
+    make pe-relocation-result
+      bind patched-text, builder.finish()
+      bind diagnostics, diagnostics
+
+# Emit a complete Windows PE32+ (64-bit) or PE32 (32-bit)
+# executable with DOS stub, COFF/Optional headers, `.text`,
+# `.rdata`, `.idata` (minimal `kernel32.dll` IAT), and optional
+# `.data`.
+task emit-pe-executable
+  take input, like pe-image-input
+  like pe-emit-result
+
+  flex is-pe32-plus, true
+  flex machine-code, pe-machine-amd64
+
+  sift input.architecture
+    case x86-64
+      save is-pe32-plus, true
+      save machine-code, pe-machine-amd64
+    case aarch64
+      save is-pe32-plus, true
+      save machine-code, pe-machine-arm64
+    case x86-32
+      save is-pe32-plus, false
+      save machine-code, pe-machine-i386
+
+  flex subsystem-code, 3
+
+  sift input.subsystem
+    case console
+      save subsystem-code, 3
+    case graphical
+      save subsystem-code, 2
+
+  flex import-names, input.import-symbols
+
+  case is-equal(import-names.length, 0)
+    save import-names, default-kernel32-symbol-names()
+
+  flex optional-header-size, pe-optional-size-pe32
+  flex optional-magic, pe-magic-pe32
+  flex file-characteristics, pe-characteristics-32
+  flex dll-characteristics, pe-dll-characteristics-32
+  flex image-base, pe-image-base-32
+
+  case is-pe32-plus
+    save optional-header-size, pe-optional-size-pe32-plus
+    save optional-magic, pe-magic-pe32-plus
+    save file-characteristics, pe-characteristics-64
+    save dll-characteristics, pe-dll-characteristics-64
+    save image-base, pe-image-base-64
+
+  firm text-length, bytes-length(input.text-bytes)
+  firm rdata-length, bytes-length(input.rdata-bytes)
+  firm data-length, bytes-length(input.data-bytes)
+  firm has-data, is-above(data-length, 0)
+  flex section-count, 3
+
+  case has-data
+    save section-count, 4
+
+  firm headers-raw-end
+    add add(pe-lfanew-offset, 24)
+      add(optional-header-size, multiply(section-count, 40))
+  firm size-of-headers, pe-align-up(headers-raw-end, pe-file-alignment)
+
+  # Virtual layout (section-aligned to 0x1000) and file layout
+  # (0x0200).
+  flex text-vsize, text-length
+
+  case is-equal(text-vsize, 0)
+    save text-vsize, 1
+
+  firm text-rva, pe-section-alignment
+  firm text-raw-offset, size-of-headers
+  firm text-raw-size, pe-align-up(text-vsize, pe-file-alignment)
+  flex rdata-vsize, rdata-length
+
+  case is-equal(rdata-vsize, 0)
+    save rdata-vsize, 1
+
+  firm rdata-rva, add(text-rva, pe-align-up(text-vsize, pe-section-alignment))
+  firm rdata-raw-offset, add(text-raw-offset, text-raw-size)
+  firm rdata-raw-size, pe-align-up(rdata-vsize, pe-file-alignment)
+  firm idata-rva, add(rdata-rva, pe-align-up(rdata-vsize, pe-section-alignment))
+  firm idata-raw-offset, add(rdata-raw-offset, rdata-raw-size)
+  firm idata-info
+    build-pe-idata-section
+      bind idata-rva, idata-rva
+      bind dll-name, input.import-dll
+      bind symbol-names, import-names
+      bind is-pe32-plus, is-pe32-plus
+  firm idata-vsize, bytes-length(idata-info.section-bytes)
+  firm idata-raw-size, pe-align-up(idata-vsize, pe-file-alignment)
+  firm data-rva, add(idata-rva, pe-align-up(idata-vsize, pe-section-alignment))
+  firm data-raw-offset, add(idata-raw-offset, idata-raw-size)
+
+  flex data-raw-size, 0
+  flex size-of-image, data-rva
+
+  case has-data
+    save data-raw-size, pe-align-up(data-length, pe-file-alignment)
+    save size-of-image, add(data-rva, pe-align-up(data-length, pe-section-alignment))
+
+  firm size-of-initialized-data, add(add(rdata-raw-size, idata-raw-size), data-raw-size)
+  firm entry-rva, add(text-rva, input.entry-offset)
+  firm iat-rva, add(idata-rva, idata-info.iat-relative-offset)
+  firm relocation-result
+    apply-pe-relocations
+      bind text-bytes, input.text-bytes
+      bind image-base, image-base
+      bind text-rva, text-rva
+      bind rdata-rva, rdata-rva
+      bind data-rva, data-rva
+      bind iat-slot-rvas, idata-info.slot-rvas
+      bind symbols, input.symbols
+      bind relocations, input.relocations
+
+  case is-above(relocation-result.diagnostics.length, 0)
+    back
+      make pe-emit-result
+        bind binary, from-text('')
+        bind is-pe32-plus, is-pe32-plus
+        bind image-base, image-base
+        bind entry-rva, entry-rva
+        bind text-rva, text-rva
+        bind rdata-rva, rdata-rva
+        bind data-rva, data-rva
+        bind idata-rva, idata-rva
+        bind iat-rva, iat-rva
+        bind iat-size, idata-info.iat-byte-size
+        bind iat-slot-rvas, idata-info.slot-rvas
+        bind ok, false
+        bind diagnostics, relocation-result.diagnostics
+
+  firm patched-text, relocation-result.patched-text
+  firm sink, make-byte-sink()
+
+  # 64-byte DOS Header ('MZ' + e_lfanew = 0x80)
+  write-u8(sink, 77)
+  write-u8(sink, 90)
+  write-u16-le(sink, 144)
+  write-u16-le(sink, 3)
+  write-u16-le(sink, 0)
+  write-u16-le(sink, 4)
+  write-u16-le(sink, 0)
+  write-u16-le(sink, 65535)
+  write-u16-le(sink, 0)
+  write-u16-le(sink, 184)
+  pe-write-zeros(sink, 42)
+  write-u32-le(sink, pe-lfanew-offset)
+
+  # 64-byte DOS Stub message padded to 0x80
+  write-utf8(sink, 'This program cannot be run in DOS mode.\r\n$')
+  pe-pad-to(sink, pe-lfanew-offset)
+
+  # PE\0\0 Signature (4 bytes)
+  write-u8(sink, 80)
+  write-u8(sink, 69)
+  write-u8(sink, 0)
+  write-u8(sink, 0)
+
+  # 20-byte COFF File Header
+  write-u16-le(sink, machine-code)
+  write-u16-le(sink, section-count)
+  write-u32-le(sink, 0)
+  write-u32-le(sink, 0)
+  write-u32-le(sink, 0)
+  write-u16-le(sink, optional-header-size)
+  write-u16-le(sink, file-characteristics)
+
+  # Optional Header (Standard + Windows + 16 Data Directories)
+  write-u16-le(sink, optional-magic)
+  write-u8(sink, 14)
+  write-u8(sink, 0)
+  write-u32-le(sink, text-raw-size)
+  write-u32-le(sink, size-of-initialized-data)
+  write-u32-le(sink, 0)
+  write-u32-le(sink, entry-rva)
+  write-u32-le(sink, text-rva)
+
+  fork
+    case is-pe32-plus
+      write-u64-le(sink, image-base)
+    miss
+      write-u32-le(sink, rdata-rva)
+      write-u32-le(sink, image-base)
+
+  write-u32-le(sink, pe-section-alignment)
+  write-u32-le(sink, pe-file-alignment)
+  write-u16-le(sink, 6)
+  write-u16-le(sink, 0)
+  write-u16-le(sink, 0)
+  write-u16-le(sink, 0)
+  write-u16-le(sink, 6)
+  write-u16-le(sink, 0)
+  write-u32-le(sink, 0)
+  write-u32-le(sink, size-of-image)
+  write-u32-le(sink, size-of-headers)
+  write-u32-le(sink, 0)
+  write-u16-le(sink, subsystem-code)
+  write-u16-le(sink, dll-characteristics)
+
+  fork
+    case is-pe32-plus
+      write-u64-le(sink, 1048576)
+      write-u64-le(sink, 4096)
+      write-u64-le(sink, 1048576)
+      write-u64-le(sink, 4096)
+    miss
+      write-u32-le(sink, 1048576)
+      write-u32-le(sink, 4096)
+      write-u32-le(sink, 1048576)
+      write-u32-le(sink, 4096)
+
+  write-u32-le(sink, 0)
+  write-u32-le(sink, 16)
+
+  # 16 Data Directories (128 bytes): [1] Import Table, [12] IAT
+  flex dir-index, 0
+
+  walk case, is-below(dir-index, 16)
+    fork
+      case is-equal(dir-index, 1)
+        write-u32-le(sink, idata-rva)
+        write-u32-le(sink, idata-info.import-directory-size)
+      miss
+        fork
+          case is-equal(dir-index, 12)
+            write-u32-le(sink, iat-rva)
+            write-u32-le(sink, idata-info.iat-byte-size)
+          miss
+            write-u32-le(sink, 0)
+            write-u32-le(sink, 0)
+    save dir-index, add(dir-index, 1)
+
+  # Section Headers
+  write-pe-section-header
+    bind sink, sink
+    bind name, '.text'
+    bind virtual-size, text-vsize
+    bind virtual-address, text-rva
+    bind raw-data-size, text-raw-size
+    bind raw-data-pointer, text-raw-offset
+    bind characteristics, pe-sec-text-flags
+  write-pe-section-header
+    bind sink, sink
+    bind name, '.rdata'
+    bind virtual-size, rdata-vsize
+    bind virtual-address, rdata-rva
+    bind raw-data-size, rdata-raw-size
+    bind raw-data-pointer, rdata-raw-offset
+    bind characteristics, pe-sec-rdata-flags
+  write-pe-section-header
+    bind sink, sink
+    bind name, '.idata'
+    bind virtual-size, idata-vsize
+    bind virtual-address, idata-rva
+    bind raw-data-size, idata-raw-size
+    bind raw-data-pointer, idata-raw-offset
+    bind characteristics, pe-sec-rwdata-flags
+
+  case has-data
+    write-pe-section-header
+      bind sink, sink
+      bind name, '.data'
+      bind virtual-size, data-length
+      bind virtual-address, data-rva
+      bind raw-data-size, data-raw-size
+      bind raw-data-pointer, data-raw-offset
+      bind characteristics, pe-sec-rwdata-flags
+
+  # Section Payloads (each padded to FileAlignment = 512)
+  pe-pad-to(sink, text-raw-offset)
+  write-bytes(sink, patched-text)
+  pe-pad-to(sink, add(text-raw-offset, text-raw-size))
+  pe-pad-to(sink, rdata-raw-offset)
+  write-bytes(sink, input.rdata-bytes)
+  pe-pad-to(sink, add(rdata-raw-offset, rdata-raw-size))
+  pe-pad-to(sink, idata-raw-offset)
+  write-bytes(sink, idata-info.section-bytes)
+  pe-pad-to(sink, add(idata-raw-offset, idata-raw-size))
+
+  case has-data
+    pe-pad-to(sink, data-raw-offset)
+    write-bytes(sink, input.data-bytes)
+    pe-pad-to(sink, add(data-raw-offset, data-raw-size))
+
+  back
+    make pe-emit-result
+      bind binary, finish-bytes(sink)
+      bind is-pe32-plus, is-pe32-plus
+      bind image-base, image-base
+      bind entry-rva, entry-rva
+      bind text-rva, text-rva
+      bind rdata-rva, rdata-rva
+      bind data-rva, data-rva
+      bind idata-rva, idata-rva
+      bind iat-rva, iat-rva
+      bind iat-size, idata-info.iat-byte-size
+      bind iat-slot-rvas, idata-info.slot-rvas
+      bind ok, true
+      bind diagnostics, relocation-result.diagnostics
+
+# Read a 16-bit little-endian unsigned integer from `buffer` at
+# `offset`.
+task pe-read-u16-le, mark private
+  take buffer, like bytes
+  take offset, like number
+  like number
+
+  firm byte-zero, byte-at-or(buffer, offset, 0)
+  firm byte-one, byte-at-or(buffer, add(offset, 1), 0)
+
+  back bitwise-or(byte-zero, shift-left(byte-one, 8))
+
+# Read a 32-bit little-endian unsigned integer from `buffer` at
+# `offset`.
+task pe-read-u32-le, mark private
+  take buffer, like bytes
+  take offset, like number
+  like number
+
+  firm byte-zero, byte-at-or(buffer, offset, 0)
+  firm byte-one, byte-at-or(buffer, add(offset, 1), 0)
+  firm byte-two, byte-at-or(buffer, add(offset, 2), 0)
+  firm byte-three, byte-at-or(buffer, add(offset, 3), 0)
+
+  flex total, byte-zero
+  save total, bitwise-or(total, shift-left(byte-one, 8))
+  save total, bitwise-or(total, shift-left(byte-two, 16))
+  save total, bitwise-or(total, shift-left(byte-three, 24))
+
+  back total
+
+# Verify structural integrity of an emitted PE32 or PE32+
+# executable: DOS `MZ`, `PE\0\0` signature, valid Optional
+# Header magic, non-empty Import Table RVA, and zero TLS
+# callbacks.
+task verify-pe-headers
+  take binary, like bytes
+  like boolean
+
+  firm total, bytes-length(binary)
+
+  case is-below(total, 256)
+    back false
+  case
+    or
+      is-unequal(byte-at-or(binary, 0, 0), 77)
+      is-unequal(byte-at-or(binary, 1, 0), 90)
+
+    back false
+
+  firm lfanew, pe-read-u32-le(binary, 60)
+
+  case is-above(add(lfanew, 24), total)
+    back false
+  case
+    or
+      is-unequal(byte-at-or(binary, lfanew, 0), 80)
+      is-unequal(byte-at-or(binary, add(lfanew, 1), 0), 69)
+      is-unequal(byte-at-or(binary, add(lfanew, 2), 0), 0)
+      is-unequal(byte-at-or(binary, add(lfanew, 3), 0), 0)
+
+    back false
+
+  firm optional-offset, add(lfanew, 24)
+  firm magic, pe-read-u16-le(binary, optional-offset)
+
+  case
+    and
+      is-unequal(magic, pe-magic-pe32)
+      is-unequal(magic, pe-magic-pe32-plus)
+
+    back false
+
+  flex dir-offset, add(optional-offset, 96)
+
+  case is-equal(magic, pe-magic-pe32-plus)
+    save dir-offset, add(optional-offset, 112)
+
+  firm import-rva, pe-read-u32-le(binary, add(dir-offset, 8))
+  firm import-size, pe-read-u32-le(binary, add(dir-offset, 12))
+  firm tls-rva, pe-read-u32-le(binary, add(dir-offset, 72))
+  firm tls-size, pe-read-u32-le(binary, add(dir-offset, 76))
+
+  back
+    and
+      is-above(import-rva, 0)
+      is-above(import-size, 0)
+      is-equal(tls-rva, 0)
+      is-equal(tls-size, 0)
+
+# ---- Relocatable Windows COFF Object (`.obj`) Emitter & Reader ----
+
+firm coff-rel-amd64-addr64, 1
+
+firm coff-rel-amd64-rel32, 4
+
+firm coff-rel-arm64-branch26, 3
+
+firm coff-rel-arm64-pagebase-rel21, 4
+
+firm coff-sym-class-external, 2
+
+firm coff-sym-class-static, 3
+
+# IMAGE_SCN_CNT_CODE | MEM_EXECUTE | MEM_READ | ALIGN_16BYTES
+firm coff-scn-text-flags, 1615855648
+
+# IMAGE_SCN_CNT_INITIALIZED_DATA | MEM_READ | ALIGN_16BYTES
+firm coff-scn-rdata-flags, 1078984768
+
+# IMAGE_SCN_CNT_INITIALIZED_DATA | MEM_READ | MEM_WRITE | ALIGN_8BYTES
+firm coff-scn-data-flags, 3225419840
+
+# IMAGE_SCN_CNT_UNINITIALIZED_DATA | MEM_READ | MEM_WRITE | ALIGN_8BYTES
+firm coff-scn-bss-flags, 3225419904
+
+# Section category inside a COFF `.obj` relocatable file.
+form coff-section-kind
+  case text
+  case rdata
+  case data
+  case bss
+
+# Relocation patch kind emitted into a COFF `.obj` file.
+form coff-relocation-kind
+  case x86-64-relative-32
+  case x86-64-absolute-64
+  case aarch64-call-26
+  case aarch64-adr-21
+
+# Symbol entry inside a COFF `.obj` symbol table.
+form coff-symbol
+  link name, like text
+  link section, like coff-section-kind
+  link offset, like number
+  link is-external, like boolean
+    fall true
+  link is-defined, like boolean
+    fall true
+
+# Relocation entry emitted into `.text` of a COFF `.obj` file.
+form coff-relocation
+  link kind, like coff-relocation-kind
+  link at-offset, like number
+  link target-symbol, like text
+  link addend, like number
+    fall 0
+
+# Input specification for emitting a Windows COFF `.obj` file.
+form coff-object-input
+  link architecture, like pe-architecture
+  link text-bytes, like bytes
+  link rdata-bytes, like bytes
+  link data-bytes, like bytes
+  link bss-size, like number
+    fall 0
+  link symbols, like list, like coff-symbol
+  link relocations, like list, like coff-relocation
+  link undefined-symbols, like list, like text
+    fall make list
+
+# Result returned by `emit-coff-object`.
+form coff-object-result
+  link binary, like bytes
+  link section-count, like number
+  link symbol-count, like number
+  link relocation-count, like number
+  link ok, like boolean
+    fall true
+  link diagnostics, like list, like text
+    fall make list
+
+# Decoded contents of a Windows COFF `.obj` file.
+form coff-object-parsed
+  link ok, like boolean
+  link architecture, like pe-architecture
+  link text-bytes, like bytes
+  link rdata-bytes, like bytes
+  link data-bytes, like bytes
+  link bss-size, like number
+  link symbols, like list, like coff-symbol
+  link undefined-symbols, like list, like text
+  link relocations, like list, like coff-relocation
+  link diagnostics, like list, like text
+
+# Write one 40-byte `IMAGE_SECTION_HEADER` with explicit
+# relocation pointer and count for COFF `.obj`.
+task write-coff-section-header
+  mark private
+  take sink, like byte-sink
+  take name, like text
+  take raw-data-size, like number
+  take raw-data-pointer, like number
+  take relocations-pointer, like number
+  take relocation-count, like number
+  take characteristics, like number
+  like byte-sink
+
+  write-pe-section-name(sink, name)
+  write-u32-le(sink, 0)
+  write-u32-le(sink, 0)
+  write-u32-le(sink, raw-data-size)
+  write-u32-le(sink, raw-data-pointer)
+  write-u32-le(sink, relocations-pointer)
+  write-u32-le(sink, 0)
+  write-u16-le(sink, relocation-count)
+  write-u16-le(sink, 0)
+  write-u32-le(sink, characteristics)
+
+  back sink
+
+# Map a `coff-relocation-kind` to its standard COFF `IMAGE_REL_*`
+# code.
+task coff-reloc-type-code
+  mark private
+  take kind, like coff-relocation-kind
+  like number
+
+  sift kind
+    case x86-64-relative-32
+      back coff-rel-amd64-rel32
+    case x86-64-absolute-64
+      back coff-rel-amd64-addr64
+    case aarch64-call-26
+      back coff-rel-arm64-branch26
+    case aarch64-adr-21
+      back coff-rel-arm64-pagebase-rel21
+
+# Read a NUL-terminated UTF-8 string from `buffer` between
+# `start` and `limit`.
+task coff-read-c-string
+  mark private
+  take buffer, like bytes
+  take start, like number
+  take limit, like number
+  like text
+
+  case or(is-below(start, 0), is-minimum(start, limit))
+    back ''
+
+  flex cursor, start
+
+  walk case, and(is-below(cursor, limit), is-unequal(byte-at-or(buffer, cursor, 0), 0))
+    fall subtract(limit, cursor)
+
+    save cursor, add(cursor, 1)
+
+  firm sliced
+    pe-bytes-slice
+      bind value, buffer
+      bind start, start
+      bind end, cursor
+
+  back pe-bytes-to-text(sliced)
+
+# Read an 8-byte inline COFF section or short symbol name.
+task coff-read-short-name
+  mark private
+  take buffer, like bytes
+  take start, like number
+  like text
+
+  firm total, bytes-length(buffer)
+  flex limit, add(start, 8)
+
+  case is-above(limit, total)
+    save limit, total
+
+  back
+    coff-read-c-string
+      bind buffer, buffer
+      bind start, start
+      bind limit, limit
+
+# Emit a Windows COFF relocatable `.obj` file with 20-byte COFF
+# header (`SizeOfOptionalHeader == 0`), `.text`/`.rdata`/`.data`
+# (+ optional `.bss`) section headers, 10-byte `IMAGE_RELOCATION`
+# records, 18-byte COFF symbol entries, and a COFF string table.
+task emit-coff-object
+  take input, like coff-object-input
+  like coff-object-result
+
+  flex machine-code, pe-machine-amd64
+
+  sift input.architecture
+    case x86-64
+      save machine-code, pe-machine-amd64
+    case aarch64
+      save machine-code, pe-machine-arm64
+    case x86-32
+      save machine-code, pe-machine-i386
+
+  firm text-len, bytes-length(input.text-bytes)
+  firm rdata-len, bytes-length(input.rdata-bytes)
+  firm data-len, bytes-length(input.data-bytes)
+  firm has-bss, is-above(input.bss-size, 0)
+  flex section-count, 3
+
+  case has-bss
+    save section-count, 4
+
+  # Collect ordered COFF symbol table (defined + undefined).
+  flex ordered-symbols, like list, like coff-symbol
+    make list
+
+  flex defined-names
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex sym-index-map
+    like hash
+      like text
+      like number
+    make hash
+
+  flex next-sym-index, 0
+
+  walk input.symbols
+    take sym
+
+    case sym.is-defined
+      defined-names.set(sym.name, true)
+      ordered-symbols.push(sym)
+      sym-index-map.set(sym.name, next-sym-index)
+      save next-sym-index, add(next-sym-index, 1)
+
+  flex undef-seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk input.symbols
+    take sym
+
+    firm add-inline-undef
+      and
+        not(sym.is-defined)
+        not(defined-names.has(sym.name))
+        not(undef-seen.has(sym.name))
+
+    case add-inline-undef
+      undef-seen.set(sym.name, true)
+      ordered-symbols.push(sym)
+      sym-index-map.set(sym.name, next-sym-index)
+      save next-sym-index, add(next-sym-index, 1)
+
+  walk input.undefined-symbols
+    take undef-name
+
+    firm add-explicit-undef
+      and
+        not(defined-names.has(undef-name))
+        not(undef-seen.has(undef-name))
+
+    case add-explicit-undef
+      undef-seen.set(undef-name, true)
+      ordered-symbols.push
+        make coff-symbol
+          bind name, undef-name
+          bind section, make coff-section-kind.text
+          bind offset, 0
+          bind is-external, true
+          bind is-defined, false
+      sym-index-map.set(undef-name, next-sym-index)
+      save next-sym-index, add(next-sym-index, 1)
+
+  walk input.relocations
+    take rel
+
+    firm add-reloc-undef
+      and
+        not(defined-names.has(rel.target-symbol))
+        not(undef-seen.has(rel.target-symbol))
+
+    case add-reloc-undef
+      undef-seen.set(rel.target-symbol, true)
+      ordered-symbols.push
+        make coff-symbol
+          bind name, rel.target-symbol
+          bind section, make coff-section-kind.text
+          bind offset, 0
+          bind is-external, true
+          bind is-defined, false
+      sym-index-map.set(rel.target-symbol, next-sym-index)
+      save next-sym-index, add(next-sym-index, 1)
+
+  firm total-symbols, ordered-symbols.length
+  firm reloc-count, input.relocations.length
+
+  # Compute exact file offsets.
+  firm headers-end, add(20, multiply(section-count, 40))
+  firm text-off, pe-align-up(headers-end, 16)
+  flex reloc-off, 0
+  flex cursor, add(text-off, text-len)
+
+  case is-above(reloc-count, 0)
+    save reloc-off, pe-align-up(cursor, 4)
+    save cursor, add(reloc-off, multiply(reloc-count, 10))
+
+  firm rdata-off, pe-align-up(cursor, 16)
+  firm data-off, pe-align-up(add(rdata-off, rdata-len), 8)
+  firm symtab-off, pe-align-up(add(data-off, data-len), 4)
+
+  # Build COFF String Table (names > 8 bytes) and 18-byte symbol
+  # table records.
+  firm strtab-body-sink, make-byte-sink()
+  firm symtab-sink, make-byte-sink()
+
+  walk ordered-symbols
+    take sym
+
+    firm name-bytes, from-text(sym.name)
+    firm name-len, bytes-length(name-bytes)
+
+    fork
+      case is-maximum(name-len, 8)
+        write-pe-section-name(symtab-sink, sym.name)
+      miss
+        firm string-offset, add(4, strtab-body-sink.offset)
+
+        write-u32-le(symtab-sink, 0)
+        write-u32-le(symtab-sink, string-offset)
+        write-bytes(strtab-body-sink, name-bytes)
+        write-u8(strtab-body-sink, 0)
+
+    flex sec-num, 0
+    flex sym-type, 0
+    flex sym-value, 0
+
+    case sym.is-defined
+      save sym-value, sym.offset
+      firm sym-sec, sym.section
+
+      sift sym-sec
+        case text
+          save sec-num, 1
+          save sym-type, 32
+        case rdata
+          save sec-num, 2
+          save sym-type, 0
+        case data
+          save sec-num, 3
+          save sym-type, 0
+        case bss
+          save sec-num, 4
+          save sym-type, 0
+
+    flex storage-class, coff-sym-class-static
+
+    case or(sym.is-external, not(sym.is-defined))
+      save storage-class, coff-sym-class-external
+
+    write-u32-le(symtab-sink, sym-value)
+    write-u16-le(symtab-sink, sec-num)
+    write-u16-le(symtab-sink, sym-type)
+    write-u8(symtab-sink, storage-class)
+    write-u8(symtab-sink, 0)
+
+  firm symtab-bytes, finish-bytes(symtab-sink)
+  firm strtab-body, finish-bytes(strtab-body-sink)
+  firm strtab-total-size, add(4, bytes-length(strtab-body))
+
+  # Serialize complete COFF `.obj` file.
+  firm sink, make-byte-sink()
+
+  # 20-byte COFF File Header (SizeOfOptionalHeader = 0)
+  write-u16-le(sink, machine-code)
+  write-u16-le(sink, section-count)
+  write-u32-le(sink, 0)
+  write-u32-le(sink, symtab-off)
+  write-u32-le(sink, total-symbols)
+  write-u16-le(sink, 0)
+  write-u16-le(sink, 0)
+
+  # Section headers
+  flex text-ptr, 0
+
+  case is-above(text-len, 0)
+    save text-ptr, text-off
+
+  flex rdata-ptr, 0
+
+  case is-above(rdata-len, 0)
+    save rdata-ptr, rdata-off
+
+  flex data-ptr, 0
+
+  case is-above(data-len, 0)
+    save data-ptr, data-off
+
+  write-coff-section-header
+    bind sink, sink
+    bind name, '.text'
+    bind raw-data-size, text-len
+    bind raw-data-pointer, text-ptr
+    bind relocations-pointer, reloc-off
+    bind relocation-count, reloc-count
+    bind characteristics, coff-scn-text-flags
+
+  write-coff-section-header
+    bind sink, sink
+    bind name, '.rdata'
+    bind raw-data-size, rdata-len
+    bind raw-data-pointer, rdata-ptr
+    bind relocations-pointer, 0
+    bind relocation-count, 0
+    bind characteristics, coff-scn-rdata-flags
+
+  write-coff-section-header
+    bind sink, sink
+    bind name, '.data'
+    bind raw-data-size, data-len
+    bind raw-data-pointer, data-ptr
+    bind relocations-pointer, 0
+    bind relocation-count, 0
+    bind characteristics, coff-scn-data-flags
+
+  case has-bss
+    write-coff-section-header
+      bind sink, sink
+      bind name, '.bss'
+      bind raw-data-size, input.bss-size
+      bind raw-data-pointer, 0
+      bind relocations-pointer, 0
+      bind relocation-count, 0
+      bind characteristics, coff-scn-bss-flags
+
+  # Payloads & relocations
+  pe-pad-to(sink, text-off)
+  write-bytes(sink, input.text-bytes)
+
+  case is-above(reloc-count, 0)
+    pe-pad-to(sink, reloc-off)
+
+    walk input.relocations
+      take rel
+
+      write-u32-le(sink, rel.at-offset)
+      write-u32-le(sink, sym-index-map.get(rel.target-symbol))
+      write-u16-le(sink, coff-reloc-type-code(rel.kind))
+
+  pe-pad-to(sink, rdata-off)
+  write-bytes(sink, input.rdata-bytes)
+  pe-pad-to(sink, data-off)
+  write-bytes(sink, input.data-bytes)
+
+  # COFF Symbol Table + 4-byte-length-prefixed COFF String Table
+  pe-pad-to(sink, symtab-off)
+  write-bytes(sink, symtab-bytes)
+  write-u32-le(sink, strtab-total-size)
+  write-bytes(sink, strtab-body)
+
+  back
+    make coff-object-result
+      bind binary, finish-bytes(sink)
+      bind section-count, section-count
+      bind symbol-count, total-symbols
+      bind relocation-count, reloc-count
+
+# Verify structural integrity of a Windows COFF `.obj` file:
+# valid machine code, `SizeOfOptionalHeader == 0`, valid section
+# bounds, valid symbol table + string table, and valid
+# relocation symbol indices.
+task verify-coff-object
+  take binary, like bytes
+  like boolean
+
+  firm total, bytes-length(binary)
+
+  case is-below(total, 20)
+    back false
+
+  firm machine, pe-read-u16-le(binary, 0)
+  firm valid-machine
+    or
+      is-equal(machine, pe-machine-amd64)
+      is-equal(machine, pe-machine-arm64)
+      is-equal(machine, pe-machine-i386)
+
+  case not(valid-machine)
+    back false
+
+  firm section-count, pe-read-u16-le(binary, 2)
+  firm symtab-off, pe-read-u32-le(binary, 8)
+  firm sym-count, pe-read-u32-le(binary, 12)
+  firm opt-header-size, pe-read-u16-le(binary, 16)
+
+  firm bad-header
+    or
+      is-unequal(opt-header-size, 0)
+      is-equal(section-count, 0)
+      is-above(add(20, multiply(section-count, 40)), total)
+
+  case bad-header
+    back false
+
+  firm symtab-end, add(symtab-off, multiply(sym-count, 18))
+
+  case is-above(add(symtab-end, 4), total)
+    back false
+
+  firm strtab-size, pe-read-u32-le(binary, symtab-end)
+
+  case or(is-below(strtab-size, 4), is-above(add(symtab-end, strtab-size), total))
+    back false
+
+  flex sec-idx, 0
+
+  walk case, is-below(sec-idx, section-count)
+    fall subtract(section-count, sec-idx)
+
+    firm hdr, add(20, multiply(sec-idx, 40))
+    firm raw-size, pe-read-u32-le(binary, add(hdr, 16))
+    firm raw-ptr, pe-read-u32-le(binary, add(hdr, 20))
+    firm rel-ptr, pe-read-u32-le(binary, add(hdr, 24))
+    firm rel-cnt, pe-read-u16-le(binary, add(hdr, 32))
+
+    case and(is-above(raw-ptr, 0), is-above(add(raw-ptr, raw-size), total))
+      back false
+
+    case is-above(rel-cnt, 0)
+      case is-above(add(rel-ptr, multiply(rel-cnt, 10)), total)
+        back false
+
+      flex rel-idx, 0
+
+      walk case, is-below(rel-idx, rel-cnt)
+        fall subtract(rel-cnt, rel-idx)
+
+        firm rel-pos, add(rel-ptr, multiply(rel-idx, 10))
+        firm sym-idx, pe-read-u32-le(binary, add(rel-pos, 4))
+
+        case is-minimum(sym-idx, sym-count)
+          back false
+
+        save rel-idx, add(rel-idx, 1)
+
+    save sec-idx, add(sec-idx, 1)
+
+  back true
+
+# Decode a verified Windows COFF `.obj` file back into its
+# sections, symbols (including long COFF string-table names),
+# and relocations.
+task read-coff-object
+  take binary, like bytes
+  like coff-object-parsed
+
+  firm empty-bytes, from-text('')
+
+  flex empty-syms, like list, like coff-symbol
+    make list
+
+  flex empty-undefs, like list, like text
+    make list
+
+  flex empty-relocs, like list, like coff-relocation
+    make list
+
+  flex diagnostics, like list, like text
+    make list
+
+  case not(verify-coff-object(binary))
+    diagnostics.push('invalid Windows COFF .obj header or table bounds')
+
+    back
+      make coff-object-parsed
+        bind ok, false
+        bind architecture, make pe-architecture.x86-64
+        bind text-bytes, empty-bytes
+        bind rdata-bytes, empty-bytes
+        bind data-bytes, empty-bytes
+        bind bss-size, 0
+        bind symbols, empty-syms
+        bind undefined-symbols, empty-undefs
+        bind relocations, empty-relocs
+        bind diagnostics, diagnostics
+
+  firm machine, pe-read-u16-le(binary, 0)
+  flex arch, make pe-architecture.x86-64
+  flex is-arm64, false
+
+  case is-equal(machine, pe-machine-arm64)
+    save arch, make pe-architecture.aarch64
+    save is-arm64, true
+
+  case is-equal(machine, pe-machine-i386)
+    save arch, make pe-architecture.x86-32
+
+  firm section-count, pe-read-u16-le(binary, 2)
+  firm symtab-off, pe-read-u32-le(binary, 8)
+  firm sym-count, pe-read-u32-le(binary, 12)
+  firm strtab-off, add(symtab-off, multiply(sym-count, 18))
+  firm strtab-size, pe-read-u32-le(binary, strtab-off)
+  firm strtab-limit, add(strtab-off, strtab-size)
+
+  flex text-bytes, empty-bytes
+  flex rdata-bytes, empty-bytes
+  flex data-bytes, empty-bytes
+  flex bss-size, 0
+  flex text-rel-ptr, 0
+  flex text-rel-cnt, 0
+  flex sec-idx, 0
+
+  walk case, is-below(sec-idx, section-count)
+    fall subtract(section-count, sec-idx)
+
+    firm hdr, add(20, multiply(sec-idx, 40))
+    firm sec-name, coff-read-short-name(binary, hdr)
+    firm raw-size, pe-read-u32-le(binary, add(hdr, 16))
+    firm raw-ptr, pe-read-u32-le(binary, add(hdr, 20))
+    firm rel-ptr, pe-read-u32-le(binary, add(hdr, 24))
+    firm rel-cnt, pe-read-u16-le(binary, add(hdr, 32))
+
+    fork
+      case is-equal(sec-name, '.text')
+        case and(is-above(raw-ptr, 0), is-above(raw-size, 0))
+          firm sliced-text, pe-bytes-slice(binary, raw-ptr, add(raw-ptr, raw-size))
+          save text-bytes, sliced-text
+
+        save text-rel-ptr, rel-ptr
+        save text-rel-cnt, rel-cnt
+      case is-equal(sec-name, '.rdata')
+        case and(is-above(raw-ptr, 0), is-above(raw-size, 0))
+          firm sliced-rdata, pe-bytes-slice(binary, raw-ptr, add(raw-ptr, raw-size))
+          save rdata-bytes, sliced-rdata
+      case is-equal(sec-name, '.data')
+        case and(is-above(raw-ptr, 0), is-above(raw-size, 0))
+          firm sliced-data, pe-bytes-slice(binary, raw-ptr, add(raw-ptr, raw-size))
+          save data-bytes, sliced-data
+      case is-equal(sec-name, '.bss')
+        save bss-size, raw-size
+
+    save sec-idx, add(sec-idx, 1)
+
+  flex sym-names, like list, like text
+    make list
+  flex defined-syms, like list, like coff-symbol
+    make list
+  flex undef-syms, like list, like text
+    make list
+  flex sym-idx, 0
+
+  walk case, is-below(sym-idx, sym-count)
+    fall subtract(sym-count, sym-idx)
+
+    firm pos, add(symtab-off, multiply(sym-idx, 18))
+    firm zero-check, pe-read-u32-le(binary, pos)
+    flex sym-name, ''
+
+    fork
+      case is-equal(zero-check, 0)
+        firm str-rel, pe-read-u32-le(binary, add(pos, 4))
+        save sym-name, coff-read-c-string(binary, add(strtab-off, str-rel), strtab-limit)
+      miss
+        save sym-name, coff-read-short-name(binary, pos)
+
+    sym-names.push(sym-name)
+
+    firm sym-value, pe-read-u32-le(binary, add(pos, 8))
+    firm sec-num, pe-read-u16-le(binary, add(pos, 12))
+    firm storage-class, byte-at-or(binary, add(pos, 16), 0)
+    firm is-external, is-equal(storage-class, coff-sym-class-external)
+
+    fork
+      case is-equal(sec-num, 0)
+        case is-unequal(sym-name, '')
+          undef-syms.push(sym-name)
+      miss
+        flex sec-kind, make coff-section-kind.text
+
+        fork
+          case is-equal(sec-num, 2)
+            save sec-kind, make coff-section-kind.rdata
+          case is-equal(sec-num, 3)
+            save sec-kind, make coff-section-kind.data
+          case is-equal(sec-num, 4)
+            save sec-kind, make coff-section-kind.bss
+
+        defined-syms.push
+          make coff-symbol
+            bind name, sym-name
+            bind section, sec-kind
+            bind offset, sym-value
+            bind is-external, is-external
+            bind is-defined, true
+
+    save sym-idx, add(sym-idx, 1)
+
+  flex parsed-relocs, like list, like coff-relocation
+    make list
+  flex rel-idx, 0
+
+  walk case, is-below(rel-idx, text-rel-cnt)
+    fall subtract(text-rel-cnt, rel-idx)
+
+    firm pos, add(text-rel-ptr, multiply(rel-idx, 10))
+    firm r-addr, pe-read-u32-le(binary, pos)
+    firm r-sym, pe-read-u32-le(binary, add(pos, 4))
+    firm r-type, pe-read-u16-le(binary, add(pos, 8))
+    flex rel-kind, make coff-relocation-kind.x86-64-relative-32
+
+    fork
+      case is-arm64
+        fork
+          case is-equal(r-type, coff-rel-arm64-pagebase-rel21)
+            save rel-kind, make coff-relocation-kind.aarch64-adr-21
+          miss
+            save rel-kind, make coff-relocation-kind.aarch64-call-26
+      miss
+        case is-equal(r-type, coff-rel-amd64-addr64)
+          save rel-kind, make coff-relocation-kind.x86-64-absolute-64
+
+    parsed-relocs.push
+      make coff-relocation
+        bind kind, rel-kind
+        bind at-offset, r-addr
+        bind target-symbol, sym-names.get(r-sym)
+        bind addend, 0
+
+    save rel-idx, add(rel-idx, 1)
+
+  back
+    make coff-object-parsed
+      bind ok, true
+      bind architecture, arch
+      bind text-bytes, text-bytes
+      bind rdata-bytes, rdata-bytes
+      bind data-bytes, data-bytes
+      bind bss-size, bss-size
+      bind symbols, defined-syms
+      bind undefined-symbols, undef-syms
+      bind relocations, parsed-relocs
+      bind diagnostics, diagnostics

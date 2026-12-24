@@ -1,0 +1,628 @@
+# Interprocedural WebAssembly TIR dead-code elimination, `.rodata`
+# segment coalescing, and pure-Term custom-section binary stripping
+# for slim `<50 KB` release WebAssembly builds in `@fate/machine`.
+mark stable
+
+load @fate/base/bit
+  find bitwise-and
+  find shift-left
+
+load @fate/base/bytes
+  find byte-at-or
+  find bytes
+  find from-byte-list
+  find from-text
+  find length, name bytes-length
+  find slice, name bytes-slice
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/lace/bytes
+  find finish-bytes
+  find make-byte-sink
+  find write-bytes
+  find write-u8
+
+load @fate/base/list
+  find list
+
+load @fate/machine/isa/wasm/encode
+  find write-uleb128
+
+load @fate/machine/isa/wasm/module
+  find wasm-data-segment
+
+load @fate/machine/tir/form
+  find tir-align-up
+  find tir-block
+  find tir-function
+  find tir-global
+  find tir-instruction
+  find tir-module
+  find tir-op
+  find tir-rodata-blob
+
+# Result of coalescing surviving `.rodata` blobs into one contiguous
+# active WebAssembly data segment with preserved per-blob alignment.
+form coalesced-rodata-layout
+  link segments, like list, like wasm-data-segment
+
+  link offsets
+    like hash
+      like number
+      like number
+
+  link end-offset, like number
+
+# Internal result of reading one unsigned 32-bit LEB128 section length.
+form section-leb-read, mark hide
+  link ok, like boolean
+  link value, like number
+  link next-offset, like number
+
+task read-section-uleb128, mark private
+  take binary, like bytes
+  take start-offset, like number
+  take total-length, like number
+  like section-leb-read
+
+  flex result, 0
+  flex shift, 0
+  flex offset, start-offset
+  flex step-index, 0
+
+  walk case, is-below(step-index, 5)
+    case is-minimum(offset, total-length)
+      back
+        make section-leb-read
+          bind ok, false
+          bind value, 0
+          bind next-offset, offset
+
+    firm octet, byte-at-or(binary, offset, 0)
+    save offset, add(offset, 1)
+    firm payload, bitwise-and(octet, 127)
+    firm has-more, is-minimum(octet, 128)
+
+    firm overflowed
+      and
+        is-equal(step-index, 4)
+        or(has-more, is-minimum(payload, 16))
+
+    case overflowed
+      back
+        make section-leb-read
+          bind ok, false
+          bind value, 0
+          bind next-offset, offset
+
+    save result, add(result, shift-left(payload, shift))
+
+    case not(has-more)
+      back
+        make section-leb-read
+          bind ok, true
+          bind value, result
+          bind next-offset, offset
+
+    save shift, add(shift, 7)
+    save step-index, add(step-index, 1)
+
+  back
+    make section-leb-read
+      bind ok, false
+      bind value, 0
+      bind next-offset, offset
+
+# Pure-Term binary parser over WebAssembly sections: validates the
+# 8-byte `\0asm\x01\0\0\0` magic + version header, walks every
+# section id + LEB128 payload length, copies all standard sections
+# (`section-id != 0`) verbatim, and drops every custom section
+# (`section-id == 0`, such as `name`, `producers`, `.debug_*`).
+task strip-wasm-custom-sections
+  take binary, like bytes
+  like bytes
+
+  firm total-length, bytes-length(binary)
+
+  case is-below(total-length, 8)
+    back binary
+
+  firm valid-magic
+    and
+      is-equal(byte-at-or(binary, 0, 0), 0)
+      is-equal(byte-at-or(binary, 1, 0), 97)
+      is-equal(byte-at-or(binary, 2, 0), 115)
+      is-equal(byte-at-or(binary, 3, 0), 109)
+
+  firm valid-version
+    and
+      is-equal(byte-at-or(binary, 4, 0), 1)
+      is-equal(byte-at-or(binary, 5, 0), 0)
+      is-equal(byte-at-or(binary, 6, 0), 0)
+      is-equal(byte-at-or(binary, 7, 0), 0)
+
+  case or(not(valid-magic), not(valid-version))
+    back binary
+
+  firm output-sink, make-byte-sink()
+  write-bytes(output-sink, bytes-slice(binary, 0, 8))
+
+  flex cursor, 8
+
+  walk case, is-below(cursor, total-length)
+    firm section-start, cursor
+    firm section-id, byte-at-or(binary, cursor, 0)
+    save cursor, add(cursor, 1)
+
+    firm length-read, read-section-uleb128(binary, cursor, total-length)
+
+    case not(length-read.ok)
+      back binary
+
+    firm payload-end, add(length-read.next-offset, length-read.value)
+
+    case is-above(payload-end, total-length)
+      back binary
+
+    case is-unequal(section-id, 0)
+      write-bytes(output-sink, bytes-slice(binary, section-start, payload-end))
+
+    save cursor, payload-end
+
+  back finish-bytes(output-sink)
+
+# Append a well-formed custom section (`section-id = 0`) carrying
+# `section-name` and `payload` to a WebAssembly binary.
+task append-wasm-custom-section
+  take binary, like bytes
+  take section-name, like text
+  take payload, like bytes
+  like bytes
+
+  firm name-bytes, from-text(section-name)
+  firm section-sink, make-byte-sink()
+  write-uleb128(section-sink, bytes-length(name-bytes))
+  write-bytes(section-sink, name-bytes)
+  write-bytes(section-sink, payload)
+  firm section-body, finish-bytes(section-sink)
+
+  firm output-sink, make-byte-sink()
+  write-bytes(output-sink, binary)
+  write-u8(output-sink, 0)
+  write-uleb128(output-sink, bytes-length(section-body))
+  write-bytes(output-sink, section-body)
+
+  back finish-bytes(output-sink)
+
+task mark-callee-reachable, mark private
+  take callee, like text
+  take function-map
+    like hash
+      like text
+      like tir-function
+  take reachable
+    like hash
+      like text
+      like boolean
+  take worklist, like list, like text
+  like void
+
+  firm should-visit
+    and
+      function-map.has(callee)
+      not(reachable.has(callee))
+
+  case should-visit
+    reachable.set(callee, true)
+    worklist.push(callee)
+
+task record-global-access, mark private
+  take arguments, like list, like number
+  take const-ints
+    like hash
+      like number
+      like number
+  take used-globals
+    like hash
+      like number
+      like boolean
+  like boolean
+
+  case is-equal(arguments.length, 0)
+    back false
+
+  firm slot-value-id, arguments.get(0)
+
+  fork
+    case const-ints.has(slot-value-id)
+      used-globals.set(const-ints.get-or(slot-value-id, 0), true)
+      back false
+    miss
+      back true
+
+task rewrite-function-global-slots, mark private
+  take func, like tir-function
+  take slot-remap
+    like hash
+      like number
+      like number
+  like tir-function
+
+  flex slot-value-ids
+    like hash
+      like number
+      like boolean
+    make hash
+
+  flex other-use-ids
+    like hash
+      like number
+      like boolean
+    make hash
+
+  walk func.blocks
+    take block
+
+    walk block.instructions
+      take inst
+
+      sift inst.op
+        case call
+          take callee
+          take arguments
+
+          firm is-global-op
+            or
+              is-equal(callee, '__term_global_get')
+              is-equal(callee, '__term_global_set')
+
+          fork
+            case and(is-global-op, is-above(arguments.length, 0))
+              slot-value-ids.set(arguments.get(0), true)
+            miss
+              walk arguments
+                take argument-id
+
+                other-use-ids.set(argument-id, true)
+
+        case tail-call
+          take callee
+          take arguments
+
+          firm is-global-op
+            or
+              is-equal(callee, '__term_global_get')
+              is-equal(callee, '__term_global_set')
+
+          fork
+            case and(is-global-op, is-above(arguments.length, 0))
+              slot-value-ids.set(arguments.get(0), true)
+            miss
+              walk arguments
+                take argument-id
+
+                other-use-ids.set(argument-id, true)
+
+        miss
+          save slot-value-ids, slot-value-ids
+
+  flex updated-blocks, like list, like tir-block
+    make list
+
+  walk func.blocks
+    take block
+
+    flex updated-instructions, like list, like tir-instruction
+      make list
+
+    walk block.instructions
+      take inst
+
+      flex rewritten, inst
+
+      firm can-remap
+        and
+          slot-value-ids.has(inst.result)
+          not(other-use-ids.has(inst.result))
+
+      case can-remap
+        sift inst.op
+          case const-int
+            take value
+            take result-type
+
+            case slot-remap.has(value)
+              firm mapped-slot, slot-remap.get-or(value, value)
+
+              save rewritten
+                make tir-instruction
+                  bind result, inst.result
+                  bind result-type, inst.result-type
+                  bind op
+                    make tir-op.const-int
+                      bind value, mapped-slot
+                      bind result-type, result-type
+                  bind proof-proven-safe, inst.proof-proven-safe
+                  bind source-label, inst.source-label
+
+          miss
+            save rewritten, rewritten
+
+      updated-instructions.push(rewritten)
+
+    updated-blocks.push
+      make tir-block
+        bind id, block.id
+        bind label, block.label
+        bind parameters, block.parameters
+        bind instructions, updated-instructions
+        bind terminator, block.terminator
+
+  back
+    make tir-function
+      bind name, func.name
+      bind parameters, func.parameters
+      bind return-type, func.return-type
+      bind blocks, updated-blocks
+      bind next-value-id, func.next-value-id
+      bind alloc-zero, func.alloc-zero
+      bind leaf, func.leaf
+      bind calling-convention, func.calling-convention
+      bind proof-facts, func.proof-facts
+      bind is-exported, func.is-exported
+
+# Interprocedural WebAssembly TIR dead-code elimination: starts
+# from `entry-name` plus explicitly exported functions (or all
+# functions when `keep-all-exports` is true), traverses BOTH
+# `tir-op.call` and `tir-op.tail-call` call-graph edges in O(V+E),
+# and drops unreachable functions, unreferenced `.rodata` blobs,
+# and unused module globals.
+task eliminate-dead-wasm-tir
+  take module, like tir-module
+  take entry-name, like text
+  take keep-all-exports, like boolean
+  like tir-module
+
+  flex function-map
+    like hash
+      like text
+      like tir-function
+    make hash
+
+  walk module.functions
+    take func
+
+    function-map.set(func.name, func)
+
+  flex reachable
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex worklist, like list, like text
+    make list
+
+  walk module.functions
+    take func
+
+    firm is-root
+      or
+        keep-all-exports
+        func.is-exported
+        and is-present(entry-name), is-equal(func.name, entry-name)
+
+    case is-root
+      mark-callee-reachable(func.name, function-map, reachable, worklist)
+
+  flex used-rodata
+    like hash
+      like number
+      like boolean
+    make hash
+
+  flex used-globals
+    like hash
+      like number
+      like boolean
+    make hash
+
+  flex keep-all-globals, false
+  flex cursor, 0
+
+  walk case, is-below(cursor, worklist.length)
+    firm current-name, worklist.get(cursor)
+    save cursor, add(cursor, 1)
+
+    case function-map.has(current-name)
+      firm func, function-map.get-or(current-name, module.functions.get(0))
+
+      flex const-ints
+        like hash
+          like number
+          like number
+        make hash
+
+      walk func.blocks
+        take block
+
+        walk block.instructions
+          take inst
+
+          sift inst.op
+            case const-int
+              take value
+
+              case is-minimum(inst.result, 0)
+                const-ints.set(inst.result, value)
+
+            case const-rodata
+              take blob-index
+
+              used-rodata.set(blob-index, true)
+
+            case call
+              take callee
+              take arguments
+
+              mark-callee-reachable(callee, function-map, reachable, worklist)
+
+              firm is-global-call
+                or
+                  is-equal(callee, '__term_global_get')
+                  is-equal(callee, '__term_global_set')
+
+              case is-global-call
+                firm dynamic-slot
+                  record-global-access(arguments, const-ints, used-globals)
+
+                case dynamic-slot
+                  save keep-all-globals, true
+
+            case tail-call
+              take callee
+              take arguments
+
+              mark-callee-reachable(callee, function-map, reachable, worklist)
+
+              firm is-global-tail
+                or
+                  is-equal(callee, '__term_global_get')
+                  is-equal(callee, '__term_global_set')
+
+              case is-global-tail
+                firm dynamic-slot
+                  record-global-access(arguments, const-ints, used-globals)
+
+                case dynamic-slot
+                  save keep-all-globals, true
+
+            miss
+              save cursor, cursor
+
+  flex surviving-globals, like list, like tir-global
+    make list
+
+  flex global-slot-remap
+    like hash
+      like number
+      like number
+    make hash
+
+  flex needs-slot-remap, false
+  flex global-index, 0
+
+  walk module.globals
+    take global-item
+
+    firm keep-global
+      or
+        keep-all-globals
+        used-globals.has(global-index)
+
+    case keep-global
+      firm new-slot, surviving-globals.length
+      global-slot-remap.set(global-index, new-slot)
+
+      case is-unequal(new-slot, global-index)
+        save needs-slot-remap, true
+
+      case is-minimum(global-item.initial-rodata, 0)
+        used-rodata.set(global-item.initial-rodata, true)
+
+      surviving-globals.push(global-item)
+
+    save global-index, add(global-index, 1)
+
+  flex surviving-rodata, like list, like tir-rodata-blob
+    make list
+
+  walk module.rodata
+    take blob
+
+    case used-rodata.has(blob.id)
+      surviving-rodata.push(blob)
+
+  flex surviving-functions, like list, like tir-function
+    make list
+
+  walk module.functions
+    take func
+
+    case reachable.has(func.name)
+      fork
+        case needs-slot-remap
+          surviving-functions.push
+            rewrite-function-global-slots(func, global-slot-remap)
+        miss
+          surviving-functions.push(func)
+
+  back
+    make tir-module
+      bind name, module.name
+      bind rodata, surviving-rodata
+      bind globals, surviving-globals
+      bind records, module.records
+      bind functions, surviving-functions
+      bind fragment-gaps, module.fragment-gaps
+      bind elided-checks, module.elided-checks
+
+# Coalesce all surviving `.rodata` blobs into a single contiguous
+# active WebAssembly data segment starting at `base-offset`,
+# preserving each blob's required byte alignment and returning
+# exact per-blob linear memory offsets.
+task coalesce-wasm-rodata
+  take blobs, like list, like tir-rodata-blob
+  take base-offset, like number
+  like coalesced-rodata-layout
+
+  flex segments, like list, like wasm-data-segment
+    make list
+
+  flex offsets
+    like hash
+      like number
+      like number
+    make hash
+
+  case is-equal(blobs.length, 0)
+    back
+      make coalesced-rodata-layout
+        bind segments, segments
+        bind offsets, offsets
+        bind end-offset, base-offset
+
+  firm first-blob, blobs.get(0)
+  firm segment-start, tir-align-up(base-offset, first-blob.alignment)
+  flex cursor, segment-start
+  firm payload-sink, make-byte-sink()
+
+  walk blobs
+    take blob
+
+    firm aligned, tir-align-up(cursor, blob.alignment)
+    flex pad-remaining, subtract(aligned, cursor)
+
+    walk case, is-above(pad-remaining, 0)
+      write-u8(payload-sink, 0)
+      save pad-remaining, subtract(pad-remaining, 1)
+
+    offsets.set(blob.id, aligned)
+
+    firm blob-bytes, from-byte-list(blob.octets)
+    write-bytes(payload-sink, blob-bytes)
+    save cursor, add(aligned, bytes-length(blob-bytes))
+
+  segments.push
+    make wasm-data-segment
+      bind memory-offset, segment-start
+      bind payload, finish-bytes(payload-sink)
+      bind is-passive, false
+
+  back
+    make coalesced-rodata-layout
+      bind segments, segments
+      bind offsets, offsets
+      bind end-offset, cursor

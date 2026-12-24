@@ -1,5 +1,5 @@
 // Runtime WebSocket client bridge for Swift over URLSessionWebSocketTask.
-// Reached only through `@term/base/websocket`.
+// Reached only through `@fate/base/websocket`.
 import Foundation
 
 enum websocketHost {

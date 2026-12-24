@@ -1,0 +1,1145 @@
+# Bidirectional contextual typing, control-flow narrowing,
+# wildcard holes, poison error recovery, provenance, and
+# quick-fixes
+
+load ../support/compiling
+  find compile-text
+  find compile-choice
+  find compile-outcome
+  find compile-note
+  find refused-as
+
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains, name text-contains
+  find starts-with, name text-starts-with
+
+load @fate/compiler/parser/diagnostic
+  find position
+  find span
+  find diagnostic
+  find diagnostic-input
+  find diagnose
+
+load @fate/compiler/fixing
+  find edit
+  find fix
+  find fixes-of
+  find import-edit
+  find apply-fixes
+  find fixable
+
+task compile-source
+  take source, like text
+  like compile-outcome
+
+  back
+    compile-text source
+      make compile-choice
+        bind file, 'bidirectional-and-narrowing-probe.term'
+        bind stdlib, 'node'
+        bind env, 'node'
+        bind lean, true
+
+task no-exports
+  take identifier, like text
+  like list, like text
+
+  back make list
+
+task count-diagnostics-named
+  take outcome, like compile-outcome
+  take diagnostic-name, like text
+  like number
+
+  flex total, 0
+
+  walk outcome.notes
+    take item
+
+    case is-equal(item.name, diagnostic-name)
+      save total, add(total, 1)
+
+  back total
+
+task count-warnings-named
+  take outcome, like compile-outcome
+  take diagnostic-name, like text
+  like number
+
+  flex total, 0
+
+  walk outcome.warning-notes
+    take item
+
+    case is-equal(item.name, diagnostic-name)
+      save total, add(total, 1)
+
+  back total
+
+task has-marker-containing
+  take outcome, like compile-outcome
+  take needle, like text
+  like boolean
+
+  walk outcome.notes
+    take item
+
+    walk item.markers
+      take marker-item
+
+      fork test, text-contains(marker-item.label, needle)
+        hold back true
+
+  back false
+
+task diagnostic-from-note
+  take item, like compile-note
+  take file-name, like text
+  like diagnostic
+
+  firm start-position
+    make position
+      bind line, item.line
+      bind column, item.column
+  firm note-span
+    make span
+      bind start, start-position
+      bind end, start-position
+
+  back
+    make diagnostic
+      bind code, item.code
+      bind name, item.name
+      bind message, item.message
+      bind file, file-name
+      bind span, note-span
+      bind markers, make list
+      bind severity, make error
+
+task summarize-outcome
+  take outcome, like compile-outcome
+  like text
+
+  flex parts, make list
+  walk outcome.notes
+    take item
+    parts.push('{item.name}: {item.message}')
+
+  back parts.join(' | ')
+
+# ---- 1. Bidirectional contextual typing: closures ----
+
+test 'closure parameter inferred from generic higher-order call and typed in emitted TypeScript'
+  firm source
+    role fate
+      load @fate/base/list
+        find list
+        find push
+
+      form account
+        link name, like text
+        link score, like number
+
+      task map-values
+        head input-type
+        head output-type
+        take items, like list, like input-type
+        take mapper, like task
+          take item, like input-type
+          like output-type
+        like list, like output-type
+        flex results, make list
+        walk items
+          take element
+          push(results, mapper(element))
+        back results
+
+      task account-names
+        take accounts, like list, like account
+        like list, like text
+        back
+          map-values accounts
+            task
+              take item
+              back item.name
+  firm outcome, compile-source(source)
+
+  want outcome.ok
+
+  case not(text-contains(outcome.emitted, 'item: Account'))
+    halt 'emitted={outcome.emitted}'
+
+  want text-contains(outcome.emitted, 'item: Account')
+
+test 'closure parameter inferred contextually catches field typo immediately'
+  firm source
+    role fate
+      load @fate/base/list
+        find list
+        find push
+
+      form account
+        link name, like text
+
+      task map-values
+        head input-type
+        head output-type
+        take items, like list, like input-type
+        take mapper, like task
+          take item, like input-type
+          like output-type
+        like list, like output-type
+        flex results, make list
+        walk items
+          take element
+          push(results, mapper(element))
+        back results
+
+      task account-names
+        take accounts, like list, like account
+        like list, like text
+        back
+          map-values accounts
+            task
+              take item
+              back item.misspelled
+  firm outcome, compile-source(source)
+
+  case not(refused-as(outcome, 'unknown-name'))
+    halt 'ok={outcome.ok} notes={summarize-outcome(outcome)} emitted={outcome.emitted}'
+
+  want refused-as(outcome, 'unknown-name')
+
+test 'closure passed before generic source argument still infers parameter type via two-pass call inference'
+  firm valid-source
+    role fate
+      form profile
+        link label, like text
+
+      task apply-to
+        head item-type
+        head result-type
+        take mapper, like task
+          take entry, like item-type
+          like result-type
+        take target, like item-type
+        like result-type
+        back mapper(target)
+
+      task read-label
+        take current, like profile
+        like text
+        back
+          apply-to
+            task
+              take entry
+              back entry.label
+            current
+  firm invalid-source
+    role fate
+      form profile
+        link label, like text
+
+      task apply-to
+        head item-type
+        head result-type
+        take mapper, like task
+          take entry, like item-type
+          like result-type
+        take target, like item-type
+        like result-type
+        back mapper(target)
+
+      task read-label
+        take current, like profile
+        like text
+        back
+          apply-to
+            task
+              take entry
+              back entry.missing-label
+            current
+  firm valid-outcome, compile-source(valid-source)
+
+  want valid-outcome.ok
+
+  firm invalid-outcome, compile-source(invalid-source)
+
+  case not(refused-as(invalid-outcome, 'unknown-name'))
+    halt 'ok={invalid-outcome.ok} notes={summarize-outcome(invalid-outcome)}'
+
+  want refused-as(invalid-outcome, 'unknown-name')
+
+test 'closure assigned to typed binding or returned from typed task infers parameter type and catches typos'
+  firm valid-source
+    role fate
+      form customer
+        link email, like text
+
+      task make-reader
+        like task
+          take person, like customer
+          like text
+        flex reader
+          like task
+            take person, like customer
+            like text
+          task
+            take person
+            back person.email
+        back reader
+  firm invalid-source
+    role fate
+      form customer
+        link email, like text
+
+      task make-reader
+        like task
+          take person, like customer
+          like text
+        back
+          task
+            take person
+            back person.wrong-field
+  firm valid-outcome, compile-source(valid-source)
+
+  case not(valid-outcome.ok)
+    halt 'valid-notes={summarize-outcome(valid-outcome)}'
+
+  want valid-outcome.ok
+
+  firm invalid-outcome, compile-source(invalid-source)
+
+  case not(refused-as(invalid-outcome, 'unknown-name'))
+    halt 'ok={invalid-outcome.ok} notes={summarize-outcome(invalid-outcome)}'
+
+  want refused-as(invalid-outcome, 'unknown-name')
+
+# ---- 2. Bidirectional contextual typing: overloaded bare variant constructors & collections ----
+
+test 'overloaded bare variant constructor disambiguates via expected binding, call parameter, and return type'
+  firm valid-source
+    role fate
+      form numeric-result
+        case ok
+          link value, like number
+        case failed
+          link reason, like text
+
+      form textual-result
+        case ok
+          link value, like text
+        case failed
+          link code, like number
+
+      task accept-numeric
+        take given, like numeric-result
+        like number
+        sift given
+          case ok
+            take payload, name value
+            back value
+          case failed
+            back 0
+
+      task build-textual
+        like textual-result
+        back make ok, bind value, 'ready'
+
+      task run-check
+        like number
+        flex first, like numeric-result
+          make ok, bind value, 42
+        flex second, like textual-result
+          make ok, bind value, 'hello'
+        flex third, accept-numeric(make ok, bind value, 7)
+        flex fourth, build-textual()
+        back third
+
+  want compile-source(valid-source).ok
+
+test 'overloaded bare variant disambiguated by context catches field type mismatch and field typo'
+  firm mismatch-source
+    role fate
+      form numeric-result
+        case ok
+          link value, like number
+        case failed
+          link reason, like text
+
+      form textual-result
+        case ok
+          link value, like text
+        case failed
+          link code, like number
+
+      task bad-numeric
+        like numeric-result
+        back make ok, bind value, 'not-a-number'
+  firm typo-source
+    role fate
+      form numeric-result
+        case ok
+          link value, like number
+        case failed
+          link reason, like text
+
+      form textual-result
+        case ok
+          link value, like text
+        case failed
+          link code, like number
+
+      task bad-field
+        like numeric-result
+        back make ok, bind wrong-name, 1
+
+  want refused-as(compile-source(mismatch-source), 'type-mismatch')
+  want refused-as(compile-source(typo-source), 'unknown-name')
+
+test 'contextual typing pushes expected element and value types into list and hash literals'
+  firm source
+    role fate
+      load @fate/base/list
+        find list
+
+      form numeric-result
+        case ok
+          link value, like number
+        case failed
+          link reason, like text
+
+      form textual-result
+        case ok
+          link value, like text
+        case failed
+          link code, like number
+
+      task build-collections
+        like list, like numeric-result
+        flex entries, like list, like numeric-result
+          make list
+            make ok, bind value, 1
+            make ok, bind value, 2
+        flex lookup
+          like hash
+            like text
+            like textual-result
+          make hash
+            save 'first', make ok, bind value, 'done'
+        back entries
+
+  want compile-source(source).ok
+
+# ---- 3. Control-flow narrowing ----
+
+test 'early-return is-none guard narrows local to some in all following statements'
+  firm source
+    role fate
+      load @fate/base/maybe
+        find maybe
+        find is-none
+
+      form member-record
+        link title, like text
+
+      task read-title
+        take candidate, like maybe, like member-record
+        like text
+        fork test, is-none(candidate)
+          hold
+            back 'guest'
+        flex inner, candidate.value
+        back inner.title
+
+  want compile-source(source).ok
+
+test 'negated not(is-some(x)) narrows in miss arm and after early-exit halt guard'
+  firm source
+    role fate
+      load @fate/base/maybe
+        find maybe
+        find is-some
+
+      form member-record
+        link title, like text
+
+      task read-via-miss
+        take candidate, like maybe, like member-record
+        like text
+        fork test, not(is-some(candidate))
+          hold
+            back 'guest'
+          miss
+            back candidate.value.title
+
+      task read-via-halt
+        take candidate, like maybe, like member-record
+        like text
+        fork test, not(is-some(candidate))
+          hold
+            halt 'missing'
+        back candidate.value.title
+
+  want compile-source(source).ok
+
+test 'compound and(is-some(a), is-some(b)) narrows both bindings in hold arm and or(is-none(a), is-none(b)) narrows after early return'
+  firm source
+    role fate
+      load @fate/base/maybe
+        find maybe
+        find is-some
+        find is-none
+
+      form item-box
+        link label, like text
+
+      task join-both-and
+        take first, like maybe, like item-box
+        take second, like maybe, like item-box
+        like text
+        fork test, and(is-some(first), is-some(second))
+          hold
+            back '\{first.value.label\}-\{second.value.label\}'
+        back 'empty'
+
+      task join-both-or-early
+        take first, like maybe, like item-box
+        take second, like maybe, like item-box
+        like text
+        fork test, or(is-none(first), is-none(second))
+          hold
+            back 'empty'
+        back '\{first.value.label\}-\{second.value.label\}'
+  firm compound-outcome, compile-source(source)
+
+  case not(compound-outcome.ok)
+    halt 'compound-notes={summarize-outcome(compound-outcome)}'
+
+  want compound-outcome.ok
+
+test 'field-path narrowing narrows order/customer in hold arm and after early-return guard, and invalidates on reassignment'
+  firm valid-source
+    role fate
+      load @fate/base/maybe
+        find maybe
+        find is-some
+        find is-none
+
+      form customer
+        link name, like text
+
+      form order
+        link customer, like maybe, like customer
+
+      task direct-guard
+        take current-order, like order
+        like text
+        fork test, is-some(current-order.customer)
+          hold
+            back current-order.customer.value.name
+        back 'guest'
+
+      task early-return-guard
+        take current-order, like order
+        like text
+        fork test, is-none(current-order.customer)
+          hold
+            back 'guest'
+        back current-order.customer.value.name
+  firm invalid-reassigned-source
+    role fate
+      load @fate/base/maybe
+        find maybe
+        find is-some
+
+      form customer
+        link name, like text
+
+      form order
+        link customer, like maybe, like customer
+
+      task unsafe-after-write
+        take current-order, like order
+        like text
+        fork test, is-some(current-order.customer)
+          hold
+            save current-order.customer, make none
+            back current-order.customer.value.name
+        back 'guest'
+
+  want compile-source(valid-source).ok
+  want refused-as(compile-source(invalid-reassigned-source), 'unknown-name')
+
+test 'literal equality narrows unknown local and tag equality narrows sum variant'
+  firm valid-source
+    role fate
+      load @fate/base/maybe
+        find maybe
+
+      form payload
+        link name, like text
+
+      task tag-equality-narrow
+        take packet, like maybe, like payload
+        like text
+        fork test, is-equal(packet.form, 'some')
+          hold
+            back packet.value.name
+        back 'none'
+
+      task unknown-literal-narrow
+        take status, like unknown
+        like number
+        fork test, is-equal(status, 'ok')
+          hold
+            back status.length
+        back 0
+  firm wrong-use-source
+    role fate
+      task unknown-literal-narrow-refuses-number
+        take status, like unknown
+        like number
+        fork test, is-equal(status, 'ok')
+          hold
+            back add(status, 1)
+        back 0
+
+  want compile-source(valid-source).ok
+  want refused-as(compile-source(wrong-use-source), 'type-mismatch')
+
+# ---- 4. Type wildcard `like _` ----
+
+test 'type wildcard like _ allocates fresh inference variable in list and generic form annotations'
+  firm valid-source
+    role fate
+      load @fate/base/list
+        find list
+
+      form pair
+        head first-type
+        head second-type
+        link first, like first-type
+        link second, like second-type
+
+      task use-wildcards
+        like number
+        flex numbers, like list, like _
+          make list, 1, 2, 3
+        flex paired
+          like pair
+            like _
+            like number
+          make pair
+            bind first, 'alpha'
+            bind second, 9
+        back add(paired.first.length, numbers.length)
+  firm mismatch-source
+    role fate
+      load @fate/base/list
+        find list
+
+      task want-texts
+        take values, like list, like text
+        like number
+        back values.length
+
+      task check-wildcard-constraint
+        like number
+        flex numbers, like list, like _
+          make list, 1, 2, 3
+        back want-texts(numbers)
+  firm valid-outcome, compile-source(valid-source)
+
+  want valid-outcome.ok
+  want is-equal(count-warnings-named(valid-outcome, 'unknown-type'), 0)
+  want refused-as(compile-source(mismatch-source), 'type-mismatch')
+
+# ---- 5. Poison error recovery (no cascading type-mismatch noise) ----
+
+test 'poison error-type prevents cascading type-mismatch diagnostics after missing field or bad arithmetic'
+  firm bad-field-source
+    role fate
+      form profile
+        link name, like text
+
+      task read-broken
+        take current, like profile
+        like text
+        flex broken, current.no-such-field
+        flex summed, add(broken, 1)
+        back summed
+  firm bad-arithmetic-source
+    role fate
+      task compute-broken
+        like text
+        flex summed, add(1, 'two')
+        back summed
+  firm bad-field-outcome, compile-source(bad-field-source)
+  firm bad-arithmetic-outcome, compile-source(bad-arithmetic-source)
+
+  want not(bad-field-outcome.ok)
+  want is-equal(count-diagnostics-named(bad-field-outcome, 'unknown-name'), 1)
+  want is-equal(count-diagnostics-named(bad-field-outcome, 'type-mismatch'), 0)
+  want not(bad-arithmetic-outcome.ok)
+  want
+    is-equal(count-diagnostics-named(bad-arithmetic-outcome, 'type-mismatch'), 1)
+
+# ---- 6. Richer nested diagnostic provenance ----
+
+test 'nested container type-variable mismatch points marker back to the earlier use that fixed the element type'
+  firm source
+    role fate
+      load @fate/base/list
+        find list
+
+      task accept-numbers
+        take values, like list, like number
+        like number
+        back values.length
+
+      task accept-texts
+        take values, like list, like text
+        like number
+        back values.length
+
+      task conflict
+        like number
+        flex items, make list
+        flex first-count, accept-numbers(items)
+        flex second-count, accept-texts(items)
+        back add(first-count, second-count)
+  firm outcome, compile-source(source)
+
+  want refused-as(outcome, 'type-mismatch')
+  want has-marker-containing(outcome, 'type parameter fixed to number here')
+
+# ---- 7. Structured quick-fixes in fixing.term ----
+
+test 'non-exhaustive quick-fix inserts missing case stubs cleanly'
+  firm source
+    role fate
+      form signal
+        case red
+        case amber
+        case green
+
+      task describe
+        take current, like signal
+        like text
+        sift current
+          case red
+            back 'stop'
+  firm outcome, compile-source(source)
+
+  want refused-as(outcome, 'non-exhaustive')
+
+  firm table, fixable()
+
+  want table.has('non-exhaustive')
+
+  flex target-note, outcome.notes.get(0)
+
+  walk outcome.notes
+    take item
+
+    case is-equal(item.name, 'non-exhaustive')
+      save target-note, item
+
+  flex problem, diagnostic-from-note(target-note, 'signal.term')
+  flex offered, fixes-of(problem, source, false, no-exports)
+
+  want is-above(offered.length, 0)
+
+  flex result, apply-fixes(source, offered)
+
+  want is-equal(result.refused.length, 0)
+  want text-contains(result.text, 'case amber')
+  want text-contains(result.text, 'case green')
+
+test 'incomplete-instance quick-fix inserts missing task method stubs cleanly'
+  firm source
+    role fate
+      mask printable
+        task format
+          take self
+          like text
+        task label
+          take self
+          like text
+
+      form badge
+        link code, like text
+        wear printable
+          task label
+            take self
+            back self.code
+  firm outcome, compile-source(source)
+
+  want refused-as(outcome, 'incomplete-instance')
+
+  firm table, fixable()
+
+  want table.has('incomplete-instance')
+
+  flex target-note, outcome.notes.get(0)
+
+  walk outcome.notes
+    take item
+
+    case is-equal(item.name, 'incomplete-instance')
+      save target-note, item
+
+  flex problem, diagnostic-from-note(target-note, 'badge.term')
+  flex offered, fixes-of(problem, source, false, no-exports)
+
+  want is-above(offered.length, 0)
+
+  flex result, apply-fixes(source, offered)
+
+  want is-equal(result.refused.length, 0)
+  want text-contains(result.text, 'task format')
+
+test 'async quick-fixes insert wait and mark async cleanly'
+  firm source
+    role fate
+      task fetch-item
+        mark async
+        like text
+        back 'ok'
+
+      task load-summary
+        like text
+        flex answer, fetch-item()
+        back answer
+  firm call-start
+    make position
+      bind line, 7
+      bind column, 15
+  firm call-end
+    make position
+      bind line, 7
+      bind column, 27
+  firm call-span
+    make span
+      bind start, call-start
+      bind end, call-end
+  firm missing-wait-diagnostic
+    diagnose
+      make missing-wait
+      make diagnostic-input
+        bind file, 'async-probe.term'
+        bind span, call-span
+        bind message, make some, 'async call "fetch-item" is not awaited'
+  firm offered-wait, fixes-of(missing-wait-diagnostic, source, false, no-exports)
+
+  want is-minimum(offered-wait.length, 2)
+
+  firm wait-only, make list
+  wait-only.push(offered-wait.get(0))
+
+  firm wait-applied, apply-fixes(source, wait-only)
+
+  want is-equal(wait-applied.refused.length, 0)
+  want text-contains(wait-applied.text, 'wait fetch-item()')
+
+  firm async-only, make list
+  async-only.push(offered-wait.get(1))
+
+  firm async-applied, apply-fixes(source, async-only)
+
+  want is-equal(async-applied.refused.length, 0)
+  want text-contains(async-applied.text, 'mark async')
+
+task make-span-range
+  take start-line, like number
+  take start-column, like number
+  take end-line, like number
+  take end-column, like number
+  like span
+
+  back
+    make span
+      bind start
+        make position
+          bind line, start-line
+          bind column, start-column
+      bind end
+        make position
+          bind line, end-line
+          bind column, end-column
+
+test 'apply-fixes refuses intra-fix and inter-fix overlapping edits without corrupting or duplicating text'
+  firm source
+    role fate
+      task compute
+        take value, like number
+        like number
+        back value
+  firm first-overlap
+    make edit
+      bind span, make-span-range(0, 0, 0, 12)
+      bind text, 'task renamed'
+      bind was, 'task compute'
+  firm second-overlap
+    make edit
+      bind span, make-span-range(0, 5, 0, 12)
+      bind text, 'other'
+      bind was, 'compute'
+  firm self-overlapping-edits, make list
+
+  self-overlapping-edits.push(first-overlap)
+  self-overlapping-edits.push(second-overlap)
+
+  firm broken-fix
+    make fix
+      bind title, 'self-overlapping edits'
+      bind sure, true
+      bind edits, self-overlapping-edits
+  firm broken-list, make list
+
+  broken-list.push(broken-fix)
+
+  firm self-clash-result, apply-fixes(source, broken-list)
+
+  want is-equal(self-clash-result.applied.length, 0)
+  want is-equal(self-clash-result.refused.length, 1)
+  want is-equal(self-clash-result.text, source)
+
+  firm first-fix-edits, make list
+  first-fix-edits.push(first-overlap)
+
+  firm first-fix
+    make fix
+      bind title, 'rename compute'
+      bind sure, true
+      bind edits, first-fix-edits
+  firm second-fix-edits, make list
+
+  second-fix-edits.push(second-overlap)
+
+  firm second-fix
+    make fix
+      bind title, 'clashing rename'
+      bind sure, true
+      bind edits, second-fix-edits
+  firm non-overlapping-edit
+    make edit
+      bind span, make-span-range(3, 7, 3, 12)
+      bind text, 'add(value, 1)'
+      bind was, 'value'
+  firm third-fix-edits, make list
+
+  third-fix-edits.push(non-overlapping-edit)
+
+  firm third-fix
+    make fix
+      bind title, 'adjust return'
+      bind sure, true
+      bind edits, third-fix-edits
+  firm mixed-fixes, make list
+
+  mixed-fixes.push(first-fix)
+  mixed-fixes.push(second-fix)
+  mixed-fixes.push(third-fix)
+
+  firm mixed-result, apply-fixes(source, mixed-fixes)
+
+  want is-equal(mixed-result.applied.length, 2)
+  want is-equal(mixed-result.refused.length, 1)
+  want text-contains(mixed-result.text, 'task renamed')
+  want text-contains(mixed-result.text, 'back add(value, 1)')
+  want not(text-contains(mixed-result.text, 'task compute'))
+
+test 'import-edit preserves leading shebang line and handles trailing load lines cleanly'
+  firm shebang-source
+    text
+      #!/usr/bin/env term
+      task run-script
+        like number
+        back 1
+  firm shebang-change, import-edit(shebang-source, '@fate/base/list', 'push')
+  firm shebang-edits, make list
+
+  shebang-edits.push(shebang-change)
+
+  firm shebang-fix
+    make fix
+      bind title, 'import push'
+      bind sure, true
+      bind edits, shebang-edits
+  firm shebang-fixes, make list
+
+  shebang-fixes.push(shebang-fix)
+
+  firm shebang-result, apply-fixes(shebang-source, shebang-fixes)
+
+  want is-equal(shebang-result.applied.length, 1)
+  want is-equal(shebang-result.refused.length, 0)
+  want text-starts-with(shebang-result.text, '#!/usr/bin/env term')
+  want text-contains(shebang-result.text, 'load @fate/base/list')
+  want text-contains(shebang-result.text, '  find push')
+
+  firm single-line-load, 'load @fate/base/list'
+  firm append-change, import-edit(single-line-load, '@fate/base/list', 'push')
+  firm append-edits, make list
+
+  append-edits.push(append-change)
+
+  firm append-fix
+    make fix
+      bind title, 'add find push'
+      bind sure, true
+      bind edits, append-edits
+  firm append-fixes, make list
+
+  append-fixes.push(append-fix)
+
+  firm append-result, apply-fixes(single-line-load, append-fixes)
+
+  want is-equal(append-result.applied.length, 1)
+  want is-equal(append-result.refused.length, 0)
+  want text-starts-with(append-result.text, 'load @fate/base/list')
+  want text-contains(append-result.text, '  find push')
+
+# ---- 8. R2 hardening: closure/for-each narrowing, guarded match, user is-<variant> ----
+
+test 'R2 narrowing: outer variant narrowing does not leak into closures and walk shadows nested field-path narrowings'
+  firm closure-leak-source
+    role fate
+      load @fate/base/maybe
+        find maybe
+        find is-some
+
+      form payload
+        link label, like text
+
+      task stale-closure
+        take item, like maybe, like payload
+        like task
+          like text
+        fork test, is-some(item)
+          hold
+            flex reader
+              task
+                like text
+                back item.value.label
+            save item, make none
+            back reader
+        back
+          task
+            like text
+            back 'none'
+  firm foreach-shadow-source
+    role fate
+      load @fate/base/list
+        find list
+      load @fate/base/maybe
+        find maybe
+        find is-some
+
+      form payload
+        link label, like text
+
+      form holder
+        link item, like maybe, like payload
+
+      task shadow-nested-path
+        take box, like holder
+        take others, like list, like holder
+        like text
+        fork test, is-some(box.item)
+          hold
+            walk others
+              take box
+              back box.item.value.label
+        back 'none'
+
+  want refused-as(compile-source(closure-leak-source), 'unknown-name')
+  want refused-as(compile-source(foreach-shadow-source), 'unknown-name')
+
+test 'R2 exhaustiveness: multi-statement guarded match arm (let before fallible if) is refused as non-exhaustive'
+  firm guarded-multi-stmt-source
+    role fate
+      load @fate/base/maybe
+        find maybe
+
+      task guarded-arm-fallthrough
+        take item, like maybe, like number
+        like number
+        sift item
+          case some
+            take value
+            flex doubled, add(value, value)
+            fork test, is-above(doubled, 10)
+              hold
+                back doubled
+          case none
+            back 0
+
+  want refused-as(compile-source(guarded-multi-stmt-source), 'non-exhaustive')
+
+test 'R2 narrowing: user-defined task is-some is never rewritten to match or trusted for narrowing'
+  firm user-is-some-source
+    role fate
+      load @fate/base/maybe
+        find maybe
+
+      form payload
+        link title, like text
+
+      task is-some
+        take candidate, like maybe, like payload
+        like boolean
+        back true
+
+      task spoofed-narrow
+        take candidate, like maybe, like payload
+        like text
+        fork test, is-some(candidate)
+          hold
+            back candidate.value.title
+        back 'fallback'
+
+  want refused-as(compile-source(user-is-some-source), 'unknown-name')
+
+test 'R2 narrowing: negated early-return fork test not(is-<variant>(x)) compiles cleanly without false unreachable-arm diagnostic'
+  firm source
+    role fate
+      form token-item
+        case variable
+          link name, like text
+        case literal
+          link value, like number
+        case other
+        task is-variable
+          take self
+          like boolean
+          sift self
+            case variable
+              back true
+            case literal
+              back false
+            case other
+              back false
+
+      task read-variable-name
+        take item, like token-item
+        like text
+        fork test, not(is-variable(item))
+          hold
+            back ''
+        back item.name
+  firm outcome, compile-source(source)
+
+  case not(outcome.ok)
+    halt 'notes={summarize-outcome(outcome)}'
+
+  want outcome.ok

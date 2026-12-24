@@ -1,0 +1,367 @@
+# Production release gate tests covering:
+# 1. Supply-chain scope routing (`@tree/*`, `@tool/*`, `@fate/*`)
+# 2. Fail-closed `verify-install` integrity marker verification
+# 3. Atomic `store-file` blob writes with zero leftover `.tmp` files
+# 4. Release packager `shipped-packages` disk existence & `targets`
+#    (`call/term`, `call/term.exe`, static Linux musl targets)
+# 5. `term create` Term 4.0 template hygiene across all 5 templates
+# 6. Public hygiene scrubs (`machine.term`, `deck-grammar-text.term`,
+#    `deck/test/readme.md`)
+
+load @fate/base/bytes
+  find from-text, name bytes-from-text
+  find to-text, name bytes-to-text
+
+load @fate/base/environment
+  find directory, name current-directory
+
+load @fate/base/file
+  find remove, name remove-file
+  find write, name write-file-text
+
+load @fate/base/file/blocking
+  find exists, name path-exists
+  find list, name list-directory
+  find read, name read-file-text
+  find read-bytes, name read-file-bytes
+
+load @fate/base/file/directory
+  find make, name make-directory
+  find remove, name remove-directory
+
+load @fate/base/file/temporary
+  find make, name make-temporary
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/path
+  find directory, name path-directory
+  find join, name path-join
+
+load @fate/base/text
+  find contains
+  find ends-with
+  find rune-count
+  find split
+  find starts-with
+  find substring
+  find trim
+
+load @fate/base/uuid
+  find version4
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse-tolerant
+
+load @fate/package/registry/naming
+  find default-scope-registries
+  find resolve-registry
+
+load @fate/package/installing
+  find verify-install
+
+load @fate/package/file-store
+  find store-file
+  find has-file
+  find get-file-path
+
+load @fate/package/generated/deck-grammar-text
+  find deck-grammar-text
+
+load @fate/command/create-files
+  find deck-tree-for
+  find boot-tree-for
+  find test-boot-tree-for
+
+load ../../task/release/targets
+  find release-targets
+  find static-linux-release-targets
+  find all-release-targets
+  find windows-release-targets
+  find find-release-target
+
+task extract-shipped-packages, mark private
+  take source-text, like text
+  like list, like text
+
+  firm lines, split(source-text, '\n')
+  flex inside, false
+  flex found, like list, like text
+    make list
+
+  walk lines
+    take raw-line
+    firm line, trim(raw-line)
+
+    case is-equal(line, 'task shipped-packages')
+      save inside, true
+      turn next
+
+    fork test, inside
+      hold
+        case is-equal(line, 'back all')
+          save inside, false
+          turn next
+
+        fork test, and(starts-with(line, 'all.push(\''), ends-with(line, '\')'))
+          hold
+            firm start-at, 10
+            firm end-at, subtract(rune-count(line), 2)
+            found.push(substring(line, start-at, end-at))
+
+  back found
+
+task parse-clean-count, mark private
+  take file-name, like text
+  take source-text, like text
+  like number
+
+  firm parsed
+    parse-tolerant
+      make token-source
+        bind file, file-name
+        bind text, source-text
+
+  back parsed.diagnostics.length
+
+# ---- 1. Supply-Chain Scope Routing ----
+
+test 'default-scope-registries routes @tree and @tool under ghcr.io/cluesurf'
+  firm routes, default-scope-registries()
+
+  want, is-equal(resolve-registry('@fate/base', 'npm', routes), 'oci://ghcr.io/cluesurf/fate')
+  want, is-equal(resolve-registry('@tree/web', 'npm', routes), 'oci://ghcr.io/cluesurf/tree')
+  want, is-equal(resolve-registry('@tree/network', 'npm', routes), 'oci://ghcr.io/cluesurf/tree')
+  want, is-equal(resolve-registry('@tool/cli', 'npm', routes), 'oci://ghcr.io/cluesurf/tool')
+  want, is-equal(resolve-registry('@tree/@nested/kit', 'npm', routes), 'oci://ghcr.io/cluesurf/tree')
+  want, is-equal(resolve-registry('@tool/@nested/runner', 'npm', routes), 'oci://ghcr.io/cluesurf/tool')
+  want, is-equal(resolve-registry('@other/pkg', 'npm', routes), 'oci://ghcr.io/other')
+  want, is-equal(resolve-registry('plain-package', 'npm', routes), 'npm')
+
+# ---- 2. Fail-Closed Package Integrity Verification ----
+
+test 'verify-install fails closed when a pinned hash has no integrity marker, rejects mismatch, and passes on match'
+  firm root, make-temporary('directory', 'verify-install-gate-')
+  firm expected-hash, 'sha256-deadbeef0123456789'
+  firm store-entry, path-join(root, 'link/.base/@fate/code/demo@1.0.0')
+
+  make-directory(store-entry)
+
+  firm lock-source
+    text
+      lock '1'
+
+      deck demo
+        code '1.0.0'
+        hash 'sha256-deadbeef0123456789'
+        site 'oci://ghcr.io/cluesurf/fate'
+
+  write-file-text(path-join(root, 'lock.term'), '{lock-source}\n')
+
+  # Missing integrity marker must fail closed
+  firm missing-marker, verify-install(root)
+
+  want, is-equal(missing-marker.ok, false)
+  want, is-equal(missing-marker.missing.length, 0)
+  want, is-equal(missing-marker.outdated.length, 1)
+  want, contains(missing-marker.outdated.get(0), 'missing integrity marker')
+
+  # Mismatched integrity marker must fail closed
+  write-file-text(path-join(store-entry, '.integrity'), 'sha256-tampered0000000000\n')
+
+  firm mismatched, verify-install(root)
+
+  want, is-equal(mismatched.ok, false)
+  want, is-equal(mismatched.outdated.length, 1)
+  want, contains(mismatched.outdated.get(0), 'digest mismatch')
+
+  # Matching integrity marker passes cleanly
+  write-file-text(path-join(store-entry, '.integrity'), '{expected-hash}\n')
+
+  firm matched, verify-install(root)
+
+  want, is-equal(matched.ok, true)
+  want, is-equal(matched.missing.length, 0)
+  want, is-equal(matched.outdated.length, 0)
+
+  remove-directory(root)
+
+# ---- 3. Atomic Blob Store ----
+
+test 'store-file writes blobs atomically with exact bytes and zero leftover temporary files'
+  firm unique-hash, '99atomic-{version4()}'
+  firm payload-text, 'atomic blob payload {unique-hash}'
+  firm payload-bytes, bytes-from-text(payload-text)
+  firm stored-path, store-file(payload-bytes, unique-hash)
+
+  want, is-equal(stored-path, get-file-path(unique-hash))
+  want, has-file(unique-hash)
+
+  firm round-tripped, bytes-to-text(read-file-bytes(stored-path))
+
+  want, is-equal(round-tripped, payload-text)
+
+  # Ensure zero `.tmp` siblings remain in the prefix directory
+  firm prefix-directory, path-directory(stored-path)
+  firm entries, list-directory(prefix-directory)
+  flex leftover-temporary, 0
+
+  walk entries
+    take entry
+
+    case ends-with(entry.name, '.tmp')
+      save leftover-temporary, add(leftover-temporary, 1)
+
+  want, is-equal(leftover-temporary, 0)
+
+  remove-file(stored-path)
+
+# ---- 4. Release Packager & Targets ----
+
+test 'shipped-packages only lists existing decks on disk and excludes deleted decks'
+  firm root, current-directory()
+  firm release-source, read-file-text(path-join(root, 'task/release.term'))
+  firm packages, extract-shipped-packages(release-source)
+
+  want, is-equal(packages.length, 10)
+  want, is-equal(packages.contains('application'), false)
+  want, is-equal(packages.contains('interface'), false)
+  want, packages.contains('grammar')
+  want, packages.contains('data')
+  want, packages.contains('platform')
+  want, packages.contains('proof')
+  want, packages.contains('math')
+  want, packages.contains('runtime')
+  want, packages.contains('device')
+  want, packages.contains('test')
+  want, packages.contains('benchmark')
+  want, packages.contains('audit')
+
+  walk packages
+    take package-name
+    firm deck-directory, path-join(path-join(root, 'deck'), package-name)
+
+    want, path-exists(deck-directory)
+    want, path-exists(path-join(deck-directory, 'deck.term'))
+    want, path-exists(path-join(deck-directory, 'code'))
+
+test 'release targets align executable-path to call/term and register static Linux musl targets'
+  want, is-equal(release-targets().length, 6)
+  want, is-equal(windows-release-targets().length, 2)
+  want, is-equal(static-linux-release-targets().length, 2)
+  want, is-equal(all-release-targets().length, 8)
+
+  walk all-release-targets()
+    take target
+
+    fork
+      case is-equal(target.operating-system, 'windows')
+        want, is-equal(target.executable-path, 'call/term.exe')
+      miss
+        want, is-equal(target.executable-path, 'call/term')
+
+  flex musl-x64-ok, false
+
+  sift find-release-target('linux-x64-musl')
+    case some
+      take target
+      save musl-x64-ok
+        and
+          is-equal(target.rust-triple, 'x86_64-unknown-linux-musl')
+          is-equal(target.native-abi, 'musl')
+          is-equal(target.executable-path, 'call/term')
+          target.smoke-without-node
+    case none
+      save musl-x64-ok, false
+
+  want, musl-x64-ok
+
+  flex musl-arm64-ok, false
+
+  sift find-release-target('linux-arm64-musl')
+    case some
+      take target
+      save musl-arm64-ok
+        and
+          is-equal(target.rust-triple, 'aarch64-unknown-linux-musl')
+          is-equal(target.native-abi, 'musl')
+          is-equal(target.executable-path, 'call/term')
+          target.smoke-without-node
+    case none
+      save musl-arm64-ok, false
+
+  want, musl-arm64-ok
+
+# ---- 5. `term create` Term 4.0 Templates ----
+
+test 'all five term create templates emit clean Term 4.0 syntax with zero legacy patterns'
+  flex templates, like list, like text
+    make list
+
+  templates.push('default')
+  templates.push('cli')
+  templates.push('web')
+  templates.push('server')
+  templates.push('proof')
+
+  walk templates
+    take template-name
+    firm deck-source, deck-tree-for('demo-app', template-name)
+    firm boot-source, boot-tree-for('demo-app', template-name)
+    firm test-source, test-boot-tree-for(template-name)
+
+    want, is-equal(contains(deck-source, '@fate/application'), false)
+    want, is-equal(contains(boot-source, '@fate/application'), false)
+    want, is-equal(contains(test-source, '@fate/application'), false)
+
+    want, is-equal(contains(boot-source, 'fork test'), false)
+    want, is-equal(contains(boot-source, 'show hold'), false)
+    want, is-equal(contains(boot-source, 'seat '), false)
+    want, is-equal(contains(boot-source, 'have '), false)
+    want, is-equal(contains(boot-source, 'must '), false)
+    want, is-equal(contains(boot-source, 'make(response, bind('), false)
+
+    want, is-equal(contains(test-source, 'want hold'), false)
+    want, is-equal(contains(test-source, 'fork test'), false)
+
+    want, is-equal(parse-clean-count('deck.term', deck-source), 0)
+    want, is-equal(parse-clean-count('code/boot.term', boot-source), 0)
+    want, is-equal(parse-clean-count('test/boot.term', test-source), 0)
+
+  firm web-deck, deck-tree-for('demo-web', 'web')
+  firm server-deck, deck-tree-for('demo-api', 'server')
+  firm proof-boot, boot-tree-for('demo-proof', 'proof')
+
+  want, contains(web-deck, '@tool/web')
+  want, contains(web-deck, '@tool/display')
+  want, contains(server-deck, '@tool/network')
+  want, contains(proof-boot, 'lead is-minimum(value, 0)')
+  want, contains(proof-boot, 'land is-minimum(back, 0)')
+  want, contains(proof-boot, 'hold is-equal(multiply(2, value), add(value, value))')
+
+# ---- 6. Public Hygiene Scrub ----
+
+test 'public hygiene scrubs remove private hostnames, internal note paths, and stale Seed docs'
+  firm root, current-directory()
+  firm machine-source, read-file-text(path-join(root, 'deck/base/code/machine.term'))
+
+  want, is-equal(contains(machine-source, 'mini-1'), false)
+  want, contains(machine-source, 'build-host.local')
+
+  firm grammar-source, deck-grammar-text()
+
+  want, is-equal(contains(grammar-source, 'note/project/'), false)
+
+  firm test-readme, read-file-text(path-join(root, 'deck/test/readme.md'))
+
+  want, contains(test-readme, '@fate/test')
+  want, is-equal(contains(test-readme, '@cluesurf/test'), false)
+  want, is-equal(contains(test-readme, 'npx tsx'), false)
+  want, is-equal(contains(test-readme, 'note/project/'), false)

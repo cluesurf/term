@@ -1,7 +1,7 @@
 // Minimal single-level asynchronous directory wrapper for Rust over `std::fs`
 // handed back to the loop (`crate::__term_hand_back`). Recursive traversal,
 // relative path joining, and depth limits live once in pure Term
-// (`@term/base/file/asynchronous/walk`).
+// (`@fate/base/file/asynchronous/walk`).
 mod walk_file {
     pub async fn dir_make(path: String) {
         crate::__term_hand_back(move || {

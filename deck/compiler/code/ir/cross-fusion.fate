@@ -1,0 +1,4381 @@
+# Inter-Procedural Producer-Consumer Deforestation with Atomic
+# Clone-and-Rollback.
+#
+# Extends intra-procedural stream/list fusion (`./fusion`)
+# across function boundaries following Wadler (ESOP 1988 / TCS
+# 1990) deforestation and Coutts et al. (ICFP 2007) stream
+# fusion:
+#
+# 1. Identifies single-producer helper functions returning a freshly
+#    constructed collection (via `map`/`filter`/`flat-map`/`take`/
+#    `drop` pipelines or pure `for-each` builder loops).
+# 2. Rejects impure, effectful, throwing, async, generic, or
+#    recursive producers as well as multi-use or escaping intermediate
+#    bindings (fail-closed).
+# 3. For each candidate consumer site (`fold`, `reduce`, `for-each`,
+#    `map`, `filter`, `flat-map`, `take`, `drop`), performs bounded
+#    single-site inlining of the producer on a deep clone
+#    (`copy-program`) and runs `fuse-collections-with-report`.
+# 4. Atomically commits the clone ONLY when the intermediate
+#    collection allocation is strictly eliminated. Otherwise it
+#    discards the clone and rolls back cleanly to the unmodified
+#    program.
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find replace-all
+  find to-lower-case
+
+load ./fusion
+  find fuse-function-with-report
+  find fusion-report
+  find is-pure-callback
+
+load ./operation
+  find build-operation-registry
+  find is-base-list-file
+  find operation-registry
+
+load @fate/compiler/parser/diagnostic
+  find span
+
+load @fate/compiler/compile/node
+  find assign-op
+  find binary-op
+  find catch-clause
+  find closure-param
+  find expression
+  find expression-span
+  find expression-type
+  find field-value
+  find function-param
+  find map-entry
+  find match-case
+  find statement
+  find statement-branch
+  find statement-span
+  find template-part
+  find type
+  find value-branch
+
+load @fate/compiler/compile/node/walk
+  find expressions-in
+  find statements-in
+
+load @fate/compiler/compile/node/rewrite
+  find copy-statement
+
+# ---- Public result form ----
+
+form cross-fusion-result
+  link program, like list, like statement
+  link candidates-checked, like number
+  link fused-sites, like number
+  link rolled-back-sites, like number
+  link allocations-eliminated, like number
+
+# ---- Private analysis and planning forms ----
+
+form producer-summary, mark hide
+  link name, like text
+  link parameter-names, like list, like text
+
+  link pipeline-expression, like maybe, like expression
+    need false
+
+  link is-pure, like boolean
+  link is-recursive, like boolean
+  link produces-collection, like boolean
+
+form fusion-site-kind
+  mark hide
+  mark tag, name kind
+  case local-binding-site
+  case direct-call-site
+
+form cross-fusion-site, mark hide
+  link kind, like fusion-site-kind
+  link caller-name, like text
+  link producer-name, like text
+  link statement-index, like number
+  link consumer-index, like number
+  link binding-name, like text
+
+form loop-builder-match, mark hide
+  link matched, like boolean
+
+  link pipeline-expression, like maybe, like expression
+    need false
+
+form inline-attempt-outcome, mark hide
+  link succeeded, like boolean
+  link statements, like list, like statement
+
+form name-table
+  mark hide
+  mark shared
+
+  link entries
+    like hash
+      like text
+      like boolean
+
+form count-table
+  mark hide
+  mark shared
+
+  link counts
+    like hash
+      like text
+      like number
+
+# ---- Small collection and name helpers ----
+
+task no-operation, mark private
+  like void
+
+  back
+
+task normalized-name-key, mark private
+  take given, like text
+  like text
+
+  back to-lower-case(replace-all(replace-all(given, '-', ''), '_', ''))
+
+task is-collection-stage-name, mark private
+  take name, like text
+  like boolean
+
+  sift name
+    case 'map'
+      back true
+    case 'filter'
+      back true
+    case 'flat-map'
+      back true
+    case 'flatMap'
+      back true
+    case 'take'
+      back true
+    case 'take-first'
+      back true
+    case 'drop'
+      back true
+    case 'drop-first'
+      back true
+    miss back false
+
+task is-collection-consumer-name, mark private
+  take name, like text
+  like boolean
+
+  case is-collection-stage-name(name)
+    back true
+
+  sift name
+    case 'fold'
+      back true
+    case 'reduce'
+      back true
+    miss back false
+
+task copy-text-boolean-map, mark private
+  take source
+    like hash
+      like text
+      like boolean
+  like hash
+    like text
+    like boolean
+
+  flex output
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk source.keys()
+    take key
+
+    output.set(key, source.get-or(key, false))
+
+  back output
+
+task copy-substitution-map, mark private
+  take source
+    like hash
+      like text
+      like expression
+  like hash
+    like text
+    like expression
+
+  flex output
+    like hash
+      like text
+      like expression
+    make hash
+
+  walk source.keys()
+    take key
+
+    output.set(key, source.get(key))
+
+  back output
+
+task collect-program-used-names
+  mark private
+  mark roam
+  take program, like list, like statement
+  like name-table
+
+  flex used
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk statements-in(program)
+    take current
+
+    sift current
+      case let
+        used.set(normalized-name-key(name), true)
+
+      case for-each
+        used.set(normalized-name-key(item), true)
+
+        case is-present(index)
+          used.set(normalized-name-key(index), true)
+
+      case match
+        walk cases
+          take branch
+
+          walk branch.binds
+            take bound-name
+
+            used.set(normalized-name-key(bound-name), true)
+
+      case guard
+        walk catches
+          take clause
+          used.set(normalized-name-key(clause.name), true)
+
+      case function
+        used.set(normalized-name-key(name), true)
+
+        walk params
+          take parameter
+
+          used.set(normalized-name-key(parameter.name), true)
+
+      miss turn next
+
+  walk expressions-in(program)
+    take current
+
+    sift current
+      case variable
+        used.set(normalized-name-key(name), true)
+
+      case closure
+        walk params
+          take parameter
+
+          used.set(normalized-name-key(parameter.name), true)
+
+      miss turn next
+
+  back make name-table, bind entries, used
+
+task fresh-alpha-name, mark private
+  take used, like name-table
+  take prefix, like text
+  like text
+
+  flex suffix, 1
+
+  walk case, is-below(suffix, 10000)
+    firm candidate, '{prefix}-{suffix}'
+    firm key, normalized-name-key(candidate)
+
+    case not(used.entries.has(key))
+      used.entries.set(key, true)
+      back candidate
+
+    save suffix, add(suffix, 1)
+
+  back '{prefix}-fresh'
+
+task collect-free-variables-in-expression
+  mark private
+  mark roam
+  take node, like expression
+  take bound
+    like hash
+      like text
+      like boolean
+  take free-variables, like name-table
+  like void
+
+  sift node
+    case variable
+      case not(bound.has(name))
+        free-variables.entries.set(name, true)
+
+    case binary
+      collect-free-variables-in-expression
+        bind node, left
+        bind bound, bound
+        bind free-variables, free-variables
+
+      collect-free-variables-in-expression
+        bind node, right
+        bind bound, bound
+        bind free-variables, free-variables
+
+    case unary
+      collect-free-variables-in-expression
+        bind node, operand
+        bind bound, bound
+        bind free-variables, free-variables
+
+    case template
+      walk parts
+        take part
+
+        sift part
+          case value
+            collect-free-variables-in-expression
+              bind node, value
+              bind bound, bound
+              bind free-variables, free-variables
+
+          case chunk
+            turn next
+
+    case call
+      collect-free-variables-in-expression
+        bind node, callee
+        bind bound, bound
+        bind free-variables, free-variables
+
+      walk args
+        take argument
+
+        collect-free-variables-in-expression
+          bind node, argument
+          bind bound, bound
+          bind free-variables, free-variables
+
+      sift lace-into
+        case some
+          take writer
+
+          collect-free-variables-in-expression
+            bind node, writer
+            bind bound, bound
+            bind free-variables, free-variables
+
+        case none
+          back
+
+    case array
+      walk items
+        take item
+
+        collect-free-variables-in-expression
+          bind node, item
+          bind bound, bound
+          bind free-variables, free-variables
+
+    case map
+      walk entries
+        take entry
+
+        collect-free-variables-in-expression
+          bind node, entry.key
+          bind bound, bound
+          bind free-variables, free-variables
+
+        collect-free-variables-in-expression
+          bind node, entry.value
+          bind bound, bound
+          bind free-variables, free-variables
+
+    case record
+      walk fields
+        take field
+
+        collect-free-variables-in-expression
+          bind node, field.value
+          bind bound, bound
+          bind free-variables, free-variables
+
+      walk positional
+        take item
+
+        collect-free-variables-in-expression
+          bind node, item
+          bind bound, bound
+          bind free-variables, free-variables
+
+    case member
+      collect-free-variables-in-expression
+        bind node, target
+        bind bound, bound
+        bind free-variables, free-variables
+
+      sift index
+        case some
+          take dynamic-index
+
+          collect-free-variables-in-expression
+            bind node, dynamic-index
+            bind bound, bound
+            bind free-variables, free-variables
+
+        case none
+          back
+
+    case conditional
+      walk branches
+        take branch
+
+        collect-free-variables-in-expression
+          bind node, branch.cond
+          bind bound, bound
+          bind free-variables, free-variables
+
+        collect-free-variables-in-expression
+          bind node, branch.value
+          bind bound, bound
+          bind free-variables, free-variables
+
+      sift otherwise
+        case some
+          take fallback
+
+          collect-free-variables-in-expression
+            bind node, fallback
+            bind bound, bound
+            bind free-variables, free-variables
+
+        case none
+          back
+
+    case closure
+      firm inner-bound, copy-text-boolean-map(bound)
+
+      walk params
+        take parameter
+
+        inner-bound.set(parameter.name, true)
+
+      collect-free-variables-in-block
+        bind statements, body
+        bind bound, inner-bound
+        bind free-variables, free-variables
+
+    case await
+      collect-free-variables-in-expression
+        bind node, expr
+        bind bound, bound
+        bind free-variables, free-variables
+
+    miss back
+
+task collect-free-variables-in-block
+  mark private
+  mark roam
+  take statements, like list, like statement
+  take bound
+    like hash
+      like text
+      like boolean
+  take free-variables, like name-table
+  like void
+
+  firm scoped, copy-text-boolean-map(bound)
+
+  walk statements
+    take current
+
+    sift current
+      case let
+        collect-free-variables-in-expression
+          bind node, init
+          bind bound, scoped
+          bind free-variables, free-variables
+
+        scoped.set(name, true)
+
+      case assign
+        collect-free-variables-in-expression
+          bind node, target
+          bind bound, scoped
+          bind free-variables, free-variables
+
+        collect-free-variables-in-expression
+          bind node, value
+          bind bound, scoped
+          bind free-variables, free-variables
+
+      case expression
+        collect-free-variables-in-expression
+          bind node, expr
+          bind bound, scoped
+          bind free-variables, free-variables
+
+      case return
+        sift value
+          case some
+            take returned
+
+            collect-free-variables-in-expression
+              bind node, returned
+              bind bound, scoped
+              bind free-variables, free-variables
+
+          case none
+            turn next
+
+      case if
+        walk branches
+          take branch
+
+          collect-free-variables-in-expression
+            bind node, branch.cond
+            bind bound, scoped
+            bind free-variables, free-variables
+
+          collect-free-variables-in-block
+            bind statements, branch.body
+            bind bound, scoped
+            bind free-variables, free-variables
+
+        sift otherwise
+          case some
+            take fallback-body
+
+            collect-free-variables-in-block
+              bind statements, fallback-body
+              bind bound, scoped
+              bind free-variables, free-variables
+
+          case none
+            turn next
+
+      case while
+        collect-free-variables-in-expression
+          bind node, cond
+          bind bound, scoped
+          bind free-variables, free-variables
+
+        collect-free-variables-in-block
+          bind statements, body
+          bind bound, scoped
+          bind free-variables, free-variables
+
+        walk
+          read must
+          take invariant
+
+          collect-free-variables-in-expression
+            bind node, invariant
+            bind bound, scoped
+            bind free-variables, free-variables
+
+        sift down
+          case some
+            take measure
+
+            collect-free-variables-in-expression
+              bind node, measure
+              bind bound, scoped
+              bind free-variables, free-variables
+
+          case none
+            turn next
+
+      case for-each
+        collect-free-variables-in-expression
+          bind node, iterable
+          bind bound, scoped
+          bind free-variables, free-variables
+
+        firm loop-bound, copy-text-boolean-map(scoped)
+
+        loop-bound.set(item, true)
+
+        case is-present(index)
+          loop-bound.set(index, true)
+
+        collect-free-variables-in-block
+          bind statements, body
+          bind bound, loop-bound
+          bind free-variables, free-variables
+
+        walk
+          read must
+          take invariant
+
+          collect-free-variables-in-expression
+            bind node, invariant
+            bind bound, loop-bound
+            bind free-variables, free-variables
+
+      case match
+        collect-free-variables-in-expression
+          bind node, subject
+          bind bound, scoped
+          bind free-variables, free-variables
+
+        walk cases
+          take branch
+
+          firm arm-bound, copy-text-boolean-map(scoped)
+
+          walk branch.binds
+            take bound-name
+
+            arm-bound.set(bound-name, true)
+
+          sift branch.guard
+            case some
+              take guard-expression
+
+              collect-free-variables-in-expression
+                bind node, guard-expression
+                bind bound, arm-bound
+                bind free-variables, free-variables
+
+            case none
+              no-operation()
+
+          collect-free-variables-in-block
+            bind statements, branch.body
+            bind bound, arm-bound
+            bind free-variables, free-variables
+
+        sift otherwise
+          case some
+            take fallback-body
+
+            collect-free-variables-in-block
+              bind statements, fallback-body
+              bind bound, scoped
+              bind free-variables, free-variables
+
+          case none
+            turn next
+
+      case guard
+        collect-free-variables-in-block
+          bind statements, body
+          bind bound, scoped
+          bind free-variables, free-variables
+
+        walk catches
+          take clause
+
+          firm catch-bound, copy-text-boolean-map(scoped)
+
+          case is-present(clause.name)
+            catch-bound.set(clause.name, true)
+
+          collect-free-variables-in-block
+            bind statements, clause.body
+            bind bound, catch-bound
+            bind free-variables, free-variables
+
+        sift finally
+          case some
+            take final-body
+            collect-free-variables-in-block
+              bind statements, final-body
+              bind bound, scoped
+              bind free-variables, free-variables
+          case none
+            turn next
+
+      case throw
+        collect-free-variables-in-expression
+          bind node, value
+          bind bound, scoped
+          bind free-variables, free-variables
+
+      case hold
+        collect-free-variables-in-expression
+          bind node, expr
+          bind bound, scoped
+          bind free-variables, free-variables
+
+      case function
+        scoped.set(name, true)
+
+        firm function-bound, copy-text-boolean-map(scoped)
+
+        walk params
+          take parameter
+
+          sift parameter.fallback
+            case some
+              take default-value
+
+              collect-free-variables-in-expression
+                bind node, default-value
+                bind bound, scoped
+                bind free-variables, free-variables
+
+            case none
+              no-operation()
+
+          function-bound.set(parameter.name, true)
+
+        collect-free-variables-in-block
+          bind statements, body
+          bind bound, function-bound
+          bind free-variables, free-variables
+
+      miss turn next
+
+task collect-free-variables-in-bindings
+  mark private
+  mark roam
+  take bindings
+    like hash
+      like text
+      like expression
+  like name-table
+
+  firm free-in-values, make name-table, bind entries, make hash
+
+  flex empty-bound
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk bindings.keys()
+    take key
+
+    collect-free-variables-in-expression
+      bind node, bindings.get(key)
+      bind bound, empty-bound
+      bind free-variables, free-in-values
+
+  back free-in-values
+
+# ---- Capture-avoiding expression and statement substitution ----
+
+task substitute-expression
+  mark private
+  mark roam
+  take node, like expression
+  take bindings
+    like hash
+      like text
+      like expression
+  take used-names, like name-table
+  like expression
+
+  sift node
+    case variable
+      case bindings.has(name)
+        back bindings.get(name)
+
+      back node
+
+    case binary
+      back
+        make expression.binary
+          bind op, op
+          bind left
+            substitute-expression
+              bind node, left
+              bind bindings, bindings
+              bind used-names, used-names
+          bind right
+            substitute-expression
+              bind node, right
+              bind bindings, bindings
+              bind used-names, used-names
+          bind span, span
+          bind type, type
+
+    case unary
+      back
+        make expression.unary
+          bind op, op
+          bind operand
+            substitute-expression
+              bind node, operand
+              bind bindings, bindings
+              bind used-names, used-names
+          bind span, span
+          bind type, type
+
+    case template
+      flex next-parts, like list, like template-part
+        make list
+
+      walk parts
+        take part
+
+        sift part
+          case chunk
+            next-parts.push(part)
+
+          case value
+            next-parts.push
+              make template-part.value
+                bind value
+                  substitute-expression
+                    bind node, value
+                    bind bindings, bindings
+                    bind used-names, used-names
+
+      back
+        make expression.template
+          bind parts, next-parts
+          bind span, span
+          bind type, type
+
+    case call
+      flex next-arguments, like list, like expression
+        make list
+
+      walk args
+        take argument
+
+        next-arguments.push
+          substitute-expression
+            bind node, argument
+            bind bindings, bindings
+            bind used-names, used-names
+
+      flex next-lace-into, like maybe, like expression
+        make none
+
+      sift lace-into
+        case some
+          take writer
+
+          firm rewritten-writer
+            substitute-expression
+              bind node, writer
+              bind bindings, bindings
+              bind used-names, used-names
+
+          save next-lace-into, make some, bind value, rewritten-writer
+
+        case none
+          no-operation()
+
+      back
+        make expression.call
+          bind callee
+            substitute-expression
+              bind node, callee
+              bind bindings, bindings
+              bind used-names, used-names
+          bind args, next-arguments
+          bind span, span
+          bind type, type
+          bind names, names
+          bind lean, lean
+          bind lean-names, lean-names
+          bind lean-aliases, lean-aliases
+          bind background, background
+          bind into, into
+          bind propagate, propagate
+          bind site, site
+          bind lean-shaped, lean-shaped
+          bind printed, printed
+          bind spreads, spreads
+          bind lace-call, lace-call
+          bind lace-into, next-lace-into
+          bind command-spec, command-spec
+
+    case array
+      flex next-items, like list, like expression
+        make list
+
+      walk items
+        take item
+
+        next-items.push
+          substitute-expression
+            bind node, item
+            bind bindings, bindings
+            bind used-names, used-names
+
+      back
+        make expression.array
+          bind items, next-items
+          bind span, span
+          bind type, type
+          bind spreads, spreads
+
+    case map
+      flex next-entries, like list, like map-entry
+        make list
+
+      walk entries
+        take entry
+
+        next-entries.push
+          make map-entry
+            bind key
+              substitute-expression
+                bind node, entry.key
+                bind bindings, bindings
+                bind used-names, used-names
+            bind value
+              substitute-expression
+                bind node, entry.value
+                bind bindings, bindings
+                bind used-names, used-names
+
+      back
+        make expression.map
+          bind entries, next-entries
+          bind span, span
+          bind type, type
+
+    case record
+      flex next-fields, like list, like field-value
+        make list
+
+      walk fields
+        take field
+
+        next-fields.push
+          make field-value
+            bind name, field.name
+            bind value
+              substitute-expression
+                bind node, field.value
+                bind bindings, bindings
+                bind used-names, used-names
+
+      flex next-positional, like list, like expression
+        make list
+
+      walk positional
+        take item
+
+        next-positional.push
+          substitute-expression
+            bind node, item
+            bind bindings, bindings
+            bind used-names, used-names
+
+      back
+        make expression.record
+          bind name, name
+          bind fields, next-fields
+          bind positional, next-positional
+          bind function-free, function-free
+          bind lean, lean
+          bind alias, alias
+          bind owner, owner
+          bind span, span
+          bind type, type
+
+    case member
+      flex next-index, like maybe, like expression
+        make none
+
+      sift index
+        case some
+          take dynamic-index
+
+          firm rewritten-index
+            substitute-expression
+              bind node, dynamic-index
+              bind bindings, bindings
+              bind used-names, used-names
+
+          save next-index, make some, bind value, rewritten-index
+
+        case none
+          no-operation()
+
+      back
+        make expression.member
+          bind target
+            substitute-expression
+              bind node, target
+              bind bindings, bindings
+              bind used-names, used-names
+          bind name, name
+          bind index, next-index
+          bind nick, nick
+          bind tag, tag
+          bind span, span
+          bind type, type
+
+    case conditional
+      flex next-branches, like list, like value-branch
+        make list
+
+      walk branches
+        take branch
+
+        next-branches.push
+          make value-branch
+            bind cond
+              substitute-expression
+                bind node, branch.cond
+                bind bindings, bindings
+                bind used-names, used-names
+            bind value
+              substitute-expression
+                bind node, branch.value
+                bind bindings, bindings
+                bind used-names, used-names
+
+      flex next-otherwise, like maybe, like expression
+        make none
+
+      sift otherwise
+        case some
+          take fallback
+
+          firm rewritten-fallback
+            substitute-expression
+              bind node, fallback
+              bind bindings, bindings
+              bind used-names, used-names
+
+          save next-otherwise, make some, bind value, rewritten-fallback
+
+        case none
+          no-operation()
+
+      back
+        make expression.conditional
+          bind branches, next-branches
+          bind otherwise, next-otherwise
+          bind span, span
+          bind type, type
+
+    case closure
+      firm inner-bindings, copy-substitution-map(bindings)
+
+      walk params
+        take parameter
+
+        inner-bindings.delete(parameter.name)
+
+      firm free-in-values, collect-free-variables-in-bindings(inner-bindings)
+
+      flex next-params, like list, like closure-param
+        make list
+
+      walk params
+        take parameter
+
+        fork
+          case free-in-values.entries.has(parameter.name)
+            firm renamed, fresh-alpha-name(used-names, parameter.name)
+
+            inner-bindings.set parameter.name
+              make expression.variable
+                bind name, renamed
+                bind span, span
+                bind type, parameter.type
+
+            next-params.push
+              make closure-param
+                bind name, renamed
+                bind type, parameter.type
+                bind rest, parameter.rest
+                bind masked, parameter.masked
+          miss
+            next-params.push(parameter)
+
+      back
+        make expression.closure
+          bind params, next-params
+          bind body
+            substitute-block
+              bind statements, body
+              bind bindings, inner-bindings
+              bind used-names, used-names
+          bind result, result
+          bind async, async
+          bind span, span
+          bind type, type
+
+    case await
+      back
+        make expression.await
+          bind expr
+            substitute-expression
+              bind node, expr
+              bind bindings, bindings
+              bind used-names, used-names
+          bind span, span
+          bind type, type
+
+    miss back node
+
+task substitute-function-statement
+  mark private
+  mark roam
+  take node, like statement
+  take next-name, like text
+  take bindings
+    like hash
+      like text
+      like expression
+  take used-names, like name-table
+  like statement
+
+  flex updated, copy-statement(node)
+
+  sift updated
+    case function
+      firm inner-bindings, copy-substitution-map(bindings)
+
+      walk params
+        take parameter
+
+        inner-bindings.delete(parameter.name)
+
+      firm free-in-values, collect-free-variables-in-bindings(inner-bindings)
+
+      flex next-params, like list, like function-param
+        make list
+
+      walk params
+        take parameter
+
+        flex next-fallback, like maybe, like expression
+          make none
+
+        sift parameter.fallback
+          case some
+            take default-value
+
+            firm rewritten-default
+              substitute-expression
+                bind node, default-value
+                bind bindings, bindings
+                bind used-names, used-names
+
+            save next-fallback, make some, bind value, rewritten-default
+
+          case none
+            no-operation()
+
+        flex next-param-name, parameter.name
+
+        case free-in-values.entries.has(parameter.name)
+          save next-param-name, fresh-alpha-name(used-names, parameter.name)
+
+          inner-bindings.set parameter.name
+            make expression.variable
+              bind name, next-param-name
+              bind span, span
+              bind type, parameter.type
+
+        next-params.push
+          make function-param
+            bind name, next-param-name
+            bind type, parameter.type
+            bind refine, parameter.refine
+            bind optional, parameter.optional
+            bind fallback, next-fallback
+            bind positional, parameter.positional
+            bind width, parameter.width
+            bind span, parameter.span
+            bind rest, parameter.rest
+            bind host-name, parameter.host-name
+            bind pack-kind, parameter.pack-kind
+            bind pack-fields, parameter.pack-fields
+            bind masked, parameter.masked
+
+      save updated.name, next-name
+      save updated.params, next-params
+
+      save updated.body
+        substitute-block
+          bind statements, body
+          bind bindings, inner-bindings
+          bind used-names, used-names
+
+      back updated
+
+    miss back updated
+
+task substitute-block
+  mark private
+  mark roam
+  take statements, like list, like statement
+  take bindings
+    like hash
+      like text
+      like expression
+  take used-names, like name-table
+  like list, like statement
+
+  firm scoped, copy-substitution-map(bindings)
+
+  flex output, like list, like statement
+    make list
+
+  walk statements
+    take current
+
+    fork
+      case is-equal(scoped.size, 0)
+        output.push(current)
+      miss
+        sift current
+          case let
+            firm rewritten-init
+              substitute-expression
+                bind node, init
+                bind bindings, scoped
+                bind used-names, used-names
+
+            scoped.delete(name)
+
+            firm free-in-values, collect-free-variables-in-bindings(scoped)
+            flex next-name, name
+
+            case free-in-values.entries.has(name)
+              save next-name, fresh-alpha-name(used-names, name)
+
+              scoped.set name
+                make expression.variable
+                  bind name, next-name
+                  bind span, span
+                  bind type, type
+
+            output.push
+              make statement.let
+                bind name, next-name
+                bind init, rewritten-init
+                bind mutable, mutable
+                bind span, span
+                bind type, type
+                bind foreign, foreign
+                bind stub-export, stub-export
+                bind declared-type, declared-type
+                bind masked, masked
+
+          case function
+            scoped.delete(name)
+
+            firm free-in-values, collect-free-variables-in-bindings(scoped)
+            flex next-name, name
+
+            case free-in-values.entries.has(name)
+              save next-name, fresh-alpha-name(used-names, name)
+
+              scoped.set name
+                make expression.variable
+                  bind name, next-name
+                  bind span, span
+
+            output.push
+              substitute-function-statement
+                bind node, current
+                bind next-name, next-name
+                bind bindings, scoped
+                bind used-names, used-names
+
+          miss
+            output.push
+              substitute-statement
+                bind node, current
+                bind bindings, scoped
+                bind used-names, used-names
+
+  back output
+
+task substitute-statement
+  mark private
+  mark roam
+  take node, like statement
+  take bindings
+    like hash
+      like text
+      like expression
+  take used-names, like name-table
+  like statement
+
+  sift node
+    case let
+      back
+        make statement.let
+          bind name, name
+          bind init
+            substitute-expression
+              bind node, init
+              bind bindings, bindings
+              bind used-names, used-names
+          bind mutable, mutable
+          bind span, span
+          bind type, type
+          bind foreign, foreign
+          bind stub-export, stub-export
+          bind declared-type, declared-type
+          bind masked, masked
+
+    case assign
+      back
+        make statement.assign
+          bind target
+            substitute-expression
+              bind node, target
+              bind bindings, bindings
+              bind used-names, used-names
+          bind op, op
+          bind value
+            substitute-expression
+              bind node, value
+              bind bindings, bindings
+              bind used-names, used-names
+          bind span, span
+
+    case expression
+      back
+        make statement.expression
+          bind expr
+            substitute-expression
+              bind node, expr
+              bind bindings, bindings
+              bind used-names, used-names
+          bind span, span
+
+    case return
+      flex next-value, like maybe, like expression
+        make none
+
+      sift value
+        case some
+          take returned
+
+          firm rewritten
+            substitute-expression
+              bind node, returned
+              bind bindings, bindings
+              bind used-names, used-names
+
+          save next-value, make some, bind value, rewritten
+
+        case none
+          no-operation()
+
+      back
+        make statement.return
+          bind value, next-value
+          bind span, span
+
+    case if
+      flex next-branches, like list, like statement-branch
+        make list
+
+      walk branches
+        take branch
+
+        next-branches.push
+          make statement-branch
+            bind cond
+              substitute-expression
+                bind node, branch.cond
+                bind bindings, bindings
+                bind used-names, used-names
+            bind body
+              substitute-block
+                bind statements, branch.body
+                bind bindings, bindings
+                bind used-names, used-names
+            bind name, branch.name
+
+      flex next-otherwise, like maybe, like list, like statement
+        make none
+
+      sift otherwise
+        case some
+          take fallback-body
+
+          firm rewritten-fallback
+            substitute-block
+              bind statements, fallback-body
+              bind bindings, bindings
+              bind used-names, used-names
+
+          save next-otherwise, make some, bind value, rewritten-fallback
+
+        case none
+          no-operation()
+
+      back
+        make statement.if
+          bind branches, next-branches
+          bind otherwise, next-otherwise
+          bind span, span
+
+    case for-each
+      firm rewritten-iterable
+        substitute-expression
+          bind node, iterable
+          bind bindings, bindings
+          bind used-names, used-names
+
+      firm loop-bindings, copy-substitution-map(bindings)
+
+      loop-bindings.delete(item)
+
+      case is-present(index)
+        loop-bindings.delete(index)
+
+      firm free-in-values, collect-free-variables-in-bindings(loop-bindings)
+      flex next-item, item
+
+      case free-in-values.entries.has(item)
+        save next-item, fresh-alpha-name(used-names, item)
+
+        loop-bindings.set item
+          make expression.variable
+            bind name, next-item
+            bind span, span
+
+      flex next-index, index
+
+      case
+        and
+          is-present(index)
+          free-in-values.entries.has(index)
+
+        save next-index, fresh-alpha-name(used-names, index)
+
+        loop-bindings.set index
+          make expression.variable
+            bind name, next-index
+            bind span, span
+
+      flex next-must, like list, like expression
+        make list
+
+      walk
+        read must
+        take invariant
+
+        next-must.push
+          substitute-expression
+            bind node, invariant
+            bind bindings, loop-bindings
+            bind used-names, used-names
+
+      back
+        make statement.for-each
+          bind item, next-item
+          bind index, next-index
+          bind iterable, rewritten-iterable
+          bind body
+            substitute-block
+              bind statements, body
+              bind bindings, loop-bindings
+              bind used-names, used-names
+          bind span, span
+          bind must, next-must
+          bind label, label
+          bind parallel, parallel
+
+    case match
+      flex next-cases, like list, like match-case
+        make list
+
+      walk cases
+        take branch
+
+        firm arm-bindings, copy-substitution-map(bindings)
+
+        walk branch.binds
+          take bound-name
+
+          arm-bindings.delete(bound-name)
+
+        firm free-in-values, collect-free-variables-in-bindings(arm-bindings)
+
+        flex next-binds, like list, like text
+          make list
+
+        flex any-renamed, false
+
+        walk branch.binds
+          take bound-name
+
+          fork
+            case free-in-values.entries.has(bound-name)
+              firm renamed, fresh-alpha-name(used-names, bound-name)
+
+              arm-bindings.set bound-name
+                make expression.variable
+                  bind name, renamed
+                  bind span, span
+
+              next-binds.push(renamed)
+
+              save any-renamed, true
+            miss
+              next-binds.push(bound-name)
+
+        flex next-bind-fields, branch.bind-fields
+
+        case
+          and
+            any-renamed
+            is-equal(branch.bind-fields.length, 0)
+
+          save next-bind-fields, branch.binds
+
+        flex next-guard, like maybe, like expression
+          make none
+
+        sift branch.guard
+          case some
+            take guard-expression
+
+            firm rewritten-guard
+              substitute-expression
+                bind node, guard-expression
+                bind bindings, arm-bindings
+                bind used-names, used-names
+
+            save next-guard, make some, bind value, rewritten-guard
+
+          case none
+            no-operation()
+
+        next-cases.push
+          make match-case
+            bind label, branch.label
+            bind body
+              substitute-block
+                bind statements, branch.body
+                bind bindings, arm-bindings
+                bind used-names, used-names
+            bind binds, next-binds
+            bind bind-fields, next-bind-fields
+            bind bind-spans, branch.bind-spans
+            bind type, branch.type
+            bind guard, next-guard
+
+      flex next-otherwise, like maybe, like list, like statement
+        make none
+
+      sift otherwise
+        case some
+          take fallback-body
+
+          firm rewritten-fallback
+            substitute-block
+              bind statements, fallback-body
+              bind bindings, bindings
+              bind used-names, used-names
+
+          save next-otherwise, make some, bind value, rewritten-fallback
+
+        case none
+          no-operation()
+
+      back
+        make statement.match
+          bind subject
+            substitute-expression
+              bind node, subject
+              bind bindings, bindings
+              bind used-names, used-names
+          bind cases, next-cases
+          bind otherwise, next-otherwise
+          bind span, span
+          bind exception-arms, exception-arms
+          bind closed, closed
+          bind type-arms, type-arms
+
+    case while
+      flex next-must, like list, like expression
+        make list
+
+      walk
+        read must
+        take invariant
+
+        next-must.push
+          substitute-expression
+            bind node, invariant
+            bind bindings, bindings
+            bind used-names, used-names
+
+      flex next-down, like maybe, like expression
+        make none
+
+      sift down
+        case some
+          take measure
+
+          firm rewritten-measure
+            substitute-expression
+              bind node, measure
+              bind bindings, bindings
+              bind used-names, used-names
+
+          save next-down, make some, bind value, rewritten-measure
+
+        case none
+          no-operation()
+
+      back
+        make statement.while
+          bind cond
+            substitute-expression
+              bind node, cond
+              bind bindings, bindings
+              bind used-names, used-names
+          bind body
+            substitute-block
+              bind statements, body
+              bind bindings, bindings
+              bind used-names, used-names
+          bind span, span
+          bind must, next-must
+          bind down, next-down
+          bind label, label
+
+    case guard
+      firm rewritten-body
+        substitute-block
+          bind statements, body
+          bind bindings, bindings
+          bind used-names, used-names
+
+      flex next-catches, like list, like catch-clause
+        make list
+
+      walk catches
+        take clause
+
+        firm catch-bindings, copy-substitution-map(bindings)
+
+        case is-present(clause.name)
+          catch-bindings.delete(clause.name)
+
+        firm free-in-values, collect-free-variables-in-bindings(catch-bindings)
+        flex next-catch-name, clause.name
+
+        case
+          and
+            is-present(clause.name)
+            free-in-values.entries.has(clause.name)
+
+          save next-catch-name, fresh-alpha-name(used-names, clause.name)
+
+          catch-bindings.set clause.name
+            make expression.variable
+              bind name, next-catch-name
+              bind span, clause.span
+
+        firm rewritten-catch-body
+          substitute-block
+            bind statements, clause.body
+            bind bindings, catch-bindings
+            bind used-names, used-names
+
+        firm rewritten-clause
+          make catch-clause
+            bind name, next-catch-name
+            bind body, rewritten-catch-body
+            bind span, clause.span
+            bind type, clause.type
+            bind identity, clause.identity
+
+        next-catches.push(rewritten-clause)
+
+      flex next-finally, like maybe, like list, like statement
+        make none
+
+      sift finally
+        case some
+          take final-body
+
+          firm rewritten-finally
+            substitute-block
+              bind statements, final-body
+              bind bindings, bindings
+              bind used-names, used-names
+
+          save next-finally
+            make some
+              bind value, rewritten-finally
+
+        case none
+          no-operation()
+
+      back
+        make statement.guard
+          bind body, rewritten-body
+          bind catches, next-catches
+          bind finally, next-finally
+          bind span, span
+
+    case throw
+      back
+        make statement.throw
+          bind value
+            substitute-expression
+              bind node, value
+              bind bindings, bindings
+              bind used-names, used-names
+          bind span, span
+          bind raise, raise
+          bind site, site
+          bind again, again
+          bind identity, identity
+
+    case hold
+      back
+        make statement.hold
+          bind expr
+            substitute-expression
+              bind node, expr
+              bind bindings, bindings
+              bind used-names, used-names
+          bind name, name
+          bind proof, proof
+          bind span, span
+          bind origin, origin
+
+    case function
+      firm function-bindings, copy-substitution-map(bindings)
+
+      function-bindings.delete(name)
+
+      firm free-in-values
+        collect-free-variables-in-bindings(function-bindings)
+
+      flex next-name, name
+
+      case free-in-values.entries.has(name)
+        save next-name, fresh-alpha-name(used-names, name)
+
+        function-bindings.set name
+          make expression.variable
+            bind name, next-name
+            bind span, span
+
+      back
+        substitute-function-statement
+          bind node, node
+          bind next-name, next-name
+          bind bindings, function-bindings
+          bind used-names, used-names
+
+    miss back node
+
+# ---- Purity and recursion analysis ----
+
+task is-pure-argument-expression
+  mark private
+  mark roam
+  take node, like expression
+  take functions
+    like hash
+      like text
+      like statement
+  like boolean
+
+  sift node
+    case integer
+      back true
+    case float
+      back true
+    case boolean
+      back true
+    case string
+      back true
+    case unit
+      back true
+    case null
+      back true
+    case variable
+      back true
+
+    case unary
+      sift op
+        case not
+          back is-pure-argument-expression(operand, functions)
+        case negate
+          back false
+
+    case binary
+      firm left-ok, is-pure-argument-expression(left, functions)
+      firm right-ok, is-pure-argument-expression(right, functions)
+
+      case not(and(left-ok, right-ok))
+        back false
+
+      sift op
+        case plus
+          sift expression-type(node)
+            case some
+              take known
+
+              sift known
+                case float
+                  back true
+                miss back false
+
+            case none
+              back false
+
+        case minus
+          sift expression-type(node)
+            case some
+              take known
+
+              sift known
+                case float
+                  back true
+                miss back false
+
+            case none
+              back false
+
+        case times
+          sift expression-type(node)
+            case some
+              take known
+
+              sift known
+                case float
+                  back true
+                miss back false
+
+            case none
+              back false
+
+        case divide
+          back false
+        case remainder
+          back false
+        miss back true
+
+    case array
+      walk items
+        take item
+
+        case not(is-pure-argument-expression(item, functions))
+          back false
+
+      back true
+
+    case closure
+      back is-pure-callback(node, functions)
+
+    case member
+      sift index
+        case some
+          back false
+        case none
+          back is-pure-argument-expression(target, functions)
+
+    miss back false
+
+task is-stage-call-expression, mark private
+  take node, like expression
+  take operations, like operation-registry
+  like boolean
+
+  sift node
+    case call
+      sift callee
+        case variable
+          case operations.shadowed-symbols.has(name)
+            back false
+
+          back is-collection-stage-name(name)
+
+        case member
+          back is-collection-stage-name(name)
+        miss back false
+
+    miss back false
+
+task pipeline-expression-is-pure
+  mark private
+  mark roam
+  take node, like expression
+  take functions
+    like hash
+      like text
+      like statement
+  take operations, like operation-registry
+  like boolean
+
+  sift node
+    case call
+      sift callee
+        case variable
+          take name, name stage-name
+
+          case not(is-collection-stage-name(stage-name))
+            back false
+          case operations.shadowed-symbols.has(stage-name)
+            back false
+          case is-unequal(args.length, 2)
+            back false
+
+          firm source-arg, args.get(0)
+          firm payload-arg, args.get(1)
+
+          firm source-ok
+            or
+              is-pure-argument-expression(source-arg, functions)
+              pipeline-expression-is-pure
+                bind node, source-arg
+                bind functions, functions
+                bind operations, operations
+
+          case not(source-ok)
+            back false
+
+          sift stage-name
+            case 'take'
+              back is-pure-argument-expression(payload-arg, functions)
+            case 'take-first'
+              back is-pure-argument-expression(payload-arg, functions)
+            case 'drop'
+              back is-pure-argument-expression(payload-arg, functions)
+            case 'drop-first'
+              back is-pure-argument-expression(payload-arg, functions)
+            miss back is-pure-callback(payload-arg, functions)
+
+        case member
+          take target, name receiver
+          take name, name stage-name
+
+          case not(is-collection-stage-name(stage-name))
+            back false
+          case is-unequal(args.length, 1)
+            back false
+
+          firm payload-arg, args.get(0)
+
+          firm source-ok
+            or
+              is-pure-argument-expression(receiver, functions)
+              pipeline-expression-is-pure
+                bind node, receiver
+                bind functions, functions
+                bind operations, operations
+
+          case not(source-ok)
+            back false
+
+          sift stage-name
+            case 'take'
+              back is-pure-argument-expression(payload-arg, functions)
+            case 'take-first'
+              back is-pure-argument-expression(payload-arg, functions)
+            case 'drop'
+              back is-pure-argument-expression(payload-arg, functions)
+            case 'drop-first'
+              back is-pure-argument-expression(payload-arg, functions)
+            miss back is-pure-callback(payload-arg, functions)
+
+        miss back false
+
+    miss back false
+
+task function-reaches-target
+  mark private
+  mark roam
+  take start-name, like text
+  take target-name, like text
+  take functions
+    like hash
+      like text
+      like statement
+  like boolean
+
+  flex visited
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex queue, like list, like text
+    make list
+
+  queue.push(start-name)
+
+  firm limit, add(multiply(add(functions.size, 1), 4), 16)
+  flex cursor, 0
+
+  walk case, is-below(cursor, limit)
+    case is-minimum(cursor, queue.length)
+      halt
+
+    firm current-name, queue.get(cursor)
+    save cursor, add(cursor, 1)
+
+    case not(functions.has(current-name))
+      turn next
+
+    sift functions.get(current-name)
+      case function
+        walk expressions-in(body)
+          take expr-node
+
+          sift expr-node
+            case call
+              sift callee
+                case variable
+                  take name, name callee-name
+
+                  case is-equal(callee-name, target-name)
+                    back true
+
+                  case
+                    and
+                      functions.has(callee-name)
+                      not(visited.has(callee-name))
+
+                    visited.set(callee-name, true)
+                    queue.push(callee-name)
+
+                miss turn next
+
+            miss turn next
+
+      miss turn next
+
+  back false
+
+# ---- Loop-builder producer recognition ----
+
+task variable-name-of, mark private
+  take node, like expression
+  like text
+
+  sift node
+    case variable
+      back name
+    miss back ''
+
+task is-empty-array-expression, mark private
+  take node, like expression
+  like boolean
+
+  sift node
+    case array
+      back is-equal(items.length, 0)
+    miss back false
+
+task count-variable-references-in-statements
+  mark private
+  mark roam
+  take statements, like list, like statement
+  take target-name, like text
+  like number
+
+  flex count, 0
+
+  walk expressions-in(statements)
+    take expr-node
+
+    sift expr-node
+      case variable
+        case is-equal(name, target-name)
+          save count, add(count, 1)
+      miss turn next
+
+  back count
+
+task match-push-statement, mark private
+  take current, like statement
+  take list-name, like text
+  like maybe, like expression
+
+  firm no-expr, like maybe, like expression
+    make none
+
+  sift current
+    case expression
+      sift expr
+        case call
+          case is-unequal(args.length, 1)
+            back no-expr
+
+          sift callee
+            case member
+              case
+                and
+                  is-equal(name, 'push')
+                  is-equal(variable-name-of(target), list-name)
+
+                back make some, bind value, args.get(0)
+
+              back no-expr
+
+            miss back no-expr
+
+        miss back no-expr
+
+    miss back no-expr
+
+task make-unary-return-closure, mark private
+  take parameter-name, like text
+  take body-expression, like expression
+  take at, like span
+  like expression
+
+  flex parameters, like list, like closure-param
+    make list
+
+  parameters.push make closure-param, bind name, parameter-name
+
+  flex body, like list, like statement
+    make list
+
+  body.push
+    make statement.return
+      bind value, make some, bind value, body-expression
+      bind span, at
+
+  back
+    make expression.closure
+      bind params, parameters
+      bind body, body
+      bind span, at
+
+task make-stage-call, mark private
+  take stage-name, like text
+  take source-expr, like expression
+  take callback-expr, like expression
+  take at, like span
+  like expression
+
+  flex arguments, like list, like expression
+    make list
+
+  arguments.push(source-expr)
+  arguments.push(callback-expr)
+
+  back
+    make expression.call
+      bind callee
+        make expression.variable
+          bind name, stage-name
+          bind span, at
+      bind args, arguments
+      bind span, at
+
+# Recognize a pure 3-statement loop builder:
+#   let out = []
+#   for-each (item in source) { out.push(expr) | if (cond) { out.push(expr) } }
+#   return out
+# and lift it into its exact `map` / `filter` pipeline
+# equivalent.
+task try-match-loop-builder-producer
+  mark private
+  mark roam
+  take body, like list, like statement
+  take functions
+    like hash
+      like text
+      like statement
+  like loop-builder-match
+
+  firm empty-match
+    make loop-builder-match
+      bind matched, false
+      bind pipeline-expression, make none
+
+  case is-unequal(body.length, 3)
+    back empty-match
+
+  firm first-stmt, body.get(0)
+  firm second-stmt, body.get(1)
+  firm third-stmt, body.get(2)
+  flex output-name, ''
+  firm loop-span, statement-span(first-stmt)
+
+  sift first-stmt
+    case let
+      case not(is-empty-array-expression(init))
+        back empty-match
+
+      save output-name, name
+
+    miss back empty-match
+
+  sift third-stmt
+    case return
+      sift value
+        case some
+          take returned
+
+          case is-unequal(variable-name-of(returned), output-name)
+            back empty-match
+
+        case none
+          back empty-match
+
+    miss back empty-match
+
+  sift second-stmt
+    case for-each
+      case or(parallel, is-present(index))
+        back empty-match
+      case not(is-pure-argument-expression(iterable, functions))
+        back empty-match
+      case is-unequal(body.length, 1)
+        back empty-match
+
+      # Output list must be referenced ONLY once inside the loop
+      # body (the single `out.push(...)` call), never escaping.
+      case
+        is-unequal count-variable-references-in-statements(body, output-name), 1
+        back empty-match
+
+      firm loop-stmt, body.get(0)
+
+      sift match-push-statement(loop-stmt, output-name)
+        case some
+          take value, name pushed-expr
+
+          firm map-closure
+            make-unary-return-closure
+              bind parameter-name, item
+              bind body-expression, pushed-expr
+              bind at, loop-span
+
+          case not(is-pure-callback(map-closure, functions))
+            back empty-match
+
+          firm map-expr
+            make-stage-call
+              bind stage-name, 'map'
+              bind source-expr, iterable
+              bind callback-expr, map-closure
+              bind at, loop-span
+
+          back
+            make loop-builder-match
+              bind matched, true
+              bind pipeline-expression, make some, bind value, map-expr
+
+        case none
+          sift loop-stmt
+            case if
+              case is-unequal(branches.length, 1)
+                back empty-match
+
+              sift otherwise
+                case some
+                  back empty-match
+
+                case none
+                  firm branch, branches.get(0)
+
+                  case is-unequal(branch.body.length, 1)
+                    back empty-match
+
+                  sift match-push-statement(branch.body.get(0), output-name)
+                    case some
+                      take value, name pushed-expr
+
+                      firm pred-closure
+                        make-unary-return-closure
+                          bind parameter-name, item
+                          bind body-expression, branch.cond
+                          bind at, loop-span
+
+                      case not(is-pure-callback(pred-closure, functions))
+                        back empty-match
+
+                      firm filter-expr
+                        make-stage-call
+                          bind stage-name, 'filter'
+                          bind source-expr, iterable
+                          bind callback-expr, pred-closure
+                          bind at, loop-span
+
+                      case is-equal(variable-name-of(pushed-expr), item)
+                        back
+                          make loop-builder-match
+                            bind matched, true
+                            bind pipeline-expression, make some, bind value, filter-expr
+
+                      firm map-closure
+                        make-unary-return-closure
+                          bind parameter-name, item
+                          bind body-expression, pushed-expr
+                          bind at, loop-span
+
+                      case not(is-pure-callback(map-closure, functions))
+                        back empty-match
+
+                      firm mapped-expr
+                        make-stage-call
+                          bind stage-name, 'map'
+                          bind source-expr, filter-expr
+                          bind callback-expr, map-closure
+                          bind at, loop-span
+
+                      back
+                        make loop-builder-match
+                          bind matched, true
+                          bind pipeline-expression, make some, bind value, mapped-expr
+
+                    case none
+                      back empty-match
+
+            miss back empty-match
+
+    miss back empty-match
+
+# ---- Producer analysis over the program ----
+
+task analyze-producer-function
+  mark private
+  mark roam
+  take node, like statement
+  take functions
+    like hash
+      like text
+      like statement
+  take definition-counts
+    like hash
+      like text
+      like number
+  take operations, like operation-registry
+  take used-names, like name-table
+  like maybe, like producer-summary
+
+  firm no-producer, like maybe, like producer-summary
+    make none
+
+  sift node
+    case function
+      case is-base-list-file(span.file)
+        back no-producer
+      case is-above(definition-counts.get-or(name, 0), 1)
+        back no-producer
+      case is-above(generics.length, 0)
+        back no-producer
+
+      sift method
+        case some
+          back no-producer
+        case none
+          no-operation()
+
+      case
+        or
+          async
+          stub
+          is-above(raises.length, 0)
+
+        back no-producer
+
+      case is-equal(body.length, 0)
+        back no-producer
+
+      flex parameter-names, like list, like text
+        make list
+
+      walk params
+        take parameter
+
+        parameter-names.push(parameter.name)
+
+      firm recursive
+        function-reaches-target
+          bind start-name, name
+          bind target-name, name
+          bind functions, functions
+
+      # First check pure loop-builder producer shape.
+      firm loop-match, try-match-loop-builder-producer(body, functions)
+
+      case loop-match.matched
+        back
+          make some
+            bind value
+              make producer-summary
+                bind name, name
+                bind parameter-names, parameter-names
+                bind pipeline-expression, loop-match.pipeline-expression
+                bind is-pure, not(recursive)
+                bind is-recursive, recursive
+                bind produces-collection, true
+
+      # Second check straight-line pipeline producer: 0+ local
+      # lets (or side-effect statements) ending in `return expr`
+      # where `expr` is a collection stage pipeline.
+      firm last-index, subtract(body.length, 1)
+      firm last-statement, body.get(last-index)
+
+      flex returned-expr, like maybe, like expression
+        make none
+
+      sift last-statement
+        case return
+          save returned-expr, value
+        miss back no-producer
+
+      sift returned-expr
+        case none
+          back no-producer
+
+        case some
+          take value, name raw-return
+
+          flex local-subst
+            like hash
+              like text
+              like expression
+            make hash
+
+          flex prefix-pure, true
+          flex statement-cursor, 0
+
+          walk case, is-below(statement-cursor, last-index)
+            firm prefix-stmt, body.get(statement-cursor)
+
+            sift prefix-stmt
+              case let
+                case mutable
+                  save prefix-pure, false
+
+                firm rewritten-init
+                  substitute-expression
+                    bind node, init
+                    bind bindings, local-subst
+                    bind used-names, used-names
+
+                firm init-pure
+                  or
+                    is-pure-argument-expression(rewritten-init, functions)
+                    pipeline-expression-is-pure
+                      bind node, rewritten-init
+                      bind functions, functions
+                      bind operations, operations
+
+                case not(init-pure)
+                  save prefix-pure, false
+
+                local-subst.set(name, rewritten-init)
+
+              miss save prefix-pure, false
+
+            save statement-cursor, add(statement-cursor, 1)
+
+          firm inlined-return
+            substitute-expression
+              bind node, raw-return
+              bind bindings, local-subst
+              bind used-names, used-names
+
+          case not(is-stage-call-expression(inlined-return, operations))
+            back no-producer
+
+          firm body-pure
+            and
+              prefix-pure
+              not(recursive)
+              pipeline-expression-is-pure
+                bind node, inlined-return
+                bind functions, functions
+                bind operations, operations
+
+          back
+            make some
+              bind value
+                make producer-summary
+                  bind name, name
+                  bind parameter-names, parameter-names
+                  bind pipeline-expression, make some, bind value, inlined-return
+                  bind is-pure, body-pure
+                  bind is-recursive, recursive
+                  bind produces-collection, true
+
+    miss back no-producer
+
+# ---- Consumer site discovery and allocation accounting ----
+
+task call-callee-variable-name, mark private
+  take node, like expression
+  like text
+
+  sift node
+    case call
+      back variable-name-of(callee)
+    miss back ''
+
+task is-producer-call, mark private
+  take node, like expression
+  take producers
+    like hash
+      like text
+      like producer-summary
+  like text
+
+  firm callee-name, call-callee-variable-name(node)
+
+  case
+    and
+      is-present(callee-name)
+      producers.has(callee-name)
+
+    back callee-name
+
+  back ''
+
+task consumer-uses-target-directly, mark private
+  take node, like expression
+  take target-name, like text
+  take operations, like operation-registry
+  like boolean
+
+  sift node
+    case call
+      sift callee
+        case variable
+          take name, name callee-name
+
+          case operations.shadowed-symbols.has(callee-name)
+            back false
+          case not(is-collection-consumer-name(callee-name))
+            back false
+          case is-equal(args.length, 0)
+            back false
+
+          back is-equal(variable-name-of(args.get(0)), target-name)
+
+        case member
+          take target, name receiver
+          take name, name member-name
+
+          case not(is-collection-consumer-name(member-name))
+            back false
+
+          back is-equal(variable-name-of(receiver), target-name)
+
+        miss back false
+
+    miss back false
+
+task consumer-wraps-producer-call, mark private
+  take node, like expression
+  take producers
+    like hash
+      like text
+      like producer-summary
+  take operations, like operation-registry
+  like text
+
+  sift node
+    case call
+      sift callee
+        case variable
+          take name, name callee-name
+
+          case operations.shadowed-symbols.has(callee-name)
+            back ''
+          case not(is-collection-consumer-name(callee-name))
+            back ''
+          case is-equal(args.length, 0)
+            back ''
+
+          back is-producer-call(args.get(0), producers)
+
+        case member
+          take target, name receiver
+          take name, name member-name
+
+          case not(is-collection-consumer-name(member-name))
+            back ''
+
+          back is-producer-call(receiver, producers)
+
+        miss back ''
+
+    miss back ''
+
+task statement-consumes-variable-directly, mark private
+  take current, like statement
+  take target-name, like text
+  take operations, like operation-registry
+  like boolean
+
+  sift current
+    case let
+      back
+        consumer-uses-target-directly
+          bind node, init
+          bind target-name, target-name
+          bind operations, operations
+
+    case return
+      sift value
+        case some
+          take returned
+
+          back
+            consumer-uses-target-directly
+              bind node, returned
+              bind target-name, target-name
+              bind operations, operations
+
+        case none
+          back false
+
+    case assign
+      sift op
+        case set
+          back
+            consumer-uses-target-directly
+              bind node, value
+              bind target-name, target-name
+              bind operations, operations
+
+        miss back false
+
+    case for-each
+      case parallel
+        back false
+
+      back is-equal(variable-name-of(iterable), target-name)
+
+    miss back false
+
+task statement-direct-producer-call, mark private
+  take current, like statement
+  take producers
+    like hash
+      like text
+      like producer-summary
+  take operations, like operation-registry
+  like text
+
+  sift current
+    case let
+      back
+        consumer-wraps-producer-call
+          bind node, init
+          bind producers, producers
+          bind operations, operations
+
+    case return
+      sift value
+        case some
+          take returned
+
+          back
+            consumer-wraps-producer-call
+              bind node, returned
+              bind producers, producers
+              bind operations, operations
+
+        case none
+          back ''
+
+    case assign
+      sift op
+        case set
+          back
+            consumer-wraps-producer-call
+              bind node, value
+              bind producers, producers
+              bind operations, operations
+
+        miss back ''
+
+    case for-each
+      case parallel
+        back ''
+
+      back is-producer-call(iterable, producers)
+
+    miss back ''
+
+task base-variable-name-of
+  mark private
+  mark roam
+  take node, like expression
+  like text
+
+  sift node
+    case variable
+      back name
+    case member
+      back base-variable-name-of(target)
+    miss back ''
+
+task is-pure-readonly-method-name, mark private
+  take name, like text
+  like boolean
+
+  case is-collection-consumer-name(name)
+    back true
+
+  sift name
+    case 'length'
+      back true
+    case 'size'
+      back true
+    case 'is-empty'
+      back true
+    case 'get'
+      back true
+    case 'get-or'
+      back true
+    case 'at'
+      back true
+    case 'has'
+      back true
+    case 'slice'
+      back true
+    miss no-operation()
+
+  sift name
+    case 'keys'
+      back true
+    case 'values'
+      back true
+    case 'entries'
+      back true
+    case 'includes'
+      back true
+    case 'contains'
+      back true
+    case 'index-of'
+      back true
+    case 'indexOf'
+      back true
+    miss back false
+
+task is-scalar-readonly-method-name, mark private
+  take name, like text
+  like boolean
+
+  sift name
+    case 'length'
+      back true
+    case 'size'
+      back true
+    case 'is-empty'
+      back true
+    case 'has'
+      back true
+    case 'includes'
+      back true
+    case 'contains'
+      back true
+    case 'index-of'
+      back true
+    case 'indexOf'
+      back true
+    miss back false
+
+task is-some-expression, mark private
+  take node, like maybe, like expression
+  like boolean
+
+  sift node
+    case some
+      back true
+    case none
+      back false
+
+task expression-contains-variable
+  mark private
+  mark roam
+  take node, like expression
+  take target-name, like text
+  like boolean
+
+  firm found, make name-table, bind entries, make hash
+
+  flex empty-bound
+    like hash
+      like text
+      like boolean
+    make hash
+
+  collect-free-variables-in-expression
+    bind node, node
+    bind bound, empty-bound
+    bind free-variables, found
+
+  back found.entries.has(target-name)
+
+task expression-list-contains-variable
+  mark private
+  mark roam
+  take nodes, like list, like expression
+  take target-name, like text
+  like boolean
+
+  walk nodes
+    take entry
+
+    case expression-contains-variable(entry, target-name)
+      back true
+
+  back false
+
+task expression-aliases-variable
+  mark private
+  mark roam
+  take node, like expression
+  take target-name, like text
+  like boolean
+
+  sift node
+    case variable
+      back is-equal(name, target-name)
+
+    case member
+      case not(expression-contains-variable(target, target-name))
+        back false
+      case is-some-expression(index)
+        back true
+
+      case
+        or
+          is-equal(name, 'length')
+          is-equal(name, 'size')
+
+        back false
+
+      back true
+
+    case array
+      back expression-list-contains-variable(items, target-name)
+
+    case map
+      walk entries
+        take entry
+
+        case
+          or
+            expression-contains-variable(entry.key, target-name)
+            expression-contains-variable(entry.value, target-name)
+
+          back true
+
+      back false
+
+    case record
+      walk fields
+        take field
+
+        case expression-contains-variable(field.value, target-name)
+          back true
+
+      back expression-list-contains-variable(positional, target-name)
+
+    case conditional
+      walk branches
+        take branch
+
+        case expression-aliases-variable(branch.value, target-name)
+          back true
+
+      sift otherwise
+        case some
+          take fallback
+          back expression-aliases-variable(fallback, target-name)
+        case none
+          back false
+
+    case await
+      back expression-aliases-variable(expr, target-name)
+
+    case call
+      sift callee
+        case member
+          case
+            and
+              not(is-some-expression(index))
+              is-scalar-readonly-method-name(name)
+
+            flex argument-aliases, false
+
+            walk args
+              take argument
+
+              case expression-aliases-variable(argument, target-name)
+                save argument-aliases, true
+
+                halt
+
+            case not(argument-aliases)
+              back false
+
+        miss no-operation()
+
+      back
+        or
+          expression-contains-variable(callee, target-name)
+          expression-list-contains-variable(args, target-name)
+
+    miss back false
+
+task variable-is-mutated-in-statements
+  mark private
+  mark roam
+  take statements, like list, like statement
+  take target-name, like text
+  take operations, like operation-registry
+  like boolean
+
+  walk statements-in(statements)
+    take current
+
+    sift current
+      case assign
+        case is-equal(base-variable-name-of(target), target-name)
+          back true
+        case expression-aliases-variable(value, target-name)
+          back true
+
+      case let
+        case expression-aliases-variable(init, target-name)
+          back true
+
+      case for-each
+        case
+          and
+            expression-contains-variable(iterable, target-name)
+            is-present(item)
+            is-unequal(item, target-name)
+
+          case
+            variable-is-mutated-in-statements
+              bind statements, body
+              bind target-name, item
+              bind operations, operations
+
+            back true
+
+      case match
+        firm subject-has-target
+          expression-contains-variable(subject, target-name)
+
+        walk cases
+          take branch
+
+          flex guard-statements, like list, like statement
+            make list
+
+          sift branch.guard
+            case some
+              take guard-expression
+
+              guard-statements.push
+                make statement.expression
+                  bind expr, guard-expression
+                  bind span, expression-span(guard-expression)
+
+              case
+                variable-is-mutated-in-statements
+                  bind statements, guard-statements
+                  bind target-name, target-name
+                  bind operations, operations
+
+                back true
+
+            case none
+              no-operation()
+
+          case subject-has-target
+            walk branch.binds
+              take bound-name
+
+              case
+                and
+                  is-present(bound-name)
+                  is-unequal(bound-name, target-name)
+
+                case
+                  and
+                    is-above(guard-statements.length, 0)
+                    variable-is-mutated-in-statements
+                      bind statements, guard-statements
+                      bind target-name, bound-name
+                      bind operations, operations
+
+                  back true
+
+                case
+                  variable-is-mutated-in-statements
+                    bind statements, branch.body
+                    bind target-name, bound-name
+                    bind operations, operations
+
+                  back true
+
+      miss turn next
+
+  walk expressions-in(statements)
+    take current
+
+    sift current
+      case call
+        sift lace-into
+          case some
+            take writer
+
+            case expression-contains-variable(writer, target-name)
+              back true
+
+          case none
+            no-operation()
+
+        sift callee
+          case member
+            firm touches-target
+              or
+                expression-contains-variable(target, target-name)
+                expression-list-contains-variable(args, target-name)
+
+            case touches-target
+              case
+                or
+                  is-some-expression(index)
+                  not(is-pure-readonly-method-name(name))
+
+                back true
+
+          case variable
+            take name, name callee-name
+
+            case expression-list-contains-variable(args, target-name)
+              firm safe-consumer-name
+                and
+                  is-collection-consumer-name(callee-name)
+                  not(operations.shadowed-symbols.has(callee-name))
+
+              case not(safe-consumer-name)
+                back true
+
+              flex extra-index, 1
+
+              walk case, is-below(extra-index, args.length)
+                case expression-aliases-variable(args.get(extra-index), target-name)
+                  back true
+
+                save extra-index, add(extra-index, 1)
+
+          miss
+            case
+              or
+                expression-contains-variable(callee, target-name)
+                expression-list-contains-variable(args, target-name)
+
+              back true
+
+      miss turn next
+
+  back false
+
+task local-binding-is-mutated
+  mark private
+  mark roam
+  take body, like list, like statement
+  take consumer-index, like number
+  take binding-name, like text
+  take operations, like operation-registry
+  like boolean
+
+  flex other-statements, like list, like statement
+    make list
+
+  firm count, body.length
+  flex cursor, 0
+
+  walk case, is-below(cursor, count)
+    case is-unequal(cursor, consumer-index)
+      other-statements.push(body.get(cursor))
+
+    save cursor, add(cursor, 1)
+
+  case
+    variable-is-mutated-in-statements
+      bind statements, other-statements
+      bind target-name, binding-name
+      bind operations, operations
+
+    back true
+
+  case is-minimum(consumer-index, count)
+    back false
+
+  firm consumer-statement, body.get(consumer-index)
+
+  flex checked-consumer, like list, like statement
+    make list
+
+  sift consumer-statement
+    case let
+      checked-consumer.push
+        make statement.expression
+          bind expr, init
+          bind span, span
+
+    case assign
+      case is-equal(base-variable-name-of(target), binding-name)
+        back true
+
+      checked-consumer.push
+        make statement.expression
+          bind expr, value
+          bind span, span
+
+    miss checked-consumer.push(consumer-statement)
+
+  back
+    variable-is-mutated-in-statements
+      bind statements, checked-consumer
+      bind target-name, binding-name
+      bind operations, operations
+
+task extract-direct-consumer-extra-arguments, mark private
+  take node, like expression
+  like list, like expression
+
+  flex extras, like list, like expression
+    make list
+
+  sift node
+    case call
+      sift callee
+        case variable
+          flex cursor, 1
+
+          walk case, is-below(cursor, args.length)
+            extras.push(args.get(cursor))
+
+            save cursor, add(cursor, 1)
+
+        case member
+          walk args
+            take argument
+
+            extras.push(argument)
+
+        miss no-operation()
+
+    miss no-operation()
+
+  back extras
+
+task collect-call-argument-variables
+  mark private
+  mark roam
+  take call-expr, like expression
+  like name-table
+
+  firm found, make name-table, bind entries, make hash
+
+  flex empty-bound
+    like hash
+      like text
+      like boolean
+    make hash
+
+  sift call-expr
+    case call
+      walk args
+        take argument
+
+        collect-free-variables-in-expression
+          bind node, argument
+          bind bound, empty-bound
+          bind free-variables, found
+
+    miss no-operation()
+
+  back found
+
+task collect-producer-call-argument-variables
+  mark private
+  mark roam
+  take binding-statement, like statement
+  like name-table
+
+  sift binding-statement
+    case let
+      back collect-call-argument-variables(init)
+    miss back make name-table, bind entries, make hash
+
+task direct-call-mutates-producer-arguments
+  mark private
+  mark roam
+  take target-stmt, like statement
+  take operations, like operation-registry
+  like boolean
+
+  flex producer-call, like maybe, like expression
+    make none
+
+  flex checked-statements, like list, like statement
+    make list
+
+  flex extra-arguments, like list, like expression
+    make list
+
+  flex assigned-target-name, ''
+
+  sift target-stmt
+    case for-each
+      save producer-call, make some, bind value, iterable
+      save checked-statements, body
+    case let
+      save producer-call, extract-direct-producer-call(init)
+      save extra-arguments, extract-direct-consumer-extra-arguments(init)
+
+    case return
+      sift value
+        case some
+          take returned
+
+          save producer-call, extract-direct-producer-call(returned)
+          save extra-arguments, extract-direct-consumer-extra-arguments(returned)
+
+        case none
+          back false
+
+    case assign
+      save producer-call, extract-direct-producer-call(value)
+      save extra-arguments, extract-direct-consumer-extra-arguments(value)
+      save assigned-target-name, base-variable-name-of(target)
+
+    miss back false
+
+  walk extra-arguments
+    take extra
+
+    checked-statements.push
+      make statement.expression
+        bind expr, extra
+        bind span, expression-span(extra)
+
+  sift producer-call
+    case none
+      back false
+
+    case some
+      take value, name call-expr
+
+      firm argument-variables, collect-call-argument-variables(call-expr)
+
+      walk argument-variables.entries.keys()
+        take argument-name
+
+        case is-equal(assigned-target-name, argument-name)
+          back true
+
+        walk extra-arguments
+          take extra
+
+          case expression-aliases-variable(extra, argument-name)
+            back true
+
+        case
+          variable-is-mutated-in-statements
+            bind statements, checked-statements
+            bind target-name, argument-name
+            bind operations, operations
+
+          back true
+
+      back false
+
+task intervening-statements-safe-for-hoist
+  mark private
+  mark roam
+  take body, like list, like statement
+  take statement-index, like number
+  take consumer-index, like number
+  take argument-variables, like name-table
+  take functions
+    like hash
+      like text
+      like statement
+  take operations, like operation-registry
+  like boolean
+
+  flex cursor, add(statement-index, 1)
+
+  walk case, is-below(cursor, consumer-index)
+    firm intervening, body.get(cursor)
+
+    sift intervening
+      case let
+        case argument-variables.entries.has(name)
+          back false
+
+        firm init-pure
+          or
+            is-pure-argument-expression(init, functions)
+            pipeline-expression-is-pure
+              bind node, init
+              bind functions, functions
+              bind operations, operations
+
+        case not(init-pure)
+          back false
+
+      case assign
+        firm target-name, variable-name-of(target)
+
+        case
+          or
+            is-absent(target-name)
+            argument-variables.entries.has(target-name)
+
+          back false
+
+        firm value-pure
+          or
+            is-pure-argument-expression(value, functions)
+            pipeline-expression-is-pure
+              bind node, value
+              bind functions, functions
+              bind operations, operations
+
+        case not(value-pure)
+          back false
+
+      case expression
+        firm expression-pure
+          or
+            is-pure-argument-expression(expr, functions)
+            pipeline-expression-is-pure
+              bind node, expr
+              bind functions, functions
+              bind operations, operations
+
+        case not(expression-pure)
+          back false
+
+      miss back false
+
+    save cursor, add(cursor, 1)
+
+  flex checked-tail, like list, like statement
+    make list
+
+  flex tail-cursor, add(statement-index, 1)
+
+  walk case, is-maximum(tail-cursor, consumer-index)
+    checked-tail.push(body.get(tail-cursor))
+
+    save tail-cursor, add(tail-cursor, 1)
+
+  walk argument-variables.entries.keys()
+    take argument-name
+
+    case
+      variable-is-mutated-in-statements
+        bind statements, checked-tail
+        bind target-name, argument-name
+        bind operations, operations
+
+      back false
+
+  back true
+
+# Count collection allocations in a function body:
+#
+# - every collection stage call (`map`, `filter`, `flat-map`, `take`, `drop`)
+# - every call to a known collection-producing helper function
+# - every empty builder array `let x = []`
+task count-function-allocations
+  mark private
+  mark roam
+  take body, like list, like statement
+  take producers
+    like hash
+      like text
+      like producer-summary
+  take operations, like operation-registry
+  like number
+
+  flex total, 0
+
+  walk statements-in(body)
+    take current
+
+    sift current
+      case let
+        case is-empty-array-expression(init)
+          save total, add(total, 1)
+      miss turn next
+
+  walk expressions-in(body)
+    take expr-node
+
+    case is-stage-call-expression(expr-node, operations)
+      save total, add(total, 1)
+      turn next
+
+    case is-unequal(is-producer-call(expr-node, producers), '')
+      save total, add(total, 1)
+
+  back total
+
+task find-function-body, mark private
+  take program, like list, like statement
+  take target-name, like text
+  like maybe, like list, like statement
+
+  firm missing, like maybe, like list, like statement
+    make none
+
+  walk program
+    take top
+
+    sift top
+      case function
+        case is-equal(name, target-name)
+          back make some, bind value, body
+      miss turn next
+
+  back missing
+
+# ---- Single-site speculative inlining ----
+
+task instantiate-producer-call
+  mark private
+  mark roam
+  take call-expr, like expression
+  take summary, like producer-summary
+  take functions
+    like hash
+      like text
+      like statement
+  take used-names, like name-table
+  like maybe, like expression
+
+  firm no-inline, like maybe, like expression
+    make none
+
+  sift summary.pipeline-expression
+    case none
+      back no-inline
+
+    case some
+      take value, name template-expr
+
+      sift call-expr
+        case call
+          case is-unequal(args.length, summary.parameter-names.length)
+            back no-inline
+
+          flex subst
+            like hash
+              like text
+              like expression
+            make hash
+
+          firm arity, args.length
+          flex parameter-index, 0
+
+          walk case, is-below(parameter-index, arity)
+            firm argument, args.get(parameter-index)
+
+            case not(is-pure-argument-expression(argument, functions))
+              back no-inline
+
+            subst.set(summary.parameter-names.get(parameter-index), argument)
+
+            save parameter-index, add(parameter-index, 1)
+
+          firm instantiated
+            substitute-expression
+              bind node, template-expr
+              bind bindings, subst
+              bind used-names, used-names
+
+          back make some, bind value, instantiated
+
+        miss back no-inline
+
+task replace-direct-producer-in-expression, mark private
+  take node, like expression
+  take replacement, like expression
+  like expression
+
+  sift node
+    case call
+      sift callee
+        case variable
+          flex next-args, like list, like expression
+            make list
+
+          next-args.push(replacement)
+
+          firm arg-count, args.length
+          flex arg-index, 1
+
+          walk case, is-below(arg-index, arg-count)
+            next-args.push(args.get(arg-index))
+
+            save arg-index, add(arg-index, 1)
+
+          back
+            make expression.call
+              bind callee, callee
+              bind args, next-args
+              bind span, span
+              bind type, type
+              bind names, names
+              bind lean, lean
+              bind lean-names, lean-names
+              bind lean-aliases, lean-aliases
+              bind background, background
+              bind into, into
+              bind propagate, propagate
+              bind site, site
+              bind lean-shaped, lean-shaped
+              bind printed, printed
+              bind spreads, spreads
+              bind lace-call, lace-call
+              bind lace-into, lace-into
+              bind command-spec, command-spec
+
+        case member
+          firm next-callee
+            make expression.member
+              bind target, replacement
+              bind name, name
+              bind index, index
+              bind nick, nick
+              bind tag, tag
+              bind span, span
+              bind type, type
+
+          back
+            make expression.call
+              bind callee, next-callee
+              bind args, args
+              bind span, span
+              bind type, type
+              bind names, names
+              bind lean, lean
+              bind lean-names, lean-names
+              bind lean-aliases, lean-aliases
+              bind background, background
+              bind into, into
+              bind propagate, propagate
+              bind site, site
+              bind lean-shaped, lean-shaped
+              bind printed, printed
+              bind spreads, spreads
+              bind lace-call, lace-call
+              bind lace-into, lace-into
+              bind command-spec, command-spec
+
+        miss back node
+
+    miss back node
+
+task extract-direct-producer-call, mark private
+  take node, like expression
+  like maybe, like expression
+
+  firm empty-call, like maybe, like expression
+    make none
+
+  sift node
+    case call
+      sift callee
+        case variable
+          case is-above(args.length, 0)
+            back make some, bind value, args.get(0)
+
+          back empty-call
+
+        case member
+          back make some, bind value, target
+        miss back empty-call
+
+    miss back empty-call
+
+task inline-site-into-body
+  mark private
+  mark roam
+  take body, like list, like statement
+  take site, like cross-fusion-site
+  take summary, like producer-summary
+  take functions
+    like hash
+      like text
+      like statement
+  take used-names, like name-table
+  like inline-attempt-outcome
+
+  firm failed-outcome
+    make inline-attempt-outcome
+      bind succeeded, false
+      bind statements, body
+
+  sift site.kind
+    case local-binding-site
+      case is-minimum(site.statement-index, body.length)
+        back failed-outcome
+      case is-minimum(site.consumer-index, body.length)
+        back failed-outcome
+
+      firm let-stmt, body.get(site.statement-index)
+
+      flex producer-call, like maybe, like expression
+        make none
+
+      sift let-stmt
+        case let
+          save producer-call, make some, bind value, init
+        miss back failed-outcome
+
+      sift producer-call
+        case none
+          back failed-outcome
+
+        case some
+          take value, name call-expr
+
+          firm maybe-inlined
+            instantiate-producer-call
+              bind call-expr, call-expr
+              bind summary, summary
+              bind functions, functions
+              bind used-names, used-names
+
+          sift maybe-inlined
+            case none
+              back failed-outcome
+
+            case some
+              take value, name inlined-pipeline
+
+              flex binding-map
+                like hash
+                  like text
+                  like expression
+                make hash
+
+              binding-map.set(site.binding-name, inlined-pipeline)
+
+              flex next-body, like list, like statement
+                make list
+
+              firm body-count, body.length
+              flex cursor, 0
+
+              walk case, is-below(cursor, body-count)
+                fork
+                  case is-equal(cursor, site.statement-index)
+                    no-operation()
+                  case is-equal(cursor, site.consumer-index)
+                    firm rewritten-consumer
+                      substitute-statement
+                        bind node, body.get(cursor)
+                        bind bindings, binding-map
+                        bind used-names, used-names
+
+                    next-body.push(rewritten-consumer)
+                  miss
+                    next-body.push(body.get(cursor))
+
+                save cursor, add(cursor, 1)
+
+              back
+                make inline-attempt-outcome
+                  bind succeeded, true
+                  bind statements, next-body
+
+    case direct-call-site
+      case is-minimum(site.statement-index, body.length)
+        back failed-outcome
+
+      firm target-stmt, body.get(site.statement-index)
+      flex next-stmt, target-stmt
+      flex rewrote, false
+
+      sift target-stmt
+        case let
+          sift extract-direct-producer-call(init)
+            case some
+              take value, name prod-call
+
+              firm maybe-inlined
+                instantiate-producer-call
+                  bind call-expr, prod-call
+                  bind summary, summary
+                  bind functions, functions
+                  bind used-names, used-names
+
+              sift maybe-inlined
+                case some
+                  take value, name inlined-pipeline
+
+                  save next-stmt
+                    make statement.let
+                      bind name, name
+                      bind init
+                        replace-direct-producer-in-expression(init, inlined-pipeline)
+                      bind mutable, mutable
+                      bind span, span
+                      bind type, type
+                      bind foreign, foreign
+                      bind stub-export, stub-export
+                      bind declared-type, declared-type
+                      bind masked, masked
+
+                  save rewrote, true
+
+                case none
+                  save rewrote, false
+
+            case none
+              save rewrote, false
+
+        case return
+          sift value
+            case some
+              take returned
+
+              sift extract-direct-producer-call(returned)
+                case some
+                  take value, name prod-call
+
+                  firm maybe-inlined
+                    instantiate-producer-call
+                      bind call-expr, prod-call
+                      bind summary, summary
+                      bind functions, functions
+                      bind used-names, used-names
+
+                  sift maybe-inlined
+                    case some
+                      take value, name inlined-pipeline
+
+                      firm rewritten-ret
+                        replace-direct-producer-in-expression returned, inlined-pipeline
+
+                      save next-stmt
+                        make statement.return
+                          bind value, make some, bind value, rewritten-ret
+                          bind span, span
+
+                      save rewrote, true
+
+                    case none
+                      save rewrote, false
+
+                case none
+                  save rewrote, false
+
+            case none
+              save rewrote, false
+
+        case assign
+          sift extract-direct-producer-call(value)
+            case some
+              take value, name prod-call
+
+              firm maybe-inlined
+                instantiate-producer-call
+                  bind call-expr, prod-call
+                  bind summary, summary
+                  bind functions, functions
+                  bind used-names, used-names
+
+              sift maybe-inlined
+                case some
+                  take value, name inlined-pipeline
+
+                  save next-stmt
+                    make statement.assign
+                      bind target, target
+                      bind op, op
+                      bind value
+                        replace-direct-producer-in-expression(value, inlined-pipeline)
+                      bind span, span
+
+                  save rewrote, true
+
+                case none
+                  save rewrote, false
+
+            case none
+              save rewrote, false
+
+        case for-each
+          firm maybe-inlined
+            instantiate-producer-call
+              bind call-expr, iterable
+              bind summary, summary
+              bind functions, functions
+              bind used-names, used-names
+
+          sift maybe-inlined
+            case some
+              take value, name inlined-pipeline
+
+              save next-stmt
+                make statement.for-each
+                  bind item, item
+                  bind index, index
+                  bind iterable, inlined-pipeline
+                  bind body, body
+                  bind span, span
+                  bind must, must
+                  bind label, label
+                  bind parallel, parallel
+
+              save rewrote, true
+
+            case none
+              save rewrote, false
+
+        miss save rewrote, false
+
+      case not(rewrote)
+        back failed-outcome
+
+      flex next-body, like list, like statement
+        make list
+
+      firm body-count, body.length
+      flex cursor, 0
+
+      walk case, is-below(cursor, body-count)
+        fork
+          case is-equal(cursor, site.statement-index)
+            next-body.push(next-stmt)
+          miss
+            next-body.push(body.get(cursor))
+
+        save cursor, add(cursor, 1)
+
+      back
+        make inline-attempt-outcome
+          bind succeeded, true
+          bind statements, next-body
+
+task replace-function-body-in-program, mark private
+  take program, like list, like statement
+  take caller-name, like text
+  take next-body, like list, like statement
+  like list, like statement
+
+  flex output, like list, like statement
+    make list
+
+  walk program
+    take top
+
+    sift top
+      case function
+        fork
+          case is-equal(name, caller-name)
+            save top.body, next-body
+
+            output.push(top)
+          miss
+            output.push(top)
+
+      miss output.push(top)
+
+  back output
+
+# Discover candidate producer-consumer sites across all
+# functions in `program` (both single-use local binding sites
+# and direct nested consumer calls).
+task discover-cross-fusion-sites, mark private
+  take program, like list, like statement
+  take producers
+    like hash
+      like text
+      like producer-summary
+  take operations, like operation-registry
+  like list, like cross-fusion-site
+
+  flex sites, like list, like cross-fusion-site
+    make list
+
+  walk program
+    take top
+
+    sift top
+      case function
+        firm caller-name, name
+        firm body-count, body.length
+        flex statement-index, 0
+
+        walk case, is-below(statement-index, body-count)
+          firm current, body.get(statement-index)
+
+          # Check direct nested call: fold(producer(xs), ...) /
+          # for-each (x in producer(xs)) / filter(producer(xs),
+          # ...)
+          firm direct-producer
+            statement-direct-producer-call
+              bind current, current
+              bind producers, producers
+              bind operations, operations
+
+          case is-present(direct-producer)
+            sites.push
+              make cross-fusion-site
+                bind kind, make fusion-site-kind.direct-call-site
+                bind caller-name, caller-name
+                bind producer-name, direct-producer
+                bind statement-index, statement-index
+                bind consumer-index, statement-index
+                bind binding-name, ''
+
+          # Check local binding: let tmp = producer(xs) followed
+          # by consumer(tmp).
+          sift current
+            case let
+              firm local-producer, is-producer-call(init, producers)
+
+              case is-present(local-producer)
+                flex consumer-index, subtract(0, 1)
+                flex search-cursor, add(statement-index, 1)
+
+                walk case, is-below(search-cursor, body-count)
+                  firm candidate-stmt, body.get(search-cursor)
+
+                  firm consumes-directly
+                    statement-consumes-variable-directly
+                      bind current, candidate-stmt
+                      bind target-name, name
+                      bind operations, operations
+
+                  case consumes-directly
+                    save consumer-index, search-cursor
+
+                    halt
+
+                  save search-cursor, add(search-cursor, 1)
+
+                case is-minimum(consumer-index, 0)
+                  sites.push
+                    make cross-fusion-site
+                      bind kind, make fusion-site-kind.local-binding-site
+                      bind caller-name, caller-name
+                      bind producer-name, local-producer
+                      bind statement-index, statement-index
+                      bind consumer-index, consumer-index
+                      bind binding-name, name
+
+            miss no-operation()
+
+          save statement-index, add(statement-index, 1)
+
+      miss turn next
+
+  back sites
+
+task site-kind-key, mark private
+  take kind, like fusion-site-kind
+  like text
+
+  sift kind
+    case local-binding-site
+      back 'local'
+    case direct-call-site
+      back 'direct'
+
+task record-rejected-site, mark private
+  take rejected-counts, like count-table
+  take group-key, like text
+  like void
+
+  rejected-counts.counts.set group-key
+    add(rejected-counts.counts.get-or(group-key, 0), 1)
+
+# ---- Public inter-procedural deforestation pass ----
+
+task find-function-index, mark private
+  take program, like list, like statement
+  take caller-name, like text
+  like number
+
+  walk program
+    take top
+    take index
+
+    sift top
+      case function
+        case is-equal(name, caller-name)
+          back index
+      miss firm ignored-statement, 0
+
+  back -1
+
+task shallow-copy-statements, mark private
+  take items, like list, like statement
+  like list, like statement
+
+  flex copied, like list, like statement
+    make list
+
+  walk items
+    take item
+    copied.push(item)
+
+  back copied
+
+# Run inter-procedural producer-consumer deforestation over
+# `program` using bounded single-site inlining on an isolated
+# single-function clone with atomic rollback whenever
+# intermediate allocation elimination fails.
+task fuse-cross-function-collections, mark roam
+  take program, like list, like statement
+  like cross-fusion-result
+
+  flex current-program, program
+  flex program-copied, false
+  firm operations, build-operation-registry(current-program)
+  firm used-names, collect-program-used-names(current-program)
+
+  flex functions
+    like hash
+      like text
+      like statement
+    make hash
+
+  flex definition-counts
+    like hash
+      like text
+      like number
+    make hash
+
+  walk current-program
+    take top
+
+    sift top
+      case function
+        functions.set(name, top)
+        definition-counts.set(name, add(definition-counts.get-or(name, 0), 1))
+      miss turn next
+
+  flex producers
+    like hash
+      like text
+      like producer-summary
+    make hash
+
+  walk current-program
+    take top
+
+    firm maybe-summary
+      analyze-producer-function
+        bind node, top
+        bind functions, functions
+        bind definition-counts, definition-counts
+        bind operations, operations
+        bind used-names, used-names
+
+    sift maybe-summary
+      case some
+        take value, name summary
+        producers.set(summary.name, summary)
+      case none
+        turn next
+
+  case is-equal(producers.size, 0)
+    back
+      make cross-fusion-result
+        bind program, current-program
+        bind candidates-checked, 0
+        bind fused-sites, 0
+        bind rolled-back-sites, 0
+        bind allocations-eliminated, 0
+
+  flex candidates-checked, 0
+  flex fused-sites, 0
+  flex rolled-back-sites, 0
+  flex allocations-eliminated, 0
+  firm rejected-counts, make count-table, bind counts, make hash
+  firm maximum-attempts, 64
+  flex attempt, 0
+
+  walk case, is-below(attempt, maximum-attempts)
+    save attempt, add(attempt, 1)
+
+    firm discovered
+      discover-cross-fusion-sites
+        bind program, current-program
+        bind producers, producers
+        bind operations, operations
+
+    flex picked-site, like maybe, like cross-fusion-site
+      make none
+
+    flex picked-group, ''
+
+    flex seen-in-group
+      like hash
+        like text
+        like number
+      make hash
+
+    walk discovered
+      take candidate
+
+      firm kind-tag, site-kind-key(candidate.kind)
+
+      firm site-head
+        '{candidate.caller-name}:{kind-tag}:{candidate.producer-name}'
+
+      firm site-group, '{site-head}:{candidate.binding-name}'
+      firm ordinal, seen-in-group.get-or(site-group, 0)
+
+      seen-in-group.set(site-group, add(ordinal, 1))
+
+      firm skipped, rejected-counts.counts.get-or(site-group, 0)
+
+      case is-minimum(ordinal, skipped)
+        save picked-site, make some, bind value, candidate
+        save picked-group, site-group
+
+        halt
+
+    sift picked-site
+      case none
+        halt
+
+      case some
+        take value, name site
+
+        save candidates-checked, add(candidates-checked, 1)
+        firm summary, producers.get(site.producer-name)
+
+        # Fail closed on impure or recursive producers
+        # (rollback).
+        case or(not(summary.is-pure), summary.is-recursive)
+          record-rejected-site(rejected-counts, picked-group)
+
+          save rolled-back-sites, add(rolled-back-sites, 1)
+          turn next
+
+        # Fail closed on self-inlining (caller == producer).
+        case is-equal(site.caller-name, site.producer-name)
+          record-rejected-site(rejected-counts, picked-group)
+
+          save rolled-back-sites, add(rolled-back-sites, 1)
+          turn next
+
+        sift find-function-body(current-program, site.caller-name)
+          case none
+            record-rejected-site(rejected-counts, picked-group)
+
+            save rolled-back-sites, add(rolled-back-sites, 1)
+            turn next
+
+          case some
+            take value, name original-body
+
+            # Fail closed on multi-use, mutated intermediate
+            # bindings, or intervening mutations/reassignments
+            # to producer argument variables.
+            sift site.kind
+              case local-binding-site
+                firm ref-count
+                  count-variable-references-in-statements original-body
+                    site.binding-name
+
+                firm mutated
+                  local-binding-is-mutated
+                    bind body, original-body
+                    bind consumer-index, site.consumer-index
+                    bind binding-name, site.binding-name
+                    bind operations, operations
+
+                case or(is-unequal(ref-count, 1), mutated)
+                  record-rejected-site(rejected-counts, picked-group)
+
+                  save rolled-back-sites, add(rolled-back-sites, 1)
+                  turn next
+
+                firm argument-variables
+                  collect-producer-call-argument-variables
+                    original-body.get(site.statement-index)
+
+                firm hoist-safe
+                  intervening-statements-safe-for-hoist
+                    bind body, original-body
+                    bind statement-index, site.statement-index
+                    bind consumer-index, site.consumer-index
+                    bind argument-variables, argument-variables
+                    bind functions, functions
+                    bind operations, operations
+
+                case not(hoist-safe)
+                  record-rejected-site(rejected-counts, picked-group)
+
+                  save rolled-back-sites, add(rolled-back-sites, 1)
+                  turn next
+
+              case direct-call-site
+                case
+                  direct-call-mutates-producer-arguments
+                    bind target-stmt, original-body.get(site.statement-index)
+                    bind operations, operations
+
+                  record-rejected-site(rejected-counts, picked-group)
+
+                  save rolled-back-sites, add(rolled-back-sites, 1)
+                  turn next
+
+            firm before-allocations
+              count-function-allocations
+                bind body, original-body
+                bind producers, producers
+                bind operations, operations
+
+            # Atomic single-function clone: speculate on an
+            # isolated deep copy of ONLY the caller function so
+            # rollback leaves `current-program` untouched
+            # without cloning the entire program.
+            firm caller-index, find-function-index(current-program, site.caller-name)
+
+            case is-below(caller-index, 0)
+              record-rejected-site(rejected-counts, picked-group)
+
+              save rolled-back-sites, add(rolled-back-sites, 1)
+              turn next
+
+            flex cloned-caller, copy-statement(current-program.get(caller-index))
+            flex cloned-body, like list, like statement
+              make list
+
+            sift cloned-caller
+              case function
+                save cloned-body, body
+              miss
+                record-rejected-site(rejected-counts, picked-group)
+
+                save rolled-back-sites, add(rolled-back-sites, 1)
+                turn next
+
+            firm inlined
+              inline-site-into-body
+                bind body, cloned-body
+                bind site, site
+                bind summary, summary
+                bind functions, functions
+                bind used-names, used-names
+
+            case not(inlined.succeeded)
+              record-rejected-site(rejected-counts, picked-group)
+
+              save rolled-back-sites, add(rolled-back-sites, 1)
+              turn next
+
+            sift cloned-caller
+              case function
+                save cloned-caller.body, inlined.statements
+              miss turn next
+
+            firm fused-report
+              fuse-function-with-report
+                bind program, current-program
+                bind candidate, cloned-caller
+                bind operations, operations
+
+            case is-equal(fused-report.program.length, 0)
+              record-rejected-site(rejected-counts, picked-group)
+
+              save rolled-back-sites, add(rolled-back-sites, 1)
+              turn next
+
+            firm fused-caller, fused-report.program.get(0)
+            flex after-body, like list, like statement
+              make list
+
+            sift fused-caller
+              case function
+                save after-body, body
+              miss
+                record-rejected-site(rejected-counts, picked-group)
+
+                save rolled-back-sites, add(rolled-back-sites, 1)
+                turn next
+
+            firm after-allocations
+              count-function-allocations
+                bind body, after-body
+                bind producers, producers
+                bind operations, operations
+
+            # Atomic commit ONLY when the intermediate
+            # collection allocation is strictly eliminated.
+            fork
+              case
+                and
+                  is-above(fused-report.fused-count, 0)
+                  is-below(after-allocations, before-allocations)
+
+                case not(program-copied)
+                  save current-program, shallow-copy-statements(current-program)
+                  save program-copied, true
+
+                current-program.set(caller-index, fused-caller)
+                functions.set(site.caller-name, fused-caller)
+                save fused-sites, add(fused-sites, 1)
+
+                save allocations-eliminated
+                  add allocations-eliminated
+                    subtract(before-allocations, after-allocations)
+              miss
+                record-rejected-site(rejected-counts, picked-group)
+
+                save rolled-back-sites, add(rolled-back-sites, 1)
+
+  back
+    make cross-fusion-result
+      bind program, current-program
+      bind candidates-checked, candidates-checked
+      bind fused-sites, fused-sites
+      bind rolled-back-sites, rolled-back-sites
+      bind allocations-eliminated, allocations-eliminated
+
+# Inter-procedural producer-consumer deforestation returning
+# only the transformed AST.
+task fuse-cross-function-program, mark roam
+  take program, like list, like statement
+  like list, like statement
+
+  firm result, fuse-cross-function-collections(program)
+  back result.program

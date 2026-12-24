@@ -1,0 +1,1456 @@
+# THE DRIVER, part 8 of 8 of the check/infer.ts port (item 0257
+# of term/self-host/change/001, decision 032). `checkProgram`'s
+# own order, over the state part 1 makes: the tables filled
+# (part 2), the module-level bindings typed into the module
+# environment, every task body and then every zone checked
+# (parts 4 to 7), a task whose result nothing fixed defaulted to
+# unit, an untyped parameter refused under the strict switch,
+# the typed holes reported and the final zonk written (part 3).
+# `infer-program` is the one entry, and it answers the state:
+# its `diagnostics` are what `check` returned, and its `program`
+# is the checked program, written in place where the original
+# mutated it.
+#
+# The decisions:
+#
+# - every environment entry written here takes its scheme from part 1's
+# `bound-scheme`, so it carries its own binding number, and a
+# task's environment copies the module's entries with theirs
+# (decision 052)
+#
+# - nothing here catches a raise. A raise out of any part leaves the entry whole,
+# and its state is never read again,
+#     as the original's `checkProgram` locals died with the call (decision 050)
+# - a parameter's `fall` default is checked on a copy (compile/node-rewrite.tree's
+# `copy-expression`, as part 6 copies an argument default,
+# decision 032 section 4.7) in a copy of the module environment,
+# and nothing it writes
+#     is kept
+# - a statement is written back where it stood (decision 032 section 4.3), each task
+# answering the node to keep
+#
+# - the timing and the count of `check` stay in the face, which holds the profile
+# (decision 032 section 4.9); the
+#     profile is handed in so `generalize-held` counts into it
+load @fate/base/list
+  find list
+  find get
+  find contains
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/environment
+  find has-variable, name infer-main-has-variable
+  find variable, name infer-main-variable
+
+load @fate/base/text
+  find contains, name infer-main-text-contains
+  find to-lower-case, name infer-main-to-lower-case
+  find trim, name infer-main-trim
+
+load @fate/compiler/parser/diagnostic
+  find diagnose
+  find diagnostic
+  find diagnostic-input
+  find severity
+  find span
+
+load @fate/compiler/compile/node
+  find type
+  find expression
+  find statement
+  find function-param
+  find closure-param
+  find view-node
+  find view-attribute
+  find view-branch
+  find field-value
+  find statement-span
+  find expression-span
+  find unknown-type
+  find unit-type
+
+load @fate/compiler/compile/node/rewrite
+  find copy-expression
+
+load @fate/compiler/compile/import-scope
+  find file-scope
+
+load @fate/compiler/check/scheme
+  find scheme
+  find env-undo-entry
+  find scoped-env-set
+  find restore-env-undo
+  find free-type-vars
+  find set-shared-forms
+  find restore-shared-forms
+
+load @fate/compiler/check/substitution
+  find settle-dynamic
+
+load @fate/compiler/check/erasure-check
+  find check-erasure
+
+load @fate/compiler/check/literals
+  find check-numeric-modes
+
+load @fate/compiler/check/effects
+  find check-algebraic-effects
+
+load @fate/compiler/check/traits
+  find check-inferred-trait-signatures
+
+load @fate/compiler/check/sole/holding
+  find check-sole-earned
+
+load @fate/compiler/check/sole/spending
+  find check-sole-generics
+  find check-sole-uses
+
+load @fate/compiler/check/frontier/borrow-lifetime
+  find check-borrow-lifetimes
+
+load @fate/compiler/check/type/transform
+  find map-type-children
+
+load @fate/compiler/check/checker-switches
+  find checker-switches
+
+load ./state
+  find infer-state
+  find infer-profile
+  find type-bound
+  find make-infer-state
+  find file-or
+  find top-level-skip
+  find bound-scheme
+  find push-local-key
+  find restore-local-keys
+  find resolve-held
+  find fresh-variable
+  find expect
+  find seed-maybe-type
+
+load ./tables
+  find fill-tables
+
+load ./holes
+  find report-holes
+  find write-zonked-types
+
+load ./expressions
+  find inferred
+  find infer-expression
+  find check-body
+  find check-statement
+  find verify-trait-bounds
+
+# ---- the entry ----
+# ONE CHECK OF A PROGRAM, in the original's order. `only` names
+# the one task whose body is checked and zonked (the incremental
+# path); none checks every body and every zone.
+# `overload-groups` is the binding's same-arity groups
+# (check/overload.ts hands the `groups` of its bound, decision
+# 069 section 3)
+task infer-program
+  take program, like list, like statement
+  take file, like text
+  take merged, like boolean
+  take only, like maybe, like text
+  take switches, like checker-switches
+  take profile, like maybe, like infer-profile
+  take overload-groups
+    like hash
+      like text
+      like list, like text
+  take scopes, like list, like file-scope
+    fall make list
+  like infer-state
+
+  firm st
+    make-infer-state program
+      file
+      merged
+      only
+      switches
+      profile
+      overload-groups
+      scopes
+  # Activate Rémy lexical scope levels from the start of inference
+  # so `generalize` runs O(|type|) level filtering instead of
+  # scanning the entire module environment.
+  save st.sub.level-used, true
+  firm previous-shared-forms, set-shared-forms(st.program)
+
+  fill-tables(st)
+  populate-soundness-tables(st)
+  check-module-bindings(st)
+  check-bodies(st)
+  check-pending-bounds(st)
+
+  walk st.mold-upcast-order
+    take upcast-name
+    st.program.push(st.mold-upcasts.get(upcast-name))
+
+  restore-shared-forms(previous-shared-forms)
+
+  sift only
+    case none
+      default-unfixed-results(st)
+
+      case st.switches.strict
+        refuse-untyped-params(st)
+    case some
+      firm nothing, 0
+
+  settle-dynamic(st.sub, signature-variables(st))
+  report-holes(st)
+
+  sift only
+    case none
+      firm inferred-signatures, build-inferred-signatures(st)
+
+      walk check-inferred-trait-signatures(st.program, st.file, inferred-signatures)
+        take trait-diagnostic
+        push-non-poisoned-diagnostic(st, trait-diagnostic)
+    case some
+      firm incremental-traits, 0
+
+  write-zonked-types(st)
+
+  sift only
+    case none
+      walk check-erasure(st.program, st.file)
+        take erasure-diagnostic
+        push-non-poisoned-diagnostic(st, erasure-diagnostic)
+
+      walk check-numeric-modes(st.program, st.file)
+        take numeric-diagnostic
+        push-non-poisoned-diagnostic(st, numeric-diagnostic)
+
+      walk check-algebraic-effects(st.program, st.file)
+        take algebraic-diagnostic
+        push-non-poisoned-diagnostic(st, algebraic-diagnostic)
+
+      # Batched multi-phase recovery: when type errors exist and
+      # fail-fast is not active, continue into ownership and borrow
+      # checks so independent ownership defects surface in the same
+      # pass instead of waiting for a second edit-check cycle.
+      case
+        and
+          infer-has-error-diagnostic(st.diagnostics)
+          not(infer-fail-fast-enabled())
+        collect-ownership-after-type-errors(st)
+
+    case some
+      firm incremental-only, 0
+
+  back st
+
+task infer-has-error-diagnostic, mark private
+  take items, like list, like diagnostic
+  like boolean
+
+  walk items
+    take item
+
+    sift item.severity
+      case error
+        back true
+      case warning
+        turn next
+      case info
+        turn next
+
+  back false
+
+task infer-fail-fast-enabled, mark private
+  like boolean
+
+  firm has-flag, infer-main-has-variable('TERM_FAIL_FAST')
+
+  case not(has-flag)
+    back false
+
+  firm raw, infer-main-variable('TERM_FAIL_FAST')
+  firm normalized, infer-main-to-lower-case(infer-main-trim(raw))
+
+  back
+    or
+      is-same(normalized, '1')
+      is-same(normalized, 'true')
+
+task collect-ownership-after-type-errors, mark private
+  take state, like infer-state
+
+  fork
+    mark unsafe
+
+    walk check-sole-earned(state.program, state.file)
+      take sole-item
+      push-non-poisoned-diagnostic(state, sole-item)
+
+    walk check-sole-generics(state.program, state.file)
+      take generic-item
+      push-non-poisoned-diagnostic(state, generic-item)
+
+    walk check-sole-uses(state.program, state.file)
+      take use-item
+      push-non-poisoned-diagnostic(state, use-item)
+
+    walk check-borrow-lifetimes(state.program, state.file)
+      take borrow-item
+      push-non-poisoned-diagnostic(state, borrow-item)
+
+  halt take
+    take ignored-problem
+    firm recovered, ignored-problem
+
+# Suppress post-inference secondary diagnostics whose message cites a
+# poisoned `<error>` type once an earlier root diagnostic was recorded.
+task push-non-poisoned-diagnostic, mark private
+  take state, like infer-state
+  take item, like diagnostic
+
+  case is-above(state.diagnostics.length, 0)
+    firm lowered, infer-main-to-lower-case(item.message)
+
+    case
+      or
+        infer-main-text-contains(lowered, '<error>')
+        infer-main-text-contains(lowered, 'error-type')
+      back
+
+  state.diagnostics.push(item)
+
+# Whether an index head type is a direct universe sort (`like`,
+# `like type`, `like hold`, `like sort`, `like rank`)
+task is-universe-index-type, mark private
+  take given, like type
+  like boolean
+
+  sift given
+    case named
+      take name, name named-text
+      back
+        or
+          is-equal(named-text, 'type')
+          is-equal(named-text, 'hold')
+          is-equal(named-text, 'sort')
+          is-equal(named-text, 'rank')
+
+    miss back false
+
+# Populate `st.sub.shared-forms` (A5),
+# `st.sub.form-value-indices`, `st.variant-index-values` (A10),
+# and outer `signature.effects` on `st.functions` (A2) right
+# after `fill-tables`
+task populate-soundness-tables, mark private
+  take st, like infer-state
+
+  walk st.program
+    take one
+
+    sift one
+      case record-type
+        take name, name form-name
+        take params, name form-params
+        take indices, name form-indices
+        take fields, name form-fields
+        take variants, name form-variants
+        take shared, name is-shared-form
+        take chain, name form-chain
+        take lazy-pins, name form-lazy-pins
+
+        case is-shared-form
+          save st.sub.shared-forms.{form-name}, true
+
+        flex copied-ancestors, make list
+        walk form-chain
+          take ancestor-name
+          copied-ancestors.push(ancestor-name)
+
+        case is-above(copied-ancestors.length, 0)
+          save st.sub.form-ancestors.{form-name}, copied-ancestors
+
+        case is-equal(form-variants.length, 0)
+          flex lazy-pin-names, make hash
+          walk form-lazy-pins
+            take lazy-pin
+            save lazy-pin-names.{lazy-pin.name}, true
+
+          flex ordered-field-names, make list
+          walk form-fields
+            take declared-field
+            case not(lazy-pin-names.has(declared-field.name))
+              ordered-field-names.push(declared-field.name)
+
+          save st.form-field-order.{form-name}, ordered-field-names
+
+        flex collected-type-params, make list
+        walk form-params
+          take form-param
+          collected-type-params.push(form-param)
+
+        flex leading-universe, true
+        flex value-index-count, 0
+
+        walk form-indices
+          take form-index
+
+          fork
+            case leading-universe
+              fork
+                case is-universe-index-type(form-index.type)
+                  case not(contains(collected-type-params, form-index.name))
+                    collected-type-params.push(form-index.name)
+                miss
+                  save leading-universe, false
+                  save value-index-count, add(value-index-count, 1)
+            miss
+              save value-index-count, add(value-index-count, 1)
+
+        case
+          or
+            not(st.sub.form-value-indices.has(form-name))
+            is-above(value-index-count, st.sub.form-value-indices.get(form-name))
+
+          save st.sub.form-value-indices.{form-name}, value-index-count
+          save st.sub.form-type-params.{form-name}, collected-type-params.length
+
+        walk form-variants
+          take variant
+          flex copied-indices, make list
+          walk variant.index-values
+            take index-expression
+            copied-indices.push(index-expression)
+
+          case is-above(copied-indices.length, 0)
+            firm pair-key, '{form-name}/{variant.name}'
+            save st.variant-index-values.{pair-key}, copied-indices
+
+      case function
+        take name, name task-name
+        take async, name is-async
+        take raises, name declared-raises
+
+        case st.functions.has(task-name)
+          flex task-effects, make list
+
+          case is-async
+            task-effects.push('async')
+
+          walk declared-raises
+            take raised-name
+            task-effects.push('halt {raised-name}')
+
+          case is-above(task-effects.length, 0)
+            firm signature, st.functions.get(task-name)
+            save signature.effects, task-effects
+            save st.functions.{task-name}, signature
+
+      miss firm one, one
+
+task map-inferred-signature-children
+  mark private
+  mark roam
+  take st, like infer-state
+  take given, like type
+  take generic-names
+    like hash
+      like number
+      like text
+  like type
+
+  back
+    map-type-children given
+      task
+        take child, like type
+        like type
+
+        back resolve-inferred-signature-type(st, child, generic-names)
+
+# resolve a signature's type replacing generic variable
+# identifiers with their declared generic names while preserving
+# width, value-args, effects, param-names, and alias via
+# canonical `map-type-children`
+task resolve-inferred-signature-type
+  mark private
+  mark roam
+  take st, like infer-state
+  take given, like type
+  take generic-names
+    like hash
+      like number
+      like text
+  like type
+
+  firm resolved, resolve-held(st, given)
+
+  sift resolved
+    case variable
+      case generic-names.has(id)
+        back
+          make type.named
+            bind name, generic-names.get(id)
+            bind args, make list
+
+      back resolved
+
+    case number
+      back map-inferred-signature-children(st, resolved, generic-names)
+    case array
+      back map-inferred-signature-children(st, resolved, generic-names)
+    case map
+      back map-inferred-signature-children(st, resolved, generic-names)
+    case function
+      back map-inferred-signature-children(st, resolved, generic-names)
+    case named
+      back map-inferred-signature-children(st, resolved, generic-names)
+    miss back resolved
+
+task build-inferred-signatures, mark private
+  take st, like infer-state
+  like hash
+    like text
+    like type
+
+  flex signatures, make hash
+
+  walk st.functions.keys()
+    take function-name
+    firm signature, st.functions.get(function-name)
+    flex resolved-parameters, make list
+    walk signature.params
+      take parameter-type
+      resolved-parameters.push
+        resolve-inferred-signature-type(st, parameter-type, signature.generic-names)
+
+    firm resolved-result
+      resolve-inferred-signature-type(st, signature.result, signature.generic-names)
+    flex signature-effects, make list
+    walk signature.effects
+      take effect-name
+      signature-effects.push(effect-name)
+
+    flex built
+      make type.function
+        bind params, resolved-parameters
+        bind result, resolved-result
+
+    sift built
+      case function
+        case is-above(signature-effects.length, 0)
+          save built.effects, signature-effects
+      miss save built, built
+
+    save signatures.{function-name}, built
+
+  back signatures
+
+# THE VARIABLES EVERY TASK SIGNATURE HOLDS, its generics and
+# every variable still free under its parameters and result.
+# check/substitution.tree's `settle-dynamic` leaves these free:
+# a signature's free variable is a generic the final zonk names,
+# and `default-unfixed-results` decides an unfixed result
+# (term-self-host-001-1806)
+task signature-variables, mark private
+  take st, like infer-state
+  like hash
+    like number
+    like boolean
+
+  flex kept, make hash
+
+  walk st.functions.values()
+    take signature
+
+    walk signature.generics
+      take id
+      save kept.{id}, true
+
+    walk signature.params
+      take param
+      gather-variables(st, param, kept)
+
+    gather-variables(st, signature.result, kept)
+
+  back kept
+
+# every variable still free under a type, a form's arguments
+# included, into `kept`
+task gather-variables, mark private
+  take st, like infer-state
+  take given, like type
+  take kept
+    like hash
+      like number
+      like boolean
+
+  firm held, resolve-held(st, given)
+
+  sift held
+    case variable
+      save kept.{id}, true
+    case array
+      gather-variables(st, element, kept)
+    case map
+      gather-variables(st, key, kept)
+      gather-variables(st, value, kept)
+    case function
+      walk params
+        take param
+        gather-variables(st, param, kept)
+
+      gather-variables(st, result, kept)
+    case named
+      walk args
+        take arg
+        gather-variables(st, arg, kept)
+    miss firm nothing, 0
+
+# ---- the passes, in order ----
+task has-view-in-file, mark private
+  take program, like list, like statement
+  take file, like text
+  like boolean
+
+  walk program
+    take one
+
+    sift one
+      case view
+        case is-equal(file-or(statement-span(one), file), file)
+          back true
+      miss firm nothing, 0
+
+  back false
+
+task is-signal-init, mark private
+  take expr, like expression
+  like boolean
+
+  sift expr
+    case call
+      sift callee
+        case variable
+          back
+            or
+              is-equal(name, 'make-signal')
+              is-equal(name, 'make-range')
+              is-equal(name, 'make-disclosure')
+              is-equal(name, 'create-signal')
+              is-equal(name, 'signal')
+
+        miss back false
+
+    miss back false
+
+# FIRST PASS: the module-level bindings typed into the module
+# environment, so the bodies checked next see their types. A
+# foreign host global whose name a task has is skipped: bind's
+# `Element`/`Text` globals must not shadow the framework's
+# `element`/`text` render helpers
+task check-module-bindings, mark private
+  take st, like infer-state
+
+  flex skip-set
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk top-level-skip()
+    take skipped-form
+    save skip-set.{skipped-form}, true
+
+  flex checked-view, false
+  flex has-view, false
+  flex at, 0
+
+  walk st.program
+    take one
+    save st.current-file, file-or(statement-span(one), st.file)
+    flex kept, one
+    flex skipped, skip-set.has(one.form)
+
+    sift one
+      case function
+        save skipped, true
+
+      case let
+        take name
+        take init
+        take mutable
+        take span
+        take foreign
+        take stub-export
+
+        case and(is-present(foreign), st.functions.has(name))
+          save skipped, true
+
+        case
+          and
+            mutable
+            is-absent(foreign)
+            is-absent(stub-export)
+            is-equal(st.current-file, st.file)
+            not(is-signal-init(init))
+
+          case not(checked-view)
+            save has-view, has-view-in-file(st.program, st.file)
+            save checked-view, true
+
+          case not(has-view)
+            firm top-input
+              make diagnostic-input
+                bind file, st.current-file
+                bind span, span
+                bind message, make some, '`flex {name}` is at top level'
+                bind hint
+                  make some
+                    'flex is for local mutable variables inside a task; use `firm {name}, ...` at top level'
+            firm top-warn
+              diagnose
+                make unexpected-node
+                top-input
+            save top-warn.severity, make warning
+
+            st.diagnostics.push(top-warn)
+
+      miss firm nothing, 0
+
+    case not(skipped)
+      save kept, check-statement(st, one, st.module-env, unknown-type())
+
+    save st.program.{at}, kept
+    save at, add(at, 1)
+
+# SECOND PASS: every task body (or the one `only` names), then
+# every zone, which is checked whole-program only
+task check-bodies, mark private
+  take st, like infer-state
+
+  firm claim-proofs, collect-claim-proof-names(st)
+  flex at, 0
+
+  walk st.program
+    take one
+    save st.current-file, file-or(statement-span(one), st.file)
+    flex kept, one
+
+    sift one
+      case function
+        take name, name task-name
+
+        case is-checked-task(st, task-name)
+          save kept, check-function-with-claims(st, one, claim-proofs)
+
+      case view
+        sift st.only
+          case none
+            save kept, check-zone(st, one)
+          case some
+            firm nothing, 0
+
+      miss firm nothing, 0
+
+    save st.program.{at}, kept
+    save at, add(at, 1)
+
+# whether this pass checks a task: every task, or the one `only`
+# names
+task is-checked-task, mark private
+  take st, like infer-state
+  take task-name, like text
+  like boolean
+
+  sift st.only
+    case some
+      take only-name
+      back is-equal(task-name, only-name)
+    case none
+      back true
+
+# A task declaring no result whose body never fixed one (no
+# valued `send back`, and no caller or callee pinned it) is
+# unit, so a typed backend does not read its result as a free
+# type parameter. After every body, so a forward reference to a
+# task checked later still gets that task's real result
+task default-unfixed-results, mark private
+  take st, like infer-state
+
+  walk st.program
+    take one
+
+    sift one
+      case function
+        take name
+        take result
+        take stub
+        flex declared, false
+
+        sift result
+          case some
+            save declared, true
+          case none
+            firm nothing, 0
+
+        case or(declared, stub)
+          turn next
+
+        case st.functions.has(name)
+          firm signature, st.functions.get(name)
+
+          sift resolve-held(st, signature.result)
+            case variable
+              save st.current-file, file-or(statement-span(one), st.file)
+
+              expect st, unit-type(), signature.result, statement-span(one), 'result'
+            miss firm nothing, 0
+
+      miss firm nothing, 0
+
+# A PARAMETER NOTHING GAVE A TYPE, under the strict switch.
+# After every body, so a call checked later has had its say.
+# Each module reports its own, as the type names do
+task refuse-untyped-params, mark private
+  take st, like infer-state
+
+  walk st.program
+    take one
+
+    sift one
+      case function
+        take name
+        take stub
+        firm task-name, name
+
+        case stub
+          turn next
+
+        firm at-span, statement-span(one)
+
+        case st.merged
+          sift at-span.file
+            case some
+              take written-file
+
+              case is-unequal(written-file, st.file)
+                turn next
+            case none
+              turn next
+
+        case not(st.functions.has(task-name))
+          turn next
+
+        firm signature, st.functions.get(task-name)
+        flex at, 0
+
+        walk signature.params
+          take param
+          firm held, resolve-held(st, param)
+
+          sift held
+            case variable
+              take held-id
+
+              case
+                and
+                  not(contains(signature.generics, held-id))
+                  not(contains(signature.holes, held-id))
+
+                firm param-name, get(signature.names, at)
+                firm input
+                  make diagnostic-input
+                    bind file, file-or(at-span, st.file)
+                    bind span, at-span
+                    bind message
+                      make some
+                        '"{param-name}" of "{task-name}" is never given a type: no call and no use of it decides one, and TypeScript and Rust would each guess a different one'
+                    bind hint
+                      make some
+                        'write its type, `take {param-name}, like <type>`, or `like unknown` for any value'
+                firm kind, make type-mismatch
+
+                st.diagnostics.push(diagnose(kind, input))
+
+            miss firm nothing, 0
+
+          save at, add(at, 1)
+
+      miss firm nothing, 0
+
+# Collect all task names that fill a `rule`, `theorem`, or
+# `axiom` claim in one O(N) pass so `check-function-with-claims`
+# queries claim status in O(1).
+task collect-claim-proof-names, mark private
+  take st, like infer-state
+  like hash
+    like text
+    like boolean
+
+  flex names
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk st.program
+    take one
+
+    sift one
+      case function
+        take name, name function-name
+        take claim, name function-claim
+        take theorem, name function-theorem
+        take axiom, name function-axiom
+
+        case
+          or
+            function-claim
+            function-theorem
+            function-axiom
+
+          save names.{function-name}, true
+
+      miss firm skip-claim, 0
+
+  back names
+
+# ---- a task ----
+# ONE TASK'S BODY CHECKED against its signature, answered as the
+# statement to keep. A separate-compilation stub carries only
+# its signature (its body was checked in its owning unit), and a
+# definition with no signature has nothing to be checked against
+# (the caller says why)
+task check-function
+  take st, like infer-state
+  take node, like statement
+  like statement
+
+  back check-function-with-claims(st, node, collect-claim-proof-names(st))
+
+task check-function-with-claims, mark private
+  take st, like infer-state
+  take node, like statement
+  take claim-proofs
+    like hash
+      like text
+      like boolean
+  like statement
+
+  sift node
+    case function
+      take name
+      take params
+      take body
+      take stub
+      take claim
+      take theorem
+      take axiom
+      take
+        have
+        name task-have
+      take must, name task-must
+      firm task-params, params
+      firm task-body, body
+      firm is-kernel-proof
+        or
+          claim
+          theorem
+          axiom
+          claim-proofs.has(name)
+
+      case stub
+        back node
+      case not(st.functions.has(name))
+        back node
+
+      firm signature, st.functions.get(name)
+
+      # the generics of this task carry their declared `need`
+      # bounds, which discharge bounded calls
+      flex bounds, make list
+
+      walk signature.bounds
+        take bound
+        firm bound-variable, make type.variable, bind id, bound.id
+        firm made-bound
+          make type-bound
+            bind variable, bound-variable
+            bind mask, bound.mask
+            bind args, bound.args
+
+        bounds.push(made-bound)
+
+      save st.current-bounds, bounds
+      save st.current-generic-names, signature.generic-names
+
+      # Check `fall` defaults against the unshadowed module
+      # environment before pushing this task's own parameters onto
+      # `st.module-env` via the O(delta) LIFO undo log.
+      check-fallbacks(st, task-params, signature.params)
+
+      flex parameter-undo, like list, like env-undo-entry
+        make list
+      firm prev-in-body, st.in-body
+      firm parameter-local-mark, st.local-keys.length
+
+      save st.in-body, true
+
+      # a same-arity redefinition keeps the first signature, but
+      # a merged program can still hand this body more params
+      # than the kept signature has: the extra ones are typed
+      # from their own annotation
+      flex at, 0
+
+      walk task-params
+        take param
+        flex param-type, unknown-type()
+        fork
+          case is-below(at, signature.params.length)
+            save param-type, get(signature.params, at)
+          miss
+            flex no-generics, make hash
+            save param-type, seed-maybe-type(st, param.type, no-generics)
+
+        flex no-vars, make list
+
+        scoped-env-set st.module-env
+          parameter-undo
+          param.name
+          bound-scheme(st, no-vars, param-type)
+        push-local-key(st, param.name)
+        save at, add(at, 1)
+
+      firm prev-defer, st.sub.defer-symbolic-indices
+      save st.sub.defer-symbolic-indices, is-kernel-proof
+      save node.body, check-body(st, task-body, st.module-env, signature.result)
+
+      case is-above(task-have.length, 0)
+        flex checked-have, make list
+
+        walk task-have
+          take precondition
+          firm inferred-precondition, infer-expression(st, precondition, st.module-env)
+          checked-have.push(inferred-precondition.node)
+
+        save node.have, checked-have
+
+      case is-above(task-must.length, 0)
+        flex result-undo, like list, like env-undo-entry
+          make list
+        firm result-local-mark, st.local-keys.length
+        flex empty-vars, make list
+
+        scoped-env-set st.module-env
+          result-undo
+          'back'
+          bound-scheme(st, empty-vars, signature.result)
+        push-local-key(st, 'back')
+
+        flex checked-must, make list
+
+        walk task-must
+          take postcondition
+          firm inferred-postcondition, infer-expression(st, postcondition, st.module-env)
+          checked-must.push(inferred-postcondition.node)
+
+        save node.must, checked-must
+        restore-env-undo(st.module-env, result-undo)
+        restore-local-keys(st, result-local-mark)
+
+      restore-env-undo(st.module-env, parameter-undo)
+      restore-local-keys(st, parameter-local-mark)
+      save st.in-body, prev-in-body
+      save st.sub.defer-symbolic-indices, prev-defer
+      save st.current-bounds, make list
+      save st.current-generic-names, make hash
+
+      back node
+
+    miss back node
+
+# Verify deferred `need` trait bounds collected when a bounded
+# generic task was referenced as a first-class value
+task check-pending-bounds, mark private
+  take st, like infer-state
+
+  walk st.pending-bounds
+    take item
+    firm prev-file, st.current-file
+    save st.current-file, item.file
+
+    verify-trait-bounds(st, item.bounds, item.enclosing, item.span)
+
+    save st.current-file, prev-file
+
+# A `fall` DEFAULT IS A VALUE OF ITS PARAMETER'S TYPE, checked
+# once here on a copy, since each call site that leaves the
+# parameter out infers its own copy. Any free generic variable
+# in the parameter type is rigidified into a fresh skolem name
+# so `head t / take x, like t / fall 123` is rejected while
+# polymorphic defaults like `make none` for `maybe<t>` still
+# unify without pinning the generic for callers.
+task check-fallbacks, mark private
+  take st, like infer-state
+  take params, like list, like function-param
+  take declared-params, like list, like type
+
+  flex at, 0
+
+  walk params
+    take param
+
+    case is-below(at, declared-params.length)
+      flex declared, get(declared-params, at)
+
+      sift param.fallback
+        case some
+          take fallback
+          firm checked-target, rigidify-free-vars(st, declared)
+          firm found
+            infer-expression st
+              copy-expression(fallback)
+              st.module-env
+
+          expect st
+            found.type
+            checked-target
+            expression-span(fallback)
+            'the default of "{param.name}"'
+
+        case none
+          firm nothing, 0
+
+    save at, add(at, 1)
+
+task rigidify-free-vars, mark private
+  take st, like infer-state
+  take given, like type
+  like type
+  mark roam
+
+  firm resolved, resolve-held(st, given)
+
+  sift resolved
+    case variable
+      flex empty-args, make list
+      back
+        make type.named
+          bind name, '$fall-generic:{id}'
+          bind args, empty-args
+    case named
+      case is-equal(args.length, 0)
+        back resolved
+      flex args-out, make list
+      walk args
+        take arg
+        args-out.push(rigidify-free-vars(st, arg))
+      back
+        make type.named
+          bind name, name
+          bind args, args-out
+    case array
+      back make type.array, bind element, rigidify-free-vars(st, element)
+    case map
+      back
+        make type.map
+          bind key, rigidify-free-vars(st, key)
+          bind value, rigidify-free-vars(st, value)
+    case function
+      flex params-out, make list
+      walk params
+        take param-type
+        params-out.push(rigidify-free-vars(st, param-type))
+      back
+        make type.function
+          bind params, params-out
+          bind result, rigidify-free-vars(st, result)
+    miss back resolved
+
+# ---- a zone ----
+# A ZONE'S VIEW CHECKED: each embedded expression inferred with
+# the zone's params in scope, its `save` bindings threaded
+# through, answered as the statement to keep. An element ref
+# (`view input / name x`) is a `view`-typed local declared
+# first, so a handler can read any of them
+task check-zone
+  take st, like infer-state
+  take node, like statement
+  like statement
+
+  save st.current-bounds, make list
+  save st.current-generic-names, make hash
+
+  sift node
+    case view
+      take params
+      take body
+      firm zone-params, params
+      firm zone-body, body
+      flex zone-undo, like list, like env-undo-entry
+        make list
+      firm prev-in-body, st.in-body
+      firm zone-local-mark, st.local-keys.length
+
+      save st.in-body, true
+
+      flex empty-generics, make hash
+
+      walk zone-params
+        take param
+        flex no-vars, make list
+
+        scoped-env-set st.module-env
+          zone-undo
+          param.name
+          bound-scheme(st, no-vars, seed-maybe-type(st, param.type, empty-generics))
+        push-local-key(st, param.name)
+
+      flex refs, make list
+
+      gather-refs(zone-body, refs)
+
+      walk refs
+        take ref
+        firm view-type, make type.named, bind name, 'view'
+        flex no-vars, make list
+
+        scoped-env-set st.module-env
+          zone-undo
+          ref
+          bound-scheme(st, no-vars, view-type)
+        push-local-key(st, ref)
+
+      save node.body
+        check-zone-nodes-scoped(st, zone-body, st.module-env, zone-undo)
+
+      restore-env-undo(st.module-env, zone-undo)
+      restore-local-keys(st, zone-local-mark)
+      save st.in-body, prev-in-body
+      back node
+
+    miss back node
+
+# every element ref under a view, in walk order: an element's
+# own first, then its children's, a fork's branches and its
+# otherwise, a walk's body
+task gather-refs, mark private
+  take nodes, like list, like view-node
+  take refs, like list, like text
+
+  walk nodes
+    take member
+
+    sift member
+      case element
+        take children
+        take ref
+
+        case is-present(ref)
+          refs.push(ref)
+
+        gather-refs(children, refs)
+
+      case fork
+        take branches, name fork-branches
+        take otherwise, name fork-otherwise
+
+        walk fork-branches
+          take branch
+          gather-refs(branch.body, refs)
+
+        # walked where it is, never handed to a call, which
+        # would write an empty list into the program (traps
+        # T003)
+        flex others, make list
+        walk fork-otherwise
+          take other
+          others.push(other)
+
+        gather-refs(others, refs)
+
+      case walk
+        take body
+        gather-refs(body, refs)
+      miss firm nothing, 0
+
+# the nodes of a view checked, each written back where it stood
+task check-zone-nodes
+  take st, like infer-state
+  take nodes, like list, like view-node
+  take env
+    like hash
+      like text
+      like scheme
+  like list, like view-node
+
+  flex local-undo, like list, like env-undo-entry
+    make list
+
+  back check-zone-nodes-scoped(st, nodes, env, local-undo)
+
+task check-zone-nodes-scoped, mark private
+  take st, like infer-state
+  take nodes, like list, like view-node
+  take env
+    like hash
+      like text
+      like scheme
+  take undo-log, like list, like env-undo-entry
+  like list, like view-node
+
+  flex out, make list
+  walk nodes
+    take one
+    out.push(check-zone-node(st, one, env, undo-log))
+
+  back out
+
+# ONE VIEW NODE CHECKED: an element's attributes, props and
+# children; a read's value; a save's value, bound for the nodes
+# after it; a setup call, typed for its effect; a fork's
+# conditions, each branch isolated with O(delta) undo rollback;
+# a walk's item, the element of the list it walks (or a fresh
+# variable), isolated with O(delta) undo rollback
+task check-zone-node, mark private
+  take st, like infer-state
+  take node, like view-node
+  take env
+    like hash
+      like text
+      like scheme
+  take undo-log, like list, like env-undo-entry
+  like view-node
+
+  sift node
+    case element
+      take attributes
+      take props
+      take children
+      flex attributes-out, make list
+
+      walk attributes
+        take attribute
+        firm attribute-found, infer-expression(st, attribute.value, env)
+        save attribute.value, attribute-found.node
+
+        attributes-out.push(attribute)
+
+      save node.attributes, attributes-out
+      flex props-out, make list
+
+      walk props
+        take prop
+        firm prop-found, infer-expression(st, prop.value, env)
+        save prop.value, prop-found.node
+
+        props-out.push(prop)
+
+      save node.props, props-out
+      save node.children, check-zone-nodes-scoped(st, children, env, undo-log)
+
+      back node
+
+    case read
+      take value, name read-value
+      firm read-found, infer-expression(st, read-value, env)
+      save node.value, read-found.node
+
+      back node
+
+    case save
+      take name, name save-name
+      take value, name save-value
+      firm save-found, infer-expression(st, save-value, env)
+      save node.value, save-found.node
+      flex no-vars, make list
+
+      scoped-env-set env
+        undo-log
+        save-name
+        bound-scheme(st, no-vars, save-found.type)
+      push-local-key(st, save-name)
+
+      back node
+
+    case call
+      take value, name call-value
+      firm call-found, infer-expression(st, call-value, env)
+      save node.value, call-found.node
+
+      back node
+
+    case fork
+      take branches, name fork-branches
+      take otherwise, name fork-otherwise
+      flex branches-out, make list
+
+      walk fork-branches
+        take branch
+        firm cond-found, infer-expression(st, branch.cond, env)
+        save branch.cond, cond-found.node
+        flex branch-undo, like list, like env-undo-entry
+          make list
+        firm branch-local-mark, st.local-keys.length
+        save branch.body, check-zone-nodes-scoped(st, branch.body, env, branch-undo)
+
+        restore-env-undo(env, branch-undo)
+        restore-local-keys(st, branch-local-mark)
+        branches-out.push(branch)
+
+      save node.branches, branches-out
+
+      # walked where it is, so an `otherwise` left out stays out
+      # (traps T003)
+      flex others, make list
+      walk fork-otherwise
+        take other
+        others.push(other)
+
+      case is-above(others.length, 0)
+        flex otherwise-undo, like list, like env-undo-entry
+          make list
+        firm otherwise-local-mark, st.local-keys.length
+        save node.otherwise, check-zone-nodes-scoped(st, others, env, otherwise-undo)
+
+        restore-env-undo(env, otherwise-undo)
+        restore-local-keys(st, otherwise-local-mark)
+
+      back node
+
+    case walk
+      take iterable, name walk-iterable
+      take item, name walk-item
+      take body, name walk-body
+      firm iterable-found, infer-expression(st, walk-iterable, env)
+      save node.iterable, iterable-found.node
+      firm iterable-type, resolve-held(st, iterable-found.type)
+      flex item-type, unknown-type()
+
+      sift iterable-type
+        case array
+          take iterable-element
+          save item-type, iterable-element
+        miss save item-type, fresh-variable(st)
+
+      flex loop-undo, like list, like env-undo-entry
+        make list
+      firm loop-local-mark, st.local-keys.length
+      flex no-vars, make list
+
+      scoped-env-set env
+        loop-undo
+        walk-item
+        bound-scheme(st, no-vars, item-type)
+      push-local-key(st, walk-item)
+      save node.body, check-zone-nodes-scoped(st, walk-body, env, loop-undo)
+
+      restore-env-undo(env, loop-undo)
+      restore-local-keys(st, loop-local-mark)
+      back node
+
+    miss back node

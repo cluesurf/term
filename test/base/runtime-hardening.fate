@@ -1,0 +1,199 @@
+# regression tests for @fate/base concurrency, security, and
+# reliability hardening fixes
+
+load @fate/base/channel
+  find make-channel
+  find channel
+
+load @fate/base/process/run
+  find run
+  find run-with-input
+
+load @fate/base/process/child
+  find start, name child-start
+  find write, name child-write
+  find close, name child-close
+  find read, name child-read
+  find wait, name child-wait
+
+load @fate/base/file/watch
+  find watch, name watch-path
+  find next, name next-event
+  find close, name close-watch
+  find watcher
+
+load @fate/base/test/temp
+  find temp-folder
+
+load @fate/base/network/tcp
+  find listen
+  find connect
+
+load @fate/base/network/server
+  find start, name serve-start
+  find stop, name serve-stop
+
+load @fate/base/network/server/request
+  find request
+
+load @fate/base/network/server/response
+  find response
+  find make-ok
+
+load @fate/base/network/http
+  find fetch
+
+load @fate/base/environment
+  find set-variable
+  find remove-variable
+
+load @fate/base/random
+  find integer, name draw-integer
+
+load @fate/base/clock
+  find sleep
+  find read-nanoseconds
+
+load @fate/base/text
+  find trim
+  find starts-with
+  find ends-with
+
+load @fate/base/list
+  find list
+
+task sh-args
+  take script, like text
+  like list, like text
+
+  flex words, make list
+
+  words.push('-c')
+  words.push(script)
+
+  back words
+
+task sh-out, mark async
+  take script, like text
+  like text
+
+  firm res, run('sh', sh-args(script), bind(limit, 5000))
+  back trim(res.output)
+
+task receive-and-mark, mark async
+  take ch, like channel text
+  take done, like channel text
+  like void
+
+  ch.receive-maybe()
+  done.send('woke')
+
+task close-after-delay, mark async
+  take ch, like channel text
+  like void
+
+  sleep(20)
+  ch.close()
+
+task make-big-payload
+  like text
+
+  firm chunk, '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n'
+
+  flex chunks, make list
+  flex i, 0
+
+  walk case, is-below(i, 2200)
+    chunks.push(chunk)
+    save i, add(i, 1)
+
+  back chunks.join('')
+
+task ok-handler
+  take _req, like request
+  like response
+
+  back make-ok('ok')
+
+test 'channel close wakes waiting receiver cleanly'
+  flex ch, make-channel()
+  flex done, make-channel()
+
+  tick receive-and-mark(ch, done)
+  tick close-after-delay(ch)
+
+  flex mark, done.receive()
+
+  want is-equal(mark, 'woke')
+
+test 'signal-killed subprocess maps to 128 plus signal number and never zero'
+  flex res-term, run('sh', sh-args('kill -15 $$'), bind(limit, 5000))
+  flex res-kill, run('sh', sh-args('kill -9 $$'), bind(limit, 5000))
+
+  want and(is-equal(res-term.code, 143), is-equal(res-kill.code, 137))
+
+test 'large stdin and stdout round-trip through run-with-input without pipe deadlock'
+  flex payload, make-big-payload()
+  flex empty, make list
+  flex res, run-with-input('cat', empty, payload, bind(limit, 10000))
+
+  want and(is-equal(res.code, 0), is-equal(res.output.length, payload.length))
+
+test 'child process async write, close, wait and fast exit under long limit'
+  flex started, read-nanoseconds()
+  flex empty, make list
+  flex proc, child-start('cat', empty, bind(limit, 30000))
+
+  child-write(proc, 'hello hardening\n')
+  child-close(proc)
+
+  flex out, child-read(proc)
+  flex ended, child-wait(proc)
+  flex elapsed-ms, divide(subtract(read-nanoseconds(), started), 1000000)
+
+  want
+    and
+      is-equal(ended.code, 0)
+      is-equal(out, 'hello hardening\n')
+      is-below(elapsed-ms, 5000)
+
+test 'five concurrent file watchers do not deadlock async I/O'
+  flex d1, temp-folder('watch-hardening-')
+  flex d2, temp-folder('watch-hardening-')
+  flex d3, temp-folder('watch-hardening-')
+  flex d4, temp-folder('watch-hardening-')
+  flex d5, temp-folder('watch-hardening-')
+  flex w1, watch-path(d1, false)
+  flex w2, watch-path(d2, false)
+  flex w3, watch-path(d3, false)
+  flex w4, watch-path(d4, false)
+  flex w5, watch-path(d5, false)
+  flex probe, sh-out('printf ok')
+
+  close-watch(w1)
+  close-watch(w2)
+  close-watch(w3)
+  close-watch(w4)
+  close-watch(w5)
+
+  want is-equal(probe, 'ok')
+
+test 'tcp close releases bound port immediately for re-bind'
+  flex port, draw-integer(21000, 32000)
+  flex first, listen(port, '127.0.0.1')
+
+  first.close()
+
+  flex second, listen(port, '127.0.0.1')
+
+  second.close()
+
+  want is-equal(second.port, port)
+
+test 'http server starts, responds, and stops cleanly'
+  flex srv, serve-start(0, '127.0.0.1', ok-handler)
+  flex res, fetch('http://127.0.0.1:{srv.port}/')
+
+  serve-stop(srv)
+
+  want and(is-equal(res.status, 200), is-equal(res.body, 'ok'))

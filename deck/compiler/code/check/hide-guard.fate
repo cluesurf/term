@@ -1,0 +1,1737 @@
+# UNFORGEABLE. `mark hide` on a form: only the file that
+# declares it may make one (term/affine-kinds-0009, decision
+# note/project/term/affine-kinds/decision/001-many-by-default-sole-and-hide-declared-per-form.md,
+# section hide).
+#
+# The form's NAME stays public, so another file writes
+# `like permit` in a signature, reads `permit/note` and matches
+# on its cases. Only its MAKING is hidden, and each way to
+# produce one from nothing outside the declaring file is refused
+# as `hidden-make`, naming the form and the file that may make
+# it:
+#
+#   1. `make permit`, or `make <case>` of any of its cases
+# 2. `call fill ... / like permit`, a typed read of data into a value whose type
+# holds the form (`melt` is allowed:
+#      it makes data from a value, not a value from data)
+# 3. a task with no body, a `dock` binding, an unfilled `rule` claim, or an axiom
+# whose result type holds the form (directly or transitively
+# through wrapper forms): each would hand one out from nothing
+#
+# 4. a value of type `unknown` or `dynamic` reaching a place typed by the form (or a
+# wrapper holding it): bindings, assignments, returns, call
+# arguments, record fields, list/map elements, or runtime
+# type-arm narrowing
+#
+# A file under the package's own `test/` may make one, the same
+# exemption as `mark private` (check/private.tree `test-of`,
+# written again here since that one is private to its file).
+# Runs after the checker, so a `fill` carries the type it was
+# read into and every expression carries its inferred type.
+#
+# Ported from check/hide.ts (item
+# term-self-host-change-001-finish-self-host-0001). The
+# original's reflective walk (every object once, skipping
+# `span`, `type`, `result`, `declared`, `stubBody` and
+# `stubShape`) is compile/node-reach.tree with the same skips: a
+# subtree a lowered program shares is reached once per place
+# here, and the refusal key (file, line, column, form) tells
+# each refusal once, as it did. The deck table is the list the
+# build hands in, a later entry for a file winning as the
+# original's Map did.
+load @fate/base/list
+  find list
+  find get
+  find join
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find split
+  find starts-with
+  find ends-with
+  find contains
+  find last-index-of
+  find index-of
+  find substring
+
+load @fate/compiler/parser/diagnostic
+  find diagnostic
+  find diagnose
+  find diagnostic-input
+  find marker
+  find span
+
+load @fate/compiler/compile/node
+  find statement
+  find statement-span
+  find expression
+  find expression-type
+  find expression-span
+  find type
+
+load @fate/compiler/compile/node/reach
+  find reach-statements
+
+# the deck root a file belongs to, as the build knows it
+# (check/private.tree's `deck-home`, the same shape)
+form hide-home
+  link file, like text
+  link root, like text
+
+# a form as this check reads it: its name, whether it is
+# `mark hide`, and where it is declared
+form hide-form
+  link name, like text
+  link hide, like boolean
+  link span, like span
+
+# a task parameter's declared type (if any), for checking
+# unknown/dynamic arguments
+form hide-param
+  link type, like maybe, like type
+    need false
+
+# cycle guard for transitive form field traversal
+form hide-seen, mark shared
+  link names
+    like hash
+      like text
+      like boolean
+
+# shared alias maps tracked during statement/expression walks
+# (mark shared so mutations stay visible across every backend
+# under value semantics)
+form hide-aliases, mark shared
+  link fill
+    like hash
+      like text
+      like boolean
+  link melt
+    like hash
+      like text
+      like boolean
+  link native
+    like hash
+      like text
+      like boolean
+
+# program-level tables built once per check-hidden-makes run
+form hide-tables
+  link hidden
+    like hash
+      like text
+      like hide-form
+  link forms
+    like hash
+      like text
+      like hide-form
+  link cases
+    like hash
+      like text
+      like number
+  link owned
+    like hash
+      like text
+      like list, like hide-form
+  link form-types
+    like hash
+      like text
+      like list, like type
+  link field-types
+    like hash
+      like text
+      like type
+  link slot-types
+    like hash
+      like text
+      like list, like type
+  link task-params
+    like hash
+      like text
+      like list, like hide-param
+  link task-returns
+    like hash
+      like text
+      like text
+  link decks, like list, like hide-home
+  link aliases, like hide-aliases
+
+# what the walk refuses as it goes: the refusals in order, and
+# the keys already told
+form hide-refusals, mark shared
+  link diagnostics, like list, like diagnostic
+  link told
+    like hash
+      like text
+      like boolean
+
+# the file a span is in, `<>` for none (the original's falsy
+# `span.file`)
+task home-of, mark private
+  take at, like span
+  like text
+
+  sift at.file
+    case some
+      take written
+      back written
+    case none
+      back ''
+
+# the last three segments of a path, as a message names a file
+task short-file, mark private
+  take file, like text
+  like text
+
+  firm parts, split(file, '/')
+
+  flex from, subtract(parts.length, 3)
+  flex kept, make list
+  flex at, 0
+
+  walk parts
+    take part
+
+    case is-minimum(at, from)
+      kept.push(part)
+
+    save at, add(at, 1)
+
+  back join(kept, '/')
+
+# the root the deck table gives a file, `<>` when it gives none.
+# A later entry wins, as the original's Map
+task deck-root, mark private
+  take decks, like list, like hide-home
+  take file, like text
+  like text
+
+  flex found, ''
+
+  walk decks
+    take one
+
+    case is-equal(one.file, file)
+      save found, one.root
+
+  back found
+
+task has-deck, mark private
+  take decks, like list, like hide-home
+  take file, like text
+  like boolean
+
+  walk decks
+    take one
+
+    case is-equal(one.file, file)
+      back true
+
+  back false
+
+# is `file` a test file of the package that holds `home`
+task test-of, mark private
+  take file, like text
+  take home, like text
+  take decks, like list, like hide-home
+  like boolean
+
+  case
+    or
+      contains(file, '/..')
+      contains(file, '\\')
+      contains(home, '/..')
+      contains(home, '\\')
+
+    back false
+
+  case or(has-deck(decks, file), has-deck(decks, home))
+    case
+      or
+        not(has-deck(decks, file))
+        not(has-deck(decks, home))
+
+      back false
+
+    firm root, deck-root(decks, file)
+
+    case
+      or
+        is-absent(root)
+        is-unequal(deck-root(decks, home), root)
+
+      back false
+
+    back starts-with(file, '{root}/test/')
+
+  # when neither file has a deck entry (synthetic in-memory
+  # fixtures only), permit strictly `<package>/test/...` testing
+  # `<package>/code/...` with a non-empty package root and no
+  # dependency/deck boundary crossings.
+  flex at, last-index-of(file, '/test/')
+
+  case is-maximum(at, 0)
+    back false
+
+  firm package, substring(file, 0, at)
+
+  case
+    or
+      ends-with(package, '/code')
+      contains(home, '/link/')
+      contains(home, '/deck/')
+      contains(home, '/node_modules/')
+
+    back false
+
+  back starts-with(home, '{package}/code/')
+
+# may `file` make a value of `held`: it declares it, or it is a
+# test of the declaring package. Empty spans fail closed.
+task may-make, mark private
+  take held, like hide-form
+  take file, like text
+  take decks, like list, like hide-home
+  like boolean
+
+  flex home, home-of(held.span)
+
+  case or(is-absent(home), is-absent(file))
+    back false
+  case is-equal(home, file)
+    back true
+
+  back test-of(file, home, decks)
+
+task holds-form, mark private
+  take found, like list, like hide-form
+  take name, like text
+  like boolean
+
+  walk found
+    take one
+
+    case is-equal(one.name, name)
+      back true
+
+  back false
+
+# every hidden form a type holds, through lists, hashes, type
+# arguments, function results, and transitively through the
+# fields, variants, and aliases of non-hidden wrapper forms
+# (with cycle protection), each once, in the order met
+task hidden-in, mark private
+  take given, like type
+  take hidden
+    like hash
+      like text
+      like hide-form
+  take form-types
+    like hash
+      like text
+      like list, like type
+  take seen, like hide-seen
+  take into, like list, like hide-form
+  like list, like hide-form
+
+  flex out, into
+
+  sift given
+    case named
+      case hidden.has(name)
+        firm held, hidden.get(name)
+
+        case not(holds-form(out, held.name))
+          out.push(held)
+
+      walk args
+        take arg
+        save out, hidden-in(arg, hidden, form-types, seen, out)
+
+      case
+        and
+          form-types.has(name)
+          not(seen.names.has(name))
+
+        save seen.names.{name}, true
+
+        walk form-types.get(name)
+          take member-type
+          save out, hidden-in(member-type, hidden, form-types, seen, out)
+
+      back out
+
+    case array
+      back hidden-in(element, hidden, form-types, seen, out)
+    case map
+      save out, hidden-in(key, hidden, form-types, seen, out)
+      back hidden-in(value, hidden, form-types, seen, out)
+    case function
+      back hidden-in(result, hidden, form-types, seen, out)
+    miss back out
+
+task hidden-in-type, mark private
+  take given, like type
+  take hidden
+    like hash
+      like text
+      like hide-form
+  take form-types
+    like hash
+      like text
+      like list, like type
+  like list, like hide-form
+
+  firm seen, make hide-seen, bind names, make hash
+  flex none-yet, make list
+
+  back hidden-in(given, hidden, form-types, seen, none-yet)
+
+task hidden-in-maybe, mark private
+  take given, like maybe, like type
+  take hidden
+    like hash
+      like text
+      like hide-form
+  take form-types
+    like hash
+      like text
+      like list, like type
+  like list, like hide-form
+
+  flex none-yet, make list
+
+  sift given
+    case some
+      take value
+      back hidden-in-type(value, hidden, form-types)
+    case none
+      back none-yet
+
+# a span, its file written as `file`
+task with-file, mark private
+  take at, like span
+  take file, like text
+  like span
+
+  back
+    make span
+      bind start, at.start
+      bind end, at.end
+      bind file, make some, file
+
+task refusal, mark private
+  take held, like hide-form
+  take file, like text
+  take at, like span
+  take how, like text
+  like diagnostic
+
+  firm declared, home-of(held.span)
+  flex home, 'its own file'
+
+  case is-present(declared)
+    save home, short-file(declared)
+
+  firm here, with-file(at, file)
+  flex markers, make list
+  firm first, make marker, bind span, here
+
+  markers.push(first)
+
+  firm second
+    make marker
+      bind span, held.span
+      bind label, 'hidden form "{held.name}" here'
+
+  markers.push(second)
+
+  firm shown-file, short-file(file)
+  firm input
+    make diagnostic-input
+      bind file, file
+      bind span, here
+      bind message
+        make some
+          '"{held.name}" is `mark hide` in {home}, so {shown-file} cannot {how}: only {home} makes one'
+      bind markers, make some, markers
+      bind hint
+        make some
+          'get a {held.name} from a task in {home} that makes one, or remove `mark hide` from {held.name}'
+  firm kind, make hidden-make
+
+  back diagnose(kind, input)
+
+# a name as it was written: the part before the first `__` (the
+# original's `/__.*$/`)
+task written-name, mark private
+  take name, like text
+  like text
+
+  firm cut, index-of(name, '__')
+
+  case is-below(cut, 0)
+    back name
+
+  back substring(name, 0, cut)
+
+# one refusal, told once per file, line, column and form
+task refuse, mark private
+  take state, like hide-refusals
+  take held, like hide-form
+  take from, like text
+  take at, like span
+  take how, like text
+  like void
+
+  firm key, '{from}\n{at.start.line}\n{at.start.column}\n{held.name}'
+
+  case not(state.told.has(key))
+    save state.told.{key}, true
+
+    state.diagnostics.push(refusal(held, from, at, how))
+
+# the forms a `make <name>` builds: the form of that name when
+# it has no cases, else the forms owning a case of that name
+# (the one the construction's `owner` names, where two forms
+# share the case), else the form of that name
+task built-by, mark private
+  take name, like text
+  take owner, like text
+  take forms
+    like hash
+      like text
+      like hide-form
+  take cases
+    like hash
+      like text
+      like number
+  take owned
+    like hash
+      like text
+      like list, like hide-form
+  like list, like hide-form
+
+  flex out, make list
+
+  case forms.has(name)
+    case is-equal(cases.get(name), 0)
+      out.push(forms.get(name))
+      back out
+
+  case owned.has(name)
+    walk owned.get(name)
+      take one
+
+      case
+        or
+          is-absent(owner)
+          is-equal(one.name, owner)
+
+        out.push(one)
+
+  case and(is-equal(out.length, 0), forms.has(name))
+    out.push(forms.get(name))
+
+  back out
+
+task skipped-keys, mark private
+  like list, like text
+
+  flex skip, make list
+
+  skip.push('span')
+  skip.push('type')
+  skip.push('result')
+  skip.push('declared')
+  skip.push('stubBody')
+  skip.push('stubShape')
+
+  back skip
+
+# the gradual word (`unknown` or `dynamic`) of an expression, or
+# `<>` when statically typed
+task unknown-word, mark private
+  take expr, like expression
+  like text
+
+  sift expression-type(expr)
+    case some
+      take known
+
+      sift known
+        case unknown
+          back 'unknown'
+        case dynamic
+          back 'dynamic'
+        miss firm nothing, 0
+
+    case none
+      firm nothing, 0
+
+  sift expr
+    case null
+      back 'dynamic'
+    miss back ''
+
+task is-fill-identifier, mark private
+  take name, like text
+  like boolean
+
+  firm bare, written-name(name)
+
+  back
+    or
+      is-equal(bare, 'fill')
+      is-equal(bare, 'fill-form')
+
+task is-melt-identifier, mark private
+  take name, like text
+  like boolean
+
+  firm bare, written-name(name)
+
+  back
+    or
+      is-equal(bare, 'melt')
+      is-equal(bare, 'melt-form')
+
+task is-fill-expression, mark private
+  take expr, like expression
+  take fill-aliases
+    like hash
+      like text
+      like boolean
+  like boolean
+
+  sift expr
+    case variable
+      case
+        or
+          is-fill-identifier(name)
+          is-fill-identifier(alias)
+          fill-aliases.has(name)
+          fill-aliases.has(written-name(name))
+
+        back true
+
+      back false
+
+    case member
+      back is-fill-identifier(name)
+    miss back false
+
+task is-melt-expression, mark private
+  take expr, like expression
+  take melt-aliases
+    like hash
+      like text
+      like boolean
+  like boolean
+
+  sift expr
+    case variable
+      case
+        or
+          is-melt-identifier(name)
+          is-melt-identifier(alias)
+          melt-aliases.has(name)
+          melt-aliases.has(written-name(name))
+
+        back true
+
+      back false
+
+    case member
+      back is-melt-identifier(name)
+    miss back false
+
+task is-native-expression, mark private
+  take expr, like expression
+  take native-aliases
+    like hash
+      like text
+      like boolean
+  like boolean
+
+  sift expr
+    case variable
+      back
+        or
+          native-aliases.has(name)
+          native-aliases.has(written-name(name))
+    case member
+      back is-native-expression(target, native-aliases)
+    case call
+      back is-native-expression(callee, native-aliases)
+    case await
+      back is-native-expression(expr, native-aliases)
+    miss back false
+
+task record-alias-binding, mark private
+  take target-name, like text
+  take source-expr, like expression
+  take aliases, like hide-aliases
+  like void
+
+  firm bare, written-name(target-name)
+
+  case is-fill-expression(source-expr, aliases.fill)
+    save aliases.fill.{target-name}, true
+    save aliases.fill.{bare}, true
+
+  case is-melt-expression(source-expr, aliases.melt)
+    save aliases.melt.{target-name}, true
+    save aliases.melt.{bare}, true
+
+  case is-native-expression(source-expr, aliases.native)
+    save aliases.native.{target-name}, true
+    save aliases.native.{bare}, true
+
+task has-maybe-type, mark private
+  take given, like maybe, like type
+  like boolean
+
+  sift given
+    case some
+      back true
+    case none
+      back false
+
+# refuse an `unknown`, `dynamic`, or native expression flowing
+# into a position typed by a hidden form (or wrapper containing
+# one)
+task check-unknown-into-type, mark private
+  take state, like hide-refusals
+  take tables, like hide-tables
+  take from, like text
+  take expr, like expression
+  take expected, like type
+  like void
+
+  flex word, unknown-word(expr)
+
+  case is-absent(word)
+    sift expr
+      case call
+        take callee, name called
+
+        sift called
+          case variable
+            take name, name called-name
+
+            fork
+              case tables.task-returns.has(called-name)
+                save word, tables.task-returns.get(called-name)
+              miss
+                firm bare-called, written-name(called-name)
+
+                case tables.task-returns.has(bare-called)
+                  save word, tables.task-returns.get(bare-called)
+
+          miss firm nothing, 0
+
+      miss firm nothing, 0
+
+  firm is-native-flow, is-native-expression(expr, tables.aliases.native)
+
+  case and(is-absent(word), not(is-native-flow))
+    back
+
+  flex at, expression-span(expr)
+
+  walk hidden-in-type(expected, tables.hidden, tables.form-types)
+    take held
+
+    case not(may-make(held, from, tables.decks))
+      fork
+        case is-present(word)
+          refuse(state, held, from, at, 'take an `{word}` value as a {held.name}')
+        miss
+          refuse(state, held, from, at, 'take a native value as a {held.name}')
+
+task check-unknown-into, mark private
+  take state, like hide-refusals
+  take tables, like hide-tables
+  take from, like text
+  take expr, like expression
+  take expected, like maybe, like type
+  like void
+
+  sift expected
+    case some
+      take known
+      check-unknown-into-type(state, tables, from, expr, known)
+    case none
+      firm nothing, 0
+
+# walk expressions for `unknown` / `dynamic` values flowing into
+# hidden-typed positions (hidden-unknown)
+task walk-unknown-expr, mark private
+  take state, like hide-refusals
+  take tables, like hide-tables
+  take from, like text
+  take node, like expression
+  like void
+
+  sift node
+    case call
+      take callee, name called
+      take args, name arguments
+      walk-unknown-expr(state, tables, from, called)
+
+      walk arguments
+        take arg
+        walk-unknown-expr(state, tables, from, arg)
+
+      flex checked-params, false
+
+      sift called
+        case variable
+          take name, name callee-name
+          take span, name callee-span
+          take type, name callee-type
+          take binding, name callee-binding
+          take alias, name callee-alias
+          take place-row, name callee-row
+
+          case tables.task-params.has(callee-name)
+            save checked-params, true
+            firm expected, tables.task-params.get(callee-name)
+            flex at, 0
+
+            walk arguments
+              take arg
+
+              case is-below(at, expected.length)
+                check-unknown-into state, tables, from, arg, get(expected, at).type
+
+              save at, add(at, 1)
+
+        miss firm nothing, 0
+
+      case not(checked-params)
+        sift expression-type(called)
+          case some
+            take callee-type
+
+            sift callee-type
+              case function
+                take params, name fn-params
+                flex at, 0
+
+                walk arguments
+                  take arg
+
+                  case is-below(at, fn-params.length)
+                    check-unknown-into-type state
+                      tables
+                      from
+                      arg
+                      get(fn-params, at)
+
+                  save at, add(at, 1)
+
+              miss firm nothing, 0
+
+          case none
+            firm nothing, 0
+
+    case record
+      take name, name record-name
+      take fields, name record-fields
+      take span, name record-span
+      take type, name record-type
+      take positional, name record-positional
+
+      walk record-fields
+        take field
+        walk-unknown-expr(state, tables, from, field.value)
+
+      walk record-positional
+        take one
+        walk-unknown-expr(state, tables, from, one)
+
+      walk built-by(record-name, owner, tables.forms, tables.cases, tables.owned)
+        take built
+        flex prefix, built.name
+        case is-unequal(record-name, built.name)
+          save prefix, '{built.name}::{record-name}'
+
+        walk record-fields
+          take field
+          firm key, '{prefix}/{field.name}'
+          case tables.field-types.has(key)
+            check-unknown-into-type state
+              tables
+              from
+              field.value
+              tables.field-types.get(key)
+
+        case tables.slot-types.has(prefix)
+          firm slots, tables.slot-types.get(prefix)
+          flex at, 0
+
+          walk record-positional
+            take one
+
+            case is-below(at, slots.length)
+              check-unknown-into-type(state, tables, from, one, get(slots, at))
+
+            save at, add(at, 1)
+
+    case array
+      take items
+
+      walk items
+        take item
+        walk-unknown-expr(state, tables, from, item)
+
+      sift expression-type(node)
+        case some
+          take known
+
+          sift known
+            case array
+              take element
+
+              walk items
+                take item
+                check-unknown-into-type(state, tables, from, item, element)
+            miss firm nothing, 0
+
+        case none
+          firm nothing, 0
+
+    case map
+      take entries
+
+      walk entries
+        take entry
+        walk-unknown-expr(state, tables, from, entry.key)
+        walk-unknown-expr(state, tables, from, entry.value)
+
+      sift expression-type(node)
+        case some
+          take known
+
+          sift known
+            case map
+              take key, name key-type
+              take value, name value-type
+
+              walk entries
+                take entry
+                check-unknown-into-type(state, tables, from, entry.key, key-type)
+                check-unknown-into-type state, tables, from, entry.value, value-type
+
+            miss firm nothing, 0
+
+        case none
+          firm nothing, 0
+
+    case binary
+      take op
+      take left
+      take right
+      walk-unknown-expr(state, tables, from, left)
+      walk-unknown-expr(state, tables, from, right)
+
+    case unary
+      take op
+      take operand
+      walk-unknown-expr(state, tables, from, operand)
+
+    case member
+      take target
+      take name, name member-name
+      take index, name member-index
+      walk-unknown-expr(state, tables, from, target)
+
+      sift member-index
+        case some
+          take at
+          walk-unknown-expr(state, tables, from, at)
+        case none
+          firm nothing, 0
+
+    case await
+      take expr, name inner
+      walk-unknown-expr(state, tables, from, inner)
+
+    case closure
+      take params, name closure-params
+      take body, name closure-body
+      take result, name closure-result
+      flex effective-result, closure-result
+
+      sift effective-result
+        case none
+          sift expression-type(node)
+            case some
+              take inferred-type
+
+              sift inferred-type
+                case function
+                  take params, name function-params
+                  take result, name function-result
+                  save effective-result, make some, function-result
+                miss firm nothing, 0
+
+            case none
+              firm nothing, 0
+
+        case some
+          firm nothing, 0
+
+      walk-unknown-block(state, tables, from, closure-body, effective-result)
+
+    case conditional
+      take branches
+      take otherwise
+      firm condition-type, expression-type(node)
+
+      walk branches
+        take branch
+        walk-unknown-expr(state, tables, from, branch.cond)
+        check-unknown-into(state, tables, from, branch.value, condition-type)
+        walk-unknown-expr(state, tables, from, branch.value)
+
+      sift otherwise
+        case some
+          take last
+          check-unknown-into(state, tables, from, last, condition-type)
+          walk-unknown-expr(state, tables, from, last)
+        case none
+          firm nothing, 0
+
+    case template
+      take parts
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            take inner
+            walk-unknown-expr(state, tables, from, inner)
+          case chunk
+            firm nothing, 0
+
+    miss firm nothing, 0
+
+task walk-unknown-block, mark private
+  take state, like hide-refusals
+  take tables, like hide-tables
+  take from, like text
+  take body, like list, like statement
+  take current-result, like maybe, like type
+  like void
+
+  walk body
+    take s
+    walk-unknown-stmt(state, tables, from, s, current-result)
+
+task walk-unknown-stmt, mark private
+  take state, like hide-refusals
+  take tables, like hide-tables
+  take from, like text
+  take node, like statement
+  take current-result, like maybe, like type
+  like void
+
+  sift node
+    case function
+      take name, name fn-name
+      take params, name fn-params
+      take body, name fn-body
+      take result, name fn-result
+
+      walk fn-params
+        take param
+
+        sift param.fallback
+          case some
+            take fallback-expression
+            check-unknown-into(state, tables, from, fallback-expression, param.type)
+            walk-unknown-expr(state, tables, from, fallback-expression)
+          case none
+            firm nothing, 0
+
+      walk-unknown-block(state, tables, from, fn-body, fn-result)
+
+    case let
+      take name, name let-name
+      take init, name let-init
+      take mutable, name let-mutable
+      take span, name let-span
+      take type, name let-type
+      take foreign, name let-foreign
+      record-alias-binding(let-name, let-init, tables.aliases)
+
+      case is-present(let-foreign)
+        walk hidden-in-maybe(let-type, tables.hidden, tables.form-types)
+          take held
+
+          case not(may-make(held, from, tables.decks))
+            refuse state
+              held
+              from
+              let-span
+              'declare foreign binding "{written-name(let-name)}" that holds one'
+
+        walk
+          hidden-in-maybe(expression-type(let-init), tables.hidden, tables.form-types)
+          take held
+
+          case not(may-make(held, from, tables.decks))
+            refuse state
+              held
+              from
+              let-span
+              'declare foreign binding "{written-name(let-name)}" that holds one'
+
+      check-unknown-into(state, tables, from, let-init, let-type)
+      walk-unknown-expr(state, tables, from, let-init)
+
+    case assign
+      take target
+      take op
+      take value
+
+      sift target
+        case variable
+          take name, name target-name
+          record-alias-binding(target-name, value, tables.aliases)
+        miss firm nothing, 0
+
+      check-unknown-into(state, tables, from, value, expression-type(target))
+      walk-unknown-expr(state, tables, from, target)
+      walk-unknown-expr(state, tables, from, value)
+
+    case expression
+      take expr
+      walk-unknown-expr(state, tables, from, expr)
+
+    case return
+      take value
+
+      sift value
+        case some
+          take sent
+          check-unknown-into(state, tables, from, sent, current-result)
+          walk-unknown-expr(state, tables, from, sent)
+        case none
+          firm nothing, 0
+
+    case throw
+      take value, name thrown
+      walk-unknown-expr(state, tables, from, thrown)
+    case hold
+      take expr
+      walk-unknown-expr(state, tables, from, expr)
+
+    case if
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+        walk-unknown-expr(state, tables, from, branch.cond)
+        walk-unknown-block(state, tables, from, branch.body, current-result)
+
+      sift otherwise
+        case some
+          take rest
+          walk-unknown-block(state, tables, from, rest, current-result)
+        case none
+          firm nothing, 0
+
+    case match
+      take subject
+      take cases, name match-cases
+      take otherwise
+      take span, name match-span
+      walk-unknown-expr(state, tables, from, subject)
+
+      flex word, unknown-word(subject)
+
+      case is-present(word)
+        walk match-cases
+          take arm
+
+          walk hidden-in-maybe(arm.type, tables.hidden, tables.form-types)
+            take held
+
+            case not(may-make(held, from, tables.decks))
+              refuse state
+                held
+                from
+                match-span
+                'narrow an `{word}` value into a {held.name}'
+
+      walk match-cases
+        take arm
+        walk-unknown-block(state, tables, from, arm.body, current-result)
+
+      sift otherwise
+        case some
+          take rest
+          walk-unknown-block(state, tables, from, rest, current-result)
+        case none
+          firm nothing, 0
+
+    case while
+      take cond
+      take body, name loop-body
+      walk-unknown-expr(state, tables, from, cond)
+      walk-unknown-block(state, tables, from, loop-body, current-result)
+
+    case for-each
+      take item
+      take index
+      take iterable
+      take body, name loop-body
+      walk-unknown-expr(state, tables, from, iterable)
+      walk-unknown-block(state, tables, from, loop-body, current-result)
+
+    case guard
+      take body, name guard-body
+      take catches, name guard-catches
+      take finally, name guard-finally
+      walk-unknown-block(state, tables, from, guard-body, current-result)
+
+      walk guard-catches
+        take clause
+        walk-unknown-block
+          bind state, state
+          bind tables, tables
+          bind from, from
+          bind body, clause.body
+          bind current-result, current-result
+
+      sift guard-finally
+        case some
+          take finally-body
+          walk-unknown-block
+            bind state, state
+            bind tables, tables
+            bind from, from
+            bind body, finally-body
+            bind current-result, current-result
+        case none
+          firm nothing, 0
+
+    case record-type
+      take name, name record-name
+      take params, name record-params
+      take indices, name record-indices
+      take fields, name record-fields
+      take variants, name record-variants
+      take alias, name record-alias
+      take tag, name record-tag
+      take text, name record-text
+      take extend, name record-extend
+      take pins, name record-pins
+
+      walk record-fields
+        take field
+
+        sift field.fallback
+          case some
+            take fallback-expression
+            check-unknown-into-type state, tables, from, fallback-expression, field.type
+            walk-unknown-expr(state, tables, from, fallback-expression)
+          case none
+            firm nothing, 0
+
+      sift record-extend
+        case some
+          take extended
+
+          walk extended.links
+            take extended-field
+
+            sift extended-field.fallback
+              case some
+                take fallback-expression
+                check-unknown-into-type state
+                  tables
+                  from
+                  fallback-expression
+                  extended-field.type
+                walk-unknown-expr(state, tables, from, fallback-expression)
+
+              case none
+                firm nothing, 0
+
+          walk extended.pins
+            take pin
+            firm pin-key, '{record-name}/{pin.name}'
+            case tables.field-types.has(pin-key)
+              check-unknown-into-type state
+                tables
+                from
+                pin.value
+                tables.field-types.get(pin-key)
+
+            walk-unknown-expr(state, tables, from, pin.value)
+
+        case none
+          firm nothing, 0
+
+      walk record-pins
+        take pin
+        firm pin-key, '{record-name}/{pin.name}'
+        case tables.field-types.has(pin-key)
+          check-unknown-into-type state
+            tables
+            from
+            pin.value
+            tables.field-types.get(pin-key)
+
+        walk-unknown-expr(state, tables, from, pin.value)
+
+    case mask
+      take name, name mask-name
+      take methods, name mask-methods
+      take tasks, name mask-tasks
+      take stub-export, name mask-stub-export
+      take span, name mask-span
+      take place-row, name mask-place-row
+      take heads, name mask-heads
+      take parents, name mask-parents
+      take fields, name mask-fields
+
+      walk mask-fields
+        take field
+
+        sift field.fallback
+          case some
+            take fallback-expression
+            check-unknown-into-type state, tables, from, fallback-expression, field.type
+            walk-unknown-expr(state, tables, from, fallback-expression)
+          case none
+            firm nothing, 0
+
+    miss firm nothing, 0
+
+task check-hidden-makes
+  take program, like list, like statement
+  take file, like text
+  take decks, like list, like hide-home
+  like list, like diagnostic
+
+  flex hidden, make hash
+  flex any-hidden, false
+
+  # every form by name, its case count, the forms that own each
+  # case name, and each form's member/field/slot types
+  flex forms, make hash
+  flex cases, make hash
+  flex owned, make hash
+  flex form-types, make hash
+  flex field-types, make hash
+  flex slot-types, make hash
+  flex task-params, make hash
+  flex task-returns, make hash
+  flex filled-claims, make hash
+  flex fill-aliases, make hash
+
+  fill-aliases.set('fill', true)
+  fill-aliases.set('fill-form', true)
+
+  flex melt-aliases, make hash
+
+  melt-aliases.set('melt', true)
+  melt-aliases.set('melt-form', true)
+
+  flex native-aliases, make hash
+
+  walk program
+    take one
+
+    sift one
+      case record-type
+        firm made
+          make hide-form
+            bind name, name
+            bind hide, hide
+            bind span, span
+
+        case hide
+          save hidden.{name}, made
+          save any-hidden, true
+
+        save forms.{name}, made
+        save cases.{name}, variants.length
+        flex members, make list
+        flex form-slots, make list
+
+        walk fields
+          take field
+          members.push(field.type)
+
+          firm fk, '{name}/{field.name}'
+          save field-types.{fk}, field.type
+
+          case field.positional
+            form-slots.push(field.type)
+
+        case is-above(form-slots.length, 0)
+          save slot-types.{name}, form-slots
+
+        sift alias
+          case some
+            take aliased
+            members.push(aliased)
+          case none
+            firm nothing, 0
+
+        walk variants
+          take variant
+          flex owners, make list
+          case owned.has(variant.name)
+            save owners, owned.get(variant.name)
+
+          owners.push(made)
+
+          save owned.{variant.name}, owners
+          flex variant-slots, make list
+          flex prefix, '{name}::{variant.name}'
+
+          walk variant.fields
+            take vf
+            members.push(vf.type)
+
+            firm vfk, '{prefix}/{vf.name}'
+            save field-types.{vfk}, vf.type
+
+            case vf.positional
+              variant-slots.push(vf.type)
+
+          case is-above(variant-slots.length, 0)
+            save slot-types.{prefix}, variant-slots
+
+        save form-types.{name}, members
+
+      case function
+        flex p-list, make list
+
+        walk params
+          take param
+          firm hp, make hide-param, bind type, param.type
+
+          p-list.push(hp)
+
+        save task-params.{name}, p-list
+
+        sift result
+          case some
+            take return-type
+
+            sift return-type
+              case unknown
+                save task-returns.{name}, 'unknown'
+                save task-returns.{written-name(name)}, 'unknown'
+              case dynamic
+                save task-returns.{name}, 'dynamic'
+                save task-returns.{written-name(name)}, 'dynamic'
+              miss firm nothing, 0
+
+          case none
+            firm nothing, 0
+
+        case
+          and
+            not(claim)
+            not(axiom)
+            or(is-above(body.length, 0), and(stub, grounded))
+
+          save filled-claims.{name}, true
+
+      case
+        bind
+        flex p-list, make list
+
+        walk params
+          take param
+          firm hp, make hide-param, bind type, param.type
+
+          p-list.push(hp)
+
+        save task-params.{name}, p-list
+
+        sift result
+          case some
+            take return-type
+
+            sift return-type
+              case unknown
+                save task-returns.{name}, 'unknown'
+                save task-returns.{written-name(name)}, 'unknown'
+              case dynamic
+                save task-returns.{name}, 'dynamic'
+                save task-returns.{written-name(name)}, 'dynamic'
+              miss firm nothing, 0
+
+          case none
+            firm nothing, 0
+
+      case native
+        take alias, name native-alias
+        take module, name native-module
+        take kind, name native-kind
+        take async, name native-async
+        take async-tasks, name native-async-tasks
+        take span, name native-span
+        take file, name native-file
+        save native-aliases.{native-alias}, true
+        save native-aliases.{written-name(native-alias)}, true
+
+      miss turn next
+
+  firm state
+    make hide-refusals
+      bind diagnostics, make list
+      bind told, make hash
+
+  case not(any-hidden)
+    back state.diagnostics
+
+  firm aliases
+    make hide-aliases
+      bind fill, fill-aliases
+      bind melt, melt-aliases
+      bind native, native-aliases
+  firm tables
+    make hide-tables
+      bind hidden, hidden
+      bind forms, forms
+      bind cases, cases
+      bind owned, owned
+      bind form-types, form-types
+      bind field-types, field-types
+      bind slot-types, slot-types
+      bind task-params, task-params
+      bind task-returns, task-returns
+      bind decks, decks
+      bind aliases, aliases
+  firm skip, skipped-keys()
+
+  walk program
+    take top
+    flex from, file
+    firm top-span, statement-span(top)
+
+    sift top-span.file
+      case some
+        take written
+        save from, written
+      case none
+        firm nothing, 0
+
+    # 3. a declaration that hands one out from nothing (bodyless task, unfilled rule
+    # claim, axiom, host bind, foreign let, native shadow, or
+    # mask method/field)
+    sift top
+      case function
+        case
+          and
+            not(stub)
+            is-equal(body.length, 0)
+            not(claim)
+            not(axiom)
+
+          walk hidden-in-maybe(result, hidden, form-types)
+            take held
+
+            case not(may-make(held, from, decks))
+              refuse state
+                held
+                from
+                span
+                'declare "{written-name(name)}", a task with no body that answers one'
+
+        case and(claim, not(filled-claims.has(name)))
+          walk hidden-in-maybe(result, hidden, form-types)
+            take held
+
+            case not(may-make(held, from, decks))
+              refuse state
+                held
+                from
+                span
+                'declare an unfilled rule "{written-name(name)}" that answers one'
+
+        case axiom
+          walk hidden-in-maybe(result, hidden, form-types)
+            take held
+
+            case not(may-make(held, from, decks))
+              refuse state
+                held
+                from
+                span
+                'declare an axiom "{written-name(name)}" that answers one'
+
+      case
+        bind
+        walk hidden-in-maybe(result, hidden, form-types)
+          take held
+
+          case not(may-make(held, from, decks))
+            refuse state
+              held
+              from
+              span
+              'bind "{name}", a host binding that answers one'
+
+      case native
+        take alias, name native-alias
+        take module, name native-module
+        take kind, name native-kind
+        take async, name native-async
+        take async-tasks, name native-async-tasks
+        take span, name native-span
+        take file, name native-file
+
+        case hidden.has(native-alias)
+          firm shadowed-hidden, hidden.get(native-alias)
+
+          case not(may-make(shadowed-hidden, from, decks))
+            refuse state
+              shadowed-hidden
+              from
+              native-span
+              'bind native module "{native-module}" under hidden form name "{native-alias}"'
+
+      case mask
+        walk tasks
+          take mask-task
+
+          walk hidden-in-maybe(mask-task.signature.result, hidden, form-types)
+            take held
+
+            case not(may-make(held, from, decks))
+              refuse state
+                held
+                from
+                span
+                'declare mask task "{written-name(mask-task.name)}" on "{written-name(name)}" that answers one'
+
+        walk fields
+          take mask-field
+
+          walk hidden-in-type(mask-field.type, hidden, form-types)
+            take held
+
+            case not(may-make(held, from, decks))
+              refuse state
+                held
+                from
+                span
+                'declare mask field "{mask-field.name}" on "{written-name(name)}" that holds one'
+
+      miss firm nothing, 0
+
+    # 4. an `unknown`, `dynamic`, or native expression flowing into a position typed
+    # by a hidden form (or wrapper holding one), plus local
+    # fill/native alias tracking
+    walk-unknown-stmt(state, tables, from, top, make none)
+
+    flex tops, make list
+    tops.push(top)
+
+    firm reached, reach-statements(tops, skip)
+
+    walk reached.expressions
+      take node
+
+      sift node
+        # 1. `make permit`, or a case of it
+        case record
+          take name
+          take span
+          take owner
+
+          walk built-by(name, owner, forms, cases, owned)
+            take held
+
+            case and(held.hide, not(may-make(held, from, decks)))
+              flex what, 'make a {held.name}'
+
+              case is-unequal(name, held.name)
+                save what, 'make a {held.name} (its case "{name}")'
+
+              refuse(state, held, from, span, what)
+
+        # 2. `call fill ... / like permit` (including disambiguated, aliased,
+        # indirect, member, or any non-melt call with `into`),
+        # or a native call producing a hidden form
+        case call
+          take callee
+          take span
+          take type
+          take into
+          firm call-span, span
+          firm call-type, type
+          firm call-into, into
+          firm is-fill-call
+            or
+              is-fill-expression(callee, aliases.fill)
+              and has-maybe-type(call-into), not(is-melt-expression(callee, aliases.melt))
+
+          case is-fill-call
+            walk hidden-in-maybe(call-type, hidden, form-types)
+              take held
+
+              case not(may-make(held, from, decks))
+                refuse state, held, from, call-span, 'fill a {held.name} from data'
+
+            walk hidden-in-maybe(call-into, hidden, form-types)
+              take held
+
+              case not(may-make(held, from, decks))
+                refuse state, held, from, call-span, 'fill a {held.name} from data'
+
+          case is-native-expression(callee, aliases.native)
+            walk hidden-in-maybe(call-type, hidden, form-types)
+              take held
+
+              case not(may-make(held, from, decks))
+                refuse state
+                  held
+                  from
+                  call-span
+                  'obtain a {held.name} from a native binding'
+
+        case member
+          case is-native-expression(node, aliases.native)
+            walk hidden-in-maybe(type, hidden, form-types)
+              take held
+
+              case not(may-make(held, from, decks))
+                refuse state
+                  held
+                  from
+                  span
+                  'obtain a {held.name} from a native binding'
+
+        case variable
+          case is-fill-expression(node, aliases.fill)
+            walk hidden-in-maybe(type, hidden, form-types)
+              take held
+
+              case not(may-make(held, from, decks))
+                refuse state
+                  held
+                  from
+                  span
+                  'use fill to produce a {held.name} from data'
+
+        miss firm nothing, 0
+
+  back state.diagnostics

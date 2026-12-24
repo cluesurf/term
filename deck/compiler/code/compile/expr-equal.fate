@@ -1,0 +1,458 @@
+# Structural equality and stability for expressions and
+# statements, shared across the compiler: the lint rules that
+# ask whether two subexpressions are "the same"
+# (no-self-comparison, no-duplicate-branch-condition,
+# no-self-assignment, no-identical-branches) and the IR
+# simplifier's boolean idempotence and absorption.
+#
+# `expressions-equal` is purely structural: same shape, same
+# literals, same names, ignoring spans, types and bindings.
+# `is-stable` is true when an expression reads no call or await,
+# so evaluating it twice gives the same value. A caller that
+# rewrites a "duplicate" pattern fires only on stable (or, in
+# the simplifier, pure) expressions, so an intentional pair of
+# effectful calls is never collapsed.
+#
+# Ported from compile/expr-equal.ts (self-hosting, 2026-10-05),
+# with one fix made in both: a member read compared its NAME
+# alone, and a computed member's name is empty, so `grid/{i}`
+# and `grid/{j}` were the same place and
+# `save grid/{i}, grid/{j}` was reported as assigning a value to
+# itself. The index is compared now, and a computed index must
+# be stable for the read to be (test/lint/expr-equal-index.ts).
+load @fate/base/list
+  find list
+  find get
+
+load ./node
+  find expression
+  find statement
+  find statement-branch
+
+load ./type-text
+  find integer-text
+
+load @fate/base/maybe
+  find maybe
+
+task expressions-equal
+  take a, like expression
+  take b, like expression
+  like boolean
+
+  sift a
+    case integer
+      sift b
+        # by the exact text, so two literals past 2^53 that
+        # round to one number still differ
+        case integer
+          back is-equal(integer-text(a), integer-text(b))
+        miss back false
+
+    case float
+      sift b
+        case float
+          take value, name other-value
+          back is-equal(value, other-value)
+        miss back false
+
+    case boolean
+      sift b
+        case boolean
+          take value, name other-value
+          back is-equal(value, other-value)
+        miss back false
+
+    case string
+      sift b
+        case string
+          take value, name other-value
+          back is-equal(value, other-value)
+        miss back false
+
+    case null
+      sift b
+        case null
+          back true
+        miss back false
+    case unit
+      sift b
+        case unit
+          back true
+        miss back false
+
+    case variable
+      sift b
+        case variable
+          take name, name other-name
+          back is-equal(name, other-name)
+        miss back false
+
+    case member
+      sift b
+        case member
+          take target, name other-target
+          take name, name other-name
+          take index, name other-index
+
+          case is-unequal(name, other-name)
+            back false
+          case is-equal(indexes-equal(index, other-index), false)
+            back false
+
+          back expressions-equal(target, other-target)
+
+        miss back false
+
+    case binary
+      sift b
+        case binary
+          take op, name other-op
+          take left, name other-left
+          take right, name other-right
+          back
+            and
+              is-equal(op, other-op)
+              expressions-equal(left, other-left)
+              expressions-equal(right, other-right)
+
+        miss back false
+
+    case unary
+      sift b
+        case unary
+          take op, name other-op
+          take operand, name other-operand
+          back and(is-equal(op, other-op), expressions-equal(operand, other-operand))
+        miss back false
+
+    case call
+      sift b
+        case call
+          take callee, name other-callee
+          take args, name other-args
+          take spreads, name other-spreads
+          back
+            and
+              expressions-equal(callee, other-callee)
+              expression-lists-equal(args, other-args)
+              flags-equal(spreads, other-spreads)
+
+        miss back false
+
+    case array
+      sift b
+        case array
+          take items, name other-items
+          take spreads, name other-spreads
+          back
+            and
+              expression-lists-equal(items, other-items)
+              flags-equal(spreads, other-spreads)
+
+        miss back false
+
+    # records, maps, closures, conditionals and the rest are not
+    # equal: too rarely duplicated to be worth the surface, and
+    # answering false keeps every caller from collapsing too
+    # much
+    miss back false
+
+# two computed indexes of member reads: both absent, or both
+# present and equal
+task indexes-equal, mark private
+  take a, like maybe, like expression
+  take b, like maybe, like expression
+  like boolean
+
+  sift a
+    case some
+      take one
+
+      sift b
+        case some
+          take other
+          back expressions-equal(one, other)
+        case none
+          back false
+
+    case none
+      sift b
+        case some
+          back false
+        case none
+          back true
+
+task expression-lists-equal, mark private
+  take a, like list, like expression
+  take b, like list, like expression
+  like boolean
+
+  case is-unequal(a.length, b.length)
+    back false
+
+  walk a
+    take item
+    take at
+
+    case is-equal(expressions-equal(item, get(b, at)), false)
+      back false
+
+  back true
+
+task flags-equal, mark private
+  take first, like list, like boolean
+  take second, like list, like boolean
+  like boolean
+
+  flex limit, first.length
+
+  case is-above(second.length, limit)
+    save limit, second.length
+
+  flex index, 0
+
+  walk case, is-below(index, limit)
+    flex left, false
+
+    case is-below(index, first.length)
+      save left, get(first, index)
+
+    flex right, false
+
+    case is-below(index, second.length)
+      save right, get(second, index)
+
+    case is-unequal(left, right)
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+# structural equality for two statement lists (a block), which
+# no-identical-branches uses to tell when a fork's two branches
+# run the same code
+task statement-lists-equal
+  take a, like list, like statement
+  take b, like list, like statement
+  like boolean
+
+  case is-unequal(a.length, b.length)
+    back false
+
+  walk a
+    take item
+    take at
+
+    case is-equal(statements-equal(item, get(b, at)), false)
+      back false
+
+  back true
+
+# two `otherwise` blocks: both left out, or both written and
+# equal. One left out and one written empty differ
+task optional-lists-equal, mark private
+  take a, like maybe, like list, like statement
+  take b, like maybe, like list, like statement
+  like boolean
+
+  sift a
+    case some
+      take one
+
+      sift b
+        case some
+          take other
+          back statement-lists-equal(one, other)
+        case none
+          back false
+
+    case none
+      sift b
+        case some
+          back false
+        case none
+          back true
+
+# two maybe values of a `return`: both absent, or both present
+# and equal
+task returns-equal, mark private
+  take a, like maybe, like expression
+  take b, like maybe, like expression
+  like boolean
+
+  back indexes-equal(a, b)
+
+task branches-equal, mark private
+  take a, like list, like statement-branch
+  take b, like list, like statement-branch
+  like boolean
+
+  case is-unequal(a.length, b.length)
+    back false
+
+  walk a
+    take branch
+    take at
+    firm other, get(b, at)
+
+    case is-equal(expressions-equal(branch.cond, other.cond), false)
+      back false
+    case is-equal(statement-lists-equal(branch.body, other.body), false)
+      back false
+
+  back true
+
+# structural equality for two statements: the common branch-body
+# forms, recursing into nested blocks. Any other form is not
+# equal, so a caller only fires on a fully recognized exact
+# match
+task statements-equal
+  take a, like statement
+  take b, like statement
+  like boolean
+
+  sift a
+    case expression
+      sift b
+        case expression
+          take expr, name other-expr
+          back expressions-equal(expr, other-expr)
+        miss back false
+
+    case return
+      sift b
+        case return
+          take value, name other-value
+          back returns-equal(value, other-value)
+        miss back false
+
+    case throw
+      sift b
+        case throw
+          take value, name other-value
+          back expressions-equal(value, other-value)
+        miss back false
+
+    case assign
+      sift b
+        case assign
+          take target, name other-target
+          take op, name other-op
+          take value, name other-value
+          back
+            and
+              is-equal(op, other-op)
+              expressions-equal(target, other-target)
+              expressions-equal(value, other-value)
+
+        miss back false
+
+    case let
+      sift b
+        case let
+          take name, name other-name
+          take init, name other-init
+          take mutable, name other-mutable
+          back
+            and
+              is-equal(name, other-name)
+              is-equal(mutable, other-mutable)
+              expressions-equal(init, other-init)
+
+        miss back false
+
+    case break
+      sift b
+        case break
+          back true
+        miss back false
+    case continue
+      sift b
+        case continue
+          back true
+        miss back false
+    case exit
+      sift b
+        case exit
+          back true
+        miss back false
+
+    case while
+      sift b
+        case while
+          take cond, name other-cond
+          take body, name other-body
+          back
+            and
+              expressions-equal(cond, other-cond)
+              statement-lists-equal(body, other-body)
+
+        miss back false
+
+    case if
+      sift b
+        case if
+          take branches, name other-branches
+          take otherwise, name other-otherwise
+          back
+            and
+              branches-equal(branches, other-branches)
+              optional-lists-equal(otherwise, other-otherwise)
+
+        miss back false
+
+    # for-each, match, hold, debug, function and the rest: not
+    # equal
+    miss back false
+
+# true when the expression reads no call or await, so evaluating
+# it twice is observationally identical. Any form not cleared
+# here, or whose parts are not all stable, is unstable
+task is-stable
+  take node, like expression
+  like boolean
+
+  sift node
+    case integer
+      back true
+    case float
+      back true
+    case boolean
+      back true
+    case string
+      back true
+    case null
+      back true
+    case unit
+      back true
+    case variable
+      back true
+    case hole
+      back true
+    case binary
+      back and(is-stable(left), is-stable(right))
+    case unary
+      back is-stable(operand)
+
+    case member
+      sift index
+        case some
+          take computed
+          back and(is-stable(computed), is-stable(target))
+        case none
+          back is-stable(target)
+
+    case array
+      walk items
+        take item
+
+        case is-equal(is-stable(item), false)
+          back false
+
+      back true
+
+    # call, await, closure, record, map, conditional: not
+    # provably free of effects
+    miss back false

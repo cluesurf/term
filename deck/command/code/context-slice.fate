@@ -1,0 +1,939 @@
+# `term show name <name>`: one name of the project with what a
+# reader needs around it, sized to a token budget. An agent asks
+# this instead of searching and reading whole files: the
+# definition and its doc comment, the forms its signature names,
+# every place in the project that uses it, and the heads of what
+# it calls, in that order, each part taken while the budget
+# lasts and what did not fit counted.
+#
+# Ported from deck/command/code/context.ts (self-hosting,
+# 2026-10-06), which stays as the face: it reads, parses and
+# mills the files, follows the loads, and sorts the uses by the
+# host's collation (`localeCompare`, which Term has no word
+# for). What a definition shows, which expressions use a name,
+# what a task calls, the budget and the text are here. A size is
+# counted as JavaScript counts a text's `length`, in UTF-16
+# units, since that is what the budget was measured in.
+load @fate/base/list
+  find list
+  find get
+  find join
+  find contains
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/float
+  find to-decimal
+
+load @fate/base/text
+  find split
+  find rune-code-at
+  find starts-with
+  find substring
+
+load @fate/compiler/compile/node
+  find expression
+  find statement
+  find type
+  find expression-span
+  find statement-span
+
+load @fate/compiler/compile/surface
+  find is-binary-builtin
+  find is-unary-builtin
+
+load ./draft-mark
+  find is-space
+
+load ./reach-graph
+  find statements-in
+
+# what one token is taken to be, in characters: the usual
+# measure for English and code
+task characters-per-token
+  like number
+
+  back 4
+
+form definition
+  link name, like text
+  link kind, like text
+  # where it is: a path under the project, or the import path of
+  # the module that holds it
+  link place, like text
+  link line, like number
+  # the empty text when it has none
+  link doc, like text
+  link head, like text
+  link text, like text
+
+form use
+  link in, like text
+  link place, like text
+  link line, like number
+
+# a definition as the answer carries it
+form shown
+  link name, like text
+  link kind, like text
+  link place, like text
+  link line, like number
+  link doc, like text
+    need false
+  link text, like text
+
+# a definition with what of it is shown: `whole`, `head`, or
+# `place` alone
+form shown-definition
+  link name, like text
+  link kind, like text
+  link place, like text
+  link line, like number
+  link doc, like text
+    need false
+  link text, like text
+  link shown, like text
+
+form omitted
+  link forms, like number
+  link uses, like number
+  link calls, like number
+  link bodies, like number
+
+form context-slice
+  link name, like text
+  link budget, like float
+  # the tokens the answer takes, by the same measure as the
+  # budget
+  link used, like number
+  link definitions, like list, like shown-definition
+  # the forms its signature names, whole
+  link forms, like list, like shown
+  link uses, like list, like use
+  # the tasks it calls, each by its head
+  link calls, like list, like shown
+  # the tasks it calls that nothing the file reaches defines
+  link unresolved, like list, like text
+  link omitted, like omitted
+
+# ---- texts ----
+# a text's `length` as JavaScript counts it: a code point past
+# U+FFFF is two units
+task units-of
+  take value, like text
+  like number
+
+  flex count, 0
+
+  walk split(value, '')
+    take point
+    save count, add(count, 1)
+    case is-above(rune-code-at(point, 0), 65535)
+      save count, add(count, 1)
+
+  back count
+
+task is-blank, mark private
+  take value, like text
+  like boolean
+
+  walk split(value, '')
+    take point
+
+    case not(is-space(rune-code-at(point, 0)))
+      back false
+
+  back true
+
+# JavaScript's `trim`: every `\s` code point off both ends
+task trimmed, mark private
+  take value, like text
+  like text
+
+  firm points, split(value, '')
+  flex start, 0
+
+  walk case
+    and(is-below(start, points.length), is-space(rune-code-at(get(points, start), 0)))
+
+    save start, add(start, 1)
+
+  flex end, points.length
+
+  walk case
+    and is-above(end, start), is-space(rune-code-at(get(points, subtract(end, 1)), 0))
+
+    save end, subtract(end, 1)
+
+  flex kept, make list
+  flex at, start
+
+  walk case, is-below(at, end)
+    kept.push(get(points, at))
+
+    save at, add(at, 1)
+
+  back join(kept, '')
+
+task is-digits, mark private
+  take points, like list, like text
+  like boolean
+
+  case is-equal(points.length, 0)
+    back false
+
+  walk points
+    take point
+    firm code, rune-code-at(point, 0)
+    case not(and(is-minimum(code, 48), is-maximum(code, 57)))
+      back false
+
+  back true
+
+task points-between, mark private
+  take points, like list, like text
+  take from, like number
+  take to, like number
+  like list, like text
+
+  flex out, make list
+  flex at, from
+
+  walk case, is-below(at, to)
+    out.push(get(points, at))
+
+    save at, add(at, 1)
+
+  back out
+
+# where the overload or module-scope suffix that ends at `end`
+# starts (`__12`, `__in1_2`, `__any1_2`), or -1
+task suffix-start, mark private
+  take points, like list, like text
+  take end, like number
+  like number
+
+  # the digits it ends in
+  flex at, end
+
+  walk case
+    and(is-above(at, 0), is-digits(points-between(points, subtract(at, 1), at)))
+
+    save at, subtract(at, 1)
+
+  case is-equal(at, end)
+    back -1
+
+  # `__native<digits>`
+  case
+    and
+      is-minimum(at, 8)
+      is-equal(join(points-between(points, subtract(at, 8), at), ''), '__native')
+
+    back subtract(at, 8)
+  case is-below(at, 1)
+    back -1
+  case is-unequal(get(points, subtract(at, 1)), '_')
+    back -1
+
+  # `__<digits>`
+  case and(is-minimum(at, 2), is-equal(get(points, subtract(at, 2)), '_'))
+    back subtract(at, 2)
+
+  # `__in<digits>_<digits>` or `__any<digits>_<digits>`
+  firm before, subtract(at, 1)
+  flex first, before
+
+  walk case
+    and
+      is-above(first, 0)
+      is-digits(points-between(points, subtract(first, 1), first))
+
+    save first, subtract(first, 1)
+
+  case is-equal(first, before)
+    back -1
+
+  firm word, join(points-between(points, 0, first), '')
+  firm points-word, split(word, '')
+  flex count, points-word.length
+
+  case
+    and
+      is-minimum(count, 4)
+      is-equal(join(points-between(points-word, subtract(count, 4), count), ''), '__in')
+
+    back subtract(first, 4)
+  case
+    and
+      is-minimum(count, 5)
+      is-equal(join(points-between(points-word, subtract(count, 5), count), ''), '__any')
+
+    back subtract(first, 5)
+
+  back -1
+
+# The name a reader wrote, from the one the checker uses. Module
+# scope splits a name two files define into `name__in<g>_<k>`,
+# and arity overloading into `name__<arity>` or
+# `name__any<g>_<arity>`: every such suffix at the end is taken
+# off, as flow/code/symbols.ts `writtenName` takes them
+task written-name
+  take name, like text
+  like text
+
+  firm points, split(name, '')
+
+  flex end, points.length
+  flex start, suffix-start(points, end)
+
+  walk case, is-minimum(start, 0)
+    save end, start
+    save start, suffix-start(points, end)
+
+  back join(points-between(points, 0, end), '')
+
+# lines without the blank ones they end with, joined
+task trim-end, mark private
+  take lines, like list, like text
+  like text
+
+  flex end, lines.length
+
+  walk case, and(is-above(end, 0), is-blank(get(lines, subtract(end, 1))))
+    save end, subtract(end, 1)
+
+  back join(points-between(lines, 0, end), '\n')
+
+# lines `from` up to, not including, `to`, as `slice` takes
+# them, either end past the last line read as the last
+task lines-between, mark private
+  take lines, like list, like text
+  take from, like number
+  take to, like number
+  like list, like text
+
+  flex end, to
+
+  case is-above(end, lines.length)
+    save end, lines.length
+
+  back points-between(lines, from, end)
+
+# a doc comment from the `#` lines above a definition: the `#`
+# and one white space taken off each, trimmed, the empty ones
+# dropped, joined by a space
+task doc-text
+  take comments, like list, like text
+  like text
+
+  flex kept, make list
+
+  walk comments
+    take comment
+    firm points, split(comment, '')
+    flex from, 0
+
+    case and(is-above(points.length, 0), is-equal(get(points, 0), '#'))
+      save from, 1
+
+      case and(is-above(points.length, 1), is-space(rune-code-at(get(points, 1), 0)))
+        save from, 2
+
+    firm rest, trimmed(join(points-between(points, from, points.length), ''))
+
+    case is-present(rest)
+      kept.push(rest)
+
+  back join(kept, ' ')
+
+# ---- reading a definition ----
+# a definition's kind as the source writes it, or the empty text
+# for a statement that defines none
+task kind-of
+  take one, like statement
+  like text
+
+  sift one
+    case function
+      back 'task'
+    case record-type
+      back 'form'
+    case mask
+      back 'mask'
+    case
+      bind
+      back 'bind'
+    case view
+      back 'view'
+    miss back ''
+
+task defined-name, mark private
+  take one, like statement
+  like text
+
+  sift one
+    case function
+      back written-name(name)
+    case record-type
+      back written-name(name)
+    case mask
+      back written-name(name)
+    case
+      bind
+      back written-name(name)
+    case view
+      back written-name(name)
+    miss back ''
+
+task span-of, mark private
+  take one, like statement
+  like list, like number
+
+  flex out, make list
+
+  sift one
+    case function
+      out.push(span.start.line)
+      out.push(span.end.line)
+    case record-type
+      out.push(span.start.line)
+      out.push(span.end.line)
+    case mask
+      out.push(span.start.line)
+      out.push(span.end.line)
+    case
+      bind
+      out.push(span.start.line)
+      out.push(span.end.line)
+    case view
+      out.push(span.start.line)
+      out.push(span.end.line)
+    miss firm nothing, 0
+
+  back out
+
+# the definition a statement makes of `name`, with its doc
+# comment, its head and its whole text: the head is its lines up
+# to its body's first statement, or the whole text when it has
+# no body below its first line
+task definition-of
+  take lines, like list, like text
+  take one, like statement
+  take wanted, like text
+  take place, like text
+  take doc-at
+    like task
+      take line, like number
+      like text
+  like maybe, like definition
+
+  firm kind, kind-of(one)
+
+  case or(is-absent(kind), is-unequal(defined-name(one), wanted))
+    back make none
+
+  firm lines-at, span-of(one)
+  flex start, get(lines-at, 0)
+  firm stop, get(lines-at, 1)
+  firm text, trim-end(lines-between(lines, start, add(stop, 1)))
+  flex head, text
+
+  sift one
+    case function
+      case is-above(body.length, 0)
+        flex first, -1
+
+        walk body
+          take each
+          flex at, statement-span(each).start.line
+          case or(is-below(first, 0), is-below(at, first))
+            save first, at
+
+        case is-above(first, start)
+          save head, trim-end(lines-between(lines, start, first))
+
+    miss firm nothing, 0
+
+  firm found
+    make definition
+      bind name, wanted
+      bind kind, kind
+      bind place, place
+      bind line, add(start, 1)
+      bind doc, doc-at(start)
+      bind head, head
+      bind text, text
+
+  back make some, found
+
+# ---- the uses, and what a definition reaches ----
+# every form name a type mentions, its arguments included, each
+# once in the order met
+task type-names
+  take given, like type
+  take out, like list, like text
+  like void
+
+  sift given
+    case named
+      case not(contains(out, name))
+        out.push(name)
+
+      walk args
+        take arg
+        type-names(arg, out)
+
+    case array
+      type-names(element, out)
+    case map
+      type-names(key, out)
+      type-names(value, out)
+    case function
+      walk params
+        take param
+        type-names(param, out)
+
+      type-names(result, out)
+    miss firm nothing, 0
+
+# the form names a task's signature mentions: its parameters'
+# types, then its result's
+task signature-names
+  take one, like statement
+  like list, like text
+
+  flex out, make list
+
+  sift one
+    case function
+      walk params
+        take param
+
+        sift param.type
+          case some
+            take given
+            type-names(given, out)
+          case none
+            firm nothing, 0
+
+      sift result
+        case some
+          take given
+          type-names(given, out)
+        case none
+          firm nothing, 0
+
+    miss firm nothing, 0
+
+  back out
+
+# whether an expression names `name`: a call of it, a read of it
+# as a value, a `make` of it
+task names
+  take node, like expression
+  take query, like text
+  like boolean
+
+  sift node
+    case call
+      sift callee
+        case variable
+          take name, name callee-name
+          back is-equal(written-name(callee-name), query)
+        miss back false
+
+    case variable
+      back is-equal(written-name(name), query)
+    case record
+      back is-equal(name, query)
+    miss back false
+
+task expressions-of, mark private
+  take one, like statement
+  like list, like expression
+
+  flex nodes, make list
+  flex block, make list
+
+  block.push(one)
+  statements-in(block, nodes)
+
+  back nodes
+
+# the lines (counted from 0) a statement uses `name` on, in
+# order: a task's own line when its signature names it and it is
+# not the name's own definition, then every expression that
+# names it
+task use-lines
+  take one, like statement
+  take query, like text
+  like list, like number
+
+  flex out, make list
+
+  sift one
+    case function
+      case and is-unequal(written-name(name), query), contains(signature-names(one), query)
+        out.push(span.start.line)
+    miss firm nothing, 0
+
+  walk expressions-of(one)
+    take node
+
+    case names(node, query)
+      out.push(expression-span(node).start.line)
+
+  back out
+
+# the tasks a statement calls by name, written as a reader wrote
+# them, each once in the order met, leaving out `name` itself
+# and the builtin operators
+task called-names
+  take one, like statement
+  take query, like text
+  like list, like text
+
+  flex out, make list
+
+  walk expressions-of(one)
+    take node
+
+    sift node
+      case call
+        sift callee
+          case variable
+            take name, name callee-name
+            firm called, written-name(callee-name)
+
+            case
+              and
+                is-unequal(called, query)
+                not(is-binary-builtin(called))
+                not(is-unary-builtin(called))
+                not(contains(out, called))
+
+              out.push(called)
+
+          miss firm nothing, 0
+
+      miss firm nothing, 0
+
+  back out
+
+# ---- the budget ----
+# the running count of what the answer takes, in characters,
+# against its limit
+form budget-use, mark shared
+  # a float, as the budget is: any budget a person asks for is
+  # taken as asked, however large
+  link limit, like float
+  link used, like number
+
+# take a part of `size` when it fits what is left
+task take-size, mark private
+  take budget, like budget-use
+  take size, like number
+  like boolean
+
+  case is-above(to-decimal(add(budget.used, size)), budget.limit)
+    back false
+
+  save budget.used, add(budget.used, size)
+  back true
+
+task shown-of, mark private
+  take one, like definition
+  take text, like text
+  like shown
+
+  case is-present(one.doc)
+    back
+      make shown
+        bind name, one.name
+        bind kind, one.kind
+        bind place, one.place
+        bind line, one.line
+        bind doc, one.doc
+        bind text, text
+
+  back
+    make shown
+      bind name, one.name
+      bind kind, one.kind
+      bind place, one.place
+      bind line, one.line
+      bind text, text
+
+task shown-as, mark private
+  take one, like definition
+  take text, like text
+  take how, like text
+  like shown-definition
+
+  case is-present(one.doc)
+    back
+      make shown-definition
+        bind name, one.name
+        bind kind, one.kind
+        bind place, one.place
+        bind line, one.line
+        bind doc, one.doc
+        bind text, text
+        bind shown, how
+
+  back
+    make shown-definition
+      bind name, one.name
+      bind kind, one.kind
+      bind place, one.place
+      bind line, one.line
+      bind text, text
+      bind shown, how
+
+# Take each part in order while it fits: every definition (whole
+# when it takes no more than half the budget, else its head,
+# else its place alone), then the forms, the uses and the heads
+# of the calls. A part that does not fit is counted, never cut
+# mid-way. A definition is always named, so a small budget never
+# reads as a name that does not exist
+task fit
+  take name, like text
+  take budget, like float
+  take definitions, like list, like definition
+  take forms, like list, like definition
+  take uses, like list, like use
+  take calls, like list, like definition
+  take unresolved, like list, like text
+  like context-slice
+
+  firm limit, multiply(budget, to-decimal(characters-per-token()))
+  firm counted
+    make budget-use
+      bind limit, limit
+      bind used, 0
+
+  flex bodies, 0
+  flex shown-definitions, make list
+
+  walk definitions
+    take one
+    firm around, add(add(units-of(one.doc), units-of(one.place)), 32)
+    firm whole, add(units-of(one.text), around)
+    firm fits-half, not(is-above(to-decimal(multiply(whole, 2)), limit))
+    flex taken, false
+
+    case fits-half
+      save taken, take-size(counted, whole)
+
+    fork
+      case taken
+        shown-definitions.push(shown-as(one, one.text, 'whole'))
+      miss
+        fork
+          case take-size(counted, add(units-of(one.head), around))
+            save bodies, add(bodies, 1)
+
+            shown-definitions.push(shown-as(one, one.head, 'head'))
+          miss
+            save bodies, add(bodies, 1)
+            save counted.used, add(counted.used, add(units-of(one.place), 32))
+            firm bare
+              make shown-definition
+                bind name, one.name
+                bind kind, one.kind
+                bind place, one.place
+                bind line, one.line
+                bind text, ''
+                bind shown, 'place'
+
+            shown-definitions.push(bare)
+
+  flex kept-forms, make list
+  flex left-forms, 0
+
+  walk forms
+    take form
+
+    fork
+      case take-size(counted, add(add(units-of(form.text), units-of(form.place)), 32))
+        kept-forms.push(shown-of(form, form.text))
+      miss
+        save left-forms, add(left-forms, 1)
+
+  flex kept-uses, make list
+  flex left-uses, 0
+
+  walk uses
+    take one
+
+    fork
+      case take-size(counted, add(add(units-of(one.in), units-of(one.place)), 12))
+        kept-uses.push(one)
+      miss
+        save left-uses, add(left-uses, 1)
+
+  flex kept-calls, make list
+  flex left-calls, 0
+
+  walk calls
+    take call
+
+    fork
+      case take-size(counted, add(add(units-of(call.head), units-of(call.place)), 32))
+        kept-calls.push(shown-of(call, call.head))
+      miss
+        save left-calls, add(left-calls, 1)
+
+  save counted.used, add(counted.used, units-of(join(unresolved, ', ')))
+  firm used, counted.used
+  firm over, modulo(used, 4)
+  flex tokens, divide(subtract(used, over), 4)
+
+  case is-above(over, 0)
+    save tokens, add(tokens, 1)
+
+  back
+    make context-slice
+      bind name, name
+      bind budget, budget
+      bind used, tokens
+      bind definitions, shown-definitions
+      bind forms, kept-forms
+      bind uses, kept-uses
+      bind calls, kept-calls
+      bind unresolved, unresolved
+      bind omitted
+        make omitted
+          bind forms, left-forms
+          bind uses, left-uses
+          bind calls, left-calls
+          bind bodies, bodies
+
+# ---- the human view ----
+task render-context
+  take slice, like context-slice
+  like text
+
+  flex out, make list
+
+  walk slice.definitions
+    take one
+    firm kind, one.kind
+    firm name, one.name
+    firm place, one.place
+    firm line, one.line
+
+    out.push('{kind} {name}, {place}:{line}')
+
+    case is-present(one.doc)
+      firm doc, one.doc
+
+      out.push('# {doc}')
+
+    case is-present(one.text)
+      out.push(one.text)
+
+    case is-unequal(one.shown, 'whole')
+      fork
+        case is-equal(one.shown, 'head')
+          out.push('  (its body did not fit the budget)')
+        miss
+          out.push('  (its text did not fit the budget)')
+
+    out.push('')
+
+  case is-above(slice.forms.length, 0)
+    flex count, slice.forms.length
+
+    out.push('forms its signature names: {count}')
+
+    walk slice.forms
+      take form
+      firm place, form.place
+      firm line, form.line
+
+      out.push('{place}:{line}')
+      out.push(form.text)
+      out.push('')
+
+  firm shown-uses, slice.uses.length
+  firm more-uses, slice.omitted.uses
+
+  fork
+    case is-above(more-uses, 0)
+      out.push('used by: {shown-uses} shown, {more-uses} more')
+    miss
+      out.push('used by: {shown-uses}')
+
+  walk slice.uses
+    take one
+    firm owner, one.in
+    firm place, one.place
+    firm line, one.line
+
+    out.push('  {owner}  {place}:{line}')
+
+  out.push('')
+
+  case is-above(slice.calls.length, 0)
+    flex count, slice.calls.length
+
+    out.push('calls: {count}')
+
+    walk slice.calls
+      take call
+      firm place, call.place
+      firm line, call.line
+
+      out.push('{place}:{line}')
+      out.push(call.text)
+      out.push('')
+
+  case is-above(slice.unresolved.length, 0)
+    firm names, join(slice.unresolved, ', ')
+
+    out.push('calls that nothing it loads defines: {names}')
+    out.push('')
+
+  flex left, make list
+  firm omitted, slice.omitted
+
+  case is-above(omitted.forms, 0)
+    firm n, omitted.forms
+
+    left.push('{n} forms')
+
+  case is-above(omitted.uses, 0)
+    firm n, omitted.uses
+
+    left.push('{n} uses')
+
+  case is-above(omitted.calls, 0)
+    firm n, omitted.calls
+
+    left.push('{n} calls')
+
+  case is-above(omitted.bodies, 0)
+    firm n, omitted.bodies
+
+    fork
+      case is-equal(n, 1)
+        left.push('{n} body')
+      miss
+        left.push('{n} bodies')
+
+  firm used, slice.used
+  firm budget, slice.budget
+
+  fork
+    case is-above(left.length, 0)
+      firm listed, join(left, ', ')
+
+      out.push('{used} of {budget} tokens, left out: {listed}')
+    miss
+      out.push('{used} of {budget} tokens')
+
+  firm body, join(out, '\n')
+  back '{body}\n'

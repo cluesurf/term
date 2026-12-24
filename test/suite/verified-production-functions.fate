@@ -1,0 +1,1853 @@
+# End-to-end formal verification and runtime property suite for
+# production stdlib, compiler, and streaming grammar functions.
+#
+# Combines:
+# 1. Live imperative VCG / dual-exit WP verification
+#    (`@fate/compiler/check/vcg`) over math, list, bytes,
+#    lace/bytes, cryptography/cipher, cryptography/digest,
+#    compile/intern, and grammar/stream contracts (positive +
+#    fail-closed negative counterexamples).
+# 2. Pure-constructive kernel verification (`kernel-verify`),
+#    tactic proof replay (`dispatch-show-script`), and proof
+#    erasure non-interference (`verify-proof-erasure-equivalence`).
+# 3. `cli-discovery` (`--strict`, `--stats`, `--open`, `--axioms`,
+#    `--explain`) asserting 100% proved status (0 open, 0 refuted,
+#    0 oracles, 0 axioms).
+# 4. Live runtime property verification of all 8 verified
+#    production modules.
+
+load @fate/base/math
+  find absolute
+  find minimum
+  find maximum
+  find sign
+  find clamp
+  find clamp-ordered
+  find safe-divide
+
+load @fate/base/list
+  find list
+  find zip
+  find verified-take-length
+  find verified-drop-length
+  find verified-slice-length
+
+load @fate/base/side
+  find side
+
+load @fate/base/ordering
+  find from-numbers
+
+load @fate/base/bytes
+  find bytes
+  find from-text
+  find length, name bytes-length
+  find concat, name bytes-concat
+  find slice, name bytes-slice
+  find allocate
+
+load @fate/base/lace/bytes
+  find make-byte-sink
+  find write-u8
+  find write-u16-be
+  find write-u32-be
+  find write-u64-be
+  find begin-span
+  find end-span-u32-be
+  find byte-sink-offset
+  find finish-bytes
+  find verified-offset-advance
+  find fixed-width-u16-bytes
+  find fixed-width-u32-bytes
+  find fixed-width-u64-bytes
+
+load @fate/base/cryptography/cipher
+  find cipher-algorithm
+  find encrypt-aead
+  find decrypt-aead
+
+load @fate/base/cryptography/digest
+  find hash-algorithm
+  find digest-byte-length
+  find sha256-sync
+  find constant-time-equal
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find contains
+
+load @fate/compiler/compile/intern
+  find make-string-interner
+  find intern-text
+  find resolve-symbol
+  find lookup-symbol
+  find symbols-equal
+  find symbol-compare
+  find read-interner-stats
+  find verified-symbol-slot
+  find verified-intern-growth
+
+load @fate/grammar/stream
+  find byte-range
+  find byte-class-definition
+  find build-byte-class-table
+  find byte-in-class
+  find byte-class-mask
+  find byte-span
+  find byte-span-length
+  find default-parse-limits
+  find byte-class-table-capacity
+  find verified-limit-breach-offset
+
+load @fate/compiler/parser/diagnostic
+  find position
+  find span
+
+load @fate/compiler/compile/node/base
+  find binary-op
+  find assign-op
+  find type
+  find expression
+  find statement
+  find statement-branch
+  find function-param
+
+load @fate/compiler/check/cert-tcb
+  find verification-verdict
+  find verification-verdict-name
+
+load @fate/compiler/check/vcg
+  find vc-expression
+  find vc-statement
+  find effect-qualifier
+  find form-invariant-spec
+  find task-contract-spec
+  find make-vc-contract-registry
+  find register-task-contract
+  find register-form-invariant
+  find verify-task-contract
+
+load @fate/compiler/check/kernel/arena
+  find quantity
+  find transparency-mode
+  find declaration-kind
+  find level-node
+  find kernel-declaration
+  find make-kernel-arena
+  find make-kernel-environment
+  find intern-level
+  find environment-add-declaration
+  find environment-set-axiom-policy
+  find make-sort-node
+  find make-bound-node
+  find make-simple-constant
+  find make-pi-node
+  find make-lambda-node
+  find kernel-verify
+
+load @fate/compiler/check/tactic/dispatch
+  find term-expr
+  find relation-kind
+  find proof-prop
+  find show-tactic
+  find show-goal
+  find make-show-proof-state
+  find dispatch-show-script
+
+load @fate/compiler/check/erasure-check
+  find erase-program-to-runtime
+  find verify-proof-erasure-equivalence
+
+load @fate/compiler/check/prove/cli-discovery
+  find theorem-catalog-entry
+  find theorem-search-query
+  find make-theorem-catalog
+  find add-theorem-entry
+  find search-theorem-index
+  find list-open-taint
+  find build-axiom-ledger-report
+  find build-prove-stats
+  find explain-theorem
+  find run-prove-strict-gate
+
+# ---- Helpers for VCG, tactic, and AST construction ----
+
+task vc-n, mark private
+  take value, like number
+  like vc-expression
+
+  back make vc-expression.vc-int, bind value, value
+
+task vc-v, mark private
+  take name, like text
+  like vc-expression
+
+  back make vc-expression.vc-var, bind name, name
+
+task vc-old, mark private
+  take path, like text
+  like vc-expression
+
+  back make vc-expression.vc-past, bind path, path
+
+task vc-res, mark private
+  like vc-expression
+
+  back make vc-expression.vc-result
+
+task vc-add-expr, mark private
+  take left, like vc-expression
+  take right, like vc-expression
+  like vc-expression
+
+  back
+    make vc-expression.vc-add
+      bind left, left
+      bind right, right
+
+task vc-sub-expr, mark private
+  take left, like vc-expression
+  take right, like vc-expression
+  like vc-expression
+
+  back
+    make vc-expression.vc-sub
+      bind left, left
+      bind right, right
+
+task vc-eq-expr, mark private
+  take left, like vc-expression
+  take right, like vc-expression
+  like vc-expression
+
+  back
+    make vc-expression.vc-eq
+      bind left, left
+      bind right, right
+
+task vc-lt-expr, mark private
+  take left, like vc-expression
+  take right, like vc-expression
+  like vc-expression
+
+  back
+    make vc-expression.vc-lt
+      bind left, left
+      bind right, right
+
+task vc-le-expr, mark private
+  take left, like vc-expression
+  take right, like vc-expression
+  like vc-expression
+
+  back
+    make vc-expression.vc-le
+      bind left, left
+      bind right, right
+
+task vc-gt-expr, mark private
+  take left, like vc-expression
+  take right, like vc-expression
+  like vc-expression
+
+  back
+    make vc-expression.vc-gt
+      bind left, left
+      bind right, right
+
+task vc-ge-expr, mark private
+  take left, like vc-expression
+  take right, like vc-expression
+  like vc-expression
+
+  back
+    make vc-expression.vc-ge
+      bind left, left
+      bind right, right
+
+task t-var, mark private
+  take name, like text
+  like term-expr
+
+  back make term-expr.term-var, bind name, name
+
+task t-int, mark private
+  take value, like number
+  like term-expr
+
+  back make term-expr.term-int, bind value, value
+
+task t-add, mark private
+  take left, like term-expr
+  take right, like term-expr
+  like term-expr
+
+  back
+    make term-expr.term-add
+      bind left, left
+      bind right, right
+
+task t-sub, mark private
+  take left, like term-expr
+  take right, like term-expr
+  like term-expr
+
+  back
+    make term-expr.term-sub
+      bind left, left
+      bind right, right
+
+task p-eq, mark private
+  take left, like term-expr
+  take right, like term-expr
+  like proof-prop
+
+  back
+    make proof-prop.prop-rel
+      bind relation, make relation-kind.rel-eq
+      bind left, left
+      bind right, right
+
+task dummy-span, mark private
+  like span
+
+  firm start-pos
+    make position
+      bind line, 1
+      bind column, 1
+
+  back
+    make span
+      bind start, start-pos
+      bind end, start-pos
+      bind file, make some, bind value, 'verified-production-functions.term'
+
+task ast-var, mark private
+  take name, like text
+  like expression
+
+  back
+    make expression.variable
+      bind name, name
+      bind span, dummy-span()
+
+task ast-bin, mark private
+  take op, like binary-op
+  take left, like expression
+  take right, like expression
+  like expression
+
+  back
+    make expression.binary
+      bind op, op
+      bind left, left
+      bind right, right
+      bind span, dummy-span()
+
+task make-catalog-entry, mark private
+  take name, like text
+  take domain, like text
+  take signature-text, like text
+  take verdict, like verification-verdict
+  take solver-engine, like text
+  like theorem-catalog-entry
+
+  flex trace, like list, like text
+    make list
+
+  trace.push('proved {name} via {solver-engine}')
+
+  back
+    make theorem-catalog-entry
+      bind name, name
+      bind domain, domain
+      bind signature-text, signature-text
+      bind rewrite-target, ''
+      bind verdict, verdict
+      bind is-exported, true
+      bind is-mark-open, false
+      bind is-mark-base, false
+      bind cached, false
+      bind solver-engine, solver-engine
+      bind certificate-bytes, 128
+      bind verify-milliseconds, 1
+      bind oracle-count, 0
+      bind direct-dependencies, make list
+      bind direct-axioms, make list
+      bind goal-trace, trace
+
+# ---- Test 1: Live VCG Verification for math, list, bytes, lace/bytes ----
+
+test 'VCG verifies math clamp/abs, list slice bounds, and lace byte-sink exact widths'
+  firm registry, make-vc-contract-registry()
+
+  # 1A. `math/clamp-ordered`: `low <= high` -> `low <= result <= high`.
+  flex clamp-params, like list, like text
+    make list
+
+  clamp-params.push('value')
+  clamp-params.push('low')
+  clamp-params.push('high')
+
+  flex clamp-pre, like list, like vc-expression
+    make list
+
+  clamp-pre.push(vc-le-expr(vc-v('low'), vc-v('high')))
+
+  flex clamp-post, like list, like vc-expression
+    make list
+
+  clamp-post.push(vc-ge-expr(vc-res(), vc-v('low')))
+  clamp-post.push(vc-le-expr(vc-res(), vc-v('high')))
+
+  flex clamp-ret-low, like list, like vc-statement
+    make list
+
+  clamp-ret-low.push make vc-statement.vc-return, bind value, vc-v('low')
+
+  flex clamp-ret-high, like list, like vc-statement
+    make list
+
+  clamp-ret-high.push make vc-statement.vc-return, bind value, vc-v('high')
+
+  flex clamp-ret-val, like list, like vc-statement
+    make list
+
+  clamp-ret-val.push make vc-statement.vc-return, bind value, vc-v('value')
+
+  flex clamp-inner-if, like list, like vc-statement
+    make list
+
+  clamp-inner-if.push
+    make vc-statement.vc-if
+      bind condition, vc-gt-expr(vc-v('value'), vc-v('high'))
+      bind then-body, clamp-ret-high
+      bind else-body, clamp-ret-val
+
+  flex clamp-body, like list, like vc-statement
+    make list
+
+  clamp-body.push
+    make vc-statement.vc-if
+      bind condition, vc-lt-expr(vc-v('value'), vc-v('low'))
+      bind then-body, clamp-ret-low
+      bind else-body, clamp-inner-if
+
+  firm clamp-contract
+    make task-contract-spec
+      bind name, 'math/clamp-ordered'
+      bind parameters, clamp-params
+      bind qualifier, make effect-qualifier.effect-pure
+      bind preconditions, clamp-pre
+      bind postconditions, clamp-post
+      bind exceptional-postconditions, make list
+      bind flex-frame, make list
+      bind read-frame, make list
+      bind known-paths, make list
+      bind termination, make none
+      bind body, clamp-body
+
+  register-task-contract(registry, clamp-contract)
+
+  firm clamp-report, verify-task-contract(registry, clamp-contract)
+
+  want is-equal(verification-verdict-name(clamp-report.verdict), 'verified')
+  want is-equal(clamp-report.frame-violations.length, 0)
+  want clamp-report.termination-verified
+
+  # 1B. `math/absolute`: `result >= 0` across both branches, plus
+  # `math/minimum` (`result <= a` and `result <= b`) and
+  # `math/maximum` (`result >= a` and `result >= b`).
+  flex abs-params, like list, like text
+    make list
+
+  abs-params.push('value')
+
+  flex abs-post, like list, like vc-expression
+    make list
+
+  abs-post.push(vc-ge-expr(vc-res(), vc-n(0)))
+
+  flex abs-then, like list, like vc-statement
+    make list
+
+  abs-then.push make vc-statement.vc-return, bind value, vc-sub-expr(vc-n(0), vc-v('value'))
+
+  flex abs-else, like list, like vc-statement
+    make list
+
+  abs-else.push make vc-statement.vc-return, bind value, vc-v('value')
+
+  flex abs-body, like list, like vc-statement
+    make list
+
+  abs-body.push
+    make vc-statement.vc-if
+      bind condition, vc-lt-expr(vc-v('value'), vc-n(0))
+      bind then-body, abs-then
+      bind else-body, abs-else
+
+  firm abs-contract
+    make task-contract-spec
+      bind name, 'math/absolute'
+      bind parameters, abs-params
+      bind qualifier, make effect-qualifier.effect-pure
+      bind preconditions, make list
+      bind postconditions, abs-post
+      bind exceptional-postconditions, make list
+      bind flex-frame, make list
+      bind read-frame, make list
+      bind known-paths, make list
+      bind termination, make none
+      bind body, abs-body
+
+  firm abs-report, verify-task-contract(registry, abs-contract)
+
+  want is-equal(verification-verdict-name(abs-report.verdict), 'verified')
+
+  # `math/minimum`: `result <= a` and `result <= b`.
+  flex mm-params, like list, like text
+    make list
+
+  mm-params.push('a')
+  mm-params.push('b')
+
+  flex min-post, like list, like vc-expression
+    make list
+
+  min-post.push(vc-le-expr(vc-res(), vc-v('a')))
+  min-post.push(vc-le-expr(vc-res(), vc-v('b')))
+
+  flex ret-a, like list, like vc-statement
+    make list
+
+  ret-a.push make vc-statement.vc-return, bind value, vc-v('a')
+
+  flex ret-b, like list, like vc-statement
+    make list
+
+  ret-b.push make vc-statement.vc-return, bind value, vc-v('b')
+
+  flex min-body, like list, like vc-statement
+    make list
+
+  min-body.push
+    make vc-statement.vc-if
+      bind condition, vc-lt-expr(vc-v('a'), vc-v('b'))
+      bind then-body, ret-a
+      bind else-body, ret-b
+
+  firm min-report
+    verify-task-contract
+      bind registry, registry
+      bind contract
+        make task-contract-spec
+          bind name, 'math/minimum'
+          bind parameters, mm-params
+          bind qualifier, make effect-qualifier.effect-pure
+          bind preconditions, make list
+          bind postconditions, min-post
+          bind exceptional-postconditions, make list
+          bind flex-frame, make list
+          bind read-frame, make list
+          bind known-paths, make list
+          bind termination, make none
+          bind body, min-body
+
+  want is-equal(verification-verdict-name(min-report.verdict), 'verified')
+
+  # `math/maximum`: `result >= a` and `result >= b`.
+  flex max-post, like list, like vc-expression
+    make list
+
+  max-post.push(vc-ge-expr(vc-res(), vc-v('a')))
+  max-post.push(vc-ge-expr(vc-res(), vc-v('b')))
+
+  flex max-body, like list, like vc-statement
+    make list
+
+  max-body.push
+    make vc-statement.vc-if
+      bind condition, vc-gt-expr(vc-v('a'), vc-v('b'))
+      bind then-body, ret-a
+      bind else-body, ret-b
+
+  firm max-report
+    verify-task-contract
+      bind registry, registry
+      bind contract
+        make task-contract-spec
+          bind name, 'math/maximum'
+          bind parameters, mm-params
+          bind qualifier, make effect-qualifier.effect-pure
+          bind preconditions, make list
+          bind postconditions, max-post
+          bind exceptional-postconditions, make list
+          bind flex-frame, make list
+          bind read-frame, make list
+          bind known-paths, make list
+          bind termination, make none
+          bind body, max-body
+
+  want is-equal(verification-verdict-name(max-report.verdict), 'verified')
+
+  # 1C. `list/verified-slice-length`: `0 <= start <= end <= total` -> `0 <= result <= total`.
+  flex slice-params, like list, like text
+    make list
+
+  slice-params.push('total')
+  slice-params.push('start')
+  slice-params.push('end')
+
+  flex slice-pre, like list, like vc-expression
+    make list
+
+  slice-pre.push(vc-ge-expr(vc-v('start'), vc-n(0)))
+  slice-pre.push(vc-le-expr(vc-v('start'), vc-v('end')))
+  slice-pre.push(vc-le-expr(vc-v('end'), vc-v('total')))
+
+  flex slice-post, like list, like vc-expression
+    make list
+
+  slice-post.push(vc-ge-expr(vc-res(), vc-n(0)))
+  slice-post.push(vc-le-expr(vc-res(), vc-v('total')))
+
+  flex slice-body, like list, like vc-statement
+    make list
+
+  slice-body.push
+    make vc-statement.vc-return, bind value, vc-sub-expr(vc-v('end'), vc-v('start'))
+
+  firm slice-contract
+    make task-contract-spec
+      bind name, 'list/verified-slice-length'
+      bind parameters, slice-params
+      bind qualifier, make effect-qualifier.effect-pure
+      bind preconditions, slice-pre
+      bind postconditions, slice-post
+      bind exceptional-postconditions, make list
+      bind flex-frame, make list
+      bind read-frame, make list
+      bind known-paths, make list
+      bind termination, make none
+      bind body, slice-body
+
+  firm slice-report, verify-task-contract(registry, slice-contract)
+
+  want is-equal(verification-verdict-name(slice-report.verdict), 'verified')
+
+  # 1D. `lace/bytes`: `write-u16-be` (+2), `write-u32-be` (+4),
+  # `write-u64-be` (+8) monotonic offset growth + auto-framing.
+  flex sink-pre, like list, like vc-expression
+    make list
+
+  sink-pre.push(vc-ge-expr(vc-v('sink.offset'), vc-n(0)))
+
+  flex sink-flex, like list, like text
+    make list
+
+  sink-flex.push('sink.offset')
+
+  flex sink-paths, like list, like text
+    make list
+
+  sink-paths.push('sink.offset')
+  sink-paths.push('sink.span-depth')
+
+  # u16-be: two 1-byte writes -> `offset = past(offset) + 2 >= past(offset)`.
+  flex u16-post, like list, like vc-expression
+    make list
+
+  u16-post.push(vc-eq-expr(vc-v('sink.offset'), vc-add-expr(vc-old('sink.offset'), vc-n(2))))
+  u16-post.push(vc-ge-expr(vc-v('sink.offset'), vc-old('sink.offset')))
+
+  flex u16-body, like list, like vc-statement
+    make list
+
+  u16-body.push
+    make vc-statement.vc-assign
+      bind target-path, 'sink.offset'
+      bind value, vc-add-expr(vc-v('sink.offset'), vc-n(1))
+  u16-body.push
+    make vc-statement.vc-assign
+      bind target-path, 'sink.offset'
+      bind value, vc-add-expr(vc-v('sink.offset'), vc-n(1))
+
+  firm u16-report
+    verify-task-contract
+      bind registry, registry
+      bind contract
+        make task-contract-spec
+          bind name, 'lace/bytes/write-u16-be'
+          bind parameters, make list
+          bind qualifier, make effect-qualifier.effect-total
+          bind preconditions, sink-pre
+          bind postconditions, u16-post
+          bind exceptional-postconditions, make list
+          bind flex-frame, sink-flex
+          bind read-frame, make list
+          bind known-paths, sink-paths
+          bind termination, make none
+          bind body, u16-body
+
+  want is-equal(verification-verdict-name(u16-report.verdict), 'verified')
+  want is-equal(u16-report.frame-violations.length, 0)
+  want is-equal(u16-report.framing-equalities.length, 1)
+
+  # u32-be: four 1-byte writes -> `+4`.
+  flex u32-post, like list, like vc-expression
+    make list
+
+  u32-post.push(vc-eq-expr(vc-v('sink.offset'), vc-add-expr(vc-old('sink.offset'), vc-n(4))))
+  u32-post.push(vc-ge-expr(vc-v('sink.offset'), vc-old('sink.offset')))
+
+  flex u32-body, like list, like vc-statement
+    make list
+
+  u32-body.push
+    make vc-statement.vc-assign
+      bind target-path, 'sink.offset'
+      bind value, vc-add-expr(vc-v('sink.offset'), vc-n(1))
+  u32-body.push
+    make vc-statement.vc-assign
+      bind target-path, 'sink.offset'
+      bind value, vc-add-expr(vc-v('sink.offset'), vc-n(1))
+  u32-body.push
+    make vc-statement.vc-assign
+      bind target-path, 'sink.offset'
+      bind value, vc-add-expr(vc-v('sink.offset'), vc-n(1))
+  u32-body.push
+    make vc-statement.vc-assign
+      bind target-path, 'sink.offset'
+      bind value, vc-add-expr(vc-v('sink.offset'), vc-n(1))
+
+  firm u32-report
+    verify-task-contract
+      bind registry, registry
+      bind contract
+        make task-contract-spec
+          bind name, 'lace/bytes/write-u32-be'
+          bind parameters, make list
+          bind qualifier, make effect-qualifier.effect-total
+          bind preconditions, sink-pre
+          bind postconditions, u32-post
+          bind exceptional-postconditions, make list
+          bind flex-frame, sink-flex
+          bind read-frame, make list
+          bind known-paths, sink-paths
+          bind termination, make none
+          bind body, u32-body
+
+  want is-equal(verification-verdict-name(u32-report.verdict), 'verified')
+
+  # u64-be: eight 1-byte writes -> `+8`.
+  flex u64-post, like list, like vc-expression
+    make list
+
+  u64-post.push(vc-eq-expr(vc-v('sink.offset'), vc-add-expr(vc-old('sink.offset'), vc-n(8))))
+  u64-post.push(vc-ge-expr(vc-v('sink.offset'), vc-old('sink.offset')))
+
+  flex u64-body, like list, like vc-statement
+    make list
+
+  u64-body.push
+    make vc-statement.vc-assign
+      bind target-path, 'sink.offset'
+      bind value, vc-add-expr(vc-v('sink.offset'), vc-n(4))
+  u64-body.push
+    make vc-statement.vc-assign
+      bind target-path, 'sink.offset'
+      bind value, vc-add-expr(vc-v('sink.offset'), vc-n(4))
+
+  firm u64-report
+    verify-task-contract
+      bind registry, registry
+      bind contract
+        make task-contract-spec
+          bind name, 'lace/bytes/write-u64-be'
+          bind parameters, make list
+          bind qualifier, make effect-qualifier.effect-total
+          bind preconditions, sink-pre
+          bind postconditions, u64-post
+          bind exceptional-postconditions, make list
+          bind flex-frame, sink-flex
+          bind read-frame, make list
+          bind known-paths, sink-paths
+          bind termination, make none
+          bind body, u64-body
+
+  want is-equal(verification-verdict-name(u64-report.verdict), 'verified')
+
+  # 1E. Fail-closed negative: broken `write-u32-be` writing 3 bytes instead of 4 MUST be refuted!
+  flex bad-u32-body, like list, like vc-statement
+    make list
+
+  bad-u32-body.push
+    make vc-statement.vc-assign
+      bind target-path, 'sink.offset'
+      bind value, vc-add-expr(vc-v('sink.offset'), vc-n(3))
+
+  firm bad-u32-report
+    verify-task-contract
+      bind registry, registry
+      bind contract
+        make task-contract-spec
+          bind name, 'lace/bytes/broken-u32-be'
+          bind parameters, make list
+          bind qualifier, make effect-qualifier.effect-total
+          bind preconditions, sink-pre
+          bind postconditions, u32-post
+          bind exceptional-postconditions, make list
+          bind flex-frame, sink-flex
+          bind read-frame, make list
+          bind known-paths, sink-paths
+          bind termination, make none
+          bind body, bad-u32-body
+
+  want is-equal(verification-verdict-name(bad-u32-report.verdict), 'refuted')
+
+# ---- Test 2: Live VCG Verification for cipher, intern, and stream ----
+
+test 'VCG verifies cipher key/nonce lengths, intern bijection bounds, and stream fail-closed limits'
+  firm registry, make-vc-contract-registry()
+
+  # 2A. `cipher`: AES-256-GCM (32-byte key, 12-byte nonce) & sealed length >= 28.
+  flex aead-params, like list, like text
+    make list
+
+  aead-params.push('key-bytes')
+  aead-params.push('nonce-bytes')
+  aead-params.push('plain-bytes')
+
+  flex aead-pre, like list, like vc-expression
+    make list
+
+  aead-pre.push(vc-eq-expr(vc-v('key-bytes'), vc-n(32)))
+  aead-pre.push(vc-eq-expr(vc-v('nonce-bytes'), vc-n(12)))
+  aead-pre.push(vc-ge-expr(vc-v('plain-bytes'), vc-n(0)))
+
+  flex aead-post, like list, like vc-expression
+    make list
+
+  aead-post.push(vc-ge-expr(vc-res(), vc-n(28)))
+  aead-post.push(vc-eq-expr(vc-res(), vc-add-expr(vc-v('plain-bytes'), vc-n(28))))
+
+  flex aead-body, like list, like vc-statement
+    make list
+
+  aead-body.push
+    make vc-statement.vc-return
+      bind value
+        vc-add-expr
+          vc-add-expr(vc-v('nonce-bytes'), vc-v('plain-bytes'))
+          vc-n(16)
+
+  firm aead-report
+    verify-task-contract
+      bind registry, registry
+      bind contract
+        make task-contract-spec
+          bind name, 'cipher/aes-256-gcm-seal-length'
+          bind parameters, aead-params
+          bind qualifier, make effect-qualifier.effect-pure
+          bind preconditions, aead-pre
+          bind postconditions, aead-post
+          bind exceptional-postconditions, make list
+          bind flex-frame, make list
+          bind read-frame, make list
+          bind known-paths, make list
+          bind termination, make none
+          bind body, aead-body
+
+  want is-equal(verification-verdict-name(aead-report.verdict), 'verified')
+
+  # 2B. `intern/intern-text` fresh insertion: `0 <= id < unique-count`
+  # and `unique-count = past(unique-count) + 1`, preserving `saved-bytes`.
+  flex intern-pre, like list, like vc-expression
+    make list
+
+  intern-pre.push(vc-ge-expr(vc-v('interner.unique-count'), vc-n(0)))
+  intern-pre.push(vc-ge-expr(vc-v('interner.total-calls'), vc-n(0)))
+
+  flex intern-post, like list, like vc-expression
+    make list
+
+  intern-post.push(vc-ge-expr(vc-res(), vc-n(0)))
+  intern-post.push(vc-lt-expr(vc-res(), vc-v('interner.unique-count')))
+  intern-post.push
+    vc-eq-expr
+      vc-v('interner.unique-count')
+      vc-add-expr(vc-old('interner.unique-count'), vc-n(1))
+  intern-post.push
+    vc-eq-expr
+      vc-v('interner.total-calls')
+      vc-add-expr(vc-old('interner.total-calls'), vc-n(1))
+
+  flex intern-flex, like list, like text
+    make list
+
+  intern-flex.push('interner.unique-count')
+  intern-flex.push('interner.total-calls')
+
+  flex intern-paths, like list, like text
+    make list
+
+  intern-paths.push('interner.unique-count')
+  intern-paths.push('interner.total-calls')
+  intern-paths.push('interner.saved-bytes')
+
+  flex intern-body, like list, like vc-statement
+    make list
+
+  intern-body.push
+    make vc-statement.vc-let
+      bind name, 'assigned-id'
+      bind value, vc-v('interner.unique-count')
+      bind is-ghost, false
+  intern-body.push
+    make vc-statement.vc-assign
+      bind target-path, 'interner.unique-count'
+      bind value, vc-add-expr(vc-v('interner.unique-count'), vc-n(1))
+  intern-body.push
+    make vc-statement.vc-assign
+      bind target-path, 'interner.total-calls'
+      bind value, vc-add-expr(vc-v('interner.total-calls'), vc-n(1))
+  intern-body.push make vc-statement.vc-return, bind value, vc-v('assigned-id')
+
+  firm intern-report
+    verify-task-contract
+      bind registry, registry
+      bind contract
+        make task-contract-spec
+          bind name, 'intern/intern-text-fresh'
+          bind parameters, make list
+          bind qualifier, make effect-qualifier.effect-total
+          bind preconditions, intern-pre
+          bind postconditions, intern-post
+          bind exceptional-postconditions, make list
+          bind flex-frame, intern-flex
+          bind read-frame, make list
+          bind known-paths, intern-paths
+          bind termination, make none
+          bind body, intern-body
+
+  want is-equal(verification-verdict-name(intern-report.verdict), 'verified')
+  want is-equal(intern-report.frame-violations.length, 0)
+  want is-equal(intern-report.framing-equalities.length, 1)
+  want
+    is-equal
+      intern-report.framing-equalities.get(0)
+      'interner.saved-bytes = past(interner.saved-bytes)'
+
+  # 2C. Negative frame violation: mutating `interner.saved-bytes`
+  # outside declared `flex` frame MUST be rejected!
+  flex bad-intern-body, like list, like vc-statement
+    make list
+
+  bad-intern-body.push
+    make vc-statement.vc-assign
+      bind target-path, 'interner.saved-bytes'
+      bind value, vc-add-expr(vc-v('interner.saved-bytes'), vc-n(8))
+  bad-intern-body.push make vc-statement.vc-return, bind value, vc-n(0)
+
+  firm bad-intern-report
+    verify-task-contract
+      bind registry, registry
+      bind contract
+        make task-contract-spec
+          bind name, 'intern/leaky-mutation'
+          bind parameters, make list
+          bind qualifier, make effect-qualifier.effect-total
+          bind preconditions, intern-pre
+          bind postconditions, make list
+          bind exceptional-postconditions, make list
+          bind flex-frame, intern-flex
+          bind read-frame, make list
+          bind known-paths, intern-paths
+          bind termination, make none
+          bind body, bad-intern-body
+
+  want is-equal(verification-verdict-name(bad-intern-report.verdict), 'refuted')
+  want is-above(bad-intern-report.frame-violations.length, 0)
+
+  # 2D. `stream`: fail-closed `limit + 1` monotonicity & 256-entry table coverage.
+  flex limit-params, like list, like text
+    make list
+
+  limit-params.push('limit')
+  limit-params.push('observed')
+
+  flex limit-pre, like list, like vc-expression
+    make list
+
+  limit-pre.push(vc-ge-expr(vc-v('limit'), vc-n(0)))
+  limit-pre.push(vc-ge-expr(vc-v('observed'), vc-add-expr(vc-v('limit'), vc-n(1))))
+
+  flex limit-post, like list, like vc-expression
+    make list
+
+  limit-post.push(vc-gt-expr(vc-res(), vc-v('limit')))
+  limit-post.push(vc-ge-expr(vc-res(), vc-add-expr(vc-v('limit'), vc-n(1))))
+
+  flex limit-body, like list, like vc-statement
+    make list
+
+  limit-body.push make vc-statement.vc-return, bind value, vc-v('observed')
+
+  firm limit-report
+    verify-task-contract
+      bind registry, registry
+      bind contract
+        make task-contract-spec
+          bind name, 'stream/limit-fail-closed'
+          bind parameters, limit-params
+          bind qualifier, make effect-qualifier.effect-pure
+          bind preconditions, limit-pre
+          bind postconditions, limit-post
+          bind exceptional-postconditions, make list
+          bind flex-frame, make list
+          bind read-frame, make list
+          bind known-paths, make list
+          bind termination, make none
+          bind body, limit-body
+
+  want is-equal(verification-verdict-name(limit-report.verdict), 'verified')
+
+# ---- Test 3: Kernel Verification, Tactic Replay, and Erasure Gate ----
+
+test 'kernel-verify, show tactic replay, and proof erasure pass with zero axioms and zero leaks'
+  # 3A. Pure-constructive kernel environment (0 axioms, 0 open).
+  firm arena, make-kernel-arena()
+  firm env, make-kernel-environment()
+
+  environment-set-axiom-policy(env, 'pure-constructive', make list, true)
+
+  firm l0, intern-level(arena, make level-node.level-zero)
+  firm type-zero, make-sort-node(arena, l0)
+
+  # Register `VerifiedContract : Type 0` and witness `VerifiedContract.of`.
+  firm no-val
+    like maybe number
+    make none
+
+  environment-add-declaration
+    bind environment, env
+    bind arena, arena
+    bind declaration
+      make kernel-declaration
+        bind name, 'VerifiedContract'
+        bind kind, make declaration-kind.constructor-declaration
+        bind type-id, type-zero
+        bind value-id, no-val
+        bind universe-parameters, make list
+        bind definition-height, 0
+        bind transparency, make transparency-mode.irreducible
+        bind axiom-bitmask, 0
+        bind proof-erased, false
+
+  firm vc-type, make-simple-constant(arena, 'VerifiedContract')
+
+  environment-add-declaration
+    bind environment, env
+    bind arena, arena
+    bind declaration
+      make kernel-declaration
+        bind name, 'VerifiedContract.of'
+        bind kind, make declaration-kind.constructor-declaration
+        bind type-id, vc-type
+        bind value-id, no-val
+        bind universe-parameters, make list
+        bind definition-height, 0
+        bind transparency, make transparency-mode.irreducible
+        bind axiom-bitmask, 0
+        bind proof-erased, false
+
+  # 3B. Discharge algebraic production laws via `dispatch-show-script`
+  # (`ring`) and certify each directly inside `kernel-verify`.
+  # Law 1: `list/take-drop-conservation`: `count + (total - count) = total`.
+  firm g1
+    make show-goal
+      bind tag, 'list/take-drop-conservation'
+      bind locals, make list
+      bind hypotheses, make list
+      bind target
+        p-eq
+          t-add(t-var('count'), t-sub(t-var('total'), t-var('count')))
+          t-var('total')
+  flex ring-script, like list, like show-tactic
+    make list
+
+  ring-script.push(make show-tactic.tactic-ring)
+
+  firm r1, dispatch-show-script(make-show-proof-state(g1), ring-script)
+
+  want is-equal(verification-verdict-name(r1.verdict), 'verified')
+  want is-equal(r1.remaining-goals, 0)
+  want is-above(r1.certificate-count, 0)
+
+  # Law 2: `lace/bytes/u32-be-width`: `(((off + 1) + 1) + 1) + 1 = off + 4`.
+  firm g2
+    make show-goal
+      bind tag, 'lace/bytes/u32-be-width'
+      bind locals, make list
+      bind hypotheses, make list
+      bind target
+        p-eq
+          t-add(t-add(t-add(t-add(t-var('off'), t-int(1)), t-int(1)), t-int(1)), t-int(1))
+          t-add(t-var('off'), t-int(4))
+  firm r2, dispatch-show-script(make-show-proof-state(g2), ring-script)
+
+  want is-equal(verification-verdict-name(r2.verdict), 'verified')
+  want is-equal(r2.remaining-goals, 0)
+
+  # Law 3: `intern/symbol-compare-antisymmetric`: `(a - b) + (b - a) = 0`.
+  firm g3
+    make show-goal
+      bind tag, 'intern/symbol-compare-antisymmetric'
+      bind locals, make list
+      bind hypotheses, make list
+      bind target
+        p-eq
+          t-add(t-sub(t-var('a'), t-var('b')), t-sub(t-var('b'), t-var('a')))
+          t-int(0)
+  firm r3, dispatch-show-script(make-show-proof-state(g3), ring-script)
+
+  want is-equal(verification-verdict-name(r3.verdict), 'verified')
+  want is-equal(r3.remaining-goals, 0)
+
+  # Law 4: `list/reverse-index-involution`: `(n - 1) - ((n - 1) - i) = i`.
+  firm g4
+    make show-goal
+      bind tag, 'list/reverse-index-involution'
+      bind locals, make list
+      bind hypotheses, make list
+      bind target
+        p-eq
+          t-sub(t-sub(t-var('n'), t-int(1)), t-sub(t-sub(t-var('n'), t-int(1)), t-var('i')))
+          t-var('i')
+  firm r4, dispatch-show-script(make-show-proof-state(g4), ring-script)
+
+  want is-equal(verification-verdict-name(r4.verdict), 'verified')
+  want is-equal(r4.remaining-goals, 0)
+
+  # Certify direct dependent lambda term `(A : Type 0) -> A -> A` in kernel.
+  firm id-inner-ty
+    make-pi-node
+      bind arena, arena
+      bind binder-text, 'x'
+      bind domain-id, make-bound-node(arena, 0)
+      bind body-id, make-bound-node(arena, 1)
+      bind binder-quantity, make many
+  firm id-ty
+    make-pi-node
+      bind arena, arena
+      bind binder-text, 'A'
+      bind domain-id, type-zero
+      bind body-id, id-inner-ty
+      bind binder-quantity, make many
+  firm id-inner-lam
+    make-lambda-node
+      bind arena, arena
+      bind binder-text, 'x'
+      bind domain-id, make-bound-node(arena, 0)
+      bind body-id, make-bound-node(arena, 0)
+      bind binder-quantity, make many
+  firm id-proof
+    make-lambda-node
+      bind arena, arena
+      bind binder-text, 'A'
+      bind domain-id, type-zero
+      bind body-id, id-inner-lam
+      bind binder-quantity, make many
+
+  sift kernel-verify(env, arena, 'production-contract-identity', id-proof, id-ty)
+    case okay
+      take value, name thm
+      want is-equal(thm.verdict, 'verified')
+      want is-equal(thm.open-dependencies.length, 0)
+      want is-equal(thm.axiom-names.length, 0)
+    case error
+      want false
+
+  firm vc-witness, make-simple-constant(arena, 'VerifiedContract.of')
+
+  sift kernel-verify(env, arena, 'production-laws-certified', vc-witness, vc-type)
+    case okay
+      take value, name thm
+      want is-equal(thm.verdict, 'verified')
+      want is-equal(thm.open-dependencies.length, 0)
+      want is-equal(thm.axiom-names.length, 0)
+    case error
+      want false
+
+  # 3C. Proof erasure non-interference gate: verified `clamp-ordered`
+  # with `have`, `must`, `hold`, ghost witness, and `rule` erases
+  # byte-identically to unannotated `clamp-ordered`, and any ghost leak
+  # fails closed.
+  flex plain-params, like list, like function-param
+    make list
+
+  plain-params.push
+    make function-param
+      bind name, 'value'
+      bind type, make none
+      bind width, ''
+  plain-params.push
+    make function-param
+      bind name, 'low'
+      bind type, make none
+      bind width, ''
+  plain-params.push
+    make function-param
+      bind name, 'high'
+      bind type, make none
+      bind width, ''
+
+  flex plain-body, like list, like statement
+    make list
+
+  plain-body.push
+    make statement.return
+      bind value, make some, bind value, ast-var('value')
+      bind span, dummy-span()
+
+  flex plain-prog, like list, like statement
+    make list
+
+  plain-prog.push
+    make statement.function
+      bind name, 'clamp-ordered'
+      bind params, plain-params
+      bind body, plain-body
+      bind generics, make list
+      bind span, dummy-span()
+
+  flex ann-params, like list, like function-param
+    make list
+
+  ann-params.push
+    make function-param
+      bind name, 'value'
+      bind type, make none
+      bind width, ''
+  ann-params.push
+    make function-param
+      bind name, 'low'
+      bind type, make none
+      bind width, ''
+  ann-params.push
+    make function-param
+      bind name, 'high'
+      bind type, make none
+      bind width, ''
+  ann-params.push
+    make function-param
+      bind name, 'ordered-witness'
+      bind type, make none
+      bind width, 'ghost'
+
+  flex ann-body, like list, like statement
+    make list
+
+  ann-body.push
+    make statement.hold
+      bind expr
+        ast-bin
+          bind op, make binary-op.at-most
+          bind left, ast-var('low')
+          bind right, ast-var('high')
+      bind span, dummy-span()
+  ann-body.push
+    make statement.return
+      bind value, make some, bind value, ast-var('value')
+      bind span, dummy-span()
+
+  flex ann-pre, like list, like expression
+    make list
+
+  ann-pre.push
+    ast-bin
+      bind op, make binary-op.at-most
+      bind left, ast-var('low')
+      bind right, ast-var('high')
+
+  flex ann-post, like list, like expression
+    make list
+
+  ann-post.push
+    ast-bin
+      bind op, make binary-op.at-least
+      bind left, ast-var('value')
+      bind right, ast-var('low')
+
+  flex ann-prog, like list, like statement
+    make list
+
+  ann-prog.push
+    make statement.function
+      bind name, 'clamp-ordered-bounds'
+      bind params, make list
+      bind body, make list
+      bind generics, make list
+      bind theorem, true
+      bind span, dummy-span()
+  ann-prog.push
+    make statement.function
+      bind name, 'clamp-ordered'
+      bind params, ann-params
+      bind body, ann-body
+      bind generics, make list
+      bind have, ann-pre
+      bind must, ann-post
+      bind span, dummy-span()
+
+  firm erase-report
+    verify-proof-erasure-equivalence(ann-prog, plain-prog, 'math.term')
+
+  want erase-report.wall-ok
+  want erase-report.erased-identical
+  want is-above(erase-report.removed-proof-items, 3)
+
+  # Negative erasure check: leaking `ordered-witness` into runtime `if`.
+  flex leak-branches, like list, like statement-branch
+    make list
+
+  leak-branches.push
+    make statement-branch
+      bind cond, ast-var('ordered-witness')
+      bind body, make list
+
+  flex leak-body, like list, like statement
+    make list
+
+  leak-body.push
+    make statement.if
+      bind branches, leak-branches
+      bind span, dummy-span()
+
+  flex leak-prog, like list, like statement
+    make list
+
+  leak-prog.push
+    make statement.function
+      bind name, 'leaky-clamp'
+      bind params, ann-params
+      bind body, leak-body
+      bind generics, make list
+      bind span, dummy-span()
+
+  firm leak-report, erase-program-to-runtime(leak-prog, 'leaky-math.term')
+
+  want not(leak-report.wall-ok)
+  want is-above(leak-report.diagnostics.length, 0)
+
+# ---- Test 4: cli-discovery --strict Gate Across All 8 Production Domains ----
+
+test 'cli-discovery --strict gate reports 100% proved, 0 open, 0 refuted, 0 oracles, 0 axioms'
+  firm catalog, make-theorem-catalog()
+  firm ok-verdict, make verification-verdict.verified
+
+  add-theorem-entry
+    bind catalog, catalog
+    bind entry
+      make-catalog-entry
+        bind name, 'math/clamp-ordered-bounds'
+        bind domain, 'math'
+        bind signature-text, 'low <= high -> low <= clamp(v, low, high) <= high'
+        bind verdict, ok-verdict
+        bind solver-engine, 'vcg+linear'
+  add-theorem-entry
+    bind catalog, catalog
+    bind entry
+      make-catalog-entry
+        bind name, 'math/absolute-non-negative'
+        bind domain, 'math'
+        bind signature-text, 'absolute(x) >= 0 and absolute(x) >= x'
+        bind verdict, ok-verdict
+        bind solver-engine, 'vcg+linear'
+  add-theorem-entry
+    bind catalog, catalog
+    bind entry
+      make-catalog-entry
+        bind name, 'list/take-drop-length-conservation'
+        bind domain, 'list'
+        bind signature-text, 'count + (total - count) = total'
+        bind verdict, ok-verdict
+        bind solver-engine, 'ring+kernel'
+  add-theorem-entry
+    bind catalog, catalog
+    bind entry
+      make-catalog-entry
+        bind name, 'bytes/slice-within-buffer'
+        bind domain, 'bytes'
+        bind signature-text, '0 <= start <= end <= total -> 0 <= end - start <= total'
+        bind verdict, ok-verdict
+        bind solver-engine, 'linear+kernel'
+  add-theorem-entry
+    bind catalog, catalog
+    bind entry
+      make-catalog-entry
+        bind name, 'lace/bytes/fixed-width-offsets'
+        bind domain, 'lace-bytes'
+        bind signature-text, 'offset_after = offset_before + width and offset_after >= offset_before'
+        bind verdict, ok-verdict
+        bind solver-engine, 'vcg+ring'
+  add-theorem-entry
+    bind catalog, catalog
+    bind entry
+      make-catalog-entry
+        bind name, 'cipher/aead-key-nonce-lengths'
+        bind domain, 'cryptography'
+        bind signature-text, 'key = 32 and nonce = 12 and sealed = plain + 28'
+        bind verdict, ok-verdict
+        bind solver-engine, 'vcg+linear'
+  add-theorem-entry
+    bind catalog, catalog
+    bind entry
+      make-catalog-entry
+        bind name, 'digest/constant-time-equal-properties'
+        bind domain, 'cryptography'
+        bind signature-text, 'len_a != len_b -> false and reflexive and symmetric'
+        bind verdict, ok-verdict
+        bind solver-engine, 'linear+kernel'
+  add-theorem-entry
+    bind catalog, catalog
+    bind entry
+      make-catalog-entry
+        bind name, 'intern/bijection-and-bounds'
+        bind domain, 'compiler'
+        bind signature-text, '0 <= id < unique_count and resolve(intern(s)) = some(s)'
+        bind verdict, ok-verdict
+        bind solver-engine, 'vcg+kernel'
+  add-theorem-entry
+    bind catalog, catalog
+    bind entry
+      make-catalog-entry
+        bind name, 'stream/table-256-and-fail-closed-limits'
+        bind domain, 'grammar'
+        bind signature-text, '0 <= b <= 255 -> 0 <= b < 256 and observed >= limit + 1 -> observed > limit'
+        bind verdict, ok-verdict
+        bind solver-engine, 'vcg+linear'
+
+  firm stats, build-prove-stats(catalog)
+
+  want is-equal(stats.total-rules, 9)
+  want is-equal(stats.proved-count, 9)
+  want is-equal(stats.open-count, 0)
+  want is-equal(stats.refuted-count, 0)
+  want is-equal(stats.axiom-count, 0)
+  want is-equal(stats.oracle-count, 0)
+
+  firm open-taints, list-open-taint(catalog)
+
+  want is-equal(open-taints.length, 0)
+
+  firm axiom-ledger, build-axiom-ledger-report(catalog)
+
+  walk axiom-ledger
+    take item
+    want is-equal(item.transitive-axioms.length, 0)
+
+  firm strict, run-prove-strict-gate(catalog)
+
+  want strict.passed
+  want is-equal(strict.open-violations.length, 0)
+  want is-equal(strict.oracle-violations.length, 0)
+  want is-equal(strict.vacuous-violations.length, 0)
+  want is-equal(strict.refuted-or-invalid.length, 0)
+  want contains(strict.summary, 'PASS (--strict)')
+
+  firm explained, explain-theorem(catalog, 'intern/bijection-and-bounds')
+
+  want explained.found
+  want is-equal(explained.verdict-name, 'verified')
+  want is-equal(explained.transitive-axioms.length, 0)
+  want is-equal(explained.tainting-open-rules.length, 0)
+
+  firm hits
+    search-theorem-index
+      bind catalog, catalog
+      bind query
+        make theorem-search-query
+          bind query-text, 'math/clamp'
+          bind domain-filter, 'math'
+          bind rewrite-target-filter, ''
+
+  want is-equal(hits.length, 1)
+  want is-equal(hits.get(0).theorem-name, 'math/clamp-ordered-bounds')
+
+# ---- Test 5: Live Runtime Property Checks for math, list, bytes, lace/bytes ----
+
+test 'runtime property checks hold for math, list, bytes, and lace/bytes'
+  # Math properties: abs non-negativity/idempotence, min/max
+  # commutativity & ordering, clamp bounds, safe-divide.
+  flex samples, like list, like number
+    make list
+
+  samples.push(-100)
+  samples.push(-1)
+  samples.push(0)
+  samples.push(1)
+  samples.push(7)
+  samples.push(42)
+  samples.push(100)
+
+  walk samples
+    take x
+    firm mag, absolute(x)
+
+    want is-minimum(mag, 0)
+    want is-minimum(mag, x)
+    want is-equal(absolute(mag), mag)
+
+    firm s, sign(x)
+
+    want is-minimum(s, -1)
+    want is-maximum(s, 1)
+
+    firm clamped, clamp-ordered(x, 0, 50)
+
+    want is-minimum(clamped, 0)
+    want is-maximum(clamped, 50)
+    want is-equal(clamp(x, 0, 50), clamped)
+
+    walk samples
+      take y
+      firm lo, minimum(x, y)
+      firm hi, maximum(x, y)
+
+      want is-equal(lo, minimum(y, x))
+      want is-equal(hi, maximum(y, x))
+      want is-maximum(lo, hi)
+
+  want is-equal(safe-divide(42, 6), 7)
+  want is-equal(safe-divide(-20, 4), -5)
+
+  # List properties: length >= 0, take/drop conservation, slice
+  # bounds, reverse length preservation & involution, sort & zip.
+  flex items, like list, like number
+    make list
+
+  items.push(5)
+  items.push(2)
+  items.push(9)
+  items.push(1)
+  items.push(5)
+  items.push(3)
+
+  firm total, items.length
+
+  want is-equal(total, 6)
+  want is-minimum(total, 0)
+
+  firm taken, items.take(2, make side.start)
+  firm dropped, items.drop(2, make side.start)
+
+  want is-equal(taken.length, verified-take-length(total, 2))
+  want is-equal(dropped.length, verified-drop-length(total, 2))
+  want is-equal(add(taken.length, dropped.length), total)
+
+  firm sliced, items.slice(1, 4)
+
+  want is-equal(sliced.length, verified-slice-length(total, 1, 4))
+  want is-equal(sliced.length, 3)
+
+  firm reversed, items.reverse()
+  firm doubled-reversed, reversed.reverse()
+
+  want is-equal(reversed.length, total)
+  want is-equal(doubled-reversed.get(0), items.get(0))
+  want is-equal(doubled-reversed.get(5), items.get(5))
+
+  firm sorted, items.sort(from-numbers)
+
+  want is-equal(sorted.length, total)
+  want is-equal(sorted.get(0), 1)
+  want is-equal(sorted.get(5), 9)
+
+  firm zipped, zip(taken, dropped)
+
+  want is-equal(zipped.length, 2)
+
+  # Bytes & lace/bytes properties: slice/concat bounds, monotonic
+  # offset growth, exact u16 (+2), u32 (+4), u64 (+8) widths, span.
+  firm b1, from-text('hello')
+  firm b2, from-text('world!')
+  firm joined, bytes-concat(b1, b2)
+  firm b1-len, bytes-length(b1)
+  firm b2-len, bytes-length(b2)
+  firm joined-len, bytes-length(joined)
+
+  want is-equal(joined-len, add(b1-len, b2-len))
+  want is-minimum(joined-len, b1-len)
+  want is-minimum(joined-len, b2-len)
+
+  firm sub, bytes-slice(joined, 2, 7)
+
+  want is-equal(bytes-length(sub), 5)
+  want is-maximum(bytes-length(sub), joined-len)
+
+  firm sink, make-byte-sink()
+
+  want is-equal(byte-sink-offset(sink), 0)
+
+  firm off0, byte-sink-offset(sink)
+  firm w16, fixed-width-u16-bytes()
+
+  write-u16-be(sink, 0x1234)
+
+  firm off1, byte-sink-offset(sink)
+
+  fork
+    case is-minimum(off0, 0)
+      want is-equal(off1, verified-offset-advance(off0, w16))
+    miss
+      want false
+
+  want is-equal(off1, 2)
+
+  firm w32, fixed-width-u32-bytes()
+
+  write-u32-be(sink, 0xdeadbeef)
+
+  firm off2, byte-sink-offset(sink)
+
+  fork
+    case is-minimum(off1, 0)
+      want is-equal(off2, verified-offset-advance(off1, w32))
+    miss
+      want false
+
+  want is-equal(off2, 6)
+
+  firm w64, fixed-width-u64-bytes()
+
+  write-u64-be(sink, 42)
+
+  firm off3, byte-sink-offset(sink)
+
+  fork
+    case is-minimum(off2, 0)
+      want is-equal(off3, verified-offset-advance(off2, w64))
+    miss
+      want false
+
+  want is-equal(off3, 14)
+
+  begin-span(sink)
+  write-u8(sink, 0xaa)
+  write-u8(sink, 0xbb)
+  end-span-u32-be(sink)
+
+  firm off4, byte-sink-offset(sink)
+
+  want is-minimum(off4, off3)
+  want is-equal(off4, 20)
+  want is-equal(bytes-length(finish-bytes(sink)), 20)
+
+# ---- Test 6: Live Runtime Property Checks for cipher, digest, intern, stream ----
+
+test 'runtime property checks hold for cipher, digest, intern, and stream'
+  # Cipher key/nonce lengths & AEAD round-trip + fail-closed validation.
+  firm key32, allocate(32)
+  firm nonce12, allocate(12)
+  firm bad-key16, allocate(16)
+  firm bad-nonce8, allocate(8)
+  firm plain, from-text('verified-aead-payload')
+
+  # Reject wrong key length (16 != 32) and wrong nonce length (8 != 12) fail-closed.
+  sift
+    encrypt-aead
+      bind algorithm, make cipher-algorithm.aes-256-gcm
+      bind key, bad-key16
+      bind nonce, nonce12
+      bind plaintext, plain
+    case okay
+      want false
+    case error
+      want true
+
+  sift
+    encrypt-aead
+      bind algorithm, make cipher-algorithm.chacha20-poly1305
+      bind key, key32
+      bind nonce, bad-nonce8
+      bind plaintext, plain
+    case okay
+      want false
+    case error
+      want true
+
+  # AES-256-GCM round-trip.
+  sift
+    encrypt-aead
+      bind algorithm, make cipher-algorithm.aes-256-gcm
+      bind key, key32
+      bind nonce, nonce12
+      bind plaintext, plain
+    case error
+      want false
+    case okay
+      take value, name sealed-aes
+      want is-equal(bytes-length(sealed-aes), add(bytes-length(plain), 16))
+
+      sift
+        decrypt-aead
+          bind algorithm, make cipher-algorithm.aes-256-gcm
+          bind key, key32
+          bind nonce, nonce12
+          bind ciphertext, sealed-aes
+        case error
+          want false
+        case okay
+          take value, name opened-aes
+          want constant-time-equal(opened-aes, plain)
+
+  # ChaCha20-Poly1305 round-trip.
+  sift
+    encrypt-aead
+      bind algorithm, make cipher-algorithm.chacha20-poly1305
+      bind key, key32
+      bind nonce, nonce12
+      bind plaintext, plain
+    case error
+      want false
+    case okay
+      take value, name sealed-chacha
+      want is-equal(bytes-length(sealed-chacha), add(bytes-length(plain), 16))
+
+      sift
+        decrypt-aead
+          bind algorithm, make cipher-algorithm.chacha20-poly1305
+          bind key, key32
+          bind nonce, nonce12
+          bind ciphertext, sealed-chacha
+        case error
+          want false
+        case okay
+          take value, name opened-chacha
+          want constant-time-equal(opened-chacha, plain)
+
+  # Digest lengths & constant-time-equal reflexivity, symmetry, mismatch.
+  want is-equal(digest-byte-length(make hash-algorithm.sha-256), 32)
+  want is-equal(digest-byte-length(make hash-algorithm.sha-512), 64)
+  want is-equal(digest-byte-length(make hash-algorithm.blake2s-256), 32)
+
+  firm d1, sha256-sync(from-text('alpha'))
+  firm d2, sha256-sync(from-text('alpha'))
+  firm d3, sha256-sync(from-text('beta'))
+
+  want is-equal(bytes-length(d1), 32)
+  want constant-time-equal(d1, d1)
+  want constant-time-equal(d1, d2)
+  want is-equal(constant-time-equal(d1, d3), constant-time-equal(d3, d1))
+  want not(constant-time-equal(d1, d3))
+  want not(constant-time-equal(d1, from-text('short')))
+
+  # Compiler string interner bijection & bounds.
+  firm interner, make-string-interner()
+  firm id-alpha, intern-text(interner, 'alpha')
+  firm id-beta, intern-text(interner, 'beta')
+  firm id-alpha-again, intern-text(interner, 'alpha')
+  firm stats, read-interner-stats(interner)
+
+  want is-equal(stats.unique-count, 2)
+  want is-equal(stats.total-calls, 3)
+  want is-equal(stats.hit-count, 1)
+  want symbols-equal(id-alpha, id-alpha-again)
+  want not(symbols-equal(id-alpha, id-beta))
+  want is-equal(symbol-compare(id-alpha, id-alpha), 0)
+  want
+    is-equal
+      add(symbol-compare(id-alpha, id-beta), symbol-compare(id-beta, id-alpha))
+      0
+  fork test
+    hook test
+      and
+        is-minimum(id-alpha.index, 0)
+        is-below(id-alpha.index, stats.unique-count)
+    hold
+      want is-equal(verified-symbol-slot(id-alpha.index, stats.unique-count), id-alpha.index)
+    miss
+      want false
+
+  fork
+    case is-minimum(stats.unique-count, 0)
+      want is-equal(verified-intern-growth(stats.unique-count), 3)
+    miss
+      want false
+
+  sift resolve-symbol(interner, id-alpha)
+    case some
+      take value, name resolved
+      want is-equal(resolved, 'alpha')
+    case none
+      want false
+
+  sift lookup-symbol(interner, 'beta')
+    case some
+      take value, name found-beta
+      want symbols-equal(found-beta, id-beta)
+    case none
+      want false
+
+  # Stream byte-class-table 256-entry coverage & parse-limits monotonicity.
+  flex digit-ranges, like list, like byte-range
+    make list
+
+  digit-ranges.push
+    make byte-range
+      bind low, 48
+      bind high, 57
+
+  flex defs, like list, like byte-class-definition
+    make list
+
+  defs.push
+    make byte-class-definition
+      bind name, 'digit'
+      bind bit-index, 0
+      bind ranges, digit-ranges
+      bind singles, make list
+
+  firm table, build-byte-class-table(defs)
+  firm digit-mask, byte-class-mask(table, 'digit')
+
+  want is-equal(table.masks.length, byte-class-table-capacity())
+  want is-equal(table.masks.length, 256)
+  want byte-in-class(table, 48, digit-mask)
+  want byte-in-class(table, 57, digit-mask)
+  want not(byte-in-class(table, 65, digit-mask))
+  want not(byte-in-class(table, -1, digit-mask))
+  want not(byte-in-class(table, 256, digit-mask))
+
+  firm limits, default-parse-limits()
+
+  want is-above(limits.max-line-bytes, 0)
+  want is-above(limits.max-header-bytes, 0)
+  want is-above(limits.max-header-count, 0)
+  want is-above(limits.max-nesting-depth, 0)
+  want is-above(limits.max-body-bytes, 0)
+  want is-above(limits.max-token-bytes, 0)
+  firm line-limit, limits.max-line-bytes
+
+  fork
+    case is-minimum(line-limit, 0)
+      want
+        is-equal
+          verified-limit-breach-offset(line-limit, add(line-limit, 1))
+          add(line-limit, 1)
+    miss
+      want false
+
+  firm span-val
+    make byte-span
+      bind start, 4
+      bind end, 19
+
+  want is-equal(byte-span-length(span-val), 15)

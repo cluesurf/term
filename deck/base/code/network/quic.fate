@@ -1,0 +1,468 @@
+# QUIC (RFC 9000) and HTTP/3 (RFC 9114) typed transport wrapper
+# and variable-length integer codec. Delegates live transport
+# operations to each backend's standard networking stack
+# (`node:http2` / `fetch` on Node, `quinn` / `h3` /
+# `http-exchange` on Rust, `Network.framework` / `URLSession` on
+# Swift, `java.net.http` / OkHttp / Ktor on Kotlin).
+mark stable
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+  find unsigned-shift-right
+
+load @fate/base/byte-builder
+  find make-byte-builder
+
+load @fate/base/bytes
+  find bytes
+  find byte-at-or
+  find from-base64
+  find length, name bytes-length
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/native/{platform}/network/quic
+  find quic-endpoint-handle
+  find quic-connection-handle
+  find quic-stream-handle
+  find native-quic-make-endpoint
+  find native-quic-open-connection
+  find native-quic-open-stream
+  find native-quic-close-connection
+  find native-http3-send
+
+load @fate/base/result
+  find result
+
+load @fate/base/text/number
+  find parse-integer
+
+form quic-stream-direction
+  case bidirectional
+  case unidirectional
+
+form quic-configuration
+  link application-protocols, like list, like text
+  link idle-timeout-milliseconds, like number, fall 30000
+  link maximum-bidirectional-streams, like number, fall 100
+  link maximum-unidirectional-streams, like number, fall 100
+  link initial-maximum-data, like number, fall 1048576
+  link verify-peer, like boolean, fall true
+  link server-name
+    like maybe
+      like text
+    fall make none
+  link certificate-path
+    like maybe
+      like text
+    fall make none
+  link key-path
+    like maybe
+      like text
+    fall make none
+  link zero-round-trip, like boolean, fall false
+
+form quic-endpoint
+  link dock, like quic-endpoint-handle
+  link host, like text
+  link port, like number
+  link configuration, like quic-configuration
+
+form quic-connection
+  link dock, like quic-connection-handle
+  link remote-host, like text
+  link remote-port, like number
+  link protocol, like text
+  link open, like boolean
+
+form quic-stream
+  link dock, like quic-stream-handle
+  link stream-identifier, like number
+  link direction, like quic-stream-direction
+  link open, like boolean
+
+form http3-request
+  link method, like text
+  link url, like text
+  link headers
+    like hash
+      like text
+      like text
+  link body, like bytes
+  link timeout-milliseconds, like number, fall 30000
+
+form http3-response
+  link status, like number
+  link headers
+    like hash
+      like text
+      like text
+  link body, like bytes
+  link protocol, like text
+
+form quic-varint-decoded
+  link value, like number
+  link bytes-consumed, like number
+
+# Return the standard HTTP/3 QUIC transport configuration.
+task default-quic-configuration
+  like quic-configuration
+
+  flex protocols, like list, like text
+    make list
+
+  protocols.push('h3')
+
+  firm empty-server-name
+    like maybe
+      like text
+    make none
+  firm empty-certificate-path
+    like maybe
+      like text
+    make none
+  firm empty-key-path
+    like maybe
+      like text
+    make none
+
+  back
+    make quic-configuration
+      bind application-protocols, protocols
+      bind idle-timeout-milliseconds, 30000
+      bind maximum-bidirectional-streams, 100
+      bind maximum-unidirectional-streams, 100
+      bind initial-maximum-data, 1048576
+      bind verify-peer, true
+      bind server-name, empty-server-name
+      bind certificate-path, empty-certificate-path
+      bind key-path, empty-key-path
+      bind zero-round-trip, false
+
+# Validate QUIC configuration transport bounds and ALPN
+# settings.
+task is-valid-quic-configuration
+  take configuration, like quic-configuration
+  like boolean
+
+  case
+    or
+      is-equal(configuration.application-protocols.length, 0)
+      is-maximum(configuration.idle-timeout-milliseconds, 0)
+      is-below(configuration.maximum-bidirectional-streams, 0)
+      is-below(configuration.maximum-unidirectional-streams, 0)
+      is-maximum(configuration.initial-maximum-data, 0)
+
+    back false
+
+  back true
+
+# Create a local QUIC endpoint handle bound to `host:port`.
+task make-quic-endpoint
+  take host, like text
+  take port, like number
+  take configuration, like quic-configuration
+  like quic-endpoint
+
+  firm handle, native-quic-make-endpoint(read(host), port)
+
+  back
+    make quic-endpoint
+      bind dock, handle
+      bind host, read host
+      bind port, port
+      bind configuration, configuration
+
+# Open an outbound QUIC connection to `host:port` using the
+# primary ALPN protocol in `configuration`.
+task open-quic-connection, mark async
+  take host, like text
+  take port, like number
+  take configuration, like quic-configuration
+  like result
+    like quic-connection
+    like text
+
+  case
+    or
+      is-equal(read(host), '')
+      is-maximum(port, 0)
+      is-above(port, 65535)
+
+    back make error, bind value, 'invalid QUIC remote host or port'
+  case not(is-valid-quic-configuration(configuration))
+    back make error, bind value, 'invalid QUIC configuration'
+
+  firm protocol, configuration.application-protocols.get(0)
+
+  fork
+    mark unsafe
+    firm handle
+      native-quic-open-connection
+        bind host, read host
+        bind port, port
+        bind protocol, protocol
+        bind timeout-milliseconds, configuration.idle-timeout-milliseconds
+        bind verify-peer, configuration.verify-peer
+        wait true
+    back
+      make okay
+        bind value
+          make quic-connection
+            bind dock, handle
+            bind remote-host, read host
+            bind remote-port, port
+            bind protocol, protocol
+            bind open, true
+
+  halt take
+    take failure
+    back make error, bind value, 'failed to open QUIC connection: {failure}'
+
+# Open a bidirectional or unidirectional QUIC stream on an
+# active connection.
+task open-quic-stream, mark async
+  take connection, like quic-connection
+  take direction, like quic-stream-direction
+  like result
+    like quic-stream
+    like text
+
+  case not(connection.open)
+    back make error, bind value, 'QUIC connection is closed'
+
+  flex is-bidirectional, true
+  flex stream-identifier, 0
+
+  sift direction
+    case bidirectional
+      save is-bidirectional, true
+      save stream-identifier, 0
+    case unidirectional
+      save is-bidirectional, false
+      save stream-identifier, 2
+
+  firm handle, native-quic-open-stream(connection.dock, is-bidirectional, wait true)
+
+  back
+    make okay
+      bind value
+        make quic-stream
+          bind dock, handle
+          bind stream-identifier, stream-identifier
+          bind direction, direction
+          bind open, true
+
+# Close an active QUIC connection with an application error code
+# and reason text.
+task close-quic-connection, mark async
+  take connection, like quic-connection
+  take error-code, like number, fall 0
+  take reason, like text, fall ''
+  like void
+
+  native-quic-close-connection
+    bind connection, connection.dock
+    bind error-code, error-code
+    bind reason, reason
+    wait true
+
+# Send an HTTP/3 request over the platform's QUIC / HTTP
+# transport.
+task send-http3-request, mark async
+  take request, like http3-request
+  take configuration, like quic-configuration
+  like result
+    like http3-response
+    like text
+
+  case is-absent(request.url)
+    back make error, bind value, 'HTTP/3 request URL must not be empty'
+
+  firm raw
+    native-http3-send
+      bind method, request.method
+      bind url, request.url
+      bind header, request.headers
+      bind body, request.body
+      bind timeout-milliseconds, request.timeout-milliseconds
+      bind verify-peer, configuration.verify-peer
+      wait true
+
+  case
+    or
+      is-below(raw.length, 2)
+      is-unequal(raw.get(0), 'ok')
+
+    flex message, 'HTTP/3 request failed'
+
+    case is-minimum(raw.length, 2)
+      save message, raw.get(1)
+
+    back make error, bind value, message
+
+  firm status-code, parse-integer(raw.get(1), 10)
+  firm negotiated, raw.get(2)
+  firm decoded-body, from-base64(raw.get(3))
+
+  flex response-headers
+    like hash
+      like text
+      like text
+    make hash
+  flex index, 4
+
+  walk case, is-below(add(index, 1), raw.length)
+    response-headers.set(raw.get(index), raw.get(add(index, 1)))
+
+    save index, add(index, 2)
+
+  back
+    make okay
+      bind value
+        make http3-response
+          bind status, status-code
+          bind headers, response-headers
+          bind body, decoded-body
+          bind protocol, negotiated
+
+# Encode an unsigned integer using RFC 9000 Section 16
+# variable-length integer encoding (1, 2, 4, or 8 bytes with
+# 2-bit MSB length prefix).
+task encode-varint-quic
+  take value, like number
+  like result
+    like bytes
+    like text
+
+  case
+    or
+      is-below(value, 0)
+      is-above(value, 9007199254740991)
+
+    back make error, bind value, 'QUIC varint out of representable unsigned range'
+
+  firm builder, make-byte-builder()
+
+  case is-maximum(value, 63)
+    builder.append-byte(value)
+    back make okay, bind value, builder.finish()
+
+  case is-maximum(value, 16383)
+    builder.append-byte(bitwise-or(64, unsigned-shift-right(value, 8)))
+    builder.append-byte(bitwise-and(value, 255))
+
+    back make okay, bind value, builder.finish()
+
+  case is-maximum(value, 1073741823)
+    builder.append-byte(bitwise-or(128, unsigned-shift-right(value, 24)))
+    builder.append-byte(bitwise-and(unsigned-shift-right(value, 16), 255))
+    builder.append-byte(bitwise-and(unsigned-shift-right(value, 8), 255))
+    builder.append-byte(bitwise-and(value, 255))
+
+    back make okay, bind value, builder.finish()
+
+  builder.append-byte(bitwise-or(192, unsigned-shift-right(value, 56)))
+  builder.append-byte(bitwise-and(unsigned-shift-right(value, 48), 255))
+  builder.append-byte(bitwise-and(unsigned-shift-right(value, 40), 255))
+  builder.append-byte(bitwise-and(unsigned-shift-right(value, 32), 255))
+  builder.append-byte(bitwise-and(unsigned-shift-right(value, 24), 255))
+  builder.append-byte(bitwise-and(unsigned-shift-right(value, 16), 255))
+  builder.append-byte(bitwise-and(unsigned-shift-right(value, 8), 255))
+  builder.append-byte(bitwise-and(value, 255))
+
+  back make okay, bind value, builder.finish()
+
+# Decode an RFC 9000 Section 16 variable-length integer starting
+# at `offset` in `data`, returning both decoded value and bytes
+# consumed.
+task decode-varint-quic
+  take data, like bytes
+  take offset, like number, fall 0
+  like result
+    like quic-varint-decoded
+    like text
+
+  firm total, bytes-length(data)
+
+  case
+    or
+      is-below(offset, 0)
+      is-minimum(offset, total)
+
+    back make error, bind value, 'QUIC varint offset out of bounds'
+
+  firm first, byte-at-or(data, offset, 0)
+  firm prefix, unsigned-shift-right(first, 6)
+  firm lead, bitwise-and(first, 63)
+
+  case is-equal(prefix, 0)
+    back
+      make okay
+        bind value
+          make quic-varint-decoded
+            bind value, lead
+            bind bytes-consumed, 1
+
+  case is-equal(prefix, 1)
+    case is-above(add(offset, 2), total)
+      back make error, bind value, 'truncated 2-byte QUIC varint'
+
+    firm b1, byte-at-or(data, add(offset, 1), 0)
+    firm decoded, add(shift-left(lead, 8), b1)
+
+    back
+      make okay
+        bind value
+          make quic-varint-decoded
+            bind value, decoded
+            bind bytes-consumed, 2
+
+  case is-equal(prefix, 2)
+    case is-above(add(offset, 4), total)
+      back make error, bind value, 'truncated 4-byte QUIC varint'
+
+    firm b1, byte-at-or(data, add(offset, 1), 0)
+    firm b2, byte-at-or(data, add(offset, 2), 0)
+    firm b3, byte-at-or(data, add(offset, 3), 0)
+    firm decoded
+      add(add(shift-left(lead, 24), shift-left(b1, 16)), add(shift-left(b2, 8), b3))
+
+    back
+      make okay
+        bind value
+          make quic-varint-decoded
+            bind value, decoded
+            bind bytes-consumed, 4
+
+  case is-above(add(offset, 8), total)
+    back make error, bind value, 'truncated 8-byte QUIC varint'
+
+  firm b1, byte-at-or(data, add(offset, 1), 0)
+  firm b2, byte-at-or(data, add(offset, 2), 0)
+  firm b3, byte-at-or(data, add(offset, 3), 0)
+  firm b4, byte-at-or(data, add(offset, 4), 0)
+  firm b5, byte-at-or(data, add(offset, 5), 0)
+  firm b6, byte-at-or(data, add(offset, 6), 0)
+  firm b7, byte-at-or(data, add(offset, 7), 0)
+  firm high-part
+    add(add(shift-left(lead, 24), shift-left(b1, 16)), add(shift-left(b2, 8), b3))
+  firm low-part
+    add(add(shift-left(b4, 24), shift-left(b5, 16)), add(shift-left(b6, 8), b7))
+  firm decoded, add(multiply(high-part, 4294967296), low-part)
+
+  back
+    make okay
+      bind value
+        make quic-varint-decoded
+          bind value, decoded
+          bind bytes-consumed, 8

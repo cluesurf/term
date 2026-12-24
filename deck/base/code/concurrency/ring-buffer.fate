@@ -1,0 +1,376 @@
+# Bounded lock-free-semantics ring buffer (`ring-buffer`)
+# supporting SPSC, MPSC, and MPMC access modes with power-of-2
+# capacity rounding and statically proved head/tail wrap-around
+# indexing.
+mark stable
+
+load @fate/base/bit
+  find bitwise-and
+
+load @fate/base/compute/error
+  find compute-error
+
+load @fate/base/list
+  find get
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/result
+  find result
+
+# Producer/consumer concurrency discipline for a bounded ring
+# buffer.
+form access-mode
+  case single-producer-single-consumer
+  case multiple-producer-single-consumer
+  case multiple-producer-multiple-consumer
+
+# Typed empty slot constructor so every backend preserves the
+# exact element type parameter.
+task empty-slot, mark private
+  suit item
+  like maybe, like item
+
+  back make none
+
+# Round `requested >= 1` up to the smallest power of two at
+# least as large as `requested`.
+task next-power-of-two, mark private
+  take requested, like number
+  like number
+
+  case is-maximum(requested, 1)
+    back 1
+
+  flex power, 1
+  flex step, 0
+
+  walk case
+    and
+      is-below(power, requested)
+      is-below(step, 52)
+
+    save power, multiply(power, 2)
+    save step, add(step, 1)
+
+  back power
+
+# Bounded circular ring buffer with power-of-2 backing storage
+# and monotonic head/tail sequence counters.
+form ring-buffer, mark shared
+  suit item
+  link slots
+    like list
+      like maybe
+        like item
+  link limit, like number
+  link mask, like number
+  link mode, like access-mode
+  link head, like number
+    fall 0
+  link tail, like number
+    fall 0
+
+  # Map a monotonic sequence number into a valid backing slot
+  # index in `[0, self.slots.length)` via power-of-2 bitmask
+  # wrap-around.
+  task slot-index, mark private
+    take self
+    take sequence, like number
+
+    have call is-above, read(self.slots.length), code 0
+
+    like number
+
+    must call is-minimum, read(back), code 0
+    must call is-below, read(back), read self.slots.length
+
+    firm total, self.slots.length
+    firm masked, bitwise-and(sequence, self.mask)
+
+    case
+      and
+        is-minimum(masked, 0)
+        is-below(masked, total)
+
+      back masked
+
+    flex wrapped, modulo(sequence, total)
+
+    case is-below(wrapped, 0)
+      save wrapped, add(wrapped, total)
+
+    back wrapped
+
+  # Total power-of-2 element capacity of the ring buffer.
+  task capacity
+    take self
+    like number
+
+    back self.limit
+
+  # Number of elements currently stored in the ring buffer.
+  task length
+    take self
+    like number
+
+    back subtract(self.tail, self.head)
+
+  # True when zero elements are buffered.
+  task is-empty
+    take self
+    like boolean
+
+    back is-equal(self.head, self.tail)
+
+  # True when the buffer holds `capacity` elements.
+  task is-full
+    take self
+    like boolean
+
+    back is-minimum(subtract(self.tail, self.head), self.limit)
+
+  # Push `value` at the tail if space remains, or fail with
+  # `full`.
+  task push
+    take self
+    take value, like item
+    like result
+      like boolean
+      like compute-error
+
+    case self.is-full()
+      back
+        make error
+          bind value
+            make compute-error.full, bind reason, 'ring buffer capacity reached'
+    case is-equal(self.slots.length, 0)
+      back
+        make error
+          bind value
+            make compute-error.full, bind reason, 'ring buffer has zero backing slots'
+
+    firm index, self.slot-index(self.tail)
+
+    self.slots.set index, make some, bind value, value
+
+    save self.tail, add(self.tail, 1)
+    back make okay, bind value, true
+
+  # Pop the oldest element from the head, releasing its slot, or
+  # return `none` when empty.
+  task pop
+    take self
+    like maybe, like item
+
+    case
+      or
+        self.is-empty()
+        is-equal(self.slots.length, 0)
+
+      back make none
+
+    firm index, self.slot-index(self.head)
+    firm found, get(self.slots, index)
+
+    self.slots.set(index, empty-slot())
+
+    save self.head, add(self.head, 1)
+    back found
+
+  # Inspect the oldest element without removing it.
+  task peek
+    take self
+    like maybe, like item
+
+    case
+      or
+        self.is-empty()
+        is-equal(self.slots.length, 0)
+
+      back make none
+
+    firm index, self.slot-index(self.head)
+    back get(self.slots, index)
+
+  # Pop every buffered element in FIFO order into a list,
+  # leaving the ring buffer empty.
+  task drain
+    take self
+    like list, like item
+
+    flex drained, make list
+    firm total, self.length()
+    flex step, 0
+
+    walk case, is-below(step, total)
+      firm next-item, self.pop()
+
+      sift next-item
+        case some
+          take value, name element
+          drained.push(element)
+        case none
+          save self.head, self.tail
+
+      save step, add(step, 1)
+
+    back drained
+
+  # Clear every occupied slot and empty the buffer while
+  # preserving monotonic wrap-around sequence counters.
+  task clear
+    take self
+    like void
+
+    firm total, self.length()
+    flex step, 0
+
+    walk case, is-below(step, total)
+      self.pop()
+
+      save step, add(step, 1)
+
+# Open a bounded ring buffer whose capacity is rounded up to the
+# next power of two at least `minimum-capacity`.
+task open
+  suit item
+  take minimum-capacity, like number
+  take mode, like access-mode
+    fall make access-mode.single-producer-single-consumer
+  like result
+    like ring-buffer item
+    like compute-error
+
+  case is-below(minimum-capacity, 1)
+    back
+      make error
+        bind value
+          make compute-error.invalid-argument
+            bind reason, 'ring buffer capacity must be at least 1'
+
+  firm rounded, next-power-of-two(minimum-capacity)
+
+  flex slots, make list
+  flex index, 0
+
+  walk case, is-below(index, rounded)
+    firm blank
+      like maybe
+        like item
+      empty-slot()
+
+    slots.push(blank)
+
+    save index, add(index, 1)
+
+  back
+    make okay
+      bind value
+        make ring-buffer
+          bind slots, slots
+          bind limit, rounded
+          bind mask, subtract(rounded, 1)
+          bind mode, mode
+          bind head, 0
+          bind tail, 0
+
+# ---- Formally proved ring-buffer capacity, occupancy, and wraparound laws ----
+
+# Verified occupancy `tail - head` stays within `[0, limit]`.
+task verified-ring-occupancy
+  take head, like number
+  take tail, like number
+  take limit, like number
+
+  have is-above(limit, 0)
+  have is-minimum(tail, head)
+  have is-maximum(subtract(tail, head), limit)
+
+  like number
+
+  must is-minimum(read(back), 0)
+  must is-maximum(read(back), limit)
+
+  back subtract(tail, head)
+
+# Verified remaining free slots `limit - (tail - head)` stays within
+# `[0, limit]` and sums with occupancy to `limit`.
+task verified-ring-available
+  take head, like number
+  take tail, like number
+  take limit, like number
+
+  have is-above(limit, 0)
+  have is-minimum(tail, head)
+  have is-maximum(subtract(tail, head), limit)
+
+  like number
+
+  must is-minimum(read(back), 0)
+  must is-maximum(read(back), limit)
+  must is-equal(add(read(back), subtract(tail, head)), limit)
+
+  back subtract(limit, subtract(tail, head))
+
+# Verified wraparound index step `(index + 1)` wrapped against `limit`:
+# returns `0` at `limit - 1`, otherwise `index + 1`, always in `[0, limit)`.
+task verified-ring-wrap-next
+  take index, like number
+  take limit, like number
+
+  have is-above(limit, 0)
+  have is-minimum(index, 0)
+  have is-below(index, limit)
+
+  like number
+
+  must is-minimum(read(back), 0)
+  must is-below(read(back), limit)
+
+  firm next-index, add(index, 1)
+
+  case is-equal(next-index, limit)
+    back 0
+
+  back next-index
+
+rule ring-push-preserves-capacity-bound
+  seat head, like integer
+  seat tail, like integer
+  seat limit, like integer
+  have not-full, is-below(subtract(tail, head), limit)
+  have ordered, is-minimum(tail, head)
+  show hold
+    and
+      is-minimum(subtract(add(tail, 1), head), 1)
+      is-maximum(subtract(add(tail, 1), head), limit)
+  calm hold
+
+rule ring-pop-preserves-head-tail-order
+  seat head, like integer
+  seat tail, like integer
+  seat limit, like integer
+  have not-empty, is-below(head, tail)
+  have within-limit, is-maximum(subtract(tail, head), limit)
+  show hold
+    and
+      is-minimum(subtract(tail, add(head, 1)), 0)
+      is-below(subtract(tail, add(head, 1)), limit)
+  calm hold
+
+rule ring-power-of-two-mask-in-bounds
+  seat limit, like integer
+  have positive, is-above(limit, 0)
+  show hold, and(is-minimum(subtract(limit, 1), 0), is-below(subtract(limit, 1), limit))
+  calm hold
+
+rule ring-occupancy-plus-free-equals-limit
+  seat head, like integer
+  seat tail, like integer
+  seat limit, like integer
+  show hold
+    is-equal(add(subtract(tail, head), subtract(limit, subtract(tail, head))), limit)
+  calm hold

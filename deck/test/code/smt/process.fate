@@ -1,0 +1,438 @@
+# Shared pure-Term persistent incremental Z3 solver bridge over
+# `@fate/base/process/child`, `@fate/base/environment`, and
+# `@fate/base/mutex`. Replaces duplicated `runtime/smt-text.*`
+# shims across Rust, Swift, and Kotlin with one single-source
+# implementation.
+#
+# Keeps one warm `z3 -in -memory:<MB>` child process serialized
+# by a mutex across concurrent proof queries, framing each query
+# inside `(push 1)` / `(pop 1)` +
+# `(echo "__TERM_SMT_FRAME_END__")`, restarting once on crash or
+# solver error, and returning `unavailable` when `z3` is absent
+# or `TERM_Z3_DISABLED=1`.
+load @fate/base/environment
+  find variable, name environment-variable
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/mutex
+  find make-mutex
+  find mutex
+
+load @fate/base/process
+  find child
+
+load @fate/base/process/child
+  find read-line
+  find read-state
+  find start, name start-child
+  find stop, name stop-child
+  find write, name write-child
+
+load @fate/base/text
+  find ends-with
+  find split
+  find starts-with
+  find substring
+  find trim
+  find trim-start
+
+load @fate/base/text/number
+  find parse-integer
+
+firm frame-sentinel, '__TERM_SMT_FRAME_END__'
+
+firm default-timeout-milliseconds, 5000
+
+firm default-memory-megabytes, 512
+
+form smt-process-state, mark shared
+  link guard, like mutex
+  link binary-missing, like boolean
+  link active-child, like maybe, like child
+
+task make-smt-process-state
+  like smt-process-state
+
+  firm empty-child, like maybe, like child
+    make none
+
+  back
+    make smt-process-state
+      bind guard, make-mutex()
+      bind binary-missing, false
+      bind active-child, empty-child
+
+firm shared-smt-state, make-smt-process-state()
+
+task configured-timeout-milliseconds, mark private
+  like number
+
+  firm raw, environment-variable('TERM_Z3_TIMEOUT_MS')
+
+  case is-absent(raw)
+    back default-timeout-milliseconds
+
+  fork
+    mark unsafe
+    firm parsed, parse-integer(raw, 10)
+
+    case is-above(parsed, 0)
+      back parsed
+
+    back default-timeout-milliseconds
+
+  halt take
+    take problem
+
+    back default-timeout-milliseconds
+
+task configured-memory-megabytes, mark private
+  like number
+
+  firm raw, environment-variable('TERM_Z3_MEMORY_MB')
+
+  case is-absent(raw)
+    back default-memory-megabytes
+
+  fork
+    mark unsafe
+    firm parsed, parse-integer(raw, 10)
+
+    case is-minimum(parsed, 64)
+      back parsed
+
+    back default-memory-megabytes
+
+  halt take
+    take problem
+
+    back default-memory-megabytes
+
+task configured-z3-binary, mark private
+  like text
+
+  firm explicit, environment-variable('TERM_Z3')
+
+  case is-present(explicit)
+    back explicit
+
+  back 'z3'
+
+task is-solver-disabled, mark private
+  like boolean
+
+  back is-equal(environment-variable('TERM_Z3_DISABLED'), '1')
+
+task strip-carriage-return, mark private
+  take line, like text
+  like text
+
+  case ends-with(line, '\r')
+    back substring(line, 0, subtract(line.length, 1))
+
+  back line
+
+task frame-incremental-script, mark private
+  take script, like text
+  take timeout-milliseconds, like number
+  like text
+
+  firm raw-lines, split(script, '\n')
+  firm raw-count, raw-lines.length
+  flex start-index, 0
+
+  walk case, is-below(start-index, raw-count)
+    firm trimmed-leading, trim(raw-lines.get(start-index))
+    firm is-skippable
+      or
+        is-equal(trimmed-leading, '')
+        starts-with(trimmed-leading, ';')
+    case not(is-skippable)
+      halt
+
+    save start-index, add(start-index, 1)
+
+  case
+    and
+      is-below(start-index, raw-lines.length)
+      is-equal(trim(raw-lines.get(start-index)), '(reset)')
+
+    save start-index, add(start-index, 1)
+
+  flex body-lines, like list, like text
+    make list
+
+  flex has-inner-reset, false
+  flex cursor, start-index
+
+  walk case, is-below(cursor, raw-count)
+    firm current-line, raw-lines.get(cursor)
+
+    case is-equal(current-line.trim(), '(reset)')
+      save has-inner-reset, true
+
+    body-lines.push(current-line)
+
+    save cursor, add(cursor, 1)
+
+  case has-inner-reset
+    flex reset-parts, like list, like text
+      make list
+
+    reset-parts.push('(set-option :timeout {timeout-milliseconds})')
+    reset-parts.push(body-lines.join('\n'))
+    reset-parts.push('(reset)')
+    reset-parts.push('(echo "{frame-sentinel}")')
+    reset-parts.push('')
+
+    back reset-parts.join('\n')
+
+  firm body-count, body-lines.length
+
+  flex hoisted-options, like list, like text
+    make list
+
+  flex first-non-option, 0
+
+  walk case, is-below(first-non-option, body-count)
+    firm trimmed-line, trim(body-lines.get(first-non-option))
+    firm is-option-prefix
+      or
+        is-absent(trimmed-line)
+        starts-with(trimmed-line, ';')
+        starts-with(trimmed-line, '(set-option ')
+
+    case not(is-option-prefix)
+      halt
+
+    case starts-with(trimmed-line, '(set-option ')
+      hoisted-options.push(trimmed-line)
+
+    save first-non-option, add(first-non-option, 1)
+
+  flex inner-lines, like list, like text
+    make list
+
+  flex inner-cursor, first-non-option
+
+  walk case, is-below(inner-cursor, body-count)
+    inner-lines.push(body-lines.get(inner-cursor))
+
+    save inner-cursor, add(inner-cursor, 1)
+
+  flex assembled, like list, like text
+    make list
+
+  assembled.push('(set-option :timeout {timeout-milliseconds})')
+
+  walk hoisted-options
+    take option-line
+
+    assembled.push(option-line)
+
+  assembled.push('(push 1)')
+  assembled.push(inner-lines.join('\n'))
+  assembled.push('(pop 1)')
+  assembled.push('(echo "{frame-sentinel}")')
+  assembled.push('')
+
+  back assembled.join('\n')
+
+task terminate-active-child, mark private
+  like void
+
+  firm current-child, shared-smt-state.active-child
+
+  firm cleared, like maybe, like child
+    make none
+
+  save shared-smt-state.active-child, cleared
+
+  sift current-child
+    case some
+      take value, name running
+      stop-child(running, 'hard')
+    case none
+      back
+
+task live-active-child, mark private
+  like maybe, like child
+
+  sift shared-smt-state.active-child
+    case none
+      back make none
+
+    case some
+      take value, name running
+
+      firm status, read-state(running)
+
+      case not(status.ended)
+        back make some, bind value, running
+
+      terminate-active-child()
+      back make none
+
+task ensure-active-child
+  mark async
+  mark private
+  like maybe, like child
+
+  case shared-smt-state.binary-missing
+    back make none
+
+  firm existing, live-active-child()
+
+  sift existing
+    case some
+      take value, name running
+      back make some, bind value, running
+
+    case none
+      firm binary, configured-z3-binary()
+      firm memory-megabytes, configured-memory-megabytes()
+
+      flex arguments, like list, like text
+        make list
+
+      arguments.push('-in')
+      arguments.push('-memory:{memory-megabytes}')
+
+      fork
+        mark unsafe
+        firm spawned
+          start-child
+            bind command, binary
+            bind argument-list, arguments
+            bind group, true
+            wait true
+
+        firm wrapped, like maybe, like child
+          make some, bind value, spawned
+
+        save shared-smt-state.active-child, wrapped
+        back wrapped
+
+      halt take
+        take problem
+
+        save shared-smt-state.binary-missing, true
+        back make none
+
+task run-frame-on-child
+  mark async
+  mark private
+  take running, like child
+  take payload, like text
+  like maybe, like text
+
+  fork
+    mark unsafe
+    write-child(running, payload, wait true)
+
+    flex collected, like list, like text
+      make list
+
+    firm quoted-sentinel, '"{frame-sentinel}"'
+    firm maximum-lines, 1048576
+    flex line-count, 0
+
+    walk case, is-below(line-count, maximum-lines)
+      firm entry, read-line(running, 'output', wait true)
+
+      case entry.ended
+        back make none
+
+      firm clean-line, strip-carriage-return(entry.line)
+      firm trimmed-line, clean-line.trim()
+
+      case
+        or
+          is-equal(trimmed-line, frame-sentinel)
+          is-equal(trimmed-line, quoted-sentinel)
+
+        back make some, bind value, collected.join('\n')
+
+      collected.push(clean-line)
+
+      save line-count, add(line-count, 1)
+
+    back make none
+
+  halt take
+    take problem
+
+    back make none
+
+# Evaluate one SMT-LIB2 script on the shared persistent Z3 child
+# process. Serialized across concurrent callers via `mutex`.
+task evaluate-smt-process, mark async
+  take script, like text
+  like text
+
+  case is-solver-disabled()
+    back 'unavailable'
+
+  firm timeout-milliseconds, configured-timeout-milliseconds()
+  firm payload, frame-incremental-script(script, timeout-milliseconds)
+
+  shared-smt-state.guard.lock(wait true)
+
+  flex final-answer, 'unknown'
+  flex attempt, 0
+
+  fork
+    mark unsafe
+    walk case, is-below(attempt, 2)
+      firm maybe-child, ensure-active-child()
+
+      sift maybe-child
+        case none
+          save final-answer, 'unavailable'
+
+          halt
+
+        case some
+          take value, name running
+
+          firm outcome, run-frame-on-child(running, payload)
+
+          sift outcome
+            case some
+              take value, name answer
+
+              case
+                or
+                  not(starts-with(trim-start(answer), '(error'))
+                  is-equal(attempt, 1)
+
+                save final-answer, answer
+
+                halt
+
+              terminate-active-child()
+
+            case none
+              terminate-active-child()
+
+              case is-equal(attempt, 1)
+                save final-answer, 'unknown'
+
+                halt
+
+      save attempt, add(attempt, 1)
+
+  halt take
+    take problem
+
+    terminate-active-child()
+
+    save final-answer, 'unknown'
+
+  shared-smt-state.guard.unlock(wait true)
+  back final-answer

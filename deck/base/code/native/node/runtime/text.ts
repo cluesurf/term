@@ -1,5 +1,5 @@
 // Minimal Node locale text formatting and casing shim.
-// Code-point counting runs in pure Term (`@term/base/text/unicode`).
+// Code-point counting runs in pure Term (`@fate/base/text/unicode`).
 const text = {
   formatNumber: (
     value: number,

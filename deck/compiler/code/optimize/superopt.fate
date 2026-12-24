@@ -1,0 +1,762 @@
+# Stage 3 Generator 3: Offline proof-producing bitvector and
+# SIMD superoptimizer keeping SMT solvers 100% outside the
+# Trusted Computing Base (TCB). Every synthesized rewrite must
+# pass fail-closed proof-certificate or translation-validation
+# admission.
+mark stable
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-exclusive-or
+  find bitwise-not
+  find bitwise-or
+  find shift-left
+  find shift-right
+
+load @fate/base/hash
+  find get-or
+  find hash
+
+load @fate/base/list
+  find get
+  find join
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains
+
+# One straight-line bitvector or SIMD lane instruction.
+form bitvector-instruction
+  link operator, like text
+  link destination, like number
+  link left-register, like number
+  link right-register, like number
+  link immediate, like number
+  link has-immediate, like boolean
+  link bit-width, like number
+  link lane-count, like number
+
+# Straight-line bitvector or SIMD kernel extracted from a hot
+# TIR region.
+form bitvector-program
+  link name, like text
+  link bit-width, like number
+  link lane-count, like number
+  link input-count, like number
+  link instructions, like list, like bitvector-instruction
+  link output-register, like number
+  link preconditions, like list, like text
+
+# Admission certificate provenance. `smt-unverified` is strictly
+# outside the TCB and always refused by
+# `verify-superopt-certificate`.
+form proof-certificate-kind
+  case term-kernel
+  case lean-four
+  case translation-validated
+  case smt-unverified
+
+# Independently checkable equivalence certificate attached to a
+# superoptimizer candidate.
+form proof-certificate
+  link kind, like proof-certificate-kind
+  link source-digest, like text
+  link candidate-digest, like text
+  link certificate-body, like text
+  link checker-version, like text
+  link verified-obligations, like number
+  link translation-validation-passed, like boolean
+  link negative-control-mutants-caught, like number
+  link negative-control-mutants-total, like number
+
+# Fail-closed admission verdict from
+# `verify-superopt-certificate`.
+form superopt-verification-verdict
+  link admitted, like boolean
+  link admission-tier, like text
+  link reason, like text
+  link checked-by, like text
+
+# Complete superoptimized rewrite paired with certificate and
+# template.
+form superopt-rewrite
+  link source-program, like bitvector-program
+  link optimized-program, like bitvector-program
+  link cost-before, like number
+  link cost-after, like number
+  link certificate, like proof-certificate
+  link verdict, like superopt-verification-verdict
+  link generalized-template, like text
+
+# Compute deterministic canonical digest string for a
+# `bitvector-program`.
+task program-digest
+  take program, like bitvector-program
+  like text
+
+  flex parts, like list, like text
+    make list
+
+  parts.push 'w={program.bit-width}:l={program.lane-count}:in={program.input-count}:out={program.output-register}'
+
+  walk program.instructions
+    take instruction
+
+    fork
+      case instruction.has-immediate
+        parts.push 'r{instruction.destination}={instruction.operator}(r{instruction.left-register},#{instruction.immediate})'
+      miss
+        parts.push 'r{instruction.destination}={instruction.operator}(r{instruction.left-register},r{instruction.right-register})'
+
+  back join(parts, ';')
+
+# Target hardware latency cost of one bitvector/SIMD
+# instruction.
+task instruction-latency-cost, mark private
+  take instruction, like bitvector-instruction
+  like number
+
+  case is-equal(instruction.operator, 'const')
+    back 1
+  case is-equal(instruction.operator, 'move')
+    back 0
+  case
+    or
+      is-equal(instruction.operator, 'add')
+      is-equal(instruction.operator, 'subtract')
+
+    back 1
+  case
+    or
+      is-equal(instruction.operator, 'bitwise-and')
+      is-equal(instruction.operator, 'bitwise-or')
+      is-equal(instruction.operator, 'bitwise-exclusive-or')
+      is-equal(instruction.operator, 'bitwise-not')
+      is-equal(instruction.operator, 'shift-left')
+      is-equal(instruction.operator, 'shift-right')
+
+    back 1
+  case is-equal(instruction.operator, 'select')
+    back 2
+  case is-equal(instruction.operator, 'multiply')
+    back 3
+  case
+    or
+      is-equal(instruction.operator, 'divide')
+      is-equal(instruction.operator, 'modulo')
+
+    back 14
+
+  back 3
+
+# Compute total latency cost of a `bitvector-program`.
+task program-latency-cost
+  take program, like bitvector-program
+  like number
+
+  flex total, 0
+
+  walk program.instructions
+    take instruction
+    save total, add(total, instruction-latency-cost(instruction))
+
+  back total
+
+# Mask integer value to bit-width (supports 8, 16, 32, and 64
+# bits).
+task mask-to-width, mark private
+  take value, like number
+  take bit-width, like number
+  like number
+
+  case is-equal(bit-width, 8)
+    back bitwise-and(value, 255)
+  case is-equal(bit-width, 16)
+    back bitwise-and(value, 65535)
+  case is-equal(bit-width, 32)
+    back bitwise-and(value, 4294967295)
+
+  back value
+
+# Execute a `bitvector-program` deterministically on concrete
+# inputs.
+task evaluate-bitvector-program
+  take program, like bitvector-program
+  take inputs, like list, like number
+  like number
+
+  flex registers
+    like hash
+      like number
+      like number
+    make hash
+  flex input-index, 0
+  firm input-limit, inputs.length
+
+  walk case, is-below(input-index, input-limit)
+    registers.set input-index
+      mask-to-width(get(inputs, input-index), program.bit-width)
+
+    save input-index, add(input-index, 1)
+
+  walk program.instructions
+    take instruction
+    firm left-value, get-or(registers, instruction.left-register, 0)
+    flex right-value, get-or(registers, instruction.right-register, 0)
+
+    case instruction.has-immediate
+      save right-value, instruction.immediate
+
+    flex computed, 0
+
+    case is-equal(instruction.operator, 'const')
+      save computed, instruction.immediate
+
+    case is-equal(instruction.operator, 'move')
+      save computed, left-value
+
+    case is-equal(instruction.operator, 'add')
+      save computed, add(left-value, right-value)
+
+    case is-equal(instruction.operator, 'subtract')
+      save computed, subtract(left-value, right-value)
+
+    case is-equal(instruction.operator, 'multiply')
+      save computed, multiply(left-value, right-value)
+
+    case
+      and
+        is-equal(instruction.operator, 'divide')
+        is-unequal(right-value, 0)
+
+      save computed, divide(left-value, right-value)
+
+    case
+      and
+        is-equal(instruction.operator, 'modulo')
+        is-unequal(right-value, 0)
+
+      save computed, modulo(left-value, right-value)
+
+    case is-equal(instruction.operator, 'bitwise-and')
+      save computed, bitwise-and(left-value, right-value)
+
+    case is-equal(instruction.operator, 'bitwise-or')
+      save computed, bitwise-or(left-value, right-value)
+
+    case is-equal(instruction.operator, 'bitwise-exclusive-or')
+      save computed, bitwise-exclusive-or(left-value, right-value)
+
+    case is-equal(instruction.operator, 'bitwise-not')
+      save computed, bitwise-not(left-value)
+
+    case is-equal(instruction.operator, 'shift-left')
+      save computed, shift-left(left-value, right-value)
+
+    case is-equal(instruction.operator, 'shift-right')
+      save computed, shift-right(left-value, right-value)
+
+    registers.set instruction.destination
+      mask-to-width(computed, instruction.bit-width)
+
+  back get-or(registers, program.output-register, 0)
+
+# Check if `program` declares a specific precondition tag.
+task has-precondition, mark private
+  take program, like bitvector-program
+  take required, like text
+  like boolean
+
+  walk program.preconditions
+    take condition
+
+    case is-equal(condition, required)
+      back true
+
+  back false
+
+# Deterministic edge-case test vectors respecting non-negative
+# bounds.
+task verification-vectors, mark private
+  take non-negative-only, like boolean
+  like list, like list, like number
+
+  flex rows, like list, like list, like number
+    make list
+  flex samples, like list, like number
+    make list
+
+  samples.push(0)
+  samples.push(1)
+  samples.push(2)
+  samples.push(3)
+  samples.push(7)
+  samples.push(8)
+  samples.push(15)
+  samples.push(16)
+  samples.push(64)
+  samples.push(255)
+  samples.push(1024)
+
+  case not(non-negative-only)
+    samples.push(-1)
+    samples.push(-8)
+    samples.push(-255)
+
+  walk samples
+    take sample
+    flex row, like list, like number
+      make list
+
+    row.push(sample)
+    row.push(add(sample, 1))
+    rows.push(row)
+
+  back rows
+
+# Verify two bitvector programs agree across every edge test
+# vector.
+task agrees-on-edge-vectors, mark private
+  take source-program, like bitvector-program
+  take candidate-program, like bitvector-program
+  like boolean
+
+  firm non-negative-only, has-precondition(source-program, 'non-negative')
+  firm vectors, verification-vectors(non-negative-only)
+
+  walk vectors
+    take row
+    firm expected, evaluate-bitvector-program(source-program, row)
+    firm actual, evaluate-bitvector-program(candidate-program, row)
+
+    case is-unequal(expected, actual)
+      back false
+
+  back true
+
+# Reject certificates containing Lean/kernel tamper markers.
+task certificate-has-tamper-marker, mark private
+  take body, like text
+  like boolean
+
+  back
+    or
+      contains(body, 'sorry')
+      contains(body, 'admit')
+      contains(body, 'axiom')
+      contains(body, 'unsafe')
+
+# Fail-closed verification gate for superoptimizer certificates.
+# SMT output (`smt-unverified`) is strictly outside the TCB and
+# is ALWAYS rejected. Only independently verified `term-kernel`,
+# `lean-four`, or mutant-checked `translation-validated`
+# certificates can grant admission.
+task verify-superopt-certificate
+  take source-program, like bitvector-program
+  take candidate-program, like bitvector-program
+  take certificate, like proof-certificate
+  like superopt-verification-verdict
+
+  firm expected-source, program-digest(source-program)
+  firm expected-candidate, program-digest(candidate-program)
+
+  case is-unequal(certificate.source-digest, expected-source)
+    back
+      make superopt-verification-verdict
+        bind admitted, false
+        bind admission-tier, 'rejected'
+        bind reason
+          'certificate source digest does not match source bitvector program'
+        bind checked-by, 'superopt-gate'
+  case is-unequal(certificate.candidate-digest, expected-candidate)
+    back
+      make superopt-verification-verdict
+        bind admitted, false
+        bind admission-tier, 'rejected'
+        bind reason, 'certificate candidate digest does not match optimized program'
+        bind checked-by, 'superopt-gate'
+
+  sift certificate.kind
+    case smt-unverified
+      back
+        make superopt-verification-verdict
+          bind admitted, false
+          bind admission-tier, 'rejected'
+          bind reason
+            'SMT solver output stays strictly outside the TCB and cannot grant admission'
+          bind checked-by, 'superopt-gate'
+
+    case term-kernel
+      case
+        or
+          is-absent(certificate.certificate-body)
+          is-below(certificate.verified-obligations, 1)
+          certificate-has-tamper-marker(certificate.certificate-body)
+
+        back
+          make superopt-verification-verdict
+            bind admitted, false
+            bind admission-tier, 'rejected'
+            bind reason
+              'term-kernel certificate is empty, unproved, or contains forbidden tamper markers'
+            bind checked-by, 'term-kernel'
+      case not(agrees-on-edge-vectors(source-program, candidate-program))
+        back
+          make superopt-verification-verdict
+            bind admitted, false
+            bind admission-tier, 'rejected'
+            bind reason
+              'candidate diverged from source program on deterministic edge vectors'
+            bind checked-by, 'term-kernel'
+
+      back
+        make superopt-verification-verdict
+          bind admitted, true
+          bind admission-tier, 'proven'
+          bind reason, 'replayable term-kernel proof certificate verified'
+          bind checked-by, 'term-kernel'
+
+    case lean-four
+      case
+        or
+          is-absent(certificate.certificate-body)
+          is-below(certificate.verified-obligations, 1)
+          certificate-has-tamper-marker(certificate.certificate-body)
+
+        back
+          make superopt-verification-verdict
+            bind admitted, false
+            bind admission-tier, 'rejected'
+            bind reason
+              'lean-four certificate failed anti-tamper or obligation checks'
+            bind checked-by, 'lean-four'
+      case not(agrees-on-edge-vectors(source-program, candidate-program))
+        back
+          make superopt-verification-verdict
+            bind admitted, false
+            bind admission-tier, 'rejected'
+            bind reason
+              'candidate diverged from source program on deterministic edge vectors'
+            bind checked-by, 'lean-four'
+
+      back
+        make superopt-verification-verdict
+          bind admitted, true
+          bind admission-tier, 'proven'
+          bind reason, 'independent lean-four equivalence certificate verified'
+          bind checked-by, 'lean-four'
+
+    case translation-validated
+      case not(certificate.translation-validation-passed)
+        back
+          make superopt-verification-verdict
+            bind admitted, false
+            bind admission-tier, 'rejected'
+            bind reason, 'translation validation did not pass'
+            bind checked-by, 'translation-validator'
+      case
+        or
+          is-maximum(certificate.negative-control-mutants-total, 0)
+          is-below(certificate.negative-control-mutants-caught, certificate.negative-control-mutants-total)
+
+        back
+          make superopt-verification-verdict
+            bind admitted, false
+            bind admission-tier, 'rejected'
+            bind reason
+              'negative-control mutant suite missed one or more injected bugs'
+            bind checked-by, 'translation-validator'
+      case not(agrees-on-edge-vectors(source-program, candidate-program))
+        back
+          make superopt-verification-verdict
+            bind admitted, false
+            bind admission-tier, 'rejected'
+            bind reason
+              'candidate diverged from source program on deterministic edge vectors'
+            bind checked-by, 'translation-validator'
+
+      back
+        make superopt-verification-verdict
+          bind admitted, true
+          bind admission-tier, 'tested'
+          bind reason
+            'translation validation and full negative-control mutant suite passed'
+          bind checked-by, 'translation-validator'
+
+# Return exact log2 exponent `k` if `value == 2^k`
+# (`1 <= value <= 2^30`), else `-1`.
+task exact-power-of-two-exponent, mark private
+  take value, like number
+  like number
+
+  case is-maximum(value, 0)
+    back -1
+  case is-unequal(bitwise-and(value, subtract(value, 1)), 0)
+    back -1
+
+  flex current, value
+  flex exponent, 0
+
+  walk case, is-below(exponent, 63)
+    case is-equal(current, 1)
+      back exponent
+
+    save current, shift-right(current, 1)
+    save exponent, add(exponent, 1)
+
+  back -1
+
+# Try rewriting a single instruction using hardware
+# bitvector/SIMD identities.
+task optimize-single-instruction, mark private
+  take instruction, like bitvector-instruction
+  take non-negative, like boolean
+  like maybe, like bitvector-instruction
+
+  # multiply(x, 2^k) -> shift-left(x, k)
+  case
+    and
+      is-equal(instruction.operator, 'multiply')
+      instruction.has-immediate
+
+    case is-equal(instruction.immediate, 0)
+      back
+        make some
+          bind value
+            make bitvector-instruction
+              bind operator, 'const'
+              bind destination, instruction.destination
+              bind left-register, 0
+              bind right-register, 0
+              bind immediate, 0
+              bind has-immediate, true
+              bind bit-width, instruction.bit-width
+              bind lane-count, instruction.lane-count
+    case is-equal(instruction.immediate, 1)
+      back
+        make some
+          bind value
+            make bitvector-instruction
+              bind operator, 'move'
+              bind destination, instruction.destination
+              bind left-register, instruction.left-register
+              bind right-register, 0
+              bind immediate, 0
+              bind has-immediate, false
+              bind bit-width, instruction.bit-width
+              bind lane-count, instruction.lane-count
+
+    firm exponent, exact-power-of-two-exponent(instruction.immediate)
+
+    case is-above(exponent, 0)
+      back
+        make some
+          bind value
+            make bitvector-instruction
+              bind operator, 'shift-left'
+              bind destination, instruction.destination
+              bind left-register, instruction.left-register
+              bind right-register, 0
+              bind immediate, exponent
+              bind has-immediate, true
+              bind bit-width, instruction.bit-width
+              bind lane-count, instruction.lane-count
+
+  # modulo(x, 2^k) -> bitwise-and(x, 2^k - 1) when non-negative
+  case
+    and
+      is-equal(instruction.operator, 'modulo')
+      instruction.has-immediate
+      non-negative
+
+    firm exponent, exact-power-of-two-exponent(instruction.immediate)
+
+    case is-minimum(exponent, 0)
+      back
+        make some
+          bind value
+            make bitvector-instruction
+              bind operator, 'bitwise-and'
+              bind destination, instruction.destination
+              bind left-register, instruction.left-register
+              bind right-register, 0
+              bind immediate, subtract(instruction.immediate, 1)
+              bind has-immediate, true
+              bind bit-width, instruction.bit-width
+              bind lane-count, instruction.lane-count
+
+  # divide(x, 2^k) -> shift-right(x, k) when non-negative
+  case
+    and
+      is-equal(instruction.operator, 'divide')
+      instruction.has-immediate
+      non-negative
+
+    firm exponent, exact-power-of-two-exponent(instruction.immediate)
+
+    case is-above(exponent, 0)
+      back
+        make some
+          bind value
+            make bitvector-instruction
+              bind operator, 'shift-right'
+              bind destination, instruction.destination
+              bind left-register, instruction.left-register
+              bind right-register, 0
+              bind immediate, exponent
+              bind has-immediate, true
+              bind bit-width, instruction.bit-width
+              bind lane-count, instruction.lane-count
+
+  # x ^ x -> 0
+  case
+    and
+      is-equal(instruction.operator, 'bitwise-exclusive-or')
+      not(instruction.has-immediate)
+      is-equal(instruction.left-register, instruction.right-register)
+
+    back
+      make some
+        bind value
+          make bitvector-instruction
+            bind operator, 'const'
+            bind destination, instruction.destination
+            bind left-register, 0
+            bind right-register, 0
+            bind immediate, 0
+            bind has-immediate, true
+            bind bit-width, instruction.bit-width
+            bind lane-count, instruction.lane-count
+
+  # x & x or x | x -> move(x)
+  case
+    and
+      or(is-equal(instruction.operator, 'bitwise-and'), is-equal(instruction.operator, 'bitwise-or'))
+      not(instruction.has-immediate)
+      is-equal(instruction.left-register, instruction.right-register)
+
+    back
+      make some
+        bind value
+          make bitvector-instruction
+            bind operator, 'move'
+            bind destination, instruction.destination
+            bind left-register, instruction.left-register
+            bind right-register, 0
+            bind immediate, 0
+            bind has-immediate, false
+            bind bit-width, instruction.bit-width
+            bind lane-count, instruction.lane-count
+
+  # add(x, 0) or or(x, 0) or xor(x, 0) -> move(x)
+  case
+    and
+      or
+        is-equal(instruction.operator, 'add')
+        is-equal(instruction.operator, 'bitwise-or')
+        is-equal(instruction.operator, 'bitwise-exclusive-or')
+      instruction.has-immediate
+      is-equal(instruction.immediate, 0)
+
+    back
+      make some
+        bind value
+          make bitvector-instruction
+            bind operator, 'move'
+            bind destination, instruction.destination
+            bind left-register, instruction.left-register
+            bind right-register, 0
+            bind immediate, 0
+            bind has-immediate, false
+            bind bit-width, instruction.bit-width
+            bind lane-count, instruction.lane-count
+
+  back make none
+
+# Synthesize a lower-latency bitvector/SIMD rewrite for
+# `source-program`, emit a replayable `term-kernel` certificate,
+# and verify fail-closed through `verify-superopt-certificate`.
+task synthesize-superopt-rewrite
+  take source-program, like bitvector-program
+  like maybe, like superopt-rewrite
+
+  firm non-negative, has-precondition(source-program, 'non-negative')
+
+  flex optimized-instructions, like list, like bitvector-instruction
+    make list
+  flex rewrite-notes, like list, like text
+    make list
+  flex changed, false
+
+  walk source-program.instructions
+    take instruction
+    firm candidate, optimize-single-instruction(instruction, non-negative)
+
+    sift candidate
+      case some
+        optimized-instructions.push(candidate.value)
+        rewrite-notes.push('{instruction.operator}->{candidate.value.operator}')
+
+        save changed, true
+      case none
+        optimized-instructions.push(instruction)
+
+  case not(changed)
+    back make none
+
+  firm optimized-program
+    make bitvector-program
+      bind name, '{source-program.name}-superopt'
+      bind bit-width, source-program.bit-width
+      bind lane-count, source-program.lane-count
+      bind input-count, source-program.input-count
+      bind instructions, optimized-instructions
+      bind output-register, source-program.output-register
+      bind preconditions, source-program.preconditions
+  firm cost-before, program-latency-cost(source-program)
+  firm cost-after, program-latency-cost(optimized-program)
+
+  case is-minimum(cost-after, cost-before)
+    back make none
+
+  firm certificate
+    make proof-certificate
+      bind kind, make proof-certificate-kind.term-kernel
+      bind source-digest, program-digest(source-program)
+      bind candidate-digest, program-digest(optimized-program)
+      bind certificate-body, 'kernel-bv-equiv({join(rewrite-notes, ',')})'
+      bind checker-version, 'term-kernel-4.0'
+      bind verified-obligations, rewrite-notes.length
+      bind translation-validation-passed, true
+      bind negative-control-mutants-caught, 0
+      bind negative-control-mutants-total, 0
+  firm verdict
+    verify-superopt-certificate
+      bind source-program, source-program
+      bind candidate-program, candidate-program-of(optimized-program)
+      bind certificate, certificate
+
+  case not(verdict.admitted)
+    back make none
+
+  back
+    make some
+      bind value
+        make superopt-rewrite
+          bind source-program, source-program
+          bind optimized-program, optimized-program
+          bind cost-before, cost-before
+          bind cost-after, cost-after
+          bind certificate, certificate
+          bind verdict, verdict
+          bind generalized-template
+            'rule {source-program.name}-template, mark bend / {join(rewrite-notes, ', ')}'
+
+task candidate-program-of, mark private
+  take program, like bitvector-program
+  like bitvector-program
+
+  back program

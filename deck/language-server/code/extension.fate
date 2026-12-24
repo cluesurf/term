@@ -1,0 +1,395 @@
+# THE VS CODE CLIENT for the Fate language server. It launches
+# the bundled server (code/pump.fate, built to make/server.js
+# beside this extension) on VS Code's bundled Electron Node
+# runtime (`{ module, transport: stdio }`), or a custom
+# executable/script configured via `fate.server.path`, and
+# speaks LSP over stdio. Syntax highlighting is the TextMate
+# grammar in text/tree.json; this client adds semantic features,
+# the Proof View (code/info-view.fate), a status bar indicator,
+# crash recovery, and terminal runners for `fate run` and
+# `fate test`.
+load ./info-view
+  find start-proof-view
+  find set-proof-client
+  find notify-server-ready
+
+load ./status-view
+  find start-status-view
+  find set-status-client
+  find refresh-workspace-status
+
+load ./draft-decorations
+  find start-draft-decorations
+  find set-draft-client
+  find refresh-draft-decorations
+
+load @fate/base/json
+  find as-boolean
+  find as-text
+  find from-text
+  find get-field
+  find is-boolean
+  find is-object
+  find is-text
+  find make-object
+  find set-field
+
+load @fate/base/math
+  find maximum
+
+bind node-path, name 'node:path'
+
+bind vscode, name 'vscode'
+
+bind language-client, name 'vscode-languageclient/node'
+
+bind vscode-host, name '@fate/language-server/code/runtime/vscode-host'
+
+form extension-state, mark shared
+  link client, like dynamic
+  link state-sub, like dynamic
+  link status-bar, like dynamic
+  link output, like dynamic
+  link watcher, like dynamic
+  link default-server, like text
+  link restarting, like boolean
+  link no-prompt, like boolean
+  link emit-preview, like dynamic
+
+firm ext
+  make extension-state
+    bind client, vscode-host.no-value()
+    bind state-sub, vscode-host.no-value()
+    bind status-bar, vscode-host.no-value()
+    bind output, vscode-host.no-value()
+    bind watcher, vscode-host.no-value()
+    bind default-server, ''
+    bind restarting, false
+    bind no-prompt, false
+    bind emit-preview, vscode-host.no-value()
+
+task set-status, mark private
+  take mode, like text
+  like void
+
+  case is-equal(mode, 'running')
+    vscode-host.update-status-item ext.status-bar
+      '$(check) Fate'
+      'Fate language server running (click to toggle Proof View)'
+      'fate.toggleProof'
+
+    back
+
+  case is-equal(mode, 'stopped')
+    vscode-host.update-status-item ext.status-bar
+      '$(error) Fate'
+      'Fate language server stopped (click to restart)'
+      'fate.restartServer'
+
+    back
+
+  vscode-host.update-status-item ext.status-bar
+    '$(sync~spin) Fate'
+    'Fate language server starting'
+    'fate.toggleProof'
+
+task make-client, mark private
+  like dynamic
+
+  firm custom-path, vscode-host.configured-server-path(vscode)
+  firm server-mode, vscode-host.configured-server-mode(vscode)
+  firm transport, vscode-host.stdio-transport(language-client)
+
+  firm serving
+    vscode-host.server-options vscode
+      ext.default-server
+      custom-path
+      server-mode
+      transport
+
+  firm options, vscode-host.client-options(ext.watcher, ext.output)
+  back vscode-host.new-language-client(language-client, serving, options)
+
+task attach-client, mark private
+  take made, like dynamic
+  like void
+
+  vscode-host.dispose-one(ext.state-sub)
+
+  save ext.state-sub
+    vscode-host.on-client-state-change made
+      task
+        take state-code, like number
+        like void
+
+        # vscode-languageclient State: 1 = Stopped, 2 = Running,
+        # 3 = Starting
+        case is-equal(state-code, 2)
+          set-status('running')
+          notify-server-ready()
+          refresh-workspace-status()
+          refresh-draft-decorations()
+          vscode-host.refresh-emit-previews(ext.emit-preview)
+
+          back
+
+        case is-equal(state-code, 3)
+          set-status('starting')
+          back
+
+        case is-equal(state-code, 1)
+          set-status('stopped')
+
+          case is-equal(ext.no-prompt, false)
+            vscode-host.show-crash-toast(vscode)
+
+task restart-server, mark private
+  like void
+
+  case ext.restarting
+    back
+
+  save ext.restarting, true
+  save ext.no-prompt, true
+
+  set-status('starting')
+  vscode-host.dispose-one(ext.state-sub)
+
+  save ext.state-sub, vscode-host.no-value()
+  firm old-client, ext.client
+  save ext.client, vscode-host.no-value()
+
+  vscode-host.stop-then old-client
+    task
+      like void
+
+      firm made, make-client()
+      save ext.client, made
+
+      set-proof-client(made)
+      set-status-client(made)
+      set-draft-client(made)
+      attach-client(made)
+
+      vscode-host.start-client-async made
+        task
+          like void
+
+          save ext.no-prompt, false
+          save ext.restarting, false
+
+task fix-active-file
+  mark private
+  like void
+
+  firm editor, vscode-host.active-editor(vscode)
+
+  case not(vscode-host.is-tree-editor(editor))
+    vscode.window.show-information-message('Open a .fate file to run Fate: Fix File.')
+    back
+
+  firm file-path, editor.document.file-name
+  firm uri-text, vscode-host.documentUri(editor)
+
+  case not(vscode-host.is-given(ext.client))
+    vscode-host.run-in-term-terminal(vscode, 'fix', file-path, vscode-host.no-value())
+    back
+
+  firm document-ref, set-field(make-object(), 'uri', from-text(uri-text))
+  firm params, set-field(make-object(), 'textDocument', document-ref)
+
+  fork
+    mark unsafe
+    firm pending, ext.client.send-request('term/fixDocument', params)
+    pending.then
+      task
+        take reply, like dynamic
+        like void
+
+        case not(is-object(reply))
+          vscode.window.show-information-message('Fate: File is already clean.')
+          back
+
+        firm changed-value, get-field(reply, 'changed')
+        firm repaired-value, get-field(reply, 'repairedText')
+        flex changed, false
+
+        case is-boolean(changed-value)
+          save changed, as-boolean(changed-value)
+
+        case not(changed)
+          vscode.window.show-information-message('Fate: File is already clean.')
+          back
+
+        case not(is-text(repaired-value))
+          back
+
+        firm repaired-text, as-text(repaired-value)
+        firm last-line, maximum(0, subtract(editor.document.line-count, 1))
+        firm first-range, editor.document.line-at(0).range
+        firm last-range, editor.document.line-at(last-line).range
+        firm full-range, first-range.union(last-range)
+        firm apply-promise
+          editor.edit
+            task
+              take builder, like dynamic
+              like void
+              builder.replace(full-range, repaired-text)
+
+        apply-promise.then
+          task
+            take applied, like dynamic
+            like void
+            refresh-workspace-status()
+            refresh-draft-decorations()
+            vscode.window.show-information-message('Fate: Applied guided syntax fixes.')
+          task
+            take problem, like dynamic
+            like void
+            firm ignored, true
+      task
+        take problem, like dynamic
+        like void
+        vscode-host.run-in-term-terminal(vscode, 'fix', file-path, vscode-host.no-value())
+  halt take
+    take problem
+    vscode-host.run-in-term-terminal(vscode, 'fix', file-path, vscode-host.no-value())
+
+task fix-workspace
+  mark private
+  like void
+
+  flex target-path, ''
+
+  fork
+    mark unsafe
+    firm folders, vscode.workspace.workspace-folders
+
+    case vscode-host.is-given(folders)
+      case is-above(folders.length, 0)
+        firm first-folder, folders.get(0)
+        save target-path, first-folder.uri.fs-path
+  halt take
+    take problem
+    firm ignored, true
+
+  case is-absent(target-path)
+    firm editor, vscode-host.active-editor(vscode)
+
+    case vscode-host.is-tree-editor(editor)
+      save target-path, editor.document.file-name
+
+  vscode-host.run-in-term-terminal(vscode, 'fix', target-path, vscode-host.no-value())
+  refresh-workspace-status()
+
+task activate
+  take context, like dynamic
+  like void
+
+  save ext.default-server
+    context.as-absolute-path(node-path.join('make', 'server.js'))
+
+  save ext.watcher
+    vscode.workspace.create-file-system-watcher('**/*.\{fate,term,tree\}')
+
+  save ext.output, vscode-host.create-output-channel(vscode)
+  save ext.status-bar, vscode-host.create-status-bar(vscode)
+  save ext.no-prompt, false
+  save ext.restarting, false
+
+  set-status('starting')
+  vscode-host.sync-status-visibility(vscode, ext.status-bar)
+
+  firm made, make-client()
+  save ext.client, made
+
+  attach-client(made)
+
+  vscode-host.start-client-async made
+    task
+      like void
+
+      save ext.restarting, false
+
+  start-proof-view(context, made)
+  start-status-view(context, made)
+  start-draft-decorations(context, made)
+
+  save ext.emit-preview
+    vscode-host.start-emit-preview vscode, context
+      task
+        like dynamic
+
+        back ext.client
+
+  vscode-host.start-debugger(vscode, context)
+  vscode-host.start-test-explorer(vscode, context, ext.watcher)
+  vscode-host.keep-subscription(context, ext.watcher)
+  vscode-host.keep-subscription(context, ext.output)
+  vscode-host.keep-subscription(context, ext.status-bar)
+
+  vscode-host.keep-subscription context
+    vscode-host.on-active-editor-change vscode
+      task
+        take editor, like dynamic
+        like void
+
+        vscode-host.sync-status-visibility(vscode, ext.status-bar)
+
+  vscode-host.keep-subscription context
+    vscode-host.register-command vscode, 'fate.restartServer'
+      task
+        like void
+
+        restart-server()
+
+  vscode-host.keep-subscription context
+    vscode-host.register-command vscode, 'fate.showOutput'
+      task
+        like void
+
+        vscode-host.show-output-channel(ext.output)
+
+  vscode-host.keep-subscription context
+    vscode-host.register-command vscode, 'fate.fixFile'
+      task
+        like void
+
+        fix-active-file()
+
+  vscode-host.keep-subscription context
+    vscode-host.register-command vscode, 'fate.fixWorkspace'
+      task
+        like void
+
+        fix-workspace()
+
+  vscode-host.keep-subscription context
+    vscode-host.register-command-with-argument vscode, 'fate.runBoot'
+      task
+        take target, like dynamic
+        like void
+
+        vscode-host.run-in-term-terminal vscode
+          'run'
+          target
+          vscode-host.no-value()
+
+  vscode-host.keep-subscription context
+    vscode-host.register-command-with-two-arguments vscode, 'fate.runTest'
+      task
+        take target, like dynamic
+        take test-name, like dynamic
+        like void
+
+        vscode-host.run-in-term-terminal(vscode, 'test', target, test-name)
+
+task deactivate
+  like dynamic
+
+  save ext.no-prompt, true
+
+  vscode-host.dispose-one(ext.state-sub)
+
+  save ext.state-sub, vscode-host.no-value()
+  back vscode-host.stop-client-promise(ext.client)

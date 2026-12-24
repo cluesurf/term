@@ -1,0 +1,281 @@
+# The windows smoke (native-dom-0030): two windows in one app,
+# each served by the generated dispatcher under a key of its
+# own, so a handle one window's page holds is the other's to
+# neither read nor let go, and every handle a window held is
+# dropped when it closes. A third window is the CONTROL: the
+# first message its page sends runs the checks, below, against
+# the two served windows' keys through `dispatch-as`, which is
+# exactly what a page's post reaches.
+#
+# The driver writes the expected line to <bundle>/smoke.txt.
+# Exit statuses: 0 every check held 4 the second window read the
+# first's row 1 the line in smoke.txt was wrong 5 the second
+# window released the first's row, and it went 2 the first
+# window could not read its 6 the first window's rows survived
+# its closing own row 7 the second window stopped working when
+# the first closed 8 a check raised (a reply that was not JSON)
+load @fate/native/cask
+  find window
+  find open-window
+  find load-bundle
+  find on-message
+  find on-close
+  find close
+  find run
+  find exit
+  find bundle-path
+  find data-path
+
+load @fate/base/file
+  find read
+
+load @fate/base/text
+  find trim
+  find contains
+
+load @fate/base/json
+  find make-object
+  find set-field
+  find from-text
+  find make-array
+  find push-item
+  find format
+  find parse
+  find get-field
+  find get-item
+  find as-text
+
+load @fate/base/clock
+  find sleep
+
+load ./dispatch
+  find serve
+  find dispatch-as
+
+# what the checks carry from before the first window closes to
+# after: the second window's own row, and whether the platform
+# has said the first window closed. Shared, so the close handler
+# and the checks see the one record
+form trial, mark shared
+  link first-row, like text
+  link second-row, like text
+  link closed, like boolean
+
+firm held
+  make trial
+    bind first-row, ''
+    bind second-row, ''
+    bind closed, false
+
+# one message as a page posts it: `{ id, command, arguments }`
+task message
+  take command, like text
+  take arguments, like dynamic
+  like text
+
+  back
+    format
+      set-field(set-field(set-field(make-object(), 'id', from-text('w1')), 'command', from-text(command)), 'arguments', arguments)
+
+# `{ sql, params: [] }`
+task statement
+  take sql, like text
+  like dynamic
+
+  back
+    set-field(set-field(make-object(), 'sql', from-text(sql)), 'params', make-array())
+
+# a row of the first window's, as the second window or the first
+# asks for it: true when the cask answered with the line, false
+# when it refused
+task reads, mark async
+  take owner, like text
+  take row, like text
+  take expected, like text
+  like boolean
+
+  flex reply
+    dispatch-as owner
+      message('postgres_field', set-field(set-field(make-object(), 'row', from-text(row)), 'name', from-text('title')))
+
+  back contains(reply, expected)
+
+task check, mark async
+  take first, like window
+  take first-key, like text
+  take second-key, like text
+  like number
+
+  firm bundle, bundle-path()
+  firm expected
+    trim call read, '{bundle}/smoke.txt'
+
+  fork test
+    hook test, contains(expected, 'windows-ok')
+    miss back 1
+
+  firm directory, data-path('TermWindows')
+
+  # the FIRST window opens the database and makes its row; the
+  # rows come back as ids under the first window's key
+  firm opened
+    dispatch-as first-key
+      message('postgres_connect', set-field(make-object(), 'url', from-text('{directory}/windows.sqlite')))
+  firm made
+    dispatch-as first-key
+      message('postgres_run', statement('CREATE TABLE IF NOT EXISTS note (id TEXT PRIMARY KEY, title TEXT NOT NULL)'))
+  firm cleared
+    dispatch-as(first-key, message('postgres_run', statement('DELETE FROM note')))
+  firm written
+    dispatch-as first-key
+      message('postgres_run', statement('INSERT INTO note (id, title) VALUES (\'one\', \'{expected}\')'))
+  firm rows
+    parse
+      dispatch-as(first-key, message('postgres_query', statement('SELECT id, title FROM note')))
+  firm row, as-text(get-item(get-field(rows, 'value'), 0))
+  firm own, reads(first-key, row, expected)
+
+  fork test
+    hook test, own
+    miss back 2
+
+  # the SECOND window, holding the first's id, is refused: the
+  # id is not in its part of the table
+  firm stolen, reads(second-key, row, expected)
+
+  case stolen
+    back 4
+
+  # nor can the second window let it go: a release under its key
+  # finds nothing of the first's
+  firm released
+    dispatch-as second-key
+      message('cask_release', set-field(set-field(make-object(), 'form', from-text('row')), 'handle', from-text(row)))
+  firm still, reads(first-key, row, expected)
+
+  fork test
+    hook test, still
+    miss back 5
+
+  # the second window's OWN row, which must outlive the first
+  # window's closing
+  firm theirs
+    parse
+      dispatch-as(second-key, message('postgres_query', statement('SELECT id, title FROM note')))
+
+  save held.first-row, row
+  save held.second-row, as-text(get-item(get-field(theirs, 'value'), 0))
+
+  back 0
+
+# after the first window closed, through the platform: its row
+# is let go, and the second window still answers
+task after-close, mark async
+  take first-key, like text
+  take second-key, like text
+  take expected, like text
+  like number
+
+  # the platform closes a window on its own turn: wait for it to
+  # say so, a tenth of a second at a time, ten seconds at most
+  walk size
+    bind base, 0
+    bind head, 100
+    hook next
+      take site, name tick
+
+      case held.closed
+        halt
+
+      sleep(100)
+
+  fork test
+    hook test, held.closed
+    miss back 6
+
+  firm gone, reads(first-key, held.first-row, expected)
+
+  case gone
+    back 6
+
+  firm kept, reads(second-key, held.second-row, expected)
+
+  fork test
+    hook test, kept
+    miss back 7
+
+  back 0
+
+task boot
+  take bundle, like text
+  like void
+
+  firm first, open-window('Term windows: first', 480, 320)
+  firm second, open-window('Term windows: second', 480, 320)
+  firm control, open-window('Term windows: control', 480, 320)
+  firm first-key, serve(first)
+  firm second-key, serve(second)
+
+  # the control window's page asks one thing; the first time it
+  # does, the checks run and the app leaves with their verdict,
+  # after closing the first window and checking what its closing
+  # let go
+  on-message control
+    task drive, mark async
+      take message, like text
+      like text
+
+      # a raise outside the checks ends the run with the
+      # failed-run status the driver reads, which the cask's own
+      # guard would only report. The reply is held in a local
+      # and sent after the guard: a guard whose body and handler
+      # each send back does not build on Rust (E0308,
+      # term-self-host-001-0498)
+      flex reply, '\{"id":"","exception":"failure"\}'
+
+      fork
+        mark unsafe
+        firm where, bundle-path()
+        # a check that raises (a reply that is not JSON) is a
+        # failed run with its own status, never a crash
+        flex verdict, 8
+        fork
+          mark unsafe
+          save verdict, check(first, first-key, second-key)
+        halt take
+          take problem
+          save verdict, 8
+        fork test
+          hook test, is-equal(verdict, 0)
+          hold
+            # registered after `serve`'s, so it runs after the
+            # dispatcher let the first window's handles go
+            on-close first
+              task seen
+                like void
+
+                save held.closed, true
+            close(first)
+
+            firm expected
+              trim call read, '{where}/smoke.txt'
+            save verdict, after-close(first-key, second-key, expected)
+        exit(verdict)
+        save reply, dispatch-as('control', message)
+
+      halt take
+        take problem
+
+        fork
+          mark unsafe
+          exit(8)
+
+        halt take
+          take unexited
+          firm skip, 0
+
+      back reply
+  load-bundle(first, bundle)
+  load-bundle(second, bundle)
+  load-bundle(control, bundle)
+  run()

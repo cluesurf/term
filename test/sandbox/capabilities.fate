@@ -1,0 +1,642 @@
+# adversarial capability and runtime verification suite for Term
+# Code Sandboxes Stages 2 and 3: proves read-folder/write-folder
+# containment, symlink-escape refusal, quota enforcement, zero
+# host-path leakage, http-client origin/SSRF/redirect blocking,
+# and hardened wasmtime argv/policy generation
+
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/text
+  find contains, name text-contains
+
+load @fate/base/text/unicode
+  find rune-to-text
+
+load @fate/base/path
+  find join, name path-join
+
+load @fate/base/test/temp
+  find temp-folder
+
+load @fate/base/file/directory
+  find make, name make-dir
+
+load @fate/base/file/blocking
+  find write-path
+  find make-folder-link
+  find exists, name host-exists
+
+load @fate/base/capability/folder
+  find read-folder
+  find write-folder
+  find make-read-folder
+  find make-write-folder
+  find write-folder-as-read
+  find resolve-contained-path
+  find sub-read-folder
+  find sub-write-folder
+  find folder-read-text
+  find folder-exists
+  find folder-list
+  find folder-write-text
+
+load @fate/base/capability/http
+  find http-client
+  find http-check-result
+  find http-fetch-result
+  find make-http-client
+  find validate-http-url
+  find validate-redirect-hop
+  find is-private-or-reserved-host
+  find http-fetch-text
+
+load @fate/command/work/sandbox/wasm/runner
+  find wasm-policy
+  find wasm-run-result
+  find default-wasm-policy
+  find wasm-policy-with-dirs
+  find wasm-policy-with-env
+  find wasm-policy-with-limits
+  find build-wasmtime-args
+  find build-cargo-wasm-args
+  find run-wasm-sandboxed
+
+# ---- shared helpers ----
+task has-text
+  take items, like list, like text
+  take wanted, like text
+  like boolean
+
+  walk items
+    take one, like text
+
+    case is-equal(one, wanted)
+      back true
+
+  back false
+
+task has-prefix-arg
+  take items, like list, like text
+  take fragment, like text
+  like boolean
+
+  walk items
+    take one, like text
+
+    fork test, text-contains(one, fragment)
+      hold back true
+
+  back false
+
+task list-of-one
+  take value, like text
+  like list, like text
+
+  flex out, make list
+  out.push(value)
+
+  back out
+
+task list-of-two
+  take a, like text
+  take b, like text
+  like list, like text
+
+  flex out, make list
+
+  out.push(a)
+  out.push(b)
+
+  back out
+
+# Build a fresh isolated fixture tree under a temporary folder:
+#   <base>/sandbox/hello.txt
+#   <base>/sandbox/sub/nested.txt
+#   <base>/sandbox/escape-link -> <base>/outside/secret.txt
+#   <base>/sandbox/escape-dir  -> <base>/outside
+#   <base>/sandbox/dangling-link -> <base>/outside/does-not-exist.txt
+#   <base>/sandbox/sub/inside-link -> ../hello.txt
+#   <base>/outside/secret.txt
+form folder-fixture
+  link base, like text
+  link sandbox-root, like text
+  link outside-root, like text
+
+task make-folder-fixture
+  like folder-fixture
+
+  firm base, temp-folder('cap-sandbox-')
+  firm sandbox-root, path-join(base, 'sandbox')
+  firm sub-dir, path-join(sandbox-root, 'sub')
+  firm outside-root, path-join(base, 'outside')
+
+  make-dir(sub-dir)
+  make-dir(outside-root)
+  write-path(path-join(sandbox-root, 'hello.txt'), 'hello-inside')
+  write-path(path-join(sub-dir, 'nested.txt'), 'nested-value')
+  write-path(path-join(outside-root, 'secret.txt'), 'TOP_SECRET_CANARY')
+  make-folder-link path-join(outside-root, 'secret.txt')
+    path-join(sandbox-root, 'escape-link')
+  make-folder-link(outside-root, path-join(sandbox-root, 'escape-dir'))
+  make-folder-link path-join(outside-root, 'does-not-exist.txt')
+    path-join(sandbox-root, 'dangling-link')
+  make-folder-link('../hello.txt', path-join(sub-dir, 'inside-link'))
+
+  back
+    make folder-fixture
+      bind base, base
+      bind sandbox-root, sandbox-root
+      bind outside-root, outside-root
+
+task has-no-root-leak
+  take error-text, like text
+  take root-path, like text
+  take cap-root, like text
+  like boolean
+
+  case and(is-present(root-path), text-contains(error-text, root-path))
+    back false
+  case and(is-present(cap-root), text-contains(error-text, cap-root))
+    back false
+
+  back true
+
+# ---- 1. read-folder and write-folder positive operations ----
+test 'read-folder reads, checks existence, and lists strictly inside root'
+  flex fx, make-folder-fixture()
+  flex rcap, make-read-folder(fx.sandbox-root)
+  flex r1, folder-read-text(rcap, 'hello.txt')
+
+  want r1.ok
+  want is-equal(r1.value, 'hello-inside')
+
+  flex r2, folder-read-text(rcap, 'sub/nested.txt')
+
+  want r2.ok
+  want is-equal(r2.value, 'nested-value')
+
+  # Symlink staying strictly inside the root is allowed.
+  flex r3, folder-read-text(rcap, 'sub/inside-link')
+
+  want r3.ok
+  want is-equal(r3.value, 'hello-inside')
+
+  flex ex1, folder-exists(rcap, 'hello.txt')
+
+  want ex1.ok
+  want ex1.exists
+
+  flex ex2, folder-exists(rcap, 'missing.txt')
+
+  want ex2.ok
+  want not(ex2.exists)
+
+  flex ls1, folder-list(rcap, '.')
+
+  want ls1.ok
+  want has-text(ls1.entries, 'hello.txt')
+  want has-text(ls1.entries, 'sub')
+
+test 'write-folder writes inside root and enforces max-bytes quota'
+  flex fx, make-folder-fixture()
+  flex wcap, make-write-folder(fx.sandbox-root, 16)
+  flex w1, folder-write-text(wcap, 'note.txt', 'within-limit')
+
+  want w1.ok
+  want is-equal(w1.bytes-written, 12)
+
+  flex readback, folder-read-text(write-folder-as-read(wcap), 'note.txt')
+
+  want readback.ok
+  want is-equal(readback.value, 'within-limit')
+
+  # Exceeding max-bytes fails closed without creating the file
+  # or leaking host root.
+  flex w2
+    folder-write-text wcap
+      'too-big.txt'
+      'this payload is definitely longer than sixteen bytes'
+
+  want not(w2.ok)
+  want is-equal(w2.code, 'sandbox/quota-exceeded')
+  want has-no-root-leak(w2.error, fx.sandbox-root, wcap.root)
+  want not(host-exists(path-join(fx.sandbox-root, 'too-big.txt')))
+
+# ---- 2. read-folder and write-folder hostile escape attacks ----
+test 'traversal, absolute paths, Windows drives, and null bytes fail closed without leaking host root'
+  flex fx, make-folder-fixture()
+  flex rcap, make-read-folder(fx.sandbox-root)
+  flex wcap, make-write-folder(fx.sandbox-root, 1024)
+  flex t1, folder-read-text(rcap, '../outside/secret.txt')
+
+  want not(t1.ok)
+  want is-equal(t1.code, 'sandbox/path-traversal')
+  want has-no-root-leak(t1.error, fx.sandbox-root, rcap.root)
+  want not(text-contains(t1.value, 'TOP_SECRET_CANARY'))
+
+  flex t2, folder-read-text(rcap, 'sub/../../outside/secret.txt')
+
+  want not(t2.ok)
+  want is-equal(t2.code, 'sandbox/path-traversal')
+  want has-no-root-leak(t2.error, fx.sandbox-root, rcap.root)
+
+  flex t3, folder-read-text(rcap, '/etc/passwd')
+
+  want not(t3.ok)
+  want is-equal(t3.code, 'sandbox/path-absolute')
+  want has-no-root-leak(t3.error, fx.sandbox-root, rcap.root)
+
+  flex backslash, rune-to-text(92)
+  flex win-path, 'C:{backslash}Windows{backslash}System32'
+  flex t4, folder-read-text(rcap, win-path)
+
+  want not(t4.ok)
+  want is-equal(t4.code, 'sandbox/path-absolute')
+  want has-no-root-leak(t4.error, fx.sandbox-root, rcap.root)
+
+  flex nul, rune-to-text(0)
+  flex t5, folder-read-text(rcap, 'hello.txt{nul}.txt')
+
+  want not(t5.ok)
+  want is-equal(t5.code, 'sandbox/path-null')
+  want has-no-root-leak(t5.error, fx.sandbox-root, rcap.root)
+
+  flex t6, folder-write-text(wcap, '../outside/pwned.txt', 'evil')
+
+  want not(t6.ok)
+  want is-equal(t6.code, 'sandbox/path-traversal')
+  want has-no-root-leak(t6.error, fx.sandbox-root, wcap.root)
+  want not(host-exists(path-join(fx.outside-root, 'pwned.txt')))
+
+test 'symlinks escaping root (file, directory, write-through, and dangling) fail closed without leaking host root'
+  flex fx, make-folder-fixture()
+  flex rcap, make-read-folder(fx.sandbox-root)
+  flex wcap, make-write-folder(fx.sandbox-root, 1024)
+
+  # Direct file symlink pointing outside root.
+  flex s1, folder-read-text(rcap, 'escape-link')
+
+  want not(s1.ok)
+  want is-equal(s1.code, 'sandbox/symlink-escape')
+  want has-no-root-leak(s1.error, fx.sandbox-root, rcap.root)
+  want not(text-contains(s1.value, 'TOP_SECRET_CANARY'))
+
+  # Directory symlink pointing outside root.
+  flex s2, folder-read-text(rcap, 'escape-dir/secret.txt')
+
+  want not(s2.ok)
+  want is-equal(s2.code, 'sandbox/symlink-escape')
+  want has-no-root-leak(s2.error, fx.sandbox-root, rcap.root)
+
+  # Writing a non-existent file through a directory symlink
+  # pointing outside root.
+  flex s3, folder-write-text(wcap, 'escape-dir/pwned.txt', 'evil')
+
+  want not(s3.ok)
+  want is-equal(s3.code, 'sandbox/symlink-escape')
+  want has-no-root-leak(s3.error, fx.sandbox-root, wcap.root)
+  want not(host-exists(path-join(fx.outside-root, 'pwned.txt')))
+
+  # Dangling symlink pointing to a non-existent file outside
+  # root.
+  flex s4, folder-write-text(wcap, 'dangling-link', 'evil')
+
+  want not(s4.ok)
+  want is-equal(s4.code, 'sandbox/symlink-escape')
+  want has-no-root-leak(s4.error, fx.sandbox-root, wcap.root)
+  want not(host-exists(path-join(fx.outside-root, 'does-not-exist.txt')))
+
+test 'sub-read-folder and sub-write-folder can only narrow and never widen scope or quota'
+  flex fx, make-folder-fixture()
+  flex rcap, make-read-folder(fx.sandbox-root)
+  flex wcap, make-write-folder(fx.sandbox-root, 16)
+
+  # Narrowing to `sub` succeeds and reads `nested.txt`, but
+  # refuses `../hello.txt`.
+  flex narrowed, sub-read-folder(rcap, 'sub')
+
+  want narrowed.ok
+
+  flex inner-read, folder-read-text(narrowed.folder, 'nested.txt')
+
+  want inner-read.ok
+  want is-equal(inner-read.value, 'nested-value')
+
+  flex escape-parent, folder-read-text(narrowed.folder, '../hello.txt')
+
+  want not(escape-parent.ok)
+  want is-equal(escape-parent.code, 'sandbox/path-traversal')
+  want
+    has-no-root-leak(escape-parent.error, fx.sandbox-root, narrowed.folder.root)
+
+  # Widening with `../` fails closed without leaking root.
+  flex bad-sub1, sub-read-folder(rcap, '../')
+
+  want not(bad-sub1.ok)
+  want is-equal(bad-sub1.code, 'sandbox/path-traversal')
+  want has-no-root-leak(bad-sub1.error, fx.sandbox-root, rcap.root)
+
+  flex bad-sub2, sub-read-folder(rcap, 'escape-dir')
+
+  want not(bad-sub2.ok)
+  want is-equal(bad-sub2.code, 'sandbox/symlink-escape')
+  want has-no-root-leak(bad-sub2.error, fx.sandbox-root, rcap.root)
+
+  flex bad-wsub, sub-write-folder(wcap, '../outside', 100)
+
+  want not(bad-wsub.ok)
+  want is-equal(bad-wsub.code, 'sandbox/path-traversal')
+  want has-no-root-leak(bad-wsub.error, fx.sandbox-root, wcap.root)
+
+  # Sub-write-folder cannot widen max-bytes past parent quota
+  # (16 bytes).
+  flex wsub, sub-write-folder(wcap, 'sub', 9999)
+
+  want wsub.ok
+  want is-equal(wsub.folder.max-bytes, 16)
+
+  flex over, folder-write-text(wsub.folder, 'big.txt', 'twenty-bytes-of-text!')
+
+  want not(over.ok)
+  want is-equal(over.code, 'sandbox/quota-exceeded')
+
+# ---- 3. http-client origin allowlist and SSRF defense ----
+test 'http-client allows exact allowlisted https origins and rejects disallowed origins'
+  flex client
+    call make-http-client
+      bind allowed-origins, list-of-one('https://api.example.com')
+      bind allow-private-ips, false
+      bind max-redirects, 5
+      bind timeout-ms, 5000
+      bind max-response-bytes, 65536
+  flex ok1, validate-http-url(client, 'https://api.example.com/v1')
+
+  want ok1.ok
+  want is-equal(ok1.origin, 'https://api.example.com')
+
+  # Default HTTPS port 443 canonicalizes to the same origin.
+  flex ok2, validate-http-url(client, 'https://api.example.com:443/v1/status?ok=1')
+
+  want ok2.ok
+
+  # Different origin, spoofed suffix, different port, and
+  # downgraded http all fail closed.
+  flex bad1, validate-http-url(client, 'https://evil.example.com/v1')
+
+  want not(bad1.ok)
+  want is-equal(bad1.code, 'sandbox/http-origin')
+
+  flex bad2, validate-http-url(client, 'https://api.example.com.evil.com/v1')
+
+  want not(bad2.ok)
+  want is-equal(bad2.code, 'sandbox/http-origin')
+
+  flex bad3, validate-http-url(client, 'https://api.example.com:8443/v1')
+
+  want not(bad3.ok)
+  want is-equal(bad3.code, 'sandbox/http-origin')
+
+  flex bad4, validate-http-url(client, 'http://api.example.com/v1')
+
+  want not(bad4.ok)
+  want is-equal(bad4.code, 'sandbox/http-scheme')
+
+  # Plain http is allowed ONLY when explicitly listed in
+  # allowed-origins.
+  flex http-client-explicit
+    call make-http-client
+      bind allowed-origins, list-of-one('http://public.example.org')
+      bind allow-private-ips, false
+  flex ok-http
+    validate-http-url(http-client-explicit, 'http://public.example.org/health')
+
+  want ok-http.ok
+
+test 'http-client refuses dangerous schemes and credentials in URL'
+  flex client, make-http-client(list-of-one('https://api.example.com'))
+  flex f1, validate-http-url(client, 'file:///etc/passwd')
+
+  want not(f1.ok)
+  want is-equal(f1.code, 'sandbox/http-scheme')
+
+  flex f2, validate-http-url(client, 'ftp://api.example.com/file')
+
+  want not(f2.ok)
+  want is-equal(f2.code, 'sandbox/http-scheme')
+
+  flex f3, validate-http-url(client, 'data:text/plain,hello')
+
+  want not(f3.ok)
+  want is-equal(f3.code, 'sandbox/http-scheme')
+
+  flex f4, validate-http-url(client, 'javascript:alert(1)')
+
+  want not(f4.ok)
+  want is-equal(f4.code, 'sandbox/http-scheme')
+
+  flex cred, validate-http-url(client, 'https://user:pass@api.example.com/v1')
+
+  want not(cred.ok)
+  want is-equal(cred.code, 'sandbox/http-credentials')
+
+test 'http-client blocks all private, loopback, link-local, metadata, IPv6, and integer IP SSRF vectors'
+  flex client
+    call make-http-client
+      bind allowed-origins
+        list-of-two('https://api.example.com', 'http://127.0.0.1:8080')
+      bind allow-private-ips, false
+  flex m1, validate-http-url(client, 'http://169.254.169.254/latest/meta-data/')
+
+  want not(m1.ok)
+  want is-equal(m1.code, 'sandbox/http-private-ip')
+
+  flex m2, validate-http-url(client, 'http://127.0.0.1:8080/')
+
+  want not(m2.ok)
+  want is-equal(m2.code, 'sandbox/http-private-ip')
+
+  flex m3, validate-http-url(client, 'http://localhost:3000/')
+
+  want not(m3.ok)
+  want is-equal(m3.code, 'sandbox/http-private-ip')
+
+  flex m4, validate-http-url(client, 'http://10.0.0.1/')
+
+  want not(m4.ok)
+  want is-equal(m4.code, 'sandbox/http-private-ip')
+
+  flex m5, validate-http-url(client, 'http://172.16.0.1/')
+
+  want not(m5.ok)
+  want is-equal(m5.code, 'sandbox/http-private-ip')
+
+  flex m6, validate-http-url(client, 'http://192.168.1.1/')
+
+  want not(m6.ok)
+  want is-equal(m6.code, 'sandbox/http-private-ip')
+
+  flex m7, validate-http-url(client, 'http://0.0.0.0/')
+
+  want not(m7.ok)
+  want is-equal(m7.code, 'sandbox/http-private-ip')
+
+  flex m8, validate-http-url(client, 'http://[::1]/')
+
+  want not(m8.ok)
+  want is-equal(m8.code, 'sandbox/http-private-ip')
+
+  flex m9, validate-http-url(client, 'http://[fc00::1]/')
+
+  want not(m9.ok)
+  want is-equal(m9.code, 'sandbox/http-private-ip')
+
+  flex m10, validate-http-url(client, 'http://[fe80::1]/')
+
+  want not(m10.ok)
+  want is-equal(m10.code, 'sandbox/http-private-ip')
+
+  flex m11, validate-http-url(client, 'http://[::ffff:127.0.0.1]/')
+
+  want not(m11.ok)
+  want is-equal(m11.code, 'sandbox/http-private-ip')
+
+  flex m12, validate-http-url(client, 'http://[::ffff:169.254.169.254]/')
+
+  want not(m12.ok)
+  want is-equal(m12.code, 'sandbox/http-private-ip')
+
+  # Decimal, hexadecimal, and octal IPv4 tricks for 127.0.0.1.
+  flex m13, validate-http-url(client, 'http://2130706433/')
+
+  want not(m13.ok)
+  want is-equal(m13.code, 'sandbox/http-private-ip')
+
+  flex m14, validate-http-url(client, 'http://0x7f000001/')
+
+  want not(m14.ok)
+  want is-equal(m14.code, 'sandbox/http-private-ip')
+
+  flex m15, validate-http-url(client, 'http://0177.0.0.1/')
+
+  want not(m15.ok)
+  want is-equal(m15.code, 'sandbox/http-private-ip')
+
+  # Redirect from allowed origin to cloud metadata fails closed
+  # on hop validation.
+  flex hop
+    validate-redirect-hop client
+      'https://api.example.com/start'
+      'http://169.254.169.254/latest/meta-data/'
+
+  want not(hop.ok)
+  want is-equal(hop.code, 'sandbox/http-private-ip')
+
+  # Public IP is not misclassified as private.
+  want not(is-private-or-reserved-host('93.184.216.34'))
+  want is-private-or-reserved-host('169.254.169.254')
+
+test 'http-fetch-text fails closed before any network call on SSRF or disallowed URL'
+  flex client, make-http-client(list-of-one('https://api.example.com'))
+  flex res, http-fetch-text(client, 'http://169.254.169.254/latest/meta-data/')
+
+  want not(res.ok)
+  want is-equal(res.code, 'sandbox/http-private-ip')
+  want is-equal(res.status, 0)
+
+# ---- 4. wasmtime sandbox runner policies and hardened argv ----
+test 'wasm-runner pure policy builds metered wasmtime args with zero dirs, env, or network'
+  flex pure-pol, default-wasm-policy('pure')
+
+  want is-equal(pure-pol.profile, 'pure')
+  want is-equal(pure-pol.wasi-target, 'wasm32-unknown-unknown')
+  want is-equal(pure-pol.fuel-limit, 10000000)
+  want is-equal(pure-pol.max-memory-mb, 64)
+  want is-equal(pure-pol.timeout-ms, 5000)
+  want is-equal(pure-pol.allow-dirs.length, 0)
+  want is-equal(pure-pol.allow-env.length, 0)
+
+  # Attempting to attach dirs/env to a pure policy fails closed.
+  flex tried-dirs, wasm-policy-with-dirs(pure-pol, list-of-one('/data::/tmp/data'))
+  flex tried-env, wasm-policy-with-env(tried-dirs, list-of-one('SECRET=1'))
+
+  want is-equal(tried-env.allow-dirs.length, 0)
+  want is-equal(tried-env.allow-env.length, 0)
+
+  # Even a manually constructed pure policy with dirs/env must
+  # never emit --dir or --env.
+  flex forged-pure
+    make wasm-policy
+      bind profile, 'pure'
+      bind fuel-limit, 10000000
+      bind max-memory-mb, 64
+      bind timeout-ms, 5000
+      bind allow-dirs, list-of-one('/etc::/etc')
+      bind allow-env, list-of-one('API_KEY=1')
+      bind wasi-target, 'wasm32-unknown-unknown'
+      bind max-output-bytes, 65536
+  flex argv, build-wasmtime-args('app.wasm', forged-pure, list-of-one('--check'))
+
+  want is-equal(argv.get(0), 'run')
+  want has-text(argv, '--fuel')
+  want has-text(argv, '10000000')
+  want has-text(argv, 'max-memory-size=67108864')
+  want has-text(argv, 'epoch-interruption=y')
+  want has-text(argv, 'app.wasm')
+  want has-text(argv, '--check')
+  want not(has-text(argv, '--dir'))
+  want not(has-text(argv, '--env'))
+  want not(has-text(argv, '--inherit-env'))
+  want not(has-text(argv, '--inherit-network'))
+
+test 'wasm-runner plugin policy grants only explicitly scoped dirs and builds cargo wasm args'
+  flex base-plugin, default-wasm-policy('plugin')
+
+  want is-equal(base-plugin.profile, 'plugin')
+  want is-equal(base-plugin.wasi-target, 'wasm32-wasip2')
+  want is-equal(base-plugin.fuel-limit, 50000000)
+  want is-equal(base-plugin.max-memory-mb, 128)
+
+  flex scoped
+    wasm-policy-with-dirs(base-plugin, list-of-one('/data::/srv/tenant/data'))
+  flex argv, build-wasmtime-args('plugin.wasm', scoped, make list)
+
+  want has-text(argv, '--fuel')
+  want has-text(argv, '50000000')
+  want has-text(argv, 'max-memory-size=134217728')
+  want has-text(argv, 'epoch-interruption=y')
+  want has-text(argv, '--dir')
+  want has-text(argv, '/data::/srv/tenant/data')
+  want not(has-text(argv, '--inherit-env'))
+  want not(has-text(argv, '--inherit-network'))
+
+  flex cargo-pure, build-cargo-wasm-args('Cargo.toml', default-wasm-policy('pure'))
+
+  want has-text(cargo-pure, 'build')
+  want has-text(cargo-pure, '--release')
+  want has-text(cargo-pure, '--target')
+  want has-text(cargo-pure, 'wasm32-unknown-unknown')
+  want has-text(cargo-pure, '--manifest-path')
+  want has-text(cargo-pure, 'Cargo.toml')
+
+  flex cargo-plugin, build-cargo-wasm-args('Cargo.toml', scoped)
+
+  want has-text(cargo-plugin, 'wasm32-wasip2')
+
+test 'run-wasm-sandboxed rejects empty path and reports actionable error when wasmtime is absent'
+  flex pure-pol, default-wasm-policy('pure')
+  flex empty-res, run-wasm-sandboxed('', pure-pol, make list)
+
+  want not(empty-res.ok)
+  want is-equal(empty-res.code, 'sandbox/wasm-invalid-path')
+
+  # Missing wasmtime or nonexistent wasm fails cleanly with
+  # structured result (never crashes host).
+  flex run-res, run-wasm-sandboxed('nonexistent.wasm', pure-pol, make list)
+
+  want not(run-res.ok)
+  want
+    or
+      is-equal(run-res.code, 'sandbox/wasmtime-missing')
+      is-equal(run-res.code, 'sandbox/wasm-trap')

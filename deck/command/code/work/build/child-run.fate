@@ -1,0 +1,439 @@
+# A child process run by the build: `term boot`'s server and a
+# project's own `pnpm run make`. Ported from call/code/make.ts
+# (`runCommand`, `runCaptured`), part 4 of that file, and run
+# over
+# @fate/base process/child.
+#
+# `run-command` runs a child in its OWN process group with the
+# terminal passed through, and owns its teardown: ctrl-c or
+# SIGTERM is sent on to the whole group as the same signal, then
+# KILL if it has not gone within four seconds, the handlers go
+# when the child ends, and the parent's exit takes the group
+# down (process/child stops a group child still running when
+# this process exits), so no grandchild is left holding a port.
+# `run-captured` runs a child for its output: every line it
+# writes, both streams in the order they arrive, and its exit
+# code, never failing. The output is QUOTED under the item that
+# ran it (section 15); `raw` passes it through untouched
+# instead, and then the lines are empty. `shell` runs the
+# command and its arguments, joined by spaces, through
+# `/bin/sh -c`, as node's `shell: true` does.
+#
+# A start refused reads as node's did: `run-command` raises
+# `command-absence` with node's message as its reason
+# (`spawn <command> ENOENT`), `run-captured` answers 127 with
+# node's text of the error (`Error: spawn /bin/sh ENOENT`) as
+# its last line. Node and Rust run children. Swift and Kotlin
+# raise `command-absence` at `start` (process/child), so
+# `run-command` raises it there and `run-captured` answers 127
+# with its reason.
+load @fate/base/list
+  find list
+
+load @fate/base/process
+  find child
+
+load @fate/base/process/child
+  find start, name start-child
+  find read-any-line
+  find stop, name stop-child
+  find send, name send-child
+  find wait, name wait-child
+  find read-state, name read-child-state
+
+load @fate/base/process/run
+  find command-absence
+
+load @fate/base/process/current
+  find listen, name listen-signal
+  find stop-listening
+
+load @fate/base/clock
+  find sleep
+
+load @fate/base/text
+  find starts-with
+  find substring
+  find contains, name text-contains
+
+load @fate/base/machine
+  find read-platform
+
+load @fate/command/exception
+  find command-process-failure
+
+# a command `run-command` runs: `shell` is true when left out
+form command-ask
+  link cmd, like text
+  link args, like list, like text
+  link cwd, like text
+  link shell, like boolean
+    fall true
+
+# a command `run-captured` runs: `raw` passes its output through
+# instead of quoting it
+form script-ask
+  link cmd, like text
+  link args, like list, like text
+  link cwd, like text
+  link raw, like boolean
+
+# what a captured child answered: its exit code, and every line
+# it wrote
+form captured
+  link code, like number
+  link lines, like list, like text
+
+# the program a child starts and its arguments
+form shell-line
+  link cmd, like text
+  link args, like list, like text
+
+# the teardown's state: whether the child has ended, and whether
+# the hard stop after the grace is waiting already
+form teardown, mark shared
+  link ended, like boolean
+  link stopping, like boolean
+  # the signal heard before the child had started (<> for none),
+  # forwarded to it once it has
+  link heard, like text
+
+task needs-shell-wrap, mark private
+  take cmd, like text
+  like boolean
+
+  back
+    or
+      text-contains(cmd, ' ')
+      text-contains(cmd, '\t')
+      text-contains(cmd, '|')
+      text-contains(cmd, '&')
+      text-contains(cmd, ';')
+      text-contains(cmd, '>')
+      text-contains(cmd, '<')
+      text-contains(cmd, '$')
+
+# `cmd` and `args` as they start: direct argv exec whenever `cmd`
+# is a plain executable (portable on Windows and safe for paths
+# with spaces); OS-aware shell (`cmd.exe /d /s /c` on Windows,
+# `/bin/sh -c` on POSIX) only when `shell` is true and `cmd`
+# contains shell syntax.
+task shell-line-of, mark private
+  take cmd, like text
+  take args, like list, like text
+  take shell, like boolean
+  like shell-line
+
+  case or(not(shell), not(needs-shell-wrap(cmd)))
+    back
+      make shell-line
+        bind cmd, cmd
+        bind args, args
+
+  flex words, make list
+  words.push(cmd)
+
+  walk args
+    take word
+    words.push(word)
+
+  firm joined, words.join(' ')
+
+  case is-equal(read-platform(), 'win32')
+    flex cmd-words, make list
+    cmd-words.push('/d')
+    cmd-words.push('/s')
+    cmd-words.push('/c')
+    cmd-words.push(joined)
+    back
+      make shell-line
+        bind cmd, 'cmd.exe'
+        bind args, cmd-words
+
+  flex sh-words, make list
+
+  sh-words.push('-c')
+  sh-words.push(joined)
+
+  back
+    make shell-line
+      bind cmd, '/bin/sh'
+      bind args, sh-words
+
+# The grace after a forwarded signal: four seconds in 40 steps
+# of 100 ms, then the child's whole group stopped hard if it has
+# not ended. The steps let this process leave once the child has
+# gone, as node's cleared timer did: a step after the end sleeps
+# no more. A walk, never a call of itself: rust builds no async
+# fn that awaits itself (E0733, item 1786)
+task stop-after-grace
+  mark async
+  mark private
+  take child, like child
+
+  walk
+    make list, 1, 2, 3, 4
+    take tens, like number
+
+    walk
+      make list, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
+      take step, like number
+
+      case not(read-child-state(child).ended)
+        sleep(100)
+
+  case not(read-child-state(child).ended)
+    fork
+      mark unsafe
+      stop-child(child, 'hard')
+
+    halt take
+      take problem
+      firm ignored, problem
+
+# ctrl-c or SIGTERM while the child runs: the same signal to its
+# whole group (an interrupt stays an interrupt), and its group
+# stopped hard after the grace. A child already ended is left as
+# it is
+task forward-signal, mark private
+  take child, like child
+  take state, like teardown
+  take signal, like text
+
+  fork
+    mark unsafe
+    send-child(child, signal)
+
+  halt take
+    take problem
+    firm ignored, problem
+
+  case not(state.stopping)
+    save state.stopping, true
+
+    tick stop-after-grace(child)
+
+# a signal run-command's handlers heard: forwarded to the child
+# in `holder`, or kept in `state` until it has started
+task heard-by, mark private
+  take holder, like list, like child
+  take state, like teardown
+  take signal, like text
+
+  case is-equal(holder.length, 0)
+    save state.heard, signal
+
+  walk holder
+    take child, like child
+    forward-signal(child, state, signal)
+
+# `line` started as `started` starts it, with the two handlers
+# taken off again when the start is refused, so a refused start
+# leaves this process as it was
+task started-listened
+  mark async
+  mark private
+  take line, like shell-line
+  take cwd, like text
+  take interrupt-listening, like number
+  take terminate-listening, like number
+  like child
+
+  fork
+    mark unsafe
+    back started(line, cwd)
+
+  halt take
+    take problem
+    stop-listening(interrupt-listening)
+    stop-listening(terminate-listening)
+
+    sift problem
+      case command-absence
+        halt command-absence
+          bind thing, thing
+          bind reason, reason
+      case failure
+        halt kink, problem
+
+# what node's spawn rejected with when a start is refused,
+# `spawn <command> ENOENT`: the refusal's text without the
+# `Error: ` that node's String of the error puts in front
+task refusal-message, mark private
+  take reason, like text
+  like text
+
+  case starts-with(reason, 'Error: ')
+    back substring(reason, 7)
+
+  back reason
+
+# `line` started in its own group with the terminal passed
+# through. A start refused raises `command-absence` whose reason
+# is node's message (`spawn <command> ENOENT`): an exception's
+# note is pinned by its form, so the message node's Error
+# carried goes in the reason
+task started
+  mark async
+  mark private
+  take line, like shell-line
+  take cwd, like text
+  like child
+
+  fork
+    mark unsafe
+    back
+      start-child line.cmd
+        line.args
+        bind(directory, cwd)
+        bind(group, true)
+        bind(attached, true)
+
+  halt take
+    take problem
+
+    sift problem
+      case command-absence
+        halt command-absence
+          bind thing, thing
+          bind reason, refusal-message(reason)
+      case failure
+        halt kink, problem
+
+# Run a command with the terminal passed through, until it ends.
+# `input` holds `cmd`, `args`, `cwd`, and `shell`, true when
+# left out: through a shell (a PATH lookup of a script shim like
+# `pnpm`). A long-running server sets it false so ctrl-c reaches
+# the process with no shell between. Fails when the child exits
+# with a code other than 0
+task run-command, mark async
+  take input, like command-ask
+  like void
+
+  # `group` puts the child in its OWN process group, so a stop
+  # reaches the WHOLE group. The terminal's ctrl-c no longer
+  # reaches the child directly, so the parent owns the teardown
+  # the handlers listen BEFORE the child starts: a child that
+  # signals this process at once (or a ctrl-c in that moment)
+  # must find them there. Node's spawn could not lose that race
+  # (its listen ran in the same tick, before the child's exec),
+  # but a start that waits for the exec, as rust's, swift's and
+  # kotlin's do, could, and the signal then ended this process
+  # by its default (item 1777). A signal heard before the start
+  # is forwarded once it is done
+  firm line, shell-line-of(input.cmd, input.args, input.shell)
+  firm state
+    make teardown
+      bind ended, false
+      bind stopping, false
+      bind heard, ''
+  flex holder, make list
+  firm on-interrupt
+    task
+      like void
+
+      heard-by(holder, state, 'interrupt')
+  firm on-terminate
+    task
+      like void
+
+      heard-by(holder, state, 'terminate')
+  firm interrupt-listening, listen-signal('interrupt', on-interrupt)
+  firm terminate-listening, listen-signal('terminate', on-terminate)
+  firm child
+    started-listened(line, input.cwd, interrupt-listening, terminate-listening)
+
+  holder.push(child)
+
+  case is-present(state.heard)
+    forward-signal(child, state, state.heard)
+
+  firm ended, wait-child(child)
+  save state.ended, true
+
+  # the handlers go with the child, as node's `off` took them,
+  # so a later signal finds this process as it was
+  stop-listening(interrupt-listening)
+  stop-listening(terminate-listening)
+
+  # a clean exit, or an end by a signal (ctrl-c), is not an
+  # error
+  case
+    and
+      is-equal(ended.signal, 0)
+      is-unequal(ended.code, 0)
+
+    halt command-process-failure
+      bind command, 'child-process'
+      bind exit-code, ended.code
+      bind reason, 'Process exited with code {ended.code}'
+
+# every line the child writes, both streams in the order they
+# arrive, until both end; then its exit code, 130 for an end by
+# a signal, as node's `code ?? (signal ? 130 : 1)` reads one
+task collect-lines
+  mark async
+  mark private
+  take child, like child
+  like captured
+
+  flex lines, make list
+  flex more, true
+
+  walk case, more
+    firm got, read-any-line(child)
+
+    fork
+      case got.ended
+        save more, false
+      miss
+        lines.push(got.line)
+
+  firm ended, wait-child(child)
+  flex exit-code, ended.code
+
+  case is-unequal(ended.signal, 0)
+    save exit-code, 130
+
+  back
+    make captured
+      bind code, exit-code
+      bind lines, lines
+
+# Run a command for its output. Never fails: a child that cannot
+# start answers 127 with the reason as its last line. `input`
+# holds `cmd`, `args`, `cwd` and `raw`
+task run-captured, mark async
+  take input, like script-ask
+  like captured
+
+  firm line, shell-line-of(input.cmd, input.args, true)
+
+  fork
+    mark unsafe
+    firm child
+      start-child line.cmd
+        line.args
+        bind(directory, input.cwd)
+        bind(attached, input.raw)
+    back collect-lines(child)
+
+  halt take
+    take problem
+
+    sift problem
+      case command-absence
+        flex lines, make list
+        lines.push(reason)
+
+        back
+          make captured
+            bind code, 127
+            bind lines, lines
+
+      # what reading and waiting raise is not a start that
+      # failed, and passes on
+      case command-timeout
+        halt kink, problem
+      case failure
+        halt kink, problem

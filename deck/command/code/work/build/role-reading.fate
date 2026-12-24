@@ -1,0 +1,406 @@
+# The role a project gives a file: its role file maps globs to
+# mill names (`role host` / `take @/data/**/*.tree`), and the
+# build passes the answer to the compiler so a file's role can
+# override what its content says. Read once per package; a
+# package without a role file answers nothing for every file,
+# and content decides.
+#
+# Ported from call/code/role-of.ts. The caches the TypeScript
+# kept in a closure are the reader's own state here, handed to
+# every lookup. The role grammar is @fate/package's role-reading
+# port, loaded, and the two checks a role file must pass are
+# call/code/role-check.tree.
+load @fate/base/list
+  find contains
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/command/role-check
+  find note-problem
+  find role-problem
+
+# a manifest's `role` value: the small lane's port, where
+# manifest-name.ts was docked (term-cli-in-term-0069)
+load @fate/command/work/small/manifest/file
+  find manifest-value-of
+  find manifest-name-of
+
+# the role grammar's reading and matching, @fate/package's
+# role-reading port (term-cli-in-term-0236), where the package
+# manager's face was docked
+load @fate/package/role/reading
+  find parse-role-file
+  find match-role-rule
+
+load @fate/package/grammar-reading
+  find make-grammars
+
+load @fate/package/role/shape
+  find role-rule
+  find role-config
+
+load @fate/base/path
+  find join, name base-join
+  find directory, name base-directory
+
+# existsSync, readFileSync and statSync on node
+load @fate/base/file/blocking
+  find exists, name base-exists
+  find read, name base-read
+  find stat, name base-stat
+
+# node's path.resolve, made absolute against the working
+# directory
+load ./real-paths
+  find resolve-here
+  find resolve-under
+
+load @fate/command/exception
+  find command-option-defect
+
+# one build's role answers: the role config of each package,
+# read once, and the rule each file matched
+form role-reader, mark shared
+  link root, like text
+  # the packages already read, and whether each had a role file
+  link read
+    like hash
+      like text
+      like boolean
+  link configs
+    like hash
+      like text
+      like role-config
+  # the files already asked about, and whether each matched a
+  # rule
+  link asked
+    like hash
+      like text
+      like boolean
+  link rules
+    like hash
+      like text
+      like role-rule
+
+task make-role-reader
+  take root, like text
+  like role-reader
+
+  back
+    make role-reader
+      bind root, root
+      bind read, make hash
+      bind configs, make hash
+      bind asked, make hash
+      bind rules, make hash
+
+# The package a file belongs to: its nearest ancestor holding a
+# `deck.tree`, else the project root.
+#
+# This is what makes a role file PER PACKAGE. A build pulls in a
+# dependency's source, and that source is written against its
+# OWN package's conventions, and a glob's `@` is the package
+# root, so `@/code/**` in @fate/application's role file expands
+# against @fate/application's directory, not against whoever is
+# building.
+#
+# The walk stops AT the root, never at a folder as long as the
+# root. A file outside the root (a booted tool's own package, or
+# the CLI's own sources, built from a folder holding no project)
+# climbs to its own `deck.tree`. A length test stopped it as
+# soon as its folder's path was no longer than the root's, so
+# from a deep empty folder call/code/work/item/standard.tree was
+# given that folder's (absent) role file, lost `mark lean`, and
+# its `make standard` with named fields was refused
+# (term-self-host-001-1113).
+task is-package-manifest-at, mark private
+  take file, like text
+  like boolean
+
+  case not(base-exists(file))
+    back false
+
+  back manifest-name-of(file).is-some()
+
+task package-root-of
+  take file, like text
+  take root, like text
+  like text
+
+  firm root-path, resolve-here(root)
+  flex dir, base-directory(resolve-here(file))
+
+  walk case, true
+    case
+      or
+        is-package-manifest-at(base-join(dir, 'deck.fate'))
+        is-package-manifest-at(base-join(dir, 'deck.term'))
+        is-package-manifest-at(base-join(dir, 'deck.tree'))
+      back dir
+
+    firm up, base-directory(dir)
+
+    case or(is-equal(up, dir), is-absent(up), is-equal(dir, root-path))
+      back root
+
+    save dir, up
+
+  back root
+
+# a host answer that is a text or undefined, as a maybe
+# (narrowed through `like unknown`, D1)
+task text-or-nothing, mark private
+  take value, like unknown
+  like maybe, like text
+
+  sift value
+    case text
+      back make some, value
+    miss back make none
+
+# a caught value's message, or the value as text
+task message-of, mark private
+  take error, like exception, like unknown
+  like text
+
+  firm message, '{error.note}'
+
+  case is-unequal(message, '')
+    back message
+
+  back '{error}'
+
+# A role file that cannot be read, or that names a role the
+# compiler does not have, STOPS THE BUILD, naming the file. A
+# misspelled `role hots` over data files built them as code with
+# no warning, and a line the role grammar refused dropped the
+# whole file, every file then falling back to its content.
+task checked-roles
+  take file, like text
+  take root, like text
+  like role-config
+
+  firm text, base-read(file)
+
+  # a rule's flag is `mark <word>`, and a `note` there is read
+  # by nothing
+  firm note, note-problem(text, file)
+
+  case is-present(note)
+    halt command-option-defect
+      bind option, 'role'
+      bind reason, note
+
+  firm config, make-config(text, file, root)
+  flex names, make list
+  walk config.rules
+    take rule
+    names.push(rule.name)
+
+  firm unknown, role-problem(names, file)
+
+  case is-present(unknown)
+    halt command-option-defect
+      bind option, 'role'
+      bind reason, unknown
+
+  back config
+
+# the role grammar's reading of the file, its refusal named by
+# the file
+task make-config, mark private
+  take text, like text
+  take file, like text
+  take root, like text
+  like role-config
+
+  fork
+    mark unsafe
+    firm config, parse-role-file(text, root, make-grammars())
+    back config
+
+  halt take
+    take error
+    firm message, message-of(error)
+
+    halt command-option-defect
+      bind option, file
+      bind reason, '{file}: {message}'
+
+# The role file of one package: `base/role.tree` by default,
+# `role.tree` at the root as a second default, and a manifest's
+# `role <path>` in front of both. A directory resolves the way
+# every other Term path does: `<dir>/role.tree`, then
+# `<dir>/base.tree`, then `<dir>/note.tree`. Nothing when there
+# is none
+task read-roles
+  take root, like text
+  like maybe, like role-config
+
+  flex candidates, make list
+  flex manifest-path, base-join(root, 'deck.fate')
+
+  case not(base-exists(manifest-path))
+    save manifest-path, base-join(root, 'deck.term')
+
+  case not(base-exists(manifest-path))
+    save manifest-path, base-join(root, 'deck.tree')
+
+  case base-exists(manifest-path)
+    sift manifest-value-of(manifest-path, 'role')
+      case some
+        take declared
+
+        case is-present(declared)
+          firm at, resolve-under(root, declared)
+
+          fork
+            case and(base-exists(at), is-folder(at))
+              candidates.push(base-join(at, 'role.fate'))
+              candidates.push(base-join(at, 'base.fate'))
+              candidates.push(base-join(at, 'note.fate'))
+              candidates.push(base-join(at, 'role.term'))
+              candidates.push(base-join(at, 'base.term'))
+              candidates.push(base-join(at, 'note.term'))
+              candidates.push(base-join(at, 'role.tree'))
+              candidates.push(base-join(at, 'base.tree'))
+              candidates.push(base-join(at, 'note.tree'))
+            miss
+              candidates.push(at)
+              candidates.push('{at}.fate')
+              candidates.push('{at}.term')
+              candidates.push('{at}.tree')
+
+      case none
+        firm nothing, 0
+
+  candidates.push(base-join(root, 'base/role.fate'))
+  candidates.push(base-join(root, 'base/role.term'))
+  candidates.push(base-join(root, 'base/role.tree'))
+  candidates.push(base-join(root, 'role.fate'))
+  candidates.push(base-join(root, 'role.term'))
+  candidates.push(base-join(root, 'role.tree'))
+
+  walk candidates
+    take candidate
+
+    case base-exists(candidate)
+      firm config, checked-roles(candidate, root)
+      back make some, config
+
+  back make none
+
+# is the path a directory, following links
+task is-folder, mark private
+  take at, like text
+  like boolean
+
+  firm found, base-stat(at)
+  firm kind, found.kind
+
+  sift kind
+    case directory
+      back true
+    miss back false
+
+# The matched RULE for a file, cached per package and per file,
+# or nothing. The role and the lean flag both read it, so a
+# build that asks for both reads the role files once
+task role-rule-of
+  take reader, like role-reader
+  take file, like text
+  like maybe, like role-rule
+
+  case reader.asked.has(file)
+    case reader.asked.get(file)
+      back make some, reader.rules.get(file)
+
+    back make none
+
+  firm pkg, package-root-of(file, reader.root)
+
+  case not(reader.read.has(pkg))
+    sift read-roles(pkg)
+      case some
+        take config
+        save reader.configs.{pkg}, config
+        save reader.read.{pkg}, true
+      case none
+        save reader.read.{pkg}, false
+
+  flex matched, false
+
+  case reader.read.get(pkg)
+    firm config, reader.configs.get(pkg)
+
+    case is-above(rule-count(config), 0)
+      firm found, match-role-rule(file, config)
+
+      sift found
+        case some
+          take one
+          save matched, true
+          save reader.rules.{file}, one
+        case none
+          firm nothing, 0
+
+  save reader.asked.{file}, matched
+
+  case matched
+    back make some, reader.rules.get(file)
+
+  back make none
+
+# how many rules a role config holds
+task rule-count, mark private
+  take config, like role-config
+  like number
+
+  back config.rules.length
+
+# the role a project gives this file, or nothing, when content
+# decides
+task role-of
+  take reader, like role-reader
+  take file, like text
+  like maybe, like text
+
+  sift role-rule-of(reader, file)
+    case some
+      take rule
+      firm name, rule-name(rule)
+
+      back make some, name
+    case none
+      back make none
+
+task rule-name, mark private
+  take rule, like role-rule
+  like text
+
+  back rule.name
+
+# Whether a file is read with the concise syntax surface (the
+# default unless its matching role rule carries `mark base` to
+# enforce verbose base syntax). Explicit `mark concise` /
+# `mark lean` / `mark trim` remain accepted aliases unless `mark
+# base` is also present
+task lean-of
+  take reader, like role-reader
+  take file, like text
+  like boolean
+
+  sift role-rule-of(reader, file)
+    case some
+      take rule
+      back marks-of(rule)
+    case none
+      back true
+
+task marks-of, mark private
+  take rule, like role-rule
+  like boolean
+
+  firm marks, rule.mark
+  back not(contains(marks, 'base'))

@@ -1,7 +1,7 @@
 // Rust standard input as bytes handed back to the runtime worker pool via
 // `crate::__term_hand_back`. Takes up to 64 KiB that has arrived, retrying
 // on `EINTR`, and returns empty bytes on EOF or error. Reached only through
-// `@term/base/process/input`.
+// `@fate/base/process/input`.
 mod process_input {
     pub async fn read_chunk() -> Vec<u8> {
         crate::__term_hand_back(|| {

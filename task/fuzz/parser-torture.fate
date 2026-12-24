@@ -1,0 +1,986 @@
+# Adversarial parser, lexer, `mine`/`mint`/`lace`, `tree`/`fuse`
+# macro-cap, formatter idempotency + AST round-trip, and LSP
+# incremental-edit torture harness.
+
+load @fate/base/file
+  find read, name read-text-file
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find substring
+
+load @fate/base/text/string
+  find repeat
+
+load @fate/base/text/unicode
+  find from-runes
+
+load @fate/compiler/check/checker-switches
+  find switches-from-env
+
+load @fate/compiler/check/inferring/main
+  find infer-program
+
+load @fate/compiler/check/resolving
+  find resolve-program
+
+load @fate/compiler/compile/minting
+  find mill, name mint-mill
+
+load @fate/compiler/compile/templates
+  find expand-templates-bounded
+  find template-problem
+
+load @fate/compiler/format/layout
+  find comment-attachment-signature
+  find format-tree
+  find layout-options
+  find structural-tree-signature
+  find verify-format-preserves-ast
+  find verify-format-preserves-comments
+
+load @fate/compiler/format/milled-meaning
+  find format-checked
+
+load @fate/compiler/parser/diagnostic
+  find severity
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse, name parse-tree
+  find root-node
+
+load ./differential-gen
+  find make-random-state
+  find random-range
+
+# ---- Shared Helpers ----
+
+task default-lean-options
+  like layout-options
+
+  firm no-wrap, like maybe, like boolean
+    make none
+  flex no-stack, like list, like text
+    make list
+  firm no-calls, like maybe, like boolean
+    make none
+  firm lean-flag, like maybe, like boolean
+    make some, true
+  firm no-role, like maybe, like text
+    make none
+  firm no-dialect, like maybe, like boolean
+    make none
+
+  back
+    make layout-options
+      bind wrap, no-wrap
+      bind stack, no-stack
+      bind calls, no-calls
+      bind lean, lean-flag
+      bind role, no-role
+      bind dialect, no-dialect
+
+task top-node-count, mark private
+  take tree, like root-node
+  like number
+
+  sift tree
+    case root
+      take nodes
+      back nodes.length
+
+task single-rune-text, mark private
+  take code-point, like number
+  like text
+
+  firm runes, make list, code-point
+  back from-runes(runes)
+
+# ---- 1. 100+ Adversarial Parser/Lexer/Dialect Torture Inputs ----
+
+form torture-input
+  link label, like text
+  link source, like text
+
+form parser-torture-report
+  link total-inputs, like number
+  link crash-count, like number
+  link parsed-ok-count, like number
+  link clean-error-count, like number
+  link failures, like list, like text
+
+task build-deep-nesting, mark private
+  take levels, like number
+  like text
+
+  flex lines, like list, like text
+    make list
+
+  lines.push('task deep-nest')
+  lines.push('  like number')
+
+  flex depth, 1
+
+  walk test
+    hook test, is-maximum(depth, levels)
+    hook hold
+      firm indent, repeat('  ', depth)
+
+      lines.push('{indent}case true')
+
+      save depth, add(depth, 1)
+
+  firm leaf-indent, repeat('  ', add(levels, 1))
+
+  lines.push('{leaf-indent}back 1')
+  back lines.join('\n')
+
+task build-huge-line, mark private
+  take repeats, like number
+  like text
+
+  firm chunk, 'alpha-beta-gamma-delta-'
+  firm body, repeat(chunk, repeats)
+
+  back 'firm giant-text, \'{body}\'\n'
+
+task build-mutation-seeds, mark private
+  like list, like text
+
+  firm sample-one
+    text
+      task compute
+        take value, like number
+        like number
+
+        case is-above(value, 0)
+          back add(value, 1)
+
+        back 0
+  firm sample-two
+    text
+      mine token-rule
+        take @/[a-z]+/
+      mint token-rule, like text
+        hook make
+          make text
+  firm sample-three
+    text
+      lace render-tag
+        take label, like text
+        write '<tag>'
+        write label
+        write '</tag>'
+  firm sample-four
+    text
+      tree make-getter
+        take field-name
+        task read-\{field-name\}
+          take item, like number
+          like number
+
+          back item
+
+      fuse make-getter, bind field-name, alpha
+
+  back
+    make list
+      sample-one
+      sample-two
+      sample-three
+      sample-four
+
+task mutate-source, mark private
+  take base-text, like text
+  take seed, like number
+  like text
+
+  firm state, make-random-state(seed)
+  firm size, base-text.length
+
+  fork test, is-equal(size, 0)
+    hold back base-text
+
+  firm cut-point, random-range(state, size)
+  firm mode, random-range(state, 7)
+  firm left, substring(base-text, 0, cut-point)
+  firm right, substring(base-text, cut-point, size)
+
+  sift mode
+    case 0
+      back '{left}\'{right}'
+    case 1
+      back '{left}(((({right}'
+    case 2
+      back '{left},,,,{right}'
+    case 3
+      back '{left}\t\r\n   {right}'
+    case 4
+      firm nul, single-rune-text(0)
+      back '{left}{nul}{right}'
+    case 5
+      firm bidi, single-rune-text(8238)
+      back '{left}{bidi}{right}'
+    miss
+      firm trim-end, random-range(state, add(size, 1))
+      back substring(base-text, 0, trim-end)
+
+task push-torture, mark private
+  take inputs, like list, like torture-input
+  take label, like text
+  take source, like text
+  like void
+
+  inputs.push
+    make torture-input
+      bind label, label
+      bind source, source
+
+task add-syntax-torture-inputs, mark private
+  take inputs, like list, like torture-input
+  take nl, like text
+  take cr, like text
+  take tab, like text
+  like void
+
+  firm nul, single-rune-text(0)
+  firm bidi, single-rune-text(8238)
+
+  push-torture
+    bind inputs, inputs
+    bind label, 'empty-file'
+    bind source, ''
+  push-torture
+    bind inputs, inputs
+    bind label, 'whitespace-only'
+    bind source, '   {nl}{tab}{nl}  {cr}{nl}  '
+  push-torture
+    bind inputs, inputs
+    bind label, 'comments-only'
+    bind source, '# only a comment{nl}# second line{nl}'
+
+  # Deep nesting and oversized single line
+  push-torture
+    bind inputs, inputs
+    bind label, 'deep-nesting-520'
+    bind source, build-deep-nesting(520)
+  push-torture
+    bind inputs, inputs
+    bind label, 'huge-single-line-12k'
+    bind source, build-huge-line(520)
+  push-torture
+    bind inputs, inputs
+    bind label, 'mixed-crlf-lf-tabs'
+    bind source, 'task mix{cr}{nl}{tab}like number{nl}{cr}{nl}  {tab}back 1{cr}{nl}'
+
+  # Control bytes and BiDi spoofing
+  push-torture
+    bind inputs, inputs
+    bind label, 'nul-byte-in-identifier'
+    bind source, 'task bad{nul}name{nl}  like number{nl}  back 0{nl}'
+  push-torture
+    bind inputs, inputs
+    bind label, 'nul-byte-in-string'
+    bind source, 'firm raw, \'hello{nul}world\'{nl}'
+  push-torture
+    bind inputs, inputs
+    bind label, 'bidi-override-spoof'
+    bind source, 'task spoof{nl}  like text{nl}  back \'safe{bidi}evil\'{nl}'
+
+task add-dialect-torture-inputs, mark private
+  take inputs, like list, like torture-input
+  take nl, like text
+  like void
+
+  # Unclosed delimiters and stray punctuation
+  push-torture
+    bind inputs, inputs
+    bind label, 'unclosed-single-quote'
+    bind source, 'firm broken, \'never closed{nl}'
+  push-torture
+    bind inputs, inputs
+    bind label, 'unclosed-parens'
+    bind source, 'task bad-parens{nl}  like number{nl}  back add(1, multiply(2, 3{nl}'
+  push-torture
+    bind inputs, inputs
+    bind label, 'unclosed-interpolation-braces'
+    bind source, 'firm raw, \'hello \{unclosed\'{nl}'
+  push-torture
+    bind inputs, inputs
+    bind label, 'stray-commas'
+    bind source, ',,, , , firm x, , , 1,{nl}'
+  push-torture
+    bind inputs, inputs
+    bind label, 'truncated-keyword-header'
+    bind source, 'task'
+
+  # Indentation, deep parens, and malformed mine/mint/lace
+  # dialects
+  push-torture
+    bind inputs, inputs
+    bind label, 'orphan-indentation-jump'
+    bind source, 'task odd{nl}          back 1{nl}   back 2{nl}'
+  push-torture
+    bind inputs, inputs
+    bind label, 'deep-parens-300'
+    bind source, 'firm deep, {repeat('add(1, ', 300)}0{repeat(')', 300)}{nl}'
+  push-torture
+    bind inputs, inputs
+    bind label, 'malformed-mine-regex'
+    bind source, 'mine broken{nl}  take @/[unclosed{nl}'
+  push-torture
+    bind inputs, inputs
+    bind label, 'malformed-mint-empty'
+    bind source, 'mint broken, like{nl}  hook make{nl}    make{nl}'
+  push-torture
+    bind inputs, inputs
+    bind label, 'malformed-lace-unclosed'
+    bind source, 'lace broken{nl}  take item, like text{nl}  write \'unclosed{nl}'
+
+  # Trailing noise and bad escapes
+  push-torture
+    bind inputs, inputs
+    bind label, 'stray-closing-parens'
+    bind source, 'task extra{nl}  back ))))){nl}'
+  push-torture
+    bind inputs, inputs
+    bind label, 'trailing-backslash-escape'
+    bind source, 'firm raw, \'abc\\'
+  push-torture
+    bind inputs, inputs
+    bind label, 'repeated-colons-and-slashes'
+    bind source, 'firm weird, ::: /// @@@ ###{nl}'
+
+task collect-adversarial-inputs
+  like list, like torture-input
+
+  flex inputs, like list, like torture-input
+    make list
+  firm cr, single-rune-text(13)
+  firm tab, single-rune-text(9)
+  firm nl, single-rune-text(10)
+
+  add-syntax-torture-inputs
+    bind inputs, inputs
+    bind nl, nl
+    bind cr, cr
+    bind tab, tab
+  add-dialect-torture-inputs(inputs, nl)
+
+  firm bases, build-mutation-seeds()
+  flex seed, 1
+
+  walk test
+    hook test, is-maximum(seed, 84)
+    hook hold
+      firm base-index, modulo(seed, bases.length)
+      firm mutated, mutate-source(bases.get(base-index), add(seed, 700))
+
+      inputs.push
+        make torture-input
+          bind label, 'mutated-seed-{seed}'
+          bind source, mutated
+
+      save seed, add(seed, 1)
+
+  back inputs
+
+task run-parser-torture
+  like parser-torture-report
+
+  firm inputs, collect-adversarial-inputs()
+  firm options, default-lean-options()
+
+  flex crash-count, 0
+  flex parsed-ok-count, 0
+  flex clean-error-count, 0
+  flex failures, like list, like text
+    make list
+
+  walk inputs
+    take item
+
+    fork
+      mark unsafe
+      firm file-name, '{item.label}.term'
+      firm parsed
+        parse-tree
+          make token-source
+            bind file, file-name
+            bind text, item.source
+      fork test, parsed.ok
+        hold
+          save parsed-ok-count, add(parsed-ok-count, 1)
+          firm no-role, like maybe, like text
+            make none
+          firm milled
+            mint-mill
+              bind tree, parsed.tree
+              bind file, file-name
+              bind role, no-role
+              bind lean, true
+          firm empty-templates, make hash
+          firm empty-enums, make hash
+          flex template-problems, like list, like template-problem
+            make list
+          firm expanded
+            expand-templates-bounded
+              bind tree, parsed.tree
+              bind external-templates, empty-templates
+              bind external-enums, empty-enums
+              bind problems, template-problems
+              bind maximum-nodes, 4000
+              bind maximum-expansions, 512
+          firm formatted, format-tree(parsed.tree, options)
+
+          fork test, is-below(formatted.length, 0)
+            hold
+              failures.push('{item.label}: negative formatted length')
+
+          fork test, is-below(top-node-count(expanded), 0)
+            hold
+              failures.push('{item.label}: negative expanded node count')
+
+          fork test, not(milled.ok)
+            hold
+              save clean-error-count, add(clean-error-count, 1)
+        miss
+          save clean-error-count, add(clean-error-count, 1)
+
+    halt take
+      take problem
+      save crash-count, add(crash-count, 1)
+
+      failures.push('{item.label}: uncaught crash ({problem.note})')
+
+  back
+    make parser-torture-report
+      bind total-inputs, inputs.length
+      bind crash-count, crash-count
+      bind parsed-ok-count, parsed-ok-count
+      bind clean-error-count, clean-error-count
+      bind failures, failures
+
+# ---- 2. Cyclic & Exponential `tree`/`fuse` Macro Budget Guard ----
+
+form macro-guard-report
+  link direct-cycle-caught, like boolean
+  link mutual-cycle-caught, like boolean
+  link exponential-bomb-caught, like boolean
+  link problem-messages, like list, like text
+
+task expand-with-cap, mark private
+  take source-text, like text
+  take maximum-nodes, like number
+  take maximum-expansions, like number
+  like list, like template-problem
+
+  firm parsed
+    parse-tree
+      make token-source
+        bind file, 'macro-torture.term'
+        bind text, source-text
+  flex problems, like list, like template-problem
+    make list
+
+  fork test, not(parsed.ok)
+    hold back problems
+
+  firm empty-templates, make hash
+  firm empty-enums, make hash
+  firm expanded
+    expand-templates-bounded
+      bind tree, parsed.tree
+      bind external-templates, empty-templates
+      bind external-enums, empty-enums
+      bind problems, problems
+      bind maximum-nodes, maximum-nodes
+      bind maximum-expansions, maximum-expansions
+
+  fork test, is-below(top-node-count(expanded), 0)
+    hold back problems
+
+  back problems
+
+task run-macro-guard-torture
+  like macro-guard-report
+
+  firm direct-cycle-source
+    text
+      tree self-loop
+        take tag
+        hook fuse
+          fuse self-loop, bind tag, tag
+
+      fuse self-loop, bind tag, alpha
+  firm mutual-cycle-source
+    text
+      tree cycle-left
+        take tag
+        hook fuse
+          fuse cycle-right, bind tag, tag
+
+      tree cycle-right
+        take tag
+        hook fuse
+          fuse cycle-left, bind tag, tag
+
+      fuse cycle-left, bind tag, alpha
+  firm exponential-bomb-source
+    text
+      tree layer-0
+        hook fuse
+          firm leaf, 1
+
+      tree layer-1
+        hook fuse
+          fuse layer-0
+          fuse layer-0
+
+      tree layer-2
+        hook fuse
+          fuse layer-1
+          fuse layer-1
+
+      tree layer-3
+        hook fuse
+          fuse layer-2
+          fuse layer-2
+
+      tree layer-4
+        hook fuse
+          fuse layer-3
+          fuse layer-3
+
+      tree layer-5
+        hook fuse
+          fuse layer-4
+          fuse layer-4
+
+      tree layer-6
+        hook fuse
+          fuse layer-5
+          fuse layer-5
+
+      tree layer-7
+        hook fuse
+          fuse layer-6
+          fuse layer-6
+
+      tree layer-8
+        hook fuse
+          fuse layer-7
+          fuse layer-7
+
+      fuse layer-8
+  firm direct-problems
+    expand-with-cap
+      bind source-text, direct-cycle-source
+      bind maximum-nodes, 1000
+      bind maximum-expansions, 256
+  firm mutual-problems
+    expand-with-cap
+      bind source-text, mutual-cycle-source
+      bind maximum-nodes, 1000
+      bind maximum-expansions, 256
+  firm bomb-problems
+    expand-with-cap
+      bind source-text, exponential-bomb-source
+      bind maximum-nodes, 300
+      bind maximum-expansions, 128
+  flex messages, like list, like text
+    make list
+
+  walk direct-problems
+    take item
+    messages.push('direct:{item.message}')
+
+  walk mutual-problems
+    take item
+    messages.push('mutual:{item.message}')
+
+  walk bomb-problems
+    take item
+    messages.push('bomb:{item.message}')
+
+  back
+    make macro-guard-report
+      bind direct-cycle-caught, is-above(direct-problems.length, 0)
+      bind mutual-cycle-caught, is-above(mutual-problems.length, 0)
+      bind exponential-bomb-caught, is-above(bomb-problems.length, 0)
+      bind problem-messages, messages
+
+# ---- 3. Formatter Idempotency & AST Round-Trip Verification ----
+
+form idempotency-check-result
+  link label, like text
+  link ok, like boolean
+  link idempotent, like boolean
+  link ast-preserved, like boolean
+  link comments-preserved, like boolean
+  link statement-count-matched, like boolean
+  link reason, like text
+
+task statement-counts-match
+  take label, like text
+  take source-text, like text
+  take formatted-text, like text
+  like boolean
+
+  firm before-parsed
+    parse-tree
+      make token-source
+        bind file, label
+        bind text, source-text
+  firm after-parsed
+    parse-tree
+      make token-source
+        bind file, label
+        bind text, formatted-text
+
+  back
+    and
+      before-parsed.ok
+      after-parsed.ok
+      is-equal(top-node-count(before-parsed.tree), top-node-count(after-parsed.tree))
+
+task verify-source-idempotency
+  take label, like text
+  take source-text, like text
+  like idempotency-check-result
+
+  firm options, default-lean-options()
+  firm pass-one
+    format-checked
+      bind file, label
+      bind text, source-text
+      bind options, options
+  firm pass-two
+    format-checked
+      bind file, label
+      bind text, pass-one.text
+      bind options, options
+  firm idempotent, is-equal(pass-one.text, pass-two.text)
+  firm ast-check, verify-format-preserves-ast(source-text, pass-one.text)
+  firm comment-check, verify-format-preserves-comments(source-text, pass-one.text)
+  firm statement-count-matched
+    statement-counts-match
+      bind label, label
+      bind source-text, source-text
+      bind formatted-text, pass-one.text
+  flex reason, ''
+
+  fork test, not(idempotent)
+    hold
+      save reason, '{label}: format(format(x)) diverged from format(x)'
+
+  fork test
+    and
+      is-equal(reason, '')
+      not(ast-check.equivalent)
+    hold
+      save reason, '{label}: AST signature diverged after formatting'
+
+  fork test
+    and
+      is-equal(reason, '')
+      not(comment-check.equivalent)
+    hold
+      save reason, '{label}: comment attachment diverged after formatting'
+
+  fork test
+    and
+      is-equal(reason, '')
+      not(statement-count-matched)
+    hold
+      save reason, '{label}: top-level statement count diverged after formatting'
+
+  firm ok
+    and
+      idempotent
+      ast-check.equivalent
+      comment-check.equivalent
+      statement-count-matched
+
+  back
+    make idempotency-check-result
+      bind label, label
+      bind ok, ok
+      bind idempotent, idempotent
+      bind ast-preserved, ast-check.equivalent
+      bind comments-preserved, comment-check.equivalent
+      bind statement-count-matched, statement-count-matched
+      bind reason, reason
+
+task verify-file-idempotency
+  take file-path, like text
+  like idempotency-check-result
+
+  firm content, read-text-file(file-path)
+  firm options, default-lean-options()
+  firm initial-parsed
+    parse-tree
+      make token-source
+        bind file, file-path
+        bind text, content
+
+  fork test, not(initial-parsed.ok)
+    hold
+      back
+        make idempotency-check-result
+          bind label, file-path
+          bind ok, false
+          bind idempotent, false
+          bind ast-preserved, false
+          bind comments-preserved, false
+          bind statement-count-matched, false
+          bind reason, '{file-path}: failed initial parse'
+
+  firm pass-one, format-tree(initial-parsed.tree, options)
+  firm reparsed-one
+    parse-tree
+      make token-source
+        bind file, file-path
+        bind text, pass-one
+
+  fork test, not(reparsed-one.ok)
+    hold
+      back
+        make idempotency-check-result
+          bind label, file-path
+          bind ok, false
+          bind idempotent, false
+          bind ast-preserved, false
+          bind comments-preserved, false
+          bind statement-count-matched, false
+          bind reason, '{file-path}: pass-one output failed re-parse'
+
+  firm pass-two, format-tree(reparsed-one.tree, options)
+  firm idempotent, is-equal(pass-one, pass-two)
+  firm ast-preserved
+    is-equal structural-tree-signature(initial-parsed.tree)
+      structural-tree-signature(reparsed-one.tree)
+  firm comments-preserved
+    is-equal comment-attachment-signature(initial-parsed.tree)
+      comment-attachment-signature(reparsed-one.tree)
+  firm statement-count-matched
+    is-equal(top-node-count(initial-parsed.tree), top-node-count(reparsed-one.tree))
+  flex reason, ''
+
+  fork test, not(idempotent)
+    hold
+      save reason, '{file-path}: format(format(x)) diverged from format(x)'
+
+  fork test, and(is-equal(reason, ''), not(ast-preserved))
+    hold
+      save reason, '{file-path}: AST signature diverged after formatting'
+
+  fork test
+    and
+      is-equal(reason, '')
+      not(comments-preserved)
+    hold
+      save reason, '{file-path}: comment attachment diverged after formatting'
+
+  fork test
+    and
+      is-equal(reason, '')
+      not(statement-count-matched)
+    hold
+      save reason, '{file-path}: top-level statement count diverged after formatting'
+
+  firm ok
+    and
+      idempotent
+      ast-preserved
+      comments-preserved
+      statement-count-matched
+
+  back
+    make idempotency-check-result
+      bind label, file-path
+      bind ok, ok
+      bind idempotent, idempotent
+      bind ast-preserved, ast-preserved
+      bind comments-preserved, comments-preserved
+      bind statement-count-matched, statement-count-matched
+      bind reason, reason
+
+# ---- 4. LSP Incremental Broken-Edit Simulation ----
+
+form lsp-edit-report
+  link total-edits, like number
+  link crash-count, like number
+  link recovered-clean, like boolean
+  link failure-reason, like text
+
+task check-buffer-no-crash, mark private
+  take file-path, like text
+  take source-text, like text
+  like number
+
+  firm parsed
+    parse-tree
+      make token-source
+        bind file, file-path
+        bind text, source-text
+
+  fork test, not(parsed.ok)
+    hold back parsed.diagnostics.length
+
+  firm no-role, like maybe, like text
+    make none
+  firm milled
+    mint-mill
+      bind tree, parsed.tree
+      bind file, file-path
+      bind role, no-role
+      bind lean, true
+
+  fork test, not(milled.ok)
+    hold back milled.diagnostics.length
+
+  flex empty-groups, make hash
+  firm no-scope, make none
+  firm no-only, make none
+  firm resolved
+    resolve-program
+      bind program, milled.program
+      bind file, file-path
+      bind groups, empty-groups
+      bind given-scope, no-scope
+      bind only, no-only
+  flex infer-groups, make hash
+  firm no-profile, make none
+  firm checked
+    infer-program
+      bind program, milled.program
+      bind file, file-path
+      bind merged, false
+      bind only, no-only
+      bind switches, switches-from-env()
+      bind profile, no-profile
+      bind overload-groups, infer-groups
+  flex error-count, 0
+
+  walk resolved
+    take item
+
+    fork test, is-unequal(item.severity, make severity.warning)
+      hold
+        save error-count, add(error-count, 1)
+
+  walk checked.diagnostics
+    take item
+
+    fork test, is-unequal(item.severity, make severity.warning)
+      hold
+        save error-count, add(error-count, 1)
+
+  back error-count
+
+task apply-incremental-edit, mark private
+  take buffer, like text
+  take step-index, like number
+  like text
+
+  firm state, make-random-state(add(multiply(step-index, 97), 13))
+  firm size, buffer.length
+
+  fork test, is-below(size, 4)
+    hold back '{buffer}x'
+
+  firm offset, random-range(state, subtract(size, 2))
+  firm kind, modulo(step-index, 5)
+  firm prefix, substring(buffer, 0, offset)
+  firm suffix, substring(buffer, offset, size)
+
+  sift kind
+    case 0
+      # Mid-token deletion
+      firm end-offset, add(offset, 2)
+      firm after-delete, substring(buffer, end-offset, size)
+
+      back '{prefix}{after-delete}'
+    case 1
+      # Mid-token quote insertion
+      back '{prefix}\'{suffix}'
+    case 2
+      # Broken parenthesis insertion
+      back '{prefix}({suffix}'
+    case 3
+      # Stray comma and space insertion
+      back '{prefix},   {suffix}'
+    miss
+      # Mid-line newline split
+      back '{prefix}\n  {suffix}'
+
+task run-lsp-edit-simulation
+  take original-source, like text
+  take edit-count, like number
+  like lsp-edit-report
+
+  flex current-buffer, original-source
+  flex crash-count, 0
+  flex step, 0
+  flex failure-reason, ''
+
+  walk test
+    hook test, is-below(step, edit-count)
+    hook hold
+      save current-buffer, apply-incremental-edit(current-buffer, step)
+
+      fork
+        mark unsafe
+        firm diagnostics-seen, check-buffer-no-crash('lsp-buffer.term', current-buffer)
+        fork test, is-below(diagnostics-seen, 0)
+          hold
+            save failure-reason, 'negative diagnostic count at step {step}'
+
+      halt take
+        take problem
+        save crash-count, add(crash-count, 1)
+        save failure-reason, 'crash at edit step {step}: {problem.note}'
+
+      save step, add(step, 1)
+
+  # Revert buffer back to original source and verify full
+  # recovery
+  flex recovered-errors, -1
+
+  fork
+    mark unsafe
+    save recovered-errors, check-buffer-no-crash('lsp-buffer.term', original-source)
+
+  halt take
+    take problem
+    save crash-count, add(crash-count, 1)
+    save failure-reason, 'crash on revert: {problem.note}'
+
+  firm recovered-clean, is-equal(recovered-errors, 0)
+
+  fork test
+    and
+      is-equal(failure-reason, '')
+      not(recovered-clean)
+    hold
+      save failure-reason
+        'reverted buffer failed to recover to 0 errors (got {recovered-errors})'
+
+  back
+    make lsp-edit-report
+      bind total-edits, edit-count
+      bind crash-count, crash-count
+      bind recovered-clean, recovered-clean
+      bind failure-reason, failure-reason

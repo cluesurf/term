@@ -1,0 +1,2655 @@
+# Complete pure-Term `term/roll` v1 codec, strict verifier,
+# crash-recovery classifier, backward point-lookup overlay,
+# multi-segment manifest contiguity validator, and deterministic
+# `O(N log N)` compactor.
+mark stable
+
+load @fate/base/bit
+  find bitwise-and
+
+load @fate/base/bytes
+  find allocate
+  find bytes
+  find length, name bytes-length
+  find slice, name bytes-slice
+
+load @fate/base/lace/bytes
+  find finish-bytes
+  find make-byte-sink
+  find write-bytes
+
+load @fate/base/list
+  find list
+
+load @fate/base/format/common
+  find are-bytes-zero
+  find build-split-block-bloom
+  find compare-bytes-lex
+  find compress-zstd-canonical
+  find compute-xxh64
+  find decompress-zstd-exact
+  find has-magic-4
+  find is-valid-key-kind-pairing
+  find make-word-64
+  find read-u16-le
+  find read-u32-le
+  find read-u64-le
+  find read-u8
+  find split-block-bloom
+  find split-block-bloom-contains
+  find word-64
+  find word-64-add
+  find word-64-compare
+  find word-64-equal
+  find word-64-from-number
+  find word-64-to-safe-number
+
+load ./form
+  find roll-compacted-entry
+  find roll-compaction-result
+  find roll-decode-result
+  find roll-frame
+  find roll-frame-batch
+  find roll-frame-flags
+  find roll-frame-header
+  find roll-frame-summary
+  find roll-frame-trailer
+  find roll-frame-write-options
+  find roll-limits
+  find roll-lookup-error
+  find roll-lookup-missing
+  find roll-lookup-put
+  find roll-lookup-remove
+  find roll-lookup-result
+  find roll-manifest
+  find roll-manifest-entry
+  find roll-record
+  find roll-recovery-clean
+  find roll-recovery-mid-log-corruption
+  find roll-recovery-result
+  find roll-recovery-torn-tail
+  find roll-segment-index-entry
+  find roll-segment-index-footer
+  find roll-stream-flags
+  find roll-stream-header
+  find roll-validation-result
+
+load ./lace
+  find serialize-roll-frame-checksum-input
+  find serialize-roll-frame-envelope
+  find serialize-roll-frame-header
+  find serialize-roll-frame-summary
+  find serialize-roll-pair
+  find serialize-roll-records
+  find serialize-roll-segment-index
+  find serialize-roll-stream-header
+
+# ---- Internal & Public Auxiliary Result Forms ----
+
+form roll-stream-header-decode-result
+  link valid, like boolean
+  link header, like roll-stream-header
+  link message, like text
+
+form roll-segment-index-decode-result
+  link valid, like boolean
+  link footer, like roll-segment-index-footer
+  link message, like text
+
+form roll-segment-index-lookup-result
+  link found, like boolean
+  link entry, like roll-segment-index-entry
+
+form roll-summary-decode-result
+  link valid, like boolean
+  link summary, like roll-frame-summary
+  link message, like text
+
+form roll-records-decode-result
+  link valid, like boolean
+  link records, like list, like roll-record
+  link checkpoint-count, like number
+  link non-checkpoint-count, like number
+  link message, like text
+
+form roll-single-frame-decode-result
+  link valid, like boolean
+  link frame, like roll-frame
+  link next-offset, like number
+  link message, like text
+
+form roll-frame-encode-result
+  link valid, like boolean
+  link frame-bytes, like bytes
+  link frame-xxh64, like word-64
+  link frame-total-length, like number
+  link message, like text
+
+form roll-segment-build-result
+  link valid, like boolean
+  link segment-bytes, like bytes
+  link header-xxh64, like word-64
+  link tail-frame-xxh64, like word-64
+  link end-sequence, like word-64
+  link frame-count, like number
+  link message, like text
+
+form roll-tagged-record
+  link record, like roll-record
+  link frame-sequence, like word-64
+  link record-ordinal, like number
+
+# ---- Word-64 & Empty-Default Helpers ----
+
+task zero-word-64, mark private
+  like word-64
+
+  back make-word-64(0, 0)
+
+task one-word-64, mark private
+  like word-64
+
+  back make-word-64(0, 1)
+
+task is-word-64-zero, mark private
+  take value, like word-64
+  like boolean
+
+  back and(is-equal(value.high, 0), is-equal(value.low, 0))
+
+task is-word-64-maximum, mark private
+  take value, like word-64
+  like boolean
+
+  back and(is-equal(value.high, 4294967295), is-equal(value.low, 4294967295))
+
+task default-roll-limits
+  like roll-limits
+
+  back
+    make roll-limits
+      bind maximum-frame-compressed-bytes, 16777216
+      bind maximum-frame-uncompressed-bytes, 16777216
+      bind maximum-summary-bytes, 8192
+      bind maximum-records-per-frame, 262144
+      bind maximum-segment-index-bytes, 16777216
+
+task default-roll-frame-write-options
+  like roll-frame-write-options
+
+  back
+    make roll-frame-write-options
+      bind outer-codec, 0
+      bind include-key-range, true
+      bind include-bloom, true
+      bind bloom-block-count, 1
+      bind bloom-hash-count, 4
+
+task maximum-frame-total-bytes, mark private
+  take limits, like roll-limits
+  like number
+
+  back add(add(64, limits.maximum-summary-bytes), limits.maximum-frame-compressed-bytes)
+
+task empty-roll-stream-flags, mark private
+  like roll-stream-flags
+
+  back
+    make roll-stream-flags
+      bind hash-chained, false
+      bind has-lineage-root, false
+      bind canonical, false
+      bind has-segment-index, false
+
+task empty-roll-stream-header, mark private
+  like roll-stream-header
+
+  back
+    make roll-stream-header
+      bind format-version, 1
+      bind flags, empty-roll-stream-flags()
+      bind key-kind, 0
+      bind key-bytes, 8
+      bind segment-index, 0
+      bind lineage-root-xxh64, zero-word-64()
+      bind start-sequence, one-word-64()
+      bind schema-hash, zero-word-64()
+      bind created-epoch-nanoseconds, zero-word-64()
+      bind previous-segment-tail-xxh64, zero-word-64()
+      bind header-xxh64, zero-word-64()
+
+task empty-roll-frame-flags, mark private
+  like roll-frame-flags
+
+  back
+    make roll-frame-flags
+      bind has-key-range, false
+      bind has-bloom, false
+      bind is-checkpoint, false
+
+task empty-roll-frame-header, mark private
+  like roll-frame-header
+
+  back
+    make roll-frame-header
+      bind record-count, 0
+      bind sequence-number, zero-word-64()
+      bind previous-frame-xxh64, zero-word-64()
+      bind outer-codec, 0
+      bind frame-flags, empty-roll-frame-flags()
+      bind summary-length, 0
+      bind body-compressed-length, 0
+      bind body-uncompressed-length, 0
+      bind frame-header-xxh64, zero-word-64()
+
+task empty-roll-frame-summary, mark private
+  like roll-frame-summary
+
+  back
+    make roll-frame-summary
+      bind has-key-range, false
+      bind minimum-key, allocate(0)
+      bind maximum-key, allocate(0)
+      bind has-bloom, false
+      bind bloom-hash-count, 0
+      bind bloom-bytes, allocate(0)
+
+task empty-roll-record, mark private
+  like roll-record
+
+  back
+    make roll-record
+      bind operation-kind, 0
+      bind level, 0
+      bind payload-kind, 0
+      bind record-flags, 0
+      bind key, allocate(0)
+      bind secondary-key, zero-word-64()
+      bind error-or-metadata, 0
+      bind payload, allocate(0)
+
+task empty-roll-frame-trailer, mark private
+  like roll-frame-trailer
+
+  back
+    make roll-frame-trailer
+      bind frame-total-length, 0
+      bind frame-xxh64, zero-word-64()
+
+task empty-roll-frame, mark private
+  like roll-frame
+
+  flex empty-records, like list, like roll-record
+    make list
+
+  back
+    make roll-frame
+      bind header, empty-roll-frame-header()
+      bind summary, empty-roll-frame-summary()
+      bind records, empty-records
+      bind trailer, empty-roll-frame-trailer()
+      bind frame-offset, 0
+
+task empty-roll-segment-index-entry, mark private
+  like roll-segment-index-entry
+
+  back
+    make roll-segment-index-entry
+      bind sequence-number, zero-word-64()
+      bind frame-offset, zero-word-64()
+      bind frame-total-length, 0
+
+task empty-roll-segment-index-footer, mark private
+  like roll-segment-index-footer
+
+  flex empty-entries, like list, like roll-segment-index-entry
+    make list
+
+  back
+    make roll-segment-index-footer
+      bind frame-count, 0
+      bind entries, empty-entries
+      bind index-total-length, 0
+      bind index-xxh64, zero-word-64()
+      bind frames-end, 64
+
+# ---- Record & Stream Header Constructors ----
+
+task make-roll-record-put
+  take level, like number
+  take payload-kind, like number
+  take record-flags, like number
+  take key, like bytes
+  take secondary-key, like word-64
+  take error-or-metadata, like number
+  take payload, like bytes
+  like roll-record
+
+  back
+    make roll-record
+      bind operation-kind, 1
+      bind level, level
+      bind payload-kind, payload-kind
+      bind record-flags, record-flags
+      bind key, key
+      bind secondary-key, secondary-key
+      bind error-or-metadata, error-or-metadata
+      bind payload, payload
+
+task make-roll-record-remove
+  take level, like number
+  take key, like bytes
+  like roll-record
+
+  back
+    make roll-record
+      bind operation-kind, 2
+      bind level, level
+      bind payload-kind, 0
+      bind record-flags, 0
+      bind key, key
+      bind secondary-key, zero-word-64()
+      bind error-or-metadata, 0
+      bind payload, allocate(0)
+
+task make-roll-record-patch-beam
+  take level, like number
+  take record-flags, like number
+  take key, like bytes
+  take secondary-key, like word-64
+  take error-or-metadata, like number
+  take payload, like bytes
+  like roll-record
+
+  back
+    make roll-record
+      bind operation-kind, 3
+      bind level, level
+      bind payload-kind, 2
+      bind record-flags, record-flags
+      bind key, key
+      bind secondary-key, secondary-key
+      bind error-or-metadata, error-or-metadata
+      bind payload, payload
+
+task make-roll-record-event-beam
+  take level, like number
+  take record-flags, like number
+  take key, like bytes
+  take secondary-key, like word-64
+  take error-or-metadata, like number
+  take payload, like bytes
+  like roll-record
+
+  back
+    make roll-record
+      bind operation-kind, 4
+      bind level, level
+      bind payload-kind, 2
+      bind record-flags, record-flags
+      bind key, key
+      bind secondary-key, secondary-key
+      bind error-or-metadata, error-or-metadata
+      bind payload, payload
+
+task make-roll-record-checkpoint
+  take key-bytes, like number
+  take payload, like bytes
+  like roll-record
+
+  back
+    make roll-record
+      bind operation-kind, 5
+      bind level, 0
+      bind payload-kind, 2
+      bind record-flags, 0
+      bind key, allocate(key-bytes)
+      bind secondary-key, zero-word-64()
+      bind error-or-metadata, 0
+      bind payload, payload
+
+task make-roll-stream-header
+  take flags, like roll-stream-flags
+  take key-kind, like number
+  take key-bytes, like number
+  take segment-index, like number
+  take lineage-root-xxh64, like word-64
+  take start-sequence, like word-64
+  take schema-hash, like word-64
+  take created-epoch-nanoseconds, like word-64
+  take previous-segment-tail-xxh64, like word-64
+  like roll-stream-header
+
+  firm draft
+    make roll-stream-header
+      bind format-version, 1
+      bind flags, flags
+      bind key-kind, key-kind
+      bind key-bytes, key-bytes
+      bind segment-index, segment-index
+      bind lineage-root-xxh64, lineage-root-xxh64
+      bind start-sequence, start-sequence
+      bind schema-hash, schema-hash
+      bind created-epoch-nanoseconds, created-epoch-nanoseconds
+      bind previous-segment-tail-xxh64, previous-segment-tail-xxh64
+      bind header-xxh64, zero-word-64()
+
+  firm encoded, serialize-roll-stream-header(draft)
+  firm digest, read-u64-le(encoded, 56)
+
+  back
+    make roll-stream-header
+      bind format-version, 1
+      bind flags, flags
+      bind key-kind, key-kind
+      bind key-bytes, key-bytes
+      bind segment-index, segment-index
+      bind lineage-root-xxh64, lineage-root-xxh64
+      bind start-sequence, start-sequence
+      bind schema-hash, schema-hash
+      bind created-epoch-nanoseconds, created-epoch-nanoseconds
+      bind previous-segment-tail-xxh64, previous-segment-tail-xxh64
+      bind header-xxh64, digest
+
+# Encode an empty 0-frame `.roll` segment (exact 64 bytes).
+task encode-empty-roll-segment
+  take header, like roll-stream-header
+  like bytes
+
+  back serialize-roll-stream-header(header)
+
+# ---- Stream Header Validation (`roll.md` Section 3) ----
+
+task fail-stream-header, mark private
+  take message, like text
+  like roll-stream-header-decode-result
+
+  back
+    make roll-stream-header-decode-result
+      bind valid, false
+      bind header, empty-roll-stream-header()
+      bind message, message
+
+task decode-roll-stream-header
+  take data, like bytes
+  like roll-stream-header-decode-result
+
+  case is-below(bytes-length(data), 64)
+    back fail-stream-header('Stream shorter than 64-byte ROLL header')
+
+  # ASCII "ROLL" = [82, 79, 76, 76].
+  case not(has-magic-4(data, 0, 82, 79, 76, 76))
+    back fail-stream-header('Invalid ROLL stream header magic')
+
+  firm format-version, read-u16-le(data, 4)
+
+  case is-unequal(format-version, 1)
+    back fail-stream-header('Unsupported ROLL format version (must be 1)')
+
+  firm raw-flags, read-u16-le(data, 6)
+
+  # Bits 4..15 are reserved and must be zero (`0xFFF0 = 65520`).
+  case is-unequal(bitwise-and(raw-flags, 65520), 0)
+    back fail-stream-header('Non-zero reserved bits in ROLL stream header flags')
+
+  firm hash-chained, is-unequal(bitwise-and(raw-flags, 1), 0)
+  firm has-lineage-root, is-unequal(bitwise-and(raw-flags, 2), 0)
+  firm canonical, is-unequal(bitwise-and(raw-flags, 4), 0)
+  firm has-segment-index, is-unequal(bitwise-and(raw-flags, 8), 0)
+
+  firm key-kind, read-u8(data, 8)
+  firm key-bytes, read-u8(data, 9)
+
+  case not(is-valid-key-kind-pairing(key-kind, key-bytes))
+    back fail-stream-header('Invalid (key-kind, key-bytes) pairing in ROLL stream header')
+
+  firm reserved-zero, read-u16-le(data, 10)
+
+  case is-unequal(reserved-zero, 0)
+    back fail-stream-header('Non-zero reserved-0 field in ROLL stream header')
+
+  firm segment-index, read-u32-le(data, 12)
+  firm lineage-root-xxh64, read-u64-le(data, 16)
+  firm start-sequence, read-u64-le(data, 24)
+  firm schema-hash, read-u64-le(data, 32)
+  firm created-epoch-nanoseconds, read-u64-le(data, 40)
+  firm previous-segment-tail-xxh64, read-u64-le(data, 48)
+  firm header-xxh64, read-u64-le(data, 56)
+
+  case and(not(has-lineage-root), not(is-word-64-zero(lineage-root-xxh64)))
+    back fail-stream-header('lineage-root-xxh64 must be zero when has-lineage-root is 0')
+
+  case is-word-64-zero(start-sequence)
+    back fail-stream-header('start-sequence must be at least 1')
+
+  case and(canonical, not(is-word-64-zero(created-epoch-nanoseconds)))
+    back fail-stream-header('created-epoch-nanoseconds must be zero when canonical is 1')
+
+  case and(or(is-equal(segment-index, 0), not(hash-chained)), not(is-word-64-zero(previous-segment-tail-xxh64)))
+    back fail-stream-header('previous-segment-tail-xxh64 must be zero when segment-index is 0 or hash-chained is 0')
+
+  firm computed-xxh64, compute-xxh64(bytes-slice(data, 0, 56))
+
+  case not(word-64-equal(header-xxh64, computed-xxh64))
+    back fail-stream-header('ROLL stream header XXH64 checksum mismatch')
+
+  firm flags
+    make roll-stream-flags
+      bind hash-chained, hash-chained
+      bind has-lineage-root, has-lineage-root
+      bind canonical, canonical
+      bind has-segment-index, has-segment-index
+
+  firm decoded-header
+    make roll-stream-header
+      bind format-version, format-version
+      bind flags, flags
+      bind key-kind, key-kind
+      bind key-bytes, key-bytes
+      bind segment-index, segment-index
+      bind lineage-root-xxh64, lineage-root-xxh64
+      bind start-sequence, start-sequence
+      bind schema-hash, schema-hash
+      bind created-epoch-nanoseconds, created-epoch-nanoseconds
+      bind previous-segment-tail-xxh64, previous-segment-tail-xxh64
+      bind header-xxh64, header-xxh64
+
+  back
+    make roll-stream-header-decode-result
+      bind valid, true
+      bind header, decoded-header
+      bind message, ''
+
+# ---- Closed-Segment `SIDX` Footer Index (`roll.md` Section 4.4) ----
+
+task fail-segment-index, mark private
+  take message, like text
+  like roll-segment-index-decode-result
+
+  back
+    make roll-segment-index-decode-result
+      bind valid, false
+      bind footer, empty-roll-segment-index-footer()
+      bind message, message
+
+task decode-roll-segment-index
+  take data, like bytes
+  take stream-header, like roll-stream-header
+  take limits, like roll-limits
+  like roll-segment-index-decode-result
+
+  firm file-size, bytes-length(data)
+
+  case is-below(file-size, 84)
+    back fail-segment-index('Closed SIDX segment must be at least 84 bytes')
+
+  # ASCII "SIDX" = [83, 73, 68, 88].
+  case not(has-magic-4(data, subtract(file-size, 4), 83, 73, 68, 88))
+    back fail-segment-index('Invalid SIDX footer trailer magic')
+
+  firm index-total-length, read-u32-le(data, subtract(file-size, 16))
+  firm index-xxh64, read-u64-le(data, subtract(file-size, 12))
+  firm available-bytes, subtract(file-size, 64)
+  flex maximum-allowed, available-bytes
+
+  case is-below(limits.maximum-segment-index-bytes, maximum-allowed)
+    save maximum-allowed, limits.maximum-segment-index-bytes
+
+  case or(is-below(index-total-length, 20), is-above(index-total-length, maximum-allowed))
+    back fail-segment-index('SIDX index-total-length out of valid bounds')
+
+  firm segment-index-start, subtract(file-size, index-total-length)
+  firm computed-xxh64, compute-xxh64(bytes-slice(data, segment-index-start, subtract(file-size, 12)))
+
+  case not(word-64-equal(index-xxh64, computed-xxh64))
+    back fail-segment-index('SIDX footer XXH64 checksum mismatch')
+
+  firm frame-count, read-u32-le(data, segment-index-start)
+
+  case is-below(frame-count, 1)
+    back fail-segment-index('SIDX frame-count must be at least 1')
+
+  firm expected-total-length, add(20, multiply(24, frame-count))
+
+  case is-unequal(index-total-length, expected-total-length)
+    back fail-segment-index('SIDX index-total-length does not equal 20 + 24 * frame-count')
+
+  flex entries, like list, like roll-segment-index-entry
+    make list
+
+  flex index, 0
+  flex cursor, add(segment-index-start, 4)
+  flex expected-sequence, stream-header.start-sequence
+  flex expected-offset, 64
+
+  walk case, is-below(index, frame-count)
+    firm entry-sequence, read-u64-le(data, cursor)
+    firm entry-offset-word, read-u64-le(data, add(cursor, 8))
+    firm entry-total-length, read-u32-le(data, add(cursor, 16))
+    firm entry-reserved, read-u32-le(data, add(cursor, 20))
+
+    case is-unequal(entry-reserved, 0)
+      back fail-segment-index('Non-zero reserved field in SIDX entry')
+
+    case is-below(entry-total-length, 64)
+      back fail-segment-index('SIDX entry frame-total-length must be at least 64')
+
+    firm entry-offset, word-64-to-safe-number(entry-offset-word)
+
+    case is-below(entry-offset, 0)
+      back fail-segment-index('SIDX entry frame-offset exceeds safe integer range')
+
+    case is-unequal(entry-offset, expected-offset)
+      back fail-segment-index('SIDX entry frame-offset is not contiguous')
+
+    case not(word-64-equal(entry-sequence, expected-sequence))
+      back fail-segment-index('SIDX entry sequence-number is not contiguous')
+
+    entries.push
+      make roll-segment-index-entry
+        bind sequence-number, entry-sequence
+        bind frame-offset, entry-offset-word
+        bind frame-total-length, entry-total-length
+
+    save expected-offset, add(entry-offset, entry-total-length)
+    save cursor, add(cursor, 24)
+    save index, add(index, 1)
+
+    case is-below(index, frame-count)
+      case is-word-64-maximum(entry-sequence)
+        back fail-segment-index('SIDX entry sequence-number overflow at u64::MAX')
+
+      save expected-sequence, word-64-add(entry-sequence, one-word-64())
+
+  case is-unequal(expected-offset, segment-index-start)
+    back fail-segment-index('SIDX final entry does not terminate at segment-index-start')
+
+  firm footer
+    make roll-segment-index-footer
+      bind frame-count, frame-count
+      bind entries, entries
+      bind index-total-length, index-total-length
+      bind index-xxh64, index-xxh64
+      bind frames-end, segment-index-start
+
+  back
+    make roll-segment-index-decode-result
+      bind valid, true
+      bind footer, footer
+      bind message, ''
+
+# `O(log F)` binary search over a validated `SIDX` footer index by `sequence-number`.
+task find-segment-index-entry-for-sequence
+  take footer, like roll-segment-index-footer
+  take target-sequence, like word-64
+  like roll-segment-index-lookup-result
+
+  case is-equal(footer.entries.length, 0)
+    back
+      make roll-segment-index-lookup-result
+        bind found, false
+        bind entry, empty-roll-segment-index-entry()
+
+  flex low, 0
+  flex high, subtract(footer.entries.length, 1)
+
+  walk case, is-maximum(low, high)
+    firm middle, add(low, divide(subtract(high, low), 2))
+    firm candidate, footer.entries.get(middle)
+    firm comparison, word-64-compare(candidate.sequence-number, target-sequence)
+
+    fork
+      case is-equal(comparison, 0)
+        back
+          make roll-segment-index-lookup-result
+            bind found, true
+            bind entry, candidate
+      case is-below(comparison, 0)
+        save low, add(middle, 1)
+      miss
+        case is-equal(middle, 0)
+          back
+            make roll-segment-index-lookup-result
+              bind found, false
+              bind entry, empty-roll-segment-index-entry()
+
+        save high, subtract(middle, 1)
+
+  back
+    make roll-segment-index-lookup-result
+      bind found, false
+      bind entry, empty-roll-segment-index-entry()
+
+# ---- Frame Summary & Record Decoding (`roll.md` Sections 4.2 & 4.3) ----
+
+task fail-summary, mark private
+  take message, like text
+  like roll-summary-decode-result
+
+  back
+    make roll-summary-decode-result
+      bind valid, false
+      bind summary, empty-roll-frame-summary()
+      bind message, message
+
+task decode-roll-frame-summary, mark private
+  take data, like bytes
+  take start, like number
+  take summary-length, like number
+  take key-bytes, like number
+  take frame-flags, like roll-frame-flags
+  take canonical, like boolean
+  like roll-summary-decode-result
+
+  case and(not(frame-flags.has-key-range), not(frame-flags.has-bloom))
+    case is-unequal(summary-length, 0)
+      back fail-summary('summary-length must be 0 when has-key-range and has-bloom are both 0')
+
+    back
+      make roll-summary-decode-result
+        bind valid, true
+        bind summary, empty-roll-frame-summary()
+        bind message, ''
+
+  flex minimum-required, 0
+
+  case frame-flags.has-key-range
+    save minimum-required, add(minimum-required, multiply(2, key-bytes))
+
+  case frame-flags.has-bloom
+    save minimum-required, add(minimum-required, 4)
+
+  case is-below(summary-length, minimum-required)
+    back fail-summary('summary-length is smaller than minimum required summary header bytes')
+
+  flex cursor, start
+  flex minimum-key, allocate(0)
+  flex maximum-key, allocate(0)
+  flex expected-length, 0
+
+  case frame-flags.has-key-range
+    save minimum-key, bytes-slice(data, cursor, add(cursor, key-bytes))
+    save cursor, add(cursor, key-bytes)
+    save maximum-key, bytes-slice(data, cursor, add(cursor, key-bytes))
+    save cursor, add(cursor, key-bytes)
+    save expected-length, add(expected-length, multiply(2, key-bytes))
+
+    case is-above(compare-bytes-lex(minimum-key, maximum-key), 0)
+      back fail-summary('Frame summary minimum-key exceeds maximum-key')
+
+  flex bloom-hash-count, 0
+  flex bloom-bytes, allocate(0)
+
+  case frame-flags.has-bloom
+    save bloom-hash-count, read-u8(data, cursor)
+    firm bloom-reserved, read-u8(data, add(cursor, 1))
+    firm bloom-byte-length, read-u16-le(data, add(cursor, 2))
+
+    case or(is-below(bloom-hash-count, 1), is-above(bloom-hash-count, 8))
+      back fail-summary('Frame summary Bloom hash count must be in 1..=8')
+
+    case is-unequal(bloom-reserved, 0)
+      back fail-summary('Frame summary Bloom reserved byte must be zero')
+
+    case and(canonical, is-unequal(bloom-hash-count, 4))
+      back fail-summary('Canonical mode requires Bloom hash count equal to 4')
+
+    firm bloom-remainder, subtract(bloom-byte-length, multiply(divide(bloom-byte-length, 32), 32))
+
+    case or(is-equal(bloom-byte-length, 0), is-unequal(bloom-remainder, 0))
+      back fail-summary('Frame summary Bloom byte length must be a positive multiple of 32')
+
+    save expected-length, add(expected-length, add(4, bloom-byte-length))
+
+    case is-unequal(summary-length, expected-length)
+      back fail-summary('Frame summary length does not match exact key-range + Bloom length')
+
+    save cursor, add(cursor, 4)
+    save bloom-bytes, bytes-slice(data, cursor, add(cursor, bloom-byte-length))
+
+  case is-unequal(summary-length, expected-length)
+    back fail-summary('Frame summary length does not match declared flags')
+
+  firm summary
+    make roll-frame-summary
+      bind has-key-range, frame-flags.has-key-range
+      bind minimum-key, minimum-key
+      bind maximum-key, maximum-key
+      bind has-bloom, frame-flags.has-bloom
+      bind bloom-hash-count, bloom-hash-count
+      bind bloom-bytes, bloom-bytes
+
+  back
+    make roll-summary-decode-result
+      bind valid, true
+      bind summary, summary
+      bind message, ''
+
+task validate-single-record, mark private
+  take record, like roll-record
+  take key-bytes, like number
+  like roll-validation-result
+
+  case or(is-below(record.operation-kind, 1), is-above(record.operation-kind, 5))
+    back
+      make roll-validation-result
+        bind valid, false
+        bind message, 'Record operation-kind must be in 1..=5'
+
+  case or(is-below(record.payload-kind, 0), is-above(record.payload-kind, 3))
+    back
+      make roll-validation-result
+        bind valid, false
+        bind message, 'Record payload-kind must be in 0..=3'
+
+  case is-unequal(bytes-length(record.key), key-bytes)
+    back
+      make roll-validation-result
+        bind valid, false
+        bind message, 'Record key length does not match stream header key-bytes'
+
+  # `2 = remove`: payload-kind == 0, payload-length == 0, record-flags == 0, secondary-key == 0, error-or-metadata == 0.
+  case is-equal(record.operation-kind, 2)
+    case or(is-unequal(record.payload-kind, 0), is-unequal(bytes-length(record.payload), 0))
+      back
+        make roll-validation-result
+          bind valid, false
+          bind message, 'Remove record must have payload-kind 0 and empty payload'
+
+    case or(is-unequal(record.record-flags, 0), or(not(is-word-64-zero(record.secondary-key)), is-unequal(record.error-or-metadata, 0)))
+      back
+        make roll-validation-result
+          bind valid, false
+          bind message, 'Remove record must have zero record-flags, secondary-key, and error-or-metadata'
+
+  # `3 = patch-beam`, `4 = event-beam`, `5 = checkpoint`: payload-kind == 2 (beam-v1).
+  case or(is-equal(record.operation-kind, 3), or(is-equal(record.operation-kind, 4), is-equal(record.operation-kind, 5)))
+    case is-unequal(record.payload-kind, 2)
+      back
+        make roll-validation-result
+          bind valid, false
+          bind message, 'patch-beam, event-beam, and checkpoint records require payload-kind 2 (beam-v1)'
+
+  # `5 = checkpoint`: key must be all zeros.
+  case is-equal(record.operation-kind, 5)
+    case not(are-bytes-zero(record.key, 0, key-bytes))
+      back
+        make roll-validation-result
+          bind valid, false
+          bind message, 'Checkpoint record key must be all zero bytes'
+
+  back
+    make roll-validation-result
+      bind valid, true
+      bind message, ''
+
+task fail-records-decode, mark private
+  take message, like text
+  like roll-records-decode-result
+
+  flex empty-list, like list, like roll-record
+    make list
+
+  back
+    make roll-records-decode-result
+      bind valid, false
+      bind records, empty-list
+      bind checkpoint-count, 0
+      bind non-checkpoint-count, 0
+      bind message, message
+
+task decode-roll-records, mark private
+  take body-bytes, like bytes
+  take record-count, like number
+  take key-bytes, like number
+  like roll-records-decode-result
+
+  firm total-length, bytes-length(body-bytes)
+  firm fixed-header-bytes, add(20, key-bytes)
+  flex records, like list, like roll-record
+    make list
+  flex cursor, 0
+  flex index, 0
+  flex checkpoint-count, 0
+  flex non-checkpoint-count, 0
+
+  walk case, is-below(index, record-count)
+    case is-below(subtract(total-length, cursor), fixed-header-bytes)
+      back fail-records-decode('Truncated record header inside frame body')
+
+    firm operation-kind, read-u8(body-bytes, cursor)
+    firm level, read-u8(body-bytes, add(cursor, 1))
+    firm payload-kind, read-u8(body-bytes, add(cursor, 2))
+    firm record-flags, read-u8(body-bytes, add(cursor, 3))
+    firm key-start, add(cursor, 4)
+    firm key-end, add(key-start, key-bytes)
+    firm key, bytes-slice(body-bytes, key-start, key-end)
+    firm secondary-key, read-u64-le(body-bytes, key-end)
+    firm error-or-metadata, read-u32-le(body-bytes, add(key-end, 8))
+    firm payload-length, read-u32-le(body-bytes, add(key-end, 12))
+    firm payload-start, add(key-end, 16)
+
+    case is-below(subtract(total-length, payload-start), payload-length)
+      back fail-records-decode('Record payload length exceeds uncompressed frame body')
+
+    firm payload, bytes-slice(body-bytes, payload-start, add(payload-start, payload-length))
+    firm record
+      make roll-record
+        bind operation-kind, operation-kind
+        bind level, level
+        bind payload-kind, payload-kind
+        bind record-flags, record-flags
+        bind key, key
+        bind secondary-key, secondary-key
+        bind error-or-metadata, error-or-metadata
+        bind payload, payload
+
+    firm check, validate-single-record(record, key-bytes)
+
+    case not(check.valid)
+      back fail-records-decode(check.message)
+
+    fork
+      case is-equal(operation-kind, 5)
+        save checkpoint-count, add(checkpoint-count, 1)
+      miss
+        save non-checkpoint-count, add(non-checkpoint-count, 1)
+
+    records.push(record)
+    save cursor, add(payload-start, payload-length)
+    save index, add(index, 1)
+
+  case is-unequal(cursor, total-length)
+    back fail-records-decode('Decoded records did not consume exact body-uncompressed-length bytes')
+
+  back
+    make roll-records-decode-result
+      bind valid, true
+      bind records, records
+      bind checkpoint-count, checkpoint-count
+      bind non-checkpoint-count, non-checkpoint-count
+      bind message, ''
+
+task validate-records-against-summary, mark private
+  take records, like list, like roll-record
+  take summary, like roll-frame-summary
+  take frame-flags, like roll-frame-flags
+  take checkpoint-count, like number
+  take non-checkpoint-count, like number
+  like roll-validation-result
+
+  firm expected-is-checkpoint, is-minimum(checkpoint-count, 1)
+
+  case is-unequal(frame-flags.is-checkpoint, expected-is-checkpoint)
+    back
+      make roll-validation-result
+        bind valid, false
+        bind message, 'Frame is-checkpoint flag does not match presence of checkpoint records'
+
+  case is-equal(non-checkpoint-count, 0)
+    case or(summary.has-key-range, summary.has-bloom)
+      back
+        make roll-validation-result
+          bind valid, false
+          bind message, 'Checkpoint-only frame must not carry key-range or Bloom summary'
+
+    back
+      make roll-validation-result
+        bind valid, true
+        bind message, ''
+
+  firm bloom-filter
+    make split-block-bloom
+      bind hash-count, summary.bloom-hash-count
+      bind blocks, summary.bloom-bytes
+
+  walk records
+    take record
+
+    case is-unequal(record.operation-kind, 5)
+      case summary.has-key-range
+        case or(is-below(compare-bytes-lex(record.key, summary.minimum-key), 0), is-above(compare-bytes-lex(record.key, summary.maximum-key), 0))
+          back
+            make roll-validation-result
+              bind valid, false
+              bind message, 'Record key falls outside frame summary [minimum-key, maximum-key]'
+
+      case summary.has-bloom
+        case not(split-block-bloom-contains(bloom-filter, record.key))
+          back
+            make roll-validation-result
+              bind valid, false
+              bind message, 'Record key missing from frame summary Split-Block Bloom filter'
+
+  back
+    make roll-validation-result
+      bind valid, true
+      bind message, ''
+
+# ---- Frame Header Check & Mandatory Forward Read Order (`roll.md` Section 1.6) ----
+
+task fail-single-frame, mark private
+  take message, like text
+  like roll-single-frame-decode-result
+
+  back
+    make roll-single-frame-decode-result
+      bind valid, false
+      bind frame, empty-roll-frame()
+      bind next-offset, 0
+      bind message, message
+
+task decode-roll-frame-at, mark private
+  take data, like bytes
+  take frame-start, like number
+  take frames-end, like number
+  take stream-header, like roll-stream-header
+  take expected-sequence, like word-64
+  take expected-previous-hash, like word-64
+  take limits, like roll-limits
+  like roll-single-frame-decode-result
+
+  firm available, subtract(frames-end, frame-start)
+
+  case is-below(available, 48)
+    back fail-single-frame('Truncated 48-byte RFRM frame header')
+
+  # Step 1: RFRM magic, reserved bits, outer-codec, frame-header-xxh64.
+  # ASCII "RFRM" = [82, 70, 82, 77].
+  case not(has-magic-4(data, frame-start, 82, 70, 82, 77))
+    back fail-single-frame('Invalid RFRM frame header magic')
+
+  firm record-count, read-u32-le(data, add(frame-start, 4))
+  firm sequence-number, read-u64-le(data, add(frame-start, 8))
+  firm previous-frame-xxh64, read-u64-le(data, add(frame-start, 16))
+  firm outer-codec, read-u8(data, add(frame-start, 24))
+  firm raw-frame-flags, read-u8(data, add(frame-start, 25))
+  firm summary-length, read-u16-le(data, add(frame-start, 26))
+  firm body-compressed-length, read-u32-le(data, add(frame-start, 28))
+  firm body-uncompressed-length, read-u32-le(data, add(frame-start, 32))
+  firm frame-reserved, read-u32-le(data, add(frame-start, 36))
+  firm frame-header-xxh64, read-u64-le(data, add(frame-start, 40))
+
+  case is-above(outer-codec, 1)
+    back fail-single-frame('Unsupported frame outer-codec (must be 0 or 1)')
+
+  # Bits 3..7 of frame-flags must be zero (`0xF8 = 248`).
+  case is-unequal(bitwise-and(raw-frame-flags, 248), 0)
+    back fail-single-frame('Non-zero reserved bits in frame-flags')
+
+  case is-unequal(frame-reserved, 0)
+    back fail-single-frame('Non-zero reserved field in RFRM frame header')
+
+  firm computed-header-xxh64, compute-xxh64(bytes-slice(data, frame-start, add(frame-start, 40)))
+
+  case not(word-64-equal(frame-header-xxh64, computed-header-xxh64))
+    back fail-single-frame('RFRM frame header XXH64 checksum mismatch')
+
+  # Step 2: Caps and checked arithmetic before decompression or allocation.
+  case or(is-below(record-count, 1), is-above(record-count, limits.maximum-records-per-frame))
+    back fail-single-frame('Frame record-count out of valid range')
+
+  case is-above(summary-length, limits.maximum-summary-bytes)
+    back fail-single-frame('Frame summary-length exceeds cap')
+
+  case is-above(body-compressed-length, limits.maximum-frame-compressed-bytes)
+    back fail-single-frame('Frame body-compressed-length exceeds cap')
+
+  case is-above(body-uncompressed-length, limits.maximum-frame-uncompressed-bytes)
+    back fail-single-frame('Frame body-uncompressed-length exceeds cap')
+
+  case and(is-equal(outer-codec, 0), is-unequal(body-compressed-length, body-uncompressed-length))
+    back fail-single-frame('Uncompressed frame compressed and uncompressed lengths differ')
+
+  firm minimum-body-bytes, multiply(record-count, add(20, stream-header.key-bytes))
+
+  case is-above(minimum-body-bytes, body-uncompressed-length)
+    back fail-single-frame('Frame body-uncompressed-length too small for declared record-count')
+
+  # Step 3: Sequence contiguity and hash chain check.
+  case not(word-64-equal(sequence-number, expected-sequence))
+    back fail-single-frame('Frame sequence-number is not contiguous')
+
+  case not(word-64-equal(previous-frame-xxh64, expected-previous-hash))
+    back fail-single-frame('Frame previous-frame-xxh64 hash chain mismatch')
+
+  # Step 4: Bounds + 16-byte MRFR trailer + full frame XXH64 BEFORE summary/Zstd.
+  firm total-length, add(add(64, summary-length), body-compressed-length)
+
+  case is-below(available, total-length)
+    back fail-single-frame('Truncated frame payload or MRFR trailer')
+
+  firm trailer-offset, subtract(add(frame-start, total-length), 16)
+  firm trailer-total-length, read-u32-le(data, trailer-offset)
+  firm trailer-frame-xxh64, read-u64-le(data, add(trailer-offset, 4))
+
+  # ASCII "MRFR" = [77, 82, 70, 82].
+  case not(has-magic-4(data, add(trailer-offset, 12), 77, 82, 70, 82))
+    back fail-single-frame('Invalid MRFR frame trailer magic')
+
+  case is-unequal(trailer-total-length, total-length)
+    back fail-single-frame('MRFR trailer frame-total-length mismatch')
+
+  firm checksum-end, subtract(add(frame-start, total-length), 12)
+  firm computed-frame-xxh64, compute-xxh64(bytes-slice(data, frame-start, checksum-end))
+
+  case not(word-64-equal(trailer-frame-xxh64, computed-frame-xxh64))
+    back fail-single-frame('MRFR trailer frame-xxh64 checksum mismatch')
+
+  # Step 5: Summary validation, bounded Zstd decompression, record decode, cross-checks.
+  firm frame-flags
+    make roll-frame-flags
+      bind has-key-range, is-unequal(bitwise-and(raw-frame-flags, 1), 0)
+      bind has-bloom, is-unequal(bitwise-and(raw-frame-flags, 2), 0)
+      bind is-checkpoint, is-unequal(bitwise-and(raw-frame-flags, 4), 0)
+
+  firm summary-start, add(frame-start, 48)
+  firm summary-result
+    decode-roll-frame-summary
+      data
+      summary-start
+      summary-length
+      stream-header.key-bytes
+      frame-flags
+      stream-header.flags.canonical
+
+  case not(summary-result.valid)
+    back fail-single-frame(summary-result.message)
+
+  firm body-start, add(summary-start, summary-length)
+  firm stored-body, bytes-slice(data, body-start, add(body-start, body-compressed-length))
+  flex uncompressed-body, stored-body
+
+  case is-equal(outer-codec, 1)
+    firm zstd-result, decompress-zstd-exact(stored-body, body-uncompressed-length, limits.maximum-frame-uncompressed-bytes)
+
+    case not(zstd-result.valid)
+      back fail-single-frame(zstd-result.message)
+
+    save uncompressed-body, zstd-result.payload
+
+  firm records-result, decode-roll-records(uncompressed-body, record-count, stream-header.key-bytes)
+
+  case not(records-result.valid)
+    back fail-single-frame(records-result.message)
+
+  firm cross-check
+    validate-records-against-summary
+      records-result.records
+      summary-result.summary
+      frame-flags
+      records-result.checkpoint-count
+      records-result.non-checkpoint-count
+
+  case not(cross-check.valid)
+    back fail-single-frame(cross-check.message)
+
+  firm decoded-header
+    make roll-frame-header
+      bind record-count, record-count
+      bind sequence-number, sequence-number
+      bind previous-frame-xxh64, previous-frame-xxh64
+      bind outer-codec, outer-codec
+      bind frame-flags, frame-flags
+      bind summary-length, summary-length
+      bind body-compressed-length, body-compressed-length
+      bind body-uncompressed-length, body-uncompressed-length
+      bind frame-header-xxh64, frame-header-xxh64
+
+  firm decoded-trailer
+    make roll-frame-trailer
+      bind frame-total-length, trailer-total-length
+      bind frame-xxh64, trailer-frame-xxh64
+
+  firm decoded-frame
+    make roll-frame
+      bind header, decoded-header
+      bind summary, summary-result.summary
+      bind records, records-result.records
+      bind trailer, decoded-trailer
+      bind frame-offset, frame-start
+
+  back
+    make roll-single-frame-decode-result
+      bind valid, true
+      bind frame, decoded-frame
+      bind next-offset, add(frame-start, total-length)
+      bind message, ''
+
+# ---- Strict Full-Segment Decoder (`roll.md` Sections 1.5, 1.6, 5.1) ----
+
+task fail-decode-segment, mark private
+  take message, like text
+  like roll-decode-result
+
+  flex empty-frames, like list, like roll-frame
+    make list
+
+  back
+    make roll-decode-result
+      bind valid, false
+      bind header, empty-roll-stream-header()
+      bind frames, empty-frames
+      bind has-segment-index, false
+      bind segment-index, empty-roll-segment-index-footer()
+      bind frames-end, 0
+      bind message, message
+
+task decode-roll-segment-with-limits
+  take data, like bytes
+  take limits, like roll-limits
+  like roll-decode-result
+
+  firm header-result, decode-roll-stream-header(data)
+
+  case not(header-result.valid)
+    back fail-decode-segment(header-result.message)
+
+  firm stream-header, header-result.header
+  firm file-size, bytes-length(data)
+  flex frames-end, file-size
+  flex has-segment-index, false
+  flex segment-index-footer, empty-roll-segment-index-footer()
+
+  case stream-header.flags.has-segment-index
+    firm segment-index-result, decode-roll-segment-index(data, stream-header, limits)
+
+    case not(segment-index-result.valid)
+      back fail-decode-segment(segment-index-result.message)
+
+    save has-segment-index, true
+    save segment-index-footer, segment-index-result.footer
+    save frames-end, segment-index-result.footer.frames-end
+
+  flex frames, like list, like roll-frame
+    make list
+
+  flex cursor, 64
+  flex expected-sequence, stream-header.start-sequence
+  flex expected-previous-hash, zero-word-64()
+
+  case stream-header.flags.hash-chained
+    save expected-previous-hash, stream-header.header-xxh64
+
+  flex sequence-exhausted, false
+
+  walk case, is-below(cursor, frames-end)
+    case sequence-exhausted
+      back fail-decode-segment('Frame follows sequence-number u64::MAX')
+
+    firm frame-result
+      decode-roll-frame-at
+        data
+        cursor
+        frames-end
+        stream-header
+        expected-sequence
+        expected-previous-hash
+        limits
+
+    case not(frame-result.valid)
+      back fail-decode-segment(frame-result.message)
+
+    frames.push(frame-result.frame)
+    save cursor, frame-result.next-offset
+
+    fork
+      case is-word-64-maximum(expected-sequence)
+        save sequence-exhausted, true
+      miss
+        save expected-sequence, word-64-add(expected-sequence, one-word-64())
+
+    case stream-header.flags.hash-chained
+      save expected-previous-hash, frame-result.frame.trailer.frame-xxh64
+
+  # Verify SIDX entries match decoded frames 1-to-1 when SIDX is present.
+  case has-segment-index
+    case is-unequal(frames.length, segment-index-footer.frame-count)
+      back fail-decode-segment('SIDX frame-count does not match decoded frame count')
+
+    flex index, 0
+
+    walk case, is-below(index, frames.length)
+      firm frame, frames.get(index)
+      firm entry, segment-index-footer.entries.get(index)
+      firm entry-offset, word-64-to-safe-number(entry.frame-offset)
+
+      case or(not(word-64-equal(frame.header.sequence-number, entry.sequence-number)), or(is-unequal(frame.frame-offset, entry-offset), is-unequal(frame.trailer.frame-total-length, entry.frame-total-length)))
+        back fail-decode-segment('SIDX entry metadata does not match decoded frame')
+
+      save index, add(index, 1)
+
+  back
+    make roll-decode-result
+      bind valid, true
+      bind header, stream-header
+      bind frames, frames
+      bind has-segment-index, has-segment-index
+      bind segment-index, segment-index-footer
+      bind frames-end, frames-end
+      bind message, ''
+
+task decode-roll-segment
+  take data, like bytes
+  like roll-decode-result
+
+  back decode-roll-segment-with-limits(data, default-roll-limits())
+
+# ---- Frame & Segment Encoder (`roll.md` Sections 3 & 4) ----
+
+task fail-frame-encode, mark private
+  take message, like text
+  like roll-frame-encode-result
+
+  back
+    make roll-frame-encode-result
+      bind valid, false
+      bind frame-bytes, allocate(0)
+      bind frame-xxh64, zero-word-64()
+      bind frame-total-length, 0
+      bind message, message
+
+task encode-roll-frame
+  take stream-header, like roll-stream-header
+  take sequence-number, like word-64
+  take previous-frame-xxh64, like word-64
+  take records, like list, like roll-record
+  take options, like roll-frame-write-options
+  like roll-frame-encode-result
+
+  case is-equal(records.length, 0)
+    back fail-frame-encode('Cannot encode 0-record Roll frame')
+
+  case or(is-below(options.outer-codec, 0), is-above(options.outer-codec, 1))
+    back fail-frame-encode('Unsupported outer-codec (must be 0 or 1)')
+
+  flex non-checkpoint-keys, like list, like bytes
+    make list
+  flex checkpoint-count, 0
+  flex has-minimum, false
+  flex minimum-key, allocate(0)
+  flex maximum-key, allocate(0)
+
+  walk records
+    take record
+    firm check, validate-single-record(record, stream-header.key-bytes)
+
+    case not(check.valid)
+      back fail-frame-encode(check.message)
+
+    fork
+      case is-equal(record.operation-kind, 5)
+        save checkpoint-count, add(checkpoint-count, 1)
+      miss
+        non-checkpoint-keys.push(record.key)
+
+        fork
+          case not(has-minimum)
+            save minimum-key, record.key
+            save maximum-key, record.key
+            save has-minimum, true
+          miss
+            case is-below(compare-bytes-lex(record.key, minimum-key), 0)
+              save minimum-key, record.key
+
+            case is-above(compare-bytes-lex(record.key, maximum-key), 0)
+              save maximum-key, record.key
+
+  firm is-checkpoint, is-minimum(checkpoint-count, 1)
+  firm has-non-checkpoint, is-above(non-checkpoint-keys.length, 0)
+  firm emit-key-range, and(options.include-key-range, has-non-checkpoint)
+  firm emit-bloom, and(options.include-bloom, has-non-checkpoint)
+  flex bloom-hash-count, options.bloom-hash-count
+
+  case stream-header.flags.canonical
+    save bloom-hash-count, 4
+
+  flex bloom-bytes, allocate(0)
+
+  case emit-bloom
+    firm built-bloom, build-split-block-bloom(non-checkpoint-keys, options.bloom-block-count, bloom-hash-count)
+    save bloom-hash-count, built-bloom.hash-count
+    save bloom-bytes, built-bloom.blocks
+
+  firm summary
+    make roll-frame-summary
+      bind has-key-range, emit-key-range
+      bind minimum-key, minimum-key
+      bind maximum-key, maximum-key
+      bind has-bloom, emit-bloom
+      bind bloom-hash-count, bloom-hash-count
+      bind bloom-bytes, bloom-bytes
+
+  firm summary-bytes, serialize-roll-frame-summary(summary)
+  firm summary-length, bytes-length(summary-bytes)
+  firm uncompressed-body, serialize-roll-records(records)
+  firm uncompressed-length, bytes-length(uncompressed-body)
+  flex stored-body, uncompressed-body
+
+  case is-equal(options.outer-codec, 1)
+    save stored-body, compress-zstd-canonical(uncompressed-body)
+
+  firm compressed-length, bytes-length(stored-body)
+  firm frame-flags
+    make roll-frame-flags
+      bind has-key-range, emit-key-range
+      bind has-bloom, emit-bloom
+      bind is-checkpoint, is-checkpoint
+
+  flex effective-previous-hash, zero-word-64()
+
+  case stream-header.flags.hash-chained
+    save effective-previous-hash, previous-frame-xxh64
+
+  firm frame-header-draft
+    make roll-frame-header
+      bind record-count, records.length
+      bind sequence-number, sequence-number
+      bind previous-frame-xxh64, effective-previous-hash
+      bind outer-codec, options.outer-codec
+      bind frame-flags, frame-flags
+      bind summary-length, summary-length
+      bind body-compressed-length, compressed-length
+      bind body-uncompressed-length, uncompressed-length
+      bind frame-header-xxh64, zero-word-64()
+
+  firm frame-header-bytes, serialize-roll-frame-header(frame-header-draft)
+  firm frame-total-length, add(add(64, summary-length), compressed-length)
+  firm checksum-input, serialize-roll-frame-checksum-input(frame-header-bytes, summary-bytes, stored-body, frame-total-length)
+  firm frame-xxh64, compute-xxh64(checksum-input)
+  firm full-frame-bytes, serialize-roll-frame-envelope(checksum-input, frame-xxh64)
+
+  back
+    make roll-frame-encode-result
+      bind valid, true
+      bind frame-bytes, full-frame-bytes
+      bind frame-xxh64, frame-xxh64
+      bind frame-total-length, frame-total-length
+      bind message, ''
+
+task fail-segment-build, mark private
+  take message, like text
+  like roll-segment-build-result
+
+  back
+    make roll-segment-build-result
+      bind valid, false
+      bind segment-bytes, allocate(0)
+      bind header-xxh64, zero-word-64()
+      bind tail-frame-xxh64, zero-word-64()
+      bind end-sequence, zero-word-64()
+      bind frame-count, 0
+      bind message, message
+
+# Wrap a list of records into one frame batch for `build-roll-segment`.
+task make-roll-frame-batch
+  take records, like list, like roll-record
+  like roll-frame-batch
+
+  back
+    make roll-frame-batch
+      bind records, records
+
+# Build a complete `.roll` segment (optionally closed with immutable `SIDX` footer).
+task build-roll-segment
+  take base-header, like roll-stream-header
+  take frame-batches, like list, like roll-frame-batch
+  take options, like roll-frame-write-options
+  take finalize-with-segment-index, like boolean
+  like roll-segment-build-result
+
+  case and(finalize-with-segment-index, is-equal(frame-batches.length, 0))
+    back fail-segment-build('Closed segment with SIDX requires at least 1 frame')
+
+  firm effective-flags
+    make roll-stream-flags
+      bind hash-chained, base-header.flags.hash-chained
+      bind has-lineage-root, base-header.flags.has-lineage-root
+      bind canonical, base-header.flags.canonical
+      bind has-segment-index, finalize-with-segment-index
+
+  firm stream-header
+    make-roll-stream-header
+      effective-flags
+      base-header.key-kind
+      base-header.key-bytes
+      base-header.segment-index
+      base-header.lineage-root-xxh64
+      base-header.start-sequence
+      base-header.schema-hash
+      base-header.created-epoch-nanoseconds
+      base-header.previous-segment-tail-xxh64
+
+  firm header-bytes, serialize-roll-stream-header(stream-header)
+  firm header-check, decode-roll-stream-header(header-bytes)
+
+  case not(header-check.valid)
+    back fail-segment-build(header-check.message)
+
+  firm sink, make-byte-sink()
+  write-bytes(sink, header-bytes)
+
+  flex segment-index-entries, like list, like roll-segment-index-entry
+    make list
+
+  flex current-offset, 64
+  flex current-sequence, stream-header.start-sequence
+  flex previous-hash, zero-word-64()
+
+  case stream-header.flags.hash-chained
+    save previous-hash, stream-header.header-xxh64
+
+  flex tail-hash, zero-word-64()
+  flex last-sequence, zero-word-64()
+  flex index, 0
+
+  walk case, is-below(index, frame-batches.length)
+    firm batch, frame-batches.get(index)
+    firm encoded, encode-roll-frame(stream-header, current-sequence, previous-hash, batch.records, options)
+
+    case not(encoded.valid)
+      back fail-segment-build(encoded.message)
+
+    write-bytes(sink, encoded.frame-bytes)
+
+    segment-index-entries.push
+      make roll-segment-index-entry
+        bind sequence-number, current-sequence
+        bind frame-offset, word-64-from-number(current-offset)
+        bind frame-total-length, encoded.frame-total-length
+
+    save current-offset, add(current-offset, encoded.frame-total-length)
+    save tail-hash, encoded.frame-xxh64
+    save last-sequence, current-sequence
+
+    case stream-header.flags.hash-chained
+      save previous-hash, encoded.frame-xxh64
+
+    save index, add(index, 1)
+
+    case is-below(index, frame-batches.length)
+      case is-word-64-maximum(current-sequence)
+        back fail-segment-build('Sequence number overflow past u64::MAX')
+
+      save current-sequence, word-64-add(current-sequence, one-word-64())
+
+  case finalize-with-segment-index
+    write-bytes(sink, serialize-roll-segment-index(segment-index-entries))
+
+  back
+    make roll-segment-build-result
+      bind valid, true
+      bind segment-bytes, finish-bytes(sink)
+      bind header-xxh64, stream-header.header-xxh64
+      bind tail-frame-xxh64, tail-hash
+      bind end-sequence, last-sequence
+      bind frame-count, frame-batches.length
+      bind message, ''
+
+# Append one new frame to an open (`has-segment-index == false`) `.roll` segment.
+task append-roll-frame
+  take segment-bytes, like bytes
+  take records, like list, like roll-record
+  take options, like roll-frame-write-options
+  like roll-segment-build-result
+
+  firm decoded, decode-roll-segment(segment-bytes)
+
+  case not(decoded.valid)
+    back fail-segment-build(decoded.message)
+
+  case decoded.header.flags.has-segment-index
+    back fail-segment-build('Cannot append to closed immutable segment with has-segment-index == 1')
+
+  flex next-sequence, decoded.header.start-sequence
+  flex previous-hash, zero-word-64()
+
+  case decoded.header.flags.hash-chained
+    save previous-hash, decoded.header.header-xxh64
+
+  case is-above(decoded.frames.length, 0)
+    firm last-frame, decoded.frames.get(subtract(decoded.frames.length, 1))
+
+    case is-word-64-maximum(last-frame.header.sequence-number)
+      back fail-segment-build('Cannot append past sequence-number u64::MAX')
+
+    save next-sequence, word-64-add(last-frame.header.sequence-number, one-word-64())
+
+    case decoded.header.flags.hash-chained
+      save previous-hash, last-frame.trailer.frame-xxh64
+
+  firm encoded, encode-roll-frame(decoded.header, next-sequence, previous-hash, records, options)
+
+  case not(encoded.valid)
+    back fail-segment-build(encoded.message)
+
+  firm combined, serialize-roll-pair(segment-bytes, encoded.frame-bytes)
+
+  back
+    make roll-segment-build-result
+      bind valid, true
+      bind segment-bytes, combined
+      bind header-xxh64, decoded.header.header-xxh64
+      bind tail-frame-xxh64, encoded.frame-xxh64
+      bind end-sequence, next-sequence
+      bind frame-count, add(decoded.frames.length, 1)
+      bind message, ''
+
+# ---- Unified Torn-Tail vs `MID_LOG_CORRUPTION` Recovery Classifier (`roll.md` Section 5.1) ----
+
+# Check whether bytes at `offset` form a complete checksum-valid `RFRM..MRFR` frame
+# (ignoring sequence/chain/body validity per `roll.md` Section 5.1 Rule 2 & Rule 4).
+task has-complete-checksum-valid-frame-at, mark private
+  take data, like bytes
+  take offset, like number
+  take file-size, like number
+  take limits, like roll-limits
+  like boolean
+
+  firm remaining, subtract(file-size, offset)
+
+  case is-below(remaining, 64)
+    back false
+
+  case not(has-magic-4(data, offset, 82, 70, 82, 77))
+    back false
+
+  firm frame-header-xxh64, read-u64-le(data, add(offset, 40))
+  firm computed-header-xxh64, compute-xxh64(bytes-slice(data, offset, add(offset, 40)))
+
+  case not(word-64-equal(frame-header-xxh64, computed-header-xxh64))
+    back false
+
+  firm summary-length, read-u16-le(data, add(offset, 26))
+  firm body-compressed-length, read-u32-le(data, add(offset, 28))
+  firm total-length, add(add(64, summary-length), body-compressed-length)
+  firm maximum-total, maximum-frame-total-bytes(limits)
+
+  case or(is-below(total-length, 64), or(is-above(total-length, remaining), is-above(total-length, maximum-total)))
+    back false
+
+  firm trailer-offset, subtract(add(offset, total-length), 16)
+
+  case not(has-magic-4(data, add(trailer-offset, 12), 77, 82, 70, 82))
+    back false
+
+  case is-unequal(read-u32-le(data, trailer-offset), total-length)
+    back false
+
+  firm trailer-xxh64, read-u64-le(data, add(trailer-offset, 4))
+  firm computed-frame-xxh64, compute-xxh64(bytes-slice(data, offset, subtract(add(offset, total-length), 12)))
+
+  back word-64-equal(trailer-xxh64, computed-frame-xxh64)
+
+task make-mid-log-corruption-result, mark private
+  take valid-prefix-bytes, like number
+  take torn-tail-bytes, like number
+  take frames, like list, like roll-frame
+  take last-valid-sequence, like word-64
+  take last-valid-hash, like word-64
+  take message, like text
+  like roll-recovery-result
+
+  back
+    make roll-recovery-result
+      bind status, make roll-recovery-mid-log-corruption
+      bind status-code, 'mid-log-corruption'
+      bind valid-prefix-bytes, valid-prefix-bytes
+      bind torn-tail-bytes, torn-tail-bytes
+      bind valid-frame-count, frames.length
+      bind last-valid-sequence, last-valid-sequence
+      bind last-valid-frame-xxh64, last-valid-hash
+      bind frames, frames
+      bind message, message
+
+task recover-roll-segment-with-limits
+  take data, like bytes
+  take limits, like roll-limits
+  like roll-recovery-result
+
+  flex empty-frames, like list, like roll-frame
+    make list
+  firm file-size, bytes-length(data)
+  firm header-result, decode-roll-stream-header(data)
+
+  case not(header-result.valid)
+    back
+      make-mid-log-corruption-result
+        0
+        file-size
+        empty-frames
+        zero-word-64()
+        zero-word-64()
+        header-result.message
+
+  firm stream-header, header-result.header
+
+  case stream-header.flags.has-segment-index
+    back
+      make-mid-log-corruption-result
+        0
+        file-size
+        empty-frames
+        zero-word-64()
+        zero-word-64()
+        'Closed segment with SIDX is immutable and cannot use tail recovery'
+
+  flex valid-frames, like list, like roll-frame
+    make list
+  flex last-valid-frame-end, 64
+  flex last-valid-sequence, zero-word-64()
+  flex last-valid-hash, zero-word-64()
+  flex expected-sequence, stream-header.start-sequence
+  flex expected-previous-hash, zero-word-64()
+
+  case stream-header.flags.hash-chained
+    save expected-previous-hash, stream-header.header-xxh64
+
+  flex sequence-exhausted, false
+  flex scanning, true
+
+  walk case, and(scanning, is-below(last-valid-frame-end, file-size))
+    fork
+      case sequence-exhausted
+        save scanning, false
+      miss
+        firm frame-result
+          decode-roll-frame-at
+            data
+            last-valid-frame-end
+            file-size
+            stream-header
+            expected-sequence
+            expected-previous-hash
+            limits
+
+        fork
+          case frame-result.valid
+            valid-frames.push(frame-result.frame)
+            save last-valid-frame-end, frame-result.next-offset
+            save last-valid-sequence, frame-result.frame.header.sequence-number
+            save last-valid-hash, frame-result.frame.trailer.frame-xxh64
+
+            fork
+              case is-word-64-maximum(expected-sequence)
+                save sequence-exhausted, true
+              miss
+                save expected-sequence, word-64-add(expected-sequence, one-word-64())
+
+            case stream-header.flags.hash-chained
+              save expected-previous-hash, frame-result.frame.trailer.frame-xxh64
+          miss
+            save scanning, false
+
+  case is-equal(last-valid-frame-end, file-size)
+    back
+      make roll-recovery-result
+        bind status, make roll-recovery-clean
+        bind status-code, 'clean'
+        bind valid-prefix-bytes, file-size
+        bind torn-tail-bytes, 0
+        bind valid-frame-count, valid-frames.length
+        bind last-valid-sequence, last-valid-sequence
+        bind last-valid-frame-xxh64, last-valid-hash
+        bind frames, valid-frames
+        bind message, ''
+
+  firm remaining, subtract(file-size, last-valid-frame-end)
+
+  # Any trailing bytes after u64::MAX must raise MID_LOG_CORRUPTION.
+  case sequence-exhausted
+    back
+      make-mid-log-corruption-result
+        last-valid-frame-end
+        remaining
+        valid-frames
+        last-valid-sequence
+        last-valid-hash
+        'Trailing bytes follow frame at sequence-number u64::MAX'
+
+  firm maximum-total, maximum-frame-total-bytes(limits)
+
+  # Rule 1: remaining > max_frame_total cannot be a single torn append.
+  case is-above(remaining, maximum-total)
+    back
+      make-mid-log-corruption-result
+        last-valid-frame-end
+        remaining
+        valid-frames
+        last-valid-sequence
+        last-valid-hash
+        'Unparsed tail exceeds maximum single-frame size'
+
+  # Rule 2: Complete checksum-valid RFRM..MRFR frame failed logical/sequence/chain/body checks.
+  case has-complete-checksum-valid-frame-at(data, last-valid-frame-end, file-size, limits)
+    back
+      make-mid-log-corruption-result
+        last-valid-frame-end
+        remaining
+        valid-frames
+        last-valid-sequence
+        last-valid-hash
+        'Complete checksum-valid frame failed logical, sequence, or hash-chain validation'
+
+  # Rule 3 & truncated-header classification at last-valid-frame-end.
+  flex is-valid-truncated-header, false
+
+  case and(is-minimum(remaining, 48), has-magic-4(data, last-valid-frame-end, 82, 70, 82, 77))
+    firm candidate-header-xxh64, read-u64-le(data, add(last-valid-frame-end, 40))
+    firm computed-header-xxh64, compute-xxh64(bytes-slice(data, last-valid-frame-end, add(last-valid-frame-end, 40)))
+
+    case word-64-equal(candidate-header-xxh64, computed-header-xxh64)
+      firm candidate-sequence, read-u64-le(data, add(last-valid-frame-end, 8))
+      firm candidate-previous-hash, read-u64-le(data, add(last-valid-frame-end, 16))
+      firm candidate-summary-length, read-u16-le(data, add(last-valid-frame-end, 26))
+      firm candidate-body-length, read-u32-le(data, add(last-valid-frame-end, 28))
+      firm candidate-total-length, add(add(64, candidate-summary-length), candidate-body-length)
+      firm candidate-end, add(last-valid-frame-end, candidate-total-length)
+
+      case and(word-64-equal(candidate-sequence, expected-sequence), word-64-equal(candidate-previous-hash, expected-previous-hash))
+        case is-below(candidate-end, file-size)
+          back
+            make-mid-log-corruption-result
+              last-valid-frame-end
+              remaining
+              valid-frames
+              last-valid-sequence
+              last-valid-hash
+              'Corrupt interior frame followed by additional trailing bytes'
+
+      case is-above(candidate-end, file-size)
+        save is-valid-truncated-header, true
+
+  # Sparse-hole zero-gap guard: zero byte at tail start followed by ANY non-zero byte later.
+  case is-equal(read-u8(data, last-valid-frame-end), 0)
+    case not(are-bytes-zero(data, last-valid-frame-end, remaining))
+      back
+        make-mid-log-corruption-result
+          last-valid-frame-end
+          remaining
+          valid-frames
+          last-valid-sequence
+          last-valid-hash
+          'Sparse zero hole followed by non-zero trailing bytes'
+
+  # Rule 4: Scan for any valid RFRM..MRFR frame with sequence >= expected-sequence after last-valid-frame-end.
+  case not(is-valid-truncated-header)
+    flex scan-offset, add(last-valid-frame-end, 1)
+    firm scan-limit, subtract(file-size, 64)
+
+    walk case, is-maximum(scan-offset, scan-limit)
+      case is-equal(read-u8(data, scan-offset), 82)
+        case has-complete-checksum-valid-frame-at(data, scan-offset, file-size, limits)
+          firm found-sequence, read-u64-le(data, add(scan-offset, 8))
+
+          case is-minimum(word-64-compare(found-sequence, expected-sequence), 0)
+            back
+              make-mid-log-corruption-result
+                last-valid-frame-end
+                remaining
+                valid-frames
+                last-valid-sequence
+                last-valid-hash
+                'Valid subsequent RFRM..MRFR frame detected after corrupted region'
+
+      save scan-offset, add(scan-offset, 1)
+
+  # Cleanly classified as a single torn trailing frame at EOF.
+  back
+    make roll-recovery-result
+      bind status, make roll-recovery-torn-tail
+      bind status-code, 'torn-tail'
+      bind valid-prefix-bytes, last-valid-frame-end
+      bind torn-tail-bytes, remaining
+      bind valid-frame-count, valid-frames.length
+      bind last-valid-sequence, last-valid-sequence
+      bind last-valid-frame-xxh64, last-valid-hash
+      bind frames, valid-frames
+      bind message, 'Torn trailing frame detected at EOF'
+
+task recover-roll-segment
+  take data, like bytes
+  like roll-recovery-result
+
+  back recover-roll-segment-with-limits(data, default-roll-limits())
+
+# ---- Safe Backward Point-Lookup Overlay (`roll.md` Sections 4.4 & 5.3) ----
+
+task make-lookup-error, mark private
+  take frames-inspected, like number
+  take frames-skipped, like number
+  take message, like text
+  like roll-lookup-result
+
+  flex empty-patches, like list, like roll-record
+    make list
+
+  back
+    make roll-lookup-result
+      bind status, make roll-lookup-error
+      bind status-code, 'error'
+      bind found, false
+      bind frame-sequence, zero-word-64()
+      bind record, empty-roll-record()
+      bind patches, empty-patches
+      bind frames-inspected, frames-inspected
+      bind frames-skipped, frames-skipped
+      bind message, message
+
+task reverse-record-list, mark private
+  take source, like list, like roll-record
+  like list, like roll-record
+
+  flex reversed, like list, like roll-record
+    make list
+  flex index, source.length
+
+  walk case, is-above(index, 0)
+    save index, subtract(index, 1)
+    reversed.push(source.get(index))
+
+  back reversed
+
+task roll-lookup-backward-with-limits
+  take segment-bytes, like bytes
+  take target-key, like bytes
+  take target-level, like number
+  take compacted-through-sequence, like word-64
+  take expected-schema-hash, like word-64
+  take limits, like roll-limits
+  like roll-lookup-result
+
+  firm header-result, decode-roll-stream-header(segment-bytes)
+
+  case not(header-result.valid)
+    back make-lookup-error(0, 0, header-result.message)
+
+  firm stream-header, header-result.header
+
+  case is-unequal(bytes-length(target-key), stream-header.key-bytes)
+    back make-lookup-error(0, 0, 'Target key length does not match stream key-bytes')
+
+  firm file-size, bytes-length(segment-bytes)
+  flex frames-end, file-size
+
+  case stream-header.flags.has-segment-index
+    firm segment-index-result, decode-roll-segment-index(segment-bytes, stream-header, limits)
+
+    case not(segment-index-result.valid)
+      back make-lookup-error(0, 0, segment-index-result.message)
+
+    save frames-end, segment-index-result.footer.frames-end
+
+  case is-below(frames-end, 64)
+    back make-lookup-error(0, 0, 'Resolved frames-end is below 64-byte stream header')
+
+  flex stacked-patches, like list, like roll-record
+    make list
+
+  case is-equal(frames-end, 64)
+    back
+      make roll-lookup-result
+        bind status, make roll-lookup-missing
+        bind status-code, 'missing'
+        bind found, false
+        bind frame-sequence, zero-word-64()
+        bind record, empty-roll-record()
+        bind patches, stacked-patches
+        bind frames-inspected, 0
+        bind frames-skipped, 0
+        bind message, ''
+
+  firm maximum-total, maximum-frame-total-bytes(limits)
+  flex cursor, frames-end
+  flex has-next-frame, false
+  flex next-sequence, zero-word-64()
+  flex next-previous-hash, zero-word-64()
+  flex frames-inspected, 0
+  flex frames-skipped, 0
+
+  walk case, is-above(cursor, 64)
+    case is-below(subtract(cursor, 64), 16)
+      back make-lookup-error(frames-inspected, frames-skipped, 'Truncated MRFR trailer during backward seek')
+
+    firm trailer-offset, subtract(cursor, 16)
+
+    case not(has-magic-4(segment-bytes, add(trailer-offset, 12), 77, 82, 70, 82))
+      back make-lookup-error(frames-inspected, frames-skipped, 'Invalid MRFR trailer magic during backward seek')
+
+    firm frame-total-length, read-u32-le(segment-bytes, trailer-offset)
+    firm trailer-frame-xxh64, read-u64-le(segment-bytes, add(trailer-offset, 4))
+
+    case or(is-below(frame-total-length, 64), or(is-above(frame-total-length, subtract(cursor, 64)), is-above(frame-total-length, maximum-total)))
+      back make-lookup-error(frames-inspected, frames-skipped, 'Invalid MRFR frame-total-length during backward seek')
+
+    firm frame-start, subtract(cursor, frame-total-length)
+
+    case not(has-magic-4(segment-bytes, frame-start, 82, 70, 82, 77))
+      back make-lookup-error(frames-inspected, frames-skipped, 'Invalid RFRM frame header magic during backward seek')
+
+    firm record-count, read-u32-le(segment-bytes, add(frame-start, 4))
+    firm sequence-number, read-u64-le(segment-bytes, add(frame-start, 8))
+    firm previous-frame-xxh64, read-u64-le(segment-bytes, add(frame-start, 16))
+    firm outer-codec, read-u8(segment-bytes, add(frame-start, 24))
+    firm raw-frame-flags, read-u8(segment-bytes, add(frame-start, 25))
+    firm summary-length, read-u16-le(segment-bytes, add(frame-start, 26))
+    firm body-compressed-length, read-u32-le(segment-bytes, add(frame-start, 28))
+    firm body-uncompressed-length, read-u32-le(segment-bytes, add(frame-start, 32))
+    firm frame-reserved, read-u32-le(segment-bytes, add(frame-start, 36))
+    firm frame-header-xxh64, read-u64-le(segment-bytes, add(frame-start, 40))
+
+    case or(is-above(outer-codec, 1), or(is-unequal(bitwise-and(raw-frame-flags, 248), 0), is-unequal(frame-reserved, 0)))
+      back make-lookup-error(frames-inspected, frames-skipped, 'Invalid frame header flags, codec, or reserved bits during backward seek')
+
+    firm computed-header-xxh64, compute-xxh64(bytes-slice(segment-bytes, frame-start, add(frame-start, 40)))
+
+    case not(word-64-equal(frame-header-xxh64, computed-header-xxh64))
+      back make-lookup-error(frames-inspected, frames-skipped, 'RFRM frame header checksum mismatch during backward seek')
+
+    case or(is-below(record-count, 1), is-above(record-count, limits.maximum-records-per-frame))
+      back make-lookup-error(frames-inspected, frames-skipped, 'Frame record-count out of bounds during backward seek')
+
+    case or(is-above(summary-length, limits.maximum-summary-bytes), or(is-above(body-compressed-length, limits.maximum-frame-compressed-bytes), is-above(body-uncompressed-length, limits.maximum-frame-uncompressed-bytes)))
+      back make-lookup-error(frames-inspected, frames-skipped, 'Frame lengths exceed caps during backward seek')
+
+    case and(is-equal(outer-codec, 0), is-unequal(body-compressed-length, body-uncompressed-length))
+      back make-lookup-error(frames-inspected, frames-skipped, 'Uncompressed frame length mismatch during backward seek')
+
+    case is-above(multiply(record-count, add(20, stream-header.key-bytes)), body-uncompressed-length)
+      back make-lookup-error(frames-inspected, frames-skipped, 'Frame body-uncompressed-length too small for record-count')
+
+    case is-unequal(frame-total-length, add(add(64, summary-length), body-compressed-length))
+      back make-lookup-error(frames-inspected, frames-skipped, 'MRFR frame-total-length does not match header lengths')
+
+    firm computed-frame-xxh64, compute-xxh64(bytes-slice(segment-bytes, frame-start, subtract(cursor, 12)))
+
+    case not(word-64-equal(trailer-frame-xxh64, computed-frame-xxh64))
+      back make-lookup-error(frames-inspected, frames-skipped, 'MRFR frame-xxh64 checksum mismatch during backward seek')
+
+    # Sequence bounds and backward hash-chain invariants (`roll.md` Section 4.4).
+    case is-below(word-64-compare(sequence-number, stream-header.start-sequence), 0)
+      back make-lookup-error(frames-inspected, frames-skipped, 'Frame sequence-number below stream start-sequence')
+
+    case and(is-above(frame-start, 64), is-maximum(word-64-compare(sequence-number, stream-header.start-sequence), 0))
+      back make-lookup-error(frames-inspected, frames-skipped, 'Non-initial frame sequence-number must strictly exceed start-sequence')
+
+    case and(not(stream-header.flags.hash-chained), not(is-word-64-zero(previous-frame-xxh64)))
+      back make-lookup-error(frames-inspected, frames-skipped, 'Non-zero previous-frame-xxh64 in unchained stream')
+
+    case has-next-frame
+      case is-word-64-maximum(sequence-number)
+        back make-lookup-error(frames-inspected, frames-skipped, 'Sequence number overflow during backward seek')
+
+      firm incremented, word-64-add(sequence-number, one-word-64())
+
+      case not(word-64-equal(incremented, next-sequence))
+        back make-lookup-error(frames-inspected, frames-skipped, 'Non-contiguous sequence-number during backward seek')
+
+      case stream-header.flags.hash-chained
+        case not(word-64-equal(trailer-frame-xxh64, next-previous-hash))
+          back make-lookup-error(frames-inspected, frames-skipped, 'Broken backward hash chain during backward seek')
+
+    case is-equal(frame-start, 64)
+      case not(word-64-equal(sequence-number, stream-header.start-sequence))
+        back make-lookup-error(frames-inspected, frames-skipped, 'Frame 0 sequence-number does not match stream start-sequence')
+
+      case stream-header.flags.hash-chained
+        case not(word-64-equal(previous-frame-xxh64, stream-header.header-xxh64))
+          back make-lookup-error(frames-inspected, frames-skipped, 'Frame 0 previous-frame-xxh64 does not match header-xxh64')
+
+    # Stop immediately once frame.sequence-number <= compacted-through-sequence (`roll.md` Section 5.3).
+    case is-maximum(word-64-compare(sequence-number, compacted-through-sequence), 0)
+      back
+        make roll-lookup-result
+          bind status, make roll-lookup-missing
+          bind status-code, 'missing'
+          bind found, false
+          bind frame-sequence, zero-word-64()
+          bind record, empty-roll-record()
+          bind patches, reverse-record-list(stacked-patches)
+          bind frames-inspected, frames-inspected
+          bind frames-skipped, frames-skipped
+          bind message, ''
+
+    # Validate frame summary and test key-range + Split-Block Bloom skip BEFORE decompressing body.
+    firm frame-flags
+      make roll-frame-flags
+        bind has-key-range, is-unequal(bitwise-and(raw-frame-flags, 1), 0)
+        bind has-bloom, is-unequal(bitwise-and(raw-frame-flags, 2), 0)
+        bind is-checkpoint, is-unequal(bitwise-and(raw-frame-flags, 4), 0)
+
+    firm summary-start, add(frame-start, 48)
+    firm summary-result
+      decode-roll-frame-summary
+        segment-bytes
+        summary-start
+        summary-length
+        stream-header.key-bytes
+        frame-flags
+        stream-header.flags.canonical
+
+    case not(summary-result.valid)
+      back make-lookup-error(frames-inspected, frames-skipped, summary-result.message)
+
+    flex skip-frame, false
+
+    case summary-result.summary.has-key-range
+      case or(is-below(compare-bytes-lex(target-key, summary-result.summary.minimum-key), 0), is-above(compare-bytes-lex(target-key, summary-result.summary.maximum-key), 0))
+        save skip-frame, true
+
+    case and(not(skip-frame), summary-result.summary.has-bloom)
+      firm bloom-filter
+        make split-block-bloom
+          bind hash-count, summary-result.summary.bloom-hash-count
+          bind blocks, summary-result.summary.bloom-bytes
+
+      case not(split-block-bloom-contains(bloom-filter, target-key))
+        save skip-frame, true
+
+    fork
+      case skip-frame
+        save frames-skipped, add(frames-skipped, 1)
+      miss
+        save frames-inspected, add(frames-inspected, 1)
+        firm body-start, add(summary-start, summary-length)
+        firm stored-body, bytes-slice(segment-bytes, body-start, add(body-start, body-compressed-length))
+        flex uncompressed-body, stored-body
+
+        case is-equal(outer-codec, 1)
+          firm zstd-result, decompress-zstd-exact(stored-body, body-uncompressed-length, limits.maximum-frame-uncompressed-bytes)
+
+          case not(zstd-result.valid)
+            back make-lookup-error(frames-inspected, frames-skipped, zstd-result.message)
+
+          save uncompressed-body, zstd-result.payload
+
+        firm records-result, decode-roll-records(uncompressed-body, record-count, stream-header.key-bytes)
+
+        case not(records-result.valid)
+          back make-lookup-error(frames-inspected, frames-skipped, records-result.message)
+
+        firm cross-check
+          validate-records-against-summary
+            records-result.records
+            summary-result.summary
+            frame-flags
+            records-result.checkpoint-count
+            records-result.non-checkpoint-count
+
+        case not(cross-check.valid)
+          back make-lookup-error(frames-inspected, frames-skipped, cross-check.message)
+
+        # Walk records in reverse order (`record-count - 1 .. 0`).
+        flex record-index, records-result.records.length
+
+        walk case, is-above(record-index, 0)
+          save record-index, subtract(record-index, 1)
+          firm record, records-result.records.get(record-index)
+
+          case and(is-unequal(record.operation-kind, 5), and(is-equal(record.level, target-level), is-equal(compare-bytes-lex(record.key, target-key), 0)))
+            fork
+              case is-equal(record.operation-kind, 4)
+                back make-lookup-error(frames-inspected, frames-skipped, 'event-beam records are forbidden in key-value overlay lookup')
+              case is-equal(record.operation-kind, 1)
+                back
+                  make roll-lookup-result
+                    bind status, make roll-lookup-put
+                    bind status-code, 'put'
+                    bind found, true
+                    bind frame-sequence, sequence-number
+                    bind record, record
+                    bind patches, reverse-record-list(stacked-patches)
+                    bind frames-inspected, frames-inspected
+                    bind frames-skipped, frames-skipped
+                    bind message, ''
+              case is-equal(record.operation-kind, 2)
+                back
+                  make roll-lookup-result
+                    bind status, make roll-lookup-remove
+                    bind status-code, 'remove'
+                    bind found, true
+                    bind frame-sequence, sequence-number
+                    bind record, record
+                    bind patches, reverse-record-list(stacked-patches)
+                    bind frames-inspected, frames-inspected
+                    bind frames-skipped, frames-skipped
+                    bind message, ''
+              case is-equal(record.operation-kind, 3)
+                case or(is-word-64-zero(stream-header.schema-hash), not(word-64-equal(stream-header.schema-hash, expected-schema-hash)))
+                  back make-lookup-error(frames-inspected, frames-skipped, 'patch-beam requires non-zero matching schema-hash')
+
+                stacked-patches.push(record)
+
+    save has-next-frame, true
+    save next-sequence, sequence-number
+    save next-previous-hash, previous-frame-xxh64
+    save cursor, frame-start
+
+  back
+    make roll-lookup-result
+      bind status, make roll-lookup-missing
+      bind status-code, 'missing'
+      bind found, false
+      bind frame-sequence, zero-word-64()
+      bind record, empty-roll-record()
+      bind patches, reverse-record-list(stacked-patches)
+      bind frames-inspected, frames-inspected
+      bind frames-skipped, frames-skipped
+      bind message, ''
+
+task roll-lookup-backward
+  take segment-bytes, like bytes
+  take target-key, like bytes
+  take target-level, like number
+  take compacted-through-sequence, like word-64
+  take expected-schema-hash, like word-64
+  like roll-lookup-result
+
+  back
+    roll-lookup-backward-with-limits
+      segment-bytes
+      target-key
+      target-level
+      compacted-through-sequence
+      expected-schema-hash
+      default-roll-limits()
+
+# ---- Multi-Segment Manifest Contiguity Validator (`roll.md` Section 5.2) ----
+
+task fail-validation, mark private
+  take message, like text
+  like roll-validation-result
+
+  back
+    make roll-validation-result
+      bind valid, false
+      bind message, message
+
+task validate-roll-manifest
+  take manifest, like roll-manifest
+  like roll-validation-result
+
+  case not(is-valid-key-kind-pairing(manifest.key-kind, manifest.key-bytes))
+    back fail-validation('Invalid (key-kind, key-bytes) pairing in roll manifest')
+
+  firm segment-count, manifest.segments.length
+  firm is-uncompacted, is-word-64-zero(manifest.compacted-through-sequence)
+
+  fork
+    case is-uncompacted
+      case not(is-word-64-zero(manifest.compacted-tail-xxh64))
+        back fail-validation('compacted-tail-xxh64 must be 0 when compacted-through-sequence is 0')
+
+      case is-unequal(manifest.next-segment-index, segment-count)
+        back fail-validation('next-segment-index must equal segments.length when compacted-through-sequence is 0')
+
+      case is-above(segment-count, 0)
+        firm first-segment, manifest.segments.get(0)
+
+        case is-unequal(first-segment.segment-index, 0)
+          back fail-validation('First segment index must be 0 when compacted-through-sequence is 0')
+    miss
+      case is-below(manifest.next-segment-index, 1)
+        back fail-validation('next-segment-index must be at least 1 when compacted-through-sequence > 0')
+
+      case and(not(manifest.hash-chained), not(is-word-64-zero(manifest.compacted-tail-xxh64)))
+        back fail-validation('compacted-tail-xxh64 must be 0 when hash-chained is false')
+
+      case is-above(segment-count, 0)
+        firm first-segment, manifest.segments.get(0)
+
+        case is-below(first-segment.segment-index, 1)
+          back fail-validation('Post-compaction segment-index must be >= 1 (never reset to 0)')
+
+  case is-equal(segment-count, 0)
+    back
+      make roll-validation-result
+        bind valid, true
+        bind message, ''
+
+  # Non-empty segments: enforce sequence, index, and hash-chain contiguity.
+  case is-word-64-maximum(manifest.compacted-through-sequence)
+    back fail-validation('compacted-through-sequence at u64::MAX cannot be followed by segments')
+
+  firm expected-first-sequence, word-64-add(manifest.compacted-through-sequence, one-word-64())
+  firm first, manifest.segments.get(0)
+
+  case not(word-64-equal(first.start-sequence, expected-first-sequence))
+    back fail-validation('First segment start-sequence must equal compacted-through-sequence + 1')
+
+  firm last, manifest.segments.get(subtract(segment-count, 1))
+
+  case is-unequal(add(last.segment-index, 1), manifest.next-segment-index)
+    back fail-validation('Last segment index + 1 must equal next-segment-index')
+
+  fork
+    case manifest.hash-chained
+      fork
+        case is-equal(first.segment-index, 0)
+          case not(is-word-64-zero(first.previous-segment-tail-xxh64))
+            back fail-validation('Segment 0 previous-segment-tail-xxh64 must be 0')
+        miss
+          case not(word-64-equal(first.previous-segment-tail-xxh64, manifest.compacted-tail-xxh64))
+            back fail-validation('First post-compaction segment previous-segment-tail-xxh64 must match compacted-tail-xxh64')
+    miss
+      case not(is-word-64-zero(first.previous-segment-tail-xxh64))
+        back fail-validation('Unchained segment previous-segment-tail-xxh64 must be 0')
+
+  flex index, 0
+
+  walk case, is-below(index, segment-count)
+    firm entry, manifest.segments.get(index)
+
+    case is-word-64-zero(entry.start-sequence)
+      back fail-validation('Published segment start-sequence must be at least 1')
+
+    case is-below(word-64-compare(entry.end-sequence, entry.start-sequence), 0)
+      back fail-validation('Published segment must contain at least 1 frame (end-sequence >= start-sequence)')
+
+    case is-below(entry.byte-length, 128)
+      back fail-validation('Published segment byte-length too small for header + frame')
+
+    case entry.has-key-range
+      case or(is-unequal(bytes-length(entry.minimum-key), manifest.key-bytes), is-unequal(bytes-length(entry.maximum-key), manifest.key-bytes))
+        back fail-validation('Manifest entry key-range width does not match manifest key-bytes')
+
+      case is-above(compare-bytes-lex(entry.minimum-key, entry.maximum-key), 0)
+        back fail-validation('Manifest entry minimum-key exceeds maximum-key')
+
+    case not(manifest.hash-chained)
+      case not(is-word-64-zero(entry.previous-segment-tail-xxh64))
+        back fail-validation('Unchained manifest entry must have previous-segment-tail-xxh64 == 0')
+
+    case is-above(index, 0)
+      firm previous-entry, manifest.segments.get(subtract(index, 1))
+
+      case is-unequal(entry.segment-index, add(previous-entry.segment-index, 1))
+        back fail-validation('Manifest segment-index values are not strictly contiguous')
+
+      case is-word-64-maximum(previous-entry.end-sequence)
+        back fail-validation('Previous segment end-sequence overflow at u64::MAX')
+
+      firm expected-start, word-64-add(previous-entry.end-sequence, one-word-64())
+
+      case not(word-64-equal(entry.start-sequence, expected-start))
+        back fail-validation('Manifest segment start-sequence does not follow previous end-sequence + 1')
+
+      case manifest.hash-chained
+        case not(word-64-equal(entry.previous-segment-tail-xxh64, previous-entry.tail-frame-xxh64))
+          back fail-validation('Manifest segment hash chain mismatch with previous tail-frame-xxh64')
+
+    save index, add(index, 1)
+
+  back
+    make roll-validation-result
+      bind valid, true
+      bind message, ''
+
+# Verify a fetched segment's bytes match its manifest entry (`roll.md` Section 5.2).
+task verify-segment-matches-manifest-entry
+  take segment-bytes, like bytes
+  take manifest, like roll-manifest
+  take entry, like roll-manifest-entry
+  like roll-validation-result
+
+  case is-unequal(bytes-length(segment-bytes), entry.byte-length)
+    back fail-validation('Fetched segment byte-length does not match manifest entry')
+
+  firm decoded, decode-roll-segment(segment-bytes)
+
+  case not(decoded.valid)
+    back fail-validation(decoded.message)
+
+  case is-equal(decoded.frames.length, 0)
+    back fail-validation('Published segment contains zero frames')
+
+  firm header, decoded.header
+
+  case not(word-64-equal(header.lineage-root-xxh64, manifest.lineage-root-xxh64))
+    back fail-validation('Segment lineage-root-xxh64 does not match manifest')
+
+  case or(is-unequal(header.key-kind, manifest.key-kind), is-unequal(header.key-bytes, manifest.key-bytes))
+    back fail-validation('Segment key-kind/key-bytes does not match manifest')
+
+  case is-unequal(header.flags.hash-chained, manifest.hash-chained)
+    back fail-validation('Segment hash-chained flag does not match manifest')
+
+  case not(word-64-equal(header.schema-hash, manifest.schema-hash))
+    back fail-validation('Segment schema-hash does not match manifest')
+
+  case is-unequal(header.segment-index, entry.segment-index)
+    back fail-validation('Segment segment-index does not match manifest entry')
+
+  case not(word-64-equal(header.start-sequence, entry.start-sequence))
+    back fail-validation('Segment start-sequence does not match manifest entry')
+
+  case not(word-64-equal(header.previous-segment-tail-xxh64, entry.previous-segment-tail-xxh64))
+    back fail-validation('Segment previous-segment-tail-xxh64 does not match manifest entry')
+
+  case not(word-64-equal(header.header-xxh64, entry.header-xxh64))
+    back fail-validation('Segment header-xxh64 does not match manifest entry')
+
+  firm last-frame, decoded.frames.get(subtract(decoded.frames.length, 1))
+
+  case not(word-64-equal(last-frame.header.sequence-number, entry.end-sequence))
+    back fail-validation('Segment end-sequence does not match manifest entry')
+
+  case not(word-64-equal(last-frame.trailer.frame-xxh64, entry.tail-frame-xxh64))
+    back fail-validation('Segment tail-frame-xxh64 does not match manifest entry')
+
+  back
+    make roll-validation-result
+      bind valid, true
+      bind message, ''
+
+# ---- Deterministic `O(N log N)` Log Compaction (`roll.md` Section 5.3) ----
+
+# Compare two tagged records by `(key BE lex asc, level asc, frame-sequence asc, record-ordinal asc)`.
+task compare-tagged-records, mark private
+  take left, like roll-tagged-record
+  take right, like roll-tagged-record
+  like number
+
+  firm key-order, compare-bytes-lex(left.record.key, right.record.key)
+
+  case is-unequal(key-order, 0)
+    back key-order
+
+  fork
+    case is-below(left.record.level, right.record.level)
+      back -1
+    case is-above(left.record.level, right.record.level)
+      back 1
+
+  firm sequence-order, word-64-compare(left.frame-sequence, right.frame-sequence)
+
+  case is-unequal(sequence-order, 0)
+    back sequence-order
+
+  fork
+    case is-below(left.record-ordinal, right.record-ordinal)
+      back -1
+    case is-above(left.record-ordinal, right.record-ordinal)
+      back 1
+    miss
+      back 0
+
+task merge-tagged-records, mark private
+  take left, like list, like roll-tagged-record
+  take right, like list, like roll-tagged-record
+  like list, like roll-tagged-record
+
+  flex merged, like list, like roll-tagged-record
+    make list
+  flex left-index, 0
+  flex right-index, 0
+
+  walk case, and(is-below(left-index, left.length), is-below(right-index, right.length))
+    firm left-item, left.get(left-index)
+    firm right-item, right.get(right-index)
+
+    fork
+      case is-maximum(compare-tagged-records(left-item, right-item), 0)
+        merged.push(left-item)
+        save left-index, add(left-index, 1)
+      miss
+        merged.push(right-item)
+        save right-index, add(right-index, 1)
+
+  walk case, is-below(left-index, left.length)
+    merged.push(left.get(left-index))
+    save left-index, add(left-index, 1)
+
+  walk case, is-below(right-index, right.length)
+    merged.push(right.get(right-index))
+    save right-index, add(right-index, 1)
+
+  back merged
+
+task sort-tagged-records, mark private
+  take items, like list, like roll-tagged-record
+  like list, like roll-tagged-record
+
+  case is-maximum(items.length, 1)
+    back items
+
+  firm middle, divide(items.length, 2)
+  flex left-half, like list, like roll-tagged-record
+    make list
+  flex right-half, like list, like roll-tagged-record
+    make list
+  flex index, 0
+
+  walk case, is-below(index, middle)
+    left-half.push(items.get(index))
+    save index, add(index, 1)
+
+  walk case, is-below(index, items.length)
+    right-half.push(items.get(index))
+    save index, add(index, 1)
+
+  firm sorted-left, sort-tagged-records(left-half)
+  firm sorted-right, sort-tagged-records(right-half)
+
+  back merge-tagged-records(sorted-left, sorted-right)
+
+task fail-compaction, mark private
+  take message, like text
+  like roll-compaction-result
+
+  flex empty-entries, like list, like roll-compacted-entry
+    make list
+
+  back
+    make roll-compaction-result
+      bind valid, false
+      bind entries, empty-entries
+      bind compacted-through-sequence, zero-word-64()
+      bind message, message
+
+# Fold `put`/`remove` records in strict sequence order into sorted deduplicated entries.
+task compact-roll-entries
+  take frames, like list, like roll-frame
+  take include-tombstones, like boolean
+  like roll-compaction-result
+
+  flex tagged, like list, like roll-tagged-record
+    make list
+  flex compacted-through, zero-word-64()
+
+  walk frames
+    take frame
+    firm frame-sequence, frame.header.sequence-number
+
+    case is-above(word-64-compare(frame-sequence, compacted-through), 0)
+      save compacted-through, frame-sequence
+
+    flex record-ordinal, 0
+
+    walk frame.records
+      take record
+
+      fork
+        case is-equal(record.operation-kind, 4)
+          back fail-compaction('event-beam records are forbidden in key-value compaction')
+        case is-equal(record.operation-kind, 3)
+          back fail-compaction('patch-beam record encountered without a registered compaction reducer')
+        case or(is-equal(record.operation-kind, 1), is-equal(record.operation-kind, 2))
+          tagged.push
+            make roll-tagged-record
+              bind record, record
+              bind frame-sequence, frame-sequence
+              bind record-ordinal, record-ordinal
+
+      save record-ordinal, add(record-ordinal, 1)
+
+  firm sorted, sort-tagged-records(tagged)
+  flex compacted, like list, like roll-compacted-entry
+    make list
+  flex index, 0
+
+  walk case, is-below(index, sorted.length)
+    firm current, sorted.get(index)
+    flex group-end, add(index, 1)
+    flex same-group, true
+
+    walk case, and(same-group, is-below(group-end, sorted.length))
+      firm candidate, sorted.get(group-end)
+
+      fork
+        case and(is-equal(candidate.record.level, current.record.level), is-equal(compare-bytes-lex(candidate.record.key, current.record.key), 0))
+          save group-end, add(group-end, 1)
+        miss
+          save same-group, false
+
+    # The last element in the sorted `(key, level)` group has the highest `(frame-sequence, record-ordinal)`.
+    firm winner, sorted.get(subtract(group-end, 1))
+    firm winner-record, winner.record
+
+    fork
+      case is-equal(winner-record.operation-kind, 1)
+        compacted.push
+          make roll-compacted-entry
+            bind key, winner-record.key
+            bind level, winner-record.level
+            bind alive, true
+            bind payload-kind, winner-record.payload-kind
+            bind record-flags, winner-record.record-flags
+            bind secondary-key, winner-record.secondary-key
+            bind error-or-metadata, winner-record.error-or-metadata
+            bind payload, winner-record.payload
+            bind sequence-number, winner.frame-sequence
+      miss
+        case include-tombstones
+          compacted.push
+            make roll-compacted-entry
+              bind key, winner-record.key
+              bind level, winner-record.level
+              bind alive, false
+              bind payload-kind, 0
+              bind record-flags, 0
+              bind secondary-key, zero-word-64()
+              bind error-or-metadata, 0
+              bind payload, allocate(0)
+              bind sequence-number, winner.frame-sequence
+
+    save index, group-end
+
+  back
+    make roll-compaction-result
+      bind valid, true
+      bind entries, compacted
+      bind compacted-through-sequence, compacted-through
+      bind message, ''
+
+task compact-roll-segment
+  take segment-bytes, like bytes
+  take include-tombstones, like boolean
+  like roll-compaction-result
+
+  firm decoded, decode-roll-segment(segment-bytes)
+
+  case not(decoded.valid)
+    back fail-compaction(decoded.message)
+
+  back compact-roll-entries(decoded.frames, include-tombstones)

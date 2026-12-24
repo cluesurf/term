@@ -1,0 +1,2843 @@
+# The hold prover's polynomial core: the atoms a call becomes,
+# the expansion of an arithmetic expression into a polynomial,
+# and the nonlinear non-negativity decisions the linear prover
+# lacks. A goal `L >= R` (or `>`, `<=`, `<`) whose difference
+# is:
+#
+# - structurally non-negative (a square, a sum or product of non-negative parts):
+# `positivity-proves`
+#
+# - a quadratic in any number of variables, decided exactly by positive
+# (semi)definiteness through integer minors (Sylvester), the
+# minors by fraction-free Bareiss elimination over big integers:
+# `quadratic-proves`
+#
+# - a univariate perfect square, recovered from its top coefficients and verified:
+# `perfect-square-proves`
+#
+# - a multivariate sum of squares over the Newton basis, verified as an identity and
+# PSD: `sos-proves`
+#   - univariate and positive or non-negative everywhere by Sturm: `sturm-proves`
+# - bivariate or of three or four variables and non-negative everywhere by
+# cylindrical algebraic decomposition:
+#     `bivariate-proves`, `nvar-proves`
+# Every certificate a search finds is replayed by the Gram
+# checker (check/certificate.tree) before it counts.
+#
+# Ported from check/holds.ts (self-hosting, 2026-10-06), part
+# one, which stays the face for the rest. The decisions:
+#
+# - the tables are the shared `hold-state` (check/hold-state.tree) the face builds,
+# so an atom registered here is one
+#     the TypeScript left in holds.ts reads
+# - a polynomial is a `hash` of monomial key to coefficient, a `Map` on TypeScript
+# in the order its keys were set, and every coefficient is a
+# `float`: the original's were doubles, its safety checks ask
+# JavaScript's own `Number.isSafeInteger`, and its divisions and
+# remainders are JavaScript's, through binds
+#
+# - an integer literal's value may be a big integer at run time (one past 2^53, the
+# mill's `exact-integer`), so its
+#     reads go through binds that ask `Number` and `BigInt` as the original did
+# - a search that finds a certificate the checker refuses calls `on-uncertified`,
+# the face's refine.ts counter
+#
+# - the principal minors are tried as a set of subsets rather than in bit-mask
+# order: each is a pure determinant, so
+#     the answer is the same
+load @fate/base/list
+  find list
+  find get
+  find join
+  find sort
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find split
+  find starts-with
+  find contains
+
+load @fate/base/integer/big
+  find big-integer
+  find big-handle
+  find big-from-number
+  find big-add
+  find big-subtract
+  find big-multiply
+  find big-divide
+  find big-remainder
+  find big-compare
+
+load @fate/base/rune
+  find rune-to-text
+
+load @fate/compiler/compile/node
+  find expression
+  find type
+
+load ./certificate
+  find gram
+  find gram-key
+  find check-gram
+  find linear
+  find inequality
+
+load ./explain
+  find print-expression
+
+load ./sturm
+  find positive-everywhere
+  find non-negative-everywhere
+  find sample-work
+
+load ./cad
+  find bivariate-non-negative
+
+load ./cad-nvar
+  find n-term
+  find n-poly
+  find non-negative-nvar-within
+
+load ./eliminate
+  find utf16-order
+
+load ./hold/state
+  find hold-state
+  find hold-atom
+
+load @fate/compiler/base/collection-helpers
+  find has-text
+  find add-text
+
+# ---- JavaScript's numbers ----
+bind js-text
+  take value, like float
+  like text
+
+  case node
+    role typescript
+      String({value})
+  case browser
+    role typescript
+      String({value})
+  case rust
+    role rust
+      (if {value}.fract() == 0.0 && {value}.abs() < 1e21 { format!("{}", {value} as i64) } else { {value}.to_string() })
+  case swift
+    role swift
+      ({value}.truncatingRemainder(dividingBy: 1) == 0 && abs({value}) < 1e15 ? String(Int64({value})) : String({value}))
+  case kotlin
+    role kotlin
+      (if ({value} % 1.0 == 0.0 && Math.abs({value}) < 1e15) {value}.toLong().toString() else {value}.toString())
+
+bind safe-integer
+  take value, like float
+  like boolean
+
+  case node
+    role typescript
+      Number.isSafeInteger({value})
+  case browser
+    role typescript
+      Number.isSafeInteger({value})
+  case rust
+    role rust
+      ({value}.is_finite() && {value}.fract() == 0.0 && {value}.abs() <= 9007199254740991.0)
+  case swift
+    role swift
+      ({value}.isFinite && {value}.truncatingRemainder(dividingBy: 1) == 0 && abs({value}) <= 9007199254740991.0)
+  case kotlin
+    role kotlin
+      ({value}.isFinite() && {value} % 1.0 == 0.0 && Math.abs({value}) <= 9007199254740991.0)
+
+# an integer literal's value as a double: `Number(value)`,
+# whatever the mill stored
+bind literal-float
+  take value, like number
+  like float
+
+  case node
+    role typescript
+      Number({value})
+  case browser
+    role typescript
+      Number({value})
+  case rust
+    role rust
+      ({value} as f64)
+  case swift
+    role swift
+      Double({value})
+  case kotlin
+    role kotlin
+      {value}.toDouble()
+
+# an optional text field (`need false`) is populated and
+# non-empty
+bind has-exact-digits
+  take value, like text
+  like boolean
+
+  case node
+    role typescript
+      Boolean({value})
+  case browser
+    role typescript
+      Boolean({value})
+  case rust
+    role rust
+      !{value}.is_empty()
+  case swift
+    role swift
+      !{value}.isEmpty
+  case kotlin
+    role kotlin
+      {value}.isNotEmpty()
+
+# an integer literal whose double is its value exactly: a safe
+# integer that converts back to the literal
+bind literal-exact
+  take value, like number
+  like boolean
+
+  case node
+    role typescript
+      (Number.isSafeInteger(Number({value})) && BigInt(Number({value})) === BigInt({value}))
+  case browser
+    role typescript
+      (Number.isSafeInteger(Number({value})) && BigInt(Number({value})) === BigInt({value}))
+  case rust
+    role rust
+      (({value} as i64).abs() <= 9007199254740991)
+  case swift
+    role swift
+      (abs(Int64({value})) <= 9007199254740991)
+  case kotlin
+    role kotlin
+      (Math.abs({value}.toLong()) <= 9007199254740991L)
+
+# two integer literals' values, compared as the original's `===`
+# compared them
+bind literal-same
+  take a, like number
+  take b, like number
+  like boolean
+
+  case node
+    role typescript
+      ({a} === {b})
+  case browser
+    role typescript
+      ({a} === {b})
+  case rust
+    role rust
+      ({a} == {b})
+  case swift
+    role swift
+      ({a} == {b})
+  case kotlin
+    role kotlin
+      ({a} == {b})
+
+bind sqrt-round
+  take value, like float
+  like float
+
+  case node
+    role typescript
+      Math.round(Math.sqrt({value}))
+  case browser
+    role typescript
+      Math.round(Math.sqrt({value}))
+  case rust
+    role rust
+      (({value}.sqrt() + 0.5).floor())
+  case swift
+    role swift
+      (({value}.squareRoot() + 0.5).rounded(.down))
+  case kotlin
+    role kotlin
+      Math.floor(Math.sqrt({value}) + 0.5)
+
+bind js-remainder
+  take a, like float
+  take b, like float
+  like float
+
+  case node
+    role typescript
+      ({a} % {b})
+  case browser
+    role typescript
+      ({a} % {b})
+  case rust
+    role rust
+      ({a} % {b})
+  case swift
+    role swift
+      {a}.truncatingRemainder(dividingBy: {b})
+  case kotlin
+    role kotlin
+      ({a} % {b})
+
+bind js-divide
+  take a, like float
+  take b, like float
+  like float
+
+  case node
+    role typescript
+      ({a} / {b})
+  case browser
+    role typescript
+      ({a} / {b})
+  case rust
+    role rust
+      ({a} / {b})
+  case swift
+    role swift
+      ({a} / {b})
+  case kotlin
+    role kotlin
+      ({a} / {b})
+
+# `BigInt(Math.round(value))`
+bind rounded-big
+  take value, like float
+  like big-handle
+
+  case node
+    role typescript
+      BigInt(Math.round({value}))
+  case browser
+    role typescript
+      BigInt(Math.round({value}))
+  case rust
+    role rust
+      std::rc::Rc::new(num_bigint::BigInt::from(({value}).round() as i64)) as std::rc::Rc<dyn std::any::Any>
+  case swift
+    role swift
+      termbig.fromInt(Int64(({value}).rounded()))
+  case kotlin
+    role kotlin
+      java.math.BigInteger.valueOf(Math.round({value}))
+
+# a whole double handed on where a number is typed: the same
+# value on TypeScript
+bind as-number
+  take value, like float
+  like number
+
+  case node
+    role typescript
+      {value}
+  case browser
+    role typescript
+      {value}
+  case rust
+    role rust
+      ({value} as i64)
+  case swift
+    role swift
+      Int64({value})
+  case kotlin
+    role kotlin
+      {value}.toLong()
+
+task big-of
+  take value, like float
+  like big-integer
+  mark private
+
+  back make big-integer, bind dock, rounded-big(value)
+
+# exact non-negative integer square root of a positive big
+# integer when it is a perfect square, or none otherwise
+task big-exact-square-root
+  take value, like big-integer
+  like maybe, like big-integer
+  mark private
+
+  flex zero, big-from-number(0)
+  flex one, big-from-number(1)
+  flex two, big-from-number(2)
+
+  case is-maximum(big-compare(value, zero), 0)
+    back make none
+
+  flex guess, value
+  flex next, big-divide(big-add(guess, big-divide(value, guess)), two)
+
+  walk case, is-below(big-compare(next, guess), 0)
+    save guess, next
+    save next, big-divide(big-add(guess, big-divide(value, guess)), two)
+
+  case is-unequal(big-compare(big-multiply(guess, guess), value), 0)
+    back make none
+  case is-below(big-compare(guess, one), 0)
+    back make none
+
+  back make some, guess
+
+# verify every coefficient in a polynomial table is an exact
+# safe integer
+task all-safe-polynomial
+  take poly
+    like hash
+      like text
+      like float
+  like boolean
+  mark private
+
+  walk poly.keys()
+    take key
+
+    case not(safe-integer(poly.get(key)))
+      back false
+
+  back true
+
+# ---- small tables ----
+task poly-table
+  like hash
+    like text
+    like float
+  mark private
+
+  back make hash
+
+task copy-poly
+  take poly
+    like hash
+      like text
+      like float
+  like hash
+    like text
+    like float
+  mark private
+
+  flex out, poly-table()
+
+  walk poly.keys()
+    take key
+    save out.{key}, poly.get(key)
+
+  back out
+
+task coefficient-at
+  take poly
+    like hash
+      like text
+      like float
+  take key, like text
+  like float
+  mark private
+
+  case poly.has(key)
+    back poly.get(key)
+
+  back 0.0
+
+task zero-row
+  take size, like number
+  like list, like float
+  mark private
+
+  flex out, make list
+  flex at, 0
+
+  walk case, is-below(at, size)
+    out.push(0.0)
+
+    save at, add(at, 1)
+
+  back out
+
+task zero-matrix
+  take size, like number
+  like list, like list, like float
+  mark private
+
+  flex out, make list
+  flex at, 0
+
+  walk case, is-below(at, size)
+    out.push(zero-row(size))
+
+    save at, add(at, 1)
+
+  back out
+
+# m[i][j] += amount
+task bump
+  take matrix, like list, like list, like float
+  take i, like number
+  take j, like number
+  take amount, like float
+  mark private
+
+  flex row, get(matrix, i)
+  save row.{j}, add(get(row, j), amount)
+
+# ---- monomials ----
+# what joins a monomial's variables: NUL, which no name holds,
+# and what check/products.tree splits a key by
+task monomial-separator
+  like text
+
+  back rune-to-text(0)
+
+# a monomial's key: its variables sorted and joined by NUL, `''`
+# for the constant
+task monomial-key
+  take variables, like list, like text
+  like text
+
+  back join(sort(variables, utf16-order), monomial-separator())
+
+task monomial-vars
+  take key, like text
+  like list, like text
+
+  case is-absent(key)
+    back make list
+
+  back split(key, monomial-separator())
+
+task joined-vars
+  take a, like text
+  take b, like text
+  like list, like text
+  mark private
+
+  flex out, make list
+  walk monomial-vars(a)
+    take one
+    out.push(one)
+
+  walk monomial-vars(b)
+    take one
+    out.push(one)
+
+  back out
+
+task multiply-monomial
+  take a, like text
+  take b, like text
+  like text
+  mark private
+
+  back monomial-key(joined-vars(a, b))
+
+# half of a monomial (each exponent halved), or none if an
+# exponent is odd
+task half-monomial
+  take key, like text
+  like maybe, like text
+  mark private
+
+  flex order, make list
+  flex counts, count-table()
+
+  walk monomial-vars(key)
+    take v
+
+    case not(counts.has(v))
+      order.push(v)
+
+      save counts.{v}, 0
+
+    save counts.{v}, add(counts.get(v), 1)
+
+  flex half, make list
+
+  walk order
+    take v
+    flex c, counts.get(v)
+    case is-unequal(modulo(c, 2), 0)
+      back make none
+
+    flex at, 0
+
+    walk case, is-below(multiply(at, 2), c)
+      half.push(v)
+
+      save at, add(at, 1)
+
+  flex key-out, monomial-key(half)
+  back make some, key-out
+
+task count-table
+  like hash
+    like text
+    like number
+  mark private
+
+  back make hash
+
+# ---- the atoms ----
+task is-application
+  take state, like hold-state
+  take key, like text
+  like boolean
+
+  back state.applications.has(key)
+
+# the variables an application's arguments read, through nested
+# applications
+task application-variables
+  take state, like hold-state
+  take key, like text
+  like list, like text
+
+  case state.applications.has(key)
+    back state.applications.get(key).variables
+
+  back make list
+
+# a plain path (`xs`, `self/line`) as dotted text, or none when
+# a step is computed
+task plain-path
+  take expr, like expression
+  like maybe, like text
+
+  sift expr
+    case variable
+      back make some, name
+
+    case member
+      sift index
+        case some
+          take computed
+          back make none
+
+        case none
+          sift plain-path(target)
+            case some
+              take inner
+              flex dotted, '{inner}.{name}'
+
+              back make some, dotted
+            case none
+              back make none
+
+    miss back make none
+
+task is-length-call
+  take name, like text
+  like boolean
+  mark private
+
+  back
+    has-text split('length size count array-size list_length list_size list_count', ' ')
+      name
+
+task is-string-type
+  take given, like maybe, like type
+  like boolean
+  mark private
+
+  sift given
+    case some
+      take known
+
+      sift known
+        case string
+          back true
+        miss back false
+
+    case none
+      back false
+
+# the atom key for a list's length, or none when the expression
+# is not one: `@text:` for a text's, which is not state
+task length-atom
+  take state, like hold-state
+  take expr, like expression
+  like maybe, like text
+
+  sift expr
+    case member
+      take target, name member-target
+      take name, name member-name
+      take index, name member-index
+
+      sift member-index
+        case some
+          take computed
+          back make none
+        case none
+          flex nothing, 0
+
+      case is-unequal(member-name, 'length')
+        back make none
+
+      flex path-read, plain-path(member-target)
+      flex text-target, false
+
+      sift member-target
+        case variable
+          take name, name target-name
+          take span, name target-span
+          take type, name target-type
+
+          sift target-type
+            case some
+              take known
+              save text-target, is-string-type(target-type)
+            case none
+              save text-target, state.text-params.has(target-name)
+
+        miss save text-target, is-string-type(expression-type(member-target))
+
+      sift path-read
+        case some
+          take path
+
+          case text-target
+            back make some, '@text:{path}'
+
+          back make some, '@length:{path}'
+        case none
+          back make none
+
+    case call
+      take callee
+      take args, name call-args
+
+      sift callee
+        case variable
+          take name, name callee-name
+
+          case
+            and
+              is-length-call(callee-name)
+              is-equal(call-args.length, 1)
+
+            sift plain-path(get(call-args, 0))
+              case some
+                take path
+                back make some, '@length:{path}'
+              case none
+                back make none
+
+        miss flex nothing, 0
+
+    miss flex nothing, 0
+
+  back make none
+
+# an expression's own type, which every case carries
+task expression-type
+  take expr, like expression
+  like maybe, like type
+  mark private
+
+  sift expr
+    case integer
+      back type
+    case float
+      back type
+    case boolean
+      back type
+    case string
+      back type
+    case template
+      back type
+    case unit
+      back type
+    case null
+      back type
+    case variable
+      back type
+    case binary
+      back type
+    case unary
+      back type
+    case call
+      back type
+    case array
+      back type
+    case map
+      back type
+    case record
+      back type
+    case member
+      back type
+    case await
+      back type
+    case closure
+      back type
+    case conditional
+      back type
+    case hole
+      back type
+
+task is-kind-float
+  take given, like maybe, like type
+  like boolean
+  mark private
+
+  sift given
+    case some
+      take known
+
+      sift known
+        case float
+          back true
+        miss back false
+
+    case none
+      back false
+
+# whether an expression is floating-point, directly or through
+# any float subexpression: IEEE-754 NaN/Inf breaks real/integer
+# positivity identities
+task has-float-expression
+  take expr, like expression
+  like boolean
+
+  case is-kind-float(expression-type(expr))
+    back true
+
+  sift expr
+    case float
+      back true
+    case binary
+      back
+        or
+          has-float-expression(left)
+          has-float-expression(right)
+    case unary
+      back has-float-expression(operand)
+
+    case call
+      case has-float-expression(callee)
+        back true
+
+      walk args
+        take argument
+
+        case has-float-expression(argument)
+          back true
+
+      back false
+
+    case member
+      case has-float-expression(target)
+        back true
+
+      sift index
+        case some
+          take computed
+          back has-float-expression(computed)
+        case none
+          back false
+
+    case conditional
+      walk branches
+        take branch
+
+        case
+          or
+            has-float-expression(branch.cond)
+            has-float-expression(branch.value)
+
+          back true
+
+      sift otherwise
+        case some
+          take fallback
+          back has-float-expression(fallback)
+        case none
+          back false
+
+    miss back false
+
+# the variable names an expression reads, as written, in the
+# order first met
+task names-in
+  take e, like expression
+  like list, like text
+
+  flex out, make list
+
+  collect-names(e, out)
+  back out
+
+task collect-names
+  take e, like expression
+  take out, like list, like text
+  mark private
+
+  sift e
+    case variable
+      add-text(out, name)
+    case binary
+      collect-names(left, out)
+      collect-names(right, out)
+    case unary
+      collect-names(operand, out)
+    case call
+      walk args
+        take arg
+        collect-names(arg, out)
+    case record
+      walk fields
+        take field
+        collect-names(field.value, out)
+    case member
+      collect-names(target, out)
+    miss flex nothing, 0
+
+# the key of an application, registered in the state's table, or
+# none for any other expression or an argument outside the
+# polynomial fragment. A call of any pure task is an atom too,
+# as is one of a quantified function or a recurrence
+task application-key
+  take state, like hold-state
+  take expr, like expression
+  like maybe, like text
+
+  case has-float-expression(expr)
+    back make none
+
+  sift length-atom(state, expr)
+    case some
+      take length-key
+      back make none
+    case none
+      flex nothing, 0
+
+  sift expr
+    case call
+      take callee
+      take args, name call-args
+
+      sift callee
+        case variable
+          take name, name callee-name
+          flex known
+            or
+              or(state.applied-functions.has(callee-name), state.recurrences.has(callee-name))
+              state.pure-tasks.has(callee-name)
+
+          case not(known)
+            back make none
+
+          flex args, make list
+          flex variables, make list
+
+          walk call-args
+            take arg
+
+            sift expand-polynomial(state, arg)
+              case some
+                take poly
+                flex terms, make list
+
+                walk poly.keys()
+                  take key
+                  flex c, poly.get(key)
+                  case is-unequal(c, 0.0)
+                    terms.push('{js-text(c)}*{join(monomial-vars(key), '.')}')
+
+                flex joined, join(sort(terms, utf16-order), '+')
+
+                case is-absent(joined)
+                  save joined, '0'
+
+                args.push(joined)
+
+                walk poly.keys()
+                  take monomial
+
+                  walk monomial-vars(monomial)
+                    take v
+
+                    fork
+                      case is-application(state, v)
+                        walk application-variables(state, v)
+                          take inner
+                          add-text(variables, inner)
+                      miss
+                        add-text(variables, v)
+
+              case none
+                fork
+                  case
+                    or
+                      state.pure-tasks.has(callee-name)
+                      state.recurrences.has(callee-name)
+
+                    flex printed, print-expression(arg, 0)
+
+                    case contains(printed, monomial-separator())
+                      back make none
+
+                    args.push('\{{printed}\}')
+
+                    walk names-in(arg)
+                      take name
+                      add-text(variables, name)
+                  miss
+                    back make none
+
+          flex key, '@apply:{callee-name}({join(args, ',')})'
+
+          case not(state.applications.has(key))
+            flex atom
+              make hold-atom
+                bind function, callee-name
+                bind variables, variables
+            save state.applications.{key}, atom
+
+          back make some, key
+
+        miss back make none
+
+    miss back make none
+
+# does the goal call a pure task (not a function mark, not a
+# recurrence) that no fact in hand mentions
+task unconstrained-call
+  take state, like hold-state
+  take goal, like expression
+  take facts, like list, like inequality
+  like boolean
+
+  flex mentioned, make list
+
+  walk facts
+    take fact
+
+    walk fact.linear.terms.keys()
+      take key
+      add-text(mentioned, key)
+
+      walk monomial-vars(key)
+        take v
+        add-text(mentioned, v)
+
+  flex found, make found-flag, bind found, false
+
+  visit-unconstrained(state, goal, mentioned, found)
+  back found.found
+
+form found-flag, mark shared
+  link found, like boolean
+
+task visit-unconstrained
+  take state, like hold-state
+  take e, like expression
+  take mentioned, like list, like text
+  take found, like found-flag
+  mark private
+
+  case found.found
+    back
+
+  sift e
+    case call
+      take callee
+      take args, name call-args
+      flex callee-name, ''
+
+      sift callee
+        case variable
+          take name
+          save callee-name, name
+        miss flex nothing, 0
+
+      case
+        and
+          state.pure-tasks.has(callee-name)
+          and not(state.applied-functions.has(callee-name)), not(state.recurrences.has(callee-name))
+
+        sift application-key(state, e)
+          case some
+            take key
+            save found.found, not(has-text(mentioned, key))
+          case none
+            save found.found, true
+
+      walk call-args
+        take arg
+        visit-unconstrained(state, arg, mentioned, found)
+
+    case binary
+      visit-unconstrained(state, left, mentioned, found)
+      visit-unconstrained(state, right, mentioned, found)
+    case unary
+      visit-unconstrained(state, operand, mentioned, found)
+    miss flex nothing, 0
+
+# ---- expansion ----
+# an arithmetic expression as its polynomial, or none outside
+# the fragment. Every coefficient stays a safe integer: past
+# 2^53 a number rounds, and a rounded coefficient is a different
+# polynomial
+task expand-polynomial
+  take state, like hold-state
+  take expr, like expression
+  like maybe
+    like hash
+      like text
+      like float
+
+  case has-float-expression(expr)
+    back make none
+
+  sift application-key(state, expr)
+    case some
+      take applied
+      flex out, poly-table()
+      save out.{applied}, 1.0
+
+      back make some, out
+    case none
+      flex nothing, 0
+
+  sift expr
+    case integer
+      take value, name literal
+      take digits
+
+      case
+        and
+          not(has-exact-digits(digits))
+          literal-exact(literal)
+
+        flex out, poly-table()
+        flex constant-key, ''
+        save out.{constant-key}, literal-float(literal)
+
+        back make some, out
+
+      back make none
+
+    case variable
+      take name
+      flex out, poly-table()
+      save out.{name}, 1.0
+
+      back make some, out
+
+    case binary
+      take op
+      take left, name left-expr
+      take right, name right-expr
+      flex left-read, expand-polynomial(state, left-expr)
+      flex right-read, expand-polynomial(state, right-expr)
+
+      sift left-read
+        case some
+          take left
+
+          sift right-read
+            case some
+              take right
+
+              sift op
+                case plus
+                  back sum-of(left, right, 1.0)
+                case minus
+                  back sum-of(left, right, -1.0)
+                case times
+                  back product-of(left, right)
+                miss back make none
+
+            case none
+              back make none
+
+        case none
+          back make none
+
+    miss back make none
+
+task sum-of
+  take left
+    like hash
+      like text
+      like float
+  take right
+    like hash
+      like text
+      like float
+  take sign, like float
+  like maybe
+    like hash
+      like text
+      like float
+  mark private
+
+  case
+    or
+      not(all-safe-polynomial(left))
+      not(all-safe-polynomial(right))
+
+    back make none
+
+  flex out, copy-poly(left)
+
+  walk right.keys()
+    take key
+    flex scaled, multiply(sign, right.get(key))
+    flex next, add(coefficient-at(out, key), scaled)
+
+    case
+      or
+        not(safe-integer(scaled))
+        not(safe-integer(next))
+
+      back make none
+
+    save out.{key}, next
+
+  back make some, out
+
+task product-of
+  take left
+    like hash
+      like text
+      like float
+  take right
+    like hash
+      like text
+      like float
+  like maybe
+    like hash
+      like text
+      like float
+  mark private
+
+  case
+    or
+      not(all-safe-polynomial(left))
+      not(all-safe-polynomial(right))
+
+    back make none
+
+  flex out, poly-table()
+
+  walk left.keys()
+    take k1
+    flex v1, left.get(k1)
+
+    walk right.keys()
+      take k2
+      flex v2, right.get(k2)
+      flex key, multiply-monomial(k1, k2)
+      flex term, multiply(v1, v2)
+      flex next, add(coefficient-at(out, key), term)
+
+      case
+        or
+          not(safe-integer(term))
+          not(safe-integer(next))
+
+        back make none
+
+      save out.{key}, next
+
+  back make some, out
+
+# the largest number of variables, with multiplicity, in any
+# monomial with a coefficient other than zero
+task polynomial-degree
+  take poly
+    like hash
+      like text
+      like float
+  like number
+
+  flex degree, 0
+
+  walk poly.keys()
+    take key
+
+    case is-unequal(poly.get(key), 0.0)
+      flex size, monomial-vars(key).length
+
+      case is-above(size, degree)
+        save degree, size
+
+  back degree
+
+# upper - lower, failing closed whenever any coefficient exceeds
+# the exact safe-integer range
+task difference-of
+  take high
+    like hash
+      like text
+      like float
+  take low
+    like hash
+      like text
+      like float
+  like maybe
+    like hash
+      like text
+      like float
+  mark private
+
+  back sum-of(high, low, -1.0)
+
+# ---- structural positivity ----
+task is-zero-literal
+  take e, like expression
+  like boolean
+  mark private
+
+  sift e
+    case integer
+      take value, name literal
+      take digits
+      back
+        and
+          not(has-exact-digits(digits))
+          and literal-exact(literal), is-equal(literal-float(literal), 0.0)
+
+    miss back false
+
+# syntactic equality on the arithmetic fragment, so `a * a` is
+# recognized as a square
+task same-expression
+  take a, like expression
+  take b, like expression
+  like boolean
+  mark private
+
+  sift a
+    case integer
+      take value, name a-value
+      take digits, name a-digits
+
+      sift b
+        case integer
+          take value, name b-value
+          take digits, name b-digits
+          flex a-has, has-exact-digits(a-digits)
+          flex b-has, has-exact-digits(b-digits)
+
+          case is-unequal(a-has, b-has)
+            back false
+          case a-has
+            back is-equal(a-digits, b-digits)
+
+          back literal-same(a-value, b-value)
+
+        miss back false
+
+    case variable
+      take name, name a-name
+
+      sift b
+        case variable
+          take name, name b-name
+          back is-equal(a-name, b-name)
+        miss back false
+
+    case binary
+      take op, name a-op
+      take left, name a-left
+      take right, name a-right
+
+      sift b
+        case binary
+          take op, name b-op
+          take left, name b-left
+          take right, name b-right
+          back
+            and
+              is-equal(a-op, b-op)
+              and same-expression(a-left, b-left), same-expression(a-right, b-right)
+
+        miss back false
+
+    miss back false
+
+# is `expr` structurally >= 0: a non-negative literal, a square,
+# or a sum or product of non-negative parts
+task non-negative-expression
+  take expr, like expression
+  like boolean
+  mark private
+
+  case has-float-expression(expr)
+    back false
+
+  sift expr
+    case integer
+      take value, name literal
+      take digits
+      back
+        and
+          not(has-exact-digits(digits))
+          and literal-exact(literal), is-minimum(literal-float(literal), 0.0)
+
+    case binary
+      take op
+      take left
+      take right
+
+      sift op
+        case times
+          case same-expression(left, right)
+            back true
+
+          back
+            and
+              non-negative-expression(left)
+              non-negative-expression(right)
+
+        case plus
+          back
+            and
+              non-negative-expression(left)
+              non-negative-expression(right)
+        miss back false
+
+    miss back false
+
+# is `expr` structurally > 0
+task positive-expression
+  take expr, like expression
+  like boolean
+  mark private
+
+  case has-float-expression(expr)
+    back false
+
+  sift expr
+    case integer
+      take value, name literal
+      take digits
+      back
+        and
+          not(has-exact-digits(digits))
+          and literal-exact(literal), is-above(literal-float(literal), 0.0)
+
+    case binary
+      take op
+      take left
+      take right
+
+      sift op
+        case plus
+          back
+            or
+              and positive-expression(left), non-negative-expression(right)
+              and non-negative-expression(left), positive-expression(right)
+        case times
+          back
+            and
+              positive-expression(left)
+              positive-expression(right)
+        miss back false
+
+    miss back false
+
+task positivity-proves
+  take expr, like expression
+  like boolean
+
+  case has-float-expression(expr)
+    back false
+
+  sift expr
+    case binary
+      take op
+      take left
+      take right
+
+      sift op
+        case at-least
+          back
+            and
+              is-zero-literal(right)
+              non-negative-expression(left)
+        case at-most
+          back
+            and
+              is-zero-literal(left)
+              non-negative-expression(right)
+        case above
+          back
+            and
+              is-zero-literal(right)
+              positive-expression(left)
+        case below
+          back
+            and
+              is-zero-literal(left)
+              positive-expression(right)
+        miss back false
+
+    miss back false
+
+# ---- the sides of a goal ----
+form goal-sides
+  link upper, like expression
+  link lower, like expression
+  link strict, like boolean
+
+# the side asserted the larger, the other, and whether strictly:
+# of `>=`, `>`, `<=` and `<` as `only` allows
+task sides-of
+  take expr, like expression
+  take strict-ok, like boolean
+  take loose-ok, like boolean
+  like maybe, like goal-sides
+  mark private
+
+  sift expr
+    case binary
+      take op
+      take left
+      take right
+      flex upper, left
+      flex lower, right
+      flex strict, false
+      flex known, false
+
+      sift op
+        case at-least
+          save known, loose-ok
+        case above
+          save known, strict-ok
+          save strict, true
+        case at-most
+          save known, loose-ok
+          save upper, right
+          save lower, left
+        case below
+          save known, strict-ok
+          save strict, true
+          save upper, right
+          save lower, left
+        miss flex nothing, 0
+
+      case known
+        flex made
+          make goal-sides
+            bind upper, upper
+            bind lower, lower
+            bind strict, strict
+
+        back make some, made
+
+      back make none
+
+    miss back make none
+
+# upper - lower of a goal, when both sides are safe-integer
+# polynomials
+task goal-difference
+  take state, like hold-state
+  take sides, like goal-sides
+  like maybe
+    like hash
+      like text
+      like float
+  mark private
+
+  case
+    or
+      has-float-expression(sides.upper)
+      has-float-expression(sides.lower)
+
+    back make none
+
+  sift expand-polynomial(state, sides.upper)
+    case some
+      take high
+
+      sift expand-polynomial(state, sides.lower)
+        case some
+          take low
+          back difference-of(high, low)
+        case none
+          back make none
+
+    case none
+      back make none
+
+# ---- quadratic forms ----
+# is every monomial manifestly non-negative: each variable to an
+# even power, with a non-negative coefficient
+task even-monomial-non-negative
+  take poly
+    like hash
+      like text
+      like float
+  take strict, like boolean
+  like boolean
+  mark private
+
+  flex constant, 0.0
+
+  walk poly.keys()
+    take key
+    flex coefficient, poly.get(key)
+    case is-equal(coefficient, 0.0)
+      turn next
+    case is-below(coefficient, 0.0)
+      back false
+
+    flex counts, count-table()
+
+    walk monomial-vars(key)
+      take v
+
+      fork
+        case counts.has(v)
+          save counts.{v}, add(counts.get(v), 1)
+        miss
+          save counts.{v}, 1
+
+    walk counts.values()
+      take c
+
+      case is-unequal(modulo(c, 2), 0)
+        back false
+
+    case is-absent(key)
+      save constant, coefficient
+
+  case strict
+    back is-above(constant, 0.0)
+
+  back true
+
+# the variables of a polynomial's keys, coefficient zero or not,
+# sorted
+task sorted-variables
+  take poly
+    like hash
+      like text
+      like float
+  like list, like text
+  mark private
+
+  flex out, make list
+
+  walk poly.keys()
+    take key
+
+    walk monomial-vars(key)
+      take v
+      add-text(out, v)
+
+  back sort(out, utf16-order)
+
+task index-of-text
+  take names, like list, like text
+  take name, like text
+  like number
+  mark private
+
+  flex at, 0
+
+  walk names
+    take one
+
+    case is-equal(one, name)
+      back at
+
+    save at, add(at, 1)
+
+  back -1
+
+# the augmented symmetric matrix of a quadratic, scaled by 2 to
+# stay integer
+task quadratic-matrix
+  take poly
+    like hash
+      like text
+      like float
+  like list, like list, like float
+  mark private
+
+  flex order, sorted-variables(poly)
+  flex last, order.length
+  flex matrix, zero-matrix(add(last, 1))
+
+  walk poly.keys()
+    take key
+    flex coefficient, poly.get(key)
+    flex vars, monomial-vars(key)
+
+    case is-equal(vars.length, 0)
+      bump(matrix, last, last, multiply(2.0, coefficient))
+      turn next
+
+    case is-equal(vars.length, 1)
+      flex i, index-of-text(order, get(vars, 0))
+
+      bump(matrix, i, last, coefficient)
+      bump(matrix, last, i, coefficient)
+
+      turn next
+
+    flex i, index-of-text(order, get(vars, 0))
+    flex j, index-of-text(order, get(vars, 1))
+
+    fork
+      case is-equal(i, j)
+        bump(matrix, i, i, multiply(2.0, coefficient))
+      miss
+        bump(matrix, i, j, coefficient)
+        bump(matrix, j, i, coefficient)
+
+  back matrix
+
+# the SIGN of an integer matrix's determinant, exactly, by
+# Bareiss fraction-free elimination over big integers: 1, 0 or
+# -1, and 2 when an entry is not a safe integer (refused rather
+# than rounded)
+task determinant-sign
+  take matrix, like list, like list, like float
+  like number
+  mark private
+
+  flex n, matrix.length
+
+  case is-equal(n, 0)
+    back 1
+
+  walk matrix
+    take one-row
+
+    walk one-row
+      take v
+
+      case not(safe-integer(v))
+        back 2
+
+  flex m, make list
+
+  walk matrix
+    take one-row
+    flex big-row, make list
+    walk one-row
+      take v
+      big-row.push(big-of(v))
+
+    m.push(big-row)
+
+  flex zero, big-from-number(0)
+  flex sign, 1
+  flex previous, big-from-number(1)
+  flex k, 0
+
+  walk case, is-below(k, subtract(n, 1))
+    case is-equal(big-compare(get(get(m, k), k), zero), 0)
+      flex swap, -1
+      flex r, add(k, 1)
+
+      walk case, is-below(r, n)
+        case is-unequal(big-compare(get(get(m, r), k), zero), 0)
+          save swap, r
+
+          halt
+
+        save r, add(r, 1)
+
+      case is-below(swap, 0)
+        back 0
+
+      flex held, get(m, k)
+      save m.{k}, get(m, swap)
+      save m.{swap}, held
+      save sign, subtract(0, sign)
+
+    flex i, add(k, 1)
+
+    walk case, is-below(i, n)
+      flex row-i, get(m, i)
+      flex row-k, get(m, k)
+      flex j, add(k, 1)
+
+      walk case, is-below(j, n)
+        flex cross
+          big-subtract big-multiply(get(row-i, j), get(row-k, k))
+            big-multiply(get(row-i, k), get(row-k, j))
+        save row-i.{j}, big-divide(cross, previous)
+        save j, add(j, 1)
+
+      save i, add(i, 1)
+
+    save previous, get(get(m, k), k)
+    save k, add(k, 1)
+
+  flex last-entry, get(get(m, subtract(n, 1)), subtract(n, 1))
+  back multiply(sign, big-compare(last-entry, zero))
+
+task submatrix
+  take matrix, like list, like list, like float
+  take indices, like list, like number
+  like list, like list, like float
+  mark private
+
+  flex out, make list
+
+  walk indices
+    take i
+    flex one-row, make list
+    walk indices
+      take j
+      one-row.push(get(get(matrix, i), j))
+
+    out.push(one-row)
+
+  back out
+
+# every nonempty subset of 0 .. n-1, each in ascending order
+task subsets
+  take n, like number
+  like list, like list, like number
+  mark private
+
+  flex out, make list
+  flex none-chosen, make list
+
+  out.push(none-chosen)
+
+  flex at, 0
+
+  walk case, is-below(at, n)
+    flex grown, make list
+
+    walk out
+      take chosen
+      grown.push(chosen)
+
+      flex more, make list
+      walk chosen
+        take one
+        more.push(one)
+
+      more.push(at)
+      grown.push(more)
+
+    save out, grown
+    save at, add(at, 1)
+
+  flex nonempty, make list
+
+  walk out
+    take chosen
+
+    case is-above(chosen.length, 0)
+      nonempty.push(chosen)
+
+  back nonempty
+
+# positive SEMIDEFINITE: every principal minor is >= 0
+task is-positive-semidefinite
+  take matrix, like list, like list, like float
+  like boolean
+  mark private
+
+  walk subsets(matrix.length)
+    take indices
+    flex minor, determinant-sign(submatrix(matrix, indices))
+    case or(is-equal(minor, 2), is-below(minor, 0))
+      back false
+
+  back true
+
+# positive DEFINITE (Sylvester): every LEADING principal minor
+# is > 0
+task is-positive-definite
+  take matrix, like list, like list, like float
+  like boolean
+  mark private
+
+  flex k, 1
+
+  walk case, is-maximum(k, matrix.length)
+    flex indices, make list
+    flex at, 0
+
+    walk case, is-below(at, k)
+      indices.push(at)
+
+      save at, add(at, 1)
+
+    flex minor, determinant-sign(submatrix(matrix, indices))
+
+    case or(is-equal(minor, 2), is-maximum(minor, 0))
+      back false
+
+    save k, add(k, 1)
+
+  back true
+
+form gram-search
+  link basis, like list, like text
+  link matrix, like list, like list, like float
+
+# what a polynomial prover found, replayed by the Gram checker:
+# a certificate that does not replay is counted and the goal
+# left unproven
+task certified
+  take search, like gram-search
+  take poly
+    like hash
+      like text
+      like float
+  take strict, like boolean
+  take on-uncertified, like task
+  like boolean
+  mark private
+
+  case not(all-safe-polynomial(poly))
+    back false
+
+  # every coefficient and doubled target entry must stay within
+  # exact safe integers
+  flex sums, float-table()
+
+  walk poly.keys()
+    take key
+    flex coefficient, poly.get(key)
+    case is-unequal(coefficient, 0.0)
+      flex at, gram-key(monomial-vars(key))
+      flex had, 0.0
+
+      case sums.has(at)
+        save had, sums.get(at)
+
+      flex doubled, multiply(2.0, coefficient)
+      flex next, add(had, doubled)
+
+      case
+        or
+          not(safe-integer(doubled))
+          not(safe-integer(next))
+
+        back false
+
+      save sums.{at}, next
+
+  flex target, number-table()
+
+  walk sums.keys()
+    take at
+    save target.{at}, as-number(sums.get(at))
+
+  flex basis, make list
+  walk search.basis
+    take key
+    basis.push(monomial-vars(key))
+
+  flex matrix, make list
+
+  walk search.matrix
+    take one-row
+    flex whole-row, make list
+
+    walk one-row
+      take v
+
+      case not(safe-integer(v))
+        back false
+
+      whole-row.push(as-number(v))
+
+    matrix.push(whole-row)
+
+  flex certificate
+    make gram
+      bind basis, basis
+      bind matrix, matrix
+      bind target, target
+      bind strict, strict
+  flex ok, check-gram(certificate)
+
+  case not(ok)
+    on-uncertified()
+
+  back ok
+
+task number-table
+  like hash
+    like text
+    like number
+  mark private
+
+  back make hash
+
+# the diagonal Gram matrix of a sum of even monomials: each
+# monomial the square of its half, with weight 2c
+task diagonal-gram
+  take poly
+    like hash
+      like text
+      like float
+  like gram-search
+  mark private
+
+  flex keys, make list
+
+  walk poly.keys()
+    take key
+
+    case is-unequal(poly.get(key), 0.0)
+      keys.push(key)
+
+  flex basis, make list
+
+  walk keys
+    take key
+
+    sift half-monomial(key)
+      case some
+        take half
+        basis.push(half)
+      case none
+        basis.push(key)
+
+  flex matrix, make list
+  flex i, 0
+
+  walk keys
+    take row-key
+    flex one-row, make list
+    flex j, 0
+
+    walk keys
+      take column-key
+
+      fork
+        case is-equal(i, j)
+          one-row.push(multiply(2.0, poly.get(column-key)))
+        miss
+          one-row.push(0.0)
+
+      save j, add(j, 1)
+
+    matrix.push(one-row)
+
+    save i, add(i, 1)
+
+  back
+    make gram-search
+      bind basis, basis
+      bind matrix, matrix
+
+task quadratic-proves
+  take state, like hold-state
+  take expr, like expression
+  take on-uncertified, like task
+  like boolean
+  mark private
+
+  sift sides-of(expr, true, true)
+    case some
+      take sides
+
+      sift goal-difference(state, sides)
+        case some
+          take difference
+
+          case even-monomial-non-negative(difference, sides.strict)
+            back
+              certified diagonal-gram(difference)
+                difference
+                sides.strict
+                on-uncertified
+          case is-above(polynomial-degree(difference), 2)
+            back false
+
+          flex matrix, quadratic-matrix(difference)
+          flex found, false
+
+          fork
+            case sides.strict
+              save found, is-positive-definite(matrix)
+            miss
+              save found, is-positive-semidefinite(matrix)
+
+          case not(found)
+            back false
+
+          flex basis, make list
+          walk sorted-variables(difference)
+            take v
+            basis.push(v)
+
+          basis.push('')
+
+          flex search
+            make gram-search
+              bind basis, basis
+              bind matrix, matrix
+
+          back certified(search, difference, sides.strict, on-uncertified)
+
+        case none
+          back false
+
+    case none
+      back false
+
+# ---- perfect squares ----
+task big-degree-table
+  like hash
+    like text
+    like big-integer
+  mark private
+
+  back make hash
+
+task big-coefficient-of-degree
+  take by-degree
+    like hash
+      like text
+      like big-integer
+  take degree, like number
+  like big-integer
+  mark private
+
+  flex key, '{degree}'
+
+  case by-degree.has(key)
+    back by-degree.get(key)
+
+  back big-from-number(0)
+
+# is a univariate polynomial a perfect square q^2, recovered
+# from its top coefficients and verified in exact big-integer
+# arithmetic with zero float64 rounding
+task univariate-perfect-square
+  take poly
+    like hash
+      like text
+      like float
+  like boolean
+  mark private
+
+  case not(all-safe-polynomial(poly))
+    back false
+  case is-unequal(sorted-variables(poly).length, 1)
+    back false
+
+  flex zero, big-from-number(0)
+  flex two, big-from-number(2)
+  flex by-degree, big-degree-table()
+  flex degree, 0
+
+  walk poly.keys()
+    take key
+    flex d, monomial-vars(key).length
+    flex coefficient, poly.get(key)
+    flex degree-key, '{d}'
+    flex next, big-add(big-coefficient-of-degree(by-degree, d), big-of(coefficient))
+    save by-degree.{degree-key}, next
+
+    case
+      and
+        is-unequal(big-compare(next, zero), 0)
+        is-above(d, degree)
+
+      save degree, d
+
+  case
+    or
+      is-below(degree, 2)
+      is-unequal(modulo(degree, 2), 0)
+
+    back false
+
+  flex d, divide(degree, 2)
+  flex top, big-coefficient-of-degree(by-degree, degree)
+
+  sift big-exact-square-root(top)
+    case none
+      back false
+
+    case some
+      take root
+      flex two-root, big-multiply(two, root)
+      flex q, make list
+      flex fill, 0
+
+      walk case, is-maximum(fill, d)
+        q.push(zero)
+
+        save fill, add(fill, 1)
+
+      save q.{d}, root
+      flex i, subtract(d, 1)
+
+      walk case, is-minimum(i, 0)
+        flex known, zero
+        flex j, add(i, 1)
+
+        walk case, is-maximum(j, subtract(d, 1))
+          save known
+            big-add(known, big-multiply(get(q, j), get(q, subtract(add(d, i), j))))
+          save j, add(j, 1)
+
+        flex numerator
+          big-subtract(big-coefficient-of-degree(by-degree, add(d, i)), known)
+
+        case is-unequal(big-compare(big-remainder(numerator, two-root), zero), 0)
+          back false
+
+        save q.{i}, big-divide(numerator, two-root)
+        save i, subtract(i, 1)
+
+      flex power, 0
+
+      walk case, is-maximum(power, degree)
+        flex sum, zero
+        flex j, 0
+
+        walk case, is-maximum(j, d)
+          flex k, subtract(power, j)
+
+          case and(is-minimum(k, 0), is-maximum(k, d))
+            save sum, big-add(sum, big-multiply(get(q, j), get(q, k)))
+
+          save j, add(j, 1)
+
+        case is-unequal(big-compare(sum, big-coefficient-of-degree(by-degree, power)), 0)
+          back false
+
+        save power, add(power, 1)
+
+      back true
+
+task float-table
+  like hash
+    like text
+    like float
+  mark private
+
+  back make hash
+
+task coefficient-of-degree
+  take by-degree
+    like hash
+      like text
+      like float
+  take degree, like number
+  like float
+  mark private
+
+  flex key, '{degree}'
+
+  case by-degree.has(key)
+    back by-degree.get(key)
+
+  back 0.0
+
+task perfect-square-proves
+  take state, like hold-state
+  take expr, like expression
+  like boolean
+  mark private
+
+  sift sides-of(expr, false, true)
+    case some
+      take sides
+
+      sift goal-difference(state, sides)
+        case some
+          take difference
+          back univariate-perfect-square(difference)
+        case none
+          back false
+
+    case none
+      back false
+
+# ---- sums of squares ----
+task cartesian
+  take lists, like list, like list, like number
+  like list, like list, like number
+  mark private
+
+  flex out, make list
+  flex none-chosen, make list
+
+  out.push(none-chosen)
+
+  walk lists
+    take options
+    flex next, make list
+
+    walk out
+      take prefix
+
+      walk options
+        take item
+        flex grown, make list
+        walk prefix
+          take one
+          grown.push(one)
+
+        grown.push(item)
+        next.push(grown)
+
+    save out, next
+
+  back out
+
+form pair-at
+  link i, like number
+  link j, like number
+
+task multivariate-sos
+  take poly
+    like hash
+      like text
+      like float
+  take on-uncertified, like task
+  like boolean
+  mark private
+
+  case not(all-safe-polynomial(poly))
+    back false
+
+  flex p, poly-table()
+
+  walk poly.keys()
+    take key
+
+    case is-unequal(poly.get(key), 0.0)
+      save p.{key}, poly.get(key)
+
+  case is-equal(p.keys().length, 0)
+    back true
+
+  # the Newton basis: the half of each even-exponent monomial of
+  # p
+  flex basis, make list
+
+  walk p.keys()
+    take key
+
+    sift half-monomial(key)
+      case some
+        take half
+        add-text(basis, half)
+      case none
+        flex nothing, 0
+
+  flex n, basis.length
+
+  case or(is-equal(n, 0), is-above(n, 8))
+    back false
+
+  # the basis pairs (i <= j) that produce each monomial
+  flex pairs-for, pair-table()
+  flex i, 0
+
+  walk case, is-below(i, n)
+    flex j, i
+
+    walk case, is-below(j, n)
+      flex product, multiply-monomial(get(basis, i), get(basis, j))
+
+      case not(pairs-for.has(product))
+        flex none-pairs, make list
+        save pairs-for.{product}, none-pairs
+
+      flex held, pairs-for.get(product)
+      flex one-pair
+        make pair-at
+          bind i, i
+          bind j, j
+
+      held.push(one-pair)
+
+      save j, add(j, 1)
+
+    save i, add(i, 1)
+
+  walk p.keys()
+    take key
+
+    case not(pairs-for.has(key))
+      back false
+
+  flex ambiguous, make list
+
+  walk p.keys()
+    take key
+
+    case is-above(pairs-for.get(key).length, 1)
+      ambiguous.push(key)
+
+  case is-above(ambiguous.length, 3)
+    back false
+
+  flex choices, make list
+
+  walk ambiguous
+    take key
+    flex options, make list
+    flex at, 0
+
+    walk pairs-for.get(key)
+      take one
+      options.push(at)
+
+      save at, add(at, 1)
+
+    choices.push(options)
+
+  walk cartesian(choices)
+    take combo
+    flex matrix, zero-matrix(n)
+    flex safe, true
+
+    walk p.keys()
+      take key
+      flex coefficient, p.get(key)
+      flex pairs, pairs-for.get(key)
+      flex chosen, get(pairs, 0)
+
+      case is-above(pairs.length, 1)
+        save chosen, get(pairs, get(combo, index-of-text(ambiguous, key)))
+
+      fork
+        case is-equal(chosen.i, chosen.j)
+          flex doubled, multiply(2.0, coefficient)
+          flex next-entry, add(get(get(matrix, chosen.i), chosen.i), doubled)
+
+          case
+            or
+              not(safe-integer(doubled))
+              not(safe-integer(next-entry))
+
+            save safe, false
+
+            halt
+
+          bump(matrix, chosen.i, chosen.i, doubled)
+        miss
+          flex next-ij, add(get(get(matrix, chosen.i), chosen.j), coefficient)
+          flex next-ji, add(get(get(matrix, chosen.j), chosen.i), coefficient)
+
+          case
+            or
+              not(safe-integer(next-ij))
+              not(safe-integer(next-ji))
+
+            save safe, false
+
+            halt
+
+          bump(matrix, chosen.i, chosen.j, coefficient)
+          bump(matrix, chosen.j, chosen.i, coefficient)
+
+    case not(safe)
+      turn next
+
+    # VERIFY z^T M z == 2p exactly: the soundness guarantee
+    flex produced, poly-table()
+    flex a, 0
+
+    walk case, and(safe, is-below(a, n))
+      flex b, a
+
+      walk case, and(safe, is-below(b, n))
+        flex product, multiply-monomial(get(basis, a), get(basis, b))
+        flex contribution, multiply(2.0, get(get(matrix, a), b))
+
+        case is-equal(a, b)
+          save contribution, get(get(matrix, a), a)
+
+        flex next-produced, add(coefficient-at(produced, product), contribution)
+
+        case
+          or
+            not(safe-integer(contribution))
+            not(safe-integer(next-produced))
+
+          save safe, false
+
+          halt
+
+        save produced.{product}, next-produced
+        save b, add(b, 1)
+
+      save a, add(a, 1)
+
+    case not(safe)
+      turn next
+
+    flex identity, true
+    flex all-keys, make list
+
+    walk produced.keys()
+      take key
+      add-text(all-keys, key)
+
+    walk p.keys()
+      take key
+      add-text(all-keys, key)
+
+    walk all-keys
+      take key
+      flex target-doubled, multiply(2.0, coefficient-at(p, key))
+      case
+        or
+          not(safe-integer(target-doubled))
+          is-unequal(coefficient-at(produced, key), target-doubled)
+
+        save identity, false
+
+        halt
+
+    case and(identity, is-positive-semidefinite(matrix))
+      flex search
+        make gram-search
+          bind basis, basis
+          bind matrix, matrix
+
+      back certified(search, p, false, on-uncertified)
+
+  back false
+
+task pair-table
+  like hash
+    like text
+    like list, like pair-at
+  mark private
+
+  back make hash
+
+task sos-proves
+  take state, like hold-state
+  take expr, like expression
+  take on-uncertified, like task
+  like boolean
+  mark private
+
+  sift sides-of(expr, false, true)
+    case some
+      take sides
+
+      sift goal-difference(state, sides)
+        case some
+          take difference
+          back multivariate-sos(difference, on-uncertified)
+        case none
+          back false
+
+    case none
+      back false
+
+# ---- univariate, by Sturm ----
+# the single-variable coefficient list (`coefficients[power]`),
+# or none when more than one variable appears
+task univariate-coefficients
+  take poly
+    like hash
+      like text
+      like float
+  like maybe, like list, like float
+  mark private
+
+  case not(all-safe-polynomial(poly))
+    back make none
+
+  flex only, ''
+  flex has-only, false
+  flex powers, float-table()
+  flex degree, 0
+
+  walk poly.keys()
+    take key
+    flex coefficient, poly.get(key)
+    case is-equal(coefficient, 0.0)
+      turn next
+
+    flex vars, monomial-vars(key)
+
+    walk vars
+      take v
+
+      fork
+        case not(has-only)
+          save only, v
+          save has-only, true
+        miss
+          case is-unequal(only, v)
+            back make none
+
+    flex power, vars.length
+    flex power-key, '{power}'
+    flex next-coefficient, add(coefficient-of-degree(powers, power), coefficient)
+
+    case not(safe-integer(next-coefficient))
+      back make none
+
+    save powers.{power-key}, next-coefficient
+
+    case is-above(power, degree)
+      save degree, power
+
+  flex coefficients, make list
+  flex at, 0
+
+  walk case, is-maximum(at, degree)
+    coefficients.push(coefficient-of-degree(powers, at))
+
+    save at, add(at, 1)
+
+  back make some, coefficients
+
+task sturm-proves
+  take state, like hold-state
+  take expr, like expression
+  like boolean
+  mark private
+
+  case has-float-expression(expr)
+    back false
+
+  sift sides-of(expr, true, true)
+    case some
+      take sides
+
+      sift goal-difference(state, sides)
+        case some
+          take difference
+
+          sift univariate-coefficients(difference)
+            case some
+              take coefficients
+
+              case sides.strict
+                back positive-everywhere(coefficients)
+
+              back non-negative-everywhere(coefficients)
+            case none
+              back false
+
+        case none
+          back false
+
+    case none
+      back false
+
+# ---- bivariate and n-variable, by cylindrical algebraic decomposition ----
+# the variables of the monomials with a coefficient, in the
+# order first met
+task live-variables
+  take poly
+    like hash
+      like text
+      like float
+  like list, like text
+  mark private
+
+  flex out, make list
+
+  walk poly.keys()
+    take key
+
+    case is-unequal(poly.get(key), 0.0)
+      walk monomial-vars(key)
+        take v
+        add-text(out, v)
+
+  back out
+
+# `table[i][j]`, the big-integer coefficient of `x^i y^j`, or
+# none unless exactly two variables appear and every coefficient
+# is an exact safe integer
+task bivariate-coefficients
+  take poly
+    like hash
+      like text
+      like float
+  like maybe, like list, like list, like big-integer
+  mark private
+
+  case not(all-safe-polynomial(poly))
+    back make none
+
+  flex vars, live-variables(poly)
+
+  case is-unequal(vars.length, 2)
+    back make none
+
+  flex sorted-vars, sort(vars, utf16-order)
+  flex v0, get(sorted-vars, 0)
+  flex table, make list
+
+  walk poly.keys()
+    take key
+    flex coefficient, poly.get(key)
+    case is-equal(coefficient, 0.0)
+      turn next
+
+    flex i, 0
+    flex j, 0
+
+    walk monomial-vars(key)
+      take v
+
+      fork
+        case is-equal(v, v0)
+          save i, add(i, 1)
+        miss
+          save j, add(j, 1)
+
+    walk case, is-maximum(table.length, i)
+      flex fresh-row, make list
+
+      table.push(fresh-row)
+
+    flex one-row, get(table, i)
+
+    walk case, is-maximum(one-row.length, j)
+      one-row.push(big-from-number(0))
+
+    save one-row.{j}, big-add(get(one-row, j), big-of(coefficient))
+
+  back make some, table
+
+task bivariate-proves
+  take state, like hold-state
+  take expr, like expression
+  like boolean
+  mark private
+
+  case has-float-expression(expr)
+    back false
+
+  sift sides-of(expr, false, true)
+    case some
+      take sides
+
+      sift goal-difference(state, sides)
+        case some
+          take difference
+
+          sift bivariate-coefficients(difference)
+            case some
+              take table
+              back bivariate-non-negative(table)
+            case none
+              back false
+
+        case none
+          back false
+
+    case none
+      back false
+
+task nvar-proves
+  take state, like hold-state
+  take expr, like expression
+  take work, like sample-work
+  like boolean
+  mark private
+
+  case has-float-expression(expr)
+    back false
+
+  sift sides-of(expr, false, true)
+    case some
+      take sides
+
+      sift goal-difference(state, sides)
+        case some
+          take difference
+
+          case not(all-safe-polynomial(difference))
+            back false
+
+          flex vars, live-variables(difference)
+          flex total-degree, 0
+
+          walk difference.keys()
+            take key
+
+            case is-unequal(difference.get(key), 0.0)
+              flex size, monomial-vars(key).length
+
+              case is-above(size, total-degree)
+                save total-degree, size
+
+          # bound the work: 3 to 4 variables, total degree up to
+          # 6
+          case
+            or
+              or(is-below(vars.length, 3), is-above(vars.length, 4))
+              is-above(total-degree, 6)
+
+            back false
+
+          flex sorted-vars, sort(vars, utf16-order)
+          flex terms, make list
+
+          walk difference.keys()
+            take key
+            flex coefficient, difference.get(key)
+            case is-equal(coefficient, 0.0)
+              turn next
+
+            flex exponents, make list
+            walk sorted-vars
+              take v
+              exponents.push(0)
+
+            walk monomial-vars(key)
+              take v
+              flex at, index-of-text(sorted-vars, v)
+              save exponents.{at}, add(get(exponents, at), 1)
+
+            flex term
+              make n-term
+                bind exponents, exponents
+                bind coefficient, big-of(coefficient)
+
+            terms.push(term)
+
+          back non-negative-nvar-within(n-poly(terms), sorted-vars.length, work)
+
+        case none
+          back false
+
+    case none
+      back false
+
+# ---- the combined decision ----
+task nonlinear-proves
+  take state, like hold-state
+  take expr, like expression
+  take on-uncertified, like task
+  # what the n-variable lift may spend of the goal's proof
+  # budget (item 0057)
+  take work, like sample-work
+  like boolean
+
+  case has-float-expression(expr)
+    back false
+  case positivity-proves(expr)
+    back true
+  case quadratic-proves(state, expr, on-uncertified)
+    back true
+  case perfect-square-proves(state, expr)
+    back true
+  case sos-proves(state, expr, on-uncertified)
+    back true
+  case sturm-proves(state, expr)
+    back true
+  case bivariate-proves(state, expr)
+    back true
+
+  back nvar-proves(state, expr, work)

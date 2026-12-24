@@ -16,7 +16,7 @@ Term rejects hidden global capabilities inside sandboxed builds. Native bindings
 
 ## Silent wrapping integer arithmetic
 
-`number` arithmetic checks overflow by default and never wraps silently modulo 2^64. Term will not clutter ordinary code with wrapping operator variants (`+%`, `-%`). Code that needs proven-safe hot loops discharges bounds and range obligations through `term prove` so emitters can elide runtime checks cleanly. Explicit wrapping or saturating conversions live in `@term/base/integer/signed` and `@term/base/integer/unsigned`.
+`number` arithmetic checks overflow by default and never wraps silently modulo 2^64. Term will not clutter ordinary code with wrapping operator variants (`+%`, `-%`). Code that needs proven-safe hot loops discharges bounds and range obligations through `term prove` so emitters can elide runtime checks cleanly. Explicit wrapping or saturating conversions live in `@fate/base/integer/signed` and `@fate/base/integer/unsigned`.
 
 ## Custom interpreter-only bytecode VM
 

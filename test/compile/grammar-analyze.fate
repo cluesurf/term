@@ -1,0 +1,376 @@
+# automatic optimal mill parser analyzer across all five tiers,
+# bitsets, tries, selective SCC packrat memoization, and
+# soundness diagnostics
+
+# Stage 1 test suite for
+# `deck/compiler/code/compile/grammar-analyze.term` and upgraded
+# `task/check/grammar-compile.term`. Written strictly in `<...>`
+# string syntax for Stage 1 compatibility.
+load @fate/base/list
+  find list
+  find get
+  find contains, name list-contains
+
+load @fate/base/text
+  find contains, name text-contains
+
+load @fate/base/text/unicode
+  find to-runes
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse
+
+load @fate/compiler/compile/feed/compile
+  find read-feed-mine-grammar
+
+load @fate/compiler/compile/mine-text
+  find make-mine-engine
+
+load @fate/compiler/compile/grammar-analyze
+  find code-interval
+  find grammar-plan
+  find analyze-engine
+  find merge-intervals
+  find build-ascii-bitset
+  find in-ascii-bitset
+  find build-literal-trie
+  find match-literal-trie
+  find format-plan-summary
+
+task engine-from-text
+  take text, like text
+  like grammar-plan
+
+  firm src
+    make token-source
+      bind file, '@test/inline/mine.term'
+      bind text, text
+  firm parsed, parse(src)
+  firm rules, read-feed-mine-grammar(parsed.tree)
+  firm engine, make-mine-engine(rules, make hash)
+  flex starts, make list
+
+  starts.push('start')
+  back analyze-engine(engine, starts)
+
+task has-diag-kind
+  take plan, like grammar-plan
+  take kind, like text
+  like boolean
+
+  walk plan.diagnostics
+    take diag
+
+    case is-equal(diag.kind, kind)
+      back true
+
+  back false
+
+# ---- 1. 128-bit ASCII bitsets & non-ASCII overflow ----
+test '128-bit ASCII bitset covers all four 32-bit lanes and non-ASCII overflow intervals'
+  flex lows, make list
+  flex highs, make list
+
+  # control tab (9), digits 0-9 (48..57), uppercase A-Z
+  # (65..90), lowercase a-z (97..122), Greek alpha-omega
+  # (945..969)
+  lows.push(9)
+  highs.push(9)
+  lows.push(48)
+  highs.push(57)
+  lows.push(65)
+  highs.push(90)
+  lows.push(97)
+  highs.push(122)
+  lows.push(945)
+  highs.push(969)
+
+  flex ivs, merge-intervals(lows, highs)
+  flex bs, build-ascii-bitset(ivs)
+
+  want bs.has-ascii
+  want is-equal(bs.overflow.length, 1)
+  want in-ascii-bitset(bs, 9)
+  want in-ascii-bitset(bs, 48)
+  want in-ascii-bitset(bs, 57)
+  want in-ascii-bitset(bs, 65)
+  want in-ascii-bitset(bs, 90)
+  want in-ascii-bitset(bs, 97)
+  want in-ascii-bitset(bs, 122)
+  want in-ascii-bitset(bs, 955)
+  want not(in-ascii-bitset(bs, 10))
+  want not(in-ascii-bitset(bs, 64))
+  want not(in-ascii-bitset(bs, 91))
+  want not(in-ascii-bitset(bs, 127))
+  want not(in-ascii-bitset(bs, 944))
+
+# ---- 2. Deterministic literal prefix trie ----
+test 'literal prefix trie matches longest literal in a single pass'
+  flex lits, make list
+
+  lits.push('==')
+  lits.push('!=')
+  lits.push('\<=')
+  lits.push('\>=')
+  lits.push('=')
+  lits.push('\<')
+  lits.push('\>')
+
+  flex trie, build-literal-trie('op', lits)
+
+  want is-equal(trie.count, 7)
+  want is-equal(match-literal-trie(trie, to-runes('\<=x'), 0), 2)
+  want is-equal(match-literal-trie(trie, to-runes('\<x'), 0), 1)
+  want is-equal(match-literal-trie(trie, to-runes('==y'), 0), 2)
+  want is-equal(match-literal-trie(trie, to-runes('+y'), 0), -1)
+
+# ---- 3. Tier 0: Regular lexical grammar + auto-elision + zero memoization ----
+test 'acyclic lexical grammar classifies as regular with zero packrat memoization and auto-elided leaf rules'
+  flex g
+    role fate
+      mine start
+        mine form, form word
+
+      mine word
+        mine form, form letter
+        mine list
+          mine any
+            mine form, form letter
+            mine form, form digit
+
+      mine letter
+        mine range
+          bind base, text 'a'
+          bind head, text 'z'
+
+      mine digit
+        mine range
+          bind base, text '0'
+          bind head, text '9'
+  flex plan, engine-from-text(g)
+
+  want is-equal(plan.overall-tier, 'regular')
+  want is-equal(plan.memo-set.length, 0)
+  want is-equal(plan.diagnostics.length, 0)
+  want list-contains(plan.elide-set, 'letter')
+  want list-contains(plan.elide-set, 'digit')
+  want not(list-contains(plan.elide-set, 'start'))
+
+# ---- 4. Tier 1: Recursive Disjoint-FIRST LL(1) grammar with zero memoization ----
+test 'recursive grammar with pairwise disjoint FIRST sets classifies as ll1 with zero packrat memoization'
+  flex g
+    role fate
+      mine start
+        mine form, form node
+
+      mine node
+        mine any
+          mine form, form paren
+          mine form, form ident
+
+      mine paren
+        mine char, text '('
+        mine form, form node
+        mine char, text ')'
+
+      mine ident
+        mine range
+          bind base, text 'a'
+          bind head, text 'z'
+  flex plan, engine-from-text(g)
+
+  want is-equal(plan.overall-tier, 'll1')
+  want is-equal(plan.memo-set.length, 0)
+  want is-equal(plan.rules.get('node').tier, 'll1')
+  want plan.rules.get('node').recursive
+  want plan.rules.get('node').disjoint-choices
+  want not(plan.rules.get('node').memo)
+
+# ---- 5. Tier 2: Common-prefix left-factored LL(k) grammar ----
+test 'overlapping literal and rule prefixes are detected as llk-factored'
+  flex g
+    role fate
+      mine start
+        mine any
+          mine text, text 'select distinct'
+          mine text, text 'select'
+          mine text, text 'insert'
+  flex plan, engine-from-text(g)
+
+  want is-equal(plan.rules.get('start').tier, 'llk-factored')
+  want plan.rules.get('start').has-prefix-overlap
+  want is-above(plan.factored-groups.length, 0)
+  want is-equal(plan.factored-groups.get(0).prefix, 'select')
+
+# ---- 6. Tier 3: Operator-precedence tower (Pratt / precedence climbing) ----
+test 'chained binary expression levels are detected as a Pratt precedence tower'
+  flex g
+    role fate
+      mine start
+        mine form, form add
+
+      mine add
+        mine form, form mul
+        mine list
+          mine form, form add-op
+          mine form, form mul
+
+      mine add-op
+        mine any
+          mine char, text '+'
+          mine char, text '-'
+
+      mine mul
+        mine form, form pow
+        mine list
+          mine form, form mul-op
+          mine form, form pow
+
+      mine mul-op
+        mine any
+          mine char, text '*'
+          mine char, text '/'
+
+      mine pow
+        mine form, form atom
+        mine maybe
+          mine form, form pow-op
+          mine form, form pow
+
+      mine pow-op
+        mine char, text '\\^'
+
+      mine atom
+        mine range
+          bind base, text '0'
+          bind head, text '9'
+  flex plan, engine-from-text(g)
+
+  want is-equal(plan.precedence-chains.length, 1)
+
+  flex chain, plan.precedence-chains.get(0)
+
+  want is-equal(chain.entry-rule, 'add')
+  want is-equal(chain.atom-rule, 'atom')
+  want is-equal(chain.levels.length, 3)
+  want is-equal(chain.levels.get(0).rule-name, 'add')
+  want is-equal(chain.levels.get(0).binding-power, 1)
+  want not(chain.levels.get(0).right-associative)
+  want is-equal(chain.levels.get(2).rule-name, 'pow')
+  want chain.levels.get(2).right-associative
+  want is-equal(plan.rules.get('add').tier, 'pratt')
+  want is-equal(plan.rules.get('mul').tier, 'pratt')
+  want is-equal(plan.rules.get('pow').tier, 'pratt')
+
+# ---- 7. Tier 4: Selective SCC packrat memoization reduces memoized rule count ----
+test 'selective SCC packrat memoizes only shared speculative or recursive rules and skips deterministic leaves'
+  flex g
+    role fate
+      mine start
+        mine any
+          mine form, form branch-a
+          mine form, form branch-b
+
+      mine branch-a
+        mine form, form shared-head
+        mine char, text ';'
+
+      mine branch-b
+        mine form, form shared-head
+        mine char, text ':'
+
+      mine shared-head
+        mine form, form ident
+        mine maybe
+          mine char, text '.'
+          mine form, form ident
+
+      mine ident
+        mine form, form letter
+        mine list
+          mine form, form letter
+
+      mine letter
+        mine range
+          bind base, text 'a'
+          bind head, text 'z'
+  flex plan, engine-from-text(g)
+
+  # shared-head and ident are entered from both speculative
+  # branches (branch-a and branch-b) -> memoized start,
+  # branch-a, branch-b (single-entry) and letter (trivial leaf)
+  # -> NOT memoized!
+  want list-contains(plan.memo-set, 'shared-head')
+  want not(list-contains(plan.memo-set, 'branch-a'))
+  want not(list-contains(plan.memo-set, 'branch-b'))
+  want not(list-contains(plan.memo-set, 'letter'))
+  want is-below(plan.memo-set.length, plan.rule-order.length)
+
+# ---- 8. Compile-time soundness diagnostics ----
+test 'soundness check detects nullable repetition loops and direct left-recursion'
+  flex bad-loop
+    role fate
+      mine start
+        mine list
+          mine maybe
+            mine char, text 'a'
+  flex plan-loop, engine-from-text(bad-loop)
+
+  want has-diag-kind(plan-loop, 'nullable-loop')
+
+  flex bad-left
+    role fate
+      mine start
+        mine form, form expr
+
+      mine expr
+        mine any
+          mine form, form expr-add
+          mine char, text 'x'
+
+      mine expr-add
+        mine form, form expr
+        mine char, text '+'
+        mine char, text 'x'
+  flex plan-left, engine-from-text(bad-left)
+
+  want has-diag-kind(plan-left, 'mutual-left-recursion')
+
+# ---- 9. Whole-grammar plan summary, automatic literal tries, and zero-memo
+# reporting ----
+test 'format-plan-summary reports tier counts, trie count, and selective memoization ratio'
+  flex g
+    role fate
+      mine start
+        mine form, form kw
+        mine char, text ' '
+        mine form, form tok
+
+      mine kw
+        mine any
+          mine text, text 'select'
+          mine text, text 'insert'
+          mine text, text 'update'
+          mine text, text 'delete'
+
+      mine tok
+        mine any
+          mine range
+            bind base, text 'a'
+            bind head, text 'z'
+          mine range
+            bind base, text '0'
+            bind head, text '9'
+  flex plan, engine-from-text(g)
+  flex summary, format-plan-summary(plan)
+
+  want is-equal(plan.overall-tier, 'regular')
+  want is-equal(plan.memo-set.length, 0)
+  want is-equal(plan.tries.length, 1)
+  want is-equal(plan.tries.get(0).count, 4)
+  want text-contains(summary, 'overall=regular')
+  want text-contains(summary, 'memoized=0/3 rules')
+  want text-contains(summary, 'tries=1')

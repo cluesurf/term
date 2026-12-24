@@ -1,0 +1,336 @@
+# The in-place record write, held both ways
+
+# Ported from place.ts by statement (item 0574).
+# compile/place.ts: the writes it must make in place, and for
+# every rule a program it must NOT, because a wrong one changes
+# a value somebody else still holds. The answers themselves are
+# held on all four toolchains by
+# test/compile/meaning-native/place.tree. compile/place and
+# compile/backend are the subject (decision 106). A program the
+# original could not compile threw, so every test here also
+# holds that it compiled.
+load ../support/compiling
+  find compile-text
+  find compile-choice
+  find compile-outcome
+  find emit-text
+  find file-text
+
+load ../support/judging
+  find read-field
+
+load ../support/walking
+  find kind-of
+
+load @fate/base/list
+  find sort
+  find push
+  find contains
+
+load @fate/base/ordering
+  find from-texts
+
+load @fate/base/pattern
+  find pattern
+  find matches
+
+load @fate/base/text
+  find contains, name text-contains
+
+load @fate/base/text/util
+  find join
+
+load @fate/compiler/compile/backend/names
+  find gated-tasks
+
+load @fate/compiler/compile/backend/lending
+  find list-facts-of
+
+load @fate/compiler/compile/places-stamped
+  find stamped-scope
+
+load @fate/compiler/compile/places
+  find private-forms
+  find place-writes
+  find value-places
+
+form place-facts
+  link ok, like boolean
+  link forms, like list, like text
+  link writes, like list, like text
+  link program, like dynamic
+  link outcome, like compile-outcome
+
+task build
+  take text, like text
+  take env, like text
+  like compile-outcome
+
+  back
+    compile-text text
+      make compile-choice
+        bind file, 'main.tree'
+        bind stdlib, env
+        bind env, env
+
+task flag-hash
+  take names, like list, like text
+  like hash
+    like text
+    like boolean
+
+  flex out, make hash
+
+  walk names
+    take name, like text
+    save out.{name}, true
+
+  back out
+
+# the slot-private forms of a program and the writes made in
+# place, each `local:field,field`
+task facts
+  take text, like text
+  like place-facts
+
+  firm out, build(text, 'node')
+  firm no-forms, make list
+  firm no-writes, make list
+
+  fork test, out.ok
+    miss
+      back
+        make place-facts
+          bind ok, false
+          bind forms, no-forms
+          bind writes, no-writes
+          bind program, no-forms
+          bind outcome, out
+
+  firm program, out.program
+  firm methods, make list
+
+  walk program
+    take one, like dynamic
+
+    case is-equal(one.form, 'mask')
+      walk one.methods
+        take method, like text
+        methods.push(method)
+
+  firm listed, list-facts-of(program, gated-tasks(program, methods))
+
+  flex no-allowed, make hash
+  flex no-carriers, make hash
+  firm priv
+    private-forms stamped-scope(program)
+      listed.lend
+      flag-hash(listed.fresh)
+      no-allowed
+      no-carriers
+  firm forms, priv.forms
+  firm writes, make list
+  firm wrote, place-writes(stamped-scope(program), forms, false)
+
+  walk wrote.writes
+    take one, like dynamic
+    firm write, one.write
+    firm names, make list
+    walk write.fields
+      take field, like dynamic
+      names.push(field.name)
+
+    writes.push('{write.local}:{join(names, ',')}')
+
+  back
+    make place-facts
+      bind ok, true
+      bind forms, forms
+      bind writes, writes
+      bind program, program
+      bind outcome, out
+
+task has-form
+  take found, like place-facts
+  take name, like text
+  like boolean
+
+  back contains(found.forms, name)
+
+firm fixture-text, file-text('test/compile/meaning-native/place.term')
+
+firm nbody-text, file-text('deck/benchmark/case/kernels/n-body/term.term')
+
+# 1. the meaning fixture: the pair loop in place, the three hazards not
+firm fixture, facts(fixture-text)
+
+test 'point is slot-private, pin is not'
+  want fixture.ok
+  want has-form(fixture, 'point')
+  want is-equal(has-form(fixture, 'pin'), false)
+
+test 'only the pair loop is written in place, both of its writes'
+  want fixture.ok
+  want
+    is-equal fixture.writes, make list, 'p:a', 'q:b'
+
+# 2. n-body: the four writes, and the TypeScript it drives
+firm nbody, facts(nbody-text)
+
+test 'n-body writes all four in place'
+  want nbody.ok
+  want is-equal(nbody.writes.length, 4)
+
+firm ts-changed, make pattern, 'bi\\.vx = bi\\.vx - dx \\* mj'
+
+test 'TypeScript assigns the changed fields and allocates nothing'
+  want nbody.ok
+
+  firm ts, emit-text(nbody.outcome, 'typescript')
+
+  want matches(ts-changed, ts)
+  want is-equal(text-contains(ts, '__termPut(bodies'), false)
+
+firm base
+  role fate
+    load @fate/base/list
+      find list
+      find push
+      find get
+
+    form spot
+      link a, like number
+
+    task spots
+      like list, like spot
+      flex out
+        make list
+      call push
+        read out
+        make spot
+          bind a, code 1
+      call push
+        read out
+        make spot
+          bind a, code 2
+      send back, read out
+
+    task bump
+      take xs, like list, like spot
+      flex s
+        call get
+          read xs
+          code 0
+      save xs.0
+        make spot
+          bind a
+            call add
+              read s.a
+              code 1
+
+# 3-7. what must NOT be private, each beside the same program
+# without the hazard
+test 'the plain program is private and written in place'
+  firm found
+    facts '{base}\ntask compute\n  like number\n  flex xs\n    call spots\n  call bump\n    read xs\n  flex s\n    call get\n      read xs\n      code 0\n  send back, read s.a\n'
+
+  want found.ok
+  want is-equal(found.writes.length, 1)
+
+# a second name for the list is the same list (lists are
+# references on all four backends today; D1's list values arrive
+# with self-hosting-0026), so a write through it is a write to
+# the same slot. A COPY is the hazard: it holds the same objects
+# in a second list
+test 'a list copied by slice is NOT private (the copy shares its elements)'
+  firm found
+    facts '{base}\ntask compute\n  like number\n  flex xs\n    call spots\n  flex ys\n    call xs.slice\n      code 0\n  call bump\n    read xs\n  flex s\n    call get\n      read ys\n      code 0\n  send back, read s.a\n'
+
+  want found.ok
+  want is-equal(has-form(found, 'spot'), false)
+
+test 'an element passed whole to a task is NOT private'
+  firm found
+    facts '{base}\ntask keep\n  take s, like spot\n  like number\n  send back, read s.a\n\ntask compute\n  like number\n  flex xs\n    call spots\n  call bump\n    read xs\n  send back\n    call keep\n      call get\n        read xs\n        code 1\n'
+
+  want found.ok
+  want is-equal(has-form(found, 'spot'), false)
+
+test 'one slot copied into another is NOT private (two slots, one object)'
+  firm found
+    facts '{base}\ntask compute\n  like number\n  flex xs\n    call spots\n  save xs.1\n    call get\n      read xs\n      code 0\n  call bump\n    read xs\n  send back, code 0\n'
+
+  want found.ok
+  want is-equal(has-form(found, 'spot'), false)
+
+test 'a list handed to a generic task other than get and push is NOT private'
+  firm found
+    facts '{base}\nload @fate/base/list\n  find first\n\ntask compute\n  like number\n  flex xs\n    call spots\n  call bump\n    read xs\n  call first\n    read xs\n  send back, code 0\n'
+
+  want found.ok
+  want is-equal(has-form(found, 'spot'), false)
+
+# 8. private, but a write whose local is read again for the changed field stays a
+# make (`bump`'s, from the shared program, is the one write in
+# place)
+test 'a changed field read after the write keeps the write a make'
+  firm found
+    facts '{base}\ntask again\n  take xs, like list, like spot\n  like number\n  flex s\n    call get\n      read xs\n      code 0\n  save xs.0\n    make spot\n      bind a\n        call add\n          read s.a\n          code 1\n  send back, read s.a\n\ntask compute\n  like number\n  flex xs\n    call spots\n  send back\n    call again\n      read xs\n'
+
+  want found.ok
+  want is-equal(found.writes.length, 1)
+
+# 9-11. Swift, where a record is a value: the slot locals read
+# through their slot, and the hazards kept as copies
+form swift-facts
+  link ok, like boolean
+  link locals, like list, like text
+  link swift, like text
+
+task swift-facts-of
+  take text, like text
+  like swift-facts
+
+  firm out, build(text, 'swift')
+  firm locals, make list
+
+  fork test, out.ok
+    miss
+      back
+        make swift-facts
+          bind ok, false
+          bind locals, locals
+          bind swift, ''
+
+  walk value-places(stamped-scope(out.program)).locals
+    take one, like dynamic
+    firm raw-name, read-field(one.node, 'name')
+    fork
+      case is-equal(kind-of(raw-name), 'string')
+        locals.push('{raw-name}')
+      miss
+        locals.push('')
+
+  back
+    make swift-facts
+      bind ok, true
+      bind locals, locals
+      bind swift, emit-text(out, 'swift')
+
+firm swift-slot-write
+  make pattern, 'bodies\\[i\\]\\.vx = \\(bodies\\[i\\]\\.vx - \\(dx \\* mj\\)\\)'
+
+test 'Swift reads n-body\'s bodies through their slots and writes only the changed fields'
+  firm swift-body, swift-facts-of(nbody-text)
+
+  want swift-body.ok
+  want matches(swift-slot-write, swift-body.swift)
+  want is-equal(text-contains(swift-body.swift, 'let bi = '), false)
+
+test 'in the fixture, the pair loop\'s locals and the plain reads are read through the slot, and no hazard\'s local is'
+  firm swift-fixture, swift-facts-of(fixture-text)
+
+  want swift-fixture.ok
+  want
+    is-equal sort(swift-fixture.locals, from-texts)
+      make list, 'first', 'p', 'p0', 'p1', 'p2', 'q'

@@ -1,0 +1,1620 @@
+# Walk compiler import graph for mill, output, and unit cache
+# kinds and verify or write cache-scope.term.
+#
+# Pure Term port of task/fate/cache-scope.ts using @fate/base/*.
+# Run via `term run task/cache-scope.term` or
+# `term run cache-scope [--commit]`.
+#
+# (default) check that
+# deck/compiler/code/compile/cache/scope.term matches the import
+# graph; exit 1 on drift --commit regenerate
+# deck/compiler/code/compile/cache/scope.term (alias --write)
+load @fate/base/console
+  find log
+  find error
+
+load @fate/base/process
+  find exit
+
+load @fate/base/path
+  find join, name path-join
+  find directory, name path-directory
+  find resolve-path
+  find relative-path
+
+load @fate/base/file/blocking
+  find read, name read-file
+  find exists, name path-exists
+  find write-path
+  find list, name list-directory-entries
+  find entry-kind
+
+load @fate/base/file/create
+  find make-folder
+
+load @fate/base/cryptography/digest
+  find digest-sha256-text
+
+load @fate/base/text
+  find split
+  find starts-with
+  find ends-with
+  find contains, name text-contains
+  find substring
+  find rune-count
+  find rune-code-at
+  find index-of
+  find pad-left
+  find pad-right
+  find trim-start
+  find to-lower-case
+
+load @fate/base/text/unicode
+  find rune-to-text
+
+load @fate/base/list
+  find list
+  find join, name list-join
+  find sort, name list-sort
+
+load @fate/base/ordering
+  find from-texts
+
+load @fate/base/hash
+  find hash
+
+load ./lib/root
+  find term-root
+
+# ---- compiler package and entry lists ----
+# Stdlib (`deck/base/`) is deliberately excluded from the global
+# compiler scope so editing a single stdlib module never nukes
+# unrelated caches; suites track stdlib dependencies strictly
+# through their transitive import closure.
+task compiler-packages, mark private
+  like list, like text
+
+  flex out, make list
+
+  out.push 'compiler'
+  out.push 'command'
+  out.push 'package'
+  out.push 'grammar'
+
+  back out
+
+# The eight independent compiler subsystem names used for
+# stage-scoped semantic ABI hashing.
+task subsystem-names
+  like list, like text
+
+  flex names, make list
+
+  names.push 'parser-mill'
+  names.push 'checker-proof'
+  names.push 'ir-opt'
+  names.push 'ts-emit'
+  names.push 'rust-emit'
+  names.push 'swift-emit'
+  names.push 'kotlin-emit'
+  names.push 'cli-work'
+
+  back names
+
+# Whether a repository-relative path belongs to the standard
+# library (`deck/base/`), which is tracked per-suite by
+# transitive imports rather than global compiler scope.
+task is-stdlib-source-path
+  take relative-file, like text
+  like boolean
+
+  back starts-with(relative-file, 'deck/base/')
+
+# Map any workspace-relative path to its independent semantic
+# subsystem, `'stdlib'` for `deck/base/`, `'shared-compiler'`
+# for shared compiler foundations, or `'other'`.
+task classify-compiler-subsystem
+  take relative-file, like text
+  like text
+
+  fork test, is-stdlib-source-path(relative-file)
+    hold back 'stdlib'
+  fork test
+    or
+      starts-with(relative-file, 'deck/grammar/')
+      starts-with(relative-file, 'deck/compiler/code/parser/')
+      starts-with(relative-file, 'deck/compiler/code/format/')
+      starts-with(relative-file, 'deck/compiler/code/compile/mill/')
+      starts-with(relative-file, 'deck/compiler/code/compile/minting/')
+      starts-with(relative-file, 'deck/compiler/code/compile/unit/milling')
+      starts-with(relative-file, 'deck/compiler/code/compile/incremental-parsing')
+      starts-with(relative-file, 'deck/compiler/code/compile/mine-text')
+      starts-with(relative-file, 'deck/compiler/code/compile/templates')
+    hold back 'parser-mill'
+  fork test
+    or
+      starts-with(relative-file, 'deck/compiler/code/check/')
+      starts-with(relative-file, 'deck/compiler/code/lint/')
+      starts-with(relative-file, 'deck/compiler/code/compile/capability-ledger')
+    hold back 'checker-proof'
+  fork test
+    or
+      starts-with(relative-file, 'deck/compiler/code/ir/')
+      starts-with(relative-file, 'deck/compiler/code/optimize/')
+      starts-with(relative-file, 'deck/compiler/code/compile/lower/')
+      starts-with(relative-file, 'deck/compiler/code/compile/backend/')
+      starts-with(relative-file, 'deck/compiler/code/compile/proof-elide')
+      starts-with(relative-file, 'deck/compiler/code/compile/node/')
+      starts-with(relative-file, 'deck/compiler/code/compile/place/')
+      starts-with(relative-file, 'deck/compiler/code/compile/reach')
+      starts-with(relative-file, 'deck/compiler/code/compile/unit/graph')
+      starts-with(relative-file, 'deck/compiler/code/compile/unit/split')
+      starts-with(relative-file, 'deck/compiler/code/compile/block-split')
+    hold back 'ir-opt'
+  fork test
+    or
+      starts-with(relative-file, 'deck/compiler/code/compile/typescript/')
+      starts-with(relative-file, 'deck/compiler/code/compile/client-emit')
+      starts-with(relative-file, 'deck/compiler/code/compile/look/')
+      starts-with(relative-file, 'deck/compiler/code/compile/view/')
+      starts-with(relative-file, 'deck/compiler/code/compile/app/')
+      starts-with(relative-file, 'deck/compiler/code/compile/feed/')
+      starts-with(relative-file, 'deck/compiler/code/view/')
+      starts-with(relative-file, 'deck/compiler/code/dev/')
+    hold back 'ts-emit'
+  fork test
+    or
+      starts-with(relative-file, 'deck/compiler/code/compile/rust/')
+      starts-with(relative-file, 'deck/compiler/code/compile/llvm')
+      starts-with(relative-file, 'deck/compiler/code/compile/wgsl')
+      starts-with(relative-file, 'deck/compiler/code/compile/glsl')
+      starts-with(relative-file, 'deck/compiler/code/engine/')
+    hold back 'rust-emit'
+  fork test
+    or
+      starts-with(relative-file, 'deck/compiler/code/compile/swift/')
+      starts-with(relative-file, 'deck/compiler/code/compile/mobile-native')
+    hold back 'swift-emit'
+  fork test, starts-with(relative-file, 'deck/compiler/code/compile/kotlin/')
+    hold back 'kotlin-emit'
+  fork test
+    or
+      starts-with(relative-file, 'deck/command/')
+      starts-with(relative-file, 'deck/package/')
+    hold back 'cli-work'
+  fork test, starts-with(relative-file, 'deck/compiler/')
+    hold back 'shared-compiler'
+
+  back 'other'
+
+task push-unique-stage, mark private
+  take stages, like list, like text
+  take stage, like text
+  like list, like text
+
+  walk stages
+    take existing
+
+    fork test, is-equal(existing, stage)
+      hold back stages
+
+  stages.push stage
+  back stages
+
+task needs-contains-any, mark private
+  take needs, like list, like text
+  take needles, like list, like text
+  like boolean
+
+  walk needs
+    take item
+
+    walk needles
+      take needle
+
+      fork test, is-equal(item, needle)
+        hold back true
+
+  back false
+
+# Determine the exact minimal subset of the eight compiler
+# subsystems that can semantically affect a given test suite.
+task stages-for-suite
+  take suite-name, like text
+  take suite-kind, like text
+  take suite-target, like text
+  take needs, like list, like text
+  like list, like text
+
+  firm lowered-name, to-lower-case(suite-name)
+  firm lowered-target, to-lower-case(suite-target)
+
+  flex stages, make list
+  save stages, push-unique-stage(stages, 'parser-mill')
+  firm is-cli-surface
+    or
+      starts-with(lowered-name, 'call/')
+      starts-with(lowered-name, 'cli')
+      starts-with(lowered-name, 'cache')
+      starts-with(lowered-name, 'build-all/')
+      starts-with(lowered-name, 'separate-diff/')
+      starts-with(lowered-name, 'roll-fast/')
+      starts-with(lowered-name, 'roll-units')
+      is-equal(suite-kind, 'deck')
+      is-equal(suite-kind, 'build-all')
+      is-equal(suite-kind, 'closure')
+      is-equal(suite-kind, 'emit-types')
+      is-equal(suite-kind, 'cli-coverage')
+      is-equal(suite-kind, 'self-contained')
+      is-equal(suite-kind, 'asset-declarations')
+  firm is-parser-only
+    or
+      starts-with(lowered-name, 'parser')
+      starts-with(lowered-name, 'format')
+      starts-with(lowered-name, 'mill')
+      starts-with(lowered-name, 'mint')
+      starts-with(lowered-name, 'grammar/')
+      is-equal(lowered-name, 'one-parser')
+      is-equal(suite-kind, 'one-parser')
+
+  fork test, is-parser-only
+    hold
+      fork test, is-cli-surface
+        hold
+          save stages, push-unique-stage(stages, 'cli-work')
+
+      back stages
+
+  save stages, push-unique-stage(stages, 'checker-proof')
+  firm is-checker-only
+    or
+      starts-with(lowered-name, 'check/')
+      starts-with(lowered-name, 'proof')
+      starts-with(lowered-name, 'hold')
+      starts-with(lowered-name, 'lint')
+      starts-with(lowered-target, 'test/check/')
+      starts-with(lowered-target, 'test/lint/')
+
+  fork test, is-checker-only
+    hold
+      fork test, is-cli-surface
+        hold
+          save stages, push-unique-stage(stages, 'cli-work')
+
+      back stages
+
+  save stages, push-unique-stage(stages, 'ir-opt')
+  flex rust-tools, make list
+
+  rust-tools.push 'rustc'
+  rust-tools.push 'cargo'
+
+  flex swift-tools, make list
+
+  swift-tools.push 'swiftc'
+  swift-tools.push 'swift'
+  swift-tools.push 'xcrun'
+  swift-tools.push 'xcodebuild'
+
+  flex kotlin-tools, make list
+
+  kotlin-tools.push 'kotlinc'
+  kotlin-tools.push 'java'
+
+  firm uses-rust
+    or
+      needs-contains-any(needs, rust-tools)
+      text-contains(lowered-name, 'rust')
+      text-contains(lowered-target, 'rust')
+  firm uses-swift
+    or
+      needs-contains-any(needs, swift-tools)
+      text-contains(lowered-name, 'swift')
+      text-contains(lowered-name, 'uikit')
+      text-contains(lowered-name, 'ios')
+      text-contains(lowered-target, 'swift')
+  firm uses-kotlin
+    or
+      needs-contains-any(needs, kotlin-tools)
+      text-contains(lowered-name, 'kotlin')
+      text-contains(lowered-name, 'compose')
+      text-contains(lowered-name, 'android')
+      text-contains(lowered-target, 'kotlin')
+  firm uses-ts
+    or
+      text-contains(lowered-name, 'node')
+      text-contains(lowered-name, 'typescript')
+      text-contains(lowered-name, 'dom')
+      text-contains(lowered-name, 'browser')
+      text-contains(lowered-name, 'javascript')
+      is-equal(suite-kind, 'emit-types')
+  firm is-single-backend
+    or
+      uses-rust
+      uses-swift
+      uses-kotlin
+      uses-ts
+  firm is-all-native
+    and
+      not(is-single-backend)
+      or
+        is-equal(suite-kind, 'native-render')
+        is-equal(lowered-name, 'native surface')
+        text-contains(lowered-name, 'meaning-native')
+        text-contains(lowered-name, 'shared-native')
+        text-contains(lowered-name, 'key-native')
+        text-contains(lowered-name, 'tag-native')
+        text-contains(lowered-name, 'inspect-native')
+        text-contains(lowered-name, 'raise-flow-native')
+        text-contains(lowered-name, 'loop-name-native')
+        text-contains(lowered-name, 'mask-native')
+        text-contains(lowered-name, 'spawn-native')
+        text-contains(lowered-name, 'caught-prop-native')
+        text-contains(lowered-name, 'decimal-native')
+        text-contains(lowered-name, 'parallel-walk-native')
+
+  fork test, is-all-native
+    hold
+      save stages, push-unique-stage(stages, 'ts-emit')
+      save stages, push-unique-stage(stages, 'rust-emit')
+      save stages, push-unique-stage(stages, 'swift-emit')
+      save stages, push-unique-stage(stages, 'kotlin-emit')
+    miss
+      fork test, uses-rust
+        hold
+          save stages, push-unique-stage(stages, 'rust-emit')
+
+      fork test, uses-swift
+        hold
+          save stages, push-unique-stage(stages, 'swift-emit')
+
+      fork test, uses-kotlin
+        hold
+          save stages, push-unique-stage(stages, 'kotlin-emit')
+
+      fork test
+        or
+          uses-ts
+          and
+            not(uses-rust)
+            not(uses-swift)
+            not(uses-kotlin)
+        hold
+          save stages, push-unique-stage(stages, 'ts-emit')
+
+  fork test, is-cli-surface
+    hold
+      save stages, push-unique-stage(stages, 'cli-work')
+
+  back stages
+
+# Compute a deterministic cache key for a single suite using
+# ONLY its required compiler stage hashes and its transitive
+# import digest.
+task compute-suite-stage-key
+  take stage-hashes
+    like hash
+      like text
+      like text
+  take required-stages, like list, like text
+  take transitive-import-digest, like text
+  like text
+
+  firm sorted-stages, list-sort(required-stages, from-texts)
+  flex parts, make list
+
+  walk sorted-stages
+    take stage
+    firm digest, stage-hashes.get-or(stage, 'missing')
+
+    parts.push '{stage}={digest}'
+
+  parts.push 'imports={transitive-import-digest}'
+  back digest-sha256-text(list-join(parts, '\n'))
+
+task always-entries, mark private
+  like list, like text
+
+  flex out, make list
+
+  out.push 'deck/command/code/work/cache/compile-store.term'
+  out.push 'deck/command/code/work/cache/entry-layout.term'
+  out.push 'deck/compiler/code/compile/cache/store.term'
+
+  back out
+
+task kind-names, mark private
+  like list, like text
+
+  flex out, make list
+
+  out.push 'mill'
+  out.push 'output'
+  out.push 'unit'
+
+  back out
+
+task entries-for-kind, mark private
+  take kind, like text
+  like list, like text
+
+  flex out, make list
+
+  fork test, is-equal(kind, 'mill')
+    hold
+      out.push 'deck/compiler/code/compile/unit/milling.term'
+      out.push 'deck/compiler/code/compile/minting/base.term'
+      out.push 'deck/compiler/code/compile/templates.term'
+      out.push 'deck/compiler/code/compile/loading.term'
+      out.push 'deck/compiler/code/compile/loading-parses.term'
+
+      back out
+
+  fork test, is-equal(kind, 'output')
+    hold
+      out.push 'deck/compiler/code/compile/program/entry.term'
+      back out
+
+  fork test, is-equal(kind, 'unit')
+    hold
+      out.push 'deck/command/code/work/build/separate/compiling.term'
+      back out
+
+  back out
+
+# ---- path & spec resolution ----
+task is-whitespace, mark private
+  take c, like number
+  like boolean
+
+  back
+    or
+      is-equal(c, 32)
+      is-equal(c, 9)
+      is-equal(c, 13)
+      is-equal(c, 10)
+
+task skip-whitespace, mark private
+  take text, like text
+  take from, like number
+  take limit, like number
+  like number
+
+  flex pos, from
+
+  walk test
+    hook test, is-below(pos, limit)
+    hook hold
+      fork test, not(is-whitespace(rune-code-at(text, pos)))
+        hold halt
+
+      save pos, add(pos, 1)
+
+  back pos
+
+task find-char-code, mark private
+  take text, like text
+  take target, like number
+  take from, like number
+  like number
+
+  firm n, rune-count(text)
+  flex pos, from
+
+  walk test
+    hook test, is-below(pos, n)
+    hook hold
+      fork test, is-equal(rune-code-at(text, pos), target)
+        hold back pos
+
+      save pos, add(pos, 1)
+
+  back -1
+
+task is-compiler-package, mark private
+  take name, like text
+  like boolean
+
+  walk compiler-packages()
+    take pkg
+
+    fork test, is-equal(pkg, name)
+      hold back true
+
+  back false
+
+task workspace-uses-fate, mark private
+  take root-directory, like text
+  like boolean
+
+  fork test, path-exists(path-join(root-directory, 'deck.fate'))
+    hold back true
+
+  firm term-manifest, path-join(root-directory, 'deck.term')
+
+  fork test, path-exists(term-manifest)
+    hold
+      flex manifest-text, ''
+
+      fork
+        mark unsafe
+        save manifest-text, read-file(term-manifest)
+
+      halt take
+        take _problem
+        save manifest-text, ''
+
+      back text-contains(manifest-text, 'deck @fate/code')
+
+  back false
+
+task resolve-ts-import, mark private
+  take term, like text
+  take spec, like text
+  take from-file, like text
+  like text
+
+  flex base, ''
+
+  walk compiler-packages()
+    take pkg
+    firm fate-prefix, '@fate/{pkg}/'
+    firm term-prefix, '@fate/{pkg}/'
+    fork test, starts-with(spec, fate-prefix)
+      hold
+        flex rest, substring(spec, rune-count(fate-prefix), rune-count(spec))
+        save base, path-join(path-join(path-join(term, 'deck'), pkg), rest)
+
+        halt
+    fork test, starts-with(spec, term-prefix)
+      hold
+        flex rest, substring(spec, rune-count(term-prefix), rune-count(spec))
+        save base, path-join(path-join(path-join(term, 'deck'), pkg), rest)
+
+        halt
+
+  fork test, is-equal(base, '')
+    hold
+      fork test, starts-with(spec, '.')
+        hold
+          save base, resolve-path(path-directory(from-file), spec)
+        miss back ''
+
+  firm direct, '{base}.ts'
+
+  fork test, path-exists(direct)
+    hold back direct
+
+  firm idx, path-join(base, 'index.ts')
+
+  fork test, path-exists(idx)
+    hold back idx
+
+  back ''
+
+task is-term-source, mark private
+  take file, like text
+  like boolean
+
+  back
+    or
+      ends-with(file, '.fate')
+      ends-with(file, '.term')
+      ends-with(file, '.tree')
+
+task resolve-entry-path, mark private
+  take term, like text
+  take entry, like text
+  like text
+
+  fork test
+    or
+      ends-with(entry, '.term')
+      ends-with(entry, '.tree')
+    hold
+      firm stem, substring(entry, 0, subtract(rune-count(entry), 5))
+      firm fate-full, path-join(term, '{stem}.fate')
+
+      fork test, path-exists(fate-full)
+        hold back fate-full
+
+      firm term-full, path-join(term, '{stem}.term')
+
+      fork test, path-exists(term-full)
+        hold back term-full
+
+  back path-join(term, entry)
+
+task resolve-tree-load, mark private
+  take term, like text
+  take spec, like text
+  take from-file, like text
+  like text
+
+  case or(is-equal(spec, '@fate/compiler/compile/cache/generated/scope'), is-equal(spec, '@fate/compiler/compile/cache/generated/scope'))
+    firm fate-scope, path-join(term, 'deck/compiler/code/compile/cache/generated/scope.fate')
+
+    fork test, or(path-exists(fate-scope), workspace-uses-fate(term))
+      hold back fate-scope
+
+    back path-join(term, 'deck/compiler/code/compile/cache/generated/scope.term')
+
+  flex candidates, make list
+
+  fork test
+    or
+      starts-with(spec, '@fate/')
+      starts-with(spec, '@fate/')
+    hold
+      firm after, substring(spec, 6, rune-count(spec))
+      firm slash, index-of(after, '/', 0)
+
+      fork test
+        or
+          is-below(slash, 1)
+          is-minimum(add(slash, 1), rune-count(after))
+        hold back ''
+
+      flex pkg, substring(after, 0, slash)
+      flex rest, substring(after, add(slash, 1), rune-count(after))
+      firm pkg-dir, path-join(path-join(term, 'deck'), pkg)
+
+      candidates.push path-join(path-join(pkg-dir, 'code'), '{rest}.fate')
+      candidates.push path-join(path-join(pkg-dir, 'code'), '{rest}.term')
+      candidates.push path-join(path-join(pkg-dir, 'code'), '{rest}.tree')
+      candidates.push path-join(pkg-dir, '{rest}.fate')
+      candidates.push path-join(pkg-dir, '{rest}.term')
+      candidates.push path-join(pkg-dir, '{rest}.tree')
+      candidates.push
+        path-join(path-join(path-join(pkg-dir, 'code'), rest), 'base.fate')
+      candidates.push
+        path-join(path-join(path-join(pkg-dir, 'code'), rest), 'base.term')
+      candidates.push
+        path-join(path-join(path-join(pkg-dir, 'code'), rest), 'base.tree')
+      candidates.push path-join(path-join(pkg-dir, rest), 'base.fate')
+      candidates.push path-join(path-join(pkg-dir, rest), 'base.term')
+      candidates.push path-join(path-join(pkg-dir, rest), 'base.tree')
+    miss
+      fork test, starts-with(spec, '.')
+        hold
+          flex base, resolve-path(path-directory(from-file), spec)
+
+          candidates.push '{base}.fate'
+          candidates.push '{base}.term'
+          candidates.push '{base}.tree'
+          candidates.push path-join(base, 'base.fate')
+          candidates.push path-join(base, 'base.term')
+          candidates.push path-join(base, 'base.tree')
+        miss back ''
+
+  walk candidates
+    take cand
+
+    fork test, path-exists(cand)
+      hold back cand
+
+  back ''
+
+task port-of-spec, mark private
+  take term, like text
+  take spec, like text
+  take from-file, like text
+  like list, like text
+
+  flex out, make list
+  flex pkg, ''
+  flex rest, ''
+
+  walk compiler-packages()
+    take name
+    firm fate-prefix, '@fate/{name}/'
+    firm term-prefix, '@fate/{name}/'
+    fork test, starts-with(spec, fate-prefix)
+      hold
+        save pkg, name
+        save rest, substring(spec, rune-count(fate-prefix), rune-count(spec))
+
+        halt
+    fork test, starts-with(spec, term-prefix)
+      hold
+        save pkg, name
+        save rest, substring(spec, rune-count(term-prefix), rune-count(spec))
+
+        halt
+
+  fork test, and(is-equal(pkg, ''), starts-with(spec, '.'))
+    hold
+      firm rel, relative-path(term, resolve-path(path-directory(from-file), spec))
+
+      fork test, starts-with(rel, 'deck/')
+        hold
+          firm after-deck, substring(rel, 5, rune-count(rel))
+          firm slash, index-of(after-deck, '/', 0)
+
+          fork test, is-above(slash, 0)
+            hold
+              firm cand-pkg, substring(after-deck, 0, slash)
+
+              fork test, is-compiler-package(cand-pkg)
+                hold
+                  save pkg, cand-pkg
+                  save rest
+                    substring(after-deck, add(slash, 1), rune-count(after-deck))
+
+  fork test, or(is-equal(pkg, ''), is-equal(rest, ''))
+    hold back out
+
+  firm pkg-dir, path-join(path-join(term, 'deck'), pkg)
+  flex source, path-join(pkg-dir, '{rest}.fate')
+
+  fork test, not(path-exists(source))
+    hold
+      save source, path-join(pkg-dir, '{rest}.term')
+
+  fork test, not(path-exists(source))
+    hold
+      save source, path-join(pkg-dir, '{rest}.tree')
+
+  fork test, not(path-exists(source))
+    hold back out
+
+  out.push source
+
+  firm emitted, path-join(path-join(path-join(pkg-dir, 'host'), 'port'), '{rest}.ts')
+
+  fork test, path-exists(emitted)
+    hold
+      out.push emitted
+
+  back out
+
+task emitted-port-of, mark private
+  take term, like text
+  take tree-file, like text
+  like text
+
+  firm rel, relative-path(term, tree-file)
+
+  fork test
+    or
+      not(starts-with(rel, 'deck/'))
+      not(is-term-source(rel))
+    hold back ''
+
+  firm after-deck, substring(rel, 5, subtract(rune-count(rel), 5))
+  firm slash, index-of(after-deck, '/', 0)
+
+  fork test, is-below(slash, 1)
+    hold back ''
+
+  flex pkg, substring(after-deck, 0, slash)
+
+  fork test, not(is-compiler-package(pkg))
+    hold back ''
+
+  flex rest, substring(after-deck, add(slash, 1), rune-count(after-deck))
+  firm emitted
+    path-join
+      path-join(path-join(path-join(path-join(term, 'deck'), pkg), 'host'), 'port')
+      '{rest}.ts'
+
+  fork test, path-exists(emitted)
+    hold back emitted
+
+  back ''
+
+# ---- line scanners for .tree and .ts imports ----
+task is-dock-load-line, mark private
+  take line, like text
+  like boolean
+
+  fork test, not(starts-with(line, 'dock'))
+    hold back false
+
+  firm n, rune-count(line)
+
+  fork test, is-below(n, 9)
+    hold back false
+  fork test, not(is-whitespace(rune-code-at(line, 4)))
+    hold back false
+
+  flex pos, skip-whitespace(line, 4, n)
+  flex rest, substring(line, pos, n)
+
+  fork test, not(starts-with(rest, 'load'))
+    hold back false
+  fork test, is-equal(rune-count(rest), 4)
+    hold back true
+
+  firm after-c, rune-code-at(rest, 4)
+
+  fork test, is-whitespace(after-c)
+    hold back true
+
+  back is-equal(after-c, 35)
+
+task extract-docked-load, mark private
+  take line, like text
+  like text
+
+  firm n, rune-count(line)
+
+  fork test, is-equal(n, 0)
+    hold back ''
+  fork test, not(is-whitespace(rune-code-at(line, 0)))
+    hold back ''
+
+  firm trimmed, trim-start(line)
+
+  fork test, not(starts-with(trimmed, 'load'))
+    hold back ''
+
+  firm tn, rune-count(trimmed)
+
+  fork test, is-below(tn, 6)
+    hold back ''
+  fork test, not(is-whitespace(rune-code-at(trimmed, 4)))
+    hold back ''
+
+  flex pos, skip-whitespace(trimmed, 4, tn)
+
+  fork test
+    or
+      is-minimum(pos, tn)
+      is-unequal(rune-code-at(trimmed, pos), 39)
+    hold back ''
+
+  firm close, index-of(trimmed, '\'', add(pos, 1))
+
+  fork test, is-below(close, 0)
+    hold back ''
+
+  back substring(trimmed, add(pos, 1), close)
+
+task extract-top-tree-load, mark private
+  take line, like text
+  like text
+
+  fork test, not(starts-with(line, 'load'))
+    hold back ''
+
+  firm n, rune-count(line)
+
+  fork test, is-below(n, 6)
+    hold back ''
+  fork test, not(is-whitespace(rune-code-at(line, 4)))
+    hold back ''
+
+  flex pos, skip-whitespace(line, 4, n)
+  flex rest, substring(line, pos, n)
+  firm ok-prefix
+    or
+      starts-with(rest, './')
+      starts-with(rest, '../')
+      starts-with(rest, '@fate/')
+      starts-with(rest, '@fate/')
+
+  fork test, not(ok-prefix)
+    hold back ''
+
+  firm rn, rune-count(rest)
+  flex end, 0
+
+  walk test
+    hook test, is-below(end, rn)
+    hook hold
+      firm c, rune-code-at(rest, end)
+
+      fork test
+        or
+          is-whitespace(c)
+          is-equal(c, 44)
+          is-equal(c, 35)
+        hold halt
+
+      save end, add(end, 1)
+
+  back substring(rest, 0, end)
+
+task extract-ts-specs, mark private
+  take source, like text
+  like list, like text
+
+  # Scan for `(?:from|import)\s*\(?\s*['"]([^'"]+)['"]` by
+  # jumping directly between hits
+  flex specs, make list
+  firm n, rune-count(source)
+  flex i, 0
+
+  walk test
+    hook test, is-below(i, n)
+    hook hold
+      firm hit-from, index-of(source, 'from', i)
+      firm hit-import, index-of(source, 'import', i)
+      flex hit, -1
+      flex hit-len, 0
+
+      fork test
+        and
+          is-minimum(hit-from, 0)
+          or(is-below(hit-import, 0), is-below(hit-from, hit-import))
+        hold
+          save hit, hit-from
+          save hit-len, 4
+        miss
+          fork test, is-minimum(hit-import, 0)
+            hold
+              save hit, hit-import
+              save hit-len, 6
+
+      fork test, is-below(hit, 0)
+        hold halt
+
+      firm after, add(hit, hit-len)
+      flex next-i, after
+      flex p, skip-whitespace(source, after, n)
+
+      fork test
+        and
+          is-below(p, n)
+          is-equal(rune-code-at(source, p), 40)
+        hold
+          save p, skip-whitespace(source, add(p, 1), n)
+
+      fork test, is-below(p, n)
+        hold
+          firm q, rune-code-at(source, p)
+
+          fork test, or(is-equal(q, 39), is-equal(q, 34))
+            hold
+              firm start, add(p, 1)
+              flex quote, '\''
+
+              fork test, is-equal(q, 34)
+                hold
+                  save quote, '"'
+
+              flex end, index-of(source, quote, start)
+
+              fork test, is-above(end, start)
+                hold
+                  specs.push substring(source, start, end)
+
+                  save next-i, add(end, 1)
+
+      save i, next-i
+
+  back specs
+
+# ---- iterative graph closure ----
+task discover-neighbors, mark private
+  take term, like text
+  take file, like text
+  take body, like text
+  like list, like text
+
+  flex next, make list
+
+  fork test, is-term-source(file)
+    hold
+      firm emitted, emitted-port-of(term, file)
+
+      fork test, is-unequal(emitted, '')
+        hold
+          next.push emitted
+
+      flex in-dock, false
+
+      walk split(body, '\n')
+        take line
+
+        fork test, is-dock-load-line(line)
+          hold
+            save in-dock, true
+            turn next
+
+        fork test
+          and
+            is-above(rune-count(line), 0)
+            not(is-whitespace(rune-code-at(line, 0)))
+          hold
+            save in-dock, false
+
+        fork test, in-dock
+          hold
+            firm docked, extract-docked-load(line)
+
+            fork test, is-unequal(docked, '')
+              hold
+                firm next-ts, resolve-ts-import(term, docked, file)
+
+                fork test, is-unequal(next-ts, '')
+                  hold
+                    next.push next-ts
+                  miss
+                    walk port-of-spec(term, docked, file)
+                      take port-file
+                      next.push port-file
+
+            turn next
+
+        firm loaded, extract-top-tree-load(line)
+
+        fork test, is-unequal(loaded, '')
+          hold
+            firm next-tree, resolve-tree-load(term, loaded, file)
+
+            fork test, is-unequal(next-tree, '')
+              hold
+                next.push next-tree
+
+      back next
+
+  walk extract-ts-specs(body)
+    take spec
+    firm next-ts, resolve-ts-import(term, spec, file)
+    fork test, is-unequal(next-ts, '')
+      hold
+        next.push next-ts
+      miss
+        walk port-of-spec(term, spec, file)
+          take port-file
+          next.push port-file
+
+  back next
+
+task closure-of, mark private
+  take term, like text
+  take entries, like list, like text
+  like list, like text
+
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+  flex queue, make list
+
+  walk entries
+    take entry
+    firm full, resolve-entry-path(term, entry)
+    fork test, not(path-exists(full))
+      hold
+        error 'cache scope entry {entry} names no file: a module that was ported or moved is reached by import'
+        exit 1
+
+    queue.push full
+
+  flex processed, 0
+
+  walk test
+    hook test, is-below(processed, 50000)
+    hook hold
+      fork test, is-equal(queue.length, 0)
+        hold halt
+
+      firm file, queue.pop()
+
+      fork test, not(seen.has(file))
+        hold
+          seen.set file, true
+
+          flex has-body, false
+          flex body, ''
+
+          fork
+            mark unsafe
+            save body, read-file(file)
+            save has-body, true
+
+          halt take
+            take problem
+            save has-body, false
+
+          fork test, has-body
+            hold
+              walk discover-neighbors(term, file, body)
+                take neighbor
+
+                fork test, not(seen.has(neighbor))
+                  hold
+                    queue.push neighbor
+
+      save processed, add(processed, 1)
+
+  flex rels, make list
+
+  walk seen.keys()
+    take abs
+    firm relative-file, relative-path(term, abs)
+    fork test, not(is-stdlib-source-path(relative-file))
+      hold
+        rels.push relative-file
+
+  back list-sort(rels, from-texts)
+
+# Walk `.term`/`.tree` transitive `load` dependencies starting
+# from one entry file, tracking ONLY the specific stdlib and
+# workspace modules that this suite actually reaches.
+task transitive-import-files
+  take workspace-root, like text
+  take entry-file, like text
+  like list, like text
+
+  firm start-path, resolve-entry-path(workspace-root, entry-file)
+
+  fork test, not(path-exists(start-path))
+    hold back make list
+
+  flex visited
+    like hash
+      like text
+      like boolean
+    make hash
+  flex queue, make list
+
+  queue.push start-path
+
+  flex processed, 0
+
+  walk test
+    hook test, is-below(processed, 20000)
+    hook hold
+      fork test, is-equal(queue.length, 0)
+        hold halt
+
+      firm current-file, queue.pop()
+
+      fork test, not(visited.has(current-file))
+        hold
+          visited.set current-file, true
+
+          flex loaded-body, false
+          flex source-text, ''
+
+          fork
+            mark unsafe
+            save source-text, read-file(current-file)
+            save loaded-body, true
+
+          halt take
+            take problem
+            save loaded-body, false
+
+          fork test, loaded-body
+            hold
+              walk split(source-text, '\n')
+                take source-line
+                firm import-specifier, extract-top-tree-load(source-line)
+                fork test, is-unequal(import-specifier, '')
+                  hold
+                    firm resolved-file
+                      resolve-tree-load(workspace-root, import-specifier, current-file)
+
+                    fork test
+                      and
+                        is-unequal(resolved-file, '')
+                        not(visited.has(resolved-file))
+                      hold
+                        queue.push resolved-file
+
+      save processed, add(processed, 1)
+
+  flex relative-files, make list
+  walk visited.keys()
+    take absolute-file
+    relative-files.push relative-path(workspace-root, absolute-file)
+
+  back list-sort(relative-files, from-texts)
+
+# Content SHA-256 over a suite's exact transitive import
+# closure, including only the specific `deck/base/code/*.term`
+# files it actually reaches.
+task transitive-import-digest
+  take workspace-root, like text
+  take entry-file, like text
+  like text
+
+  firm files, transitive-import-files(workspace-root, entry-file)
+  flex lines, make list
+
+  walk files
+    take relative-file
+    firm absolute-file, path-join(workspace-root, relative-file)
+    flex content-hash, 'missing'
+
+    fork
+      mark unsafe
+      save content-hash, digest-sha256-text(read-file(absolute-file))
+
+    halt take
+      take problem
+      save content-hash, 'unreadable'
+
+    lines.push '{relative-file}={content-hash}'
+
+  back digest-sha256-text(list-join(lines, '\n'))
+
+# Partition compiler and command `.term` sources into the eight
+# independent stage buckets while excluding `deck/base/` stdlib
+# files completely.
+task collect-stage-files
+  take workspace-root, like text
+  like hash
+    like text
+    like list, like text
+
+  flex buckets
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  walk subsystem-names()
+    take stage-name
+    buckets.set stage-name, make list
+
+  flex shared-files, make list
+  flex folder-stack, make list
+
+  folder-stack.push path-join(workspace-root, 'deck/compiler/code')
+  folder-stack.push path-join(workspace-root, 'deck/grammar/code')
+  folder-stack.push path-join(workspace-root, 'deck/command/code')
+  folder-stack.push path-join(workspace-root, 'deck/package/code')
+
+  flex discovered, make list
+  flex visited-folders, 0
+
+  walk test
+    hook test, is-below(visited-folders, 50000)
+    hook hold
+      fork test, is-equal(folder-stack.length, 0)
+        hold halt
+
+      firm current-folder, folder-stack.pop()
+      flex entries, make list
+
+      fork
+        mark unsafe
+        save entries, list-directory-entries(current-folder)
+
+      halt take
+        take problem
+        save visited-folders, add(visited-folders, 1)
+
+        turn next
+
+      walk entries
+        take entry
+
+        fork test
+          or
+            is-equal(entry.name, 'node_modules')
+            is-equal(entry.name, 'host')
+            is-equal(entry.name, '.base')
+            is-equal(entry.name, 'tmp')
+            is-equal(entry.name, 'test')
+            ends-with(entry.name, '-cache')
+          hold turn next
+
+        firm full-path, path-join(current-folder, entry.name)
+
+        sift entry.kind
+          case directory
+            folder-stack.push full-path
+          case file
+            fork test, is-term-source(entry.name)
+              hold
+                discovered.push full-path
+          case link
+            turn next
+          case other
+            turn next
+
+      save visited-folders, add(visited-folders, 1)
+
+  walk discovered
+    take absolute-file
+    firm relative-file, relative-path(workspace-root, absolute-file)
+    fork test, is-stdlib-source-path(relative-file)
+      hold turn next
+
+    firm subsystem, classify-compiler-subsystem(relative-file)
+
+    fork test, is-equal(subsystem, 'shared-compiler')
+      hold
+        shared-files.push relative-file
+      miss
+        fork test, buckets.has(subsystem)
+          hold
+            flex bucket, buckets.get(subsystem)
+
+            bucket.push relative-file
+            buckets.set subsystem, bucket
+
+  flex compiler-stages, make list
+
+  compiler-stages.push 'parser-mill'
+  compiler-stages.push 'checker-proof'
+  compiler-stages.push 'ir-opt'
+  compiler-stages.push 'ts-emit'
+  compiler-stages.push 'rust-emit'
+  compiler-stages.push 'swift-emit'
+  compiler-stages.push 'kotlin-emit'
+
+  walk compiler-stages
+    take stage-name
+    flex bucket, buckets.get(stage-name)
+
+    walk shared-files
+      take shared-file
+      bucket.push shared-file
+
+    buckets.set stage-name, bucket
+
+  flex sorted-buckets
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  walk subsystem-names()
+    take stage-name
+    sorted-buckets.set stage-name, list-sort(buckets.get(stage-name), from-texts)
+
+  back sorted-buckets
+
+# Compute independent SHA-256 content hashes for all eight
+# compiler subsystems (`parser-mill`, `checker-proof`, `ir-opt`,
+# `ts-emit`, `rust-emit`, `swift-emit`, `kotlin-emit`,
+# `cli-work`).
+task compute-stage-abi-hashes
+  take workspace-root, like text
+  like hash
+    like text
+    like text
+
+  firm buckets, collect-stage-files(workspace-root)
+  flex digests
+    like hash
+      like text
+      like text
+    make hash
+
+  walk subsystem-names()
+    take stage-name
+    flex lines, make list
+
+    walk buckets.get(stage-name)
+      take relative-file
+      firm absolute-file, path-join(workspace-root, relative-file)
+      flex file-digest, 'missing'
+
+      fork
+        mark unsafe
+        save file-digest, digest-sha256-text(read-file(absolute-file))
+
+      halt take
+        take problem
+        save file-digest, 'unreadable'
+
+      lines.push '{relative-file}={file-digest}'
+
+    digests.set stage-name, digest-sha256-text(list-join(lines, '\n'))
+
+  back digests
+
+# ---- render cache-scope.tree ----
+task escape-term-text, mark private
+  take value, like text
+  like text
+
+  flex out, make list
+  firm n, rune-count(value)
+  flex i, 0
+
+  walk test
+    hook test, is-below(i, n)
+    hook hold
+      firm c, rune-code-at(value, i)
+      firm ch, rune-to-text(c)
+
+      fork test
+        or
+          is-equal(c, 92)
+          is-equal(c, 39)
+          is-equal(c, 123)
+          is-equal(c, 125)
+        hold
+          out.push '\\{ch}'
+        miss
+          out.push ch
+
+      save i, add(i, 1)
+
+  back list-join(out, '')
+
+task render-scope
+  take kinds, like list, like text
+  take scope
+    like hash
+      like text
+      like list, like text
+  take use-fate, like boolean
+    fall false
+  like text
+
+  flex scope-prefix, '@term'
+
+  fork test, use-fate
+    hold
+      save scope-prefix, '@fate'
+
+  flex out, make list
+
+  out.push '# GENERATED by `pnpm run make:generated` (task/cache-scope.term). Never edit this file: run `pnpm term:cache-scope --write`.'
+  out.push '#'
+  out.push '# The compiler files that can affect each cache kind, walked from the import graph. The build cache fingerprints a'
+  out.push '# kind against ONLY these, so a change to code no cache entry can reach does not strand the cache. See the header'
+  out.push '# of task/fate/cache-scope.ts for why, and for what the coarse fingerprint cost.'
+  out.push '#'
+  out.push '# `pnpm term:cache-scope` fails when this disagrees with the graph, which is what stops it rotting into a second,'
+  out.push '# wrong implementation of the same question.'
+  out.push ''
+  out.push 'load {scope-prefix}/base/list'
+  out.push '  find list'
+  out.push ''
+  out.push '# the files of each kind, by kind, in the order the walk wrote them'
+  out.push 'task cache-scope'
+  out.push '  like hash'
+  out.push '    like text'
+  out.push '    like list, like text'
+  out.push ''
+  out.push '  flex scope'
+  out.push '    like hash'
+  out.push '      like text'
+  out.push '      like list, like text'
+  out.push '    make hash'
+
+  walk kinds
+    take kind
+    out.push '  flex {kind}-kind, \'{kind}\''
+    out.push '  save scope.\{{kind}-kind\}, {kind}-files()'
+
+  out.push '  back scope'
+  out.push ''
+
+  walk kinds
+    take kind
+    out.push 'task {kind}-files'
+    out.push '  like list, like text'
+    out.push '  mark private'
+    out.push ''
+    out.push '  flex files, like list, like text'
+    out.push '    make list'
+
+    walk scope.get(kind)
+      take file
+      out.push '  push(files, \'{escape-term-text(file)}\')'
+
+    out.push '  back files'
+    out.push ''
+
+  back list-join(out, '\n')
+
+# ---- CLI command ----
+task cache-scope-command
+  take commit, like boolean
+  take stages, like boolean
+  like void
+
+  firm term, term-root()
+  firm use-fate, workspace-uses-fate(term)
+
+  fork test, stages
+    hold
+      firm stage-buckets, collect-stage-files(term)
+      firm stage-digests, compute-stage-abi-hashes(term)
+
+      log 'Stage-scoped semantic ABI hashes (deck/base excluded from global scope):'
+
+      walk subsystem-names()
+        take stage-name
+        firm file-count, stage-buckets.get(stage-name).length
+        firm stage-hash, substring(stage-digests.get-or(stage-name, ''), 0, 16)
+
+        log '  {pad-right(stage-name, 14, ' ')} {pad-left('{file-count}', 4, ' ')} files  {stage-hash}'
+
+      back
+
+  flex generated
+    path-join(term, 'deck/compiler/code/compile/cache/generated/scope.term')
+
+  fork test, use-fate
+    hold
+      save generated
+        path-join(term, 'deck/compiler/code/compile/cache/generated/scope.fate')
+
+  firm kinds, kind-names()
+  firm always, always-entries()
+  flex scope
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  walk kinds
+    take kind
+    flex combined, make list
+    walk entries-for-kind(kind)
+      take e
+      combined.push e
+
+    walk always
+      take a
+      combined.push a
+
+    firm files, closure-of(term, combined)
+
+    scope.set kind, files
+    log '  {pad-right(kind, 8, ' ')} {pad-left('{files.length}', 4, ' ')} files'
+
+  firm wanted
+    render-scope
+      bind kinds, kinds
+      bind scope, scope
+      bind use-fate, use-fate
+
+  case commit
+    make-folder(path-directory(generated))
+
+    case not(write-path(generated, wanted))
+      error 'term cache-scope: could not write {generated}'
+      exit 1
+
+    log ''
+    log 'term cache-scope: wrote {relative-path(term, generated)}'
+
+    back
+
+  flex have, ''
+
+  fork test, path-exists(generated)
+    hold
+      fork
+        mark unsafe
+        save have, read-file(generated)
+
+      halt take
+        take problem
+        save have, ''
+
+  fork test, is-unequal(have, wanted)
+    hold
+      log ''
+      log 'term cache-scope: {relative-path(term, generated)} is out of date with the import graph.'
+      log '  An import changed and the cache scope did not follow. A kind that is missing a file it can reach serves'
+      log '  a STALE HIT after that file changes, which is the failure this gate exists to prevent.'
+      log '  Re-run: term run task/cache-scope.term -- --commit'
+      exit 1
+
+  log ''
+  log 'term cache-scope: the committed scope matches the import graph'
+
+# Verify or regenerate
+# deck/compiler/code/compile/cache/generated/scope.term from
+# the compiler import graph
+hook cache-scope
+  # Write deck/compiler/code/compile/cache/generated/scope.term
+  # instead of checking (report-only by default)
+  take commit
+    name write
+    like boolean
+    bind code false
+
+  # Print the eight independent stage-scoped semantic ABI hashes
+  take stages
+    like boolean
+    bind code false
+
+  task cache-scope-command

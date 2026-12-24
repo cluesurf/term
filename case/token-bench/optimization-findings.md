@@ -54,7 +54,7 @@ Ranked by token ROI, compiler simplicity, zero ambiguity risk, and fidelity to T
 - **Measured savings**: `-64` tokens (`-3.6%` across 9 of 15 tasks, `1,791 -> 1,727`, `1.08x` TS). Biggest single raw token reduction across the entire suite because it directly eliminates 2-token newline+indent overhead on consecutive parameter and import lines.
 - **Before**:
   ```term
-  load @term/application/http/http
+  load @fate/application/http/http
     find request
     find response
     find route
@@ -67,7 +67,7 @@ Ranked by token ROI, compiler simplicity, zero ambiguity risk, and fidelity to T
   ```
 - **After**:
   ```term
-  load @term/application/http/http, find request, response, route, server, route-server
+  load @fate/application/http/http, find request, response, route, server, route-server
 
   task clamp-upper
     take value, ceiling, like number

@@ -1,5 +1,5 @@
 // Runtime WebSocket client bridge for browser environments.
-// Reached only through `@term/base/websocket`.
+// Reached only through `@fate/base/websocket`.
 const websocketHost = {
   connect: (
     url: string,

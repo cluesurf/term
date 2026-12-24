@@ -1,0 +1,222 @@
+# CLI --source-map emission: emit-program emits ECMA-426 .ts.map
+#
+# + sourceMappingURL and maps lines back in dap-server
+
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/boolean
+  find not
+
+load @fate/base/float
+  find to-number
+
+load @fate/base/text
+  find contains
+
+load @fate/base/path
+  find join, name path-join
+
+load @fate/base/environment/path
+  find known-directory
+
+load @fate/base/file/blocking
+  find exists, name path-exists
+  find read, name read-file-text
+  find write-path, name write-file-text
+
+load @fate/base/file/create
+  find make-folder
+
+load @fate/base/file/remove
+  find remove-all
+
+load @fate/base/json
+  find parse, name parse-json
+  find get-field
+  find as-text
+  find as-number
+  find as-boolean
+  find array-size
+  find array-item
+
+load @fate/base/process/current
+  find read, name current-process
+
+load @fate/command/work/context/emission
+  find emit-program
+  find program-emit
+
+load @fate/command/work/debug/dap-server
+  find generated-frame
+  find make-dap-session
+  find register-source-map-json
+  find set-generated-frames
+  find handle-dap-request
+
+task sample-term-program
+  like text
+
+  firm source
+    role fate
+      task add-pair
+        take left, like number
+        take right, like number
+        like number
+        back add(left, right)
+
+      task triple-sum
+        take value, like number
+        like number
+        back add-pair(value, add-pair(value, value))
+
+  back '{source}\n'
+
+test 'emit-program with source-map: true produces valid ECMA-426 JSON, sourceMappingURL, and DAP reverse mapping'
+  flex process-info, current-process()
+  flex scratch-root
+    path-join(known-directory('temporary'), 'term-source-map-cli-{process-info.id}')
+  flex code-folder, path-join(scratch-root, 'code')
+  flex host-folder, path-join(scratch-root, 'host')
+
+  make-folder(code-folder)
+  make-folder(host-folder)
+
+  flex source-file, path-join(code-folder, 'math.term')
+  flex output-file, path-join(host-folder, 'math.ts')
+  flex map-file, '{output-file}.map'
+
+  write-file-text(source-file, sample-term-program())
+
+  flex emitted
+    emit-program
+      make program-emit
+        bind root, scratch-root
+        bind file, 'code/math.term'
+        bind target, 'node'
+        bind units, false
+        bind source-map, true
+        bind output-file, output-file
+
+  want emitted.ok
+  want contains(emitted.source, '//# sourceMappingURL=math.ts.map')
+
+  flex map-json, ''
+
+  sift emitted.source-map-json
+    case some
+      take raw-map
+      save map-json, raw-map
+    case none
+      save map-json, ''
+
+  want is-present(map-json)
+
+  # Write sibling .ts and .ts.map and validate ECMA-426 v3
+  # schema
+  write-file-text(output-file, emitted.source)
+  write-file-text(map-file, map-json)
+
+  want path-exists(output-file)
+  want path-exists(map-file)
+
+  flex map-object, parse-json(read-file-text(map-file))
+
+  want is-equal(to-number(as-number(get-field(map-object, 'version'))), 3)
+  want is-equal(as-text(get-field(map-object, 'file')), 'math.ts')
+  want is-above(array-size(get-field(map-object, 'sources')), 0)
+  want is-present(as-text(get-field(map-object, 'mappings')))
+
+  # Load .ts.map into dap-server and verify bidirectional
+  # breakpoint + stackTrace mapping back to math.term
+  flex session, make-dap-session()
+
+  want register-source-map-json(session, read-file-text(map-file))
+
+  flex bp-reply
+    handle-dap-request session
+      '\{"seq":1,"type":"request","command":"setBreakpoints","arguments":\{"source":\{"path":"code/math.term"\},"breakpoints":[\{"line":1\},\{"line":7\}]\}\}'
+  flex bp-array
+    get-field(get-field(parse-json(bp-reply.response), 'body'), 'breakpoints')
+
+  want is-equal(array-size(bp-array), 2)
+
+  flex bp-first, array-item(bp-array, 0)
+  flex bp-second, array-item(bp-array, 1)
+
+  want as-boolean(get-field(bp-first, 'verified'))
+  want as-boolean(get-field(bp-second, 'verified'))
+
+  flex first-generated-line, to-number(as-number(get-field(bp-first, 'generatedLine')))
+  flex second-generated-line
+    to-number(as-number(get-field(bp-second, 'generatedLine')))
+
+  want is-above(first-generated-line, 0)
+  want is-above(second-generated-line, first-generated-line)
+
+  flex frames, make list
+
+  push frames
+    make generated-frame
+      bind id, 1
+      bind name, 'addPair'
+      bind generated-file, 'math.ts'
+      bind generated-line, first-generated-line
+      bind generated-column, 1
+  push frames
+    make generated-frame
+      bind id, 2
+      bind name, 'tripleSum'
+      bind generated-file, 'math.ts'
+      bind generated-line, second-generated-line
+      bind generated-column, 1
+  set-generated-frames(session, frames)
+
+  flex stack-reply
+    handle-dap-request session
+      '\{"seq":2,"type":"request","command":"stackTrace","arguments":\{"threadId":1\}\}'
+  flex stack-frames
+    get-field(get-field(parse-json(stack-reply.response), 'body'), 'stackFrames')
+
+  want is-equal(array-size(stack-frames), 2)
+
+  flex top-frame, array-item(stack-frames, 0)
+
+  want is-equal(as-text(get-field(top-frame, 'name')), 'add-pair')
+  want
+    contains(as-text(get-field(get-field(top-frame, 'source'), 'path')), 'math.term')
+  want is-equal(to-number(as-number(get-field(top-frame, 'line'))), 1)
+
+  flex caller-frame, array-item(stack-frames, 1)
+
+  want is-equal(as-text(get-field(caller-frame, 'name')), 'triple-sum')
+  want is-equal(to-number(as-number(get-field(caller-frame, 'line'))), 7)
+
+  # Verify source-map: false omits sourceMappingURL and map JSON
+  flex plain-emitted
+    emit-program
+      make program-emit
+        bind root, scratch-root
+        bind file, 'code/math.term'
+        bind target, 'node'
+        bind units, false
+        bind source-map, false
+
+  want plain-emitted.ok
+  want not(contains(plain-emitted.source, '//# sourceMappingURL='))
+
+  flex has-plain-map, false
+
+  sift plain-emitted.source-map-json
+    case some
+      save has-plain-map, true
+    case none
+      save has-plain-map, false
+
+  want not(has-plain-map)
+
+  remove-all(scratch-root)

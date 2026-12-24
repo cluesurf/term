@@ -1,0 +1,432 @@
+# Bounded resource pool (`@fate/base/task/pool`).
+#
+# Enforces exact resource conservation
+# (`add(checked-out, available) == capacity`,
+# `is-minimum(available, 0)`, `is-maximum(checked-out, capacity)`),
+# double-release rejection, and guaranteed release-on-fault cleanup
+# via `with-resource`.
+mark stable
+
+load @fate/base/exception
+  find failure
+
+load @fate/base/list
+  find list
+
+load @fate/base/result
+  find result
+
+# Structured error variants for bounded resource pools.
+form pool-error
+  case invalid-capacity
+    link capacity, like number
+  case pool-exhausted
+    link capacity, like number
+    link checked-out, like number
+  case unknown-lease
+    link lease-identifier, like number
+  case double-release
+    link lease-identifier, like number
+  case pool-closed
+
+# Lease token binding a checked-out resource slot and identity.
+form resource-lease
+  suit item
+  link lease-identifier, like number
+  link slot-index, like number
+  link value, like item
+
+# Bounded resource pool preserving conservation across acquire,
+# release, and fault-triggered unwinds.
+form resource-pool, mark shared
+  suit item
+  link capacity, like number
+  link slots, like list, like item
+  link in-use-flags, like list, like boolean
+  link lease-identifiers, like list, like number
+  link checked-out-count, like number
+  link available-count, like number
+  link next-lease-identifier, like number
+  link closed, like boolean
+
+  task checked-out
+    take self
+    like number
+
+    back self.checked-out-count
+
+  task available
+    take self
+    like number
+
+    back self.available-count
+
+  task total-capacity
+    take self
+    like number
+
+    back self.capacity
+
+  task is-closed
+    take self
+    like boolean
+
+    back self.closed
+
+  task conservation-holds
+    take self
+    like boolean
+
+    back
+      and
+        is-above(self.capacity, 0)
+        is-equal(add(self.checked-out-count, self.available-count), self.capacity)
+        is-minimum(self.available-count, 0)
+        is-minimum(self.checked-out-count, 0)
+        is-maximum(self.checked-out-count, self.capacity)
+
+  # Acquire one available resource slot, decrementing `available`
+  # and incrementing `checked-out` atomically.
+  task acquire
+    take self
+    like result
+      like resource-lease item
+      like pool-error
+
+    case self.closed
+      back make error, bind value, make pool-error.pool-closed
+
+    case is-maximum(self.available-count, 0)
+      back
+        make error
+          bind value
+            make pool-error.pool-exhausted
+              bind capacity, self.capacity
+              bind checked-out, self.checked-out-count
+
+    flex chosen-slot, subtract(0, 1)
+    flex index, 0
+
+    walk test
+      must is-minimum(index, 0)
+      must is-maximum(index, self.in-use-flags.length)
+      down subtract(self.in-use-flags.length, index)
+      hook test
+        and
+          is-below(index, self.capacity)
+          is-below(index, self.in-use-flags.length)
+          is-below(chosen-slot, 0)
+      hook hold
+        case not(self.in-use-flags.get(index))
+          save chosen-slot, index
+
+        save index, add(index, 1)
+
+    case
+      or
+        is-below(chosen-slot, 0)
+        is-minimum(chosen-slot, self.in-use-flags.length)
+        is-minimum(chosen-slot, self.lease-identifiers.length)
+        is-minimum(chosen-slot, self.slots.length)
+
+      back
+        make error
+          bind value
+            make pool-error.pool-exhausted
+              bind capacity, self.capacity
+              bind checked-out, self.checked-out-count
+
+    firm assigned-identifier, self.next-lease-identifier
+
+    self.in-use-flags.set(chosen-slot, true)
+    self.lease-identifiers.set(chosen-slot, assigned-identifier)
+
+    save self.next-lease-identifier, add(assigned-identifier, 1)
+    save self.checked-out-count, add(self.checked-out-count, 1)
+    save self.available-count, subtract(self.available-count, 1)
+
+    back
+      make okay
+        bind value
+          make resource-lease
+            bind lease-identifier, assigned-identifier
+            bind slot-index, chosen-slot
+            bind value, self.slots.get(chosen-slot)
+
+  # Release a checked-out lease back to the pool, rejecting
+  # out-of-range, stale, or double-released tokens.
+  task release
+    take self
+    take lease, like resource-lease item
+    like result
+      like boolean
+      like pool-error
+
+    case
+      or
+        is-below(lease.slot-index, 0)
+        is-minimum(lease.slot-index, self.capacity)
+        is-minimum(lease.slot-index, self.in-use-flags.length)
+        is-minimum(lease.slot-index, self.lease-identifiers.length)
+
+      back
+        make error
+          bind value
+            make pool-error.unknown-lease
+              bind lease-identifier, lease.lease-identifier
+
+    case not(self.in-use-flags.get(lease.slot-index))
+      back
+        make error
+          bind value
+            make pool-error.double-release
+              bind lease-identifier, lease.lease-identifier
+
+    case is-unequal(self.lease-identifiers.get(lease.slot-index), lease.lease-identifier)
+      back
+        make error
+          bind value
+            make pool-error.unknown-lease
+              bind lease-identifier, lease.lease-identifier
+
+    self.in-use-flags.set(lease.slot-index, false)
+    self.lease-identifiers.set(lease.slot-index, 0)
+
+    save self.checked-out-count, subtract(self.checked-out-count, 1)
+    save self.available-count, add(self.available-count, 1)
+
+    back make okay, bind value, true
+
+  # Scoped resource checkout: acquires a slot, runs `action`, and
+  # ALWAYS releases the slot on normal exit or fault unwind so
+  # `checked-out + available == capacity` never leaks resources.
+  task with-resource
+    suit output
+    take self
+    take action
+      like task
+        take value, like item
+        like output
+    like result
+      like output
+      like pool-error
+
+    sift self.acquire()
+      case error
+        take value, name failure-error
+        back make error, bind value, failure-error
+
+      case okay
+        take value, name lease
+
+        fork
+          mark unsafe
+          firm outcome, action(lease.value)
+
+          self.release(lease)
+
+          back make okay, bind value, outcome
+
+        halt take
+          take problem
+          self.release(lease)
+
+          halt failure, bind thing, problem.note
+
+  # Prevent future acquisitions while preserving conservation for
+  # any in-flight leases until they are released.
+  task close
+    take self
+    like boolean
+
+    save self.closed, true
+
+    back true
+
+# Open a bounded resource pool pre-populated with `initial-items`.
+task open-resource-pool
+  suit item
+  take initial-items, like list, like item
+  like result
+    like resource-pool item
+    like pool-error
+
+  firm total, initial-items.length
+
+  case is-maximum(total, 0)
+    back
+      make error
+        bind value
+          make pool-error.invalid-capacity
+            bind capacity, total
+
+  flex copied-slots, like list, like item
+    make list
+  flex initial-flags, like list, like boolean
+    make list
+  flex initial-identifiers, like list, like number
+    make list
+  flex index, 0
+
+  walk test
+    must is-minimum(index, 0)
+    must is-maximum(index, total)
+    down subtract(total, index)
+    hook test
+      and
+        is-below(index, total)
+        is-below(index, initial-items.length)
+    hook hold
+      copied-slots.push(initial-items.get(index))
+      initial-flags.push(false)
+      initial-identifiers.push(0)
+
+      save index, add(index, 1)
+
+  back
+    make okay
+      bind value
+        make resource-pool
+          bind capacity, total
+          bind slots, copied-slots
+          bind in-use-flags, initial-flags
+          bind lease-identifiers, initial-identifiers
+          bind checked-out-count, 0
+          bind available-count, total
+          bind next-lease-identifier, 1
+          bind closed, false
+
+# ---- Verified pure pool conservation contracts ----
+
+# Verified available count after acquiring one resource.
+task verified-available-after-acquire
+  take capacity, like number
+  take checked-out, like number
+  take available, like number
+
+  have is-above(capacity, 0)
+  have is-minimum(checked-out, 0)
+  have is-above(available, 0)
+  have is-equal(add(checked-out, available), capacity)
+
+  like number
+
+  must is-minimum(read(back), 0)
+  must is-below(read(back), available)
+  must is-equal(add(add(checked-out, 1), read(back)), capacity)
+
+  back subtract(available, 1)
+
+# Verified checked-out count after acquiring one resource.
+task verified-checked-out-after-acquire
+  take capacity, like number
+  take checked-out, like number
+  take available, like number
+
+  have is-above(capacity, 0)
+  have is-minimum(checked-out, 0)
+  have is-above(available, 0)
+  have is-equal(add(checked-out, available), capacity)
+
+  like number
+
+  must is-above(read(back), checked-out)
+  must is-maximum(read(back), capacity)
+  must is-equal(add(read(back), subtract(available, 1)), capacity)
+
+  back add(checked-out, 1)
+
+# Verified available count after releasing one resource.
+task verified-available-after-release
+  take capacity, like number
+  take checked-out, like number
+  take available, like number
+
+  have is-above(capacity, 0)
+  have is-above(checked-out, 0)
+  have is-minimum(available, 0)
+  have is-equal(add(checked-out, available), capacity)
+
+  like number
+
+  must is-above(read(back), available)
+  must is-maximum(read(back), capacity)
+  must is-equal(add(subtract(checked-out, 1), read(back)), capacity)
+
+  back add(available, 1)
+
+# Verified checked-out count after releasing one resource.
+task verified-checked-out-after-release
+  take capacity, like number
+  take checked-out, like number
+  take available, like number
+
+  have is-above(capacity, 0)
+  have is-above(checked-out, 0)
+  have is-minimum(available, 0)
+  have is-equal(add(checked-out, available), capacity)
+
+  like number
+
+  must is-minimum(read(back), 0)
+  must is-below(read(back), checked-out)
+  must is-equal(add(read(back), add(available, 1)), capacity)
+
+  back subtract(checked-out, 1)
+
+# ---- Formally proved pool resource conservation rules ----
+
+rule pool-conservation-initial
+  seat capacity, like integer
+  have positive-capacity, is-above(capacity, 0)
+  show hold
+    and
+      is-equal(add(0, capacity), capacity)
+      is-minimum(capacity, 0)
+      is-maximum(0, capacity)
+  calm hold
+
+rule pool-conservation-on-acquire
+  seat capacity, like integer
+  seat checked-out, like integer
+  seat available, like integer
+  have positive-capacity, is-above(capacity, 0)
+  have non-negative-checked-out, is-minimum(checked-out, 0)
+  have has-available, is-above(available, 0)
+  have balanced, is-equal(add(checked-out, available), capacity)
+  show hold
+    and
+      is-equal(add(add(checked-out, 1), subtract(available, 1)), capacity)
+      is-minimum(subtract(available, 1), 0)
+      is-maximum(add(checked-out, 1), capacity)
+  calm hold
+
+rule pool-conservation-on-release
+  seat capacity, like integer
+  seat checked-out, like integer
+  seat available, like integer
+  have positive-capacity, is-above(capacity, 0)
+  have has-checked-out, is-above(checked-out, 0)
+  have non-negative-available, is-minimum(available, 0)
+  have balanced, is-equal(add(checked-out, available), capacity)
+  show hold
+    and
+      is-equal(add(subtract(checked-out, 1), add(available, 1)), capacity)
+      is-minimum(subtract(checked-out, 1), 0)
+      is-maximum(add(available, 1), capacity)
+  calm hold
+
+rule pool-release-on-fault-cleanup
+  seat capacity, like integer
+  seat checked-out, like integer
+  seat available, like integer
+  have positive-capacity, is-above(capacity, 0)
+  have non-negative-checked-out, is-minimum(checked-out, 0)
+  have has-available, is-above(available, 0)
+  have balanced, is-equal(add(checked-out, available), capacity)
+  show hold
+    and
+      is-equal(subtract(add(checked-out, 1), 1), checked-out)
+      is-equal(add(subtract(available, 1), 1), available)
+      is-equal(add(subtract(add(checked-out, 1), 1), add(subtract(available, 1), 1)), capacity)
+  calm hold

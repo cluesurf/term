@@ -1,0 +1,239 @@
+# Which `.tree` files a command (form, lint, time) acts on.
+# Ported from call/code/files.ts.
+#
+# A path may be a FILE, taken as it is, or a DIRECTORY, walked
+# for everything under it, skipping build and dependency
+# folders. With no paths at all the project root is walked.
+#
+# A SHELVED FILE IS SKIPPED WHEN WALKING, the same two ways the
+# build shelves one: a top-level `mark draft` line in a file,
+# and a `draft.tree` in a directory, which shelves that
+# directory and everything under it. Without this,
+# `term form deck --check` could never reach zero: 32 of the 33
+# files it could not parse were shelved drafts.
+#
+# A FILE NAMED EXPLICITLY IS ALWAYS TAKEN. Walking a directory
+# is "everything here that counts"; naming a file is a direct
+# request.
+load @fate/base/exception
+  find defect
+
+load @fate/base/text
+  find ends-with
+
+load @fate/command/work/build/shelving
+  find is-draft-tree
+
+load @fate/base/list
+  find sort, name base-sort
+
+# by code point, on every backend
+load @fate/base/ordering
+  find from-texts, name base-text-order
+
+load @fate/base/path
+  find join, name base-join
+
+# existsSync, statSync and readdirSync with the entries' types
+# on node
+load @fate/base/file/blocking
+  find exists, name base-exists
+  find stat, name base-stat
+  find list, name base-entries
+  find resolve-real, name base-real
+  find path-entry
+
+# node's path.resolve, made absolute against the working
+# directory
+load @fate/command/work/build/real-paths
+  find resolve-under
+
+# `link` is where `term link` puts a DEPENDENCY's source, and
+# walking into it formats, lints and times another package's
+# files: the three `deck/zone/link/@fate/base/...` entries in
+# `term format deck --check` were @fate/base's own files
+# reported twice. The rest is generated output, caches,
+# dependencies and version control
+task is-skipped-folder, mark private
+  take name, like text
+  like boolean
+
+  back
+    or
+      is-equal(name, 'node_modules')
+      is-equal(name, 'host')
+      is-equal(name, 'tail')
+      is-equal(name, 'link')
+      is-equal(name, '.git')
+      is-equal(name, '.base')
+      is-equal(name, 'target')
+
+# where a path leads, following links: 0 for nothing, 1 for a
+# file, 2 for a directory, 3 for anything else
+task kind-at, mark private
+  take target, like text
+  like number
+
+  fork
+    mark unsafe
+    firm stat, base-stat(target)
+    firm kind, stat.kind
+    sift kind
+      case file
+        back 1
+      case directory
+        back 2
+      miss back 3
+
+  halt take
+    take error
+    back 0
+
+mold missing-tree-path, like defect
+  bind note, 'No such file or directory'
+  bind mark, 404
+  link path, like text
+
+task real-path-or, mark private
+  take target, like text
+  like text
+
+  fork
+    mark unsafe
+    back base-real(target)
+
+  halt take
+    take error
+    back target
+
+task safe-entries, mark private
+  take target, like text
+  like list, like path-entry
+
+  fork
+    mark unsafe
+    back base-entries(target)
+
+  halt take
+    take error
+    back make list
+
+# the `.tree` files a walk from one target takes, in the order
+# the host lists each folder. Tracks visited realpaths to avoid
+# symlink-cycle stack overflows and guards unreadable folders.
+task walk-target, mark private
+  take target, like text
+  take named, like boolean
+  take seen
+    like hash
+      like text
+      like boolean
+  like list, like text
+
+  flex found, make list
+  firm kind, kind-at(target)
+
+  case is-equal(kind, 1)
+    case and(ends-with-tree(target), or(named, not(is-draft-tree(target))))
+      found.push(target)
+
+    back found
+
+  case not(is-equal(kind, 2))
+    back found
+
+  firm real-dir, real-path-or(target)
+
+  case seen.has(real-dir)
+    back found
+
+  seen.set(real-dir, true)
+
+  # a `draft.term` or `draft.tree` shelves this directory and
+  # everything under it, in one place instead of per file
+  case
+    or
+      base-exists(base-join(target, 'draft.term'))
+      base-exists(base-join(target, 'draft.tree'))
+
+    back found
+
+  walk safe-entries(target)
+    take entry
+    firm name, entry.name
+
+    # Skip ignored directory names even when reached via symlink.
+    case is-skipped-folder(name)
+      turn next
+
+    walk walk-target(base-join(target, name), false, seen)
+      take inner
+      found.push(inner)
+
+  back found
+
+task ends-with-tree, mark private
+  take file, like text
+  like boolean
+
+  back or(ends-with(file, '.term'), ends-with(file, '.tree'))
+
+# a folder entry's own kind, a link not followed (node's Dirent
+# `isDirectory`)
+task entry-is-folder, mark private
+  take entry, like path-entry
+  like boolean
+
+  firm kind, entry.kind
+
+  sift kind
+    case directory
+      back true
+    miss back false
+
+# sorted by code point, the same order on every backend (the
+# TypeScript sorted by UTF-16 unit, which differs only where a
+# character past U+FFFF meets one from U+E000 to U+FFFF)
+task host-sorted, mark private
+  take files, like list, like text
+  like list, like text
+
+  back base-sort(files, base-text-order)
+
+# Collect the `.tree` files the given paths name, each resolved
+# against the root, or walk the root when none is given
+task collect-tree-files, mark async
+  take paths, like list, like text
+  take root, like text
+  like list, like text
+
+  flex targets, make list
+  firm named, is-above(paths.length, 0)
+
+  fork
+    case named
+      walk paths
+        take one
+        targets.push(resolve-under(root, one))
+    miss
+      targets.push(root)
+
+  flex found, make list
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk targets
+    take target
+
+    case and(named, is-equal(kind-at(target), 0))
+      halt missing-tree-path
+        bind path, target
+
+    walk walk-target(target, named, seen)
+      take inner
+      found.push(inner)
+
+  back host-sorted(found)

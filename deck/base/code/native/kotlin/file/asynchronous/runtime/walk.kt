@@ -1,6 +1,6 @@
 // Minimal single-level asynchronous directory wrapper for Kotlin over `java.nio.file`
 // handed back through `termLoop.handBack`. Recursive traversal and depth limits live
-// once in pure Term (`@term/base/file/asynchronous/walk`).
+// once in pure Term (`@fate/base/file/asynchronous/walk`).
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Paths

@@ -1,0 +1,824 @@
+# THE STRICT TOP-TYPE `unknown` SEAM. An `unknown` may never
+# flow directly into a typed place without narrowing first via
+# `sift` over its type (while covariant `T -> unknown` upcast is
+# allowed). Unconditionally enforced; gradual `unknown` is
+# permanently removed. `dynamic` remains the explicit FFI
+# boundary for host `bind` shims.
+#
+# Ported from check/seam.ts (self-hosting, 2026-10-06). The
+# switch is module state, which Term holds none of: it lives in
+# check/strict.ts beside the strict inference switch, and the
+# checker hands it to `unknown-seam`.
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find split
+  find substring
+
+load @fate/compiler/parser/diagnostic
+  find diagnostic
+  find diagnose
+  find diagnostic-input
+  find span
+
+load @fate/compiler/compile/node
+  find expression
+  find type
+  find is-error-type
+
+load @fate/compiler/compile/type-text
+  find show-type
+
+load ./alias
+  find type-alias
+  find unfold-alias
+
+load ./substitution
+  find resolve-type
+  find substitution
+  find is-form-subtype
+
+load ./checker-switches
+  find checker-switches
+
+load @fate/compiler/base/collection-helpers
+  find has-text
+
+# the types an arm of a `sift` over an `unknown` can name, which
+# every backend can tell apart in its dynamic value
+task narrowable
+  like list, like text
+
+  flex out, make list
+
+  out.push('number')
+  out.push('float')
+  out.push('text')
+  out.push('boolean')
+
+  back out
+
+# THE TESTS THAT NARROW AN `unknown` in the branch they guard,
+# each to the `sift` arm it is the same as:
+# `fork test, is-text(value)` is `sift value / case text`
+# (check/infer.ts `narrowsUnknown`). They have no definition:
+# the resolver lets one through only as a branch's whole test of
+# one local (check/resolve.ts), and the checker rewrites it
+# there, or refuses it
+form type-test
+  link test, like text
+  link label, like text
+  link subject, like text
+
+# a name as written, an overload's arity or type suffix removed:
+# the original's `/__\d+(__\d+)?$/`
+task written-test, mark private
+  take name, like text
+  like text
+
+  firm one-cut, digits-cut(name, name.length)
+
+  case is-below(one-cut, 0)
+    back name
+
+  # the leftmost match is the longer one where it exists:
+  # `__d__d` at the end
+  firm two-cut, digits-cut(name, one-cut)
+
+  case is-minimum(two-cut, 0)
+    back substring(name, 0, two-cut)
+
+  back substring(name, 0, one-cut)
+
+# where `__` and a run of digits ending at `end` begin, or -1
+# where the text does not end so there
+task digits-cut, mark private
+  take name, like text
+  take end, like number
+  like number
+
+  firm digits, split('0123456789', '')
+  flex at, end
+
+  walk case
+    and
+      is-above(at, 0)
+      has-text(digits, substring(name, subtract(at, 1), at))
+
+    save at, subtract(at, 1)
+
+  case is-equal(at, end)
+    back -1
+  case
+    and
+      is-minimum(at, 2)
+      is-equal(substring(name, subtract(at, 2), at), '__')
+
+    back subtract(at, 2)
+
+  back -1
+
+# a branch test that is one of them applied to one local,
+# `is-text(value)`, by its name and the local's
+task type-test-of
+  take cond, like expression
+  like maybe, like type-test
+
+  sift cond
+    case call
+      case is-unequal(args.length, 1)
+        back make none
+
+      flex callee-name, ''
+
+      sift callee
+        case variable
+          save callee-name, name
+        miss back make none
+
+      flex subject-name, ''
+      firm subject, get(args, 0)
+
+      sift subject
+        case variable
+          save subject-name, name
+        miss back make none
+
+      # an overload renamed by arity or type keeps its written
+      # name before the suffix (check/disambiguate.tree)
+      firm test-name, written-test(callee-name)
+
+      walk narrowable()
+        take one
+
+        case is-equal(test-name, 'is-{one}')
+          firm found
+            make type-test
+              bind test, test-name
+              bind label, one
+              bind subject, subject-name
+
+          back make some, found
+
+      back make none
+
+    miss back make none
+
+# a type a value of its own goes into: not the gradual pair, not
+# an error type, and not a variable still being solved
+task typed, mark private
+  take given, like type
+  like boolean
+
+  sift given
+    case unknown
+      back false
+    case dynamic
+      back false
+    case error
+      back false
+    case variable
+      back false
+    miss back true
+
+task is-unknown, mark private
+  take given, like type
+  like boolean
+
+  sift given
+    case unknown
+      take poisoned, name poisoned-flag
+      back not(poisoned-flag)
+    miss back false
+
+# polarity of a structural position during recursive
+# `unknown-seam` checking:
+#
+# - `covariant`: outer expressions and function results (`unknown` -> settled refused)
+# - `contravariant`: function inputs (settled -> `unknown` refused)
+# - `invariant`: mutable lists, hashes, and generic container args (both directions refused)
+form seam-polarity, mark text
+  case covariant
+  case contravariant
+  case invariant
+
+# summary of `dynamic` boundary crossings for `--audit-dynamic`
+# metadata reporting
+form dynamic-boundary-summary
+  link entered-count, like number
+  link unvalidated-count, like number
+  link sites, like list, like text
+
+task flip-polarity, mark private
+  take polarity, like seam-polarity
+  like seam-polarity
+
+  sift polarity
+    case covariant
+      back make seam-polarity.contravariant
+    case contravariant
+      back make seam-polarity.covariant
+    case invariant
+      back make seam-polarity.invariant
+
+task contains-dynamic-type, mark private
+  take sub, like substitution
+  take given, like type
+  take depth, like number
+  like boolean
+
+  case is-above(depth, 64)
+    back false
+
+  firm resolved, resolve-type(sub, given)
+
+  sift resolved
+    case dynamic
+      back true
+    case array
+      back contains-dynamic-type(sub, element, add(depth, 1))
+    case map
+      back
+        or
+          contains-dynamic-type(sub, key, add(depth, 1))
+          contains-dynamic-type(sub, value, add(depth, 1))
+
+    case function
+      walk params
+        take param
+
+        case contains-dynamic-type(sub, param, add(depth, 1))
+          back true
+
+      back contains-dynamic-type(sub, result, add(depth, 1))
+
+    case named
+      walk args
+        take arg
+
+        case contains-dynamic-type(sub, arg, add(depth, 1))
+          back true
+
+      back false
+
+    miss back false
+
+# audit a set of `(actual, wanted, site-label)` flows for
+# `dynamic` boundary crossings
+task audit-dynamic-boundaries
+  take sub, like substitution
+  take actual-types, like list, like type
+  take wanted-types, like list, like type
+  take site-labels, like list, like text
+  like dynamic-boundary-summary
+
+  flex entered, 0
+  flex unvalidated, 0
+  flex sites, like list, like text
+    make list
+  flex index, 0
+
+  walk actual-types
+    take actual
+    firm has-dynamic, contains-dynamic-type(sub, actual, 0)
+    case has-dynamic
+      save entered, add(entered, 1)
+      flex label, ''
+
+      case is-below(index, site-labels.length)
+        save label, get(site-labels, index)
+
+      case is-below(index, wanted-types.length)
+        firm wanted, resolve-type(sub, get(wanted-types, index))
+
+        case
+          and
+            typed(wanted)
+            not(contains-dynamic-type(sub, wanted, 0))
+
+          save unvalidated, add(unvalidated, 1)
+
+          case is-present(label)
+            sites.push(label)
+
+    save index, add(index, 1)
+
+  back
+    make dynamic-boundary-summary
+      bind entered-count, entered
+      bind unvalidated-count, unvalidated
+      bind sites, sites
+
+# actionable `sift`-narrowing migration hint tailored to the
+# wanted type shape
+task narrowing-migration-hint
+  take resolved, like type
+  take shown, like text
+  take article, like text
+  like text
+
+  case has-text(narrowable(), shown)
+    back 'narrow first with `sift value` using a `case {shown}` arm (and `miss`), or guard with `fork test, is-{shown}(value)`'
+
+  sift resolved
+    case array
+      take element
+      firm element-shown, show-type(element)
+
+      back 'narrow with `sift value` using `case list` with `like {element-shown}` and a `miss` arm, or annotate the producer with `like {shown}`'
+
+    case map
+      take key, name map-key
+      take value, name map-value
+      firm key-shown, show-type(map-key)
+      firm value-shown, show-type(map-value)
+
+      back 'narrow with `sift value` using `case hash` with `like {key-shown}` and `like {value-shown}` and a `miss` arm, or annotate the producer with `like {shown}`'
+
+    case named
+      take name, name named-name
+      take args, name named-args
+
+      case
+        and
+          is-equal(named-name, 'list')
+          is-above(named-args.length, 0)
+
+        firm element-shown, show-type(get(named-args, 0))
+        back 'narrow with `sift value` using `case list` with `like {element-shown}` and a `miss` arm, or annotate the producer with `like {shown}`'
+
+      case
+        and
+          is-equal(named-name, 'hash')
+          is-minimum(named-args.length, 2)
+
+        firm key-shown, show-type(get(named-args, 0))
+        firm value-shown, show-type(get(named-args, 1))
+
+        back 'narrow with `sift value` using `case hash` with `like {key-shown}` and `like {value-shown}` and a `miss` arm, or annotate the producer with `like {shown}`'
+
+      case is-equal(named-args.length, 0)
+        back 'narrow with `sift value` using a `case {shown}` arm and a `miss` arm, or annotate the producer with `like {shown}`'
+
+      back '{article} {shown} cannot be told apart inside an unknown on every backend: annotate the producer with `like {shown}`, or wrap it in a non-generic form and narrow with `sift`'
+
+    miss
+      back '{article} {shown} cannot be told apart inside an unknown on every backend: take `like {shown}` where the value is made, or give it a form with a case per kind and narrow with `sift`'
+
+task article-for, mark private
+  take shown, like text
+  like text
+
+  case is-above(shown.length, 0)
+    case has-text(split('aeiou', ''), substring(shown, 0, 1))
+      back 'an'
+
+  back 'a'
+
+# `mark shared` diagnostic sink so recursive seam checks
+# accumulate identically across TS, Rust, Swift, and Kotlin (D1
+# value semantics)
+form seam-collector, mark shared
+  link diagnostics, like list, like diagnostic
+
+task emit-unknown-seam-diagnostic, mark private
+  take resolved, like type
+  take at, like span
+  take what, like text
+  take file, like text
+  take reversed, like boolean
+  take collector, like seam-collector
+  like void
+
+  firm shown, show-type(resolved)
+  firm article, article-for(shown)
+  firm hint, narrowing-migration-hint(resolved, shown, article)
+  flex text-message
+    '{what}: an unknown value where {article} {shown} is wanted. An unknown can hold any value, so it is narrowed first, by a `sift` over its type'
+
+  case reversed
+    save text-message
+      '{what}: {article} {shown} cannot flow where an unknown is expected in a contravariant or invariant position because an unknown caller value may violate `{shown}`'
+
+  firm input
+    make diagnostic-input
+      bind file, file
+      bind span, at
+      bind message, make some, text-message
+      bind hint, make some, hint
+  firm kind, make type-mismatch
+
+  collector.diagnostics.push(diagnose(kind, input))
+
+task emit-seam-depth-diagnostic
+  mark private
+  take at, like span
+  take what, like text
+  take file, like text
+  take collector, like seam-collector
+
+  firm text-message
+    '{what}: type nesting exceeded the gradual seam depth limit (64), so unknown safety could not be verified'
+  firm hint-text
+    'simplify the nested type or introduce a named form alias to reduce nesting depth'
+  firm input
+    make diagnostic-input
+      bind file, file
+      bind span, at
+      bind message, make some, text-message
+      bind hint, make some, hint-text
+  firm kind, make type-mismatch
+
+  collector.diagnostics.push(diagnose(kind, input))
+
+task check-unknown-seam-walk, mark private
+  take sub, like substitution
+  take aliases
+    like hash
+      like text
+      like type-alias
+  take actual, like type
+  take wanted, like type
+  take polarity, like seam-polarity
+  take at, like span
+  take what, like text
+  take file, like text
+  take depth, like number
+  take collector, like seam-collector
+
+  case is-above(depth, 64)
+    emit-seam-depth-diagnostic
+      bind at, at
+      bind what, what
+      bind file, file
+      bind collector, collector
+
+    back
+
+  firm resolved-actual
+    resolve-type(sub, unfold-alias(resolve-type(sub, actual), aliases))
+  firm resolved-wanted
+    resolve-type(sub, unfold-alias(resolve-type(sub, wanted), aliases))
+
+  # poisoned error types already reported their root cause;
+  # never emit cascading seam errors
+  case
+    or
+      is-error-type(resolved-actual)
+      is-error-type(resolved-wanted)
+
+    back
+
+  # `dynamic` is the explicit FFI boundary and bypasses the
+  # gradual `unknown` seam
+  case
+    or
+      is-equal(resolved-actual.kind, 'dynamic')
+      is-equal(resolved-wanted.kind, 'dynamic')
+
+    back
+
+  firm actual-unknown, is-unknown(resolved-actual)
+  firm wanted-unknown, is-unknown(resolved-wanted)
+
+  # leaf polarity checks
+  sift polarity
+    case covariant
+      case and(actual-unknown, typed(resolved-wanted))
+        emit-unknown-seam-diagnostic resolved-wanted, at, what, file, false, collector
+        back
+    case contravariant
+      case and(wanted-unknown, typed(resolved-actual))
+        emit-unknown-seam-diagnostic(resolved-actual, at, what, file, true, collector)
+        back
+
+    case invariant
+      case and(actual-unknown, typed(resolved-wanted))
+        emit-unknown-seam-diagnostic resolved-wanted, at, what, file, false, collector
+        back
+
+      case and(wanted-unknown, typed(resolved-actual))
+        emit-unknown-seam-diagnostic(resolved-actual, at, what, file, true, collector)
+        back
+
+  # recursive structural walk across containers, functions, and
+  # generic named forms
+  sift resolved-actual
+    case array
+      take element, name actual-element
+
+      sift resolved-wanted
+        case array
+          take element, name wanted-element
+          check-unknown-seam-walk
+            bind sub, sub
+            bind aliases, aliases
+            bind actual, actual-element
+            bind wanted, wanted-element
+            bind polarity, make seam-polarity.invariant
+            bind at, at
+            bind what, '{what} (list element)'
+            bind file, file
+            bind depth, add(depth, 1)
+            bind collector, collector
+
+        miss back
+
+    case map
+      take key, name actual-key
+      take value, name actual-value
+
+      sift resolved-wanted
+        case map
+          take key, name wanted-key
+          take value, name wanted-value
+          check-unknown-seam-walk
+            bind sub, sub
+            bind aliases, aliases
+            bind actual, actual-key
+            bind wanted, wanted-key
+            bind polarity, make seam-polarity.invariant
+            bind at, at
+            bind what, '{what} (hash key)'
+            bind file, file
+            bind depth, add(depth, 1)
+            bind collector, collector
+          check-unknown-seam-walk
+            bind sub, sub
+            bind aliases, aliases
+            bind actual, actual-value
+            bind wanted, wanted-value
+            bind polarity, make seam-polarity.invariant
+            bind at, at
+            bind what, '{what} (hash value)'
+            bind file, file
+            bind depth, add(depth, 1)
+            bind collector, collector
+
+        miss back
+
+    case function
+      take params, name actual-params
+      take result, name actual-result
+
+      sift resolved-wanted
+        case function
+          take params, name wanted-params
+          take result, name wanted-result
+          firm param-polarity, flip-polarity(polarity)
+          flex limit, actual-params.length
+
+          case is-below(wanted-params.length, limit)
+            save limit, wanted-params.length
+
+          flex param-index, 0
+
+          walk case, is-below(param-index, limit)
+            firm position-number, add(param-index, 1)
+
+            check-unknown-seam-walk
+              bind sub, sub
+              bind aliases, aliases
+              bind actual, get(actual-params, param-index)
+              bind wanted, get(wanted-params, param-index)
+              bind polarity, param-polarity
+              bind at, at
+              bind what, '{what} (parameter {position-number})'
+              bind file, file
+              bind depth, add(depth, 1)
+              bind collector, collector
+
+            save param-index, add(param-index, 1)
+
+          check-unknown-seam-walk
+            bind sub, sub
+            bind aliases, aliases
+            bind actual, actual-result
+            bind wanted, wanted-result
+            bind polarity, polarity
+            bind at, at
+            bind what, '{what} (return value)'
+            bind file, file
+            bind depth, add(depth, 1)
+            bind collector, collector
+
+        miss back
+
+    case named
+      take name, name actual-name
+      take args, name actual-args
+
+      sift resolved-wanted
+        case named
+          take name, name wanted-name
+          take args, name wanted-args
+
+          firm related-names
+            or
+              is-same(actual-name, wanted-name)
+              is-form-subtype
+                bind sub, sub
+                bind child-name, actual-name
+                bind parent-name, wanted-name
+              is-form-subtype
+                bind sub, sub
+                bind child-name, wanted-name
+                bind parent-name, actual-name
+
+          case related-names
+            flex argument-limit, actual-args.length
+
+            case is-below(wanted-args.length, argument-limit)
+              save argument-limit, wanted-args.length
+
+            flex argument-index, 0
+
+            walk case, is-below(argument-index, argument-limit)
+              firm argument-number, add(argument-index, 1)
+
+              check-unknown-seam-walk
+                bind sub, sub
+                bind aliases, aliases
+                bind actual, actual-args.get(argument-index)
+                bind wanted, wanted-args.get(argument-index)
+                bind polarity, make seam-polarity.invariant
+                bind at, at
+                bind what, '{what} ({actual-name} type argument {argument-number})'
+                bind file, file
+                bind depth, add(depth, 1)
+                bind collector, collector
+
+              save argument-index, add(argument-index, 1)
+
+        miss back
+
+    miss back
+
+# recursive polarity-aware `unknown` seam check unfolding
+# transparent `aliases`
+task unknown-seam-with-aliases
+  take on, like boolean
+  take sub, like substitution
+  take aliases
+    like hash
+      like text
+      like type-alias
+  take actual, like type
+  take wanted, like type
+  take at, like span
+  take what, like text
+  take file, like text
+  like list, like diagnostic
+
+  firm collector, make seam-collector, bind diagnostics, make list
+
+  case not(on)
+    back collector.diagnostics
+
+  check-unknown-seam-walk
+    bind sub, sub
+    bind aliases, aliases
+    bind actual, actual
+    bind wanted, wanted
+    bind polarity, make seam-polarity.covariant
+    bind at, at
+    bind what, what
+    bind file, file
+    bind depth, 0
+    bind collector, collector
+
+  back collector.diagnostics
+
+# the refusal of an `unknown` handed to a typed place, when the
+# seam is `on` and the two sides already unified (recursively
+# checks nested containers and contravariant function
+# parameters)
+task unknown-seam
+  take on, like boolean
+  take sub, like substitution
+  take actual, like type
+  take wanted, like type
+  take at, like span
+  take what, like text
+  take file, like text
+  like list, like diagnostic
+
+  flex empty-aliases
+    like hash
+      like text
+      like type-alias
+    make hash
+
+  back
+    unknown-seam-with-aliases
+      bind on, on
+      bind sub, sub
+      bind aliases, empty-aliases
+      bind actual, actual
+      bind wanted, wanted
+      bind at, at
+      bind what, what
+      bind file, file
+
+# Switch-aware seam check: strict top-type `unknown` enforcement
+# is unconditionally active regardless of caller switches.
+task unknown-seam-with-switches
+  take switches, like checker-switches
+  take substitution-state, like substitution
+  take aliases
+    like hash
+      like text
+      like type-alias
+  take actual, like type
+  take wanted, like type
+  take at, like span
+  take what, like text
+  take file, like text
+  like list, like diagnostic
+
+  case switches.seam
+    flex switch-seen, 0
+
+  back
+    unknown-seam-with-aliases
+      bind on, true
+      bind sub, substitution-state
+      bind aliases, aliases
+      bind actual, actual
+      bind wanted, wanted
+      bind at, at
+      bind what, what
+      bind file, file
+
+# One unnarrowed `unknown` -> typed crossing recorded during a
+# strict-seam census.
+form seam-census-entry
+  link file, like text
+  link line, like number
+  link context, like text
+  link actual-type, like text
+  link wanted-type, like text
+  link message, like text
+
+# Aggregated census of `unknown` seam crossings blocking default
+# strict graduation.
+form seam-census-report
+  link total-crossings, like number
+  link entries, like list, like seam-census-entry
+
+# Collects structured census entries for one site regardless of
+# process switch defaults.
+task collect-unknown-seam-census
+  take substitution-state, like substitution
+  take aliases
+    like hash
+      like text
+      like type-alias
+  take actual, like type
+  take wanted, like type
+  take at, like span
+  take what, like text
+  take file, like text
+  like list, like seam-census-entry
+
+  firm found
+    unknown-seam-with-aliases
+      bind on, true
+      bind sub, substitution-state
+      bind aliases, aliases
+      bind actual, actual
+      bind wanted, wanted
+      bind at, at
+      bind what, what
+      bind file, file
+  flex entries, make list
+  firm actual-shown, show-type(resolve-type(substitution-state, actual))
+  firm wanted-shown, show-type(resolve-type(substitution-state, wanted))
+
+  walk found
+    take item
+    entries.push
+      make seam-census-entry
+        bind file, item.file
+        bind line, add(item.span.start.line, 1)
+        bind context, what
+        bind actual-type, actual-shown
+        bind wanted-type, wanted-shown
+        bind message, item.message
+
+  back entries
+
+# Summarizes collected seam crossings into a report record.
+task summarize-seam-census
+  take entries, like list, like seam-census-entry
+  like seam-census-report
+
+  back
+    make seam-census-report
+      bind total-crossings, entries.length
+      bind entries, entries

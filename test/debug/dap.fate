@@ -1,0 +1,971 @@
+# DAP debugger server: Content-Length framing, ECMA-426 Source
+# Map v3 bidirectional lookup, DAP session routing, and
+# V8/lldb-dap launch builders
+
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/boolean
+  find not
+
+load @fate/base/float
+  find to-number
+
+load @fate/base/bytes
+  find from-text, name bytes-of-text
+  find length, name byte-count
+  find slice, name cut-bytes
+
+load @fate/base/text
+  find contains
+  find starts-with
+  find split
+
+load @fate/base/json
+  find parse, name parse-json
+  find get-field
+  find as-text
+  find as-number
+  find as-boolean
+  find array-size
+  find array-item
+
+load @fate/compiler/compile/typescript/emit
+  find source-mapping
+  find encode-source-map-v3
+  find source-map-json
+
+load @fate/compiler/compile/program/emit
+  find typescript-options
+  find emit-typescript-with-map
+
+load @fate/compiler/compile/program/entry
+  find text-request
+  find compile-text
+
+load @fate/command/work/debug/dap-server
+  find dap-frame-result
+  find dap-reader
+  find source-map-index
+  find generated-location
+  find tree-location
+  find lldb-dap-spec
+  find generated-frame
+  find dap-variable
+  find dap-reply
+  find dap-session
+  find encode-dap-message
+  find decode-dap-frame
+  find decode-dap-text
+  find make-dap-reader
+  find feed-dap-bytes
+  find feed-dap-text
+  find parse-source-map-index
+  find tree-to-generated
+  find generated-to-tree
+  find build-v8-inspect-command
+  find build-lldb-dap-command
+  find make-dap-session
+  find register-source-map
+  find register-source-map-json
+  find set-generated-frames
+  find set-scope-variables
+  find load-dap-trace-jsonl
+  find handle-dap-request
+
+load @fate/command/work/debug/execution-trace
+  find make-execution-trace
+  find record-trace-event
+  find create-checkpoint
+  find encode-trace-jsonl
+  find decode-trace-jsonl
+
+# ---- Shared Sample Compilation Fixture ----
+firm sample-tree-source
+  'task add-numbers\n  take left, like number\n  take right, like number\n  like number\n  back add(left, right)\n\ntask double-it\n  take value, like number\n  like number\n  back add-numbers(value, value)\n'
+
+firm compiled-sample, compile-text(text-request('sample.tree', sample-tree-source))
+
+form emitted-sample-bundle
+  link ok, like boolean
+  link code, like text
+  link map-json, like text
+
+task build-sample-bundle
+  like emitted-sample-bundle
+
+  firm fail
+    make emitted-sample-bundle
+      bind ok, false
+      bind code, ''
+      bind map-json, ''
+
+  sift compiled-sample.pending
+    case none
+      back fail
+
+    case some
+      take pending
+      firm opts
+        make typescript-options
+          bind env, make some, 'node'
+          bind source-map, make some, true
+      firm emitted, emit-typescript-with-map(pending, opts)
+
+      sift emitted.map-json
+        case none
+          back fail
+
+        case some
+          take raw-map
+          back
+            make emitted-sample-bundle
+              bind ok, true
+              bind code, emitted.code
+              bind map-json, raw-map
+
+# ---- 1. Content-Length Framing Tests ----
+test 'DAP Content-Length framing round-trips ASCII and multi-byte UTF-8 payloads accurately'
+  flex ascii-body, '\{"seq":1,"type":"request","command":"initialize"\}'
+  flex framed-ascii, encode-dap-message(ascii-body)
+
+  want starts-with(framed-ascii, 'Content-Length: 49\r\n\r\n')
+
+  flex dec-ascii, decode-dap-text(framed-ascii)
+
+  want dec-ascii.complete
+  want is-equal(dec-ascii.frames.length, 1)
+  want is-equal(dec-ascii.frames.get(0), ascii-body)
+  want is-equal(byte-count(dec-ascii.rest), 0)
+
+  # Multi-byte UTF-8: CJK + Greek + emoji have more UTF-8 bytes
+  # than code points
+  flex utf8-body
+    '\{"seq":2,"type":"request","command":"evaluate","arguments":\{"expression":"αβγ 日本語 🚀"\}\}'
+  flex utf8-bytes, byte-count(bytes-of-text(utf8-body))
+  flex framed-utf8, encode-dap-message(utf8-body)
+
+  want starts-with(framed-utf8, 'Content-Length: {utf8-bytes}\r\n\r\n')
+
+  flex dec-utf8, decode-dap-text(framed-utf8)
+
+  want dec-utf8.complete
+  want is-equal(dec-utf8.frames.length, 1)
+  want is-equal(dec-utf8.frames.get(0), utf8-body)
+  want is-equal(byte-count(dec-utf8.rest), 0)
+
+test 'DAP framing handles pipelined messages and partial buffers split mid-header and mid-UTF-8 byte'
+  flex msg1, '\{"seq":1,"command":"initialize"\}'
+  flex msg2, '\{"seq":2,"command":"threads","note":"日本語"\}'
+  flex msg3, '\{"seq":3,"command":"disconnect"\}'
+  flex wire1, encode-dap-message(msg1)
+  flex wire2, encode-dap-message(msg2)
+  flex wire3, encode-dap-message(msg3)
+  flex combined, bytes-of-text('{wire1}{wire2}{wire3}')
+
+  # Pipelined buffer: first two messages complete + partial
+  # third message
+  flex total-len, byte-count(combined)
+  flex cut-point, subtract(total-len, 10)
+  flex first-chunk
+    cut-bytes
+      bind value, combined
+      bind start, 0
+      bind end, cut-point
+  flex second-chunk
+    cut-bytes
+      bind value, combined
+      bind start, cut-point
+      bind end, total-len
+  flex dec-pipe, decode-dap-frame(first-chunk)
+
+  want dec-pipe.complete
+  want is-equal(dec-pipe.frames.length, 2)
+  want is-equal(dec-pipe.frames.get(0), msg1)
+  want is-equal(dec-pipe.frames.get(1), msg2)
+  want is-above(byte-count(dec-pipe.rest), 0)
+
+  # Stateful dap-reader feeding byte-by-byte across multi-byte
+  # UTF-8 boundary
+  flex reader, make-dap-reader()
+  flex first-batch, feed-dap-bytes(reader, first-chunk)
+
+  want is-equal(first-batch.length, 2)
+
+  flex rest-batch, feed-dap-bytes(reader, second-chunk)
+
+  want is-equal(rest-batch.length, 1)
+  want is-equal(rest-batch.get(0), msg3)
+  want is-equal(byte-count(reader.buffer), 0)
+
+  # Case-insensitive header with extra Content-Type line
+  flex custom-wire
+    'Content-Type: application/vscode-jsonrpc; charset=utf-8\r\ncontent-length: 31\r\n\r\n\{"seq":9,"command":"terminate"\}'
+  flex custom-dec, decode-dap-text(custom-wire)
+
+  want custom-dec.complete
+  want is-equal(custom-dec.frames.length, 1)
+  want is-equal(custom-dec.frames.get(0), '\{"seq":9,"command":"terminate"\}')
+
+# ---- 2. Source Map v3 Bidirectional Translation Tests ----
+test 'Source Map v3 bidirectional lookup maps real Term-emitted .ts.map lines and kebab-case symbols'
+  flex bundle, build-sample-bundle()
+
+  want bundle.ok
+
+  flex index, parse-source-map-index(bundle.map-json)
+
+  want is-equal(index.generated-file, 'sample.ts')
+  want is-equal(index.sources.length, 1)
+  want is-equal(index.sources.get(0), 'sample.tree')
+  want is-above(index.segments.length, 1)
+
+  # Forward lookup: .tree 1-based line 1 (add-numbers) ->
+  # generated .ts line containing `function addNumbers`
+  flex code-lines, split(bundle.code, '\n')
+  flex add-gen
+    tree-to-generated
+      bind index, index
+      bind tree-file, '/workspace/code/sample.tree'
+      bind tree-line, 1
+  flex add-gen-line, 0
+  flex add-gen-col, 0
+  flex add-ok, false
+
+  sift add-gen
+    case some
+      take loc
+      save add-gen-line, loc.line
+      save add-gen-col, loc.column
+      flex emitted-line, code-lines.get(subtract(loc.line, 1))
+      save add-ok
+        and
+          loc.exact
+          is-equal(loc.file, 'sample.ts')
+          contains(emitted-line, 'function addNumbers')
+
+    case none
+      save add-ok, false
+
+  want add-ok
+
+  # Forward lookup: .tree 1-based line 7 (double-it) ->
+  # generated .ts line containing `function doubleIt`
+  flex dbl-gen
+    tree-to-generated
+      bind index, index
+      bind tree-file, 'sample.tree'
+      bind tree-line, 7
+  flex dbl-gen-line, 0
+  flex dbl-gen-col, 0
+  flex dbl-ok, false
+
+  sift dbl-gen
+    case some
+      take loc
+      save dbl-gen-line, loc.line
+      save dbl-gen-col, loc.column
+      flex emitted-line, code-lines.get(subtract(loc.line, 1))
+      save dbl-ok
+        and
+          loc.exact
+          contains(emitted-line, 'function doubleIt')
+
+    case none
+      save dbl-ok, false
+
+  want dbl-ok
+
+  # Forward snap: unmapped .tree line 4 inside add-numbers snaps
+  # to nearest mapped line (line 7) with exact = false
+  flex snapped
+    tree-to-generated
+      bind index, index
+      bind tree-file, 'sample.tree'
+      bind tree-line, 4
+  flex snap-ok, false
+
+  sift snapped
+    case some
+      take loc
+      save snap-ok
+        and
+          not(loc.exact)
+          is-equal(loc.source-line, 7)
+
+    case none
+      save snap-ok, false
+
+  want snap-ok
+
+  # Reverse lookup: generated addNumbers line -> sample.tree
+  # line 1 + Term symbol `add-numbers`
+  flex rev-add
+    generated-to-tree
+      bind index, index
+      bind gen-line, add-gen-line
+      bind gen-col, add-gen-col
+  flex rev-add-ok, false
+
+  sift rev-add
+    case some
+      take loc
+      flex sym-match, false
+
+      sift loc.name
+        case some
+          take nm
+          save sym-match, is-equal(nm, 'add-numbers')
+        case none
+          save sym-match, false
+
+      save rev-add-ok
+        and
+          is-equal(loc.file, 'sample.tree')
+          is-equal(loc.line, 1)
+          is-equal(loc.column, 1)
+          sym-match
+
+    case none
+      save rev-add-ok, false
+
+  want rev-add-ok
+
+  # Reverse lookup: generated doubleIt body line (add 1 to
+  # gen-line) still resolves enclosing `double-it` on line 7
+  flex rev-dbl
+    generated-to-tree
+      bind index, index
+      bind gen-line, add(dbl-gen-line, 1)
+      bind gen-col, 5
+  flex rev-dbl-ok, false
+
+  sift rev-dbl
+    case some
+      take loc
+      flex sym-match, false
+
+      sift loc.name
+        case some
+          take nm
+          save sym-match, is-equal(nm, 'double-it')
+        case none
+          save sym-match, false
+
+      save rev-dbl-ok
+        and
+          is-equal(loc.file, 'sample.tree')
+          is-equal(loc.line, 7)
+          sym-match
+
+    case none
+      save rev-dbl-ok, false
+
+  want rev-dbl-ok
+
+test 'Source Map v3 bidirectional lookup matches direct encode-source-map-v3 + source-map-json output'
+  flex entries, make list
+
+  push entries
+    make source-mapping
+      bind generated-line, 4
+      bind generated-column, 0
+      bind source-file, 'code/math.tree'
+      bind source-line, 9
+      bind source-column, 0
+      bind name, make some, 'compute-ratio'
+  push entries
+    make source-mapping
+      bind generated-line, 5
+      bind generated-column, 2
+      bind source-file, 'code/math.tree'
+      bind source-line, 12
+      bind source-column, 2
+      bind name, make none
+
+  flex sm, encode-source-map-v3('host/math.ts', entries)
+  flex json-str, source-map-json(sm)
+  flex idx, parse-source-map-index(json-str)
+  flex fwd
+    tree-to-generated
+      bind index, idx
+      bind tree-file, 'code/math.tree'
+      bind tree-line, 10
+  flex fwd-ok, false
+
+  sift fwd
+    case some
+      take loc
+      save fwd-ok
+        and
+          loc.exact
+          is-equal(loc.line, 5)
+          is-equal(loc.column, 1)
+
+    case none
+      save fwd-ok, false
+
+  want fwd-ok
+
+  flex rev
+    generated-to-tree
+      bind index, idx
+      bind gen-line, 6
+      bind gen-col, 4
+  flex rev-ok, false
+
+  sift rev
+    case some
+      take loc
+      save rev-ok
+        and
+          is-equal(loc.file, 'code/math.tree')
+          is-equal(loc.line, 13)
+          is-equal(loc.column, 3)
+
+    case none
+      save rev-ok, false
+
+  want rev-ok
+
+# ---- 3. Full DAP Protocol Session Tests ----
+test 'Full DAP session handles initialize, launch, setBreakpoints, configurationDone, threads, stackTrace, scopes, variables, stepping, evaluate, and disconnect'
+  flex bundle, build-sample-bundle()
+
+  want bundle.ok
+
+  flex index, parse-source-map-index(bundle.map-json)
+  flex session, make-dap-session()
+
+  register-source-map(session, index)
+
+  # 1. initialize
+  flex r-init
+    handle-dap-request session
+      '\{"seq":1,"type":"request","command":"initialize","arguments":\{"adapterID":"term"\}\}'
+
+  want not(r-init.should-exit)
+
+  flex init-json, parse-json(r-init.response)
+
+  want as-boolean(get-field(init-json, 'success'))
+  want is-equal(as-text(get-field(init-json, 'command')), 'initialize')
+
+  flex init-body, get-field(init-json, 'body')
+
+  want as-boolean(get-field(init-body, 'supportsConfigurationDoneRequest'))
+  want as-boolean(get-field(init-body, 'supportsEvaluateForHovers'))
+  want as-boolean(get-field(init-body, 'supportsSteppingGranularity'))
+  want as-boolean(get-field(init-body, 'supportsTerminateRequest'))
+  want is-equal(r-init.events.length, 1)
+  want
+    is-equal as-text(get-field(parse-json(r-init.events.get(0)), 'event'))
+      'initialized'
+
+  # 2. launch (default node target -> V8 Inspector command)
+  flex r-launch
+    handle-dap-request session
+      '\{"seq":2,"type":"request","command":"launch","arguments":\{"program":"host/sample.js","target":"node","args":["--mode","fast"],"stopOnEntry":true\}\}'
+  flex launch-json, parse-json(r-launch.response)
+
+  want as-boolean(get-field(launch-json, 'success'))
+  want is-equal(session.target, 'node')
+  want is-equal(session.launch-command.length, 5)
+  want is-equal(session.launch-command.get(0), '--inspect-brk=0')
+  want is-equal(session.launch-command.get(1), '--enable-source-maps')
+  want is-equal(session.launch-command.get(2), 'host/sample.js')
+  want is-equal(session.launch-command.get(3), '--mode')
+  want is-equal(session.launch-command.get(4), 'fast')
+
+  # 3. setBreakpoints on .tree lines 1 and 7
+  flex r-bp
+    handle-dap-request session
+      '\{"seq":3,"type":"request","command":"setBreakpoints","arguments":\{"source":\{"path":"/repo/sample.tree"\},"breakpoints":[\{"line":1\},\{"line":7,"condition":"value > 0"\}]\}\}'
+  flex bp-json, parse-json(r-bp.response)
+
+  want as-boolean(get-field(bp-json, 'success'))
+
+  flex bp-arr, get-field(get-field(bp-json, 'body'), 'breakpoints')
+
+  want is-equal(array-size(bp-arr), 2)
+
+  flex bp0, array-item(bp-arr, 0)
+  flex bp1, array-item(bp-arr, 1)
+
+  want as-boolean(get-field(bp0, 'verified'))
+  want is-equal(to-number(as-number(get-field(bp0, 'line'))), 1)
+  want is-equal(as-text(get-field(bp0, 'generatedFile')), 'sample.ts')
+
+  flex bp0-gen-line, to-number(as-number(get-field(bp0, 'generatedLine')))
+
+  want is-above(bp0-gen-line, 0)
+  want as-boolean(get-field(bp1, 'verified'))
+  want is-equal(to-number(as-number(get-field(bp1, 'line'))), 7)
+
+  flex bp1-gen-line, to-number(as-number(get-field(bp1, 'generatedLine')))
+
+  want is-above(bp1-gen-line, bp0-gen-line)
+
+  # Unmapped file breakpoint returns verified = false without
+  # crashing
+  flex r-bp-miss
+    handle-dap-request session
+      '\{"seq":4,"type":"request","command":"setBreakpoints","arguments":\{"source":\{"path":"/repo/unknown.tree"\},"breakpoints":[\{"line":3\}]\}\}'
+  flex bp-miss-arr
+    get-field(get-field(parse-json(r-bp-miss.response), 'body'), 'breakpoints')
+
+  want not(as-boolean(get-field(array-item(bp-miss-arr, 0), 'verified')))
+
+  # 4. configurationDone emits stopped(entry)
+  flex r-cfg
+    handle-dap-request session
+      '\{"seq":5,"type":"request","command":"configurationDone"\}'
+
+  want as-boolean(get-field(parse-json(r-cfg.response), 'success'))
+  want is-equal(r-cfg.events.length, 1)
+
+  flex stop-ev, parse-json(r-cfg.events.get(0))
+
+  want is-equal(as-text(get-field(stop-ev, 'event')), 'stopped')
+  want is-equal(as-text(get-field(get-field(stop-ev, 'body'), 'reason')), 'entry')
+
+  # 5. threads
+  flex r-th
+    handle-dap-request(session, '\{"seq":6,"type":"request","command":"threads"\}')
+  flex th-arr, get-field(get-field(parse-json(r-th.response), 'body'), 'threads')
+
+  want is-equal(array-size(th-arr), 1)
+  want is-equal(as-text(get-field(array-item(th-arr, 0), 'name')), 'main')
+
+  # 6. stackTrace maps live generated V8 frames back to .tree paths, 1-based lines,
+  # and kebab-case Term symbol names
+  flex live-frames, make list
+
+  push live-frames
+    make generated-frame
+      bind id, 10
+      bind name, 'addNumbers'
+      bind generated-file, 'sample.ts'
+      bind generated-line, bp0-gen-line
+      bind generated-column, 1
+  push live-frames
+    make generated-frame
+      bind id, 11
+      bind name, 'doubleIt'
+      bind generated-file, 'sample.ts'
+      bind generated-line, bp1-gen-line
+      bind generated-column, 1
+  set-generated-frames(session, live-frames)
+
+  flex r-st
+    handle-dap-request session
+      '\{"seq":7,"type":"request","command":"stackTrace","arguments":\{"threadId":1\}\}'
+  flex st-body, get-field(parse-json(r-st.response), 'body')
+  flex st-arr, get-field(st-body, 'stackFrames')
+
+  want is-equal(array-size(st-arr), 2)
+  want is-equal(to-number(as-number(get-field(st-body, 'totalFrames'))), 2)
+
+  flex f0, array-item(st-arr, 0)
+
+  want is-equal(as-text(get-field(f0, 'name')), 'add-numbers')
+  want
+    is-equal(as-text(get-field(get-field(f0, 'source'), 'path')), 'sample.tree')
+  want is-equal(to-number(as-number(get-field(f0, 'line'))), 1)
+  want is-equal(to-number(as-number(get-field(f0, 'column'))), 1)
+
+  flex f1, array-item(st-arr, 1)
+
+  want is-equal(as-text(get-field(f1, 'name')), 'double-it')
+  want
+    is-equal(as-text(get-field(get-field(f1, 'source'), 'path')), 'sample.tree')
+  want is-equal(to-number(as-number(get-field(f1, 'line'))), 7)
+
+  # 7. scopes, variables, and hover evaluate
+  flex local-vars, make list
+
+  push local-vars
+    make dap-variable
+      bind name, 'left'
+      bind value, '40'
+      bind kind, 'number'
+      bind variables-reference, 0
+  push local-vars
+    make dap-variable
+      bind name, 'right'
+      bind value, '2'
+      bind kind, 'number'
+      bind variables-reference, 0
+
+  flex locals-ref
+    set-scope-variables
+      bind session, session
+      bind frame-id, 10
+      bind scope-name, 'Locals'
+      bind items, local-vars
+  flex r-sc
+    handle-dap-request session
+      '\{"seq":8,"type":"request","command":"scopes","arguments":\{"frameId":10\}\}'
+  flex sc-arr, get-field(get-field(parse-json(r-sc.response), 'body'), 'scopes')
+
+  want is-equal(array-size(sc-arr), 1)
+  want
+    is-equal
+      to-number(as-number(get-field(array-item(sc-arr, 0), 'variablesReference')))
+      locals-ref
+
+  flex r-vars
+    handle-dap-request session
+      '\{"seq":9,"type":"request","command":"variables","arguments":\{"variablesReference":{locals-ref}\}\}'
+  flex v-arr, get-field(get-field(parse-json(r-vars.response), 'body'), 'variables')
+
+  want is-equal(array-size(v-arr), 2)
+  want is-equal(as-text(get-field(array-item(v-arr, 0), 'name')), 'left')
+  want is-equal(as-text(get-field(array-item(v-arr, 0), 'value')), '40')
+
+  flex r-eval
+    handle-dap-request session
+      '\{"seq":10,"type":"request","command":"evaluate","arguments":\{"expression":"left","context":"hover"\}\}'
+  flex eval-body, get-field(parse-json(r-eval.response), 'body')
+
+  want is-equal(as-text(get-field(eval-body, 'result')), '40')
+  want is-equal(as-text(get-field(eval-body, 'type')), 'number')
+
+  # 8. stepping (next, stepIn, stepOut), continue, terminate, disconnect
+  flex r-next
+    handle-dap-request session
+      '\{"seq":11,"type":"request","command":"next","arguments":\{"threadId":1,"granularity":"statement"\}\}'
+
+  want as-boolean(get-field(parse-json(r-next.response), 'success'))
+  want is-equal(session.last-step-command, 'next')
+  want is-equal(r-next.events.length, 1)
+  want
+    is-equal
+      as-text(get-field(get-field(parse-json(r-next.events.get(0)), 'body'), 'reason'))
+      'step'
+
+  flex r-in
+    handle-dap-request session
+      '\{"seq":12,"type":"request","command":"stepIn","arguments":\{"threadId":1\}\}'
+
+  want as-boolean(get-field(parse-json(r-in.response), 'success'))
+  want is-equal(session.last-step-command, 'stepIn')
+
+  flex r-out
+    handle-dap-request session
+      '\{"seq":13,"type":"request","command":"stepOut","arguments":\{"threadId":1\}\}'
+
+  want as-boolean(get-field(parse-json(r-out.response), 'success'))
+  want is-equal(session.last-step-command, 'stepOut')
+
+  flex r-cont
+    handle-dap-request session
+      '\{"seq":14,"type":"request","command":"continue","arguments":\{"threadId":1\}\}'
+
+  want
+    as-boolean
+      get-field(get-field(parse-json(r-cont.response), 'body'), 'allThreadsContinued')
+  want is-equal(session.state, 'running')
+  want
+    is-equal as-text(get-field(parse-json(r-cont.events.get(0)), 'event')), 'continued'
+
+  flex r-term
+    handle-dap-request(session, '\{"seq":15,"type":"request","command":"terminate"\}')
+
+  want session.terminated
+  want
+    is-equal as-text(get-field(parse-json(r-term.events.get(0)), 'event'))
+      'terminated'
+
+  flex r-disc
+    handle-dap-request(session, '\{"seq":16,"type":"request","command":"disconnect"\}')
+
+  want as-boolean(get-field(parse-json(r-disc.response), 'success'))
+  want r-disc.should-exit
+  want session.disconnected
+
+# ---- 4. V8 Inspector & lldb-dap Command Builder Tests ----
+test 'V8 Inspector and lldb-dap command builders wrap native debuggers cleanly'
+  flex v8-cmd
+    build-v8-inspect-command 'host/app.mjs', make list, '--port', '4000'
+
+  want is-equal(v8-cmd.length, 5)
+  want is-equal(v8-cmd.get(0), '--inspect-brk=0')
+  want is-equal(v8-cmd.get(1), '--enable-source-maps')
+  want is-equal(v8-cmd.get(2), 'host/app.mjs')
+  want is-equal(v8-cmd.get(3), '--port')
+  want is-equal(v8-cmd.get(4), '4000')
+
+  flex lldb-spec
+    build-lldb-dap-command 'host/native/my-app', make list, '--verbose', '42'
+
+  want is-equal(lldb-spec.executable, 'lldb-dap')
+  want is-equal(lldb-spec.program, 'host/native/my-app')
+  want is-equal(lldb-spec.program-args.length, 2)
+  want lldb-spec.stop-on-entry
+
+  flex cfg, parse-json(lldb-spec.launch-json)
+
+  want is-equal(as-text(get-field(cfg, 'program')), 'host/native/my-app')
+  want as-boolean(get-field(cfg, 'stopOnEntry'))
+
+  flex cfg-args, get-field(cfg, 'args')
+
+  want is-equal(array-size(cfg-args), 2)
+  want is-equal(as-text(array-item(cfg-args, 0)), '--verbose')
+  want is-equal(as-text(array-item(cfg-args, 1)), '42')
+
+  # Rust target launch delegates to lldb-dap
+  flex rust-session, make-dap-session()
+  flex r-rust
+    handle-dap-request rust-session
+      '\{"seq":1,"type":"request","command":"launch","arguments":\{"program":"host/native/my-app","target":"rust","args":["--check"]\}\}'
+
+  want as-boolean(get-field(parse-json(r-rust.response), 'success'))
+  want is-equal(rust-session.target, 'rust')
+  want is-equal(rust-session.launch-command.get(0), 'lldb-dap')
+
+# ---- 5. Time-Travel & Causal Debugging Tests ----
+test 'DAP time-travel supports stepBack, reverseContinue, goto, whyValue, causalSlice, checkpoints, and JSONL round-trip'
+  flex session, make-dap-session()
+  flex init-reply
+    handle-dap-request session
+      '\{"seq":1,"type":"request","command":"initialize","arguments":\{"adapterID":"term"\}\}'
+  flex init-body, get-field(parse-json(init-reply.response), 'body')
+
+  want as-boolean(get-field(init-body, 'supportsStepBack'))
+  want as-boolean(get-field(init-body, 'supportsGotoTargetsRequest'))
+
+  # Record deterministic multi-frame execution trace with causal
+  # dependencies
+  flex record-1
+    handle-dap-request session
+      '\{"seq":2,"type":"request","command":"term/recordEvent","arguments":\{"kind":"enter","file":"code/calc.term","line":1,"column":1,"frameId":1,"taskName":"compute-total"\}\}'
+
+  want as-boolean(get-field(parse-json(record-1.response), 'success'))
+
+  flex record-2
+    handle-dap-request session
+      '\{"seq":3,"type":"request","command":"term/recordEvent","arguments":\{"kind":"write","file":"code/calc.term","line":2,"column":3,"frameId":1,"taskName":"compute-total","variable":"base-price","oldValue":"","newValue":"100","causedBy":[1]\}\}'
+
+  want
+    is-equal
+      to-number(as-number(get-field(get-field(parse-json(record-2.response), 'body'), 'eventId')))
+      2
+
+  # Unrelated write (must be excluded from causal slice of halt)
+  flex record-3
+    handle-dap-request session
+      '\{"seq":4,"type":"request","command":"term/recordEvent","arguments":\{"kind":"write","file":"code/calc.term","line":3,"column":3,"frameId":1,"taskName":"compute-total","variable":"debug-tag","oldValue":"","newValue":"alpha","causedBy":[]\}\}'
+
+  want
+    is-equal
+      to-number(as-number(get-field(get-field(parse-json(record-3.response), 'body'), 'eventId')))
+      3
+
+  # Enter inner frame and derive discount from base-price (event
+  # 2)
+  flex record-4
+    handle-dap-request session
+      '\{"seq":5,"type":"request","command":"term/recordEvent","arguments":\{"kind":"enter","file":"code/calc.term","line":10,"column":1,"frameId":2,"taskName":"apply-discount","causedBy":[2]\}\}'
+
+  want as-boolean(get-field(parse-json(record-4.response), 'success'))
+
+  flex record-5
+    handle-dap-request session
+      '\{"seq":6,"type":"request","command":"term/recordEvent","arguments":\{"kind":"write","file":"code/calc.term","line":12,"column":3,"frameId":2,"taskName":"apply-discount","variable":"divisor","oldValue":"","newValue":"2","causedBy":[2]\}\}'
+
+  want as-boolean(get-field(parse-json(record-5.response), 'success'))
+
+  # Create checkpoint while divisor is 2
+  flex cp-reply
+    handle-dap-request session
+      '\{"seq":7,"type":"request","command":"term/checkpoint","arguments":\{"label":"valid-divisor"\}\}'
+  flex cp-body, get-field(parse-json(cp-reply.response), 'body')
+  flex cp-id, to-number(as-number(get-field(cp-body, 'checkpointId')))
+
+  want is-equal(cp-id, 1)
+  want is-equal(as-text(get-field(cp-body, 'label')), 'valid-divisor')
+
+  # Overwrite divisor to 0 and halt
+  flex record-6
+    handle-dap-request session
+      '\{"seq":8,"type":"request","command":"term/recordEvent","arguments":\{"kind":"write","file":"code/calc.term","line":15,"column":3,"frameId":2,"taskName":"apply-discount","variable":"divisor","oldValue":"2","newValue":"0","causedBy":[5]\}\}'
+
+  want as-boolean(get-field(parse-json(record-6.response), 'success'))
+
+  flex record-7
+    handle-dap-request session
+      '\{"seq":9,"type":"request","command":"term/recordEvent","arguments":\{"kind":"halt","file":"code/calc.term","line":16,"column":3,"frameId":2,"taskName":"apply-discount","variable":"divisor","oldValue":"0","newValue":"division-by-zero","causedBy":[6]\}\}'
+
+  want as-boolean(get-field(parse-json(record-7.response), 'success'))
+
+  # Timeline summary
+  flex timeline-reply
+    handle-dap-request session
+      '\{"seq":10,"type":"request","command":"term/timeline"\}'
+  flex timeline-body, get-field(parse-json(timeline-reply.response), 'body')
+
+  want is-equal(to-number(as-number(get-field(timeline-body, 'totalEvents'))), 7)
+  want is-equal(to-number(as-number(get-field(timeline-body, 'cursor'))), 6)
+
+  flex counts, get-field(timeline-body, 'counts')
+
+  want is-equal(to-number(as-number(get-field(counts, 'enter'))), 2)
+  want is-equal(to-number(as-number(get-field(counts, 'write'))), 4)
+  want is-equal(to-number(as-number(get-field(counts, 'halt'))), 1)
+
+  # Cursor-driven stackTrace, scopes, and variables at halt
+  # (divisor == "0")
+  flex stack-reply
+    handle-dap-request session
+      '\{"seq":11,"type":"request","command":"stackTrace","arguments":\{"threadId":1\}\}'
+  flex stack-frames
+    get-field(get-field(parse-json(stack-reply.response), 'body'), 'stackFrames')
+
+  want is-equal(array-size(stack-frames), 2)
+  want
+    is-equal(as-text(get-field(array-item(stack-frames, 0), 'name')), 'apply-discount')
+  want
+    is-equal(as-text(get-field(array-item(stack-frames, 1), 'name')), 'compute-total')
+
+  flex scopes-reply
+    handle-dap-request session
+      '\{"seq":12,"type":"request","command":"scopes","arguments":\{"frameId":2\}\}'
+  flex scope-ref
+    to-number
+      as-number
+        get-field
+          array-item(get-field(get-field(parse-json(scopes-reply.response), 'body'), 'scopes'), 0)
+          'variablesReference'
+  flex vars-now
+    handle-dap-request session
+      '\{"seq":13,"type":"request","command":"variables","arguments":\{"variablesReference":{scope-ref}\}\}'
+  flex vars-now-arr
+    get-field(get-field(parse-json(vars-now.response), 'body'), 'variables')
+
+  want is-equal(array-size(vars-now-arr), 1)
+  want
+    is-equal(as-text(get-field(array-item(vars-now-arr, 0), 'name')), 'divisor')
+  want is-equal(as-text(get-field(array-item(vars-now-arr, 0), 'value')), '0')
+
+  # whyValue explains divisor provenance: event 1 -> 2 -> 5 -> 6
+  flex why-reply
+    handle-dap-request session
+      '\{"seq":14,"type":"request","command":"term/whyValue","arguments":\{"variable":"divisor","frameId":2\}\}'
+  flex why-steps, get-field(get-field(parse-json(why-reply.response), 'body'), 'steps')
+
+  want is-equal(array-size(why-steps), 4)
+  want
+    is-equal(to-number(as-number(get-field(array-item(why-steps, 0), 'eventId'))), 1)
+  want
+    is-equal(to-number(as-number(get-field(array-item(why-steps, 1), 'eventId'))), 2)
+  want
+    is-equal(to-number(as-number(get-field(array-item(why-steps, 2), 'eventId'))), 5)
+  want
+    is-equal(to-number(as-number(get-field(array-item(why-steps, 3), 'eventId'))), 6)
+
+  # causalSlice from halt includes [1, 2, 5, 6, 7] and excludes
+  # unrelated event 3 (debug-tag)
+  flex slice-reply
+    handle-dap-request session
+      '\{"seq":15,"type":"request","command":"term/causalSlice","arguments":\{\}\}'
+  flex slice-body, get-field(parse-json(slice-reply.response), 'body')
+
+  want is-equal(to-number(as-number(get-field(slice-body, 'targetEventId'))), 7)
+
+  flex slice-events, get-field(slice-body, 'events')
+
+  want is-equal(array-size(slice-events), 5)
+  want
+    is-equal(to-number(as-number(get-field(array-item(slice-events, 0), 'eventId'))), 1)
+  want
+    is-equal(to-number(as-number(get-field(array-item(slice-events, 1), 'eventId'))), 2)
+  want
+    is-equal(to-number(as-number(get-field(array-item(slice-events, 2), 'eventId'))), 5)
+  want
+    is-equal(to-number(as-number(get-field(array-item(slice-events, 3), 'eventId'))), 6)
+  want
+    is-equal(to-number(as-number(get-field(array-item(slice-events, 4), 'eventId'))), 7)
+
+  # stepBack 2 events -> cursor moves from 6 to 4 (event 5,
+  # where divisor == "2")
+  flex back-reply
+    handle-dap-request session
+      '\{"seq":16,"type":"request","command":"stepBack","arguments":\{"threadId":1,"steps":2\}\}'
+  flex back-body, get-field(parse-json(back-reply.response), 'body')
+
+  want as-boolean(get-field(back-body, 'moved'))
+  want is-equal(to-number(as-number(get-field(back-body, 'eventId'))), 5)
+
+  flex vars-past
+    handle-dap-request session
+      '\{"seq":17,"type":"request","command":"variables","arguments":\{"variablesReference":{scope-ref}\}\}'
+  flex vars-past-arr
+    get-field(get-field(parse-json(vars-past.response), 'body'), 'variables')
+
+  want is-equal(as-text(get-field(array-item(vars-past-arr, 0), 'value')), '2')
+
+  # gotoTargets on line 15 and goto event 6
+  flex targets-reply
+    handle-dap-request session
+      '\{"seq":18,"type":"request","command":"gotoTargets","arguments":\{"source":\{"path":"code/calc.term"\},"line":15\}\}'
+  flex targets-arr
+    get-field(get-field(parse-json(targets-reply.response), 'body'), 'targets')
+
+  want is-equal(array-size(targets-arr), 1)
+
+  flex target-id, to-number(as-number(get-field(array-item(targets-arr, 0), 'id')))
+
+  want is-equal(target-id, 6)
+
+  flex goto-reply
+    handle-dap-request session
+      '\{"seq":19,"type":"request","command":"goto","arguments":\{"threadId":1,"targetId":{target-id}\}\}'
+
+  want as-boolean(get-field(parse-json(goto-reply.response), 'success'))
+  want
+    is-equal
+      to-number(as-number(get-field(get-field(parse-json(goto-reply.response), 'body'), 'eventId')))
+      6
+
+  # reverseContinue back to breakpoint on line 2 (event 2)
+  handle-dap-request session
+    '\{"seq":20,"type":"request","command":"setBreakpoints","arguments":\{"source":\{"path":"code/calc.term"\},"breakpoints":[\{"line":2\}]\}\}'
+
+  flex rev-reply
+    handle-dap-request session
+      '\{"seq":21,"type":"request","command":"reverseContinue","arguments":\{"threadId":1\}\}'
+  flex rev-body, get-field(parse-json(rev-reply.response), 'body')
+
+  want as-boolean(get-field(rev-body, 'moved'))
+  want is-equal(as-text(get-field(rev-body, 'reason')), 'breakpoint')
+  want is-equal(to-number(as-number(get-field(rev-body, 'eventId'))), 2)
+
+  # restoreCheckpoint back to checkpoint 1 (event 5)
+  flex restore-reply
+    handle-dap-request session
+      '\{"seq":22,"type":"request","command":"term/restoreCheckpoint","arguments":\{"threadId":1,"checkpointId":{cp-id}\}\}'
+  flex restore-body, get-field(parse-json(restore-reply.response), 'body')
+
+  want as-boolean(get-field(restore-body, 'moved'))
+  want is-equal(to-number(as-number(get-field(restore-body, 'eventId'))), 5)
+
+  # JSONL round-trip preserves all events, causal links, and
+  # checkpoints
+  flex jsonl-text, encode-trace-jsonl(session.trace)
+  flex restored-trace, decode-trace-jsonl(jsonl-text, 10000)
+
+  want is-equal(restored-trace.events.length, 7)
+  want is-equal(restored-trace.checkpoints.length, 1)
+  want is-equal(restored-trace.checkpoints.get(0).label, 'valid-divisor')
+
+  flex replay-session, make-dap-session()
+  flex loaded-count, load-dap-trace-jsonl(replay-session, jsonl-text)
+
+  want is-equal(loaded-count, 7)
+  want replay-session.trace-active

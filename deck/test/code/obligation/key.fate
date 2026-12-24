@@ -1,0 +1,292 @@
+# The obligation cache's key: don't re-verify what hasn't
+# changed. A verdict is keyed by a content hash of everything
+# that could change it (the source, its dependencies, the
+# toolchain version), so an unchanged function is never checked
+# again and any real change drops its entry, the "compiler
+# version in the key" lesson of incremental build systems.
+#
+# Ported from the pure half of deck/test/code/obligation-cache.ts
+# (self-hosting, 2026-10-05): the key, and the cache held in
+# memory. The disk store (one JSON file, written atomically
+# through a temporary file named for the process) stays there. The
+# hash is the compiler's store key, @fate/compiler's
+# term/hash.term `hash-key` (SHA-256 cut to 32 hex digits): a key
+# a cyrb53 key can never equal, so a verdict stored under the old
+# keys is never read again.
+load @fate/base/list
+  find list
+  find sort
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/ordering
+  find ordering
+
+load @fate/base/text
+  find split
+  find rune-code-at
+
+load @fate/base/bit
+  find bitwise-and
+  find unsigned-shift-right
+
+load @fate/compiler/term/hash
+  find hash-key
+
+# the recorded outcome of a verification: whether it held, and
+# what was checked
+form verdict
+  link ok, like boolean
+  link label, like text
+
+# a text as UTF-16 code units: a code point past 0xFFFF is its
+# surrogate pair
+task utf16-units
+  take value, like text
+  like list, like number
+
+  firm units, make list
+
+  walk split(value, '')
+    take letter
+    firm point, rune-code-at(letter, 0)
+    fork
+      case is-below(point, 65536)
+        units.push(point)
+      miss
+        firm offset, subtract(point, 65536)
+
+        units.push(add(55296, unsigned-shift-right(offset, 10)))
+        units.push(add(56320, bitwise-and(offset, 1023)))
+
+  back units
+
+# two texts in UTF-16 code unit order, which is JavaScript's
+# default sort and so the order the key was defined in. Code
+# point order parts from it where a character past 0xFFFF (`𝔸`,
+# surrogates from 0xD835) meets one from 0xE000 to 0xFFFF (`～`,
+# 0xFF5E): `tmp/pair-obligation.ts` found 66 keys in 2,000 that
+# differed under `from-texts` (2026-10-05)
+task by-text
+  take left, like text
+  take right, like text
+  like ordering
+
+  firm a, utf16-units(left)
+  firm b, utf16-units(right)
+  flex at, 0
+
+  walk case
+    and
+      is-below(at, a.length)
+      is-below(at, b.length)
+
+    case is-below(get(a, at), get(b, at))
+      back make less
+    case is-above(get(a, at), get(b, at))
+      back make greater
+
+    save at, add(at, 1)
+
+  case is-below(a.length, b.length)
+    back make less
+  case is-above(a.length, b.length)
+    back make greater
+
+  back make equal
+
+# the key of one obligation: each part hashed (the source, the
+# version, then each dependency in sorted order), and the hashes
+# joined and hashed, so a long dependency list stays a short key
+task obligation-key
+  take source, like text
+  take deps, like list, like text
+  take version, like text
+  like text
+
+  firm parts, make list
+
+  parts.push(hash-key(source))
+  parts.push(hash-key(version))
+
+  walk sort(deps, by-text)
+    take dep
+    parts.push(hash-key(dep))
+
+  back hash-key(join(parts, ':'))
+
+# a cache held in memory: verdicts by key
+task memory-cache
+  like hash
+    like text
+    like verdict
+
+  back make hash
+
+# the canonical interface of one callee referenced by an
+# obligation, used to pin cold-cache proof verdicts against
+# signature, contract, or axiom-profile drift
+form callee-interface
+  link name, like text
+  link parameter-types, like list, like text
+  link return-type, like text
+  link have-contracts, like list, like text
+  link must-contracts, like list, like text
+  link axiom-profile, like list, like text
+
+# strip `#` comments and collapse inter-token whitespace outside
+# quoted strings so purely cosmetic formatting or comment edits
+# keep the same canonical obligation AST
+task canonicalize-obligation-text
+  take source, like text
+  like text
+
+  firm characters, split(source, '')
+
+  flex output, make list
+  flex in-single-quote, false
+  flex in-double-quote, false
+  flex escaped, false
+  flex in-comment, false
+  flex pending-space, false
+
+  walk characters
+    take character
+    firm code, rune-code-at(character, 0)
+    case in-comment
+      case or(is-equal(code, 10), is-equal(code, 13))
+        save in-comment, false
+        save pending-space, true
+
+      turn next
+
+    case in-single-quote
+      output.push(character)
+
+      fork
+        case escaped
+          save escaped, false
+        miss
+          fork
+            case is-equal(code, 92)
+              save escaped, true
+            miss
+              case is-equal(code, 39)
+                save in-single-quote, false
+
+      turn next
+
+    case in-double-quote
+      output.push(character)
+
+      fork
+        case escaped
+          save escaped, false
+        miss
+          fork
+            case is-equal(code, 92)
+              save escaped, true
+            miss
+              case is-equal(code, 34)
+                save in-double-quote, false
+
+      turn next
+
+    case is-equal(code, 35)
+      save in-comment, true
+      save pending-space, true
+
+      turn next
+
+    case
+      or
+        is-equal(code, 32)
+        is-equal(code, 9)
+        is-equal(code, 10)
+        is-equal(code, 13)
+
+      save pending-space, true
+      turn next
+
+    case and(pending-space, is-above(output.length, 0))
+      output.push(' ')
+
+    save pending-space, false
+
+    output.push(character)
+
+    fork
+      case is-equal(code, 39)
+        save in-single-quote, true
+      miss
+        case is-equal(code, 34)
+          save in-double-quote, true
+
+  back join(output, '')
+
+task hash-sorted-canonical-items, mark private
+  take items, like list, like text
+  like list, like text
+
+  flex hashed, make list
+  walk items
+    take item
+    hashed.push(hash-key(canonicalize-obligation-text(item)))
+
+  back sort(hashed, by-text)
+
+# canonical SHA-256 digest of a callee's public verification
+# interface: name, ordered parameter types, return type, sorted
+# have/must contract hashes, and sorted axiom profile
+task canonical-callee-digest
+  take callee, like callee-interface
+  like text
+
+  firm name-digest, hash-key(callee.name)
+  flex parameter-digests, make list
+  walk callee.parameter-types
+    take parameter-type
+    parameter-digests.push(hash-key(canonicalize-obligation-text(parameter-type)))
+
+  firm return-digest, hash-key(canonicalize-obligation-text(callee.return-type))
+  firm have-digests, hash-sorted-canonical-items(callee.have-contracts)
+  firm must-digests, hash-sorted-canonical-items(callee.must-contracts)
+  firm axiom-digests, hash-sorted-canonical-items(callee.axiom-profile)
+  firm parameter-part, join(parameter-digests, ',')
+  firm have-part, join(have-digests, ',')
+  firm must-part, join(must-digests, ',')
+  firm axiom-part, join(axiom-digests, ',')
+  firm payload
+    'callee-v1|name={name-digest}|parameters={parameter-digests.length}:{parameter-part}|return={return-digest}|have={have-digests.length}:{have-part}|must={must-digests.length}:{must-part}|axioms={axiom-digests.length}:{axiom-part}'
+
+  back hash-key(payload)
+
+# interface-pinned cold-cache key: hashes the canonical
+# obligation AST, toolchain version, and sorted canonical
+# interface digests of every referenced callee
+task interface-pinned-key
+  take obligation-source, like text
+  take callees, like list, like callee-interface
+  take toolchain-version, like text
+  like text
+
+  flex parts, make list
+
+  parts.push('interface-pinned-v1')
+  parts.push(hash-key(canonicalize-obligation-text(obligation-source)))
+  parts.push(hash-key(toolchain-version))
+
+  flex callee-entries, make list
+
+  walk callees
+    take callee
+    firm digest, canonical-callee-digest(callee)
+
+    callee-entries.push('{callee.name}={digest}')
+
+  walk sort(callee-entries, by-text)
+    take entry
+    parts.push(entry)
+
+  back hash-key(join(parts, ':'))

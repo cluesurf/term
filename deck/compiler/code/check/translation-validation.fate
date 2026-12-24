@@ -1,0 +1,567 @@
+# Translation Validation & Compiler Semantic-Preservation
+# Checker (`check/translation-validation.term`).
+#
+# Strictly separate from proof erasure (`erasure-check.term`):
+# verifies that IR lowering and optimization passes (constant
+# folding, dead-code elimination, algebraic simplification,
+# loop-invariant hoisting) preserve observable source semantics
+# over the exact target `(numeric-domain, arithmetic-mode)`.
+# Refutes unsound machine-level rewrites such as folding
+# `x + 1 > x => true` under wrapping `uint-32` or IEEE
+# `float-64`, `x * 0 => 0` under IEEE `float-64` (NaN/Inf), or
+# `x + 0 => x` under IEEE `float-64` (`-0.0`).
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load ./cert-tcb
+  find verification-verdict
+
+load ./numeric-semantics
+  find numeric-domain
+  find arithmetic-mode
+  find numeric-property
+  find describe-numeric-domain
+  find check-numeric-property
+
+# ---- 1. Minimal typed IR for translation validation ----
+
+form ir-expr
+  mark tag, name kind
+  case ir-int
+    link value, like number
+  case ir-bool
+    link value, like boolean
+  case ir-var
+    link name, like text
+  case ir-add
+    link left, like ir-expr
+    link right, like ir-expr
+  case ir-sub
+    link left, like ir-expr
+    link right, like ir-expr
+  case ir-mul
+    link left, like ir-expr
+    link right, like ir-expr
+  case ir-gt
+    link left, like ir-expr
+    link right, like ir-expr
+  case ir-eq
+    link left, like ir-expr
+    link right, like ir-expr
+  case ir-if
+    link condition, like ir-expr
+    link then-expr, like ir-expr
+    link else-expr, like ir-expr
+  case ir-let-pure
+    link name, like text
+    link binding-value, like ir-expr
+    link body, like ir-expr
+  case ir-let-effectful
+    link name, like text
+    link effect-kind, like text
+    link binding-value, like ir-expr
+    link body, like ir-expr
+
+form optimization-pass-kind
+  case pass-constant-fold
+  case pass-dead-code-elimination
+  case pass-algebraic-simplify
+  case pass-loop-hoist
+
+form translation-validation-report
+  link pass-name, like text
+  link verdict, like verification-verdict
+  link semantically-preserved, like boolean
+  link counterexample, like text
+  link detail, like text
+
+# ---- 2. Structural equality, free variables, and ground constant evaluation ----
+
+task ir-equal, mark roam
+  take first, like ir-expr
+  take second, like ir-expr
+  like boolean
+
+  sift first
+    case ir-int
+      take value, name v1
+
+      sift second
+        case ir-int
+          take value, name v2
+          back is-equal(v1, v2)
+        miss back false
+
+    case ir-bool
+      take value, name b1
+
+      sift second
+        case ir-bool
+          take value, name b2
+          back is-equal(b1, b2)
+        miss back false
+
+    case ir-var
+      take name, name n1
+
+      sift second
+        case ir-var
+          take name, name n2
+          back is-equal(n1, n2)
+        miss back false
+
+    case ir-add
+      take left, name l1
+      take right, name r1
+
+      sift second
+        case ir-add
+          take left, name l2
+          take right, name r2
+          firm lok, ir-equal(l1, l2)
+          firm rok, ir-equal(r1, r2)
+
+          back and(lok, rok)
+
+        miss back false
+
+    case ir-sub
+      take left, name l1
+      take right, name r1
+
+      sift second
+        case ir-sub
+          take left, name l2
+          take right, name r2
+          firm lok, ir-equal(l1, l2)
+          firm rok, ir-equal(r1, r2)
+
+          back and(lok, rok)
+
+        miss back false
+
+    case ir-mul
+      take left, name l1
+      take right, name r1
+
+      sift second
+        case ir-mul
+          take left, name l2
+          take right, name r2
+          firm lok, ir-equal(l1, l2)
+          firm rok, ir-equal(r1, r2)
+
+          back and(lok, rok)
+
+        miss back false
+
+    case ir-gt
+      take left, name l1
+      take right, name r1
+
+      sift second
+        case ir-gt
+          take left, name l2
+          take right, name r2
+          firm lok, ir-equal(l1, l2)
+          firm rok, ir-equal(r1, r2)
+
+          back and(lok, rok)
+
+        miss back false
+
+    case ir-eq
+      take left, name l1
+      take right, name r1
+
+      sift second
+        case ir-eq
+          take left, name l2
+          take right, name r2
+          firm lok, ir-equal(l1, l2)
+          firm rok, ir-equal(r1, r2)
+
+          back and(lok, rok)
+
+        miss back false
+
+    miss back false
+
+task ir-uses-var, mark roam
+  take expr, like ir-expr
+  take target-name, like text
+  like boolean
+
+  sift expr
+    case ir-var
+      back is-equal(name, target-name)
+    case ir-add
+      back
+        or
+          ir-uses-var(left, target-name)
+          ir-uses-var(right, target-name)
+    case ir-sub
+      back
+        or
+          ir-uses-var(left, target-name)
+          ir-uses-var(right, target-name)
+    case ir-mul
+      back
+        or
+          ir-uses-var(left, target-name)
+          ir-uses-var(right, target-name)
+    case ir-gt
+      back
+        or
+          ir-uses-var(left, target-name)
+          ir-uses-var(right, target-name)
+    case ir-eq
+      back
+        or
+          ir-uses-var(left, target-name)
+          ir-uses-var(right, target-name)
+
+    case ir-if
+      firm c-use, ir-uses-var(condition, target-name)
+      firm t-use, ir-uses-var(then-expr, target-name)
+      firm e-use, ir-uses-var(else-expr, target-name)
+
+      back
+        or
+          c-use
+          t-use
+          e-use
+
+    case ir-let-pure
+      case ir-uses-var(binding-value, target-name)
+        back true
+      case is-equal(name, target-name)
+        back false
+
+      back ir-uses-var(body, target-name)
+
+    case ir-let-effectful
+      case ir-uses-var(binding-value, target-name)
+        back true
+      case is-equal(name, target-name)
+        back false
+
+      back ir-uses-var(body, target-name)
+
+    miss back false
+
+task eval-ground-ir-int, mark roam
+  take expr, like ir-expr
+  like maybe, like number
+
+  sift expr
+    case ir-int
+      back make some, bind value, value
+
+    case ir-add
+      sift eval-ground-ir-int(left)
+        case some
+          take value, name lv
+
+          sift eval-ground-ir-int(right)
+            case some
+              take value, name rv
+              back make some, bind value, add(lv, rv)
+            case none
+              back make none
+
+        case none
+          back make none
+
+    case ir-sub
+      sift eval-ground-ir-int(left)
+        case some
+          take value, name lv
+
+          sift eval-ground-ir-int(right)
+            case some
+              take value, name rv
+              back make some, bind value, subtract(lv, rv)
+            case none
+              back make none
+
+        case none
+          back make none
+
+    case ir-mul
+      sift eval-ground-ir-int(left)
+        case some
+          take value, name lv
+
+          sift eval-ground-ir-int(right)
+            case some
+              take value, name rv
+              back make some, bind value, multiply(lv, rv)
+            case none
+              back make none
+
+        case none
+          back make none
+
+    miss back make none
+
+task is-ir-int-value, mark private
+  take expr, like ir-expr
+  take expected, like number
+  like boolean
+
+  sift expr
+    case ir-int
+      back is-equal(value, expected)
+    miss back false
+
+task pass-kind-name, mark private
+  take pass-kind, like optimization-pass-kind
+  like text
+
+  sift pass-kind
+    case pass-constant-fold
+      back 'constant-fold'
+    case pass-dead-code-elimination
+      back 'dead-code-elimination'
+    case pass-algebraic-simplify
+      back 'algebraic-simplify'
+    case pass-loop-hoist
+      back 'loop-hoist'
+
+# ---- 3. Translation validation engine ----
+
+task validate-ir-transformation
+  take pass-kind, like optimization-pass-kind
+  take source-ir, like ir-expr
+  take transformed-ir, like ir-expr
+  take domain, like numeric-domain
+  take mode, like arithmetic-mode
+  take upper-guard, like maybe, like text, fall make none
+  like translation-validation-report
+
+  firm pass-label, pass-kind-name(pass-kind)
+  firm domain-props, describe-numeric-domain(domain)
+
+  # Identical IR trivially preserves semantics.
+  case ir-equal(source-ir, transformed-ir)
+    back
+      make translation-validation-report
+        bind pass-name, pass-label
+        bind verdict, make verification-verdict.verified
+        bind semantically-preserved, true
+        bind counterexample, ''
+        bind detail, 'Source and transformed IR are structurally identical'
+
+  # 1. Ground constant folding (`2 + 3 => 5`, `4 * 5 => 20`) within domain bounds.
+  sift eval-ground-ir-int(source-ir)
+    case some
+      take value, name src-val
+
+      sift eval-ground-ir-int(transformed-ir)
+        case some
+          take value, name dst-val
+
+          case is-equal(src-val, dst-val)
+            flex in-bounds, true
+
+            case domain-props.has-upper-bound
+              firm lo-ok, is-minimum(src-val, domain-props.lower-bound-number)
+              firm hi-ok, is-maximum(src-val, domain-props.upper-bound-number)
+              save in-bounds, and(lo-ok, hi-ok)
+
+            case in-bounds
+              back
+                make translation-validation-report
+                  bind pass-name, pass-label
+                  bind verdict, make verification-verdict.verified
+                  bind semantically-preserved, true
+                  bind counterexample, ''
+                  bind detail, 'Fold kept {src-val} in {domain-props.domain-name}'
+
+          back
+            make translation-validation-report
+              bind pass-name, pass-label
+              bind verdict, make verification-verdict.refuted
+              bind semantically-preserved, false
+              bind counterexample, 'source={src-val}, transformed={dst-val}'
+              bind detail
+                'Constant fold changed observable value ({src-val} != {dst-val})'
+
+        case none
+          void
+
+    case none
+      void
+
+  # 2. Dead-code elimination on constant `if` or unused pure `let`.
+  sift source-ir
+    case ir-if
+      sift condition
+        case ir-bool
+          case and(value, ir-equal(then-expr, transformed-ir))
+            back
+              make translation-validation-report
+                bind pass-name, pass-label
+                bind verdict, make verification-verdict.verified
+                bind semantically-preserved, true
+                bind counterexample, ''
+                bind detail, 'DCE dropped unreachable else branch (true guard)'
+          case
+            and
+              not(value)
+              ir-equal(else-expr, transformed-ir)
+
+            back
+              make translation-validation-report
+                bind pass-name, pass-label
+                bind verdict, make verification-verdict.verified
+                bind semantically-preserved, true
+                bind counterexample, ''
+                bind detail, 'DCE dropped unreachable then branch (false guard)'
+
+        miss void
+
+    case ir-let-pure
+      firm unused, not(ir-uses-var(body, name))
+      firm matches-body, ir-equal(body, transformed-ir)
+
+      case and(unused, matches-body)
+        back
+          make translation-validation-report
+            bind pass-name, pass-label
+            bind verdict, make verification-verdict.verified
+            bind semantically-preserved, true
+            bind counterexample, ''
+            bind detail, 'DCE safely removed unused pure binding "{name}"'
+
+    case ir-let-effectful
+      firm matches-body, ir-equal(body, transformed-ir)
+
+      case matches-body
+        back
+          make translation-validation-report
+            bind pass-name, pass-label
+            bind verdict, make verification-verdict.refuted
+            bind semantically-preserved, false
+            bind counterexample
+              'dropped observable effect "{effect-kind}" on binding "{name}"'
+            bind detail
+              'Unsound DCE dropped effectful binding "{name}" ({effect-kind})'
+
+    # 3. Rewrite `x + 1 > x => true`: sound only in unbounded domains.
+    case ir-gt
+      sift left
+        case ir-add
+          take left, name add-left
+          take right, name add-right
+          firm is-succ
+            and
+              ir-equal(add-left, right)
+              is-ir-int-value(add-right, 1)
+
+          case is-succ
+            sift transformed-ir
+              case ir-bool
+                case value
+                  firm prop-res
+                    check-numeric-property
+                      bind property
+                        make numeric-property.property-successor-increases
+                      bind domain, domain
+                      bind mode, mode
+                      bind upper-guard, upper-guard
+
+                  sift prop-res.verdict
+                    case verified
+                      back
+                        make translation-validation-report
+                          bind pass-name, pass-label
+                          bind verdict, make verification-verdict.verified
+                          bind semantically-preserved, true
+                          bind counterexample, ''
+                          bind detail
+                            'Verified x+1>x => true in {domain-props.domain-name}'
+
+                    miss
+                      flex witness, prop-res.explanation
+
+                      case is-above(prop-res.counterexamples.length, 0)
+                        save witness, prop-res.counterexamples.get(0).assignment
+
+                      back
+                        make translation-validation-report
+                          bind pass-name, pass-label
+                          bind verdict, make verification-verdict.refuted
+                          bind semantically-preserved, false
+                          bind counterexample, witness
+                          bind detail
+                            'Unsound x+1>x => true in {domain-props.domain-name}'
+
+              miss void
+
+        miss void
+
+    # 4. Rewrite `x * 0 => 0`: unsound for IEEE float (NaN/Inf).
+    case ir-mul
+      firm mul-by-zero
+        or
+          is-ir-int-value(left, 0)
+          is-ir-int-value(right, 0)
+      firm dst-is-zero, is-ir-int-value(transformed-ir, 0)
+
+      case and(mul-by-zero, dst-is-zero)
+        case domain-props.has-nan
+          back
+            make translation-validation-report
+              bind pass-name, pass-label
+              bind verdict, make verification-verdict.refuted
+              bind semantically-preserved, false
+              bind counterexample, 'x = NaN (or x = Infinity): x * 0 = NaN != 0'
+              bind detail, 'Unsound IEEE 754 rewrite (x * 0 => 0): NaN/Inf'
+
+        back
+          make translation-validation-report
+            bind pass-name, pass-label
+            bind verdict, make verification-verdict.verified
+            bind semantically-preserved, true
+            bind counterexample, ''
+            bind detail, 'Verified x*0 => 0 in {domain-props.domain-name}'
+
+    # 5. Rewrite `x + 0 => x`: unsound for IEEE float (`-0.0`).
+    case ir-add
+      firm rhs-zero, is-ir-int-value(right, 0)
+      firm matches-lhs, ir-equal(left, transformed-ir)
+
+      case and(rhs-zero, matches-lhs)
+        case domain-props.has-negative-zero
+          back
+            make translation-validation-report
+              bind pass-name, pass-label
+              bind verdict, make verification-verdict.refuted
+              bind semantically-preserved, false
+              bind counterexample, 'x = -0.0: (-0.0) + 0.0 = +0.0 != -0.0'
+              bind detail
+                'Unsound IEEE 754 rewrite (x + 0 => x) loses signed zero (-0.0)'
+
+        back
+          make translation-validation-report
+            bind pass-name, pass-label
+            bind verdict, make verification-verdict.verified
+            bind semantically-preserved, true
+            bind counterexample, ''
+            bind detail, 'Verified x+0 => x in {domain-props.domain-name}'
+
+    miss void
+
+  back
+    make translation-validation-report
+      bind pass-name, pass-label
+      bind verdict, make verification-verdict.refuted
+      bind semantically-preserved, false
+      bind counterexample, 'unverified IR transformation'
+      bind detail, 'Could not prove equivalence for pass "{pass-label}" (fail-closed)'

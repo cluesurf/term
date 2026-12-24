@@ -1,5 +1,5 @@
-// Thin browser host field/identity shim for `@term/base/error`.
-// Cause navigation and label formatting run in pure Term (`@term/base/error/inspect`).
+// Thin browser host field/identity shim for `@fate/base/error`.
+// Cause navigation and label formatting run in pure Term (`@fate/base/error/inspect`).
 const error = {
   readExceptionFlow: (raised: unknown): string[] => {
     const record = raised as { flow?: unknown } | null | undefined

@@ -1,0 +1,1439 @@
+# Fast 1-2 minute pull-request verification gate for Term.
+#
+# Computes changed files against `origin/make` (or
+# `--base <ref>`, fallback `make`) plus working-tree changes,
+# classifies impacted scopes, and runs only the minimal
+# sufficient high-signal gates:
+#   1. `term check --strict` on every changed `.term` file outside test fixtures
+#   2. `pnpm run term:self-contained` (ignoring `.git` worktree pointer line)
+#   3. When `deck/compiler/`, `deck/command/`, or `deck/package/` changed:
+#      - warm `pnpm run make:line`
+#      - `pnpm run term:cache-scope`
+#      - fast dev-profile Rust check (`--emit-only` + `cargo check`) when `--native`
+#        is passed or `rust-*.term` / `deck/command/` / `deck/base/code/native/rust/` changed
+#   4. Targeted test execution for changed `test/**/*.term` files and mapped source suites
+#
+# Pure Term port of task/fate/check-pr.ts using @fate/base/*.
+#
+# Usage:
+#   sh task/run.sh task/check/check-pr.term -- check-pr
+#   sh task/run.sh task/check/check-pr.term -- check-pr --dry-run
+#   sh task/run.sh task/check/check-pr.term -- check-pr --base make --native
+
+load @fate/base/console
+  find log
+  find error
+
+load @fate/base/process
+  find exit
+
+load @fate/base/process/run
+  find run-attached
+
+load @fate/base/process/run-wait
+  find run-wait
+
+load @fate/base/machine
+  find read-platform
+
+load @fate/base/environment
+  find variable
+  find has-variable
+
+load @fate/base/path
+  find join, name path-join
+  find file-name
+
+load @fate/base/file/blocking
+  find exists, name path-exists
+  find list, name list-directory
+  find path-entry
+  find entry-kind
+  find path-kind
+
+load @fate/base/bytes
+  find to-text, name bytes-to-text
+
+load @fate/base/time
+  find now-instant
+
+load @fate/base/float
+  find round
+  find to-decimal
+  find to-number
+
+load @fate/base/text
+  find split
+  find trim
+  find starts-with
+  find ends-with
+  find contains, name text-contains
+  find index-of
+  find substring
+  find rune-count
+  find replace-all
+
+load @fate/base/text/unicode
+  find rune-to-text
+
+load @fate/base/list
+  find list
+  find get, name list-get
+  find join, name list-join
+  find sort, name list-sort
+  find contains, name list-contains
+
+load @fate/base/ordering
+  find from-texts
+
+load @fate/base/hash
+  find hash
+  find has, name hash-has
+  find keys, name hash-keys
+
+load @fate/base/pattern
+  find pattern
+  find matches
+
+load ../lib/root
+  find term-root, name term-base-directory
+
+form runner-specification
+  link command, like text
+  link prefix-arguments, like list, like text
+  link display, like text
+
+form plan-step
+  link identifier, like text
+  link label, like text
+  link command, like text
+  link arguments, like list, like text
+  link kind, like text
+
+form verification-plan
+  link steps, like list, like plan-step
+  link strict-files, like list, like text
+  link targeted-tests, like list, like text
+  link needs-line-build, like boolean
+  link needs-rust-check, like boolean
+
+form step-outcome
+  link ok, like boolean
+  link note, like text
+  link elapsed-milliseconds, like number
+
+form git-command-result
+  link ok, like boolean
+  link stdout, like text
+
+task normalize-relative-path
+  take path-text, like text
+  like text
+
+  firm backslash, rune-to-text(92)
+  firm forward, replace-all(path-text, backslash, '/')
+
+  fork test, starts-with(forward, './')
+    hold back substring(forward, 2)
+
+  back forward
+
+task unquote-git-path
+  take raw, like text
+  like text
+
+  firm trimmed, trim(raw)
+  firm length, rune-count(trimmed)
+
+  fork test
+    and
+      is-minimum(length, 2)
+      starts-with(trimmed, '"')
+      ends-with(trimmed, '"')
+    hold
+      firm inner, substring(trimmed, 1, subtract(length, 1))
+      firm backslash, rune-to-text(92)
+      flex unescaped, replace-all(inner, '{backslash}"', '"')
+      save unescaped, replace-all(unescaped, '{backslash}{backslash}', backslash)
+
+      back unescaped
+
+  back trimmed
+
+task strip-term-extension, mark private
+  take name, like text
+  like text
+
+  fork test, ends-with(name, '.term')
+    hold back substring(name, 0, subtract(rune-count(name), 5))
+
+  back name
+
+task git-command, mark private
+  take repository-base, like text
+  take arguments, like list, like text
+  like git-command-result
+
+  flex full-arguments, make list
+
+  full-arguments.push('-C')
+  full-arguments.push(repository-base)
+
+  walk arguments
+    take item
+    full-arguments.push(item)
+
+  fork
+    mark unsafe
+    firm ran, run-wait('git', full-arguments, '', repository-base)
+    back
+      make git-command-result
+        bind ok, is-equal(ran.code, 0)
+        bind stdout, bytes-to-text(ran.output)
+
+  halt take
+    take _problem
+    back
+      make git-command-result
+        bind ok, false
+        bind stdout, ''
+
+task resolve-base-reference
+  take repository-base, like text
+  take requested, like text
+  like text
+
+  firm clean-requested, trim(requested)
+
+  fork test, is-unequal(clean-requested, '')
+    hold back clean-requested
+
+  firm candidates, make list, 'origin/make', 'make', 'HEAD'
+
+  walk candidates
+    take candidate
+    flex arguments, make list
+
+    arguments.push('rev-parse')
+    arguments.push('--verify')
+    arguments.push('--quiet')
+    arguments.push(candidate)
+
+    firm check-result, git-command(repository-base, arguments)
+
+    fork test, check-result.ok
+      hold back candidate
+
+  back 'HEAD'
+
+task add-git-lines, mark private
+  take raw-output, like text
+  take found
+    like hash
+      like text
+      like boolean
+  like void
+
+  firm normalized, replace-all(raw-output, '\r\n', '\n')
+
+  walk split(normalized, '\n')
+    take raw-line
+    firm line, normalize-relative-path(unquote-git-path(raw-line))
+    fork test, is-unequal(line, '')
+      hold
+        found.set(line, true)
+
+task collect-changed-files
+  take repository-base, like text
+  take base-reference, like text
+  like list, like text
+
+  flex found
+    like hash
+      like text
+      like boolean
+    make hash
+  flex triple-dot-arguments, make list
+
+  triple-dot-arguments.push('diff')
+  triple-dot-arguments.push('--name-only')
+  triple-dot-arguments.push('{base-reference}...HEAD')
+
+  firm triple-dot, git-command(repository-base, triple-dot-arguments)
+
+  fork test, triple-dot.ok
+    hold
+      add-git-lines(triple-dot.stdout, found)
+    miss
+      flex direct-arguments, make list
+
+      direct-arguments.push('diff')
+      direct-arguments.push('--name-only')
+      direct-arguments.push(base-reference)
+
+      firm direct, git-command(repository-base, direct-arguments)
+
+      fork test, direct.ok
+        hold
+          add-git-lines(direct.stdout, found)
+
+  flex unstaged-arguments, make list
+
+  unstaged-arguments.push('diff')
+  unstaged-arguments.push('--name-only')
+
+  firm unstaged, git-command(repository-base, unstaged-arguments)
+
+  fork test, unstaged.ok
+    hold
+      add-git-lines(unstaged.stdout, found)
+
+  flex staged-arguments, make list
+
+  staged-arguments.push('diff')
+  staged-arguments.push('--cached')
+  staged-arguments.push('--name-only')
+
+  firm staged, git-command(repository-base, staged-arguments)
+
+  fork test, staged.ok
+    hold
+      add-git-lines(staged.stdout, found)
+
+  flex porcelain-arguments, make list
+
+  porcelain-arguments.push('status')
+  porcelain-arguments.push('--porcelain')
+  porcelain-arguments.push('-uall')
+
+  firm porcelain, git-command(repository-base, porcelain-arguments)
+
+  fork test, porcelain.ok
+    hold
+      firm porcelain-text, replace-all(porcelain.stdout, '\r\n', '\n')
+
+      walk split(porcelain-text, '\n')
+        take raw-line
+
+        fork test, is-below(rune-count(raw-line), 4)
+          hold turn next
+
+        firm payload, substring(raw-line, 3)
+        firm arrow, index-of(payload, ' -> ', 0)
+        flex file-path, payload
+
+        fork test, is-minimum(arrow, 0)
+          hold
+            save file-path, substring(payload, add(arrow, 4))
+
+        firm cleaned, normalize-relative-path(unquote-git-path(file-path))
+
+        fork test, is-unequal(cleaned, '')
+          hold
+            found.set(cleaned, true)
+
+  back list-sort(hash-keys(found), from-texts)
+
+task classify-scopes
+  take files, like list, like text
+  like list, like text
+
+  flex scopes
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk files
+    take file
+
+    fork test, starts-with(file, 'deck/compiler/')
+      hold
+        scopes.set('compiler', true)
+      miss
+        fork test, starts-with(file, 'deck/command/')
+          hold
+            scopes.set('cli', true)
+          miss
+            fork test
+              or
+                starts-with(file, 'deck/package/')
+                is-equal(file, 'task/release.term')
+                is-equal(file, 'task/release-linux.term')
+                is-equal(file, 'task/release-windows.term')
+                is-equal(file, 'task/release-pack.term')
+                is-equal(file, 'task/distro.term')
+                starts-with(file, 'task/distro/')
+                is-equal(file, 'task/check/release-user.term')
+                is-equal(file, 'task/fate/release-user.ts')
+                starts-with(file, 'task/fate/bundle-')
+              hold
+                scopes.set('packaging', true)
+              miss
+                fork test
+                  or
+                    is-equal(file, 'task/test.term')
+                    is-equal(file, 'task/run.sh')
+                    is-equal(file, 'task/check/check-pr.term')
+                    is-equal(file, 'task/fate/check-pr.ts')
+                    starts-with(file, 'task/check/')
+                    starts-with(file, 'task/gate/')
+                  hold
+                    scopes.set('runner', true)
+                  miss
+                    fork test
+                      or
+                        starts-with(file, 'deck/base/')
+                        starts-with(file, 'deck/data/')
+                        starts-with(file, 'deck/platform/')
+                        starts-with(file, 'deck/test/')
+                        starts-with(file, 'deck/native/')
+                        starts-with(file, 'deck/audit/')
+                        starts-with(file, 'deck/benchmark/')
+                      hold
+                        scopes.set('stdlib', true)
+                      miss
+                        fork test, starts-with(file, 'deck/interface/')
+                          hold
+                            scopes.set('interface', true)
+                          miss
+                            fork test, starts-with(file, 'deck/application/')
+                              hold
+                                scopes.set('web', true)
+                              miss
+                                fork test
+                                  or
+                                    starts-with(file, 'deck/grammar/')
+                                    starts-with(file, 'deck/tree-sitter/')
+                                    is-equal file, 'deck/language-server/text/tree.json'
+                                  hold
+                                    scopes.set('grammar', true)
+                                  miss
+                                    fork test
+                                      starts-with(file, 'deck/language-server/')
+                                      hold
+                                        scopes.set('cli', true)
+                                      miss
+                                        fork test, starts-with(file, 'test/')
+                                          hold
+                                            scopes.set('tests', true)
+                                          miss
+                                            fork test
+                                              or
+                                                ends-with(file, '.md')
+                                                starts-with(file, 'note/')
+                                                starts-with(file, 'docs/')
+                                                starts-with(file, 'doc/')
+                                              hold
+                                                scopes.set('docs', true)
+
+  firm canonical-order
+    make list
+      'compiler'
+      'cli'
+      'stdlib'
+      'interface'
+      'web'
+      'grammar'
+      'packaging'
+      'runner'
+      'tests'
+      'docs'
+  flex ordered, make list
+
+  walk canonical-order
+    take scope
+
+    fork test, hash-has(scopes, scope)
+      hold
+        ordered.push(scope)
+
+  back ordered
+
+task is-support-runnable-test
+  take file, like text
+  like boolean
+
+  fork test
+    or
+      is-equal(file, 'test/support/support.term')
+      is-equal(file, 'test/support/compiling-fields.term')
+      is-equal(file, 'test/support/device/device-check.term')
+    hold back true
+
+  firm support-pattern, make pattern, bind text, '^test/support/[^/]+-check\\.term$'
+  back matches(support-pattern, file)
+
+task is-test-fixture-path
+  take file, like text
+  like boolean
+
+  fork test, not(starts-with(file, 'test/'))
+    hold back false
+  fork test, is-support-runnable-test(file)
+    hold back false
+  fork test
+    or
+      starts-with(file, 'test/fixture/')
+      starts-with(file, 'test/parser/file/')
+      starts-with(file, 'test/server/fixture/')
+      starts-with(file, 'test/support/')
+      starts-with(file, 'test/assurance/library/')
+      starts-with(file, 'test/assurance/notes/')
+      starts-with(file, 'test/assurance/twin/')
+    hold back true
+
+  walk split(file, '/')
+    take segment
+
+    fork test
+      or
+        is-equal(segment, 'fixture')
+        is-equal(segment, 'fixtures')
+        ends-with(segment, '-fixture')
+      hold back true
+
+  back false
+
+task list-term-files-in, mark private
+  take repository-base, like text
+  take relative-directory, like text
+  like list, like text
+
+  firm absolute-directory, path-join(repository-base, relative-directory)
+
+  fork test, not(path-exists(absolute-directory))
+    hold back make list
+
+  flex collected, make list
+
+  fork
+    mark unsafe
+    walk list-directory(absolute-directory)
+      take entry
+
+      sift entry.kind
+        case file
+          fork test, ends-with(entry.name, '.term')
+            hold
+              collected.push
+                normalize-relative-path(path-join(relative-directory, entry.name))
+        case directory
+        case link
+        case other
+
+  halt take
+    take _problem
+    back make list
+
+  back list-sort(collected, from-texts)
+
+task matching-term-files-by-stem, mark private
+  take repository-base, like text
+  take relative-directory, like text
+  take stem, like text
+  like list, like text
+
+  firm all-files, list-term-files-in(repository-base, relative-directory)
+
+  fork test, is-equal(all-files.length, 0)
+    hold back make list
+
+  flex exact-matches, make list
+
+  walk all-files
+    take file
+    firm base-name, strip-term-extension(file-name(file))
+    fork test, is-equal(base-name, stem)
+      hold
+        exact-matches.push(file)
+
+  fork test, is-above(exact-matches.length, 0)
+    hold back exact-matches
+
+  flex partial-matches, make list
+
+  walk all-files
+    take file
+    firm base-name, strip-term-extension(file-name(file))
+    fork test
+      or
+        text-contains(base-name, stem)
+        and(is-minimum(rune-count(base-name), 4), text-contains(stem, base-name))
+      hold
+        partial-matches.push(file)
+
+  back partial-matches
+
+task add-existing-test, mark private
+  take repository-base, like text
+  take relative-path, like text
+  take selected
+    like hash
+      like text
+      like boolean
+  like void
+
+  firm normalized, normalize-relative-path(relative-path)
+
+  fork test, path-exists(path-join(repository-base, normalized))
+    hold
+      selected.set(normalized, true)
+
+task collect-targeted-tests
+  take repository-base, like text
+  take changed-files, like list, like text
+  like list, like text
+
+  flex selected
+    like hash
+      like text
+      like boolean
+    make hash
+  flex has-code-or-runner-change, false
+
+  walk changed-files
+    take file
+    firm is-documentation-only
+      or
+        ends-with(file, '.md')
+        starts-with(file, 'note/')
+        starts-with(file, 'docs/')
+        starts-with(file, 'doc/')
+
+    fork test, not(is-documentation-only)
+      hold
+        save has-code-or-runner-change, true
+
+    fork test
+      and
+        starts-with(file, 'test/')
+        ends-with(file, '.term')
+        not(is-test-fixture-path(file))
+      hold
+        add-existing-test(repository-base, file, selected)
+
+    fork test, starts-with(file, 'deck/interface/')
+      hold
+        walk list-term-files-in(repository-base, 'test/interface')
+          take candidate
+          add-existing-test(repository-base, candidate, selected)
+
+    fork test, starts-with(file, 'deck/application/')
+      hold
+        walk list-term-files-in(repository-base, 'test/site')
+          take candidate
+
+          fork test
+            and
+              is-unequal(candidate, 'test/site/blog-db.term')
+              is-unequal(candidate, 'test/site/blog-loop.term')
+            hold
+              add-existing-test(repository-base, candidate, selected)
+
+    fork test, starts-with(file, 'deck/native/')
+      hold
+        walk list-term-files-in(repository-base, 'test/native')
+          take candidate
+          add-existing-test(repository-base, candidate, selected)
+
+    fork test
+      and
+        starts-with(file, 'deck/compiler/code/check/')
+        ends-with(file, '.term')
+      hold
+        firm stem, strip-term-extension(file-name(file))
+
+        walk matching-term-files-by-stem(repository-base, 'test/check', stem)
+          take candidate
+          add-existing-test(repository-base, candidate, selected)
+
+    fork test
+      and
+        starts-with(file, 'deck/compiler/code/compile/')
+        ends-with(file, '.term')
+      hold
+        firm stem, strip-term-extension(file-name(file))
+
+        add-existing-test(repository-base, 'test/emit/format.term', selected)
+        add-existing-test(repository-base, 'test/emit/idiomatic.term', selected)
+
+        fork test, starts-with(stem, 'rust-')
+          hold
+            add-existing-test repository-base
+              'test/compile/rust-parity-and-runtime.term'
+              selected
+            add-existing-test repository-base
+              'test/runtime/rust-exception-leak.term'
+              selected
+          miss
+            fork test
+              or
+                starts-with(stem, 'swift-')
+                starts-with(stem, 'kotlin-')
+              hold
+                add-existing-test repository-base
+                  'test/emit/mobile-native.term'
+                  selected
+                add-existing-test repository-base
+                  'test/runtime/runtime-soundness-parity.term'
+                  selected
+              miss
+                fork test
+                  or
+                    starts-with(stem, 'typescript-')
+                    starts-with(stem, 'js-')
+                    starts-with(stem, 'node-')
+                  hold
+                    add-existing-test repository-base
+                      'test/emit/sourcemap.term'
+                      selected
+                    add-existing-test repository-base
+                      'test/runtime/runtime-soundness-parity.term'
+                      selected
+                  miss
+                    fork test, starts-with(stem, 'expo-')
+                      hold
+                        add-existing-test repository-base
+                          'test/emit/expo.term'
+                          selected
+                      miss
+                        fork test
+                          or
+                            starts-with(stem, 'shader-')
+                            starts-with(stem, 'wgsl-')
+                            starts-with(stem, 'glsl-')
+                          hold
+                            add-existing-test repository-base
+                              'test/emit/shader-dual.term'
+                              selected
+                          miss
+                            add-existing-test repository-base
+                              'test/runtime/runtime-soundness-parity.term'
+                              selected
+
+        walk matching-term-files-by-stem(repository-base, 'test/compile', stem)
+          take candidate
+          add-existing-test(repository-base, candidate, selected)
+
+    fork test, starts-with(file, 'deck/compiler/code/parser/')
+      hold
+        add-existing-test(repository-base, 'test/parser/text-syntax.term', selected)
+        add-existing-test(repository-base, 'test/parser/grammar-scope.term', selected)
+        add-existing-test repository-base
+          'test/parser/mill-and-parser-hardening.term'
+          selected
+
+    fork test, starts-with(file, 'deck/command/code/work/need/')
+      hold
+        add-existing-test repository-base
+          'test/call/legacy-need-upgrade.term'
+          selected
+        add-existing-test(repository-base, 'test/call/need-resolve.term', selected)
+        add-existing-test(repository-base, 'test/call/need-share.term', selected)
+        add-existing-test repository-base
+          'test/call/pure-term-gates-and-packagers.term'
+          selected
+      miss
+        fork test, starts-with(file, 'deck/command/code/')
+          hold
+            add-existing-test(repository-base, 'test/call/cli-verbs.term', selected)
+
+    fork test
+      or
+        starts-with(file, 'deck/package/')
+        is-equal(file, 'task/release.term')
+        is-equal(file, 'task/release-linux.term')
+        is-equal(file, 'task/release-windows.term')
+        is-equal(file, 'task/release-pack.term')
+        is-equal(file, 'task/distro.term')
+        starts-with(file, 'task/distro/')
+        is-equal(file, 'task/check/release-user.term')
+        is-equal(file, 'task/fate/release-user.ts')
+        starts-with(file, 'task/fate/bundle-')
+      hold
+        add-existing-test(repository-base, 'test/package/zsh-glob.term', selected)
+        add-existing-test(repository-base, 'test/call/need-resolve.term', selected)
+        add-existing-test repository-base
+          'test/call/pure-term-gates-and-packagers.term'
+          selected
+
+    fork test, starts-with(file, 'deck/grammar/')
+      hold
+        walk list-term-files-in(repository-base, 'test/grammar')
+          take candidate
+          add-existing-test(repository-base, candidate, selected)
+
+    fork test, starts-with(file, 'deck/language-server/')
+      hold
+        add-existing-test(repository-base, 'test/server/lsp-text-syntax.term', selected)
+        add-existing-test repository-base
+          'test/server/lsp-term-extension.term'
+          selected
+
+    fork test
+      and
+        starts-with(file, 'deck/base/code/')
+        ends-with(file, '.term')
+      hold
+        firm stem, strip-term-extension(file-name(file))
+
+        add-existing-test repository-base
+          'test/runtime/runtime-soundness-parity.term'
+          selected
+        add-existing-test(repository-base, 'test/base/runtime-hardening.term', selected)
+
+        walk matching-term-files-by-stem(repository-base, 'test/stdlib', stem)
+          take candidate
+          add-existing-test(repository-base, candidate, selected)
+
+    fork test, starts-with(file, 'deck/platform/code/')
+      hold
+        add-existing-test repository-base
+          'test/runtime/runtime-soundness-parity.term'
+          selected
+        add-existing-test(repository-base, 'test/native/fail-closed.term', selected)
+
+    fork test
+      or
+        is-equal(file, 'task/test.term')
+        is-equal(file, 'task/run.sh')
+        is-equal(file, 'task/check/check-pr.term')
+        is-equal(file, 'task/fate/check-pr.ts')
+        starts-with(file, 'task/check/')
+        starts-with(file, 'task/gate/')
+      hold
+        add-existing-test(repository-base, 'test/integration/edit-cycle.term', selected)
+        add-existing-test repository-base
+          'test/call/pure-term-gates-and-packagers.term'
+          selected
+
+  fork test, has-code-or-runner-change
+    hold
+      add-existing-test(repository-base, 'test/integration/edit-cycle.term', selected)
+
+  back list-sort(hash-keys(selected), from-texts)
+
+task resolve-term-runner
+  take repository-base, like text
+  take prefer-host-line, like boolean
+  like runner-specification
+
+  firm host-line, path-join(path-join(repository-base, 'host'), 'line.js')
+  flex binary-name, 'term'
+
+  fork test, is-equal(read-platform(), 'win32')
+    hold
+      save binary-name, 'term.exe'
+
+  firm host-native
+    path-join(path-join(path-join(repository-base, 'host'), 'native'), binary-name)
+
+  fork test, or(prefer-host-line, path-exists(host-line))
+    hold
+      flex prefix, make list
+      prefix.push(host-line)
+
+      back
+        make runner-specification
+          bind command, 'node'
+          bind prefix-arguments, prefix
+          bind display, 'node host/line.js'
+
+  fork test, path-exists(host-native)
+    hold
+      back
+        make runner-specification
+          bind command, host-native
+          bind prefix-arguments, make list
+          bind display, 'host/native/term'
+
+  back
+    make runner-specification
+      bind command, 'term'
+      bind prefix-arguments, make list
+      bind display, 'term'
+
+task is-git-worktree
+  take repository-base, like text
+  like boolean
+
+  firm dot-git, path-join(repository-base, '.git')
+
+  fork test, not(path-exists(dot-git))
+    hold back false
+
+  fork
+    mark unsafe
+    sift path-kind(dot-git)
+      case file
+        back true
+      case directory
+        back false
+      case link
+        back false
+      case other
+        back false
+
+  halt take
+    take _problem
+    back false
+
+task is-worktree-only-self-contained-failure
+  take repository-base, like text
+  take combined-output, like text
+  like boolean
+
+  fork test, not(is-git-worktree(repository-base))
+    hold back false
+
+  firm normalized, replace-all(combined-output, '\r\n', '\n')
+  flex lines, make list
+
+  walk split(normalized, '\n')
+    take raw-line
+    firm trimmed, trim(raw-line)
+    fork test, is-unequal(trimmed, '')
+      hold
+        lines.push(trimmed)
+
+  flex summary-ok, false
+
+  walk lines
+    take line
+
+    fork test
+      and
+        starts-with(line, 'term self-contained: tree ')
+        text-contains(line, 'parent-name rises 0')
+      hold
+        save summary-ok, true
+
+  fork test, not(summary-ok)
+    hold back false
+
+  firm dot-git-pattern, make pattern, bind text, '^\\.git(?::[0-9]+)?:'
+  firm leak-pattern
+    make pattern
+      bind text
+        '^[^:]+(?::[0-9]+)?: (?:machine|absolute|home|climb|symlink|parent-name):'
+  flex saw-dot-git-leak, false
+
+  walk lines
+    take line
+
+    fork test
+      or
+        starts-with(line, 'term self-contained:')
+        starts-with(line, '> ')
+        starts-with(line, 'ELIFECYCLE')
+      hold turn next
+
+    fork test, matches(dot-git-pattern, line)
+      hold
+        save saw-dot-git-leak, true
+        turn next
+
+    fork test, matches(leak-pattern, line)
+      hold back false
+
+  back saw-dot-git-leak
+
+task format-seconds
+  take milliseconds, like number
+  like text
+
+  firm hundredths, to-number(round(divide(to-decimal(milliseconds), 10.0)))
+  firm fraction, modulo(hundredths, 100)
+  firm whole, divide(subtract(hundredths, fraction), 100)
+  flex fraction-text, '{fraction}'
+
+  fork test, is-below(fraction, 10)
+    hold
+      save fraction-text, '0{fraction}'
+
+  back '{whole}.{fraction-text}s'
+
+task format-command
+  take repository-base, like text
+  take command, like text
+  take arguments, like list, like text
+  like text
+
+  firm prefix, '{repository-base}/'
+  firm prefix-length, rune-count(prefix)
+  flex parts, make list
+
+  parts.push(command)
+
+  walk arguments
+    take argument
+
+    fork test, starts-with(argument, prefix)
+      hold
+        parts.push(substring(argument, prefix-length))
+      miss
+        parts.push(argument)
+
+  back list-join(parts, ' ')
+
+task append-arguments, mark private
+  take prefix, like list, like text
+  take suffix, like list, like text
+  like list, like text
+
+  flex out, make list
+  walk prefix
+    take item
+    out.push(item)
+
+  walk suffix
+    take item
+    out.push(item)
+
+  back out
+
+task build-pr-plan
+  take repository-base, like text
+  take changed-files, like list, like text
+  take force-native, like boolean
+  like verification-plan
+
+  flex strict-files, make list
+  flex needs-line-build, false
+  flex needs-rust-check, force-native
+  flex needs-catalog-check, false
+  firm rust-emitter-pattern
+    make pattern, bind text, '^deck/compiler/code/compile/rust-[^/]+\\.term$'
+
+  walk changed-files
+    take file
+
+    fork test, path-exists(path-join(repository-base, file))
+      hold
+        fork test
+          and
+            ends-with(file, '.term')
+            not(is-test-fixture-path(file))
+          hold
+            strict-files.push(file)
+
+    fork test
+      or
+        starts-with(file, 'deck/compiler/')
+        starts-with(file, 'deck/command/')
+        starts-with(file, 'deck/package/')
+      hold
+        save needs-line-build, true
+
+    fork test
+      or
+        starts-with(file, 'deck/command/')
+        starts-with(file, 'deck/base/code/native/rust/')
+        matches(rust-emitter-pattern, file)
+      hold
+        save needs-rust-check, true
+
+    fork test
+      or
+        is-equal(file, 'task/test.term')
+        is-equal(file, 'task/check/test-catalog.term')
+        starts-with(file, 'test/')
+      hold
+        save needs-catalog-check, true
+
+  firm targeted-tests, collect-targeted-tests(repository-base, changed-files)
+  flex steps, make list
+  firm host-line-exists
+    path-exists(path-join(path-join(repository-base, 'host'), 'line.js'))
+  firm pre-build-runner, resolve-term-runner(repository-base, false)
+  firm post-build-runner, resolve-term-runner(repository-base, needs-line-build)
+  firm build-before-strict, and(needs-line-build, not(host-line-exists))
+
+  fork test, build-before-strict
+    hold
+      flex make-arguments, make list
+
+      make-arguments.push('run')
+      make-arguments.push('make:line')
+      steps.push
+        make plan-step
+          bind identifier, 'make-line'
+          bind label, 'pnpm run make:line (warm port-build --units)'
+          bind command, 'pnpm'
+          bind arguments, make-arguments
+          bind kind, 'standard'
+
+  flex strict-runner, pre-build-runner
+
+  fork test, build-before-strict
+    hold
+      save strict-runner, post-build-runner
+
+  walk strict-files
+    take file
+    flex tail-arguments, make list
+
+    tail-arguments.push('check')
+    tail-arguments.push('--strict')
+    tail-arguments.push(file)
+    steps.push
+      make plan-step
+        bind identifier, 'strict:{file}'
+        bind label, 'check --strict {file}'
+        bind command, strict-runner.command
+        bind arguments, append-arguments(strict-runner.prefix-arguments, tail-arguments)
+        bind kind, 'standard'
+
+  flex self-contained-arguments, make list
+
+  self-contained-arguments.push('run')
+  self-contained-arguments.push('term:self-contained')
+  steps.push
+    make plan-step
+      bind identifier, 'self-contained'
+      bind label, 'pnpm run term:self-contained'
+      bind command, 'pnpm'
+      bind arguments, self-contained-arguments
+      bind kind, 'self-contained'
+
+  fork test
+    and
+      needs-catalog-check
+      path-exists(path-join(repository-base, 'task/check/test-catalog.term'))
+    hold
+      flex catalog-arguments, make list
+
+      catalog-arguments.push('task/run.sh')
+      catalog-arguments.push('task/check/test-catalog.term')
+      catalog-arguments.push('--')
+      catalog-arguments.push('test-catalog')
+      steps.push
+        make plan-step
+          bind identifier, 'test-catalog'
+          bind label, 'validate test catalog (task/check/test-catalog.term)'
+          bind command, 'sh'
+          bind arguments, catalog-arguments
+          bind kind, 'standard'
+
+  fork test, needs-line-build
+    hold
+      fork test, not(build-before-strict)
+        hold
+          flex make-arguments, make list
+
+          make-arguments.push('run')
+          make-arguments.push('make:line')
+          steps.push
+            make plan-step
+              bind identifier, 'make-line'
+              bind label, 'pnpm run make:line (warm port-build --units)'
+              bind command, 'pnpm'
+              bind arguments, make-arguments
+              bind kind, 'standard'
+
+      flex cache-scope-arguments, make list
+
+      cache-scope-arguments.push('run')
+      cache-scope-arguments.push('term:cache-scope')
+      steps.push
+        make plan-step
+          bind identifier, 'cache-scope'
+          bind label, 'pnpm run term:cache-scope'
+          bind command, 'pnpm'
+          bind arguments, cache-scope-arguments
+          bind kind, 'standard'
+
+  fork test, needs-rust-check
+    hold
+      firm crate-directory, 'tmp/check-pr-native-crate'
+      flex emit-arguments, make list
+
+      emit-arguments.push('task/run.sh')
+      emit-arguments.push('task/native.term')
+      emit-arguments.push('--')
+      emit-arguments.push('native')
+      emit-arguments.push('--emit-only')
+      emit-arguments.push('--out')
+      emit-arguments.push(crate-directory)
+      steps.push
+        make plan-step
+          bind identifier, 'rust-emit'
+          bind label, 'emit native Rust crate ({crate-directory})'
+          bind command, 'sh'
+          bind arguments, emit-arguments
+          bind kind, 'standard'
+
+      flex cargo-arguments, make list
+
+      cargo-arguments.push('check')
+      cargo-arguments.push('--manifest-path')
+      cargo-arguments.push('{crate-directory}/Cargo.toml')
+      steps.push
+        make plan-step
+          bind identifier, 'rust-cargo-check'
+          bind label
+            'cargo check --manifest-path {crate-directory}/Cargo.toml (dev profile, no LTO)'
+          bind command, 'cargo'
+          bind arguments, cargo-arguments
+          bind kind, 'standard'
+
+  walk targeted-tests
+    take test-file
+    flex tail-arguments, make list
+
+    tail-arguments.push('test')
+    tail-arguments.push(test-file)
+    steps.push
+      make plan-step
+        bind identifier, 'test:{test-file}'
+        bind label, 'test {test-file}'
+        bind command, post-build-runner.command
+        bind arguments
+          append-arguments(post-build-runner.prefix-arguments, tail-arguments)
+        bind kind, 'standard'
+
+  back
+    make verification-plan
+      bind steps, steps
+      bind strict-files, strict-files
+      bind targeted-tests, targeted-tests
+      bind needs-line-build, needs-line-build
+      bind needs-rust-check, needs-rust-check
+
+task execute-step, mark private
+  take repository-base, like text
+  take step, like plan-step
+  take child-environment
+    like hash
+      like text
+      like text
+  like step-outcome
+
+  firm started, now-instant().to-epoch-milliseconds()
+
+  fork test, is-equal(step.kind, 'self-contained')
+    hold
+      fork
+        mark unsafe
+        firm ran
+          run-wait(step.command, step.arguments, '', repository-base, child-environment)
+        firm elapsed, subtract(now-instant().to-epoch-milliseconds(), started)
+        firm stdout-text, bytes-to-text(ran.output)
+        firm stderr-text, bytes-to-text(ran.error)
+        firm combined, '{stdout-text}\n{stderr-text}'
+        fork test, is-equal(ran.code, 0)
+          hold
+            fork test, is-unequal(trim(stdout-text), '')
+              hold
+                log trim(stdout-text)
+
+            back
+              make step-outcome
+                bind ok, true
+                bind note, ''
+                bind elapsed-milliseconds, elapsed
+        fork test, is-worktree-only-self-contained-failure(repository-base, combined)
+          hold
+            back
+              make step-outcome
+                bind ok, true
+                bind note, 'ignored .git worktree pointer line'
+                bind elapsed-milliseconds, elapsed
+        fork test, is-unequal(trim(stdout-text), '')
+          hold
+            log trim(stdout-text)
+        fork test, is-unequal(trim(stderr-text), '')
+          hold
+            error trim(stderr-text)
+        back
+          make step-outcome
+            bind ok, false
+            bind note, ''
+            bind elapsed-milliseconds, elapsed
+
+      halt take
+        take _problem
+        firm elapsed, subtract(now-instant().to-epoch-milliseconds(), started)
+
+        back
+          make step-outcome
+            bind ok, false
+            bind note, ''
+            bind elapsed-milliseconds, elapsed
+
+  flex exit-code, 1
+
+  fork
+    mark unsafe
+    save exit-code
+      run-attached(step.command, step.arguments, repository-base, child-environment, 0)
+
+  halt take
+    take _problem
+    save exit-code, 1
+
+  firm elapsed, subtract(now-instant().to-epoch-milliseconds(), started)
+
+  back
+    make step-outcome
+      bind ok, is-equal(exit-code, 0)
+      bind note, ''
+      bind elapsed-milliseconds, elapsed
+
+task print-usage, mark private
+  like void
+
+  log 'Usage: pnpm run check:pr [-- --dry-run] [-- --base <ref>] [-- --native]'
+  log ''
+  log 'Options:'
+  log '  --dry-run      Print the exact gate plan without executing commands'
+  log '  --base <ref>   Compare changes against <ref> (default: origin/make -> make -> HEAD)'
+  log '  --native       Force fast dev-profile Rust check (--emit-only + cargo check)'
+  log '  --help         Show this help message'
+
+task check-pr-command
+  take dry-run, like boolean
+  take native, like boolean
+  take base, like text
+  take help, like boolean
+  like void
+
+  fork test, help
+    hold
+      print-usage()
+      back
+
+  firm started, now-instant().to-epoch-milliseconds()
+  firm repository-base, term-base-directory()
+  firm base-reference, resolve-base-reference(repository-base, base)
+  firm changed-files, collect-changed-files(repository-base, base-reference)
+  firm scopes, classify-scopes(changed-files)
+  firm plan, build-pr-plan(repository-base, changed-files, native)
+  flex scope-text, 'none'
+
+  fork test, is-above(scopes.length, 0)
+    hold
+      save scope-text, list-join(scopes, ', ')
+
+  flex line-build-label, 'no'
+
+  fork test, plan.needs-line-build
+    hold
+      save line-build-label, 'yes'
+
+  flex rust-check-label, 'no'
+
+  fork test, plan.needs-rust-check
+    hold
+      save rust-check-label, 'yes'
+
+  log 'check:pr: base={base-reference} changed={changed-files.length} scopes=[{scope-text}]'
+  log 'check:pr: strict={plan.strict-files.length} make:line={line-build-label} rust-check={rust-check-label} tests={plan.targeted-tests.length}'
+
+  fork test, dry-run
+    hold
+      log 'check:pr: dry-run plan:'
+
+      flex step-number, 1
+
+      walk plan.steps
+        take step
+        log '  {step-number}. {step.label}'
+        log '     $ {format-command(repository-base, step.command, step.arguments)}'
+
+        save step-number, add(step-number, 1)
+
+      firm total-milliseconds, subtract(now-instant().to-epoch-milliseconds(), started)
+
+      log 'check:pr: DRY RUN complete ({plan.steps.length} steps planned) in {format-seconds(total-milliseconds)}'
+      back
+
+  flex child-environment, make hash
+
+  child-environment.set('TERM_ROOT', repository-base)
+  child-environment.set 'TERM_STDLIB'
+    path-join(path-join(repository-base, 'deck'), 'base')
+
+  firm host-line, path-join(path-join(repository-base, 'host'), 'line.js')
+
+  flex passed, 0
+  flex index, 0
+
+  walk plan.steps
+    take step
+    save index, add(index, 1)
+    flex resolved-step, step
+
+    fork test
+      and
+        starts-with(step.identifier, 'test:')
+        path-exists(host-line)
+      hold
+        flex test-arguments, make list
+
+        test-arguments.push(host-line)
+        test-arguments.push('test')
+        test-arguments.push(substring(step.identifier, 5))
+
+        save resolved-step
+          make plan-step
+            bind identifier, step.identifier
+            bind label, step.label
+            bind command, 'node'
+            bind arguments, test-arguments
+            bind kind, step.kind
+
+    log ''
+    log '[{index}/{plan.steps.length}] {resolved-step.label}'
+
+    firm outcome, execute-step(repository-base, resolved-step, child-environment)
+
+    fork test, not(outcome.ok)
+      hold
+        firm total-milliseconds
+          subtract(now-instant().to-epoch-milliseconds(), started)
+
+        error 'check:pr: FAIL at step {index}/{plan.steps.length} ({resolved-step.label}) after {format-seconds(outcome.elapsed-milliseconds)} | total {format-seconds(total-milliseconds)}'
+        exit 1
+
+    flex suffix, ''
+
+    fork test, is-unequal(outcome.note, '')
+      hold
+        save suffix, ' ({outcome.note})'
+
+    log '  ok ({format-seconds(outcome.elapsed-milliseconds)}){suffix}'
+
+    save passed, add(passed, 1)
+
+  firm total-milliseconds, subtract(now-instant().to-epoch-milliseconds(), started)
+
+  log ''
+  log 'check:pr: PASS ({passed}/{plan.steps.length} steps) in {format-seconds(total-milliseconds)}'
+
+# Fast pull-request verification gate for Term
+hook check-pr
+  # Print the exact gate plan without executing commands
+  take dry-run
+    like boolean
+    bind code false
+
+  # Force fast dev-profile Rust check (--emit-only + cargo
+  # check)
+  take native
+    like boolean
+    bind code false
+
+  # Git reference to diff against (default: origin/make -> make
+  # -> HEAD)
+  take base
+    like text
+    bind ''
+
+  # Show usage information
+  take help
+    like boolean
+    bind code false
+
+  task check-pr-command

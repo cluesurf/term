@@ -1,0 +1,302 @@
+# Browser local IPC implementation matching the exact signature
+# surface of `@fate/base/native/node/system/ipc`. Server and
+# connection registries, full-duplex byte queues, and chunk
+# slicing run in pure Term over the minimal `BroadcastChannel`
+# and async wakeup shim (`runtime/system-ipc.ts`). Internal:
+# reached only through `@fate/base/system/ipc`.
+mark stable
+
+load @fate/base/bytes
+  find allocate, name allocate-bytes
+  find length, name bytes-length
+  find slice, name bytes-slice
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+bind system-ipc, name 'global:system-ipc'
+
+form browser-ipc-server
+  mark hide
+  mark shared
+  link path, like text
+  link pending-sockets, like list, like number
+  link channel-id, like number
+
+form browser-ipc-connection
+  mark hide
+  mark shared
+  link peer-id, like number
+  link path, like text
+  link chunks, like list, like bytes
+  link ended, like boolean
+  link channel-id, like number
+
+firm ipc-id-state, like list, like number
+  make list
+
+firm ipc-servers
+  like hash
+    like text
+    like browser-ipc-server
+  make hash
+
+firm ipc-servers-by-path
+  like hash
+    like text
+    like number
+  make hash
+
+firm ipc-connections
+  like hash
+    like text
+    like browser-ipc-connection
+  make hash
+
+task next-ipc-id, mark private
+  like number
+
+  flex next-value, 1
+
+  case is-above(ipc-id-state.length, 0)
+    save next-value, add(ipc-id-state.pop(), 1)
+
+  ipc-id-state.push(next-value)
+
+  back next-value
+
+task take-chunk-slice, mark private
+  take record, like browser-ipc-connection
+  take maximum-bytes, like number
+  like bytes
+
+  firm chunk, record.chunks.get(0)
+  firm size, bytes-length(chunk)
+
+  case and(is-above(maximum-bytes, 0), is-above(size, maximum-bytes))
+    firm head, bytes-slice(chunk, 0, maximum-bytes)
+    firm tail, bytes-slice(chunk, maximum-bytes, size)
+
+    record.chunks.set(0, tail)
+
+    back head
+
+  record.chunks.splice(0, 1)
+
+  back chunk
+
+task native-ipc-listen, mark async
+  take path, like text
+  like number
+
+  firm server-id, next-ipc-id()
+  firm channel-id, system-ipc.open-channel(path)
+
+  flex pending, like list, like number
+    make list
+
+  firm record
+    make browser-ipc-server
+      bind path, path
+      bind pending-sockets, pending
+      bind channel-id, channel-id
+
+  ipc-servers.set('{server-id}', record)
+  ipc-servers-by-path.set(path, server-id)
+
+  back server-id
+
+task native-ipc-accept
+  mark async
+  mark roam
+  take server-id, like number
+  take timeout-milliseconds, like number
+  like number
+
+  firm server-key, '{server-id}'
+  firm wait-key, 'accept:{server-id}'
+
+  walk case, true
+    case not(ipc-servers.has(server-key))
+      back 0
+
+    firm record, ipc-servers.get(server-key)
+
+    case is-above(record.pending-sockets.length, 0)
+      firm connection-id, record.pending-sockets.get(0)
+
+      record.pending-sockets.splice(0, 1)
+
+      back connection-id
+
+    firm woken, system-ipc.wait-signal(wait-key, timeout-milliseconds, wait true)
+
+    case not(woken)
+      back 0
+
+  back 0
+
+task native-ipc-connect, mark async
+  take path, like text
+  take timeout-milliseconds, like number
+  like number
+
+  case not(ipc-servers-by-path.has(path))
+    back 0
+
+  firm server-id, ipc-servers-by-path.get(path)
+  firm server-key, '{server-id}'
+
+  case not(ipc-servers.has(server-key))
+    back 0
+
+  firm server-record, ipc-servers.get(server-key)
+  firm client-id, next-ipc-id()
+  firm server-connection-id, next-ipc-id()
+
+  flex client-chunks, like list, like bytes
+    make list
+
+  flex server-chunks, like list, like bytes
+    make list
+
+  ipc-connections.set
+    '{client-id}'
+    make browser-ipc-connection
+      bind peer-id, server-connection-id
+      bind path, path
+      bind chunks, client-chunks
+      bind ended, false
+      bind channel-id, 0
+
+  ipc-connections.set
+    '{server-connection-id}'
+    make browser-ipc-connection
+      bind peer-id, client-id
+      bind path, path
+      bind chunks, server-chunks
+      bind ended, false
+      bind channel-id, 0
+
+  server-record.pending-sockets.push(server-connection-id)
+  system-ipc.notify-one('accept:{server-id}')
+
+  back client-id
+
+task native-ipc-write, mark async
+  take connection-id, like number
+  take payload, like bytes
+  like number
+
+  firm connection-key, '{connection-id}'
+
+  case not(ipc-connections.has(connection-key))
+    back -1
+
+  firm record, ipc-connections.get(connection-key)
+
+  case record.ended
+    back -1
+
+  firm peer-key, '{record.peer-id}'
+
+  case not(ipc-connections.has(peer-key))
+    back -1
+
+  firm peer, ipc-connections.get(peer-key)
+
+  case peer.ended
+    back -1
+
+  firm total, bytes-length(payload)
+  firm copy, bytes-slice(payload, 0, total)
+
+  peer.chunks.push(copy)
+  system-ipc.notify-one('read:{record.peer-id}')
+
+  back total
+
+task native-ipc-read
+  mark async
+  mark roam
+  take connection-id, like number
+  take maximum-bytes, like number
+  take timeout-milliseconds, like number
+  like bytes
+
+  firm connection-key, '{connection-id}'
+  firm wait-key, 'read:{connection-id}'
+
+  walk case, true
+    case not(ipc-connections.has(connection-key))
+      back allocate-bytes(0)
+
+    firm record, ipc-connections.get(connection-key)
+
+    case is-above(record.chunks.length, 0)
+      back take-chunk-slice(record, maximum-bytes)
+
+    case record.ended
+      back allocate-bytes(0)
+
+    firm woken, system-ipc.wait-signal(wait-key, timeout-milliseconds, wait true)
+
+    case not(woken)
+      back allocate-bytes(0)
+
+  back allocate-bytes(0)
+
+task native-ipc-close-connection, mark async
+  take connection-id, like number
+  like boolean
+
+  firm connection-key, '{connection-id}'
+
+  case not(ipc-connections.has(connection-key))
+    back false
+
+  firm record, ipc-connections.get(connection-key)
+
+  ipc-connections.delete(connection-key)
+  save record.ended, true
+  system-ipc.notify-all('read:{connection-id}')
+
+  case is-above(record.channel-id, 0)
+    system-ipc.close-channel(record.channel-id)
+
+  firm peer-key, '{record.peer-id}'
+
+  case ipc-connections.has(peer-key)
+    firm peer, ipc-connections.get(peer-key)
+
+    save peer.ended, true
+    system-ipc.notify-all('read:{record.peer-id}')
+
+  back true
+
+task native-ipc-close-server, mark async
+  take server-id, like number
+  like boolean
+
+  firm server-key, '{server-id}'
+
+  case not(ipc-servers.has(server-key))
+    back false
+
+  firm record, ipc-servers.get(server-key)
+
+  ipc-servers.delete(server-key)
+
+  case ipc-servers-by-path.has(record.path)
+    case is-equal(ipc-servers-by-path.get(record.path), server-id)
+      ipc-servers-by-path.delete(record.path)
+
+  system-ipc.notify-all('accept:{server-id}')
+
+  case is-above(record.channel-id, 0)
+    system-ipc.close-channel(record.channel-id)
+
+  back true

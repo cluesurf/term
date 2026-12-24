@@ -1,0 +1,675 @@
+# Inline `term fix` quick-actions, `source.fixAll` atomic repairs,
+# `context.only` filtering, and diagnostic `data.fixes` metadata
+# for `term serve language`.
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/boolean
+  find not
+
+load @fate/base/float
+  find to-decimal, name lsp-fixes-to-decimal
+
+load @fate/base/text
+  find starts-with
+  find contains, name lsp-fixes-text-contains
+  find split
+
+load @fate/base/text/unicode
+  find to-runes, name lsp-fixes-to-runes
+
+load @fate/base/json
+  find make-object, name lsp-fixes-json-object
+  find make-array, name lsp-fixes-json-array
+  find get-field, name lsp-fixes-json-field
+  find set-field, name lsp-fixes-json-set
+  find push-item, name lsp-fixes-json-push
+  find from-text, name lsp-fixes-json-text
+  find from-number, name lsp-fixes-json-number
+  find from-boolean, name lsp-fixes-json-boolean
+  find is-object, name lsp-fixes-json-is-object
+  find is-array, name lsp-fixes-json-is-array
+  find is-text, name lsp-fixes-json-is-text
+  find as-text, name lsp-fixes-json-as-text
+  find object-keys, name lsp-fixes-json-keys
+  find array-size, name lsp-fixes-json-array-size
+  find array-item, name lsp-fixes-json-array-item
+
+load @fate/compiler/parser/diagnostic
+  find diagnostic
+  find span
+  find edit
+  find fix
+
+load @fate/compiler/fixing
+  find fixes-of
+  find safety-of-fix
+  find apply-fixes, name lsp-fixes-apply-compiler-fixes
+
+load @fate/compiler/check/repair-verify
+  find repair-safety-allows-automatic
+
+load @fate/compiler/check/guided
+  find repair-source-text
+
+load @fate/compiler/lint/lint-lines
+  find lint-finding
+  find slice-span, name lsp-fixes-slice-span
+
+# One contiguous line-scoped repair hunk between original and
+# guided-repaired source lines.
+form repair-line-hunk
+  link start-line, like number
+  link end-line, like number
+  link replacement-text, like text
+  link title, like text
+
+# ---- 1. JSON & Range Helpers ----
+
+task lsp-fixes-clamp-non-negative
+  mark private
+  take value, like number
+  like number
+
+  case is-below(value, 0)
+    back 0
+
+  back value
+
+task lsp-fixes-has-key
+  mark private
+  take object, like dynamic
+  take key, like text
+  like boolean
+
+  case not(lsp-fixes-json-is-object(object))
+    back false
+
+  walk lsp-fixes-json-keys(object)
+    take existing
+
+    case is-equal(existing, key)
+      back true
+
+  back false
+
+task lsp-fixes-position-json
+  mark private
+  take line, like number
+  take character, like number
+  like dynamic
+
+  flex point, lsp-fixes-json-object()
+  save point
+    lsp-fixes-json-set
+      point
+      'line'
+      lsp-fixes-json-number(lsp-fixes-to-decimal(lsp-fixes-clamp-non-negative(line)))
+  save point
+    lsp-fixes-json-set
+      point
+      'character'
+      lsp-fixes-json-number(lsp-fixes-to-decimal(lsp-fixes-clamp-non-negative(character)))
+
+  back point
+
+task lsp-fixes-range-json
+  mark private
+  take start-line, like number
+  take start-character, like number
+  take end-line, like number
+  take end-character, like number
+  like dynamic
+
+  flex safe-start-line, lsp-fixes-clamp-non-negative(start-line)
+  flex safe-start-character, lsp-fixes-clamp-non-negative(start-character)
+  flex safe-end-line, lsp-fixes-clamp-non-negative(end-line)
+  flex safe-end-character, lsp-fixes-clamp-non-negative(end-character)
+  firm inverted
+    or
+      is-below(safe-end-line, safe-start-line)
+      and
+        is-equal(safe-end-line, safe-start-line)
+        is-below(safe-end-character, safe-start-character)
+
+  case inverted
+    save safe-end-line, safe-start-line
+    save safe-end-character, safe-start-character
+
+  flex record, lsp-fixes-json-object()
+  save record
+    lsp-fixes-json-set
+      record
+      'start'
+      lsp-fixes-position-json(safe-start-line, safe-start-character)
+  save record
+    lsp-fixes-json-set
+      record
+      'end'
+      lsp-fixes-position-json(safe-end-line, safe-end-character)
+
+  back record
+
+task lsp-fixes-span-to-range
+  mark private
+  take location, like span
+  like dynamic
+
+  back
+    lsp-fixes-range-json
+      bind start-line, location.start.line
+      bind start-character, location.start.column
+      bind end-line, location.end.line
+      bind end-character, location.end.column
+
+task lsp-fixes-ranges-overlap
+  mark private
+  take first-start, like number
+  take first-end, like number
+  take second-start, like number
+  take second-end, like number
+  like boolean
+
+  back
+    and
+      is-maximum(first-start, second-end)
+      is-minimum(first-end, second-start)
+
+# ---- 2. `context.only` Parsing & Filtering ----
+
+# Extract the optional `context.only` code-action kind filter list
+# from `textDocument/codeAction` parameters.
+task extract-code-action-only-kinds
+  take parameters, like dynamic
+  like list, like text
+
+  flex kinds, like list, like text
+    make list
+
+  case not(lsp-fixes-has-key(parameters, 'context'))
+    back kinds
+
+  firm context-object, lsp-fixes-json-field(parameters, 'context')
+
+  case not(lsp-fixes-has-key(context-object, 'only'))
+    back kinds
+
+  firm only-array, lsp-fixes-json-field(context-object, 'only')
+
+  case not(lsp-fixes-json-is-array(only-array))
+    back kinds
+
+  firm count, lsp-fixes-json-array-size(only-array)
+  flex index, 0
+
+  walk case, is-below(index, count)
+    firm item, lsp-fixes-json-array-item(only-array, index)
+
+    case lsp-fixes-json-is-text(item)
+      kinds.push(lsp-fixes-json-as-text(item))
+
+    save index, add(index, 1)
+
+  back kinds
+
+# Check whether `candidate-kind` is allowed by the client's
+# `context.only` filter using standard LSP hierarchical prefix
+# matching (`source` matches `source.fixAll`).
+task code-action-kind-allowed
+  take only-kinds, like list, like text
+  take candidate-kind, like text
+  like boolean
+
+  case is-equal(only-kinds.length, 0)
+    back true
+
+  walk only-kinds
+    take requested
+
+    firm exact-or-child
+      or
+        is-equal(candidate-kind, requested)
+        starts-with(candidate-kind, '{requested}.')
+
+    case exact-or-child
+      back true
+
+  back false
+
+# ---- 3. Diagnostic `data.fixes` Metadata ----
+
+# Preserve compiler `item.fixes` inside the LSP diagnostic's
+# `data` payload so clients and tests can inspect structured fixes
+# without re-querying.
+task attach-diagnostic-fixes-metadata
+  take metadata, like dynamic
+  take item, like diagnostic
+  like dynamic
+
+  sift item.fixes
+    case none
+      back metadata
+
+    case some
+      take available-fixes
+
+      case is-equal(available-fixes.length, 0)
+        back metadata
+
+      flex fixes-json, lsp-fixes-json-array()
+
+      walk available-fixes
+        take repair, like fix
+        flex edits-json, lsp-fixes-json-array()
+
+        walk repair.edits
+          take change, like edit
+          flex edit-record, lsp-fixes-json-object()
+          save edit-record
+            lsp-fixes-json-set(edit-record, 'range', lsp-fixes-span-to-range(change.span))
+          save edit-record
+            lsp-fixes-json-set(edit-record, 'newText', lsp-fixes-json-text(change.text))
+          save edit-record
+            lsp-fixes-json-set(edit-record, 'was', lsp-fixes-json-text(change.was))
+          save edits-json, lsp-fixes-json-push(edits-json, edit-record)
+
+        flex fix-record, lsp-fixes-json-object()
+        save fix-record
+          lsp-fixes-json-set(fix-record, 'title', lsp-fixes-json-text(repair.title))
+        save fix-record
+          lsp-fixes-json-set(fix-record, 'sure', lsp-fixes-json-boolean(repair.sure))
+        save fix-record
+          lsp-fixes-json-set(fix-record, 'edits', edits-json)
+        save fixes-json, lsp-fixes-json-push(fixes-json, fix-record)
+
+      back lsp-fixes-json-set(metadata, 'fixes', fixes-json)
+
+# ---- 4. Line-Scoped `repair-source-text` Hunks ----
+
+task classify-repair-hunk-title
+  mark private
+  take original-chunk, like text
+  like text
+
+  firm is-control-flow
+    or
+      lsp-fixes-text-contains(original-chunk, 'fork test')
+      lsp-fixes-text-contains(original-chunk, 'walk test')
+      lsp-fixes-text-contains(original-chunk, 'hook test')
+
+  case is-control-flow
+    back 'Modernize legacy control flow (term fix)'
+
+  case lsp-fixes-text-contains(original-chunk, 'back make')
+    back 'Split inline back make block (term fix)'
+
+  back 'Fix Term 4.0 declaration nesting (term fix)'
+
+task slice-text-lines
+  mark private
+  take lines, like list, like text
+  take start-index, like number
+  take end-exclusive, like number
+  like text
+
+  flex parts, like list, like text
+    make list
+  flex index, start-index
+
+  walk case, and(is-below(index, end-exclusive), is-below(index, lines.length))
+    parts.push(lines.get(index))
+    save index, add(index, 1)
+
+  back parts.join('\n')
+
+task find-sync-pair
+  mark private
+  take original-lines, like list, like text
+  take repaired-lines, like list, like text
+  take original-start, like number
+  take repaired-start, like number
+  like list, like number
+
+  flex result, like list, like number
+    make list
+  flex total-distance, 1
+
+  walk case, is-maximum(total-distance, 32)
+    flex original-offset, 0
+
+    walk case, is-maximum(original-offset, total-distance)
+      firm repaired-offset, subtract(total-distance, original-offset)
+      firm candidate-original, add(original-start, original-offset)
+      firm candidate-repaired, add(repaired-start, repaired-offset)
+      firm in-bounds
+        and
+          is-below(candidate-original, original-lines.length)
+          is-below(candidate-repaired, repaired-lines.length)
+
+      case in-bounds
+        firm original-line, original-lines.get(candidate-original)
+        firm repaired-line, repaired-lines.get(candidate-repaired)
+
+        case is-equal(original-line, repaired-line)
+          firm next-original, add(candidate-original, 1)
+          firm next-repaired, add(candidate-repaired, 1)
+          firm at-end
+            or
+              is-minimum(next-original, original-lines.length)
+              is-minimum(next-repaired, repaired-lines.length)
+          flex pair-confirmed, at-end
+
+          case not(at-end)
+            firm next-matches
+              is-equal
+                original-lines.get(next-original)
+                repaired-lines.get(next-repaired)
+            firm non-blank-anchor, is-present(original-line)
+
+            case or(next-matches, non-blank-anchor)
+              save pair-confirmed, true
+
+          case pair-confirmed
+            result.push(candidate-original)
+            result.push(candidate-repaired)
+            back result
+
+      save original-offset, add(original-offset, 1)
+
+    save total-distance, add(total-distance, 1)
+
+  result.push(original-lines.length)
+  result.push(repaired-lines.length)
+
+  back result
+
+task extract-repair-line-hunks
+  mark private
+  take original-text, like text
+  take repaired-text, like text
+  like list, like repair-line-hunk
+
+  flex hunks, like list, like repair-line-hunk
+    make list
+
+  case is-equal(original-text, repaired-text)
+    back hunks
+
+  firm original-lines, split(original-text, '\n')
+  firm repaired-lines, split(repaired-text, '\n')
+  flex original-index, 0
+  flex repaired-index, 0
+
+  walk case, or(is-below(original-index, original-lines.length), is-below(repaired-index, repaired-lines.length))
+    firm both-in-bounds
+      and
+        is-below(original-index, original-lines.length)
+        is-below(repaired-index, repaired-lines.length)
+
+    case both-in-bounds
+      case is-equal(original-lines.get(original-index), repaired-lines.get(repaired-index))
+        save original-index, add(original-index, 1)
+        save repaired-index, add(repaired-index, 1)
+        turn next
+
+    firm sync-pair
+      find-sync-pair
+        bind original-lines, original-lines
+        bind repaired-lines, repaired-lines
+        bind original-start, original-index
+        bind repaired-start, repaired-index
+    flex next-original, sync-pair.get(0)
+    flex next-repaired, sync-pair.get(1)
+
+    # Ensure pure insertions still anchor onto at least one
+    # original line so the line-range replacement stays exact.
+    firm is-pure-insertion
+      and
+        is-equal(next-original, original-index)
+        is-below(next-original, original-lines.length)
+        is-below(next-repaired, repaired-lines.length)
+
+    case is-pure-insertion
+      save next-original, add(next-original, 1)
+      save next-repaired, add(next-repaired, 1)
+
+    firm original-chunk, slice-text-lines(original-lines, original-index, next-original)
+    firm replacement-chunk, slice-text-lines(repaired-lines, repaired-index, next-repaired)
+    flex hunk-end-line, subtract(next-original, 1)
+
+    case is-below(hunk-end-line, original-index)
+      save hunk-end-line, original-index
+
+    hunks.push
+      make repair-line-hunk
+        bind start-line, original-index
+        bind end-line, hunk-end-line
+        bind replacement-text, replacement-chunk
+        bind title, classify-repair-hunk-title(original-chunk)
+
+    save original-index, next-original
+    save repaired-index, next-repaired
+
+  back hunks
+
+# Extract line-scoped preferred `quickfix` CodeActions from
+# `repair-source-text` overlapping `[range-start-line,
+# range-end-line]`.
+task extract-repair-quickfix-actions
+  take document-uri, like text
+  take content, like text
+  take range-start-line, like number
+  take range-end-line, like number
+  take seen-titles
+    like hash
+      like text
+      like boolean
+  like list, like dynamic
+
+  flex actions, like list, like dynamic
+    make list
+  firm repaired, repair-source-text(content)
+
+  case is-equal(repaired, content)
+    back actions
+
+  firm original-lines, split(content, '\n')
+  firm hunks, extract-repair-line-hunks(content, repaired)
+
+  walk hunks
+    take hunk
+
+    firm overlaps
+      lsp-fixes-ranges-overlap
+        bind first-start, hunk.start-line
+        bind first-end, hunk.end-line
+        bind second-start, range-start-line
+        bind second-end, range-end-line
+
+    case overlaps
+      firm end-line-text
+        fork
+          case is-below(hunk.end-line, original-lines.length)
+            original-lines.get(hunk.end-line)
+          miss
+            ''
+      firm end-column, lsp-fixes-to-runes(end-line-text).length
+      firm action-title, '{hunk.title} (line {add(hunk.start-line, 1)})'
+
+      case not(seen-titles.has(action-title))
+        seen-titles.set(action-title, true)
+
+        flex edit-json, lsp-fixes-json-object()
+        save edit-json
+          lsp-fixes-json-set
+            edit-json
+            'range'
+            lsp-fixes-range-json(hunk.start-line, 0, hunk.end-line, end-column)
+        save edit-json
+          lsp-fixes-json-set(edit-json, 'newText', lsp-fixes-json-text(hunk.replacement-text))
+
+        flex text-edits, lsp-fixes-json-array()
+        save text-edits, lsp-fixes-json-push(text-edits, edit-json)
+
+        flex changes, lsp-fixes-json-object()
+        save changes, lsp-fixes-json-set(changes, document-uri, text-edits)
+
+        flex workspace-edit, lsp-fixes-json-object()
+        save workspace-edit, lsp-fixes-json-set(workspace-edit, 'changes', changes)
+
+        flex action, lsp-fixes-json-object()
+        save action, lsp-fixes-json-set(action, 'title', lsp-fixes-json-text(hunk.title))
+        save action, lsp-fixes-json-set(action, 'kind', lsp-fixes-json-text('quickfix'))
+        save action, lsp-fixes-json-set(action, 'isPreferred', lsp-fixes-json-boolean(true))
+        save action, lsp-fixes-json-set(action, 'edit', workspace-edit)
+
+        actions.push(action)
+
+  back actions
+
+# ---- 5. `source.fixAll` Atomic Repair Action ----
+
+task collect-atomic-fixes
+  mark private
+  take content, like text
+  take diagnostics, like list, like diagnostic
+  take lint-findings, like list, like lint-finding
+  take export-finder
+    like task
+      take symbol-name, like text
+      like list, like text
+  like list, like fix
+
+  flex collected, like list, like fix
+    make list
+
+  walk diagnostics
+    take item
+
+    walk fixes-of(item, content, true, export-finder)
+      take candidate
+      firm safe, repair-safety-allows-automatic(safety-of-fix(item, candidate))
+
+      case and(candidate.sure, safe)
+        collected.push(candidate)
+
+  firm content-lines, split(content, '\n')
+
+  walk lint-findings
+    take finding
+
+    sift finding.fix
+      case some
+        take repair-edit
+        firm was-text, lsp-fixes-slice-span(content-lines, repair-edit.span)
+        flex edits, like list, like edit
+          make list
+
+        edits.push
+          make edit
+            bind span, repair-edit.span
+            bind text, repair-edit.text
+            bind was, was-text
+
+        collected.push
+          make fix
+            bind title, 'Fix {finding.code}: {finding.rule}'
+            bind sure, true
+            bind edits, edits
+
+      case none
+        firm ignored-finding, 0
+
+  back collected
+
+# Execute the deterministic `term fix` repair pass (sure compiler
+# fixes + lint fixes + guided `repair-source-text`) and return one
+# atomic `source.fixAll` CodeAction when changes exist.
+task build-fix-all-action
+  take document-uri, like text
+  take content, like text
+  take diagnostics, like list, like diagnostic
+  take lint-findings, like list, like lint-finding
+  take export-finder
+    like task
+      take symbol-name, like text
+      like list, like text
+  like maybe, like dynamic
+
+  flex working, content
+  firm atomic-fixes
+    collect-atomic-fixes
+      bind content, content
+      bind diagnostics, diagnostics
+      bind lint-findings, lint-findings
+      bind export-finder, export-finder
+
+  case is-above(atomic-fixes.length, 0)
+    firm applied, lsp-fixes-apply-compiler-fixes(working, atomic-fixes)
+
+    case is-above(applied.applied.length, 0)
+      save working, applied.text
+
+  flex round, 0
+
+  walk case, is-below(round, 2)
+    firm repaired, repair-source-text(working)
+
+    case is-equal(repaired, working)
+      halt
+
+    save working, repaired
+    save round, add(round, 1)
+
+  case is-equal(working, content)
+    flex no-action, like maybe, like dynamic
+      make none
+
+    back no-action
+
+  firm lines, split(content, '\n')
+  flex last-line, subtract(lines.length, 1)
+  flex last-character, 0
+
+  case is-minimum(last-line, 0)
+    save last-character, lsp-fixes-to-runes(lines.get(last-line)).length
+
+  flex edit-json, lsp-fixes-json-object()
+  save edit-json
+    lsp-fixes-json-set
+      edit-json
+      'range'
+      lsp-fixes-range-json(0, 0, last-line, last-character)
+  save edit-json
+    lsp-fixes-json-set(edit-json, 'newText', lsp-fixes-json-text(working))
+
+  flex text-edits, lsp-fixes-json-array()
+  save text-edits, lsp-fixes-json-push(text-edits, edit-json)
+
+  flex changes, lsp-fixes-json-object()
+  save changes, lsp-fixes-json-set(changes, document-uri, text-edits)
+
+  flex workspace-edit, lsp-fixes-json-object()
+  save workspace-edit, lsp-fixes-json-set(workspace-edit, 'changes', changes)
+
+  flex action, lsp-fixes-json-object()
+  save action
+    lsp-fixes-json-set
+      action
+      'title'
+      lsp-fixes-json-text('Fix all auto-fixable Term problems')
+  save action
+    lsp-fixes-json-set(action, 'kind', lsp-fixes-json-text('source.fixAll'))
+  save action
+    lsp-fixes-json-set(action, 'isPreferred', lsp-fixes-json-boolean(true))
+  save action
+    lsp-fixes-json-set(action, 'edit', workspace-edit)
+
+  back make some, action

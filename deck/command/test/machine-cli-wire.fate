@@ -1,0 +1,942 @@
+# End-to-end integration tests for `@fate/machine` workspace,
+# backend registry, and `term build --emit machine|asm` CLI
+# wiring.
+#
+# Compiles real `.term` source files parsed from Term syntax
+# through the canonical compiler frontend (`compile-text`) ->
+# `@fate/machine` Region-SSA TIR -> LIR -> RegAlloc -> AArch64 /
+# x86-64 -> signed Mach-O / strict W^X ELF64 / PE32+ / `.s`
+# assembly with ZERO `rustc`, ZERO `clang`, ZERO `ld`, and ZERO
+# `codesign`, and executes emitted Apple Silicon ARM64 Mach-O
+# binaries LIVE on macOS.
+
+load @fate/audit/dock-audit
+  find audit-native-binary
+
+load @fate/base/bytes
+  find byte-at-or
+  find length, name bytes-length
+
+load @fate/base/environment
+  find has-variable
+  find remove-variable
+  find set-variable
+  find variable
+
+load @fate/base/file/blocking
+  find exists, name path-exists
+  find read, name read-whole
+  find read-bytes
+  find write-path
+
+load @fate/base/json
+  find from-text, name json-from-text
+  find make-object, name json-object
+  find set-field, name json-set-field
+
+load @fate/base/list
+  find join
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/path
+  find join, name path-join
+
+load @fate/base/process/run-wait
+  find run-wait
+
+load @fate/base/test/temp
+  find temp-folder
+
+load @fate/base/text
+  find contains
+  find ends-with
+
+load @fate/command/work/cache/compile-store
+  find compile-memo-disabled
+  find project-cache-dir
+
+load @fate/command/work/cache/node-compile-cache
+  find compile-cache-state
+
+load @fate/command/work/testing/command
+  find test-project-cache
+
+load @fate/compiler/compile/backend/registry
+  find experimental-banner
+  find experimental-notice
+  find is-experimental-backend
+  find is-known-backend
+  find list-backends
+
+load @fate/machine/emit/elf
+  find verify-elf-wx-invariants
+
+load @fate/machine/emit/macho
+  find verify-macho-code-signature
+
+load @fate/machine/emit/pe
+  find verify-pe-headers
+
+load @fate/command/work/build/emit-machine
+  find call-emit-machine
+  find compile-term-file-to-machine
+  find emit-machine
+  find is-machine-emit-mode
+  find is-supported-machine-target
+  find list-supported-machine-targets
+  find machine-cache-directory
+  find machine-cli-ask
+  find machine-emit-request
+  find prepare-machine-run-binary
+  find resolve-machine-target-for-host
+
+load @fate/command/work/output/agent-report
+  find direct-test-entry
+  find direct-test-runner-source-detailed
+  find is-direct-environment
+  find render-agent-test-report
+  find supported-native-test-environments
+
+load @fate/command/work/testing/native-testing
+  find build-direct-agent-test-report
+  find native-ask
+  find read-last-direct-test-timing
+  find run-native-test-file
+
+load @fate/command/work/testing/running
+  find listed-test
+
+load @fate/base/time
+  find now-instant
+
+task read-machine-fixture, mark private
+  take file-name, like text
+  like text
+
+  flex fixture-path, path-join('test/machine/fixture', file-name)
+
+  case not(path-exists(fixture-path))
+    save fixture-path, path-join('../../test/machine/fixture', file-name)
+
+  back read-whole(fixture-path)
+
+task write-fib-source, mark private
+  take folder, like text
+  like text
+
+  firm file-path, path-join(folder, 'fib.term')
+
+  write-path(file-path, read-machine-fixture('fib.term'))
+  back file-path
+
+task write-gcd-source, mark private
+  take folder, like text
+  like text
+
+  firm file-path, path-join(folder, 'gcd.term')
+
+  write-path(file-path, read-machine-fixture('gcd.term'))
+  back file-path
+
+form live-binary-report, mark hide
+  link exit-code, like number
+  link signal, like number
+  link codesign-code, like number
+
+task verify-and-run-native
+  mark private
+  mark unsafe
+  take binary-path, like text
+  like live-binary-report
+
+  flex verify-args, like list, like text
+    make list
+
+  verify-args.push('--verify')
+  verify-args.push('--strict')
+  verify-args.push(binary-path)
+
+  firm codesign-result, run-wait('/usr/bin/codesign', verify-args)
+
+  flex run-args, like list, like text
+    make list
+
+  firm execution, run-wait(binary-path, run-args)
+
+  back
+    make live-binary-report
+      bind exit-code, execution.code
+      bind signal, execution.signal
+      bind codesign-code, codesign-result.code
+
+test 'backend-registry registers machine and asm cleanly with limitations and banners'
+  flex names, like list, like text
+    make list
+
+  walk list-backends()
+    take entry
+
+    names.push(entry.name)
+
+  firm joined, join(names, ',')
+  firm machine-notice, experimental-notice('machine')
+  firm asm-notice, experimental-notice('asm')
+
+  want is-known-backend('machine')
+  want is-known-backend('asm')
+  want is-experimental-backend('machine')
+  want is-experimental-backend('asm')
+  want contains(joined, 'machine,asm')
+  want is-minimum(machine-notice.length, 2)
+  want is-minimum(asm-notice.length, 2)
+  want
+    contains machine-notice.get(0)
+      'EXPERIMENTAL backend: Native Machine Code'
+  want contains(asm-notice.get(0), 'EXPERIMENTAL backend: Assembly')
+  want
+    contains experimental-banner('asm', '#')
+      '# EXPERIMENTAL backend: Assembly'
+
+test 'host target resolution and mode predicates cover all five native triples'
+  firm targets, list-supported-machine-targets()
+
+  want is-equal(targets.length, 5)
+  want is-machine-emit-mode('machine')
+  want is-machine-emit-mode('asm')
+  want not(is-machine-emit-mode('rust'))
+  want not(is-machine-emit-mode('node'))
+  want
+    is-equal resolve-machine-target-for-host('darwin', 'arm64')
+      'aarch64-darwin'
+  want
+    is-equal resolve-machine-target-for-host('darwin', 'x64')
+      'x86-64-darwin'
+  want
+    is-equal resolve-machine-target-for-host('linux', 'arm64')
+      'aarch64-linux'
+  want
+    is-equal resolve-machine-target-for-host('linux', 'x64'), 'x86-64-linux'
+  want
+    is-equal resolve-machine-target-for-host('win32', 'x64')
+      'x86-64-windows'
+  want is-supported-machine-target('aarch64-darwin')
+  want is-supported-machine-target('aarch64-linux')
+  want is-supported-machine-target('x86-64-linux')
+  want is-supported-machine-target('x86-64-darwin')
+  want is-supported-machine-target('x86-64-windows')
+  want not(is-supported-machine-target('sparc64-solaris'))
+
+test 'compiles real fib(10) == 55 .term file to Apple Silicon Mach-O and executes'
+  firm folder, temp-folder('term-machine-cli-fib-')
+  firm source-file, write-fib-source(folder)
+  firm binary-file, path-join(folder, 'fib-native')
+
+  firm request
+    make machine-emit-request
+      bind root, folder
+      bind file, source-file
+      bind mode, 'machine'
+      bind target-name, 'aarch64-darwin'
+      bind entry-name, ''
+      bind output-path, binary-file
+      bind tier, 0
+      bind hot-patch-slots, false
+      bind tiny-elf, false
+
+  firm outcome, emit-machine(request, wait true)
+
+  want outcome.ok
+  want outcome.audit-passed
+  want is-equal(outcome.errors.length, 0)
+  want is-equal(outcome.target-name, 'aarch64-darwin')
+  want is-equal(outcome.output-path, binary-file)
+  want is-above(bytes-length(outcome.binary), 0)
+  want verify-macho-code-signature(outcome.binary)
+  want path-exists(binary-file)
+
+  firm live, verify-and-run-native(binary-file)
+
+  want is-equal(live.codesign-code, 0)
+  want is-equal(live.signal, 0)
+  want is-equal(live.exit-code, 55)
+
+test 'compiles real gcd(42, 63) == 21 .term file with default host target and path'
+  firm folder, temp-folder('term-machine-cli-gcd-')
+  firm source-file, write-gcd-source(folder)
+
+  firm request
+    make machine-emit-request
+      bind root, folder
+      bind file, source-file
+      bind mode, 'machine'
+      bind target-name, ''
+      bind entry-name, ''
+      bind output-path, ''
+      bind tier, 0
+      bind hot-patch-slots, false
+      bind tiny-elf, false
+
+  firm outcome, emit-machine(request, wait true)
+
+  want outcome.ok
+  want outcome.audit-passed
+  want is-equal(outcome.errors.length, 0)
+  want is-equal(outcome.target-name, 'aarch64-darwin')
+  want ends-with(outcome.output-path, 'host/machine/gcd')
+  want verify-macho-code-signature(outcome.binary)
+  want path-exists(outcome.output-path)
+
+  firm live, verify-and-run-native(outcome.output-path)
+
+  want is-equal(live.codesign-code, 0)
+  want is-equal(live.signal, 0)
+  want is-equal(live.exit-code, 21)
+
+test 'emits .s assembly, Linux x86-64/AArch64 ELF64, and Windows PE32+ passing audit'
+  firm folder, temp-folder('term-machine-cli-cross-')
+  firm source-file, write-fib-source(folder)
+  firm asm-file, path-join(folder, 'fib.s')
+
+  firm asm-request
+    make machine-emit-request
+      bind root, folder
+      bind file, source-file
+      bind mode, 'asm'
+      bind target-name, 'aarch64-darwin'
+      bind entry-name, ''
+      bind output-path, asm-file
+      bind tier, 0
+      bind hot-patch-slots, false
+      bind tiny-elf, false
+
+  firm asm-outcome, emit-machine(asm-request, wait true)
+  firm written-asm, read-whole(asm-file)
+
+  want asm-outcome.ok
+  want path-exists(asm-file)
+  want contains(written-asm, '.text')
+  want contains(written-asm, '_main')
+  want contains(written-asm, 'bl __term_fn_fib')
+
+  firm elf-x64-file, path-join(folder, 'fib-x86-64-linux')
+
+  firm elf-x64-request
+    make machine-emit-request
+      bind root, folder
+      bind file, source-file
+      bind mode, 'machine'
+      bind target-name, 'x86-64-linux'
+      bind entry-name, ''
+      bind output-path, elf-x64-file
+      bind tier, 0
+      bind hot-patch-slots, false
+      bind tiny-elf, false
+
+  firm elf-x64, emit-machine(elf-x64-request, wait true)
+
+  flex elf-allowed, like list, like text
+    make list
+
+  elf-allowed.push('_start')
+
+  firm elf-audit, audit-native-binary(elf-x64.binary, elf-allowed)
+
+  want elf-x64.ok
+  want elf-x64.audit-passed
+  want elf-audit.passed
+  want verify-elf-wx-invariants(elf-x64.binary)
+  want path-exists(elf-x64-file)
+  want contains(elf-x64.assembly, 'call __term_fn_fib')
+
+  firm elf-a64-request
+    make machine-emit-request
+      bind root, folder
+      bind file, source-file
+      bind mode, 'machine'
+      bind target-name, 'aarch64-linux'
+      bind entry-name, ''
+      bind output-path, ''
+      bind tier, 0
+      bind hot-patch-slots, false
+      bind tiny-elf, false
+
+  firm elf-a64, compile-term-file-to-machine(elf-a64-request)
+
+  want elf-a64.ok
+  want elf-a64.audit-passed
+  want verify-elf-wx-invariants(elf-a64.binary)
+
+  firm pe-x64-request
+    make machine-emit-request
+      bind root, folder
+      bind file, source-file
+      bind mode, 'machine'
+      bind target-name, 'x86-64-windows'
+      bind entry-name, ''
+      bind output-path, ''
+      bind tier, 0
+      bind hot-patch-slots, false
+      bind tiny-elf, false
+
+  firm pe-x64, compile-term-file-to-machine(pe-x64-request)
+
+  want pe-x64.ok
+  want pe-x64.audit-passed
+  want verify-pe-headers(pe-x64.binary)
+  want ends-with(pe-x64.output-path, 'host/machine/fib.exe')
+
+test 'unsupported target and missing file fail closed with clear diagnostics'
+  firm folder, temp-folder('term-machine-cli-err-')
+  firm source-file, write-fib-source(folder)
+
+  firm bad-target
+    compile-term-file-to-machine
+      make machine-emit-request
+        bind root, folder
+        bind file, source-file
+        bind mode, 'machine'
+        bind target-name, 'mips64-irix'
+        bind entry-name, ''
+        bind output-path, ''
+        bind tier, 0
+        bind hot-patch-slots, false
+        bind tiny-elf, false
+
+  firm missing-file
+    compile-term-file-to-machine
+      make machine-emit-request
+        bind root, folder
+        bind file, 'does-not-exist.term'
+        bind mode, 'machine'
+        bind target-name, 'aarch64-darwin'
+        bind entry-name, ''
+        bind output-path, ''
+        bind tier, 0
+        bind hot-patch-slots, false
+        bind tiny-elf, false
+
+  want not(bad-target.ok)
+  want is-minimum(bad-target.errors.length, 1)
+  want contains(bad-target.errors.get(0), 'unsupported machine target')
+  want not(missing-file.ok)
+  want is-minimum(missing-file.errors.length, 1)
+  want contains(missing-file.errors.get(0), 'no such file')
+
+test 'CLI emission dispatcher and line help text wire machine and asm'
+  flex emission-path, 'deck/command/code/work/context/emission.term'
+
+  case not(path-exists(emission-path))
+    save emission-path, 'code/work/context/emission.term'
+
+  flex line-path, 'deck/command/code/line/base.term'
+
+  case not(path-exists(line-path))
+    save line-path, 'code/line/base.term'
+
+  firm emission-source, read-whole(emission-path)
+  firm line-source, read-whole(line-path)
+
+  want contains(emission-source, 'is-machine-emit-mode')
+  want contains(emission-source, 'call-emit-machine')
+  want contains(line-source, 'machine (direct native executable)')
+  want contains(line-source, 'asm (direct .s')
+
+test 'call-emit-machine honors --release tiny ELF default, --no-tiny-elf opt-out, and ignores TERM_MACHINE_TINY_ELF'
+  firm folder, temp-folder('term-machine-cli-tiny-elf-')
+  firm source-file, write-fib-source(folder)
+
+  firm no-main, like maybe, like text
+    make none
+
+  flex elf-allowed, like list, like text
+    make list
+
+  elf-allowed.push('_start')
+
+  # 1. x86-64-linux --release with tiny-elf: false, no-tiny-elf: false -> Tiny Static PIE (< 1024 B, e_shnum == 0)
+  firm release-tiny-path, path-join(folder, 'fib-release-tiny')
+
+  call-emit-machine
+    make machine-cli-ask
+      bind root, folder
+      bind file, make some, source-file
+      bind mode, 'machine'
+      bind machine-target, 'x86-64-linux'
+      bind out, make some, release-tiny-path
+      bind units, false
+      bind build, false
+      bind run, false
+      bind main, no-main
+      bind profile, 'release'
+      bind tiny-elf, false
+      bind no-tiny-elf, false
+    wait true
+
+  want path-exists(release-tiny-path)
+
+  firm tiny-bytes, read-bytes(release-tiny-path)
+
+  firm tiny-shnum
+    add byte-at-or(tiny-bytes, 60, 0)
+      multiply(byte-at-or(tiny-bytes, 61, 0), 256)
+
+  want verify-elf-wx-invariants(tiny-bytes)
+  want is-below(bytes-length(tiny-bytes), 1024)
+  want is-equal(tiny-shnum, 0)
+
+  # 2. x86-64-linux --release with no-tiny-elf: true -> standard W^X ELF64 (section headers present + audit passed)
+  firm release-wx-path, path-join(folder, 'fib-release-wx')
+
+  call-emit-machine
+    make machine-cli-ask
+      bind root, folder
+      bind file, make some, source-file
+      bind mode, 'machine'
+      bind machine-target, 'x86-64-linux'
+      bind out, make some, release-wx-path
+      bind units, false
+      bind build, false
+      bind run, false
+      bind main, no-main
+      bind profile, 'release'
+      bind tiny-elf, false
+      bind no-tiny-elf, true
+    wait true
+
+  want path-exists(release-wx-path)
+
+  firm wx-bytes, read-bytes(release-wx-path)
+
+  firm wx-shnum
+    add byte-at-or(wx-bytes, 60, 0)
+      multiply(byte-at-or(wx-bytes, 61, 0), 256)
+
+  firm wx-audit, audit-native-binary(wx-bytes, elf-allowed)
+
+  want verify-elf-wx-invariants(wx-bytes)
+  want wx-audit.passed
+  want is-above(wx-shnum, 0)
+
+  # 3. TERM_MACHINE_TINY_ELF env var has zero effect in either direction
+  set-variable('TERM_MACHINE_TINY_ELF', '1')
+
+  firm debug-env-path, path-join(folder, 'fib-debug-env')
+
+  call-emit-machine
+    make machine-cli-ask
+      bind root, folder
+      bind file, make some, source-file
+      bind mode, 'machine'
+      bind machine-target, 'x86-64-linux'
+      bind out, make some, debug-env-path
+      bind units, false
+      bind build, false
+      bind run, false
+      bind main, no-main
+      bind profile, 'debug'
+      bind tiny-elf, false
+      bind no-tiny-elf, false
+    wait true
+
+  firm debug-env-bytes, read-bytes(debug-env-path)
+
+  firm debug-env-shnum
+    add byte-at-or(debug-env-bytes, 60, 0)
+      multiply(byte-at-or(debug-env-bytes, 61, 0), 256)
+
+  firm debug-env-audit, audit-native-binary(debug-env-bytes, elf-allowed)
+
+  want verify-elf-wx-invariants(debug-env-bytes)
+  want debug-env-audit.passed
+  want is-above(debug-env-shnum, 0)
+
+  set-variable('TERM_MACHINE_TINY_ELF', '0')
+
+  firm release-env-path, path-join(folder, 'fib-release-env')
+
+  call-emit-machine
+    make machine-cli-ask
+      bind root, folder
+      bind file, make some, source-file
+      bind mode, 'machine'
+      bind machine-target, 'x86-64-linux'
+      bind out, make some, release-env-path
+      bind units, false
+      bind build, false
+      bind run, false
+      bind main, no-main
+      bind profile, 'release'
+      bind tiny-elf, false
+      bind no-tiny-elf, false
+    wait true
+
+  remove-variable('TERM_MACHINE_TINY_ELF')
+
+  firm release-env-bytes, read-bytes(release-env-path)
+
+  firm release-env-shnum
+    add byte-at-or(release-env-bytes, 60, 0)
+      multiply(byte-at-or(release-env-bytes, 61, 0), 256)
+
+  want verify-elf-wx-invariants(release-env-bytes)
+  want is-below(bytes-length(release-env-bytes), 1024)
+  want is-equal(release-env-shnum, 0)
+
+test 'test-project-cache honors TERM_MEMO=off and bypasses persistent disk cache'
+  firm had-memo, has-variable('TERM_MEMO')
+  firm prior-memo, variable('TERM_MEMO')
+  firm folder, temp-folder('term-memo-off-cache-')
+  firm cache-dir, project-cache-dir(folder)
+  firm probe-entry, json-object()
+
+  json-set-field(probe-entry, 'marker', json-from-text('ok'))
+
+  flex caught-failure, false
+  flex caught-note, ''
+
+  fork
+    mark unsafe
+    # 1. compile-memo-disabled recognizes off / 0 / false and stays false when unset or on
+    set-variable('TERM_MEMO', 'off')
+
+    want compile-memo-disabled()
+
+    set-variable('TERM_MEMO', '0')
+
+    want compile-memo-disabled()
+
+    set-variable('TERM_MEMO', 'false')
+
+    want compile-memo-disabled()
+
+    set-variable('TERM_MEMO', 'on')
+
+    want not(compile-memo-disabled())
+
+    remove-variable('TERM_MEMO')
+
+    want not(compile-memo-disabled())
+
+    # 2. With TERM_MEMO=off, test-project-cache creates no disk cache directory
+    set-variable('TERM_MEMO', 'off')
+
+    firm cache-off, test-project-cache(folder)
+    firm state-off, compile-cache-state(cache-off)
+    firm write-off, state-off.io.write-entry
+
+    write-off('output', 'memo-probe-key', probe-entry)
+
+    want not(path-exists(cache-dir))
+
+    # 3. With TERM_MEMO unset, test-project-cache persists to disk and reads back
+    remove-variable('TERM_MEMO')
+
+    firm cache-on, test-project-cache(folder)
+    firm state-on, compile-cache-state(cache-on)
+    firm write-on, state-on.io.write-entry
+
+    write-on('output', 'memo-probe-key', probe-entry)
+
+    want path-exists(cache-dir)
+
+    firm cache-read-on, test-project-cache(folder)
+    firm state-read-on, compile-cache-state(cache-read-on)
+    firm read-on, state-read-on.io.read-entry
+    flex found-on, false
+
+    sift read-on('output', 'memo-probe-key', 'probe')
+      case some
+        save found-on, true
+      case none
+        save found-on, false
+
+    want found-on
+
+    # 4. Re-enabling TERM_MEMO=off bypasses the already-populated disk cache
+    set-variable('TERM_MEMO', 'off')
+
+    firm cache-read-off, test-project-cache(folder)
+    firm state-read-off, compile-cache-state(cache-read-off)
+    firm read-off, state-read-off.io.read-entry
+    flex found-off, false
+
+    sift read-off('output', 'memo-probe-key', 'probe')
+      case some
+        save found-off, true
+      case none
+        save found-off, false
+
+    want not(found-off)
+
+  halt take
+    take problem
+
+    save caught-failure, true
+    save caught-note, problem.note
+
+  # Restore prior TERM_MEMO environment state cleanly even on
+  # failure
+  fork
+    case had-memo
+      set-variable('TERM_MEMO', prior-memo)
+    miss
+      remove-variable('TERM_MEMO')
+
+  case caught-failure
+    halt '{caught-note}'
+
+test 'term run --environment machine compiles to cached native binary and executes warm in milliseconds'
+  firm folder, temp-folder('term-machine-run-cache-')
+  firm source-file, write-fib-source(folder)
+
+  # Cold compile into `.base/@fate/code/cache/machine/run/<hash>`
+  firm cold, prepare-machine-run-binary(folder, source-file, 0, wait true)
+
+  want cold.ok
+  want cold.audit-passed
+  want not(cold.cached)
+  want path-exists(cold.output-path)
+  want contains(cold.output-path, 'cache/machine/run/')
+
+  firm live-cold, verify-and-run-native(cold.output-path)
+
+  want is-equal(live-cold.codesign-code, 0)
+  want is-equal(live-cold.signal, 0)
+  want is-equal(live-cold.exit-code, 55)
+
+  # Warm run reuses the cached executable directly without recompiling
+  firm warm-started, now-instant().to-epoch-milliseconds()
+  firm warm, prepare-machine-run-binary(folder, source-file, 0, wait true)
+  firm warm-elapsed, subtract(now-instant().to-epoch-milliseconds(), warm-started)
+
+  want warm.ok
+  want warm.cached
+  want is-equal(warm.compile-milliseconds, 0)
+  want is-equal(warm.output-path, cold.output-path)
+  want is-below(warm-elapsed, 100)
+
+  firm live-warm, verify-and-run-native(warm.output-path)
+
+  want is-equal(live-warm.exit-code, 55)
+
+test 'emit-machine persistent build cache hits on unchanged source and invalidates on edit'
+  firm folder, temp-folder('term-machine-build-cache-')
+  firm source-file, write-fib-source(folder)
+  firm first-binary, path-join(folder, 'fib-first')
+  firm second-binary, path-join(folder, 'fib-second')
+
+  firm first-request
+    make machine-emit-request
+      bind root, folder
+      bind file, source-file
+      bind mode, 'machine'
+      bind target-name, 'aarch64-darwin'
+      bind entry-name, ''
+      bind output-path, first-binary
+      bind tier, 0
+      bind hot-patch-slots, false
+      bind tiny-elf, false
+
+  firm first, emit-machine(first-request, wait true)
+
+  want first.ok
+  want not(first.cached)
+  want path-exists(first-binary)
+  want path-exists(machine-cache-directory(folder, 'build'))
+
+  firm second-request
+    make machine-emit-request
+      bind root, folder
+      bind file, source-file
+      bind mode, 'machine'
+      bind target-name, 'aarch64-darwin'
+      bind entry-name, ''
+      bind output-path, second-binary
+      bind tier, 0
+      bind hot-patch-slots, false
+      bind tiny-elf, false
+
+  firm second, emit-machine(second-request, wait true)
+
+  want second.ok
+  want second.cached
+  want is-equal(second.compile-milliseconds, 0)
+  want is-equal(second.link-milliseconds, 0)
+  want is-equal(bytes-length(second.binary), bytes-length(first.binary))
+
+  firm live-second, verify-and-run-native(second-binary)
+
+  want is-equal(live-second.exit-code, 55)
+
+  # Modify source -> cache invalidates and produces new exit code
+  write-path(source-file, read-machine-fixture('return-77.term'))
+
+  firm third-binary, path-join(folder, 'fib-edited')
+  firm third-request
+    make machine-emit-request
+      bind root, folder
+      bind file, source-file
+      bind mode, 'machine'
+      bind target-name, 'aarch64-darwin'
+      bind entry-name, ''
+      bind output-path, third-binary
+      bind tier, 0
+      bind hot-patch-slots, false
+      bind tiny-elf, false
+
+  firm third, emit-machine(third-request, wait true)
+
+  want third.ok
+  want not(third.cached)
+
+  firm live-third, verify-and-run-native(third-binary)
+
+  want is-equal(live-third.exit-code, 77)
+
+test 'term test --environment machine and direct support caching, enumerated runners, and --agent JSON timing'
+  want is-direct-environment('direct')
+  want is-direct-environment('machine')
+  want is-direct-environment('MACHINE')
+  want not(is-direct-environment('rust'))
+  want contains(join(supported-native-test-environments(), ','), 'direct,machine')
+
+  # Enumerated runner source iterates cases natively with `walk <name>-cases()`
+  flex detailed-entries, like list, like direct-test-entry
+    make list
+
+  detailed-entries.push
+    make direct-test-entry
+      bind name, 'test-plain'
+      bind cases, ''
+  detailed-entries.push
+    make direct-test-entry
+      bind name, 'test-cases'
+      bind cases, 'value'
+
+  firm runner-text, direct-test-runner-source-detailed('./sample', detailed-entries)
+
+  want contains(runner-text, 'find test-plain')
+  want contains(runner-text, 'find test-cases')
+  want contains(runner-text, 'find test-cases-cases')
+  want contains(runner-text, 'walk test-cases-cases()')
+
+  # Live `run-native-test-file` with `env: 'machine'` (cold + warm cache hit)
+  firm folder, temp-folder('term-machine-test-env-')
+  firm test-file, path-join(folder, 'math.term')
+  firm test-source, read-machine-fixture('math-suite.term')
+
+  write-path(test-file, test-source)
+
+  flex listed, like list, like listed-test
+    make list
+
+  listed.push
+    make listed-test
+      bind name, 'test-add'
+      bind label, 'adds integers'
+      bind line, 1
+      bind cases, ''
+  listed.push
+    make listed-test
+      bind name, 'test-mul'
+      bind label, 'multiplies integers'
+      bind line, 6
+      bind cases, ''
+
+  firm gate-fn
+    task
+      mark async
+      like number
+      back 1
+
+  firm cold-run
+    run-native-test-file
+      make native-ask
+        bind root, folder
+        bind file, test-file
+        bind text, test-source
+        bind source, test-source
+        bind tests, listed
+        bind env, 'machine'
+        bind role-of, false
+        bind lean-of, false
+        bind deck-of, false
+        bind limit, 30
+        bind chosen, ''
+        bind gate, gate-fn
+      wait true
+
+  want cold-run.ok
+  want is-equal(cold-run.results.length, 2)
+  want cold-run.results.0.held
+  want cold-run.results.1.held
+
+  firm cold-timing, read-last-direct-test-timing()
+
+  want not(cold-timing.cached)
+  want is-equal(cold-timing.entries.length, 2)
+
+  # Second run hits `.base/@fate/code/cache/machine/test/` directly
+  firm warm-run
+    run-native-test-file
+      make native-ask
+        bind root, folder
+        bind file, test-file
+        bind text, test-source
+        bind source, test-source
+        bind tests, listed
+        bind env, 'direct'
+        bind role-of, false
+        bind lean-of, false
+        bind deck-of, false
+        bind limit, 30
+        bind chosen, ''
+        bind gate, gate-fn
+      wait true
+
+  want warm-run.ok
+
+  firm warm-timing, read-last-direct-test-timing()
+
+  want warm-timing.cached
+  want is-equal(warm-timing.compile-milliseconds, 0)
+
+  # Structured `--agent` JSON report includes per-test compile_ms & run_ms
+  firm agent-report
+    build-direct-agent-test-report
+      bind file, 'math.term'
+      bind ran, warm-run
+      bind compile-milliseconds, warm-timing.compile-milliseconds
+      bind run-milliseconds, warm-timing.run-milliseconds
+  firm agent-json, render-agent-test-report(agent-report)
+
+  want contains(agent-json, '"ok":true')
+  want contains(agent-json, '"passed":2')
+  want contains(agent-json, '"failed":0')
+  want contains(agent-json, '"compile_ms":0')
+  want contains(agent-json, '"run_ms":')
+  want contains(agent-json, '"timings":[')
+  want contains(agent-json, '"name":"adds integers"')
+
+test 'CLI boot-running and line/base wire machine/direct run, test, mode, and hot-patch'
+  flex boot-path, 'deck/command/code/work/boot/boot-running.term'
+
+  case not(path-exists(boot-path))
+    save boot-path, 'code/work/boot/boot-running.term'
+
+  flex line-path, 'deck/command/code/line/base.term'
+
+  case not(path-exists(line-path))
+    save line-path, 'code/line/base.term'
+
+  firm boot-source, read-whole(boot-path)
+  firm line-source, read-whole(line-path)
+
+  want contains(boot-source, 'prepare-machine-run-binary')
+  want contains(boot-source, 'is-machine-boot-environment')
+  want contains(line-source, 'is-direct-environment')
+  want contains(line-source, 'take hot-patch, like boolean')
+  want contains(line-source, 'take profile, like maybe, like text')

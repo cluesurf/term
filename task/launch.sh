@@ -2,7 +2,7 @@
 # Pure POSIX native-first Term task launcher (zero Node on the native path).
 # Boots `task/<name>.term` via:
 #   1. Verified host/native/term(.exe) (skipped for `port-build` to preserve stage0 isolation)
-#   2. Pinned native stage0 binary (~/.base/@term/code/stage0/<id>/term(.exe)) from task/stage0.json
+#   2. Pinned native stage0 binary (~/.base/@fate/code/stage0/<id>/term(.exe)) from task/stage0.json
 #   3. Installed native `term` on PATH (when non-strict and not `port-build`)
 #   4. Optional last-resort bootstrap fallback to `node task/launch.mjs` ONLY if no native binary exists yet
 # Usage: sh task/launch.sh [--no-cache] [--native|--node] [--cpu-prof] <name> [args...]
@@ -11,18 +11,31 @@ set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ROOT=$(dirname -- "$SCRIPT_DIR")
 
-export TERM_ROOT="${TERM_ROOT:-$ROOT}"
-export TERM_STDLIB="${TERM_STDLIB:-$ROOT/deck/base}"
+ROOT_OVERRIDE="${FATE_ROOT:-${TERM_ROOT:-$ROOT}}"
+export TERM_ROOT="$ROOT_OVERRIDE"
+if [ -n "${FATE_ROOT:-}" ]; then
+  export FATE_ROOT="$ROOT_OVERRIDE"
+fi
+STDLIB_OVERRIDE="${FATE_STDLIB:-${TERM_STDLIB:-$ROOT/deck/base}}"
+export TERM_STDLIB="$STDLIB_OVERRIDE"
+if [ -n "${FATE_STDLIB:-}" ]; then
+  export FATE_STDLIB="$STDLIB_OVERRIDE"
+fi
 
 FORCE_NODE=0
 PREFER_NATIVE=0
 NO_CACHE=0
 CPU_PROF=0
-if [ "${TERM_LAUNCH_ENGINE:-}" = "node" ]; then
+LAUNCH_ENGINE_OVERRIDE="${FATE_LAUNCH_ENGINE:-${TERM_LAUNCH_ENGINE:-}}"
+if [ "$LAUNCH_ENGINE_OVERRIDE" = "node" ]; then
   FORCE_NODE=1
 fi
-STRICT="${TERM_VERIFY_STRICT:-0}"
-REQUIRE_NATIVE="${TERM_REQUIRE_NATIVE:-0}"
+LAUNCH_NATIVE_OVERRIDE="${FATE_LAUNCH_NATIVE:-${TERM_LAUNCH_NATIVE:-}}"
+if [ "$LAUNCH_NATIVE_OVERRIDE" = "1" ]; then
+  PREFER_NATIVE=1
+fi
+STRICT="${FATE_VERIFY_STRICT:-${TERM_VERIFY_STRICT:-0}}"
+REQUIRE_NATIVE="${FATE_REQUIRE_NATIVE:-${TERM_REQUIRE_NATIVE:-0}}"
 
 # Save original arguments for optional last-resort fallback to task/launch.mjs
 ORIG_COUNT=$#
@@ -76,8 +89,10 @@ if [ "$PREFER_NATIVE" != "1" ] && [ "$REQUIRE_NATIVE" != "1" ]; then
   esac
 fi
 
-TARGET="$ROOT/task/$NAME.term"
-if [ ! -f "$TARGET" ] && [ -f "$ROOT/task/$NAME.tree" ]; then
+TARGET="$ROOT/task/$NAME.fate"
+if [ ! -f "$TARGET" ] && [ -f "$ROOT/task/$NAME.term" ]; then
+  TARGET="$ROOT/task/$NAME.term"
+elif [ ! -f "$TARGET" ] && [ -f "$ROOT/task/$NAME.tree" ]; then
   TARGET="$ROOT/task/$NAME.tree"
 fi
 
@@ -175,24 +190,43 @@ resolve_native_stage0() {
     return 1
   fi
 
-  candidate="${HOME:-}/.base/@term/code/stage0/$stage0_id/$bin_name"
-  if [ -x "$candidate" ]; then
-    actual=$(sha256_file "$candidate")
-    if [ "$actual" = "$stage0_id" ]; then
-      printf '%s' "$candidate"
-      return 0
-    fi
-  fi
+  fate_bin="fate"
+  case "$plat" in
+    win32-*) fate_bin="fate.exe" ;;
+  esac
+
+  for scope_dir in "@fate" "@term"; do
+    for try_bin in "$fate_bin" "$bin_name"; do
+      candidate="${HOME:-}/.base/$scope_dir/code/stage0/$stage0_id/$try_bin"
+      if [ -x "$candidate" ]; then
+        actual=$(sha256_file "$candidate")
+        if [ "$actual" = "$stage0_id" ]; then
+          printf '%s' "$candidate"
+          return 0
+        fi
+      fi
+    done
+  done
   return 1
 }
 
 if [ "$FORCE_NODE" != "1" ]; then
   # 1. Workspace native binary (for non-port-build tasks, skipped if host/line.js is newer)
   if [ "$NAME" != "port-build" ] && [ -f "$TARGET" ]; then
-    if [ -x "$ROOT/host/native/term" ] && ! [ "$ROOT/host/line.js" -nt "$ROOT/host/native/term" ]; then
+    if [ -x "$ROOT/host/native/fate" ] && ! [ "$ROOT/host/line.js" -nt "$ROOT/host/native/fate" ]; then
+      export FATE_STAGE0="$ROOT/host/native/fate"
+      export TERM_STAGE0="$ROOT/host/native/fate"
+      exec "$ROOT/host/native/fate" run "$TARGET" -- "$@"
+    elif [ -x "$ROOT/host/native/fate.exe" ] && ! [ "$ROOT/host/line.js" -nt "$ROOT/host/native/fate.exe" ]; then
+      export FATE_STAGE0="$ROOT/host/native/fate.exe"
+      export TERM_STAGE0="$ROOT/host/native/fate.exe"
+      exec "$ROOT/host/native/fate.exe" run "$TARGET" -- "$@"
+    elif [ -x "$ROOT/host/native/term" ] && ! [ "$ROOT/host/line.js" -nt "$ROOT/host/native/term" ]; then
+      export FATE_STAGE0="$ROOT/host/native/term"
       export TERM_STAGE0="$ROOT/host/native/term"
       exec "$ROOT/host/native/term" run "$TARGET" -- "$@"
     elif [ -x "$ROOT/host/native/term.exe" ] && ! [ "$ROOT/host/line.js" -nt "$ROOT/host/native/term.exe" ]; then
+      export FATE_STAGE0="$ROOT/host/native/term.exe"
       export TERM_STAGE0="$ROOT/host/native/term.exe"
       exec "$ROOT/host/native/term.exe" run "$TARGET" -- "$@"
     fi
@@ -201,18 +235,23 @@ if [ "$FORCE_NODE" != "1" ]; then
   # 2. Verified pinned native stage0 binary
   NATIVE_STAGE0=""
   if NATIVE_STAGE0=$(resolve_native_stage0) && [ -n "$NATIVE_STAGE0" ] && [ -f "$TARGET" ]; then
+    export FATE_STAGE0="$NATIVE_STAGE0"
     export TERM_STAGE0="$NATIVE_STAGE0"
     exec "$NATIVE_STAGE0" run "$TARGET" -- "$@"
   fi
 
-  # 3. Native `term` on PATH (for non-port-build tasks when non-strict)
-  if [ "$REQUIRE_NATIVE" != "1" ] && [ "$STRICT" != "1" ] && [ "$NAME" != "port-build" ] && [ -f "$TARGET" ] && command -v term >/dev/null 2>&1; then
-    exec term run "$TARGET" -- "$@"
+  # 3. Native `fate` or `term` on PATH (for non-port-build tasks when non-strict)
+  if [ "$REQUIRE_NATIVE" != "1" ] && [ "$STRICT" != "1" ] && [ "$NAME" != "port-build" ] && [ -f "$TARGET" ]; then
+    if command -v fate >/dev/null 2>&1; then
+      exec fate run "$TARGET" -- "$@"
+    elif command -v term >/dev/null 2>&1; then
+      exec term run "$TARGET" -- "$@"
+    fi
   fi
 fi
 
 if [ "$REQUIRE_NATIVE" = "1" ]; then
-  echo "task/launch.sh: TERM_REQUIRE_NATIVE=1 requires a native host/native/term or pinned native stage0 binary." >&2
+  echo "task/launch.sh: FATE_REQUIRE_NATIVE/TERM_REQUIRE_NATIVE=1 requires a native host/native/fate, host/native/term, or pinned native stage0 binary." >&2
   exit 3
 fi
 

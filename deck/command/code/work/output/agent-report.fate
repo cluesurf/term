@@ -1,0 +1,709 @@
+# Compact machine-readable JSON reports for `--agent` CLI mode.
+#
+# Renders deterministic single-line JSON payloads through
+# `@fate/base/lace/sink` with strict RFC 8259 string escaping
+# and ANSI escape stripping so automated callers never receive
+# color codes, progress frames, or human prose.
+load @fate/base/bytes
+  find byte-at-or
+  find from-byte-list, name agent-bytes-from-list
+  find from-text, name agent-bytes-from-text
+  find length, name agent-bytes-length
+  find to-text, name agent-bytes-to-text
+
+load @fate/base/lace/sink
+  find finish-text
+  find make-text-sink
+  find text-sink
+  find write-text
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find index-of
+  find rune-count
+  find starts-with
+  find substring
+  find to-lower-case
+  find trim
+
+# One structured diagnostic entry in an `--agent` report.
+form agent-diagnostic
+  link file, like text
+  link line, like number
+  link column, like number
+  link code, like text
+  link message, like text
+  link hint, like text
+
+# Structured JSON payload for `term check --agent`.
+form agent-check-report
+  link ok, like boolean
+  link files, like number
+  link errors, like list, like agent-diagnostic
+  link warnings, like list, like agent-diagnostic
+
+# Structured JSON payload for `term build --agent`.
+form agent-build-report
+  link ok, like boolean
+  link target, like text
+  link output, like text
+  link errors, like list, like agent-diagnostic
+
+# One structured test failure entry in `term test --agent`.
+form agent-test-failure
+  link file, like text
+  link name, like text
+  link message, like text
+
+# One structured per-test pass/fail timing entry for `--agent`
+# reports (including direct machine test runs).
+form agent-test-timing
+  link file, like text
+  link name, like text
+  link passed, like boolean
+  link compile-milliseconds, like number
+  link run-milliseconds, like number
+
+# One test entry descriptor handed to the freestanding direct
+# machine test runner generator.
+form direct-test-entry
+  link name, like text
+  link cases, like text
+    fall ''
+
+# Structured JSON payload for `term test --agent`.
+form agent-test-report
+  link ok, like boolean
+  link passed, like number
+  link failed, like number
+  link files, like list, like text
+  link failures, like list, like agent-test-failure
+  link timings, like list, like agent-test-timing
+    fall make list
+  link compile-milliseconds, like number
+    fall 0
+  link run-milliseconds, like number
+    fall 0
+
+# One repaired file summary entry in `term fix --agent`.
+form agent-fix-file
+  link file, like text
+  link repairs, like number
+  link changed, like boolean
+
+# Structured JSON payload for `term fix --agent`.
+form agent-fix-report
+  link ok, like boolean
+  link dry-run, like boolean
+  link files-scanned, like number
+  link files-repaired, like number
+  link total-repairs, like number
+  link files, like list, like agent-fix-file
+  link errors, like list, like agent-diagnostic
+
+# Per-deck health breakdown in `term status --agent`.
+form agent-deck-health
+  link deck, like text
+  link path, like text
+  link files, like number
+  link cached-files, like number
+  link auto-fixable, like number
+  link draft-holes, like number
+  link defects, like number
+  link safety-blockers, like number
+  link suppressed, like number
+
+# Structured JSON payload for `term status --agent`.
+form agent-status-report
+  link ok, like boolean
+  link mode, like text
+  link elapsed-milliseconds, like number
+  link files, like number
+  link cached-files, like number
+  link auto-fixable, like number
+  link draft-holes, like number
+  link defects, like number
+  link safety-blockers, like number
+  link suppressed, like number
+  link decks, like list, like agent-deck-health
+  link errors, like list, like agent-diagnostic
+
+# Convert a 0..15 nibble into its lowercase ASCII hex byte.
+task hex-nibble-byte, mark private
+  take nibble, like number
+  like number
+
+  case is-below(nibble, 10)
+    back add(48, nibble)
+
+  back add(87, nibble)
+
+# Strip ANSI CSI (`ESC [ ... <final>`) and stray ESC bytes in
+# a single linear UTF-8 byte pass so `--agent` output never
+# carries terminal escape sequences.
+task strip-ansi-escapes
+  take value, like text
+  like text
+
+  firm raw, agent-bytes-from-text(value)
+  firm total, agent-bytes-length(raw)
+
+  case is-equal(total, 0)
+    back value
+
+  flex cursor, 0
+  flex has-escape, false
+
+  walk case, is-below(cursor, total)
+    case is-equal(byte-at-or(raw, cursor, 0), 27)
+      save has-escape, true
+      halt
+
+    save cursor, add(cursor, 1)
+
+  case not(has-escape)
+    back value
+
+  flex kept, like list, like number
+    make list
+  flex index, 0
+  # State machine: 0 = plain bytes, 1 = after ESC, 2 = inside CSI
+  flex escape-state, 0
+
+  walk case, is-below(index, total)
+    firm octet, byte-at-or(raw, index, 0)
+
+    sift escape-state
+      case 0
+        fork
+          case is-equal(octet, 27)
+            save escape-state, 1
+          miss
+            kept.push(octet)
+      case 1
+        fork
+          case is-equal(octet, 91)
+            save escape-state, 2
+          case is-equal(octet, 27)
+            save escape-state, 1
+          miss
+            save escape-state, 0
+            kept.push(octet)
+      miss
+        firm is-final, and(is-minimum(octet, 64), is-maximum(octet, 126))
+
+        case is-final
+          save escape-state, 0
+
+    save index, add(index, 1)
+
+  back agent-bytes-to-text(agent-bytes-from-list(kept))
+
+# Write `value` as a compact RFC 8259 JSON string literal into
+# `sink` after stripping ANSI escape sequences.
+task write-json-quoted
+  take sink, like text-sink
+  take value, like text
+  like void
+
+  firm clean, strip-ansi-escapes(value)
+  firm raw, agent-bytes-from-text(clean)
+  firm total, agent-bytes-length(raw)
+
+  flex encoded, like list, like number
+    make list
+
+  # Opening double quote `"`
+  encoded.push(34)
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet, byte-at-or(raw, index, 0)
+    firm needs-escape
+      or
+        is-equal(octet, 34)
+        is-equal(octet, 92)
+        is-below(octet, 32)
+
+    fork
+      case needs-escape
+        # Leading backslash `\`
+        encoded.push(92)
+
+        sift octet
+          case 34
+            encoded.push(34)
+          case 92
+            encoded.push(92)
+          case 8
+            encoded.push(98)
+          case 12
+            encoded.push(102)
+          case 10
+            encoded.push(110)
+          case 13
+            encoded.push(114)
+          case 9
+            encoded.push(116)
+          miss
+            firm high, divide(octet, 16)
+            firm low, subtract(octet, multiply(high, 16))
+
+            # `u00<hi><lo>`
+            encoded.push(117)
+            encoded.push(48)
+            encoded.push(48)
+            encoded.push(hex-nibble-byte(high))
+            encoded.push(hex-nibble-byte(low))
+      miss
+        encoded.push(octet)
+
+    save index, add(index, 1)
+
+  # Closing double quote `"`
+  encoded.push(34)
+
+  write-text(sink, agent-bytes-to-text(agent-bytes-from-list(encoded)))
+
+task write-json-boolean, mark private
+  take sink, like text-sink
+  take flag, like boolean
+  like void
+
+  fork
+    case flag
+      write-text(sink, 'true')
+    miss
+      write-text(sink, 'false')
+
+task write-agent-diagnostic, mark private
+  take sink, like text-sink
+  take entry, like agent-diagnostic
+  like void
+
+  write-text(sink, '\{"file":')
+  write-json-quoted(sink, entry.file)
+  write-text(sink, ',"line":{entry.line},"column":{entry.column},"code":')
+  write-json-quoted(sink, entry.code)
+  write-text(sink, ',"message":')
+  write-json-quoted(sink, entry.message)
+  write-text(sink, ',"hint":')
+  write-json-quoted(sink, entry.hint)
+  write-text(sink, '\}')
+
+task write-agent-diagnostic-list, mark private
+  take sink, like text-sink
+  take entries, like list, like agent-diagnostic
+  like void
+
+  write-text(sink, '[')
+
+  flex first, true
+
+  walk entries
+    take entry
+
+    case not(first)
+      write-text(sink, ',')
+
+    save first, false
+    write-agent-diagnostic(sink, entry)
+
+  write-text(sink, ']')
+
+task write-json-text-list, mark private
+  take sink, like text-sink
+  take items, like list, like text
+  like void
+
+  write-text(sink, '[')
+
+  flex first, true
+
+  walk items
+    take item
+
+    case not(first)
+      write-text(sink, ',')
+
+    save first, false
+    write-json-quoted(sink, item)
+
+  write-text(sink, ']')
+
+task write-agent-test-failure, mark private
+  take sink, like text-sink
+  take entry, like agent-test-failure
+  like void
+
+  write-text(sink, '\{"file":')
+  write-json-quoted(sink, entry.file)
+  write-text(sink, ',"name":')
+  write-json-quoted(sink, entry.name)
+  write-text(sink, ',"message":')
+  write-json-quoted(sink, entry.message)
+  write-text(sink, '\}')
+
+task write-agent-test-failure-list, mark private
+  take sink, like text-sink
+  take entries, like list, like agent-test-failure
+  like void
+
+  write-text(sink, '[')
+
+  flex first, true
+
+  walk entries
+    take entry
+
+    case not(first)
+      write-text(sink, ',')
+
+    save first, false
+    write-agent-test-failure(sink, entry)
+
+  write-text(sink, ']')
+
+# Render a compact single-line JSON report for `term check --agent`.
+task render-agent-check-report
+  take report, like agent-check-report
+  like text
+
+  firm sink, make-text-sink()
+
+  write-text(sink, '\{"ok":')
+  write-json-boolean(sink, report.ok)
+  write-text(sink, ',"command":"check","files":{report.files},"errors":')
+  write-agent-diagnostic-list(sink, report.errors)
+  write-text(sink, ',"warnings":')
+  write-agent-diagnostic-list(sink, report.warnings)
+  write-text(sink, '\}')
+
+  back finish-text(sink)
+
+# Render a compact single-line JSON report for `term build --agent`.
+task render-agent-build-report
+  take report, like agent-build-report
+  like text
+
+  firm sink, make-text-sink()
+
+  write-text(sink, '\{"ok":')
+  write-json-boolean(sink, report.ok)
+  write-text(sink, ',"command":"build","target":')
+  write-json-quoted(sink, report.target)
+  write-text(sink, ',"output":')
+  write-json-quoted(sink, report.output)
+  write-text(sink, ',"errors":')
+  write-agent-diagnostic-list(sink, report.errors)
+  write-text(sink, '\}')
+
+  back finish-text(sink)
+
+task write-agent-test-timing, mark private
+  take sink, like text-sink
+  take entry, like agent-test-timing
+  like void
+
+  write-text(sink, '\{"file":')
+  write-json-quoted(sink, entry.file)
+  write-text(sink, ',"name":')
+  write-json-quoted(sink, entry.name)
+  write-text(sink, ',"passed":')
+  write-json-boolean(sink, entry.passed)
+  write-text(sink, ',"compile_ms":{entry.compile-milliseconds},"run_ms":{entry.run-milliseconds}\}')
+
+task write-agent-test-timing-list, mark private
+  take sink, like text-sink
+  take entries, like list, like agent-test-timing
+  like void
+
+  write-text(sink, '[')
+
+  flex first, true
+
+  walk entries
+    take entry
+
+    case not(first)
+      write-text(sink, ',')
+
+    save first, false
+    write-agent-test-timing(sink, entry)
+
+  write-text(sink, ']')
+
+# Render a compact single-line JSON report for `term test --agent`.
+task render-agent-test-report
+  take report, like agent-test-report
+  like text
+
+  firm sink, make-text-sink()
+
+  write-text(sink, '\{"ok":')
+  write-json-boolean(sink, report.ok)
+  write-text(sink, ',"command":"test","passed":{report.passed},"failed":{report.failed},"files":')
+  write-json-text-list(sink, report.files)
+  write-text(sink, ',"failures":')
+  write-agent-test-failure-list(sink, report.failures)
+
+  firm include-timings
+    or
+      is-above(report.timings.length, 0)
+      is-above(report.compile-milliseconds, 0)
+      is-above(report.run-milliseconds, 0)
+
+  case include-timings
+    write-text(sink, ',"compile_ms":{report.compile-milliseconds},"run_ms":{report.run-milliseconds},"timings":')
+    write-agent-test-timing-list(sink, report.timings)
+
+  write-text(sink, '\}')
+
+  back finish-text(sink)
+
+task write-agent-fix-file, mark private
+  take sink, like text-sink
+  take entry, like agent-fix-file
+  like void
+
+  write-text(sink, '\{"file":')
+  write-json-quoted(sink, entry.file)
+  write-text(sink, ',"repairs":{entry.repairs},"changed":')
+  write-json-boolean(sink, entry.changed)
+  write-text(sink, '\}')
+
+task write-agent-fix-file-list, mark private
+  take sink, like text-sink
+  take entries, like list, like agent-fix-file
+  like void
+
+  write-text(sink, '[')
+
+  flex first, true
+
+  walk entries
+    take entry
+
+    case not(first)
+      write-text(sink, ',')
+
+    save first, false
+    write-agent-fix-file(sink, entry)
+
+  write-text(sink, ']')
+
+task write-agent-deck-health, mark private
+  take sink, like text-sink
+  take entry, like agent-deck-health
+  like void
+
+  write-text(sink, '\{"deck":')
+  write-json-quoted(sink, entry.deck)
+  write-text(sink, ',"path":')
+  write-json-quoted(sink, entry.path)
+  write-text(sink, ',"files":{entry.files},"cached_files":{entry.cached-files}')
+  write-text(sink, ',"auto_fixable":{entry.auto-fixable},"draft_holes":{entry.draft-holes}')
+  write-text(sink, ',"defects":{entry.defects},"safety_blockers":{entry.safety-blockers}')
+  write-text(sink, ',"suppressed":{entry.suppressed}\}')
+
+task write-agent-deck-health-list, mark private
+  take sink, like text-sink
+  take entries, like list, like agent-deck-health
+  like void
+
+  write-text(sink, '[')
+
+  flex first, true
+
+  walk entries
+    take entry
+
+    case not(first)
+      write-text(sink, ',')
+
+    save first, false
+    write-agent-deck-health(sink, entry)
+
+  write-text(sink, ']')
+
+# Render a compact single-line JSON report for `term fix --agent`.
+task render-agent-fix-report
+  take report, like agent-fix-report
+  like text
+
+  firm sink, make-text-sink()
+
+  write-text(sink, '\{"ok":')
+  write-json-boolean(sink, report.ok)
+  write-text(sink, ',"command":"fix","dry_run":')
+  write-json-boolean(sink, report.dry-run)
+  write-text(sink, ',"files_scanned":{report.files-scanned},"files_repaired":{report.files-repaired}')
+  write-text(sink, ',"total_repairs":{report.total-repairs},"files":')
+  write-agent-fix-file-list(sink, report.files)
+  write-text(sink, ',"errors":')
+  write-agent-diagnostic-list(sink, report.errors)
+  write-text(sink, '\}')
+
+  back finish-text(sink)
+
+# Render a compact single-line JSON report for `term status --agent`.
+task render-agent-status-report
+  take report, like agent-status-report
+  like text
+
+  firm sink, make-text-sink()
+
+  write-text(sink, '\{"ok":')
+  write-json-boolean(sink, report.ok)
+  write-text(sink, ',"command":"status","mode":')
+  write-json-quoted(sink, report.mode)
+  write-text(sink, ',"elapsed_milliseconds":{report.elapsed-milliseconds}')
+  write-text(sink, ',"files":{report.files},"cached_files":{report.cached-files}')
+  write-text(sink, ',"auto_fixable":{report.auto-fixable},"draft_holes":{report.draft-holes}')
+  write-text(sink, ',"defects":{report.defects},"safety_blockers":{report.safety-blockers}')
+  write-text(sink, ',"suppressed":{report.suppressed},"decks":')
+  write-agent-deck-health-list(sink, report.decks)
+  write-text(sink, ',"errors":')
+  write-agent-diagnostic-list(sink, report.errors)
+  write-text(sink, '\}')
+
+  back finish-text(sink)
+
+# Scan raw CLI arguments up to `--` to determine whether global
+# `--agent` mode is active.
+task has-agent-flag
+  take words, like list, like text
+  like boolean
+
+  flex enabled, false
+
+  walk words
+    take token
+
+    case is-equal(token, '--')
+      halt
+
+    case is-equal(token, '--agent')
+      save enabled, true
+
+    case is-equal(token, '--no-agent')
+      save enabled, false
+
+    case starts-with(token, '--agent=')
+      firm equals-at, index-of(token, '=')
+      firm raw-value, substring(token, add(equals-at, 1), rune-count(token))
+      firm normalized, to-lower-case(raw-value)
+
+      save enabled, not(is-equal(normalized, 'false'))
+
+  back enabled
+
+# Format a compiler diagnostic code/name pair as a concise
+# machine-readable string code.
+task diagnostic-code-text
+  take code, like number
+  take name, like text
+  like text
+
+  case is-present(name)
+    back name
+
+  case is-above(code, 0)
+    back '{code}'
+
+  back ''
+
+# Canonical list of non-Node test execution backends.
+task supported-native-test-environments
+  like list, like text
+
+  flex environments, like list, like text
+    make list
+
+  environments.push('rust')
+  environments.push('swift')
+  environments.push('kotlin')
+  environments.push('direct')
+  environments.push('machine')
+
+  back environments
+
+# Whether `environment-name` requests direct `@fate/machine`
+# native binary test execution without external compilers.
+task is-direct-environment
+  take environment-name, like text
+  like boolean
+
+  firm normalized, to-lower-case(trim(environment-name))
+
+  back
+    or
+      is-equal(normalized, 'direct')
+      is-equal(normalized, 'machine')
+
+# Generate a freestanding pure-Term `main` runner module that
+# invokes each rewritten test task (including enumerated case
+# tests) in order and exits `0` when every test holds or
+# `index + 1` for the first failing test.
+task direct-test-runner-source-detailed
+  take load-path, like text
+  take entries, like list, like direct-test-entry
+  like text
+
+  firm sink, make-text-sink()
+
+  write-text(sink, 'load {load-path}\n')
+
+  walk entries
+    take entry
+    write-text(sink, '  find {entry.name}\n')
+
+    case is-present(entry.cases)
+      write-text(sink, '  find {entry.name}-cases\n')
+
+  write-text(sink, '\ntask main\n  like number\n\n')
+
+  flex index, 0
+
+  walk entries
+    take entry
+    firm failure-code, add(index, 1)
+
+    fork
+      case is-present(entry.cases)
+        write-text(sink, '  walk {entry.name}-cases()\n')
+        write-text(sink, '    take term-direct-case\n')
+        write-text(sink, '    case not({entry.name}(term-direct-case))\n')
+        write-text(sink, '      back {failure-code}\n')
+      miss
+        write-text(sink, '  case not({entry.name}())\n')
+        write-text(sink, '    back {failure-code}\n')
+
+    save index, add(index, 1)
+
+  write-text(sink, '\n  back 0\n')
+
+  back finish-text(sink)
+
+# Generate a freestanding pure-Term `main` runner module that
+# invokes each rewritten test task in order and exits `0` when
+# every test holds or `index + 1` for the first failing test.
+task direct-test-runner-source
+  take load-path, like text
+  take test-names, like list, like text
+  like text
+
+  flex entries, like list, like direct-test-entry
+    make list
+
+  walk test-names
+    take test-name
+    entries.push
+      make direct-test-entry
+        bind name, test-name
+        bind cases, ''
+
+  back direct-test-runner-source-detailed(load-path, entries)

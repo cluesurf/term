@@ -1,7 +1,7 @@
 // Rust advisory file lock runtime shim over POSIX `libc::open` and
 // `libc::flock`. Returns `fd + 1` as the opaque handle id so `0` remains
 // reserved for `busy` and `-1` for OS errors. Reached only through
-// `@term/base/system/lock`.
+// `@fate/base/system/lock`.
 mod system_lock {
     #[cfg(unix)]
     pub fn try_acquire_lock(

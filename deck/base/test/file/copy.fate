@@ -1,0 +1,184 @@
+# `copy-path` of @fate/base/file/copy copies one file's bytes
+# without awaiting on every backend, and raises `failure` when the
+# host refuses, its note node's own message for that refusal:
+# bytes that are no UTF-8 and a file larger than one read, a
+# longer file replaced, a copy onto itself kept, a link followed,
+# the mode kept, a missing source, a missing folder above the
+# target, a folder at the target, a file above it and a read-only
+# folder. Each expected note is the message node's `copyFileSync`
+# gives for the same call (tmp/self-host/1745/node-raw.mjs of the
+# item), so the one note on all four backends is node's. Held by
+# `pnpm term:base-gate`.
+#
+# The fixture is built by one `sh` run through `process/run`, as
+# in test/file/remove.term. Its folder sits under the system's
+# temporary directory and is left for it to clear. `shut` is
+# mode 555, which root writes anyway, so the fixture marks a run
+# as root with `as-root` and that case then answers `no` without
+# asking.
+
+load @fate/base/file/blocking
+  find read, name read-path
+  find exists, name exists-path
+
+load @fate/base/file/copy
+  find copy-path
+
+load @fate/base/exception
+  find failure
+
+load @fate/base/process/run
+  find run
+
+# a new folder holding `odd.bin` (64 random bytes, which are no
+# UTF-8 but by a chance of about one in 10^14), `big.bin`
+# (300,000 random bytes, more than one read), `old.txt` (a long
+# text), `short.txt` (`new`), the folder `folder`, `run.sh`
+# (mode 755), `link.bin` (a link to `odd.bin`), the read-only
+# folder `shut`, and `as-root` when the run is root's. It
+# answers the folder's path, which the script prints without a
+# newline
+task make-fixture
+  like text
+
+  flex arguments, make list
+
+  arguments.push('-c')
+  arguments.push 'd=$(mktemp -d); head -c 64 /dev/urandom > "$d/odd.bin"; head -c 300000 /dev/urandom > "$d/big.bin"; printf %s \'a much longer old text than the new one\' > "$d/old.txt"; printf %s new > "$d/short.txt"; mkdir "$d/folder" "$d/shut"; printf %s \'#!/bin/sh\' > "$d/run.sh"; chmod 755 "$d/run.sh"; ln -s "$d/odd.bin" "$d/link.bin"; chmod 555 "$d/shut"; if [ "$(id -u)" = 0 ]; then printf %s x > "$d/as-root"; fi; printf %s "$d"'
+
+  firm result, run('/bin/sh', arguments)
+  back result.output
+
+# whether a shell test holds: `sh -c <script> sh <one> <two>`
+# exits 0
+task shell-holds
+  take script, like text
+  take one, like text
+  take two, like text
+  like boolean
+
+  flex arguments, make list
+
+  arguments.push('-c')
+  arguments.push(script)
+  arguments.push('sh')
+  arguments.push(one)
+  arguments.push(two)
+
+  firm result, run('/bin/sh', arguments)
+  back is-equal(result.code, 0)
+
+# whether two files hold the same bytes
+task same-bytes
+  take one, like text
+  take two, like text
+  like boolean
+
+  back shell-holds('cmp -s "$1" "$2"', one, two)
+
+# the note copy-path raised, or `no` when it raised nothing
+task copy-refused
+  take from, like text
+  take to, like text
+  like text
+
+  fork
+    mark unsafe
+    copy-path(from, to)
+    back 'no'
+
+  halt take
+    take problem
+
+    sift problem
+      case failure
+        back read note
+
+test 'bytes that are no UTF-8 are copied as they are'
+  flex dir, make-fixture()
+
+  want
+    and
+      is-equal(copy-refused('{dir}/odd.bin', '{dir}/odd-copy.bin'), 'no')
+      same-bytes('{dir}/odd.bin', '{dir}/odd-copy.bin')
+
+test 'a file larger than one read is copied whole'
+  flex dir, make-fixture()
+
+  want
+    and
+      is-equal(copy-refused('{dir}/big.bin', '{dir}/big-copy.bin'), 'no')
+      same-bytes('{dir}/big.bin', '{dir}/big-copy.bin')
+
+test 'a longer file at the target is replaced, nothing of it left'
+  flex dir, make-fixture()
+
+  want
+    and
+      is-equal(copy-refused('{dir}/short.txt', '{dir}/old.txt'), 'no')
+      is-equal(read-path('{dir}/old.txt'), 'new')
+
+test 'a copy onto itself keeps the file'
+  flex dir, make-fixture()
+
+  want
+    and
+      is-equal(copy-refused('{dir}/short.txt', '{dir}/short.txt'), 'no')
+      is-equal(read-path('{dir}/short.txt'), 'new')
+
+test 'a link is followed and the copy is a file'
+  flex dir, make-fixture()
+
+  want
+    and
+      is-equal(copy-refused('{dir}/link.bin', '{dir}/from-link.bin'), 'no')
+      same-bytes('{dir}/odd.bin', '{dir}/from-link.bin')
+      shell-holds('[ -f "$1" ] && [ ! -L "$1" ]', '{dir}/from-link.bin', '')
+
+test 'the mode is kept'
+  flex dir, make-fixture()
+
+  want
+    and
+      is-equal(copy-refused('{dir}/run.sh', '{dir}/run-copy.sh'), 'no')
+      shell-holds('[ "$(ls -l "$1" | cut -c1-10)" = "$(ls -l "$2" | cut -c1-10)" ]', '{dir}/run.sh', '{dir}/run-copy.sh')
+
+test 'a missing source raises node\'s message, which names both paths, and makes nothing'
+  flex dir, make-fixture()
+
+  want
+    and
+      is-equal(copy-refused('{dir}/nowhere.txt', '{dir}/x.txt'), 'ENOENT: no such file or directory, copyfile \'{dir}/nowhere.txt\' -> \'{dir}/x.txt\'')
+      is-equal(exists-path('{dir}/x.txt'), false)
+
+test 'a missing folder above the target raises node\'s message'
+  flex dir, make-fixture()
+
+  want
+    is-equal copy-refused('{dir}/odd.bin', '{dir}/gone/x.bin')
+      'ENOENT: no such file or directory, copyfile \'{dir}/odd.bin\' -> \'{dir}/gone/x.bin\''
+
+test 'a folder at the target raises node\'s message and is kept'
+  flex dir, make-fixture()
+
+  want
+    and
+      is-equal(copy-refused('{dir}/odd.bin', '{dir}/folder'), 'EISDIR: illegal operation on a directory, copyfile \'{dir}/odd.bin\' -> \'{dir}/folder\'')
+      shell-holds('[ -d "$1" ] && [ -z "$(ls -A "$1")" ]', '{dir}/folder', '')
+
+test 'a file above the target raises node\'s message'
+  flex dir, make-fixture()
+
+  want
+    is-equal copy-refused('{dir}/odd.bin', '{dir}/odd.bin/x')
+      'ENOTDIR: not a directory, copyfile \'{dir}/odd.bin\' -> \'{dir}/odd.bin/x\''
+
+test 'a read-only folder raises node\'s message, unless the run is root\'s'
+  flex dir, make-fixture()
+  flex expected
+    'EACCES: permission denied, copyfile \'{dir}/odd.bin\' -> \'{dir}/shut/new.bin\''
+
+  case exists-path('{dir}/as-root')
+    save expected, 'no'
+
+  want is-equal(copy-refused('{dir}/odd.bin', '{dir}/shut/new.bin'), expected)

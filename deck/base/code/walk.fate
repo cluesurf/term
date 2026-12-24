@@ -1,0 +1,418 @@
+# The iterator (walk): a lazy pull-based sequence. A `walk`
+# holds one `pull` closure that returns the next element as a
+# `maybe` (`none` ends the sequence). Sources build a walk over
+# a backing collection; lazy adapters (map / filter / take /
+# drop / enumerate) wrap a source walk in a new pull; terminal
+# sinks (collect / fold / count / find / each / any / all) drive
+# the pull to exhaustion. State that must persist across pulls
+# (a cursor, a counter) lives in a one-element list used as a
+# mutable box, so the whole protocol is pure Term and lowers to
+# every backend.
+mark stable
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/list
+  find list
+  find get
+  find set
+
+form indexed
+  suit item
+  link index, like number
+  link value, like item
+
+form walk
+  suit t
+  link pull, like task, like maybe t
+
+  # the next element, or none at the end
+  task next
+    take self
+    like maybe t
+
+    back self.pull()
+
+  # apply a transform to each element, lazily
+  task map
+    suit s
+    take self
+    take change
+      like task
+        take item, like t
+        like s
+    like
+      walk s
+
+    back
+      make walk
+        bind pull
+          task pull
+            like maybe s
+
+            firm item, self.pull()
+
+            sift item
+              case some
+                back make some, bind value, change(item.value)
+              case none
+                back make none
+
+  # keep only the elements that pass the predicate, lazily
+  task filter
+    take self
+    take keep
+      like task
+        take item, like t
+        like boolean
+    like
+      walk t
+
+    back
+      make walk
+        bind pull
+          task pull
+            like maybe t
+
+            walk case, true
+              firm item, self.pull()
+              sift item
+                case some
+                  case keep(item.value)
+                    back make some, bind value, item.value
+                case none
+                  back make none
+
+  # take at most `count` elements, then end
+  task take
+    take self
+    take count, like number
+    like
+      walk t
+
+    flex box, make list
+    box.push(0)
+
+    back
+      make walk
+        bind pull
+          task pull
+            like maybe t
+
+            firm taken, get(box, 0)
+
+            fork
+              case is-below(taken, count)
+                firm item, self.pull()
+
+                sift item
+                  case some
+                    set(box, 0, add(taken, 1))
+                    back make some, bind value, item.value
+                  case none
+                    back make none
+              miss
+                back make none
+
+  # skip the first `count` elements, then pass the rest
+  task drop
+    take self
+    take count, like number
+    like
+      walk t
+
+    flex box, make list
+    box.push(0)
+
+    back
+      make walk
+        bind pull
+          task pull
+            like maybe t
+
+            walk case, is-below(get(box, 0), count)
+              self.pull()
+              set(box, 0, add(get(box, 0), 1))
+
+            back self.pull()
+
+  # collect the remaining elements into a list (drains the
+  # walk). Every task that drains a walk is `note roam`: a walk
+  # may be endless (a generator, a stream), and draining one
+  # never stops, so termination is not owed and the task is
+  # never a proof. A finite walk still ends, by running out.
+  task collect, mark roam
+    take self
+    like list, like t
+
+    flex out, make list
+
+    walk case, true
+      firm item, self.pull()
+      sift item
+        case some
+          out.push(item.value)
+        case none
+          halt
+
+    back out
+
+  # the number of remaining elements (drains the walk)
+  task count, mark roam
+    take self
+    like number
+
+    flex total, 0
+
+    walk case, true
+      firm item, self.pull()
+      sift item
+        case some
+          save total, add(total, 1)
+        case none
+          halt
+
+    back total
+
+  # fold the elements into one accumulated value
+  task fold, mark roam
+    suit s
+    take self
+    take start, like s
+    take step
+      like task
+        take total, like s
+        take item, like t
+        like s
+    like s
+
+    flex total, start
+
+    walk case, true
+      firm item, self.pull()
+      sift item
+        case some
+          save total, call step, total, item.value
+        case none
+          halt
+
+    back total
+
+  # the first element matching the predicate, or none
+  task find, mark roam
+    take self
+    take keep
+      like task
+        take item, like t
+        like boolean
+    like maybe t
+
+    walk case, true
+      firm item, self.pull()
+      sift item
+        case some
+          case keep(item.value)
+            back make some, bind value, item.value
+        case none
+          back make none
+
+  # run a handler for each element (drains the walk)
+  task each, mark roam
+    take self
+    take handle
+      like task
+        take item, like t
+
+    walk case, true
+      firm item, self.pull()
+      sift item
+        case some
+          handle(item.value)
+        case none
+          halt
+
+  # whether any element passes the predicate
+  task is-any, mark roam
+    take self
+    take keep
+      like task
+        take item, like t
+        like boolean
+    like boolean
+
+    walk case, true
+      firm item, self.pull()
+      sift item
+        case some
+          case keep(item.value)
+            back true
+        case none
+          back false
+
+  # whether every element passes the predicate
+  task is-all, mark roam
+    take self
+    take keep
+      like task
+        take item, like t
+        like boolean
+    like boolean
+
+    walk case, true
+      firm item, self.pull()
+      sift item
+        case some
+          case not(keep(item.value))
+            back false
+        case none
+          back true
+
+  # Canonical 3.10+ lazy adapters and sinks aligned with `list`
+  task flat-map
+    suit s
+    take self
+    take expand
+      like task
+        take item, like t
+        like walk s
+    like walk s
+
+    flex inner-box, like list, like walk s
+      make list
+
+    back
+      make walk
+        bind pull
+          task pull
+            like maybe s
+
+            walk case, true
+              fork
+                case is-above(inner-box.length, 0)
+                  firm current-walk, get(inner-box, 0)
+                  firm next-item, current-walk.next()
+                  sift next-item
+                    case some
+                      back make some, bind value, next-item.value
+                    case none
+                      inner-box.pop()
+                miss
+                  firm outer-item, self.pull()
+                  sift outer-item
+                    case some
+                      inner-box.push(expand(outer-item.value))
+                    case none
+                      back make none
+
+  task enumerate
+    take self
+    like walk indexed t
+
+    flex index-box, make list
+    index-box.push(0)
+
+    back
+      make walk
+        bind pull
+          task pull
+            like maybe indexed t
+
+            firm item, self.pull()
+            sift item
+              case some
+                firm current, get(index-box, 0)
+                set(index-box, 0, add(current, 1))
+                back
+                  make some
+                    bind value
+                      make indexed
+                        bind index, current
+                        bind value, item.value
+              case none
+                back make none
+
+  task any, mark roam
+    take self
+    take test
+      like task
+        take item, like t
+        like boolean
+    like boolean
+
+    back self.is-any(test)
+
+  task all, mark roam
+    take self
+    take test
+      like task
+        take item, like t
+        like boolean
+    like boolean
+
+    back self.is-all(test)
+
+  task reduce, mark roam
+    suit s
+    take self
+    take initial, like s
+    take call
+      like task
+        take accumulator, like s
+        take value, like t
+        like s
+    like s
+
+    back self.fold(initial, call)
+
+  task length, mark roam
+    take self
+    like number
+
+    back self.count()
+
+# a walk over a list, front to back
+task from-list
+  suit t
+  take items, like list, like t
+  like
+    walk t
+
+  flex box, make list
+  box.push(0)
+
+  back
+    make walk
+      bind pull
+        task pull
+          like maybe t
+
+          firm index, get(box, 0)
+
+          fork
+            case is-below(index, items.length)
+              set(box, 0, add(index, 1))
+              back make some, bind value, get(items, index)
+            miss
+              back make none
+
+# an infinite walk of start, start + step, start + 2*step, ...
+task count-from
+  take start, like number
+  take step, like number
+  like
+    walk number
+
+  flex box, make list
+  box.push(start)
+
+  back
+    make walk
+      bind pull
+        task pull
+          like maybe number
+
+          firm current, get(box, 0)
+
+          set(box, 0, add(current, read step))
+          back make some, bind value, current

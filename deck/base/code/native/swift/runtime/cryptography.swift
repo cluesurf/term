@@ -3,7 +3,7 @@ import CryptoKit
 import CommonCrypto
 
 // Extended cryptographic primitives over Apple CryptoKit and CommonCrypto.
-// Reached only through @term/base/cryptography/*.
+// Reached only through @fate/base/cryptography/*.
 enum cryptography {
     static func sealAesGcm(_ key: Data, _ nonce: Data, _ plaintext: Data, _ associatedData: Data) -> Data {
         let symKey = CryptoKit.SymmetricKey(data: key)

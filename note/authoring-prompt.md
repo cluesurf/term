@@ -62,12 +62,12 @@ Literals (`'...'`, `42`) and closed calls `f(a, b)` open no depth level. Parenth
 ### 1. Import alias (`name`, never `as`)
 
 ```term correct
-load @term/base/list
+load @fate/base/list
   find get, name fetch-item
 ```
 
 ```term wrong
-load @term/base/list
+load @fate/base/list
   find get as fetch-item
 ```
 
@@ -182,10 +182,10 @@ sift item
     back value
 ```
 
-### 7. Higher-order `mark async` callbacks and portable `@term/base/file` I/O
+### 7. Higher-order `mark async` callbacks and portable `@fate/base/file` I/O
 
 ```term correct
-load @term/base/file
+load @fate/base/file
   find read, name read-file
 
 task apply-async

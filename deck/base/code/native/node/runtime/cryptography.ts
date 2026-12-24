@@ -1,7 +1,7 @@
 // Extended cryptographic primitives over node:crypto (AEAD, interop AES-CBC/CTR,
 // SHA-2/SHA-3/BLAKE2/legacy digests, HMAC, HKDF, PBKDF2, scrypt, zeroize,
 // Ed25519/X25519 public derivation, and NIST ECDH).
-// Reached only through @term/base/cryptography/*.
+// Reached only through @fate/base/cryptography/*.
 import * as cryptographyNodeCrypto from 'node:crypto'
 
 const cryptography = (() => {

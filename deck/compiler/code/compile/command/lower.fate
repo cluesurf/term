@@ -1,0 +1,430 @@
+# Validation and canonical `@fate/base/process/command` lowering
+# for Term's `send tool` / `tool` and `command` invocation DSL.
+mark stable
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find replace-all
+
+load ./form
+  find command-argument
+  find command-argument-part
+  find command-diagnostic
+  find command-environment-entry
+  find command-hook-entry
+  find command-lower-result
+  find command-option-entry
+  find command-option-value
+  find send-command-node
+  find send-pipeline-node
+
+load ./parse
+  find argument-has-interpolation
+  find argument-has-raw-interpolation
+  find argument-static-text
+
+# ---- Option & Hook Catalog Validation ----
+
+task is-valid-option-key, mark private
+  take key, like text
+  like boolean
+
+  sift key
+    case 'directory'
+      back true
+    case 'shell'
+      back true
+    case 'wait-for-exit'
+      back true
+    case 'background'
+      back true
+    case 'detached'
+      back true
+    case 'interactive'
+      back true
+    case 'environment'
+      back true
+    case 'inherit-environment'
+      back true
+    case 'input'
+      back true
+    case 'output'
+      back true
+    case 'error'
+      back true
+    case 'encoding'
+      back true
+    case 'buffer-limit'
+      back true
+    case 'buffer-overflow'
+      back true
+    case 'trim'
+      back true
+    case 'merge-output'
+      back true
+    case 'timeout'
+      back true
+    case 'idle-timeout'
+      back true
+    case 'kill-signal'
+      back true
+    case 'kill-delay'
+      back true
+    case 'kill-tree'
+      back true
+    case 'success'
+      back true
+    case 'throw-on-error'
+      back true
+    case 'user'
+      back true
+    case 'group'
+      back true
+    case 'priority'
+      back true
+    miss back false
+
+task is-valid-hook-name, mark private
+  take name, like text
+  like boolean
+
+  sift name
+    case 'start'
+      back true
+    case 'output'
+      back true
+    case 'error-output'
+      back true
+    case 'output-line'
+      back true
+    case 'error-line'
+      back true
+    case 'fault'
+      back true
+    case 'timeout'
+      back true
+    case 'exit'
+      back true
+    case 'close'
+      back true
+    miss back false
+
+task option-field-name, mark private
+  take key, like text
+  like text
+
+  sift key
+    case 'timeout'
+      back 'timeout-milliseconds'
+    case 'idle-timeout'
+      back 'idle-timeout-milliseconds'
+    case 'kill-delay'
+      back 'kill-delay-milliseconds'
+    case 'success'
+      back 'success-codes'
+    miss back key
+
+task hook-field-name, mark private
+  take name, like text
+  like text
+
+  back 'on-{name}'
+
+# ---- Lowering to Canonical `@fate/base/process/command` Term Source ----
+
+task escape-term-text, mark private
+  take value, like text
+  like text
+
+  firm escaped-slash, replace-all(value, '\\', '\\\\')
+  firm escaped-quote, replace-all(escaped-slash, '\'', '\\\'')
+  firm escaped-open, replace-all(escaped-quote, '{', '\\{')
+  firm escaped-close, replace-all(escaped-open, '}', '\\}')
+  firm escaped-newline, replace-all(escaped-close, '\n', '\\n')
+
+  back escaped-newline
+
+task lower-argument-expression, mark private
+  take argument, like command-argument
+  like text
+
+  case is-equal(argument.parts.length, 0)
+    back '\'\''
+
+  flex pieces, make list
+
+  walk argument.parts
+    take part
+
+    sift part
+      case literal-part
+        take text, name piece
+        pieces.push(escape-term-text(piece))
+      case interpolation-part
+        take expression
+        pieces.push('\{{expression}\}')
+      case raw-interpolation-part
+        take expression
+        pieces.push('\{{expression}\}')
+
+  firm joined, pieces.join('')
+  back '\'{joined}\''
+
+task lower-option-value, mark private
+  take key, like text
+  take value, like command-option-value
+  like text
+
+  sift value
+    case option-text
+      take value, name text-val
+      back '\'{escape-term-text(text-val)}\''
+
+    case option-number
+      take value, name number-val
+
+      fork
+        case
+          or
+            is-equal(key, 'user')
+            is-equal(key, 'group')
+
+          back 'make some, {number-val}'
+        miss
+          back '{number-val}'
+
+    case option-boolean
+      take value, name bool-val
+
+      fork
+        case bool-val
+          back 'true'
+        miss
+          back 'false'
+    case option-identifier
+      take value, name ident-val
+      back 'make {ident-val}'
+
+    case option-number-list
+      take values
+      flex items, make list
+      walk values
+        take item
+        items.push('{item}')
+
+      firm joined-items, items.join(', ')
+      back 'make list, {joined-items}'
+
+    case option-environment
+      back 'make hash'
+
+task lower-stage-spec, mark private
+  take stage, like send-command-node
+  take indent, like text
+  like text
+
+  flex lines, make list
+
+  lines.push('{indent}make command-spec')
+  lines.push('{indent}  bind program, {lower-argument-expression(stage.program)}')
+
+  flex rendered-args, make list
+  flex raw-indices, make list
+  flex index, 0
+
+  walk stage.arguments
+    take argument
+    rendered-args.push(lower-argument-expression(argument))
+
+    case argument-has-raw-interpolation(argument)
+      raw-indices.push('{index}')
+
+    save index, add(index, 1)
+
+  fork
+    case is-above(rendered-args.length, 0)
+      firm joined-args, rendered-args.join(', ')
+
+      lines.push('{indent}  bind arguments, make list, {joined-args}')
+    miss
+      lines.push('{indent}  bind arguments, make list')
+
+  case is-above(raw-indices.length, 0)
+    firm joined-raw, raw-indices.join(', ')
+
+    lines.push('{indent}  bind raw-indices, make list, {joined-raw}')
+
+  case
+    or
+      is-above(stage.options.length, 0)
+      is-above(stage.hooks.length, 0)
+
+    lines.push('{indent}  bind options')
+    lines.push('{indent}    make command-options')
+
+    walk stage.options
+      take option
+
+      sift option.value
+        case option-environment
+          take entries
+          lines.push('{indent}      bind environment, make hash')
+
+          walk entries
+            take env-entry
+            lines.push('{indent}        # {env-entry.name} = {env-entry.value}')
+
+        miss
+          firm field, option-field-name(option.key)
+          firm rendered, lower-option-value(option.key, option.value)
+
+          lines.push('{indent}      bind {field}, {rendered}')
+
+    case is-above(stage.hooks.length, 0)
+      lines.push('{indent}      bind hooks')
+      lines.push('{indent}        make command-hooks')
+
+      walk stage.hooks
+        take hook
+        firm field, hook-field-name(hook.hook-name)
+
+        lines.push('{indent}          bind {field}, make some, task')
+
+        case is-present(hook.parameter-name)
+          lines.push('{indent}            take {hook.parameter-name}')
+
+        walk hook.body-lines
+          take body-line
+          lines.push('{indent}            {body-line}')
+
+  back lines.join('\n')
+
+# Validate and lower a `send-pipeline-node` into canonical
+# `@fate/base/process/command` calls (`run-command`,
+# `start-command` when `wait false`, or `run-pipeline`).
+task lower-send-command
+  take pipeline, like send-pipeline-node
+  like command-lower-result
+
+  flex diagnostics, like list, like command-diagnostic
+    make list
+
+  case is-equal(pipeline.stages.length, 0)
+    diagnostics.push
+      make command-diagnostic
+        bind code, 'CMD005'
+        bind severity, make diagnostic-error
+        bind message, 'command pipeline has no stages'
+        bind hint, 'provide at least one `command` stage'
+        bind offset, 0
+
+  walk pipeline.stages
+    take stage
+
+    case is-equal(argument-static-text(stage.program), '')
+      diagnostics.push
+        make command-diagnostic
+          bind code, 'CMD005'
+          bind severity, make diagnostic-error
+          bind message, 'command stage is missing a program executable'
+          bind hint, 'specify a program name such as `kubectl` or `pg_dump`'
+          bind offset, 0
+
+    walk stage.options
+      take option
+
+      case not(is-valid-option-key(option.key))
+        diagnostics.push
+          make command-diagnostic
+            bind code, 'CMD010'
+            bind severity, make diagnostic-error
+            bind message, 'unknown command option `{option.key}`'
+            bind hint, 'use a canonical option from `@fate/base/process/command`'
+            bind offset, 0
+
+    walk stage.hooks
+      take hook
+
+      case not(is-valid-hook-name(hook.hook-name))
+        diagnostics.push
+          make command-diagnostic
+            bind code, 'CMD011'
+            bind severity, make diagnostic-error
+            bind message, 'unknown command hook `{hook.hook-name}`'
+            bind hint
+              'valid hooks are start, output, error-output, output-line, error-line, fault, timeout, exit, close'
+            bind offset, 0
+
+    case stage.shell-enabled
+      flex has-interp, argument-has-interpolation(stage.program)
+
+      walk stage.arguments
+        take arg
+
+        case argument-has-interpolation(arg)
+          save has-interp, true
+
+      case has-interp
+        diagnostics.push
+          make command-diagnostic
+            bind code, 'CMD001'
+            bind severity, make diagnostic-warning
+            bind message
+              'interpolated expression enters command with shell: true; automatic shell escaping will be applied'
+            bind hint
+              'prefer default shell: false (direct argv) or wrap intentional shell syntax in raw(\{expr\})'
+            bind offset, 0
+
+  flex has-errors, false
+
+  walk diagnostics
+    take diag
+
+    sift diag.severity
+      case diagnostic-error
+        save has-errors, true
+      case diagnostic-warning
+        void
+
+  flex lowered, ''
+
+  case not(has-errors)
+    fork
+      case is-equal(pipeline.stages.length, 1)
+        firm single, pipeline.stages.get(0)
+        firm spec-code, lower-stage-spec(single, '  ')
+
+        fork
+          case single.wait-for-exit
+            save lowered, 'wait run-command\n{spec-code}'
+          miss
+            save lowered, 'wait start-command\n{spec-code}'
+      miss
+        flex pipe-lines, make list
+
+        pipe-lines.push('wait run-pipeline')
+        pipe-lines.push('  make command-pipeline')
+
+        fork
+          case pipeline.pipefail
+            pipe-lines.push('    bind pipefail, true')
+          miss
+            pipe-lines.push('    bind pipefail, false')
+
+        pipe-lines.push('    bind stages')
+        pipe-lines.push('      make list')
+
+        walk pipeline.stages
+          take stage
+          pipe-lines.push(lower-stage-spec(stage, '      '))
+
+        save lowered, pipe-lines.join('\n')
+
+  back
+    make command-lower-result
+      bind ok, not(has-errors)
+      bind lowered-term, lowered
+      bind pipeline, pipeline
+      bind diagnostics, diagnostics

@@ -1,0 +1,760 @@
+# Shared typed mobile Tier 2 platform capabilities and
+# deterministic mockable driver state for iOS and Android:
+# Bluetooth LE GATT scanning/characteristics, NFC Forum NDEF
+# binary record encoding and parsing, speech synthesis and
+# recognition descriptors, and background task scheduling.
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+  find unsigned-shift-right
+
+load @fate/base/byte-builder
+  find byte-builder
+  find make-byte-builder
+
+load @fate/base/bytes
+  find from-text
+  find to-text
+  find byte-at-or
+  find slice
+  find length, name bytes-length
+
+load @fate/base/hash
+  find hash
+  find get
+  find set
+  find has
+  find keys
+
+load @fate/base/list
+  find list
+  find push
+  find length, name list-length
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find starts-with
+
+load ./desktop
+  find platform-error
+
+# ---- Bluetooth Low Energy (BLE) GATT descriptors ----
+
+# Filter criteria for a Bluetooth LE peripheral scan.
+form bluetooth-scan-filter
+  link service-uuids, like list, like text
+  link name-prefix, like maybe, like text
+  link allow-duplicates, like boolean
+
+# Discovered Bluetooth LE peripheral advertisement.
+form bluetooth-peripheral
+  link device-identifier, like text
+  link name, like text
+  link signal-strength-decibels, like number
+  link service-uuids, like list, like text
+  link connectable, like boolean
+
+# GATT characteristic access properties.
+form gatt-property
+  case read
+  case write
+  case write-without-response
+  case notify
+  case indicate
+
+# Descriptor of one Bluetooth LE GATT characteristic.
+form gatt-characteristic
+  link service-uuid, like text
+  link characteristic-uuid, like text
+  link properties, like list, like gatt-property
+  link value, like bytes
+
+# ---- NFC Forum NDEF 1.0 binary record codec ----
+
+# 3-bit NFC Forum Type Name Format (TNF) code.
+form ndef-type-name-format
+  case empty
+  case well-known
+  case media-type
+  case absolute-uri
+  case external
+  case unknown
+  case unchanged
+
+# Single NDEF record carrying type, optional identifier, and payload.
+form ndef-record
+  link type-name-format, like ndef-type-name-format
+  link record-type, like bytes
+  link record-identifier, like bytes
+  link payload, like bytes
+
+# Complete ordered NDEF message containing one or more records.
+form ndef-message
+  link records, like list, like ndef-record
+
+# Map `ndef-type-name-format` to its 3-bit wire integer (0..6).
+task ndef-format-code
+  take format, like ndef-type-name-format
+  like number
+
+  sift format
+    case empty
+      back 0
+    case well-known
+      back 1
+    case media-type
+      back 2
+    case absolute-uri
+      back 3
+    case external
+      back 4
+    case unknown
+      back 5
+    case unchanged
+      back 6
+
+# Decode a 3-bit wire integer (0..6) into `ndef-type-name-format`.
+task ndef-format-from-code
+  take code, like number
+  like result
+    like ndef-type-name-format
+    like platform-error
+
+  case is-equal(code, 0)
+    back make okay, bind value, make ndef-type-name-format.empty
+  case is-equal(code, 1)
+    back make okay, bind value, make ndef-type-name-format.well-known
+  case is-equal(code, 2)
+    back make okay, bind value, make ndef-type-name-format.media-type
+  case is-equal(code, 3)
+    back make okay, bind value, make ndef-type-name-format.absolute-uri
+  case is-equal(code, 4)
+    back make okay, bind value, make ndef-type-name-format.external
+  case is-equal(code, 5)
+    back make okay, bind value, make ndef-type-name-format.unknown
+  case is-equal(code, 6)
+    back make okay, bind value, make ndef-type-name-format.unchanged
+
+  back
+    make error
+      bind value
+        make platform-error.invalid-argument
+          bind field-name, 'type-name-format'
+          bind reason, 'reserved or unknown NDEF TNF code: {code}'
+
+# Build a Well-Known Text ('T') NDEF record (UTF-8, ISO language code).
+task make-ndef-text-record
+  take language-code, like text
+  take content, like text
+  like ndef-record
+
+  firm language-bytes, from-text(language-code)
+  firm language-length, bytes-length(language-bytes)
+  firm status-byte, bitwise-and(language-length, 63)
+  firm builder, make-byte-builder()
+
+  builder.append-byte(status-byte)
+  builder.append(language-bytes)
+  builder.append-text(content)
+
+  back
+    make ndef-record
+      bind type-name-format, make ndef-type-name-format.well-known
+      bind record-type, from-text('T')
+      bind record-identifier, from-text('')
+      bind payload, builder.finish()
+
+# Build a Well-Known URI ('U') NDEF record with NFC Forum prefix byte.
+# Prefix codes: 0x00 = none, 0x01 = http://www., 0x02 = https://www.,
+# 0x03 = http://, 0x04 = https://.
+task make-ndef-uri-record
+  take prefix-code, like number
+  take remainder, like text
+  like ndef-record
+
+  firm builder, make-byte-builder()
+
+  builder.append-byte(bitwise-and(prefix-code, 255))
+  builder.append-text(remainder)
+
+  back
+    make ndef-record
+      bind type-name-format, make ndef-type-name-format.well-known
+      bind record-type, from-text('U')
+      bind record-identifier, from-text('')
+      bind payload, builder.finish()
+
+# Encode an `ndef-message` into NFC Forum NDEF 1.0 binary framing.
+# Sets MB (0x80) on the first record, ME (0x40) on the last record,
+# SR (0x10) when payload length <= 255, and IL (0x08) when identifier
+# is non-empty.
+task encode-ndef-message
+  take message, like ndef-message
+  like result
+    like bytes
+    like platform-error
+
+  firm total-records, message.records.length
+
+  case is-equal(total-records, 0)
+    back
+      make error
+        bind value
+          make platform-error.invalid-argument
+            bind field-name, 'records'
+            bind reason, 'NDEF message must contain at least one record'
+
+  firm builder, make-byte-builder()
+  flex index, 0
+
+  walk message.records
+    take record
+    firm type-length, bytes-length(record.record-type)
+    firm identifier-length, bytes-length(record.record-identifier)
+    firm payload-length, bytes-length(record.payload)
+
+    case is-above(type-length, 255)
+      back
+        make error
+          bind value
+            make platform-error.invalid-argument
+              bind field-name, 'record-type'
+              bind reason, 'NDEF record type exceeds 255 bytes'
+
+    case is-above(identifier-length, 255)
+      back
+        make error
+          bind value
+            make platform-error.invalid-argument
+              bind field-name, 'record-identifier'
+              bind reason, 'NDEF record identifier exceeds 255 bytes'
+
+    flex header, ndef-format-code(record.type-name-format)
+
+    case is-equal(index, 0)
+      save header, bitwise-or(header, 128)
+
+    case is-equal(add(index, 1), total-records)
+      save header, bitwise-or(header, 64)
+
+    firm is-short-record, is-maximum(payload-length, 255)
+
+    case is-short-record
+      save header, bitwise-or(header, 16)
+
+    firm has-identifier, is-above(identifier-length, 0)
+
+    case has-identifier
+      save header, bitwise-or(header, 8)
+
+    builder.append-byte(header)
+    builder.append-byte(type-length)
+
+    fork
+      case is-short-record
+        builder.append-byte(payload-length)
+      miss
+        builder.append-byte(bitwise-and(unsigned-shift-right(payload-length, 24), 255))
+        builder.append-byte(bitwise-and(unsigned-shift-right(payload-length, 16), 255))
+        builder.append-byte(bitwise-and(unsigned-shift-right(payload-length, 8), 255))
+        builder.append-byte(bitwise-and(payload-length, 255))
+
+    case has-identifier
+      builder.append-byte(identifier-length)
+
+    builder.append(record.record-type)
+
+    case has-identifier
+      builder.append(record.record-identifier)
+
+    builder.append(record.payload)
+    save index, add(index, 1)
+
+  back make okay, bind value, builder.finish()
+
+# Decode NFC Forum NDEF 1.0 binary bytes into an `ndef-message`,
+# failing closed on truncated buffers, missing MB/ME flags, or
+# reserved TNF codes.
+task decode-ndef-message
+  mark roam
+  take raw-bytes, like bytes
+  like result
+    like ndef-message
+    like platform-error
+
+  firm total-bytes, bytes-length(raw-bytes)
+
+  case is-below(total-bytes, 3)
+    back
+      make error
+        bind value
+          make platform-error.invalid-argument
+            bind field-name, 'raw-bytes'
+            bind reason, 'NDEF buffer is shorter than minimum 3-byte header'
+
+  flex cursor, 0
+  flex records, make list
+  flex finished, false
+
+  walk case, and(is-below(cursor, total-bytes), not(finished))
+    firm header, byte-at-or(raw-bytes, cursor, -1)
+    firm type-length, byte-at-or(raw-bytes, add(cursor, 1), -1)
+
+    case or(is-below(header, 0), is-below(type-length, 0))
+      back
+        make error
+          bind value
+            make platform-error.invalid-argument
+              bind field-name, 'raw-bytes'
+              bind reason, 'truncated NDEF record header'
+
+    firm message-begin, is-unequal(bitwise-and(header, 128), 0)
+    firm message-end, is-unequal(bitwise-and(header, 64), 0)
+    firm is-short-record, is-unequal(bitwise-and(header, 16), 0)
+    firm has-identifier, is-unequal(bitwise-and(header, 8), 0)
+    firm type-name-format-code, bitwise-and(header, 7)
+
+    case and(is-equal(records.length, 0), not(message-begin))
+      back
+        make error
+          bind value
+            make platform-error.invalid-argument
+              bind field-name, 'header'
+              bind reason, 'first NDEF record must set the MB flag'
+
+    firm format-result, ndef-format-from-code(type-name-format-code)
+    flex record-format, make ndef-type-name-format.empty
+
+    sift format-result
+      case error
+        take value, name failure
+        back make error, bind value, failure
+      case okay
+        take value, name parsed-format
+        save record-format, parsed-format
+
+    save cursor, add(cursor, 2)
+
+    flex payload-length, 0
+
+    fork
+      case is-short-record
+        case is-minimum(cursor, total-bytes)
+          back
+            make error
+              bind value
+                make platform-error.invalid-argument
+                  bind field-name, 'payload-length'
+                  bind reason, 'truncated NDEF short payload length byte'
+        save payload-length, byte-at-or(raw-bytes, cursor, 0)
+        save cursor, add(cursor, 1)
+      miss
+        case is-above(add(cursor, 4), total-bytes)
+          back
+            make error
+              bind value
+                make platform-error.invalid-argument
+                  bind field-name, 'payload-length'
+                  bind reason, 'truncated NDEF 32-bit payload length'
+        firm byte-zero, byte-at-or(raw-bytes, cursor, 0)
+        firm byte-one, byte-at-or(raw-bytes, add(cursor, 1), 0)
+        firm byte-two, byte-at-or(raw-bytes, add(cursor, 2), 0)
+        firm byte-three, byte-at-or(raw-bytes, add(cursor, 3), 0)
+        save payload-length
+          add
+            add(shift-left(byte-zero, 24), shift-left(byte-one, 16))
+            add(shift-left(byte-two, 8), byte-three)
+        save cursor, add(cursor, 4)
+
+    flex identifier-length, 0
+
+    case has-identifier
+      case is-minimum(cursor, total-bytes)
+        back
+          make error
+            bind value
+              make platform-error.invalid-argument
+                bind field-name, 'identifier-length'
+                bind reason, 'truncated NDEF identifier length byte'
+      save identifier-length, byte-at-or(raw-bytes, cursor, 0)
+      save cursor, add(cursor, 1)
+
+    firm total-body-length, add(add(type-length, identifier-length), payload-length)
+
+    case is-above(add(cursor, total-body-length), total-bytes)
+      back
+        make error
+          bind value
+            make platform-error.invalid-argument
+              bind field-name, 'payload'
+              bind reason, 'NDEF record body exceeds remaining buffer length'
+
+    firm record-type, slice(raw-bytes, cursor, add(cursor, type-length))
+    save cursor, add(cursor, type-length)
+
+    firm record-identifier, slice(raw-bytes, cursor, add(cursor, identifier-length))
+    save cursor, add(cursor, identifier-length)
+
+    firm payload, slice(raw-bytes, cursor, add(cursor, payload-length))
+    save cursor, add(cursor, payload-length)
+
+    records.push
+      make ndef-record
+        bind type-name-format, record-format
+        bind record-type, record-type
+        bind record-identifier, record-identifier
+        bind payload, payload
+
+    case message-end
+      save finished, true
+
+  case not(finished)
+    back
+      make error
+        bind value
+          make platform-error.invalid-argument
+            bind field-name, 'header'
+            bind reason, 'NDEF message terminated without ME flag'
+
+  back make okay, bind value, make ndef-message, bind records, records
+
+# ---- Speech synthesis and recognition descriptors ----
+
+# Speech synthesis request parameters.
+form speech-synthesis-request
+  link content, like text
+  link locale, like text
+  link speaking-rate, like float
+  link pitch, like float
+  link volume, like float
+  link voice-identifier, like maybe, like text
+
+# Speech recognition request parameters.
+form speech-recognition-request
+  link locale, like text
+  link interim-results, like boolean
+  link continuous, like boolean
+  link maximum-alternatives, like number
+
+# Recognized speech transcript result.
+form speech-transcript
+  link content, like text
+  link confidence, like float
+  link is-final, like boolean
+
+# ---- Background task scheduling descriptors ----
+
+# Network constraint for scheduled mobile background work.
+form background-network-requirement
+  case none
+  case any-network
+  case unmetered
+
+# Request to schedule a background job via BGTaskScheduler or WorkManager.
+form background-task-request
+  link identifier, like text
+  link earliest-delay-seconds, like number
+  link requires-charging, like boolean
+  link network-requirement, like background-network-requirement
+  link allows-expensive-network, like boolean
+
+# Lifecycle status of a scheduled background task.
+form background-task-status
+  case scheduled
+  case running
+  case completed
+  case cancelled
+  case expired
+
+# Injectable deterministic state backing iOS and Android Tier 2 mobile drivers.
+form mobile-driver-state, mark shared
+  link platform-name, like text
+  link driver-backend, like text
+  link peripherals
+    like hash
+      like text
+      like bluetooth-peripheral
+  link connected-devices
+    like hash
+      like text
+      like boolean
+  link characteristics
+    like hash
+      like text
+      like gatt-characteristic
+  link nfc-tag-bytes, like maybe, like bytes
+  link spoken-requests, like list, like speech-synthesis-request
+  link recognition-transcripts, like list, like speech-transcript
+  link scheduled-tasks
+    like hash
+      like text
+      like background-task-request
+  link task-statuses
+    like hash
+      like text
+      like background-task-status
+
+# Construct a fresh deterministic `mobile-driver-state`.
+task make-mobile-driver-state
+  take platform-name, like text
+  take driver-backend, like text
+  like mobile-driver-state
+
+  firm empty-tag, like maybe, like bytes
+    make none
+
+  back
+    make mobile-driver-state
+      bind platform-name, platform-name
+      bind driver-backend, driver-backend
+      bind peripherals, make hash
+      bind connected-devices, make hash
+      bind characteristics, make hash
+      bind nfc-tag-bytes, empty-tag
+      bind spoken-requests, make list
+      bind recognition-transcripts, make list
+      bind scheduled-tasks, make hash
+      bind task-statuses, make hash
+
+# Register a mock Bluetooth LE peripheral for deterministic scan tests.
+task mobile-register-peripheral
+  take state, like mobile-driver-state
+  take peripheral, like bluetooth-peripheral
+  like void
+
+  set(state.peripherals, peripheral.device-identifier, peripheral)
+
+# Return true if `service-uuids` contains `target-uuid`.
+task list-has-uuid
+  mark private
+  take service-uuids, like list, like text
+  take target-uuid, like text
+  like boolean
+
+  walk service-uuids
+    take candidate
+    case is-equal(candidate, target-uuid)
+      back true
+
+  back false
+
+# Scan registered BLE peripherals matching `filter`.
+task mobile-scan-bluetooth
+  take state, like mobile-driver-state
+  take filter, like bluetooth-scan-filter
+  like list, like bluetooth-peripheral
+
+  flex matched, make list
+  firm device-keys, keys(state.peripherals)
+
+  walk device-keys
+    take device-key
+    firm found, get(state.peripherals, device-key)
+    sift found
+      case none
+        save matched, matched
+      case some
+        take value, name peripheral
+        flex keep, true
+
+        sift filter.name-prefix
+          case some
+            take value, name prefix
+            case not(starts-with(peripheral.name, prefix))
+              save keep, false
+          case none
+            save keep, keep
+
+        case and(keep, is-above(filter.service-uuids.length, 0))
+          flex any-service, false
+          walk filter.service-uuids
+            take required-uuid
+            case list-has-uuid(peripheral.service-uuids, required-uuid)
+              save any-service, true
+          case not(any-service)
+            save keep, false
+
+        case keep
+          matched.push(peripheral)
+
+  back matched
+
+# Connect to a registered BLE peripheral by device identifier.
+task mobile-connect-bluetooth
+  take state, like mobile-driver-state
+  take device-identifier, like text
+  like result
+    like bluetooth-peripheral
+    like platform-error
+
+  firm found, get(state.peripherals, device-identifier)
+
+  sift found
+    case none
+      back
+        make error
+          bind value
+            make platform-error.not-found
+              bind identifier, device-identifier
+    case some
+      take value, name peripheral
+      case not(peripheral.connectable)
+        back
+          make error
+            bind value
+              make platform-error.unavailable
+                bind capability, 'bluetooth-connect'
+      set(state.connected-devices, device-identifier, true)
+      back make okay, bind value, peripheral
+
+# Write an NDEF message to the active mock NFC tag using real binary encoding.
+task mobile-write-nfc-message
+  take state, like mobile-driver-state
+  take message, like ndef-message
+  like result
+    like bytes
+    like platform-error
+
+  firm encoded, encode-ndef-message(message)
+
+  sift encoded
+    case error
+      take value, name failure
+      back make error, bind value, failure
+    case okay
+      take value, name wire-bytes
+      save state.nfc-tag-bytes, make some, bind value, wire-bytes
+      back make okay, bind value, wire-bytes
+
+# Read and decode the active mock NFC tag into a typed `ndef-message`.
+task mobile-read-nfc-message
+  mark roam
+  take state, like mobile-driver-state
+  like result
+    like ndef-message
+    like platform-error
+
+  sift state.nfc-tag-bytes
+    case none
+      back
+        make error
+          bind value
+            make platform-error.unavailable
+              bind capability, 'nfc-tag'
+    case some
+      take value, name wire-bytes
+      back decode-ndef-message(wire-bytes)
+
+# Enqueue a speech synthesis request, validating rate/volume bounds.
+task mobile-speak
+  take state, like mobile-driver-state
+  take request, like speech-synthesis-request
+  like result
+    like number
+    like platform-error
+
+  case is-absent(request.content)
+    back
+      make error
+        bind value
+          make platform-error.invalid-argument
+            bind field-name, 'content'
+            bind reason, 'speech synthesis content must not be empty'
+
+  case or(is-below(request.volume, 0.0), is-above(request.volume, 1.0))
+    back
+      make error
+        bind value
+          make platform-error.invalid-argument
+            bind field-name, 'volume'
+            bind reason, 'speech volume must be between 0.0 and 1.0'
+
+  state.spoken-requests.push(request)
+  back make okay, bind value, state.spoken-requests.length
+
+# Schedule a mobile background task, validating identifier and delay.
+task mobile-schedule-background-task
+  take state, like mobile-driver-state
+  take request, like background-task-request
+  like result
+    like background-task-status
+    like platform-error
+
+  case is-absent(request.identifier)
+    back
+      make error
+        bind value
+          make platform-error.invalid-argument
+            bind field-name, 'identifier'
+            bind reason, 'background task identifier must not be empty'
+
+  case is-below(request.earliest-delay-seconds, 0)
+    back
+      make error
+        bind value
+          make platform-error.invalid-argument
+            bind field-name, 'earliest-delay-seconds'
+            bind reason, 'background task delay must be non-negative'
+
+  set(state.scheduled-tasks, request.identifier, request)
+  firm status, make background-task-status.scheduled
+  set(state.task-statuses, request.identifier, status)
+  back make okay, bind value, status
+
+# Cancel a scheduled mobile background task.
+task mobile-cancel-background-task
+  take state, like mobile-driver-state
+  take identifier, like text
+  like result
+    like background-task-status
+    like platform-error
+
+  case not(has(state.scheduled-tasks, identifier))
+    back
+      make error
+        bind value
+          make platform-error.not-found
+            bind identifier, identifier
+
+  firm status, make background-task-status.cancelled
+  set(state.task-statuses, identifier, status)
+  back make okay, bind value, status
+
+# Helper extracting the UTF-8 text body of a Well-Known 'T' NDEF record.
+task decode-ndef-text-payload
+  take record, like ndef-record
+  like result
+    like text
+    like platform-error
+
+  firm payload-length, bytes-length(record.payload)
+
+  case is-below(payload-length, 1)
+    back
+      make error
+        bind value
+          make platform-error.invalid-argument
+            bind field-name, 'payload'
+            bind reason, 'NDEF text record payload is empty'
+
+  firm status-byte, byte-at-or(record.payload, 0, 0)
+  firm language-length, bitwise-and(status-byte, 63)
+  firm text-start, add(1, language-length)
+
+  case is-above(text-start, payload-length)
+    back
+      make error
+        bind value
+          make platform-error.invalid-argument
+            bind field-name, 'language-length'
+            bind reason, 'NDEF text record language prefix exceeds payload length'
+
+  firm body-bytes, slice(record.payload, text-start, payload-length)
+  back make okay, bind value, to-text(body-bytes)

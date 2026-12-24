@@ -1,8 +1,8 @@
-# @term/test
+# @fate/test
 
 Testing, fuzzing, property checking, and formal verification library for Term 4.0.
 
-`@term/test` is bundled with `@term/code` and provides deterministic test tooling alongside Term's native `test` / `want` runner and `term prove` verification pipeline.
+`@fate/test` is bundled with `@fate/code` and provides deterministic test tooling alongside Term's native `test` / `want` runner and `term prove` verification pipeline.
 
 ## Running tests and proofs
 
@@ -36,6 +36,6 @@ test 'greet formats a name'
 
 ## Package layout
 
-- `deck.term` - `@term/test` package manifest linking `@term/base` and `@term/compiler`.
+- `deck.term` - `@fate/test` package manifest linking `@fate/base` and `@fate/compiler`.
 - `code/` - Term 4.0 implementation modules.
 - `test/` - self-hosted test suites executed by `term test`.

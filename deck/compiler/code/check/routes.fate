@@ -1,0 +1,501 @@
+# A route declares only what the build turns into code.
+#
+# A page route (`hook /path` with a `view`) serves GET and HEAD
+# by drawing its `view`, and any other method by its
+# `task <method>` (term-site-framework-0006, decision 001 of
+# note/project/term/site-framework): `hook /notes` / `view
+# notes-page` / `task post` / `take request` / `take params` /
+# ... / `send back, redirect(</notes>)`. A viewless API route
+# (`hook /api/projects` with NO `view`) may serve GET and HEAD
+# alongside POST, PUT, PATCH, DELETE, and OPTIONS through its
+# `task <method>` handlers. The mill lifts each such task out as
+# `answer-<method>-<path>` (compile/route-lower.tree
+# `handler-name`), and the dispatcher calls it as
+# `(request, params) -> response`, the shape of the API router's
+# `handle` (@fate/application/http/http `route`). Refused here,
+# each naming what to write instead:
+#
+# - `task get` or `task head` on a route that ALSO declares a `view`: GET and
+#   HEAD draw the view, so a route cannot declare both a `view` and `task get`
+# - a method that is not post, put, patch or delete on a page route, or not an
+#   HTTP method (get, head, post, put, patch, delete, options) on an API route
+# - a handler that does not take exactly `request` and `params`, or takes them, or
+#   answers, at another type
+# - a task under a NESTED hook, which the lowering does not reach
+#
+# Before 2026-10-21 every method under a page route was refused:
+# `hook /data` / `task get` compiled clean, was counted in
+# host/roll.json as `get /data`, and emitted nothing (guides:
+# applications/web/routes, 2026-10-03).
+#
+# A command (`hook make` / `task make-deck`) is not a route: its
+# `task <impl>` is its handler, collected as a call, so only a
+# dock built as a route is read here. That was the PRESENCE of
+# its `component` key, which a Term value cannot tell from an
+# absent one, so the mill writes `page` beside it and this reads
+# that.
+#
+# Ported from check/routes.ts (self-hosting, 2026-10-05).
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/text
+  find starts-with
+  find ends-with
+  find substring
+  find split
+  find rune-count
+
+load @fate/compiler/parser/diagnostic
+  find diagnostic
+  find diagnose
+  find diagnostic-input
+  find span
+
+load @fate/compiler/compile/node
+  find statement
+  find dock-route
+  find dock-method
+  find function-param
+  find type
+
+load @fate/compiler/compile/route-lower
+  find handler-name
+
+load @fate/compiler/parser/span-files
+  find is-in-file
+
+task refuse, mark private
+  take file, like text
+  take at, like span
+  take message, like text
+  take hint, like text
+  take out, like list, like diagnostic
+
+  firm input
+    make diagnostic-input
+      bind file, file
+      bind span, at
+      bind message, make some, message
+      bind hint, make some, hint
+  firm name, make not-implemented
+
+  out.push(diagnose(name, input))
+
+# GET and HEAD: answered by a page route's `view`, or by
+# `task get` / `task head` on a viewless API route
+task is-read-method, mark private
+  take name, like text
+  like boolean
+
+  back or(is-equal(name, 'get'), is-equal(name, 'head'))
+
+# a method a page route (with a `view`) may serve with a task:
+# everything besides the GET and HEAD its view answers
+task is-served-method, mark private
+  take name, like text
+  like boolean
+
+  back
+    or
+      is-equal(name, 'post')
+      is-equal(name, 'put')
+      is-equal(name, 'patch')
+      is-equal(name, 'delete')
+
+# a method a viewless API route may serve with a task
+task is-api-method, mark private
+  take name, like text
+  like boolean
+
+  back
+    or
+      is-read-method(name)
+      is-served-method(name)
+      is-equal(name, 'options')
+
+task is-named-type, mark private
+  take kind, like type
+  take wanted, like text
+  like boolean
+
+  sift kind
+    case named
+      take name, name called
+      back is-equal(called, wanted)
+    miss back false
+
+task is-map-type, mark private
+  take kind, like type
+  like boolean
+
+  sift kind
+    case map
+      back true
+    case named
+      take name, name called
+      back is-equal(called, 'hash')
+    miss back false
+
+# a written parameter type that is not `want`, or none when it
+# is unwritten or fits
+task param-misfit, mark private
+  take param, like function-param
+  take request, like boolean
+  like boolean
+
+  sift param.type
+    case some
+      take kind
+
+      case request
+        back not(is-named-type(kind, 'request'))
+
+      back not(is-map-type(kind))
+    case none
+      back false
+
+task handler-misfit, mark private
+  take handler, like statement
+  like text
+
+  sift handler
+    case function
+      case is-unequal(params.length, 2)
+        back 'it takes {params.length} parameters'
+      case param-misfit(get(params, 0), true)
+        back 'its first parameter is not a `request`'
+      case param-misfit(get(params, 1), false)
+        back 'its second parameter is not a `hash` of texts'
+
+      sift result
+        case some
+          take kind
+
+          case not(is-named-type(kind, 'response'))
+            back 'it answers something other than a `response`'
+        case none
+          firm nothing, 0
+
+      back ''
+
+    miss back ''
+
+# the program's tasks by name
+task tasks-of, mark private
+  take program, like list, like statement
+  like hash
+    like text
+    like statement
+
+  flex out, make hash
+
+  walk program
+    take one
+
+    sift one
+      case function
+        set(out, name, one)
+      miss turn next
+
+  back out
+
+task route-methods, mark private
+  take route, like dock-route
+  take file, like text
+  take tasks
+    like hash
+      like text
+      like statement
+  take nested, like boolean
+  take out, like list, like diagnostic
+  like list, like diagnostic
+
+  case route.page
+    flex has-view, false
+
+    sift route.component
+      case some
+        save has-view, true
+      case none
+        save has-view, false
+
+    walk route.methods
+      take method
+      flex hint
+        'an API route serves HTTP methods with `task get` (or post, put, patch, delete) taking `take request` and `take params`, answering a `response`'
+
+      case has-view
+        save hint
+          'a page route draws its `view` on GET; write `task post` (or put, patch, delete) with `take request` and `take params`, answering a `response`'
+
+      case nested
+        refuse file
+          method.span
+          '`task {method.name}` under the nested route `{route.path}` builds no code: only a top-level `hook` serves a method'
+          'move the route to the top level of the file'
+          out
+
+        turn next
+
+      fork
+        case has-view
+          case is-read-method(method.name)
+            refuse file
+              method.span
+              '`task {method.name}` under the route `{route.path}` conflicts with its `view`: a route cannot declare both a `view` and `task {method.name}` because GET and HEAD draw the route\'s `view`'
+              'remove either `view` (to make this an API route) or `task {method.name}` (to let GET draw the view)'
+              out
+
+            turn next
+
+          case not(is-served-method(method.name))
+            refuse file
+              method.span
+              '`task {method.name}` under the page route `{route.path}` builds no code: GET and HEAD draw the route\'s `view`, and a task serves post, put, patch or delete'
+              hint
+              out
+
+            turn next
+        miss
+          case not(is-api-method(method.name))
+            refuse file
+              method.span
+              '`task {method.name}` under the API route `{route.path}` builds no code: an API route serves get, head, post, put, patch, delete or options'
+              hint
+              out
+
+            turn next
+
+      firm named, handler-name(method.name, route.path)
+
+      case not(tasks.has(named))
+        refuse file
+          method.span
+          '`task {method.name}` under the route `{route.path}` has no body'
+          hint
+          out
+
+        turn next
+
+      firm misfit, handler-misfit(tasks.get(named))
+
+      case is-present(misfit)
+        refuse file
+          method.span
+          '`task {method.name}` under the route `{route.path}` is not a handler: {misfit}. A method handler is `(request, params) -> response`'
+          hint
+          out
+
+  walk route.children
+    take child
+    save out, route-methods(child, file, tasks, true, out)
+
+  back out
+
+form indexed-route
+  link path, like text
+  link span, like span
+  link segments, like list, like text
+
+task route-segments, mark private
+  take path, like text
+  like list, like text
+
+  flex out, make list
+
+  walk split(path, '/')
+    take segment
+
+    case is-present(segment)
+      out.push(segment)
+
+  back out
+
+task wildcard-shadows, mark private
+  take earlier-path, like text
+  take later-path, like text
+  like boolean
+
+  case not(ends-with(earlier-path, '/**'))
+    back false
+  case is-equal(earlier-path, '/**')
+    back starts-with(later-path, '/')
+
+  firm bare, substring(earlier-path, 0, subtract(rune-count(earlier-path), 3))
+  back or(is-equal(later-path, bare), starts-with(later-path, '{bare}/'))
+
+task check-duplicate-route-params, mark private
+  take entry, like indexed-route
+  take file, like text
+  take out, like list, like diagnostic
+  like list, like diagnostic
+
+  case not(is-in-file(entry.span, file))
+    back out
+
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk entry.segments
+    take segment
+
+    case starts-with(segment, ':')
+      fork
+        case seen.has(segment)
+          firm input
+            make diagnostic-input
+              bind file, file
+              bind span, entry.span
+              bind message
+                make some
+                  'route `{entry.path}` declares parameter `{segment}` more than once'
+              bind hint
+                make some
+                  'rename duplicate path parameters so each segment has a unique name'
+          firm kind, make not-implemented
+
+          out.push(diagnose(kind, input))
+        miss
+          save seen.{segment}, true
+
+  back out
+
+task check-param-consistency, mark private
+  take earlier, like indexed-route
+  take later, like indexed-route
+  take file, like text
+  take out, like list, like diagnostic
+  like list, like diagnostic
+
+  flex limit, earlier.segments.length
+
+  case is-below(later.segments.length, limit)
+    save limit, later.segments.length
+
+  flex index, 0
+
+  walk case, is-below(index, limit)
+    firm left, get(earlier.segments, index)
+    firm right, get(later.segments, index)
+
+    case or(is-equal(left, '**'), is-equal(right, '**'))
+      halt
+
+    firm left-param, starts-with(left, ':')
+    firm right-param, starts-with(right, ':')
+
+    fork
+      case and(left-param, right-param)
+        case is-unequal(left, right)
+          case is-in-file(later.span, file)
+            firm input
+              make diagnostic-input
+                bind file, file
+                bind span, later.span
+                bind message
+                  make some
+                    'route `{later.path}` uses parameter `{right}` where route `{earlier.path}` uses `{left}` at the same path segment'
+                bind hint
+                  make some
+                    'use one consistent parameter name (`{left}`) across routes sharing the same prefix'
+            firm kind, make not-implemented
+
+            out.push(diagnose(kind, input))
+
+          halt
+      miss
+        case or(left-param, right-param)
+          halt
+        case is-unequal(left, right)
+          halt
+
+    save index, add(index, 1)
+
+  back out
+
+task check-route-conflicts
+  take program, like list, like statement
+  take file, like text
+  take out, like list, like diagnostic
+  like list, like diagnostic
+
+  flex routes, like list, like indexed-route
+    make list
+
+  walk program
+    take one
+
+    sift one
+      case dock
+        case starts-with(route.path, '/')
+          flex route-span, route.span
+
+          case not(is-in-file(route-span, file))
+            save route-span, span
+
+          firm entry
+            make indexed-route
+              bind path, route.path
+              bind span, route-span
+              bind segments, route-segments(route.path)
+          save out, check-duplicate-route-params(entry, file, out)
+
+          walk routes
+            take earlier
+
+            case
+              and
+                wildcard-shadows(earlier.path, entry.path)
+                is-in-file(entry.span, file)
+
+              firm input
+                make diagnostic-input
+                  bind file, file
+                  bind span, entry.span
+                  bind message
+                    make some
+                      'route `{entry.path}` is shadowed by earlier wildcard route `{earlier.path}`'
+                  bind hint
+                    make some
+                      'declare specific routes before wildcard `{earlier.path}` routes'
+              firm kind, make not-implemented
+
+              out.push(diagnose(kind, input))
+
+            save out, check-param-consistency(earlier, entry, file, out)
+
+          routes.push(entry)
+
+      miss turn next
+
+  back out
+
+task check-route-methods
+  take program, like list, like statement
+  take file, like text
+  like list, like diagnostic
+
+  flex out, make list
+  firm tasks, tasks-of(program)
+
+  walk program
+    take one
+
+    sift one
+      case dock
+        case is-in-file(span, file)
+          save out, route-methods(route, file, tasks, false, out)
+      miss turn next
+
+  back check-route-conflicts(program, file, out)

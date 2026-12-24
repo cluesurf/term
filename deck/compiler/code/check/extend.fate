@@ -1,0 +1,4490 @@
+# Form extension: `form x` that is `like <base>` with children
+# extends the base. This pass resolves every such form into an
+# ordinary record before resolution, so the resolver, the
+# checker and every backend see plain fields:
+#
+# - `head <param>, like <t>` and `head <param>` over `link` lines supply the base's
+# type arguments by name
+#
+# - `link` lines directly under the `like` add props to the base's single record
+# parameter (the short form), or
+#     extend the record a previous extension already fixed it to
+# - `bind <field>, <value>` pins a field: every instance carries that value, and a
+# construction that gives it is
+#     refused
+#
+# It also finishes a raise. `halt <form>` mills to a `throw` of
+# the record as written plus `raise: <form>`; here the form is
+# checked to descend from `exception`, the props are checked
+# against the props record (a missing required prop, an unknown
+# one, or a pinned one is a diagnostic), fallbacks are filled,
+# and the fields the runtime owns (`host`, `form`, `code`,
+# `time`) are added. See note/project/term/hive/03-exception.md.
+#
+# Ported from check/extend.ts (self-hosting, 2026-10-05). The
+# original mutated the forms and constructions it was handed;
+# this hands every one back (D1). The forms are one
+# `mark shared` table by name, in the order first met, and each
+# program place of a form's last definition is written once at
+# the end. A construction's `positional` values, once filled,
+# are written empty where the original deleted the field: every
+# reader asks for its length. What the build's `deckOf` would
+# answer is handed in as a list. The original moved first to the
+# same arguments and answer.
+load @fate/base/list
+  find list
+  find get
+  find join
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find index-of
+  find substring
+  find rune-count
+
+load @fate/compiler/parser/diagnostic
+  find diagnostic
+  find diagnose
+  find diagnostic-input
+  find span
+
+load @fate/compiler/compile/node
+  find binary-op
+  find expression
+  find field-value
+  find form-field
+  find free-unknown-type
+  find function-param
+  find statement
+  find statement-span
+  find expression-span
+  find template-part
+  find type
+  find form-extend
+  find unary-op
+
+load @fate/compiler/compile/surface
+  find binary-builtin-op
+  find is-binary-builtin
+
+load @fate/compiler/compile/node/rewrite
+  find copy-expression
+
+load @fate/compiler/base/collection-helpers
+  find has-text
+
+load @fate/compiler/compile/node/query
+  find file-of-statement-or, name file-of
+
+# the deck a file belongs to, by its name, as the build knows it
+form deck-name
+  link file, like text
+  link name, like text
+
+form extend-result
+  link program, like list, like statement
+  link diagnostics, like list, like diagnostic
+
+# a base's type parameter and what supplies it
+form supplied
+  link name, like text
+  link type, like type
+
+form extend-state, mark shared
+  link file, like text
+  link decks, like list, like deck-name
+  link diagnostics, like list, like diagnostic
+  # every form by name, the last definition of each, in the
+  # order the names were first met
+  link names, like list, like text
+  link forms
+    like hash
+      like text
+      like statement
+  # the program place of each name's last definition, and
+  # whether the table still holds that one (a synthesized props
+  # record can take a name over)
+  link places
+    like hash
+      like text
+      like number
+  link from-program
+    like hash
+      like text
+      like boolean
+  link resolved
+    like hash
+      like text
+      like boolean
+  link resolving
+    like hash
+      like text
+      like boolean
+  # the props records synthesized, in order, appended to the
+  # program
+  link synthesized, like list, like statement
+  # top-level function and constant names in the program
+  link top-names, like list, like text
+  # top-level functions indexed by name (for parameter packing)
+  link functions
+    like hash
+      like text
+      like statement
+  # `hook make` constructors indexed by `form` or `form.variant`
+  link constructors
+    like hash
+      like text
+      like statement
+  # synthesized parameter-packing record names keyed by `fn:param`
+  link pack-records
+    like hash
+      like text
+      like text
+
+task flag
+  take table
+    like hash
+      like text
+      like boolean
+  take name, like text
+  like boolean
+  mark private
+
+  case table.has(name)
+    back table.get(name)
+
+  back false
+
+task error
+  take state, like extend-state
+  take top, like statement
+  take at, like span
+  take message, like text
+  mark private
+
+  flex input
+    make diagnostic-input
+      bind file, file-of(top, state.file)
+      bind span, at
+      bind message, make some, message
+  flex kind, make type-mismatch
+
+  state.diagnostics.push(diagnose(kind, input))
+
+# the same, with a hint
+task error-hinted
+  take state, like extend-state
+  take top, like statement
+  take at, like span
+  take message, like text
+  take hint, like text
+  mark private
+
+  flex input
+    make diagnostic-input
+      bind file, file-of(top, state.file)
+      bind span, at
+      bind message, make some, message
+      bind hint, make some, hint
+  flex kind, make type-mismatch
+
+  state.diagnostics.push(diagnose(kind, input))
+
+# ---- the forms ----
+form record-parts
+  link name, like text
+  link params, like list, like text
+  link fields, like list, like form-field
+  link variant-count, like number
+  link pins, like list, like field-value
+  link chain, like list, like text
+  link props, like text
+  link extending, like boolean
+  link span, like span
+
+task form-named
+  take state, like extend-state
+  take name, like text
+  like maybe, like statement
+  mark private
+
+  case state.forms.has(name)
+    back make some, state.forms.get(name)
+
+  back make none
+
+task put-form
+  take state, like extend-state
+  take name, like text
+  take one, like statement
+  mark private
+
+  case not(state.forms.has(name))
+    state.names.push(name)
+
+  save state.forms.{name}, one
+
+task fields-of
+  take one, like statement
+  like list, like form-field
+  mark private
+
+  sift one
+    case record-type
+      back fields
+    miss back make list
+
+task params-of
+  take one, like statement
+  like list, like text
+  mark private
+
+  sift one
+    case record-type
+      back params
+    miss back make list
+
+task chain-of
+  take one, like statement
+  like list, like text
+  mark private
+
+  sift one
+    case record-type
+      flex out, make list
+      walk chain
+        take link-name
+        out.push(link-name)
+
+      back out
+
+    miss back make list
+
+task pins-of
+  take one, like statement
+  like list, like field-value
+  mark private
+
+  sift one
+    case record-type
+      flex out, make list
+      walk pins
+        take pin
+        out.push(pin)
+
+      back out
+
+    miss back make list
+
+task lazy-pins-of
+  take one, like statement
+  like list, like field-value
+  mark private
+
+  sift one
+    case record-type
+      flex out, make list
+      walk lazy-pins
+        take pin
+        out.push(pin)
+
+      back out
+
+    miss back make list
+
+task all-pin-names-of
+  take one, like statement
+  like list, like text
+  mark private
+
+  flex out, make list
+
+  walk pins-of(one)
+    take pin
+    out.push(pin.name)
+
+  walk lazy-pins-of(one)
+    take pin
+    out.push(pin.name)
+
+  back out
+
+task props-of
+  take one, like statement
+  like text
+  mark private
+
+  sift one
+    case record-type
+      back props
+    miss back ''
+
+task is-function-type
+  take given, like type
+  like boolean
+  mark private
+
+  sift given
+    case function
+      back true
+    miss back false
+
+task free-of-functions
+  take fields, like list, like form-field
+  like boolean
+  mark private
+
+  walk fields
+    take field
+
+    case is-function-type(field.type)
+      back false
+
+  back true
+
+task supplied-type
+  take map, like list, like supplied
+  take name, like text
+  like maybe, like type
+  mark private
+
+  walk map
+    take one
+
+    case is-equal(one.name, name)
+      back make some, one.type
+
+  back make none
+
+task supply
+  take map, like list, like supplied
+  take name, like text
+  take given, like type
+  like list, like supplied
+  mark private
+
+  flex made
+    make supplied
+      bind name, name
+      bind type, given
+  flex at, 0
+
+  walk map
+    take one
+
+    case is-equal(one.name, name)
+      save map.{at}, made
+      back map
+
+    save at, add(at, 1)
+
+  map.push(made)
+  back map
+
+task named-type
+  take name, like text
+  like type
+  mark private
+
+  back make type.named, bind name, name
+
+# a base's type parameters substituted in a field type
+task subst
+  take given, like type
+  take map, like list, like supplied
+  like type
+  mark private
+
+  sift given
+    case named
+      sift supplied-type(map, name)
+        case some
+          take hit
+
+          case is-equal(args.length, 0)
+            back hit
+        case none
+          flex nothing, 0
+
+      case is-above(args.length, 0)
+        flex args-out, make list
+        walk args
+          take arg
+          args-out.push(subst(arg, map))
+
+        back named-with-args(given, args-out)
+
+      back given
+
+    case array
+      flex element-out, subst(element, map)
+      back make type.array, bind element, element-out
+
+    case map
+      flex key-out, subst(key, map)
+      flex value-out, subst(value, map)
+
+      back
+        make type.map
+          bind key, key-out
+          bind value, value-out
+
+    case function
+      flex params-out, make list
+      walk params
+        take param
+        params-out.push(subst(param, map))
+
+      flex result-out, subst(result, map)
+      back function-with(given, params-out, result-out)
+
+    miss back given
+
+# a named type with new arguments, everything else as it was: a
+# new value, never the one handed in, which is the base form's
+# own field type
+task named-with-args
+  take given, like type
+  take args-out, like list, like type
+  like type
+  mark private
+
+  sift given
+    case named
+      flex values, make list
+      walk value-args
+        take one
+        values.push(one)
+
+      flex kept-alias, alias
+      flex made
+        make type.named
+          bind name, name
+          bind args, args-out
+
+      back with-named-parts(made, values, kept-alias)
+
+    miss back given
+
+# a function type with new parameters and result, its effects
+# and parameter names as they were
+task function-with
+  take given, like type
+  take params-out, like list, like type
+  take result-out, like type
+  like type
+  mark private
+
+  sift given
+    case function
+      flex kept, make list
+      walk effects
+        take one
+        kept.push(one)
+
+      flex names, make list
+      walk param-names
+        take one
+        names.push(one)
+
+      flex made
+        make type.function
+          bind params, params-out
+          bind result, result-out
+
+      back with-function-parts(made, kept, names, rest)
+
+    miss back given
+
+# a made named type given the value arguments and alias its
+# original held, where it held them
+task with-named-parts
+  take made, like type
+  take values, like list, like expression
+  take kept-alias, like maybe, like text
+  like type
+  mark private
+
+  sift made
+    case named
+      case is-above(values.length, 0)
+        save made.value-args, values
+
+      sift kept-alias
+        case some
+          take written
+          save made.alias, make some, written
+        case none
+          flex nothing, 0
+
+    miss flex nothing, 0
+
+  back made
+
+# a made function type given the effects and parameter names its
+# original held, where it held them
+task with-function-parts
+  take made, like type
+  take kept, like list, like text
+  take names, like list, like text
+  take is-rest, like boolean
+  like type
+  mark private
+
+  sift made
+    case function
+      case is-above(kept.length, 0)
+        save made.effects, kept
+
+      case is-above(names.length, 0)
+        save made.param-names, names
+
+      case is-rest
+        save made.rest, true
+
+    miss flex nothing, 0
+
+  back made
+
+# a head's links or an extension's links made the fields of a
+# synthesized record, as the original handed them over: only the
+# parts each holds
+task field-from-head
+  take name, like text
+  take field-type, like type
+  like form-field
+  mark private
+
+  back
+    make form-field
+      bind name, name
+      bind type, field-type
+
+# a props record the extension writes: `<form>-<field>`, where
+# `field` is the base field typed by the parameter, else
+# `<form>-<param>`
+task props-name
+  take form-name, like text
+  take base, like statement
+  take param, like text
+  like text
+  mark private
+
+  walk fields-of(base)
+    take field
+
+    sift field.type
+      case named
+        case is-equal(name, param)
+          back '{form-name}-{field.name}'
+      miss flex nothing, 0
+
+  back '{form-name}-{param}'
+
+task synth
+  take state, like extend-state
+  take name, like text
+  take fields, like list, like form-field
+  take at, like span
+  mark private
+
+  flex record
+    make statement.record-type
+      bind name, name
+      bind params, make list
+      bind fields, fields
+      bind variants, make list
+      bind function-free, free-of-functions(fields)
+      bind span, at
+
+  state.synthesized.push(record)
+  put-form(state, name, record)
+
+  save state.from-program.{name}, false
+  save state.resolved.{name}, true
+
+task with-file
+  take at, like span
+  take file, like text
+  like span
+  mark private
+
+  back
+    make span
+      bind start, at.start
+      bind end, at.end
+      bind file, make some, file
+
+task resolve-one
+  take state, like extend-state
+  take name, like text
+  mark private
+
+  case not(state.forms.has(name))
+    back
+
+  flex rt, state.forms.get(name)
+
+  case flag(state.resolved, name)
+    back
+
+  sift rt
+    case record-type
+      sift extend
+        case some
+          take ext
+          resolve-extension(state, rt, ext)
+        case none
+          back
+
+    miss back
+
+task resolve-extension
+  take state, like extend-state
+  take rt, like statement
+  take ext, like form-extend
+  mark private
+
+  flex name, record-name(rt)
+
+  case flag(state.resolving, name)
+    error(state, rt, ext.span, '"{name}" extends itself')
+
+    save state.resolved.{name}, true
+    back
+
+  save state.resolving.{name}, true
+  flex base-name, ''
+  flex base-args, make list
+
+  sift ext.base
+    case named
+      save base-name, name
+
+      walk args
+        take arg
+        base-args.push(arg)
+    miss flex nothing, 0
+
+  case
+    or
+      not(is-named(ext.base))
+      not(state.forms.has(base-name))
+
+    flex shown, 'a non-form type'
+
+    case is-named(ext.base)
+      save shown, base-name
+
+    error state
+      rt
+      ext.span
+      '"{name}" is like "{shown}", which is not a form that can be extended'
+
+    save state.resolving.{name}, false
+    save state.resolved.{name}, true
+
+    back
+
+  resolve-one(state, base-name)
+
+  flex base, state.forms.get(base-name)
+  flex base-params, params-of(base)
+  flex map, make list
+  flex at, 0
+
+  walk base-args
+    take arg
+
+    case is-below(at, base-params.length)
+      save map, supply(map, get(base-params, at), arg)
+
+    save at, add(at, 1)
+
+  flex rt-file, file-of(rt, state.file)
+  flex chosen-props, props-of(base)
+  flex heads-out, make list
+  flex seen-heads
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk ext.heads
+    take head
+
+    case not(has-text(base-params, head.name))
+      flex listed, ''
+
+      case is-above(base-params.length, 0)
+        flex joined, join(base-params, ', ')
+        save listed, ' (it has {joined})'
+
+      error state
+        rt
+        head.span
+        '"{base-name}" has no type parameter "{head.name}"{listed}'
+      heads-out.push(head)
+
+      turn next
+
+    case seen-heads.has(head.name)
+      error state
+        rt
+        head.span
+        'duplicate type argument "{head.name}" for "{base-name}"'
+      heads-out.push(head)
+      turn next
+
+    seen-heads.set(head.name, true)
+
+    fork
+      case is-above(head.links.length, 0)
+        flex made-name, props-name(name, base, head.name)
+        flex made-fields, make list
+        walk head.links
+          take head-link
+          made-fields.push(field-from-head(head-link.name, head-link.type))
+
+        # the synthesized record's span IS the head's in the
+        # original, so its file is written into the head too
+        save head.span, with-file(head.span, rt-file)
+
+        synth(state, made-name, made-fields, head.span)
+
+        save map, supply(map, head.name, named-type(made-name))
+        save chosen-props, made-name
+      miss
+        sift head.type
+          case some
+            take head-type
+            save map, supply(map, head.name, head-type)
+          case none
+            flex nothing, 0
+
+    heads-out.push(head)
+
+  save ext.heads, heads-out
+
+  # the short form: `link` lines directly under the `like` (or a
+  # `mold`) fill the base's one record parameter, extend the
+  # record a previous extension fixed it to, or append own
+  # fields when the base has no open record parameter
+  flex extra-own, make list
+
+  case is-above(ext.links.length, 0)
+    flex open, make list
+
+    walk base-params
+      take param
+
+      sift supplied-type(map, param)
+        case some
+          flex nothing, 0
+        case none
+          open.push(param)
+
+    flex base-props, props-of(base)
+
+    fork
+      case is-equal(open.length, 1)
+        flex made-name, props-name(name, base, get(open, 0))
+        flex made-fields, make list
+        walk ext.links
+          take extend-link
+          made-fields.push(extend-link)
+
+        save ext.span, with-file(ext.span, rt-file)
+
+        synth(state, made-name, made-fields, ext.span)
+
+        save map, supply(map, get(open, 0), named-type(made-name))
+        save chosen-props, made-name
+      miss
+        fork
+          case
+            and
+              is-equal(open.length, 0)
+              and is-present(base-props), state.forms.has(base-props)
+
+            flex inherited-form, state.forms.get(base-props)
+            flex tail
+              substring base-props
+                add(rune-count(base-name), 1)
+                rune-count(base-props)
+            flex made-name, '{name}-{tail}'
+            flex merged, make list
+
+            walk fields-of(inherited-form)
+              take field
+              flex kept-field, copy-form-field(field)
+
+              # When a derived exception adds its own props,
+              # an inherited required `thing` falls back to
+              # the derived form's own name unless pinned or
+              # overridden.
+              case
+                and
+                  is-equal(kept-field.name, 'thing')
+                  not(kept-field.optional)
+
+                sift kept-field.fallback
+                  case none
+                    save kept-field.fallback
+                      make some, text-expression(name, ext.span)
+                  case some
+                    flex nothing, 0
+
+              merged.push(kept-field)
+
+            walk ext.links
+              take extend-link
+              flex as-field, extend-link
+              flex placed, false
+              flex k, 0
+
+              walk merged
+                take one
+
+                case
+                  and
+                    not(placed)
+                    is-equal(one.name, extend-link.name)
+
+                  save merged.{k}, as-field
+                  save placed, true
+
+                save k, add(k, 1)
+
+              case not(placed)
+                merged.push(as-field)
+
+            save ext.span, with-file(ext.span, rt-file)
+
+            synth(state, made-name, merged, ext.span)
+
+            save map, supply(map, '__props__{base-props}', named-type(made-name))
+            save chosen-props, made-name
+          miss
+            fork
+              case is-above(open.length, 1)
+                flex joined, join(open, ', ')
+
+                error state
+                  rt
+                  ext.span
+                  '"{base-name}" takes {open.length} type parameters ({joined}), so a `link` under `like` must sit under a `head <name>` that says which one it fills'
+              miss
+                walk ext.links
+                  take extend-link
+                  extra-own.push(extend-link)
+
+  # inherited fields, substituted, then the form's own top-level
+  # fields
+  flex base-props, props-of(base)
+  flex inherited, make list
+
+  walk fields-of(base)
+    take field
+    flex field-type, subst(field.type, map)
+
+    # a field typed by a previously synthesized props record:
+    # re-pointed at the extended one
+    case
+      and
+        is-present(base-props)
+        is-named-as(field-type, base-props)
+
+      sift supplied-type(map, '__props__{base-props}')
+        case some
+          take repointed
+          save field-type, repointed
+        case none
+          flex nothing, 0
+
+    inherited.push(copy-field(field, field-type))
+
+  flex own, make list
+
+  walk fields-of(rt)
+    take field
+    flex taken, false
+
+    walk inherited
+      take one
+
+      case is-equal(one.name, field.name)
+        save taken, true
+
+    case not(taken)
+      own.push(field)
+
+  walk extra-own
+    take field
+    flex taken, false
+
+    walk inherited
+      take one
+
+      case is-equal(one.name, field.name)
+        save taken, true
+
+    walk own
+      take one
+
+      case is-equal(one.name, field.name)
+        save taken, true
+
+    case not(taken)
+      own.push(field)
+
+  flex fields-out, make list
+  walk inherited
+    take one
+    fields-out.push(one)
+
+  walk own
+    take one
+    fields-out.push(one)
+
+  # parameters the extension left open stay parameters of this
+  # form
+  flex params-out, params-of(rt)
+
+  walk base-params
+    take param
+
+    sift supplied-type(map, param)
+      case some
+        flex nothing, 0
+      case none
+        case not(has-text(params-out, param))
+          params-out.push(param)
+
+  # pins: inherited first, then this form's, later winning
+  flex pins-out, make list
+  walk pins-of(base)
+    take inherited-pin
+    pins-out.push(copy-pin(inherited-pin))
+
+  walk lazy-pins-of(base)
+    take inherited-lazy
+    pins-out.push(copy-pin(inherited-lazy))
+
+  flex base-chain, chain-of(base)
+  flex above, make list
+
+  fork
+    case is-equal(base-chain.length, 0)
+      above.push(base-name)
+    miss
+      walk base-chain
+        take link-name
+        above.push(link-name)
+
+  above.push(base-name)
+
+  walk ext.pins
+    take pin
+
+    case
+      and
+        is-owned(pin.name)
+        has-text(above, 'exception')
+
+      error state
+        rt
+        ext.span
+        '"{pin.name}" is filled by the runtime on every exception and cannot be pinned'
+
+      turn next
+
+    # a pin names a field of the form, or a prop of its props
+    # record (`bind thing, <upload>` on an exception)
+    flex props-fields, make list
+
+    case
+      and
+        is-present(chosen-props)
+        state.forms.has(chosen-props)
+
+      save props-fields, fields-of(state.forms.get(chosen-props))
+
+    case
+      and
+        not(has-field(fields-out, pin.name))
+        not(has-field(props-fields, pin.name))
+
+      error state
+        rt
+        ext.span
+        '"{name}" pins "{pin.name}", which is not a field or prop of "{base-name}"'
+
+      turn next
+
+    flex placed, false
+    flex k, 0
+
+    walk pins-out
+      take one
+
+      case and(not(placed), is-equal(one.name, pin.name))
+        save pins-out.{k}, copy-pin(pin)
+        save placed, true
+
+      save k, add(k, 1)
+
+    case not(placed)
+      pins-out.push(copy-pin(pin))
+
+  # Partition pins into compile-time constant pins vs lazy computed pins
+  # referencing the mold's own link fields (or exception props fields).
+  flex direct-link-names, make list
+  walk fields-out
+    take direct-field
+    direct-link-names.push(direct-field.name)
+
+  flex all-props-names, make list
+  case
+    and
+      is-present(chosen-props)
+      state.forms.has(chosen-props)
+
+    walk fields-of(state.forms.get(chosen-props))
+      take prop-field
+      all-props-names.push(prop-field.name)
+
+  flex constant-pins-out, make list
+  flex lazy-pins-out, make list
+
+  walk pins-out
+    take pin
+    flex refs, collect-pin-variables(pin.value)
+    flex references-link, false
+
+    walk refs
+      take ref-name
+      fork
+        case is-equal(ref-name, 'self')
+          save references-link, true
+        miss
+          fork
+            case
+              or
+                has-text(direct-link-names, ref-name)
+                has-text(all-props-names, ref-name)
+
+              save references-link, true
+            miss
+              case not(has-text(state.top-names, ref-name))
+                error state
+                  rt
+                  expression-span(pin.value)
+                  '"{name}" pin "{pin.name}" references "{ref-name}", which is not a link field of "{name}"'
+
+    fork
+      case references-link
+        flex rewritten-value
+          rewrite-pin-expression(pin.value, direct-link-names, all-props-names)
+        lazy-pins-out.push(new-field(pin.name, rewritten-value))
+      miss
+        constant-pins-out.push(pin)
+
+  flex chain-out, base-chain
+
+  chain-out.push(base-name)
+
+  flex updated, state.forms.get(name)
+
+  sift updated
+    case record-type
+      save updated.fields, fields-out
+      save updated.params, params-out
+      save updated.pins, constant-pins-out
+      save updated.lazy-pins, lazy-pins-out
+      save updated.chain, chain-out
+
+      case is-present(chosen-props)
+        save updated.props, chosen-props
+
+      save updated.function-free, free-of-functions(fields-out)
+      save updated.extend, make some, ext
+
+    miss flex nothing, 0
+
+  save state.forms.{name}, updated
+  save state.resolving.{name}, false
+  save state.resolved.{name}, true
+
+task record-name
+  take one, like statement
+  like text
+  mark private
+
+  sift one
+    case record-type
+      back name
+    miss back ''
+
+task is-named
+  take given, like type
+  like boolean
+  mark private
+
+  sift given
+    case named
+      back true
+    miss back false
+
+task named-name
+  take given, like type
+  like text
+  mark private
+
+  sift given
+    case named
+      back name
+    miss back ''
+
+task is-named-as
+  take given, like type
+  take wanted, like text
+  like boolean
+  mark private
+
+  sift given
+    case named
+      back is-equal(name, wanted)
+    miss back false
+
+task has-field
+  take fields, like list, like form-field
+  take name, like text
+  like boolean
+  mark private
+
+  walk fields
+    take field
+
+    case is-equal(field.name, name)
+      back true
+
+  back false
+
+# the fields of `exception` the runtime fills. A raise never
+# writes them and a declaration never pins them
+task is-owned
+  take name, like text
+  like boolean
+  mark private
+
+  back
+    or
+      or(is-equal(name, 'host'), is-equal(name, 'form'))
+      or(is-equal(name, 'code'), is-equal(name, 'time'))
+
+# a field the caller may write without touching the one it was
+# handed, every part kept as written (a flag written `false`
+# included, which Term cannot tell from one left out). Natively
+# a value is already a copy
+bind copy-form-field
+  take value, like form-field
+  like form-field
+
+  case node
+    role typescript
+      structuredClone({value})
+  case browser
+    role typescript
+      structuredClone({value})
+  case rust
+    role rust
+      {value}
+  case swift
+    role swift
+      {value}
+  case kotlin
+    role kotlin
+      {value}
+
+# a field with a new type, everything else as it was: a new
+# value, never the base form's own field
+task copy-field
+  take given, like form-field
+  take field-type, like type
+  like form-field
+  mark private
+
+  flex field, copy-form-field(given)
+  save field.type, field-type
+
+  back field
+
+# a pin that stands at one place (D011 rule 8): a new record
+# holding a copy of the value. Natively both are free
+task copy-pin
+  take given, like field-value
+  like field-value
+  mark private
+
+  back new-field(given.name, copy-expression(given.value))
+
+# the root every exception descends from
+task exception-form
+  like text
+
+  back 'exception'
+
+# whether a name is one of the seventeen exceptions the stdlib
+# declares (@fate/base/exception). A roll entry says which one
+# an exception is under, and a signature bound may name one the
+# build dropped because nothing raises it
+task is-generic-exception
+  take name, like text
+  like boolean
+
+  walk generic-exceptions()
+    take one
+
+    case is-equal(one, name)
+      back true
+
+  back false
+
+task generic-exceptions
+  like list, like text
+  mark private
+
+  flex out, make list
+
+  out.push('defect')
+  out.push('omission')
+  out.push('excess')
+  out.push('shortage')
+  out.push('mismatch')
+  out.push('exclusion')
+  out.push('absence')
+  out.push('conflict')
+  out.push('refusal')
+  out.push('anonymity')
+  out.push('denial')
+  out.push('overload')
+  out.push('outage')
+  out.push('timeout')
+  out.push('overage')
+  out.push('failure')
+  out.push('bundle')
+
+  back out
+
+# ---- the whole pass ----
+task extend-forms
+  take program, like list, like statement
+  take file, like text
+  take decks, like list, like deck-name
+  like extend-result
+
+  flex state
+    make extend-state
+      bind file, file
+      bind decks, decks
+      bind diagnostics, make list
+      bind names, make list
+      bind forms, make hash
+      bind places, make hash
+      bind from-program, make hash
+      bind resolved, make hash
+      bind resolving, make hash
+      bind synthesized, make list
+      bind top-names, make list
+      bind functions, make hash
+      bind constructors, make hash
+      bind pack-records, make hash
+  flex index, 0
+
+  walk program
+    take one
+
+    sift one
+      case record-type
+        put-form(state, name, one)
+
+        save state.places.{name}, index
+        save state.from-program.{name}, true
+      case function
+        state.top-names.push(name)
+        save state.functions.{name}, one
+
+        case is-equal(hook-kind, 'make')
+          sift method
+            case some
+              take method-info
+              flex ctor-key, method-info.form
+
+              case is-unequal(method-info.name, 'make')
+                flex prefix-len, 5
+                flex variant-tail
+                  substring method-info.name
+                    prefix-len
+                    rune-count(method-info.name)
+                save ctor-key, '{method-info.form}.{variant-tail}'
+
+              save state.constructors.{ctor-key}, one
+            case none
+              flex nothing, 0
+
+      case let
+        state.top-names.push(name)
+      case
+        bind
+        state.top-names.push(name)
+      case native
+        state.top-names.push(alias)
+      miss flex nothing, 0
+
+    save index, add(index, 1)
+
+  flex first-names, make list
+  walk state.names
+    take one
+    first-names.push(one)
+
+  walk first-names
+    take one
+    resolve-one(state, one)
+
+  # each form's last definition written back where it stands,
+  # then the props records appended
+  flex out, make list
+  walk program
+    take one
+    out.push(one)
+
+  walk state.names
+    take name
+
+    case flag(state.from-program, name)
+      save out.{state.places.get(name)}, state.forms.get(name)
+
+  # Synthesize typed record forms for `take` options-bag and tuple
+  # parameters, and check + lower pure-Term bodied `hook make` constructors.
+  flex stmt-index, 0
+
+  walk out
+    take stmt
+    sift stmt
+      case function
+        flex updated-fn, prepare-function-packs-and-ctor(state, stmt)
+        save out.{stmt-index}, updated-fn
+        save state.functions.{name}, updated-fn
+
+        case is-equal(hook-kind, 'make')
+          sift method
+            case some
+              take method-info
+              flex ctor-key, method-info.form
+
+              case is-unequal(method-info.name, 'make')
+                flex variant-tail
+                  substring method-info.name
+                    5
+                    rune-count(method-info.name)
+                save ctor-key, '{method-info.form}.{variant-tail}'
+
+              save state.constructors.{ctor-key}, updated-fn
+            case none
+              flex nothing, 0
+
+      miss flex nothing, 0
+
+    save stmt-index, add(stmt-index, 1)
+
+  walk state.synthesized
+    take record
+    out.push(record)
+
+  # an exception form must pin `note`, directly or by
+  # inheritance
+  walk state.names
+    take name
+    flex rt, state.forms.get(name)
+
+    sift rt
+      case record-type
+        case
+          and
+            has-text(chain-of(rt), 'exception')
+            not(pins-note(rt))
+
+          flex at, span
+
+          sift extend
+            case some
+              take ext
+              save at, ext.span
+            case none
+              flex nothing, 0
+
+          error state
+            rt
+            at
+            '"{name}" is an exception and must pin its note (`bind note, <...>` under the `like`)'
+
+      miss flex nothing, 0
+
+  flex position, 0
+
+  walk out
+    take top
+    save out.{position}, walk-statement(state, top, top)
+    save position, add(position, 1)
+
+  back
+    make extend-result
+      bind program, out
+      bind diagnostics, state.diagnostics
+
+task pins-note
+  take one, like statement
+  like boolean
+  mark private
+
+  walk pins-of(one)
+    take pin
+
+    case is-equal(pin.name, 'note')
+      back true
+
+  walk lazy-pins-of(one)
+    take pin
+
+    case is-equal(pin.name, 'note')
+      back true
+
+  back false
+
+task is-exception
+  take state, like extend-state
+  take name, like text
+  like boolean
+  mark private
+
+  case state.forms.has(name)
+    back has-text(chain-of(state.forms.get(name)), 'exception')
+
+  back false
+
+# ---- constructions and raises ----
+task names-given
+  take fields, like list, like field-value
+  like list, like text
+  mark private
+
+  flex out, make list
+  walk fields
+    take field
+    out.push(field.name)
+
+  back out
+
+task new-field
+  take name, like text
+  take value, like expression
+  like field-value
+  mark private
+
+  back
+    make field-value
+      bind name, name
+      bind value, value
+
+# the values written by position into the `slot` fields, in
+# order, of a form or of a case
+task fill-slots
+  take state, like extend-state
+  take top, like statement
+  take node, like expression
+  # not `owner`: a construction's own field of that name would
+  # hide it inside the arm
+  take slot-owner, like text
+  take slots, like list, like text
+  like expression
+  mark private
+
+  sift node
+    case record
+      fork
+        case is-above(positional.length, slots.length)
+          flex plural, 's'
+
+          case is-equal(slots.length, 1)
+            save plural, ''
+
+          flex listed, join(slots, ', ')
+
+          # `make pattern, <x>` takes the parts beside the name
+          # as its values (item 0903), so written as an argument
+          # it also takes the call's next argument (item 1186)
+          error-hinted state
+            top
+            span
+            '"{slot-owner}" has {slots.length} slot{plural} ({listed}) and this gives {positional.length} values'
+            'the values beside `make {slot-owner}` join it, so as a call\'s argument it takes the arguments after it too. Close it with `make({slot-owner}, ...)`'
+        miss
+          flex at, 0
+
+          walk positional
+            take value
+            flex slot, get(slots, at)
+            fork
+              case has-text(names-given(fields), slot)
+                error state
+                  top
+                  expression-span(value)
+                  '"{slot}" is given twice, by position and by name'
+              miss
+                fields.push(new-field(slot, value))
+
+            save at, add(at, 1)
+
+          save node.fields, fields
+
+      save node.positional, make list
+
+    miss flex nothing, 0
+
+  back node
+
+task backtick-bind
+  take name, like text
+  like text
+  mark private
+
+  back '`bind {name}`'
+
+task span-is-before
+  take left, like span
+  take right, like span
+  like boolean
+  mark private
+
+  case is-unequal(left.start.line, right.start.line)
+    back is-below(left.start.line, right.start.line)
+
+  back is-below(left.start.column, right.start.column)
+
+task merge-expressions-by-span
+  take first, like list, like expression
+  take second, like list, like expression
+  like list, like expression
+  mark private
+
+  flex merged, make list
+  walk first
+    take item
+    merged.push(item)
+
+  walk second
+    take item
+    merged.push(item)
+
+  flex out, make list
+
+  walk merged
+    take item
+    flex placed, false
+    flex next-out, make list
+    flex item-span, expression-span(item)
+
+    walk out
+      take existing
+
+      case
+        and
+          not(placed)
+          span-is-before(item-span, expression-span(existing))
+
+        next-out.push(item)
+
+        save placed, true
+
+      next-out.push(existing)
+
+    case not(placed)
+      next-out.push(item)
+
+    save out, next-out
+
+  back out
+
+# Rebuild a concise-mode non-field call captured as
+# `field(name, array(args))` inside `make some, f(x)` or
+# `make pair, add(1, 2), g(y)` into a call or folded operator
+# expression.
+task rebuild-lean-field-call
+  take callee-name, like text
+  take call-arguments, like list, like expression
+  take location, like span
+  like expression
+  mark private
+
+  case
+    and
+      or(is-equal(callee-name, 'and'), is-equal(callee-name, 'or'))
+      is-minimum(call-arguments.length, 2)
+
+    flex operator, binary-builtin-op(callee-name)
+    flex folded, get(call-arguments, 0)
+    flex index, 1
+
+    walk case, is-below(index, call-arguments.length)
+      save folded
+        make expression.binary
+          bind op, operator
+          bind left, folded
+          bind right, get(call-arguments, index)
+          bind span, location
+      save index, add(index, 1)
+
+    back folded
+
+  case
+    and
+      is-binary-builtin(callee-name)
+      is-equal(call-arguments.length, 2)
+
+    back
+      make expression.binary
+        bind op, binary-builtin-op(callee-name)
+        bind left, get(call-arguments, 0)
+        bind right, get(call-arguments, 1)
+        bind span, location
+
+  case
+    and
+      or(is-equal(callee-name, 'increment'), is-equal(callee-name, 'decrement'))
+      is-equal(call-arguments.length, 1)
+
+    flex operator, make plus
+
+    case is-equal(callee-name, 'decrement')
+      save operator, make minus
+
+    flex one
+      make expression.integer
+        bind value, 1
+        bind span, location
+
+    back
+      make expression.binary
+        bind op, operator
+        bind left, get(call-arguments, 0)
+        bind right, one
+        bind span, location
+
+  case
+    and
+      is-equal(callee-name, 'not')
+      is-equal(call-arguments.length, 1)
+
+    back
+      make expression.unary
+        bind op, make not
+        bind operand, get(call-arguments, 0)
+        bind span, location
+
+  flex callee
+    make expression.variable
+      bind name, callee-name
+      bind span, location
+
+  back
+    make expression.call
+      bind callee, callee
+      bind args, call-arguments
+      bind span, location
+      bind lean, true
+
+# Promote concise-mode call expressions (`make some, f(x)`,
+# `make some, add(1, 2)`) that the mill read as lean named
+# fields because of `mark lean` on `make`, whenever the label
+# does not name any declared field of the form or variant.
+task promote-non-field-lean-calls
+  take node, like expression
+  take declared-fields, like list, like text
+  like expression
+  mark private
+
+  sift node
+    case record
+      case or(not(lean), is-equal(fields.length, 0))
+        back node
+
+      flex kept-fields, make list
+      flex promoted, make list
+      flex field-index, 0
+
+      walk fields
+        take field
+
+        fork
+          case has-text(declared-fields, field.name)
+            kept-fields.push(field)
+          miss
+            flex was-promoted, false
+            flex callee-name, field.name
+
+            case is-below(field-index, lean-aliases.length)
+              firm aliased-target, get(lean-aliases, field-index)
+
+              case is-present(aliased-target)
+                save callee-name, aliased-target
+
+            sift field.value
+              case array
+                take items, name call-items
+                take span, name call-span
+                take type, name call-type
+                take place-row, name call-place-row
+                promoted.push(rebuild-lean-field-call(callee-name, call-items, call-span))
+                save was-promoted, true
+              miss
+                save was-promoted, false
+
+            case not(was-promoted)
+              kept-fields.push(field)
+
+        save field-index, add(field-index, 1)
+
+      case is-equal(promoted.length, 0)
+        back node
+
+      save node.fields, kept-fields
+      save node.positional, merge-expressions-by-span(positional, promoted)
+
+      case is-equal(kept-fields.length, 0)
+        save node.lean, false
+
+    miss flex nothing, 0
+
+  back node
+
+task expression-syntax-kind
+  take given, like expression
+  like text
+  mark private
+
+  sift given
+    case map
+      back 'map'
+    case array
+      back 'array'
+    case string
+      back 'string'
+    case template
+      back 'string'
+    case integer
+      back 'integer'
+    case float
+      back 'float'
+    case boolean
+      back 'boolean'
+    case record
+      back 'named'
+    miss back ''
+
+task type-syntax-kind
+  take given, like type
+  like text
+  mark private
+
+  sift given
+    case map
+      back 'map'
+    case array
+      back 'array'
+    case string
+      back 'string'
+    case number
+      back 'integer'
+    case float
+      back 'float'
+    case boolean
+      back 'boolean'
+    case named
+      back 'named'
+    miss back ''
+
+task is-heterogeneous-items
+  take items, like list, like expression
+  like boolean
+  mark private
+
+  flex seen-kind, ''
+
+  walk items
+    take item
+    flex item-kind, expression-syntax-kind(item)
+    case is-present(item-kind)
+      fork
+        case is-absent(seen-kind)
+          save seen-kind, item-kind
+        miss
+          case is-unequal(seen-kind, item-kind)
+            back true
+
+  back false
+
+task is-swallowed-list-tail
+  take element-type, like type
+  take next-slot-type, like maybe, like type
+  take items, like list, like expression
+  like boolean
+  mark private
+
+  case is-equal(items.length, 0)
+    back false
+
+  flex first-kind, expression-syntax-kind(get(items, 0))
+  flex expected-kind, type-syntax-kind(element-type)
+
+  case
+    and
+      is-present(first-kind)
+      and is-present(expected-kind), is-unequal(first-kind, expected-kind)
+
+    back true
+
+  sift next-slot-type
+    case some
+      take following-type
+      flex following-kind, type-syntax-kind(following-type)
+
+      case
+        and
+          is-present(first-kind)
+          and
+            is-equal(first-kind, following-kind)
+            is-unequal(expected-kind, first-kind)
+
+        back true
+
+    case none
+      flex nothing, 0
+
+  back is-heterogeneous-items(items)
+
+# When a slotted construction like
+# `make pair, make list, make hash` has fewer positional
+# arguments than slots because an empty `make list` swallowed
+# sibling arguments that are syntactically incompatible with the
+# list's element type, split the empty list cleanly from the
+# trailing sibling arguments.
+task unswallow-empty-list-in-slots
+  take node, like expression
+  take slot-types, like list, like type
+  like expression
+  mark private
+
+  sift node
+    case record
+      case
+        or
+          is-equal(positional.length, 0)
+          is-minimum(positional.length, slot-types.length)
+
+        back node
+
+      flex expanded, make list
+      flex changed, false
+      flex current-count, positional.length
+      flex slot-cursor, 0
+
+      walk positional
+        take item
+        flex did-split, false
+        case
+          and
+            not(changed)
+            is-below(slot-cursor, slot-types.length)
+
+          flex expected-type, get(slot-types, slot-cursor)
+          flex next-slot, make none
+
+          case is-below(add(slot-cursor, 1), slot-types.length)
+            flex following-slot-type, get(slot-types, add(slot-cursor, 1))
+            save next-slot, make some, following-slot-type
+
+          sift item
+            case array
+              take items, name list-items
+              take span, name list-span
+              take type, name list-type
+              take place-row, name list-place-row
+
+              case
+                and
+                  is-above(list-items.length, 0)
+                  is-maximum(add(current-count, list-items.length), slot-types.length)
+
+                flex should-split, false
+
+                sift expected-type
+                  case array
+                    take element, name slot-element-type
+                    save should-split
+                      is-swallowed-list-tail slot-element-type
+                        next-slot
+                        list-items
+
+                  case variable
+                    save should-split
+                      or
+                        is-heterogeneous-items(list-items)
+                        is-equal(expression-syntax-kind(get(list-items, 0)), 'map')
+                  case unknown
+                    save should-split
+                      or
+                        is-heterogeneous-items(list-items)
+                        is-equal(expression-syntax-kind(get(list-items, 0)), 'map')
+                  case dynamic
+                    save should-split
+                      or
+                        is-heterogeneous-items(list-items)
+                        is-equal(expression-syntax-kind(get(list-items, 0)), 'map')
+                  miss save should-split, false
+
+                case should-split
+                  flex empty-list
+                    make expression.array
+                      bind items, make list
+                      bind span, list-span
+
+                  expanded.push(empty-list)
+
+                  walk list-items
+                    take trailing
+                    expanded.push(trailing)
+
+                  save slot-cursor, add(slot-cursor, add(1, list-items.length))
+                  save changed, true
+                  save did-split, true
+
+            miss save did-split, false
+
+        case not(did-split)
+          expanded.push(item)
+
+          save slot-cursor, add(slot-cursor, 1)
+
+      case changed
+        save node.positional, expanded
+
+    miss flex nothing, 0
+
+  back node
+
+task record-positional-count
+  take node, like expression
+  like number
+  mark private
+
+  sift node
+    case record
+      back positional.length
+    miss back 0
+
+# a construction of a VARIANT given a bare value:
+# `make full, <apples>` for `case full, like
+# text`. A one-value case has one field, `value`, so the one
+# value is it. A case whose fields are `slot`s takes them in
+# order, `make conjunction(p,
+# q)`, as a form's slots are. Any other variant given values by position is refused
+# naming its fields
+task fill-variant
+  take state, like extend-state
+  take top, like statement
+  take node, like expression
+  like expression
+  mark private
+
+  sift node
+    case record
+      case
+        and
+          is-equal(positional.length, 0)
+          or(not(lean), is-equal(fields.length, 0))
+
+        back node
+
+      # read before the arm over each form, whose own `name`
+      # hides the construction's
+      flex wanted, name
+      flex dot-index, index-of(wanted, '.')
+      flex wanted-owner, ''
+      flex wanted-case, wanted
+
+      case is-above(dot-index, 0)
+        save wanted-owner, substring(wanted, 0, dot-index)
+        save wanted-case, substring(wanted, add(dot-index, 1))
+
+      flex found, false
+      flex variant-name, ''
+      flex variant-fields, make list
+      flex all-declared-fields, make list
+      flex slot-names, make list
+      flex slot-types, make list
+
+      walk state.names
+        take form-name
+
+        case
+          and
+            is-present(wanted-owner)
+            is-unequal(form-name, wanted-owner)
+
+          turn next
+
+        sift state.forms.get(form-name)
+          case record-type
+            walk variants
+              take variant
+
+              case is-equal(variant.name, wanted-case)
+                walk variant.fields
+                  take declared-field
+
+                  case not(has-text(all-declared-fields, declared-field.name))
+                    all-declared-fields.push(declared-field.name)
+
+                case not(found)
+                  save found, true
+                  save variant-name, variant.name
+
+                  walk variant.fields
+                    take field
+                    variant-fields.push(field.name)
+
+                    case field.positional
+                      slot-names.push(field.name)
+                      slot-types.push(field.type)
+
+          miss flex nothing, 0
+
+      case not(found)
+        back node
+
+      case
+        or
+          is-above(slot-names.length, 0)
+          is-equal(variant-fields.length, 1)
+
+        save node, promote-non-field-lean-calls(node, all-declared-fields)
+
+      case is-above(slot-types.length, 0)
+        save node, unswallow-empty-list-in-slots(node, slot-types)
+
+      flex count, record-positional-count(node)
+
+      case is-equal(count, 0)
+        back node
+
+      sift node
+        case record
+          flex given, names-given(fields)
+          flex open, make list
+
+          walk variant-fields
+            take one
+
+            case not(has-text(given, one))
+              open.push(one)
+
+          fork
+            case is-above(slot-names.length, 0)
+              save node, fill-slots(state, top, node, variant-name, slot-names)
+            miss
+              firm one-open, is-equal(open.length, 1)
+              firm one-given, is-equal(count, 1)
+
+              fork
+                case and(one-open, one-given)
+                  # the one value, read where it stands: a
+                  # `need false` list handed to a call is
+                  # written into the program
+                  walk positional
+                    take first-value
+                    fields.push(new-field(get(open, 0), first-value))
+
+                  save node.fields, fields
+                miss
+                  fork
+                    case is-equal(variant-fields.length, 0)
+                      error state
+                        top
+                        span
+                        '"{variant-name}" holds no value, and this gives {count}'
+                    miss
+                      flex shown, make list
+                      walk variant-fields
+                        take one
+                        shown.push(backtick-bind(one))
+
+                      flex listed, join(shown, ', ')
+
+                      error state
+                        top
+                        span
+                        '"{variant-name}" takes its fields by name ({listed}), and this gives {count} by position'
+
+        miss flex nothing, 0
+
+      back clear-positional(node)
+
+    miss back node
+
+task clear-positional
+  take node, like expression
+  like expression
+  mark private
+
+  sift node
+    case record
+      save node.positional, make list
+    miss flex nothing, 0
+
+  back node
+
+# fill a construction: positional values go to the form's `slot`
+# fields in order, omitted fields take their `fall`, a given
+# pinned field is refused and the pins are added. Only the pins
+# that name a field of the form itself; a pin on a prop lives in
+# the props record and is filled by a raise
+task fill-record
+  take state, like extend-state
+  take top, like statement
+  take node, like expression
+  like expression
+  mark private
+
+  sift node
+    case record
+      # If the form (or `form.variant`) declares a `hook make` constructor,
+      # check and lower `make x / bind ...` against `hook make`'s `take` params
+      # instead of raw `link` fields (except inside the constructor's own body).
+      case state.constructors.has(name)
+        flex ctor-fn, state.constructors.get(name)
+        flex ctor-fn-name, ''
+        sift ctor-fn
+          case function
+            take name, name found-ctor-name
+            save ctor-fn-name, found-ctor-name
+          miss flex nothing, 0
+
+        flex inside-own-ctor, false
+        sift top
+          case function
+            take name, name top-fn-name
+            take hook-kind, name top-hook-kind
+            case
+              and
+                is-equal(top-hook-kind, 'make')
+                is-equal(top-fn-name, ctor-fn-name)
+
+              save inside-own-ctor, true
+          miss flex nothing, 0
+
+        case not(inside-own-ctor)
+          sift base
+            case some
+              error state
+                top
+                span
+                '"{name}" defines a custom `hook make` constructor and cannot be spread directly with `base`'
+              back node
+            case none
+              back
+                lower-constructor-record
+                  bind state, state
+                  bind top, top
+                  bind node, node
+                  bind ctor-fn, ctor-fn
+
+      case not(state.forms.has(name))
+        back fill-variant(state, top, node)
+
+      flex rt, state.forms.get(name)
+      flex rt-name, record-name(rt)
+      flex rt-fields, fields-of(rt)
+      flex rt-pins, pins-of(rt)
+      flex rt-lazy-pins, lazy-pins-of(rt)
+      flex rt-chain, chain-of(rt)
+      flex declared-fields, make list
+      flex slots, make list
+      flex slot-types, make list
+
+      walk rt-fields
+        take field
+        declared-fields.push(field.name)
+
+        case field.positional
+          slots.push(field.name)
+          slot-types.push(field.type)
+
+      flex filled, node
+
+      case is-above(slots.length, 0)
+        save filled, promote-non-field-lean-calls(filled, declared-fields)
+        save filled, unswallow-empty-list-in-slots(filled, slot-types)
+
+      case is-above(record-positional-count(filled), 0)
+        fork
+          case is-equal(slots.length, 0)
+            error state
+              top
+              span
+              '"{rt-name}" has no slots, so its fields are given by name (`bind <field>, <value>`)'
+
+            save filled, clear-positional(filled)
+          miss
+            save filled, fill-slots(state, top, filled, rt-name, slots)
+
+      back fill-defaults(state, top, filled, rt-name, rt-fields, rt-pins, rt-lazy-pins, rt-chain)
+
+    miss back node
+
+task is-maybe-type
+  take given, like type
+  like boolean
+  mark private
+
+  sift given
+    case named
+      take name, name named-name
+      back is-equal(named-name, 'maybe')
+    miss back false
+
+task none-expression
+  take at, like span
+  like expression
+  mark private
+
+  back
+    make expression.record
+      bind name, 'none'
+      bind owner, 'maybe'
+      bind fields, make list
+      bind function-free, true
+      bind span, at
+
+task fill-defaults
+  take state, like extend-state
+  take top, like statement
+  take node, like expression
+  take rt-name, like text
+  take rt-fields, like list, like form-field
+  take rt-pins, like list, like field-value
+  take rt-lazy-pins, like list, like field-value
+  take rt-chain, like list, like text
+  like expression
+  mark private
+
+  sift node
+    case record
+      flex given-fields, fields
+      flex has-base, false
+
+      sift base
+        case some
+          save has-base, true
+        case none
+          save has-base, false
+
+      # Compute active constant pins and pinned field names (both constant
+      # and lazy pins) before injecting parent `fall` defaults, so a child
+      # `mold` pinning a parent field with a `fall` default never triggers
+      # a spurious "cannot be given here" error and always wins over `fall`.
+      flex pins, make list
+
+      walk rt-pins
+        take pin
+
+        case has-field(rt-fields, pin.name)
+          pins.push(pin)
+
+      flex pin-names, names-given(pins)
+
+      walk rt-lazy-pins
+        take lazy-pin
+
+        case has-field(rt-fields, lazy-pin.name)
+          pin-names.push(lazy-pin.name)
+
+      # Refuse explicit caller overrides of any pinned field (constant or lazy).
+      walk given-fields
+        take field
+
+        case has-text(pin-names, field.name)
+          error state
+            top
+            expression-span(field.value)
+            '"{field.name}" is pinned by "{rt-name}" and cannot be given here'
+
+      # When spreading from an existing `base` record, omitted fields come
+      # from `base`, so skip injecting `fall` defaults, `none` for omitted
+      # `maybe` fields, missing-required-field errors, and redundant pins.
+      case not(has-base)
+        walk rt-fields
+          take field
+
+          sift field.fallback
+            case some
+              take fallback
+
+              case
+                and
+                  not(has-text(pin-names, field.name))
+                  not(has-text(names-given(given-fields), field.name))
+
+                given-fields.push(new-field(field.name, copy-expression(fallback)))
+            case none
+              case
+                and
+                  not(field.optional)
+                  and
+                    is-maybe-type(field.type)
+                    and
+                      not(has-text(pin-names, field.name))
+                      not(has-text(names-given(given-fields), field.name))
+
+                given-fields.push(new-field(field.name, none-expression(span)))
+
+        # A field with no `need false` and no `fall` is required,
+        # and a construction that leaves it out is refused. An
+        # exception's own fields are the runtime's to fill, and a
+        # pin (constant or lazy) fills its field below
+        case is-equal(rt-chain.length, 0)
+          flex pinned, names-given(rt-pins)
+
+          walk rt-lazy-pins
+            take lazy-pin
+            pinned.push(lazy-pin.name)
+
+          flex missing, make list
+
+          walk rt-fields
+            take field
+
+            case
+              and
+                not(field.optional)
+                and not(has-text(pinned, field.name)), not(has-text(names-given(given-fields), field.name))
+
+              missing.push('"{field.name}"')
+
+          case is-above(missing.length, 0)
+            flex which, 'each'
+
+            case is-equal(missing.length, 1)
+              save which, 'it'
+
+            flex listed, join(missing, ', ')
+
+            error state
+              top
+              span
+              '"{rt-name}" needs {listed}, which this construction leaves out. Give {which} with `bind`, or mark the field `need false` or give it a `fall`'
+
+        walk pins
+          take pin
+
+          case not(has-text(names-given(given-fields), pin.name))
+            given-fields.push(new-field(pin.name, copy-expression(pin.value)))
+
+      save node.fields, given-fields
+
+    miss flex nothing, 0
+
+  back node
+
+# the deck a source file belongs to, for the `host` of a raise:
+# as the build knows it, else read off a linked path
+# (`.../link/@scope/name/...`), and `@local` when it cannot be
+task host-of
+  take state, like extend-state
+  take top, like statement
+  like text
+  mark private
+
+  flex f, file-of(top, state.file)
+
+  walk state.decks
+    take one
+
+    case is-equal(one.file, f)
+      back one.name
+
+  back linked-deck(f)
+
+# the first `/link/@scope/name/` in a path, as `@scope/name`,
+# else `@local` (compile/roll.ts `deckFromPath`; check/tell
+# reads it too)
+task linked-deck
+  take path, like text
+  like text
+
+  flex from, 0
+  flex size, rune-count(path)
+
+  walk case, is-below(from, size)
+    flex rest, substring(path, from, size)
+    flex at, index-of(rest, '/link/@')
+
+    case is-below(at, 0)
+      back '@local'
+
+    flex after, substring(rest, add(at, 6), rune-count(rest))
+    flex scope-end, index-of(after, '/')
+
+    case is-above(scope-end, 1)
+      flex tail, substring(after, add(scope-end, 1), rune-count(after))
+      flex name-end, index-of(tail, '/')
+
+      case is-above(name-end, 0)
+        flex scope, substring(after, 0, scope-end)
+        flex name, substring(tail, 0, name-end)
+
+        back '{scope}/{name}'
+
+    # this one does not match; the next `/link/` begins after
+    # its first character
+    save from, add(from, add(at, 1))
+
+  back '@local'
+
+task text-expression
+  take value, like text
+  take at, like span
+  like expression
+  mark private
+
+  back
+    make expression.string
+      bind value, value
+      bind span, at
+
+task call-expression
+  take name, like text
+  take at, like span
+  like expression
+  mark private
+
+  flex callee
+    make expression.variable
+      bind name, name
+      bind span, at
+
+  back
+    make expression.call
+      bind callee, callee
+      bind args, make list
+      bind span, at
+
+task record-expression
+  take name, like text
+  take fields, like list, like field-value
+  take at, like span
+  like expression
+  mark private
+
+  back
+    make expression.record
+      bind name, name
+      bind fields, fields
+      bind span, at
+
+# a form as its author wrote it: one two decks declare is split
+# by file (`absence__in0_1`), and the raise names it as the roll
+# does, its `host` telling the two apart (seam-0016)
+task written-form
+  take name, like text
+  like text
+  mark private
+
+  flex at, index-of(name, '__in', 0)
+
+  case is-below(at, 0)
+    back name
+
+  back substring(name, 0, at)
+
+# finish a raise: `halt <form>` with its props as written
+task fill-raise
+  take state, like extend-state
+  take top, like statement
+  take node, like statement
+  like statement
+  mark private
+
+  sift node
+    case throw
+      flex form-name, raise
+
+      case not(state.forms.has(form-name))
+        error(state, top, span, '"{form-name}" is not a form that can be raised')
+        back node
+
+      case not(is-exception(state, form-name))
+        error state
+          top
+          span
+          '"{form-name}" is not an exception. A raised form is `like exception` or like one of the stdlib exceptions'
+
+        back node
+
+      flex rt, state.forms.get(form-name)
+      flex rt-fields, fields-of(rt)
+      flex rt-pins, pins-of(rt)
+      flex rt-props, props-of(rt)
+      flex pin-names, all-pin-names-of(rt)
+      flex at, span
+      flex given, make list
+
+      sift value
+        case record
+          save given, fields
+        miss back node
+
+      flex cause-found, false
+      flex cause, new-field('base', value)
+      flex mark-found, false
+      flex mark-override, new-field('mark', value)
+      flex props, make list
+
+      walk given
+        take field
+
+        fork
+          case is-equal(field.name, 'base')
+            case not(cause-found)
+              save cause, field
+              save cause-found, true
+          miss
+            fork
+              case is-equal(field.name, 'mark')
+                case not(mark-found)
+                  save mark-override, field
+                  save mark-found, true
+              miss
+                props.push(field)
+
+      flex props-fields, make list
+
+      case
+        and
+          is-present(rt-props)
+          state.forms.has(rt-props)
+
+        save props-fields, fields-of(state.forms.get(rt-props))
+
+      flex props-names, make list
+      walk props-fields
+        take field
+        props-names.push(field.name)
+
+      flex link-fields, make list
+
+      walk props
+        take prop
+
+        case
+          or
+            is-owned(prop.name)
+            is-equal(prop.name, 'note')
+
+          error state
+            top
+            expression-span(prop.value)
+            '"{prop.name}" is filled by the runtime or pinned by "{form-name}" and cannot be given at a raise'
+
+          turn next
+
+        case not(has-text(props-names, prop.name))
+          flex listed, ''
+
+          case is-above(props-names.length, 0)
+            flex joined, join(props-names, ', ')
+            save listed, ' (it has {joined})'
+
+          error state
+            top
+            expression-span(prop.value)
+            '"{form-name}" has no prop "{prop.name}"{listed}'
+
+          turn next
+
+        case has-text(pin-names, prop.name)
+          error state
+            top
+            expression-span(prop.value)
+            '"{prop.name}" is pinned by "{form-name}" and cannot be given at a raise'
+
+          turn next
+
+        link-fields.push(prop)
+
+      walk props-fields
+        take field
+
+        case has-text(names-given(link-fields), field.name)
+          turn next
+
+        flex pinned, false
+
+        walk rt-pins
+          take pin
+
+          case and(not(pinned), is-equal(pin.name, field.name))
+            link-fields.push(new-field(field.name, copy-expression(pin.value)))
+
+            save pinned, true
+
+        case pinned
+          turn next
+
+        sift field.fallback
+          case some
+            take fallback
+            link-fields.push(new-field(field.name, copy-expression(fallback)))
+
+          case none
+            case not(field.optional)
+              fork
+                case is-maybe-type(field.type)
+                  link-fields.push(new-field(field.name, none-expression(at)))
+                miss
+                  error state
+                    top
+                    at
+                    '"{form-name}" needs "{field.name}", which this raise does not give'
+
+      flex fields-out, make list
+
+      fields-out.push(new-field('host', text-expression(host-of(state, top), at)))
+      fields-out.push(new-field('form', text-expression(written-form(form-name), at)))
+      fields-out.push(new-field('code', call-expression('exception-code', at)))
+      fields-out.push(new-field('time', call-expression('exception-time', at)))
+
+      # the pins of the exception itself (`note`, `mark`, and
+      # anything else pinned on the shared form)
+      walk rt-pins
+        take pin
+
+        case
+          and
+            has-field(rt-fields, pin.name)
+            not(has-text(props-names, pin.name))
+
+          case and(mark-found, is-equal(pin.name, 'mark'))
+            turn next
+
+          fields-out.push(new-field(pin.name, copy-expression(pin.value)))
+
+      case mark-found
+        fields-out.push(mark-override)
+
+      case is-present(rt-props)
+        fields-out.push
+          new-field('link', record-expression(rt-props, link-fields, at))
+
+      case cause-found
+        fields-out.push(cause)
+
+      save node.value, record-expression(form-name, fields-out, at)
+
+      # the raised form's identity, carried beside `form` at run
+      # time (check/scope `form-identity`, item 1942)
+      save node.identity, record-identity(rt)
+
+    miss flex nothing, 0
+
+  back node
+
+# a record-type's identity (check/scope `with-identities`), `''`
+# for any other statement or one stamped with none
+task record-identity
+  take rt, like statement
+  like text
+  mark private
+
+  sift rt
+    case record-type
+      back identity
+    miss back ''
+
+task walk-list
+  take state, like extend-state
+  take top, like statement
+  take values, like list, like expression
+  like list, like expression
+  mark private
+
+  flex out, make list
+  walk values
+    take one
+    out.push(walk-expression(state, top, one))
+
+  back out
+
+task walk-block
+  take state, like extend-state
+  take top, like statement
+  take body, like list, like statement
+  like list, like statement
+  mark private
+
+  flex out, make list
+  walk body
+    take one
+    out.push(walk-statement(state, top, one))
+
+  back out
+
+task walk-fields
+  take state, like extend-state
+  take top, like statement
+  take fields, like list, like field-value
+  like list, like field-value
+  mark private
+
+  flex out, make list
+
+  walk fields
+    take field
+    save field.value, walk-expression(state, top, field.value)
+
+    out.push(field)
+
+  back out
+
+task walk-expression
+  take state, like extend-state
+  take top, like statement
+  take node, like expression
+  like expression
+  mark private
+
+  sift node
+    case record
+      flex filled, fill-record(state, top, node)
+
+      sift filled
+        case call
+          back walk-expression(state, top, filled)
+        miss back walk-record(state, top, filled)
+
+    case call
+      save node.callee, walk-expression(state, top, callee)
+      save node.args, walk-list(state, top, args)
+      back lower-packed-call(state, top, node)
+    case binary
+      save node.left, walk-expression(state, top, left)
+      save node.right, walk-expression(state, top, right)
+    case unary
+      save node.operand, walk-expression(state, top, operand)
+
+    case member
+      save node.target, walk-expression(state, top, target)
+
+      sift index
+        case some
+          take at
+          flex written, walk-expression(state, top, at)
+          save node.index, make some, written
+        case none
+          flex nothing, 0
+
+    case await
+      save node.expr, walk-expression(state, top, expr)
+
+    case template
+      flex parts-out, make list
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            take inner
+            save part.value, walk-expression(state, top, inner)
+          miss flex nothing, 0
+
+        parts-out.push(part)
+
+      save node.parts, parts-out
+
+    case array
+      save node.items, walk-list(state, top, items)
+
+    case map
+      flex entries-out, make list
+
+      walk entries
+        take entry
+        save entry.key, walk-expression(state, top, entry.key)
+        save entry.value, walk-expression(state, top, entry.value)
+
+        entries-out.push(entry)
+
+      save node.entries, entries-out
+
+    case closure
+      flex closure-params-out, make list
+
+      walk params
+        take closure-param
+
+        sift closure-param.type
+          case some
+            take param-type
+            firm resolved-param, walk-indices-at(state, top, param-type, span)
+            save closure-param.type, make some, resolved-param
+          case none
+            void
+
+        closure-params-out.push(closure-param)
+
+      save node.params, closure-params-out
+
+      sift result
+        case some
+          take closure-result
+          firm resolved-result, walk-indices-at(state, top, closure-result, span)
+          save node.result, make some, resolved-result
+        case none
+          void
+
+      save node.body, walk-block(state, top, body)
+
+    case conditional
+      flex branches-out, make list
+
+      walk branches
+        take branch
+        save branch.cond, walk-expression(state, top, branch.cond)
+        save branch.value, walk-expression(state, top, branch.value)
+
+        branches-out.push(branch)
+
+      save node.branches, branches-out
+
+      sift otherwise
+        case some
+          take other
+          flex written, walk-expression(state, top, other)
+          save node.otherwise, make some, written
+        case none
+          flex nothing, 0
+
+    miss flex nothing, 0
+
+  back node
+
+task walk-record
+  take state, like extend-state
+  take top, like statement
+  take node, like expression
+  like expression
+  mark private
+
+  sift node
+    case record
+      save node.fields, walk-fields(state, top, fields)
+
+      sift base
+        case some
+          take base-expression
+          flex walked-base
+            walk-expression
+              bind state, state
+              bind top, top
+              bind node, base-expression
+          save node.base, make some, walked-base
+        case none
+          flex nothing, 0
+    miss flex nothing, 0
+
+  back node
+
+task is-universe-sort-type, mark private
+  take given, like type
+  like boolean
+
+  sift given
+    case named
+      back
+        or
+          is-equal(name, 'type')
+          is-equal(name, 'hold')
+          is-equal(name, 'sort')
+    miss back false
+
+task form-type-parameters, mark private
+  take one, like statement
+  like list, like text
+
+  flex out, make list
+
+  sift one
+    case record-type
+      walk params
+        take param
+        out.push(param)
+
+      flex leading, true
+
+      walk indices
+        take index-item
+
+        case leading
+          fork
+            case is-universe-sort-type(index-item.type)
+              case not(has-text(out, index-item.name))
+                out.push(index-item.name)
+            miss
+              save leading, false
+
+    miss void
+
+  back out
+
+task find-type-parameter-index, mark private
+  take target-parameters, like list, like text
+  take given-name, like text
+  take is-builtin-list, like boolean
+  take is-builtin-hash, like boolean
+  like number
+
+  case is-builtin-list
+    case
+      or
+        is-equal(given-name, 'item')
+        is-equal(given-name, 'element')
+        is-equal(given-name, 't')
+      back 0
+    back -1
+
+  case is-builtin-hash
+    case or(is-equal(given-name, 'key'), is-equal(given-name, 'k'))
+      back 0
+    case or(is-equal(given-name, 'value'), is-equal(given-name, 'v'))
+      back 1
+    back -1
+
+  flex index, 0
+
+  walk target-parameters
+    take parameter
+
+    case is-equal(parameter, given-name)
+      back index
+
+    save index, add(index, 1)
+
+  back -1
+
+task resolve-named-type-arguments, mark private
+  take state, like extend-state
+  take top, like statement
+  take given, like type
+  take at, like span
+  like type
+
+  sift given
+    case named
+      case is-equal(arg-names.length, 0)
+        back given
+
+      firm is-builtin-hash, and(is-equal(name, 'hash'), not(state.forms.has(name)))
+      firm is-builtin-list, and(is-equal(name, 'list'), not(state.forms.has(name)))
+      flex target-parameters, make list
+      flex has-target, false
+
+      fork
+        case is-builtin-hash
+          target-parameters.push('key')
+          target-parameters.push('value')
+          save has-target, true
+        case is-builtin-list
+          target-parameters.push('item')
+          save has-target, true
+        case state.forms.has(name)
+          save target-parameters, form-type-parameters(state.forms.get(name))
+          save has-target, true
+        miss
+          void
+
+      case not(has-target)
+        back given
+
+      firm display-name, written-form(name)
+      flex listed, ''
+
+      case is-above(target-parameters.length, 0)
+        save listed, ' (it has {join(target-parameters, ', ')})'
+
+      flex slots
+        like list
+          like maybe, like type
+        make list
+      flex seen-parameters
+        like hash
+          like text
+          like boolean
+        make hash
+      flex init-index, 0
+
+      walk case, is-below(init-index, target-parameters.length)
+        slots.push(make none)
+        save init-index, add(init-index, 1)
+
+      flex positional-slot, 0
+      flex argument-index, 0
+
+      walk case, is-below(argument-index, args.length)
+        firm argument-type, args.get(argument-index)
+        flex bound-name, ''
+
+        case is-below(argument-index, arg-names.length)
+          save bound-name, arg-names.get(argument-index)
+
+        fork
+          case is-absent(bound-name)
+            fork
+              case is-minimum(positional-slot, target-parameters.length)
+                error state
+                  top
+                  at
+                  '"{display-name}" takes at most {target-parameters.length} type arguments{listed}'
+              miss
+                firm slot-name, target-parameters.get(positional-slot)
+
+                fork
+                  case seen-parameters.has(slot-name)
+                    error state
+                      top
+                      at
+                      'duplicate type argument "{slot-name}" for "{display-name}"'
+                  miss
+                    seen-parameters.set(slot-name, true)
+                    firm wrapped-positional, make some, argument-type
+                    save slots.{positional-slot}, wrapped-positional
+
+                save positional-slot, add(positional-slot, 1)
+
+          miss
+            firm slot-index
+              find-type-parameter-index
+                bind target-parameters, target-parameters
+                bind given-name, bound-name
+                bind is-builtin-list, is-builtin-list
+                bind is-builtin-hash, is-builtin-hash
+
+            fork
+              case is-below(slot-index, 0)
+                error state
+                  top
+                  at
+                  '"{display-name}" has no type parameter "{bound-name}"{listed}'
+              miss
+                firm canonical-name, target-parameters.get(slot-index)
+
+                fork
+                  case seen-parameters.has(canonical-name)
+                    error state
+                      top
+                      at
+                      'duplicate type argument "{canonical-name}" for "{display-name}"'
+                  miss
+                    seen-parameters.set(canonical-name, true)
+                    firm wrapped-named, make some, argument-type
+                    save slots.{slot-index}, wrapped-named
+
+        save argument-index, add(argument-index, 1)
+
+      flex ordered-arguments, make list
+
+      walk slots
+        take slot-item
+
+        sift slot-item
+          case some
+            take bound-type
+            ordered-arguments.push(bound-type)
+          case none
+            ordered-arguments.push(free-unknown-type())
+
+      save given.args, ordered-arguments
+      save given.arg-names, make list
+
+      case is-builtin-hash
+        back
+          make type.map
+            bind key, ordered-arguments.get(0)
+            bind value, ordered-arguments.get(1)
+
+      case is-builtin-list
+        back
+          make type.array
+            bind element, ordered-arguments.get(0)
+
+      back given
+
+    miss back given
+
+# the value indices written in a type
+# (`like derivation / head / make implication(a,
+# b)`), wherever the type nests them: a named type's own before
+# its arguments'. Also resolves named type arguments
+# (`like result / bind ok, like text`) into positional order.
+task walk-indices
+  take state, like extend-state
+  take top, like statement
+  take given, like type
+  like type
+  mark private
+
+  back walk-indices-at(state, top, given, statement-span(top))
+
+task walk-indices-at
+  take state, like extend-state
+  take top, like statement
+  take given, like type
+  take at, like span
+  like type
+  mark private
+
+  sift given
+    case named
+      case is-above(value-args.length, 0)
+        flex values, make list
+        walk value-args
+          take one
+          values.push(walk-expression(state, top, one))
+
+        save given.value-args, values
+
+      case is-above(args.length, 0)
+        flex args-out, make list
+        walk args
+          take arg
+          args-out.push(walk-indices-at(state, top, arg, at))
+
+        save given.args, args-out
+
+      back resolve-named-type-arguments(state, top, given, at)
+
+    case array
+      save given.element, walk-indices-at(state, top, element, at)
+    case map
+      save given.key, walk-indices-at(state, top, key, at)
+      save given.value, walk-indices-at(state, top, value, at)
+
+    case function
+      flex params-out, make list
+      walk params
+        take param
+        params-out.push(walk-indices-at(state, top, param, at))
+
+      save given.params, params-out
+      save given.result, walk-indices-at(state, top, result, at)
+
+    miss flex nothing, 0
+
+  back given
+
+task walk-statement
+  take state, like extend-state
+  take top, like statement
+  take node, like statement
+  like statement
+  mark private
+
+  sift node
+    case let
+      sift type
+        case some
+          take declared-type
+          save node.type, make some, walk-indices-at(state, top, declared-type, span)
+        case none
+          void
+
+      save node.init, walk-expression(state, top, init)
+    case assign
+      save node.target, walk-expression(state, top, target)
+      save node.value, walk-expression(state, top, value)
+    case expression
+      save node.expr, walk-expression(state, top, expr)
+
+    case return
+      sift value
+        case some
+          take given
+          flex written, walk-expression(state, top, given)
+          save node.value, make some, written
+        case none
+          flex nothing, 0
+
+    case throw
+      case is-present(raise)
+        # the raise builds the record itself (pins included),
+        # so only its values are walked
+        flex raised, fill-raise(state, top, node)
+        back walk-raised(state, top, raised)
+
+      save node.value, walk-expression(state, top, value)
+
+    case hold
+      save node.expr, walk-expression(state, top, expr)
+
+    case if
+      flex branches-out, make list
+
+      walk branches
+        take branch
+        save branch.cond, walk-expression(state, top, branch.cond)
+        save branch.body, walk-block(state, top, branch.body)
+
+        branches-out.push(branch)
+
+      save node.branches, branches-out
+
+      sift otherwise
+        case some
+          take other
+          flex written, walk-block(state, top, other)
+          save node.otherwise, make some, written
+        case none
+          flex nothing, 0
+
+    case while
+      save node.cond, walk-expression(state, top, cond)
+      save node.body, walk-block(state, top, body)
+    case for-each
+      save node.iterable, walk-expression(state, top, iterable)
+      save node.body, walk-block(state, top, body)
+
+    case match
+      save node.subject, walk-expression(state, top, subject)
+      flex cases-out, make list
+
+      walk cases
+        take arm
+        save arm.body, walk-block(state, top, arm.body)
+
+        cases-out.push(arm)
+
+      save node.cases, cases-out
+
+      sift otherwise
+        case some
+          take other
+          flex written, walk-block(state, top, other)
+          save node.otherwise, make some, written
+        case none
+          flex nothing, 0
+
+    case function
+      flex params-out, make list
+
+      walk params
+        take param
+
+        flex param-span, span
+
+        sift param.span
+          case some
+            take own-span
+            save param-span, own-span
+          case none
+            void
+
+        sift param.type
+          case some
+            take param-type
+            flex written, walk-indices-at(state, top, param-type, param-span)
+            save param.type, make some, written
+          case none
+            flex nothing, 0
+
+        # a `fall make <form>` default is a construction like
+        # any other, so its omitted fields take their own
+        # `fall`. Unwalked, every backend filled them with the
+        # type's empty value: `fall
+        # true` came out false (item 1202)
+        sift param.fallback
+          case some
+            take param-fallback
+            flex filled, walk-expression(state, top, param-fallback)
+            save param.fallback, make some, filled
+          case none
+            flex nothing, 0
+
+        params-out.push(param)
+
+      save node.params, params-out
+
+      sift result
+        case some
+          take result-type
+          flex written, walk-indices-at(state, top, result-type, span)
+          save node.result, make some, written
+        case none
+          flex nothing, 0
+
+      sift declared
+        case some
+          take signature
+          flex declared-params-out, make list
+
+          walk signature.params
+            take declared-param
+
+            sift declared-param.type
+              case some
+                take declared-param-type
+                save declared-param.type
+                  make some, walk-indices-at(state, top, declared-param-type, span)
+              case none
+                void
+
+            declared-params-out.push(declared-param)
+
+          save signature.params, declared-params-out
+
+          sift signature.result
+            case some
+              take declared-result-type
+              save signature.result
+                make some, walk-indices-at(state, top, declared-result-type, span)
+            case none
+              void
+
+          save node.declared, make some, signature
+        case none
+          void
+
+      save node.body, walk-block(state, top, body)
+
+    # an INDEXED family's values: each case's output index and
+    # the indices in its fields' types, which are expressions
+    # like any other and fill their slots the same way
+    case record-type
+      flex indices-out, make list
+
+      walk indices
+        take index-item
+        save index-item.type, walk-indices-at(state, top, index-item.type, span)
+        indices-out.push(index-item)
+
+      save node.indices, indices-out
+
+      sift alias
+        case some
+          take alias-type
+          save node.alias, make some, walk-indices-at(state, top, alias-type, span)
+        case none
+          void
+
+      flex variants-out, make list
+
+      walk variants
+        take variant
+
+        case is-above(variant.index-values.length, 0)
+          flex values, make list
+          walk variant.index-values
+            take one
+            values.push(walk-expression(state, top, one))
+
+          save variant.index-values, values
+
+        flex variant-fields, make list
+
+        walk variant.fields
+          take field
+          flex variant-field-span, span
+
+          sift field.span
+            case some
+              take own-span
+              save variant-field-span, own-span
+            case none
+              void
+
+          save field.type, walk-indices-at(state, top, field.type, variant-field-span)
+
+          variant-fields.push(field)
+
+        save variant.fields, variant-fields
+
+        variants-out.push(variant)
+
+      save node.variants, variants-out
+      flex fields-out, make list
+
+      walk fields
+        take field
+        flex record-field-span, span
+
+        sift field.span
+          case some
+            take own-span
+            save record-field-span, own-span
+          case none
+            void
+
+        save field.type, walk-indices-at(state, top, field.type, record-field-span)
+
+        fields-out.push(field)
+
+      save node.fields, fields-out
+
+    case mask
+      flex mask-fields-out, make list
+
+      walk fields
+        take field
+        save field.type, walk-indices-at(state, top, field.type, span)
+        mask-fields-out.push(field)
+
+      save node.fields, mask-fields-out
+
+      flex mask-tasks-out, make list
+
+      walk tasks
+        take mask-task-item
+        flex task-signature, mask-task-item.signature
+        flex mask-params-out, make list
+
+        walk task-signature.params
+          take mask-param
+
+          sift mask-param.type
+            case some
+              take mask-param-type
+              firm resolved-mask-param
+                walk-indices-at(state, top, mask-param-type, span)
+              save mask-param.type, make some, resolved-mask-param
+            case none
+              void
+
+          mask-params-out.push(mask-param)
+
+        save task-signature.params, mask-params-out
+
+        sift task-signature.result
+          case some
+            take mask-result-type
+            firm resolved-mask-result
+              walk-indices-at(state, top, mask-result-type, span)
+            save task-signature.result, make some, resolved-mask-result
+          case none
+            void
+
+        save mask-task-item.signature, task-signature
+        mask-tasks-out.push(mask-task-item)
+
+      save node.tasks, mask-tasks-out
+
+    case
+      bind
+      flex bind-params-out, make list
+
+      walk params
+        take bind-param
+
+        sift bind-param.type
+          case some
+            take bind-param-type
+            save bind-param.type
+              make some, walk-indices-at(state, top, bind-param-type, span)
+          case none
+            void
+
+        bind-params-out.push(bind-param)
+
+      save node.params, bind-params-out
+
+      sift result
+        case some
+          take bind-result-type
+          save node.result, make some, walk-indices-at(state, top, bind-result-type, span)
+        case none
+          void
+
+    case view
+      flex view-params-out, make list
+
+      walk params
+        take view-param
+
+        sift view-param.type
+          case some
+            take view-param-type
+            save view-param.type
+              make some, walk-indices-at(state, top, view-param-type, span)
+          case none
+            void
+
+        view-params-out.push(view-param)
+
+      save node.params, view-params-out
+
+    case instance
+      flex target-args-out, make list
+
+      walk target-args
+        take target-argument
+        target-args-out.push(walk-indices-at(state, top, target-argument, span))
+
+      save node.target-args, target-args-out
+
+      flex mask-args-out, make list
+
+      walk mask-args
+        take mask-argument
+        mask-args-out.push(walk-indices-at(state, top, mask-argument, span))
+
+      save node.mask-args, mask-args-out
+
+    # a `risk` / `mark unsafe` body and its handlers, where a
+    # raise is as ordinary as anywhere
+    case guard
+      save node.body, walk-block(state, top, body)
+
+      flex catches-out, make list
+
+      walk catches
+        take clause
+
+        sift clause.type
+          case some
+            take clause-type
+            firm walked-clause-type
+              walk-indices-at
+                bind state, state
+                bind top, top
+                bind given, clause-type
+                bind at, clause.span
+            save clause.type, make some, walked-clause-type
+          case none
+            flex nothing, 0
+
+        save clause.body
+          walk-block
+            bind state, state
+            bind top, top
+            bind body, clause.body
+        catches-out.push(clause)
+
+      save node.catches, catches-out
+
+      sift finally
+        case some
+          take finally-body
+          firm walked-finally
+            walk-block
+              bind state, state
+              bind top, top
+              bind body, finally-body
+          save node.finally, make some, walked-finally
+        case none
+          flex nothing, 0
+
+    miss flex nothing, 0
+
+  back node
+
+# a finished raise's values walked: its props record's values,
+# and every other field's value
+task walk-raised
+  take state, like extend-state
+  take top, like statement
+  take node, like statement
+  like statement
+  mark private
+
+  sift node
+    case throw
+      sift value
+        case record
+          flex fields-out, make list
+
+          walk fields
+            take field
+
+            sift field.value
+              case record
+                fork
+                  case is-equal(field.name, 'link')
+                    flex inner, field.value
+                    save field.value, walk-record(state, top, inner)
+                  miss
+                    save field.value, walk-expression(state, top, field.value)
+
+              miss save field.value, walk-expression(state, top, field.value)
+
+            fields-out.push(field)
+
+          flex raised-value, value
+          save node.value, with-fields(raised-value, fields-out)
+
+        miss flex nothing, 0
+
+    miss flex nothing, 0
+
+  back node
+
+task with-fields
+  take given, like expression
+  take fields-out, like list, like field-value
+  like expression
+  mark private
+
+  sift given
+    case record
+      save given.fields, fields-out
+    miss flex nothing, 0
+
+  back given
+
+# ---- lazy mold pins ----
+task collect-pin-variables
+  take expr, like expression
+  like list, like text
+  mark private
+
+  flex found, make list
+  collect-pin-variables-into(expr, found)
+  back found
+
+task collect-pin-variables-into
+  take expr, like expression
+  take found, like list, like text
+  mark private
+
+  sift expr
+    case variable
+      case not(has-text(found, name))
+        found.push(name)
+    case template
+      walk parts
+        take part
+        sift part
+          case value
+            take inner
+            collect-pin-variables-into(inner, found)
+          miss flex nothing, 0
+    case binary
+      collect-pin-variables-into(left, found)
+      collect-pin-variables-into(right, found)
+    case unary
+      collect-pin-variables-into(operand, found)
+    case call
+      collect-pin-variables-into(callee, found)
+      walk args
+        take item
+        collect-pin-variables-into(item, found)
+    case member
+      collect-pin-variables-into(target, found)
+      sift index
+        case some
+          take at
+          collect-pin-variables-into(at, found)
+        case none
+          flex nothing, 0
+    case array
+      walk items
+        take item
+        collect-pin-variables-into(item, found)
+    case map
+      walk entries
+        take entry
+        collect-pin-variables-into(entry.key, found)
+        collect-pin-variables-into(entry.value, found)
+    case record
+      walk fields
+        take field
+        collect-pin-variables-into(field.value, found)
+
+      sift base
+        case some
+          take base-expression
+          collect-pin-variables-into(base-expression, found)
+        case none
+          flex nothing, 0
+    case conditional
+      walk branches
+        take branch
+        collect-pin-variables-into(branch.cond, found)
+        collect-pin-variables-into(branch.value, found)
+      sift otherwise
+        case some
+          take other
+          collect-pin-variables-into(other, found)
+        case none
+          flex nothing, 0
+    miss flex nothing, 0
+
+# Rewrite link-field variable references in a lazy `mold` pin expression
+# to `self.<field>` (or `self.link.<field>` for exception props).
+task rewrite-pin-expression
+  take expr, like expression
+  take direct-links, like list, like text
+  take prop-links, like list, like text
+  like expression
+  mark private
+
+  sift expr
+    case variable
+      case has-text(direct-links, name)
+        flex self-ref
+          make expression.variable
+            bind name, 'self'
+            bind span, span
+        back
+          make expression.member
+            bind target, self-ref
+            bind name, name
+            bind span, span
+
+      case has-text(prop-links, name)
+        flex self-ref
+          make expression.variable
+            bind name, 'self'
+            bind span, span
+        flex link-ref
+          make expression.member
+            bind target, self-ref
+            bind name, 'link'
+            bind span, span
+        back
+          make expression.member
+            bind target, link-ref
+            bind name, name
+            bind span, span
+
+      back expr
+
+    case template
+      flex parts-out, make list
+
+      walk parts
+        take part
+        sift part
+          case value
+            take inner
+            flex rewritten, rewrite-pin-expression(inner, direct-links, prop-links)
+            parts-out.push
+              make template-part.value, bind value, rewritten
+          case chunk
+            parts-out.push(part)
+
+      back
+        make expression.template
+          bind parts, parts-out
+          bind span, span
+
+    case binary
+      back
+        make expression.binary
+          bind op, op
+          bind left, rewrite-pin-expression(left, direct-links, prop-links)
+          bind right, rewrite-pin-expression(right, direct-links, prop-links)
+          bind span, span
+
+    case unary
+      back
+        make expression.unary
+          bind op, op
+          bind operand, rewrite-pin-expression(operand, direct-links, prop-links)
+          bind span, span
+
+    case call
+      flex args-out, make list
+      walk args
+        take item
+        args-out.push(rewrite-pin-expression(item, direct-links, prop-links))
+
+      back
+        make expression.call
+          bind callee, rewrite-pin-expression(callee, direct-links, prop-links)
+          bind args, args-out
+          bind span, span
+
+    case member
+      flex idx-out, index
+      sift index
+        case some
+          take at
+          save idx-out, make some, rewrite-pin-expression(at, direct-links, prop-links)
+        case none
+          flex nothing, 0
+
+      back
+        make expression.member
+          bind target, rewrite-pin-expression(target, direct-links, prop-links)
+          bind name, name
+          bind index, idx-out
+          bind nick, nick
+          bind tag, tag
+          bind span, span
+
+    miss back expr
+
+# ---- parameter packing & hook make constructors ----
+task synth-packed
+  take state, like extend-state
+  take name, like text
+  take fields, like list, like form-field
+  take pack-kind, like text
+  take at, like span
+  mark private
+
+  flex record
+    make statement.record-type
+      bind name, name
+      bind params, make list
+      bind fields, fields
+      bind variants, make list
+      bind function-free, free-of-functions(fields)
+      bind span, at
+      bind pack-kind, pack-kind
+
+  state.synthesized.push(record)
+  put-form(state, name, record)
+
+  save state.from-program.{name}, false
+  save state.resolved.{name}, true
+
+task prepare-function-packs-and-ctor
+  take state, like extend-state
+  take fn-stmt, like statement
+  like statement
+  mark private
+
+  sift fn-stmt
+    case function
+      flex params-out, make list
+
+      walk params
+        take param
+
+        case
+          and
+            is-present(param.pack-kind)
+            is-above(param.pack-fields.length, 0)
+
+          flex pack-name, '__pack_{name}_{param.name}'
+          flex pack-span, span
+
+          sift param.span
+            case some
+              take pspan
+              save pack-span, pspan
+            case none
+              flex nothing, 0
+
+          synth-packed(state, pack-name, param.pack-fields, param.pack-kind, pack-span)
+
+          flex key, '{name}:{param.name}'
+          save state.pack-records.{key}, pack-name
+          save param.type, make some, named-type(pack-name)
+
+        params-out.push(param)
+
+      save fn-stmt.params, params-out
+
+      # Pure-Term bodied `hook make`: verify definite initialization of
+      # every required `link` field, then lower `save self.<field>, <expr>`
+      # into local initializers returning `make <form-name>`.
+      case
+        and
+          is-equal(hook-kind, 'make')
+          is-above(body.length, 0)
+
+        sift method
+          case some
+            take method-info
+            flex owner-name, method-info.form
+
+            case state.forms.has(owner-name)
+              flex owner-rt, state.forms.get(owner-name)
+              flex owner-fields, fields-of(owner-rt)
+              flex owner-pinned, all-pin-names-of(owner-rt)
+              flex initialized, definitely-assigned-self-fields(body)
+
+              walk owner-fields
+                take field
+                flex has-fall, false
+
+                sift field.fallback
+                  case some
+                    save has-fall, true
+                  case none
+                    flex nothing, 0
+
+                case
+                  and
+                    not(field.optional)
+                    not(is-maybe-type(field.type))
+                    not(has-fall)
+                    not(has-text(owner-pinned, field.name))
+                    not(has-text(initialized, field.name))
+
+                  error state
+                    fn-stmt
+                    span
+                    '"{owner-name}" constructor `hook make` leaves required field "{field.name}" uninitialized'
+
+              save fn-stmt.body, lower-ctor-body(body, owner-name, owner-fields, span)
+
+          case none
+            flex nothing, 0
+
+    miss flex nothing, 0
+
+  back fn-stmt
+
+# Collect `self.<field>` assignments that definitely execute on every path.
+task definitely-assigned-self-fields
+  take body, like list, like statement
+  like list, like text
+  mark private
+
+  flex assigned, make list
+
+  walk body
+    take stmt
+
+    sift stmt
+      case assign
+        flex field-name, self-member-name(target)
+
+        case and(is-present(field-name), not(has-text(assigned, field-name)))
+          assigned.push(field-name)
+
+      case if
+        sift otherwise
+          case some
+            take else-body
+            flex common, definitely-assigned-self-fields(else-body)
+
+            walk branches
+              take branch
+              flex branch-set, definitely-assigned-self-fields(branch.body)
+              save common, intersect-texts(common, branch-set)
+
+            walk common
+              take item
+              case not(has-text(assigned, item))
+                assigned.push(item)
+          case none
+            flex nothing, 0
+
+      case match
+        case is-above(cases.length, 0)
+          flex common, definitely-assigned-self-fields(get(cases, 0).body)
+          flex idx, 1
+
+          walk case, is-below(idx, cases.length)
+            save common
+              intersect-texts(common, definitely-assigned-self-fields(get(cases, idx).body))
+            save idx, add(idx, 1)
+
+          sift otherwise
+            case some
+              take other-body
+              save common, intersect-texts(common, definitely-assigned-self-fields(other-body))
+            case none
+              flex nothing, 0
+
+          walk common
+            take item
+            case not(has-text(assigned, item))
+              assigned.push(item)
+
+      miss flex nothing, 0
+
+  back assigned
+
+task intersect-texts
+  take left, like list, like text
+  take right, like list, like text
+  like list, like text
+  mark private
+
+  flex out, make list
+
+  walk left
+    take item
+    case has-text(right, item)
+      out.push(item)
+
+  back out
+
+task self-member-name
+  take expr, like expression
+  like text
+  mark private
+
+  sift expr
+    case member
+      sift target
+        case variable
+          take name, name var-name
+          case is-equal(var-name, 'self')
+            back name
+        miss back ''
+    miss back ''
+
+  back ''
+
+task lower-ctor-body
+  take body, like list, like statement
+  take owner-name, like text
+  take owner-fields, like list, like form-field
+  take at, like span
+  like list, like statement
+  mark private
+
+  flex declared-locals, make list
+  flex rewritten, make list
+
+  walk body
+    take stmt
+    rewritten.push(rewrite-ctor-statement(stmt, declared-locals))
+
+  # Append `back make <owner-name> / bind f1, __self_f1 / ...` unless the
+  # constructor already ended with an explicit return.
+  flex ends-with-return, false
+
+  case is-above(rewritten.length, 0)
+    sift get(rewritten, subtract(rewritten.length, 1))
+      case return
+        save ends-with-return, true
+      miss flex nothing, 0
+
+  case not(ends-with-return)
+    flex record-fields, make list
+
+    walk owner-fields
+      take field
+
+      fork
+        case has-text(declared-locals, field.name)
+          flex local-ref
+            make expression.variable
+              bind name, '__self_{field.name}'
+              bind span, at
+          record-fields.push(new-field(field.name, local-ref))
+        miss
+          sift field.fallback
+            case some
+              take fall-expr
+              record-fields.push(new-field(field.name, copy-expression(fall-expr)))
+            case none
+              case and(not(field.optional), is-maybe-type(field.type))
+                record-fields.push(new-field(field.name, none-expression(at)))
+
+    flex built-self, record-expression(owner-name, record-fields, at)
+    rewritten.push
+      make statement.return
+        bind value, make some, built-self
+        bind span, at
+
+  back rewritten
+
+task rewrite-ctor-statement
+  take stmt, like statement
+  take declared-locals, like list, like text
+  like statement
+  mark private
+
+  sift stmt
+    case assign
+      flex field-name, self-member-name(target)
+
+      case is-present(field-name)
+        flex local-name, '__self_{field-name}'
+        flex next-value, rewrite-self-reads(value)
+
+        fork
+          case not(has-text(declared-locals, field-name))
+            declared-locals.push(field-name)
+            back
+              make statement.let
+                bind name, local-name
+                bind init, next-value
+                bind mutable, true
+                bind span, span
+          miss
+            flex local-var
+              make expression.variable
+                bind name, local-name
+                bind span, span
+            back
+              make statement.assign
+                bind target, local-var
+                bind op, op
+                bind value, next-value
+                bind span, span
+
+      save stmt.value, rewrite-self-reads(value)
+
+    case let
+      save stmt.init, rewrite-self-reads(init)
+    case expression
+      save stmt.expr, rewrite-self-reads(expr)
+    case return
+      sift value
+        case some
+          take ret-val
+          save stmt.value, make some, rewrite-self-reads(ret-val)
+        case none
+          flex nothing, 0
+    case if
+      flex branches-out, make list
+      walk branches
+        take branch
+        save branch.cond, rewrite-self-reads(branch.cond)
+        flex b-out, make list
+        walk branch.body
+          take b-stmt
+          b-out.push(rewrite-ctor-statement(b-stmt, declared-locals))
+        save branch.body, b-out
+        branches-out.push(branch)
+      save stmt.branches, branches-out
+      sift otherwise
+        case some
+          take other-body
+          flex o-out, make list
+          walk other-body
+            take o-stmt
+            o-out.push(rewrite-ctor-statement(o-stmt, declared-locals))
+          save stmt.otherwise, make some, o-out
+        case none
+          flex nothing, 0
+    miss flex nothing, 0
+
+  back stmt
+
+task rewrite-self-reads
+  take expr, like expression
+  like expression
+  mark private
+
+  sift expr
+    case member
+      flex field-name, self-member-name(expr)
+      case is-present(field-name)
+        back
+          make expression.variable
+            bind name, '__self_{field-name}'
+            bind span, span
+
+      save expr.target, rewrite-self-reads(target)
+    case binary
+      save expr.left, rewrite-self-reads(left)
+      save expr.right, rewrite-self-reads(right)
+    case unary
+      save expr.operand, rewrite-self-reads(operand)
+    case call
+      save expr.callee, rewrite-self-reads(callee)
+      flex args-out, make list
+      walk args
+        take item
+        args-out.push(rewrite-self-reads(item))
+      save expr.args, args-out
+    case template
+      flex parts-out, make list
+      walk parts
+        take part
+        sift part
+          case value
+            take inner
+            parts-out.push
+              make template-part.value, bind value, rewrite-self-reads(inner)
+          case chunk
+            parts-out.push(part)
+      save expr.parts, parts-out
+    miss flex nothing, 0
+
+  back expr
+
+task function-has-packed-params
+  take fn-stmt, like statement
+  like boolean
+  mark private
+
+  sift fn-stmt
+    case function
+      walk params
+        take param
+        case is-present(param.pack-kind)
+          back true
+    miss back false
+
+  back false
+
+task find-named-field
+  take given, like list, like field-value
+  take target-name, like text
+  like maybe, like expression
+  mark private
+
+  walk given
+    take item
+    case is-equal(item.name, target-name)
+      back make some, item.value
+
+  back make none
+
+task pack-call-arguments
+  take state, like extend-state
+  take top, like statement
+  take fn-stmt, like statement
+  take given-named, like list, like field-value
+  take given-positional, like list, like expression
+  take where, like span
+  like list, like expression
+  mark private
+
+  flex out-args, make list
+
+  sift fn-stmt
+    case function
+      flex fn-name, name
+      flex allowed-names, make list
+
+      walk params
+        take param
+        allowed-names.push(param.name)
+
+        walk param.pack-fields
+          take pfield
+          allowed-names.push(pfield.name)
+
+      # Reject unknown named binds
+      walk given-named
+        take item
+        case not(has-text(allowed-names, item.name))
+          error state
+            top
+            expression-span(item.value)
+            '"{fn-name}" has no parameter "{item.name}"'
+
+      flex pos-cursor, 0
+
+      walk params
+        take param
+        flex pack-key, '{fn-name}:{param.name}'
+
+        fork
+          case is-equal(param.pack-kind, 'options')
+            # Direct named pass (`bind options, obj`) or flat packed keys
+            sift find-named-field(given-named, param.name)
+              case some
+                take direct-value
+                out-args.push(direct-value)
+              case none
+                flex bag-fields, make list
+
+                walk param.pack-fields
+                  take pfield
+                  sift find-named-field(given-named, pfield.name)
+                    case some
+                      take val
+                      bag-fields.push(new-field(pfield.name, val))
+                    case none
+                      sift pfield.fallback
+                        case some
+                          take fall-val
+                          bag-fields.push(new-field(pfield.name, copy-expression(fall-val)))
+                        case none
+                          case and(not(pfield.optional), not(param.optional))
+                            error state
+                              top
+                              where
+                              '"{fn-name}" needs option "{pfield.name}"'
+
+                case or(is-above(bag-fields.length, 0), not(param.optional))
+                  flex pack-record-name, state.pack-records.get(pack-key)
+                  out-args.push(record-expression(pack-record-name, bag-fields, where))
+          miss
+            fork
+              case is-equal(param.pack-kind, 'tuple')
+                sift find-named-field(given-named, param.name)
+                  case some
+                    take direct-value
+                    out-args.push(direct-value)
+                  case none
+                    flex tuple-fields, make list
+
+                    walk param.pack-fields
+                      take pfield
+                      sift find-named-field(given-named, pfield.name)
+                        case some
+                          take val
+                          tuple-fields.push(new-field(pfield.name, val))
+                        case none
+                          fork
+                            case is-below(pos-cursor, given-positional.length)
+                              tuple-fields.push(new-field(pfield.name, get(given-positional, pos-cursor)))
+                              save pos-cursor, add(pos-cursor, 1)
+                            miss
+                              case not(pfield.optional)
+                                error state
+                                  top
+                                  where
+                                  '"{fn-name}" needs tuple site "{pfield.name}"'
+
+                    flex pack-record-name, state.pack-records.get(pack-key)
+                    out-args.push(record-expression(pack-record-name, tuple-fields, where))
+              miss
+                # Normal positional/named parameter (including `mark rest`)
+                fork
+                  case param.rest
+                    sift find-named-field(given-named, param.name)
+                      case some
+                        take rest-val
+                        out-args.push(rest-val)
+                      case none
+                        flex rest-items, make list
+
+                        walk case, is-below(pos-cursor, given-positional.length)
+                          rest-items.push(get(given-positional, pos-cursor))
+                          save pos-cursor, add(pos-cursor, 1)
+
+                        out-args.push
+                          make expression.array
+                            bind items, rest-items
+                            bind span, where
+                  miss
+                    sift find-named-field(given-named, param.name)
+                      case some
+                        take named-val
+                        out-args.push(named-val)
+                      case none
+                        fork
+                          case is-below(pos-cursor, given-positional.length)
+                            out-args.push(get(given-positional, pos-cursor))
+                            save pos-cursor, add(pos-cursor, 1)
+                          miss
+                            sift param.fallback
+                              case some
+                                take fall-val
+                                out-args.push(copy-expression(fall-val))
+                              case none
+                                case not(param.optional)
+                                  error state
+                                    top
+                                    where
+                                    '"{fn-name}" needs parameter "{param.name}"'
+
+    miss flex nothing, 0
+
+  back out-args
+
+task lower-constructor-record
+  take state, like extend-state
+  take top, like statement
+  take node, like expression
+  take ctor-fn, like statement
+  like expression
+  mark private
+
+  sift node
+    case record
+      flex packed-args
+        pack-call-arguments(state, top, ctor-fn, fields, positional, span)
+      flex ctor-name, ''
+
+      sift ctor-fn
+        case function
+          save ctor-name, name
+        miss flex nothing, 0
+
+      flex callee
+        make expression.variable
+          bind name, ctor-name
+          bind span, span
+
+      back
+        make expression.call
+          bind callee, callee
+          bind args, packed-args
+          bind span, span
+
+    miss back node
+
+task lower-packed-call
+  take state, like extend-state
+  take top, like statement
+  take node, like expression
+  like expression
+  mark private
+
+  sift node
+    case call
+      case is-equal(names.length, 0)
+        back node
+
+      flex target-name, ''
+
+      sift callee
+        case variable
+          save target-name, name
+        miss back node
+
+      case not(state.functions.has(target-name))
+        back node
+
+      flex target-fn, state.functions.get(target-name)
+
+      case not(function-has-packed-params(target-fn))
+        back node
+
+      flex given-named, make list
+      flex given-positional, make list
+      flex idx, 0
+
+      walk args
+        take arg-expr
+        flex arg-name, ''
+
+        case is-below(idx, names.length)
+          save arg-name, get(names, idx)
+
+        fork
+          case is-present(arg-name)
+            given-named.push(new-field(arg-name, arg-expr))
+          miss
+            given-positional.push(arg-expr)
+
+        save idx, add(idx, 1)
+
+      flex packed-args
+        pack-call-arguments(state, top, target-fn, given-named, given-positional, span)
+
+      save node.args, packed-args
+      save node.names, make list
+      save node.lean-names, make list
+      save node.lean-shaped, make list
+
+    miss flex nothing, 0
+
+  back node

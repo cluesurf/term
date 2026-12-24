@@ -1,0 +1,1914 @@
+# Imperative Verification Condition Generator (VCG) and
+# dual-exit Weakest Precondition (WP) engine for Term `task`
+# bodies.
+#
+# Bridges imperative Term (`task` with `flex`, `save`, `walk`,
+# `fork`, `back`, `halt`, `make`) with mathematical proofs:
+#
+# - Entry preconditions (`lead`), normal postconditions (`land`),
+#   exceptional postconditions (`hold halt`), loop invariants (`hold`),
+#   inline assertions (`hold`), and `form` type invariants at `make`.
+# - State snapshots `past(path)` (entry state) and `at(label, path)`.
+# - Frame conditions (`flex` mutation permissions & `read` frames)
+#   with automatic unchanged-path framing equalities.
+# - Modular function-call verification across task boundaries.
+# - Effect qualifiers (`mark pure`, `mark total`, `mark partial`,
+#   `mark ghost`), wiring `mark total` and `fall` directly to the
+#   P0 well-founded recursion verifier in `prove/equation-compiler.term`.
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load ./cert-tcb
+  find verification-verdict
+
+load ./prove/equation-compiler
+  find recursive-function-spec
+  find well-founded-result
+  find check-well-founded-recursion
+
+# ---- 1. Expressions, statements, and contract specifications ----
+
+form vc-expression
+  mark tag, name kind
+  case vc-int
+    link value, like number
+  case vc-bool
+    link value, like boolean
+  case vc-var
+    link name, like text
+  case vc-past
+    link path, like text
+  case vc-at
+    link label, like text
+    link path, like text
+  case vc-result
+  case vc-add
+    link left, like vc-expression
+    link right, like vc-expression
+  case vc-sub
+    link left, like vc-expression
+    link right, like vc-expression
+  case vc-mul
+    link left, like vc-expression
+    link right, like vc-expression
+  case vc-eq
+    link left, like vc-expression
+    link right, like vc-expression
+  case vc-neq
+    link left, like vc-expression
+    link right, like vc-expression
+  case vc-lt
+    link left, like vc-expression
+    link right, like vc-expression
+  case vc-le
+    link left, like vc-expression
+    link right, like vc-expression
+  case vc-gt
+    link left, like vc-expression
+    link right, like vc-expression
+  case vc-ge
+    link left, like vc-expression
+    link right, like vc-expression
+  case vc-not
+    link inner, like vc-expression
+  case vc-and
+    link left, like vc-expression
+    link right, like vc-expression
+  case vc-or
+    link left, like vc-expression
+    link right, like vc-expression
+  case vc-implies
+    link premise, like vc-expression
+    link conclusion, like vc-expression
+
+form vc-termination-check
+  link specification, like recursive-function-spec
+
+form vc-statement
+  mark tag, name kind
+  case vc-assign
+    link target-path, like text
+    link value, like vc-expression
+  case vc-let
+    link name, like text
+    link value, like vc-expression
+    link is-ghost, like boolean
+  case vc-assert
+    link label, like text
+    link condition, like vc-expression
+  case vc-label
+    link name, like text
+  case vc-if
+    link condition, like vc-expression
+    link then-body, like list, like vc-statement
+    link else-body, like list, like vc-statement
+  case vc-while
+    link condition, like vc-expression
+    link invariants, like list, like vc-expression
+    link termination, like maybe, like vc-termination-check
+    link body, like list, like vc-statement
+  case vc-return
+    link value, like vc-expression
+  case vc-halt
+    link error-name, like text
+  case vc-call
+    link result-name, like text
+    link callee-name, like text
+    link argument-names, like list, like text
+    link argument-values, like list, like vc-expression
+  case vc-make-form
+    link result-name, like text
+    link form-name, like text
+    link field-names, like list, like text
+    link field-values, like list, like vc-expression
+
+form effect-qualifier
+  case effect-pure
+  case effect-total
+  case effect-partial
+  case effect-ghost
+
+form form-invariant-spec
+  link form-name, like text
+  link field-names, like list, like text
+  link invariant, like vc-expression
+
+form task-contract-spec
+  link name, like text
+  link parameters, like list, like text
+  link qualifier, like effect-qualifier
+  link preconditions, like list, like vc-expression
+  link postconditions, like list, like vc-expression
+  link exceptional-postconditions, like list, like vc-expression
+  link flex-frame, like list, like text
+  link read-frame, like list, like text
+  link known-paths, like list, like text
+  link termination, like maybe, like vc-termination-check
+  link body, like list, like vc-statement
+
+form vc-contract-registry, mark shared
+  link tasks
+    like hash
+      like text
+      like task-contract-spec
+  link forms
+    like hash
+      like text
+      like form-invariant-spec
+
+task make-vc-contract-registry
+  like vc-contract-registry
+
+  back
+    make vc-contract-registry
+      bind tasks, make hash
+      bind forms, make hash
+
+task register-task-contract
+  take registry, like vc-contract-registry
+  take contract, like task-contract-spec
+
+  registry.tasks.set(contract.name, contract)
+
+task register-form-invariant
+  take registry, like vc-contract-registry
+  take spec, like form-invariant-spec
+
+  registry.forms.set(spec.form-name, spec)
+
+# ---- 2. Expression helpers & substitution ----
+
+task vc-and-list
+  take items, like list, like vc-expression
+  like vc-expression
+
+  case is-equal(items.length, 0)
+    back make vc-expression.vc-bool, bind value, true
+
+  flex current, items.get(0)
+  flex idx, 1
+
+  walk case, is-below(idx, items.length)
+    save current
+      make vc-expression.vc-and
+        bind left, current
+        bind right, items.get(idx)
+    save idx, add(idx, 1)
+
+  back current
+
+task vc-expr-equal, mark roam
+  take first, like vc-expression
+  take second, like vc-expression
+  like boolean
+
+  sift first
+    case vc-int
+      take value, name v1
+
+      sift second
+        case vc-int
+          take value, name v2
+          back is-equal(v1, v2)
+        miss back false
+
+    case vc-bool
+      take value, name b1
+
+      sift second
+        case vc-bool
+          take value, name b2
+          back is-equal(b1, b2)
+        miss back false
+
+    case vc-var
+      take name, name n1
+
+      sift second
+        case vc-var
+          take name, name n2
+          back is-equal(n1, n2)
+        miss back false
+
+    case vc-past
+      take path, name p1
+
+      sift second
+        case vc-past
+          take path, name p2
+          back is-equal(p1, p2)
+        miss back false
+
+    case vc-at
+      take label, name l1
+      take path, name p1
+
+      sift second
+        case vc-at
+          take label, name l2
+          take path, name p2
+          firm same-label, is-equal(l1, l2)
+          firm same-path, is-equal(p1, p2)
+
+          back and(same-label, same-path)
+
+        miss back false
+
+    case vc-result
+      sift second
+        case vc-result
+          back true
+        miss back false
+
+    case vc-add
+      take left, name l1
+      take right, name r1
+
+      sift second
+        case vc-add
+          take left, name l2
+          take right, name r2
+          firm same-left, vc-expr-equal(l1, l2)
+          firm same-right, vc-expr-equal(r1, r2)
+
+          back and(same-left, same-right)
+
+        miss back false
+
+    case vc-sub
+      take left, name l1
+      take right, name r1
+
+      sift second
+        case vc-sub
+          take left, name l2
+          take right, name r2
+          firm same-left, vc-expr-equal(l1, l2)
+          firm same-right, vc-expr-equal(r1, r2)
+
+          back and(same-left, same-right)
+
+        miss back false
+
+    case vc-mul
+      take left, name l1
+      take right, name r1
+
+      sift second
+        case vc-mul
+          take left, name l2
+          take right, name r2
+          firm same-left, vc-expr-equal(l1, l2)
+          firm same-right, vc-expr-equal(r1, r2)
+
+          back and(same-left, same-right)
+
+        miss back false
+
+    case vc-eq
+      take left, name l1
+      take right, name r1
+
+      sift second
+        case vc-eq
+          take left, name l2
+          take right, name r2
+          firm same-left, vc-expr-equal(l1, l2)
+          firm same-right, vc-expr-equal(r1, r2)
+
+          back and(same-left, same-right)
+
+        miss back false
+
+    case vc-neq
+      take left, name l1
+      take right, name r1
+
+      sift second
+        case vc-neq
+          take left, name l2
+          take right, name r2
+          firm same-left, vc-expr-equal(l1, l2)
+          firm same-right, vc-expr-equal(r1, r2)
+
+          back and(same-left, same-right)
+
+        miss back false
+
+    case vc-lt
+      take left, name l1
+      take right, name r1
+
+      sift second
+        case vc-lt
+          take left, name l2
+          take right, name r2
+          firm same-left, vc-expr-equal(l1, l2)
+          firm same-right, vc-expr-equal(r1, r2)
+
+          back and(same-left, same-right)
+
+        miss back false
+
+    case vc-le
+      take left, name l1
+      take right, name r1
+
+      sift second
+        case vc-le
+          take left, name l2
+          take right, name r2
+          firm same-left, vc-expr-equal(l1, l2)
+          firm same-right, vc-expr-equal(r1, r2)
+
+          back and(same-left, same-right)
+
+        miss back false
+
+    case vc-gt
+      take left, name l1
+      take right, name r1
+
+      sift second
+        case vc-gt
+          take left, name l2
+          take right, name r2
+          firm same-left, vc-expr-equal(l1, l2)
+          firm same-right, vc-expr-equal(r1, r2)
+
+          back and(same-left, same-right)
+
+        miss back false
+
+    case vc-ge
+      take left, name l1
+      take right, name r1
+
+      sift second
+        case vc-ge
+          take left, name l2
+          take right, name r2
+          firm same-left, vc-expr-equal(l1, l2)
+          firm same-right, vc-expr-equal(r1, r2)
+
+          back and(same-left, same-right)
+
+        miss back false
+
+    case vc-not
+      take inner, name i1
+
+      sift second
+        case vc-not
+          take inner, name i2
+          back vc-expr-equal(i1, i2)
+        miss back false
+
+    case vc-and
+      take left, name l1
+      take right, name r1
+
+      sift second
+        case vc-and
+          take left, name l2
+          take right, name r2
+          firm same-left, vc-expr-equal(l1, l2)
+          firm same-right, vc-expr-equal(r1, r2)
+
+          back and(same-left, same-right)
+
+        miss back false
+
+    case vc-or
+      take left, name l1
+      take right, name r1
+
+      sift second
+        case vc-or
+          take left, name l2
+          take right, name r2
+          firm same-left, vc-expr-equal(l1, l2)
+          firm same-right, vc-expr-equal(r1, r2)
+
+          back and(same-left, same-right)
+
+        miss back false
+
+    case vc-implies
+      take premise, name p1
+      take conclusion, name c1
+
+      sift second
+        case vc-implies
+          take premise, name p2
+          take conclusion, name c2
+          firm same-prem, vc-expr-equal(p1, p2)
+          firm same-conc, vc-expr-equal(c1, c2)
+
+          back and(same-prem, same-conc)
+
+        miss back false
+
+task vc-subst-var, mark roam
+  take expr, like vc-expression
+  take target-name, like text
+  take replacement, like vc-expression
+  like vc-expression
+
+  sift expr
+    case vc-int
+      back expr
+    case vc-bool
+      back expr
+    case vc-var
+      case is-equal(name, target-name)
+        back replacement
+
+      back expr
+    case vc-past
+      back expr
+    case vc-at
+      back expr
+    case vc-result
+      back expr
+    case vc-add
+      back
+        make vc-expression.vc-add
+          bind left, vc-subst-var(left, target-name, replacement)
+          bind right, vc-subst-var(right, target-name, replacement)
+    case vc-sub
+      back
+        make vc-expression.vc-sub
+          bind left, vc-subst-var(left, target-name, replacement)
+          bind right, vc-subst-var(right, target-name, replacement)
+    case vc-mul
+      back
+        make vc-expression.vc-mul
+          bind left, vc-subst-var(left, target-name, replacement)
+          bind right, vc-subst-var(right, target-name, replacement)
+    case vc-eq
+      back
+        make vc-expression.vc-eq
+          bind left, vc-subst-var(left, target-name, replacement)
+          bind right, vc-subst-var(right, target-name, replacement)
+    case vc-neq
+      back
+        make vc-expression.vc-neq
+          bind left, vc-subst-var(left, target-name, replacement)
+          bind right, vc-subst-var(right, target-name, replacement)
+    case vc-lt
+      back
+        make vc-expression.vc-lt
+          bind left, vc-subst-var(left, target-name, replacement)
+          bind right, vc-subst-var(right, target-name, replacement)
+    case vc-le
+      back
+        make vc-expression.vc-le
+          bind left, vc-subst-var(left, target-name, replacement)
+          bind right, vc-subst-var(right, target-name, replacement)
+    case vc-gt
+      back
+        make vc-expression.vc-gt
+          bind left, vc-subst-var(left, target-name, replacement)
+          bind right, vc-subst-var(right, target-name, replacement)
+    case vc-ge
+      back
+        make vc-expression.vc-ge
+          bind left, vc-subst-var(left, target-name, replacement)
+          bind right, vc-subst-var(right, target-name, replacement)
+    case vc-not
+      back
+        make vc-expression.vc-not
+          bind inner, vc-subst-var(inner, target-name, replacement)
+    case vc-and
+      back
+        make vc-expression.vc-and
+          bind left, vc-subst-var(left, target-name, replacement)
+          bind right, vc-subst-var(right, target-name, replacement)
+    case vc-or
+      back
+        make vc-expression.vc-or
+          bind left, vc-subst-var(left, target-name, replacement)
+          bind right, vc-subst-var(right, target-name, replacement)
+    case vc-implies
+      back
+        make vc-expression.vc-implies
+          bind premise, vc-subst-var(premise, target-name, replacement)
+          bind conclusion, vc-subst-var(conclusion, target-name, replacement)
+
+task vc-subst-result, mark roam
+  take expr, like vc-expression
+  take replacement, like vc-expression
+  like vc-expression
+
+  sift expr
+    case vc-int
+      back expr
+    case vc-bool
+      back expr
+    case vc-var
+      back expr
+    case vc-past
+      back expr
+    case vc-at
+      back expr
+    case vc-result
+      back replacement
+    case vc-add
+      back
+        make vc-expression.vc-add
+          bind left, vc-subst-result(left, replacement)
+          bind right, vc-subst-result(right, replacement)
+    case vc-sub
+      back
+        make vc-expression.vc-sub
+          bind left, vc-subst-result(left, replacement)
+          bind right, vc-subst-result(right, replacement)
+    case vc-mul
+      back
+        make vc-expression.vc-mul
+          bind left, vc-subst-result(left, replacement)
+          bind right, vc-subst-result(right, replacement)
+    case vc-eq
+      back
+        make vc-expression.vc-eq
+          bind left, vc-subst-result(left, replacement)
+          bind right, vc-subst-result(right, replacement)
+    case vc-neq
+      back
+        make vc-expression.vc-neq
+          bind left, vc-subst-result(left, replacement)
+          bind right, vc-subst-result(right, replacement)
+    case vc-lt
+      back
+        make vc-expression.vc-lt
+          bind left, vc-subst-result(left, replacement)
+          bind right, vc-subst-result(right, replacement)
+    case vc-le
+      back
+        make vc-expression.vc-le
+          bind left, vc-subst-result(left, replacement)
+          bind right, vc-subst-result(right, replacement)
+    case vc-gt
+      back
+        make vc-expression.vc-gt
+          bind left, vc-subst-result(left, replacement)
+          bind right, vc-subst-result(right, replacement)
+    case vc-ge
+      back
+        make vc-expression.vc-ge
+          bind left, vc-subst-result(left, replacement)
+          bind right, vc-subst-result(right, replacement)
+    case vc-not
+      back make vc-expression.vc-not, bind inner, vc-subst-result(inner, replacement)
+    case vc-and
+      back
+        make vc-expression.vc-and
+          bind left, vc-subst-result(left, replacement)
+          bind right, vc-subst-result(right, replacement)
+    case vc-or
+      back
+        make vc-expression.vc-or
+          bind left, vc-subst-result(left, replacement)
+          bind right, vc-subst-result(right, replacement)
+    case vc-implies
+      back
+        make vc-expression.vc-implies
+          bind premise, vc-subst-result(premise, replacement)
+          bind conclusion, vc-subst-result(conclusion, replacement)
+
+task vc-bind-at-label, mark roam
+  take expr, like vc-expression
+  take label-name, like text
+  like vc-expression
+
+  sift expr
+    case vc-at
+      case is-equal(label, label-name)
+        back make vc-expression.vc-var, bind name, path
+
+      back expr
+    case vc-add
+      back
+        make vc-expression.vc-add
+          bind left, vc-bind-at-label(left, label-name)
+          bind right, vc-bind-at-label(right, label-name)
+    case vc-sub
+      back
+        make vc-expression.vc-sub
+          bind left, vc-bind-at-label(left, label-name)
+          bind right, vc-bind-at-label(right, label-name)
+    case vc-mul
+      back
+        make vc-expression.vc-mul
+          bind left, vc-bind-at-label(left, label-name)
+          bind right, vc-bind-at-label(right, label-name)
+    case vc-eq
+      back
+        make vc-expression.vc-eq
+          bind left, vc-bind-at-label(left, label-name)
+          bind right, vc-bind-at-label(right, label-name)
+    case vc-neq
+      back
+        make vc-expression.vc-neq
+          bind left, vc-bind-at-label(left, label-name)
+          bind right, vc-bind-at-label(right, label-name)
+    case vc-lt
+      back
+        make vc-expression.vc-lt
+          bind left, vc-bind-at-label(left, label-name)
+          bind right, vc-bind-at-label(right, label-name)
+    case vc-le
+      back
+        make vc-expression.vc-le
+          bind left, vc-bind-at-label(left, label-name)
+          bind right, vc-bind-at-label(right, label-name)
+    case vc-gt
+      back
+        make vc-expression.vc-gt
+          bind left, vc-bind-at-label(left, label-name)
+          bind right, vc-bind-at-label(right, label-name)
+    case vc-ge
+      back
+        make vc-expression.vc-ge
+          bind left, vc-bind-at-label(left, label-name)
+          bind right, vc-bind-at-label(right, label-name)
+    case vc-not
+      back make vc-expression.vc-not, bind inner, vc-bind-at-label(inner, label-name)
+    case vc-and
+      back
+        make vc-expression.vc-and
+          bind left, vc-bind-at-label(left, label-name)
+          bind right, vc-bind-at-label(right, label-name)
+    case vc-or
+      back
+        make vc-expression.vc-or
+          bind left, vc-bind-at-label(left, label-name)
+          bind right, vc-bind-at-label(right, label-name)
+    case vc-implies
+      back
+        make vc-expression.vc-implies
+          bind premise, vc-bind-at-label(premise, label-name)
+          bind conclusion, vc-bind-at-label(conclusion, label-name)
+    miss back expr
+
+task vc-bind-entry-past, mark roam
+  take expr, like vc-expression
+  like vc-expression
+
+  sift expr
+    case vc-past
+      back make vc-expression.vc-var, bind name, path
+    case vc-add
+      back
+        make vc-expression.vc-add
+          bind left, vc-bind-entry-past(left)
+          bind right, vc-bind-entry-past(right)
+    case vc-sub
+      back
+        make vc-expression.vc-sub
+          bind left, vc-bind-entry-past(left)
+          bind right, vc-bind-entry-past(right)
+    case vc-mul
+      back
+        make vc-expression.vc-mul
+          bind left, vc-bind-entry-past(left)
+          bind right, vc-bind-entry-past(right)
+    case vc-eq
+      back
+        make vc-expression.vc-eq
+          bind left, vc-bind-entry-past(left)
+          bind right, vc-bind-entry-past(right)
+    case vc-neq
+      back
+        make vc-expression.vc-neq
+          bind left, vc-bind-entry-past(left)
+          bind right, vc-bind-entry-past(right)
+    case vc-lt
+      back
+        make vc-expression.vc-lt
+          bind left, vc-bind-entry-past(left)
+          bind right, vc-bind-entry-past(right)
+    case vc-le
+      back
+        make vc-expression.vc-le
+          bind left, vc-bind-entry-past(left)
+          bind right, vc-bind-entry-past(right)
+    case vc-gt
+      back
+        make vc-expression.vc-gt
+          bind left, vc-bind-entry-past(left)
+          bind right, vc-bind-entry-past(right)
+    case vc-ge
+      back
+        make vc-expression.vc-ge
+          bind left, vc-bind-entry-past(left)
+          bind right, vc-bind-entry-past(right)
+    case vc-not
+      back make vc-expression.vc-not, bind inner, vc-bind-entry-past(inner)
+    case vc-and
+      back
+        make vc-expression.vc-and
+          bind left, vc-bind-entry-past(left)
+          bind right, vc-bind-entry-past(right)
+    case vc-or
+      back
+        make vc-expression.vc-or
+          bind left, vc-bind-entry-past(left)
+          bind right, vc-bind-entry-past(right)
+    case vc-implies
+      back
+        make vc-expression.vc-implies
+          bind premise, vc-bind-entry-past(premise)
+          bind conclusion, vc-bind-entry-past(conclusion)
+    miss back expr
+
+# ---- 3. Affine linear form & implication prover ----
+
+form affine-form
+  link valid, like boolean
+  link constant, like number
+  link coefficients
+    like hash
+      like text
+      like number
+  link variable-names, like list, like text
+
+task make-invalid-affine, mark private
+  like affine-form
+
+  back
+    make affine-form
+      bind valid, false
+      bind constant, 0
+      bind coefficients, make hash
+      bind variable-names, make list
+
+task make-constant-affine, mark private
+  take value, like number
+  like affine-form
+
+  back
+    make affine-form
+      bind valid, true
+      bind constant, value
+      bind coefficients, make hash
+      bind variable-names, make list
+
+task make-variable-affine, mark private
+  take variable-name, like text
+  like affine-form
+
+  flex map, make hash
+
+  map.set(variable-name, 1)
+
+  flex names, like list, like text
+    make list
+
+  names.push(variable-name)
+
+  back
+    make affine-form
+      bind valid, true
+      bind constant, 0
+      bind coefficients, map
+      bind variable-names, names
+
+task affine-combine, mark private
+  take first, like affine-form
+  take second, like affine-form
+  take scale-second, like number
+  like affine-form
+
+  firm both-valid, and(first.valid, second.valid)
+
+  case not(both-valid)
+    back make-invalid-affine()
+
+  flex map, make hash
+  flex names, like list, like text
+    make list
+
+  walk first.variable-names
+    take var-name
+    firm coeff, first.coefficients.get(var-name)
+    case is-unequal(coeff, 0)
+      map.set(var-name, coeff)
+      names.push(var-name)
+
+  walk second.variable-names
+    take var-name
+    firm delta, multiply(second.coefficients.get(var-name), scale-second)
+    fork
+      case map.has(var-name)
+        firm updated, add(map.get(var-name), delta)
+
+        map.set(var-name, updated)
+      miss
+        case is-unequal(delta, 0)
+          map.set(var-name, delta)
+          names.push(var-name)
+
+  flex clean-map, make hash
+  flex clean-names, like list, like text
+    make list
+
+  walk names
+    take var-name
+    firm final-coeff, map.get(var-name)
+    case is-unequal(final-coeff, 0)
+      clean-map.set(var-name, final-coeff)
+      clean-names.push(var-name)
+
+  back
+    make affine-form
+      bind valid, true
+      bind constant, add(first.constant, multiply(second.constant, scale-second))
+      bind coefficients, clean-map
+      bind variable-names, clean-names
+
+task expr-to-affine, mark roam
+  take expr, like vc-expression
+  like affine-form
+
+  sift expr
+    case vc-int
+      back make-constant-affine(value)
+    case vc-var
+      back make-variable-affine(name)
+    case vc-past
+      back make-variable-affine('__past__{path}')
+    case vc-at
+      back make-variable-affine('__at__{label}__{path}')
+    case vc-result
+      back make-variable-affine('__result__')
+
+    case vc-add
+      firm left-aff, expr-to-affine(left)
+      firm right-aff, expr-to-affine(right)
+
+      back
+        affine-combine
+          bind first, left-aff
+          bind second, right-aff
+          bind scale-second, 1
+
+    case vc-sub
+      firm left-aff, expr-to-affine(left)
+      firm right-aff, expr-to-affine(right)
+
+      back
+        affine-combine
+          bind first, left-aff
+          bind second, right-aff
+          bind scale-second, -1
+
+    case vc-mul
+      firm left-aff, expr-to-affine(left)
+      firm right-aff, expr-to-affine(right)
+      firm both-valid, and(left-aff.valid, right-aff.valid)
+
+      case not(both-valid)
+        back make-invalid-affine()
+      case is-equal(left-aff.variable-names.length, 0)
+        back
+          affine-combine
+            bind first, make-constant-affine(0)
+            bind second, right-aff
+            bind scale-second, left-aff.constant
+      case is-equal(right-aff.variable-names.length, 0)
+        back
+          affine-combine
+            bind first, make-constant-affine(0)
+            bind second, left-aff
+            bind scale-second, right-aff.constant
+
+      back make-invalid-affine()
+
+    miss back make-invalid-affine()
+
+task affine-is-zero, mark private
+  take form-val, like affine-form
+  like boolean
+
+  case not(form-val.valid)
+    back false
+
+  firm no-vars, is-equal(form-val.variable-names.length, 0)
+  firm zero-const, is-equal(form-val.constant, 0)
+
+  back and(no-vars, zero-const)
+
+task affine-same-vector, mark private
+  take first, like affine-form
+  take second, like affine-form
+  like boolean
+
+  firm diff, affine-combine(first, second, -1)
+
+  case not(diff.valid)
+    back false
+
+  back is-equal(diff.variable-names.length, 0)
+
+# Normalized integer linear inequality `affine <= 0`.
+form linear-bound
+  link expr, like affine-form
+
+task negate-predicate
+  mark roam
+  mark private
+  take expr, like vc-expression
+  like vc-expression
+
+  sift expr
+    case vc-bool
+      back make vc-expression.vc-bool, bind value, not(value)
+    case vc-not
+      back inner
+    case vc-eq
+      back
+        make vc-expression.vc-neq
+          bind left, left
+          bind right, right
+    case vc-neq
+      back
+        make vc-expression.vc-eq
+          bind left, left
+          bind right, right
+    case vc-lt
+      back
+        make vc-expression.vc-ge
+          bind left, left
+          bind right, right
+    case vc-le
+      back
+        make vc-expression.vc-gt
+          bind left, left
+          bind right, right
+    case vc-gt
+      back
+        make vc-expression.vc-le
+          bind left, left
+          bind right, right
+    case vc-ge
+      back
+        make vc-expression.vc-lt
+          bind left, left
+          bind right, right
+    case vc-and
+      take left, name left-expression
+      take right, name right-expression
+
+      back
+        make vc-expression.vc-or
+          bind left, negate-predicate(left-expression)
+          bind right, negate-predicate(right-expression)
+    case vc-or
+      take left, name left-expression
+      take right, name right-expression
+
+      back
+        make vc-expression.vc-and
+          bind left, negate-predicate(left-expression)
+          bind right, negate-predicate(right-expression)
+    case vc-implies
+      take premise, name premise-expression
+      take conclusion, name conclusion-expression
+
+      back
+        make vc-expression.vc-and
+          bind left, premise-expression
+          bind right, negate-predicate(conclusion-expression)
+    miss back make vc-expression.vc-not, bind inner, expr
+
+task predicate-to-le-zero, mark private
+  take pred, like vc-expression
+  like list, like linear-bound
+
+  flex out, like list, like linear-bound
+    make list
+
+  sift pred
+    case vc-le
+      # `left <= right` <=> `left - right <= 0`
+      firm diff, affine-combine(expr-to-affine(left), expr-to-affine(right), -1)
+
+      case diff.valid
+        out.push make linear-bound, bind expr, diff
+
+    case vc-lt
+      # `left < right` (integers) <=> `left - right + 1 <= 0`
+      firm diff, affine-combine(expr-to-affine(left), expr-to-affine(right), -1)
+      firm shifted, affine-combine(diff, make-constant-affine(1), 1)
+
+      case shifted.valid
+        out.push make linear-bound, bind expr, shifted
+
+    case vc-ge
+      # `left >= right` <=> `right - left <= 0`
+      firm diff, affine-combine(expr-to-affine(right), expr-to-affine(left), -1)
+
+      case diff.valid
+        out.push make linear-bound, bind expr, diff
+
+    case vc-gt
+      # `left > right` (integers) <=> `right - left + 1 <= 0`
+      firm diff, affine-combine(expr-to-affine(right), expr-to-affine(left), -1)
+      firm shifted, affine-combine(diff, make-constant-affine(1), 1)
+
+      case shifted.valid
+        out.push make linear-bound, bind expr, shifted
+
+    case vc-eq
+      firm diff-a, affine-combine(expr-to-affine(left), expr-to-affine(right), -1)
+      firm diff-b, affine-combine(expr-to-affine(right), expr-to-affine(left), -1)
+
+      case diff-a.valid
+        out.push make linear-bound, bind expr, diff-a
+        out.push make linear-bound, bind expr, diff-b
+
+    miss save out, out
+
+  back out
+
+task collect-premises, mark roam
+  take expr, like vc-expression
+  take acc, like list, like vc-expression
+  like list, like vc-expression
+
+  sift expr
+    case vc-bool
+      case not(value)
+        acc.push(expr)
+
+      back acc
+    case vc-and
+      firm mid, collect-premises(left, acc)
+      back collect-premises(right, mid)
+    case vc-not
+      acc.push(negate-predicate(inner))
+      back acc
+    miss acc.push(expr), back acc
+
+task linear-bounds-imply-goal, mark private
+  take bounds, like list, like linear-bound
+  take goal, like linear-bound
+  like boolean
+
+  # 1. Constant tautology `c <= 0` when `c <= 0` and zero variables.
+  case is-equal(goal.expr.variable-names.length, 0)
+    case is-maximum(goal.expr.constant, 0)
+      back true
+
+  # 2. Direct contradiction in premises (`c <= 0` with `c > 0`, zero vars).
+  walk bounds
+    take b
+
+    case is-equal(b.expr.variable-names.length, 0)
+      case is-above(b.expr.constant, 0)
+        back true
+
+  # 3. Single-premise dominance: if premise `P <= 0` has same variable vector as goal `G <= 0`
+  # and `G.constant <= P.constant`, then `G <= P <= 0` holds!
+  walk bounds
+    take b
+
+    case affine-same-vector(b.expr, goal.expr)
+      case is-maximum(goal.expr.constant, b.expr.constant)
+        back true
+
+  # 4. Pairwise positive combinations: `b1 + b2 <= 0` dominates goal OR yields contradiction!
+  flex i, 0
+
+  walk case, is-below(i, bounds.length)
+    flex j, add(i, 1)
+
+    walk case, is-below(j, bounds.length)
+      firm sum-pair, affine-combine(bounds.get(i).expr, bounds.get(j).expr, 1)
+
+      case sum-pair.valid
+        # Contradiction in pair sum (`0 + c <= 0` with
+        # `c > 0`).
+        case is-equal(sum-pair.variable-names.length, 0)
+          case is-above(sum-pair.constant, 0)
+            back true
+
+        # Pair sum matches goal vector with stronger or
+        # equal constant.
+        case affine-same-vector(sum-pair, goal.expr)
+          case is-maximum(goal.expr.constant, sum-pair.constant)
+            back true
+
+      save j, add(j, 1)
+
+    save i, add(i, 1)
+
+  # 5. Triple positive combinations for 3-term relational chains.
+  flex a-idx, 0
+
+  walk case, is-below(a-idx, bounds.length)
+    flex b-idx, add(a-idx, 1)
+
+    walk case, is-below(b-idx, bounds.length)
+      firm ab, affine-combine(bounds.get(a-idx).expr, bounds.get(b-idx).expr, 1)
+      flex c-idx, add(b-idx, 1)
+
+      walk case, is-below(c-idx, bounds.length)
+        firm abc, affine-combine(ab, bounds.get(c-idx).expr, 1)
+
+        case abc.valid
+          case is-equal(abc.variable-names.length, 0)
+            case is-above(abc.constant, 0)
+              back true
+
+          case affine-same-vector(abc, goal.expr)
+            case is-maximum(goal.expr.constant, abc.constant)
+              back true
+
+        save c-idx, add(c-idx, 1)
+
+      save b-idx, add(b-idx, 1)
+
+    save a-idx, add(a-idx, 1)
+
+  back false
+
+task check-atomic-goal, mark private
+  take premises, like list, like vc-expression
+  take goal, like vc-expression
+  like boolean
+
+  # Check if premises contain explicit `false` or directly match
+  # `goal`.
+  flex has-false-premise, false
+
+  walk premises
+    take p
+
+    sift p
+      case vc-bool
+        case not(value)
+          save has-false-premise, true
+      miss save has-false-premise, has-false-premise
+
+    case has-false-premise
+      back true
+    case vc-expr-equal(p, goal)
+      back true
+
+  # Build linear bounds from all premises.
+  flex all-bounds, like list, like linear-bound
+    make list
+
+  walk premises
+    take p
+    firm extracted, predicate-to-le-zero(p)
+
+    walk extracted
+      take b
+      all-bounds.push(b)
+
+  # Check if premises are linearly contradictory on their own.
+  firm dummy-goal, make linear-bound, bind expr, make-constant-affine(1)
+
+  case linear-bounds-imply-goal(all-bounds, dummy-goal)
+    back true
+
+  # Discharge goal by kind.
+  sift goal
+    case vc-bool
+      back value
+
+    case vc-eq
+      case vc-expr-equal(left, right)
+        back true
+
+      firm diff, affine-combine(expr-to-affine(left), expr-to-affine(right), -1)
+
+      case affine-is-zero(diff)
+        back true
+
+      firm eq-bounds, predicate-to-le-zero(goal)
+
+      case is-equal(eq-bounds.length, 2)
+        firm first-ok, linear-bounds-imply-goal(all-bounds, eq-bounds.get(0))
+        firm second-ok, linear-bounds-imply-goal(all-bounds, eq-bounds.get(1))
+
+        back and(first-ok, second-ok)
+
+      back false
+
+    case vc-neq
+      # `a != b` holds if `a < b` or `b < a` follows from
+      # bounds.
+      firm lt-expr
+        make vc-expression.vc-lt
+          bind left, left
+          bind right, right
+      firm gt-expr
+        make vc-expression.vc-gt
+          bind left, left
+          bind right, right
+      firm lt-bounds, predicate-to-le-zero(lt-expr)
+      firm gt-bounds, predicate-to-le-zero(gt-expr)
+
+      case is-equal(lt-bounds.length, 1)
+        case linear-bounds-imply-goal(all-bounds, lt-bounds.get(0))
+          back true
+
+      case is-equal(gt-bounds.length, 1)
+        case linear-bounds-imply-goal(all-bounds, gt-bounds.get(0))
+          back true
+
+      back false
+
+    case vc-le
+      firm g-bounds, predicate-to-le-zero(goal)
+
+      case is-equal(g-bounds.length, 1)
+        back linear-bounds-imply-goal(all-bounds, g-bounds.get(0))
+
+      back false
+
+    case vc-lt
+      firm g-bounds, predicate-to-le-zero(goal)
+
+      case is-equal(g-bounds.length, 1)
+        back linear-bounds-imply-goal(all-bounds, g-bounds.get(0))
+
+      back false
+
+    case vc-ge
+      firm g-bounds, predicate-to-le-zero(goal)
+
+      case is-equal(g-bounds.length, 1)
+        back linear-bounds-imply-goal(all-bounds, g-bounds.get(0))
+
+      back false
+
+    case vc-gt
+      firm g-bounds, predicate-to-le-zero(goal)
+
+      case is-equal(g-bounds.length, 1)
+        back linear-bounds-imply-goal(all-bounds, g-bounds.get(0))
+
+      back false
+
+    case vc-not
+      back false
+    miss back false
+
+task prove-vc-under-premises, mark roam
+  take premises, like list, like vc-expression
+  take goal, like vc-expression
+  like boolean
+
+  sift goal
+    case vc-and
+      firm left-ok, prove-vc-under-premises(premises, left)
+      firm right-ok, prove-vc-under-premises(premises, right)
+
+      back and(left-ok, right-ok)
+
+    case vc-implies
+      flex extended, like list, like vc-expression
+        make list
+
+      walk premises
+        take item
+        extended.push(item)
+
+      save extended, collect-premises(premise, extended)
+      back prove-vc-under-premises(extended, conclusion)
+
+    case vc-or
+      firm left-ok, prove-vc-under-premises(premises, left)
+
+      case left-ok
+        back true
+
+      back prove-vc-under-premises(premises, right)
+
+    case vc-not
+      take inner, name inner-expression
+
+      walk premises
+        take premise-item
+
+        case vc-expr-equal(premise-item, goal)
+          back true
+
+      sift inner-expression
+        case vc-not
+          take inner, name double-inner
+
+          back prove-vc-under-premises(premises, double-inner)
+        miss
+          firm negated, negate-predicate(inner-expression)
+
+          sift negated
+            case vc-not
+              back check-atomic-goal(premises, goal)
+            miss
+              back prove-vc-under-premises(premises, negated)
+    miss back check-atomic-goal(premises, goal)
+
+# ---- 4. Dual-exit Weakest Precondition (WP) engine ----
+
+form vc-obligation-result
+  link label, like text
+  link kind, like text
+  link verdict, like verification-verdict
+  link detail, like text
+
+form vcg-report
+  link task-name, like text
+  link verdict, like verification-verdict
+  link obligations, like list, like vc-obligation-result
+  link frame-violations, like list, like text
+  link read-violations, like list, like text
+  link framing-equalities, like list, like text
+  link termination-verified, like boolean
+  link summary, like text
+
+form wp-state, mark shared
+  link registry, like vc-contract-registry
+  link contract, like task-contract-spec
+  link permitted-flex
+    like hash
+      like text
+      like boolean
+  link permitted-reads
+    like hash
+      like text
+      like boolean
+  link enforce-reads, like boolean
+  link local-names
+    like hash
+      like text
+      like boolean
+  link frame-violations, like list, like text
+  link read-violations, like list, like text
+  link side-obligations, like list, like vc-obligation-result
+  link termination-ok, like boolean
+
+task record-side-obligation, mark private
+  take state, like wp-state
+  take label, like text
+  take kind, like text
+  take passed, like boolean
+  take detail, like text
+
+  flex status, make verification-verdict.refuted
+
+  case passed
+    save status, make verification-verdict.verified
+
+  state.side-obligations.push
+    make vc-obligation-result
+      bind label, label
+      bind kind, kind
+      bind verdict, status
+      bind detail, detail
+
+task collect-expr-reads, mark roam
+  take state, like wp-state
+  take expr, like vc-expression
+
+  case not(state.enforce-reads)
+    back
+
+  sift expr
+    case vc-var
+      firm is-local, state.local-names.has(name)
+      firm is-allowed, state.permitted-reads.has(name)
+      firm read-ok, or(is-local, is-allowed)
+
+      case not(read-ok)
+        state.read-violations.push 'Unauthorized read of path "{name}" outside read frame'
+
+    case vc-add
+      collect-expr-reads(state, left)
+      collect-expr-reads(state, right)
+    case vc-sub
+      collect-expr-reads(state, left)
+      collect-expr-reads(state, right)
+    case vc-mul
+      collect-expr-reads(state, left)
+      collect-expr-reads(state, right)
+    case vc-eq
+      collect-expr-reads(state, left)
+      collect-expr-reads(state, right)
+    case vc-neq
+      collect-expr-reads(state, left)
+      collect-expr-reads(state, right)
+    case vc-lt
+      collect-expr-reads(state, left)
+      collect-expr-reads(state, right)
+    case vc-le
+      collect-expr-reads(state, left)
+      collect-expr-reads(state, right)
+    case vc-gt
+      collect-expr-reads(state, left)
+      collect-expr-reads(state, right)
+    case vc-ge
+      collect-expr-reads(state, left)
+      collect-expr-reads(state, right)
+    case vc-not
+      collect-expr-reads(state, inner)
+    case vc-and
+      collect-expr-reads(state, left)
+      collect-expr-reads(state, right)
+    case vc-or
+      collect-expr-reads(state, left)
+      collect-expr-reads(state, right)
+    case vc-implies
+      collect-expr-reads(state, premise)
+      collect-expr-reads(state, conclusion)
+    miss back
+
+task check-termination-witness, mark private
+  take state, like wp-state
+  take label, like text
+  take witness, like vc-termination-check
+
+  firm wf-result, check-well-founded-recursion(witness.specification)
+
+  fork
+    case wf-result.verified
+      record-side-obligation
+        bind state, state
+        bind label, label
+        bind kind, 'termination-fall'
+        bind passed, true
+        bind detail, wf-result.reason
+    miss
+      save state.termination-ok, false
+
+      record-side-obligation
+        bind state, state
+        bind label, label
+        bind kind, 'termination-fall'
+        bind passed, false
+        bind detail, wf-result.reason
+
+task wp-statement, mark roam
+  take state, like wp-state
+  take stmt, like vc-statement
+  take normal-post, like vc-expression
+  take halt-post, like vc-expression
+  take return-post, like vc-expression
+  like vc-expression
+
+  sift stmt
+    case vc-assign
+      collect-expr-reads(state, value)
+
+      # Verify mutation is covered by task's `flex` frame
+      # (unless it is a local).
+      firm is-local, state.local-names.has(target-path)
+      firm in-frame, state.permitted-flex.has(target-path)
+      firm allowed, or(is-local, in-frame)
+
+      case not(allowed)
+        state.frame-violations.push 'Unauthorized mutation of "{target-path}" outside flex frame'
+
+      back
+        vc-subst-var
+          bind expr, normal-post
+          bind target-name, target-path
+          bind replacement, value
+
+    case vc-let
+      collect-expr-reads(state, value)
+      state.local-names.set(name, true)
+
+      back
+        vc-subst-var
+          bind expr, normal-post
+          bind target-name, name
+          bind replacement, value
+
+    case vc-assert
+      back
+        make vc-expression.vc-and
+          bind left, condition
+          bind right, normal-post
+    case vc-label
+      back vc-bind-at-label(normal-post, name)
+    case vc-return
+      collect-expr-reads(state, value)
+      back vc-subst-result(return-post, value)
+    case vc-halt
+      back halt-post
+
+    case vc-if
+      collect-expr-reads(state, condition)
+
+      firm then-wp, wp-block(state, then-body, normal-post, halt-post, return-post)
+      firm else-wp, wp-block(state, else-body, normal-post, halt-post, return-post)
+      firm then-branch
+        make vc-expression.vc-implies
+          bind premise, condition
+          bind conclusion, then-wp
+      firm else-branch
+        make vc-expression.vc-implies
+          bind premise, negate-predicate(condition)
+          bind conclusion, else-wp
+
+      back
+        make vc-expression.vc-and
+          bind left, then-branch
+          bind right, else-branch
+
+    case vc-while
+      collect-expr-reads(state, condition)
+
+      firm invariant-conj, vc-and-list(invariants)
+
+      # Check loop termination witness when provided or required
+      # by `mark total`.
+      sift termination
+        case some
+          take wf-witness
+          check-termination-witness
+            bind state, state
+            bind label, 'loop-fall'
+            bind witness, wf-witness
+
+        case none
+          sift state.contract.qualifier
+            case effect-total
+              save state.termination-ok, false
+
+              record-side-obligation
+                bind state, state
+                bind label, 'loop-fall'
+                bind kind, 'termination-fall'
+                bind passed, false
+                bind detail
+                  'mark total task requires a verified well-founded fall measure on every loop'
+
+            miss save state.termination-ok, state.termination-ok
+
+      # Preservation obligation:
+      # `I and cond -> wp(body, I, halt-post, return-post)`.
+      firm body-wp, wp-block(state, body, invariant-conj, halt-post, return-post)
+      firm preserve-vc
+        make vc-expression.vc-implies
+          bind premise
+            make vc-expression.vc-and
+              bind left, invariant-conj
+              bind right, condition
+          bind conclusion, body-wp
+      firm preserve-ok
+        prove-vc-under-premises
+          make list
+          preserve-vc
+
+      record-side-obligation
+        bind state, state
+        bind label, 'loop-invariant-preservation'
+        bind kind, 'loop-invariant'
+        bind passed, preserve-ok
+        bind detail, 'Loop invariant preserved across iteration'
+
+      # Exit obligation: `I and not cond -> normal-post`.
+      firm exit-vc
+        make vc-expression.vc-implies
+          bind premise
+            make vc-expression.vc-and
+              bind left, invariant-conj
+              bind right, negate-predicate(condition)
+          bind conclusion, normal-post
+      firm exit-ok
+        prove-vc-under-premises
+          make list
+          exit-vc
+
+      record-side-obligation
+        bind state, state
+        bind label, 'loop-exit-postcondition'
+        bind kind, 'loop-exit'
+        bind passed, exit-ok
+        bind detail, 'Loop invariant + negated guard implies postcondition'
+
+      # Entry obligation: caller state must establish `I`!
+      back invariant-conj
+
+    case vc-call
+      walk argument-values
+        take arg-expr
+        collect-expr-reads(state, arg-expr)
+
+      case not(state.registry.tasks.has(callee-name))
+        record-side-obligation
+          bind state, state
+          bind label, 'call-{callee-name}'
+          bind kind, 'modular-call'
+          bind passed, false
+          bind detail, 'Unknown callee contract "{callee-name}"'
+
+        back make vc-expression.vc-bool, bind value, false
+
+      firm callee, state.registry.tasks.get(callee-name)
+
+      # Verify callee's flex frame is contained in caller's flex
+      # frame.
+      walk callee.flex-frame
+        take callee-path
+
+        case not(state.permitted-flex.has(callee-path))
+          state.frame-violations.push 'Call to "{callee-name}" mutates "{callee-path}" outside caller flex frame'
+
+      # Substitute formal arguments into callee preconditions
+      # (`lead`) and postconditions (`land`).
+      flex callee-pre, vc-and-list(callee.preconditions)
+      flex callee-post, vc-and-list(callee.postconditions)
+      flex arg-idx, 0
+
+      walk case, is-below(arg-idx, argument-names.length)
+        case is-below(arg-idx, argument-values.length)
+          firm formal-name, argument-names.get(arg-idx)
+          firm actual-val, argument-values.get(arg-idx)
+          save callee-pre, vc-subst-var(callee-pre, formal-name, actual-val)
+          save callee-post, vc-subst-var(callee-post, formal-name, actual-val)
+
+        save arg-idx, add(arg-idx, 1)
+
+      # Bind callee result variable in `callee-post` and
+      # continue with
+      # `callee-pre and (callee-post -> normal-post)`.
+      firm named-callee-post
+        vc-subst-result callee-post, make vc-expression.vc-var, bind name, result-name
+
+      state.local-names.set(result-name, true)
+
+      firm continuation
+        make vc-expression.vc-implies
+          bind premise, named-callee-post
+          bind conclusion, normal-post
+
+      back
+        make vc-expression.vc-and
+          bind left, callee-pre
+          bind right, continuation
+
+    case vc-make-form
+      walk field-values
+        take val-expr
+        collect-expr-reads(state, val-expr)
+
+      state.local-names.set(result-name, true)
+
+      case state.registry.forms.has(form-name)
+        firm inv-spec, state.registry.forms.get(form-name)
+        flex substituted-inv, inv-spec.invariant
+        flex field-idx, 0
+
+        walk case, is-below(field-idx, field-names.length)
+          case is-below(field-idx, field-values.length)
+            save substituted-inv
+              vc-subst-var
+                bind expr, substituted-inv
+                bind target-name, field-names.get(field-idx)
+                bind replacement, field-values.get(field-idx)
+
+          save field-idx, add(field-idx, 1)
+
+        back
+          make vc-expression.vc-and
+            bind left, substituted-inv
+            bind right, normal-post
+
+      back normal-post
+
+task wp-block, mark roam
+  take state, like wp-state
+  take statements, like list, like vc-statement
+  take normal-post, like vc-expression
+  take halt-post, like vc-expression
+  take return-post, like vc-expression
+  like vc-expression
+
+  flex current-post, normal-post
+  flex idx, subtract(statements.length, 1)
+
+  walk case, is-minimum(idx, 0)
+    firm stmt, statements.get(idx)
+    save current-post, wp-statement(state, stmt, current-post, halt-post, return-post)
+    save idx, subtract(idx, 1)
+
+  back current-post
+
+# ---- 5. Top-level contract verifier ----
+
+task verify-task-contract
+  take registry, like vc-contract-registry
+  take contract, like task-contract-spec
+  like vcg-report
+
+  flex permitted-flex, make hash
+
+  walk contract.flex-frame
+    take flex-path
+    permitted-flex.set(flex-path, true)
+
+  flex permitted-reads, make hash
+
+  walk contract.read-frame
+    take read-path
+    permitted-reads.set(read-path, true)
+
+  flex local-names, make hash
+
+  walk contract.parameters
+    take param-name
+    local-names.set(param-name, true)
+
+  firm state
+    make wp-state
+      bind registry, registry
+      bind contract, contract
+      bind permitted-flex, permitted-flex
+      bind permitted-reads, permitted-reads
+      bind enforce-reads, is-above(contract.read-frame.length, 0)
+      bind local-names, local-names
+      bind frame-violations, make list
+      bind read-violations, make list
+      bind side-obligations, make list
+      bind termination-ok, true
+
+  # Pure qualifier forbids declaring any `flex` mutation paths.
+  sift contract.qualifier
+    case effect-pure
+      case is-above(contract.flex-frame.length, 0)
+        state.frame-violations.push 'mark pure task "{contract.name}" cannot declare flex frame mutations'
+    miss save state.termination-ok, state.termination-ok
+
+  # Task-level termination check (`fall`) wired to P0
+  # well-founded verifier.
+  sift contract.termination
+    case some
+      take task-wf
+      check-termination-witness
+        bind state, state
+        bind label, 'task-fall'
+        bind witness, task-wf
+
+    case none
+      save state.termination-ok, state.termination-ok
+
+  # Auto-generate framing equalities `p = past(p)` for every
+  # known path NOT in `flex-frame`.
+  flex framing-eq-exprs, like list, like vc-expression
+    make list
+  flex framing-eq-texts, like list, like text
+    make list
+
+  walk contract.known-paths
+    take path-name
+
+    case not(permitted-flex.has(path-name))
+      framing-eq-texts.push('{path-name} = past({path-name})')
+      framing-eq-exprs.push
+        make vc-expression.vc-eq
+          bind left, make vc-expression.vc-var, bind name, path-name
+          bind right, make vc-expression.vc-past, bind path, path-name
+
+  # Build full normal postcondition (`land` + auto-framing) and
+  # exceptional postcondition (`hold halt`).
+  flex all-normal-posts, like list, like vc-expression
+    make list
+
+  walk contract.postconditions
+    take post-item
+    all-normal-posts.push(post-item)
+
+  walk framing-eq-exprs
+    take frame-eq
+    all-normal-posts.push(frame-eq)
+
+  firm normal-post, vc-and-list(all-normal-posts)
+  firm halt-post, vc-and-list(contract.exceptional-postconditions)
+  firm entry-pre, vc-and-list(contract.preconditions)
+
+  # Compute dual-exit WP backwards across the imperative task
+  # body.
+  firm body-wp, wp-block(state, contract.body, normal-post, halt-post, normal-post)
+  firm entry-wp, vc-bind-entry-past(body-wp)
+  firm full-vc
+    make vc-expression.vc-implies
+      bind premise, vc-bind-entry-past(entry-pre)
+      bind conclusion, entry-wp
+  firm main-passed
+    prove-vc-under-premises
+      make list
+      full-vc
+
+  flex obligations, like list, like vc-obligation-result
+    make list
+  flex main-verdict, make verification-verdict.refuted
+
+  case main-passed
+    save main-verdict, make verification-verdict.verified
+
+  obligations.push
+    make vc-obligation-result
+      bind label, 'contract-wp'
+      bind kind, 'weakest-precondition'
+      bind verdict, main-verdict
+      bind detail, 'Dual-exit WP for land, hold halt, assertions, and auto-framing'
+
+  walk state.side-obligations
+    take side-item
+    obligations.push(side-item)
+
+  # Aggregate final verdict fail-closed across WP, side
+  # obligations, frame checks, and termination.
+  flex all-passed, main-passed
+
+  walk state.side-obligations
+    take side-item
+
+    sift side-item.verdict
+      case verified
+        save all-passed, all-passed
+      miss save all-passed, false
+
+  case is-above(state.frame-violations.length, 0)
+    save all-passed, false
+
+  case is-above(state.read-violations.length, 0)
+    save all-passed, false
+
+  case not(state.termination-ok)
+    save all-passed, false
+
+  flex final-verdict, make verification-verdict.refuted
+  flex summary-text, 'Verification failed for task "{contract.name}"'
+
+  case all-passed
+    save final-verdict, make verification-verdict.verified
+    save summary-text
+      'All VCs, frames, snapshots, and termination checks verified for "{contract.name}"'
+
+  back
+    make vcg-report
+      bind task-name, contract.name
+      bind verdict, final-verdict
+      bind obligations, obligations
+      bind frame-violations, state.frame-violations
+      bind read-violations, state.read-violations
+      bind framing-equalities, framing-eq-texts
+      bind termination-verified, state.termination-ok
+      bind summary, summary-text

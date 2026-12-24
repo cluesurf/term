@@ -1,0 +1,3288 @@
+# Pure `@fate/base/lace/bytes` bit-exact x86-64 (SSE2 +
+# AVX2/FMA) machine-code encoder with full REX, ModRM, SIB,
+# RIP-relative, 2-byte/3-byte VEX prefixing, and two-pass branch
+# relaxation.
+mark stable
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+  find unsigned-shift-right
+
+load @fate/base/bytes
+  find bytes
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/lace/bytes
+  find byte-sink
+  find byte-sink-offset
+  find finish-bytes
+  find make-byte-sink
+  find write-u8
+  find write-u16-le
+  find write-u32-le
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load ./form
+  find x64-alu-op
+  find x64-cond
+  find x64-cond-code
+  find x64-encode-error
+  find x64-encoded
+  find x64-inst
+  find x64-mem
+  find x64-ps-op
+  find x64-reg
+  find x64-reg-code
+  find x64-reg-is-gpr
+  find x64-reg-is-xmm
+  find x64-reg-is-ymm
+  find x64-reloc
+  find x64-reloc-kind
+  find x64-sd-op
+  find x64-shift-op
+  find x64-ss-op
+  find x64-vex-ps-op
+  find x64-width
+
+# Precomputed ModRM/SIB/displacement layout for one memory
+# operand.
+form mem-plan, mark hide
+  link rex-x, like number
+  link rex-b, like number
+  link mode, like number
+  link rm-field, like number
+  link has-sib, like boolean
+  link sib-byte, like number
+  link disp-size, like number
+  link displacement, like number
+  link symbol
+    like maybe
+      like text
+
+# Write a signed/unsigned 16-bit integer in little-endian order.
+# Masks to unsigned 16-bit before shifting so negative values
+# never lose low-byte precision on 53-bit float hosts during
+# unsigned 64-bit right shifts.
+task write-i16-le, mark private
+  take sink, like byte-sink
+  take value, like number
+  like byte-sink
+
+  back write-u16-le(sink, bitwise-and(value, 65535))
+
+# Write a signed/unsigned 32-bit integer in little-endian order.
+# Masks to unsigned 32-bit before shifting so negative values
+# (`-16`, backward `rel32`, negative `disp32`) encode bit-exact
+# on all backends.
+task write-i32-le, mark private
+  take sink, like byte-sink
+  take value, like number
+  like byte-sink
+
+  back write-u32-le(sink, bitwise-and(value, 4294967295))
+
+# Return true when `value` fits in a signed 8-bit integer
+# (`-128..127`).
+task fits-i8, mark private
+  take value, like number
+  like boolean
+
+  back
+    and
+      is-minimum(value, subtract(0, 128))
+      is-maximum(value, 127)
+
+# Return true when `code` (`4..7`: `spl`, `bpl`, `sil`, `dil`)
+# requires an explicit REX prefix (`0x40`) for 8-bit register
+# addressing.
+task needs-byte-rex, mark private
+  take code, like number
+  like boolean
+
+  back and(is-minimum(code, 4), is-maximum(code, 7))
+
+# Validate that `register` is a GPR and return its 4-bit
+# encoding (0..15).
+task require-gpr, mark private
+  take register, like x64-reg
+  like number
+
+  case not(x64-reg-is-gpr(register))
+    halt x64-encode-error
+      bind detail, 'expected a general-purpose register (rax..r15)'
+
+  back x64-reg-code(register)
+
+# Validate that `register` is an XMM register and return its
+# 4-bit encoding.
+task require-xmm, mark private
+  take register, like x64-reg
+  like number
+
+  case not(x64-reg-is-xmm(register))
+    halt x64-encode-error, bind detail, 'expected an XMM register (xmm0..xmm15)'
+
+  back x64-reg-code(register)
+
+# Validate that `register` is an XMM or YMM register and return
+# its 4-bit encoding.
+task require-vec, mark private
+  take register, like x64-reg
+  like number
+
+  case
+    not
+      or(x64-reg-is-xmm(register), x64-reg-is-ymm(register))
+
+    halt x64-encode-error
+      bind detail, 'expected a vector register (xmm0..xmm15 or ymm0..ymm15)'
+
+  back x64-reg-code(register)
+
+# Encode a SIB scale factor (`1`, `2`, `4`, `8`) to its 2-bit
+# field (`0..3`).
+task encode-scale, mark private
+  take scale, like number
+  like number
+
+  sift scale
+    case 1
+      back 0
+    case 2
+      back 1
+    case 4
+      back 2
+    case 8
+      back 3
+    miss halt x64-encode-error, bind detail, 'SIB scale must be 1, 2, 4, or 8'
+
+# Pack a ModRM byte from `(mode, reg, rm)`.
+task pack-modrm, mark private
+  take mode, like number
+  take reg-low, like number
+  take rm-low, like number
+  like number
+
+  firm mode-bits, shift-left(bitwise-and(mode, 3), 6)
+  firm reg-bits, shift-left(bitwise-and(reg-low, 7), 3)
+  firm rm-bits, bitwise-and(rm-low, 7)
+
+  back bitwise-or(mode-bits, bitwise-or(reg-bits, rm-bits))
+
+# Pack a SIB byte from `(scale-bits, index-low, base-low)`.
+task pack-sib, mark private
+  take scale-bits, like number
+  take index-low, like number
+  take base-low, like number
+  like number
+
+  firm ss-bits, shift-left(bitwise-and(scale-bits, 3), 6)
+  firm idx-bits, shift-left(bitwise-and(index-low, 7), 3)
+  firm base-bits, bitwise-and(base-low, 7)
+
+  back bitwise-or(ss-bits, bitwise-or(idx-bits, base-bits))
+
+# Emit a REX prefix (`0x40 | W | R | X | B`) when `force` is
+# true or any of `W`, `R`, `X`, `B` is set.
+task emit-rex, mark private
+  take sink, like byte-sink
+  take wide, like number
+  take rex-r, like number
+  take rex-x, like number
+  take rex-b, like number
+  take force, like boolean
+  like byte-sink
+
+  firm bits-wr, bitwise-or(shift-left(wide, 3), shift-left(rex-r, 2))
+  firm bits-xb, bitwise-or(shift-left(rex-x, 1), rex-b)
+  firm rex-byte, bitwise-or(64, bitwise-or(bits-wr, bits-xb))
+
+  case or(force, is-above(rex-byte, 64))
+    write-u8(sink, rex-byte)
+
+  back sink
+
+# Emit a 2-byte (`0xC5`) or 3-byte (`0xC4`) VEX prefix. Uses the
+# shorter 2-byte form whenever `rex-x == 0`, `rex-b == 0`,
+# `wide == 0`, and `map-select == 1` (`0F`), matching
+# `gas`/`llvm-mc`.
+task emit-vex
+  take sink, like byte-sink
+  take map-select, like number
+  take prefix-pp, like number
+  take wide, like number
+  take vector-length, like number
+  take rex-r, like number
+  take rex-x, like number
+  take rex-b, like number
+  take vvvv-code, like number
+  like byte-sink
+
+  firm inv-r, subtract(1, bitwise-and(rex-r, 1))
+  firm inv-x, subtract(1, bitwise-and(rex-x, 1))
+  firm inv-b, subtract(1, bitwise-and(rex-b, 1))
+  firm inv-vvvv, subtract(15, bitwise-and(vvvv-code, 15))
+  firm can-use-vex2
+    and
+      is-equal(rex-x, 0)
+      is-equal(rex-b, 0)
+      is-equal(wide, 0)
+      is-equal(map-select, 1)
+
+  fork
+    case can-use-vex2
+      firm byte-one
+        bitwise-or shift-left(inv-r, 7)
+          bitwise-or shift-left(inv-vvvv, 3)
+            bitwise-or(shift-left(vector-length, 2), bitwise-and(prefix-pp, 3))
+
+      write-u8(sink, 197)
+      write-u8(sink, byte-one)
+    miss
+      firm byte-one
+        bitwise-or shift-left(inv-r, 7)
+          bitwise-or shift-left(inv-x, 6)
+            bitwise-or(shift-left(inv-b, 5), bitwise-and(map-select, 31))
+      firm byte-two
+        bitwise-or shift-left(wide, 7)
+          bitwise-or shift-left(inv-vvvv, 3)
+            bitwise-or(shift-left(vector-length, 2), bitwise-and(prefix-pp, 3))
+
+      write-u8(sink, 196)
+      write-u8(sink, byte-one)
+      write-u8(sink, byte-two)
+
+  back sink
+
+# Explicitly emit a 3-byte VEX prefix (`0xC4`).
+task emit-vex3
+  take sink, like byte-sink
+  take map-select, like number
+  take prefix-pp, like number
+  take wide, like number
+  take vector-length, like number
+  take rex-r, like number
+  take rex-x, like number
+  take rex-b, like number
+  take vvvv-code, like number
+  like byte-sink
+
+  firm inv-r, subtract(1, bitwise-and(rex-r, 1))
+  firm inv-x, subtract(1, bitwise-and(rex-x, 1))
+  firm inv-b, subtract(1, bitwise-and(rex-b, 1))
+  firm inv-vvvv, subtract(15, bitwise-and(vvvv-code, 15))
+  firm byte-one
+    bitwise-or shift-left(inv-r, 7)
+      bitwise-or shift-left(inv-x, 6)
+        bitwise-or(shift-left(inv-b, 5), bitwise-and(map-select, 31))
+  firm byte-two
+    bitwise-or shift-left(wide, 7)
+      bitwise-or shift-left(inv-vvvv, 3)
+        bitwise-or(shift-left(vector-length, 2), bitwise-and(prefix-pp, 3))
+
+  write-u8(sink, 196)
+  write-u8(sink, byte-one)
+  write-u8(sink, byte-two)
+
+  back sink
+
+# Compute the exact ModRM, SIB, REX.X/B, and displacement layout
+# for `memory`. Handles every x86-64 architectural edge case:
+#
+# - `rsp`/`r12` base (`low3 == 4`) forces SIB `0x24` when unindexed.
+# - `rbp`/`r13` base (`low3 == 5`) with `disp == 0` forces `mod=01` + `disp8=0`.
+# - `rsp` is rejected as a SIB index register (`r12` is permitted via `REX.X=1`).
+# - `[rip + disp32]` uses `mod=00, rm=5` with no SIB byte.
+# - `[disp32]` absolute uses `mod=00, rm=4, sib=0x25`.
+task plan-memory, mark private
+  take memory, like x64-mem
+  like mem-plan
+
+  firm no-symbol
+    like maybe
+      like text
+    make none
+
+  sift memory
+    case indexed
+      take base
+      take index
+      take scale
+      take displacement
+      firm base-code, require-gpr(base)
+      firm base-low, bitwise-and(base-code, 7)
+      firm rex-b, unsigned-shift-right(base-code, 3)
+      flex mode, 2
+      flex disp-size, 4
+
+      fork
+        case
+          and
+            is-equal(displacement, 0)
+            is-unequal(base-low, 5)
+
+          save mode, 0
+          save disp-size, 0
+        case fits-i8(displacement)
+          save mode, 1
+          save disp-size, 1
+        miss
+          save mode, 2
+          save disp-size, 4
+
+      sift index
+        case none
+          firm needs-sib, is-equal(base-low, 4)
+          firm sib-val
+            fork
+              case needs-sib
+                36
+              miss
+                0
+
+          back
+            make mem-plan
+              bind rex-x, 0
+              bind rex-b, rex-b
+              bind mode, mode
+              bind rm-field, base-low
+              bind has-sib, needs-sib
+              bind sib-byte, sib-val
+              bind disp-size, disp-size
+              bind displacement, displacement
+              bind symbol, no-symbol
+
+        case some
+          take value, name index-reg
+          firm index-code, require-gpr(index-reg)
+
+          case is-equal(index-code, 4)
+            halt x64-encode-error
+              bind detail, 'rsp cannot be encoded as a SIB index register'
+
+          firm scale-bits, encode-scale(scale)
+          firm rex-x, unsigned-shift-right(index-code, 3)
+          firm index-low, bitwise-and(index-code, 7)
+          firm sib-val
+            pack-sib
+              bind scale-bits, scale-bits
+              bind index-low, index-low
+              bind base-low, base-low
+
+          back
+            make mem-plan
+              bind rex-x, rex-x
+              bind rex-b, rex-b
+              bind mode, mode
+              bind rm-field, 4
+              bind has-sib, true
+              bind sib-byte, sib-val
+              bind disp-size, disp-size
+              bind displacement, displacement
+              bind symbol, no-symbol
+
+    case scaled-only
+      take index
+      take scale
+      take displacement
+      firm index-code, require-gpr(index)
+
+      case is-equal(index-code, 4)
+        halt x64-encode-error
+          bind detail, 'rsp cannot be encoded as a SIB index register'
+
+      firm scale-bits, encode-scale(scale)
+      firm rex-x, unsigned-shift-right(index-code, 3)
+      firm index-low, bitwise-and(index-code, 7)
+      firm sib-val
+        pack-sib
+          bind scale-bits, scale-bits
+          bind index-low, index-low
+          bind base-low, 5
+
+      back
+        make mem-plan
+          bind rex-x, rex-x
+          bind rex-b, 0
+          bind mode, 0
+          bind rm-field, 4
+          bind has-sib, true
+          bind sib-byte, sib-val
+          bind disp-size, 4
+          bind displacement, displacement
+          bind symbol, no-symbol
+
+    case absolute
+      take displacement
+      back
+        make mem-plan
+          bind rex-x, 0
+          bind rex-b, 0
+          bind mode, 0
+          bind rm-field, 4
+          bind has-sib, true
+          bind sib-byte, 37
+          bind disp-size, 4
+          bind displacement, displacement
+          bind symbol, no-symbol
+
+    case rip-relative
+      take displacement
+      take symbol
+      back
+        make mem-plan
+          bind rex-x, 0
+          bind rex-b, 0
+          bind mode, 0
+          bind rm-field, 5
+          bind has-sib, false
+          bind sib-byte, 0
+          bind disp-size, 4
+          bind displacement, displacement
+          bind symbol, symbol
+
+# Emit the ModRM, optional SIB, and displacement bytes for
+# `plan`, recording a `rip32` relocation when `plan.symbol` is
+# present.
+task emit-memory-tail, mark private
+  take sink, like byte-sink
+  take relocations, like list, like x64-reloc
+  take reg-low, like number
+  take plan, like mem-plan
+  take trailing-bytes, like number
+  like byte-sink
+
+  firm modrm-byte
+    pack-modrm
+      bind mode, plan.mode
+      bind reg-low, reg-low
+      bind rm-low, plan.rm-field
+
+  write-u8(sink, modrm-byte)
+
+  case plan.has-sib
+    write-u8(sink, plan.sib-byte)
+
+  sift plan.disp-size
+    case 0
+      back sink
+    case 1
+      write-u8(sink, bitwise-and(plan.displacement, 255))
+      back sink
+
+    miss
+      sift plan.symbol
+        case some
+          take value, name target-symbol
+          firm reloc-offset, byte-sink-offset(sink)
+          firm reloc-addend, subtract(plan.displacement, add(4, trailing-bytes))
+
+          relocations.push
+            make x64-reloc
+              bind offset, reloc-offset
+              bind symbol, target-symbol
+              bind kind, make rip32
+              bind addend, reloc-addend
+          write-i32-le(sink, 0)
+
+        case none
+          write-i32-le(sink, plan.displacement)
+
+      back sink
+
+# Return the 3-bit ModRM extension code (`/0../7`) for an ALU
+# operation.
+task alu-extension, mark private
+  take operation, like x64-alu-op
+  like number
+
+  sift operation
+    case op-add
+      back 0
+    case op-or
+      back 1
+    case op-and
+      back 4
+    case op-sub
+      back 5
+    case op-xor
+      back 6
+    case op-cmp
+      back 7
+
+# Return the 3-bit ModRM extension code for a shift operation.
+task shift-extension, mark private
+  take operation, like x64-shift-op
+  like number
+
+  sift operation
+    case op-shl
+      back 4
+    case op-shr
+      back 5
+    case op-sar
+      back 7
+
+# Return the 2-byte opcode tail for scalar single-precision
+# (`F3 0F <op>`).
+task ss-opcode, mark private
+  take operation, like x64-ss-op
+  like number
+
+  sift operation
+    case op-addss
+      back 88
+    case op-subss
+      back 92
+    case op-mulss
+      back 89
+    case op-divss
+      back 94
+    case op-sqrtss
+      back 81
+
+# Return the 2-byte opcode tail for scalar double-precision
+# (`F2 0F <op>`).
+task sd-opcode, mark private
+  take operation, like x64-sd-op
+  like number
+
+  sift operation
+    case op-addsd
+      back 88
+    case op-subsd
+      back 92
+    case op-mulsd
+      back 89
+    case op-divsd
+      back 94
+    case op-sqrtsd
+      back 81
+
+# Return the 2-byte opcode tail for packed single-precision
+# (`0F <op>`).
+task ps-opcode, mark private
+  take operation, like x64-ps-op
+  like number
+
+  sift operation
+    case op-addps
+      back 88
+    case op-subps
+      back 92
+    case op-mulps
+      back 89
+    case op-divps
+      back 94
+    case op-sqrtps
+      back 81
+    case op-maxps
+      back 95
+    case op-minps
+      back 93
+    case op-xorps
+      back 87
+    case op-andps
+      back 84
+    case op-orps
+      back 86
+
+# Return the opcode byte for a VEX AVX2/FMA packed
+# single-precision op.
+task vex-ps-opcode, mark private
+  take operation, like x64-vex-ps-op
+  like number
+
+  sift operation
+    case op-vaddps
+      back 88
+    case op-vsubps
+      back 92
+    case op-vmulps
+      back 89
+    case op-vdivps
+      back 94
+    case op-vfmadd213ps
+      back 168
+
+# Return true when `operation` is FMA (`vfmadd213ps`).
+task vex-is-fma, mark private
+  take operation, like x64-vex-ps-op
+  like boolean
+
+  sift operation
+    case op-vfmadd213ps
+      back true
+    miss back false
+
+# Return the two-byte opcode tail for `movzx` (`0xB6` for w8,
+# `0xB7` for w16).
+task movzx-opcode, mark private
+  take source-width, like x64-width
+  like number
+
+  sift source-width
+    case w8
+      back 182
+    case w16
+      back 183
+    miss halt x64-encode-error, bind detail, 'movzx source width must be w8 or w16'
+
+# Return immediate byte width for `alu-mi` non-imm8 encoding
+# (`2` for w16, `4` otherwise).
+task alu-imm-width, mark private
+  take width, like x64-width
+  like number
+
+  sift width
+    case w16
+      back 2
+    miss back 4
+
+# Emit legacy operand-size prefix (`0x66`) when `width == w16`.
+task emit-width-prefix, mark private
+  take sink, like byte-sink
+  take width, like x64-width
+  like byte-sink
+
+  sift width
+    case w16
+      write-u8(sink, 102)
+      back sink
+    miss back sink
+
+# Return `1` for `w64` and `0` otherwise.
+task width-is-wide, mark private
+  take width, like x64-width
+  like number
+
+  sift width
+    case w64
+      back 1
+    miss back 0
+
+# Return true when `width` is `w8`.
+task width-is-byte, mark private
+  take width, like x64-width
+  like boolean
+
+  sift width
+    case w8
+      back true
+    miss back false
+
+# Emit an SSE2 `reg, reg` instruction:
+# `[prefix] [REX] 0F opcode ModRM(3, dst, src)`.
+task emit-sse-rr, mark private
+  take sink, like byte-sink
+  take prefix, like number
+  take wide, like number
+  take opcode, like number
+  take reg-code, like number
+  take rm-code, like number
+  like byte-sink
+
+  case is-above(prefix, 0)
+    write-u8(sink, prefix)
+
+  emit-rex
+    bind sink, sink
+    bind wide, wide
+    bind rex-r, unsigned-shift-right(reg-code, 3)
+    bind rex-x, 0
+    bind rex-b, unsigned-shift-right(rm-code, 3)
+    bind force, false
+  write-u8(sink, 15)
+  write-u8(sink, opcode)
+
+  firm modrm-byte
+    pack-modrm
+      bind mode, 3
+      bind reg-low, reg-code
+      bind rm-low, rm-code
+
+  write-u8(sink, modrm-byte)
+  back sink
+
+# Emit an SSE2 `reg, mem` or `mem, reg` instruction:
+# `[prefix] [REX] 0F opcode ModRM/SIB/disp`.
+task emit-sse-mem, mark private
+  take sink, like byte-sink
+  take relocations, like list, like x64-reloc
+  take prefix, like number
+  take wide, like number
+  take opcode, like number
+  take reg-code, like number
+  take memory, like x64-mem
+  take trailing-bytes, like number
+  like byte-sink
+
+  firm plan, plan-memory(memory)
+
+  case is-above(prefix, 0)
+    write-u8(sink, prefix)
+
+  emit-rex
+    bind sink, sink
+    bind wide, wide
+    bind rex-r, unsigned-shift-right(reg-code, 3)
+    bind rex-x, plan.rex-x
+    bind rex-b, plan.rex-b
+    bind force, false
+  write-u8(sink, 15)
+  write-u8(sink, opcode)
+  emit-memory-tail
+    bind sink, sink
+    bind relocations, relocations
+    bind reg-low, reg-code
+    bind plan, plan
+    bind trailing-bytes, trailing-bytes
+
+  back sink
+
+# Encode a single `x64-inst` into `sink` using precomputed
+# `label-offsets` and the branch-relaxation `is-long` flag for
+# `jmp-label`/`jcc-label`.
+task emit-instruction, mark private
+  take sink, like byte-sink
+  take relocations, like list, like x64-reloc
+  take label-offsets
+    like hash
+      like text
+      like number
+  take inst, like x64-inst
+  take is-long, like boolean
+  like byte-sink
+
+  sift inst
+    case label
+      take name
+      back sink
+
+    case align
+      take boundary
+
+      case is-above(boundary, 1)
+        firm current-offset, byte-sink-offset(sink)
+        firm remainder, modulo(current-offset, boundary)
+
+        case is-above(remainder, 0)
+          firm pad-count, subtract(boundary, remainder)
+          flex pad-index, 0
+
+          walk case, is-below(pad-index, pad-count)
+            write-u8(sink, 144)
+            save pad-index, add(pad-index, 1)
+
+      back sink
+
+    case mov-rr
+      take width
+      take destination
+      take source
+      firm dst-code, require-gpr(destination)
+      firm src-code, require-gpr(source)
+      firm is-byte, width-is-byte(width)
+
+      emit-width-prefix(sink, width)
+      emit-rex
+        bind sink, sink
+        bind wide, width-is-wide(width)
+        bind rex-r, unsigned-shift-right(src-code, 3)
+        bind rex-x, 0
+        bind rex-b, unsigned-shift-right(dst-code, 3)
+        bind force
+          and
+            is-byte
+            or(needs-byte-rex(dst-code), needs-byte-rex(src-code))
+
+      fork
+        case is-byte
+          write-u8(sink, 136)
+        miss
+          write-u8(sink, 137)
+
+      firm modrm-byte
+        pack-modrm
+          bind mode, 3
+          bind reg-low, src-code
+          bind rm-low, dst-code
+
+      write-u8(sink, modrm-byte)
+      back sink
+
+    case mov-rm
+      take width
+      take destination
+      take memory
+      firm dst-code, require-gpr(destination)
+      firm plan, plan-memory(memory)
+      firm is-byte, width-is-byte(width)
+
+      emit-width-prefix(sink, width)
+      emit-rex
+        bind sink, sink
+        bind wide, width-is-wide(width)
+        bind rex-r, unsigned-shift-right(dst-code, 3)
+        bind rex-x, plan.rex-x
+        bind rex-b, plan.rex-b
+        bind force, and(is-byte, needs-byte-rex(dst-code))
+
+      fork
+        case is-byte
+          write-u8(sink, 138)
+        miss
+          write-u8(sink, 139)
+
+      emit-memory-tail
+        bind sink, sink
+        bind relocations, relocations
+        bind reg-low, dst-code
+        bind plan, plan
+        bind trailing-bytes, 0
+
+      back sink
+
+    case mov-mr
+      take width
+      take memory
+      take source
+      firm src-code, require-gpr(source)
+      firm plan, plan-memory(memory)
+      firm is-byte, width-is-byte(width)
+
+      emit-width-prefix(sink, width)
+      emit-rex
+        bind sink, sink
+        bind wide, width-is-wide(width)
+        bind rex-r, unsigned-shift-right(src-code, 3)
+        bind rex-x, plan.rex-x
+        bind rex-b, plan.rex-b
+        bind force, and(is-byte, needs-byte-rex(src-code))
+
+      fork
+        case is-byte
+          write-u8(sink, 136)
+        miss
+          write-u8(sink, 137)
+
+      emit-memory-tail
+        bind sink, sink
+        bind relocations, relocations
+        bind reg-low, src-code
+        bind plan, plan
+        bind trailing-bytes, 0
+
+      back sink
+
+    case mov-ri
+      take width
+      take destination
+      take immediate
+      firm dst-code, require-gpr(destination)
+      firm dst-low, bitwise-and(dst-code, 7)
+      firm rex-b, unsigned-shift-right(dst-code, 3)
+
+      sift width
+        case w8
+          emit-rex
+            bind sink, sink
+            bind wide, 0
+            bind rex-r, 0
+            bind rex-x, 0
+            bind rex-b, rex-b
+            bind force, needs-byte-rex(dst-code)
+          write-u8(sink, add(176, dst-low))
+          write-u8(sink, bitwise-and(immediate, 255))
+
+        case w16
+          write-u8(sink, 102)
+          emit-rex
+            bind sink, sink
+            bind wide, 0
+            bind rex-r, 0
+            bind rex-x, 0
+            bind rex-b, rex-b
+            bind force, false
+          write-u8(sink, add(184, dst-low))
+          write-i16-le(sink, immediate)
+
+        case w32
+          emit-rex
+            bind sink, sink
+            bind wide, 0
+            bind rex-r, 0
+            bind rex-x, 0
+            bind rex-b, rex-b
+            bind force, false
+          write-u8(sink, add(184, dst-low))
+          write-i32-le(sink, immediate)
+
+        case w64
+          emit-rex
+            bind sink, sink
+            bind wide, 1
+            bind rex-r, 0
+            bind rex-x, 0
+            bind rex-b, rex-b
+            bind force, false
+          write-u8(sink, 199)
+
+          firm modrm-byte
+            pack-modrm
+              bind mode, 3
+              bind reg-low, 0
+              bind rm-low, dst-low
+
+          write-u8(sink, modrm-byte)
+          write-i32-le(sink, immediate)
+
+      back sink
+
+    case movabs-ri64
+      take destination
+      take low
+      take high
+      take symbol
+      firm dst-code, require-gpr(destination)
+
+      emit-rex
+        bind sink, sink
+        bind wide, 1
+        bind rex-r, 0
+        bind rex-x, 0
+        bind rex-b, unsigned-shift-right(dst-code, 3)
+        bind force, false
+      write-u8(sink, add(184, bitwise-and(dst-code, 7)))
+
+      sift symbol
+        case some
+          take value, name target-symbol
+          firm reloc-offset, byte-sink-offset(sink)
+
+          relocations.push
+            make x64-reloc
+              bind offset, reloc-offset
+              bind symbol, target-symbol
+              bind kind, make abs64
+              bind addend, 0
+          write-u32-le(sink, 0)
+          write-u32-le(sink, 0)
+
+        case none
+          write-i32-le(sink, low)
+          write-i32-le(sink, high)
+
+      back sink
+
+    case mov-mi
+      take width
+      take memory
+      take immediate
+      firm plan, plan-memory(memory)
+
+      sift width
+        case w8
+          emit-rex
+            bind sink, sink
+            bind wide, 0
+            bind rex-r, 0
+            bind rex-x, plan.rex-x
+            bind rex-b, plan.rex-b
+            bind force, false
+          write-u8(sink, 198)
+          emit-memory-tail
+            bind sink, sink
+            bind relocations, relocations
+            bind reg-low, 0
+            bind plan, plan
+            bind trailing-bytes, 1
+          write-u8(sink, bitwise-and(immediate, 255))
+
+        case w16
+          write-u8(sink, 102)
+          emit-rex
+            bind sink, sink
+            bind wide, 0
+            bind rex-r, 0
+            bind rex-x, plan.rex-x
+            bind rex-b, plan.rex-b
+            bind force, false
+          write-u8(sink, 199)
+          emit-memory-tail
+            bind sink, sink
+            bind relocations, relocations
+            bind reg-low, 0
+            bind plan, plan
+            bind trailing-bytes, 2
+          write-i16-le(sink, immediate)
+
+        case w32
+          emit-rex
+            bind sink, sink
+            bind wide, 0
+            bind rex-r, 0
+            bind rex-x, plan.rex-x
+            bind rex-b, plan.rex-b
+            bind force, false
+          write-u8(sink, 199)
+          emit-memory-tail
+            bind sink, sink
+            bind relocations, relocations
+            bind reg-low, 0
+            bind plan, plan
+            bind trailing-bytes, 4
+          write-i32-le(sink, immediate)
+
+        case w64
+          emit-rex
+            bind sink, sink
+            bind wide, 1
+            bind rex-r, 0
+            bind rex-x, plan.rex-x
+            bind rex-b, plan.rex-b
+            bind force, false
+          write-u8(sink, 199)
+          emit-memory-tail
+            bind sink, sink
+            bind relocations, relocations
+            bind reg-low, 0
+            bind plan, plan
+            bind trailing-bytes, 4
+          write-i32-le(sink, immediate)
+
+      back sink
+
+    case movzx-rr
+      take source-width
+      take destination
+      take source
+      firm dst-code, require-gpr(destination)
+      firm src-code, require-gpr(source)
+      firm op-byte, movzx-opcode(source-width)
+
+      emit-rex
+        bind sink, sink
+        bind wide, 1
+        bind rex-r, unsigned-shift-right(dst-code, 3)
+        bind rex-x, 0
+        bind rex-b, unsigned-shift-right(src-code, 3)
+        bind force, false
+      write-u8(sink, 15)
+      write-u8(sink, op-byte)
+
+      firm modrm-byte
+        pack-modrm
+          bind mode, 3
+          bind reg-low, dst-code
+          bind rm-low, src-code
+
+      write-u8(sink, modrm-byte)
+      back sink
+
+    case movzx-rm
+      take source-width
+      take destination
+      take memory
+      firm dst-code, require-gpr(destination)
+      firm plan, plan-memory(memory)
+      firm op-byte, movzx-opcode(source-width)
+
+      emit-rex
+        bind sink, sink
+        bind wide, 1
+        bind rex-r, unsigned-shift-right(dst-code, 3)
+        bind rex-x, plan.rex-x
+        bind rex-b, plan.rex-b
+        bind force, false
+      write-u8(sink, 15)
+      write-u8(sink, op-byte)
+      emit-memory-tail
+        bind sink, sink
+        bind relocations, relocations
+        bind reg-low, dst-code
+        bind plan, plan
+        bind trailing-bytes, 0
+
+      back sink
+
+    case movsx-rr
+      take source-width
+      take destination
+      take source
+      firm dst-code, require-gpr(destination)
+      firm src-code, require-gpr(source)
+
+      emit-rex
+        bind sink, sink
+        bind wide, 1
+        bind rex-r, unsigned-shift-right(dst-code, 3)
+        bind rex-x, 0
+        bind rex-b, unsigned-shift-right(src-code, 3)
+        bind force, false
+
+      sift source-width
+        case w8
+          write-u8(sink, 15)
+          write-u8(sink, 190)
+        case w16
+          write-u8(sink, 15)
+          write-u8(sink, 191)
+        case w32
+          write-u8(sink, 99)
+        case w64
+          halt x64-encode-error
+            bind detail, 'movsx source width must be w8, w16, or w32'
+
+      firm modrm-byte
+        pack-modrm
+          bind mode, 3
+          bind reg-low, dst-code
+          bind rm-low, src-code
+
+      write-u8(sink, modrm-byte)
+      back sink
+
+    case movsx-rm
+      take source-width
+      take destination
+      take memory
+      firm dst-code, require-gpr(destination)
+      firm plan, plan-memory(memory)
+
+      emit-rex
+        bind sink, sink
+        bind wide, 1
+        bind rex-r, unsigned-shift-right(dst-code, 3)
+        bind rex-x, plan.rex-x
+        bind rex-b, plan.rex-b
+        bind force, false
+
+      sift source-width
+        case w8
+          write-u8(sink, 15)
+          write-u8(sink, 190)
+        case w16
+          write-u8(sink, 15)
+          write-u8(sink, 191)
+        case w32
+          write-u8(sink, 99)
+        case w64
+          halt x64-encode-error
+            bind detail, 'movsx source width must be w8, w16, or w32'
+
+      emit-memory-tail
+        bind sink, sink
+        bind relocations, relocations
+        bind reg-low, dst-code
+        bind plan, plan
+        bind trailing-bytes, 0
+
+      back sink
+
+    case movsxd-rr
+      take destination
+      take source
+      firm dst-code, require-gpr(destination)
+      firm src-code, require-gpr(source)
+
+      emit-rex
+        bind sink, sink
+        bind wide, 1
+        bind rex-r, unsigned-shift-right(dst-code, 3)
+        bind rex-x, 0
+        bind rex-b, unsigned-shift-right(src-code, 3)
+        bind force, false
+      write-u8(sink, 99)
+
+      firm modrm-byte
+        pack-modrm
+          bind mode, 3
+          bind reg-low, dst-code
+          bind rm-low, src-code
+
+      write-u8(sink, modrm-byte)
+      back sink
+
+    case movsxd-rm
+      take destination
+      take memory
+      firm dst-code, require-gpr(destination)
+      firm plan, plan-memory(memory)
+
+      emit-rex
+        bind sink, sink
+        bind wide, 1
+        bind rex-r, unsigned-shift-right(dst-code, 3)
+        bind rex-x, plan.rex-x
+        bind rex-b, plan.rex-b
+        bind force, false
+      write-u8(sink, 99)
+      emit-memory-tail
+        bind sink, sink
+        bind relocations, relocations
+        bind reg-low, dst-code
+        bind plan, plan
+        bind trailing-bytes, 0
+
+      back sink
+
+    case lea
+      take destination
+      take memory
+      firm dst-code, require-gpr(destination)
+      firm plan, plan-memory(memory)
+
+      emit-rex
+        bind sink, sink
+        bind wide, 1
+        bind rex-r, unsigned-shift-right(dst-code, 3)
+        bind rex-x, plan.rex-x
+        bind rex-b, plan.rex-b
+        bind force, false
+      write-u8(sink, 141)
+      emit-memory-tail
+        bind sink, sink
+        bind relocations, relocations
+        bind reg-low, dst-code
+        bind plan, plan
+        bind trailing-bytes, 0
+
+      back sink
+
+    case alu-rr
+      take operation
+      take width
+      take destination
+      take source
+      firm dst-code, require-gpr(destination)
+      firm src-code, require-gpr(source)
+      firm ext, alu-extension(operation)
+      firm is-byte, width-is-byte(width)
+
+      emit-width-prefix(sink, width)
+      emit-rex
+        bind sink, sink
+        bind wide, width-is-wide(width)
+        bind rex-r, unsigned-shift-right(src-code, 3)
+        bind rex-x, 0
+        bind rex-b, unsigned-shift-right(dst-code, 3)
+        bind force
+          and
+            is-byte
+            or(needs-byte-rex(dst-code), needs-byte-rex(src-code))
+
+      fork
+        case is-byte
+          write-u8(sink, shift-left(ext, 3))
+        miss
+          write-u8(sink, bitwise-or(shift-left(ext, 3), 1))
+
+      firm modrm-byte
+        pack-modrm
+          bind mode, 3
+          bind reg-low, src-code
+          bind rm-low, dst-code
+
+      write-u8(sink, modrm-byte)
+      back sink
+
+    case alu-ri
+      take operation
+      take width
+      take destination
+      take immediate
+      firm dst-code, require-gpr(destination)
+      firm ext, alu-extension(operation)
+      firm rex-b, unsigned-shift-right(dst-code, 3)
+
+      sift width
+        case w8
+          emit-rex
+            bind sink, sink
+            bind wide, 0
+            bind rex-r, 0
+            bind rex-x, 0
+            bind rex-b, rex-b
+            bind force, needs-byte-rex(dst-code)
+
+          fork
+            case is-equal(dst-code, 0)
+              write-u8(sink, bitwise-or(shift-left(ext, 3), 4))
+            miss
+              write-u8(sink, 128)
+
+              firm modrm-byte
+                pack-modrm
+                  bind mode, 3
+                  bind reg-low, ext
+                  bind rm-low, dst-code
+
+              write-u8(sink, modrm-byte)
+
+          write-u8(sink, bitwise-and(immediate, 255))
+
+        miss
+          emit-width-prefix(sink, width)
+          emit-rex
+            bind sink, sink
+            bind wide, width-is-wide(width)
+            bind rex-r, 0
+            bind rex-x, 0
+            bind rex-b, rex-b
+            bind force, false
+
+          fork
+            case fits-i8(immediate)
+              write-u8(sink, 131)
+
+              firm modrm-byte
+                pack-modrm
+                  bind mode, 3
+                  bind reg-low, ext
+                  bind rm-low, dst-code
+
+              write-u8(sink, modrm-byte)
+              write-u8(sink, bitwise-and(immediate, 255))
+            case is-equal(dst-code, 0)
+              write-u8(sink, bitwise-or(shift-left(ext, 3), 5))
+
+              sift width
+                case w16
+                  write-i16-le(sink, immediate)
+                miss write-i32-le(sink, immediate)
+            miss
+              write-u8(sink, 129)
+
+              firm modrm-byte
+                pack-modrm
+                  bind mode, 3
+                  bind reg-low, ext
+                  bind rm-low, dst-code
+
+              write-u8(sink, modrm-byte)
+
+              sift width
+                case w16
+                  write-i16-le(sink, immediate)
+                miss write-i32-le(sink, immediate)
+
+      back sink
+
+    case alu-rm
+      take operation
+      take width
+      take destination
+      take memory
+      firm dst-code, require-gpr(destination)
+      firm plan, plan-memory(memory)
+      firm ext, alu-extension(operation)
+      firm is-byte, width-is-byte(width)
+
+      emit-width-prefix(sink, width)
+      emit-rex
+        bind sink, sink
+        bind wide, width-is-wide(width)
+        bind rex-r, unsigned-shift-right(dst-code, 3)
+        bind rex-x, plan.rex-x
+        bind rex-b, plan.rex-b
+        bind force, and(is-byte, needs-byte-rex(dst-code))
+
+      fork
+        case is-byte
+          write-u8(sink, bitwise-or(shift-left(ext, 3), 2))
+        miss
+          write-u8(sink, bitwise-or(shift-left(ext, 3), 3))
+
+      emit-memory-tail
+        bind sink, sink
+        bind relocations, relocations
+        bind reg-low, dst-code
+        bind plan, plan
+        bind trailing-bytes, 0
+
+      back sink
+
+    case alu-mr
+      take operation
+      take width
+      take memory
+      take source
+      firm src-code, require-gpr(source)
+      firm plan, plan-memory(memory)
+      firm ext, alu-extension(operation)
+      firm is-byte, width-is-byte(width)
+
+      emit-width-prefix(sink, width)
+      emit-rex
+        bind sink, sink
+        bind wide, width-is-wide(width)
+        bind rex-r, unsigned-shift-right(src-code, 3)
+        bind rex-x, plan.rex-x
+        bind rex-b, plan.rex-b
+        bind force, and(is-byte, needs-byte-rex(src-code))
+
+      fork
+        case is-byte
+          write-u8(sink, shift-left(ext, 3))
+        miss
+          write-u8(sink, bitwise-or(shift-left(ext, 3), 1))
+
+      emit-memory-tail
+        bind sink, sink
+        bind relocations, relocations
+        bind reg-low, src-code
+        bind plan, plan
+        bind trailing-bytes, 0
+
+      back sink
+
+    case alu-mi
+      take operation
+      take width
+      take memory
+      take immediate
+      firm plan, plan-memory(memory)
+      firm ext, alu-extension(operation)
+
+      sift width
+        case w8
+          emit-rex
+            bind sink, sink
+            bind wide, 0
+            bind rex-r, 0
+            bind rex-x, plan.rex-x
+            bind rex-b, plan.rex-b
+            bind force, false
+          write-u8(sink, 128)
+          emit-memory-tail
+            bind sink, sink
+            bind relocations, relocations
+            bind reg-low, ext
+            bind plan, plan
+            bind trailing-bytes, 1
+          write-u8(sink, bitwise-and(immediate, 255))
+
+        miss
+          emit-width-prefix(sink, width)
+          emit-rex
+            bind sink, sink
+            bind wide, width-is-wide(width)
+            bind rex-r, 0
+            bind rex-x, plan.rex-x
+            bind rex-b, plan.rex-b
+            bind force, false
+
+          fork
+            case fits-i8(immediate)
+              write-u8(sink, 131)
+              emit-memory-tail
+                bind sink, sink
+                bind relocations, relocations
+                bind reg-low, ext
+                bind plan, plan
+                bind trailing-bytes, 1
+              write-u8(sink, bitwise-and(immediate, 255))
+            miss
+              write-u8(sink, 129)
+
+              firm imm-bytes, alu-imm-width(width)
+
+              emit-memory-tail
+                bind sink, sink
+                bind relocations, relocations
+                bind reg-low, ext
+                bind plan, plan
+                bind trailing-bytes, imm-bytes
+
+              sift width
+                case w16
+                  write-i16-le(sink, immediate)
+                miss write-i32-le(sink, immediate)
+
+      back sink
+
+    case test-rr
+      take width
+      take left
+      take right
+      firm left-code, require-gpr(left)
+      firm right-code, require-gpr(right)
+      firm is-byte, width-is-byte(width)
+
+      emit-width-prefix(sink, width)
+      emit-rex
+        bind sink, sink
+        bind wide, width-is-wide(width)
+        bind rex-r, unsigned-shift-right(right-code, 3)
+        bind rex-x, 0
+        bind rex-b, unsigned-shift-right(left-code, 3)
+        bind force
+          and
+            is-byte
+            or(needs-byte-rex(left-code), needs-byte-rex(right-code))
+
+      fork
+        case is-byte
+          write-u8(sink, 132)
+        miss
+          write-u8(sink, 133)
+
+      firm modrm-byte
+        pack-modrm
+          bind mode, 3
+          bind reg-low, right-code
+          bind rm-low, left-code
+
+      write-u8(sink, modrm-byte)
+      back sink
+
+    case test-ri
+      take width
+      take left
+      take immediate
+      firm left-code, require-gpr(left)
+      firm is-byte, width-is-byte(width)
+
+      emit-width-prefix(sink, width)
+      emit-rex
+        bind sink, sink
+        bind wide, width-is-wide(width)
+        bind rex-r, 0
+        bind rex-x, 0
+        bind rex-b, unsigned-shift-right(left-code, 3)
+        bind force, and(is-byte, needs-byte-rex(left-code))
+
+      fork
+        case is-equal(left-code, 0)
+          fork
+            case is-byte
+              write-u8(sink, 168)
+            miss
+              write-u8(sink, 169)
+        miss
+          fork
+            case is-byte
+              write-u8(sink, 246)
+            miss
+              write-u8(sink, 247)
+
+          firm modrm-byte
+            pack-modrm
+              bind mode, 3
+              bind reg-low, 0
+              bind rm-low, left-code
+
+          write-u8(sink, modrm-byte)
+
+      sift width
+        case w8
+          write-u8(sink, bitwise-and(immediate, 255))
+        case w16
+          write-i16-le(sink, immediate)
+        miss write-i32-le(sink, immediate)
+
+      back sink
+
+    case test-mr
+      take width
+      take memory
+      take right
+      firm right-code, require-gpr(right)
+      firm plan, plan-memory(memory)
+      firm is-byte, width-is-byte(width)
+
+      emit-width-prefix(sink, width)
+      emit-rex
+        bind sink, sink
+        bind wide, width-is-wide(width)
+        bind rex-r, unsigned-shift-right(right-code, 3)
+        bind rex-x, plan.rex-x
+        bind rex-b, plan.rex-b
+        bind force, and(is-byte, needs-byte-rex(right-code))
+
+      fork
+        case is-byte
+          write-u8(sink, 132)
+        miss
+          write-u8(sink, 133)
+
+      emit-memory-tail
+        bind sink, sink
+        bind relocations, relocations
+        bind reg-low, right-code
+        bind plan, plan
+        bind trailing-bytes, 0
+
+      back sink
+
+    case imul-rr
+      take width
+      take destination
+      take source
+
+      case width-is-byte(width)
+        halt x64-encode-error
+          bind detail, 'two-operand imul requires w16, w32, or w64'
+
+      firm dst-code, require-gpr(destination)
+      firm src-code, require-gpr(source)
+
+      emit-width-prefix(sink, width)
+      emit-rex
+        bind sink, sink
+        bind wide, width-is-wide(width)
+        bind rex-r, unsigned-shift-right(dst-code, 3)
+        bind rex-x, 0
+        bind rex-b, unsigned-shift-right(src-code, 3)
+        bind force, false
+      write-u8(sink, 15)
+      write-u8(sink, 175)
+
+      firm modrm-byte
+        pack-modrm
+          bind mode, 3
+          bind reg-low, dst-code
+          bind rm-low, src-code
+
+      write-u8(sink, modrm-byte)
+      back sink
+
+    case imul-rm
+      take width
+      take destination
+      take memory
+
+      case width-is-byte(width)
+        halt x64-encode-error
+          bind detail, 'two-operand imul requires w16, w32, or w64'
+
+      firm dst-code, require-gpr(destination)
+      firm plan, plan-memory(memory)
+
+      emit-width-prefix(sink, width)
+      emit-rex
+        bind sink, sink
+        bind wide, width-is-wide(width)
+        bind rex-r, unsigned-shift-right(dst-code, 3)
+        bind rex-x, plan.rex-x
+        bind rex-b, plan.rex-b
+        bind force, false
+      write-u8(sink, 15)
+      write-u8(sink, 175)
+      emit-memory-tail
+        bind sink, sink
+        bind relocations, relocations
+        bind reg-low, dst-code
+        bind plan, plan
+        bind trailing-bytes, 0
+
+      back sink
+
+    case imul-rri
+      take width
+      take destination
+      take source
+      take immediate
+
+      case width-is-byte(width)
+        halt x64-encode-error
+          bind detail, 'three-operand imul requires w16, w32, or w64'
+
+      firm dst-code, require-gpr(destination)
+      firm src-code, require-gpr(source)
+
+      emit-width-prefix(sink, width)
+      emit-rex
+        bind sink, sink
+        bind wide, width-is-wide(width)
+        bind rex-r, unsigned-shift-right(dst-code, 3)
+        bind rex-x, 0
+        bind rex-b, unsigned-shift-right(src-code, 3)
+        bind force, false
+
+      firm modrm-byte
+        pack-modrm
+          bind mode, 3
+          bind reg-low, dst-code
+          bind rm-low, src-code
+
+      fork
+        case fits-i8(immediate)
+          write-u8(sink, 107)
+          write-u8(sink, modrm-byte)
+          write-u8(sink, bitwise-and(immediate, 255))
+        miss
+          write-u8(sink, 105)
+          write-u8(sink, modrm-byte)
+
+          sift width
+            case w16
+              write-i16-le(sink, immediate)
+            miss write-i32-le(sink, immediate)
+
+      back sink
+
+    case idiv-r
+      take width
+      take divisor
+      firm div-code, require-gpr(divisor)
+      firm is-byte, width-is-byte(width)
+
+      emit-width-prefix(sink, width)
+      emit-rex
+        bind sink, sink
+        bind wide, width-is-wide(width)
+        bind rex-r, 0
+        bind rex-x, 0
+        bind rex-b, unsigned-shift-right(div-code, 3)
+        bind force, and(is-byte, needs-byte-rex(div-code))
+
+      fork
+        case is-byte
+          write-u8(sink, 246)
+        miss
+          write-u8(sink, 247)
+
+      firm modrm-byte
+        pack-modrm
+          bind mode, 3
+          bind reg-low, 7
+          bind rm-low, div-code
+
+      write-u8(sink, modrm-byte)
+      back sink
+
+    case idiv-m
+      take width
+      take memory
+      firm plan, plan-memory(memory)
+      firm is-byte, width-is-byte(width)
+
+      emit-width-prefix(sink, width)
+      emit-rex
+        bind sink, sink
+        bind wide, width-is-wide(width)
+        bind rex-r, 0
+        bind rex-x, plan.rex-x
+        bind rex-b, plan.rex-b
+        bind force, false
+
+      fork
+        case is-byte
+          write-u8(sink, 246)
+        miss
+          write-u8(sink, 247)
+
+      emit-memory-tail
+        bind sink, sink
+        bind relocations, relocations
+        bind reg-low, 7
+        bind plan, plan
+        bind trailing-bytes, 0
+
+      back sink
+
+    case cqo
+      write-u8(sink, 72)
+      write-u8(sink, 153)
+
+      back sink
+
+    case neg-r
+      take width
+      take operand
+      firm op-code, require-gpr(operand)
+      firm is-byte, width-is-byte(width)
+
+      emit-width-prefix(sink, width)
+      emit-rex
+        bind sink, sink
+        bind wide, width-is-wide(width)
+        bind rex-r, 0
+        bind rex-x, 0
+        bind rex-b, unsigned-shift-right(op-code, 3)
+        bind force, and(is-byte, needs-byte-rex(op-code))
+
+      fork
+        case is-byte
+          write-u8(sink, 246)
+        miss
+          write-u8(sink, 247)
+
+      firm modrm-byte
+        pack-modrm
+          bind mode, 3
+          bind reg-low, 3
+          bind rm-low, op-code
+
+      write-u8(sink, modrm-byte)
+      back sink
+
+    case not-r
+      take width
+      take operand
+      firm op-code, require-gpr(operand)
+      firm is-byte, width-is-byte(width)
+
+      emit-width-prefix(sink, width)
+      emit-rex
+        bind sink, sink
+        bind wide, width-is-wide(width)
+        bind rex-r, 0
+        bind rex-x, 0
+        bind rex-b, unsigned-shift-right(op-code, 3)
+        bind force, and(is-byte, needs-byte-rex(op-code))
+
+      fork
+        case is-byte
+          write-u8(sink, 246)
+        miss
+          write-u8(sink, 247)
+
+      firm modrm-byte
+        pack-modrm
+          bind mode, 3
+          bind reg-low, 2
+          bind rm-low, op-code
+
+      write-u8(sink, modrm-byte)
+      back sink
+
+    case shift-ri
+      take operation
+      take width
+      take destination
+      take count
+      firm dst-code, require-gpr(destination)
+      firm ext, shift-extension(operation)
+      firm is-byte, width-is-byte(width)
+      firm masked-count, bitwise-and(count, 63)
+
+      emit-width-prefix(sink, width)
+      emit-rex
+        bind sink, sink
+        bind wide, width-is-wide(width)
+        bind rex-r, 0
+        bind rex-x, 0
+        bind rex-b, unsigned-shift-right(dst-code, 3)
+        bind force, and(is-byte, needs-byte-rex(dst-code))
+
+      firm modrm-byte
+        pack-modrm
+          bind mode, 3
+          bind reg-low, ext
+          bind rm-low, dst-code
+
+      fork
+        case is-equal(masked-count, 1)
+          fork
+            case is-byte
+              write-u8(sink, 208)
+            miss
+              write-u8(sink, 209)
+
+          write-u8(sink, modrm-byte)
+        miss
+          fork
+            case is-byte
+              write-u8(sink, 192)
+            miss
+              write-u8(sink, 193)
+
+          write-u8(sink, modrm-byte)
+          write-u8(sink, masked-count)
+
+      back sink
+
+    case shift-cl
+      take operation
+      take width
+      take destination
+      firm dst-code, require-gpr(destination)
+      firm ext, shift-extension(operation)
+      firm is-byte, width-is-byte(width)
+
+      emit-width-prefix(sink, width)
+      emit-rex
+        bind sink, sink
+        bind wide, width-is-wide(width)
+        bind rex-r, 0
+        bind rex-x, 0
+        bind rex-b, unsigned-shift-right(dst-code, 3)
+        bind force, and(is-byte, needs-byte-rex(dst-code))
+
+      fork
+        case is-byte
+          write-u8(sink, 210)
+        miss
+          write-u8(sink, 211)
+
+      firm modrm-byte
+        pack-modrm
+          bind mode, 3
+          bind reg-low, ext
+          bind rm-low, dst-code
+
+      write-u8(sink, modrm-byte)
+      back sink
+
+    case setcc-r
+      take condition
+      take destination
+      firm dst-code, require-gpr(destination)
+
+      emit-rex
+        bind sink, sink
+        bind wide, 0
+        bind rex-r, 0
+        bind rex-x, 0
+        bind rex-b, unsigned-shift-right(dst-code, 3)
+        bind force, needs-byte-rex(dst-code)
+      write-u8(sink, 15)
+      write-u8(sink, add(144, x64-cond-code(condition)))
+
+      firm modrm-byte
+        pack-modrm
+          bind mode, 3
+          bind reg-low, 0
+          bind rm-low, dst-code
+
+      write-u8(sink, modrm-byte)
+      back sink
+
+    case cmovcc-rr
+      take condition
+      take width
+      take destination
+      take source
+
+      case width-is-byte(width)
+        halt x64-encode-error, bind detail, 'cmovcc requires w16, w32, or w64'
+
+      firm dst-code, require-gpr(destination)
+      firm src-code, require-gpr(source)
+
+      emit-width-prefix(sink, width)
+      emit-rex
+        bind sink, sink
+        bind wide, width-is-wide(width)
+        bind rex-r, unsigned-shift-right(dst-code, 3)
+        bind rex-x, 0
+        bind rex-b, unsigned-shift-right(src-code, 3)
+        bind force, false
+      write-u8(sink, 15)
+      write-u8(sink, add(64, x64-cond-code(condition)))
+
+      firm modrm-byte
+        pack-modrm
+          bind mode, 3
+          bind reg-low, dst-code
+          bind rm-low, src-code
+
+      write-u8(sink, modrm-byte)
+      back sink
+
+    case cmovcc-rm
+      take condition
+      take width
+      take destination
+      take memory
+
+      case width-is-byte(width)
+        halt x64-encode-error, bind detail, 'cmovcc requires w16, w32, or w64'
+
+      firm dst-code, require-gpr(destination)
+      firm plan, plan-memory(memory)
+
+      emit-width-prefix(sink, width)
+      emit-rex
+        bind sink, sink
+        bind wide, width-is-wide(width)
+        bind rex-r, unsigned-shift-right(dst-code, 3)
+        bind rex-x, plan.rex-x
+        bind rex-b, plan.rex-b
+        bind force, false
+      write-u8(sink, 15)
+      write-u8(sink, add(64, x64-cond-code(condition)))
+      emit-memory-tail
+        bind sink, sink
+        bind relocations, relocations
+        bind reg-low, dst-code
+        bind plan, plan
+        bind trailing-bytes, 0
+
+      back sink
+
+    case push-r
+      take register
+      firm reg-code, require-gpr(register)
+
+      case is-minimum(reg-code, 8)
+        write-u8(sink, 65)
+
+      write-u8(sink, add(80, bitwise-and(reg-code, 7)))
+      back sink
+
+    case pop-r
+      take register
+      firm reg-code, require-gpr(register)
+
+      case is-minimum(reg-code, 8)
+        write-u8(sink, 65)
+
+      write-u8(sink, add(88, bitwise-and(reg-code, 7)))
+      back sink
+
+    case xchg-rr
+      take width
+      take left
+      take right
+      firm left-code, require-gpr(left)
+      firm right-code, require-gpr(right)
+      firm is-byte, width-is-byte(width)
+
+      emit-width-prefix(sink, width)
+
+      fork
+        case
+          and
+            not(is-byte)
+            is-equal(left-code, 0)
+            is-unequal(right-code, 0)
+
+          emit-rex
+            bind sink, sink
+            bind wide, width-is-wide(width)
+            bind rex-r, 0
+            bind rex-x, 0
+            bind rex-b, unsigned-shift-right(right-code, 3)
+            bind force, false
+          write-u8(sink, add(144, bitwise-and(right-code, 7)))
+        case
+          and
+            not(is-byte)
+            is-equal(right-code, 0)
+            is-unequal(left-code, 0)
+
+          emit-rex
+            bind sink, sink
+            bind wide, width-is-wide(width)
+            bind rex-r, 0
+            bind rex-x, 0
+            bind rex-b, unsigned-shift-right(left-code, 3)
+            bind force, false
+          write-u8(sink, add(144, bitwise-and(left-code, 7)))
+        miss
+          emit-rex
+            bind sink, sink
+            bind wide, width-is-wide(width)
+            bind rex-r, unsigned-shift-right(left-code, 3)
+            bind rex-x, 0
+            bind rex-b, unsigned-shift-right(right-code, 3)
+            bind force
+              and
+                is-byte
+                or(needs-byte-rex(left-code), needs-byte-rex(right-code))
+
+          fork
+            case is-byte
+              write-u8(sink, 134)
+            miss
+              write-u8(sink, 135)
+
+          firm modrm-byte
+            pack-modrm
+              bind mode, 3
+              bind reg-low, left-code
+              bind rm-low, right-code
+
+          write-u8(sink, modrm-byte)
+
+      back sink
+
+    case xchg-rm
+      take width
+      take register
+      take memory
+      firm reg-code, require-gpr(register)
+      firm plan, plan-memory(memory)
+      firm is-byte, width-is-byte(width)
+
+      emit-width-prefix(sink, width)
+      emit-rex
+        bind sink, sink
+        bind wide, width-is-wide(width)
+        bind rex-r, unsigned-shift-right(reg-code, 3)
+        bind rex-x, plan.rex-x
+        bind rex-b, plan.rex-b
+        bind force, and(is-byte, needs-byte-rex(reg-code))
+
+      fork
+        case is-byte
+          write-u8(sink, 134)
+        miss
+          write-u8(sink, 135)
+
+      emit-memory-tail
+        bind sink, sink
+        bind relocations, relocations
+        bind reg-low, reg-code
+        bind plan, plan
+        bind trailing-bytes, 0
+
+      back sink
+
+    case jmp-label
+      take target
+      firm cur-offset, byte-sink-offset(sink)
+
+      fork
+        case label-offsets.has(target)
+          firm target-offset, label-offsets.get(target)
+
+          fork
+            case is-long
+              firm delta, subtract(target-offset, add(cur-offset, 5))
+
+              write-u8(sink, 233)
+              write-i32-le(sink, delta)
+            miss
+              firm delta, subtract(target-offset, add(cur-offset, 2))
+
+              write-u8(sink, 235)
+              write-u8(sink, bitwise-and(delta, 255))
+        miss
+          write-u8(sink, 233)
+          relocations.push
+            make x64-reloc
+              bind offset, add(cur-offset, 1)
+              bind symbol, target
+              bind kind, make rel32
+              bind addend, subtract(0, 4)
+          write-i32-le(sink, 0)
+
+      back sink
+
+    case jmp-rel8
+      take offset
+      write-u8(sink, 235)
+      write-u8(sink, bitwise-and(offset, 255))
+
+      back sink
+    case jmp-rel32
+      take offset
+      write-u8(sink, 233)
+      write-i32-le(sink, offset)
+
+      back sink
+
+    case jmp-r
+      take target
+      firm reg-code, require-gpr(target)
+
+      emit-rex
+        bind sink, sink
+        bind wide, 0
+        bind rex-r, 0
+        bind rex-x, 0
+        bind rex-b, unsigned-shift-right(reg-code, 3)
+        bind force, false
+      write-u8(sink, 255)
+
+      firm modrm-byte
+        pack-modrm
+          bind mode, 3
+          bind reg-low, 4
+          bind rm-low, reg-code
+
+      write-u8(sink, modrm-byte)
+      back sink
+
+    case jcc-label
+      take condition
+      take target
+      firm cur-offset, byte-sink-offset(sink)
+      firm cc, x64-cond-code(condition)
+
+      fork
+        case label-offsets.has(target)
+          firm target-offset, label-offsets.get(target)
+
+          fork
+            case is-long
+              firm delta, subtract(target-offset, add(cur-offset, 6))
+
+              write-u8(sink, 15)
+              write-u8(sink, add(128, cc))
+              write-i32-le(sink, delta)
+            miss
+              firm delta, subtract(target-offset, add(cur-offset, 2))
+
+              write-u8(sink, add(112, cc))
+              write-u8(sink, bitwise-and(delta, 255))
+        miss
+          write-u8(sink, 15)
+          write-u8(sink, add(128, cc))
+          relocations.push
+            make x64-reloc
+              bind offset, add(cur-offset, 2)
+              bind symbol, target
+              bind kind, make rel32
+              bind addend, subtract(0, 4)
+          write-i32-le(sink, 0)
+
+      back sink
+
+    case jcc-rel8
+      take condition
+      take offset
+      write-u8(sink, add(112, x64-cond-code(condition)))
+      write-u8(sink, bitwise-and(offset, 255))
+
+      back sink
+
+    case jcc-rel32
+      take condition
+      take offset
+      write-u8(sink, 15)
+      write-u8(sink, add(128, x64-cond-code(condition)))
+      write-i32-le(sink, offset)
+
+      back sink
+
+    case call-label
+      take target
+      firm cur-offset, byte-sink-offset(sink)
+
+      write-u8(sink, 232)
+
+      fork
+        case label-offsets.has(target)
+          firm target-offset, label-offsets.get(target)
+
+          write-i32-le(sink, subtract(target-offset, add(cur-offset, 5)))
+        miss
+          relocations.push
+            make x64-reloc
+              bind offset, add(cur-offset, 1)
+              bind symbol, target
+              bind kind, make rel32
+              bind addend, subtract(0, 4)
+          write-i32-le(sink, 0)
+
+      back sink
+
+    case call-rel32
+      take offset
+      write-u8(sink, 232)
+      write-i32-le(sink, offset)
+
+      back sink
+
+    case call-r
+      take target
+      firm reg-code, require-gpr(target)
+
+      emit-rex
+        bind sink, sink
+        bind wide, 0
+        bind rex-r, 0
+        bind rex-x, 0
+        bind rex-b, unsigned-shift-right(reg-code, 3)
+        bind force, false
+      write-u8(sink, 255)
+
+      firm modrm-byte
+        pack-modrm
+          bind mode, 3
+          bind reg-low, 2
+          bind rm-low, reg-code
+
+      write-u8(sink, modrm-byte)
+      back sink
+
+    case ret
+      write-u8(sink, 195)
+      back sink
+    case syscall
+      write-u8(sink, 15)
+      write-u8(sink, 5)
+
+      back sink
+    case int3
+      write-u8(sink, 204)
+      back sink
+    case ud2
+      write-u8(sink, 15)
+      write-u8(sink, 11)
+
+      back sink
+    case nop
+      write-u8(sink, 144)
+      back sink
+
+    case movss-rr
+      take destination
+      take source
+      back
+        emit-sse-rr
+          bind sink, sink
+          bind prefix, 243
+          bind wide, 0
+          bind opcode, 16
+          bind reg-code, require-xmm(destination)
+          bind rm-code, require-xmm(source)
+
+    case movss-rm
+      take destination
+      take memory
+      back
+        emit-sse-mem
+          bind sink, sink
+          bind relocations, relocations
+          bind prefix, 243
+          bind wide, 0
+          bind opcode, 16
+          bind reg-code, require-xmm(destination)
+          bind memory, memory
+          bind trailing-bytes, 0
+
+    case movss-mr
+      take memory
+      take source
+      back
+        emit-sse-mem
+          bind sink, sink
+          bind relocations, relocations
+          bind prefix, 243
+          bind wide, 0
+          bind opcode, 17
+          bind reg-code, require-xmm(source)
+          bind memory, memory
+          bind trailing-bytes, 0
+
+    case movsd-rr
+      take destination
+      take source
+      back
+        emit-sse-rr
+          bind sink, sink
+          bind prefix, 242
+          bind wide, 0
+          bind opcode, 16
+          bind reg-code, require-xmm(destination)
+          bind rm-code, require-xmm(source)
+
+    case movsd-rm
+      take destination
+      take memory
+      back
+        emit-sse-mem
+          bind sink, sink
+          bind relocations, relocations
+          bind prefix, 242
+          bind wide, 0
+          bind opcode, 16
+          bind reg-code, require-xmm(destination)
+          bind memory, memory
+          bind trailing-bytes, 0
+
+    case movsd-mr
+      take memory
+      take source
+      back
+        emit-sse-mem
+          bind sink, sink
+          bind relocations, relocations
+          bind prefix, 242
+          bind wide, 0
+          bind opcode, 17
+          bind reg-code, require-xmm(source)
+          bind memory, memory
+          bind trailing-bytes, 0
+
+    case movaps-rr
+      take destination
+      take source
+      back
+        emit-sse-rr
+          bind sink, sink
+          bind prefix, 0
+          bind wide, 0
+          bind opcode, 40
+          bind reg-code, require-xmm(destination)
+          bind rm-code, require-xmm(source)
+
+    case movaps-rm
+      take destination
+      take memory
+      back
+        emit-sse-mem
+          bind sink, sink
+          bind relocations, relocations
+          bind prefix, 0
+          bind wide, 0
+          bind opcode, 40
+          bind reg-code, require-xmm(destination)
+          bind memory, memory
+          bind trailing-bytes, 0
+
+    case movaps-mr
+      take memory
+      take source
+      back
+        emit-sse-mem
+          bind sink, sink
+          bind relocations, relocations
+          bind prefix, 0
+          bind wide, 0
+          bind opcode, 41
+          bind reg-code, require-xmm(source)
+          bind memory, memory
+          bind trailing-bytes, 0
+
+    case movups-rr
+      take destination
+      take source
+      back
+        emit-sse-rr
+          bind sink, sink
+          bind prefix, 0
+          bind wide, 0
+          bind opcode, 16
+          bind reg-code, require-xmm(destination)
+          bind rm-code, require-xmm(source)
+
+    case movups-rm
+      take destination
+      take memory
+      back
+        emit-sse-mem
+          bind sink, sink
+          bind relocations, relocations
+          bind prefix, 0
+          bind wide, 0
+          bind opcode, 16
+          bind reg-code, require-xmm(destination)
+          bind memory, memory
+          bind trailing-bytes, 0
+
+    case movups-mr
+      take memory
+      take source
+      back
+        emit-sse-mem
+          bind sink, sink
+          bind relocations, relocations
+          bind prefix, 0
+          bind wide, 0
+          bind opcode, 17
+          bind reg-code, require-xmm(source)
+          bind memory, memory
+          bind trailing-bytes, 0
+
+    case movdqa-rr
+      take destination
+      take source
+      back
+        emit-sse-rr
+          bind sink, sink
+          bind prefix, 102
+          bind wide, 0
+          bind opcode, 111
+          bind reg-code, require-xmm(destination)
+          bind rm-code, require-xmm(source)
+
+    case movdqa-rm
+      take destination
+      take memory
+      back
+        emit-sse-mem
+          bind sink, sink
+          bind relocations, relocations
+          bind prefix, 102
+          bind wide, 0
+          bind opcode, 111
+          bind reg-code, require-xmm(destination)
+          bind memory, memory
+          bind trailing-bytes, 0
+
+    case movdqa-mr
+      take memory
+      take source
+      back
+        emit-sse-mem
+          bind sink, sink
+          bind relocations, relocations
+          bind prefix, 102
+          bind wide, 0
+          bind opcode, 127
+          bind reg-code, require-xmm(source)
+          bind memory, memory
+          bind trailing-bytes, 0
+
+    case movdqu-rr
+      take destination
+      take source
+      back
+        emit-sse-rr
+          bind sink, sink
+          bind prefix, 243
+          bind wide, 0
+          bind opcode, 111
+          bind reg-code, require-xmm(destination)
+          bind rm-code, require-xmm(source)
+
+    case movdqu-rm
+      take destination
+      take memory
+      back
+        emit-sse-mem
+          bind sink, sink
+          bind relocations, relocations
+          bind prefix, 243
+          bind wide, 0
+          bind opcode, 111
+          bind reg-code, require-xmm(destination)
+          bind memory, memory
+          bind trailing-bytes, 0
+
+    case movdqu-mr
+      take memory
+      take source
+      back
+        emit-sse-mem
+          bind sink, sink
+          bind relocations, relocations
+          bind prefix, 243
+          bind wide, 0
+          bind opcode, 127
+          bind reg-code, require-xmm(source)
+          bind memory, memory
+          bind trailing-bytes, 0
+
+    case movq-xx
+      take destination
+      take source
+      back
+        emit-sse-rr
+          bind sink, sink
+          bind prefix, 243
+          bind wide, 0
+          bind opcode, 126
+          bind reg-code, require-xmm(destination)
+          bind rm-code, require-xmm(source)
+
+    case movq-xm
+      take destination
+      take memory
+      back
+        emit-sse-mem
+          bind sink, sink
+          bind relocations, relocations
+          bind prefix, 243
+          bind wide, 0
+          bind opcode, 126
+          bind reg-code, require-xmm(destination)
+          bind memory, memory
+          bind trailing-bytes, 0
+
+    case movq-mx
+      take memory
+      take source
+      back
+        emit-sse-mem
+          bind sink, sink
+          bind relocations, relocations
+          bind prefix, 102
+          bind wide, 0
+          bind opcode, 214
+          bind reg-code, require-xmm(source)
+          bind memory, memory
+          bind trailing-bytes, 0
+
+    case movq-xr
+      take destination
+      take source
+      back
+        emit-sse-rr
+          bind sink, sink
+          bind prefix, 102
+          bind wide, 1
+          bind opcode, 110
+          bind reg-code, require-xmm(destination)
+          bind rm-code, require-gpr(source)
+
+    case movq-rx
+      take destination
+      take source
+      back
+        emit-sse-rr
+          bind sink, sink
+          bind prefix, 102
+          bind wide, 1
+          bind opcode, 126
+          bind reg-code, require-xmm(source)
+          bind rm-code, require-gpr(destination)
+
+    case sse-ss-rr
+      take operation
+      take destination
+      take source
+      back
+        emit-sse-rr
+          bind sink, sink
+          bind prefix, 243
+          bind wide, 0
+          bind opcode, ss-opcode(operation)
+          bind reg-code, require-xmm(destination)
+          bind rm-code, require-xmm(source)
+
+    case sse-ss-rm
+      take operation
+      take destination
+      take memory
+      back
+        emit-sse-mem
+          bind sink, sink
+          bind relocations, relocations
+          bind prefix, 243
+          bind wide, 0
+          bind opcode, ss-opcode(operation)
+          bind reg-code, require-xmm(destination)
+          bind memory, memory
+          bind trailing-bytes, 0
+
+    case sse-sd-rr
+      take operation
+      take destination
+      take source
+      back
+        emit-sse-rr
+          bind sink, sink
+          bind prefix, 242
+          bind wide, 0
+          bind opcode, sd-opcode(operation)
+          bind reg-code, require-xmm(destination)
+          bind rm-code, require-xmm(source)
+
+    case sse-sd-rm
+      take operation
+      take destination
+      take memory
+      back
+        emit-sse-mem
+          bind sink, sink
+          bind relocations, relocations
+          bind prefix, 242
+          bind wide, 0
+          bind opcode, sd-opcode(operation)
+          bind reg-code, require-xmm(destination)
+          bind memory, memory
+          bind trailing-bytes, 0
+
+    case sse-ps-rr
+      take operation
+      take destination
+      take source
+      back
+        emit-sse-rr
+          bind sink, sink
+          bind prefix, 0
+          bind wide, 0
+          bind opcode, ps-opcode(operation)
+          bind reg-code, require-xmm(destination)
+          bind rm-code, require-xmm(source)
+
+    case sse-ps-rm
+      take operation
+      take destination
+      take memory
+      back
+        emit-sse-mem
+          bind sink, sink
+          bind relocations, relocations
+          bind prefix, 0
+          bind wide, 0
+          bind opcode, ps-opcode(operation)
+          bind reg-code, require-xmm(destination)
+          bind memory, memory
+          bind trailing-bytes, 0
+
+    case shufps-rri
+      take destination
+      take source
+      take immediate
+      emit-sse-rr
+        bind sink, sink
+        bind prefix, 0
+        bind wide, 0
+        bind opcode, 198
+        bind reg-code, require-xmm(destination)
+        bind rm-code, require-xmm(source)
+      write-u8(sink, bitwise-and(immediate, 255))
+
+      back sink
+
+    case shufps-rmi
+      take destination
+      take memory
+      take immediate
+      emit-sse-mem
+        bind sink, sink
+        bind relocations, relocations
+        bind prefix, 0
+        bind wide, 0
+        bind opcode, 198
+        bind reg-code, require-xmm(destination)
+        bind memory, memory
+        bind trailing-bytes, 1
+      write-u8(sink, bitwise-and(immediate, 255))
+
+      back sink
+
+    case ucomiss-rr
+      take left
+      take right
+      back
+        emit-sse-rr
+          bind sink, sink
+          bind prefix, 0
+          bind wide, 0
+          bind opcode, 46
+          bind reg-code, require-xmm(left)
+          bind rm-code, require-xmm(right)
+
+    case ucomiss-rm
+      take left
+      take memory
+      back
+        emit-sse-mem
+          bind sink, sink
+          bind relocations, relocations
+          bind prefix, 0
+          bind wide, 0
+          bind opcode, 46
+          bind reg-code, require-xmm(left)
+          bind memory, memory
+          bind trailing-bytes, 0
+
+    case ucomisd-rr
+      take left
+      take right
+      back
+        emit-sse-rr
+          bind sink, sink
+          bind prefix, 102
+          bind wide, 0
+          bind opcode, 46
+          bind reg-code, require-xmm(left)
+          bind rm-code, require-xmm(right)
+
+    case ucomisd-rm
+      take left
+      take memory
+      back
+        emit-sse-mem
+          bind sink, sink
+          bind relocations, relocations
+          bind prefix, 102
+          bind wide, 0
+          bind opcode, 46
+          bind reg-code, require-xmm(left)
+          bind memory, memory
+          bind trailing-bytes, 0
+
+    case cvtsi2sd-rr
+      take destination
+      take source
+      back
+        emit-sse-rr
+          bind sink, sink
+          bind prefix, 242
+          bind wide, 1
+          bind opcode, 42
+          bind reg-code, require-xmm(destination)
+          bind rm-code, require-gpr(source)
+
+    case cvttsd2si-rr
+      take destination
+      take source
+      back
+        emit-sse-rr
+          bind sink, sink
+          bind prefix, 242
+          bind wide, 1
+          bind opcode, 44
+          bind reg-code, require-gpr(destination)
+          bind rm-code, require-xmm(source)
+
+    case cvtsi2ss-rr
+      take destination
+      take source
+      back
+        emit-sse-rr
+          bind sink, sink
+          bind prefix, 243
+          bind wide, 1
+          bind opcode, 42
+          bind reg-code, require-xmm(destination)
+          bind rm-code, require-gpr(source)
+
+    case cvttss2si-rr
+      take destination
+      take source
+      back
+        emit-sse-rr
+          bind sink, sink
+          bind prefix, 243
+          bind wide, 1
+          bind opcode, 44
+          bind reg-code, require-gpr(destination)
+          bind rm-code, require-xmm(source)
+
+    case cvtss2sd-rr
+      take destination
+      take source
+      back
+        emit-sse-rr
+          bind sink, sink
+          bind prefix, 243
+          bind wide, 0
+          bind opcode, 90
+          bind reg-code, require-xmm(destination)
+          bind rm-code, require-xmm(source)
+
+    case cvtsd2ss-rr
+      take destination
+      take source
+      back
+        emit-sse-rr
+          bind sink, sink
+          bind prefix, 242
+          bind wide, 0
+          bind opcode, 90
+          bind reg-code, require-xmm(destination)
+          bind rm-code, require-xmm(source)
+
+    case cvtps2dq-rr
+      take destination
+      take source
+      back
+        emit-sse-rr
+          bind sink, sink
+          bind prefix, 102
+          bind wide, 0
+          bind opcode, 91
+          bind reg-code, require-xmm(destination)
+          bind rm-code, require-xmm(source)
+
+    case packssdw-rr
+      take destination
+      take source
+      back
+        emit-sse-rr
+          bind sink, sink
+          bind prefix, 102
+          bind wide, 0
+          bind opcode, 107
+          bind reg-code, require-xmm(destination)
+          bind rm-code, require-xmm(source)
+
+    case packuswb-rr
+      take destination
+      take source
+      back
+        emit-sse-rr
+          bind sink, sink
+          bind prefix, 102
+          bind wide, 0
+          bind opcode, 103
+          bind reg-code, require-xmm(destination)
+          bind rm-code, require-xmm(source)
+
+    case vex-ps-rrr
+      take operation
+      take destination
+      take source-first
+      take source-second
+      firm dst-code, require-vec(destination)
+      firm first-code, require-vec(source-first)
+      firm second-code, require-vec(source-second)
+      firm dst-ymm, x64-reg-is-ymm(destination)
+      firm first-ymm, x64-reg-is-ymm(source-first)
+      firm second-ymm, x64-reg-is-ymm(source-second)
+
+      case
+        or
+          is-unequal(dst-ymm, first-ymm)
+          is-unequal(dst-ymm, second-ymm)
+
+        halt x64-encode-error
+          bind detail, 'VEX vector operands must all be xmm or all be ymm'
+
+      firm vec-len
+        fork
+          case dst-ymm
+            1
+          miss
+            0
+      firm is-fma, vex-is-fma(operation)
+      firm map-select
+        fork
+          case is-fma
+            2
+          miss
+            1
+      firm prefix-pp
+        fork
+          case is-fma
+            1
+          miss
+            0
+
+      emit-vex
+        bind sink, sink
+        bind map-select, map-select
+        bind prefix-pp, prefix-pp
+        bind wide, 0
+        bind vector-length, vec-len
+        bind rex-r, unsigned-shift-right(dst-code, 3)
+        bind rex-x, 0
+        bind rex-b, unsigned-shift-right(second-code, 3)
+        bind vvvv-code, first-code
+      write-u8(sink, vex-ps-opcode(operation))
+
+      firm modrm-byte
+        pack-modrm
+          bind mode, 3
+          bind reg-low, dst-code
+          bind rm-low, second-code
+
+      write-u8(sink, modrm-byte)
+      back sink
+
+    case vex-ps-rrm
+      take operation
+      take destination
+      take source-first
+      take memory
+      firm dst-code, require-vec(destination)
+      firm first-code, require-vec(source-first)
+      firm dst-ymm, x64-reg-is-ymm(destination)
+      firm first-ymm, x64-reg-is-ymm(source-first)
+
+      case is-unequal(dst-ymm, first-ymm)
+        halt x64-encode-error
+          bind detail, 'VEX vector operands must both be xmm or both be ymm'
+
+      firm vec-len
+        fork
+          case dst-ymm
+            1
+          miss
+            0
+      firm is-fma, vex-is-fma(operation)
+      firm map-select
+        fork
+          case is-fma
+            2
+          miss
+            1
+      firm prefix-pp
+        fork
+          case is-fma
+            1
+          miss
+            0
+      firm plan, plan-memory(memory)
+
+      emit-vex
+        bind sink, sink
+        bind map-select, map-select
+        bind prefix-pp, prefix-pp
+        bind wide, 0
+        bind vector-length, vec-len
+        bind rex-r, unsigned-shift-right(dst-code, 3)
+        bind rex-x, plan.rex-x
+        bind rex-b, plan.rex-b
+        bind vvvv-code, first-code
+      write-u8(sink, vex-ps-opcode(operation))
+      emit-memory-tail
+        bind sink, sink
+        bind relocations, relocations
+        bind reg-low, dst-code
+        bind plan, plan
+        bind trailing-bytes, 0
+
+      back sink
+
+# Measure the exact encoded byte length of one non-label
+# instruction at `current-offset` given its current `is-long`
+# branch sizing.
+task measure-instruction, mark private
+  take inst, like x64-inst
+  take current-offset, like number
+  take is-long, like boolean
+  take known-labels
+    like hash
+      like text
+      like number
+  like number
+
+  sift inst
+    case label
+      take name
+      back 0
+
+    case align
+      take boundary
+
+      case is-maximum(boundary, 1)
+        back 0
+
+      firm remainder, modulo(current-offset, boundary)
+
+      case is-equal(remainder, 0)
+        back 0
+
+      back subtract(boundary, remainder)
+
+    case jmp-label
+      take target
+
+      case not(known-labels.has(target))
+        back 5
+
+      fork
+        case is-long
+          back 5
+        miss
+          back 2
+
+    case jcc-label
+      take condition
+      take target
+
+      case not(known-labels.has(target))
+        back 6
+
+      fork
+        case is-long
+          back 6
+        miss
+          back 2
+
+    case call-label
+      take target
+      back 5
+
+    miss
+      firm probe-sink, make-byte-sink()
+      flex dummy-relocs, make list
+      firm empty-labels, make hash
+
+      emit-instruction
+        bind sink, probe-sink
+        bind relocations, dummy-relocs
+        bind label-offsets, empty-labels
+        bind inst, inst
+        bind is-long, is-long
+
+      back byte-sink-offset(probe-sink)
+
+# Encode a single standalone x86-64 instruction into raw bytes.
+task encode-x64-inst
+  take inst, like x64-inst
+  like bytes
+
+  firm sink, make-byte-sink()
+  flex relocations, make list
+  firm empty-labels, make hash
+
+  emit-instruction
+    bind sink, sink
+    bind relocations, relocations
+    bind label-offsets, empty-labels
+    bind inst, inst
+    bind is-long, true
+
+  back finish-bytes(sink)
+
+# Return true when a local `jmp-label`/`jcc-label` at
+# `current-offset` does not fit in a signed 8-bit relative
+# offset and must be promoted to `rel32`.
+task needs-long-branch, mark private
+  take inst, like x64-inst
+  take current-offset, like number
+  take label-offsets
+    like hash
+      like text
+      like number
+  like boolean
+
+  sift inst
+    case jmp-label
+      take target
+
+      fork
+        case label-offsets.has(target)
+          firm target-off, label-offsets.get(target)
+          firm delta, subtract(target-off, add(current-offset, 2))
+
+          back not(fits-i8(delta))
+        miss
+          back true
+
+    case jcc-label
+      take condition
+      take target
+
+      fork
+        case label-offsets.has(target)
+          firm target-off, label-offsets.get(target)
+          firm delta, subtract(target-off, add(current-offset, 2))
+
+          back not(fits-i8(delta))
+        miss
+          back true
+
+    miss back false
+
+# Encode an entire x86-64 function with monotone two-pass label
+# resolution and automatic short-vs-long branch relaxation
+# (`rel8` -> `rel32`). Returns the machine-code bytes, external
+# relocations, and resolved label offsets.
+task encode-x64-function
+  take instructions, like list, like x64-inst
+  like x64-encoded
+
+  firm total, instructions.length
+
+  flex defined-labels, make hash
+  flex branch-long, make list
+  flex fixed-sizes, make list
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm item, instructions.get(index)
+    branch-long.push(false)
+    sift item
+      case label
+        take name
+        defined-labels.set(name, 0)
+        fixed-sizes.push(0)
+      case align
+        take boundary
+        fixed-sizes.push(subtract(0, 1))
+      case jmp-label
+        take target
+        fixed-sizes.push(subtract(0, 1))
+      case jcc-label
+        take condition
+        take target
+        fixed-sizes.push(subtract(0, 1))
+      case call-label
+        take target
+        fixed-sizes.push(5)
+
+      miss
+        firm size
+          measure-instruction
+            bind inst, item
+            bind current-offset, 0
+            bind is-long, false
+            bind known-labels, defined-labels
+
+        fixed-sizes.push(size)
+    save index, add(index, 1)
+
+  # Iterative monotone branch relaxation: starts every local
+  # branch as short `rel8` (2 bytes) and promotes any
+  # out-of-range branch to `rel32` until all label offsets
+  # stabilize.
+  flex label-offsets, make hash
+  flex inst-offsets, make list
+  flex changed, true
+  flex pass-count, 0
+  firm max-passes, add(total, 2)
+
+  walk case, and(changed, is-below(pass-count, max-passes))
+    save changed, false
+    save label-offsets, make hash
+    save inst-offsets, make list
+    flex cursor, 0
+    flex scan, 0
+    walk case, is-below(scan, total)
+      firm item, instructions.get(scan)
+      inst-offsets.push(cursor)
+      sift item
+        case label
+          take name
+          label-offsets.set(name, cursor)
+
+        miss
+          firm cached, fixed-sizes.get(scan)
+
+          fork
+            case is-minimum(cached, 0)
+              save cursor, add(cursor, cached)
+            miss
+              firm size
+                measure-instruction
+                  bind inst, item
+                  bind current-offset, cursor
+                  bind is-long, branch-long.get(scan)
+                  bind known-labels, defined-labels
+              save cursor, add(cursor, size)
+      save scan, add(scan, 1)
+    flex check-index, 0
+    walk case, is-below(check-index, total)
+      case not(branch-long.get(check-index))
+        firm item, instructions.get(check-index)
+        firm cur-off, inst-offsets.get(check-index)
+
+        case
+          needs-long-branch
+            bind inst, item
+            bind current-offset, cur-off
+            bind label-offsets, label-offsets
+
+          branch-long.set(check-index, true)
+
+          save changed, true
+      save check-index, add(check-index, 1)
+    save pass-count, add(pass-count, 1)
+
+  # Final emission pass using converged label offsets and branch
+  # sizes.
+  firm sink, make-byte-sink()
+
+  flex relocations, make list
+  flex emit-index, 0
+
+  walk case, is-below(emit-index, total)
+    firm item, instructions.get(emit-index)
+    emit-instruction
+      bind sink, sink
+      bind relocations, relocations
+      bind label-offsets, label-offsets
+      bind inst, item
+      bind is-long, branch-long.get(emit-index)
+    save emit-index, add(emit-index, 1)
+
+  back
+    make x64-encoded
+      bind bytes, finish-bytes(sink)
+      bind relocations, relocations
+      bind label-offsets, label-offsets

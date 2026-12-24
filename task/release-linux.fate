@@ -1,0 +1,1155 @@
+# The Linux step of `pnpm fate:release` (linux-x64 and
+# linux-arm64 are built natively on on-demand EC2 Linux machines
+# via task/machine/ec2-linux.ts and smoke-run in the same
+# session). release.fate emits the Rust crate once and stages
+# each Linux platform, all but its native binary, then runs this
+# (its `linux` command, a child of the release) with the
+# environment it was given, which holds the EC2 key. This:
+#
+# 1 rents a Debian 13 machine (the library FATE_MACHINE_MODULE
+# or TERM_MACHINE_MODULE names, linux-x64 or linux-arm64, use
+# release) with build-essential, Rust and Docker
+# (`needs: ["build", "docker"]`, zero Node, zero Go), ending
+# itself after --hours 2 ships the emitted Rust crate
+# (`--crate <dir>`) to the machine and checks `rust:1-bookworm`
+# (Debian 12, glibc 2.36) via Docker, with a clean fallback to
+# host `rustc`/`cargo` if Docker is absent 3 BUILDS THE NATIVE
+# BINARY THERE inside `rust:1-bookworm` (or host fallback):
+# `cargo build --release --locked
+# --quiet`, verifies the resulting binary requires `GLIBC <=
+# 2.36` (Debian 12 Bookworm compatible as well as Ubuntu
+# 24.04+), and brings `target/release/fate` back into
+# `<stage>/fate/call/fate` (mode 0755) 4 packs the stage here
+# (task/release-pack.fate, as every platform is packed), and
+# ships the tarball back 5 SMOKE-RUNS THE TARBALL THERE WITH
+# ZERO NODE ON PATH: its sha256 read on the machine, unpacked
+# into a fresh folder under a fresh HOME, run under
+# `env -i HOME=... PATH=/usr/bin:/bin FATE_NEED=local
+# TERM_NEED=local` on the host AND
+#      inside `debian:12-slim` when Docker is available:
+# `fate/call/fate --version` and
+# `fate/call/fate build --plain --color never` on a one-file
+# project
+#   6  destroys the machine, in a `finally`, after a failure or a signal too
+#
+# It speaks to release.fate in JSON lines on stdout, matching
+# task/release-windows.fate: { form: 'tools' | 'native' |
+# 'waiting' | 'smoke' | 'built' | 'failed', platform:
+# 'linux-x64' | 'linux-arm64', ... }. Every other line (the
+# machine's own progress) is a note.
+#
+# FATE_MACHINE_MODULE=<machine.ts> node host/line.js run
+# task/release.fate -- linux --platform linux-x64 --crate <dir>
+# --stage <dir> --out <tar.gz> [--hours 2] [--fail-at
+# tools|native|packed|smoke] [--early]
+#
+# THE EARLY START. With --early the release starts this child
+# right after the Rust crate is emitted, so linux-x64,
+# linux-arm64, windows-x64 and local macOS builds run in
+# parallel: the machine is rented, its Rust toolchain checked
+# and `fate` built there, and then the child says `waiting` and
+# reads its stdin. The release writes `go` once the platform is
+# staged, and only then is `fate` pulled into the stage, packed
+# and smoke-run.
+load ./release-pack
+  find pack-payload
+  find packed-payload
+
+load @fate/base/environment
+  find variable
+
+load @fate/base/text
+  find contains, name text-contains
+  find rune-count
+  find split
+  find substring
+  find to-lower-case
+
+load @fate/base/list
+  find join, name list-join
+
+bind node-fs, name 'node:fs'
+
+bind node-path, name 'node:path'
+
+# where the step keeps what it sends, under the Linux user's
+# home directory
+task remote-folder
+  like text
+
+  back 'fate-release'
+
+form linux-context
+  link platform, like text
+  link stage, like text
+  link out, like text
+  link crate, like text
+  link bin-name, like text
+  link fail-at, like text
+  link early, like boolean
+  link machines, like dynamic
+
+form linux-answer
+  link packed, like packed-payload
+  link instance, like dynamic
+
+# ---- the host values Term has no word for ----
+bind raise-error
+  take message, like text
+  like void
+
+  case node
+    role typescript
+      (() => { throw new Error({message}) })()
+
+# one line of JSON on stdout, written through to the pipe before
+# anything else runs. A closed pipe (EPIPE) means the release
+# that started this step has ended: raised as one plain failure
+# so the session destroys the machine
+bind say-line
+  take said, like dynamic
+  like void
+
+  case node
+    role typescript
+      (() => {
+        try { require("node:fs").writeSync(1, JSON.stringify({said}) + "\n") } catch (e_) { if (e_?.code === "EPIPE") { throw new Error("the release that started this step has ended (its pipe is closed)") } throw e_ }
+      })()
+
+# the failure line, the last thing said: when the release has
+# ended there is nobody to tell, so a closed pipe is let go
+bind say-last-line
+  take said, like dynamic
+  like void
+
+  case node
+    role typescript
+      (() => {
+        try { require("node:fs").writeSync(1, JSON.stringify({said}) + "\n") } catch (e_) { if (e_?.code !== "EPIPE") { throw e_ } }
+      })()
+
+bind let-closed-stdout-go
+  like void
+
+  case node
+    role typescript
+      (() => { process.stdout.on("error", (e_) => { if (e_?.code !== "EPIPE") { throw e_ } }) })()
+
+bind tools-said
+  take platform, like text
+  take text, like text
+  like dynamic
+
+  case node
+    role typescript
+      ({ form: "tools", platform: {platform}, text: {text} })
+
+bind native-said
+  take platform, like text
+  take digest, like text
+  take bytes, like number
+  like dynamic
+
+  case node
+    role typescript
+      ({ form: "native", platform: {platform}, file: "call/fate", digest: {digest}, bytes: {bytes} })
+
+bind smoke-said
+  take platform, like text
+  take digest, like text
+  take version, like text
+  take made, like text
+  like dynamic
+
+  case node
+    role typescript
+      ({ form: "smoke", platform: {platform}, digest: {digest}, version: {version}, made: {made} })
+
+bind built-said
+  take platform, like text
+  take out, like text
+  take session, like dynamic
+  like dynamic
+
+  case node
+    role typescript
+      ({ form: "built", platform: {platform}, file: {out}, digest: {session}.answer.packed.digest, bytes: {session}.answer.packed.bytes, minutes: {session}.minutes, dollars: {session}.dollars, instance: {session}.answer.instance ?? "" })
+
+bind failed-said
+  take platform, like text
+  take message, like text
+  like dynamic
+
+  case node
+    role typescript
+      ({ form: "failed", platform: {platform}, message: {message} })
+
+bind waiting-said
+  take platform, like text
+  like dynamic
+
+  case node
+    role typescript
+      ({ form: "waiting", platform: {platform} })
+
+# THE EARLY START's go: true once a line `go` arrives on stdin,
+# false when stdin ends without one
+bind stdin-go
+  like dynamic
+
+  case node
+    role typescript
+      new Promise((settle_) => {
+        let done_ = false;
+        const lines_ = require("node:readline").createInterface({ input: process.stdin });
+        const end_ = (went_) => {
+          if (!done_) {
+            done_ = true;
+            lines_.close();
+            process.stdin.destroy();
+            settle_(went_)
+          }
+        };
+        lines_.on("line", (line_) => { if (line_.trim() === "go") end_(true) });
+        lines_.on("close", () => end_(false))
+      })
+
+bind error-message
+  take problem, like dynamic
+  like text
+
+  case node
+    role typescript
+      ({problem} instanceof Error ? {problem}.message : String({problem}))
+
+bind fail-exit
+  like void
+
+  case node
+    role typescript
+      (process.exitCode = 1, process.on("exit", () => { process.exitCode = 1 }))
+
+bind digest-of
+  take file, like text
+  like text
+
+  case node
+    role typescript
+      `sha256:${require("node:crypto").createHash("sha256").update(require("node:fs").readFileSync({file})).digest("hex")}`
+
+bind file-bytes
+  take file, like text
+  like number
+
+  case node
+    role typescript
+      require("node:fs").statSync({file}).size
+
+bind recursive-options
+  like dynamic
+
+  case node
+    role typescript
+      ({ recursive: true })
+
+bind forced-options
+  like dynamic
+
+  case node
+    role typescript
+      ({ recursive: true, force: true })
+
+bind force-options
+  like dynamic
+
+  case node
+    role typescript
+      ({ force: true })
+
+# resolve the crate root containing Cargo.toml (either `<crate>`
+# itself or its single `*-cargo` child), or empty text
+bind resolve-crate-root
+  take dir, like text
+  like text
+
+  case node
+    role typescript
+      ((fs_, path_) => {
+        if (!{dir} || !fs_.existsSync({dir})) return "";
+        if (fs_.existsSync(path_.join({dir}, "Cargo.toml"))) return {dir};
+        const subs_ = fs_.readdirSync({dir}).filter((name_) => name_.endsWith("-cargo") && fs_.existsSync(path_.join({dir}, name_, "Cargo.toml")));
+        return subs_.length === 1 ? path_.join({dir}, subs_[0]) : ""
+      })(require("node:fs"), require("node:path"))
+
+# read the release binary name from Cargo.toml ([[bin]] name,
+# else [package] name, else "fate")
+bind crate-bin-name
+  take crate-root, like text
+  like text
+
+  case node
+    role typescript
+      ((toml_) => {
+        const bin_ = /\[\[bin\]\][\s\S]*?\bname\s*=\s*"([^"]+)"/.exec(toml_);
+        if (bin_) return bin_[1];
+        const pkg_ = /\[package\][\s\S]*?\bname\s*=\s*"([^"]+)"/.exec(toml_);
+        return pkg_ ? pkg_[1] : "fate"
+      })(require("node:fs").readFileSync(require("node:path").join({crate-root}, "Cargo.toml"), "utf8"))
+
+# copy the full multi-crate workspace into a clean upload
+# directory (leaving out any local target/, .cargo/config.toml
+# or emit.json)
+bind prepare-crate-upload
+  take from, like text
+  take into, like text
+  like void
+
+  case node
+    role typescript
+      ((fs_, path_) => {
+        const sourceRoot_ = {from}
+        const destinationRoot_ = {into}
+        fs_.rmSync(destinationRoot_, { recursive: true, force: true })
+        fs_.cpSync(sourceRoot_, destinationRoot_, {
+          recursive: true,
+          filter: (source_) => {
+            const rel_ = path_.relative(sourceRoot_, source_).split(path_.sep).join("/")
+            if (rel_ === "") return true
+            if (rel_.split("/").includes("target")) return false
+            if (rel_ === ".cargo/config.toml" || rel_.endsWith("/.cargo/config.toml")) return false
+            if (rel_ === "emit.json" || rel_.endsWith("/emit.json")) return false
+            return true
+          },
+        })
+      })(process.getBuiltinModule("node:fs"), process.getBuiltinModule("node:path"))
+
+# the library TERM_MACHINE_MODULE names, from the folder the
+# person typed the command in (INIT_CWD, which pnpm sets)
+bind load-machines
+  take named, like text
+  like dynamic
+
+  case node
+    role typescript
+      import(require("node:url").pathToFileURL(require("node:path").resolve(process.env.INIT_CWD ?? process.cwd(), {named})).href).then((loaded_) => loaded_.default ?? loaded_)
+
+bind machine-run
+  take machines, like dynamic
+  take machine, like dynamic
+  take command, like text
+  take timeout, like number
+  like dynamic
+
+  case node
+    role typescript
+      {machines}.run({machine}, {command}, { timeout: {timeout} })
+
+bind machine-ship-in
+  take machines, like dynamic
+  take machine, like dynamic
+  take from, like text
+  take to, like text
+  like void
+
+  case node
+    role typescript
+      {machines}.shipIn({machine}, {from}, {to})
+
+bind machine-ship-out
+  take machines, like dynamic
+  take machine, like dynamic
+  take from, like text
+  take to, like text
+  like boolean
+
+  case node
+    role typescript
+      Boolean({machines}.shipOut({machine}, {from}, {to}))
+
+bind machine-redact
+  take machines, like dynamic
+  take text, like text
+  like text
+
+  case node
+    role typescript
+      {machines}.redact({text})
+
+bind machine-instance
+  take machine, like dynamic
+  like dynamic
+
+  case node
+    role typescript
+      {machine}.instance
+
+# the session the library rents: build-essential, Rust and
+# Docker (`needs: ["build", "docker"]`) via ec2-linux.ts so
+# Linux release binaries compile inside `rust:1-bookworm`
+# (Debian 12, glibc <= 2.36) with host fallback if Docker is off
+bind open-session
+  take machines, like dynamic
+  take platform, like text
+  take hours, like number
+  take work, like dynamic
+  take context, like dynamic
+  like dynamic
+
+  case node
+    role typescript
+      {machines}.session({ platform: {platform}, use: "release", needs: ["build", "docker"], hours: {hours}, work: (machine_, stopped_) => {work}(machine_, stopped_, {context}) })
+
+bind is-stopped
+  take stopped, like dynamic
+  like boolean
+
+  case node
+    role typescript
+      Boolean({stopped}())
+
+bind ran-stdout
+  take ran, like dynamic
+  like text
+
+  case node
+    role typescript
+      String({ran}.stdout)
+
+bind ran-stderr
+  take ran, like dynamic
+  like text
+
+  case node
+    role typescript
+      String({ran}.stderr)
+
+bind is-exit-zero
+  take ran, like dynamic
+  like boolean
+
+  case node
+    role typescript
+      ({ran}.status === 0)
+
+bind holds-text
+  take text, like text
+  take part, like text
+  like boolean
+
+  case node
+    role typescript
+      {text}.includes({part})
+
+# what the smoke run printed: the digest there, the version, and
+# the make's output
+bind smoke-digest
+  take text, like text
+  like text
+
+  case node
+    role typescript
+      /digest (sha256:[0-9a-f]{64})/.exec({text})?.[1] ?? ""
+
+bind smoke-version
+  take text, like text
+  like text
+
+  case node
+    role typescript
+      /^bin 0 (.*)$/m.exec({text})?.[1]?.trim() ?? ""
+
+bind smoke-made
+  take text, like text
+  like text
+
+  case node
+    role typescript
+      /^make 0 ([\s\S]*?)^host /m.exec({text})?.[1]?.trim() ?? ""
+
+bind smoke-built
+  take text, like text
+  like boolean
+
+  case node
+    role typescript
+      /base\.(ts|js)/.test({text})
+
+bind last-three
+  take made, like text
+  like text
+
+  case node
+    role typescript
+      {made}.split("\n").slice(-3).join(" | ")
+
+bind trimmed
+  take text, like text
+  like text
+
+  case node
+    role typescript
+      {text}.trim()
+
+# Keep the opening context, key compiler error lines, and tail
+# when build output is long so giant archiver/linker invocations
+# never slice off the actual failure headline.
+task tail-text
+  take input, like text
+  like text
+
+  firm total, rune-count(input)
+
+  fork test, is-maximum(total, 6000)
+    hold back input
+
+  flex error-lines, like list, like text
+    make list
+
+  walk split(input, '\n')
+    take line, like text
+
+    fork test, is-maximum(error-lines.length, 24)
+      hold
+        firm lowered, to-lower-case(line)
+
+        fork test
+          or
+            text-contains(lowered, 'error:')
+            text-contains(lowered, 'error[')
+            text-contains(lowered, 'fatal error')
+            text-contains(lowered, 'failed to run custom build command')
+            text-contains(lowered, 'could not compile')
+          hold
+            error-lines.push(line)
+
+  firm head-part, substring(input, 0, 1600)
+  firm tail-part, substring(input, subtract(total, 2400), total)
+  flex sections, like list, like text
+    make list
+
+  sections.push(head-part)
+
+  fork test, is-above(error-lines.length, 0)
+    hold
+      sections.push('--- error lines ---')
+      sections.push(list-join(error-lines, '\n'))
+
+  sections.push('--- tail ---')
+  sections.push(tail-part)
+
+  back list-join(sections, '\n')
+
+# ---- the step ----
+task fail-at
+  take wanted, like text
+  take step, like text
+  like void
+
+  fork test
+    hook test, is-equal(wanted, read step)
+    hold
+      raise-error('--fail-at {step}: a failure forced at this step')
+
+task halt-when-stopped
+  take stopped, like dynamic
+  like void
+
+  fork test
+    hook test, is-stopped(stopped)
+    hold
+      raise-error('stopped')
+
+# the stage holds a staged fate/ (package.json in it), and both
+# paths are given
+task check-staged
+  take stage, like text
+  take out, like text
+  like void
+
+  fork test
+    hook test
+      or
+        is-equal(stage, '')
+        is-equal(out, '')
+        not(node-fs.exists-sync(node-path.join(stage, 'fate', 'package.json')))
+    hold
+      raise-error '--stage <dir> holding a staged fate/ (package.json in it) and --out <tar.gz> are needed'
+
+# THE EARLY START: wait for the release's `go`, then for a
+# staged fate/
+task wait-staged, mark async
+  take context, like linux-context
+  like void
+
+  fork test
+    hook test, context.early
+    hold
+      say-line(waiting-said(context.platform))
+
+      firm went, call stdin-go, wait true
+
+      fork test
+        hook test, not(went)
+        hold
+          raise-error('the release ended before {context.platform} was staged')
+
+      check-staged(context.stage, context.out)
+
+# check the toolchain on the builder: prefer `rust:1-bookworm`
+# via Docker so shipped binaries target Debian 12 (glibc 2.36),
+# falling back cleanly to host `rustc`/`cargo` when Docker is
+# absent
+task tools-script
+  like text
+
+  flex lines, make list
+
+  lines.push('set -e')
+  lines.push 'if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then'
+  lines.push('  docker pull --quiet rust:1-bookworm >/dev/null')
+  lines.push('  echo "mode bookworm-docker"')
+  lines.push('  docker --version')
+  lines.push '  docker run --rm rust:1-bookworm sh -c \'rustc --version && cargo --version && ldd --version | head -n 1\''
+  lines.push('else')
+  lines.push('  echo "mode host-fallback"')
+  lines.push('  rustc --version && cargo --version')
+  lines.push('fi')
+
+  back lines.join('\n')
+
+form linux-cargo-tuning
+  link jobs, like text
+  link codegen-units, like text
+  link opt-level, like text
+  link lto, like text
+  link strip, like text
+  link fast-linker, like boolean
+  link cache-directory, like text
+  link timings, like boolean
+
+task read-bridge-variable, mark private
+  take fate-name, like text
+  take term-name, like text
+  like text
+
+  firm fate-value, trimmed(variable(fate-name))
+
+  fork test
+    hook test, is-unequal(fate-value, '')
+    hold back fate-value
+
+  back trimmed(variable(term-name))
+
+# Map a canonical release platform to its optional high-core metal
+# EC2 machine platform when `FATE_EC2_METAL=1` (or `TERM_EC2_METAL=1`)
+# is set in env, while keeping the canonical release platform name
+# everywhere else.
+task resolve-ec2-machine-platform
+  take platform, like text
+  like text
+
+  firm raw-metal, to-lower-case(read-bridge-variable('FATE_EC2_METAL', 'TERM_EC2_METAL'))
+  firm use-metal
+    or
+      is-equal(raw-metal, '1')
+      is-equal(raw-metal, 'true')
+
+  fork test
+    hook test, not(use-metal)
+    hold back platform
+
+  sift platform
+    case 'linux-x64'
+      back 'linux-x64-metal'
+    case 'linux-arm64'
+      back 'linux-arm64-metal'
+    case 'windows-x64'
+      back 'windows-x64-metal'
+    miss
+      back platform
+
+task resolve-linux-cargo-tuning
+  like linux-cargo-tuning
+
+  firm raw-jobs, read-bridge-variable('FATE_EC2_CARGO_JOBS', 'TERM_EC2_CARGO_JOBS')
+  flex jobs, raw-jobs
+
+  fork test
+    hook test, is-equal(jobs, '')
+    hold
+      save jobs, 'auto'
+
+  flex codegen-units
+    read-bridge-variable('FATE_EC2_CODEGEN_UNITS', 'TERM_EC2_CODEGEN_UNITS')
+
+  fork test
+    hook test, is-equal(codegen-units, '')
+    hold
+      save codegen-units
+        read-bridge-variable('FATE_CARGO_CODEGEN_UNITS', 'TERM_CARGO_CODEGEN_UNITS')
+
+  fork test
+    hook test, is-equal(codegen-units, '')
+    hold
+      save codegen-units, 'auto'
+
+  flex opt-level, read-bridge-variable('FATE_EC2_OPT_LEVEL', 'TERM_EC2_OPT_LEVEL')
+
+  fork test
+    hook test, is-equal(opt-level, '')
+    hold
+      save opt-level
+        read-bridge-variable('FATE_CARGO_OPT_LEVEL', 'TERM_CARGO_OPT_LEVEL')
+
+  fork test
+    hook test, is-equal(opt-level, '')
+    hold
+      save opt-level, '2'
+
+  flex lto, read-bridge-variable('FATE_CARGO_LTO', 'TERM_CARGO_LTO')
+
+  fork test
+    hook test, is-equal(lto, '')
+    hold
+      save lto, read-bridge-variable('FATE_EC2_LTO', 'TERM_EC2_LTO')
+
+  fork test
+    hook test, is-equal(lto, '')
+    hold
+      save lto, 'off'
+
+  flex strip, read-bridge-variable('FATE_CARGO_STRIP', 'TERM_CARGO_STRIP')
+
+  fork test
+    hook test, is-equal(strip, '')
+    hold
+      save strip, 'symbols'
+
+  firm raw-fast-linker
+    to-lower-case(read-bridge-variable('FATE_EC2_FAST_LINKER', 'TERM_EC2_FAST_LINKER'))
+  firm fast-linker
+    and
+      is-unequal(raw-fast-linker, '0')
+      is-unequal(raw-fast-linker, 'false')
+
+  flex cache-directory
+    read-bridge-variable('FATE_EC2_CARGO_CACHE_DIR', 'TERM_EC2_CARGO_CACHE_DIR')
+
+  fork test
+    hook test, is-equal(cache-directory, '')
+    hold
+      save cache-directory, '/opt/fate-cargo-target'
+
+  firm raw-timings
+    read-bridge-variable('FATE_EC2_CARGO_TIMINGS', 'TERM_EC2_CARGO_TIMINGS')
+  firm timings, and(is-unequal(raw-timings, '0'), is-unequal(raw-timings, 'false'))
+
+  back
+    make linux-cargo-tuning
+      bind jobs, jobs
+      bind codegen-units, codegen-units
+      bind opt-level, opt-level
+      bind lto, lto
+      bind strip, strip
+      bind fast-linker, fast-linker
+      bind cache-directory, cache-directory
+      bind timings, timings
+
+# compile the emitted Rust workspace in release mode inside
+# `rust:1-bookworm` (Debian 12, glibc <= 2.36) when Docker is
+# available, failing closed if any linked GLIBC symbol exceeds
+# 2.36; falls back cleanly to host cargo if Docker is off.
+# Auto-detects Rust's bundled `rust-lld` (`gcc-ld/ld.lld`),
+# `mold`, or system `lld` unless `FATE_EC2_FAST_LINKER=0`, and
+# seeds `$root/crate/target` from `/opt/fate-cargo-target` (or
+# `FATE_EC2_CARGO_CACHE_DIR`) when present on baked AMIs.
+task build-script
+  take bin-name, like text
+  take tuning, like linux-cargo-tuning
+    fall resolve-linux-cargo-tuning()
+  like text
+
+  firm remote, remote-folder()
+  flex timings-flag, ''
+
+  fork test
+    hook test, tuning.timings
+    hold
+      save timings-flag, ' --timings'
+
+  flex docker-profile-env, ''
+  flex host-profile-env, ''
+
+  fork test
+    hook test, is-unequal(tuning.opt-level, '')
+    hold
+      save docker-profile-env
+        '{docker-profile-env} -e CARGO_PROFILE_RELEASE_OPT_LEVEL={tuning.opt-level}'
+      save host-profile-env
+        '{host-profile-env} CARGO_PROFILE_RELEASE_OPT_LEVEL={tuning.opt-level}'
+
+  fork test
+    hook test, is-unequal(tuning.lto, '')
+    hold
+      save docker-profile-env
+        '{docker-profile-env} -e CARGO_PROFILE_RELEASE_LTO={tuning.lto}'
+      save host-profile-env, '{host-profile-env} CARGO_PROFILE_RELEASE_LTO={tuning.lto}'
+
+  fork test
+    hook test, is-unequal(tuning.strip, '')
+    hold
+      save docker-profile-env
+        '{docker-profile-env} -e CARGO_PROFILE_RELEASE_STRIP={tuning.strip}'
+      save host-profile-env
+        '{host-profile-env} CARGO_PROFILE_RELEASE_STRIP={tuning.strip}'
+
+  flex lines, make list
+
+  lines.push('set -eu')
+  lines.push('root="$HOME/{remote}"')
+  lines.push 'host_cpus=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)'
+
+  fork test
+    hook test, is-equal(tuning.jobs, 'auto')
+    hold
+      lines.push('cargo_jobs="$host_cpus"')
+    miss
+      lines.push('cargo_jobs="{tuning.jobs}"')
+
+  fork test
+    hook test, is-equal(tuning.codegen-units, 'auto')
+    hold
+      lines.push('cargo_cgu="$cargo_jobs"')
+      lines.push('if [ "$cargo_cgu" -lt 4 ] 2>/dev/null; then cargo_cgu=4; fi')
+      lines.push('if [ "$cargo_cgu" -gt 16 ] 2>/dev/null; then cargo_cgu=16; fi')
+    miss
+      lines.push('cargo_cgu="{tuning.codegen-units}"')
+
+  fork test
+    hook test
+      and
+        is-unequal(tuning.cache-directory, '')
+        is-unequal(tuning.cache-directory, '/opt/fate-cargo-target')
+    hold
+      lines.push('cache_dir=""')
+      lines.push 'if [ -d "{tuning.cache-directory}" ]; then cache_dir="{tuning.cache-directory}"; elif [ -d "/opt/fate-cargo-target" ]; then cache_dir="/opt/fate-cargo-target"; fi'
+    miss
+      lines.push('cache_dir="/opt/fate-cargo-target"')
+
+  lines.push 'if [ -n "$cache_dir" ] && [ -d "$cache_dir" ] && [ ! -e "$root/crate/target" ]; then'
+  lines.push '  echo "cargo cache: seeding $root/crate/target from $cache_dir"'
+  lines.push '  cp -rp --reflink=auto "$cache_dir" "$root/crate/target" 2>/dev/null || cp -rp "$cache_dir" "$root/crate/target"'
+  lines.push('  chmod -R u+w "$root/crate/target" 2>/dev/null || true')
+  lines.push('fi')
+  lines.push 'echo "cargo tuning: cpus=$host_cpus jobs=$cargo_jobs cgu=$cargo_cgu opt={tuning.opt-level} lto={tuning.lto} strip={tuning.strip} fast_linker={tuning.fast-linker} timings={tuning.timings}"'
+  lines.push 'if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then'
+  lines.push('  mkdir -p "$root/cargo"')
+
+  fork test
+    hook test, tuning.fast-linker
+    hold
+      lines.push '  docker run --rm -u "$(id -u):$(id -g)" -v "$root/crate:/fate-build/crate" -v "$root/cargo:/fate-build/cargo" -w /fate-build/crate -e HOME=/fate-build -e CARGO_HOME=/fate-build/cargo -e RUSTFLAGS="-Awarnings --remap-path-prefix=/fate-build=/fate-build" -e CARGO_BUILD_JOBS="$cargo_jobs" -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS="$cargo_cgu"{docker-profile-env} rust:1-bookworm sh -eu -c \'sysroot=$(rustc --print sysroot 2>/dev/null || true); host=$(rustc -vV 2>/dev/null | sed -n "s/^host: //p" || true); gcc_ld="$sysroot/lib/rustlib/$host/bin/gcc-ld"; if [ -n "$sysroot" ] && [ -n "$host" ] && [ -x "$gcc_ld/ld.lld" ]; then RUSTFLAGS="$RUSTFLAGS -C link-arg=-B$gcc_ld -C link-arg=-fuse-ld=lld"; echo "cargo linker: rust-lld ($gcc_ld/ld.lld)"; elif command -v mold >/dev/null 2>&1; then RUSTFLAGS="$RUSTFLAGS -C link-arg=-fuse-ld=mold"; echo "cargo linker: mold"; elif command -v ld.lld >/dev/null 2>&1 || command -v lld >/dev/null 2>&1; then RUSTFLAGS="$RUSTFLAGS -C link-arg=-fuse-ld=lld"; echo "cargo linker: lld"; else echo "cargo linker: default ld"; fi; export RUSTFLAGS; exec cargo build --release --locked --quiet{timings-flag}\''
+    miss
+      lines.push '  docker run --rm -u "$(id -u):$(id -g)" -v "$root/crate:/fate-build/crate" -v "$root/cargo:/fate-build/cargo" -w /fate-build/crate -e HOME=/fate-build -e CARGO_HOME=/fate-build/cargo -e RUSTFLAGS="-Awarnings --remap-path-prefix=/fate-build=/fate-build" -e CARGO_BUILD_JOBS="$cargo_jobs" -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS="$cargo_cgu"{docker-profile-env} rust:1-bookworm cargo build --release --locked --quiet{timings-flag}'
+
+  lines.push('  bin_path="$root/crate/target/release/{bin-name}"')
+  lines.push '  if [ ! -f "$bin_path" ] && [ -f "$root/crate/target/release/fate" ]; then bin_path="$root/crate/target/release/fate"; fi'
+  lines.push '  max_glibc=$(readelf -sW "$bin_path" 2>/dev/null | grep -oE \'GLIBC_[0-9]+\\.[0-9]+\' | sed \'s/^GLIBC_//\' | sort -Vu | tail -n 1 || true)'
+  lines.push '  if [ -n "$max_glibc" ] && ! dpkg --compare-versions "$max_glibc" le 2.36; then'
+  lines.push '    echo "glibc compatibility gate failed: binary requires GLIBC_$max_glibc (limit 2.36 for Debian 12)" >&2'
+  lines.push('    exit 1')
+  lines.push('  fi')
+  lines.push('else')
+
+  fork test
+    hook test, tuning.fast-linker
+    hold
+      lines.push('  rustflags="-Awarnings --remap-path-prefix=$HOME=/fate-build"')
+      lines.push('  sysroot=$(rustc --print sysroot 2>/dev/null || true)')
+      lines.push '  host=$(rustc -vV 2>/dev/null | sed -n "s/^host: //p" || true)'
+      lines.push('  gcc_ld="$sysroot/lib/rustlib/$host/bin/gcc-ld"')
+      lines.push '  if [ -n "$sysroot" ] && [ -n "$host" ] && [ -x "$gcc_ld/ld.lld" ]; then'
+      lines.push '    rustflags="$rustflags -C link-arg=-B$gcc_ld -C link-arg=-fuse-ld=lld"'
+      lines.push('    echo "cargo linker: rust-lld ($gcc_ld/ld.lld)"')
+      lines.push('  elif command -v mold >/dev/null 2>&1; then')
+      lines.push('    rustflags="$rustflags -C link-arg=-fuse-ld=mold"')
+      lines.push('    echo "cargo linker: mold"')
+      lines.push '  elif command -v ld.lld >/dev/null 2>&1 || command -v lld >/dev/null 2>&1; then'
+      lines.push('    rustflags="$rustflags -C link-arg=-fuse-ld=lld"')
+      lines.push('    echo "cargo linker: lld"')
+      lines.push('  else')
+      lines.push('    echo "cargo linker: default ld"')
+      lines.push('  fi')
+      lines.push '  cd "$root/crate" && RUSTFLAGS="$rustflags" CARGO_BUILD_JOBS="$cargo_jobs" CARGO_PROFILE_RELEASE_CODEGEN_UNITS="$cargo_cgu"{host-profile-env} cargo build --release --locked --quiet{timings-flag}'
+    miss
+      lines.push '  cd "$root/crate" && RUSTFLAGS="-Awarnings --remap-path-prefix=$HOME=/fate-build" CARGO_BUILD_JOBS="$cargo_jobs" CARGO_PROFILE_RELEASE_CODEGEN_UNITS="$cargo_cgu"{host-profile-env} cargo build --release --locked --quiet{timings-flag}'
+
+  lines.push('fi')
+
+  back lines.join('\n')
+
+# the smoke run's script: runs `fate` under
+# `env -i HOME=... PATH=/usr/bin:/bin FATE_NEED=local
+# TERM_NEED=local` (zero Node) on the host and, when Docker is
+# available, also verifies execution inside `debian:12-slim`
+# (real Debian 12 Bookworm, glibc 2.36)
+task smoke-script
+  take platform, like text
+  like text
+
+  firm remote, remote-folder()
+  flex lines, make list
+
+  lines.push('set -u')
+  lines.push('root="$HOME/{remote}"')
+  lines.push 'hash=$(sha256sum "$root/smoke/fate-{platform}.tar.gz" | awk \'\{print $1\}\')'
+  lines.push('echo "digest sha256:$hash"')
+  lines.push('rm -rf "$root/run" "$root/home" "$root/run12" "$root/home12"')
+  lines.push('mkdir -p "$root/run" "$root/home"')
+  lines.push 'tar -xzf "$root/smoke/fate-{platform}.tar.gz" -C "$root/run" || \{ echo "unpack failed $?"; exit 1; \}'
+  lines.push 'ver_out=$(env -i HOME="$root/home" PATH=/usr/bin:/bin FATE_NEED=local TERM_NEED=local "$root/run/fate/call/fate" --version 2>&1)'
+  lines.push('ver_code=$?')
+  lines.push('cd "$root/smoke/sample" || exit 1')
+  lines.push 'make_out=$(env -i HOME="$root/home" PATH=/usr/bin:/bin FATE_NEED=local TERM_NEED=local "$root/run/fate/call/fate" build --plain --color never 2>&1)'
+  lines.push('make_code=$?')
+  lines.push('hosted=$(find host -type f 2>/dev/null | tr \'\\n\' \' \')')
+  lines.push('b12_code=0')
+  lines.push('b12_out=""')
+  lines.push 'if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then'
+  lines.push('  docker pull --quiet debian:12-slim >/dev/null 2>&1 || true')
+  lines.push('  mkdir -p "$root/run12" "$root/home12"')
+  lines.push('  cp -R "$root/smoke/sample" "$root/run12/sample"')
+  lines.push('  rm -rf "$root/run12/sample/host"')
+  lines.push '  b12_out=$(docker run --rm -u "$(id -u):$(id -g)" -v "$root/run:/opt/run:ro" -v "$root/run12:/work" -v "$root/home12:/tmp/home" debian:12-slim sh -c \'env -i HOME=/tmp/home PATH=/usr/bin:/bin FATE_NEED=local TERM_NEED=local /opt/run/fate/call/fate --version && cd /work/sample && env -i HOME=/tmp/home PATH=/usr/bin:/bin FATE_NEED=local TERM_NEED=local /opt/run/fate/call/fate build --plain --color never\' 2>&1)'
+  lines.push('  b12_code=$?')
+  lines.push('fi')
+  lines.push('printf \'bin %s %s\\n\' "$ver_code" "$ver_out"')
+  lines.push('printf \'make %s %s\\n\' "$make_code" "$make_out"')
+  lines.push('printf \'host %s\\n\' "$hosted"')
+  lines.push 'if [ -n "$b12_out" ] || [ "$b12_code" -ne 0 ]; then printf \'bookworm %s %s\\n\' "$b12_code" "$b12_out"; fi'
+  lines.push 'if [ "$ver_code" -ne 0 ] || [ "$make_code" -ne 0 ] || [ "$b12_code" -ne 0 ]; then exit 1; fi'
+  lines.push('exit 0')
+
+  back lines.join('\n')
+
+# steps 2 to 5, on the machine the session rented
+task work-on-linux, mark async
+  take machine, like dynamic
+  take stopped, like dynamic
+  take context, like linux-context
+  like linux-answer
+
+  flex machines, context.machines
+  firm remote, remote-folder()
+
+  # 2 ship the emitted Rust crate and check rustc + cargo
+  machine-ship-in(machines, machine, context.crate, '{remote}/crate')
+
+  firm tools, machine-run(machines, machine, tools-script(), 300000)
+
+  fork test
+    hook test
+      or
+        not(is-exit-zero(tools))
+        not(holds-text(ran-stdout(tools), 'rustc'))
+        not(holds-text(ran-stdout(tools), 'cargo'))
+    hold
+      raise-error 'rustc and cargo are not ready on {context.platform}:\n{ran-stdout(tools)}{ran-stderr(tools)}'
+
+  say-line(tools-said(context.platform, trimmed(ran-stdout(tools))))
+  fail-at(context.fail-at, 'tools')
+  halt-when-stopped(stopped)
+
+  # 3 build the native binary with cargo in release mode inside
+  # Debian 12 Bookworm (glibc <= 2.36), or host fallback
+  firm tuning, resolve-linux-cargo-tuning()
+  firm built
+    machine-run(machines, machine, build-script(context.bin-name, tuning), 2400000)
+
+  fork test
+    hook test, not(is-exit-zero(built))
+    hold
+      raise-error 'fate was not built on {context.platform}:\n{tail-text('{ran-stdout(built)}{ran-stderr(built)}')}'
+
+  fork test
+    hook test, tuning.timings
+    hold
+      firm timing-dest
+        node-path.join node-path.dirname(context.stage)
+          '{context.platform}-cargo-timing.html'
+
+      machine-ship-out machines
+        machine
+        '{remote}/crate/target/cargo-timings/cargo-timing.html'
+        timing-dest
+
+  # with --early, the stage is only now staged: everything above
+  # ran while the release built and packed
+  wait-staged(context)
+  halt-when-stopped(stopped)
+
+  firm call-dir, node-path.join(context.stage, 'fate', 'call')
+
+  node-fs.mkdir-sync(call-dir, recursive-options())
+
+  firm bin, node-path.join(call-dir, 'fate')
+
+  node-fs.rm-sync(bin, force-options())
+
+  flex pulled
+    machine-ship-out machines
+      machine
+      '{remote}/crate/target/release/{context.bin-name}'
+      bin
+
+  fork test
+    hook test, and(not(pulled), is-unequal(context.bin-name, 'fate'))
+    hold
+      save pulled
+        machine-ship-out
+          bind machines, machines
+          bind machine, machine
+          bind from, '{remote}/crate/target/release/fate'
+          bind to, bin
+
+  fork test
+    hook test, not(pulled)
+    hold
+      raise-error 'target/release/{context.bin-name} was not built on {context.platform}:\n{ran-stdout(built)}{ran-stderr(built)}'
+
+  node-fs.chmod-sync(bin, 493)
+
+  firm native, digest-of(bin)
+  firm native-bytes, file-bytes(bin)
+
+  say-line(native-said(context.platform, native, native-bytes))
+  fail-at(context.fail-at, 'native')
+  halt-when-stopped(stopped)
+
+  # 4 packed here, as every platform is
+  firm packed, pack-payload(context.stage, context.out)
+
+  fail-at(context.fail-at, 'packed')
+
+  # 5 the tarball there, read back, unpacked fresh and run with
+  # PATH=/usr/bin:/bin (zero Node)
+  firm smoke
+    node-path.join(node-path.dirname(context.stage), '{context.platform}-smoke')
+
+  node-fs.rm-sync(smoke, forced-options())
+  node-fs.mkdir-sync(node-path.join(smoke, 'sample', 'code'), recursive-options())
+  node-fs.copy-file-sync context.out
+    node-path.join(smoke, 'fate-{context.platform}.tar.gz')
+  node-fs.write-file-sync node-path.join(smoke, 'sample', 'deck.fate')
+    'deck @sample/hello\nhead \'A sample project the release smoke-runs on Linux\'\nmark \'0.0.0\'\n'
+  node-fs.write-file-sync node-path.join(smoke, 'sample', 'code', 'base.fate')
+    'task greet\n  take name, like text\n  like text\n  back \'hello \{name\}\'\n'
+  machine-ship-in(machines, machine, smoke, '{remote}/smoke')
+  halt-when-stopped(stopped)
+
+  firm ran, machine-run(machines, machine, smoke-script(context.platform), 900000)
+  firm text, '{ran-stdout(ran)}{ran-stderr(ran)}'
+  firm there, smoke-digest(read text)
+  firm version, smoke-version(read text)
+  firm made, smoke-made(read text)
+
+  fork test
+    hook test
+      or
+        not(is-exit-zero(ran))
+        is-unequal(there, packed.digest)
+        is-equal(version, '')
+        not(smoke-built(read text))
+    hold
+      flex shown, there
+
+      fork test
+        hook test, is-equal(there, '')
+        hold
+          save shown, 'none'
+
+      raise-error 'the {context.platform} payload did not smoke-run there (digest there {shown}, here {packed.digest}):\n{trimmed(text)}'
+
+  say-line(smoke-said(context.platform, there, version, last-three(made)))
+  fail-at(context.fail-at, 'smoke')
+
+  back
+    make linux-answer
+      bind packed, packed
+      bind instance, machine-instance(machine)
+
+task release-on-linux, mark async
+  take root, like text
+  take platform, like text
+  take crate, like text
+  take stage, like text
+  take out, like text
+  take hours, like number
+  take fail-at, like text
+  take early, like boolean
+  like void
+
+  flex machines, ''
+  flex loaded, false
+
+  let-closed-stdout-go()
+
+  fork
+    mark unsafe
+    fork test
+      hook test
+        and(is-unequal(platform, 'linux-x64'), is-unequal(platform, 'linux-arm64'))
+      hold
+        raise-error('--platform must be linux-x64 or linux-arm64, not {platform}')
+    # with --early the stage is staged later (wait-staged), so
+    # only the paths are checked here
+    fork test
+      hook test, early
+      hold
+        fork test
+          hook test, or(is-equal(stage, ''), is-equal(out, ''))
+          hold
+            raise-error('--stage <dir> and --out <tar.gz> are needed')
+      miss
+        check-staged(stage, out)
+    firm crate-root, resolve-crate-root(crate)
+    fork test
+      hook test, is-equal(crate-root, '')
+      hold
+        raise-error('--crate <dir> holding Cargo.toml is needed')
+    firm bin-name, crate-bin-name(crate-root)
+    firm upload, node-path.join(node-path.dirname(stage), '{platform}-crate')
+    prepare-crate-upload(crate-root, upload)
+    firm named, read-bridge-variable('FATE_MACHINE_MODULE', 'TERM_MACHINE_MODULE')
+    fork test
+      hook test, is-equal(named, '')
+      hold
+        raise-error 'the {platform} step rents a machine through the module FATE_MACHINE_MODULE (or TERM_MACHINE_MODULE) names, and it is not set. A dry run on macOS can skip EC2 builds with --local-only'
+    save machines, load-machines(named, wait true)
+    save loaded, true
+    firm context
+      make linux-context
+        bind platform, platform
+        bind stage, stage
+        bind out, out
+        bind crate, upload
+        bind bin-name, bin-name
+        bind fail-at, fail-at
+        bind early, early
+        bind machines, machines
+    firm machine-platform, resolve-ec2-machine-platform(platform)
+    firm session
+      open-session(machines, machine-platform, hours, work-on-linux, context, wait true)
+    say-line(built-said(platform, out, session))
+
+  halt take
+    take problem
+    flex message, error-message(problem)
+
+    fork test
+      hook test, loaded
+      hold
+        save message, machine-redact(machines, message)
+
+    say-last-line(failed-said(platform, message))
+    call fail-exit

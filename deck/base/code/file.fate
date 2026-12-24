@@ -1,0 +1,312 @@
+# File system operations. The platform implementation is
+# selected at build time and hidden behind this API.
+mark stable
+
+load @fate/base/native/{platform}/file
+  find read-file
+  find write-file
+  find read-file-bytes
+  find write-file-bytes
+  find append-file
+  find remove-file
+  find copy-file
+  find move-file
+  find file-exists
+  find stat-file
+
+load @fate/base/file/stat
+  find path-status
+
+load @fate/base/file/directory
+  find make, name directory-make
+
+load @fate/base/file/handle
+  find file, name file-handle
+  find open-options, name handle-open-options
+  find open, name open-file-handle
+  find close, name close-file-handle
+
+load @fate/base/path
+  find directory, name path-directory
+
+load @fate/base/exception
+  find absence
+  find failure
+
+load ./mask
+  find io-error
+
+load ./result
+  find result
+
+load ./maybe
+  find maybe
+
+load ./time
+  find instant
+
+form file-kind
+  case regular
+  case directory
+  case symbolic-link
+  case other
+
+form file-metadata
+  link kind, like file-kind
+  link size, like number
+  link modified
+    like maybe
+      like instant
+  link created
+    like maybe
+      like instant
+  link permissions, like number
+  link is-readonly, like boolean
+
+form open-options
+  link read, like boolean, fall true
+  link write, like boolean, fall false
+  link create, like boolean, fall false
+  link append, like boolean, fall false
+  link truncate, like boolean, fall false
+
+form write-options
+  link create-directories, like boolean, fall false
+  link atomic, like boolean, fall false
+
+# Direct read without pre-checking `file-exists` (eliminates TOCTOU race window).
+# Missing paths raise `absence`, and all other OS refusals propagate cleanly.
+task read, mark async
+  take path, like text
+  like text
+
+  back read-file(path)
+
+task write, mark async
+  take path, like text
+  take data, like text
+
+  back write-file(path, data)
+
+# Raw byte IO without TOCTOU pre-check.
+task read-bytes, mark async
+  take path, like text
+  like bytes
+
+  back read-file-bytes(path)
+
+task write-bytes, mark async
+  take path, like text
+  take data, like bytes
+
+  back write-file-bytes(path, data)
+
+task append, mark async
+  take path, like text
+  take data, like text
+
+  back append-file(path, data)
+
+task remove, mark async
+  take path, like text
+
+  back remove-file(path)
+
+task copy, mark async
+  take from, like text
+  take to, like text
+
+  back copy-file(from, to)
+
+task move, mark async
+  take from, like text
+  take to, like text
+
+  back move-file(from, to)
+
+# whether a path exists, a file or a directory
+task exists, mark async
+  take path, like text
+  like boolean
+
+  back file-exists(path)
+
+# a path's size and whether it is a directory, in one record
+task stat, mark async
+  take path, like text
+  like path-status
+
+  back stat-file(path)
+
+# Canonical 3.10+ result-returning file operations and scoped `with-file`
+task to-io-error, mark private
+  take path, like text
+  take message, like text
+  like io-error
+
+  fork
+    case or(message.includes('ENOENT'), message.includes('no such file'), message.includes('Missing'))
+      back make not-found, bind path, path
+    case or(message.includes('EACCES'), message.includes('EPERM'), message.includes('permission'))
+      back make permission-denied, bind path, path
+    case or(message.includes('EEXIST'), message.includes('already exists'))
+      back make already-exists, bind path, path
+    miss
+      back make failed, bind message, message
+
+task read-text, mark async
+  take path, like text
+  like result
+    like text
+    like io-error
+
+  fork
+    mark unsafe
+    firm body, read-file(path, wait true)
+    back make okay, bind value, body
+
+  halt take
+    take problem
+    back make error, bind value, to-io-error(path, problem.note)
+
+task write-text, mark async
+  take path, like text
+  take content, like text
+  take options, like write-options, fall make write-options
+  like result
+    like boolean
+    like io-error
+
+  fork
+    mark unsafe
+    case options.create-directories
+      firm parent, path-directory(path)
+      case and(not(is-absent(parent)), not(is-equal(parent, '.')))
+        directory-make(parent)
+
+    fork
+      case options.atomic
+        firm staging, '{path}.tmp'
+        write-file(staging, content, wait true)
+        move-file(staging, path, wait true)
+      miss
+        write-file(path, content, wait true)
+
+    back make okay, bind value, true
+
+  halt take
+    take problem
+    back make error, bind value, to-io-error(path, problem.note)
+
+task read-result, mark async
+  take path, like text
+  like result
+    like bytes
+    like io-error
+
+  fork
+    mark unsafe
+    firm raw-bytes, read-file-bytes(path, wait true)
+    back make okay, bind value, raw-bytes
+
+  halt take
+    take problem
+    back make error, bind value, to-io-error(path, problem.note)
+
+task write-result, mark async
+  take path, like text
+  take data, like bytes
+  take options, like write-options, fall make write-options
+  like result
+    like boolean
+    like io-error
+
+  fork
+    mark unsafe
+    case options.create-directories
+      firm parent, path-directory(path)
+      case and(not(is-absent(parent)), not(is-equal(parent, '.')))
+        directory-make(parent)
+
+    fork
+      case options.atomic
+        firm staging, '{path}.tmp'
+        write-file-bytes(staging, data, wait true)
+        move-file(staging, path, wait true)
+      miss
+        write-file-bytes(path, data, wait true)
+
+    back make okay, bind value, true
+
+  halt take
+    take problem
+    back make error, bind value, to-io-error(path, problem.note)
+
+task metadata, mark async
+  take path, like text
+  like result
+    like file-metadata
+    like io-error
+
+  fork
+    mark unsafe
+    firm raw, stat-file(path)
+    flex kind, make regular
+    case raw.directory
+      save kind, make directory
+    back
+      make okay
+        bind value
+          make file-metadata
+            bind kind, kind
+            bind size, raw.size
+            bind modified, make none
+            bind created, make none
+            bind permissions, 420
+            bind is-readonly, false
+
+  halt take
+    take problem
+    back make error, bind value, to-io-error(path, problem.note)
+
+# Scoped file handle guard: always closes the handle even when `call` halts.
+task with-file, mark async
+  suit output
+  take path, like text
+  take options, like open-options, fall make open-options
+  take action
+    like task
+      mark async
+      take handle, like file-handle
+      like output
+  like result
+    like output
+    like io-error
+
+  flex opened-handle, make list
+
+  fork
+    mark unsafe
+    firm mapped-options
+      make handle-open-options
+        bind read, options.read
+        bind write, options.write
+        bind create, options.create
+        bind append, options.append
+        bind clear, options.truncate
+    firm handle, open-file-handle(path, mapped-options, wait true)
+    opened-handle.push(handle)
+    firm value, action(handle, wait true)
+    close-file-handle(handle, wait true)
+    back make okay, bind value, value
+
+  halt take
+    take problem
+    case is-above(opened-handle.length, 0)
+      fork
+        mark unsafe
+        close-file-handle(opened-handle.at(0), wait true)
+      halt take
+        take close-problem
+        back make error, bind value, to-io-error(path, problem.note)
+    back make error, bind value, to-io-error(path, problem.note)

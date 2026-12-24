@@ -1,0 +1,3136 @@
+# Declarative text PEG `mint` IR, parser, static validator, and
+# hash-indexed runtime engine (`@fate/grammar/mint`).
+#
+# Parses declarative `mint.term` modules via
+# `@fate/grammar/engine` (zero hand-rolled character loops, zero
+# `@fate/compiler` dependency), validates rule/slot references
+# statically, and evaluates match trees in O(nodes) time with
+# anonymous-wrapper traversal.
+mark stable
+
+load @fate/base/boolean
+  find and
+  find not
+  find or
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find get
+  find join
+  find length, name list-length
+  find list
+  find push
+
+load @fate/base/maybe
+  find maybe
+  find none
+  find some
+
+load @fate/base/result
+  find error
+  find okay
+  find result
+
+load @fate/base/text
+  find rune-count
+  find substring
+  find to-lower-case
+  find to-upper-case
+  find trim
+
+load @fate/base/float
+  find to-number
+
+load @fate/base/text/number
+  find read-number
+
+load ./diagnostic
+  find diagnostic-severity
+  find make-parse-diagnostic
+  find make-parse-failure
+  find make-parse-okay
+  find make-source-span
+  find parse-diagnostic
+  find parse-outcome
+  find severity-error
+  find source-span
+
+load ./engine
+  find grammar-engine
+  find grammar-match
+  find grammar-pattern
+  find grammar-rule
+  find make-grammar-engine
+  find match-choice
+  find match-literal
+  find match-optional
+  find match-range
+  find match-reference
+  find match-repeat
+  find match-sequence
+  find run-grammar-engine
+
+# ---- Public IR Forms ----
+
+form mint-capture-kind
+  case capture-save
+  case capture-line
+  case capture-knit
+    link key-field, like text
+  case capture-flag
+  case capture-span
+  case capture-text
+    link trimmed, like boolean
+
+form mint-capture
+  link rule-name, like text
+  link submint, like maybe, like text
+    fall make none
+  link slot-name, like text
+  link kind, like mint-capture-kind
+  link required, like boolean
+    fall true
+  link fallback, like maybe, like text
+    fall make none
+  link trimmed, like boolean
+    fall false
+
+form mint-bind-source
+  case bind-slot
+    link slot-name, like text
+  case bind-text
+    link trimmed, like boolean
+  case bind-value
+  case bind-call
+    link function-name, like text
+    link arguments, like list, like mint-bind-source
+  case bind-literal
+    link literal-value, like text
+  case bind-boolean
+    link literal-value, like boolean
+  case bind-none
+
+form mint-field-bind
+  link field-name, like text
+  link source, like mint-bind-source
+
+form mint-sift-matcher
+  case sift-rule
+    link rule-name, like text
+    link submint, like maybe, like text
+      fall make none
+  case sift-text
+    link literal-text, like text
+  case sift-fallback
+
+form mint-fold-kind
+  case fold-left
+  case fold-right
+  case fold-step
+
+form mint-fold-spec, mark shared
+  link kind, like mint-fold-kind
+  link terms-slot, like text
+  link operators-slot, like text
+  link constant-operator, like maybe, like text
+    fall make none
+  link parameters, like list, like text
+  link build, like mint-build-spec
+
+form mint-sift-branch
+  link matcher, like mint-sift-matcher
+  link captures, like list, like mint-capture
+  link build, like mint-build-spec
+
+form mint-build-spec
+  case build-make
+    link form-name, like text
+    link bindings, like list, like mint-field-bind
+  case build-back
+    link slot-name, like text
+  case build-call
+    link function-name, like text
+    link arguments, like list, like mint-bind-source
+  case build-sift
+    link branches, like list, like mint-sift-branch
+  case build-fold
+    link fold, like mint-fold-spec
+
+form mint-import-item
+  link name, like text
+  link alias, like maybe, like text
+    fall make none
+
+form mint-import
+  link target, like text
+  link items, like list, like mint-import-item
+
+form mint-rule
+  link name, like text
+  link source-rule, like text
+  link return-type, like maybe, like text
+    fall make none
+  link captures, like list, like mint-capture
+  link build, like mint-build-spec
+
+form mint-module
+  link imports, like list, like mint-import
+  link rules, like list, like mint-rule
+  link rule-index
+    like hash
+      like text
+      like mint-rule
+
+# ---- Runtime Values & Engine ----
+
+form mint-value
+  case mint-text
+    link value, like text
+  case mint-boolean
+    link value, like boolean
+  case mint-number
+    link value, like number
+  case mint-none
+  case mint-some
+    link value, like mint-value
+  case mint-span
+    link span, like source-span
+  case mint-list
+    link items, like list, like mint-value
+  case mint-hash
+    link entries
+      like hash
+        like text
+        like mint-value
+  case mint-record
+    link form-name, like text
+    link fields
+      like hash
+        like text
+        like mint-value
+
+form mint-engine
+  link module, like mint-module
+  link helpers
+    like hash
+      like text
+      like task
+        take arguments, like list, like mint-value
+        like mint-value
+
+  task run, mark roam
+    take self
+    take root-rule, like text
+    take root-match, like grammar-match
+    like parse-outcome, like mint-value
+
+    back run-mint-engine(self, root-rule, root-match)
+
+# ---- Internal Syntax Tree for `mint.term` ----
+
+form mint-call-syntax, mark hide
+  link function-name, like text
+  link arguments, like list, like mint-atom
+
+form mint-atom, mark hide
+  link value, like text
+  link quoted, like boolean
+  link call, like maybe, like mint-call-syntax
+    fall make none
+
+form mint-clause, mark hide
+  link items, like list, like list, like mint-atom
+  link indent, like number
+  link line-number, like number
+  link start-offset, like number
+  link end-offset, like number
+  link children, like list, like mint-clause
+
+# ---- Declarative PEG Grammar for `mint.term` ----
+
+task pattern-literal, mark private
+  take value, like text
+  like grammar-pattern
+
+  back make match-literal, bind value, value
+
+task pattern-range, mark private
+  take minimum-code, like number
+  take maximum-code, like number
+  like grammar-pattern
+
+  back
+    make match-range
+      bind minimum-code, minimum-code
+      bind maximum-code, maximum-code
+
+task pattern-reference, mark private
+  take rule-name, like text
+  like grammar-pattern
+
+  back make match-reference, bind rule-name, rule-name
+
+task pattern-optional, mark private
+  take inner, like grammar-pattern
+  like grammar-pattern
+
+  back make match-optional, bind inner, inner
+
+task pattern-many, mark private
+  take inner, like grammar-pattern
+  like grammar-pattern
+
+  back
+    make match-repeat
+      bind inner, inner
+      bind minimum-count, 0
+
+task pattern-some, mark private
+  take inner, like grammar-pattern
+  like grammar-pattern
+
+  back
+    make match-repeat
+      bind inner, inner
+      bind minimum-count, 1
+
+task pattern-sequence, mark private
+  take items, like list, like grammar-pattern
+  like grammar-pattern
+
+  back make match-sequence, bind items, items
+
+task pattern-choice, mark private
+  take branches, like list, like grammar-pattern
+  like grammar-pattern
+
+  back make match-choice, bind branches, branches
+
+task pattern-wrap, mark private
+  take inner, like grammar-pattern
+  like grammar-pattern
+
+  flex items, make list
+  push(items, inner)
+
+  back pattern-sequence(items)
+
+task add-grammar-rule, mark private
+  take rules, like list, like grammar-rule
+  take name, like text
+  take pattern, like grammar-pattern
+  like boolean
+
+  push rules
+    make grammar-rule
+      bind name, name
+      bind pattern, pattern
+
+  back true
+
+firm mint-parser-engine-cache
+  like hash
+    like text
+    like grammar-engine
+  make hash
+
+task make-mint-syntax-engine
+  mark private
+  mark roam
+  like grammar-engine
+
+  fork test, mint-parser-engine-cache.has('default')
+    hold back mint-parser-engine-cache.get('default')
+
+  flex rules, make list
+
+  # document := line* indent
+  flex document-items, make list
+
+  push(document-items, pattern-many(pattern-reference('line')))
+  push(document-items, pattern-reference('indent'))
+  add-grammar-rule rules, 'document', pattern-sequence(document-items)
+
+  # line := comment-line | blank-line | clause-line
+  flex line-branches, make list
+
+  push(line-branches, pattern-wrap(pattern-reference('comment-line')))
+  push(line-branches, pattern-wrap(pattern-reference('blank-line')))
+  push(line-branches, pattern-wrap(pattern-reference('clause-line')))
+  add-grammar-rule(rules, 'line', pattern-choice(line-branches))
+
+  # comment-line := indent '#' non-newline* line-break?
+  flex comment-items, make list
+
+  push(comment-items, pattern-reference('indent'))
+  push(comment-items, pattern-literal('#'))
+  push(comment-items, pattern-many(pattern-reference('non-newline')))
+  push(comment-items, pattern-optional(pattern-reference('line-break')))
+  add-grammar-rule(rules, 'comment-line', pattern-sequence(comment-items))
+
+  # blank-line := indent line-break
+  flex blank-with-break, make list
+
+  push(blank-with-break, pattern-reference('indent'))
+  push(blank-with-break, pattern-reference('line-break'))
+  add-grammar-rule(rules, 'blank-line', pattern-sequence(blank-with-break))
+
+  # clause-line := indent clause-item (',' hspace clause-item)*
+  # hspace inline-comment? line-break?
+  flex comma-tail, make list
+
+  push(comma-tail, pattern-reference('horizontal-space'))
+  push(comma-tail, pattern-literal(','))
+  push(comma-tail, pattern-reference('horizontal-space'))
+  push(comma-tail, pattern-reference('clause-item'))
+
+  flex clause-line-items, make list
+
+  push(clause-line-items, pattern-reference('indent'))
+  push(clause-line-items, pattern-reference('clause-item'))
+  push(clause-line-items, pattern-many(pattern-sequence(comma-tail)))
+  push(clause-line-items, pattern-reference('horizontal-space'))
+  push(clause-line-items, pattern-optional(pattern-reference('inline-comment')))
+  push(clause-line-items, pattern-optional(pattern-reference('line-break')))
+  add-grammar-rule(rules, 'clause-line', pattern-sequence(clause-line-items))
+
+  # inline-comment := '#' non-newline*
+  flex inline-comment-items, make list
+
+  push(inline-comment-items, pattern-literal('#'))
+  push(inline-comment-items, pattern-many(pattern-reference('non-newline')))
+  add-grammar-rule(rules, 'inline-comment', pattern-sequence(inline-comment-items))
+
+  # clause-item := atom (hgap atom)*
+  flex atom-tail, make list
+
+  push(atom-tail, pattern-reference('horizontal-gap'))
+  push(atom-tail, pattern-reference('atom'))
+
+  flex clause-item-parts, make list
+
+  push(clause-item-parts, pattern-reference('atom'))
+  push(clause-item-parts, pattern-many(pattern-sequence(atom-tail)))
+  add-grammar-rule(rules, 'clause-item', pattern-sequence(clause-item-parts))
+
+  # atom := quoted-string | call-expression | word-token
+  flex atom-branches, make list
+
+  push(atom-branches, pattern-wrap(pattern-reference('quoted-string')))
+  push(atom-branches, pattern-wrap(pattern-reference('call-expression')))
+  push(atom-branches, pattern-wrap(pattern-reference('word-token')))
+  add-grammar-rule(rules, 'atom', pattern-choice(atom-branches))
+
+  # call-expression := call-name '(' hspace call-arguments?
+  # hspace ')'
+  flex call-arg-tail, make list
+
+  push(call-arg-tail, pattern-reference('horizontal-space'))
+  push(call-arg-tail, pattern-literal(','))
+  push(call-arg-tail, pattern-reference('horizontal-space'))
+  push(call-arg-tail, pattern-reference('call-argument'))
+
+  flex call-args-items, make list
+
+  push(call-args-items, pattern-reference('call-argument'))
+  push(call-args-items, pattern-many(pattern-sequence(call-arg-tail)))
+  add-grammar-rule(rules, 'call-arguments', pattern-sequence(call-args-items))
+
+  flex call-arg-branches, make list
+
+  push(call-arg-branches, pattern-wrap(pattern-reference('quoted-string')))
+  push(call-arg-branches, pattern-wrap(pattern-reference('call-expression')))
+  push(call-arg-branches, pattern-wrap(pattern-reference('word-token')))
+  add-grammar-rule(rules, 'call-argument', pattern-choice(call-arg-branches))
+
+  flex call-expr-items, make list
+
+  push(call-expr-items, pattern-reference('call-name'))
+  push(call-expr-items, pattern-literal('('))
+  push(call-expr-items, pattern-reference('horizontal-space'))
+  push(call-expr-items, pattern-optional(pattern-reference('call-arguments')))
+  push(call-expr-items, pattern-reference('horizontal-space'))
+  push(call-expr-items, pattern-literal(')'))
+  add-grammar-rule(rules, 'call-expression', pattern-sequence(call-expr-items))
+  add-grammar-rule(rules, 'call-name', pattern-some(pattern-reference('word-rune')))
+
+  # quoted-string := '\'' (escaped-rune | string-plain-rune)*
+  # '\''
+  flex string-body-branches, make list
+
+  push(string-body-branches, pattern-wrap(pattern-reference('escaped-rune')))
+  push(string-body-branches, pattern-wrap(pattern-reference('string-plain-rune')))
+
+  flex quoted-items, make list
+
+  push(quoted-items, pattern-literal('\''))
+  push(quoted-items, pattern-many(pattern-choice(string-body-branches)))
+  push(quoted-items, pattern-literal('\''))
+  add-grammar-rule(rules, 'quoted-string', pattern-sequence(quoted-items))
+
+  # escaped-rune := '\\' non-newline
+  flex escaped-items, make list
+
+  push(escaped-items, pattern-literal('\\'))
+  push(escaped-items, pattern-reference('non-newline'))
+  add-grammar-rule(rules, 'escaped-rune', pattern-sequence(escaped-items))
+
+  # string-plain-rune := any printable rune except '\'' (39) and
+  # '\\' (92)
+  flex plain-string-ranges, make list
+
+  push(plain-string-ranges, pattern-range(32, 38))
+  push(plain-string-ranges, pattern-range(40, 91))
+  push(plain-string-ranges, pattern-range(93, 1114111))
+  add-grammar-rule(rules, 'string-plain-rune', pattern-choice(plain-string-ranges))
+
+  # word-token := word-rune+
+  add-grammar-rule(rules, 'word-token', pattern-some(pattern-reference('word-rune')))
+
+  # word-rune := visible non-whitespace except '#' (35), '\''
+  # (39), '(' (40), ')' (41), ',' (44)
+  flex word-ranges, make list
+
+  push(word-ranges, pattern-range(33, 34))
+  push(word-ranges, pattern-range(36, 38))
+  push(word-ranges, pattern-range(42, 43))
+  push(word-ranges, pattern-range(45, 126))
+  push(word-ranges, pattern-range(128, 1114111))
+  add-grammar-rule(rules, 'word-rune', pattern-choice(word-ranges))
+
+  # whitespace & newlines
+  add-grammar-rule(rules, 'indent', pattern-many(pattern-reference('space-rune')))
+  add-grammar-rule rules
+    'horizontal-space'
+    pattern-many(pattern-reference('space-rune'))
+  add-grammar-rule rules
+    'horizontal-gap'
+    pattern-some(pattern-reference('space-rune'))
+
+  flex space-branches, make list
+
+  push(space-branches, pattern-literal(' '))
+  push(space-branches, pattern-literal('\t'))
+  add-grammar-rule(rules, 'space-rune', pattern-choice(space-branches))
+
+  flex break-branches, make list
+
+  push(break-branches, pattern-literal('\r\n'))
+  push(break-branches, pattern-literal('\n'))
+  push(break-branches, pattern-literal('\r'))
+  add-grammar-rule(rules, 'line-break', pattern-choice(break-branches))
+
+  flex non-newline-ranges, make list
+
+  push(non-newline-ranges, pattern-range(9, 9))
+  push(non-newline-ranges, pattern-range(32, 1114111))
+  add-grammar-rule(rules, 'non-newline', pattern-choice(non-newline-ranges))
+
+  firm engine, make-grammar-engine('document', rules)
+
+  mint-parser-engine-cache.set('default', engine)
+  back engine
+
+# ---- Anonymous-Wrapper Match Indexing ----
+
+task index-named-children-into
+  mark private
+  mark roam
+  take node, like grammar-match
+  take index
+    like hash
+      like text
+      like list, like grammar-match
+  like boolean
+
+  walk node.children
+    take child
+
+    fork test, is-equal(child.rule-name, '')
+      hold
+        index-named-children-into(child, index)
+      miss
+        fork test, index.has(child.rule-name)
+          hold
+            firm bucket, index.get(child.rule-name)
+
+            push(bucket, child)
+          miss
+            flex created, make list
+
+            push(created, child)
+            index.set(child.rule-name, created)
+
+  back true
+
+# Build an O(children) hash index of immediate named children
+# under `node`, automatically descending through anonymous
+# wrapper nodes (`rule-name == ''`) while stopping at named rule
+# boundaries.
+task index-named-children, mark roam
+  take node, like grammar-match
+  like hash
+    like text
+    like list, like grammar-match
+
+  flex index
+    like hash
+      like text
+      like list, like grammar-match
+    make hash
+
+  index-named-children-into(node, index)
+  back index
+
+# Collect immediate named matches for `target-rule` in source
+# order.
+task collect-named-matches, mark roam
+  take node, like grammar-match
+  take target-rule, like text
+  like list, like grammar-match
+
+  firm index, index-named-children(node)
+
+  fork test, index.has(target-rule)
+    hold back index.get(target-rule)
+
+  flex empty, make list
+  back empty
+
+# Return the first immediate named match for `target-rule`, or
+# `none`.
+task find-named-match, mark roam
+  take node, like grammar-match
+  take target-rule, like text
+  like maybe, like grammar-match
+
+  firm items, collect-named-matches(node, target-rule)
+
+  fork test, is-above(list-length(items), 0)
+    hold back make some, bind value, get(items, 0)
+
+  back make none
+
+# ---- Lowering Parsed `mint.term` Lines into Clause Tree ----
+
+task decode-quoted-string
+  mark private
+  mark roam
+  take quoted-node, like grammar-match
+  like text
+
+  flex pieces, make list
+
+  # Walk raw children in source order to preserve exact escape
+  # interleaving.
+  walk quoted-node.children
+    take child
+    decode-quoted-child(child, pieces)
+
+  back join(pieces, '')
+
+task decode-quoted-child
+  mark private
+  mark roam
+  take node, like grammar-match
+  take pieces, like list, like text
+  like boolean
+
+  fork test, is-equal(node.rule-name, 'string-plain-rune')
+    hold
+      push(pieces, node.matched-text)
+      back true
+
+  fork test, is-equal(node.rule-name, 'escaped-rune')
+    hold
+      firm raw, node.matched-text
+      firm second, substring(raw, 1, 2)
+
+      sift second
+        case 'n'
+          push(pieces, '\n')
+        case 'r'
+          push(pieces, '\r')
+        case 't'
+          push(pieces, '\t')
+        miss push(pieces, second)
+
+      back true
+
+  walk node.children
+    take child
+    decode-quoted-child(child, pieces)
+
+  back true
+
+task extract-atom
+  mark private
+  mark roam
+  take atom-node, like grammar-match
+  like mint-atom
+
+  firm quoted-nodes, collect-named-matches(atom-node, 'quoted-string')
+
+  fork test, is-above(list-length(quoted-nodes), 0)
+    hold
+      back
+        make mint-atom
+          bind value, decode-quoted-string(get(quoted-nodes, 0))
+          bind quoted, true
+          bind call, make none
+
+  firm call-nodes, collect-named-matches(atom-node, 'call-expression')
+
+  fork test, is-above(list-length(call-nodes), 0)
+    hold
+      firm call-node, get(call-nodes, 0)
+      firm name-nodes, collect-named-matches(call-node, 'call-name')
+      flex function-name, ''
+
+      fork test, is-above(list-length(name-nodes), 0)
+        hold
+          save function-name, get(name-nodes, 0).matched-text
+
+      flex arguments, make list
+      firm arguments-group, collect-named-matches(call-node, 'call-arguments')
+
+      fork test, is-above(list-length(arguments-group), 0)
+        hold
+          firm argument-nodes
+            collect-named-matches(get(arguments-group, 0), 'call-argument')
+
+          walk argument-nodes
+            take argument-node
+            push(arguments, extract-atom(argument-node))
+
+      firm parsed-call
+        make mint-call-syntax
+          bind function-name, function-name
+          bind arguments, arguments
+
+      back
+        make mint-atom
+          bind value, call-node.matched-text
+          bind quoted, false
+          bind call, make some, bind value, parsed-call
+
+  back
+    make mint-atom
+      bind value, atom-node.matched-text
+      bind quoted, false
+      bind call, make none
+
+task extract-clause-line
+  mark private
+  mark roam
+  take clause-node, like grammar-match
+  take line-number, like number
+  like mint-clause
+
+  firm indent-nodes, collect-named-matches(clause-node, 'indent')
+  flex indent-width, 0
+
+  fork test, is-above(list-length(indent-nodes), 0)
+    hold
+      save indent-width, rune-count(get(indent-nodes, 0).matched-text)
+
+  firm item-nodes, collect-named-matches(clause-node, 'clause-item')
+  flex items, make list
+
+  walk item-nodes
+    take item-node
+    firm atom-nodes, collect-named-matches(item-node, 'atom')
+    flex atoms, make list
+    walk atom-nodes
+      take atom-node
+      push(atoms, extract-atom(atom-node))
+
+    push(items, atoms)
+
+  flex children, make list
+
+  back
+    make mint-clause
+      bind items, items
+      bind indent, indent-width
+      bind line-number, line-number
+      bind start-offset, clause-node.start-offset
+      bind end-offset, clause-node.end-offset
+      bind children, children
+
+task attach-clause-children
+  mark private
+  mark roam
+  take flat-clauses, like list, like mint-clause
+  like list, like mint-clause
+
+  flex roots, like list, like mint-clause
+    make list
+  flex stack, like list, like mint-clause
+    make list
+
+  walk flat-clauses
+    take current
+    flex popping, true
+
+    walk test
+      hook test, and(popping, is-above(list-length(stack), 0))
+      hook hold
+        firm top-index, subtract(list-length(stack), 1)
+        firm top-clause, get(stack, top-index)
+
+        fork test, is-minimum(top-clause.indent, current.indent)
+          hold
+            stack.pop()
+          miss
+            save popping, false
+
+    fork test, is-equal(list-length(stack), 0)
+      hold
+        push(roots, current)
+      miss
+        firm parent-index, subtract(list-length(stack), 1)
+        firm parent-clause, get(stack, parent-index)
+        firm parent-children, like list, like mint-clause
+          parent-clause.children
+
+        parent-children.push(current)
+
+    push(stack, current)
+
+  back roots
+
+# ---- Clause Helpers ----
+
+task atom-at, mark private
+  take atoms, like list, like mint-atom
+  take index, like number
+  like text
+
+  fork test, is-below(index, list-length(atoms))
+    hold back get(atoms, index).value
+
+  back ''
+
+task atom-is-quoted, mark private
+  take atoms, like list, like mint-atom
+  take index, like number
+  like boolean
+
+  fork test, is-below(index, list-length(atoms))
+    hold back get(atoms, index).quoted
+
+  back false
+
+task item-at, mark private
+  take clause, like mint-clause
+  take index, like number
+  like list, like mint-atom
+
+  fork test, is-below(index, list-length(clause.items))
+    hold back get(clause.items, index)
+
+  flex empty, make list
+  back empty
+
+task clause-head, mark private
+  take clause, like mint-clause
+  like text
+
+  back atom-at(item-at(clause, 0), 0)
+
+task clause-second, mark private
+  take clause, like mint-clause
+  like text
+
+  back atom-at(item-at(clause, 0), 1)
+
+task clause-span, mark private
+  take clause, like mint-clause
+  like source-span
+
+  back make-source-span(clause.start-offset, clause.end-offset, clause.line-number, 1)
+
+task add-mint-diagnostic, mark private
+  take diagnostics, like list, like parse-diagnostic
+  take code, like text
+  take message, like text
+  take span, like source-span
+  like boolean
+
+  firm severity, make severity-error
+  firm no-hint, like maybe, like text
+    make none
+
+  push diagnostics
+    make-parse-diagnostic
+      bind code, code
+      bind message, message
+      bind span, span
+      bind severity, severity
+      bind hint, no-hint
+
+  back true
+
+# ---- Lowering Clause Tree into `mint-module` ----
+
+task parse-bind-source-atom
+  mark private
+  mark roam
+  take atom, like mint-atom
+  like mint-bind-source
+
+  fork test, atom.quoted
+    hold back make bind-literal, bind literal-value, atom.value
+
+  sift atom.call
+    case some
+      take value, name parsed-call
+      flex parsed-arguments, make list
+      walk parsed-call.arguments
+        take argument-atom
+        push(parsed-arguments, parse-bind-source-atom(argument-atom))
+
+      back
+        make bind-call
+          bind function-name, parsed-call.function-name
+          bind arguments, parsed-arguments
+
+    case none
+
+  sift atom.value
+    case 'text'
+      back make bind-text, bind trimmed, false
+    case 'value'
+      back make bind-value
+    case 'true'
+      back make bind-boolean, bind literal-value, true
+    case 'false'
+      back make bind-boolean, bind literal-value, false
+    case 'none'
+      back make bind-none
+    miss back make bind-slot, bind slot-name, atom.value
+
+task parse-bind-clause
+  mark private
+  mark roam
+  take clause, like mint-clause
+  take diagnostics, like list, like parse-diagnostic
+  like mint-field-bind
+
+  walk clause.children
+    take child
+
+    fork test, is-equal(clause-head(child), 'bind')
+      hold
+        add-mint-diagnostic diagnostics
+          'mint-nested-bind'
+          'bind cannot nest inside another bind; stack sibling binds as indented lines under make'
+          clause-span(child)
+
+  firm head-item, item-at(clause, 0)
+  firm field-name, atom-at(head-item, 1)
+  firm item-count, list-length(clause.items)
+
+  fork test, is-equal(item-count, 1)
+    hold
+      # Shorthand `bind field-name` means
+      # `bind field-name, field-name`.
+      back
+        make mint-field-bind
+          bind field-name, field-name
+          bind source, make bind-slot, bind slot-name, field-name
+
+  firm value-item, item-at(clause, 1)
+  firm first-value, atom-at(value-item, 0)
+
+  fork test, is-equal(first-value, 'turn')
+    hold
+      add-mint-diagnostic diagnostics
+        'mint-removed-turn'
+        'turn was removed from mint; use normal Term call syntax like bind field, helper(slot) or define a reusable leaf mint rule'
+        clause-span(clause)
+
+      back
+        make mint-field-bind
+          bind field-name, field-name
+          bind source, make bind-none
+
+  fork test, is-equal(first-value, 'text')
+    hold
+      flex trimmed, false
+
+      fork test, is-above(item-count, 2)
+        hold
+          fork test, is-equal(atom-at(item-at(clause, 2), 0), 'trim')
+            hold
+              save trimmed, true
+
+      fork test, is-equal(atom-at(value-item, 1), 'trim')
+        hold
+          save trimmed, true
+
+      back
+        make mint-field-bind
+          bind field-name, field-name
+          bind source, make bind-text, bind trimmed, trimmed
+
+  fork test
+    and
+      is-equal(first-value, 'make')
+      is-equal(atom-at(value-item, 1), 'none')
+    hold
+      back
+        make mint-field-bind
+          bind field-name, field-name
+          bind source, make bind-none
+  fork test, is-above(list-length(value-item), 0)
+    hold
+      back
+        make mint-field-bind
+          bind field-name, field-name
+          bind source, parse-bind-source-atom(get(value-item, 0))
+
+  back
+    make mint-field-bind
+      bind field-name, field-name
+      bind source, make bind-none
+
+task parse-make-build
+  mark private
+  mark roam
+  take clause, like mint-clause
+  take diagnostics, like list, like parse-diagnostic
+  like mint-build-spec
+
+  firm form-name, clause-second(clause)
+  flex bindings, make list
+  firm item-count, list-length(clause.items)
+
+  fork test, is-above(item-count, 1)
+    hold
+      firm second-item, item-at(clause, 1)
+
+      fork test, is-equal(atom-at(second-item, 0), 'bind')
+        hold
+          # Term commas nest (`make f, bind x, v` =
+          # `make f / bind x / v`), so at most ONE inline `bind`
+          # is allowed; a second `bind` on the same line would
+          # illegally nest inside the first `bind`.
+          flex has-chained-bind, false
+          flex check-index, 2
+
+          walk test
+            hook test, is-below(check-index, item-count)
+            hook hold
+              fork test, is-equal(atom-at(item-at(clause, check-index), 0), 'bind')
+                hold
+                  save has-chained-bind, true
+
+              save check-index, add(check-index, 1)
+
+          fork test, has-chained-bind
+            hold
+              add-mint-diagnostic diagnostics
+                'mint-nested-bind'
+                'do not comma-chain multiple bind clauses on one line; stack sibling binds as indented lines under make'
+                clause-span(clause)
+            miss
+              flex synthetic-items, make list
+              flex copy-index, 1
+
+              walk test
+                hook test, is-below(copy-index, item-count)
+                hook hold
+                  push(synthetic-items, item-at(clause, copy-index))
+
+                  save copy-index, add(copy-index, 1)
+
+              flex empty-children, make list
+              firm synthetic-clause
+                make mint-clause
+                  bind items, synthetic-items
+                  bind indent, clause.indent
+                  bind line-number, clause.line-number
+                  bind start-offset, clause.start-offset
+                  bind end-offset, clause.end-offset
+                  bind children, empty-children
+
+              push(bindings, parse-bind-clause(synthetic-clause, diagnostics))
+
+  walk clause.children
+    take child
+
+    fork test, is-equal(clause-head(child), 'bind')
+      hold
+        push(bindings, parse-bind-clause(child, diagnostics))
+
+  back
+    make build-make
+      bind form-name, form-name
+      bind bindings, bindings
+
+task parse-case-capture, mark private
+  take clause, like mint-clause
+  take diagnostics, like list, like parse-diagnostic
+  like maybe, like mint-capture
+
+  firm rule-name, clause-second(clause)
+
+  flex submint, like maybe, like text
+    make none
+  flex slot-name, ''
+  flex kind, like mint-capture-kind
+    make capture-save
+  flex required, true
+  flex fallback, like maybe, like text
+    make none
+  flex trimmed, false
+  flex found-capture, false
+  flex inline-index, 1
+  firm item-count, list-length(clause.items)
+
+  walk test
+    hook test, is-below(inline-index, item-count)
+    hook hold
+      firm entry, item-at(clause, inline-index)
+      firm entry-head, atom-at(entry, 0)
+      firm entry-argument, atom-at(entry, 1)
+
+      sift entry-head
+        case 'mint'
+          fork test, is-unequal(entry-argument, '')
+            hold
+              save submint, make some, bind value, entry-argument
+        case 'form'
+          fork test, is-unequal(entry-argument, '')
+            hold
+              save submint, make some, bind value, entry-argument
+        miss
+          add-mint-diagnostic diagnostics
+            'mint-nested-capture'
+            'stack capture clause "{entry-head}" as an indented line under case "{rule-name}" instead of comma-chaining'
+            clause-span(clause)
+
+      save inline-index, add(inline-index, 1)
+
+  walk clause.children
+    take child
+    firm head, clause-head(child)
+    firm second, clause-second(child)
+
+    sift head
+      case 'form'
+        fork test, is-unequal(second, '')
+          hold
+            save submint, make some, bind value, second
+      case 'mint'
+        fork test, is-unequal(second, '')
+          hold
+            save submint, make some, bind value, second
+
+      case 'save'
+        save slot-name, second
+        save kind, make capture-save
+        save found-capture, true
+
+        walk child.children
+          take detail
+          firm detail-head, clause-head(detail)
+          firm detail-second, clause-second(detail)
+
+          sift detail-head
+            case 'need'
+              fork test, is-equal(detail-second, 'false')
+                hold
+                  save required, false
+            case 'fall'
+              save fallback, make some, bind value, detail-second
+            case 'trim'
+              save trimmed, true
+            case 'turn'
+              add-mint-diagnostic diagnostics
+                'mint-removed-turn'
+                'turn was removed from mint; define a reusable leaf mint rule and delegate via case <rule>, mint <leaf-mint>'
+                clause-span(detail)
+            miss
+              add-mint-diagnostic diagnostics
+                'mint-unknown-clause'
+                'unknown save modifier "{detail-head}"'
+                clause-span(detail)
+
+      case 'line'
+        save slot-name, second
+        save kind, make capture-line
+        save found-capture, true
+
+        walk child.children
+          take detail
+          firm detail-head, clause-head(detail)
+
+          sift detail-head
+            case 'trim'
+              save trimmed, true
+            case 'turn'
+              add-mint-diagnostic diagnostics
+                'mint-removed-turn'
+                'turn was removed from mint; define a reusable leaf mint rule and delegate via case <rule>, mint <leaf-mint>'
+                clause-span(detail)
+            miss
+              add-mint-diagnostic diagnostics
+                'mint-unknown-clause'
+                'unknown line modifier "{detail-head}"'
+                clause-span(detail)
+
+      case 'knit'
+        save slot-name, second
+        save found-capture, true
+        flex key-field, ''
+
+        fork test, is-above(list-length(child.items), 1)
+          hold
+            firm site-item, item-at(child, 1)
+
+            fork test, is-equal(atom-at(site-item, 0), 'site')
+              hold
+                save key-field, atom-at(site-item, 1)
+
+        walk child.children
+          take detail
+
+          fork test, is-equal(clause-head(detail), 'site')
+            hold
+              save key-field, clause-second(detail)
+
+        save kind, make capture-knit, bind key-field, key-field
+
+      case 'flag'
+        save slot-name, second
+        save kind, make capture-flag
+        save found-capture, true
+      case 'trim'
+        save trimmed, true
+      case 'turn'
+        add-mint-diagnostic diagnostics
+          'mint-removed-turn'
+          'turn was removed from mint; define a reusable leaf mint rule and delegate via case <rule>, mint <leaf-mint>'
+          clause-span(child)
+      miss
+        add-mint-diagnostic diagnostics
+          'mint-unknown-clause'
+          'unknown case child "{head}"'
+          clause-span(child)
+
+  fork test, not(found-capture)
+    hold
+      add-mint-diagnostic diagnostics
+        'mint-missing-slot'
+        'case "{rule-name}" must bind a slot with save, line, knit, or flag'
+        clause-span(clause)
+
+      back make none
+
+  back
+    make some
+      bind value
+        make mint-capture
+          bind rule-name, rule-name
+          bind submint, submint
+          bind slot-name, slot-name
+          bind kind, kind
+          bind required, required
+          bind fallback, fallback
+          bind trimmed, trimmed
+
+task parse-back-build
+  mark private
+  mark roam
+  take clause, like mint-clause
+  take diagnostics, like list, like parse-diagnostic
+  like mint-build-spec
+
+  firm head-item, item-at(clause, 0)
+
+  fork test, is-above(list-length(head-item), 1)
+    hold
+      firm expression-atom, get(head-item, 1)
+
+      sift expression-atom.call
+        case some
+          take value, name parsed-call
+          flex parsed-arguments, make list
+          walk parsed-call.arguments
+            take argument-atom
+            push(parsed-arguments, parse-bind-source-atom(argument-atom))
+
+          back
+            make build-call
+              bind function-name, parsed-call.function-name
+              bind arguments, parsed-arguments
+
+        case none
+          back make build-back, bind slot-name, expression-atom.value
+
+  add-mint-diagnostic diagnostics
+    'mint-missing-back-expression'
+    'back requires a slot name or call expression'
+    clause-span(clause)
+
+  back make build-back, bind slot-name, ''
+
+task is-slot-capture-case, mark private
+  take clause, like mint-clause
+  like boolean
+
+  walk clause.children
+    take child
+    firm head, clause-head(child)
+    fork test
+      or
+        is-equal(head, 'save')
+        is-equal(head, 'line')
+        is-equal(head, 'knit')
+        is-equal(head, 'flag')
+      hold back true
+
+  back false
+
+task parse-union-branch
+  mark private
+  mark roam
+  take branch-clause, like mint-clause
+  take diagnostics, like list, like parse-diagnostic
+  like maybe, like mint-sift-branch
+
+  firm head, clause-head(branch-clause)
+
+  flex matcher, like mint-sift-matcher
+    make sift-fallback
+  flex valid-branch, false
+
+  fork test, is-equal(head, 'case')
+    hold
+      save valid-branch, true
+      firm target, clause-second(branch-clause)
+
+      fork test
+        and
+          is-equal(target, 'text')
+          is-above(list-length(branch-clause.items), 1)
+        hold
+          firm literal-text, atom-at(item-at(branch-clause, 1), 0)
+          save matcher, make sift-text, bind literal-text, literal-text
+        miss
+          flex submint, like maybe, like text
+            make none
+
+          fork test, is-above(list-length(branch-clause.items), 1)
+            hold
+              firm second-item, item-at(branch-clause, 1)
+              firm second-head, atom-at(second-item, 0)
+
+              fork test
+                or
+                  is-equal(second-head, 'mint')
+                  is-equal(second-head, 'form')
+                hold
+                  save submint, make some, bind value, atom-at(second-item, 1)
+
+          save matcher
+            make sift-rule
+              bind rule-name, target
+              bind submint, submint
+
+  fork test, is-equal(head, 'miss')
+    hold
+      save valid-branch, true
+      save matcher, make sift-fallback
+
+  fork test, not(valid-branch)
+    hold back make none
+
+  flex branch-captures, make list
+  flex branch-build, like maybe, like mint-build-spec
+    make none
+
+  walk branch-clause.children
+    take body-clause
+    firm body-head, clause-head(body-clause)
+
+    sift body-head
+      case 'case'
+        sift parse-case-capture(body-clause, diagnostics)
+          case some
+            take value, name captured
+            push(branch-captures, captured)
+          case none
+
+      case 'span'
+        push branch-captures
+          make mint-capture
+            bind rule-name, ''
+            bind submint, make none
+            bind slot-name, clause-second(body-clause)
+            bind kind, make capture-span
+            bind required, true
+            bind fallback, make none
+            bind trimmed, false
+
+      case 'text'
+        flex trimmed, false
+
+        walk body-clause.children
+          take detail
+
+          fork test, is-equal(clause-head(detail), 'trim')
+            hold
+              save trimmed, true
+
+        push branch-captures
+          make mint-capture
+            bind rule-name, ''
+            bind submint, make none
+            bind slot-name, clause-second(body-clause)
+            bind kind, make capture-text, bind trimmed, trimmed
+            bind required, true
+            bind fallback, make none
+            bind trimmed, trimmed
+
+      case 'make'
+        save branch-build
+          make some, bind value, parse-make-build(body-clause, diagnostics)
+
+      case 'hook'
+        fork test, is-equal(clause-second(body-clause), 'make')
+          hold
+            walk body-clause.children
+              take hook-child
+
+              fork test, is-equal(clause-head(hook-child), 'make')
+                hold
+                  save branch-build
+                    make some, bind value, parse-make-build(hook-child, diagnostics)
+
+      case 'back'
+        save branch-build
+          make some, bind value, parse-back-build(body-clause, diagnostics)
+      case 'turn'
+        add-mint-diagnostic diagnostics
+          'mint-removed-turn'
+          'turn was removed from mint; use back helper(...) or define a reusable leaf mint rule'
+          clause-span(body-clause)
+      miss
+        add-mint-diagnostic diagnostics
+          'mint-unknown-clause'
+          'unknown branch statement "{body-head}"'
+          clause-span(body-clause)
+
+  sift branch-build
+    case some
+      take value, name resolved-build
+      back
+        make some
+          bind value
+            make mint-sift-branch
+              bind matcher, matcher
+              bind captures, branch-captures
+              bind build, resolved-build
+
+    case none
+      # Default passthrough returns `value` (submint result or
+      # matched text).
+      back
+        make some
+          bind value
+            make mint-sift-branch
+              bind matcher, matcher
+              bind captures, branch-captures
+              bind build, make build-back, bind slot-name, 'value'
+
+task parse-fold-block
+  mark private
+  mark roam
+  take clause, like mint-clause
+  take diagnostics, like list, like parse-diagnostic
+  like mint-build-spec
+
+  firm direction, clause-second(clause)
+  flex kind, like mint-fold-kind
+    make fold-left
+
+  sift direction
+    case 'left'
+      save kind, make fold-left
+    case 'right'
+      save kind, make fold-right
+    case 'step'
+      save kind, make fold-step
+    miss
+      add-mint-diagnostic diagnostics
+        'mint-invalid-fold'
+        'unknown fold mode "{direction}"; expected left, right, or step'
+        clause-span(clause)
+
+  fork test, is-above(list-length(clause.items), 1)
+    hold
+      add-mint-diagnostic diagnostics
+        'mint-nested-fold'
+        'do not comma-chain fold operands on one line; stack bind terms/operators/base/steps as indented lines under fold'
+        clause-span(clause)
+
+  flex terms-slot, ''
+  flex operators-slot, ''
+  flex constant-operator, like maybe, like text
+    make none
+  flex parameters, make list
+  flex fold-build, like maybe, like mint-build-spec
+    make none
+
+  walk clause.children
+    take child
+    firm head, clause-head(child)
+
+    sift head
+      case 'bind'
+        firm bind-name, clause-second(child)
+        firm child-item-count, list-length(child.items)
+        flex bound-slot, bind-name
+        flex bound-quoted, false
+
+        fork test, is-above(child-item-count, 1)
+          hold
+            firm value-item, item-at(child, 1)
+            save bound-slot, atom-at(value-item, 0)
+            save bound-quoted, atom-is-quoted(value-item, 0)
+
+        sift bind-name
+          case 'terms'
+            save terms-slot, bound-slot
+          case 'base'
+            save terms-slot, bound-slot
+          case 'operators'
+            save operators-slot, bound-slot
+          case 'steps'
+            save operators-slot, bound-slot
+
+          case 'operator'
+            fork test, bound-quoted
+              hold
+                save constant-operator, make some, bind value, bound-slot
+              miss
+                save operators-slot, bound-slot
+
+          miss
+            add-mint-diagnostic diagnostics
+              'mint-unknown-clause'
+              'unknown fold bind "{bind-name}"; expected terms, operators, operator, base, or steps'
+              clause-span(child)
+
+      case 'take'
+        fork test, is-above(list-length(child.items), 1)
+          hold
+            add-mint-diagnostic diagnostics
+              'mint-nested-take'
+              'do not comma-chain multiple take parameters on one line; stack sibling take lines under fold'
+              clause-span(child)
+
+        firm parameter-name, clause-second(child)
+
+        fork test, is-unequal(parameter-name, '')
+          hold
+            push(parameters, parameter-name)
+
+      case 'make'
+        save fold-build, make some, bind value, parse-make-build(child, diagnostics)
+      case 'back'
+        save fold-build, make some, bind value, parse-back-build(child, diagnostics)
+      case 'turn'
+        add-mint-diagnostic diagnostics
+          'mint-removed-turn'
+          'turn was removed from mint; use back helper(target, step) inside fold'
+          clause-span(child)
+      miss
+        add-mint-diagnostic diagnostics
+          'mint-unknown-clause'
+          'unknown fold clause "{head}"'
+          clause-span(child)
+
+  flex resolved-build, like mint-build-spec
+    make build-back, bind slot-name, terms-slot
+
+  sift fold-build
+    case some
+      take value, name built
+      save resolved-build, built
+    case none
+      add-mint-diagnostic diagnostics
+        'mint-missing-fold-build'
+        'fold requires a make or back body'
+        clause-span(clause)
+
+  back
+    make build-fold
+      bind fold
+        make mint-fold-spec
+          bind kind, kind
+          bind terms-slot, terms-slot
+          bind operators-slot, operators-slot
+          bind constant-operator, constant-operator
+          bind parameters, parameters
+          bind build, resolved-build
+
+task parse-mint-rule
+  mark private
+  mark roam
+  take clause, like mint-clause
+  take diagnostics, like list, like parse-diagnostic
+  like mint-rule
+
+  firm name, clause-second(clause)
+
+  flex source-rule, name
+  flex return-type, like maybe, like text
+    make none
+  flex type-parts, make list
+  flex item-index, 1
+
+  walk test
+    hook test, is-below(item-index, list-length(clause.items))
+    hook hold
+      firm item, item-at(clause, item-index)
+      firm item-head, atom-at(item, 0)
+      firm item-second, atom-at(item, 1)
+
+      fork test, is-equal(item-head, 'like')
+        hold
+          fork test, is-unequal(item-second, '')
+            hold
+              push(type-parts, item-second)
+
+      fork test, is-equal(item-head, 'mine')
+        hold
+          fork test, is-unequal(item-second, '')
+            hold
+              save source-rule, item-second
+
+      save item-index, add(item-index, 1)
+
+  fork test, is-above(list-length(type-parts), 0)
+    hold
+      save return-type, make some, bind value, join(type-parts, ', like ')
+
+  flex captures, make list
+  flex union-branches, make list
+  flex build, like maybe, like mint-build-spec
+    make none
+
+  walk clause.children
+    take child
+    firm head, clause-head(child)
+    firm second, clause-second(child)
+
+    sift head
+      case 'mine'
+        fork test, is-unequal(second, '')
+          hold
+            save source-rule, second
+
+      case 'case'
+        fork test, is-slot-capture-case(child)
+          hold
+            sift parse-case-capture(child, diagnostics)
+              case some
+                take value, name captured
+                push(captures, captured)
+              case none
+          miss
+            sift parse-union-branch(child, diagnostics)
+              case some
+                take value, name branch
+                push(union-branches, branch)
+              case none
+
+      case 'miss'
+        sift parse-union-branch(child, diagnostics)
+          case some
+            take value, name branch
+            push(union-branches, branch)
+          case none
+
+      case 'span'
+        push captures
+          make mint-capture
+            bind rule-name, ''
+            bind submint, make none
+            bind slot-name, second
+            bind kind, make capture-span
+            bind required, true
+            bind fallback, make none
+            bind trimmed, false
+
+      case 'text'
+        flex trimmed, false
+
+        walk child.children
+          take detail
+          firm detail-head, clause-head(detail)
+
+          sift detail-head
+            case 'trim'
+              save trimmed, true
+            case 'turn'
+              add-mint-diagnostic diagnostics
+                'mint-removed-turn'
+                'turn was removed from mint; use back helper(text) or define a reusable leaf mint rule'
+                clause-span(detail)
+            miss
+              add-mint-diagnostic diagnostics
+                'mint-unknown-clause'
+                'unknown text modifier "{detail-head}"'
+                clause-span(detail)
+
+        push captures
+          make mint-capture
+            bind rule-name, ''
+            bind submint, make none
+            bind slot-name, second
+            bind kind, make capture-text, bind trimmed, trimmed
+            bind required, true
+            bind fallback, make none
+            bind trimmed, trimmed
+
+      case 'sift'
+        add-mint-diagnostic diagnostics
+          'mint-removed-sift'
+          'do not wrap union branches in sift; list flat direct-returning case/miss lines directly under mint'
+          clause-span(child)
+      case 'fold'
+        save build, make some, bind value, parse-fold-block(child, diagnostics)
+      case 'make'
+        save build, make some, bind value, parse-make-build(child, diagnostics)
+
+      case 'hook'
+        fork test, is-equal(second, 'make')
+          hold
+            walk child.children
+              take hook-child
+
+              fork test, is-equal(clause-head(hook-child), 'make')
+                hold
+                  save build
+                    make some, bind value, parse-make-build(hook-child, diagnostics)
+
+      case 'back'
+        save build, make some, bind value, parse-back-build(child, diagnostics)
+      case 'turn'
+        add-mint-diagnostic diagnostics
+          'mint-removed-turn'
+          'turn was removed from mint; use back helper(...) or define a reusable leaf mint rule'
+          clause-span(child)
+      miss
+        add-mint-diagnostic diagnostics
+          'mint-unknown-clause'
+          'unknown rule clause "{head}" in mint "{name}"'
+          clause-span(child)
+
+  flex resolved-build, like mint-build-spec
+    make build-back, bind slot-name, ''
+
+  sift build
+    case some
+      take value, name built
+      save resolved-build, built
+
+      fork test, is-above(list-length(union-branches), 0)
+        hold
+          add-mint-diagnostic diagnostics
+            'mint-mixed-union-and-build'
+            'mint rule "{name}" cannot mix direct-returning case/miss branches with make, back, or fold'
+            clause-span(clause)
+
+    case none
+      fork test, is-above(list-length(union-branches), 0)
+        hold
+          save resolved-build, make build-sift, bind branches, union-branches
+        miss
+          add-mint-diagnostic diagnostics
+            'mint-missing-build'
+            'mint rule "{name}" requires make, back, fold, or direct-returning case branches'
+            clause-span(clause)
+
+  back
+    make mint-rule
+      bind name, name
+      bind source-rule, source-rule
+      bind return-type, return-type
+      bind captures, captures
+      bind build, resolved-build
+
+task parse-load-clause, mark private
+  take clause, like mint-clause
+  like mint-import
+
+  firm target, clause-second(clause)
+  flex items, make list
+
+  walk clause.children
+    take child
+
+    fork test, is-equal(clause-head(child), 'find')
+      hold
+        firm name, clause-second(child)
+        flex alias, like maybe, like text
+          make none
+
+        fork test, is-above(list-length(child.items), 1)
+          hold
+            firm alias-item, item-at(child, 1)
+
+            fork test, is-equal(atom-at(alias-item, 0), 'name')
+              hold
+                save alias, make some, bind value, atom-at(alias-item, 1)
+
+        push items
+          make mint-import-item
+            bind name, name
+            bind alias, alias
+
+  back
+    make mint-import
+      bind target, target
+      bind items, items
+
+# Parse declarative `mint.term` source text into a validated
+# `mint-module`.
+task parse-mint-module, mark roam
+  take source, like text
+  like parse-outcome, like mint-module
+
+  firm engine, make-mint-syntax-engine()
+  firm syntax-outcome, run-grammar-engine(engine, source)
+
+  sift syntax-outcome.value
+    case none
+      back make-parse-failure(syntax-outcome.diagnostics)
+
+    case some
+      take value, name root-match
+
+      fork test, is-above(list-length(syntax-outcome.diagnostics), 0)
+        hold back make-parse-failure(syntax-outcome.diagnostics)
+
+      firm line-nodes, collect-named-matches(root-match, 'line')
+      flex flat-clauses, make list
+      flex line-number, 1
+
+      walk line-nodes
+        take line-node
+        firm clause-nodes, collect-named-matches(line-node, 'clause-line')
+        fork test, is-above(list-length(clause-nodes), 0)
+          hold
+            push(flat-clauses, extract-clause-line(get(clause-nodes, 0), line-number))
+
+        save line-number, add(line-number, 1)
+
+      firm root-clauses, attach-clause-children(flat-clauses)
+      flex diagnostics, make list
+      flex imports, make list
+      flex rules, make list
+      flex rule-index
+        like hash
+          like text
+          like mint-rule
+        make hash
+
+      walk root-clauses
+        take top-clause
+        firm head, clause-head(top-clause)
+
+        sift head
+          case 'load'
+            push(imports, parse-load-clause(top-clause))
+          case 'mark'
+
+          case 'mint'
+            firm parsed-rule, parse-mint-rule(top-clause, diagnostics)
+
+            fork test, rule-index.has(parsed-rule.name)
+              hold
+                add-mint-diagnostic diagnostics
+                  'mint-duplicate-rule'
+                  'duplicate mint rule "{parsed-rule.name}"'
+                  clause-span(top-clause)
+              miss
+                rule-index.set(parsed-rule.name, parsed-rule)
+                push(rules, parsed-rule)
+
+          miss
+            add-mint-diagnostic diagnostics
+              'mint-unknown-top-level'
+              'unexpected top-level head "{head}" in mint module'
+              clause-span(top-clause)
+
+      firm module
+        make mint-module
+          bind imports, imports
+          bind rules, rules
+          bind rule-index, rule-index
+      firm validation-diagnostics, validate-mint-module(module)
+
+      walk validation-diagnostics
+        take diagnostic
+        push(diagnostics, diagnostic)
+
+      fork test, is-above(list-length(diagnostics), 0)
+        hold back make-parse-failure(diagnostics)
+
+      back make-parse-okay(module)
+
+# ---- Static Validator ----
+
+task validate-captures, mark private
+  take module, like mint-module
+  take rule-name, like text
+  take captures, like list, like mint-capture
+  take slot-kinds
+    like hash
+      like text
+      like text
+  take diagnostics, like list, like parse-diagnostic
+  like boolean
+
+  firm zero-span, make-source-span(0, 0, 1, 1)
+
+  walk captures
+    take capture
+
+    fork test, is-equal(capture.slot-name, '')
+      hold
+        add-mint-diagnostic diagnostics
+          'mint-empty-slot'
+          'rule "{rule-name}" has a capture with an empty slot name'
+          zero-span
+      miss
+        fork test, slot-kinds.has(capture.slot-name)
+          hold
+            add-mint-diagnostic diagnostics
+              'mint-duplicate-slot'
+              'rule "{rule-name}" declares duplicate slot "{capture.slot-name}"'
+              zero-span
+          miss
+            sift capture.kind
+              case capture-save
+                slot-kinds.set(capture.slot-name, 'save')
+              case capture-line
+                slot-kinds.set(capture.slot-name, 'line')
+
+              case capture-knit
+                take key-field
+                slot-kinds.set(capture.slot-name, 'knit')
+
+                fork test, is-equal(key-field, '')
+                  hold
+                    add-mint-diagnostic diagnostics
+                      'mint-knit-missing-site'
+                      'knit slot "{capture.slot-name}" in rule "{rule-name}" must specify "site <key-field>"'
+                      zero-span
+
+              case capture-flag
+                slot-kinds.set(capture.slot-name, 'flag')
+              case capture-span
+                slot-kinds.set(capture.slot-name, 'span')
+              case capture-text
+                slot-kinds.set(capture.slot-name, 'text')
+
+    sift capture.submint
+      case some
+        take value, name target-rule
+
+        fork test, not(module.rule-index.has(target-rule))
+          hold
+            add-mint-diagnostic diagnostics
+              'mint-unknown-submint'
+              'rule "{rule-name}" delegates to unknown mint rule "{target-rule}"'
+              zero-span
+
+      case none
+
+  back true
+
+task validate-bind-source
+  mark private
+  mark roam
+  take rule-name, like text
+  take context-label, like text
+  take source, like mint-bind-source
+  take allowed-slots
+    like hash
+      like text
+      like text
+  take diagnostics, like list, like parse-diagnostic
+  like boolean
+
+  firm zero-span, make-source-span(0, 0, 1, 1)
+
+  sift source
+    case bind-slot
+      take slot-name
+
+      fork test
+        and
+          not(allowed-slots.has(slot-name))
+          is-unequal(slot-name, 'node')
+          is-unequal(slot-name, 'text')
+        hold
+          add-mint-diagnostic diagnostics
+            'mint-unknown-slot'
+            'rule "{rule-name}" references undeclared slot "{slot-name}" in {context-label}'
+            zero-span
+
+    case bind-call
+      take function-name
+      take arguments
+
+      fork test, is-equal(function-name, '')
+        hold
+          add-mint-diagnostic diagnostics
+            'mint-missing-function'
+            'call in rule "{rule-name}" requires a function name'
+            zero-span
+
+      walk arguments
+        take argument
+        validate-bind-source
+          bind rule-name, rule-name
+          bind context-label, 'call "{function-name}"'
+          bind source, argument
+          bind allowed-slots, allowed-slots
+          bind diagnostics, diagnostics
+
+    case bind-text
+    case bind-value
+    case bind-literal
+    case bind-boolean
+    case bind-none
+
+  back true
+
+task validate-bindings
+  mark private
+  mark roam
+  take rule-name, like text
+  take bindings, like list, like mint-field-bind
+  take allowed-slots
+    like hash
+      like text
+      like text
+  take diagnostics, like list, like parse-diagnostic
+  like boolean
+
+  walk bindings
+    take binding
+    validate-bind-source
+      bind rule-name, rule-name
+      bind context-label, 'field "{binding.field-name}"'
+      bind source, binding.source
+      bind allowed-slots, allowed-slots
+      bind diagnostics, diagnostics
+
+  back true
+
+task validate-build
+  mark private
+  mark roam
+  take module, like mint-module
+  take rule-name, like text
+  take build, like mint-build-spec
+  take slot-kinds
+    like hash
+      like text
+      like text
+  take diagnostics, like list, like parse-diagnostic
+  like boolean
+
+  firm zero-span, make-source-span(0, 0, 1, 1)
+
+  sift build
+    case build-make
+      take form-name
+      take bindings
+
+      fork test, is-equal(form-name, '')
+        hold
+          add-mint-diagnostic diagnostics
+            'mint-missing-form'
+            'make in rule "{rule-name}" requires a form name'
+            zero-span
+
+      validate-bindings(rule-name, bindings, slot-kinds, diagnostics)
+
+    case build-back
+      take slot-name
+
+      fork test
+        and
+          not(slot-kinds.has(slot-name))
+          is-unequal(slot-name, 'text')
+        hold
+          add-mint-diagnostic diagnostics
+            'mint-unknown-slot'
+            'rule "{rule-name}" returns undeclared slot "{slot-name}"'
+            zero-span
+
+    case build-call
+      take function-name
+      take arguments
+
+      fork test, is-equal(function-name, '')
+        hold
+          add-mint-diagnostic diagnostics
+            'mint-missing-function'
+            'call in rule "{rule-name}" requires a function name'
+            zero-span
+
+      walk arguments
+        take argument
+        validate-bind-source
+          bind rule-name, rule-name
+          bind context-label, 'call "{function-name}"'
+          bind source, argument
+          bind allowed-slots, slot-kinds
+          bind diagnostics, diagnostics
+
+    case build-sift
+      take branches
+
+      fork test, is-equal(list-length(branches), 0)
+        hold
+          add-mint-diagnostic diagnostics
+            'mint-empty-sift'
+            'sift in rule "{rule-name}" must declare at least one case'
+            zero-span
+
+      walk branches
+        take branch
+
+        sift branch.matcher
+          case sift-rule
+            take submint
+
+            sift submint
+              case some
+                take value, name target-rule
+
+                fork test, not(module.rule-index.has(target-rule))
+                  hold
+                    add-mint-diagnostic diagnostics
+                      'mint-unknown-submint'
+                      'sift branch in rule "{rule-name}" delegates to unknown mint rule "{target-rule}"'
+                      zero-span
+
+              case none
+
+          case sift-text
+          case sift-fallback
+
+        flex branch-slots
+          like hash
+            like text
+            like text
+          make hash
+
+        walk slot-kinds.keys()
+          take existing
+          branch-slots.set(existing, slot-kinds.get(existing))
+
+        branch-slots.set('value', 'implicit')
+        branch-slots.set('text', 'implicit')
+        validate-captures(module, rule-name, branch.captures, branch-slots, diagnostics)
+        validate-build(module, rule-name, branch.build, branch-slots, diagnostics)
+
+    case build-fold
+      take fold
+
+      fork test, not(slot-kinds.has(fold.terms-slot))
+        hold
+          add-mint-diagnostic diagnostics
+            'mint-unknown-slot'
+            'fold in rule "{rule-name}" references undeclared terms slot "{fold.terms-slot}"'
+            zero-span
+
+      sift fold.kind
+        case fold-step
+          fork test
+            and
+              slot-kinds.has(fold.terms-slot)
+              is-unequal(slot-kinds.get(fold.terms-slot), 'save')
+            hold
+              add-mint-diagnostic diagnostics
+                'mint-invalid-fold-slot'
+                'fold step base slot "{fold.terms-slot}" in rule "{rule-name}" must be a save capture'
+                zero-span
+
+          fork test, not(slot-kinds.has(fold.operators-slot))
+            hold
+              add-mint-diagnostic diagnostics
+                'mint-unknown-slot'
+                'fold step in rule "{rule-name}" references undeclared steps slot "{fold.operators-slot}"'
+                zero-span
+            miss
+              fork test, is-unequal(slot-kinds.get(fold.operators-slot), 'line')
+                hold
+                  add-mint-diagnostic diagnostics
+                    'mint-invalid-fold-slot'
+                    'fold step steps slot "{fold.operators-slot}" in rule "{rule-name}" must be a line capture'
+                    zero-span
+
+          fork test, is-unequal(list-length(fold.parameters), 2)
+            hold
+              add-mint-diagnostic diagnostics
+                'mint-invalid-fold-parameters'
+                'fold step in rule "{rule-name}" requires 2 take parameters (target, step)'
+                zero-span
+
+        miss
+          fork test
+            and
+              slot-kinds.has(fold.terms-slot)
+              is-unequal(slot-kinds.get(fold.terms-slot), 'line')
+            hold
+              add-mint-diagnostic diagnostics
+                'mint-invalid-fold-slot'
+                'fold terms slot "{fold.terms-slot}" in rule "{rule-name}" must be a line capture'
+                zero-span
+
+          sift fold.constant-operator
+            case none
+              fork test, not(slot-kinds.has(fold.operators-slot))
+                hold
+                  add-mint-diagnostic diagnostics
+                    'mint-unknown-slot'
+                    'fold in rule "{rule-name}" references undeclared operators slot "{fold.operators-slot}"'
+                    zero-span
+                miss
+                  fork test, is-unequal(slot-kinds.get(fold.operators-slot), 'line')
+                    hold
+                      add-mint-diagnostic diagnostics
+                        'mint-invalid-fold-slot'
+                        'fold operators slot "{fold.operators-slot}" in rule "{rule-name}" must be a line capture'
+                        zero-span
+
+            case some
+
+          fork test, is-below(list-length(fold.parameters), 2)
+            hold
+              add-mint-diagnostic diagnostics
+                'mint-invalid-fold-parameters'
+                'fold in rule "{rule-name}" requires take parameters (left, operator, right)'
+                zero-span
+
+      flex fold-slots
+        like hash
+          like text
+          like text
+        make hash
+
+      walk slot-kinds.keys()
+        take existing
+        fold-slots.set(existing, slot-kinds.get(existing))
+
+      walk fold.parameters
+        take parameter
+        fold-slots.set(parameter, 'fold-parameter')
+
+      validate-build(module, rule-name, fold.build, fold-slots, diagnostics)
+
+  back true
+
+# Statically validate all rules, submint references, slot
+# declarations, knit site keys, and fold contracts in a
+# `mint-module`.
+task validate-mint-module, mark roam
+  take module, like mint-module
+  like list, like parse-diagnostic
+
+  flex diagnostics, make list
+
+  walk module.rules
+    take rule
+    flex slot-kinds
+      like hash
+        like text
+        like text
+      make hash
+
+    validate-captures(module, rule.name, rule.captures, slot-kinds, diagnostics)
+    validate-build(module, rule.name, rule.build, slot-kinds, diagnostics)
+
+  back diagnostics
+
+# ---- Built-in Pure Leaf Helpers & Engine Construction ----
+
+task value-as-text, mark private
+  take value, like mint-value
+  like text
+
+  sift value
+    case mint-text
+      take value, name inner
+      back inner
+    case mint-boolean
+      take value, name flag-value
+
+      fork test, flag-value
+        hold back 'true'
+
+      back 'false'
+    case mint-number
+      take value, name numeric
+      back '{numeric}'
+    miss back ''
+
+task builtin-trim, mark private
+  take arguments, like list, like mint-value
+  like mint-value
+
+  fork test, is-equal(list-length(arguments), 0)
+    hold back make mint-text, bind value, ''
+
+  back make mint-text, bind value, trim(value-as-text(get(arguments, 0)))
+
+task builtin-parse-boolean, mark private
+  take arguments, like list, like mint-value
+  like mint-value
+
+  fork test, is-equal(list-length(arguments), 0)
+    hold back make mint-boolean, bind value, false
+
+  firm raw, trim(value-as-text(get(arguments, 0)))
+  back make mint-boolean, bind value, is-equal(raw, 'true')
+
+task builtin-parse-int, mark private
+  take arguments, like list, like mint-value
+  like mint-value
+
+  fork test, is-equal(list-length(arguments), 0)
+    hold back make mint-number, bind value, 0
+
+  firm raw, trim(value-as-text(get(arguments, 0)))
+
+  sift read-number(raw)
+    case some
+      take value, name parsed
+      back make mint-number, bind value, to-number(parsed)
+    case none
+      back make mint-number, bind value, 0
+
+task builtin-to-lower-case, mark private
+  take arguments, like list, like mint-value
+  like mint-value
+
+  fork test, is-equal(list-length(arguments), 0)
+    hold back make mint-text, bind value, ''
+
+  back make mint-text, bind value, to-lower-case(value-as-text(get(arguments, 0)))
+
+task builtin-to-upper-case, mark private
+  take arguments, like list, like mint-value
+  like mint-value
+
+  fork test, is-equal(list-length(arguments), 0)
+    hold back make mint-text, bind value, ''
+
+  back make mint-text, bind value, to-upper-case(value-as-text(get(arguments, 0)))
+
+task builtin-unescape-text
+  mark private
+  mark roam
+  take arguments, like list, like mint-value
+  like mint-value
+
+  fork test, is-equal(list-length(arguments), 0)
+    hold back make mint-text, bind value, ''
+
+  firm raw, value-as-text(get(arguments, 0))
+  firm engine, make-mint-syntax-engine()
+  firm quoted-probe, '\'{raw}\''
+  firm outcome, run-grammar-engine(engine, quoted-probe)
+
+  sift outcome.value
+    case some
+      take value, name root-match
+      firm quoted-nodes, collect-named-matches(root-match, 'quoted-string')
+
+      fork test, is-above(list-length(quoted-nodes), 0)
+        hold
+          back make mint-text, bind value, decode-quoted-string(get(quoted-nodes, 0))
+
+    case none
+
+  back make mint-text, bind value, raw
+
+task builtin-is-equal, mark private
+  take arguments, like list, like mint-value
+  like mint-value
+
+  fork test, is-below(list-length(arguments), 2)
+    hold back make mint-boolean, bind value, false
+
+  firm left-text, value-as-text(get(arguments, 0))
+  firm right-text, value-as-text(get(arguments, 1))
+
+  back make mint-boolean, bind value, is-equal(left-text, right-text)
+
+# Build a `mint-engine` with standard built-in leaf helpers
+# (`is-equal`, `trim`, `parse-boolean`, `parse-int`,
+# `to-lower-case`, `to-upper-case`, `unescape-text`) plus any
+# custom pure helper tasks.
+task make-mint-engine, mark roam
+  take module, like mint-module
+  take custom-helpers
+    like hash
+      like text
+      like task
+        take arguments, like list, like mint-value
+        like mint-value
+    fall make hash
+  like mint-engine
+
+  flex helpers
+    like hash
+      like text
+      like task
+        take arguments, like list, like mint-value
+        like mint-value
+    make hash
+
+  helpers.set('is-equal', builtin-is-equal)
+  helpers.set('is-same', builtin-is-equal)
+  helpers.set('trim', builtin-trim)
+  helpers.set('parse-boolean', builtin-parse-boolean)
+  helpers.set('parse-int', builtin-parse-int)
+  helpers.set('parse-integer', builtin-parse-int)
+  helpers.set('to-lower-case', builtin-to-lower-case)
+  helpers.set('to-upper-case', builtin-to-upper-case)
+  helpers.set('unescape-text', builtin-unescape-text)
+
+  walk custom-helpers.keys()
+    take helper-name
+    helpers.set(helper-name, custom-helpers.get(helper-name))
+
+  back
+    make mint-engine
+      bind module, module
+      bind helpers, helpers
+
+# ---- Runtime Execution ----
+
+task apply-helper
+  mark private
+  mark roam
+  take engine, like mint-engine
+  take helper-name, like text
+  take arguments, like list, like mint-value
+  take diagnostics, like list, like parse-diagnostic
+  like mint-value
+
+  fork test, engine.helpers.has(helper-name)
+    hold
+      firm helper, engine.helpers.get(helper-name)
+      back helper(arguments)
+
+  add-mint-diagnostic diagnostics
+    'mint-unknown-helper'
+    'mint helper "{helper-name}" is not registered'
+    make-source-span(0, 0, 1, 1)
+
+  fork test, is-above(list-length(arguments), 0)
+    hold back get(arguments, 0)
+
+  back make mint-none
+
+task evaluate-capture-item
+  mark private
+  mark roam
+  take engine, like mint-engine
+  take capture, like mint-capture
+  take matched, like grammar-match
+  take diagnostics, like list, like parse-diagnostic
+  like mint-value
+
+  sift capture.submint
+    case some
+      take value, name target-rule
+      back execute-mint-rule(engine, target-rule, matched, diagnostics)
+    case none
+      fork test, capture.trimmed
+        hold
+          back make mint-text, bind value, trim(matched.matched-text)
+
+      back make mint-text, bind value, matched.matched-text
+
+task populate-captures
+  mark private
+  mark roam
+  take engine, like mint-engine
+  take node, like grammar-match
+  take child-index
+    like hash
+      like text
+      like list, like grammar-match
+  take captures, like list, like mint-capture
+  take slots
+    like hash
+      like text
+      like mint-value
+  take diagnostics, like list, like parse-diagnostic
+  like boolean
+
+  walk captures
+    take capture
+
+    sift capture.kind
+      case capture-span
+        firm span, make-source-span(node.start-offset, node.end-offset, 1, 1)
+
+        slots.set capture.slot-name, make mint-span, bind span, span
+
+      case capture-text
+        take trimmed
+        flex text-value, node.matched-text
+
+        fork test, trimmed
+          hold
+            save text-value, trim(text-value)
+
+        slots.set capture.slot-name, make mint-text, bind value, text-value
+
+      case capture-flag
+        firm present, child-index.has(capture.rule-name)
+
+        slots.set capture.slot-name, make mint-boolean, bind value, present
+
+      case capture-save
+        fork test, child-index.has(capture.rule-name)
+          hold
+            firm first-node, get(child-index.get(capture.rule-name), 0)
+            firm evaluated
+              evaluate-capture-item(engine, capture, first-node, diagnostics)
+
+            fork test, capture.required
+              hold
+                slots.set(capture.slot-name, evaluated)
+              miss
+                slots.set capture.slot-name, make mint-some, bind value, evaluated
+          miss
+            fork test, not(capture.required)
+              hold
+                slots.set(capture.slot-name, make mint-none)
+              miss
+                sift capture.fallback
+                  case some
+                    take value, name default-text
+
+                    fork test, is-equal(default-text, 'true')
+                      hold
+                        slots.set capture.slot-name, make mint-boolean, bind value, true
+
+                    fork test, is-equal(default-text, 'false')
+                      hold
+                        slots.set capture.slot-name
+                          make mint-boolean, bind value, false
+
+                    fork test
+                      and
+                        is-unequal(default-text, 'true')
+                        is-unequal(default-text, 'false')
+                      hold
+                        slots.set capture.slot-name
+                          make mint-text, bind value, default-text
+
+                  case none
+                    slots.set capture.slot-name, make mint-text, bind value, ''
+
+      case capture-line
+        flex items, make list
+
+        fork test, child-index.has(capture.rule-name)
+          hold
+            walk child-index.get(capture.rule-name)
+              take matched-child
+              push items
+                evaluate-capture-item(engine, capture, matched-child, diagnostics)
+
+        slots.set capture.slot-name, make mint-list, bind items, items
+
+      case capture-knit
+        take key-field
+        flex entries
+          like hash
+            like text
+            like mint-value
+          make hash
+
+        fork test, child-index.has(capture.rule-name)
+          hold
+            walk child-index.get(capture.rule-name)
+              take matched-child
+              firm item-value
+                evaluate-capture-item(engine, capture, matched-child, diagnostics)
+
+              sift item-value
+                case mint-record
+                  take fields
+
+                  fork test, fields.has(key-field)
+                    hold
+                      firm key-text, value-as-text(fields.get(key-field))
+
+                      entries.set(key-text, item-value)
+
+                miss
+
+        slots.set capture.slot-name, make mint-hash, bind entries, entries
+
+  back true
+
+task resolve-bind-source
+  mark private
+  mark roam
+  take engine, like mint-engine
+  take source, like mint-bind-source
+  take slots
+    like hash
+      like text
+      like mint-value
+  take active-node, like grammar-match
+  take active-value, like maybe, like mint-value
+  take diagnostics, like list, like parse-diagnostic
+  like mint-value
+
+  sift source
+    case bind-slot
+      take slot-name
+
+      fork test, slots.has(slot-name)
+        hold back slots.get(slot-name)
+
+      back make mint-none
+
+    case bind-text
+      take trimmed
+
+      fork test, trimmed
+        hold
+          back make mint-text, bind value, trim(active-node.matched-text)
+
+      back make mint-text, bind value, active-node.matched-text
+
+    case bind-value
+      sift active-value
+        case some
+          take value, name inner
+          back inner
+        case none
+          back make mint-text, bind value, active-node.matched-text
+
+    case bind-literal
+      take literal-value
+      back make mint-text, bind value, literal-value
+    case bind-boolean
+      take literal-value
+      back make mint-boolean, bind value, literal-value
+    case bind-none
+      back make mint-none
+
+    case bind-call
+      take function-name
+      take arguments
+      flex evaluated-arguments, make list
+
+      walk arguments
+        take argument
+        push evaluated-arguments
+          resolve-bind-source engine
+            argument
+            slots
+            active-node
+            active-value
+            diagnostics
+
+      back apply-helper(engine, function-name, evaluated-arguments, diagnostics)
+
+task evaluate-build
+  mark private
+  mark roam
+  take engine, like mint-engine
+  take build, like mint-build-spec
+  take node, like grammar-match
+  take child-index
+    like hash
+      like text
+      like list, like grammar-match
+  take slots
+    like hash
+      like text
+      like mint-value
+  take active-value, like maybe, like mint-value
+  take diagnostics, like list, like parse-diagnostic
+  like mint-value
+
+  sift build
+    case build-make
+      take form-name
+      take bindings
+      flex fields
+        like hash
+          like text
+          like mint-value
+        make hash
+
+      walk bindings
+        take binding
+        firm field-value
+          resolve-bind-source engine
+            binding.source
+            slots
+            node
+            active-value
+            diagnostics
+
+        fields.set(binding.field-name, field-value)
+
+      back
+        make mint-record
+          bind form-name, form-name
+          bind fields, fields
+
+    case build-back
+      take slot-name
+
+      fork test, is-equal(slot-name, 'value')
+        hold
+          sift active-value
+            case some
+              take value, name inner
+              back inner
+            case none
+
+      fork test, is-equal(slot-name, 'text')
+        hold back make mint-text, bind value, node.matched-text
+      fork test, slots.has(slot-name)
+        hold back slots.get(slot-name)
+
+      back make mint-none
+
+    case build-call
+      take function-name
+      take arguments
+      flex evaluated-arguments, make list
+      walk arguments
+        take argument
+        push evaluated-arguments
+          resolve-bind-source engine, argument, slots, node, active-value, diagnostics
+
+      back apply-helper(engine, function-name, evaluated-arguments, diagnostics)
+
+    case build-sift
+      take branches
+
+      walk branches
+        take branch
+
+        sift branch.matcher
+          case sift-rule
+            take rule-name
+            take submint
+
+            fork test, child-index.has(rule-name)
+              hold
+                firm matched-child, get(child-index.get(rule-name), 0)
+                flex branch-value, like mint-value
+                  make mint-text, bind value, matched-child.matched-text
+
+                sift submint
+                  case some
+                    take value, name target-rule
+                    save branch-value
+                      execute-mint-rule(engine, target-rule, matched-child, diagnostics)
+                  case none
+
+                flex branch-slots
+                  like hash
+                    like text
+                    like mint-value
+                  make hash
+
+                walk slots.keys()
+                  take existing
+                  branch-slots.set(existing, slots.get(existing))
+
+                branch-slots.set('value', branch-value)
+                branch-slots.set 'text'
+                  make mint-text, bind value, matched-child.matched-text
+
+                firm branch-child-index, index-named-children(matched-child)
+                firm active-branch-value, make some, bind value, branch-value
+
+                populate-captures engine
+                  matched-child
+                  branch-child-index
+                  branch.captures
+                  branch-slots
+                  diagnostics
+
+                back
+                  evaluate-build engine
+                    branch.build
+                    matched-child
+                    branch-child-index
+                    branch-slots
+                    active-branch-value
+                    diagnostics
+
+          case sift-text
+            take literal-text
+
+            fork test
+              or
+                is-equal(node.matched-text, literal-text)
+                is-equal(trim(node.matched-text), literal-text)
+              hold
+                flex branch-slots
+                  like hash
+                    like text
+                    like mint-value
+                  make hash
+
+                walk slots.keys()
+                  take existing
+                  branch-slots.set(existing, slots.get(existing))
+
+                firm text-value, make mint-text, bind value, node.matched-text
+                firm active-text-value, make some, bind value, text-value
+
+                branch-slots.set('text', text-value)
+                populate-captures engine
+                  node
+                  child-index
+                  branch.captures
+                  branch-slots
+                  diagnostics
+
+                back
+                  evaluate-build engine
+                    branch.build
+                    node
+                    child-index
+                    branch-slots
+                    active-text-value
+                    diagnostics
+
+          case sift-fallback
+            flex branch-slots
+              like hash
+                like text
+                like mint-value
+              make hash
+
+            walk slots.keys()
+              take existing
+              branch-slots.set(existing, slots.get(existing))
+
+            firm fallback-text-value, make mint-text, bind value, node.matched-text
+            firm active-fallback-value, make some, bind value, fallback-text-value
+
+            branch-slots.set('text', fallback-text-value)
+            populate-captures engine
+              node
+              child-index
+              branch.captures
+              branch-slots
+              diagnostics
+
+            back
+              evaluate-build engine
+                branch.build
+                node
+                child-index
+                branch-slots
+                active-fallback-value
+                diagnostics
+
+      back make mint-none
+
+    case build-fold
+      take fold
+      back evaluate-fold(engine, fold, node, child-index, slots, diagnostics)
+
+task extract-list-items, mark private
+  take value, like mint-value
+  like list, like mint-value
+
+  sift value
+    case mint-list
+      take items
+      back items
+    miss
+      flex empty, make list
+      back empty
+
+task evaluate-fold
+  mark private
+  mark roam
+  take engine, like mint-engine
+  take fold, like mint-fold-spec
+  take node, like grammar-match
+  take child-index
+    like hash
+      like text
+      like list, like grammar-match
+  take slots
+    like hash
+      like text
+      like mint-value
+  take diagnostics, like list, like parse-diagnostic
+  like mint-value
+
+  sift fold.kind
+    case fold-step
+      flex accumulator, like mint-value
+        make mint-none
+
+      fork test, slots.has(fold.terms-slot)
+        hold
+          save accumulator, slots.get(fold.terms-slot)
+
+      flex step-list, make list
+
+      fork test, slots.has(fold.operators-slot)
+        hold
+          save step-list, extract-list-items(slots.get(fold.operators-slot))
+
+      firm target-param, get(fold.parameters, 0)
+      firm step-param, get(fold.parameters, 1)
+
+      walk step-list
+        take step-value
+        flex step-slots
+          like hash
+            like text
+            like mint-value
+          make hash
+
+        walk slots.keys()
+          take existing
+          step-slots.set(existing, slots.get(existing))
+
+        step-slots.set(target-param, accumulator)
+        step-slots.set(step-param, step-value)
+
+        save accumulator
+          evaluate-build engine
+            fold.build
+            node
+            child-index
+            step-slots
+            make none
+            diagnostics
+
+      back accumulator
+
+    case fold-left
+      flex terms, make list
+
+      fork test, slots.has(fold.terms-slot)
+        hold
+          save terms, extract-list-items(slots.get(fold.terms-slot))
+
+      fork test, is-equal(list-length(terms), 0)
+        hold back make mint-none
+
+      flex operators, make list
+
+      fork test
+        and
+          is-unequal(fold.operators-slot, '')
+          slots.has(fold.operators-slot)
+        hold
+          save operators, extract-list-items(slots.get(fold.operators-slot))
+
+      flex accumulator, get(terms, 0)
+      flex index, 1
+      firm total-terms, list-length(terms)
+
+      walk test
+        hook test, is-below(index, total-terms)
+        hook hold
+          firm right-term, get(terms, index)
+          firm operator-index, subtract(index, 1)
+          flex operator-value, like mint-value
+            make mint-text, bind value, ''
+
+          sift fold.constant-operator
+            case some
+              take value, name literal-operator
+              save operator-value, make mint-text, bind value, literal-operator
+            case none
+              fork test, is-below(operator-index, list-length(operators))
+                hold
+                  save operator-value, get(operators, operator-index)
+
+          flex step-slots
+            like hash
+              like text
+              like mint-value
+            make hash
+
+          walk slots.keys()
+            take existing
+            step-slots.set(existing, slots.get(existing))
+
+          step-slots.set(get(fold.parameters, 0), accumulator)
+
+          fork test, is-equal(list-length(fold.parameters), 3)
+            hold
+              step-slots.set(get(fold.parameters, 1), operator-value)
+              step-slots.set(get(fold.parameters, 2), right-term)
+            miss
+              step-slots.set(get(fold.parameters, 1), right-term)
+
+          save accumulator
+            evaluate-build engine
+              fold.build
+              node
+              child-index
+              step-slots
+              make none
+              diagnostics
+          save index, add(index, 1)
+
+      back accumulator
+
+    case fold-right
+      flex terms, make list
+
+      fork test, slots.has(fold.terms-slot)
+        hold
+          save terms, extract-list-items(slots.get(fold.terms-slot))
+
+      fork test, is-equal(list-length(terms), 0)
+        hold back make mint-none
+
+      flex operators, make list
+
+      fork test
+        and
+          is-unequal(fold.operators-slot, '')
+          slots.has(fold.operators-slot)
+        hold
+          save operators, extract-list-items(slots.get(fold.operators-slot))
+
+      firm last-index, subtract(list-length(terms), 1)
+      flex accumulator, get(terms, last-index)
+      flex index, subtract(last-index, 1)
+
+      walk test
+        hook test, is-minimum(index, 0)
+        hook hold
+          firm left-term, get(terms, index)
+          flex operator-value, like mint-value
+            make mint-text, bind value, ''
+
+          sift fold.constant-operator
+            case some
+              take value, name literal-operator
+              save operator-value, make mint-text, bind value, literal-operator
+            case none
+              fork test, is-below(index, list-length(operators))
+                hold
+                  save operator-value, get(operators, index)
+
+          flex step-slots
+            like hash
+              like text
+              like mint-value
+            make hash
+
+          walk slots.keys()
+            take existing
+            step-slots.set(existing, slots.get(existing))
+
+          step-slots.set(get(fold.parameters, 0), left-term)
+
+          fork test, is-equal(list-length(fold.parameters), 3)
+            hold
+              step-slots.set(get(fold.parameters, 1), operator-value)
+              step-slots.set(get(fold.parameters, 2), accumulator)
+            miss
+              step-slots.set(get(fold.parameters, 1), accumulator)
+
+          save accumulator
+            evaluate-build engine
+              fold.build
+              node
+              child-index
+              step-slots
+              make none
+              diagnostics
+          save index, subtract(index, 1)
+
+      back accumulator
+
+task execute-mint-rule
+  mark private
+  mark roam
+  take engine, like mint-engine
+  take rule-name, like text
+  take node, like grammar-match
+  take diagnostics, like list, like parse-diagnostic
+  like mint-value
+
+  fork test, not(engine.module.rule-index.has(rule-name))
+    hold
+      add-mint-diagnostic diagnostics
+        'mint-unknown-rule'
+        'cannot run unknown mint rule "{rule-name}"'
+        make-source-span(node.start-offset, node.end-offset, 1, 1)
+
+      back make mint-none
+
+  firm rule, engine.module.rule-index.get(rule-name)
+  firm child-index, index-named-children(node)
+  flex slots
+    like hash
+      like text
+      like mint-value
+    make hash
+
+  populate-captures(engine, node, child-index, rule.captures, slots, diagnostics)
+
+  back
+    evaluate-build engine
+      rule.build
+      node
+      child-index
+      slots
+      make none
+      diagnostics
+
+# Execute `root-rule` of a `mint-engine` over a
+# `@fate/grammar/engine` `grammar-match` tree in O(nodes) time.
+task run-mint-engine, mark roam
+  take engine, like mint-engine
+  take root-rule, like text
+  take root-match, like grammar-match
+  like parse-outcome, like mint-value
+
+  flex diagnostics, make list
+  firm minted, execute-mint-rule(engine, root-rule, root-match, diagnostics)
+
+  fork test, is-above(list-length(diagnostics), 0)
+    hold back make-parse-failure(diagnostics)
+
+  back make-parse-okay(minted)

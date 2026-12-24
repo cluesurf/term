@@ -1,0 +1,576 @@
+# Cross-backend regression tests for regex fast paths (T071 to
+# T075), bounded regex LRU caches, safe byte/hex/base64 codecs
+# (T080), channel close parity, and multi-producer async
+# queueing (T076).
+
+load @fate/base/pattern
+  find pattern
+  find prepare
+  find open-session
+  find search-slots
+  find find-match
+  find find-matches
+  find match-group
+
+load @fate/base/regex
+  find matches
+
+load @fate/base/bytes
+  find from-text
+  find to-text
+  find to-hex
+  find from-hex
+  find parse-hex
+  find to-base64
+  find from-base64
+  find parse-base64
+  find length, name bytes-length
+  find concat
+  find slice, name bytes-slice
+
+load @fate/base/byte-builder
+  find make-byte-builder
+
+load @fate/base/channel
+  find channel
+  find make-channel
+
+load @fate/base/concurrency/channel
+  find make-bounded-channel
+  find bounded-channel
+
+load @fate/base/concurrency/scope
+  find with-scope
+  find task-group
+  find group-spawn
+
+load @fate/base/exception
+  find outage
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+  find is-some
+  find is-none
+  find unwrap-or
+
+load @fate/base/text/unicode
+  find rune-to-text
+
+# UTF-16 runtimes (Node, Browser, Kotlin) hold real lone
+# surrogates cleanly; UTF-8 runtimes (Rust, Swift) substitute
+# U+FFFD at the same code-point positions so offsets agree
+# everywhere.
+bind lone-surrogate-sample
+  like text
+
+  case node
+    role typescript
+      "😀\uD800🚀\uDC00(42)"
+  case browser
+    role typescript
+      "😀\uD800🚀\uDC00(42)"
+  case kotlin
+    role kotlin
+      "😀\uD800🚀\uDC00(42)"
+  case rust
+    role rust
+      String::from_iter(['😀', char::REPLACEMENT_CHARACTER, '🚀', char::REPLACEMENT_CHARACTER, '(', '4', '2', ')'])
+  case swift
+    role swift
+      "😀" + String(UnicodeScalar(0xFFFD)!) + "🚀" + String(UnicodeScalar(0xFFFD)!) + "(42)"
+
+# Build a 240-code-point prefix mixing ASCII, astral emoji,
+# accented Latin, and combining acute.
+task make-unicode-prefix
+  like text
+
+  firm combining-acute, rune-to-text(769)
+
+  # Each segment is 6 code points: 'a', emoji, 'e',
+  # combining-acute, rocket, 'é'.
+  firm segment, 'a😀e{combining-acute}🚀é'
+
+  flex output, ''
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, 40)
+    hook hold
+      save output, '{output}{segment}'
+      save index, add(index, 1)
+
+  back output
+
+# Verify that a slot list matches an expected sequence of
+# code-point coordinates.
+task slots-equal
+  take actual, like list, like number
+  take expected, like list, like number
+  like boolean
+
+  case is-unequal(actual.length, expected.length)
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, actual.length)
+    case is-unequal(actual.at(index), expected.at(index))
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+# ---- 1. Cross-backend regex fast paths, rebasing, lookbehind, and cache eviction ----
+
+test 'regex late match rebases capture offsets accurately past long Unicode prefix'
+  flex prefix, make-unicode-prefix()
+  flex input, '{prefix}[alpha-42:beta-99]...tail'
+  flex compiled, prepare make pattern, '\\[([a-z]+)-([0-9]+):([a-z]+)-([0-9]+)\\]'
+  flex session, open-session(compiled, input)
+  flex expected
+    make list
+      240
+      258
+      241
+      246
+      247
+      249
+      250
+      254
+      255
+      257
+
+  want slots-equal(search-slots(compiled, session, 0), expected)
+  want slots-equal(search-slots(compiled, session, 50), expected)
+  want slots-equal(search-slots(compiled, session, 120), expected)
+  want slots-equal(search-slots(compiled, session, 240), expected)
+
+  # Searches starting past the match or outside bounds return an
+  # empty slot list.
+  flex past-slots, search-slots(compiled, session, 241)
+  flex negative-slots, search-slots(compiled, session, -1)
+  flex oversized-slots, search-slots(compiled, session, 999)
+
+  want is-equal(past-slots.length, 0)
+  want is-equal(negative-slots.length, 0)
+  want is-equal(oversized-slots.length, 0)
+
+  flex late-pattern, make pattern, '\\[([a-z]+)-([0-9]+):([a-z]+)-([0-9]+)\\]'
+  flex found, find-match(late-pattern, input)
+  flex first-group, ''
+  flex fourth-group, ''
+
+  sift found
+    case some
+      take hit
+      save first-group, unwrap-or(match-group(hit, 1), '')
+      save fourth-group, unwrap-or(match-group(hit, 4), '')
+    case none
+      save first-group, ''
+
+  want is-some(found)
+  want is-equal(first-group, 'alpha')
+  want is-equal(fourth-group, '99')
+
+test 'regex optional unmatched groups report negative-one slots alongside matched groups'
+  flex compiled, prepare make pattern, '([a-z]+)(?:-([0-9]+))?(?::([a-z]+))?'
+  flex session, open-session(compiled, '😀item:end')
+  flex expected, make list, 1, 9, 1, 5, -1, -1, 6, 9
+
+  want slots-equal(search-slots(compiled, session, 0), expected)
+  want slots-equal(search-slots(compiled, session, 1), expected)
+
+test 'regex empty matches advance one code point across emoji and combining marks'
+  flex combining-acute, rune-to-text(769)
+  flex input, 'a😀e{combining-acute}'
+  flex star-pattern, make pattern, 'x*'
+  flex empty-pattern, make pattern, ''
+  flex star-hits, find-matches(star-pattern, input)
+  flex empty-hits, find-matches(empty-pattern, input)
+
+  want is-equal(star-hits.length, 5)
+  want is-equal(empty-hits.length, 5)
+
+  flex offsets-ok, true
+  flex index, 0
+
+  walk case, is-below(index, 5)
+    flex star-hit, star-hits.at(index)
+    flex empty-hit, empty-hits.at(index)
+
+    case
+      or
+        is-unequal(star-hit.start, index)
+        is-unequal(star-hit.end, index)
+        is-unequal(empty-hit.start, index)
+        is-unequal(empty-hit.end, index)
+
+      save offsets-ok, false
+
+    save index, add(index, 1)
+
+  want offsets-ok
+
+  flex lookahead-pattern, make pattern, '(?=b)'
+  flex lookahead-hits, find-matches(lookahead-pattern, '😀b🚀b')
+
+  want is-equal(lookahead-hits.length, 2)
+
+  flex first-lookahead, lookahead-hits.at(0)
+  flex second-lookahead, lookahead-hits.at(1)
+
+  want is-equal(first-lookahead.start, 1)
+  want is-equal(second-lookahead.start, 3)
+
+test 'regex lookbehind captures before match start and before search offset'
+  flex compiled, prepare make pattern, '(?<=(😀pre))([0-9]+)'
+  flex input, '🚀😀pre42'
+  flex session, open-session(compiled, input)
+
+  # Code points: 0=rocket, 1=emoji, 2=p, 3=r, 4=e, 5=4, 6=2.
+  flex expected, make list, 5, 7, 1, 5, 5, 7
+
+  want slots-equal(search-slots(compiled, session, 0), expected)
+
+  # Search starts inside the lookbehind group (offset 3 > group
+  # start 1) and at the match (offset 5).
+  want slots-equal(search-slots(compiled, session, 3), expected)
+  want slots-equal(search-slots(compiled, session, 5), expected)
+
+test 'regex high search offsets past half UTF-16 length validate astral boundaries cleanly'
+  flex combining-grave, rune-to-text(768)
+  flex combining-dot, rune-to-text(803)
+  flex input, '😀😀😀😀😀😀😀😀😀😀a{combining-grave}{combining-dot}target-77'
+  flex compiled, prepare make pattern, 'target-([0-9]+)'
+  flex session, open-session(compiled, input)
+
+  # 10 emoji + 3 combining scalars = 13 before 'target-77' (22
+  # code points, 32 UTF-16 units).
+  flex expected, make list, 13, 22, 20, 22
+
+  want slots-equal(search-slots(compiled, session, 13), expected)
+
+  flex mid-slots, search-slots(compiled, session, 18)
+  flex end-slots, search-slots(compiled, session, 22)
+  flex over-slots, search-slots(compiled, session, 23)
+
+  want is-equal(mid-slots.length, 0)
+  want is-equal(end-slots.length, 0)
+  want is-equal(over-slots.length, 0)
+
+test 'regex handles lone surrogates on UTF-16 runtimes without drifting capture offsets'
+  flex sample, lone-surrogate-sample()
+  flex compiled, prepare make pattern, '\\(([0-9]+)\\)'
+  flex session, open-session(compiled, sample)
+  flex expected, make list, 4, 8, 5, 7
+
+  want slots-equal(search-slots(compiled, session, 0), expected)
+  want slots-equal(search-slots(compiled, session, 2), expected)
+
+test 'regex bounded cache handles over 300 distinct patterns and stays exact after eviction'
+  flex index, 0
+  flex first-pass-ok, true
+
+  walk case, is-below(index, 320)
+    case
+      not(matches('token-{index}-([0-9]+)', '😀prefix token-{index}-88 suffix'))
+
+      save first-pass-ok, false
+
+    save index, add(index, 1)
+
+  want first-pass-ok
+
+  # Re-query both evicted early patterns (0..15) and hot recent
+  # patterns (305..319).
+  flex replay-ok, true
+  flex early, 0
+
+  walk case, is-below(early, 16)
+    flex early-pattern, make pattern, 'token-{early}-([0-9]+)'
+    flex hit, find-match(early-pattern, '😀prefix token-{early}-88 suffix')
+
+    sift hit
+      case some
+        take matched
+
+        case
+          or
+            is-unequal(matched.start, 8)
+            is-unequal(unwrap-or(match-group(matched, 1), ''), '88')
+
+          save replay-ok, false
+
+      case none
+        save replay-ok, false
+
+    save early, add(early, 1)
+
+  flex recent, 305
+
+  walk case, is-below(recent, 320)
+    flex recent-pattern, make pattern, 'token-{recent}-([0-9]+)'
+    flex hit, find-match(recent-pattern, '😀prefix token-{recent}-88 suffix')
+
+    sift hit
+      case some
+        take matched
+
+        case
+          or
+            is-unequal(matched.start, 8)
+            is-unequal(unwrap-or(match-group(matched, 1), ''), '88')
+
+          save replay-ok, false
+
+      case none
+        save replay-ok, false
+
+    save recent, add(recent, 1)
+
+  want replay-ok
+
+# ---- 2. Byte, hex, and base64 runtime safety and > 70 KiB round-trip ----
+
+test 'hex decoding rejects odd-length, non-ASCII, and malformed inputs cleanly'
+  flex bad-inputs
+    make list
+      'a'
+      'abc'
+      '01234'
+      'éé'
+      '😀'
+      '0é'
+      'é0'
+      'zz'
+      '0g'
+      'g0'
+      '00 11'
+  flex all-rejected, true
+  flex index, 0
+
+  walk case, is-below(index, bad-inputs.length)
+    flex candidate, bad-inputs.at(index)
+
+    case
+      or
+        is-above(bytes-length(from-hex(candidate)), 0)
+        is-some(parse-hex(candidate))
+
+      save all-rejected, false
+
+    save index, add(index, 1)
+
+  want all-rejected
+  want is-some(parse-hex(''))
+  want is-equal(bytes-length(from-hex('')), 0)
+  want is-some(parse-hex('00DeAdBeEfFf'))
+  want is-equal(to-hex(from-hex('00DeAdBeEfFf')), '00deadbeefff')
+
+test 'base64 round-trips over 75 KiB without stack overflow and byte-builder snapshots safely'
+  flex builder, make-byte-builder()
+
+  builder.reserve(75000)
+
+  flex index, 0
+
+  walk case, is-below(index, 75000)
+    builder.append-byte(modulo(multiply(index, 37), 256))
+
+    save index, add(index, 1)
+
+  flex first-snapshot, builder.finish()
+
+  builder.append-byte(255)
+
+  flex second-snapshot, builder.finish()
+
+  want is-equal(bytes-length(first-snapshot), 75000)
+  want is-equal(bytes-length(second-snapshot), 75001)
+
+  flex encoded, to-base64(first-snapshot)
+  flex parsed, parse-base64(encoded)
+  flex decoded, from-base64(encoded)
+
+  want is-some(parsed)
+  want is-equal(bytes-length(decoded), 75000)
+  want
+    is-equal to-hex(bytes-slice(decoded, 0, 4))
+      to-hex(bytes-slice(first-snapshot, 0, 4))
+  want
+    is-equal to-hex(bytes-slice(decoded, 37498, 37502))
+      to-hex(bytes-slice(first-snapshot, 37498, 37502))
+  want
+    is-equal to-hex(bytes-slice(decoded, 74996, 75000))
+      to-hex(bytes-slice(first-snapshot, 74996, 75000))
+
+  # Borrowed concat leaves both input slices untouched.
+  flex head-slice, bytes-slice(decoded, 0, 3)
+  flex tail-slice, bytes-slice(decoded, 74997, 75000)
+  flex joined, concat(head-slice, tail-slice)
+
+  want is-equal(bytes-length(head-slice), 3)
+  want is-equal(bytes-length(tail-slice), 3)
+  want is-equal(bytes-length(joined), 6)
+
+# ---- 3. Channel close parity and multi-producer async queueing ----
+
+test 'channel competing try-receive plus close wakes waiting receivers without lost wakeup'
+  flex gate, make-channel()
+  flex started, make-channel()
+  flex completed, make-channel()
+  flex woke-count
+    with-scope
+      task
+        mark async
+        take group, like task-group
+        like number
+
+        flex worker-index, 0
+
+        walk case, is-below(worker-index, 2)
+          group-spawn group
+            task
+              mark async
+              like number
+
+              started.send 1, wait true
+
+              flex delivery, call gate.receive-maybe, wait true
+
+              fork
+                case is-none(delivery)
+                  completed.send 1, wait true
+                  back 1
+                miss
+                  completed.send 1, wait true
+                  back 1
+
+          save worker-index, add(worker-index, 1)
+
+        flex ready-seen, 0
+
+        walk case, is-below(ready-seen, 2)
+          call started.receive, wait true
+
+          save ready-seen, add(ready-seen, 1)
+
+        # Send one item, immediately try-receive to exercise
+        # waiter re-enqueue, then close.
+        gate.try-send('stolen')
+        gate.try-receive()
+        call gate.close, wait true
+        call gate.close, wait true
+
+        flex total, 0
+        flex received, 0
+
+        walk case, is-below(received, 2)
+          flex delta, call completed.receive, wait true
+          save total, add(total, delta)
+          save received, add(received, 1)
+
+        back total
+      wait true
+
+  want is-equal(woke-count, 2)
+  want gate.is-closed()
+  want is-equal(gate.try-send('after-close'), false)
+
+test 'bounded-channel close wakes blocked sender with outage and drains buffered item'
+  flex bounded, make-bounded-channel(1, wait true)
+
+  bounded.send 'buffered', wait true
+
+  flex sender-rejected
+    with-scope
+      task
+        mark async
+        take group, like task-group
+        like boolean
+
+        flex status, make-channel()
+
+        group-spawn group
+          task
+            mark async
+            like boolean
+
+            flex raised, false
+
+            fork
+              mark unsafe
+              bounded.send 'blocked', wait true
+
+            halt take
+              take problem
+
+              sift problem
+                case outage
+                  save raised, true
+                miss save raised, false
+
+            status.send raised, wait true
+            back raised
+        call bounded.close, wait true
+
+        back call status.receive, wait true
+      wait true
+
+  want sender-rejected
+  want bounded.is-closed()
+
+  flex drained, call bounded.receive-maybe, wait true
+  flex finished, call bounded.receive-maybe, wait true
+
+  want is-equal(unwrap-or(drained, ''), 'buffered')
+  want is-none(finished)
+
+test 'multi-producer async fan-in delivers over 1200 queued messages exactly once'
+  flex inbox, make-channel()
+  flex total-sum
+    with-scope
+      task
+        mark async
+        take group, like task-group
+        like number
+
+        flex producer, 0
+
+        walk case, is-below(producer, 8)
+          group-spawn group
+            task
+              mark async
+              like number
+
+              flex step, 0
+
+              walk case, is-below(step, 160)
+                inbox.send step, wait true
+
+                save step, add(step, 1)
+
+              back 160
+
+          save producer, add(producer, 1)
+
+        flex sum, 0
+        flex count, 0
+
+        walk case, is-below(count, 1280)
+          flex value, call inbox.receive, wait true
+          save sum, add(sum, value)
+          save count, add(count, 1)
+
+        call inbox.close, wait true
+        back sum
+      wait true
+
+  # 8 producers * (0 + 1 + ... + 159) = 8 * 12720 = 101760.
+  want is-equal(total-sum, 101760)
+  want inbox.is-closed()
+  want is-none(inbox.try-receive())

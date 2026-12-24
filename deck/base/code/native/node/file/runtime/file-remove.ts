@@ -1,7 +1,7 @@
 // Node whole-folder removal over `node:fs` `*Sync`. Performs `lstatSync`
 // before `rmSync({ recursive: true, force: true })` so option/parent refusals
 // match `fs.rm` syscall naming. ENOENT is treated as already removed.
-// Reached only through `@term/base/file/remove`.
+// Reached only through `@fate/base/file/remove`.
 import * as fileRemoveFs from 'node:fs'
 
 const fileRemove = {

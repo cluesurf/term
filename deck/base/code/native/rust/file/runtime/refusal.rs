@@ -3,7 +3,7 @@
     // Included whole by aio.rs and blocking.rs (`// runtime-include: refusal.rs`), so each of the two modules holds its
     // own copy of this one source. A refused std::fs call crosses as a list of text: its POSIX code name, the step that
     // failed as node's `syscall` names it, and the host's own text. A call carried out answers the empty code name.
-    // Term words the note (@term/base/file/failure), never this file, and no record crosses: about 25 modules dock aio.
+    // Term words the note (@fate/base/file/failure), never this file, and no record crosses: about 25 modules dock aio.
 
     // the POSIX code name of an OS error number: the numbers every unix shares, and the three that differ between
     // Linux and the rest (ENAMETOOLONG, ELOOP, ENOTEMPTY). Any other number, or a host with no POSIX numbers (Windows),

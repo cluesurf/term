@@ -1,0 +1,2019 @@
+# Stage 2 Zero-GC Memory, Ownership, and Exact ABI Layout Engine
+# for `@fate/machine`.
+#
+# Computes exact target ABI layouts across six hardware data
+# models (`lp64`, `llp64`, `ilp32`, `wasm32`, `retro-16`,
+# `retro-8`), including 16-byte SIMD alignment, optimal field
+# reordering, niche-packed tagged unions, AoS-to-SoA column
+# split planning, and function-level escape and ownership
+# classification (`register` / `stack` / `bump-arena` /
+# `owned-heap` / `perceus-rc`) with strict `alloc 0`
+# enforcement.
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+  find unsigned-shift-right
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/machine/tir/form
+  find tir-align-up
+  find tir-block
+  find tir-function
+  find tir-instruction
+  find tir-larger-number
+  find tir-op
+  find tir-op-uses
+  find tir-terminator-uses
+  find tir-type
+
+# ---- target ABI data models ----
+
+form machine-abi-model
+  mark tag, name kind
+  # 64-bit Linux, macOS, BSD, iOS, Android: ptr = 8, long = 8,
+  # simd = 16
+  case lp64
+  # 64-bit Windows: ptr = 8, long = 4, simd = 16
+  case llp64
+  # 32-bit x86, ARMv7, RISC-V 32, MIPS, PowerPC: ptr = 4, long =
+  # 4, i64 align = 4
+  case ilp32
+  # 32-bit WebAssembly linear memory: ptr = 4, long = 4, i64
+  # align = 8, simd = 16
+  case wasm32
+  # 16-bit retro and MCU (MSP430, 68k, 65816): ptr = 2, long =
+  # 4, max align = 2
+  case retro-16
+  # 8-bit retro and MCU (6502, Z80, SM83, AVR): ptr = 2, long =
+  # 4, max align = 1
+  case retro-8
+
+# Layout type descriptor including non-null pointers and enum
+# tags for niche packing.
+form machine-layout-type
+  mark tag, name kind
+  case void
+  case bool
+  case i8
+  case u8
+  case i16
+  case u16
+  case i32
+  case u32
+  case i64
+  case u64
+  case c-long
+  case c-ulong
+  case f32
+  case f64
+  case ptr
+  case non-null-ptr
+  case span
+  case simd-f32x4
+  case simd-u8x16
+  case enum-tag
+    link variant-count, like number
+  case fixed-array
+    link element, like machine-layout-type
+    link count, like number
+  case nested-struct
+    link name, like text
+    link byte-size, like number
+    link alignment, like number
+    link niche-count, like number
+    link niche-offset, like number
+
+form machine-type-metrics
+  link byte-size, like number
+  link alignment, like number
+  link niche-count, like number
+  link niche-offset, like number
+
+# ---- struct, array, and union layout records ----
+
+form machine-field-spec
+  link name, like text
+  link field-type, like machine-layout-type
+
+form machine-struct-spec
+  link name, like text
+  link fields, like list, like machine-field-spec
+  link packed, like boolean
+  link repr-c, like boolean
+  link minimum-alignment, like number
+
+form machine-field-layout
+  link name, like text
+  link field-type, like machine-layout-type
+  link byte-offset, like number
+  link byte-size, like number
+  link alignment, like number
+  link padding-before, like number
+
+form machine-struct-layout
+  link name, like text
+  link model, like machine-abi-model
+  link packed, like boolean
+  link reordered, like boolean
+  link fields, like list, like machine-field-layout
+  link total-size, like number
+  link alignment, like number
+  link internal-padding, like number
+  link trailing-padding, like number
+  link niche-count, like number
+  link niche-offset, like number
+
+form machine-array-layout
+  link element-size, like number
+  link element-alignment, like number
+  link stride, like number
+  link count, like number
+  link total-size, like number
+  link alignment, like number
+
+form machine-union-variant-spec
+  link name, like text
+  link payload-type, like machine-layout-type
+
+form machine-union-spec
+  link name, like text
+  link variants, like list, like machine-union-variant-spec
+  link allow-niche, like boolean
+
+form machine-union-layout
+  link name, like text
+  link model, like machine-abi-model
+  link variant-count, like number
+  link niche-applied, like boolean
+  link tag-bytes, like number
+  link payload-offset, like number
+  link payload-size, like number
+  link total-size, like number
+  link alignment, like number
+  link bytes-saved, like number
+
+# ---- AoS-to-SoA split planner forms ----
+
+form field-access-spec
+  link field-name, like text
+  link field-type, like machine-layout-type
+  link hot-read-count, like number
+  link cold-read-count, like number
+  link is-numeric, like boolean
+
+form struct-access-spec
+  link struct-name, like text
+  link model, like machine-abi-model
+  link is-encapsulated, like boolean
+  link crosses-ffi, like boolean
+  link element-count, like number
+  link fields, like list, like field-access-spec
+
+form soa-column-layout
+  link field-name, like text
+  link element-bytes, like number
+  link column-alignment, like number
+  link total-buffer-bytes, like number
+  link is-hot, like boolean
+
+form machine-aos-to-soa-plan
+  link struct-name, like text
+  link eligible, like boolean
+  link refusal-reason, like text
+  link aos-stride-bytes, like number
+  link soa-hot-stride-bytes, like number
+  link cache-line-density-gain-percent, like number
+  link vectorization-width, like number
+  link hot-columns, like list, like soa-column-layout
+  link cold-columns, like list, like soa-column-layout
+
+# ---- Zero-GC escape and ownership classifier forms ----
+
+form memory-storage-class
+  mark tag, name kind
+  case register
+  case stack
+  case bump-arena
+  case owned-heap
+  case perceus-rc
+
+form value-memory-classification
+  link value-id, like number
+  link label, like text
+  link storage-class, like memory-storage-class
+  link byte-size, like number
+  link escapes-function, like boolean
+  link escape-reason, like text
+  link rc-required, like boolean
+
+form alloc-zero-violation
+  link value-id, like number
+  link label, like text
+  link storage-class, like memory-storage-class
+  link reason, like text
+
+form function-memory-plan
+  link function-name, like text
+  link alloc-zero-required, like boolean
+  link alloc-zero-satisfied, like boolean
+  link violations, like list, like alloc-zero-violation
+  link classifications, like list, like value-memory-classification
+  link register-count, like number
+  link stack-count, like number
+  link arena-count, like number
+  link owned-heap-count, like number
+  link perceus-rc-count, like number
+  link total-stack-bytes, like number
+
+# ---- ABI model scalar parameters ----
+
+task abi-pointer-size
+  take model, like machine-abi-model
+  like number
+
+  sift model
+    case lp64
+      back 8
+    case llp64
+      back 8
+    case ilp32
+      back 4
+    case wasm32
+      back 4
+    case retro-16
+      back 2
+    case retro-8
+      back 2
+
+task abi-pointer-alignment
+  take model, like machine-abi-model
+  like number
+
+  sift model
+    case lp64
+      back 8
+    case llp64
+      back 8
+    case ilp32
+      back 4
+    case wasm32
+      back 4
+    case retro-16
+      back 2
+    case retro-8
+      back 1
+
+task abi-long-size
+  take model, like machine-abi-model
+  like number
+
+  sift model
+    case lp64
+      back 8
+    case llp64
+      back 4
+    case ilp32
+      back 4
+    case wasm32
+      back 4
+    case retro-16
+      back 4
+    case retro-8
+      back 4
+
+task abi-maximum-scalar-alignment
+  take model, like machine-abi-model
+  like number
+
+  sift model
+    case lp64
+      back 16
+    case llp64
+      back 16
+    case ilp32
+      back 16
+    case wasm32
+      back 16
+    case retro-16
+      back 2
+    case retro-8
+      back 1
+
+task clamp-alignment, mark private
+  take natural-align, like number
+  take model, like machine-abi-model
+  like number
+
+  firm ceiling, abi-maximum-scalar-alignment(model)
+
+  case is-above(natural-align, ceiling)
+    back ceiling
+
+  back tir-larger-number(natural-align, 1)
+
+task abi-wide-scalar-alignment
+  take model, like machine-abi-model
+  like number
+
+  sift model
+    case lp64
+      back 8
+    case llp64
+      back 8
+    case ilp32
+      back 4
+    case wasm32
+      back 8
+    case retro-16
+      back 2
+    case retro-8
+      back 1
+
+task abi-simd-alignment
+  take model, like machine-abi-model
+  like number
+
+  sift model
+    case lp64
+      back 16
+    case llp64
+      back 16
+    case ilp32
+      back 16
+    case wasm32
+      back 16
+    case retro-16
+      back 2
+    case retro-8
+      back 1
+
+# Convert a Stage 1 `tir-type` to a Stage 2
+# `machine-layout-type`.
+task tir-type-to-layout-type, mark roam
+  take given, like tir-type
+  like machine-layout-type
+
+  sift given
+    case void
+      back make machine-layout-type.void
+    case bool
+      back make machine-layout-type.bool
+    case i8
+      back make machine-layout-type.i8
+    case u8
+      back make machine-layout-type.u8
+    case i16
+      back make machine-layout-type.i16
+    case u16
+      back make machine-layout-type.u16
+    case i32
+      back make machine-layout-type.i32
+    case u32
+      back make machine-layout-type.u32
+    case i64
+      back make machine-layout-type.i64
+    case u64
+      back make machine-layout-type.u64
+    case f32
+      back make machine-layout-type.f32
+    case f64
+      back make machine-layout-type.f64
+    case ptr
+      back make machine-layout-type.ptr
+    case span
+      back make machine-layout-type.span
+    case simd-f32x4
+      back make machine-layout-type.simd-f32x4
+    case simd-u8x16
+      back make machine-layout-type.simd-u8x16
+
+    case array
+      take element
+      take count
+      back
+        make machine-layout-type.fixed-array
+          bind element, tir-type-to-layout-type(element)
+          bind count, count
+
+    case struct
+      take name
+      take fields
+      flex field-specs, make list
+
+      walk fields
+        take f
+        field-specs.push
+          make machine-field-spec
+            bind name, f.name
+            bind field-type, tir-type-to-layout-type(f.field-type)
+
+      firm computed
+        compute-struct-abi-layout
+          make machine-struct-spec
+            bind name, name
+            bind fields, field-specs
+            bind packed, false
+            bind repr-c, true
+            bind minimum-alignment, 1
+          make machine-abi-model.lp64
+
+      back
+        make machine-layout-type.nested-struct
+          bind name, name
+          bind byte-size, computed.total-size
+          bind alignment, computed.alignment
+          bind niche-count, computed.niche-count
+          bind niche-offset, computed.niche-offset
+
+# ---- exact metrics computation ----
+
+task layout-type-metrics, mark roam
+  take field-type, like machine-layout-type
+  take model, like machine-abi-model
+  like machine-type-metrics
+
+  sift field-type
+    case void
+      back
+        make machine-type-metrics
+          bind byte-size, 0
+          bind alignment, 1
+          bind niche-count, 0
+          bind niche-offset, 0
+
+    case bool
+      # Valid bool values are 0 and 1, leaving 254 spare niche
+      # bit patterns!
+      back
+        make machine-type-metrics
+          bind byte-size, 1
+          bind alignment, 1
+          bind niche-count, 254
+          bind niche-offset, 0
+
+    case i8
+      back
+        make machine-type-metrics
+          bind byte-size, 1
+          bind alignment, 1
+          bind niche-count, 0
+          bind niche-offset, 0
+
+    case u8
+      back
+        make machine-type-metrics
+          bind byte-size, 1
+          bind alignment, 1
+          bind niche-count, 0
+          bind niche-offset, 0
+
+    case i16
+      back
+        make machine-type-metrics
+          bind byte-size, 2
+          bind alignment, clamp-alignment(2, model)
+          bind niche-count, 0
+          bind niche-offset, 0
+
+    case u16
+      back
+        make machine-type-metrics
+          bind byte-size, 2
+          bind alignment, clamp-alignment(2, model)
+          bind niche-count, 0
+          bind niche-offset, 0
+
+    case i32
+      back
+        make machine-type-metrics
+          bind byte-size, 4
+          bind alignment, clamp-alignment(4, model)
+          bind niche-count, 0
+          bind niche-offset, 0
+
+    case u32
+      back
+        make machine-type-metrics
+          bind byte-size, 4
+          bind alignment, clamp-alignment(4, model)
+          bind niche-count, 0
+          bind niche-offset, 0
+
+    case i64
+      back
+        make machine-type-metrics
+          bind byte-size, 8
+          bind alignment, abi-wide-scalar-alignment(model)
+          bind niche-count, 0
+          bind niche-offset, 0
+
+    case u64
+      back
+        make machine-type-metrics
+          bind byte-size, 8
+          bind alignment, abi-wide-scalar-alignment(model)
+          bind niche-count, 0
+          bind niche-offset, 0
+
+    case c-long
+      firm width, abi-long-size(model)
+
+      back
+        make machine-type-metrics
+          bind byte-size, width
+          bind alignment, clamp-alignment(width, model)
+          bind niche-count, 0
+          bind niche-offset, 0
+
+    case c-ulong
+      firm width, abi-long-size(model)
+
+      back
+        make machine-type-metrics
+          bind byte-size, width
+          bind alignment, clamp-alignment(width, model)
+          bind niche-count, 0
+          bind niche-offset, 0
+
+    case f32
+      back
+        make machine-type-metrics
+          bind byte-size, 4
+          bind alignment, clamp-alignment(4, model)
+          bind niche-count, 0
+          bind niche-offset, 0
+
+    case f64
+      back
+        make machine-type-metrics
+          bind byte-size, 8
+          bind alignment, abi-wide-scalar-alignment(model)
+          bind niche-count, 0
+          bind niche-offset, 0
+
+    case ptr
+      back
+        make machine-type-metrics
+          bind byte-size, abi-pointer-size(model)
+          bind alignment, abi-pointer-alignment(model)
+          bind niche-count, 0
+          bind niche-offset, 0
+
+    case non-null-ptr
+      # Non-null pointer guarantees address 0 is unused => 1
+      # niche value!
+      back
+        make machine-type-metrics
+          bind byte-size, abi-pointer-size(model)
+          bind alignment, abi-pointer-alignment(model)
+          bind niche-count, 1
+          bind niche-offset, 0
+
+    case span
+      firm ptr-width, abi-pointer-size(model)
+      firm ptr-align, abi-pointer-alignment(model)
+
+      back
+        make machine-type-metrics
+          bind byte-size, multiply(ptr-width, 2)
+          bind alignment, ptr-align
+          bind niche-count, 0
+          bind niche-offset, 0
+
+    case simd-f32x4
+      back
+        make machine-type-metrics
+          bind byte-size, 16
+          bind alignment, abi-simd-alignment(model)
+          bind niche-count, 0
+          bind niche-offset, 0
+
+    case simd-u8x16
+      back
+        make machine-type-metrics
+          bind byte-size, 16
+          bind alignment, abi-simd-alignment(model)
+          bind niche-count, 0
+          bind niche-offset, 0
+
+    case enum-tag
+      take variant-count
+      flex width, 1
+      flex niches, 0
+
+      fork
+        case is-maximum(variant-count, 256)
+          save width, 1
+          save niches, subtract(256, variant-count)
+        miss
+          fork
+            case is-maximum(variant-count, 65536)
+              save width, 2
+              save niches, subtract(65536, variant-count)
+            miss
+              save width, 4
+              save niches, 0
+
+      back
+        make machine-type-metrics
+          bind byte-size, width
+          bind alignment, clamp-alignment(width, model)
+          bind niche-count, niches
+          bind niche-offset, 0
+
+    case fixed-array
+      take element
+      take count
+      firm inner, layout-type-metrics(element, model)
+      firm stride, tir-align-up(inner.byte-size, inner.alignment)
+      flex safe-count, count
+
+      case is-below(safe-count, 0)
+        save safe-count, 0
+
+      flex array-niches, 0
+
+      case is-above(safe-count, 0)
+        save array-niches, inner.niche-count
+
+      back
+        make machine-type-metrics
+          bind byte-size, multiply(stride, safe-count)
+          bind alignment, inner.alignment
+          bind niche-count, array-niches
+          bind niche-offset, inner.niche-offset
+
+    case nested-struct
+      take byte-size
+      take alignment
+      take niche-count
+      take niche-offset
+      back
+        make machine-type-metrics
+          bind byte-size, byte-size
+          bind alignment, clamp-alignment(alignment, model)
+          bind niche-count, niche-count
+          bind niche-offset, niche-offset
+
+# ---- struct, array, and niche-packed union layout calculators ----
+
+# Order fields by descending natural alignment (and descending
+# size on ties) to eliminate unnecessary internal padding on
+# non-repr(C) Term records.
+task reorder-fields-descending
+  mark private
+  mark roam
+  take fields, like list, like machine-field-spec
+  take model, like machine-abi-model
+  like list, like machine-field-spec
+
+  flex remaining, make list
+  walk fields
+    take f
+    remaining.push(f)
+
+  flex sorted, make list
+
+  walk case, is-above(remaining.length, 0)
+    flex best-idx, 0
+    firm first-m, layout-type-metrics(remaining.get(0).field-type, model)
+    flex best-align, first-m.alignment
+    flex best-size, first-m.byte-size
+    flex idx, 1
+    walk case, is-below(idx, remaining.length)
+      firm m, layout-type-metrics(remaining.get(idx).field-type, model)
+      case
+        or
+          is-above(m.alignment, best-align)
+          and is-equal(m.alignment, best-align), is-above(m.byte-size, best-size)
+
+        save best-idx, idx
+        save best-align, m.alignment
+        save best-size, m.byte-size
+      save idx, add(idx, 1)
+    sorted.push(remaining.get(best-idx))
+    flex next-remaining, make list
+    flex copy-idx, 0
+    walk case, is-below(copy-idx, remaining.length)
+      case is-unequal(copy-idx, best-idx)
+        next-remaining.push(remaining.get(copy-idx))
+      save copy-idx, add(copy-idx, 1)
+    save remaining, next-remaining
+
+  back sorted
+
+# Compute exact struct ABI layout under `model`.
+task compute-struct-abi-layout, mark roam
+  take spec, like machine-struct-spec
+  take model, like machine-abi-model
+  like machine-struct-layout
+
+  flex ordered-fields, spec.fields
+  flex did-reorder, false
+
+  case
+    and
+      not(spec.repr-c)
+      not(spec.packed)
+      is-above(spec.fields.length, 1)
+
+    save ordered-fields, reorder-fields-descending(spec.fields, model)
+    save did-reorder, true
+
+  flex cursor, 0
+  flex maximum-align, 1
+  flex internal-padding, 0
+  flex best-niches, 0
+  flex best-niche-offset, 0
+  flex computed-fields, make list
+
+  walk ordered-fields
+    take field
+    firm metrics, layout-type-metrics(field.field-type, model)
+    flex effective-align, metrics.alignment
+
+    case spec.packed
+      save effective-align, 1
+
+    firm aligned-offset, tir-align-up(cursor, effective-align)
+    firm pad-before, subtract(aligned-offset, cursor)
+    save internal-padding, add(internal-padding, pad-before)
+    save maximum-align, tir-larger-number(maximum-align, effective-align)
+
+    case is-above(metrics.niche-count, best-niches)
+      save best-niches, metrics.niche-count
+      save best-niche-offset, add(aligned-offset, metrics.niche-offset)
+
+    computed-fields.push
+      make machine-field-layout
+        bind name, field.name
+        bind field-type, field.field-type
+        bind byte-offset, aligned-offset
+        bind byte-size, metrics.byte-size
+        bind alignment, effective-align
+        bind padding-before, pad-before
+
+    save cursor, add(aligned-offset, metrics.byte-size)
+
+  flex final-align, maximum-align
+
+  case is-above(spec.minimum-alignment, final-align)
+    save final-align, spec.minimum-alignment
+
+  firm total-size, tir-align-up(cursor, final-align)
+  firm trailing-padding, subtract(total-size, cursor)
+
+  back
+    make machine-struct-layout
+      bind name, spec.name
+      bind model, model
+      bind packed, spec.packed
+      bind reordered, did-reorder
+      bind fields, computed-fields
+      bind total-size, total-size
+      bind alignment, final-align
+      bind internal-padding, internal-padding
+      bind trailing-padding, trailing-padding
+      bind niche-count, best-niches
+      bind niche-offset, best-niche-offset
+
+# Compute exact array stride and total size under `model`.
+task compute-array-abi-layout, mark roam
+  take element, like machine-layout-type
+  take count, like number
+  take model, like machine-abi-model
+  like machine-array-layout
+
+  firm metrics, layout-type-metrics(element, model)
+  firm stride, tir-align-up(metrics.byte-size, metrics.alignment)
+  flex safe-count, count
+
+  case is-below(safe-count, 0)
+    save safe-count, 0
+
+  back
+    make machine-array-layout
+      bind element-size, metrics.byte-size
+      bind element-alignment, metrics.alignment
+      bind stride, stride
+      bind count, safe-count
+      bind total-size, multiply(stride, safe-count)
+      bind alignment, metrics.alignment
+
+# Compute tagged union ABI layout with automatic niche
+# optimization.
+task compute-union-abi-layout, mark roam
+  take spec, like machine-union-spec
+  take model, like machine-abi-model
+  like machine-union-layout
+
+  firm variant-count, spec.variants.length
+  flex tag-bytes, 1
+
+  fork
+    case is-maximum(variant-count, 1)
+      save tag-bytes, 0
+    miss
+      fork
+        case is-maximum(variant-count, 256)
+          save tag-bytes, 1
+        miss
+          fork
+            case is-maximum(variant-count, 65536)
+              save tag-bytes, 2
+            miss
+              save tag-bytes, 4
+
+  flex max-payload-size, 0
+  flex max-payload-align, 1
+  flex non-empty-count, 0
+  flex sole-payload-niches, 0
+  flex sole-payload-size, 0
+  flex sole-payload-align, 1
+
+  walk spec.variants
+    take variant
+    firm m, layout-type-metrics(variant.payload-type, model)
+    save max-payload-size, tir-larger-number(max-payload-size, m.byte-size)
+    save max-payload-align, tir-larger-number(max-payload-align, m.alignment)
+
+    case is-above(m.byte-size, 0)
+      save non-empty-count, add(non-empty-count, 1)
+      save sole-payload-niches, m.niche-count
+      save sole-payload-size, m.byte-size
+      save sole-payload-align, m.alignment
+
+  firm tag-align, clamp-alignment(tir-larger-number(tag-bytes, 1), model)
+  firm unopt-align, tir-larger-number(tag-align, max-payload-align)
+  firm unopt-payload-offset, tir-align-up(tag-bytes, max-payload-align)
+  firm unopt-total
+    tir-align-up(add(unopt-payload-offset, max-payload-size), unopt-align)
+
+  # Niche packing: 1 payload-carrying variant + N unit variants
+  # where payload has >= N niches!
+  firm unit-variant-count, subtract(variant-count, non-empty-count)
+
+  case
+    and
+      spec.allow-niche
+      is-equal(non-empty-count, 1)
+      is-above(unit-variant-count, 0)
+      is-minimum(sole-payload-niches, unit-variant-count)
+
+    firm niche-total, tir-align-up(sole-payload-size, sole-payload-align)
+    firm saved, subtract(unopt-total, niche-total)
+
+    back
+      make machine-union-layout
+        bind name, spec.name
+        bind model, model
+        bind variant-count, variant-count
+        bind niche-applied, true
+        bind tag-bytes, 0
+        bind payload-offset, 0
+        bind payload-size, sole-payload-size
+        bind total-size, niche-total
+        bind alignment, sole-payload-align
+        bind bytes-saved, saved
+
+  back
+    make machine-union-layout
+      bind name, spec.name
+      bind model, model
+      bind variant-count, variant-count
+      bind niche-applied, false
+      bind tag-bytes, tag-bytes
+      bind payload-offset, unopt-payload-offset
+      bind payload-size, max-payload-size
+      bind total-size, unopt-total
+      bind alignment, unopt-align
+      bind bytes-saved, 0
+
+# ---- AoS-to-SoA split planner ----
+
+task plan-machine-aos-to-soa, mark roam
+  take spec, like struct-access-spec
+  like machine-aos-to-soa-plan
+
+  flex struct-fields, make list
+
+  walk spec.fields
+    take f
+    struct-fields.push
+      make machine-field-spec
+        bind name, f.field-name
+        bind field-type, f.field-type
+
+  firm aos-layout
+    compute-struct-abi-layout
+      make machine-struct-spec
+        bind name, spec.struct-name
+        bind fields, struct-fields
+        bind packed, false
+        bind repr-c, true
+        bind minimum-alignment, 1
+      spec.model
+
+  flex empty-hot, make list
+  flex empty-cold, make list
+
+  case not(spec.is-encapsulated)
+    back
+      make machine-aos-to-soa-plan
+        bind struct-name, spec.struct-name
+        bind eligible, false
+        bind refusal-reason, 'struct-not-encapsulated'
+        bind aos-stride-bytes, aos-layout.total-size
+        bind soa-hot-stride-bytes, aos-layout.total-size
+        bind cache-line-density-gain-percent, 0
+        bind vectorization-width, 1
+        bind hot-columns, empty-hot
+        bind cold-columns, empty-cold
+  case spec.crosses-ffi
+    back
+      make machine-aos-to-soa-plan
+        bind struct-name, spec.struct-name
+        bind eligible, false
+        bind refusal-reason, 'crosses-ffi-boundary'
+        bind aos-stride-bytes, aos-layout.total-size
+        bind soa-hot-stride-bytes, aos-layout.total-size
+        bind cache-line-density-gain-percent, 0
+        bind vectorization-width, 1
+        bind hot-columns, empty-hot
+        bind cold-columns, empty-cold
+  case is-below(spec.element-count, 64)
+    back
+      make machine-aos-to-soa-plan
+        bind struct-name, spec.struct-name
+        bind eligible, false
+        bind refusal-reason, 'element-count-too-small'
+        bind aos-stride-bytes, aos-layout.total-size
+        bind soa-hot-stride-bytes, aos-layout.total-size
+        bind cache-line-density-gain-percent, 0
+        bind vectorization-width, 1
+        bind hot-columns, empty-hot
+        bind cold-columns, empty-cold
+
+  flex hot-columns, make list
+  flex cold-columns, make list
+  flex hot-stride-bytes, 0
+  flex smallest-hot-bytes, 0
+  firm simd-align, abi-simd-alignment(spec.model)
+
+  walk spec.fields
+    take f
+    firm m, layout-type-metrics(f.field-type, spec.model)
+    firm is-hot-numeric
+      and
+        f.is-numeric
+        is-above(f.hot-read-count, f.cold-read-count)
+        is-above(m.byte-size, 0)
+
+    fork
+      case is-hot-numeric
+        firm col-align, tir-larger-number(m.alignment, simd-align)
+        firm raw-buf, multiply(m.byte-size, spec.element-count)
+        firm total-buf, tir-align-up(raw-buf, col-align)
+
+        hot-columns.push
+          make soa-column-layout
+            bind field-name, f.field-name
+            bind element-bytes, m.byte-size
+            bind column-alignment, col-align
+            bind total-buffer-bytes, total-buf
+            bind is-hot, true
+
+        save hot-stride-bytes, add(hot-stride-bytes, m.byte-size)
+
+        case
+          or
+            is-equal(smallest-hot-bytes, 0)
+            is-below(m.byte-size, smallest-hot-bytes)
+
+          save smallest-hot-bytes, m.byte-size
+      miss
+        firm raw-buf, multiply(m.byte-size, spec.element-count)
+        firm total-buf, tir-align-up(raw-buf, m.alignment)
+
+        cold-columns.push
+          make soa-column-layout
+            bind field-name, f.field-name
+            bind element-bytes, m.byte-size
+            bind column-alignment, m.alignment
+            bind total-buffer-bytes, total-buf
+            bind is-hot, false
+
+  case
+    or
+      is-equal(hot-columns.length, 0)
+      is-equal(hot-stride-bytes, 0)
+
+    back
+      make machine-aos-to-soa-plan
+        bind struct-name, spec.struct-name
+        bind eligible, false
+        bind refusal-reason, 'no-hot-numeric-fields'
+        bind aos-stride-bytes, aos-layout.total-size
+        bind soa-hot-stride-bytes, aos-layout.total-size
+        bind cache-line-density-gain-percent, 0
+        bind vectorization-width, 1
+        bind hot-columns, hot-columns
+        bind cold-columns, cold-columns
+  case is-minimum(hot-stride-bytes, aos-layout.total-size)
+    back
+      make machine-aos-to-soa-plan
+        bind struct-name, spec.struct-name
+        bind eligible, false
+        bind refusal-reason, 'no-density-gain'
+        bind aos-stride-bytes, aos-layout.total-size
+        bind soa-hot-stride-bytes, hot-stride-bytes
+        bind cache-line-density-gain-percent, 0
+        bind vectorization-width, 1
+        bind hot-columns, hot-columns
+        bind cold-columns, cold-columns
+
+  firm saved-bytes, subtract(aos-layout.total-size, hot-stride-bytes)
+  firm gain-percent, divide(multiply(saved-bytes, 100), hot-stride-bytes)
+  flex vec-width, 1
+
+  case
+    and
+      is-above(smallest-hot-bytes, 0)
+      is-minimum(simd-align, smallest-hot-bytes)
+
+    save vec-width, divide(simd-align, smallest-hot-bytes)
+
+  back
+    make machine-aos-to-soa-plan
+      bind struct-name, spec.struct-name
+      bind eligible, true
+      bind refusal-reason, ''
+      bind aos-stride-bytes, aos-layout.total-size
+      bind soa-hot-stride-bytes, hot-stride-bytes
+      bind cache-line-density-gain-percent, gain-percent
+      bind vectorization-width, vec-width
+      bind hot-columns, hot-columns
+      bind cold-columns, cold-columns
+
+# ---- Stage 2 Escape & Ownership Classifier (Zero-GC + `alloc 0`) ----
+
+# Classify every allocation and SSA value in `function` into
+# `register`, `stack`, `bump-arena`, `owned-heap`, or
+# `perceus-rc`, and enforce `function.alloc-zero` whenever
+# required.
+task classify-function-memory
+  take function, like tir-function
+  like function-memory-plan
+
+  # Track allocations (`alloca` / `arena-alloc`) and pointer
+  # derivations (`gep` / `span-make` / `copy`).
+  flex is-alloca
+    like hash
+      like number
+      like boolean
+    make hash
+  flex is-arena
+    like hash
+      like number
+      like boolean
+    make hash
+  flex alloc-bytes
+    like hash
+      like number
+      like number
+    make hash
+  flex alloc-label
+    like hash
+      like number
+      like text
+    make hash
+  flex origin-alloc
+    like hash
+      like number
+      like number
+    make hash
+  flex escape-count
+    like hash
+      like number
+      like number
+    make hash
+  flex escape-via-store
+    like hash
+      like number
+      like boolean
+    make hash
+  flex escape-reason-map
+    like hash
+      like number
+      like text
+    make hash
+
+  # Pass 1: find all allocations and transitive pointer aliases
+  # (`gep`, `span-make`, `copy`).
+  walk function.blocks
+    take block
+
+    walk block.instructions
+      take inst
+
+      sift inst.op
+        case alloca
+          take byte-size
+          is-alloca.set(inst.result, true)
+          alloc-bytes.set(inst.result, byte-size)
+          alloc-label.set(inst.result, inst.source-label)
+          origin-alloc.set(inst.result, inst.result)
+
+        case arena-alloc
+          take byte-size
+          is-arena.set(inst.result, true)
+          alloc-bytes.set(inst.result, byte-size)
+          alloc-label.set(inst.result, inst.source-label)
+          origin-alloc.set(inst.result, inst.result)
+
+        case gep
+          take base
+
+          case origin-alloc.has(base)
+            origin-alloc.set(inst.result, origin-alloc.get-or(base, subtract(0, 1)))
+        case span-make
+          take pointer
+
+          case origin-alloc.has(pointer)
+            origin-alloc.set inst.result, origin-alloc.get-or(pointer, subtract(0, 1))
+        case copy
+          take source
+
+          case origin-alloc.has(source)
+            origin-alloc.set(inst.result, origin-alloc.get-or(source, subtract(0, 1)))
+        miss turn next
+
+  # Pass 2: trace escaping uses (returns, escaping calls,
+  # storing pointer into another slot).
+  walk function.blocks
+    take block
+
+    walk block.instructions
+      take inst
+
+      sift inst.op
+        case store
+          take address
+          take value
+
+          # Storing a pointer into another object causes the
+          # stored pointer to escape & alias!
+          case origin-alloc.has(value)
+            firm root-id, origin-alloc.get-or(value, subtract(0, 1))
+
+            escape-count.set(root-id, add(escape-count.get-or(root-id, 0), 1))
+            escape-via-store.set(root-id, true)
+            escape-reason-map.set(root-id, 'stored-into-memory')
+
+        case call
+          take callee
+          take arguments
+
+          walk arguments
+            take arg-id
+
+            case origin-alloc.has(arg-id)
+              firm root-id, origin-alloc.get-or(arg-id, subtract(0, 1))
+
+              escape-count.set(root-id, add(escape-count.get-or(root-id, 0), 1))
+              escape-reason-map.set(root-id, 'passed-to-call:{callee}')
+
+        case call-indirect
+          take arguments
+
+          walk arguments
+            take arg-id
+
+            case origin-alloc.has(arg-id)
+              firm root-id, origin-alloc.get-or(arg-id, subtract(0, 1))
+
+              escape-count.set(root-id, add(escape-count.get-or(root-id, 0), 1))
+              escape-reason-map.set(root-id, 'passed-to-indirect-call')
+
+        case tail-call
+          take callee
+          take arguments
+
+          walk arguments
+            take arg-id
+
+            case origin-alloc.has(arg-id)
+              firm root-id, origin-alloc.get-or(arg-id, subtract(0, 1))
+
+              escape-count.set(root-id, add(escape-count.get-or(root-id, 0), 1))
+              escape-reason-map.set(root-id, 'passed-to-tail-call:{callee}')
+
+        miss turn next
+
+    sift block.terminator
+      case ret
+        take has-value
+        take value
+
+        case and(has-value, origin-alloc.has(value))
+          firm root-id, origin-alloc.get-or(value, subtract(0, 1))
+
+          escape-count.set(root-id, add(escape-count.get-or(root-id, 0), 1))
+          escape-reason-map.set(root-id, 'returned-from-function')
+
+      miss turn next
+
+  # Pass 3: classify every value and enforce `alloc 0` when
+  # required.
+  flex classifications, make list
+  flex violations, make list
+  flex reg-count, 0
+  flex stack-count, 0
+  flex arena-count, 0
+  flex owned-heap-count, 0
+  flex perceus-rc-count, 0
+  flex total-stack-bytes, 0
+
+  walk function.blocks
+    take block
+
+    walk block.instructions
+      take inst
+
+      case is-below(inst.result, 0)
+        turn next
+
+      firm id, inst.result
+
+      fork
+        case is-arena.get-or(id, false)
+          save arena-count, add(arena-count, 1)
+          firm esc-c, escape-count.get-or(id, 0)
+
+          classifications.push
+            make value-memory-classification
+              bind value-id, id
+              bind label, inst.source-label
+              bind storage-class, make memory-storage-class.bump-arena
+              bind byte-size, alloc-bytes.get-or(id, 0)
+              bind escapes-function, is-above(esc-c, 0)
+              bind escape-reason, escape-reason-map.get-or(id, '')
+              bind rc-required, false
+        miss
+          fork
+            case is-alloca.get-or(id, false)
+              firm esc-c, escape-count.get-or(id, 0)
+              firm stored-out, escape-via-store.get-or(id, false)
+              firm bytes, alloc-bytes.get-or(id, 0)
+
+              fork
+                case is-equal(esc-c, 0)
+                  save stack-count, add(stack-count, 1)
+                  save total-stack-bytes, add(total-stack-bytes, bytes)
+
+                  classifications.push
+                    make value-memory-classification
+                      bind value-id, id
+                      bind label, inst.source-label
+                      bind storage-class, make memory-storage-class.stack
+                      bind byte-size, bytes
+                      bind escapes-function, false
+                      bind escape-reason, ''
+                      bind rc-required, false
+                miss
+                  fork
+                    case and(is-equal(esc-c, 1), not(stored-out))
+                      save owned-heap-count, add(owned-heap-count, 1)
+                      firm reason, escape-reason-map.get-or(id, 'escapes-function')
+
+                      classifications.push
+                        make value-memory-classification
+                          bind value-id, id
+                          bind label, inst.source-label
+                          bind storage-class, make memory-storage-class.owned-heap
+                          bind byte-size, bytes
+                          bind escapes-function, true
+                          bind escape-reason, reason
+                          bind rc-required, false
+
+                      case function.alloc-zero
+                        violations.push
+                          make alloc-zero-violation
+                            bind value-id, id
+                            bind label, inst.source-label
+                            bind storage-class, make memory-storage-class.owned-heap
+                            bind reason
+                              'heap promotion disallowed under alloc 0 ({reason})'
+                    miss
+                      save perceus-rc-count, add(perceus-rc-count, 1)
+                      firm reason, escape-reason-map.get-or(id, 'shared-escape')
+
+                      classifications.push
+                        make value-memory-classification
+                          bind value-id, id
+                          bind label, inst.source-label
+                          bind storage-class, make memory-storage-class.perceus-rc
+                          bind byte-size, bytes
+                          bind escapes-function, true
+                          bind escape-reason, reason
+                          bind rc-required, true
+
+                      case function.alloc-zero
+                        violations.push
+                          make alloc-zero-violation
+                            bind value-id, id
+                            bind label, inst.source-label
+                            bind storage-class, make memory-storage-class.perceus-rc
+                            bind reason
+                              'Perceus RC heap allocation disallowed under alloc 0 ({reason})'
+            miss
+              save reg-count, add(reg-count, 1)
+
+              classifications.push
+                make value-memory-classification
+                  bind value-id, id
+                  bind label, inst.source-label
+                  bind storage-class, make memory-storage-class.register
+                  bind byte-size, 0
+                  bind escapes-function, false
+                  bind escape-reason, ''
+                  bind rc-required, false
+
+  firm alloc-zero-ok
+    or
+      not(function.alloc-zero)
+      is-equal(violations.length, 0)
+
+  back
+    make function-memory-plan
+      bind function-name, function.name
+      bind alloc-zero-required, function.alloc-zero
+      bind alloc-zero-satisfied, alloc-zero-ok
+      bind violations, violations
+      bind classifications, classifications
+      bind register-count, reg-count
+      bind stack-count, stack-count
+      bind arena-count, arena-count
+      bind owned-heap-count, owned-heap-count
+      bind perceus-rc-count, perceus-rc-count
+      bind total-stack-bytes, total-stack-bytes
+
+# ---- Automatic padding-optimal field reordering report ----
+
+form field-reorder-report
+  link struct-name, like text
+  link respected-repr-c, like boolean
+  link reordered, like boolean
+  link original-layout, like machine-struct-layout
+  link optimized-layout, like machine-struct-layout
+  link original-size-bytes, like number
+  link optimized-size-bytes, like number
+  link bytes-saved, like number
+  link padding-eliminated-bytes, like number
+  link field-order-before, like list, like text
+  link field-order-after, like list, like text
+
+# Reorder fields of a non-`repr(C)` struct by descending natural
+# alignment (and descending size on ties) to minimize interior
+# and trailing padding, returning both layouts and exact bytes
+# saved. Respects `repr-c` and `packed` invariants strictly.
+task reorder-fields-minimal-padding, mark roam
+  take spec, like machine-struct-spec
+  take model, like machine-abi-model
+  like field-reorder-report
+
+  firm declared-spec
+    make machine-struct-spec
+      bind name, spec.name
+      bind fields, spec.fields
+      bind packed, spec.packed
+      bind repr-c, true
+      bind minimum-alignment, spec.minimum-alignment
+
+  firm original-layout, compute-struct-abi-layout(declared-spec, model)
+
+  firm optimized-layout
+    fork
+      case or(spec.repr-c, spec.packed)
+        original-layout
+      miss
+        compute-struct-abi-layout(spec, model)
+
+  flex names-before, like list, like text
+    make list
+
+  walk original-layout.fields
+    take field-entry
+    names-before.push(field-entry.name)
+
+  flex names-after, like list, like text
+    make list
+
+  walk optimized-layout.fields
+    take field-entry
+    names-after.push(field-entry.name)
+
+  firm saved-size
+    tir-larger-number(subtract(original-layout.total-size, optimized-layout.total-size), 0)
+
+  firm original-padding
+    add(original-layout.internal-padding, original-layout.trailing-padding)
+
+  firm optimized-padding
+    add(optimized-layout.internal-padding, optimized-layout.trailing-padding)
+
+  firm saved-padding
+    tir-larger-number(subtract(original-padding, optimized-padding), 0)
+
+  back
+    make field-reorder-report
+      bind struct-name, spec.name
+      bind respected-repr-c, spec.repr-c
+      bind reordered, optimized-layout.reordered
+      bind original-layout, original-layout
+      bind optimized-layout, optimized-layout
+      bind original-size-bytes, original-layout.total-size
+      bind optimized-size-bytes, optimized-layout.total-size
+      bind bytes-saved, saved-size
+      bind padding-eliminated-bytes, saved-padding
+      bind field-order-before, names-before
+      bind field-order-after, names-after
+
+# ---- AoSoA (Array of Structures of Arrays) cache-line tile planner ----
+
+form aosoa-field-slice
+  link field-name, like text
+  link element-bytes, like number
+  link slice-offset-bytes, like number
+  link slice-bytes, like number
+  link alignment, like number
+
+form aosoa-layout-plan
+  link struct-name, like text
+  link lane-width, like number
+  link cache-line-bytes, like number
+  link element-count, like number
+  link tile-count, like number
+  link tile-raw-bytes, like number
+  link tile-stride-bytes, like number
+  link total-buffer-bytes, like number
+  link field-slices, like list, like aosoa-field-slice
+  link contiguous-simd-loads, like boolean
+  link valid, like boolean
+  link diagnostic, like text
+
+task aosoa-valid-lane-width, mark private
+  take lane-width, like number
+  like boolean
+
+  back
+    or
+      is-equal(lane-width, 4)
+      is-equal(lane-width, 8)
+      is-equal(lane-width, 16)
+
+# Pack `lane-width` (`4`, `8`, or `16`) struct instances per
+# cache-line-aligned AoSoA tile so every field slice is a
+# contiguous SIMD vector load while keeping all fields of a
+# tile hot in L1 cache.
+task plan-aosoa-layout, mark roam
+  take spec, like machine-struct-spec
+  take model, like machine-abi-model
+  take lane-width, like number
+  take element-count, like number
+  take cache-line-bytes, like number
+  like aosoa-layout-plan
+
+  flex empty-slices, like list, like aosoa-field-slice
+    make list
+
+  case not(aosoa-valid-lane-width(lane-width))
+    back
+      make aosoa-layout-plan
+        bind struct-name, spec.name
+        bind lane-width, lane-width
+        bind cache-line-bytes, cache-line-bytes
+        bind element-count, element-count
+        bind tile-count, 0
+        bind tile-raw-bytes, 0
+        bind tile-stride-bytes, 0
+        bind total-buffer-bytes, 0
+        bind field-slices, empty-slices
+        bind contiguous-simd-loads, false
+        bind valid, false
+        bind diagnostic, 'aosoa lane-width must be 4, 8, or 16'
+
+  case is-below(element-count, 0)
+    back
+      make aosoa-layout-plan
+        bind struct-name, spec.name
+        bind lane-width, lane-width
+        bind cache-line-bytes, cache-line-bytes
+        bind element-count, element-count
+        bind tile-count, 0
+        bind tile-raw-bytes, 0
+        bind tile-stride-bytes, 0
+        bind total-buffer-bytes, 0
+        bind field-slices, empty-slices
+        bind contiguous-simd-loads, false
+        bind valid, false
+        bind diagnostic, 'aosoa element-count must be non-negative'
+
+  firm effective-cache-line
+    fork
+      case is-above(cache-line-bytes, 0)
+        cache-line-bytes
+      miss
+        64
+
+  firm ordered-fields
+    fork
+      case spec.repr-c
+        spec.fields
+      miss
+        reorder-fields-descending(spec.fields, model)
+
+  firm simd-align, abi-simd-alignment(model)
+  flex slices, like list, like aosoa-field-slice
+    make list
+
+  flex tile-cursor, 0
+  flex max-slice-align, simd-align
+
+  walk ordered-fields
+    take field-spec
+    firm metrics, layout-type-metrics(field-spec.field-type, model)
+    firm slice-bytes, multiply(metrics.byte-size, lane-width)
+    firm slice-align, tir-larger-number(metrics.alignment, simd-align)
+    firm aligned-offset, tir-align-up(tile-cursor, slice-align)
+
+    slices.push
+      make aosoa-field-slice
+        bind field-name, field-spec.name
+        bind element-bytes, metrics.byte-size
+        bind slice-offset-bytes, aligned-offset
+        bind slice-bytes, slice-bytes
+        bind alignment, slice-align
+
+    save tile-cursor, add(aligned-offset, slice-bytes)
+    save max-slice-align, tir-larger-number(max-slice-align, slice-align)
+
+  firm tile-align, tir-larger-number(max-slice-align, effective-cache-line)
+  firm tile-stride, tir-align-up(tile-cursor, tile-align)
+
+  firm tile-count
+    fork
+      case is-equal(element-count, 0)
+        0
+      miss
+        divide(add(element-count, subtract(lane-width, 1)), lane-width)
+
+  firm total-bytes, multiply(tile-count, tile-stride)
+
+  back
+    make aosoa-layout-plan
+      bind struct-name, spec.name
+      bind lane-width, lane-width
+      bind cache-line-bytes, effective-cache-line
+      bind element-count, element-count
+      bind tile-count, tile-count
+      bind tile-raw-bytes, tile-cursor
+      bind tile-stride-bytes, tile-stride
+      bind total-buffer-bytes, total-bytes
+      bind field-slices, slices
+      bind contiguous-simd-loads, is-above(slices.length, 0)
+      bind valid, true
+      bind diagnostic, ''
+
+# Compute exact O(1) byte address offset for `(field-name, element-index)`
+# inside an AoSoA buffer. Returns `-1` if the field is absent or
+# `element-index` is out of range.
+task aosoa-element-byte-offset
+  take plan, like aosoa-layout-plan
+  take field-name, like text
+  take element-index, like number
+  like number
+
+  case
+    or
+      not(plan.valid)
+      is-below(element-index, 0)
+      is-minimum(element-index, plan.element-count)
+
+    back subtract(0, 1)
+
+  walk plan.field-slices
+    take slice
+
+    case is-equal(slice.field-name, field-name)
+      firm tile-index, divide(element-index, plan.lane-width)
+      firm lane-index, modulo(element-index, plan.lane-width)
+      firm tile-base, multiply(tile-index, plan.tile-stride-bytes)
+      firm lane-offset, multiply(lane-index, slice.element-bytes)
+      back add(add(tile-base, slice.slice-offset-bytes), lane-offset)
+
+  back subtract(0, 1)
+
+# ---- Taichi-style hierarchical sparse spatial SNode layouts & Morton encoding ----
+
+form snode-level-kind
+  mark tag, name kind
+  case snode-dense
+  case snode-bitmasked
+  case snode-pointer
+
+form snode-level-spec
+  link name, like text
+  link kind, like snode-level-kind
+  link branching-extent, like number
+
+form snode-level-layout
+  link name, like text
+  link kind, like snode-level-kind
+  link dimensions, like number
+  link branching-extent, like number
+  link cells-per-block, like number
+  link bitmask-words, like number
+  link bitmask-offset-bytes, like number
+  link payload-offset-bytes, like number
+  link child-stride-bytes, like number
+  link block-total-bytes, like number
+
+form sparse-snode-layout-plan
+  link name, like text
+  link dimensions, like number
+  link leaf-payload-bytes, like number
+  link levels, like list, like snode-level-layout
+  link total-virtual-extent-per-axis, like number
+  link total-virtual-cells, like number
+  link root-block-bytes, like number
+  link valid, like boolean
+  link diagnostic, like text
+
+form snode-coord-2d
+  link x, like number
+  link y, like number
+
+form snode-coord-3d
+  link x, like number
+  link y, like number
+  link z, like number
+
+form snode-coord-4d
+  link x, like number
+  link y, like number
+  link z, like number
+  link w, like number
+
+task snode-is-power-of-two, mark private
+  take value, like number
+  like boolean
+
+  case is-below(value, 2)
+    back false
+
+  back is-equal(bitwise-and(value, subtract(value, 1)), 0)
+
+task snode-integer-power, mark private
+  take base-value, like number
+  take exponent-value, like number
+  like number
+
+  flex result, 1
+  flex step, 0
+
+  walk case, is-below(step, exponent-value)
+    save result, multiply(result, base-value)
+    save step, add(step, 1)
+
+  back result
+
+# Plan a Taichi-style multi-level sparse spatial hierarchy
+# (`dense -> bitmasked -> pointer`) from outermost root level to
+# innermost leaf level, computing exact bitmask word counts,
+# bitmask and payload offsets, child strides, and 64-byte
+# cache-line aligned block footprints.
+task plan-sparse-snode-layout, mark roam
+  take name, like text
+  take dimensions, like number
+  take leaf-payload-bytes, like number
+  take level-specs, like list, like snode-level-spec
+  take model, like machine-abi-model
+  like sparse-snode-layout-plan
+
+  flex empty-levels, like list, like snode-level-layout
+    make list
+
+  case
+    or
+      is-below(dimensions, 2)
+      is-above(dimensions, 4)
+
+    back
+      make sparse-snode-layout-plan
+        bind name, name
+        bind dimensions, dimensions
+        bind leaf-payload-bytes, leaf-payload-bytes
+        bind levels, empty-levels
+        bind total-virtual-extent-per-axis, 0
+        bind total-virtual-cells, 0
+        bind root-block-bytes, 0
+        bind valid, false
+        bind diagnostic, 'sparse snode dimensions must be 2, 3, or 4'
+
+  case is-equal(level-specs.length, 0)
+    back
+      make sparse-snode-layout-plan
+        bind name, name
+        bind dimensions, dimensions
+        bind leaf-payload-bytes, leaf-payload-bytes
+        bind levels, empty-levels
+        bind total-virtual-extent-per-axis, 0
+        bind total-virtual-cells, 0
+        bind root-block-bytes, 0
+        bind valid, false
+        bind diagnostic, 'sparse snode requires at least one hierarchy level'
+
+  case is-below(leaf-payload-bytes, 1)
+    back
+      make sparse-snode-layout-plan
+        bind name, name
+        bind dimensions, dimensions
+        bind leaf-payload-bytes, leaf-payload-bytes
+        bind levels, empty-levels
+        bind total-virtual-extent-per-axis, 0
+        bind total-virtual-cells, 0
+        bind root-block-bytes, 0
+        bind valid, false
+        bind diagnostic, 'sparse snode leaf-payload-bytes must be positive'
+
+  walk level-specs
+    take spec-item
+
+    case not(snode-is-power-of-two(spec-item.branching-extent))
+      back
+        make sparse-snode-layout-plan
+          bind name, name
+          bind dimensions, dimensions
+          bind leaf-payload-bytes, leaf-payload-bytes
+          bind levels, empty-levels
+          bind total-virtual-extent-per-axis, 0
+          bind total-virtual-cells, 0
+          bind root-block-bytes, 0
+          bind valid, false
+          bind diagnostic
+            'snode level "{spec-item.name}" branching-extent must be a power of two >= 2'
+
+  firm pointer-bytes, abi-pointer-size(model)
+  firm level-count, level-specs.length
+
+  # Compute bottom-up (leaf -> root) so each parent knows its
+  # exact child block stride.
+  flex reversed-layouts, like list, like snode-level-layout
+    make list
+
+  flex child-block-bytes, leaf-payload-bytes
+  flex virtual-extent, 1
+  flex rev-idx, subtract(level-count, 1)
+
+  walk case, is-minimum(rev-idx, 0)
+    firm spec-item, level-specs.get(rev-idx)
+    firm cells, snode-integer-power(spec-item.branching-extent, dimensions)
+    save virtual-extent, multiply(virtual-extent, spec-item.branching-extent)
+
+    flex bitmask-words, 0
+    flex bitmask-offset, 0
+    flex payload-offset, 0
+    flex entry-stride, child-block-bytes
+
+    sift spec-item.kind
+      case snode-dense
+        save bitmask-words, 0
+        save bitmask-offset, 0
+        save payload-offset, 0
+        save entry-stride, child-block-bytes
+
+      case snode-bitmasked
+        save bitmask-words, divide(add(cells, 63), 64)
+        save bitmask-offset, 0
+        firm mask-bytes, multiply(bitmask-words, 8)
+        save payload-offset, tir-align-up(mask-bytes, 64)
+        save entry-stride, child-block-bytes
+
+      case snode-pointer
+        save bitmask-words, divide(add(cells, 63), 64)
+        save bitmask-offset, 0
+        firm mask-bytes, multiply(bitmask-words, 8)
+        save payload-offset, tir-align-up(mask-bytes, 64)
+        save entry-stride, pointer-bytes
+
+    firm raw-block-bytes
+      add(payload-offset, multiply(cells, entry-stride))
+
+    firm aligned-block-bytes, tir-align-up(raw-block-bytes, 64)
+
+    reversed-layouts.push
+      make snode-level-layout
+        bind name, spec-item.name
+        bind kind, spec-item.kind
+        bind dimensions, dimensions
+        bind branching-extent, spec-item.branching-extent
+        bind cells-per-block, cells
+        bind bitmask-words, bitmask-words
+        bind bitmask-offset-bytes, bitmask-offset
+        bind payload-offset-bytes, payload-offset
+        bind child-stride-bytes, entry-stride
+        bind block-total-bytes, aligned-block-bytes
+
+    save child-block-bytes, aligned-block-bytes
+    save rev-idx, subtract(rev-idx, 1)
+
+  # Restore root-to-leaf order.
+  flex ordered-layouts, like list, like snode-level-layout
+    make list
+
+  flex fwd-idx, subtract(reversed-layouts.length, 1)
+
+  walk case, is-minimum(fwd-idx, 0)
+    ordered-layouts.push(reversed-layouts.get(fwd-idx))
+    save fwd-idx, subtract(fwd-idx, 1)
+
+  firm root-bytes, ordered-layouts.get(0).block-total-bytes
+  firm virtual-cells, snode-integer-power(virtual-extent, dimensions)
+
+  back
+    make sparse-snode-layout-plan
+      bind name, name
+      bind dimensions, dimensions
+      bind leaf-payload-bytes, leaf-payload-bytes
+      bind levels, ordered-layouts
+      bind total-virtual-extent-per-axis, virtual-extent
+      bind total-virtual-cells, virtual-cells
+      bind root-block-bytes, root-bytes
+      bind valid, true
+      bind diagnostic, ''
+
+# Spread low 16 bits of `value` with 1 zero bit between each
+# bit (for O(1) 2D Morton / Z-order encoding).
+task snode-part1-by1, mark private
+  take value, like number
+  like number
+
+  flex v, bitwise-and(value, 65535)
+  save v, bitwise-and(bitwise-or(v, shift-left(v, 8)), 16711935)
+  save v, bitwise-and(bitwise-or(v, shift-left(v, 4)), 252645135)
+  save v, bitwise-and(bitwise-or(v, shift-left(v, 2)), 858993459)
+  save v, bitwise-and(bitwise-or(v, shift-left(v, 1)), 1431655765)
+  back v
+
+task snode-compact1-by1, mark private
+  take value, like number
+  like number
+
+  flex v, bitwise-and(value, 1431655765)
+  save v, bitwise-and(bitwise-or(v, unsigned-shift-right(v, 1)), 858993459)
+  save v, bitwise-and(bitwise-or(v, unsigned-shift-right(v, 2)), 252645135)
+  save v, bitwise-and(bitwise-or(v, unsigned-shift-right(v, 4)), 16711935)
+  save v, bitwise-and(bitwise-or(v, unsigned-shift-right(v, 8)), 65535)
+  back v
+
+# Spread low 10 bits of `value` with 2 zero bits between each
+# bit (for O(1) 3D Morton / Z-order encoding up to 1024^3).
+task snode-part1-by2, mark private
+  take value, like number
+  like number
+
+  flex v, bitwise-and(value, 1023)
+  save v, bitwise-and(bitwise-or(v, shift-left(v, 16)), 50331903)
+  save v, bitwise-and(bitwise-or(v, shift-left(v, 8)), 50393103)
+  save v, bitwise-and(bitwise-or(v, shift-left(v, 4)), 51130563)
+  save v, bitwise-and(bitwise-or(v, shift-left(v, 2)), 153391689)
+  back v
+
+task snode-compact1-by2, mark private
+  take value, like number
+  like number
+
+  flex v, bitwise-and(value, 153391689)
+  save v, bitwise-and(bitwise-or(v, unsigned-shift-right(v, 2)), 51130563)
+  save v, bitwise-and(bitwise-or(v, unsigned-shift-right(v, 4)), 50393103)
+  save v, bitwise-and(bitwise-or(v, unsigned-shift-right(v, 8)), 50331903)
+  save v, bitwise-and(bitwise-or(v, unsigned-shift-right(v, 16)), 1023)
+  back v
+
+# Spread low 8 bits of `value` with 3 zero bits between each
+# bit (for O(1) 4D Morton / Z-order encoding up to 256^4).
+task snode-part1-by3, mark private
+  take value, like number
+  like number
+
+  flex v, bitwise-and(value, 255)
+  save v, bitwise-and(bitwise-or(v, shift-left(v, 12)), 983055)
+  save v, bitwise-and(bitwise-or(v, shift-left(v, 6)), 50529027)
+  save v, bitwise-and(bitwise-or(v, shift-left(v, 3)), 286331153)
+  back v
+
+task snode-compact1-by3, mark private
+  take value, like number
+  like number
+
+  flex v, bitwise-and(value, 286331153)
+  save v, bitwise-and(bitwise-or(v, unsigned-shift-right(v, 3)), 50529027)
+  save v, bitwise-and(bitwise-or(v, unsigned-shift-right(v, 6)), 983055)
+  save v, bitwise-and(bitwise-or(v, unsigned-shift-right(v, 12)), 255)
+  back v
+
+# O(1) 2D Morton / Z-order coordinate encoder.
+task snode-morton-encode-2d
+  take x, like number
+  take y, like number
+  like number
+
+  back bitwise-or(snode-part1-by1(x), shift-left(snode-part1-by1(y), 1))
+
+# O(1) 2D Morton / Z-order coordinate decoder.
+task snode-morton-decode-2d
+  take code, like number
+  like snode-coord-2d
+
+  back
+    make snode-coord-2d
+      bind x, snode-compact1-by1(code)
+      bind y, snode-compact1-by1(unsigned-shift-right(code, 1))
+
+# O(1) 3D Morton / Z-order coordinate encoder.
+task snode-morton-encode-3d
+  take x, like number
+  take y, like number
+  take z, like number
+  like number
+
+  firm xy, bitwise-or(snode-part1-by2(x), shift-left(snode-part1-by2(y), 1))
+  back bitwise-or(xy, shift-left(snode-part1-by2(z), 2))
+
+# O(1) 3D Morton / Z-order coordinate decoder.
+task snode-morton-decode-3d
+  take code, like number
+  like snode-coord-3d
+
+  back
+    make snode-coord-3d
+      bind x, snode-compact1-by2(code)
+      bind y, snode-compact1-by2(unsigned-shift-right(code, 1))
+      bind z, snode-compact1-by2(unsigned-shift-right(code, 2))
+
+# O(1) 4D Morton / Z-order coordinate encoder.
+task snode-morton-encode-4d
+  take x, like number
+  take y, like number
+  take z, like number
+  take w, like number
+  like number
+
+  firm xy, bitwise-or(snode-part1-by3(x), shift-left(snode-part1-by3(y), 1))
+  firm xyz, bitwise-or(xy, shift-left(snode-part1-by3(z), 2))
+  back bitwise-or(xyz, shift-left(snode-part1-by3(w), 3))
+
+# O(1) 4D Morton / Z-order coordinate decoder.
+task snode-morton-decode-4d
+  take code, like number
+  like snode-coord-4d
+
+  back
+    make snode-coord-4d
+      bind x, snode-compact1-by3(code)
+      bind y, snode-compact1-by3(unsigned-shift-right(code, 1))
+      bind z, snode-compact1-by3(unsigned-shift-right(code, 2))
+      bind w, snode-compact1-by3(unsigned-shift-right(code, 3))
+
+# Compute the O(1) Morton local cell index inside a spatial
+# SNode block of `branching-extent^dimensions`.
+task snode-local-cell-index
+  take x, like number
+  take y, like number
+  take z, like number
+  take w, like number
+  take dimensions, like number
+  take branching-extent, like number
+  like number
+
+  firm mask, subtract(branching-extent, 1)
+  firm lx, bitwise-and(x, mask)
+  firm ly, bitwise-and(y, mask)
+  firm lz, bitwise-and(z, mask)
+  firm lw, bitwise-and(w, mask)
+
+  case is-equal(dimensions, 2)
+    back snode-morton-encode-2d(lx, ly)
+
+  case is-equal(dimensions, 3)
+    back snode-morton-encode-3d(lx, ly, lz)
+
+  back snode-morton-encode-4d(lx, ly, lz, lw)

@@ -1,0 +1,1603 @@
+# THE SYMBOL REQUESTS: rename (and the check before it), the
+# highlights of a name in its document, the document's outline,
+# a search over every package's top-level names, folds and
+# nested selections, signature help, a reference count above
+# each definition, and go to the implementations of a mask.
+#
+# Ported from server.ts: handle's cases
+# `textDocument/prepareRename`, `rename`, `documentHighlight`,
+# `documentSymbol`, `workspace/symbol`, `foldingRange`,
+# `selectionRange`, `signatureHelp`, `codeLens` and
+# `implementation`. The decisions:
+#
+# - every task takes language-server.fate's record first and answers the reply; the
+# answers are records with the original's keys, and `rename`'s
+# `changes` the host's object keyed by uri, built in the order
+# the uris came
+#
+# - a new name is checked by unit, `^[A-Za-z][A-Za-z0-9-]*$`, and refused
+# InvalidParams with the original's words
+#   - a name's length is its UTF-16 units
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/hash
+  find keys
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/boolean
+  find not
+
+load @fate/base/float
+  find to-decimal
+
+load @fate/base/json
+  find get-field
+  find make-object
+  find make-array
+  find set-field
+  find push-item
+  find from-text
+  find from-number
+  find is-object
+  find is-text, name json-is-text
+  find as-text, name json-as-text
+  find is-array
+  find array-size
+  find array-item
+
+load @fate/base/text
+  find split
+  find starts-with
+  find trim
+  find trim-start
+  find substring
+  find contains, name text-contains
+
+load @fate/compiler/fixing
+  find units-of
+  find units-text
+
+load @fate/compiler/compile/main-entry
+  find whitespace-code
+
+load @fate/compiler/parser/diagnostic
+  find span
+
+load @fate/compiler/compile/node
+  find statement
+
+load @fate/compiler/compile/type-text
+  find show-type
+
+load @fate/command/context-slice
+  find written-name
+
+load @fate/language-server/geometry
+  find lsp-position
+  find lsp-range
+  find inner-position
+  find outer-range
+  find folding-ranges
+  find selection-range
+
+load @fate/language-server/analysis
+  find to-range
+
+load ./index
+  find symbol-at
+  find occurrences-of
+  find call-at
+  find query-symbol-postings
+  find update-file-postings-from-text
+
+load @fate/language-server/package-index
+  find find-symbols
+  find outer-span
+  find canonical
+
+load @fate/language-server/language-server
+  find language-server
+  find document
+  find uri-for
+
+load @fate/language-server/schema-info
+  find form-schema
+
+load @fate/language-server/server/state
+  find schema-revision-snapshot
+  find server-state-for
+  find shared-analysis-snapshot
+  find cached-schema-snapshot
+  find cached-known-form-names
+  find cached-form-schema
+
+load @fate/language-server/document/analysis
+  find settled
+
+load @fate/language-server/navigation
+  find location
+  find occurrences
+  find search-roots
+
+load @fate/language-server/proof-state
+  find rule-statuses
+  find proof-lens-title
+
+load @fate/language-server/server/reply
+  find respond
+  find position-of
+  find uri-of
+  find null-value
+  find raise-params
+
+form rename-range
+  link range, like lsp-range
+  link placeholder, like text
+
+form text-change
+  link range, like lsp-range
+  link new-text, like text
+
+form highlight
+  link range, like lsp-range
+  link kind, like number
+
+form outline-symbol
+  link name, like text
+  link detail, like text
+  link kind, like number
+  link range, like lsp-range
+  link selection-range, like lsp-range
+  link children, like list, like outline-symbol
+    need false
+
+form found-symbol
+  link name, like text
+  link kind, like number
+  link location, like location
+
+form parameter-label
+  link label, like text
+
+form signature-label
+  link label, like text
+  link parameters, like list, like parameter-label
+
+form signature-help-answer
+  link signatures, like list, like signature-label
+  link active-signature, like number
+  link active-parameter, like number
+
+form lens-command
+  link title, like text
+  link command, like text
+  link arguments, like list, like text
+
+form code-lens
+  link range, like lsp-range
+  link command, like lens-command
+
+# ---- portable JSON & numeric helpers ----
+task new-name-of, mark private
+  take params, like dynamic
+  like dynamic
+
+  back get-field(params, 'newName')
+
+task is-text, mark private
+  take value, like dynamic
+  like boolean
+
+  back json-is-text(value)
+
+task empty-object, mark private
+  like dynamic
+
+  back make-object()
+
+task range-to-json, mark private
+  take range, like lsp-range
+  like dynamic
+
+  flex start-point, make-object()
+  save start-point
+    set-field(start-point, 'line', from-number(to-decimal(range.start.line)))
+  save start-point
+    set-field(start-point, 'character', from-number(to-decimal(range.start.character)))
+  flex end-point, make-object()
+  save end-point, set-field(end-point, 'line', from-number(to-decimal(range.end.line)))
+  save end-point
+    set-field(end-point, 'character', from-number(to-decimal(range.end.character)))
+  flex out, make-object()
+  save out, set-field(out, 'start', start-point)
+
+  back set-field(out, 'end', end-point)
+
+task text-change-to-json, mark private
+  take change, like text-change
+  like dynamic
+
+  flex out, make-object()
+  save out, set-field(out, 'range', range-to-json(change.range))
+
+  back set-field(out, 'newText', from-text(change.new-text))
+
+task changes-answer, mark private
+  take changes, like dynamic
+  like dynamic
+
+  back set-field(make-object(), 'changes', changes)
+
+# `String(params?.query ?? '')`
+task query-of, mark private
+  take params, like dynamic
+  like text
+
+  case not(is-object(params))
+    back ''
+
+  firm value, get-field(params, 'query')
+
+  case json-is-text(value)
+    back json-as-text(value)
+
+  back ''
+
+task positions-of, mark private
+  take params, like dynamic
+  like dynamic
+
+  back get-field(params, 'positions')
+
+task is-list, mark private
+  take value, like dynamic
+  like boolean
+
+  back is-array(value)
+
+task as-list, mark private
+  take value, like dynamic
+  like list, like dynamic
+
+  flex out, like list, like dynamic
+    make list
+
+  case not(is-array(value))
+    back out
+
+  firm total, array-size(value)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    out.push(array-item(value, index))
+
+    save index, add(index, 1)
+
+  back out
+
+task smaller, mark private
+  take one, like number
+  take other, like number
+  like number
+
+  case is-below(one, other)
+    back one
+
+  back other
+
+task larger, mark private
+  take one, like number
+  take other, like number
+  like number
+
+  case is-above(one, other)
+    back one
+
+  back other
+
+# ---- the kinds ----
+# LSP SymbolKind for a top-level head a symbol search finds:
+# task, form, mask, bind; anything else 13
+task head-symbol-kind, mark private
+  take kind, like text
+  like number
+
+  case is-equal(kind, 'task')
+    back 12
+  case is-equal(kind, 'form')
+    back 23
+  case is-equal(kind, 'mask')
+    back 11
+
+  back 13
+
+# `^[A-Za-z][A-Za-z0-9-]*$`
+task is-term-name, mark private
+  take value, like text
+  like boolean
+
+  firm units, units-of(value)
+
+  case is-equal(units.length, 0)
+    back false
+
+  flex at, 0
+
+  walk units
+    take unit
+    firm letter
+      or
+        and is-minimum(unit, 65), is-maximum(unit, 90)
+        and is-minimum(unit, 97), is-maximum(unit, 122)
+
+    fork
+      case is-equal(at, 0)
+        case not(letter)
+          back false
+      miss
+        case
+          not
+            or
+              letter
+              and is-minimum(unit, 48), is-maximum(unit, 57)
+              is-equal(unit, 45)
+
+          back false
+
+    save at, add(at, 1)
+
+  back true
+
+# Reuse the shared immutable revision analysis snapshot when the
+# open document is already settled for the current revision and
+# workspace epoch.
+task settled-document, mark private
+  take server, like language-server
+  take params, like dynamic
+  take outbox, like list, like dynamic
+  like maybe, like document
+
+  firm requested-uri, uri-of(params)
+
+  case server.documents.has(requested-uri)
+    firm open-document, server.documents.get(requested-uri)
+
+    case
+      and
+        not(open-document.stale)
+        is-equal(open-document.analyzed, open-document.revision)
+
+      sift shared-analysis-snapshot(server, open-document)
+        case some
+          back make some, open-document
+        case none
+          firm missed, true
+
+  firm found, settled(server, params, outbox)
+
+  sift found
+    case some
+      take settled-doc
+      shared-analysis-snapshot(server, settled-doc)
+
+      back found
+    case none
+      back found
+
+# ---- the handlers ----
+task prepare-rename
+  take server, like language-server
+  take message, like dynamic
+  take params, like dynamic
+  take outbox, like list, like dynamic
+  like dynamic
+
+  firm found, settled-document(server, params, outbox)
+  firm position, position-of(params)
+
+  sift found
+    case some
+      take doc
+
+      sift doc.view
+        case some
+          take view
+
+          sift symbol-at(view.index, inner-position(view.map, position), true)
+            case some
+              take named
+
+              walk occurrences-of(view.index, named)
+                take one
+                firm placed, outer-span(view.map, one)
+                case
+                  and
+                    is-equal(placed.start.line, position.line)
+                    is-maximum(placed.start.column, position.character)
+                    is-minimum(placed.end.column, position.character)
+
+                  back
+                    respond message
+                      make rename-range
+                        bind range, to-range(placed)
+                        bind placeholder, written-name(named.name)
+
+              back respond(message, null-value())
+
+            case none
+              back respond(message, null-value())
+
+        case none
+          back respond(message, null-value())
+
+    case none
+      back respond(message, null-value())
+
+task rename
+  take server, like language-server
+  take message, like dynamic
+  take params, like dynamic
+  take outbox, like list, like dynamic
+  like dynamic
+
+  firm found, settled-document(server, params, outbox)
+  firm position, position-of(params)
+  firm asked, new-name-of(params)
+  flex valid, false
+
+  case is-text(asked)
+    save valid, is-term-name(json-as-text(asked))
+
+  case not(valid)
+    raise-params 'newName must be a Fate name (letters, digits and dashes, starting with a letter)'
+
+  flex new-name, ''
+
+  case is-text(asked)
+    save new-name, json-as-text(asked)
+
+  sift found
+    case some
+      take doc
+
+      sift doc.view
+        case some
+          take view
+
+          # not strict: a client that skips prepareRename may
+          # send the start of `call helper`, and every edit
+          # below is a NAME span whichever way the symbol was
+          # found
+          sift symbol-at(view.index, inner-position(view.map, position))
+            case some
+              take named
+              flex changes, empty-object()
+              firm out, occurrences(server, doc, view, named, true)
+
+              walk keys(out)
+                take uri
+                flex edits-json, make-array()
+
+                walk out.get(uri)
+                  take one
+                  firm change
+                    make text-change
+                      bind range, to-range(one)
+                      bind new-text, new-name
+                  save edits-json, push-item(edits-json, text-change-to-json(change))
+
+                save changes, set-field(changes, uri, edits-json)
+
+              back respond(message, changes-answer(changes))
+
+            case none
+              back respond(message, null-value())
+
+        case none
+          back respond(message, null-value())
+
+    case none
+      back respond(message, null-value())
+
+task document-highlight
+  take server, like language-server
+  take message, like dynamic
+  take params, like dynamic
+  take outbox, like list, like dynamic
+  like dynamic
+
+  firm found, settled-document(server, params, outbox)
+  firm position, position-of(params)
+  flex out, make list
+
+  sift found
+    case some
+      take doc
+
+      sift doc.view
+        case some
+          take view
+
+          sift symbol-at(view.index, inner-position(view.map, position))
+            case some
+              take named
+              flex declared, make none
+
+              sift named.scope
+                case some
+                  take scope
+
+                  walk scope.locals
+                    take local
+
+                    case is-equal(local.name, named.name)
+                      save declared, local.at
+
+                      halt
+
+                case none
+                  case view.index.definitions.has named.name
+                    save declared, view.index.definitions.get(named.name).at
+
+              walk occurrences-of(view.index, named)
+                take one
+
+                # 3 Write at the declaration, 2 Read at every
+                # use
+                flex kind, 2
+
+                sift declared
+                  case some
+                    take at
+
+                    case
+                      and
+                        is-equal(at.start.line, one.start.line)
+                        is-equal(at.start.column, one.start.column)
+
+                      save kind, 3
+
+                  case none
+                    firm skipped, true
+
+                out.push
+                  make highlight
+                    bind range, to-range(outer-span(view.map, one))
+                    bind kind, kind
+
+              back respond(message, out)
+
+            case none
+              back respond(message, out)
+
+        case none
+          back respond(message, out)
+
+    case none
+      back respond(message, out)
+
+task line-at-safe, mark private
+  take lines, like list, like text
+  take line, like number
+  like text
+
+  case
+    and
+      is-minimum(line, 0)
+      is-below(line, lines.length)
+
+    back get(lines, line)
+
+  back ''
+
+task line-range-of, mark private
+  take lines, like list, like text
+  take line, like number
+  like lsp-range
+
+  firm row, line-at-safe(lines, line)
+  firm width, units-of(row).length
+
+  back
+    make lsp-range
+      bind start
+        make lsp-position
+          bind line, line
+          bind character, 0
+      bind end
+        make lsp-position
+          bind line, line
+          bind character, width
+
+task pos-before, mark private
+  take a, like lsp-position
+  take b, like lsp-position
+  like boolean
+
+  case is-below(a.line, b.line)
+    back true
+  case is-above(a.line, b.line)
+    back false
+
+  back is-below(a.character, b.character)
+
+# clamp `inner` inside `outer` so LSP DocumentSymbol invariants
+# (`range` contains `selectionRange` and every child) always
+# hold
+task contain-range, mark private
+  take inner, like lsp-range
+  take outer, like lsp-range
+  like lsp-range
+
+  flex start, inner.start
+
+  case pos-before(start, outer.start)
+    save start, outer.start
+
+  case pos-before(outer.end, start)
+    save start, outer.start
+
+  flex end, inner.end
+
+  case pos-before(outer.end, end)
+    save end, outer.end
+
+  case pos-before(end, start)
+    save end, start
+
+  back
+    make lsp-range
+      bind start, start
+      bind end, end
+
+task is-line-head, mark private
+  take lines, like list, like text
+  take line, like number
+  take column, like number
+  take head, like text
+  like boolean
+
+  case
+    or
+      is-below(line, 0)
+      is-minimum(line, lines.length)
+
+    back false
+
+  firm row, get(lines, line)
+  firm trimmed, trim-start(substring(row, column))
+
+  back
+    or
+      is-equal(trimmed, head)
+      starts-with(trimmed, '{head} ')
+
+task is-blank-line, mark private
+  take row, like text
+  like boolean
+
+  back is-equal(trim(row), '')
+
+task has-leading-space, mark private
+  take row, like text
+  like boolean
+
+  firm units, units-of(row)
+
+  case is-equal(units.length, 0)
+    back false
+
+  back whitespace-code(get(units, 0))
+
+# extract `'name'` or bare word from a top-level `test 'name'`
+# line
+task extract-test-name, mark private
+  take row, like text
+  like text
+
+  firm units, units-of(row)
+  flex at, 5
+
+  walk case
+    and
+      is-below(at, units.length)
+      whitespace-code(get(units, at))
+
+    save at, add(at, 1)
+
+  case not(is-below(at, units.length))
+    back ''
+
+  case is-equal(get(units, at), 39)
+    flex stop, subtract(units.length, 1)
+
+    walk case
+      and
+        is-above(stop, at)
+        is-unequal(get(units, stop), 39)
+
+      save stop, subtract(stop, 1)
+
+    case is-above(stop, at)
+      back units-text(units, add(at, 1), stop)
+
+    back ''
+
+  flex start, at
+
+  walk case
+    and
+      is-below(at, units.length)
+      not(whitespace-code(get(units, at)))
+      is-unequal(get(units, at), 44)
+
+    save at, add(at, 1)
+
+  back units-text(units, start, at)
+
+task test-block-end, mark private
+  take lines, like list, like text
+  take start, like number
+  like number
+
+  flex end, start
+  flex at, add(start, 1)
+
+  walk case, is-below(at, lines.length)
+    firm row, get(lines, at)
+
+    case not(is-blank-line(row))
+      case not(has-leading-space(row))
+        back end
+
+      save end, at
+
+    save at, add(at, 1)
+
+  back end
+
+task find-member-line, mark private
+  take lines, like list, like text
+  take start-line, like number
+  take end-line, like number
+  take head, like text
+  take name, like text
+  like number
+
+  firm prefix, '{head} {name}'
+  firm prefix-len, units-of(prefix).length
+  firm last, smaller(end-line, subtract(lines.length, 1))
+  flex at, larger(0, start-line)
+
+  walk case, is-maximum(at, last)
+    firm trimmed, trim-start(get(lines, at))
+
+    case starts-with(trimmed, prefix)
+      firm units, units-of(trimmed)
+
+      case is-equal(units.length, prefix-len)
+        back at
+
+      firm next-unit, get(units, prefix-len)
+
+      case
+        or
+          whitespace-code(next-unit)
+          is-equal(next-unit, 44)
+
+        back at
+
+    save at, add(at, 1)
+
+  back start-line
+
+task document-symbols
+  take server, like language-server
+  take message, like dynamic
+  take params, like dynamic
+  take outbox, like list, like dynamic
+  like dynamic
+
+  flex out, like list, like outline-symbol
+    make list
+
+  sift settled-document(server, params, outbox)
+    case some
+      take doc
+
+      sift doc.view
+        case some
+          take view
+
+          case view.manifest
+            back respond(message, out)
+
+          firm source-lines, split(doc.text, '\n')
+
+          walk view.program
+            take stmt
+
+            sift stmt
+              case function
+                firm range, outer-range(view.map, to-range(span))
+                firm start-row, line-at-safe(source-lines, range.start.line)
+
+                case
+                  and
+                    is-equal(view.map.identity, false)
+                    starts-with(start-row, 'test ')
+
+                  turn next
+
+                firm display-fn, written-name(name)
+
+                case
+                  and
+                    starts-with(trim-start(start-row), 'form ')
+                    or(is-equal(display-fn, 'to-text'), is-equal(display-fn, 'from-text'))
+
+                  turn next
+
+                flex detail, ''
+                flex sel, line-range-of(source-lines, range.start.line)
+
+                case view.index.definitions.has name
+                  firm def, view.index.definitions.get name
+                  save detail, def.detail
+
+                  sift def.at
+                    case some
+                      take written
+                      save sel, outer-range(view.map, to-range(written))
+                    case none
+                      firm skipped, true
+
+                flex kind, 12
+                flex symbol-label, display-fn
+
+                sift method
+                  case some
+                    take owner
+                    save kind, 6
+                    save symbol-label, written-name(owner.name)
+                  case none
+                    firm skipped, true
+
+                out.push
+                  make outline-symbol
+                    bind name, symbol-label
+                    bind detail, detail
+                    bind kind, kind
+                    bind range, range
+                    bind selection-range, contain-range(sel, range)
+
+              case record-type
+                firm range, outer-range(view.map, to-range(span))
+
+                case
+                  and
+                    is-equal(view.map.identity, false)
+                    not(is-line-head(source-lines, range.start.line, 0, 'form'))
+
+                  turn next
+
+                flex sel, line-range-of(source-lines, range.start.line)
+
+                case view.index.definitions.has name
+                  firm def, view.index.definitions.get name
+
+                  sift def.at
+                    case some
+                      take written
+                      save sel, outer-range(view.map, to-range(written))
+                    case none
+                      firm skipped, true
+
+                flex form-kind, 23
+                flex form-detail, 'struct'
+
+                case is-above(variants.length, 0)
+                  save form-kind, 10
+                  save form-detail, 'enum'
+
+                flex children, like list, like outline-symbol
+                  make list
+
+                walk fields
+                  take field
+                  firm field-name, written-name(field.name)
+                  flex field-range
+                    line-range-of source-lines
+                      find-member-line(source-lines, range.start.line, range.end.line, 'link', field-name)
+
+                  sift field.span
+                    case some
+                      take fspan
+                      save field-range, outer-range(view.map, to-range(fspan))
+                    case none
+                      firm skipped, true
+
+                  firm clamped, contain-range(field-range, range)
+
+                  children.push
+                    make outline-symbol
+                      bind name, field-name
+                      bind detail, show-type(field.type)
+                      bind kind, 8
+                      bind range, clamped
+                      bind selection-range, clamped
+
+                walk variants
+                  take variant
+                  firm var-name, written-name(variant.name)
+                  firm var-line
+                    find-member-line source-lines
+                      range.start.line
+                      range.end.line
+                      'case'
+                      var-name
+                  firm var-range
+                    contain-range(line-range-of(source-lines, var-line), range)
+
+                  children.push
+                    make outline-symbol
+                      bind name, var-name
+                      bind detail, 'case'
+                      bind kind, 22
+                      bind range, var-range
+                      bind selection-range, var-range
+
+                fork
+                  case is-above(children.length, 0)
+                    out.push
+                      make outline-symbol
+                        bind name, written-name(name)
+                        bind detail, form-detail
+                        bind kind, form-kind
+                        bind range, range
+                        bind selection-range, contain-range(sel, range)
+                        bind children, children
+                  miss
+                    out.push
+                      make outline-symbol
+                        bind name, written-name(name)
+                        bind detail, form-detail
+                        bind kind, form-kind
+                        bind range, range
+                        bind selection-range, contain-range(sel, range)
+
+              case mask
+                firm range, outer-range(view.map, to-range(span))
+                flex sel, line-range-of(source-lines, range.start.line)
+
+                case view.index.definitions.has name
+                  firm def, view.index.definitions.get name
+
+                  sift def.at
+                    case some
+                      take written
+                      save sel, outer-range(view.map, to-range(written))
+                    case none
+                      firm skipped, true
+
+                flex children, like list, like outline-symbol
+                  make list
+
+                walk methods
+                  take method-name
+                  firm written-method, written-name(method-name)
+                  firm m-line
+                    find-member-line source-lines
+                      range.start.line
+                      range.end.line
+                      'task'
+                      written-method
+                  firm m-range
+                    contain-range(line-range-of(source-lines, m-line), range)
+
+                  children.push
+                    make outline-symbol
+                      bind name, written-method
+                      bind detail, 'method'
+                      bind kind, 6
+                      bind range, m-range
+                      bind selection-range, m-range
+
+                fork
+                  case is-above(children.length, 0)
+                    out.push
+                      make outline-symbol
+                        bind name, written-name(name)
+                        bind detail, 'mask'
+                        bind kind, 11
+                        bind range, range
+                        bind selection-range, contain-range(sel, range)
+                        bind children, children
+                  miss
+                    out.push
+                      make outline-symbol
+                        bind name, written-name(name)
+                        bind detail, 'mask'
+                        bind kind, 11
+                        bind range, range
+                        bind selection-range, contain-range(sel, range)
+
+              case let
+                firm range, outer-range(view.map, to-range(span))
+                flex sel
+                  contain-range(line-range-of(source-lines, range.start.line), range)
+                flex detail, 'host'
+
+                sift type
+                  case some
+                    take given
+                    save detail, show-type(given)
+                  case none
+                    firm skipped, true
+
+                flex let-kind, 14
+
+                case mutable
+                  save let-kind, 13
+
+                out.push
+                  make outline-symbol
+                    bind name, written-name(name)
+                    bind detail, detail
+                    bind kind, let-kind
+                    bind range, range
+                    bind selection-range, sel
+
+              case
+                bind
+                firm range, outer-range(view.map, to-range(span))
+                flex sel
+                  contain-range(line-range-of(source-lines, range.start.line), range)
+                flex detail, 'bind'
+
+                sift result
+                  case some
+                    take given
+                    save detail, show-type(given)
+                  case none
+                    firm skipped, true
+
+                out.push
+                  make outline-symbol
+                    bind name, written-name(name)
+                    bind detail, detail
+                    bind kind, 12
+                    bind range, range
+                    bind selection-range, sel
+
+              case view
+                firm range, outer-range(view.map, to-range(span))
+                flex sel
+                  contain-range(line-range-of(source-lines, range.start.line), range)
+
+                out.push
+                  make outline-symbol
+                    bind name, written-name(name)
+                    bind detail, 'view'
+                    bind kind, 5
+                    bind range, range
+                    bind selection-range, sel
+
+              miss firm skipped, true
+
+          # Include top-level `test <name>` blocks directly from
+          # author text
+          flex line-at, 0
+
+          walk source-lines
+            take row
+
+            case starts-with(row, 'test ')
+              firm test-name, extract-test-name(row)
+
+              case is-present(test-name)
+                firm end-line, test-block-end(source-lines, line-at)
+                firm end-width
+                  units-of(line-at-safe(source-lines, end-line)).length
+                firm whole
+                  make lsp-range
+                    bind start
+                      make lsp-position
+                        bind line, line-at
+                        bind character, 0
+                    bind end
+                      make lsp-position
+                        bind line, end-line
+                        bind character, end-width
+                flex sel, line-range-of(source-lines, line-at)
+
+                out.push
+                  make outline-symbol
+                    bind name, test-name
+                    bind detail, 'test'
+                    bind kind, 12
+                    bind range, whole
+                    bind selection-range, sel
+
+            save line-at, add(line-at, 1)
+
+        case none
+          firm skipped, true
+
+    case none
+      firm skipped, true
+
+  back respond(message, out)
+
+task workspace-symbols
+  take server, like language-server
+  take message, like dynamic
+  take params, like dynamic
+  like dynamic
+
+  firm query, query-of(params)
+  firm roots, search-roots(server, '')
+  firm state, server-state-for(server)
+  firm out, like list, like found-symbol
+    make list
+  firm emitted
+    like hash
+      like text
+      like boolean
+    make hash
+
+  # Ensure open buffers are reflected in the per-file-ID
+  # inverted symbol postings (O(1) hash fast path when
+  # unchanged, O(symbols-in-file) on edit).
+  walk server.documents.values()
+    take open-document
+    update-file-postings-from-text state.symbol-postings
+      open-document.file
+      open-document.text
+
+  walk query-symbol-postings(state.symbol-postings, query, 100)
+    take posting
+
+    case is-minimum(out.length, 100)
+      halt
+
+    firm dedupe-key
+      '{canonical(posting.file)}|{posting.name}|{posting.line}|{posting.column}'
+
+    case emitted.has(dedupe-key)
+      turn next
+
+    emitted.set(dedupe-key, true)
+
+    firm width, units-of(posting.name).length
+    firm start
+      make lsp-position
+        bind line, posting.line
+        bind character, posting.column
+    firm end
+      make lsp-position
+        bind line, posting.line
+        bind character, add(posting.column, width)
+    firm range
+      make lsp-range
+        bind start, start
+        bind end, end
+    firm place
+      make location
+        bind uri, uri-for(posting.file)
+        bind range, range
+    firm item
+      make found-symbol
+        bind name, posting.name
+        bind kind, head-symbol-kind(posting.kind)
+        bind location, place
+
+    out.push(item)
+
+  walk find-symbols(server.workspace, roots, query)
+    take one
+
+    case is-minimum(out.length, 100)
+      halt
+
+    firm normalized, canonical(one.file)
+
+    # Open files are served authoritatively from incremental
+    # file-ID postings so unsaved edits, renames, and deleted
+    # exports reflect immediately.
+    case server.by-file.has(normalized)
+      turn next
+
+    firm dedupe-key, '{normalized}|{one.name}|{one.line}|{one.column}'
+
+    case emitted.has(dedupe-key)
+      turn next
+
+    emitted.set(dedupe-key, true)
+
+    firm width, units-of(one.name).length
+    flex start
+      make lsp-position
+        bind line, one.line
+        bind character, one.column
+    flex end
+      make lsp-position
+        bind line, one.line
+        bind character, add(one.column, width)
+    firm range
+      make lsp-range
+        bind start, start
+        bind end, end
+    firm place
+      make location
+        bind uri, uri-for(one.file)
+        bind range, range
+    firm item
+      make found-symbol
+        bind name, one.name
+        bind kind, head-symbol-kind(one.kind)
+        bind location, place
+
+    out.push(item)
+
+  back respond(message, out)
+
+task folding-range-request
+  take server, like language-server
+  take message, like dynamic
+  take params, like dynamic
+  like dynamic
+
+  firm uri, uri-of(params)
+
+  case server.documents.has(uri)
+    back respond(message, folding-ranges(server.documents.get(uri).text))
+
+  back respond(message, make list)
+
+task selection-range-request
+  take server, like language-server
+  take message, like dynamic
+  take params, like dynamic
+  like dynamic
+
+  firm uri, uri-of(params)
+  firm positions, positions-of(params)
+
+  case not(is-list(positions))
+    raise-params('missing positions')
+
+  flex out, make list
+
+  case server.documents.has(uri)
+    firm body, server.documents.get(uri).text
+
+    walk as-list(positions)
+      take position
+      out.push(selection-range(body, position))
+
+  back respond(message, out)
+
+task signature-help
+  take server, like language-server
+  take message, like dynamic
+  take params, like dynamic
+  take outbox, like list, like dynamic
+  like dynamic
+
+  firm found, settled-document(server, params, outbox)
+  firm position, position-of(params)
+
+  sift found
+    case some
+      take doc
+
+      sift doc.view
+        case some
+          take view
+
+          sift call-at(view.program, inner-position(view.map, position))
+            case some
+              take site
+
+              case not(view.index.signatures.has site.name)
+                back respond(message, null-value())
+
+              firm sig, view.index.signatures.get site.name
+              flex labels, make list
+              flex joined, ''
+              flex at, 0
+
+              walk sig.params
+                take param
+                firm label, '{param.name}: {param.type}'
+
+                labels.push
+                  make parameter-label, bind label, label
+
+                case is-above(at, 0)
+                  save joined, '{joined}, '
+
+                save joined, '{joined}{label}'
+                save at, add(at, 1)
+
+              flex signatures, make list
+
+              signatures.push
+                make signature-label
+                  bind label, '{written-name(site.name)}({joined}) -> {sig.result}'
+                  bind parameters, labels
+
+              firm active
+                smaller(site.active-param, larger(0, subtract(sig.params.length, 1)))
+
+              back
+                respond message
+                  make signature-help-answer
+                    bind signatures, signatures
+                    bind active-signature, 0
+                    bind active-parameter, active
+
+            case none
+              back respond(message, null-value())
+
+        case none
+          back respond(message, null-value())
+
+    case none
+      back respond(message, null-value())
+
+# Actionable clickable CodeLenses above `task boot` and
+# `rule <name>` declarations (gated by
+# `server/config/code-lens-enable`). `test <name>` blocks use
+# the editor test controller gutter button directly with zero
+# vertical CodeLens gap.
+task code-lenses
+  take server, like language-server
+  take message, like dynamic
+  take params, like dynamic
+  take outbox, like list, like dynamic
+  like dynamic
+
+  flex out, like list, like code-lens
+    make list
+
+  case not(server.config.code-lens-enable)
+    back respond(message, out)
+
+  firm lens-uri, uri-of(params)
+
+  case server.documents.has(lens-uri)
+    firm open-doc, server.documents.get(lens-uri)
+
+    case
+      and
+        not(text-contains(open-doc.text, 'task boot'))
+        not(text-contains(open-doc.text, 'rule '))
+
+      back respond(message, out)
+
+  firm found, settled-document(server, params, outbox)
+
+  sift found
+    case some
+      take doc
+
+      sift doc.view
+        case some
+          take view
+
+          case view.manifest
+            back respond(message, out)
+
+          firm inner-lines, split(view.inner, '\n')
+          firm source-lines, split(doc.text, '\n')
+          flex statuses
+            like hash
+              like text
+              like text
+            make hash
+
+          case
+            or
+              view.typed
+              is-above(view.diagnostics.length, 0)
+
+            save statuses
+              rule-statuses(view.program, view.inner, view.map, view.diagnostics)
+
+          walk view.program
+            take stmt
+
+            sift stmt
+              case function
+                firm outer, outer-range(view.map, to-range(span))
+                firm lens-range, line-range-of(source-lines, outer.start.line)
+
+                fork
+                  case is-line-head(inner-lines, span.start.line, span.start.column, 'rule')
+                    firm rule-name, written-name(name)
+                    flex status, like maybe, like text
+                      make none
+
+                    case statuses.has(rule-name)
+                      firm found-status, statuses.get(rule-name)
+                      save status, make some, found-status
+
+                    firm lens-title, proof-lens-title(status)
+                    flex proof-args, like list, like text
+                      make list
+
+                    proof-args.push(doc.uri)
+                    proof-args.push('{outer.start.line}')
+
+                    firm proof-cmd
+                      make lens-command
+                        bind title, lens-title
+                        bind command, 'fate.showProof'
+                        bind arguments, proof-args
+
+                    out.push
+                      make code-lens
+                        bind range, lens-range
+                        bind command, proof-cmd
+                  miss
+                    case
+                      and
+                        is-equal(written-name(name), 'boot')
+                        is-line-head(inner-lines, span.start.line, span.start.column, 'task')
+
+                      flex boot-args, like list, like text
+                        make list
+
+                      boot-args.push(doc.uri)
+                      out.push
+                        make code-lens
+                          bind range, lens-range
+                          bind command
+                            make lens-command
+                              bind title, '▶ Run'
+                              bind command, 'fate.runBoot'
+                              bind arguments, boot-args
+
+              miss firm skipped, true
+
+        case none
+          firm skipped, true
+
+    case none
+      firm skipped, true
+
+  back respond(message, out)
+
+# go to the implementations of a trait (mask) or one of its
+# methods: the instance targets that conform to it
+task implementation
+  take server, like language-server
+  take message, like dynamic
+  take params, like dynamic
+  take outbox, like list, like dynamic
+  like dynamic
+
+  firm found, settled-document(server, params, outbox)
+  firm position, position-of(params)
+
+  sift found
+    case some
+      take doc
+
+      sift doc.view
+        case some
+          take view
+
+          sift symbol-at(view.index, inner-position(view.map, position))
+            case some
+              take named
+              flex locations, make list
+
+              walk view.program
+                take statement
+
+                sift statement
+                  case instance
+                    # the cursor is on the trait name itself, or
+                    # on a method the trait declares (the
+                    # instance implements it)
+                    flex on-method, false
+
+                    walk methods
+                      take method
+
+                      case is-equal(method, named.name)
+                        save on-method, true
+
+                    case not(or(is-equal(mask, named.name), on-method))
+                      turn next
+
+                    case view.index.definitions.has target
+                      firm def, view.index.definitions.get target
+                      flex where, def.span
+
+                      sift def.at
+                        case some
+                          take written
+                          save where, written
+                        case none
+                          firm skipped, true
+
+                      locations.push
+                        make location
+                          bind uri, doc.uri
+                          bind range, outer-range(view.map, to-range(where))
+
+                  miss firm skipped, true
+
+              case is-above(locations.length, 0)
+                back respond(message, locations)
+
+              back respond(message, null-value())
+
+            case none
+              back respond(message, null-value())
+
+        case none
+          back respond(message, null-value())
+
+    case none
+      back respond(message, null-value())
+
+# ---- per-revision schema-info reuse across sibling requests ----
+# Return the cached `schema-revision-snapshot` for `uri`,
+# reusing the parsed form-name map and merged field schemas
+# across hover, completion, inlay hints, and signature help on
+# the same `(uri, revision, workspace-epoch)`.
+task schema-snapshot-for
+  take server, like language-server
+  take uri, like text
+  like maybe, like schema-revision-snapshot
+
+  case not(server.documents.has(uri))
+    back make none
+
+  firm state, server-state-for(server)
+  firm open-document, server.documents.get(uri)
+  firm snapshot, cached-schema-snapshot(state, open-document)
+
+  back make some, snapshot
+
+# Return the revision-cached set of known `form` / `role` /
+# `find` names in `uri`.
+task known-forms-for
+  take server, like language-server
+  take uri, like text
+  like hash
+    like text
+    like boolean
+
+  case not(server.documents.has(uri))
+    back make hash
+
+  firm state, server-state-for(server)
+  firm open-document, server.documents.get(uri)
+
+  back cached-known-form-names(state, open-document)
+
+# Return the revision-cached merged `form-schema` for
+# `form-name` in `uri`.
+task form-schema-for
+  take server, like language-server
+  take uri, like text
+  take form-name, like text
+  like maybe, like form-schema
+
+  case not(server.documents.has(uri))
+    back make none
+
+  firm state, server-state-for(server)
+  firm open-document, server.documents.get(uri)
+
+  back cached-form-schema(state, open-document, form-name)

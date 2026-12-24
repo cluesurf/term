@@ -1,0 +1,105 @@
+# Pure-Term verification of Track A concurrent `test.roll` runner cache.
+load @fate/base/bytes
+  find allocate
+  find length, name bytes-length
+  find slice, name bytes-slice
+
+load @fate/base/list
+  find list
+
+load @fate/test/cache/test-roll
+  find append-test-roll-events
+  find compact-test-roll
+  find make-empty-test-roll
+  find materialize-test-roll
+  find read-graph-snapshot-with-fallback
+  find read-test-timings-with-fallback
+  find test-graph-snapshot-event
+  find test-graph-snapshot-record
+  find test-roll-event
+  find test-timing-event
+  find test-timing-record
+  find test-verdict-event
+  find test-verdict-record
+
+test 'Concurrent test.roll multi-writer append torn-tail recovery compaction and legacy JSON fallback'
+  flex batch-a, like list, like test-roll-event
+    make list
+  batch-a.push
+    make test-timing-event
+      bind timing
+        make test-timing-record
+          bind environment, 'node'
+          bind relative-path, 'test/a.term'
+          bind milliseconds, 420
+          bind recorded-epoch-milliseconds, 1000
+          bind writer-identifier, 'worker-1'
+  batch-a.push
+    make test-verdict-event
+      bind verdict
+        make test-verdict-record
+          bind environment, 'node'
+          bind relative-path, 'test/a.term'
+          bind passed, true
+          bind passed-count, 5
+          bind failed-count, 0
+          bind duration-milliseconds, 420
+          bind content-hash, 'abc123'
+          bind writer-identifier, 'worker-1'
+
+  flex batch-b, like list, like test-roll-event
+    make list
+  batch-b.push
+    make test-timing-event
+      bind timing
+        make test-timing-record
+          bind environment, 'node'
+          bind relative-path, 'test/a.term'
+          bind milliseconds, 310
+          bind recorded-epoch-milliseconds, 2000
+          bind writer-identifier, 'worker-2'
+  batch-b.push
+    make test-graph-snapshot-event
+      bind snapshot
+        make test-graph-snapshot-record
+          bind project-root, '/proj'
+          bind closure-hash, 'closure-1'
+          bind snapshot-json, '{"nodes":12}'
+          bind recorded-epoch-milliseconds, 2000
+          bind writer-identifier, 'worker-2'
+
+  firm r0, make-empty-test-roll()
+  firm r1, append-test-roll-events(r0, batch-a)
+  firm r2, append-test-roll-events(r1, batch-b)
+
+  firm state, materialize-test-roll(r2)
+  want state.valid
+  want is-equal(state.recovery-status, 'clean')
+  want is-equal(state.timings.length, 1)
+  want is-equal(state.timings.get(0).milliseconds, 310)
+  want is-equal(state.verdicts.length, 1)
+  want is-equal(state.snapshots.length, 1)
+
+  # Simulate crash mid-write on trailing frame -> recovers batch-a cleanly
+  firm torn, bytes-slice(r2, 0, subtract(bytes-length(r2), 14))
+  firm torn-state, materialize-test-roll(torn)
+  want torn-state.valid
+  want is-equal(torn-state.recovery-status, 'torn-tail')
+  want is-equal(torn-state.timings.get(0).milliseconds, 420)
+
+  # Deterministic compaction retains latest per key
+  firm compacted, compact-test-roll(r2)
+  want compacted.valid
+  want is-equal(compacted.retained-events, 3)
+
+  # Legacy JSON dual-read fallback when test.roll empty
+  firm legacy-timings, read-test-timings-with-fallback(allocate(0), 'node', '{"node":{"test/legacy.term":1.25}}')
+  want legacy-timings.has('test/legacy.term')
+  want is-equal(legacy-timings.get('test/legacy.term'), 1250)
+
+  sift read-graph-snapshot-with-fallback(allocate(0), '/proj', '{"legacy":true}')
+    case some
+      take snap
+      want is-equal(snap, '{"legacy":true}')
+    case none
+      want false

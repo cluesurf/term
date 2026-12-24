@@ -1,0 +1,1562 @@
+# The lint driver's own work, around the dispatch: the facts
+# every rule reads (the names written, the names read, the
+# native modules loaded twice), the text under a span, the rules
+# about how a LINE is written (its length, a tab, trailing
+# whitespace, a run of blank lines), and the fixes written back
+# into the source.
+#
+# Ported from lint/lint.ts (self-hosting, 2026-10-06), which
+# stays as the face and the dispatch: a rule is a TypeScript
+# object with `check` and `checkSource` closures, and its
+# context hands each rule sets, a memo it writes, and the
+# `report` and `slice` closures. The decisions:
+#
+# - a column, a line's length and an offset count UTF-16 units, as a span's column
+# does: a text is read through fixing.tree's `units-of` and
+# sliced with `js-slice`, and a length is `unit-length`
+#   - `trim` and `trimEnd` are JavaScript's (compile/main-entry `whitespace-code`)
+# - the config crosses as two tasks: a code's configured severity (`off`, a
+# severity, or empty for none) and whether a
+#     line suppresses a code
+# - the names come back as lists in the order a `Set` would hold them, and the face
+# makes the sets
+#
+# Since item term-self-host-001-0078 the dispatch is Term too,
+# lint/rule-check-dispatch.tree, and the config crosses as one
+# `lint-setting` record (`setting-line-findings`).
+# `line-findings` keeps its two tasks for the reference copy of
+# the face the pair runs, and both answer through one
+# `line-findings-by`.
+load @fate/base/list
+  find list
+  find get
+  find join
+  find sort
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/ordering
+  find ordering
+
+load @fate/base/text
+  find rune-code-at
+  find split
+  find contains
+  find index-of
+  find starts-with
+  find ends-with
+  find substring
+  find trim
+
+load @fate/base/text/unicode
+  find to-runes
+  find from-runes
+
+load @fate/compiler/parser/diagnostic
+  find position
+  find span
+  find severity
+
+load @fate/compiler/compile/node
+  find statement
+  find expression
+
+# a source replacement: the text in `span` swapped for `text`
+form text-edit
+  link span, like span
+  link text, like text
+
+# a lint finding, its fields in the order the driver writes them
+form lint-finding
+  link rule, like text
+  link code, like text
+  link severity, like severity
+  link message, like text
+  link span, like span
+  link fix, like maybe, like text-edit
+    need false
+
+# ---- units ----
+task whitespace-code, mark private
+  take code, like number
+  like boolean
+
+  case
+    or
+      and is-minimum(code, 9), is-maximum(code, 13)
+      is-equal(code, 32)
+
+    back true
+  case
+    or
+      is-equal(code, 160)
+      is-equal(code, 5760)
+      and is-minimum(code, 8192), is-maximum(code, 8202)
+
+    back true
+  case
+    or
+      is-equal(code, 8232)
+      is-equal(code, 8233)
+      is-equal(code, 8239)
+      is-equal(code, 8287)
+
+    back true
+
+  back or(is-equal(code, 12288), is-equal(code, 65279))
+
+task slice-bound, mark private
+  take bound, like number
+  take size, like number
+  like number
+
+  case is-below(bound, 0)
+    case is-below(add(size, bound), 0)
+      back 0
+
+    back add(size, bound)
+
+  case is-above(bound, size)
+    back size
+
+  back bound
+
+task units-of, mark private
+  take value, like text
+  like list, like number
+
+  flex units, make list
+
+  walk to-runes(value)
+    take rune
+
+    fork
+      case is-above(rune, 65535)
+        firm rest, subtract(rune, 65536)
+        firm low, modulo(rest, 1024)
+
+        units.push(add(55296, divide(subtract(rest, low), 1024)))
+        units.push(add(56320, low))
+      miss
+        units.push(rune)
+
+  back units
+
+task units-text, mark private
+  take units, like list, like number
+  take start, like number
+  take stop, like number
+  like text
+
+  flex runes, make list
+  flex at, start
+
+  walk case, is-below(at, stop)
+    firm unit, get(units, at)
+    flex paired, false
+
+    case
+      and
+        and is-minimum(unit, 55296), is-maximum(unit, 56319)
+        is-below(add(at, 1), stop)
+
+      firm next, get(units, add(at, 1))
+
+      case
+        and
+          is-minimum(next, 56320)
+          is-maximum(next, 57343)
+
+        runes.push
+          add(65536, add(multiply(subtract(unit, 55296), 1024), subtract(next, 56320)))
+
+        save paired, true
+        save at, add(at, 2)
+
+    case is-equal(paired, false)
+      runes.push(unit)
+      save at, add(at, 1)
+
+  back from-runes(runes)
+
+task js-slice, mark private
+  take units, like list, like number
+  take start, like number
+  take stop, like number
+  like text
+
+  firm size, units.length
+  firm from, slice-bound(start, size)
+  firm to, slice-bound(stop, size)
+
+  case is-maximum(to, from)
+    back ''
+
+  back units-text(units, from, to)
+
+# a text's length in UTF-16 units, as `.length` counts it
+task unit-length
+  take value, like text
+  like number
+
+  flex size, 0
+
+  walk to-runes(value)
+    take rune
+    save size, add(size, 1)
+    case is-above(rune, 65535)
+      save size, add(size, 1)
+
+  back size
+
+# the UTF-16 length of a text without its trailing whitespace,
+# as `trimEnd().length` counts it
+task trimmed-end-length, mark private
+  take value, like text
+  like number
+
+  firm units, units-of(value)
+  flex end, units.length
+
+  walk case, and(is-above(end, 0), whitespace-code(get(units, subtract(end, 1))))
+    save end, subtract(end, 1)
+
+  back end
+
+# whether a line is blank, as `trim() === ''` asks
+task is-blank, mark private
+  take value, like text
+  like boolean
+
+  walk to-runes(value)
+    take rune
+
+    case is-equal(whitespace-code(rune), false)
+      back false
+
+  back true
+
+# ---- the text under a span ----
+# a line of the source, empty past the end
+task line-at, mark private
+  take lines, like list, like text
+  take at, like number
+  like text
+
+  case and(is-minimum(at, 0), is-below(at, lines.length))
+    back get(lines, at)
+
+  back ''
+
+# a bound of `Array.prototype.slice`: a negative one counts from
+# the end, and either is held inside the list
+task list-bound, mark private
+  take bound, like number
+  take size, like number
+  like number
+
+  case is-below(bound, 0)
+    case is-below(add(size, bound), 0)
+      back 0
+
+    back add(size, bound)
+
+  case is-above(bound, size)
+    back size
+
+  back bound
+
+# the source a span covers, its first line from its start
+# column, its last to its end column, the lines between whole
+task slice-span
+  take lines, like list, like text
+  take where, like span
+  like text
+
+  case is-equal(where.start.line, where.end.line)
+    back
+      js-slice units-of(line-at(lines, where.start.line))
+        where.start.column
+        where.end.column
+
+  firm first-units, units-of(line-at(lines, where.start.line))
+  flex parts, make list
+
+  parts.push(js-slice(first-units, where.start.column, first-units.length))
+
+  # `lines.slice(start + 1, end)`, its bounds as JavaScript
+  # reads them: a negative one counts from the end
+  flex at, list-bound(add(where.start.line, 1), lines.length)
+  firm stop, list-bound(where.end.line, lines.length)
+
+  walk case, is-below(at, stop)
+    parts.push(get(lines, at))
+
+    save at, add(at, 1)
+
+  parts.push(js-slice(units-of(line-at(lines, where.end.line)), 0, where.end.column))
+  back join(parts, '\n')
+
+# ---- the names every rule reads ----
+# what a walk gathers: the names, once each, in the order first
+# met
+form name-set, mark shared
+  link names, like list, like text
+  link seen
+    like hash
+      like text
+      like boolean
+
+task add-name, mark private
+  take set, like name-set
+  take name, like text
+
+  case is-equal(set.seen.has(name), false)
+    set.seen.set(name, true)
+    set.names.push(name)
+
+task empty-names, mark private
+  like name-set
+
+  back
+    make name-set
+      bind names, make list
+      bind seen, make hash
+
+# a node the driver hands every rule, in the order its walk
+# meets them, as the rule interface spells it
+form lint-target
+  mark tag, name kind
+  case statement
+    link node, like statement
+  case expression
+    link node, like expression
+
+# what one walk does at each node. `written` gathers an
+# assignment's variable. Otherwise it gathers a variable read.
+# `targets` gathers every node the dispatch walk hands to lint
+# rules. Every mode recurses into `member/index`,
+# `record/positional`, and `closure` bodies uniformly.
+form name-walk
+  link written, like boolean
+  link set, like name-set
+  link targets, like boolean
+  link met, like list, like lint-target
+
+# Peel member/index accesses (`rec.x`, `arr.{0}`, `a.b.c`) down
+# to the base binding variable name so field/index mutations and
+# mutating method calls mark the owning binding as mutated.
+task base-variable-name, mark private
+  take expr, like expression
+  like text
+
+  sift expr
+    case variable
+      take name
+      back name
+    case member
+      take target
+      back base-variable-name(target)
+    miss back ''
+
+task is-mutating-call-name, mark private
+  take name, like text
+  like boolean
+
+  back
+    or
+      is-equal(name, 'push')
+      is-equal(name, 'pop')
+      is-equal(name, 'shift')
+      is-equal(name, 'unshift')
+      is-equal(name, 'splice')
+      is-equal(name, 'sort')
+      is-equal(name, 'reverse')
+      is-equal(name, 'set')
+      is-equal(name, 'delete')
+      is-equal(name, 'clear')
+      is-equal(name, 'remove')
+      is-equal(name, 'insert')
+      is-equal(name, 'append')
+      is-equal(name, 'extend')
+      is-equal(name, 'put')
+      is-equal(name, 'add')
+
+task visit-expression, mark private
+  take at, like name-walk
+  take node, like expression
+
+  case at.targets
+    firm met, make expression, bind node, node
+
+    at.met.push(met)
+    each-expression(at, node)
+
+    back
+
+  fork
+    case at.written
+      sift node
+        case call
+          take callee
+          take args
+
+          sift callee
+            case member
+              take target
+              take name
+
+              case is-mutating-call-name(name)
+                firm owner, base-variable-name(target)
+
+                case is-present(owner)
+                  add-name(at.set, owner)
+
+            case variable
+              take name
+
+              case and(is-mutating-call-name(name), is-above(args.length, 0))
+                firm owner, base-variable-name(get(args, 0))
+
+                case is-present(owner)
+                  add-name(at.set, owner)
+
+            miss firm callee, callee
+
+        miss save node, node
+    miss
+      sift node
+        case variable
+          take name
+          add-name(at.set, name)
+        miss save node, node
+
+  each-expression(at, node)
+
+# the expressions and nested blocks under one expression,
+# including dynamic `member/index`, `record/positional`, and
+# `closure` bodies
+task each-expression, mark private
+  take at, like name-walk
+  take node, like expression
+
+  sift node
+    case binary
+      take left
+      take right
+      visit-expression(at, left)
+      visit-expression(at, right)
+    case unary
+      take operand
+      visit-expression(at, operand)
+
+    case call
+      take callee
+      take args
+      visit-expression(at, callee)
+
+      walk args
+        take one
+        visit-expression(at, one)
+
+    case array
+      take items
+
+      walk items
+        take one
+        visit-expression(at, one)
+
+    case map
+      take entries
+
+      walk entries
+        take entry
+        visit-expression(at, entry.key)
+        visit-expression(at, entry.value)
+
+    case record
+      take fields
+      take positional
+
+      walk fields
+        take field
+        visit-expression(at, field.value)
+
+      walk positional
+        take one
+        visit-expression(at, one)
+
+    case member
+      take target
+      take index
+      visit-expression(at, target)
+
+      sift index
+        case some
+          take indexed
+          visit-expression(at, indexed)
+        case none
+          firm index, index
+
+    case await
+      take expr
+      visit-expression(at, expr)
+    case closure
+      take body
+      visit-block(at, body)
+
+    case template
+      take parts
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            take inner
+            visit-expression(at, inner)
+          miss firm part, part
+
+    case conditional
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+        visit-expression(at, branch.cond)
+        visit-expression(at, branch.value)
+
+      sift otherwise
+        case some
+          take last
+          visit-expression(at, last)
+        case none
+          firm otherwise, otherwise
+
+    miss save node, node
+
+task visit-block, mark private
+  take at, like name-walk
+  take body, like list, like statement
+
+  walk body
+    take one
+    visit-statement(at, one)
+
+task visit-maybe-block, mark private
+  take at, like name-walk
+  take given, like maybe, like list, like statement
+
+  sift given
+    case some
+      take body
+      visit-block(at, body)
+    case none
+      back
+
+task visit-statement, mark private
+  take at, like name-walk
+  take node, like statement
+
+  case at.targets
+    firm met, make statement, bind node, node
+
+    at.met.push(met)
+
+  case at.written
+    sift node
+      case assign
+        take target
+        firm owner, base-variable-name(target)
+
+        case is-present(owner)
+          add-name(at.set, owner)
+
+      miss save node, node
+
+  sift node
+    case let
+      take init
+      visit-expression(at, init)
+    case assign
+      take target
+      take value
+      visit-expression(at, target)
+      visit-expression(at, value)
+    case expression
+      take expr
+      visit-expression(at, expr)
+
+    case if
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+        visit-expression(at, branch.cond)
+        visit-block(at, branch.body)
+
+      visit-maybe-block(at, otherwise)
+
+    case while
+      take cond
+      take body
+      visit-expression(at, cond)
+      visit-block(at, body)
+
+    case match
+      take subject
+      take cases
+      take otherwise
+      visit-expression(at, subject)
+
+      walk cases
+        take arm
+        visit-block(at, arm.body)
+
+      visit-maybe-block(at, otherwise)
+
+    case guard
+      take body
+      take catches
+      take finally
+      visit-block(at, body)
+
+      walk catches
+        take clause
+        visit-block(at, clause.body)
+
+      visit-maybe-block(at, finally)
+
+    case for-each
+      take iterable
+      take body
+      visit-expression(at, iterable)
+      visit-block(at, body)
+
+    case return
+      take value
+
+      sift value
+        case some
+          take returned
+          visit-expression(at, returned)
+        case none
+          firm value, value
+
+    case throw
+      take value
+      visit-expression(at, value)
+    case hold
+      take expr
+      visit-expression(at, expr)
+    case function
+      take body
+      visit-block(at, body)
+    miss save node, node
+
+# every name that is the target of an assignment somewhere in
+# the program
+task reassigned-names
+  take program, like list, like statement
+  like list, like text
+
+  flex at
+    make name-walk
+      bind written, true
+      bind set, empty-names()
+      bind targets, false
+      bind met, make list
+
+  visit-block(at, program)
+  back at.set.names
+
+# every variable name read anywhere in the program, a closure's
+# body included, so a name read only in a hook handler counts as
+# read
+task referenced-names
+  take program, like list, like statement
+  like list, like text
+
+  flex at
+    make name-walk
+      bind written, false
+      bind set, empty-names()
+      bind targets, false
+      bind met, make list
+
+  visit-block(at, program)
+  back at.set.names
+
+# every node the driver hands its rules, in the order it meets
+# them: a statement before what it holds, an expression before
+# its parts, and no closure's body
+task lint-targets
+  take program, like list, like statement
+  like list, like lint-target
+
+  flex at
+    make name-walk
+      bind written, false
+      bind set, empty-names()
+      bind targets, true
+      bind met, make list
+
+  visit-block(at, program)
+  back at.met
+
+# the native modules the program loads more than once, in the
+# order first loaded
+task duplicate-loads
+  take program, like list, like statement
+  like list, like text
+
+  flex modules, make list
+  flex counts, make hash
+
+  walk program
+    take one
+
+    sift one
+      case native
+        take module
+
+        fork
+          case counts.has(module)
+            counts.set(module, add(counts.get(module), 1))
+          miss
+            counts.set(module, 1)
+            modules.push(module)
+
+      miss turn next
+
+  flex out, make list
+
+  walk modules
+    take module
+
+    case is-above(counts.get(module), 1)
+      out.push(module)
+
+  back out
+
+# ---- the line rules ----
+# a line rule as `term show kink` lists it: its code, its name
+# and what it says
+form line-rule-entry
+  link code, like text
+  link name, like text
+  link message, like text
+
+task line-rule-of, mark private
+  take code, like text
+  take name, like text
+  take message, like text
+  like line-rule-entry
+
+  back
+    make line-rule-entry
+      bind code, code
+      bind name, name
+      bind message, message
+
+# the line rules, then the run of blank lines, which the driver
+# reports itself
+task line-rule-entries
+  like list, like line-rule-entry
+
+  flex out, make list
+
+  out.push
+    line-rule-of('L019', 'max-line-length', 'this line is longer than 88 characters; wrap it')
+  out.push
+    line-rule-of('L020', 'no-tabs', 'this line uses a tab; indent with two spaces')
+  out.push
+    line-rule-of('L029', 'no-trailing-whitespace', 'this line has trailing whitespace')
+  out.push
+    line-rule-of('L030', 'no-multiple-empty-lines', 'more than one consecutive blank line')
+
+  back out
+
+# a code's severity as configured: the configured one, else the
+# line rules' warning
+task line-severity, mark private
+  take configured, like text
+  like severity
+
+  case is-equal(configured, 'error')
+    back make error
+  case is-equal(configured, 'info')
+    back make info
+
+  back make warning
+
+task line-finding, mark private
+  take rule, like text
+  take code, like text
+  take configured, like text
+  take message, like text
+  take line, like number
+  take start, like number
+  take stop, like number
+  like lint-finding
+
+  back
+    make lint-finding
+      bind rule, rule
+      bind code, code
+      bind severity, line-severity(configured)
+      bind message, message
+      bind span
+        make span
+          bind start
+            make position
+              bind line, line
+              bind column, start
+          bind end
+            make position
+              bind line, line
+              bind column, stop
+
+# the driver's config, as a TypeScript caller and the analysis
+# hand it: each code's severity as set (`off` or a severity),
+# the codes each line turns off (a line's own `# lint off`
+# comment, read by the analysis), and the file's `mark lean`.
+# Each is absent when the caller gave none
+form lint-setting
+  link severity
+    like maybe
+      like hash
+        like text
+        like text
+    need false
+  link suppress
+    like maybe
+      like hash
+        like number
+        like hash
+          like text
+          like boolean
+    need false
+  link lean, like maybe, like boolean
+    need false
+
+# a code's severity as configured: `off`, a severity, or empty
+# when none is set
+task configured-severity
+  take setting, like lint-setting
+  take code, like text
+  like text
+
+  firm given, setting.severity
+
+  sift given
+    case some
+      take table
+
+      case table.has(code)
+        back table.get(code)
+    case none
+      firm nothing, 0
+
+  back ''
+
+# the codes each line turns off, an empty table when none
+task suppressed-lines
+  take setting, like lint-setting
+  like hash
+    like number
+    like hash
+      like text
+      like boolean
+
+  firm given, setting.suppress
+
+  sift given
+    case some
+      take table
+      back table
+    case none
+      firm nothing, 0
+
+  back make hash
+
+# whether line `line` turns `code` off
+task is-turned-off
+  take off
+    like hash
+      like number
+      like hash
+        like text
+        like boolean
+  take line, like number
+  take code, like text
+  like boolean
+
+  case off.has(line)
+    firm codes, off.get(line)
+    back codes.has(code)
+
+  back false
+
+# the findings about how each line is written, line rule by line
+# rule and line by line, then the runs of blank lines.
+# `configured` answers a code's severity as set (`off`, a
+# severity, or empty), and `suppressed` whether a line turns a
+# code off. Both are asked up front, each line for each of the
+# four codes, since both only read
+task line-findings
+  take source, like text
+  take configured
+    like task
+      take code, like text
+      like text
+  take suppressed
+    like task
+      take line, like number
+      take code, like text
+      like boolean
+  like list, like lint-finding
+
+  flex codes, make list
+
+  codes.push('L019')
+  codes.push('L020')
+  codes.push('L029')
+  codes.push('L030')
+
+  flex off, make hash
+
+  walk split(source, '\n')
+    take line
+    take at
+    flex turned, make hash
+
+    walk codes
+      take code
+
+      case suppressed(at, code)
+        turned.set(code, true)
+
+    off.set(at, turned)
+
+  back
+    line-findings-by source
+      configured('L019')
+      configured('L020')
+      configured('L029')
+      configured('L030')
+      off
+
+# the line findings under a `lint-setting`
+task setting-line-findings
+  take source, like text
+  take setting, like lint-setting
+  like list, like lint-finding
+
+  firm long, configured-severity(setting, 'L019')
+  firm tabs, configured-severity(setting, 'L020')
+  firm trailing, configured-severity(setting, 'L029')
+  flex blanks, configured-severity(setting, 'L030')
+
+  back line-findings-by(source, long, tabs, trailing, blanks, suppressed-lines(setting))
+
+# Identify lines inside multiline verbatim `text` / `role` /
+# grammar block bodies so line-formatting rules (L019/L020/L029/
+# L030) never flag embedded code or verbatim text fixtures.
+task leading-indent-columns, mark private
+  take line, like text
+  like number
+
+  firm runes, to-runes(line)
+  flex at, 0
+  flex cols, 0
+
+  walk case, is-below(at, runes.length)
+    firm code, get(runes, at)
+
+    case is-equal(code, 32)
+      save cols, add(cols, 1)
+      save at, add(at, 1)
+      turn next
+
+    case is-equal(code, 9)
+      save cols, add(cols, 4)
+      save at, add(at, 1)
+      turn next
+
+    halt
+
+  back cols
+
+task opens-multiline-block-scope, mark private
+  take trimmed, like text
+  like boolean
+
+  case
+    or
+      is-equal(trimmed, 'text')
+      is-equal(trimmed, 'sql')
+      is-equal(trimmed, 'xml')
+      is-equal(trimmed, 'html')
+      is-equal(trimmed, 'latex')
+      is-equal(trimmed, 'query')
+      is-equal(trimmed, 'math')
+      is-equal(trimmed, 'pattern')
+      is-equal(trimmed, 'glob')
+      is-equal(trimmed, 'schedule')
+
+    back true
+
+  back
+    and
+      starts-with(trimmed, 'role ')
+      not(contains(trimmed, ','))
+      not(contains(trimmed, '('))
+
+task block-scope-line-mask, mark private
+  take lines, like list, like text
+  like list, like boolean
+
+  flex mask, make list
+  flex in-block, false
+  flex owner-indent, 0
+
+  walk lines
+    take line
+    firm trimmed, trim(line)
+
+    case in-block
+      case is-absent(trimmed)
+        mask.push(true)
+        turn next
+
+      case is-above(leading-indent-columns(line), owner-indent)
+        mask.push(true)
+        turn next
+
+      save in-block, false
+
+    mask.push(false)
+
+    case opens-multiline-block-scope(trimmed)
+      save in-block, true
+      save owner-indent, leading-indent-columns(line)
+
+  back mask
+
+task strip-trailing-cr, mark private
+  take raw-lines, like list, like text
+  like list, like text
+
+  flex cleaned, make list
+
+  walk raw-lines
+    take line
+
+    fork
+      case ends-with(line, '\r')
+        firm runes, to-runes(line)
+        cleaned.push(from-runes(runes.slice(0, subtract(runes.length, 1))))
+      miss
+        cleaned.push(line)
+
+  back cleaned
+
+# the line findings, given the four codes' configured severities
+# (`off`, a severity, or empty) and the codes each line turns
+# off
+task line-findings-by, mark private
+  take source, like text
+  take long, like text
+  take tabs, like text
+  take trailing, like text
+  take blanks-configured, like text
+  take off
+    like hash
+      like number
+      like hash
+        like text
+        like boolean
+  like list, like lint-finding
+
+  flex out, make list
+  firm lines, strip-trailing-cr(split(source, '\n'))
+  firm in-block, block-scope-line-mask(lines)
+
+  # L019, the line-length limit the formatter keeps
+  case is-unequal(long, 'off')
+    walk lines
+      take line
+      take at
+
+      case get(in-block, at)
+        turn next
+
+      flex size, unit-length(line)
+
+      case and(is-above(size, 88), is-equal(is-turned-off(off, at, 'L019'), false))
+        out.push
+          line-finding('max-line-length', 'L019', long, 'this line is longer than 88 characters; wrap it', at, 88, size)
+
+  # L020, a tab
+  case is-unequal(tabs, 'off')
+    walk lines
+      take line
+      take at
+
+      case get(in-block, at)
+        turn next
+
+      case and(contains(line, '\t'), is-equal(is-turned-off(off, at, 'L020'), false))
+        firm units, units-of(line)
+        flex tab, 0
+
+        walk case, is-unequal(get(units, tab), 9)
+          save tab, add(tab, 1)
+
+        out.push
+          line-finding('no-tabs', 'L020', tabs, 'this line uses a tab; indent with two spaces', at, tab, units.length)
+
+  # L029, trailing whitespace
+  case is-unequal(trailing, 'off')
+    walk lines
+      take line
+      take at
+
+      case get(in-block, at)
+        turn next
+
+      flex size, unit-length(line)
+      firm kept, trimmed-end-length(line)
+
+      case
+        and
+          is-above(size, 0)
+          is-unequal(kept, size)
+          is-equal(is-turned-off(off, at, 'L029'), false)
+
+        out.push
+          line-finding('no-trailing-whitespace', 'L029', trailing, 'this line has trailing whitespace', at, kept, size)
+
+  # L030, more than one blank line in a row: reported once, at
+  # the second
+  case is-unequal(blanks-configured, 'off')
+    flex blanks, 0
+
+    walk lines
+      take line
+      take at
+
+      case get(in-block, at)
+        save blanks, 0
+        turn next
+
+      fork
+        case is-blank(line)
+          save blanks, add(blanks, 1)
+
+          case and(is-equal(blanks, 2), is-equal(is-turned-off(off, at, 'L030'), false))
+            out.push
+              line-finding('no-multiple-empty-lines', 'L030', blanks-configured, 'more than one consecutive blank line', at, 0, 0)
+        miss
+          save blanks, 0
+
+  back out
+
+# ---- fixes ----
+# an edit placed in the source: its start and end offsets, in
+# UTF-16 units, plus its original arrival index for deterministic
+# tie-breaking across all backends
+form placed-edit
+  link start, like number
+  link end, like number
+  link text, like text
+  link code, like text
+  link order, like number
+
+form applied-fixes-result
+  link text, like text
+  link count, like number
+
+# precompute UTF-16 line-start offsets in one O(N) linear scan
+task compute-line-starts, mark private
+  take source-units, like list number
+  like list number
+
+  flex starts, like list number
+    make list
+
+  starts.push(0)
+
+  flex index, 0
+
+  walk case, is-below(index, source-units.length)
+    case is-same(source-units.get(index), 10)
+      starts.push(add(index, 1))
+
+    save index, add(index, 1)
+
+  back starts
+
+# O(1) UTF-16 offset lookup matching line-length accumulation
+task offset-from-starts, mark private
+  take starts, like list number
+  take total-length, like number
+  take at, like position
+  like number
+
+  case is-below(at.line, 0)
+    back at.column
+
+  case is-below(at.line, starts.length)
+    back add(starts.get(at.line), at.column)
+
+  firm extra-lines, subtract(at.line, starts.length)
+
+  back add(add(add(total-length, 1), extra-lines), at.column)
+
+# Sort ascending by start, descending by end (wider spans first),
+# then ascending by original order
+task outer-span-first, mark private
+  take left, like placed-edit
+  take right, like placed-edit
+  like ordering
+
+  case is-below(left.start, right.start)
+    back make less
+  case is-above(left.start, right.start)
+    back make greater
+  case is-above(left.end, right.end)
+    back make less
+  case is-below(left.end, right.end)
+    back make greater
+  case is-below(left.order, right.order)
+    back make less
+  case is-above(left.order, right.order)
+    back make greater
+
+  back make equal
+
+task ending-first, mark private
+  take left, like placed-edit
+  take right, like placed-edit
+  like ordering
+
+  case is-below(left.end, right.end)
+    back make less
+  case is-above(left.end, right.end)
+    back make greater
+  case is-below(left.start, right.start)
+    back make less
+  case is-above(left.start, right.start)
+    back make greater
+  case is-below(left.order, right.order)
+    back make less
+  case is-above(left.order, right.order)
+    back make greater
+
+  back make equal
+
+task later-first, mark private
+  take left, like placed-edit
+  take right, like placed-edit
+  like ordering
+
+  case is-above(left.start, right.start)
+    back make less
+  case is-below(left.start, right.start)
+    back make greater
+  case is-below(left.order, right.order)
+    back make less
+  case is-above(left.order, right.order)
+    back make greater
+
+  back make equal
+
+# O(E log E) containment and layout-overlap filter:
+# - semantic edits strictly contained inside a wider semantic edit
+#   are dropped
+# - L044 layout edits overlapping or strictly contained inside any
+#   semantic edit are dropped
+task filter-shadowed-edits, mark private
+  take edits, like list placed-edit
+  like list placed-edit
+
+  flex semantic-edits, like list placed-edit
+    make list
+  flex positive-layout-edits, like list placed-edit
+    make list
+  flex zero-layout-edits, like list placed-edit
+    make list
+
+  walk edits
+    take entry
+
+    fork
+      case is-same(entry.code, 'L044')
+        fork
+          case is-same(entry.start, entry.end)
+            zero-layout-edits.push(entry)
+          miss
+            positive-layout-edits.push(entry)
+      miss
+        semantic-edits.push(entry)
+
+  firm sorted-semantic, sort(semantic-edits, outer-span-first)
+  flex kept-semantic, like list placed-edit
+    make list
+  flex has-best, false
+  flex best-start, 0
+  flex best-end, 0
+
+  walk sorted-semantic
+    take candidate
+
+    firm strictly-contained
+      and
+        has-best
+        is-maximum(candidate.end, best-end)
+        or
+          is-below(best-start, candidate.start)
+          is-above(best-end, candidate.end)
+
+    case not(strictly-contained)
+      kept-semantic.push(candidate)
+
+      case or(not(has-best), is-above(candidate.end, best-end))
+        save has-best, true
+        save best-start, candidate.start
+        save best-end, candidate.end
+
+  flex kept, like list placed-edit
+    make list
+
+  walk kept-semantic
+    take entry
+    kept.push(entry)
+
+  case is-same(kept-semantic.length, 0)
+    walk positive-layout-edits
+      take entry
+      kept.push(entry)
+
+    walk zero-layout-edits
+      take entry
+      kept.push(entry)
+
+    back kept
+
+  # Sweep positive-width layout edits (sorted by end asc) against
+  # kept semantic edits (sorted by start asc): overlaps iff some
+  # semantic edit has start < layout.end and end > layout.start.
+  firm sorted-positive-layout, sort(positive-layout-edits, ending-first)
+  flex semantic-cursor, 0
+  flex maximum-semantic-end, -1
+
+  walk sorted-positive-layout
+    take candidate
+
+    walk case
+      and
+        is-below(semantic-cursor, kept-semantic.length)
+        is-below(kept-semantic.get(semantic-cursor).start, candidate.end)
+
+      firm semantic-item, kept-semantic.get(semantic-cursor)
+
+      case is-above(semantic-item.end, maximum-semantic-end)
+        save maximum-semantic-end, semantic-item.end
+
+      save semantic-cursor, add(semantic-cursor, 1)
+
+    case is-maximum(maximum-semantic-end, candidate.start)
+      kept.push(candidate)
+
+  # Sweep zero-width layout edits (sorted by start asc) against
+  # positive-width semantic edits: shadowed iff some positive-width
+  # semantic edit has start <= point <= end.
+  firm sorted-zero-layout, sort(zero-layout-edits, outer-span-first)
+  flex zero-cursor, 0
+  flex maximum-positive-end, -1
+
+  walk sorted-zero-layout
+    take candidate
+
+    walk case
+      and
+        is-below(zero-cursor, kept-semantic.length)
+        is-maximum(kept-semantic.get(zero-cursor).start, candidate.start)
+
+      firm semantic-item, kept-semantic.get(zero-cursor)
+
+      case
+        and
+          is-above(semantic-item.end, semantic-item.start)
+          is-above(semantic-item.end, maximum-positive-end)
+
+        save maximum-positive-end, semantic-item.end
+
+      save zero-cursor, add(zero-cursor, 1)
+
+    case is-below(maximum-positive-end, candidate.start)
+      kept.push(candidate)
+
+  back kept
+
+# Apply non-overlapping lint fixes in O(N + E log E) time via
+# single UTF-16 encoding, sorted conflict resolution, and one
+# linear forward chunk reconstruction pass.
+task apply-fixes-counted
+  take source, like text
+  take findings, like list, like lint-finding
+  like applied-fixes-result
+
+  flex has-any-fix, false
+
+  walk findings
+    take finding
+
+    sift finding.fix
+      case some
+        save has-any-fix, true
+      case none
+        void
+
+  case not(has-any-fix)
+    back
+      make applied-fixes-result
+        bind text, source
+        bind count, 0
+
+  flex bom-prefix, ''
+  flex working, source
+  firm source-runes, to-runes(source)
+
+  case and(is-above(source-runes.length, 0), is-same(source-runes.get(0), 65279))
+    save bom-prefix, from-runes(source-runes.slice(0, 1))
+    save working, from-runes(source-runes.slice(1))
+
+  firm source-units, units-of(working)
+  firm total-length, source-units.length
+  firm starts, compute-line-starts(source-units)
+  flex edits, like list placed-edit
+    make list
+  flex arrival-order, 0
+
+  walk findings
+    take finding
+
+    sift finding.fix
+      case some
+        take edit
+        firm start-offset
+          offset-from-starts
+            bind starts
+            bind total-length
+            bind at, edit.span.start
+        firm end-offset
+          offset-from-starts
+            bind starts
+            bind total-length
+            bind at, edit.span.end
+        firm placed
+          make placed-edit
+            bind start, start-offset
+            bind end, end-offset
+            bind text, edit.text
+            bind code, finding.code
+            bind order, arrival-order
+
+        edits.push(placed)
+        save arrival-order, add(arrival-order, 1)
+
+      case none
+        turn next
+
+  firm kept, filter-shadowed-edits(edits)
+  flex selected, like list placed-edit
+    make list
+  flex applied-start, total-length
+  flex applied-zero, false
+
+  walk sort(kept, later-first)
+    take edit
+
+    case
+      or
+        is-above(edit.end, applied-start)
+        and
+          is-same(edit.start, edit.end)
+          is-same(edit.start, applied-start)
+          applied-zero
+
+      turn next
+
+    selected.push(edit)
+    save applied-zero, is-same(edit.start, edit.end)
+    save applied-start, edit.start
+
+  case is-same(selected.length, 0)
+    back
+      make applied-fixes-result
+        bind text, source
+        bind count, 0
+
+  # Single linear O(N + E) forward pass over non-overlapping edits
+  flex chunks, like list text
+    make list
+
+  case is-present(bom-prefix)
+    chunks.push(bom-prefix)
+
+  flex cursor, 0
+  flex pick-index, subtract(selected.length, 1)
+
+  walk case, is-minimum(pick-index, 0)
+    firm edit, selected.get(pick-index)
+    firm clamped-start, slice-bound(edit.start, total-length)
+    flex clamped-end, slice-bound(edit.end, total-length)
+
+    case is-below(clamped-end, clamped-start)
+      save clamped-end, clamped-start
+
+    case is-above(clamped-start, cursor)
+      firm unchanged-slice
+        units-text
+          bind units, source-units
+          bind start, cursor
+          bind stop, clamped-start
+
+      chunks.push(unchanged-slice)
+
+    case is-present(edit.text)
+      chunks.push(edit.text)
+
+    case is-above(clamped-end, cursor)
+      save cursor, clamped-end
+
+    save pick-index, subtract(pick-index, 1)
+
+  case is-below(cursor, total-length)
+    firm trailing-slice
+      units-text
+        bind units, source-units
+        bind start, cursor
+        bind stop, total-length
+
+    chunks.push(trailing-slice)
+
+  back
+    make applied-fixes-result
+      bind text, chunks.join('')
+      bind count, selected.length
+
+# the source with the findings' fixes written, from the end
+# back, an edit that overlaps one already written skipped
+task apply-fixes
+  take source, like text
+  take findings, like list, like lint-finding
+  like text
+
+  back apply-fixes-counted(source, findings).text

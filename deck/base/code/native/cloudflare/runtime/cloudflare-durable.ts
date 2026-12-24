@@ -1,6 +1,6 @@
 // Cloudflare Workers Durable Objects runtime shim
 // (`DurableObjectNamespace`, `DurableObjectStub`, `DurableObjectStorage`).
-// Reached only through `@term/base/native/cloudflare/durable`.
+// Reached only through `@fate/base/native/cloudflare/durable`.
 const cloudflareDurable = {
   idFromName: (dock: unknown, name: string): unknown => {
     const namespace = dock as { idFromName(value: string): unknown }

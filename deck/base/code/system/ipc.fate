@@ -1,0 +1,786 @@
+# Local IPC channels: Unix domain socket and named pipe
+# addressing, 4-byte length-prefixed binary framing, incremental
+# frame decoder, deterministic in-memory duplex channels, and OS
+# Unix socket server/client wrappers over native backend shims.
+mark stable
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+  find unsigned-shift-right
+
+load @fate/base/bytes
+  find byte-at-or
+  find concat, name bytes-concat
+  find from-byte-list
+  find from-text
+  find length, name bytes-length
+  find slice, name bytes-slice
+  find to-text
+
+load @fate/base/list
+  find get
+  find list
+
+load @fate/base/native/{platform}/system/ipc
+  find native-ipc-accept
+  find native-ipc-close-connection
+  find native-ipc-close-server
+  find native-ipc-connect
+  find native-ipc-listen
+  find native-ipc-read
+  find native-ipc-write
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find starts-with
+  find substring
+
+# Default maximum single IPC frame size (16 MiB).
+firm default-maximum-frame-bytes, 16777216
+
+firm ipc-header-bytes, 4
+
+firm unix-socket-path-limit, 104
+
+form ipc-address
+  case unix-socket
+    link path, like text
+  case named-pipe
+    link pipe-name, like text
+
+form ipc-error
+  case invalid-address
+    link reason, like text
+  case incomplete-frame
+    link needed-bytes, like number
+    link available-bytes, like number
+  case frame-too-large
+    link frame-bytes, like number
+    link maximum-bytes, like number
+  case channel-empty
+    link reason, like text
+  case channel-closed
+    link reason, like text
+  case timed-out
+    link reason, like text
+  case io-failure
+    link reason, like text
+
+  task describe
+    take self
+    like text
+
+    sift self
+      case invalid-address
+        back self.reason
+      case incomplete-frame
+        back 'incomplete IPC frame: need {self.needed-bytes} bytes, have {self.available-bytes}'
+      case frame-too-large
+        back 'IPC frame {self.frame-bytes} bytes exceeds limit {self.maximum-bytes}'
+      case channel-empty
+        back self.reason
+      case channel-closed
+        back self.reason
+      case timed-out
+        back self.reason
+      case io-failure
+        back self.reason
+
+form decoded-ipc-frame
+  link payload, like bytes
+  link bytes-consumed, like number
+  link remaining, like bytes
+
+# Construct a Unix domain socket address.
+task make-unix-socket-address
+  take path, like text
+  like ipc-address
+
+  back make ipc-address.unix-socket, bind path, path
+
+# Construct a Windows/local named pipe address.
+task make-named-pipe-address
+  take pipe-name, like text
+  like ipc-address
+
+  back make ipc-address.named-pipe, bind pipe-name, pipe-name
+
+# Format an `ipc-address` as a canonical URI string.
+task format-ipc-address
+  take address, like ipc-address
+  like text
+
+  sift address
+    case unix-socket
+      back 'unix://{address.path}'
+    case named-pipe
+      back 'pipe://{address.pipe-name}'
+
+# Render the OS-native endpoint string for `address`.
+task native-endpoint-path
+  take address, like ipc-address
+  like text
+
+  sift address
+    case unix-socket
+      back address.path
+    case named-pipe
+      back '\\\\.\\pipe\\{address.pipe-name}'
+
+# Validate an `ipc-address` (non-empty, Unix sun_path byte
+# limit, no embedded NUL bytes).
+task validate-ipc-address
+  take address, like ipc-address
+  like result
+    like ipc-address
+    like ipc-error
+
+  sift address
+    case unix-socket
+      firm raw, from-text(address.path)
+      firm size, bytes-length(raw)
+
+      case is-equal(size, 0)
+        back
+          make error
+            bind value
+              make ipc-error.invalid-address
+                bind reason, 'Unix domain socket path cannot be empty'
+      case is-above(size, unix-socket-path-limit)
+        back
+          make error
+            bind value
+              make ipc-error.invalid-address
+                bind reason, 'Unix domain socket path exceeds 104-byte POSIX limit'
+
+      flex index, 0
+
+      walk case, is-below(index, size)
+        case is-equal(byte-at-or(raw, index, 0), 0)
+          back
+            make error
+              bind value
+                make ipc-error.invalid-address
+                  bind reason, 'Unix domain socket path cannot contain NUL bytes'
+
+        save index, add(index, 1)
+
+      back make okay, bind value, address
+
+    case named-pipe
+      firm raw, from-text(address.pipe-name)
+      firm size, bytes-length(raw)
+
+      case is-equal(size, 0)
+        back
+          make error
+            bind value
+              make ipc-error.invalid-address
+                bind reason, 'named pipe name cannot be empty'
+
+      flex index, 0
+
+      walk case, is-below(index, size)
+        firm octet, byte-at-or(raw, index, 0)
+
+        case
+          or
+            is-equal(octet, 0)
+            is-equal(octet, 92)
+            is-equal(octet, 47)
+
+          back
+            make error
+              bind value
+                make ipc-error.invalid-address
+                  bind reason, 'named pipe name cannot contain slashes or NUL bytes'
+
+        save index, add(index, 1)
+
+      back make okay, bind value, address
+
+# Parse a `unix://...`, `pipe://...`, `\\.\pipe\...`, or
+# absolute `/...` IPC address string.
+task parse-ipc-address
+  take raw, like text
+  like result
+    like ipc-address
+    like ipc-error
+
+  case starts-with(raw, 'unix://')
+    firm socket-path, substring(raw, 7, 9007199254740991)
+    back validate-ipc-address(make-unix-socket-address(socket-path))
+
+  case starts-with(raw, 'pipe://')
+    firm pipe-name, substring(raw, 7, 9007199254740991)
+    back validate-ipc-address(make-named-pipe-address(pipe-name))
+
+  case starts-with(raw, '\\\\.\\pipe\\')
+    firm pipe-name, substring(raw, 9, 9007199254740991)
+    back validate-ipc-address(make-named-pipe-address(pipe-name))
+
+  case starts-with(raw, '/')
+    back validate-ipc-address(make-unix-socket-address(raw))
+
+  back
+    make error
+      bind value
+        make ipc-error.invalid-address
+          bind reason
+            'unrecognized IPC address scheme (expected unix://, pipe://, or absolute path)'
+
+# Encode `payload` into a 4-byte big-endian length-prefixed IPC
+# frame.
+task encode-ipc-frame
+  take payload, like bytes
+  take maximum-frame-bytes, like number
+    fall 16777216
+  like result
+    like bytes
+    like ipc-error
+
+  firm size, bytes-length(payload)
+
+  case is-above(size, maximum-frame-bytes)
+    back
+      make error
+        bind value
+          make ipc-error.frame-too-large
+            bind frame-bytes, size
+            bind maximum-bytes, maximum-frame-bytes
+
+  flex output, make list
+
+  output.push(bitwise-and(unsigned-shift-right(size, 24), 255))
+  output.push(bitwise-and(unsigned-shift-right(size, 16), 255))
+  output.push(bitwise-and(unsigned-shift-right(size, 8), 255))
+  output.push(bitwise-and(size, 255))
+
+  flex index, 0
+
+  walk case, is-below(index, size)
+    output.push(byte-at-or(payload, index, 0))
+
+    save index, add(index, 1)
+
+  back make okay, bind value, from-byte-list(output)
+
+# Decode a single 4-byte big-endian length-prefixed IPC frame
+# from `buffer`, returning the payload, consumed byte count, and
+# remaining trailing bytes.
+task decode-ipc-frame
+  take buffer, like bytes
+  take maximum-frame-bytes, like number
+    fall 16777216
+  like result
+    like decoded-ipc-frame
+    like ipc-error
+
+  firm available, bytes-length(buffer)
+
+  case is-below(available, ipc-header-bytes)
+    back
+      make error
+        bind value
+          make ipc-error.incomplete-frame
+            bind needed-bytes, ipc-header-bytes
+            bind available-bytes, available
+
+  firm byte-0, byte-at-or(buffer, 0, 0)
+  firm byte-1, byte-at-or(buffer, 1, 0)
+  firm byte-2, byte-at-or(buffer, 2, 0)
+  firm byte-3, byte-at-or(buffer, 3, 0)
+  firm payload-length
+    bitwise-or bitwise-or(shift-left(byte-0, 24), shift-left(byte-1, 16))
+      bitwise-or(shift-left(byte-2, 8), byte-3)
+
+  case
+    or
+      is-below(payload-length, 0)
+      is-above(payload-length, maximum-frame-bytes)
+
+    back
+      make error
+        bind value
+          make ipc-error.frame-too-large
+            bind frame-bytes, payload-length
+            bind maximum-bytes, maximum-frame-bytes
+
+  firm needed, add(ipc-header-bytes, payload-length)
+
+  case is-below(available, needed)
+    back
+      make error
+        bind value
+          make ipc-error.incomplete-frame
+            bind needed-bytes, needed
+            bind available-bytes, available
+
+  firm payload, bytes-slice(buffer, ipc-header-bytes, needed)
+  firm remaining, bytes-slice(buffer, needed, available)
+
+  back
+    make okay
+      bind value
+        make decoded-ipc-frame
+          bind payload, payload
+          bind bytes-consumed, needed
+          bind remaining, remaining
+
+# Incremental streaming decoder that reassembles fragmented
+# length-prefixed IPC frames across arbitrary read chunks.
+form ipc-frame-decoder, mark shared
+  link pending, like bytes
+  link maximum-frame-bytes, like number
+    fall 16777216
+
+  task push-chunk
+    take self
+    take chunk, like bytes
+    like void
+
+    case is-above(bytes-length(chunk), 0)
+      save self.pending, bytes-concat(self.pending, chunk)
+
+  task pending-bytes
+    take self
+    like number
+
+    back bytes-length(self.pending)
+
+  task try-next-frame
+    take self
+    like result
+      like bytes
+      like ipc-error
+
+    firm decoded, decode-ipc-frame(self.pending, self.maximum-frame-bytes)
+
+    sift decoded
+      case error
+        take value, name failure
+        back make error, bind value, failure
+      case okay
+        take value, name frame
+        save self.pending, frame.remaining
+
+        back make okay, bind value, frame.payload
+
+task make-ipc-frame-decoder
+  take maximum-frame-bytes, like number
+    fall 16777216
+  like ipc-frame-decoder
+
+  back
+    make ipc-frame-decoder
+      bind pending, from-text('')
+      bind maximum-frame-bytes, maximum-frame-bytes
+
+# ---- Deterministic in-memory duplex IPC channel ----
+
+form memory-ipc-endpoint, mark shared
+  link outbound, like list, like bytes
+  link inbound, like list, like bytes
+  link closed-box, like list, like boolean
+  link maximum-frame-bytes, like number
+    fall 16777216
+
+  task is-closed
+    take self
+    like boolean
+
+    back get(self.closed-box, 0)
+
+  task pending-count
+    take self
+    like number
+
+    back self.inbound.length
+
+  task close
+    take self
+    like void
+
+    self.closed-box.set(0, true)
+
+  task send
+    take self
+    take payload, like bytes
+    like result
+      like number
+      like ipc-error
+
+    case self.is-closed()
+      back
+        make error
+          bind value
+            make ipc-error.channel-closed
+              bind reason, 'in-memory IPC channel is closed'
+
+    firm encoded, encode-ipc-frame(payload, self.maximum-frame-bytes)
+
+    sift encoded
+      case error
+        take value, name failure
+        back make error, bind value, failure
+      case okay
+        take value, name frame
+        self.outbound.push(frame)
+
+        back make okay, bind value, bytes-length(frame)
+
+  task send-text
+    take self
+    take message, like text
+    like result
+      like number
+      like ipc-error
+
+    back self.send(from-text(message))
+
+  task receive
+    take self
+    like result
+      like bytes
+      like ipc-error
+
+    case is-equal(self.inbound.length, 0)
+      fork
+        case self.is-closed()
+          back
+            make error
+              bind value
+                make ipc-error.channel-closed
+                  bind reason, 'in-memory IPC channel is closed'
+        miss
+          back
+            make error
+              bind value
+                make ipc-error.channel-empty
+                  bind reason, 'no framed IPC message available'
+
+    firm raw-frame, get(self.inbound, 0)
+
+    self.inbound.splice(0, 1)
+
+    firm decoded, decode-ipc-frame(raw-frame, self.maximum-frame-bytes)
+
+    sift decoded
+      case error
+        take value, name failure
+        back make error, bind value, failure
+      case okay
+        take value, name frame
+        back make okay, bind value, frame.payload
+
+  task receive-text
+    take self
+    like result
+      like text
+      like ipc-error
+
+    sift self.receive()
+      case error
+        take value, name failure
+        back make error, bind value, failure
+      case okay
+        take value, name raw-bytes
+        back make okay, bind value, to-text(raw-bytes)
+
+form memory-ipc-pair
+  link client, like memory-ipc-endpoint
+  link server, like memory-ipc-endpoint
+
+# Create a connected deterministic in-memory full-duplex IPC
+# channel pair (`client` <-> `server`).
+task make-memory-ipc-pair
+  take maximum-frame-bytes, like number
+    fall 16777216
+  like memory-ipc-pair
+
+  flex client-to-server, make list
+  flex server-to-client, make list
+  flex shared-closed, make list
+
+  shared-closed.push(false)
+
+  firm client-end
+    make memory-ipc-endpoint
+      bind outbound, client-to-server
+      bind inbound, server-to-client
+      bind closed-box, shared-closed
+      bind maximum-frame-bytes, maximum-frame-bytes
+  firm server-end
+    make memory-ipc-endpoint
+      bind outbound, server-to-client
+      bind inbound, client-to-server
+      bind closed-box, shared-closed
+      bind maximum-frame-bytes, maximum-frame-bytes
+
+  back
+    make memory-ipc-pair
+      bind client, client-end
+      bind server, server-end
+
+# ---- OS-backed Unix domain socket / named pipe IPC ----
+
+form ipc-server, mark shared
+  link server-id, like number
+  link address, like ipc-address
+  link closed, like boolean
+    fall false
+  link maximum-frame-bytes, like number
+    fall 16777216
+
+  task is-closed
+    take self
+    like boolean
+
+    back self.closed
+
+form ipc-connection, mark shared
+  link connection-id, like number
+  link address, like ipc-address
+  link decoder, like ipc-frame-decoder
+  link closed, like boolean
+    fall false
+
+  task is-closed
+    take self
+    like boolean
+
+    back self.closed
+
+# Bind and listen on a local OS IPC address (Unix domain socket
+# or named pipe).
+task ipc-listen, mark async
+  take address, like ipc-address
+  take maximum-frame-bytes, like number
+    fall 16777216
+  like result
+    like ipc-server
+    like ipc-error
+
+  firm validated, validate-ipc-address(address)
+
+  sift validated
+    case error
+      take value, name failure
+      back make error, bind value, failure
+
+    case okay
+      firm endpoint, native-endpoint-path(address)
+      firm server-id, native-ipc-listen(endpoint, wait true)
+
+      case is-maximum(server-id, 0)
+        back
+          make error
+            bind value
+              make ipc-error.io-failure
+                bind reason, 'failed to bind IPC listener at {endpoint}'
+
+      back
+        make okay
+          bind value
+            make ipc-server
+              bind server-id, server-id
+              bind address, address
+              bind closed, false
+              bind maximum-frame-bytes, maximum-frame-bytes
+
+# Accept the next incoming client connection on `server`.
+task ipc-accept, mark async
+  take server, like ipc-server
+  take timeout-milliseconds, like number
+    fall 5000
+  like result
+    like ipc-connection
+    like ipc-error
+
+  case server.closed
+    back
+      make error
+        bind value, make ipc-error.channel-closed, bind reason, 'IPC server is closed'
+
+  firm connection-id
+    native-ipc-accept
+      bind server-id, server.server-id
+      bind timeout-milliseconds, timeout-milliseconds
+      wait true
+
+  case is-maximum(connection-id, 0)
+    back
+      make error
+        bind value
+          make ipc-error.timed-out
+            bind reason, 'timed out waiting for incoming IPC connection'
+
+  back
+    make okay
+      bind value
+        make ipc-connection
+          bind connection-id, connection-id
+          bind address, server.address
+          bind decoder, make-ipc-frame-decoder(server.maximum-frame-bytes)
+          bind closed, false
+
+# Connect as a client to a listening local OS IPC address.
+task ipc-connect, mark async
+  take address, like ipc-address
+  take timeout-milliseconds, like number
+    fall 5000
+  take maximum-frame-bytes, like number
+    fall 16777216
+  like result
+    like ipc-connection
+    like ipc-error
+
+  firm validated, validate-ipc-address(address)
+
+  sift validated
+    case error
+      take value, name failure
+      back make error, bind value, failure
+
+    case okay
+      firm endpoint, native-endpoint-path(address)
+      firm connection-id
+        native-ipc-connect
+          bind path, endpoint
+          bind timeout-milliseconds, timeout-milliseconds
+          wait true
+
+      case is-maximum(connection-id, 0)
+        back
+          make error
+            bind value
+              make ipc-error.io-failure
+                bind reason, 'failed to connect to IPC endpoint {endpoint}'
+
+      back
+        make okay
+          bind value
+            make ipc-connection
+              bind connection-id, connection-id
+              bind address, address
+              bind decoder, make-ipc-frame-decoder(maximum-frame-bytes)
+              bind closed, false
+
+# Write a length-prefixed binary frame over an open
+# `ipc-connection`.
+task ipc-send-frame, mark async
+  take connection, like ipc-connection
+  take payload, like bytes
+  like result
+    like number
+    like ipc-error
+
+  case connection.closed
+    back
+      make error
+        bind value
+          make ipc-error.channel-closed, bind reason, 'IPC connection is closed'
+
+  firm encoded, encode-ipc-frame(payload, connection.decoder.maximum-frame-bytes)
+
+  sift encoded
+    case error
+      take value, name failure
+      back make error, bind value, failure
+
+    case okay
+      take value, name frame
+      firm written
+        native-ipc-write
+          bind connection-id, connection.connection-id
+          bind payload, frame
+          wait true
+
+      case is-below(written, 0)
+        back
+          make error
+            bind value
+              make ipc-error.io-failure
+                bind reason, 'failed to write IPC frame to socket'
+
+      back make okay, bind value, written
+
+# Read the next complete length-prefixed binary frame from an
+# open `ipc-connection`, reassembling split chunks
+# transparently.
+task ipc-receive-frame, mark async
+  take connection, like ipc-connection
+  take timeout-milliseconds, like number
+    fall 5000
+  like result
+    like bytes
+    like ipc-error
+
+  case connection.closed
+    back
+      make error
+        bind value
+          make ipc-error.channel-closed, bind reason, 'IPC connection is closed'
+
+  walk case, true
+    firm buffered, connection.decoder.try-next-frame()
+
+    sift buffered
+      case okay
+        back buffered
+
+      case error
+        take value, name decode-problem
+
+        sift decode-problem
+          case incomplete-frame
+            firm chunk
+              native-ipc-read
+                bind connection-id, connection.connection-id
+                bind maximum-bytes, 65536
+                bind timeout-milliseconds, timeout-milliseconds
+                wait true
+
+            case is-equal(bytes-length(chunk), 0)
+              back
+                make error
+                  bind value
+                    make ipc-error.timed-out
+                      bind reason
+                        'IPC connection closed or timed out before frame completed'
+
+            connection.decoder.push-chunk(chunk)
+
+          miss back make error, bind value, decode-problem
+
+  back
+    make error
+      bind value
+        make ipc-error.timed-out, bind reason, 'timed out waiting for IPC frame'
+
+# Close an open OS IPC connection handle.
+task ipc-close-connection, mark async
+  take connection, like ipc-connection
+  like boolean
+
+  case connection.closed
+    back false
+
+  save connection.closed, true
+  back native-ipc-close-connection(connection.connection-id, wait true)
+
+# Close an open OS IPC server listener and clean up its socket
+# file.
+task ipc-close-server, mark async
+  take server, like ipc-server
+  like boolean
+
+  case server.closed
+    back false
+
+  save server.closed, true
+  back native-ipc-close-server(server.server-id, wait true)

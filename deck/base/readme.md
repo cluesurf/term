@@ -2,7 +2,7 @@
 <br/>
 <br/>
 
-<h3 align='center'>@term/base</h3>
+<h3 align='center'>@fate/base</h3>
 <p align='center'>
   The Term standard library
 </p>

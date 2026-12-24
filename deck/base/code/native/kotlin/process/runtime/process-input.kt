@@ -1,6 +1,6 @@
 // Kotlin standard input as bytes handed back to the runtime worker pool via
 // `termLoop.handBack`. Returns what arrived up to 64 KiB, or empty bytes on
-// EOF or error. Reached only through `@term/base/process/input`.
+// EOF or error. Reached only through `@fate/base/process/input`.
 object processInput {
     suspend fun readChunk(): ByteArray =
         termLoop.handBack {

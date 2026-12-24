@@ -1,6 +1,6 @@
 // Node asynchronous file handle runtime over `node:fs/promises` using numeric
 // POSIX open flags from `node:fs` `constants`. Records OS refusals on each
-// handle (`[code, step, text]`) rather than throwing, so `@term/base/file/handle`
+// handle (`[code, step, text]`) rather than throwing, so `@fate/base/file/handle`
 // raises uniform typed failures across every backend.
 import * as fileHandleFsPromises from 'node:fs/promises'
 import { constants as fileHandleFsConstants } from 'node:fs'

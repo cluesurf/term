@@ -1,0 +1,871 @@
+# Comprehensive Verification Suite for Two-Axis Compiler Profile
+# Specialization, Panic/Unwind/Backtrace Root Pruning, OOM-Safe
+# Constant-Stack Intrusive Drop Queue, and Static Acyclic-Leaf
+# Bypass in `@fate/machine`.
+
+load @fate/base/bytes
+  find byte-at-or
+  find length, name bytes-length
+
+load @fate/base/list
+  find list
+
+load @fate/machine/driver/compile
+  find compile-options-with-profile
+  find compile-tir-to-machine
+
+load @fate/machine/driver/profile
+  find host-concurrency-mode
+  find host-counting-mode
+  find host-profile
+  find host-profile-native-multi-core
+  find host-profile-native-single-core
+  find host-profile-wasm-multi-core
+  find host-profile-wasm-single-core
+  find host-runtime-kind
+  find profile-includes-gpu
+  find profile-includes-isa
+  find profile-includes-language-server
+  find profile-includes-linker
+  find profile-includes-linker-for-target
+  find profile-skipped-subsystems
+  find profile-uses-atomic-rc
+  find profile-uses-work-stealing
+  find profile-validate-target
+  find resolve-compiler-profile
+  find target-profile
+
+load @fate/machine/emit/panic-prune
+  find archive-prune-input
+  find binary-container-kind
+  find emit-trap-stub
+  find is-panic-or-unwind-symbol
+  find is-prunable-unwind-section
+  find object-section-entry
+  find object-symbol-entry
+  find panic-strategy
+  find plan-panic-pruning
+  find trap-architecture
+
+load @fate/machine/runtime/heap
+  find form-field-type-ref
+  find heap-tag-big-integer
+  find heap-tag-bytes
+  find heap-tag-flat-float-list
+  find heap-tag-flat-number-list
+  find heap-tag-list
+  find heap-tag-record
+  find heap-tag-text
+  find is-acyclic-form-type
+  find is-builtin-acyclic-leaf-tag
+  find make-sim-heap
+  find rc-dec
+  find rc-header-offset-intrusive-next
+  find rc-inc
+  find register-form-type
+  find sim-alloc
+  find sim-alloc-typed
+  find sim-attach-child
+  find sim-drop-queue-stats
+  find sim-heap-is-leak-free
+
+load @fate/machine/tir/form
+  find tir-block
+  find tir-block-param
+  find tir-calling-convention
+  find tir-fragment-gap
+  find tir-function
+  find tir-global
+  find tir-instruction
+  find tir-module
+  find tir-op
+  find tir-proof-fact
+  find tir-record-schema
+  find tir-rodata-blob
+  find tir-terminator
+  find tir-type
+
+# Build a minimal valid Region-SSA `tir-module` whose `main`
+# returns constant `42`.
+task build-constant-main-tir, mark private
+  like tir-module
+
+  flex instructions, like list, like tir-instruction
+    make list
+
+  instructions.push
+    make tir-instruction
+      bind result, 0
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 42
+          bind result-type, make tir-type.i64
+      bind proof-proven-safe, true
+      bind source-label, 'const-42'
+
+  flex empty-block-params, like list, like tir-block-param
+    make list
+
+  flex blocks, like list, like tir-block
+    make list
+
+  blocks.push
+    make tir-block
+      bind id, 0
+      bind label, 'entry'
+      bind parameters, empty-block-params
+      bind instructions, instructions
+      bind terminator
+        make tir-terminator.ret
+          bind has-value, true
+          bind value, 0
+
+  flex empty-fn-params, like list, like tir-block-param
+    make list
+
+  flex empty-facts, like list, like tir-proof-fact
+    make list
+
+  flex functions, like list, like tir-function
+    make list
+
+  functions.push
+    make tir-function
+      bind name, 'main'
+      bind parameters, empty-fn-params
+      bind return-type, make tir-type.i64
+      bind blocks, blocks
+      bind next-value-id, 1
+      bind alloc-zero, true
+      bind leaf, true
+      bind calling-convention, make tir-calling-convention.term-fast
+      bind proof-facts, empty-facts
+      bind is-exported, true
+
+  flex empty-rodata, like list, like tir-rodata-blob
+    make list
+
+  flex empty-globals, like list, like tir-global
+    make list
+
+  flex empty-records, like list, like tir-record-schema
+    make list
+
+  flex empty-gaps, like list, like tir-fragment-gap
+    make list
+
+  back
+    make tir-module
+      bind name, 'profile-smoke'
+      bind rodata, empty-rodata
+      bind globals, empty-globals
+      bind records, empty-records
+      bind functions, functions
+      bind fragment-gaps, empty-gaps
+      bind elided-checks, 0
+
+# ---- 1. OOM-safe constant-stack IntrusiveDropQueue stress test ----
+
+test '1. IntrusiveDropQueue tears down 25,000 nodes in O(1) stack and 0 aux bytes'
+  firm heap, make-sim-heap()
+
+  flex node-fields, like list, like form-field-type-ref
+    make list
+
+  node-fields.push(make form-field-type-ref.primitive)
+  node-fields.push(make form-field-type-ref.named-form, bind form-name, 'linked-node')
+
+  register-form-type
+    bind graph, heap.type-graph
+    bind name, 'linked-node'
+    bind field-types, node-fields
+
+  want not(is-acyclic-form-type(heap.type-graph, 'linked-node'))
+  want is-equal(rc-header-offset-intrusive-next, 0)
+
+  firm chain-length, 25000
+
+  flex previous-address
+    sim-alloc-typed
+      bind heap, heap
+      bind payload-size, 16
+      bind tag, heap-tag-record
+      bind drop-fn-ptr, 1
+      bind form-name, 'linked-node'
+
+  firm head-address, previous-address
+  flex index, 1
+
+  walk case, is-below(index, chain-length)
+    firm next-address
+      sim-alloc-typed
+        bind heap, heap
+        bind payload-size, 16
+        bind tag, heap-tag-record
+        bind drop-fn-ptr, 1
+        bind form-name, 'linked-node'
+    sim-attach-child
+      bind heap, heap
+      bind parent-address, previous-address
+      bind child-address, next-address
+    save previous-address, next-address
+    save index, add(index, 1)
+
+  want is-equal(heap.live-allocs, chain-length)
+
+  firm dropped, rc-dec(heap, head-address)
+  firm stats, sim-drop-queue-stats(heap)
+
+  want dropped
+  want sim-heap-is-leak-free(heap)
+  want is-equal(heap.live-allocs, 0)
+  want is-equal(heap.total-frees, chain-length)
+  want is-equal(heap.drop-calls, chain-length)
+  want is-equal(stats.max-stack-depth, 1)
+  want is-equal(stats.auxiliary-heap-bytes, 0)
+  want is-equal(stats.queued-count, 0)
+  want is-equal(stats.queue-head, 0)
+  want is-equal(stats.queue-tail, 0)
+  want is-equal(stats.total-pushes, chain-length)
+  want is-equal(stats.total-pops, chain-length)
+  want is-equal(stats.max-queue-depth, 1)
+
+test '2. IntrusiveDropQueue handles branching DAGs with shared rc > 1 children cleanly'
+  firm heap, make-sim-heap()
+
+  firm shared-leaf
+    sim-alloc
+      bind heap, heap
+      bind payload-size, 16
+      bind tag, heap-tag-bytes
+      bind drop-fn-ptr, 0
+
+  firm left-branch
+    sim-alloc
+      bind heap, heap
+      bind payload-size, 16
+      bind tag, heap-tag-list
+      bind drop-fn-ptr, 0
+
+  firm right-branch
+    sim-alloc
+      bind heap, heap
+      bind payload-size, 16
+      bind tag, heap-tag-list
+      bind drop-fn-ptr, 0
+
+  firm top-node
+    sim-alloc
+      bind heap, heap
+      bind payload-size, 16
+      bind tag, heap-tag-list
+      bind drop-fn-ptr, 0
+
+  rc-inc(heap, shared-leaf)
+
+  sim-attach-child
+    bind heap, heap
+    bind parent-address, left-branch
+    bind child-address, shared-leaf
+
+  sim-attach-child
+    bind heap, heap
+    bind parent-address, right-branch
+    bind child-address, shared-leaf
+
+  sim-attach-child
+    bind heap, heap
+    bind parent-address, top-node
+    bind child-address, left-branch
+
+  sim-attach-child
+    bind heap, heap
+    bind parent-address, top-node
+    bind child-address, right-branch
+
+  want is-equal(heap.live-allocs, 4)
+
+  firm dropped, rc-dec(heap, top-node)
+  firm stats, sim-drop-queue-stats(heap)
+
+  want dropped
+  want sim-heap-is-leak-free(heap)
+  want is-equal(heap.live-allocs, 0)
+  want is-equal(stats.max-stack-depth, 1)
+  want is-equal(stats.auxiliary-heap-bytes, 0)
+  want is-equal(stats.acyclic-bypass-count, 1)
+  want is-equal(stats.total-pushes, 3)
+  want is-equal(stats.total-pops, 3)
+
+# ---- 2. Static acyclic-leaf bypass (built-in tags + user forms) ----
+
+test '3. Built-in acyclic leaf tags release with 0 queue pushes and 0 stack frames'
+  firm heap, make-sim-heap()
+
+  want is-builtin-acyclic-leaf-tag(heap-tag-big-integer)
+  want is-builtin-acyclic-leaf-tag(heap-tag-bytes)
+  want is-builtin-acyclic-leaf-tag(heap-tag-text)
+  want is-builtin-acyclic-leaf-tag(heap-tag-flat-number-list)
+  want is-builtin-acyclic-leaf-tag(heap-tag-flat-float-list)
+  want not(is-builtin-acyclic-leaf-tag(heap-tag-list))
+  want not(is-builtin-acyclic-leaf-tag(heap-tag-record))
+
+  firm big-int-addr
+    sim-alloc
+      bind heap, heap
+      bind payload-size, 32
+      bind tag, heap-tag-big-integer
+      bind drop-fn-ptr, 0
+
+  firm bytes-addr
+    sim-alloc
+      bind heap, heap
+      bind payload-size, 64
+      bind tag, heap-tag-bytes
+      bind drop-fn-ptr, 0
+
+  firm text-addr
+    sim-alloc
+      bind heap, heap
+      bind payload-size, 24
+      bind tag, heap-tag-text
+      bind drop-fn-ptr, 0
+
+  firm numbers-addr
+    sim-alloc
+      bind heap, heap
+      bind payload-size, 128
+      bind tag, heap-tag-flat-number-list
+      bind drop-fn-ptr, 0
+
+  firm floats-addr
+    sim-alloc
+      bind heap, heap
+      bind payload-size, 128
+      bind tag, heap-tag-flat-float-list
+      bind drop-fn-ptr, 0
+
+  want rc-dec(heap, big-int-addr)
+  want rc-dec(heap, bytes-addr)
+  want rc-dec(heap, text-addr)
+  want rc-dec(heap, numbers-addr)
+  want rc-dec(heap, floats-addr)
+
+  firm stats, sim-drop-queue-stats(heap)
+
+  want sim-heap-is-leak-free(heap)
+  want is-equal(stats.total-pushes, 0)
+  want is-equal(stats.total-pops, 0)
+  want is-equal(stats.max-stack-depth, 0)
+  want is-equal(stats.auxiliary-heap-bytes, 0)
+  want is-equal(stats.acyclic-bypass-count, 5)
+
+test '4. Static is-acyclic-form-type separates acyclic DAGs from recursive forms'
+  firm heap, make-sim-heap()
+
+  # User-defined non-recursive leaf: point-2d { x: primitive, y: primitive }
+  flex point-fields, like list, like form-field-type-ref
+    make list
+
+  point-fields.push(make form-field-type-ref.primitive)
+  point-fields.push(make form-field-type-ref.primitive)
+
+  register-form-type
+    bind graph, heap.type-graph
+    bind name, 'point-2d'
+    bind field-types, point-fields
+
+  # DAG-sharing non-recursive leaf: bounding-box with two point-2d
+  # fields plus a built-in leaf.
+  flex box-fields, like list, like form-field-type-ref
+    make list
+
+  box-fields.push(make form-field-type-ref.named-form, bind form-name, 'point-2d')
+  box-fields.push(make form-field-type-ref.named-form, bind form-name, 'point-2d')
+  box-fields.push(make form-field-type-ref.builtin-leaf)
+
+  register-form-type
+    bind graph, heap.type-graph
+    bind name, 'bounding-box'
+    bind field-types, box-fields
+
+  # Mutually recursive pair: tree-node -> tree-branch -> tree-node
+  flex tree-node-fields, like list, like form-field-type-ref
+    make list
+
+  tree-node-fields.push(make form-field-type-ref.primitive)
+
+  tree-node-fields.push
+    make form-field-type-ref.named-form, bind form-name, 'tree-branch'
+
+  register-form-type
+    bind graph, heap.type-graph
+    bind name, 'tree-node'
+    bind field-types, tree-node-fields
+
+  flex tree-branch-fields, like list, like form-field-type-ref
+    make list
+
+  tree-branch-fields.push
+    make form-field-type-ref.named-form, bind form-name, 'tree-node'
+
+  register-form-type
+    bind graph, heap.type-graph
+    bind name, 'tree-branch'
+    bind field-types, tree-branch-fields
+
+  # Form containing a generic dynamic container (not statically acyclic)
+  flex bag-fields, like list, like form-field-type-ref
+    make list
+
+  bag-fields.push(make form-field-type-ref.heap-container)
+
+  register-form-type
+    bind graph, heap.type-graph
+    bind name, 'item-bag'
+    bind field-types, bag-fields
+
+  want is-acyclic-form-type(heap.type-graph, 'point-2d')
+  want is-acyclic-form-type(heap.type-graph, 'bounding-box')
+  want not(is-acyclic-form-type(heap.type-graph, 'tree-node'))
+  want not(is-acyclic-form-type(heap.type-graph, 'tree-branch'))
+  want not(is-acyclic-form-type(heap.type-graph, 'item-bag'))
+  want not(is-acyclic-form-type(heap.type-graph, 'unknown-form'))
+
+  # User-defined non-recursive leaf frees with 0 queue pushes and 0 stack frames.
+  firm box-addr
+    sim-alloc-typed
+      bind heap, heap
+      bind payload-size, 48
+      bind tag, heap-tag-record
+      bind drop-fn-ptr, 0
+      bind form-name, 'bounding-box'
+
+  want rc-dec(heap, box-addr)
+
+  firm after-leaf, sim-drop-queue-stats(heap)
+
+  want is-equal(after-leaf.total-pushes, 0)
+  want is-equal(after-leaf.max-stack-depth, 0)
+  want is-equal(after-leaf.acyclic-bypass-count, 1)
+
+  # Recursive form uses the intrusive drop queue instead of bypassing.
+  firm tree-addr
+    sim-alloc-typed
+      bind heap, heap
+      bind payload-size, 24
+      bind tag, heap-tag-record
+      bind drop-fn-ptr, 0
+      bind form-name, 'tree-node'
+
+  want rc-dec(heap, tree-addr)
+
+  firm after-recursive, sim-drop-queue-stats(heap)
+
+  want sim-heap-is-leak-free(heap)
+  want is-equal(after-recursive.total-pushes, 1)
+  want is-equal(after-recursive.total-pops, 1)
+  want is-equal(after-recursive.max-stack-depth, 1)
+  want is-equal(after-recursive.auxiliary-heap-bytes, 0)
+  want is-equal(after-recursive.acyclic-bypass-count, 1)
+
+# ---- 3. Two-axis host-profile x target-profile specialization ----
+
+test '5. Orthogonal host-profile x target-profile capability matrix resolves accurately'
+  firm native-multi, host-profile-native-multi-core('aarch64-darwin')
+  firm native-single, host-profile-native-single-core('x86-64-linux')
+  firm wasm-single, host-profile-wasm-single-core()
+  firm wasm-multi, host-profile-wasm-multi-core()
+
+  firm full-profile
+    resolve-compiler-profile
+      bind host, native-multi
+      bind target, make target-profile.full
+
+  firm host-only-profile
+    resolve-compiler-profile
+      bind host, native-single
+      bind target, make target-profile.host-only
+
+  firm wasm-only-profile
+    resolve-compiler-profile
+      bind host, wasm-single
+      bind target, make target-profile.wasm-only
+
+  firm freestanding-profile
+    resolve-compiler-profile
+      bind host, native-single
+      bind target, make target-profile.freestanding
+
+  # Full profile enables all ISAs, linker, GPU, LSP, atomic RC,
+  # and work stealing.
+  want profile-includes-isa(full-profile, 'aarch64-darwin')
+  want profile-includes-isa(full-profile, 'x86-64-linux')
+  want profile-includes-isa(full-profile, 'wasm32')
+  want profile-includes-isa(full-profile, 'riscv64')
+  want profile-includes-linker(full-profile)
+  want profile-includes-gpu(full-profile)
+  want profile-includes-language-server(full-profile)
+  want profile-uses-atomic-rc(full-profile)
+  want profile-uses-work-stealing(full-profile)
+
+  # Host-only on single-core x86-64-linux allows only host ISA,
+  # non-atomic RC, and no GPU.
+  want profile-includes-isa(host-only-profile, 'x86-64-linux')
+  want not(profile-includes-isa(host-only-profile, 'aarch64-darwin'))
+  want not(profile-includes-isa(host-only-profile, 'wasm32'))
+  want profile-includes-linker(host-only-profile)
+  want not(profile-includes-gpu(host-only-profile))
+  want profile-includes-language-server(host-only-profile)
+  want not(profile-uses-atomic-rc(host-only-profile))
+  want not(profile-uses-work-stealing(host-only-profile))
+
+  # Wasm-only enables only wasm32 and disables native linkers, GPU,
+  # LSP, atomic RC, and work stealing.
+  want profile-includes-isa(wasm-only-profile, 'wasm32')
+  want not(profile-includes-isa(wasm-only-profile, 'aarch64-darwin'))
+  want not(profile-includes-isa(wasm-only-profile, 'x86-64-linux'))
+  want not(profile-includes-linker(wasm-only-profile))
+  want profile-includes-linker-for-target(wasm-only-profile, 'wasm32')
+  want not(profile-includes-linker-for-target(wasm-only-profile, 'aarch64-darwin'))
+  want not(profile-includes-gpu(wasm-only-profile))
+  want not(profile-includes-language-server(wasm-only-profile))
+  want not(profile-uses-atomic-rc(wasm-only-profile))
+  want not(profile-uses-work-stealing(wasm-only-profile))
+
+  # Freestanding includes bare-metal targets and strips desktop OS
+  # runtime.
+  want profile-includes-isa(freestanding-profile, 'x86-64-linux')
+  want profile-includes-isa(freestanding-profile, 'riscv64')
+  want not(profile-includes-isa(freestanding-profile, 'aarch64-darwin'))
+  want not(profile-includes-isa(freestanding-profile, 'x86-64-windows'))
+  want profile-includes-linker(freestanding-profile)
+  want not(profile-includes-gpu(freestanding-profile))
+  want not(profile-includes-language-server(freestanding-profile))
+  want freestanding-profile.strips-host-os-runtime
+
+  # Multi-core safety invariant enforces atomic RC even when
+  # non-atomic was requested.
+  firm unsafe-combo
+    make host-profile
+      bind concurrency, make host-concurrency-mode.multi-core
+      bind counting, make host-counting-mode.non-atomic-rc
+      bind runtime-kind, make host-runtime-kind.native-host
+      bind host-target-name, 'aarch64-darwin'
+
+  firm resolved-safe
+    resolve-compiler-profile
+      bind host, unsafe-combo
+      bind target, make target-profile.host-only
+
+  want profile-uses-atomic-rc(resolved-safe)
+  want profile-uses-work-stealing(resolved-safe)
+
+  # Multi-core WebAssembly host uses atomic RC but disables native work stealing.
+  firm wasm-multi-profile
+    resolve-compiler-profile
+      bind host, wasm-multi
+      bind target, make target-profile.wasm-only
+
+  want profile-uses-atomic-rc(wasm-multi-profile)
+  want not(profile-uses-work-stealing(wasm-multi-profile))
+
+  firm skipped-wasm, profile-skipped-subsystems(wasm-only-profile)
+
+  want skipped-wasm.contains('native-linker')
+  want skipped-wasm.contains('isa-aarch64')
+  want skipped-wasm.contains('gpu-backend')
+  want skipped-wasm.contains('language-server')
+
+test '6. compile-tir-to-machine enforces profile and rejects excluded targets'
+  firm tir-mod, build-constant-main-tir()
+
+  # wasm-only compiles wasm32 directly (skipping native linkers)
+  # and rejects aarch64-darwin.
+  firm wasm-only-profile
+    resolve-compiler-profile
+      bind host, host-profile-wasm-single-core()
+      bind target, make target-profile.wasm-only
+
+  firm wasm-ok-opts, compile-options-with-profile('wasm32', wasm-only-profile)
+  firm wasm-ok-res, compile-tir-to-machine(tir-mod, wasm-ok-opts)
+
+  want wasm-ok-res.ok
+  want is-above(bytes-length(wasm-ok-res.binary), 8)
+  want is-equal(byte-at-or(wasm-ok-res.binary, 0, -1), 0)
+  want is-equal(byte-at-or(wasm-ok-res.binary, 1, -1), 97)
+  want is-equal(byte-at-or(wasm-ok-res.binary, 2, -1), 115)
+  want is-equal(byte-at-or(wasm-ok-res.binary, 3, -1), 109)
+
+  firm wasm-bad-opts, compile-options-with-profile('aarch64-darwin', wasm-only-profile)
+  firm wasm-bad-res, compile-tir-to-machine(tir-mod, wasm-bad-opts)
+
+  want not(wasm-bad-res.ok)
+  want is-above(wasm-bad-res.diagnostics.length, 0)
+  want wasm-bad-res.diagnostics.get(0).includes('wasm-only')
+  want wasm-bad-res.diagnostics.get(0).includes('aarch64-darwin')
+
+  # host-only on aarch64-darwin compiles Mach-O cleanly and rejects x86-64-linux.
+  firm host-darwin-profile
+    resolve-compiler-profile
+      bind host, host-profile-native-multi-core('aarch64-darwin')
+      bind target, make target-profile.host-only
+
+  firm host-ok-opts, compile-options-with-profile('aarch64-darwin', host-darwin-profile)
+  firm host-ok-res, compile-tir-to-machine(tir-mod, host-ok-opts)
+
+  want host-ok-res.ok
+  want host-ok-res.audit-passed
+  want is-above(host-ok-res.binary-size, 0)
+
+  firm host-bad-opts, compile-options-with-profile('x86-64-linux', host-darwin-profile)
+  firm host-bad-res, compile-tir-to-machine(tir-mod, host-bad-opts)
+
+  want not(host-bad-res.ok)
+  want is-above(host-bad-res.diagnostics.length, 0)
+  want host-bad-res.diagnostics.get(0).includes('host-only')
+  want host-bad-res.diagnostics.get(0).includes('x86-64-linux')
+
+  firm validation, profile-validate-target(host-darwin-profile, 'x86-64-linux')
+
+  want not(validation.ok)
+  want validation.skipped-subsystems.contains('isa-x86-64')
+
+# ---- 4. Panic / unwind / backtrace root pruning & trap stubs ----
+
+test '7. emit-trap-stub generates exact bytes for x86-64, aarch64, and wasm32'
+  firm x64-stub, emit-trap-stub(make trap-architecture.x86-64)
+  firm a64-stub, emit-trap-stub(make trap-architecture.aarch64)
+  firm wasm-stub, emit-trap-stub(make trap-architecture.wasm32)
+
+  # x86-64 ud2: 0x0f 0x0b (2 bytes)
+  want is-equal(x64-stub.mnemonic, 'ud2')
+  want is-equal(x64-stub.byte-length, 2)
+  want is-equal(byte-at-or(x64-stub.machine-bytes, 0, -1), 15)
+  want is-equal(byte-at-or(x64-stub.machine-bytes, 1, -1), 11)
+  want is-equal(x64-stub.instruction-hex, '0f 0b')
+
+  # aarch64 brk #0: 0xd4200000 (little-endian bytes: 00 00 20 d4)
+  want is-equal(a64-stub.mnemonic, 'brk #0')
+  want is-equal(a64-stub.byte-length, 4)
+  want is-equal(a64-stub.instruction-word, 3558866944)
+  want is-equal(a64-stub.instruction-hex, 'd4 20 00 00')
+  want is-equal(byte-at-or(a64-stub.machine-bytes, 0, -1), 0)
+  want is-equal(byte-at-or(a64-stub.machine-bytes, 1, -1), 0)
+  want is-equal(byte-at-or(a64-stub.machine-bytes, 2, -1), 32)
+  want is-equal(byte-at-or(a64-stub.machine-bytes, 3, -1), 212)
+
+  # wasm32 unreachable: 0x00 (1 byte)
+  want is-equal(wasm-stub.mnemonic, 'unreachable')
+  want is-equal(wasm-stub.byte-length, 1)
+  want is-equal(byte-at-or(wasm-stub.machine-bytes, 0, -1), 0)
+  want is-equal(wasm-stub.instruction-hex, '00')
+
+test '8. plan-panic-pruning prunes ELF64 and Mach-O roots under abort only'
+  want is-panic-or-unwind-symbol('rust_begin_unwind')
+  want is-panic-or-unwind-symbol('core::panicking::panic_fmt')
+  want is-panic-or-unwind-symbol('std::backtrace::Backtrace::capture')
+  want not(is-panic-or-unwind-symbol('compute_checksum'))
+  want is-prunable-unwind-section('.eh_frame', make binary-container-kind.elf64)
+  want is-prunable-unwind-section('.note.rustc', make binary-container-kind.elf64)
+
+  firm macho-kind, make binary-container-kind.macho64
+
+  want is-prunable-unwind-section('__TEXT,__eh_frame', macho-kind)
+  want not(is-prunable-unwind-section('.text', make binary-container-kind.elf64))
+
+  # Build an ELF64 symbol and section graph.
+  flex entrypoints, like list, like text
+    make list
+
+  entrypoints.push('_start')
+  entrypoints.push('main')
+
+  flex main-refs, like list, like text
+    make list
+
+  main-refs.push('compute_checksum')
+  main-refs.push('rust_begin_unwind')
+
+  flex unwind-refs, like list, like text
+    make list
+
+  unwind-refs.push('core::panicking::panic_fmt')
+
+  flex panic-fmt-refs, like list, like text
+    make list
+
+  panic-fmt-refs.push('std::backtrace::Backtrace::capture')
+
+  flex backtrace-refs, like list, like text
+    make list
+
+  backtrace-refs.push('dwarf_symbolize_internal')
+
+  flex elf-symbols, like list, like object-symbol-entry
+    make list
+
+  elf-symbols.push
+    make object-symbol-entry
+      bind name, '_start'
+      bind section-name, '.text'
+      bind byte-size, 64
+      bind is-entrypoint, true
+      bind references, make list
+
+  elf-symbols.push
+    make object-symbol-entry
+      bind name, 'main'
+      bind section-name, '.text'
+      bind byte-size, 256
+      bind is-entrypoint, true
+      bind references, main-refs
+
+  elf-symbols.push
+    make object-symbol-entry
+      bind name, 'compute_checksum'
+      bind section-name, '.text'
+      bind byte-size, 512
+      bind is-entrypoint, false
+      bind references, make list
+
+  elf-symbols.push
+    make object-symbol-entry
+      bind name, 'rust_begin_unwind'
+      bind section-name, '.text'
+      bind byte-size, 4096
+      bind is-entrypoint, false
+      bind references, unwind-refs
+
+  elf-symbols.push
+    make object-symbol-entry
+      bind name, 'core::panicking::panic_fmt'
+      bind section-name, '.text'
+      bind byte-size, 8192
+      bind is-entrypoint, false
+      bind references, panic-fmt-refs
+
+  elf-symbols.push
+    make object-symbol-entry
+      bind name, 'std::backtrace::Backtrace::capture'
+      bind section-name, '.text'
+      bind byte-size, 16384
+      bind is-entrypoint, false
+      bind references, backtrace-refs
+
+  elf-symbols.push
+    make object-symbol-entry
+      bind name, 'dwarf_symbolize_internal'
+      bind section-name, '.text'
+      bind byte-size, 32768
+      bind is-entrypoint, false
+      bind references, make list
+
+  flex elf-sections, like list, like object-section-entry
+    make list
+
+  elf-sections.push
+    make object-section-entry
+      bind name, '.text'
+      bind byte-size, 62272
+      bind is-unwind-metadata, false
+
+  elf-sections.push
+    make object-section-entry
+      bind name, '.rodata'
+      bind byte-size, 1024
+      bind is-unwind-metadata, false
+
+  elf-sections.push
+    make object-section-entry
+      bind name, '.eh_frame'
+      bind byte-size, 12288
+      bind is-unwind-metadata, true
+
+  elf-sections.push
+    make object-section-entry
+      bind name, '.note.rustc'
+      bind byte-size, 512
+      bind is-unwind-metadata, false
+
+  firm elf-plan
+    plan-panic-pruning
+      make archive-prune-input
+        bind container, make binary-container-kind.elf64
+        bind architecture, make trap-architecture.x86-64
+        bind panic-mode, make panic-strategy.abort
+        bind entrypoints, entrypoints
+        bind symbols, elf-symbols
+        bind sections, elf-sections
+
+  want elf-plan.ok
+  want elf-plan.pruned
+  want is-equal(elf-plan.trap-stub.instruction-hex, '0f 0b')
+  want elf-plan.linker-flags.contains('--gc-sections')
+  want elf-plan.pruned-symbols.contains('rust_begin_unwind')
+  want elf-plan.pruned-symbols.contains('core::panicking::panic_fmt')
+  want elf-plan.pruned-symbols.contains('std::backtrace::Backtrace::capture')
+  want elf-plan.pruned-symbols.contains('dwarf_symbolize_internal')
+  want elf-plan.kept-symbols.contains('_start')
+  want elf-plan.kept-symbols.contains('main')
+  want elf-plan.kept-symbols.contains('compute_checksum')
+  want elf-plan.stripped-sections.contains('.eh_frame')
+  want elf-plan.stripped-sections.contains('.note.rustc')
+  want elf-plan.kept-sections.contains('.text')
+  want elf-plan.kept-sections.contains('.rodata')
+  want is-equal(elf-plan.bytes-reclaimed, 74240)
+
+  # Mach-O archive pruning emits `-dead_strip` and AArch64 `brk #0`.
+  flex macho-sections, like list, like object-section-entry
+    make list
+
+  macho-sections.push
+    make object-section-entry
+      bind name, '__TEXT,__text'
+      bind byte-size, 4096
+      bind is-unwind-metadata, false
+
+  macho-sections.push
+    make object-section-entry
+      bind name, '__TEXT,__eh_frame'
+      bind byte-size, 8192
+      bind is-unwind-metadata, true
+
+  firm macho-plan
+    plan-panic-pruning
+      make archive-prune-input
+        bind container, make binary-container-kind.macho64
+        bind architecture, make trap-architecture.aarch64
+        bind panic-mode, make panic-strategy.abort
+        bind entrypoints, entrypoints
+        bind symbols, elf-symbols
+        bind sections, macho-sections
+
+  want macho-plan.ok
+  want macho-plan.pruned
+  want is-equal(macho-plan.trap-stub.instruction-hex, 'd4 20 00 00')
+  want macho-plan.linker-flags.contains('-dead_strip')
+  want macho-plan.stripped-sections.contains('__TEXT,__eh_frame')
+  want macho-plan.kept-sections.contains('__TEXT,__text')
+
+  # Negative control: refuse pruning whenever panic-mode is `unwind`.
+  firm unwind-plan
+    plan-panic-pruning
+      make archive-prune-input
+        bind container, make binary-container-kind.elf64
+        bind architecture, make trap-architecture.x86-64
+        bind panic-mode, make panic-strategy.unwind
+        bind entrypoints, entrypoints
+        bind symbols, elf-symbols
+        bind sections, elf-sections
+
+  want not(unwind-plan.ok)
+  want not(unwind-plan.pruned)
+  want is-equal(unwind-plan.pruned-symbols.length, 0)
+  want is-equal(unwind-plan.stripped-sections.length, 0)
+  want is-equal(unwind-plan.kept-symbols.length, elf-symbols.length)
+  want is-equal(unwind-plan.kept-sections.length, elf-sections.length)
+  want is-equal(unwind-plan.bytes-reclaimed, 0)
+  want is-above(unwind-plan.diagnostics.length, 0)
+  want unwind-plan.diagnostics.get(0).includes('unwind')

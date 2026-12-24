@@ -1,0 +1,725 @@
+# Lowering pass for `firm <name>` compile-time namespace trees.
+#
+# Allows grouping related constants, helper tasks, and `lace`
+# templates under an immutable `firm <name>` namespace (with
+# optional nested `firm` namespaces and `mark private`), flattening
+# members into static top-level declarations (`<namespace>__<member>`)
+# and rewriting dotted accesses (`messages.below-minimum(n)`,
+# `oklab-range.l.start`) into zero-allocation direct symbol
+# references while rejecting mutable `flex`/`save` members,
+# undefined member accesses, namespace reassignments, and bare
+# namespace values at compile time.
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains
+  find split
+
+load @fate/compiler/parser/diagnostic
+  find span
+  find zero-span
+  find diagnostic-input
+  find diagnose
+
+load @fate/compiler/parser/tree
+  find node
+  find root-node
+
+load @fate/compiler/compile/templates
+  find span-of-whole
+
+load ./reads
+  find mint-state
+
+form namespace-registry, mark shared
+  link namespaces
+    like hash
+      like text
+      like boolean
+  link members
+    like hash
+      like text
+      like text
+  link flattened, like list, like node
+
+task cst-plain-word, mark private
+  take item, like node
+  like text
+
+  sift item
+    case name
+      take parts
+
+      case is-unequal(parts.length, 1)
+        back ''
+
+      firm first, parts.get(0)
+
+      sift first
+        case chunk
+          take text, name piece
+          back piece
+        miss back ''
+    case group
+      take nodes
+
+      case is-equal(nodes.length, 1)
+        back cst-plain-word(nodes.get(0))
+
+      back ''
+    miss back ''
+
+task cst-group-head, mark private
+  take item, like node
+  like text
+
+  sift item
+    case group
+      take nodes
+
+      case is-above(nodes.length, 0)
+        back cst-plain-word(nodes.get(0))
+
+      back ''
+    miss back ''
+
+task make-name-node, mark private
+  take written, like text
+  take where, like span
+  like node
+
+  flex parts, like list, like node
+    make list
+
+  parts.push
+    make node.chunk
+      bind text, written
+      bind span, where
+
+  back make node.name, bind parts, parts
+
+task make-private-mark-node, mark private
+  take where, like span
+  like node
+
+  flex private-nodes, like list, like node
+    make list
+  private-nodes.push(make-name-node('private', where))
+
+  flex mark-nodes, like list, like node
+    make list
+  mark-nodes.push(make-name-node('mark', where))
+  mark-nodes.push(make node.group, bind nodes, private-nodes)
+
+  back make node.group, bind nodes, mark-nodes
+
+task is-private-mark-group, mark private
+  take item, like node
+  like boolean
+
+  sift item
+    case group
+      take nodes
+
+      case is-minimum(nodes.length, 2)
+        case is-equal(cst-plain-word(nodes.get(0)), 'mark')
+          firm target, cst-plain-word(nodes.get(1))
+          back or(is-equal(target, 'private'), is-equal(target, 'hide'))
+
+      back false
+    miss back false
+
+task group-has-private-mark, mark private
+  take nodes, like list, like node
+  like boolean
+
+  flex index, 1
+
+  walk case, is-below(index, nodes.length)
+    case is-private-mark-group(nodes.get(index))
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+task is-namespace-member-head, mark private
+  take head, like text
+  like boolean
+
+  sift head
+    case 'firm'
+      back true
+    case 'task'
+      back true
+    case 'lace'
+      back true
+    case 'flex'
+      back true
+    case 'save'
+      back true
+    miss back false
+
+task extract-namespace-children, mark private
+  take firm-group, like node
+  like list, like node
+
+  flex collected, like list, like node
+    make list
+
+  sift firm-group
+    case group
+      take nodes
+
+      case is-below(nodes.length, 2)
+        back collected
+
+      # Handle both CST shapes:
+      # 1. `firm ns` with indented children as siblings `nodes[2..]`
+      # 2. `firm ns` with children nested inside `nodes[1]`
+      firm second, nodes.get(1)
+
+      sift second
+        case group
+          take nodes, name second-nodes
+
+          case is-above(second-nodes.length, 1)
+            flex nested-index, 1
+
+            walk case, is-below(nested-index, second-nodes.length)
+              collected.push(second-nodes.get(nested-index))
+              save nested-index, add(nested-index, 1)
+        miss void
+
+      flex child-index, 2
+
+      walk case, is-below(child-index, nodes.length)
+        collected.push(nodes.get(child-index))
+        save child-index, add(child-index, 1)
+
+    miss void
+
+  back collected
+
+task extract-declared-name, mark private
+  take declaration, like node
+  like text
+
+  sift declaration
+    case group
+      take nodes
+
+      case is-below(nodes.length, 2)
+        back ''
+
+      firm second, nodes.get(1)
+      firm direct, cst-plain-word(second)
+
+      case is-present(direct)
+        back direct
+
+      sift second
+        case group
+          take nodes, name second-nodes
+
+          case is-above(second-nodes.length, 0)
+            back cst-plain-word(second-nodes.get(0))
+
+          back ''
+        miss back ''
+    miss back ''
+
+# Determine whether a `firm` CST group declares a compile-time
+# namespace (no value expression, no `like` type, and one or more
+# `firm`/`task`/`lace`/`flex`/`save` member children).
+task is-firm-namespace-group, mark private
+  take item, like node
+  like boolean
+
+  case is-unequal(cst-group-head(item), 'firm')
+    back false
+
+  firm namespace-name, extract-declared-name(item)
+
+  case or(is-absent(namespace-name), contains(namespace-name, '.'))
+    back false
+
+  firm children, extract-namespace-children(item)
+
+  case is-equal(children.length, 0)
+    back false
+
+  flex member-count, 0
+
+  walk children
+    take child
+
+    case is-private-mark-group(child)
+      turn next
+
+    firm child-head, cst-group-head(child)
+
+    case not(is-namespace-member-head(child-head))
+      back false
+
+    save member-count, add(member-count, 1)
+
+  back is-above(member-count, 0)
+
+task report-namespace-error, mark private
+  take state, like mint-state
+  take where, like span
+  take message, like text
+  take hint, like text
+
+  firm input
+    make diagnostic-input
+      bind file, state.file
+      bind span, where
+      bind message, make some, message
+      bind hint, make some, hint
+
+  firm kind, make unexpected-node
+  state.diagnostics.push(diagnose(kind, input))
+
+task rename-declaration-node, mark private
+  take declaration, like node
+  take new-name, like text
+  take inject-private, like boolean
+  take strip-private, like boolean
+  like node
+
+  sift declaration
+    case group
+      take nodes
+      take optional
+      take comments
+      take trailing-comments
+
+      case is-below(nodes.length, 2)
+        back declaration
+
+      firm where, span-of-whole(nodes.get(0))
+      flex rebuilt, like list, like node
+        make list
+      rebuilt.push(nodes.get(0))
+
+      flex name-group-nodes, like list, like node
+        make list
+      name-group-nodes.push(make-name-node(new-name, span-of-whole(nodes.get(1))))
+      rebuilt.push(make node.group, bind nodes, name-group-nodes)
+
+      case and(inject-private, not(group-has-private-mark(nodes)))
+        rebuilt.push(make-private-mark-node(where))
+
+      flex index, 2
+
+      walk case, is-below(index, nodes.length)
+        firm child, nodes.get(index)
+
+        case and(strip-private, is-private-mark-group(child))
+          save index, add(index, 1)
+          turn next
+
+        rebuilt.push(child)
+        save index, add(index, 1)
+
+      back
+        make node.group
+          bind nodes, rebuilt
+          bind optional, optional
+          bind comments, comments
+          bind trailing-comments, trailing-comments
+    miss back declaration
+
+task flatten-firm-namespace, mark private
+  take state, like mint-state
+  take firm-group, like node
+  take dot-prefix, like text
+  take mangled-prefix, like text
+  take inherited-private, like boolean
+  take registry, like namespace-registry
+
+  registry.namespaces.set(dot-prefix, true)
+
+  firm children, extract-namespace-children(firm-group)
+  flex is-private, inherited-private
+
+  walk children
+    take child
+
+    case is-private-mark-group(child)
+      save is-private, true
+
+  walk children
+    take child
+
+    case is-private-mark-group(child)
+      turn next
+
+    firm child-head, cst-group-head(child)
+    firm child-span, span-of-whole(child)
+
+    fork
+      case or(is-equal(child-head, 'flex'), is-equal(child-head, 'save'))
+        report-namespace-error
+          bind state, state
+          bind where, child-span
+          bind message
+            'mutable `{child-head}` is not allowed inside `firm {dot-prefix}` namespace'
+          bind hint
+            'namespaces hold only immutable `firm`, `task`, and `lace` members'
+      case is-equal(child-head, 'firm')
+        firm child-name, extract-declared-name(child)
+
+        case is-absent(child-name)
+          turn next
+
+        firm next-dot, '{dot-prefix}.{child-name}'
+        firm next-mangled, '{mangled-prefix}__{child-name}'
+
+        fork
+          case is-firm-namespace-group(child)
+            flatten-firm-namespace
+              bind state, state
+              bind firm-group, child
+              bind dot-prefix, next-dot
+              bind mangled-prefix, next-mangled
+              bind inherited-private, is-private
+              bind registry, registry
+          miss
+            registry.members.set(next-dot, next-mangled)
+            registry.flattened.push
+              rename-declaration-node
+                bind declaration, child
+                bind new-name, next-mangled
+                bind inject-private, false
+                bind strip-private, true
+      case or(is-equal(child-head, 'task'), is-equal(child-head, 'lace'))
+        firm member-name, extract-declared-name(child)
+
+        case is-absent(member-name)
+          turn next
+
+        firm next-dot, '{dot-prefix}.{member-name}'
+        firm next-mangled, '{mangled-prefix}__{member-name}'
+        registry.members.set(next-dot, next-mangled)
+        registry.flattened.push
+          rename-declaration-node
+            bind declaration, child
+            bind new-name, next-mangled
+            bind inject-private, is-private
+            bind strip-private, false
+      miss void
+
+task rewrite-chunk-path, mark private
+  take state, like mint-state
+  take written, like text
+  take where, like span
+  take registry, like namespace-registry
+  like text
+
+  firm segments, split(written, '.')
+
+  case is-equal(segments.length, 0)
+    back written
+
+  firm root-segment, segments.get(0)
+
+  case not(registry.namespaces.has(root-segment))
+    back written
+
+  # Find longest matching flattened member prefix (supports `ns.leaf`,
+  # `ns.sub.leaf`, and chained field/method access like `ns.leaf.length`).
+  flex matched-index, -1
+  flex matched-mangled, ''
+  flex prefix-parts, like list, like text
+    make list
+  prefix-parts.push(root-segment)
+  flex index, 1
+
+  walk case, is-below(index, segments.length)
+    prefix-parts.push(segments.get(index))
+    firm prefix, prefix-parts.join('.')
+
+    case registry.members.has(prefix)
+      save matched-index, index
+      save matched-mangled, registry.members.get(prefix)
+
+    save index, add(index, 1)
+
+  case is-above(matched-index, 0)
+    flex suffix-parts, like list, like text
+      make list
+    suffix-parts.push(matched-mangled)
+    flex tail-index, add(matched-index, 1)
+
+    walk case, is-below(tail-index, segments.length)
+      suffix-parts.push(segments.get(tail-index))
+      save tail-index, add(tail-index, 1)
+
+    back suffix-parts.join('.')
+
+  # Walk down nested namespaces to produce an exact diagnostic.
+  flex deepest-namespace, root-segment
+  flex deepest-index, 0
+  flex probe-parts, like list, like text
+    make list
+  probe-parts.push(root-segment)
+  flex probe-index, 1
+
+  walk case, is-below(probe-index, segments.length)
+    probe-parts.push(segments.get(probe-index))
+    firm probe, probe-parts.join('.')
+
+    case registry.namespaces.has(probe)
+      save deepest-namespace, probe
+      save deepest-index, probe-index
+
+    save probe-index, add(probe-index, 1)
+
+  firm next-index, add(deepest-index, 1)
+
+  fork
+    case is-below(next-index, segments.length)
+      firm missing-member, segments.get(next-index)
+
+      report-namespace-error
+        bind state, state
+        bind where, where
+        bind message, 'namespace `{deepest-namespace}` has no member `{missing-member}`'
+        bind hint, 'check the member name declared inside `firm {deepest-namespace}`'
+    miss
+      report-namespace-error
+        bind state, state
+        bind where, where
+        bind message
+          'namespace `{deepest-namespace}` is a compile-time namespace and cannot be used as a runtime value'
+        bind hint
+          'access a member directly (`{deepest-namespace}.<member>`) instead of passing the namespace itself'
+
+  back written
+
+task rewrite-namespace-node, mark private
+  take state, like mint-state
+  take item, like node
+  take registry, like namespace-registry
+  like node
+
+  sift item
+    case group
+      take nodes
+      take optional
+      take comments
+      take trailing-comments
+
+      case is-above(nodes.length, 0)
+        firm head, cst-plain-word(nodes.get(0))
+
+        # Leave `load` statements untouched so `find <namespace>` is never
+        # misclassified as a bare runtime value reference.
+        case is-equal(head, 'load')
+          back item
+
+        # Reject reassignment to an immutable `firm` namespace or member.
+        case and(is-equal(head, 'save'), is-minimum(nodes.length, 2))
+          firm target-text, cst-plain-word(nodes.get(1))
+          firm target-segments, split(target-text, '.')
+
+          case and(is-above(target-segments.length, 0), registry.namespaces.has(target-segments.get(0)))
+            report-namespace-error
+              bind state, state
+              bind where, span-of-whole(nodes.get(1))
+              bind message
+                'cannot reassign immutable `firm` namespace member `{target-text}`'
+              bind hint
+                '`firm` namespace members are compile-time constants and cannot be mutated with `save`'
+            back item
+
+      flex rewritten-nodes, like list, like node
+        make list
+
+      walk nodes
+        take child
+        firm next-child
+          rewrite-namespace-node
+            bind state, state
+            bind item, child
+            bind registry, registry
+        rewritten-nodes.push(next-child)
+
+      back
+        make node.group
+          bind nodes, rewritten-nodes
+          bind optional, optional
+          bind comments, comments
+          bind trailing-comments, trailing-comments
+
+    case name
+      take parts
+      flex rewritten-parts, like list, like node
+        make list
+
+      walk parts
+        take part
+
+        sift part
+          case chunk
+            take text, name chunk-text
+            take span, name chunk-span
+            take follows, name chunk-follows
+            firm updated-text
+              rewrite-chunk-path
+                bind state, state
+                bind written, chunk-text
+                bind where, chunk-span
+                bind registry, registry
+
+            rewritten-parts.push
+              make node.chunk
+                bind text, updated-text
+                bind span, chunk-span
+                bind follows, chunk-follows
+          case interpolation
+            take depth
+            take group, name hole-group
+            take call, name hole-call
+            flex updated-group, like maybe, like node
+              make none
+
+            sift hole-group
+              case some
+                take inner
+                firm rewritten-inner
+                  rewrite-namespace-node
+                    bind state, state
+                    bind item, inner
+                    bind registry, registry
+                save updated-group, make some, rewritten-inner
+              case none
+                void
+
+            rewritten-parts.push
+              make node.interpolation
+                bind depth, depth
+                bind group, updated-group
+                bind call, hole-call
+          miss
+            rewritten-parts.push(part)
+
+      back make node.name, bind parts, rewritten-parts
+
+    case text
+      take parts
+      take raw
+      take scope
+      take comments
+      take span, name text-span
+      flex rewritten-parts, like list, like node
+        make list
+
+      walk parts
+        take part
+
+        sift part
+          case interpolation
+            take depth
+            take group, name hole-group
+            take call, name hole-call
+            flex updated-group, like maybe, like node
+              make none
+
+            sift hole-group
+              case some
+                take inner
+                firm rewritten-inner
+                  rewrite-namespace-node
+                    bind state, state
+                    bind item, inner
+                    bind registry, registry
+                save updated-group, make some, rewritten-inner
+              case none
+                void
+
+            rewritten-parts.push
+              make node.interpolation
+                bind depth, depth
+                bind group, updated-group
+                bind call, hole-call
+          miss
+            rewritten-parts.push(part)
+
+      back
+        make node.text
+          bind parts, rewritten-parts
+          bind raw, raw
+          bind scope, scope
+          bind comments, comments
+          bind span, text-span
+
+    miss back item
+
+# Lower every top-level `firm <name>` namespace tree in `tree` into
+# flattened zero-allocation top-level declarations and rewrite all
+# dotted member accesses across the file.
+task lower-firm-namespaces
+  take state, like mint-state
+  take tree, like root-node
+  like root-node
+
+  firm registry
+    make namespace-registry
+      bind namespaces, make hash
+      bind members, make hash
+      bind flattened, make list
+
+  flex next-top-nodes, like list, like node
+    make list
+
+  sift tree
+    case root
+      take nodes
+
+      walk nodes
+        take top
+
+        fork
+          case is-firm-namespace-group(top)
+            firm namespace-name, extract-declared-name(top)
+            save registry.flattened, make list
+
+            flatten-firm-namespace
+              bind state, state
+              bind firm-group, top
+              bind dot-prefix, namespace-name
+              bind mangled-prefix, namespace-name
+              bind inherited-private, false
+              bind registry, registry
+
+            walk registry.flattened
+              take emitted
+              next-top-nodes.push(emitted)
+          miss
+            next-top-nodes.push(top)
+
+  case is-equal(registry.namespaces.keys().length, 0)
+    back tree
+
+  flex rewritten-root-nodes, like list, like node
+    make list
+
+  walk next-top-nodes
+    take top
+    firm rewritten-top
+      rewrite-namespace-node
+        bind state, state
+        bind item, top
+        bind registry, registry
+    rewritten-root-nodes.push(rewritten-top)
+
+  back make root-node.root, bind nodes, rewritten-root-nodes

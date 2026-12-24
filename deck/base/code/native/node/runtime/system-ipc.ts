@@ -1,6 +1,6 @@
 // Node.js local IPC Unix domain socket and named pipe runtime shim over `node:net`.
 // Queues accepted sockets and incoming byte chunks in-memory so sequential and
-// concurrent callers never race. Reached only through `@term/base/system/ipc`.
+// concurrent callers never race. Reached only through `@fate/base/system/ipc`.
 import * as systemIpcNodeFs from 'node:fs'
 import * as systemIpcNodeNet from 'node:net'
 

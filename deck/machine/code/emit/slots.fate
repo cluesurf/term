@@ -1,0 +1,797 @@
+# Fixed-capacity padded function slot builder and O(1) in-place
+# single-function binary patcher for millisecond incremental
+# rebuilds across x86-64, AArch64, RISC-V 64, and WebAssembly.
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+  find unsigned-shift-right
+
+load @fate/base/bytes
+  find bytes
+  find byte-at-or
+  find join-bytes
+  find length, name bytes-length
+  find slice, name bytes-slice
+
+load @fate/base/clock
+  find read-nanoseconds
+
+load @fate/base/cryptography/digest
+  find sha256-sync
+
+load @fate/base/lace/bytes
+  find byte-sink
+  find make-byte-sink
+  find write-u8
+  find write-u32-le
+  find write-bytes
+  find finish-bytes
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+# Target ISA controlling slot trap-padding and Wasm varint
+# headers.
+form slot-architecture
+  case x86-64
+  case aarch64
+  case riscv64
+  case wasm32
+  case wasm64
+
+# Input function body to place into a fixed-capacity slot.
+form slot-function-input
+  link name, like text
+  link code, like bytes
+  link minimum-capacity, like number
+    fall 0
+
+# Metadata for one fixed-capacity slot inside an emitted binary.
+form slot-entry
+  link name, like text
+  link file-offset, like number
+  link virtual-address, like number
+  link capacity, like number
+  link used-size, like number
+  link architecture, like slot-architecture
+
+# Complete table of slots emitted into one code section.
+form slot-table
+  link alignment, like number
+  link entries, like list, like slot-entry
+  link total-size, like number
+
+# Combined bytes and slot directory returned by
+# `build-slot-section`.
+form slot-section-output
+  link section-bytes, like bytes
+  link table, like slot-table
+
+# Result of an O(1) single-function in-place binary patch.
+form slot-patch-result
+  link ok, like boolean
+  link relink-required, like boolean
+  link updated-binary, like bytes
+  link used-size, like number
+  link capacity, like number
+  link detail, like text
+
+  link pages-rehashed, like number
+    fall 0
+
+  link elapsed-microseconds, like number
+    fall 0
+
+# Trap padding constants: x86-64 `int3` (`0xCC`), AArch64
+# `brk #0` (`0xD4200000`), RISC-V `unimp` (`0x00000000`), Wasm
+# `end` (`0x0B`).
+firm slot-x86-64-trap-byte, 204
+
+firm slot-aarch64-brk-word, 3558866944
+
+firm slot-riscv64-unimp-word, 0
+
+firm slot-wasm-slack-byte, 0
+
+firm slot-wasm-end-opcode, 11
+
+firm slot-wasm-header-bytes, 5
+
+# Round `value` upward to the next multiple of `alignment`.
+task align-slot-up
+  take value, like number
+  take alignment, like number
+  like number
+
+  case is-maximum(alignment, 1)
+    back value
+
+  firm remainder, modulo(value, alignment)
+
+  case is-equal(remainder, 0)
+    back value
+
+  back add(value, subtract(alignment, remainder))
+
+# Return true when `architecture` uses 5-byte padded Wasm slots.
+task is-wasm-slot-architecture
+  take architecture, like slot-architecture
+  like boolean
+
+  sift architecture
+    case x86-64
+      back false
+    case aarch64
+      back false
+    case riscv64
+      back false
+    case wasm32
+      back true
+    case wasm64
+      back true
+
+# Compute the next fixed slot capacity holding `code-length`
+# bytes (accounting for the 5-byte padded LEB128 header and
+# trailing `0x0B` end byte on Wasm targets), aligned to
+# `growth-step`.
+task next-slot-capacity
+  take code-length, like number
+  take minimum-slot, like number
+  take growth-step, like number
+  take architecture, like slot-architecture
+  like number
+
+  flex needed, code-length
+
+  case is-wasm-slot-architecture(architecture)
+    save needed, add(code-length, 6)
+
+  case is-below(needed, minimum-slot)
+    save needed, minimum-slot
+
+  flex step, growth-step
+
+  case is-below(step, 4)
+    save step, 4
+
+  back align-slot-up(needed, step)
+
+# Write an unsigned 32-bit integer as an exact 5-byte padded
+# unsigned LEB128 varint so Wasm function bodies can be
+# hot-patched in place without shifting any subsequent section
+# byte offset.
+task write-padded-u32-leb128
+  take sink, like byte-sink
+  take value, like number
+  like byte-sink
+
+  firm byte-zero, bitwise-or(bitwise-and(value, 127), 128)
+  firm byte-one, bitwise-or(bitwise-and(unsigned-shift-right(value, 7), 127), 128)
+  firm byte-two, bitwise-or(bitwise-and(unsigned-shift-right(value, 14), 127), 128)
+  firm byte-three, bitwise-or(bitwise-and(unsigned-shift-right(value, 21), 127), 128)
+  firm byte-four, bitwise-and(unsigned-shift-right(value, 28), 15)
+
+  write-u8(sink, byte-zero)
+  write-u8(sink, byte-one)
+  write-u8(sink, byte-two)
+  write-u8(sink, byte-three)
+  write-u8(sink, byte-four)
+
+  back sink
+
+# Decode a 5-byte padded unsigned LEB128 integer at `offset` in
+# `buffer`.
+task decode-padded-u32-leb128
+  take buffer, like bytes
+  take offset, like number
+  like number
+
+  firm byte-zero, bitwise-and(byte-at-or(buffer, offset, 0), 127)
+  firm byte-one, bitwise-and(byte-at-or(buffer, add(offset, 1), 0), 127)
+  firm byte-two, bitwise-and(byte-at-or(buffer, add(offset, 2), 0), 127)
+  firm byte-three, bitwise-and(byte-at-or(buffer, add(offset, 3), 0), 127)
+  firm byte-four, bitwise-and(byte-at-or(buffer, add(offset, 4), 0), 15)
+
+  flex total, byte-zero
+  save total, bitwise-or(total, shift-left(byte-one, 7))
+  save total, bitwise-or(total, shift-left(byte-two, 14))
+  save total, bitwise-or(total, shift-left(byte-three, 21))
+  save total, bitwise-or(total, shift-left(byte-four, 28))
+
+  back total
+
+# Pad `code` into a fixed-capacity slot of `capacity` bytes
+# using architecture-appropriate trap instructions:
+#
+# - `x86-64`: `0xCC` (`int3`)
+# - `aarch64`: `0xD4200000` (`brk #0`, little-endian)
+# - `riscv64`: `0x00000000` (`unimp`)
+# - `wasm32`/`wasm64`: 5-byte padded u32 LEB128 body length +
+#   `code` + `0x00` slack bytes + trailing `0x0B` (`end`) opcode
+task pad-code-slot
+  take code, like bytes
+  take capacity, like number
+  take architecture, like slot-architecture
+  like bytes
+
+  firm sink, make-byte-sink()
+  firm code-length, bytes-length(code)
+
+  sift architecture
+    case x86-64
+      write-bytes(sink, code)
+
+      firm padding, subtract(capacity, code-length)
+      flex index, 0
+
+      walk case, is-below(index, padding)
+        write-u8(sink, slot-x86-64-trap-byte)
+        save index, add(index, 1)
+
+      back finish-bytes(sink)
+
+    case aarch64
+      write-bytes(sink, code)
+
+      firm remaining, subtract(capacity, code-length)
+      firm word-count, divide(remaining, 4)
+      firm tail-bytes, modulo(remaining, 4)
+      flex word-index, 0
+
+      walk case, is-below(word-index, word-count)
+        write-u32-le(sink, slot-aarch64-brk-word)
+        save word-index, add(word-index, 1)
+
+      flex tail-index, 0
+
+      walk case, is-below(tail-index, tail-bytes)
+        write-u8(sink, 0)
+        save tail-index, add(tail-index, 1)
+
+      back finish-bytes(sink)
+
+    case riscv64
+      write-bytes(sink, code)
+
+      firm remaining, subtract(capacity, code-length)
+      firm word-count, divide(remaining, 4)
+      firm tail-bytes, modulo(remaining, 4)
+      flex word-index, 0
+
+      walk case, is-below(word-index, word-count)
+        write-u32-le(sink, slot-riscv64-unimp-word)
+        save word-index, add(word-index, 1)
+
+      flex tail-index, 0
+
+      walk case, is-below(tail-index, tail-bytes)
+        write-u8(sink, 0)
+        save tail-index, add(tail-index, 1)
+
+      back finish-bytes(sink)
+
+    case wasm32
+      back pad-wasm-slot-bytes(code, capacity)
+    case wasm64
+      back pad-wasm-slot-bytes(code, capacity)
+
+# Emit
+# `[5-byte padded LEB128 body-length][code][0x00 slack...][0x0B]`
+# totaling exact `capacity` bytes.
+task pad-wasm-slot-bytes, mark private
+  take code, like bytes
+  take capacity, like number
+  like bytes
+
+  firm sink, make-byte-sink()
+  firm code-length, bytes-length(code)
+  firm body-length, subtract(capacity, slot-wasm-header-bytes)
+  firm slack-count, subtract(body-length, add(code-length, 1))
+
+  write-padded-u32-leb128(sink, body-length)
+  write-bytes(sink, code)
+
+  flex index, 0
+
+  walk case, is-below(index, slack-count)
+    write-u8(sink, slot-wasm-slack-byte)
+    save index, add(index, 1)
+
+  write-u8(sink, slot-wasm-end-opcode)
+  back finish-bytes(sink)
+
+# Assemble a sequence of functions into contiguous
+# fixed-capacity padded slots starting at
+# `(base-file-offset, base-virtual-address)`.
+task build-slot-section
+  take functions, like list, like slot-function-input
+  take base-file-offset, like number
+  take base-virtual-address, like number
+  take alignment, like number
+  take architecture, like slot-architecture
+  like slot-section-output
+
+  firm sink, make-byte-sink()
+
+  flex entries, like list, like slot-entry
+    make list
+  flex relative-offset, 0
+
+  walk functions
+    take item
+    firm code-length, bytes-length(item.code)
+    firm slot-capacity
+      next-slot-capacity
+        bind code-length, code-length
+        bind minimum-slot, item.minimum-capacity
+        bind growth-step, alignment
+        bind architecture, architecture
+    firm slot-bytes
+      pad-code-slot
+        bind code, item.code
+        bind capacity, slot-capacity
+        bind architecture, architecture
+
+    write-bytes(sink, slot-bytes)
+    entries.push
+      make slot-entry
+        bind name, item.name
+        bind file-offset, add(base-file-offset, relative-offset)
+        bind virtual-address, add(base-virtual-address, relative-offset)
+        bind capacity, slot-capacity
+        bind used-size, code-length
+        bind architecture, architecture
+
+    save relative-offset, add(relative-offset, slot-capacity)
+
+  firm table
+    make slot-table
+      bind alignment, alignment
+      bind entries, entries
+      bind total-size, relative-offset
+
+  back
+    make slot-section-output
+      bind section-bytes, finish-bytes(sink)
+      bind table, table
+
+# Look up a named function slot in `table`.
+task find-slot
+  take table, like slot-table
+  take name, like text
+  like maybe, like slot-entry
+
+  walk table.entries
+    take entry
+
+    case is-equal(entry.name, name)
+      back make some, bind value, entry
+
+  firm missing, like maybe, like slot-entry
+    make none
+
+  back missing
+
+# Patch a single function slot inside `binary` in O(1) layout
+# time without relinking any other function or changing section
+# offsets. Returns `relink-required: true` when
+# `replacement-code` exceeds `slot.capacity`.
+task patch-slot-in-place
+  take binary, like bytes
+  take slot, like slot-entry
+  take replacement-code, like bytes
+  like slot-patch-result
+
+  firm new-length, bytes-length(replacement-code)
+  flex required-capacity, new-length
+
+  case is-wasm-slot-architecture(slot.architecture)
+    save required-capacity, add(new-length, 6)
+
+  case is-above(required-capacity, slot.capacity)
+    back
+      make slot-patch-result
+        bind ok, false
+        bind relink-required, true
+        bind updated-binary, binary
+        bind used-size, new-length
+        bind capacity, slot.capacity
+        bind detail, 'replacement exceeds fixed slot capacity; full relink required'
+
+  firm binary-length, bytes-length(binary)
+  firm slot-end, add(slot.file-offset, slot.capacity)
+
+  case
+    or
+      is-below(slot.file-offset, 0)
+      is-above(slot-end, binary-length)
+
+    back
+      make slot-patch-result
+        bind ok, false
+        bind relink-required, true
+        bind updated-binary, binary
+        bind used-size, new-length
+        bind capacity, slot.capacity
+        bind detail, 'slot file range exceeds binary bounds'
+
+  firm patched-slot
+    pad-code-slot
+      bind code, replacement-code
+      bind capacity, slot.capacity
+      bind architecture, slot.architecture
+  firm prefix, bytes-slice(binary, 0, slot.file-offset)
+  firm suffix, bytes-slice(binary, slot-end, binary-length)
+  flex chunks, like list, like bytes
+    make list
+
+  chunks.push(prefix)
+  chunks.push(patched-slot)
+  chunks.push(suffix)
+
+  back
+    make slot-patch-result
+      bind ok, true
+      bind relink-required, false
+      bind updated-binary, join-bytes(chunks)
+      bind used-size, new-length
+      bind capacity, slot.capacity
+      bind detail, 'patched slot in place without relinking'
+      bind pages-rehashed, 0
+      bind elapsed-microseconds, 0
+
+# Choose a padded hot-patch slot capacity rounded to a 64, 128,
+# or 256-byte boundary (and 256-byte increments above 256 bytes).
+task select-slot-capacity
+  take code-length, like number
+  take architecture, like slot-architecture
+  like number
+
+  flex needed, code-length
+
+  case is-wasm-slot-architecture(architecture)
+    save needed, add(code-length, 6)
+
+  case is-maximum(needed, 64)
+    back 64
+
+  case is-maximum(needed, 128)
+    back 128
+
+  case is-maximum(needed, 256)
+    back 256
+
+  back align-slot-up(needed, 256)
+
+# Rebase every slot entry in `table` by adding container file
+# offset and virtual address deltas (converting section-relative
+# slot offsets into exact binary file offsets).
+task rebase-slot-table
+  take table, like slot-table
+  take file-offset-delta, like number
+  take virtual-address-delta, like number
+  like slot-table
+
+  flex updated-entries, like list, like slot-entry
+    make list
+
+  walk table.entries
+    take entry
+
+    updated-entries.push
+      make slot-entry
+        bind name, entry.name
+        bind file-offset, add(entry.file-offset, file-offset-delta)
+        bind virtual-address, add(entry.virtual-address, virtual-address-delta)
+        bind capacity, entry.capacity
+        bind used-size, entry.used-size
+        bind architecture, entry.architecture
+
+  back
+    make slot-table
+      bind alignment, table.alignment
+      bind entries, updated-entries
+      bind total-size, table.total-size
+
+# Read a 32-bit little-endian unsigned integer from `buffer`.
+task slot-read-u32-le, mark private
+  take buffer, like bytes
+  take offset, like number
+  like number
+
+  firm byte-zero, byte-at-or(buffer, offset, 0)
+  firm byte-one, byte-at-or(buffer, add(offset, 1), 0)
+  firm byte-two, byte-at-or(buffer, add(offset, 2), 0)
+  firm byte-three, byte-at-or(buffer, add(offset, 3), 0)
+
+  flex total, byte-zero
+  save total, bitwise-or(total, shift-left(byte-one, 8))
+  save total, bitwise-or(total, shift-left(byte-two, 16))
+  save total, bitwise-or(total, shift-left(byte-three, 24))
+
+  back total
+
+# Read a 32-bit big-endian unsigned integer from `buffer`.
+task slot-read-u32-be, mark private
+  take buffer, like bytes
+  take offset, like number
+  like number
+
+  firm byte-zero, byte-at-or(buffer, offset, 0)
+  firm byte-one, byte-at-or(buffer, add(offset, 1), 0)
+  firm byte-two, byte-at-or(buffer, add(offset, 2), 0)
+  firm byte-three, byte-at-or(buffer, add(offset, 3), 0)
+
+  flex total, shift-left(byte-zero, 24)
+  save total, bitwise-or(total, shift-left(byte-one, 16))
+  save total, bitwise-or(total, shift-left(byte-two, 8))
+  save total, bitwise-or(total, byte-three)
+
+  back total
+
+form macho-rehash-outcome, mark hide
+  link binary, like bytes
+  link pages-rehashed, like number
+
+# Recompute ONLY the touched 4 KiB page SHA-256 digest(s) inside
+# a 64-bit little-endian Mach-O binary's embedded ad-hoc
+# `LC_CODE_SIGNATURE` CodeDirectory without rebuilding the
+# binary or re-hashing untouched pages.
+task rehash-macho-touched-pages, mark private
+  take binary, like bytes
+  take patch-offset, like number
+  take patch-length, like number
+  like macho-rehash-outcome
+
+  firm total, bytes-length(binary)
+
+  # Mach-O 64-bit little-endian magic `0xFEEDFACF` = 4277009103.
+  firm bad-macho-header
+    or
+      is-below(total, 32)
+      is-unequal(slot-read-u32-le(binary, 0), 4277009103)
+
+  case bad-macho-header
+    back
+      make macho-rehash-outcome
+        bind binary, binary
+        bind pages-rehashed, 0
+
+  firm command-count, slot-read-u32-le(binary, 16)
+  firm sizeofcmds, slot-read-u32-le(binary, 20)
+  firm commands-end, add(32, sizeofcmds)
+
+  case is-above(commands-end, total)
+    back
+      make macho-rehash-outcome
+        bind binary, binary
+        bind pages-rehashed, 0
+
+  flex cursor, 32
+  flex command-index, 0
+  flex sig-offset, 0
+  flex sig-size, 0
+  flex found-sig, false
+
+  walk case, is-below(command-index, command-count)
+    case is-above(add(cursor, 8), commands-end)
+      halt
+
+    firm cmd, slot-read-u32-le(binary, cursor)
+    firm cmdsize, slot-read-u32-le(binary, add(cursor, 4))
+
+    case is-below(cmdsize, 8)
+      halt
+
+    # `LC_CODE_SIGNATURE` = 29.
+    case is-equal(cmd, 29)
+      save sig-offset, slot-read-u32-le(binary, add(cursor, 8))
+      save sig-size, slot-read-u32-le(binary, add(cursor, 12))
+      save found-sig, true
+
+    save cursor, add(cursor, cmdsize)
+    save command-index, add(command-index, 1)
+
+  firm invalid-sig
+    or
+      not(found-sig)
+      is-below(sig-size, 108)
+      is-above(add(sig-offset, sig-size), total)
+
+  case invalid-sig
+    back
+      make macho-rehash-outcome
+        bind binary, binary
+        bind pages-rehashed, 0
+
+  # Verify CS_SuperBlob (`0xFADE0CC0`) and CS_CodeDirectory
+  # (`0xFADE0C02`).
+  firm super-magic, slot-read-u32-be(binary, sig-offset)
+  firm blob-count, slot-read-u32-be(binary, add(sig-offset, 8))
+
+  firm invalid-super
+    or
+      is-unequal(super-magic, 4208856256)
+      is-below(blob-count, 1)
+
+  case invalid-super
+    back
+      make macho-rehash-outcome
+        bind binary, binary
+        bind pages-rehashed, 0
+
+  firm cd-rel-offset, slot-read-u32-be(binary, add(sig-offset, 16))
+  firm cd-offset, add(sig-offset, cd-rel-offset)
+  firm cd-magic, slot-read-u32-be(binary, cd-offset)
+  firm hash-offset, slot-read-u32-be(binary, add(cd-offset, 16))
+  firm page-count, slot-read-u32-be(binary, add(cd-offset, 28))
+  firm code-limit, slot-read-u32-be(binary, add(cd-offset, 32))
+  firm hash-size, byte-at-or(binary, add(cd-offset, 36), 0)
+  firm hash-type, byte-at-or(binary, add(cd-offset, 37), 0)
+  firm page-shift, byte-at-or(binary, add(cd-offset, 39), 0)
+
+  firm invalid-code-dir
+    or
+      is-unequal(cd-magic, 4208856066)
+      is-unequal(hash-size, 32)
+      is-unequal(hash-type, 2)
+      is-equal(page-count, 0)
+      is-minimum(patch-offset, code-limit)
+
+  case invalid-code-dir
+    back
+      make macho-rehash-outcome
+        bind binary, binary
+        bind pages-rehashed, 0
+
+  firm page-size, shift-left(1, page-shift)
+  firm first-page, divide(patch-offset, page-size)
+  flex patch-end, add(patch-offset, patch-length)
+
+  case is-above(patch-end, code-limit)
+    save patch-end, code-limit
+
+  case is-maximum(patch-end, patch-offset)
+    back
+      make macho-rehash-outcome
+        bind binary, binary
+        bind pages-rehashed, 0
+
+  flex last-page, divide(subtract(patch-end, 1), page-size)
+
+  case is-minimum(last-page, page-count)
+    save last-page, subtract(page-count, 1)
+
+  firm hashes-base, add(cd-offset, hash-offset)
+  firm first-hash-offset, add(hashes-base, multiply(first-page, 32))
+  firm last-hash-end, add(hashes-base, multiply(add(last-page, 1), 32))
+
+  case is-above(last-hash-end, total)
+    back
+      make macho-rehash-outcome
+        bind binary, binary
+        bind pages-rehashed, 0
+
+  firm digest-sink, make-byte-sink()
+  flex page-idx, first-page
+  flex rehashed-count, 0
+
+  walk case, is-maximum(page-idx, last-page)
+    firm page-start, multiply(page-idx, page-size)
+    flex page-end, add(page-start, page-size)
+
+    case is-above(page-end, code-limit)
+      save page-end, code-limit
+
+    firm page-slice, bytes-slice(binary, page-start, page-end)
+    firm digest, sha256-sync(page-slice)
+
+    write-bytes(digest-sink, digest)
+    save rehashed-count, add(rehashed-count, 1)
+    save page-idx, add(page-idx, 1)
+
+  firm updated-digests, finish-bytes(digest-sink)
+  firm before-hashes, bytes-slice(binary, 0, first-hash-offset)
+  firm after-hashes, bytes-slice(binary, last-hash-end, total)
+  flex parts, like list, like bytes
+    make list
+
+  parts.push(before-hashes)
+  parts.push(updated-digests)
+  parts.push(after-hashes)
+
+  back
+    make macho-rehash-outcome
+      bind binary, join-bytes(parts)
+      bind pages-rehashed, rehashed-count
+
+# Patch a single compiled function directly into an existing
+# Mach-O, ELF64, or Wasm binary in place without relinking.
+# When `new-bytes` fits within the function's padded slot, writes
+# the trap-padded code directly at the slot's file offset and
+# incrementally recomputes ONLY the touched 4 KiB page SHA-256
+# digest(s) in Mach-O `LC_CODE_SIGNATURE`.
+task patch-function-in-binary
+  take existing-binary, like bytes
+  take table, like slot-table
+  take symbol-name, like text
+  take new-bytes, like bytes
+  like slot-patch-result
+
+  firm start-ns, read-nanoseconds()
+  firm maybe-slot, find-slot(table, symbol-name)
+
+  sift maybe-slot
+    case none
+      firm elapsed-us, divide(subtract(read-nanoseconds(), start-ns), 1000)
+
+      back
+        make slot-patch-result
+          bind ok, false
+          bind relink-required, true
+          bind updated-binary, existing-binary
+          bind used-size, bytes-length(new-bytes)
+          bind capacity, 0
+          bind detail, 'symbol "{symbol-name}" not found in slot table; full relink required'
+          bind pages-rehashed, 0
+          bind elapsed-microseconds, elapsed-us
+
+    case some
+      take value, name target-slot
+
+      firm slot-res
+        patch-slot-in-place
+          bind binary, existing-binary
+          bind slot, target-slot
+          bind replacement-code, new-bytes
+
+      case not(slot-res.ok)
+        firm elapsed-us, divide(subtract(read-nanoseconds(), start-ns), 1000)
+
+        back
+          make slot-patch-result
+            bind ok, false
+            bind relink-required, slot-res.relink-required
+            bind updated-binary, existing-binary
+            bind used-size, slot-res.used-size
+            bind capacity, slot-res.capacity
+            bind detail, slot-res.detail
+            bind pages-rehashed, 0
+            bind elapsed-microseconds, elapsed-us
+
+      firm rehash-res
+        rehash-macho-touched-pages
+          bind binary, slot-res.updated-binary
+          bind patch-offset, target-slot.file-offset
+          bind patch-length, target-slot.capacity
+
+      firm elapsed-ns, subtract(read-nanoseconds(), start-ns)
+      firm elapsed-us
+        fork
+          case is-below(elapsed-ns, 0)
+            0
+          miss
+            divide(elapsed-ns, 1000)
+
+      firm detail-msg
+        fork
+          case is-above(rehash-res.pages-rehashed, 0)
+            'patched {symbol-name} in place and rehashed {rehash-res.pages-rehashed} Mach-O signature page(s)'
+          miss
+            'patched {symbol-name} in place without relinking'
+
+      back
+        make slot-patch-result
+          bind ok, true
+          bind relink-required, false
+          bind updated-binary, rehash-res.binary
+          bind used-size, slot-res.used-size
+          bind capacity, slot-res.capacity
+          bind detail, detail-msg
+          bind pages-rehashed, rehash-res.pages-rehashed
+          bind elapsed-microseconds, elapsed-us

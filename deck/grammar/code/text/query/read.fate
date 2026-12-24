@@ -1,0 +1,922 @@
+# The SQL `query` reader: runs ./mine.term through the text
+# grammar engine (deck/compiler/code/compile/mine-text.term)
+# from the baked copy in ./grammar.term and shapes the matched
+# tree into `query-document` values. Zero ad-hoc parsers.
+load @fate/base/list
+  find list
+  find get
+  find join
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/text
+  find trim
+  find to-upper-case
+  find substring
+  find rune-count
+
+load @fate/compiler/parser/tree
+  find parse
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/compile/feed/compile
+  find read-feed-mine-grammar
+
+load @fate/compiler/compile/mine-text
+  find mine-engine
+  find mine-match
+  find make-mine-engine
+  find run-mine
+  find match-text
+  find matches-named
+  find match-named
+
+load ./generated/grammar
+  find query-grammar-text
+
+load ./form
+  find query-cte
+  find query-select-item
+  find query-table
+  find query-join
+  find query-order-item
+  find query-assignment
+  find query-value-row
+  find query-when
+  find query-statement
+  find query-expr
+  find query-problem
+  find query-document
+
+firm query-engine-cache
+  like hash
+    like text
+    like mine-engine
+  make hash
+
+# Build the text grammar engine for `./mine.term`.
+task query-engine
+  like mine-engine
+
+  firm source
+    make token-source
+      bind file, '@fate/grammar/text/query/mine.term'
+      bind text, query-grammar-text()
+  firm parsed, parse(source)
+  firm rules, read-feed-mine-grammar(parsed.tree)
+
+  back make-mine-engine(rules, make hash)
+
+task cached-query-engine, mark private
+  like mine-engine
+
+  case query-engine-cache.has('default')
+    back query-engine-cache.get('default')
+
+  firm engine, query-engine()
+
+  query-engine-cache.set('default', engine)
+  back engine
+
+# Parse a SQL statement via the `query` mine mill.
+task parse-query
+  take source, like text
+  like query-document
+
+  firm total, rune-count(source)
+  firm engine, cached-query-engine()
+
+  case is-above(engine.refused.length, 0)
+    back
+      fail-query source
+        0
+        total
+        get(engine.refused, 0)
+        'check @fate/grammar/text/query/mine.term'
+  case is-equal(trim(source), '')
+    back
+      fail-query source
+        0
+        total
+        'SQL query is empty'
+        'write a SQL statement such as `select * from users`'
+
+  firm outcome, run-mine(engine, 'query', source)
+
+  sift outcome.match
+    case none
+      back
+        fail-query source
+          outcome.at
+          total
+          'SQL query could not be parsed at position {outcome.at}'
+          'check SQL syntax around position {outcome.at}'
+
+    case some
+      take root
+      firm bad-kw, find-reserved-ident(root, source)
+
+      case is-present(bad-kw)
+        back
+          fail-query source
+            0
+            total
+            'Unexpected reserved SQL keyword "{bad-kw}" used as identifier'
+            'quote identifiers or supply the missing expression before "{bad-kw}"'
+
+      firm top, only-named(root, 'top-statement')
+      firm stmt, shape-statement(source, get(top.children, 0))
+
+      back
+        make query-document
+          bind ok, true
+          bind source, source
+          bind start, root.start
+          bind end, root.end
+          bind statement, make some, stmt
+          bind problems, make list
+
+# ---- helpers ----
+task is-reserved-sql-word, mark private
+  take word, like text
+  like boolean
+
+  firm up, to-upper-case(word)
+
+  back
+    or
+      is-equal(up, 'SELECT')
+      is-equal(up, 'FROM')
+      is-equal(up, 'WHERE')
+      is-equal(up, 'JOIN')
+      is-equal(up, 'GROUP')
+      is-equal(up, 'ORDER')
+      is-equal(up, 'HAVING')
+      is-equal(up, 'LIMIT')
+      is-equal(up, 'OFFSET')
+      is-equal(up, 'UNION')
+      is-equal(up, 'INTO')
+      is-equal(up, 'VALUES')
+      is-equal(up, 'SET')
+      is-equal(up, 'INSERT')
+      is-equal(up, 'UPDATE')
+      is-equal(up, 'DELETE')
+      is-equal(up, 'WITH')
+
+task find-reserved-ident, mark private
+  take node, like mine-match
+  take source, like text
+  like text
+
+  case is-equal(node.rule, 'plain-ident')
+    firm word, match-text(node, source)
+
+    case is-reserved-sql-word(word)
+      back word
+
+    back ''
+
+  walk node.children
+    take child
+    firm found, find-reserved-ident(child, source)
+    case is-present(found)
+      back found
+
+  back ''
+
+task fail-query, mark private
+  take source, like text
+  take at, like number
+  take total, like number
+  take message, like text
+  take hint, like text
+  like query-document
+
+  flex problems, make list
+
+  problems.push
+    make query-problem
+      bind at, at
+      bind message, message
+      bind hint, hint
+
+  back
+    make query-document
+      bind ok, false
+      bind source, source
+      bind start, 0
+      bind end, total
+      bind statement, make none
+      bind problems, problems
+
+task only-named, mark private
+  take match, like mine-match
+  take rule, like text
+  like mine-match
+
+  sift match-named(match, rule)
+    case some
+      back value
+    case none
+      back match
+
+task has-named, mark private
+  take match, like mine-match
+  take rule, like text
+  like boolean
+
+  sift match-named(match, rule)
+    case some
+      back true
+    case none
+      back false
+
+task non-space-children, mark private
+  take match, like mine-match
+  like list, like mine-match
+
+  flex out, make list
+
+  walk match.children
+    take child
+
+    case
+      and
+        is-unequal(child.rule, 'space')
+        is-unequal(child.rule, 'gap')
+
+      out.push(child)
+
+  back out
+
+# ---- statement shaping ----
+task shape-statement, mark private
+  take source, like text
+  take match, like mine-match
+  like query-statement
+
+  firm rule, match.rule
+
+  case is-equal(rule, 'with-statement')
+    firm recursive, has-named(match, 'kw-recursive')
+    flex ctes, make list
+
+    walk matches-named(match, 'cte-item')
+      take item
+      firm cname, match-text(only-named(item, 'ident'), source)
+      firm cquery, shape-statement(source, only-named(item, 'union-select'))
+
+      ctes.push
+        make query-cte
+          bind name, cname
+          bind query, cquery
+
+    firm children, non-space-children(match)
+    firm last, get(children, subtract(children.length, 1))
+    flex body, shape-statement(source, last)
+
+    back
+      make query-with
+        bind recursive, recursive
+        bind ctes, ctes
+        bind body, body
+
+  case is-equal(rule, 'union-select')
+    firm selects, matches-named(match, 'select-statement')
+    firm ops, matches-named(match, 'union-op')
+    flex acc, shape-select(source, get(selects, 0))
+    flex i, 1
+
+    walk case, is-below(i, selects.length)
+      flex op, get(ops, subtract(i, 1))
+      firm is-all, has-named(op, 'kw-all')
+      firm rhs, shape-select(source, get(selects, i))
+      save acc
+        make query-union
+          bind all, is-all
+          bind left, acc
+          bind right, rhs
+      save i, add(i, 1)
+
+    back acc
+
+  case is-equal(rule, 'select-statement')
+    back shape-select(source, match)
+
+  case is-equal(rule, 'insert-statement')
+    firm table-name, match-text(only-named(match, 'qualified-ident'), source)
+    flex cols, make list
+
+    sift match-named(match, 'column-list')
+      case some
+        take col-list
+
+        walk matches-named(col-list, 'ident')
+          take col
+          cols.push(match-text(col, source))
+      case none
+        firm nothing, 0
+
+    flex rows, make list
+    flex src, make none
+
+    sift match-named(match, 'values-source')
+      case some
+        take vals
+
+        walk matches-named(vals, 'value-tuple')
+          take tup
+          firm row-vals, shape-expr-list(source, only-named(tup, 'expr-list'))
+
+          rows.push
+            make query-value-row, bind values, row-vals
+
+      case none
+        sift match-named(match, 'union-select')
+          case some
+            take sub
+            firm sub-stmt, shape-statement(source, sub)
+            save src, make some, sub-stmt
+          case none
+            firm nothing, 0
+
+    firm ret, shape-returning(source, match)
+
+    back
+      make query-insert
+        bind table, table-name
+        bind columns, cols
+        bind rows, rows
+        bind source, src
+        bind returning, ret
+
+  case is-equal(rule, 'update-statement')
+    firm tbl, shape-table(source, only-named(match, 'named-table'))
+    flex assigns, make list
+
+    walk matches-named(match, 'assignment')
+      take a
+      firm col, match-text(only-named(a, 'ident'), source)
+      firm val, shape-expr(source, only-named(a, 'expr'))
+
+      assigns.push
+        make query-assignment
+          bind column, col
+          bind value, val
+
+    firm where-expr, shape-where(source, match)
+    firm ret, shape-returning(source, match)
+
+    back
+      make query-update
+        bind table, tbl
+        bind assignments, assigns
+        bind where, where-expr
+        bind returning, ret
+
+  case is-equal(rule, 'delete-statement')
+    firm tbl, shape-table(source, only-named(match, 'named-table'))
+    firm where-expr, shape-where(source, match)
+    firm ret, shape-returning(source, match)
+
+    back
+      make query-delete
+        bind table, tbl
+        bind where, where-expr
+        bind returning, ret
+
+  back shape-select(source, match)
+
+task shape-select, mark private
+  take source, like text
+  take match, like mine-match
+  like query-statement
+
+  flex distinct, has-named(match, 'kw-distinct')
+  firm items, shape-select-list(source, only-named(match, 'select-list'))
+
+  flex from-tbl, make none
+  flex joins, make list
+
+  sift match-named(match, 'from-clause')
+    case some
+      take from-match
+      firm tbl-src, only-named(from-match, 'table-source')
+      firm shaped-tbl, shape-table(source, get(tbl-src.children, 0))
+      save from-tbl, make some, shaped-tbl
+
+      walk matches-named(from-match, 'join-clause')
+        take jm
+        flex kind, 'INNER'
+
+        sift match-named(jm, 'join-kind')
+          case some
+            take jk
+            save kind, normalize-join-kind(match-text(jk, source))
+          case none
+            save kind, 'INNER'
+
+        firm jtbl-src, only-named(jm, 'table-source')
+        firm jtbl, shape-table(source, get(jtbl-src.children, 0))
+        flex jcond, make none
+
+        sift match-named(jm, 'expr')
+          case some
+            take cond-m
+            firm shaped-jcond, shape-expr(source, cond-m)
+            save jcond, make some, shaped-jcond
+          case none
+            save jcond, make none
+
+        joins.push
+          make query-join
+            bind kind, kind
+            bind table, jtbl
+            bind condition, jcond
+
+    case none
+      firm nothing, 0
+
+  firm where-expr, shape-where(source, match)
+  flex group-by, make list
+
+  sift match-named(match, 'group-by-clause')
+    case some
+      take gb
+      save group-by, shape-expr-list(source, only-named(gb, 'expr-list'))
+    case none
+      firm nothing, 0
+
+  flex having-expr, make none
+
+  sift match-named(match, 'having-clause')
+    case some
+      take hv
+      firm shaped-having, shape-expr(source, only-named(hv, 'expr'))
+      save having-expr, make some, shaped-having
+    case none
+      firm nothing, 0
+
+  flex order-by, make list
+
+  sift match-named(match, 'order-by-clause')
+    case some
+      take ob
+
+      walk matches-named(ob, 'order-item')
+        take oi
+        firm oexpr, shape-expr(source, only-named(oi, 'expr'))
+        flex dir, 'ASC'
+
+        sift match-named(oi, 'order-dir')
+          case some
+            take dm
+            save dir, to-upper-case(trim(match-text(dm, source)))
+          case none
+            save dir, 'ASC'
+
+        order-by.push
+          make query-order-item
+            bind expr, oexpr
+            bind direction, dir
+
+    case none
+      firm nothing, 0
+
+  flex limit-expr, make none
+
+  sift match-named(match, 'limit-clause')
+    case some
+      take lm
+      firm shaped-limit, shape-expr(source, only-named(lm, 'expr'))
+      save limit-expr, make some, shaped-limit
+    case none
+      firm nothing, 0
+
+  flex offset-expr, make none
+
+  sift match-named(match, 'offset-clause')
+    case some
+      take om
+      firm shaped-offset, shape-expr(source, only-named(om, 'expr'))
+      save offset-expr, make some, shaped-offset
+    case none
+      firm nothing, 0
+
+  back
+    make query-select
+      bind distinct, distinct
+      bind items, items
+      bind from, from-tbl
+      bind joins, joins
+      bind where, where-expr
+      bind group-by, group-by
+      bind having, having-expr
+      bind order-by, order-by
+      bind limit, limit-expr
+      bind offset, offset-expr
+
+task normalize-join-kind, mark private
+  take raw, like text
+  like text
+
+  firm up, to-upper-case(trim(raw))
+
+  case is-equal(up, 'LEFT')
+    back 'LEFT'
+  case is-equal(up, 'RIGHT')
+    back 'RIGHT'
+  case is-equal(up, 'FULL')
+    back 'FULL'
+  case is-equal(up, 'CROSS')
+    back 'CROSS'
+  case is-equal(up, 'INNER')
+    back 'INNER'
+
+  back up
+
+task shape-select-list, mark private
+  take source, like text
+  take match, like mine-match
+  like list, like query-select-item
+
+  flex out, make list
+
+  walk matches-named(match, 'select-item')
+    take si
+    firm inner, get(si.children, 0)
+    fork
+      case is-equal(inner.rule, 'bare-star')
+        out.push
+          make select-star, bind table, make none
+      miss
+        fork
+          case is-equal(inner.rule, 'table-star')
+            firm tname, match-text(only-named(inner, 'ident'), source)
+
+            out.push
+              make select-star, bind table, make some, tname
+          miss
+            firm ex, shape-expr(source, only-named(inner, 'expr'))
+            firm al, shape-alias(source, inner)
+
+            out.push
+              make select-expr
+                bind expr, ex
+                bind alias, al
+
+  back out
+
+task shape-alias, mark private
+  take source, like text
+  take match, like mine-match
+  like maybe, like text
+
+  sift match-named(match, 'alias-clause')
+    case some
+      take ac
+      firm inner, get(ac.children, 0)
+
+      case is-equal(inner.rule, 'explicit-alias')
+        firm alias-text, match-text(only-named(inner, 'ident'), source)
+        back make some, alias-text
+
+      firm short-text, match-text(only-named(inner, 'short-ident'), source)
+      back make some, short-text
+
+    case none
+      back make none
+
+task shape-table, mark private
+  take source, like text
+  take match, like mine-match
+  like query-table
+
+  case is-equal(match.rule, 'subquery-table')
+    firm sub, shape-statement(source, only-named(match, 'union-select'))
+    firm al, shape-alias(source, match)
+
+    back
+      make table-subquery
+        bind query, sub
+        bind alias, al
+
+  firm name, match-text(only-named(match, 'qualified-ident'), source)
+  firm al, shape-alias(source, match)
+
+  back
+    make table-named
+      bind name, name
+      bind alias, al
+
+task shape-where, mark private
+  take source, like text
+  take match, like mine-match
+  like maybe, like query-expr
+
+  sift match-named(match, 'where-clause')
+    case some
+      take wm
+      firm cond, shape-expr(source, only-named(wm, 'expr'))
+
+      back make some, cond
+    case none
+      back make none
+
+task shape-returning, mark private
+  take source, like text
+  take match, like mine-match
+  like list, like query-select-item
+
+  sift match-named(match, 'returning-clause')
+    case some
+      take rm
+      back shape-select-list(source, only-named(rm, 'select-list'))
+    case none
+      back make list
+
+# ---- expression shaping ----
+task shape-expr-list, mark private
+  take source, like text
+  take match, like mine-match
+  like list, like query-expr
+
+  flex out, make list
+  walk matches-named(match, 'expr')
+    take em
+    out.push(shape-expr(source, em))
+
+  back out
+
+task shape-expr, mark private
+  take source, like text
+  take match, like mine-match
+  like query-expr
+
+  firm rule, match.rule
+
+  case is-equal(rule, 'expr')
+    back shape-expr(source, only-named(match, 'or-expr'))
+
+  case is-equal(rule, 'or-expr')
+    firm parts, matches-named(match, 'and-expr')
+    flex acc, shape-expr(source, get(parts, 0))
+    flex i, 1
+
+    walk case, is-below(i, parts.length)
+      save acc
+        make expr-binary
+          bind operator, 'OR'
+          bind left, acc
+          bind right, shape-expr(source, get(parts, i))
+      save i, add(i, 1)
+
+    back acc
+
+  case is-equal(rule, 'and-expr')
+    firm parts, matches-named(match, 'not-expr')
+    flex acc, shape-expr(source, get(parts, 0))
+    flex i, 1
+
+    walk case, is-below(i, parts.length)
+      save acc
+        make expr-binary
+          bind operator, 'AND'
+          bind left, acc
+          bind right, shape-expr(source, get(parts, i))
+      save i, add(i, 1)
+
+    back acc
+
+  case is-equal(rule, 'not-expr')
+    back shape-expr(source, get(match.children, 0))
+  case is-equal(rule, 'negated-expr')
+    back
+      make expr-unary
+        bind operator, 'NOT'
+        bind operand, shape-expr(source, only-named(match, 'not-expr'))
+
+  case is-equal(rule, 'predicate')
+    firm left, shape-expr(source, only-named(match, 'additive'))
+
+    sift match-named(match, 'predicate-tail')
+      case some
+        take tail-wrap
+        firm tail, get(tail-wrap.children, 0)
+
+        case is-equal(tail.rule, 'is-null-tail')
+          back
+            make expr-is-null
+              bind operand, left
+              bind negated, has-named(tail, 'kw-not')
+
+        case is-equal(tail.rule, 'between-tail')
+          firm adds, matches-named(tail, 'additive')
+
+          back
+            make expr-between
+              bind operand, left
+              bind low, shape-expr(source, get(adds, 0))
+              bind high, shape-expr(source, get(adds, 1))
+              bind negated, has-named(tail, 'kw-not')
+
+        case is-equal(tail.rule, 'in-tail')
+          firm neg, has-named(tail, 'kw-not')
+
+          sift match-named(tail, 'union-select')
+            case some
+              take sub
+              back
+                make expr-in-subquery
+                  bind operand, left
+                  bind query, shape-statement(source, sub)
+                  bind negated, neg
+
+            case none
+              firm items, shape-expr-list(source, only-named(tail, 'expr-list'))
+
+              back
+                make expr-in-list
+                  bind operand, left
+                  bind items, items
+                  bind negated, neg
+
+        case is-equal(tail.rule, 'like-tail')
+          flex op, 'LIKE'
+
+          case has-named(tail, 'kw-ilike')
+            save op, 'ILIKE'
+
+          case has-named(tail, 'kw-not')
+            save op, 'NOT {op}'
+
+          back
+            make expr-binary
+              bind operator, op
+              bind left, left
+              bind right, shape-expr(source, only-named(tail, 'additive'))
+
+        flex op, trim(match-text(only-named(tail, 'compare-op'), source))
+
+        back
+          make expr-binary
+            bind operator, op
+            bind left, left
+            bind right, shape-expr(source, only-named(tail, 'additive'))
+
+      case none
+        back left
+
+  case
+    or
+      is-equal(rule, 'additive')
+      is-equal(rule, 'multiplicative')
+
+    firm parts, non-space-children(match)
+    flex acc, shape-expr(source, get(parts, 0))
+    flex i, 1
+
+    walk case, is-below(add(i, 1), parts.length)
+      flex op, trim(match-text(get(parts, i), source))
+      firm rhs, shape-expr(source, get(parts, add(i, 1)))
+      save acc
+        make expr-binary
+          bind operator, op
+          bind left, acc
+          bind right, rhs
+      save i, add(i, 2)
+
+    back acc
+
+  case
+    or
+      is-equal(rule, 'unary')
+      is-equal(rule, 'primary')
+
+    back shape-expr(source, get(match.children, 0))
+
+  case is-equal(rule, 'signed-expr')
+    firm raw, trim(match-text(match, source))
+    flex op, substring(raw, 0, 1)
+
+    back
+      make expr-unary
+        bind operator, op
+        bind operand, shape-expr(source, only-named(match, 'unary'))
+
+  case is-equal(rule, 'interp')
+    firm inner, get(match.children, 0)
+    flex body, only-named(inner, 'interp-single-body')
+
+    case is-equal(inner.rule, 'interp-double')
+      save body, only-named(inner, 'interp-double-body')
+
+    back make expr-interp, bind expression, trim(match-text(body, source))
+
+  case is-equal(rule, 'case-expr')
+    firm inner, get(match.children, 0)
+    flex subject, make none
+    flex fallback, make none
+    firm top-exprs, matches-named(inner, 'expr')
+
+    fork
+      case is-equal(inner.rule, 'simple-case')
+        firm sub-expr, shape-expr(source, get(top-exprs, 0))
+        save subject, make some, sub-expr
+
+        case is-above(top-exprs.length, 1)
+          firm fb1, shape-expr(source, get(top-exprs, 1))
+          save fallback, make some, fb1
+      miss
+        case is-above(top-exprs.length, 0)
+          firm fb0, shape-expr(source, get(top-exprs, 0))
+          save fallback, make some, fb0
+
+    flex branches, make list
+
+    walk matches-named(inner, 'when-branch')
+      take wb
+      firm wexprs, matches-named(wb, 'expr')
+
+      branches.push
+        make query-when
+          bind condition, shape-expr(source, get(wexprs, 0))
+          bind result, shape-expr(source, get(wexprs, 1))
+
+    back
+      make expr-case
+        bind subject, subject
+        bind branches, branches
+        bind fallback, fallback
+
+  case is-equal(rule, 'subquery-expr')
+    back
+      make expr-subquery
+        bind query, shape-statement(source, only-named(match, 'union-select'))
+  case is-equal(rule, 'paren-expr')
+    back make expr-group, bind body, shape-expr(source, only-named(match, 'expr'))
+
+  case is-equal(rule, 'string-literal')
+    firm raw, match-text(match, source)
+    firm inner, substring(raw, 1, subtract(rune-count(raw), 1))
+
+    back make expr-string, bind value, inner
+
+  case is-equal(rule, 'number-literal')
+    back make expr-number, bind value, match-text(match, source)
+  case is-equal(rule, 'bool-literal')
+    back make expr-bool, bind value, has-named(match, 'kw-true')
+  case is-equal(rule, 'null-literal')
+    back make expr-null, bind dummy, true
+  case is-equal(rule, 'param-literal')
+    back make expr-param, bind raw, match-text(match, source)
+
+  case is-equal(rule, 'func-call')
+    firm fname, match-text(only-named(match, 'ident'), source)
+    flex distinct, false
+    flex args, make list
+
+    sift match-named(match, 'func-args')
+      case some
+        take fa
+        firm inner, get(fa.children, 0)
+
+        fork
+          case is-equal(inner.rule, 'bare-star')
+            args.push
+              make expr-star, bind dummy, true
+          miss
+            fork
+              case is-equal(inner.rule, 'distinct-args')
+                save distinct, true
+                save args, shape-expr-list(source, only-named(inner, 'expr-list'))
+              miss
+                save args, shape-expr-list(source, inner)
+
+      case none
+        firm nothing, 0
+
+    back
+      make expr-call
+        bind name, fname
+        bind distinct, distinct
+        bind arguments, args
+
+  case is-equal(rule, 'qualified-ident')
+    flex parts, make list
+    walk matches-named(match, 'ident')
+      take id
+      parts.push(match-text(id, source))
+
+    back make expr-ident, bind parts, parts
+
+  flex fallback-parts, make list
+
+  fallback-parts.push(match-text(match, source))
+  back make expr-ident, bind parts, fallback-parts

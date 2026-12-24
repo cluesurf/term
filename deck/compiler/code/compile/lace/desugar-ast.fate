@@ -1,0 +1,815 @@
+# Shared AST node builders, layout detection, and expression
+# lowering helpers for `compile/lace/desugar`.
+mark stable
+
+load @fate/base/bytes
+  find byte-at-or
+  find from-text
+  find length, name bytes-length
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find starts-with
+  find substring
+
+load @fate/compiler/parser/diagnostic
+  find span
+
+load @fate/compiler/compile/node
+  find assign-op
+  find binary-op
+  find boolean-type
+  find bytes-type
+  find chunk-part
+  find expression
+  find field-value
+  find float-type
+  find number-type
+  find statement
+  find statement-branch
+  find string-type
+  find template-part
+  find type
+  find unary-op
+  find unit-type
+  find value-branch
+  find value-part
+
+load ./form
+  find expression-value-type
+  find lace-expression
+  find lace-step
+  find lace-template-part
+  find lace-value-type
+
+form desugar-state, mark shared
+  link source-span, like span
+  link is-bytes, like boolean
+  link uses-layout, like boolean
+  link indent-unit, like text
+  link in-group, like boolean
+  link buffer-name, like text
+  link offset-base-name, like text
+  link counter, like number
+
+task next-identifier
+  take state, like desugar-state
+  take prefix, like text
+  like text
+
+  firm current, state.counter
+  save state.counter, add(current, 1)
+  back '__lace-{prefix}-{current}'
+
+task some-type
+  take given, like type
+  like maybe, like type
+
+  back make some, given
+
+task none-type
+  like maybe, like type
+
+  back make none
+
+task byte-buffer-type
+  like type
+
+  back
+    make type.array
+      bind element, number-type()
+
+task empty-statements
+  like list, like statement
+
+  flex empty, like list, like statement
+    make list
+  back empty
+
+# roam-reason: structural recursion over finite lace-value-type AST trees
+task lace-type-to-node-type
+  mark roam
+  take value-type, like lace-value-type
+  like type
+
+  sift value-type
+    case text-type
+      back string-type()
+    case bytes-type
+      back bytes-type()
+    case number-type
+      back number-type()
+    case float-type
+      back float-type()
+    case boolean-type
+      back boolean-type()
+    case void-type
+      back unit-type()
+    case list-type
+      take element-types
+
+      case is-above(element-types.length, 0)
+        back
+          make type.array
+            bind element, lace-type-to-node-type(element-types.get(0))
+
+      back byte-buffer-type()
+    case maybe-type
+      take inner-types
+      flex type-arguments, like list, like type
+        make list
+
+      case is-above(inner-types.length, 0)
+        type-arguments.push(lace-type-to-node-type(inner-types.get(0)))
+
+      back
+        make type.named
+          bind name, 'maybe'
+          bind args, type-arguments
+    case hash-type
+      take key-types
+      take value-types
+      flex key-node, string-type()
+      flex value-node, string-type()
+
+      case is-above(key-types.length, 0)
+        save key-node, lace-type-to-node-type(key-types.get(0))
+      case is-above(value-types.length, 0)
+        save value-node, lace-type-to-node-type(value-types.get(0))
+
+      back
+        make type.map
+          bind key, key-node
+          bind value, value-node
+    case custom-type
+      take name
+      back
+        make type.named
+          bind name, name
+
+# ---- AST node and statement builders ----
+
+task integer-node
+  take state, like desugar-state
+  take value, like number
+  like expression
+
+  back
+    make expression.integer
+      bind value, value
+      bind span, state.source-span
+      bind type, some-type(number-type())
+
+task string-node
+  take state, like desugar-state
+  take value, like text
+  like expression
+
+  back
+    make expression.string
+      bind value, value
+      bind span, state.source-span
+      bind type, some-type(string-type())
+
+task boolean-node
+  take state, like desugar-state
+  take value, like boolean
+  like expression
+
+  back
+    make expression.boolean
+      bind value, value
+      bind span, state.source-span
+      bind type, some-type(boolean-type())
+
+task variable-node
+  take state, like desugar-state
+  take variable-name, like text
+  take declared-type, like maybe, like type
+  like expression
+
+  back
+    make expression.variable
+      bind name, variable-name
+      bind span, state.source-span
+      bind type, declared-type
+
+task binary-operator-from-name
+  take operator-name, like text
+  like maybe, like binary-op
+
+  sift operator-name
+    case '+'
+    case 'add'
+      back make some, make binary-op.plus
+    case '-'
+    case 'subtract'
+      back make some, make binary-op.minus
+    case '*'
+    case 'multiply'
+      back make some, make binary-op.times
+    case '/'
+    case 'divide'
+      back make some, make binary-op.divide
+    case '%'
+    case 'modulo'
+      back make some, make binary-op.remainder
+    case '=='
+    case 'is-equal'
+    case 'is-same'
+      back make some, make binary-op.equal
+    case '!='
+    case 'is-unequal'
+    case 'is-different'
+      back make some, make binary-op.unequal
+    case '\<'
+    case 'is-below'
+      back make some, make binary-op.below
+    case '\<='
+    case 'is-maximum'
+      back make some, make binary-op.at-most
+    case '\>'
+    case 'is-above'
+      back make some, make binary-op.above
+    case '\>='
+    case 'is-minimum'
+      back make some, make binary-op.at-least
+    case '&&'
+    case 'and'
+      back make some, make binary-op.both
+    case '||'
+    case 'or'
+      back make some, make binary-op.either
+    miss
+      back make none
+
+task binary-node
+  take state, like desugar-state
+  take operator-name, like text
+  take left, like expression
+  take right, like expression
+  take result-type, like type
+  like expression
+
+  flex resolved, make binary-op.plus
+
+  sift binary-operator-from-name(operator-name)
+    case some
+      take found
+      save resolved, found
+    case none
+      firm nothing, 0
+
+  back
+    make expression.binary
+      bind op, resolved
+      bind left, left
+      bind right, right
+      bind span, state.source-span
+      bind type, some-type(result-type)
+
+task unary-node
+  take state, like desugar-state
+  take operator, like unary-op
+  take operand, like expression
+  take result-type, like type
+  like expression
+
+  back
+    make expression.unary
+      bind op, operator
+      bind operand, operand
+      bind span, state.source-span
+      bind type, some-type(result-type)
+
+task member-node
+  take state, like desugar-state
+  take target, like expression
+  take member-name, like text
+  take declared-type, like maybe, like type
+  like expression
+
+  back
+    make expression.member
+      bind target, target
+      bind name, member-name
+      bind span, state.source-span
+      bind type, declared-type
+
+task call-node
+  take state, like desugar-state
+  take callee-name, like text
+  take arguments, like list, like expression
+  take declared-type, like maybe, like type
+  like expression
+
+  back
+    make expression.call
+      bind callee, variable-node(state, callee-name, none-type())
+      bind args, arguments
+      bind span, state.source-span
+      bind type, declared-type
+
+task call-one
+  take state, like desugar-state
+  take callee-name, like text
+  take first, like expression
+  take declared-type, like maybe, like type
+  like expression
+
+  flex arguments, like list, like expression
+    make list
+  arguments.push(first)
+  back
+    call-node
+      bind state, state
+      bind callee-name, callee-name
+      bind arguments, arguments
+      bind declared-type, declared-type
+
+task call-two
+  take state, like desugar-state
+  take callee-name, like text
+  take first, like expression
+  take second, like expression
+  take declared-type, like maybe, like type
+  like expression
+
+  flex arguments, like list, like expression
+    make list
+  arguments.push(first)
+  arguments.push(second)
+  back
+    call-node
+      bind state, state
+      bind callee-name, callee-name
+      bind arguments, arguments
+      bind declared-type, declared-type
+
+task let-statement
+  take state, like desugar-state
+  take variable-name, like text
+  take mutable, like boolean
+  take initial-value, like expression
+  take declared-type, like maybe, like type
+  like statement
+
+  back
+    make statement.let
+      bind name, variable-name
+      bind init, initial-value
+      bind mutable, mutable
+      bind span, state.source-span
+      bind type, declared-type
+
+task assign-statement
+  take state, like desugar-state
+  take variable-name, like text
+  take value, like expression
+  take declared-type, like maybe, like type
+  like statement
+
+  back
+    make statement.assign
+      bind target
+        variable-node
+          bind state, state
+          bind variable-name, variable-name
+          bind declared-type, declared-type
+      bind op, make assign-op.set
+      bind value, value
+      bind span, state.source-span
+
+task step-assign
+  take state, like desugar-state
+  take variable-name, like text
+  take operator-name, like text
+  take delta, like number
+  like statement
+
+  firm current, variable-node(state, variable-name, some-type(number-type()))
+  firm updated, binary-node(state, operator-name, current, integer-node(state, delta), number-type())
+  back assign-statement(state, variable-name, updated, some-type(number-type()))
+
+task expression-statement
+  take state, like desugar-state
+  take inner, like expression
+  like statement
+
+  back
+    make statement.expression
+      bind expr, inner
+      bind span, state.source-span
+
+task if-statement
+  take state, like desugar-state
+  take condition, like expression
+  take then-body, like list, like statement
+  take else-body, like list, like statement
+  like statement
+
+  flex branches, like list, like statement-branch
+    make list
+  branches.push
+    make statement-branch
+      bind cond, condition
+      bind body, then-body
+
+  flex otherwise, like maybe, like list, like statement
+    make none
+
+  case is-above(else-body.length, 0)
+    save otherwise, make some, else-body
+
+  back
+    make statement.if
+      bind branches, branches
+      bind otherwise, otherwise
+      bind span, state.source-span
+
+task while-statement
+  take state, like desugar-state
+  take condition, like expression
+  take loop-body, like list, like statement
+  like statement
+
+  back
+    make statement.while
+      bind cond, condition
+      bind body, loop-body
+      bind span, state.source-span
+
+task emit-counted-loop
+  take state, like desugar-state
+  take index-name, like text
+  take limit-expression, like expression
+  take loop-body, like list, like statement
+  take statements, like list, like statement
+
+  firm index-variable, variable-node(state, index-name, some-type(number-type()))
+  statements.push(let-statement(state, index-name, true, integer-node(state, 0), some-type(number-type())))
+  loop-body.push
+    step-assign
+      bind state, state
+      bind variable-name, index-name
+      bind operator-name, '+'
+      bind delta, 1
+  statements.push(while-statement(state, binary-node(state, '\<', index-variable, limit-expression, boolean-type()), loop-body))
+
+task empty-byte-buffer-node
+  take state, like desugar-state
+  like expression
+
+  back
+    make expression.array
+      bind items, make list
+      bind span, state.source-span
+      bind type, some-type(byte-buffer-type())
+
+# ---- Layout detection and expression lowering ----
+
+# roam-reason: structural recursion over finite lace-step trees
+task steps-use-layout
+  mark roam
+  take steps, like list, like lace-step
+  like boolean
+
+  walk steps
+    take step
+
+    sift step
+      case emit-indent
+      case emit-group
+      case emit-soft
+        back true
+      case walk-step
+        take body
+        take separator-steps
+
+        case or(steps-use-layout(body), steps-use-layout(separator-steps))
+          back true
+      case fork-step
+        take hold-body
+        take miss-body
+
+        case or(steps-use-layout(hold-body), steps-use-layout(miss-body))
+          back true
+      case sift-step
+        take arms
+        take fallback
+
+        walk arms
+          take arm
+
+          case steps-use-layout(arm.body)
+            back true
+
+        case steps-use-layout(fallback)
+          back true
+      case meet-step
+        take body
+
+        case steps-use-layout(body)
+          back true
+      miss firm nothing, 0
+
+  back false
+
+task current-offset-expression
+  take state, like desugar-state
+  like expression
+
+  fork
+    case state.is-bytes
+      firm buffer-variable, variable-node(state, state.buffer-name, some-type(byte-buffer-type()))
+      firm buffer-length, member-node(state, buffer-variable, 'length', some-type(number-type()))
+
+      case is-present(state.offset-base-name)
+        firm base-variable, variable-node(state, state.offset-base-name, some-type(number-type()))
+        back binary-node(state, '+', base-variable, buffer-length, number-type())
+
+      back buffer-length
+    miss
+      firm output-variable, variable-node(state, state.buffer-name, some-type(string-type()))
+      back call-one(state, 'byte-length', output-variable, some-type(number-type()))
+
+# roam-reason: structural recursion over finite lace-expression trees
+task desugar-lace-expression
+  mark roam
+  take state, like desugar-state
+  take node, like lace-expression
+  like expression
+
+  sift node
+    case text-literal
+      take content
+      back string-node(state, content)
+    case number-literal
+      take value
+      back integer-node(state, value)
+    case float-literal
+      take value
+      back
+        make expression.float
+          bind value, value
+          bind span, state.source-span
+          bind type, some-type(float-type())
+    case boolean-literal
+      take value
+      back boolean-node(state, value)
+    case variable-read
+      take name
+      take value-type
+      back variable-node(state, name, some-type(lace-type-to-node-type(value-type)))
+    case field-read
+      take owner
+      take path
+      take value-type
+      flex current, variable-node(state, owner, none-type())
+      firm final-type, lace-type-to-node-type(value-type)
+      flex path-index, 0
+
+      walk path
+        take segment
+        flex segment-type, none-type()
+
+        case is-equal(add(path-index, 1), path.length)
+          save segment-type, some-type(final-type)
+
+        save current
+          member-node
+            bind state, state
+            bind target, current
+            bind member-name, segment
+            bind declared-type, segment-type
+        save path-index, add(path-index, 1)
+
+      back current
+    case sink-offset
+      back current-offset-expression(state)
+    case call-expression
+      take callee
+      take arguments
+      take value-type
+      firm result-type, lace-type-to-node-type(value-type)
+
+      case and(starts-with(callee, '__method:'), is-above(arguments.length, 0))
+        firm method-name
+          substring
+            bind value, callee
+            bind start-index, 9
+            bind end-index, callee.length
+        firm receiver, desugar-lace-expression(state, arguments.get(0))
+        flex method-arguments, like list, like expression
+          make list
+        flex argument-index, 1
+
+        walk case, is-below(argument-index, arguments.length)
+          method-arguments.push(desugar-lace-expression(state, arguments.get(argument-index)))
+          save argument-index, add(argument-index, 1)
+
+        back
+          make expression.call
+            bind callee, member-node(state, receiver, method-name, none-type())
+            bind args, method-arguments
+            bind span, state.source-span
+            bind type, some-type(result-type)
+
+      case and(is-equal(callee, 'not'), is-equal(arguments.length, 1))
+        firm not-operator, make unary-op.not
+        back unary-node(state, not-operator, desugar-lace-expression(state, arguments.get(0)), boolean-type())
+
+      case and(is-equal(callee, 'negate'), is-equal(arguments.length, 1))
+        firm negate-operator, make unary-op.negate
+        back unary-node(state, negate-operator, desugar-lace-expression(state, arguments.get(0)), result-type)
+
+      case is-equal(arguments.length, 2)
+        sift binary-operator-from-name(callee)
+          case some
+            take binary-operator
+            firm left-value, desugar-lace-expression(state, arguments.get(0))
+            firm right-value, desugar-lace-expression(state, arguments.get(1))
+            back
+              make expression.binary
+                bind op, binary-operator
+                bind left, left-value
+                bind right, right-value
+                bind span, state.source-span
+                bind type, some-type(result-type)
+          case none
+            firm nothing, 0
+
+      flex lowered-arguments, like list, like expression
+        make list
+
+      walk arguments
+        take argument
+        lowered-arguments.push(desugar-lace-expression(state, argument))
+
+      back call-node(state, callee, lowered-arguments, some-type(result-type))
+    case binary-expression
+      take operator
+      take operands
+      take value-type
+
+      case is-minimum(operands.length, 2)
+        firm left-value, desugar-lace-expression(state, operands.get(0))
+        firm right-value, desugar-lace-expression(state, operands.get(1))
+        back binary-node(state, operator, left-value, right-value, lace-type-to-node-type(value-type))
+
+      back integer-node(state, 0)
+    case record-literal
+      take type-name
+      take field-names
+      take field-values
+      take value-type
+      flex lowered-fields, like list, like field-value
+        make list
+      flex field-index, 0
+
+      walk field-names
+        take field-name
+
+        case is-below(field-index, field-values.length)
+          lowered-fields.push
+            make field-value
+              bind name, field-name
+              bind value, desugar-lace-expression(state, field-values.get(field-index))
+
+        save field-index, add(field-index, 1)
+
+      back
+        make expression.record
+          bind name, type-name
+          bind fields, lowered-fields
+          bind span, state.source-span
+          bind type, some-type(lace-type-to-node-type(value-type))
+    case list-literal
+      take items
+      take value-type
+      flex lowered-items, like list, like expression
+        make list
+
+      walk items
+        take item
+        lowered-items.push(desugar-lace-expression(state, item))
+
+      back
+        make expression.array
+          bind items, lowered-items
+          bind span, state.source-span
+          bind type, some-type(lace-type-to-node-type(value-type))
+    case template-expression
+      take parts
+      flex lowered-parts, like list, like template-part
+        make list
+
+      walk parts
+        take part
+
+        sift part
+          case literal-part
+            take content
+            lowered-parts.push(chunk-part(content))
+          case expression-part
+            take value
+            lowered-parts.push(value-part(desugar-lace-expression(state, value)))
+
+      back
+        make expression.template
+          bind parts, lowered-parts
+          bind span, state.source-span
+          bind type, some-type(string-type())
+    case conditional-expression
+      take branches
+      take value-type
+
+      case is-minimum(branches.length, 3)
+        flex value-branches, like list, like value-branch
+          make list
+        value-branches.push
+          make value-branch
+            bind cond, desugar-lace-expression(state, branches.get(0))
+            bind value, desugar-lace-expression(state, branches.get(1))
+
+        back
+          make expression.conditional
+            bind branches, value-branches
+            bind otherwise, make some, desugar-lace-expression(state, branches.get(2))
+            bind span, state.source-span
+            bind type, some-type(lace-type-to-node-type(value-type))
+
+      back integer-node(state, 0)
+
+task desugar-as-text-expression
+  take state, like desugar-state
+  take node, like lace-expression
+  like expression
+
+  firm lowered, desugar-lace-expression(state, node)
+
+  sift expression-value-type(node)
+    case text-type
+      back lowered
+    miss
+      back call-one(state, 'to-text', lowered, some-type(string-type()))
+
+task parse-integer-tag, mark private
+  take raw-text, like text
+  like number
+
+  firm encoded, from-text(raw-text)
+  firm total, bytes-length(encoded)
+
+  case is-equal(total, 0)
+    back 0
+
+  flex negative, false
+  flex position, 0
+  firm first-octet
+    byte-at-or
+      bind value, encoded
+      bind index, 0
+      bind fallback, 0
+
+  case is-equal(first-octet, 45)
+    save negative, true
+    save position, 1
+
+  flex accumulator, 0
+
+  walk case, is-below(position, total)
+    firm octet
+      byte-at-or
+        bind value, encoded
+        bind index, position
+        bind fallback, 0
+
+    case and(is-minimum(octet, 48), is-maximum(octet, 57))
+      save accumulator, add(multiply(accumulator, 10), subtract(octet, 48))
+
+    save position, add(position, 1)
+
+  case negative
+    back subtract(0, accumulator)
+
+  back accumulator
+
+task literal-match-expression
+  take state, like desugar-state
+  take tag, like text
+  take subject-type, like lace-value-type
+  like expression
+
+  sift subject-type
+    case boolean-type
+      back boolean-node(state, is-equal(tag, 'true'))
+    case number-type
+      back integer-node(state, parse-integer-tag(tag))
+    miss
+      back string-node(state, tag)

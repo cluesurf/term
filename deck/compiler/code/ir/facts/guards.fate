@@ -1,0 +1,2370 @@
+# List indexes proven inside their list for a whole counted
+# loop, once a guard written before the loop holds
+# (note/project/term/compiler/codegen/passes.md, P2; F3 ranges
+# in note/project/term/compiler/codegen/shared.md). The emitter
+# writes the loop twice: the guard true runs a copy with no
+# bounds checks, the guard false runs the original, checked,
+# unchanged. So a run that could reach outside a list takes the
+# checked copy and stops exactly where it always did.
+#
+# The loop: `while (small < big)` where
+#
+# - `small` is a counter written exactly once in the loop, by a top-level `small =
+# small + 1`
+#
+# - `big` is an integer literal, or a variable written never or exactly once, by a
+# top-level `big = big - 1`
+#   - neither is written by any closure in the program
+# - nothing in the body is a call, a closure or an await, but a call that reaches no
+# list or takes its lists lent While a turn's accesses run
+# (before either step), small in [small0, big0 - 1] and big in
+# [small0 + 1, big0]. An index `small + c`, `big + c`, a
+# body-local `let x = small + c` read as `x`, a name the loop
+# never writes, or a literal, is then inside known bounds, and
+# the guard asks, per list, that the lowest is at least 0 and
+# the highest below the list's length. Every index into a list
+# in the body must be one of those shapes, or the loop gets no
+# guard. Beside it: the calls the guard lets run an unchecked
+# copy of a task whose integer arithmetic is safe below a bound,
+# the bound itself (`integer-bounds`, interval arithmetic), the
+# divisions that bound proves unsigned, the types that hold no
+# list, and the tasks that reach no list.
+# test/ir/facts/bounds.ts holds the shapes that must NOT get a
+# guard.
+#
+# Ported from ir/facts/bounds.ts (self-hosting, 2026-10-06),
+# which stays as the face: it makes the maps and sets the
+# emitters ask of by identity, builds the TypeScript shape of a
+# guard, hands in the lent lists as a hash, and keeps the
+# list-free test's memo across the calls a caller makes of it
+# (`list-freedom`, shared). Every reflective walk of the
+# original skipped `type` and `span`, as compile/node-reach.tree
+# does when told to; a walk that stopped at a node, or read a
+# node's place among its statements, reads it from node-reach's
+# pre-order shape (log.md, `ir/facts/steps`), and the one that
+# needed statements and expressions interleaved reads
+# node-reach's `order`.
+load @fate/base/list
+  find list
+  find contains
+  find get
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/float
+  find to-decimal
+  find truncate
+
+load @fate/compiler/compile/node
+  find expression
+  find expression-type
+  find function-param
+  find statement
+  find type
+  find assign-op
+  find binary-op
+
+load @fate/compiler/compile/node/reach
+  find reached
+  find reach-statements
+  find reach-expression
+
+load @fate/base/text
+  find split
+  find rune-code-at
+
+task skipped, mark private
+  like list, like text
+
+  flex out, make list
+
+  out.push('type')
+  out.push('span')
+
+  back out
+
+task reach-body, mark private
+  take body, like list, like statement
+  like reached
+
+  back reach-statements(body, skipped())
+
+task reach-one, mark private
+  take value, like expression
+  like reached
+
+  back reach-expression(value, skipped())
+
+# how many nodes, expressions and statements, a reach holds
+task size-of, mark private
+  take seen, like reached
+  like number
+
+  back add(seen.expressions.length, seen.statements.length)
+
+task kind-of, mark private
+  take given, like maybe, like type
+  like text
+
+  sift given
+    case some
+      take known
+      back known.kind
+    case none
+      back ''
+
+task kind-of-expression, mark private
+  take value, like expression
+  like text
+
+  back kind-of(expression-type(value))
+
+task variable-name, mark private
+  take value, like expression
+  like text
+
+  sift value
+    case variable
+      back name
+    miss back ''
+
+task integer-value, mark private
+  take value, like expression
+  like maybe, like float
+
+  sift value
+    case integer
+      take value, name given
+      firm as-float, to-decimal(given)
+
+      back make some, as-float
+    miss back make none
+
+task is-one, mark private
+  take value, like expression
+  like boolean
+
+  sift integer-value(value)
+    case some
+      take given
+      back is-equal(given, 1.0)
+    case none
+      back false
+
+# the original's `/^\d+$/`: one or more ASCII digits and nothing
+# else
+task is-digits, mark private
+  take value, like text
+  like boolean
+
+  case is-absent(value)
+    back false
+
+  walk split(value, '')
+    take char
+
+    case not(contains(split('0123456789', ''), char))
+      back false
+
+  back true
+
+# a number, a float, a flag or a text: a value that holds no
+# list
+task scalar
+  take given, like maybe, like type
+  like boolean
+
+  sift given
+    case some
+      take known
+
+      sift known
+        case number
+          back true
+        case float
+          back true
+        case boolean
+          back true
+        case string
+          back true
+
+        case named
+          take name, name type-name
+          back
+            or
+              is-equal(type-name, 'text')
+              is-equal(type-name, 'boolean')
+              is-equal(type-name, 'number')
+              is-equal(type-name, 'integer')
+              is-equal(type-name, 'float')
+
+        miss back false
+
+    case none
+      back false
+
+# ---- the key of a list a guard may name ----
+# a variable, or a path from one through fields and through
+# slots at a literal or a variable index (`ps/{k}/xs`). The same
+# text for the same path wherever it is read, so an emitter asks
+# it of the list it is indexing
+task list-key
+  take node, like expression
+  like maybe, like text
+
+  sift node
+    case variable
+      back make some, name
+
+    case member
+      take target, name inner-target
+      take name, name field
+      take index, name slot
+
+      sift list-key(inner-target)
+        case none
+          back make none
+
+        case some
+          take inner
+
+          sift slot
+            case none
+              case is-digits(field)
+                firm key, '{inner}/\{{field}\}'
+                back make some, key
+
+              firm key, '{inner}/{field}'
+              back make some, key
+
+            case some
+              take at
+
+              sift at
+                case integer
+                  take value, name at-value
+                  firm key, '{inner}/\{{to-decimal(at-value)}\}'
+
+                  back make some, key
+                case variable
+                  take name, name at-name
+                  firm key, '{inner}/\{{at-name}\}'
+
+                  back make some, key
+                miss back make none
+
+    miss back make none
+
+# ---- the types that hold no list ----
+# The types that cannot hold a list: a scalar, or a record or
+# variant form every field of which is list-free (a recursive
+# form is list-free unless a field says otherwise). A list, a
+# map, a function, an unknown or a type variable never is. What
+# the test has answered is kept between calls, as the original's
+# closure kept it
+form list-freedom, mark shared
+  link forms
+    like hash
+      like text
+      like list, like type
+  link known
+    like hash
+      like text
+      like boolean
+
+task list-freedom-of
+  take program, like list, like statement
+  like list-freedom
+
+  flex forms, make hash
+
+  walk program
+    take one
+
+    sift one
+      case record-type
+        case is-equal(params.length, 0)
+          flex field-types, make list
+          walk fields
+            take field
+            field-types.push(field.type)
+
+          walk variants
+            take variant
+
+            walk variant.fields
+              take field
+              field-types.push(field.type)
+
+          save forms.{name}, field-types
+
+      miss firm nothing, 0
+
+  back
+    make list-freedom
+      bind forms, forms
+      bind known, make hash
+
+task is-list-free
+  take state, like list-freedom
+  take given, like maybe, like type
+  like boolean
+
+  case scalar(given)
+    back true
+
+  sift given
+    case some
+      take known-type
+
+      sift known-type
+        case named
+          take name, name type-name
+
+          case is-above(read(args).length, 0)
+            back false
+          case not(state.forms.has(type-name))
+            back false
+          case state.known.has(type-name)
+            back state.known.get(type-name)
+
+          # assumed free while its own fields are checked, so a
+          # recursive form does not refuse itself
+          save state.known.{type-name}, true
+          flex answer, true
+
+          walk state.forms.get(type-name)
+            take field-type
+            firm wrapped, make some, field-type
+            case not(is-list-free(state, wrapped))
+              save answer, false
+
+              halt
+
+          save state.known.{type-name}, answer
+          back answer
+
+        miss back false
+
+    case none
+      back false
+
+# A call to a native module's function (`fmath.sqrt`, through a
+# `dock load` the checker leaves deferred, which a local or a
+# task never is). It can hold none of the program's lists
+task native-call
+  take callee, like expression
+  like boolean
+
+  sift callee
+    case member
+      sift target
+        case variable
+          sift binding
+            case some
+              take bound
+
+              sift bound
+                case deferred
+                  back true
+                miss back false
+
+            case none
+              back false
+
+        miss back false
+
+    miss back false
+
+# ---- the tasks that reach no list ----
+# one step of a walk in node-reach's order: an expression or a
+# statement
+form step
+  case at-expression
+    link node, like expression
+  case at-statement
+    link node, like statement
+
+task steps-of, mark private
+  take seen, like reached
+  like list, like step
+
+  flex out, make list
+  flex e, 0
+  flex s, 0
+
+  walk seen.order
+    take is-expression
+
+    fork
+      case is-expression
+        firm one, make at-expression, bind node, get(seen.expressions, e)
+
+        out.push(one)
+
+        save e, add(e, 1)
+      miss
+        firm one, make at-statement, bind node, get(seen.statements, s)
+
+        out.push(one)
+
+        save s, add(s, 1)
+
+  back out
+
+# Every parameter list-free, nothing in the body a closure, an
+# await, a slot or length of a list, or a variable from outside
+# the task whose type could hold one, and every call to another
+# such task (or a native binding) with list-free arguments. The
+# body is read in the original's order, a `let` making its name
+# local from there on; a call's callee is not read, but a text
+# method's receiver is
+task clean, mark private
+  take one, like statement
+  take state, like list-freedom
+  take tasks
+    like hash
+      like text
+      like boolean
+  take pure
+    like hash
+      like text
+      like boolean
+  like boolean
+
+  flex locals, make list
+
+  sift one
+    case function
+      walk params
+        take param
+        locals.push(param.name)
+    miss firm nothing, 0
+
+  firm steps, steps-of(reach-body(task-body(one)))
+
+  flex skips, make hash
+  flex p, 0
+
+  walk case, is-below(p, steps.length)
+    case skips.has(p)
+      save p, add(p, skips.get(p))
+      turn next
+
+    firm here, p
+    save p, add(p, 1)
+
+    sift get(steps, here)
+      case at-statement
+        take node
+
+        sift node
+          case let
+            locals.push(name)
+          miss firm nothing, 0
+
+      case at-expression
+        take node
+
+        sift node
+          case closure
+            back false
+          case await
+            back false
+
+          case variable
+            case
+              and
+                not(contains(locals, name))
+                not(tasks.has(name))
+                not(is-list-free(state, type))
+
+              back false
+
+          case member
+            case is-equal(kind-of-expression(target), 'array')
+              back false
+
+          case call
+            firm callee-name, variable-name(callee)
+            firm known
+              and
+                is-present(callee-name)
+                or(not(tasks.has(callee-name)), pure.get-or(callee-name, false))
+
+            # a method of a text (`line.char-code-at(i)`, what
+            # the stdlib's text tasks inline to) reaches no
+            # list
+            flex text-method, false
+            firm callee-size, size-of(reach-one(callee))
+
+            sift callee
+              case member
+                take target, name receiver
+
+                case is-equal(kind-of-expression(receiver), 'string')
+                  save text-method, true
+
+                  # the member itself and whatever follows
+                  # its receiver are not read
+                  firm receiver-size, size-of(reach-one(receiver))
+                  save skips.{p}, 1
+                  firm rest, subtract(subtract(callee-size, 1), receiver-size)
+
+                  case is-above(rest, 0)
+                    firm rest-at, add(add(p, 1), receiver-size)
+                    save skips.{rest-at}, rest
+
+              miss firm nothing, 0
+
+            case not(text-method)
+              save skips.{p}, callee-size
+
+            case
+              and
+                not(known)
+                not(native-call(callee))
+                not(text-method)
+
+              back false
+
+            walk args
+              take arg
+
+              case not(is-list-free(state, expression-type(arg)))
+                back false
+
+          miss firm nothing, 0
+
+  back true
+
+task scalar-tasks
+  take program, like list, like statement
+  like list, like text
+
+  flex fns, make list
+  flex tasks, make hash
+
+  walk program
+    take one
+
+    sift one
+      case function
+        fns.push(one)
+
+        save tasks.{name}, true
+      miss firm nothing, 0
+
+  firm state, list-freedom-of(program)
+
+  flex pure, make hash
+  flex order, make list
+
+  walk fns
+    take one
+
+    sift one
+      case function
+        flex free-params, true
+
+        walk params
+          take param
+
+          case not(is-list-free(state, param.type))
+            save free-params, false
+
+            halt
+
+        case
+          and
+            is-above(body.length, 0)
+            not(async)
+            free-params
+
+          case not(pure.has(name))
+            order.push(name)
+
+          save pure.{name}, true
+
+      miss firm nothing, 0
+
+  flex changed, true
+
+  walk case, changed
+    save changed, false
+
+    walk fns
+      take one
+      firm fn-name, function-name(one)
+      case
+        and
+          pure.get-or(fn-name, false)
+          not(clean(one, state, tasks, pure))
+
+        save pure.{fn-name}, false
+        save changed, true
+
+  flex out, make list
+
+  walk order
+    take name
+
+    case pure.get-or(name, false)
+      out.push(name)
+
+  back out
+
+task task-body, mark private
+  take one, like statement
+  like list, like statement
+
+  sift one
+    case function
+      back body
+    miss back make list
+
+task function-name, mark private
+  take one, like statement
+  like text
+
+  sift one
+    case function
+      back name
+    miss back ''
+
+# ---- integer bounds ----
+# a range of integer values, or a value nothing tracks (a float,
+# a flag, a comparison)
+form range
+  case untracked
+  case bounded
+    link lo, like float
+    link hi, like float
+
+# the state of one body's interval arithmetic
+form interval-state, mark shared
+  link env
+    like hash
+      like text
+      like range
+  link lists, like list, like text
+  link untracked-names, like list, like text
+  link ok, like boolean
+  link collect, like boolean
+  link divisions, like list, like expression
+
+task is-slot, mark private
+  take state, like interval-state
+  take value, like expression
+  like boolean
+
+  sift value
+    case member
+      sift target
+        case variable
+          take name, name list-name
+          back contains(state.lists, list-name)
+        miss back false
+
+    miss back false
+
+task floor-of, mark private
+  take value, like float
+  like float
+
+  back truncate(value)
+
+task minimum-of, mark private
+  take values, like list, like float
+  like float
+
+  flex out, get(values, 0)
+
+  walk values
+    take one
+
+    case is-below(one, out)
+      save out, one
+
+  back out
+
+task maximum-of, mark private
+  take values, like list, like float
+  like float
+
+  flex out, get(values, 0)
+
+  walk values
+    take one
+
+    case is-above(one, out)
+      save out, one
+
+  back out
+
+task range-of, mark private
+  take state, like interval-state
+  take value, like expression
+  like range
+
+  case not(state.ok)
+    back make untracked
+
+  sift value
+    case integer
+      take value, name given
+      flex at, to-decimal(given)
+
+      back
+        make bounded
+          bind lo, at
+          bind hi, at
+
+    case float
+      back make untracked
+    case boolean
+      back make untracked
+
+    case variable
+      case contains(state.untracked-names, name)
+        back make untracked
+
+      case not(state.env.has(name))
+        save state.ok, false
+        back make untracked
+
+      back state.env.get(name)
+
+    case unary
+      firm inner, range-of(state, operand)
+
+      sift inner
+        case untracked
+          back inner
+
+        case bounded
+          sift op
+            case negate
+              back
+                make bounded
+                  bind lo, multiply(-1.0, hi)
+                  bind hi, multiply(-1.0, lo)
+            miss back inner
+
+    case binary
+      firm a, range-of(state, left)
+      firm b, range-of(state, right)
+
+      case
+        not
+          and(is-equal(kind-of-expression(left), 'number'), is-equal(kind-of-expression(right), 'number'))
+
+        # a float operation, or a comparison: no check to
+        # remove, nothing to track
+        back make untracked
+
+      sift a
+        case untracked
+          save state.ok, false
+          back make untracked
+
+        case bounded
+          take lo, name a-lo
+          take hi, name a-hi
+
+          sift b
+            case untracked
+              save state.ok, false
+              back make untracked
+            case bounded
+              take lo, name b-lo
+              take hi, name b-hi
+              back binary-range(state, value, op, a-lo, a-hi, b-lo, b-hi)
+
+    case member
+      case is-slot(state, value)
+        sift index
+          case some
+            take at
+            range-of(state, at)
+          case none
+            firm nothing, 0
+
+        back make untracked
+
+      save state.ok, false
+      back make untracked
+
+    case call
+      # its arguments are bounded like any operand; a call
+      # answering a float needs no range of its own. One
+      # answering an integer is not followed
+      walk args
+        take arg
+        range-of(state, arg)
+
+      case is-unequal(kind-of(type), 'float')
+        save state.ok, false
+
+      back make untracked
+
+    miss
+      save state.ok, false
+      back make untracked
+
+task binary-range, mark private
+  take state, like interval-state
+  take node, like expression
+  take op, like binary-op
+  take a-lo, like float
+  take a-hi, like float
+  take b-lo, like float
+  take b-hi, like float
+  like range
+
+  flex lo, 0.0
+  flex hi, 0.0
+
+  sift op
+    case plus
+      save lo, add(a-lo, b-lo)
+      save hi, add(a-hi, b-hi)
+    case minus
+      save lo, subtract(a-lo, b-hi)
+      save hi, subtract(a-hi, b-lo)
+
+    case times
+      flex corners, make list
+
+      corners.push(multiply(a-lo, b-lo))
+      corners.push(multiply(a-lo, b-hi))
+      corners.push(multiply(a-hi, b-lo))
+      corners.push(multiply(a-hi, b-hi))
+
+      save lo, minimum-of(corners)
+      save hi, maximum-of(corners)
+
+    case divide
+      case and(is-maximum(b-lo, 0.0), is-minimum(b-hi, 0.0))
+        save state.ok, false
+        back make untracked
+
+      flex corners, make list
+
+      corners.push(floor-of(divide(a-lo, b-lo)))
+      corners.push(floor-of(divide(a-lo, b-hi)))
+      corners.push(floor-of(divide(a-hi, b-lo)))
+      corners.push(floor-of(divide(a-hi, b-hi)))
+
+      save lo, minimum-of(corners)
+      save hi, maximum-of(corners)
+
+      case
+        and
+          state.collect
+          is-minimum(a-lo, 0.0)
+          is-above(b-lo, 0.0)
+
+        state.divisions.push(node)
+
+    case remainder
+      case and(is-maximum(b-lo, 0.0), is-minimum(b-hi, 0.0))
+        save state.ok, false
+        back make untracked
+
+      save lo, a-lo
+
+      case is-above(lo, 0.0)
+        save lo, 0.0
+
+      save hi, a-hi
+
+      case is-below(hi, 0.0)
+        save hi, 0.0
+
+      case
+        and
+          state.collect
+          is-minimum(a-lo, 0.0)
+          is-above(b-lo, 0.0)
+
+        state.divisions.push(node)
+
+    miss
+      # a comparison of two integers: a boolean
+      back make untracked
+
+  case
+    or
+      is-below(lo, -9007199254740991.0)
+      is-above(hi, 9007199254740991.0)
+
+    save state.ok, false
+
+  back
+    make bounded
+      bind lo, lo
+      bind hi, hi
+
+# whether every integer operation in the body stays inside the
+# safe integers with each parameter in [0, limit), and the
+# divisions and remainders whose operands it proved non-negative
+form fitted
+  link ok, like boolean
+  link divisions, like list, like expression
+
+task fits, mark private
+  take one, like statement
+  take limit, like float
+  take collect, like boolean
+  like fitted
+
+  firm state
+    make interval-state
+      bind env, make hash
+      bind lists, make list
+      bind untracked-names, make list
+      bind ok, true
+      bind collect, collect
+      bind divisions, make list
+
+  sift one
+    case function
+      walk params
+        take param
+        firm kind, kind-of(param.type)
+        case is-equal(kind, 'number')
+          save state.env.{param.name}
+            make bounded
+              bind lo, 0.0
+              bind hi, subtract(limit, 1.0)
+
+        case is-equal(kind, 'array')
+          state.lists.push(param.name)
+
+        case
+          or
+            is-equal(kind, 'boolean')
+            is-equal(kind, 'float')
+
+          state.untracked-names.push(param.name)
+
+    miss firm nothing, 0
+
+  walk task-body(one)
+    take statement
+
+    sift statement
+      case let
+        save state.env.{name}, range-of(state, init)
+
+      case return
+        sift value
+          case some
+            take given
+            range-of(state, given)
+          case none
+            back fitted-as(false, state)
+
+      case assign
+        fork
+          case and(is-set(op), is-slot(state, target))
+            range-of(state, target)
+            range-of(state, value)
+          miss
+            back fitted-as(false, state)
+
+      miss back fitted-as(false, state)
+
+  back fitted-as(state.ok, state)
+
+task fitted-as, mark private
+  take ok, like boolean
+  take state, like interval-state
+  like fitted
+
+  back
+    make fitted
+      bind ok, ok
+      bind divisions, state.divisions
+
+task is-set, mark private
+  take op, like assign-op
+  like boolean
+
+  sift op
+    case set
+      back true
+    miss back false
+
+# the tasks whose integer arithmetic cannot leave the safe
+# integers while every argument is in [0, L): each with the
+# largest such L, a power of two up to 2^31, in the program's
+# order
+form integer-bound
+  link task, like text
+  link limit, like float
+
+task power-of-two, mark private
+  take power, like number
+  like float
+
+  flex out, 1.0
+  flex i, 0
+
+  walk case, is-below(i, power)
+    save out, multiply(out, 2.0)
+    save i, add(i, 1)
+
+  back out
+
+task bounds-eligible, mark private
+  take one, like statement
+  like boolean
+
+  sift one
+    case function
+      case async
+        back false
+
+      flex some-number, false
+
+      walk params
+        take param
+        firm kind, kind-of(param.type)
+        case is-equal(kind, 'number')
+          save some-number, true
+
+        case
+          not
+            or
+              is-equal(kind, 'number')
+              is-equal(kind, 'array')
+              is-equal(kind, 'boolean')
+              is-equal(kind, 'float')
+
+          back false
+
+      back some-number
+
+    miss back false
+
+task integer-bounds
+  take program, like list, like statement
+  like list, like integer-bound
+
+  flex out, make list
+  flex named, make list
+
+  walk program
+    take one
+
+    case not(bounds-eligible(one))
+      turn next
+
+    flex power, 31
+
+    walk case, is-minimum(power, 1)
+      flex limit, power-of-two(power)
+
+      case fits(one, limit, false).ok
+        firm found
+          make integer-bound
+            bind task, function-name(one)
+            bind limit, limit
+
+        out.push(found)
+
+        halt
+
+      save power, subtract(power, 1)
+
+  back out
+
+# the integer `/` and `%` nodes of the bounded tasks whose both
+# operands are proven non-negative (the divisor positive) inside
+# the bound: on Rust the task's unchecked copy divides them
+# unsigned
+task unsigned-divisions
+  take program, like list, like statement
+  like list, like expression
+
+  firm bounds, integer-bounds(program)
+  flex out, make list
+
+  walk program
+    take one
+    firm name, function-name(one)
+    case is-absent(name)
+      turn next
+
+    flex limit, -1.0
+
+    walk bounds
+      take bound
+
+      case is-equal(bound.task, name)
+        save limit, bound.limit
+
+    case is-below(limit, 0.0)
+      turn next
+
+    walk fits(one, limit, true).divisions
+      take node
+      out.push(node)
+
+  back out
+
+# ---- the loop guards ----
+# one bound the guard checks: `base + offset` (base a variable's
+# name, `<>` for a literal `offset`) compared with 0 (`low`) or
+# with the list's length (`high`); `path` the node an emitter
+# writes to read a path's list's length
+form bound-check
+  link list, like text
+  link base, like text
+  link offset, like float
+  link side, like text
+  link path, like maybe, like expression
+
+# a bound on a name the guard also reads, for the arguments of a
+# call made unchecked: `name >= 0` or `name <= high`
+form limit
+  link name, like text
+  link low, like boolean
+  link high, like maybe, like float
+
+form loop-guard
+  link loop, like statement
+  link checks, like list, like bound-check
+  link fast, like list, like expression
+  link limits, like list, like limit
+
+# what a loop's guard reads: the loop's counter and its other
+# side, the writes the body makes, and what it found
+form guard-state, mark shared
+  link small-name, like text
+  link big-name, like text
+  link big-value, like float
+  link first-step, like number
+  link closure-writes, like list, like text
+  link written
+    like hash
+      like text
+      like number
+  link alias-base
+    like hash
+      like text
+      like text
+  link alias-offset
+    like hash
+      like text
+      like float
+  link checks, like list, like bound-check
+  link refused, like boolean
+
+# the index a slot is read at: a literal, or an expression
+form slot-index
+  case literal-index
+    link value, like float
+  case read-index
+    link node, like expression
+
+task writes-of, mark private
+  take state, like guard-state
+  take name, like text
+  like number
+
+  back state.written.get-or(name, 0)
+
+# a name the loop never writes and no closure writes: its value
+# at the guard is its value on every turn
+task invariant, mark private
+  take state, like guard-state
+  take value, like expression
+  like boolean
+
+  sift value
+    case variable
+      back
+        and
+          is-equal(kind-of(type), 'number')
+          is-equal(writes-of(state, name), 0)
+          not(contains(state.closure-writes, name))
+
+    miss back false
+
+task push-check, mark private
+  take state, like guard-state
+  take list-name, like text
+  take base, like text
+  take offset, like float
+  take side, like text
+  take path, like maybe, like expression
+  like void
+
+  firm made
+    make bound-check
+      bind list, list-name
+      bind base, base
+      bind offset, offset
+      bind side, side
+      bind path, path
+
+  state.checks.push(made)
+
+task bound, mark private
+  take state, like guard-state
+  take list-name, like text
+  take index, like slot-index
+  take path, like maybe, like expression
+  like void
+
+  sift index
+    # literal: `xs/0`, or `xs/{3}`
+    case literal-index
+      push-check(state, list-name, '', value, 'low', path)
+      push-check(state, list-name, '', value, 'high', path)
+
+      back
+
+    case read-index
+      take read
+
+      sift read
+        case integer
+          take value, name given
+          flex offset, to-decimal(given)
+
+          push-check(state, list-name, '', offset, 'low', path)
+          push-check(state, list-name, '', offset, 'high', path)
+
+          back
+
+        miss firm nothing, 0
+
+      # a name the loop never writes: the guard reads it once,
+      # as every turn does
+      firm read-name, variable-name(read)
+
+      case
+        and
+          invariant(state, read)
+          is-unequal(read-name, state.small-name)
+          is-unequal(read-name, state.big-name)
+
+        push-check(state, list-name, read-name, 0.0, 'low', path)
+        push-check(state, list-name, read-name, 0.0, 'high', path)
+
+        back
+
+      flex base, ''
+      flex offset, 0.0
+
+      fork
+        case is-equal(read-name, state.small-name)
+          save base, 'small'
+        miss
+          fork
+            case
+              and
+                is-present(state.big-name)
+                is-equal(read-name, state.big-name)
+
+              save base, 'big'
+            miss
+              fork
+                case
+                  and
+                    is-present(read-name)
+                    state.alias-base.has(read-name)
+
+                  save base, state.alias-base.get(read-name)
+                  save offset, state.alias-offset.get(read-name)
+                miss
+                  sift read
+                    case binary
+                      sift integer-value(right)
+                        case some
+                          take amount
+                          flex sign, 0.0
+
+                          sift op
+                            case plus
+                              save sign, 1.0
+                            case minus
+                              save sign, -1.0
+                            miss firm nothing, 0
+
+                          case is-unequal(sign, 0.0)
+                            firm left-name, variable-name(left)
+
+                            fork
+                              case is-equal(left-name, state.small-name)
+                                save base, 'small'
+                                save offset, multiply(sign, amount)
+                              miss
+                                case
+                                  and
+                                    is-present(state.big-name)
+                                    is-equal(left-name, state.big-name)
+
+                                  save base, 'big'
+                                  save offset, multiply(sign, amount)
+
+                        case none
+                          firm nothing, 0
+
+                    miss firm nothing, 0
+
+      case is-absent(base)
+        save state.refused, true
+        back
+
+      # small in [small0, big0 - 1], big in [small0 + 1, big0]:
+      # the lowest and highest each index can be
+      flex low-offset, add(offset, 1.0)
+      flex high-offset, offset
+
+      case is-equal(base, 'small')
+        save low-offset, offset
+        save high-offset, subtract(offset, 1.0)
+
+      push-check(state, list-name, state.small-name, low-offset, 'low', path)
+
+      fork
+        case is-present(state.big-name)
+          push-check(state, list-name, state.big-name, high-offset, 'high', path)
+        miss
+          push-check state
+            list-name
+            ''
+            add(state.big-value, high-offset)
+            'high'
+            path
+
+# the key of a list reached through a path whose every part the
+# loop holds still: a root it never writes, fields, and slots at
+# a literal or a name it never writes, each slot bounded in its
+# own list FIRST
+task path-list, mark private
+  take state, like guard-state
+  take node, like expression
+  like maybe, like text
+
+  sift node
+    case variable
+      case
+        and
+          is-equal(writes-of(state, name), 0)
+          not(contains(state.closure-writes, name))
+
+        back make some, name
+
+      back make none
+
+    case member
+      take target, name path-target
+      take name, name field
+      take index, name slot
+
+      sift path-list(state, path-target)
+        case none
+          back make none
+
+        case some
+          take inner
+          flex literal, false
+
+          sift slot
+            case none
+              save literal, is-digits(field)
+
+              case not(literal)
+                firm key, '{inner}/{field}'
+                back make some, key
+
+            case some
+              take at
+              firm nothing, 0
+
+          flex index, make literal-index, bind value, 0.0
+
+          fork
+            case literal
+              save index, make literal-index, bind value, digits-value(field)
+            miss
+              sift slot
+                case some
+                  take at
+                  save index, make read-index, bind node, at
+
+                  sift integer-value(at)
+                    case some
+                      take given
+                      firm nothing, 0
+
+                    case none
+                      firm at-name, variable-name(at)
+
+                      case
+                        not
+                          and
+                            invariant(state, at)
+                            is-unequal(at-name, state.small-name)
+                            is-unequal(at-name, state.big-name)
+
+                        back make none
+
+                case none
+                  firm nothing, 0
+
+          flex path, make none
+
+          sift path-target
+            case variable
+              firm nothing, 0
+            miss save path, make some, path-target
+
+          bound(state, inner, index, path)
+          back list-key(node)
+
+    miss back make none
+
+task digits-value, mark private
+  take digits, like text
+  like float
+
+  flex out, 0.0
+
+  walk split(digits, '')
+    take char
+    save out, add(multiply(out, 10.0), to-decimal(rune-code-at(char, 0)))
+    save out, subtract(out, 48.0)
+
+  back out
+
+task guard-of, mark private
+  take loop, like statement
+  take closure-writes, like list, like text
+  take pure
+    like hash
+      like text
+      like boolean
+  take bounded, like list, like integer-bound
+  take lent
+    like hash
+      like text
+      like list, like number
+  like maybe, like loop-guard
+
+  sift loop
+    case while
+      sift cond
+        case binary
+          take left
+          take right
+          take op
+          flex small, left
+          flex big, right
+
+          sift op
+            case below
+              firm nothing, 0
+            case above
+              save small, right
+              save big, left
+            miss back make none
+
+          back
+            guard-of-sides loop
+              cond
+              body
+              small
+              big
+              closure-writes
+              pure
+              lent
+              bounded
+
+        miss back make none
+
+    miss back make none
+
+task opaque-in, mark private
+  take seen, like reached
+  take pure
+    like hash
+      like text
+      like boolean
+  take lent
+    like hash
+      like text
+      like list, like number
+  like boolean
+
+  walk seen.expressions
+    take node
+
+    sift node
+      case closure
+        back true
+      case await
+        back true
+
+      case call
+        firm callee-name, variable-name(callee)
+        flex all-scalar, true
+
+        walk args
+          take arg
+
+          case not(scalar(expression-type(arg)))
+            save all-scalar, false
+
+        # a call to a task that cannot reach a list, with only
+        # scalar arguments, changes no length
+        firm reaches-no-list
+          and
+            or(and(is-present(callee-name), pure.has(callee-name)), native-call(callee))
+            all-scalar
+
+        # a call whose every list argument its callee takes lent
+        # may write those lists' slots, never their lengths
+        flex takes-lent, false
+
+        case
+          and
+            is-present(callee-name)
+            lent.has(callee-name)
+
+          save takes-lent, true
+          flex at, 0
+
+          walk args
+            take arg
+
+            case
+              not
+                or(scalar(expression-type(arg)), contains(lent.get(callee-name), at))
+
+              save takes-lent, false
+
+            save at, add(at, 1)
+
+        case not(or(reaches-no-list, takes-lent))
+          back true
+
+      miss firm nothing, 0
+
+  back false
+
+task count-write, mark private
+  take written
+    like hash
+      like text
+      like number
+  take name, like text
+  like void
+
+  save written.{name}, add(written.get-or(name, 0), 1)
+
+# a write: an assignment to a name, or a `let` of it (a second
+# variable of that name, counted so the loop is refused)
+task written-name, mark private
+  take one, like statement
+  like text
+
+  sift one
+    case assign
+      back variable-name(target)
+    case let
+      back name
+    miss back ''
+
+task guard-of-sides, mark private
+  take loop, like statement
+  take cond, like expression
+  take body, like list, like statement
+  take small, like expression
+  take big, like expression
+  take closure-writes, like list, like text
+  take pure
+    like hash
+      like text
+      like boolean
+  take lent
+    like hash
+      like text
+      like list, like number
+  take bounded, like list, like integer-bound
+  like maybe, like loop-guard
+
+  firm small-name, variable-name(small)
+
+  case
+    or
+      is-absent(small-name)
+      is-unequal(kind-of-expression(small), 'number')
+      contains(closure-writes, small-name)
+
+    back make none
+
+  firm big-name, variable-name(big)
+  flex big-value, 0.0
+
+  sift integer-value(big)
+    case some
+      take given
+      save big-value, given
+
+    case none
+      case
+        or
+          is-absent(big-name)
+          is-unequal(kind-of-expression(big), 'number')
+          contains(closure-writes, big-name)
+
+        back make none
+
+  # nothing in the body may call, capture or wait: any of them
+  # could change a list's length or a counter unseen
+  case
+    or
+      opaque-in(reach-body(body), pure, lent)
+      opaque-in(reach-one(cond), pure, lent)
+
+    back make none
+
+  # every write to a name anywhere in the body, and where: a
+  # top-level statement's index, or -1 when nested
+  flex written, make hash
+  flex step-at, make hash
+  flex step-node, make hash
+  flex at, 0
+
+  walk body
+    take top
+    flex first, true
+
+    walk reach-body-one(top).statements
+      take node
+      firm name, written-name(node)
+      case is-present(name)
+        count-write(written, name)
+
+        flex place, -1
+
+        case first
+          save place, at
+
+        save step-at.{name}, place
+        save step-node.{name}, node
+
+      save first, false
+
+    save at, add(at, 1)
+
+  # the counter's one write, a top-level `small = small + 1`
+  case is-unequal(written.get-or(small-name, 0), 1)
+    back make none
+  case not(is-step-up(step-node.get(small-name), small-name))
+    back make none
+
+  flex first-step, step-at.get(small-name)
+
+  case is-below(first-step, 0)
+    back make none
+
+  # the big side's writes: none, or one top-level
+  # `big = big - 1`
+  case is-present(big-name)
+    firm big-writes, written.get-or(big-name, 0)
+
+    case is-above(big-writes, 1)
+      back make none
+
+    case is-equal(big-writes, 1)
+      firm big-at, step-at.get(big-name)
+
+      case
+        or
+          is-below(big-at, 0)
+          not(is-step-down(step-node.get(big-name), big-name))
+
+        back make none
+
+      case is-below(big-at, first-step)
+        save first-step, big-at
+
+  firm state
+    make guard-state
+      bind small-name, small-name
+      bind big-name, big-name
+      bind big-value, big-value
+      bind first-step, first-step
+      bind closure-writes, closure-writes
+      bind written, written
+      bind alias-base, make hash
+      bind alias-offset, make hash
+      bind checks, make list
+      bind refused, false
+
+  # body-local aliases `let x = small + c` (or `big + c`,
+  # `- c`), never written again, read as indexes
+  flex i, 0
+
+  walk case, is-below(i, first-step)
+    sift get(body, i)
+      case let
+        take name, name alias-name
+        take init
+
+        case is-equal(written.get-or(alias-name, 0), 1)
+          sift init
+            case binary
+              sift integer-value(right)
+                case some
+                  take amount
+                  flex sign, 0.0
+
+                  sift op
+                    case plus
+                      save sign, 1.0
+                    case minus
+                      save sign, -1.0
+                    miss firm nothing, 0
+
+                  case is-unequal(sign, 0.0)
+                    flex offset, multiply(sign, amount)
+                    firm left-name, variable-name(left)
+
+                    fork
+                      case is-equal(left-name, small-name)
+                        save state.alias-base.{alias-name}, 'small'
+                        save state.alias-offset.{alias-name}, offset
+                      miss
+                        case
+                          and
+                            is-present(big-name)
+                            is-equal(left-name, big-name)
+
+                          save state.alias-base.{alias-name}, 'big'
+                          save state.alias-offset.{alias-name}, offset
+
+                case none
+                  firm nothing, 0
+
+            miss firm nothing, 0
+
+      miss firm nothing, 0
+
+    save i, add(i, 1)
+
+  # every list index in the body, each turned into its two
+  # bounds, or the loop is refused
+  save at, 0
+
+  walk body
+    take top
+    uses-in(state, top, at)
+
+    case state.refused
+      back make none
+
+    save at, add(at, 1)
+
+  flex has-path, false
+
+  walk state.checks
+    take check
+
+    sift check.path
+      case some
+        take held
+        save has-path, true
+      case none
+        firm nothing, 0
+
+  case and(has-path, rebinds-in(reach-body(body)))
+    back make none
+
+  # the calls to a task whose integer arithmetic is safe below a
+  # bound, with every argument bounded here
+  flex fast, make list
+  flex limits, make list
+  save at, 0
+
+  walk body
+    take top
+
+    walk reach-body-one(top).expressions
+      take node
+      fast-call(state, node, at, bounded, fast, limits)
+
+    save at, add(at, 1)
+
+  case
+    and
+      is-equal(state.checks.length, 0)
+      is-equal(fast.length, 0)
+
+    back make none
+
+  # per name, the strictest of each kind
+  flex low-names, make list
+  flex high-names, make list
+  flex highs, make hash
+
+  walk limits
+    take one
+
+    case one.low
+      case not(contains(low-names, one.name))
+        low-names.push(one.name)
+
+    sift one.high
+      case some
+        take high
+
+        fork
+          case not(highs.has(one.name))
+            high-names.push(one.name)
+
+            save highs.{one.name}, high
+          miss
+            case is-below(high, highs.get(one.name))
+              save highs.{one.name}, high
+
+      case none
+        firm nothing, 0
+
+  flex strictest, make list
+  walk low-names
+    take name
+    strictest.push(low-limit(name))
+
+  walk high-names
+    take name
+    strictest.push(high-limit(name, highs.get(name)))
+
+  # per list, base and side only the extreme bound: the lowest
+  # offset tested against 0 implies every higher one, and the
+  # highest tested against the length implies every lower one
+  flex keys, make list
+  flex extreme, make hash
+
+  walk state.checks
+    take check
+    firm key, '{check.list}|{check.base}|{check.side}'
+    fork
+      case not(extreme.has(key))
+        keys.push(key)
+
+        save extreme.{key}, check
+      miss
+        firm held, extreme.get(key)
+        flex more, is-above(check.offset, held.offset)
+
+        case is-equal(check.side, 'low')
+          save more, is-below(check.offset, held.offset)
+
+        case more
+          save extreme.{key}, check
+
+  flex checks, make list
+  walk keys
+    take key
+    checks.push(extreme.get(key))
+
+  firm guard
+    make loop-guard
+      bind loop, loop
+      bind checks, checks
+      bind fast, fast
+      bind limits, strictest
+
+  back make some, guard
+
+task low-limit, mark private
+  take name, like text
+  like limit
+
+  back
+    make limit
+      bind name, name
+      bind low, true
+      bind high, make none
+
+task high-limit, mark private
+  take name, like text
+  take high, like float
+  like limit
+
+  back
+    make limit
+      bind name, name
+      bind low, false
+      bind high, make some, high
+
+task reach-body-one, mark private
+  take top, like statement
+  like reached
+
+  flex single, make list
+  single.push(top)
+
+  back reach-body(single)
+
+# `name = name + 1`, either order
+task is-step-up, mark private
+  take node, like statement
+  take name, like text
+  like boolean
+
+  sift node
+    case assign
+      case not(is-set(op))
+        back false
+
+      sift value
+        case binary
+          sift op
+            case plus
+              back
+                or
+                  and is-equal(variable-name(left), name), is-one(right)
+                  and is-one(left), is-equal(variable-name(right), name)
+            miss back false
+
+        miss back false
+
+    miss back false
+
+# `name = name - 1`
+task is-step-down, mark private
+  take node, like statement
+  take name, like text
+  like boolean
+
+  sift node
+    case assign
+      case not(is-set(op))
+        back false
+
+      sift value
+        case binary
+          sift op
+            case minus
+              back
+                and
+                  is-equal(variable-name(left), name)
+                  is-one(right)
+            miss back false
+
+        miss back false
+
+    miss back false
+
+# Every slot of a list in one top-level statement, a read or a
+# write before either side steps, bounded; anything else refuses
+# the loop. A slot's list is not walked, only its index, which
+# the walk's pre-order lets it skip to
+task uses-in, mark private
+  take state, like guard-state
+  take top, like statement
+  take at, like number
+  like void
+
+  firm seen, reach-body-one(top)
+  flex k, 0
+
+  walk case, is-below(k, seen.expressions.length)
+    firm node, get(seen.expressions, k)
+    save k, add(k, 1)
+
+    sift node
+      case member
+        take target, name slot-target
+        take name, name field
+        take index, name slot
+
+        case is-unequal(kind-of-expression(slot-target), 'array')
+          turn next
+
+        flex literal, false
+
+        sift slot
+          case none
+            save literal, is-digits(field)
+
+            case not(literal)
+              turn next
+          case some
+            take given
+            firm nothing, 0
+
+        case is-minimum(at, state.first-step)
+          save state.refused, true
+          back
+
+        flex index, make literal-index, bind value, 0.0
+
+        fork
+          case literal
+            save index, make literal-index, bind value, digits-value(field)
+          miss
+            sift slot
+              case some
+                take given
+                save index, make read-index, bind node, given
+              case none
+                firm nothing, 0
+
+        sift slot-target
+          # a slot of a list the loop never rebinds
+          case variable
+            take name, name list-name
+
+            case is-above(writes-of(state, list-name), 0)
+              save state.refused, true
+              back
+
+            firm no-path, make none
+
+            bound(state, list-name, index, no-path)
+
+          miss
+            # a slot of a list reached through a path the loop
+            # holds still (`ps/{k}/xs/{i}`)
+            sift path-list(state, slot-target)
+              case none
+                save state.refused, true
+                back
+              case some
+                take key
+                flex path, make some, slot-target
+
+                bound(state, key, index, path)
+
+        case state.refused
+          back
+
+        # the slot's list is not walked: skip its run, the
+        # index follows
+        save k, add(k, size-of-expressions(reach-one(slot-target)))
+
+      miss firm nothing, 0
+
+task size-of-expressions, mark private
+  take seen, like reached
+  like number
+
+  back seen.expressions.length
+
+# whether a guarded list reached through a path could be a
+# different list by a later turn: a field written, or a slot
+# written whose value is not a scalar, or a call handed anything
+# but scalars
+task rebinds-in, mark private
+  take seen, like reached
+  like boolean
+
+  walk seen.statements
+    take node
+
+    sift node
+      case assign
+        sift target
+          case member
+            take target, name written-target
+            take name, name field
+            take index, name slot
+            flex is-slot, false
+
+            sift slot
+              case some
+                take given
+                save is-slot, true
+              case none
+                save is-slot, is-digits(field)
+
+            flex target-type, type
+
+            sift target-type
+              case none
+                save target-type, expression-type(value)
+              case some
+                take known
+                firm nothing, 0
+
+            case or(not(is-slot), not(scalar(target-type)))
+              back true
+
+          miss firm nothing, 0
+
+      miss firm nothing, 0
+
+  walk seen.expressions
+    take node
+
+    sift node
+      case call
+        walk args
+          take arg
+
+          case not(scalar(expression-type(arg)))
+            back true
+      miss firm nothing, 0
+
+  back false
+
+task bound-limit, mark private
+  take bounded, like list, like integer-bound
+  take name, like text
+  like float
+
+  flex out, -1.0
+
+  walk bounded
+    take one
+
+    case is-equal(one.task, name)
+      save out, one.limit
+
+  back out
+
+task fast-call, mark private
+  take state, like guard-state
+  take node, like expression
+  take at, like number
+  take bounded, like list, like integer-bound
+  take fast, like list, like expression
+  take limits, like list, like limit
+  like void
+
+  sift node
+    case call
+      firm callee-name, variable-name(callee)
+
+      case is-absent(callee-name)
+        back
+
+      flex limit, bound-limit(bounded, callee-name)
+
+      case is-below(limit, 0.0)
+        back
+
+      flex mine, make list
+
+      walk args
+        take arg
+
+        case not(argument-fits(state, arg, at, limit, mine))
+          back
+
+      fast.push(node)
+
+      walk mine
+        take one
+        limits.push(one)
+
+    miss back
+
+task argument-fits, mark private
+  take state, like guard-state
+  take arg, like expression
+  take at, like number
+  take limit, like float
+  take mine, like list, like limit
+  like boolean
+
+  sift arg
+    case integer
+      take value, name given
+      firm value, to-decimal(given)
+
+      back
+        and
+          is-minimum(value, 0.0)
+          is-below(value, limit)
+
+    case boolean
+      back true
+    case float
+      back true
+
+    case variable
+      # a list the task takes lent, or a flag or a decimal: no
+      # bound on it, read by the copy as by the original
+      firm kind, kind-of(type)
+
+      case
+        or
+          is-equal(kind, 'array')
+          is-equal(kind, 'boolean')
+          is-equal(kind, 'float')
+
+        back true
+
+      case is-equal(name, state.small-name)
+        case
+          or
+            is-below(at, 0)
+            is-minimum(at, state.first-step)
+
+          back false
+
+        mine.push(low-limit(name))
+
+        case is-present(state.big-name)
+          mine.push(high-limit(state.big-name, limit))
+          back true
+
+        back is-maximum(state.big-value, limit)
+
+      case
+        or
+          is-equal(name, state.big-name)
+          is-above(writes-of(state, name), 0)
+          contains(state.closure-writes, name)
+
+        back false
+
+      mine.push(low-limit(name))
+      mine.push(high-limit(name, subtract(limit, 1.0)))
+
+      back true
+
+    miss back false
+
+# every variable name an assignment inside some closure writes
+task names-written-in-closures, mark private
+  take program, like list, like statement
+  like list, like text
+
+  flex out, make list
+  firm seen, reach-body(program)
+
+  walk seen.expressions
+    take one
+
+    sift one
+      case closure
+        walk reach-body(body).statements
+          take inner
+
+          sift inner
+            case assign
+              firm written, variable-name(target)
+
+              case
+                and
+                  is-present(written)
+                  not(contains(out, written))
+
+                out.push(written)
+
+            miss firm nothing, 0
+
+      miss firm nothing, 0
+
+  back out
+
+task bounded-loops
+  take program, like list, like statement
+  take lent
+    like hash
+      like text
+      like list, like number
+  like list, like loop-guard
+
+  firm closure-writes, names-written-in-closures(program)
+  flex pure, make hash
+
+  walk scalar-tasks(program)
+    take name
+    save pure.{name}, true
+
+  # a task may run unchecked only where a call to it is one the
+  # guard allows: it reaches no list, or every list it takes it
+  # takes LENT, so it may write a list's slots but never its
+  # length
+  flex tasks, make hash
+
+  walk program
+    take one
+
+    sift one
+      case function
+        save tasks.{name}, one
+      miss firm nothing, 0
+
+  flex bounded, make list
+
+  walk integer-bounds(program)
+    take one
+
+    case length-safe(one.task, pure, tasks, lent)
+      bounded.push(one)
+
+  flex out, make list
+  firm seen, reach-body(program)
+
+  walk seen.statements
+    take one
+
+    sift one
+      case while
+        sift guard-of(one, closure-writes, pure, bounded, lent)
+          case some
+            take guard
+            out.push(guard)
+          case none
+            firm nothing, 0
+
+      miss firm nothing, 0
+
+  back out
+
+task length-safe, mark private
+  take name, like text
+  take pure
+    like hash
+      like text
+      like boolean
+  take tasks
+    like hash
+      like text
+      like statement
+  take lent
+    like hash
+      like text
+      like list, like number
+  like boolean
+
+  case pure.has(name)
+    back true
+  case not(tasks.has(name))
+    back false
+
+  sift tasks.get(name)
+    case function
+      flex at, 0
+
+      walk params
+        take param
+
+        case
+          and
+            is-equal(kind-of(param.type), 'array')
+            not(and(lent.has(name), contains(lent.get-or(name, make list), at)))
+
+          back false
+
+        save at, add(at, 1)
+
+      back true
+
+    miss back false

@@ -1,7 +1,7 @@
 // Node standard input as bytes over `process.stdin`'s data event. The stream
 // flows only while a read waits and pauses again after each chunk, so a
 // program that stops reading holds no open handle. Reached only through
-// `@term/base/process/input`.
+// `@fate/base/process/input`.
 type ProcessInputState = {
   chunks: Array<Uint8Array>
   ended: boolean

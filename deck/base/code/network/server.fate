@@ -1,0 +1,179 @@
+# HTTP/HTTPS server: the clean uniform interface over each
+# backend's server library (node http/https, rust hyper, swift
+# Hummingbird, kotlin Ktor), selected at build time and hidden.
+# `start` binds a port and runs `handler` for every request (a
+# `request` in, a `response` out); `stop` shuts it down. Async
+# on every target. For declarative routing, the `dock` routing
+# DSL (`hook </path>`) lowers to a `route(host, path)`
+# dispatcher you hand to `start` as the handler.
+mark stable
+
+load @fate/base/native/{platform}/network/server
+  find server-start
+  find server-stop
+  find server-serve
+  find server-dock
+  find stream-open
+  find stream-write
+  find stream-close
+  find stream-gone
+
+load @fate/base/network/server/request
+  find request
+
+load @fate/base/network/server/response
+  find response
+  find event-stream
+
+load @fate/base/text
+  find split
+
+load @fate/base/clock
+  find sleep
+
+load @fate/base/exception
+  find conflict
+
+# a running server: the platform server object lives in the opaque
+# `dock` handle, plus the bound host and port. `port` is the port
+# the server is bound to, which for a `start` on port 0 is the
+# free one the OS chose
+form server
+  link dock, like server-dock
+  link host, like text
+  link port, like number
+
+# start a server on `port` that answers every request with
+# `handler` (a request in, a response out). Port 0 asks the OS
+# for a free one, and the running server's `port` says which.
+# With `secure`, it serves HTTPS using the PEM `certificate` and
+# `key`. Returns the running server, which `stop` shuts down.
+task start, mark async
+  take port, like size
+  take host, like text
+    fall text '0.0.0.0'
+  take handler
+    like task
+      take request, like request
+      like response
+  take secure, like boolean
+    fall false
+  take certificate, like text
+    fall text ''
+  take key, like text
+    fall text ''
+  like server
+
+  back server-start(port, read(host), handler, secure, certificate, key, wait true)
+
+# stop a running server, releasing its port
+task stop, mark async
+  take server, like server
+  like void
+
+  server-stop server, wait true
+
+# run a server on `port` that answers every request with
+# `handler`, blocking for the life of the process: the entry
+# point of a server binary. On node the server runs on the event
+# loop (the process stays alive); on the compiled backends this
+# runs the blocking accept loop directly. The portable way to
+# stand up a server.
+task serve
+  take port, like size
+  take host, like text
+    fall text '0.0.0.0'
+  take handler
+    like task
+      take request, like request
+      like response
+  take secure, like boolean
+    fall false
+  take certificate, like text
+    fall text ''
+  take key, like text
+    fall text ''
+  like void
+
+  server-serve(port, read(host), handler, secure, certificate, key)
+
+# THE EVENT STREAM (server-sent events). A handler opens a stream
+# for its request and answers `make-stream` of it
+# (network/server/response): the head goes out and the connection
+# stays open after the handler returns. Any code may then write to
+# it with `send-event` and close it with `end-stream`, so one
+# server can hold many streams and write to each of them later (a
+# broadcast). The backend keeps the native stream by the number
+# `event-stream` holds, and knows only a chunked write, a close
+# and whether the stream is over; the framing is here, written
+# once. A peer that left is heard two ways, alike on every
+# backend: `send-event` to it raises `failure`, and `stream-ended`
+# answers. A peer is heard to have left when the backend hears it,
+# which is at the latest the write after the one its going made
+# fail: a closed socket takes the first write into its buffer.
+# open an event stream for `request`, to answer with
+# `make-stream`. It starts with the comment line `: open` (which
+# every reader skips), so the head is sent at once on every
+# backend, before the first event. It raises nothing, so a handler
+# can open one: a backend that could not open a stream answers
+# number 0, which no stream has, so the stream is over from the
+# start (every write raises, `stream-ended` answers at once)
+task open-stream
+  take request, like request
+  like event-stream
+
+  flex id, 0
+
+  fork
+    mark unsafe
+    save id, stream-open()
+    stream-write(id, ': open\n\n')
+
+  halt take
+    take problem
+
+  back make event-stream, bind id, id
+
+# write one event to `stream`: `event: <name>` when `name` is
+# not empty, a `data:` line for each line of `data`, then an
+# empty line. Raises `failure` when the stream is over: its peer
+# left, or `end-stream` closed it
+task send-event
+  take stream, like event-stream
+  take name, like text
+  take data, like text
+  like void
+
+  flex frame, ''
+
+  case is-unequal(read(name), '')
+    save frame, 'event: {name}\n'
+
+  walk split(data, '\n')
+    take site, name line
+    save frame, '{frame}data: {line}\n'
+
+  save frame, '{frame}\n'
+  firm written, stream-write(stream.id, frame)
+
+  case not(written)
+    halt conflict
+      bind thing, 'event-stream'
+      bind current, 'closed'
+
+# close `stream`: its peer reads the end of the body. Closing
+# one already over does nothing
+task end-stream
+  take stream, like event-stream
+  like void
+
+  stream-close(stream.id)
+
+# answers once `stream` is over: its peer left, or `end-stream`
+# closed it. Asked every 20 ms
+task stream-ended, mark async
+  take stream, like event-stream
+  like void
+
+  walk case, not(stream-gone(stream.id))
+    sleep 20, wait true

@@ -1,0 +1,984 @@
+# Triton / cuTile-Style Block & Tile GPU Staging Planner and
+# WGSL / MSL Code Generator for `@fate/machine`.
+#
+# Models target-neutral 2D/3D compute tile programs (`tile-m`,
+# `tile-n`, `tile-k`), shared-memory / threadgroup staging buffers
+# with automatic bank-conflict-free `+1` stride skew padding,
+# coalesced global-to-shared loads, explicit barrier placement,
+# warp/SIMDgroup reduction operations, and fail-closed shared-memory
+# budget verification before emitting WebGPU WGSL and Apple Metal
+# Shading Language (MSL 3.0) via `@fate/base/lace/sink`.
+
+mark stable
+
+load @fate/base/boolean
+  find not
+
+load @fate/base/lace/sink
+  find finish-text
+  find make-text-sink
+  find pop-indent
+  find push-indent
+  find text-sink
+  find write-line
+  find write-text
+
+load @fate/base/list
+  find list
+
+load @fate/machine/isa/gpu/kernel
+  find gpu-compile-error
+  find gpu-type
+  find gpu-type-byte-stride
+
+# ---- Hardware Targets & Tile-Program IR ----
+
+# Supported GPU hardware architecture families for tile scheduling.
+form tile-gpu-hardware-kind
+  case apple-silicon-metal
+  case webgpu-wgsl-generic
+  case nvidia-warp-gpu
+
+# Parameterized hardware capabilities governing shared memory,
+# subgroup/warp width, bank count, and workgroup limits.
+form tile-gpu-hardware-spec
+  link hardware-kind, like tile-gpu-hardware-kind
+  link label, like text
+  link subgroup-width, like number
+  link max-shared-memory-bytes, like number
+  link shared-bank-count, like number
+  link max-workgroup-threads, like number
+  link supports-subgroup-reduction, like boolean
+
+# High-level tiled compute kernel archetypes.
+form tile-gpu-kernel-kind
+  case matmul-tiled
+  case stencil-2d-tiled
+    link halo-radius, like number
+  case reduction-tiled
+
+# Target-neutral Tile-Program IR specification handed to
+# `plan-gpu-tile-kernel`.
+form tile-gpu-program
+  link kernel-name, like text
+  link kernel-kind, like tile-gpu-kernel-kind
+  link element-type, like gpu-type
+  link tile-m, like number
+  link tile-n, like number
+  link tile-k, like number
+  link use-subgroup-reduction, like boolean
+  link bank-conflict-padding, like boolean
+
+# One staged shared-memory / threadgroup tile buffer with bank-skew
+# padding telemetry.
+form tile-gpu-stage-buffer
+  link name, like text
+  link element-type, like gpu-type
+  link rows, like number
+  link columns, like number
+  link bank-pad, like number
+  link padded-stride, like number
+  link total-elements, like number
+  link total-bytes, like number
+
+# Target-neutral lowered tile-stage operation sequence.
+form tile-gpu-stage-operation
+  case coalesced-load
+    link source-buffer, like text
+    link stage-buffer, like text
+    link vector-width, like number
+  case workgroup-barrier
+    link reason, like text
+  case tile-fma-compute
+    link tile-a-buffer, like text
+    link tile-b-buffer, like text
+    link k-steps, like number
+  case tile-stencil-compute
+    link stage-buffer, like text
+    link halo-radius, like number
+  case subgroup-reduce-sum
+    link subgroup-width, like number
+  case coalesced-store
+    link destination-buffer, like text
+
+# Complete lowered & verified GPU tile staging plan returned by
+# `plan-gpu-tile-kernel`.
+form tile-gpu-plan
+  link passed, like boolean
+  link error-message, like text
+  link program, like tile-gpu-program
+  link hardware, like tile-gpu-hardware-spec
+  link workgroup-x, like number
+  link workgroup-y, like number
+  link workgroup-z, like number
+  link stage-buffers, like list, like tile-gpu-stage-buffer
+  link total-shared-memory-bytes, like number
+  link shared-memory-budget-bytes, like number
+  link coalesced-load-width, like number
+  link barrier-count, like number
+  link operations, like list, like tile-gpu-stage-operation
+
+# ---- Hardware Profile Constructors ----
+
+# Apple Silicon GPU profile (32-wide SIMDgroup, 32 KiB threadgroup
+# memory, 32 banks, 1024 max threads per threadgroup).
+task tile-gpu-hardware-apple-silicon
+  like tile-gpu-hardware-spec
+
+  back
+    make tile-gpu-hardware-spec
+      bind hardware-kind, make tile-gpu-hardware-kind.apple-silicon-metal
+      bind label, 'apple-silicon-simdgroup32'
+      bind subgroup-width, 32
+      bind max-shared-memory-bytes, 32768
+      bind shared-bank-count, 32
+      bind max-workgroup-threads, 1024
+      bind supports-subgroup-reduction, true
+
+# Portable WebGPU WGSL profile (32 KiB shared budget cap, 256 max
+# workgroup invocations by default, 32 banks).
+task tile-gpu-hardware-webgpu
+  like tile-gpu-hardware-spec
+
+  back
+    make tile-gpu-hardware-spec
+      bind hardware-kind, make tile-gpu-hardware-kind.webgpu-wgsl-generic
+      bind label, 'webgpu-wgsl-32kib'
+      bind subgroup-width, 32
+      bind max-shared-memory-bytes, 32768
+      bind shared-bank-count, 32
+      bind max-workgroup-threads, 256
+      bind supports-subgroup-reduction, true
+
+# NVIDIA warp-32 GPU profile (32-wide warp, 48 KiB default shared
+# memory, 32 banks, 1024 max threads per block).
+task tile-gpu-hardware-nvidia
+  like tile-gpu-hardware-spec
+
+  back
+    make tile-gpu-hardware-spec
+      bind hardware-kind, make tile-gpu-hardware-kind.nvidia-warp-gpu
+      bind label, 'nvidia-warp32'
+      bind subgroup-width, 32
+      bind max-shared-memory-bytes, 49152
+      bind shared-bank-count, 32
+      bind max-workgroup-threads, 1024
+      bind supports-subgroup-reduction, true
+
+# Choose hardware-parameterized default tile dimensions guaranteed to
+# fit within `hardware.max-shared-memory-bytes`.
+task tile-gpu-auto-program
+  take kernel-name, like text
+  take kernel-kind, like tile-gpu-kernel-kind
+  take element-type, like gpu-type
+  take hardware, like tile-gpu-hardware-spec
+  like tile-gpu-program
+
+  flex tile-m, 16
+  flex tile-n, 16
+  flex tile-k, 16
+
+  sift hardware.hardware-kind
+    case apple-silicon-metal
+      save tile-m, 32
+      save tile-n, 32
+      save tile-k, 16
+    case nvidia-warp-gpu
+      save tile-m, 32
+      save tile-n, 32
+      save tile-k, 32
+    case webgpu-wgsl-generic
+      save tile-m, 16
+      save tile-n, 16
+      save tile-k, 16
+
+  # Clamp 2D workgroup area to `max-workgroup-threads`.
+  case is-above(multiply(tile-m, tile-n), hardware.max-workgroup-threads)
+    save tile-m, 16
+    save tile-n, 16
+
+  back
+    make tile-gpu-program
+      bind kernel-name, kernel-name
+      bind kernel-kind, kernel-kind
+      bind element-type, element-type
+      bind tile-m, tile-m
+      bind tile-n, tile-n
+      bind tile-k, tile-k
+      bind use-subgroup-reduction, hardware.supports-subgroup-reduction
+      bind bank-conflict-padding, true
+
+# ---- Stage Buffer Sizing & Lowering Planner ----
+
+# Build one staged shared/threadgroup tile buffer, inserting a `+1`
+# column skew whenever `enable-padding` is true and `columns` would
+# collide across shared-memory banks (multiple of 8 or bank count).
+task tile-gpu-make-stage-buffer, mark private
+  take name, like text
+  take element-type, like gpu-type
+  take rows, like number
+  take columns, like number
+  take bank-count, like number
+  take enable-padding, like boolean
+  like tile-gpu-stage-buffer
+
+  firm element-bytes, gpu-type-byte-stride(element-type)
+  firm needs-skew
+    and
+      enable-padding
+      is-minimum(columns, 8)
+      or
+        is-equal(modulo(columns, bank-count), 0)
+        is-equal(modulo(columns, 8), 0)
+
+  firm pad
+    fork
+      case needs-skew
+        1
+      miss
+        0
+
+  firm padded-stride, add(columns, pad)
+  firm total-elements, multiply(rows, padded-stride)
+  firm total-bytes, multiply(total-elements, element-bytes)
+
+  back
+    make tile-gpu-stage-buffer
+      bind name, name
+      bind element-type, element-type
+      bind rows, rows
+      bind columns, columns
+      bind bank-pad, pad
+      bind padded-stride, padded-stride
+      bind total-elements, total-elements
+      bind total-bytes, total-bytes
+
+# Plan, validate, and lower a target-neutral `tile-gpu-program` for
+# `hardware`. Fails closed (`passed: false`) whenever tile dimensions
+# are non-positive, workgroup thread count exceeds hardware limits, or
+# bank-padded shared memory exceeds `hardware.max-shared-memory-bytes`.
+task plan-gpu-tile-kernel
+  take program, like tile-gpu-program
+  take hardware, like tile-gpu-hardware-spec
+  like tile-gpu-plan
+
+  flex stage-buffers, like list, like tile-gpu-stage-buffer
+    make list
+
+  flex operations, like list, like tile-gpu-stage-operation
+    make list
+
+  case is-absent(program.kernel-name)
+    back
+      make tile-gpu-plan
+        bind passed, false
+        bind error-message, 'GPU tile kernel name must be non-empty'
+        bind program, program
+        bind hardware, hardware
+        bind workgroup-x, 1
+        bind workgroup-y, 1
+        bind workgroup-z, 1
+        bind stage-buffers, stage-buffers
+        bind total-shared-memory-bytes, 0
+        bind shared-memory-budget-bytes, hardware.max-shared-memory-bytes
+        bind coalesced-load-width, 1
+        bind barrier-count, 0
+        bind operations, operations
+
+  case or(is-maximum(program.tile-m, 0), is-maximum(program.tile-n, 0), is-maximum(program.tile-k, 0))
+    back
+      make tile-gpu-plan
+        bind passed, false
+        bind error-message, 'tile dimensions (tile-m, tile-n, tile-k) must all be positive'
+        bind program, program
+        bind hardware, hardware
+        bind workgroup-x, 1
+        bind workgroup-y, 1
+        bind workgroup-z, 1
+        bind stage-buffers, stage-buffers
+        bind total-shared-memory-bytes, 0
+        bind shared-memory-budget-bytes, hardware.max-shared-memory-bytes
+        bind coalesced-load-width, 1
+        bind barrier-count, 0
+        bind operations, operations
+
+  flex workgroup-x, program.tile-n
+  flex workgroup-y, program.tile-m
+  flex workgroup-z, 1
+  flex barrier-count, 0
+  firm load-width
+    fork
+      case is-equal(modulo(program.tile-n, 4), 0)
+        4
+      miss
+        1
+
+  sift program.kernel-kind
+    case matmul-tiled
+      firm tile-a
+        tile-gpu-make-stage-buffer
+          bind name, 'tile_a'
+          bind element-type, program.element-type
+          bind rows, program.tile-m
+          bind columns, program.tile-k
+          bind bank-count, hardware.shared-bank-count
+          bind enable-padding, program.bank-conflict-padding
+
+      firm tile-b
+        tile-gpu-make-stage-buffer
+          bind name, 'tile_b'
+          bind element-type, program.element-type
+          bind rows, program.tile-k
+          bind columns, program.tile-n
+          bind bank-count, hardware.shared-bank-count
+          bind enable-padding, program.bank-conflict-padding
+
+      stage-buffers.push(tile-a)
+      stage-buffers.push(tile-b)
+
+      operations.push
+        make tile-gpu-stage-operation.coalesced-load
+          bind source-buffer, 'matrix_a'
+          bind stage-buffer, 'tile_a'
+          bind vector-width, load-width
+
+      operations.push
+        make tile-gpu-stage-operation.coalesced-load
+          bind source-buffer, 'matrix_b'
+          bind stage-buffer, 'tile_b'
+          bind vector-width, load-width
+
+      operations.push
+        make tile-gpu-stage-operation.workgroup-barrier
+          bind reason, 'synchronize staged tile_a and tile_b before FMA compute'
+
+      operations.push
+        make tile-gpu-stage-operation.tile-fma-compute
+          bind tile-a-buffer, 'tile_a'
+          bind tile-b-buffer, 'tile_b'
+          bind k-steps, program.tile-k
+
+      operations.push
+        make tile-gpu-stage-operation.workgroup-barrier
+          bind reason, 'synchronize before overwriting staged tiles for next K strip'
+
+      save barrier-count, 2
+
+      case and(program.use-subgroup-reduction, hardware.supports-subgroup-reduction)
+        operations.push
+          make tile-gpu-stage-operation.subgroup-reduce-sum
+            bind subgroup-width, hardware.subgroup-width
+
+      operations.push
+        make tile-gpu-stage-operation.coalesced-store
+          bind destination-buffer, 'matrix_c'
+
+    case stencil-2d-tiled
+      firm safe-halo
+        fork
+          case is-above(halo-radius, 0)
+            halo-radius
+          miss
+            1
+
+      firm halo-rows, add(program.tile-m, multiply(safe-halo, 2))
+      firm halo-columns, add(program.tile-n, multiply(safe-halo, 2))
+
+      firm stencil-tile
+        tile-gpu-make-stage-buffer
+          bind name, 'tile_halo'
+          bind element-type, program.element-type
+          bind rows, halo-rows
+          bind columns, halo-columns
+          bind bank-count, hardware.shared-bank-count
+          bind enable-padding, program.bank-conflict-padding
+
+      stage-buffers.push(stencil-tile)
+
+      operations.push
+        make tile-gpu-stage-operation.coalesced-load
+          bind source-buffer, 'grid_in'
+          bind stage-buffer, 'tile_halo'
+          bind vector-width, load-width
+
+      operations.push
+        make tile-gpu-stage-operation.workgroup-barrier
+          bind reason, 'synchronize interior and halo cells in tile_halo'
+
+      operations.push
+        make tile-gpu-stage-operation.tile-stencil-compute
+          bind stage-buffer, 'tile_halo'
+          bind halo-radius, safe-halo
+
+      save barrier-count, 1
+
+      operations.push
+        make tile-gpu-stage-operation.coalesced-store
+          bind destination-buffer, 'grid_out'
+
+    case reduction-tiled
+      save workgroup-x, program.tile-n
+      save workgroup-y, 1
+      save workgroup-z, 1
+
+      firm reduce-tile
+        tile-gpu-make-stage-buffer
+          bind name, 'tile_reduce'
+          bind element-type, program.element-type
+          bind rows, 1
+          bind columns, program.tile-n
+          bind bank-count, hardware.shared-bank-count
+          bind enable-padding, program.bank-conflict-padding
+
+      stage-buffers.push(reduce-tile)
+
+      operations.push
+        make tile-gpu-stage-operation.coalesced-load
+          bind source-buffer, 'input_values'
+          bind stage-buffer, 'tile_reduce'
+          bind vector-width, load-width
+
+      operations.push
+        make tile-gpu-stage-operation.workgroup-barrier
+          bind reason, 'synchronize shared reduction buffer'
+
+      save barrier-count, 1
+
+      case and(program.use-subgroup-reduction, hardware.supports-subgroup-reduction)
+        operations.push
+          make tile-gpu-stage-operation.subgroup-reduce-sum
+            bind subgroup-width, hardware.subgroup-width
+
+      operations.push
+        make tile-gpu-stage-operation.coalesced-store
+          bind destination-buffer, 'output_partials'
+
+  flex total-shared-bytes, 0
+
+  walk stage-buffers
+    take buffer
+
+    save total-shared-bytes, add(total-shared-bytes, buffer.total-bytes)
+
+  firm total-threads, multiply(multiply(workgroup-x, workgroup-y), workgroup-z)
+
+  case is-above(total-shared-bytes, hardware.max-shared-memory-bytes)
+    back
+      make tile-gpu-plan
+        bind passed, false
+        bind error-message
+          'staged shared memory {total-shared-bytes} bytes exceeds hardware budget {hardware.max-shared-memory-bytes} bytes'
+        bind program, program
+        bind hardware, hardware
+        bind workgroup-x, workgroup-x
+        bind workgroup-y, workgroup-y
+        bind workgroup-z, workgroup-z
+        bind stage-buffers, stage-buffers
+        bind total-shared-memory-bytes, total-shared-bytes
+        bind shared-memory-budget-bytes, hardware.max-shared-memory-bytes
+        bind coalesced-load-width, load-width
+        bind barrier-count, barrier-count
+        bind operations, operations
+
+  case is-above(total-threads, hardware.max-workgroup-threads)
+    back
+      make tile-gpu-plan
+        bind passed, false
+        bind error-message
+          'workgroup thread count {total-threads} exceeds hardware maximum {hardware.max-workgroup-threads}'
+        bind program, program
+        bind hardware, hardware
+        bind workgroup-x, workgroup-x
+        bind workgroup-y, workgroup-y
+        bind workgroup-z, workgroup-z
+        bind stage-buffers, stage-buffers
+        bind total-shared-memory-bytes, total-shared-bytes
+        bind shared-memory-budget-bytes, hardware.max-shared-memory-bytes
+        bind coalesced-load-width, load-width
+        bind barrier-count, barrier-count
+        bind operations, operations
+
+  back
+    make tile-gpu-plan
+      bind passed, true
+      bind error-message, ''
+      bind program, program
+      bind hardware, hardware
+      bind workgroup-x, workgroup-x
+      bind workgroup-y, workgroup-y
+      bind workgroup-z, workgroup-z
+      bind stage-buffers, stage-buffers
+      bind total-shared-memory-bytes, total-shared-bytes
+      bind shared-memory-budget-bytes, hardware.max-shared-memory-bytes
+      bind coalesced-load-width, load-width
+      bind barrier-count, barrier-count
+      bind operations, operations
+
+# ---- Shared Type Spelling Helpers ----
+
+task tile-gpu-wgsl-type, mark private
+  take value-type, like gpu-type
+  like text
+
+  sift value-type
+    case f32
+      back 'f32'
+    case i32
+      back 'i32'
+    case u32
+      back 'u32'
+    case vec4f
+      back 'vec4<f32>'
+    case bool
+      back 'bool'
+
+task tile-gpu-msl-type, mark private
+  take value-type, like gpu-type
+  like text
+
+  sift value-type
+    case f32
+      back 'float'
+    case i32
+      back 'int'
+    case u32
+      back 'uint'
+    case vec4f
+      back 'float4'
+    case bool
+      back 'bool'
+
+# ---- WGSL Tile-Staged Code Emitter (`@fate/base/lace/sink`) ----
+
+# Emit a complete, bank-conflict-padded WebGPU WGSL compute shader
+# from a verified `tile-gpu-plan`. Halts with `gpu-compile-error` if
+# `plan.passed` is false.
+task emit-tile-gpu-wgsl
+  take plan, like tile-gpu-plan
+  like text
+
+  case not(plan.passed)
+    halt gpu-compile-error
+      bind detail, plan.error-message
+
+  firm sink, make-text-sink()
+  firm element-type, tile-gpu-wgsl-type(plan.program.element-type)
+
+  write-text(sink, '// Tile-staged WGSL kernel ({plan.hardware.label})')
+  write-line(sink)
+  write-text(sink, '// Shared memory: {plan.total-shared-memory-bytes} / {plan.shared-memory-budget-bytes} bytes')
+  write-line(sink)
+
+  sift plan.program.kernel-kind
+    case matmul-tiled
+      write-text(sink, 'struct TileDimensions \{ m: u32, n: u32, k: u32, \};')
+      write-line(sink)
+      write-text(sink, '@group(0) @binding(0) var<uniform> dims: TileDimensions;')
+      write-line(sink)
+      write-text(sink, '@group(0) @binding(1) var<storage, read> matrix_a: array<{element-type}>;')
+      write-line(sink)
+      write-text(sink, '@group(0) @binding(2) var<storage, read> matrix_b: array<{element-type}>;')
+      write-line(sink)
+      write-text(sink, '@group(0) @binding(3) var<storage, read_write> matrix_c: array<{element-type}>;')
+      write-line(sink)
+    case stencil-2d-tiled
+      write-text(sink, 'struct GridDimensions \{ rows: u32, cols: u32, \};')
+      write-line(sink)
+      write-text(sink, '@group(0) @binding(0) var<uniform> dims: GridDimensions;')
+      write-line(sink)
+      write-text(sink, '@group(0) @binding(1) var<storage, read> grid_in: array<{element-type}>;')
+      write-line(sink)
+      write-text(sink, '@group(0) @binding(2) var<storage, read_write> grid_out: array<{element-type}>;')
+      write-line(sink)
+    case reduction-tiled
+      write-text(sink, 'struct ReductionDimensions \{ count: u32, \};')
+      write-line(sink)
+      write-text(sink, '@group(0) @binding(0) var<uniform> dims: ReductionDimensions;')
+      write-line(sink)
+      write-text(sink, '@group(0) @binding(1) var<storage, read> input_values: array<{element-type}>;')
+      write-line(sink)
+      write-text(sink, '@group(0) @binding(2) var<storage, read_write> output_partials: array<{element-type}>;')
+      write-line(sink)
+
+  write-line(sink)
+
+  walk plan.stage-buffers
+    take stage
+
+    write-text(sink, '// Staged {stage.name}: {stage.rows}x({stage.columns}+{stage.bank-pad}) bank-padded stride={stage.padded-stride}')
+    write-line(sink)
+    write-text(sink, 'var<workgroup> {stage.name}: array<{element-type}, {stage.total-elements}>;')
+    write-line(sink)
+
+  write-line(sink)
+  write-text(sink, '@compute @workgroup_size({plan.workgroup-x}, {plan.workgroup-y}, {plan.workgroup-z})')
+  write-line(sink)
+  write-text(sink, 'fn {plan.program.kernel-name}(')
+  push-indent(sink)
+  write-line(sink)
+  write-text(sink, '@builtin(global_invocation_id) gid: vec3<u32>,')
+  write-line(sink)
+  write-text(sink, '@builtin(local_invocation_id) lid: vec3<u32>,')
+  write-line(sink)
+  write-text(sink, '@builtin(workgroup_id) wid: vec3<u32>,')
+  pop-indent(sink)
+  write-line(sink)
+  write-text(sink, ') \{')
+  push-indent(sink)
+
+  sift plan.program.kernel-kind
+    case matmul-tiled
+      firm tile-a, plan.stage-buffers.get(0)
+      firm tile-b, plan.stage-buffers.get(1)
+      firm tile-m, plan.program.tile-m
+      firm tile-n, plan.program.tile-n
+      firm tile-k, plan.program.tile-k
+
+      write-line(sink)
+      write-text(sink, 'let row: u32 = wid.y * {tile-m}u + lid.y;')
+      write-line(sink)
+      write-text(sink, 'let col: u32 = wid.x * {tile-n}u + lid.x;')
+      write-line(sink)
+      write-text(sink, 'var accumulator: {element-type} = {element-type}(0);')
+      write-line(sink)
+      write-text(sink, 'let num_tiles: u32 = (dims.k + {subtract(tile-k, 1)}u) / {tile-k}u;')
+      write-line(sink)
+      write-text(sink, 'for (var t: u32 = 0u; t < num_tiles; t = t + 1u) \{')
+      push-indent(sink)
+      write-line(sink)
+      write-text(sink, 'let a_col: u32 = t * {tile-k}u + lid.x;')
+      write-line(sink)
+      write-text(sink, 'if (lid.x < {tile-k}u) \{')
+      push-indent(sink)
+      write-line(sink)
+      write-text(sink, 'var a_val: {element-type} = {element-type}(0);')
+      write-line(sink)
+      write-text(sink, 'if (row < dims.m && a_col < dims.k) \{ a_val = matrix_a[row * dims.k + a_col]; \}')
+      write-line(sink)
+      write-text(sink, 'tile_a[lid.y * {tile-a.padded-stride}u + lid.x] = a_val;')
+      pop-indent(sink)
+      write-line(sink)
+      write-text(sink, '\}')
+      write-line(sink)
+      write-text(sink, 'let b_row: u32 = t * {tile-k}u + lid.y;')
+      write-line(sink)
+      write-text(sink, 'if (lid.y < {tile-k}u) \{')
+      push-indent(sink)
+      write-line(sink)
+      write-text(sink, 'var b_val: {element-type} = {element-type}(0);')
+      write-line(sink)
+      write-text(sink, 'if (b_row < dims.k && col < dims.n) \{ b_val = matrix_b[b_row * dims.n + col]; \}')
+      write-line(sink)
+      write-text(sink, 'tile_b[lid.y * {tile-b.padded-stride}u + lid.x] = b_val;')
+      pop-indent(sink)
+      write-line(sink)
+      write-text(sink, '\}')
+      write-line(sink)
+      write-text(sink, 'workgroupBarrier();')
+      write-line(sink)
+      write-text(sink, 'for (var k_step: u32 = 0u; k_step < {tile-k}u; k_step = k_step + 1u) \{')
+      push-indent(sink)
+      write-line(sink)
+      write-text(sink, 'let lhs: {element-type} = tile_a[lid.y * {tile-a.padded-stride}u + k_step];')
+      write-line(sink)
+      write-text(sink, 'let rhs: {element-type} = tile_b[k_step * {tile-b.padded-stride}u + lid.x];')
+      write-line(sink)
+      write-text(sink, 'accumulator = fma(lhs, rhs, accumulator);')
+      pop-indent(sink)
+      write-line(sink)
+      write-text(sink, '\}')
+      write-line(sink)
+      write-text(sink, 'workgroupBarrier();')
+      pop-indent(sink)
+      write-line(sink)
+      write-text(sink, '\}')
+      write-line(sink)
+      write-text(sink, 'if (row < dims.m && col < dims.n) \{')
+      push-indent(sink)
+      write-line(sink)
+      write-text(sink, 'matrix_c[row * dims.n + col] = accumulator;')
+      pop-indent(sink)
+      write-line(sink)
+      write-text(sink, '\}')
+
+    case stencil-2d-tiled
+      firm halo-tile, plan.stage-buffers.get(0)
+      firm safe-halo
+        fork
+          case is-above(halo-radius, 0)
+            halo-radius
+          miss
+            1
+
+      write-line(sink)
+      write-text(sink, 'let row: u32 = gid.y;')
+      write-line(sink)
+      write-text(sink, 'let col: u32 = gid.x;')
+      write-line(sink)
+      write-text(sink, 'let sy: u32 = lid.y + {safe-halo}u;')
+      write-line(sink)
+      write-text(sink, 'let sx: u32 = lid.x + {safe-halo}u;')
+      write-line(sink)
+      write-text(sink, 'var center_val: {element-type} = {element-type}(0);')
+      write-line(sink)
+      write-text(sink, 'if (row < dims.rows && col < dims.cols) \{ center_val = grid_in[row * dims.cols + col]; \}')
+      write-line(sink)
+      write-text(sink, 'tile_halo[sy * {halo-tile.padded-stride}u + sx] = center_val;')
+      write-line(sink)
+      write-text(sink, 'workgroupBarrier();')
+      write-line(sink)
+      write-text(sink, 'if (row < dims.rows && col < dims.cols) \{')
+      push-indent(sink)
+      write-line(sink)
+      write-text(sink, 'let center: {element-type} = tile_halo[sy * {halo-tile.padded-stride}u + sx];')
+      write-line(sink)
+      write-text(sink, 'let north: {element-type} = tile_halo[(sy - 1u) * {halo-tile.padded-stride}u + sx];')
+      write-line(sink)
+      write-text(sink, 'let south: {element-type} = tile_halo[(sy + 1u) * {halo-tile.padded-stride}u + sx];')
+      write-line(sink)
+      write-text(sink, 'let west: {element-type} = tile_halo[sy * {halo-tile.padded-stride}u + (sx - 1u)];')
+      write-line(sink)
+      write-text(sink, 'let east: {element-type} = tile_halo[sy * {halo-tile.padded-stride}u + (sx + 1u)];')
+      write-line(sink)
+      write-text(sink, 'grid_out[row * dims.cols + col] = fma({element-type}(0.5), center, {element-type}(0.125) * (north + south + west + east));')
+      pop-indent(sink)
+      write-line(sink)
+      write-text(sink, '\}')
+
+    case reduction-tiled
+      write-line(sink)
+      write-text(sink, 'var loaded: {element-type} = {element-type}(0);')
+      write-line(sink)
+      write-text(sink, 'if (gid.x < dims.count) \{ loaded = input_values[gid.x]; \}')
+      write-line(sink)
+      write-text(sink, 'tile_reduce[lid.x] = loaded;')
+      write-line(sink)
+      write-text(sink, 'workgroupBarrier();')
+      write-line(sink)
+      write-text(sink, 'var stride: u32 = {divide(plan.workgroup-x, 2)}u;')
+      write-line(sink)
+      write-text(sink, 'while (stride > 0u) \{')
+      push-indent(sink)
+      write-line(sink)
+      write-text(sink, 'if (lid.x < stride) \{ tile_reduce[lid.x] = tile_reduce[lid.x] + tile_reduce[lid.x + stride]; \}')
+      write-line(sink)
+      write-text(sink, 'workgroupBarrier();')
+      write-line(sink)
+      write-text(sink, 'stride = stride >> 1u;')
+      pop-indent(sink)
+      write-line(sink)
+      write-text(sink, '\}')
+      write-line(sink)
+      write-text(sink, 'if (lid.x == 0u) \{ output_partials[wid.x] = tile_reduce[0]; \}')
+
+  pop-indent(sink)
+  write-line(sink)
+  write-text(sink, '\}')
+  write-line(sink)
+
+  back finish-text(sink)
+
+# ---- Apple Metal (MSL 3.0) Tile-Staged Code Emitter (`@fate/base/lace/sink`) ----
+
+# Emit a complete, bank-conflict-padded Apple Metal Shading Language
+# 3.0 kernel from a verified `tile-gpu-plan`, targeting 32-wide
+# SIMDgroups and explicit `threadgroup` memory staging.
+task emit-tile-gpu-msl
+  take plan, like tile-gpu-plan
+  like text
+
+  case not(plan.passed)
+    halt gpu-compile-error
+      bind detail, plan.error-message
+
+  firm sink, make-text-sink()
+  firm element-type, tile-gpu-msl-type(plan.program.element-type)
+
+  write-text(sink, '#include <metal_stdlib>')
+  write-line(sink)
+  write-text(sink, 'using namespace metal;')
+  write-line(sink)
+  write-line(sink)
+  write-text(sink, '// Tile-staged MSL 3.0 kernel ({plan.hardware.label}, simdgroup={plan.hardware.subgroup-width})')
+  write-line(sink)
+  write-text(sink, '// Threadgroup memory: {plan.total-shared-memory-bytes} / {plan.shared-memory-budget-bytes} bytes')
+  write-line(sink)
+
+  sift plan.program.kernel-kind
+    case matmul-tiled
+      write-text(sink, 'struct TileDimensions \{ uint m; uint n; uint k; \};')
+      write-line(sink)
+      write-line(sink)
+      write-text(sink, 'kernel void {plan.program.kernel-name}(')
+      push-indent(sink)
+      write-line(sink)
+      write-text(sink, 'constant TileDimensions& dims [[buffer(0)]],')
+      write-line(sink)
+      write-text(sink, 'device const {element-type}* matrix_a [[buffer(1)]],')
+      write-line(sink)
+      write-text(sink, 'device const {element-type}* matrix_b [[buffer(2)]],')
+      write-line(sink)
+      write-text(sink, 'device {element-type}* matrix_c [[buffer(3)]],')
+      write-line(sink)
+      write-text(sink, 'uint3 lid [[thread_position_in_threadgroup]],')
+      write-line(sink)
+      write-text(sink, 'uint3 wid [[threadgroup_position_in_grid]]')
+      pop-indent(sink)
+      write-line(sink)
+      write-text(sink, ') \{')
+      push-indent(sink)
+
+      walk plan.stage-buffers
+        take stage
+
+        write-line(sink)
+        write-text(sink, 'threadgroup {element-type} {stage.name}[{stage.total-elements}]; // {stage.rows}x({stage.columns}+{stage.bank-pad})')
+
+      firm tile-a, plan.stage-buffers.get(0)
+      firm tile-b, plan.stage-buffers.get(1)
+      firm tile-m, plan.program.tile-m
+      firm tile-n, plan.program.tile-n
+      firm tile-k, plan.program.tile-k
+
+      write-line(sink)
+      write-text(sink, 'const uint row = wid.y * {tile-m}u + lid.y;')
+      write-line(sink)
+      write-text(sink, 'const uint col = wid.x * {tile-n}u + lid.x;')
+      write-line(sink)
+      write-text(sink, '{element-type} accumulator = {element-type}(0);')
+      write-line(sink)
+      write-text(sink, 'const uint num_tiles = (dims.k + {subtract(tile-k, 1)}u) / {tile-k}u;')
+      write-line(sink)
+      write-text(sink, 'for (uint t = 0u; t < num_tiles; t += 1u) \{')
+      push-indent(sink)
+      write-line(sink)
+      write-text(sink, 'const uint a_col = t * {tile-k}u + lid.x;')
+      write-line(sink)
+      write-text(sink, 'if (lid.x < {tile-k}u) \{')
+      push-indent(sink)
+      write-line(sink)
+      write-text(sink, 'tile_a[lid.y * {tile-a.padded-stride}u + lid.x] = (row < dims.m && a_col < dims.k) ? matrix_a[row * dims.k + a_col] : {element-type}(0);')
+      pop-indent(sink)
+      write-line(sink)
+      write-text(sink, '\}')
+      write-line(sink)
+      write-text(sink, 'const uint b_row = t * {tile-k}u + lid.y;')
+      write-line(sink)
+      write-text(sink, 'if (lid.y < {tile-k}u) \{')
+      push-indent(sink)
+      write-line(sink)
+      write-text(sink, 'tile_b[lid.y * {tile-b.padded-stride}u + lid.x] = (b_row < dims.k && col < dims.n) ? matrix_b[b_row * dims.n + col] : {element-type}(0);')
+      pop-indent(sink)
+      write-line(sink)
+      write-text(sink, '\}')
+      write-line(sink)
+      write-text(sink, 'threadgroup_barrier(mem_flags::mem_threadgroup);')
+      write-line(sink)
+      write-text(sink, 'for (uint k_step = 0u; k_step < {tile-k}u; k_step += 1u) \{')
+      push-indent(sink)
+      write-line(sink)
+      write-text(sink, 'accumulator = fma(tile_a[lid.y * {tile-a.padded-stride}u + k_step], tile_b[k_step * {tile-b.padded-stride}u + lid.x], accumulator);')
+      pop-indent(sink)
+      write-line(sink)
+      write-text(sink, '\}')
+      write-line(sink)
+      write-text(sink, 'threadgroup_barrier(mem_flags::mem_threadgroup);')
+      pop-indent(sink)
+      write-line(sink)
+      write-text(sink, '\}')
+      write-line(sink)
+      write-text(sink, 'if (row < dims.m && col < dims.n) \{ matrix_c[row * dims.n + col] = accumulator; \}')
+
+    case stencil-2d-tiled
+      firm halo-tile, plan.stage-buffers.get(0)
+      firm safe-halo
+        fork
+          case is-above(halo-radius, 0)
+            halo-radius
+          miss
+            1
+
+      write-text(sink, 'struct GridDimensions \{ uint rows; uint cols; \};')
+      write-line(sink)
+      write-line(sink)
+      write-text(sink, 'kernel void {plan.program.kernel-name}(')
+      push-indent(sink)
+      write-line(sink)
+      write-text(sink, 'constant GridDimensions& dims [[buffer(0)]],')
+      write-line(sink)
+      write-text(sink, 'device const {element-type}* grid_in [[buffer(1)]],')
+      write-line(sink)
+      write-text(sink, 'device {element-type}* grid_out [[buffer(2)]],')
+      write-line(sink)
+      write-text(sink, 'uint3 gid [[thread_position_in_grid]],')
+      write-line(sink)
+      write-text(sink, 'uint3 lid [[thread_position_in_threadgroup]]')
+      pop-indent(sink)
+      write-line(sink)
+      write-text(sink, ') \{')
+      push-indent(sink)
+      write-line(sink)
+      write-text(sink, 'threadgroup {element-type} tile_halo[{halo-tile.total-elements}]; // {halo-tile.rows}x({halo-tile.columns}+{halo-tile.bank-pad})')
+      write-line(sink)
+      write-text(sink, 'const uint sy = lid.y + {safe-halo}u;')
+      write-line(sink)
+      write-text(sink, 'const uint sx = lid.x + {safe-halo}u;')
+      write-line(sink)
+      write-text(sink, 'tile_halo[sy * {halo-tile.padded-stride}u + sx] = (gid.y < dims.rows && gid.x < dims.cols) ? grid_in[gid.y * dims.cols + gid.x] : {element-type}(0);')
+      write-line(sink)
+      write-text(sink, 'threadgroup_barrier(mem_flags::mem_threadgroup);')
+      write-line(sink)
+      write-text(sink, 'if (gid.y < dims.rows && gid.x < dims.cols) \{')
+      push-indent(sink)
+      write-line(sink)
+      write-text(sink, 'const {element-type} center = tile_halo[sy * {halo-tile.padded-stride}u + sx];')
+      write-line(sink)
+      write-text(sink, 'const {element-type} neighbors = tile_halo[(sy - 1u) * {halo-tile.padded-stride}u + sx] + tile_halo[(sy + 1u) * {halo-tile.padded-stride}u + sx] + tile_halo[sy * {halo-tile.padded-stride}u + (sx - 1u)] + tile_halo[sy * {halo-tile.padded-stride}u + (sx + 1u)];')
+      write-line(sink)
+      write-text(sink, 'grid_out[gid.y * dims.cols + gid.x] = fma({element-type}(0.5), center, {element-type}(0.125) * neighbors);')
+      pop-indent(sink)
+      write-line(sink)
+      write-text(sink, '\}')
+
+    case reduction-tiled
+      firm reduce-tile, plan.stage-buffers.get(0)
+      write-text(sink, 'struct ReductionDimensions \{ uint count; \};')
+      write-line(sink)
+      write-line(sink)
+      write-text(sink, 'kernel void {plan.program.kernel-name}(')
+      push-indent(sink)
+      write-line(sink)
+      write-text(sink, 'constant ReductionDimensions& dims [[buffer(0)]],')
+      write-line(sink)
+      write-text(sink, 'device const {element-type}* input_values [[buffer(1)]],')
+      write-line(sink)
+      write-text(sink, 'device {element-type}* output_partials [[buffer(2)]],')
+      write-line(sink)
+      write-text(sink, 'uint3 gid [[thread_position_in_grid]],')
+      write-line(sink)
+      write-text(sink, 'uint3 lid [[thread_position_in_threadgroup]],')
+      write-line(sink)
+      write-text(sink, 'uint3 wid [[threadgroup_position_in_grid]]')
+      pop-indent(sink)
+      write-line(sink)
+      write-text(sink, ') \{')
+      push-indent(sink)
+      write-line(sink)
+      write-text(sink, 'threadgroup {element-type} tile_reduce[{reduce-tile.total-elements}];')
+      write-line(sink)
+      write-text(sink, 'const {element-type} loaded = (gid.x < dims.count) ? input_values[gid.x] : {element-type}(0);')
+      write-line(sink)
+      write-text(sink, 'const {element-type} subgroup_total = simd_sum(loaded);')
+      write-line(sink)
+      write-text(sink, 'tile_reduce[lid.x] = subgroup_total;')
+      write-line(sink)
+      write-text(sink, 'threadgroup_barrier(mem_flags::mem_threadgroup);')
+      write-line(sink)
+      write-text(sink, 'if (lid.x == 0u) \{ output_partials[wid.x] = tile_reduce[0]; \}')
+
+  pop-indent(sink)
+  write-line(sink)
+  write-text(sink, '\}')
+  write-line(sink)
+
+  back finish-text(sink)

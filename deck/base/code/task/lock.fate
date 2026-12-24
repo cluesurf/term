@@ -1,0 +1,388 @@
+# Rank-ordered deadlock-free lock hierarchy (`@fate/base/task/lock`).
+#
+# Enforces strict strictly-increasing rank acquisition
+# (`is-below(held-rank, next-rank)`) across arbitrary thread
+# interleavings so circular wait and AB/BA deadlocks are
+# unreachable by construction. Pairs executable lock-tracker
+# enforcement with statically verified `have`/`must` contracts
+# and mechanized `rule` theorems.
+mark stable
+
+load @fate/base/exception
+  find failure
+
+load @fate/base/list
+  find list
+
+load @fate/base/result
+  find result
+
+# Structured error variants for ranked lock operations.
+form lock-error
+  case invalid-rank
+    link rank, like number
+  case rank-violation
+    link held-rank, like number
+    link requested-rank, like number
+  case already-held
+    link lock-identifier, like number
+  case not-held
+    link lock-identifier, like number
+
+# Named lock carrying a non-negative hierarchy rank.
+form ranked-lock
+  link identifier, like number
+  link rank, like number
+  link label, like text
+
+# Proof-carrying guard returned when a ranked lock is acquired.
+form lock-guard
+  link lock-identifier, like number
+  link lock-rank, like number
+  link previous-highest-rank, like number
+
+# Per-worker lock hierarchy tracker enforcing strictly ascending
+# lock acquisition ranks.
+form lock-tracker, mark shared
+  link held-identifiers, like list, like number
+  link held-ranks, like list, like number
+  link current-highest-rank, like number
+  link active-count, like number
+
+  task depth
+    take self
+    like number
+
+    back self.active-count
+
+  task highest-rank
+    take self
+    like number
+
+    back self.current-highest-rank
+
+  task is-holding
+    take self
+    take lock-identifier, like number
+    like boolean
+
+    flex index, 0
+
+    walk test
+      must is-minimum(index, 0)
+      must is-maximum(index, self.held-identifiers.length)
+      down subtract(self.held-identifiers.length, index)
+      hook test, is-below(index, self.held-identifiers.length)
+      hook hold
+        case is-equal(self.held-identifiers.get(index), lock-identifier)
+          back true
+
+        save index, add(index, 1)
+
+    back false
+
+  task can-acquire
+    take self
+    take target-lock, like ranked-lock
+    like boolean
+
+    case is-below(target-lock.rank, 0)
+      back false
+
+    case self.is-holding(target-lock.identifier)
+      back false
+
+    case is-equal(self.active-count, 0)
+      back true
+
+    back is-below(self.current-highest-rank, target-lock.rank)
+
+  # Acquire `target-lock` strictly above `current-highest-rank`,
+  # rejecting same-rank or lower-rank acquisitions before any
+  # circular wait can form.
+  task acquire
+    take self
+    take target-lock, like ranked-lock
+    like result
+      like lock-guard
+      like lock-error
+
+    case is-below(target-lock.rank, 0)
+      back
+        make error
+          bind value
+            make lock-error.invalid-rank
+              bind rank, target-lock.rank
+
+    case self.is-holding(target-lock.identifier)
+      back
+        make error
+          bind value
+            make lock-error.already-held
+              bind lock-identifier, target-lock.identifier
+
+    case
+      and
+        is-above(self.active-count, 0)
+        not(is-below(self.current-highest-rank, target-lock.rank))
+
+      back
+        make error
+          bind value
+            make lock-error.rank-violation
+              bind held-rank, self.current-highest-rank
+              bind requested-rank, target-lock.rank
+
+    firm previous-rank, self.current-highest-rank
+
+    self.held-identifiers.push(target-lock.identifier)
+    self.held-ranks.push(target-lock.rank)
+
+    save self.current-highest-rank, target-lock.rank
+    save self.active-count, add(self.active-count, 1)
+
+    back
+      make okay
+        bind value
+          make lock-guard
+            bind lock-identifier, target-lock.identifier
+            bind lock-rank, target-lock.rank
+            bind previous-highest-rank, previous-rank
+
+  # Release a previously acquired guard and restore the exact
+  # highest remaining held rank.
+  task release
+    take self
+    take guard, like lock-guard
+    like result
+      like boolean
+      like lock-error
+
+    flex found-index, subtract(0, 1)
+    flex index, 0
+
+    walk test
+      must is-minimum(index, 0)
+      must is-maximum(index, self.held-identifiers.length)
+      down subtract(self.held-identifiers.length, index)
+      hook test, is-below(index, self.held-identifiers.length)
+      hook hold
+        case is-equal(self.held-identifiers.get(index), guard.lock-identifier)
+          save found-index, index
+
+        save index, add(index, 1)
+
+    case is-below(found-index, 0)
+      back
+        make error
+          bind value
+            make lock-error.not-held
+              bind lock-identifier, guard.lock-identifier
+
+    flex remaining-identifiers, like list, like number
+      make list
+    flex remaining-ranks, like list, like number
+      make list
+    firm held-count, self.held-identifiers.length
+    flex recomputed-highest, subtract(0, 1)
+    flex copy-index, 0
+
+    walk test
+      must is-minimum(copy-index, 0)
+      must is-maximum(copy-index, held-count)
+      down subtract(held-count, copy-index)
+      hook test
+        and
+          is-below(copy-index, held-count)
+          is-below(copy-index, self.held-identifiers.length)
+          is-below(copy-index, self.held-ranks.length)
+      hook hold
+        case is-unequal(copy-index, found-index)
+          firm kept-identifier, self.held-identifiers.get(copy-index)
+          firm kept-rank, self.held-ranks.get(copy-index)
+
+          remaining-identifiers.push(kept-identifier)
+          remaining-ranks.push(kept-rank)
+
+          case is-above(kept-rank, recomputed-highest)
+            save recomputed-highest, kept-rank
+
+        save copy-index, add(copy-index, 1)
+
+    save self.held-identifiers, remaining-identifiers
+    save self.held-ranks, remaining-ranks
+    save self.current-highest-rank, recomputed-highest
+    save self.active-count, remaining-identifiers.length
+
+    back make okay, bind value, true
+
+  # Scoped ranked lock execution: acquires `target-lock`, runs
+  # `action`, and ALWAYS releases the guard even if `action`
+  # halts with a fault.
+  task with-lock
+    suit output
+    take self
+    take target-lock, like ranked-lock
+    take action
+      like task
+        like output
+    like result
+      like output
+      like lock-error
+
+    sift self.acquire(target-lock)
+      case error
+        take value, name failure-error
+        back make error, bind value, failure-error
+
+      case okay
+        take value, name acquired-guard
+
+        fork
+          mark unsafe
+          firm outcome, action()
+
+          self.release(acquired-guard)
+
+          back make okay, bind value, outcome
+
+        halt take
+          take problem
+          self.release(acquired-guard)
+
+          halt failure, bind thing, problem.note
+
+# Construct a ranked lock with non-negative hierarchy rank.
+task make-ranked-lock
+  take identifier, like number
+  take rank, like number
+  take label, like text
+
+  have is-minimum(rank, 0)
+
+  like ranked-lock
+
+  back
+    make ranked-lock
+      bind identifier, identifier
+      bind rank, rank
+      bind label, label
+
+# Construct an empty lock hierarchy tracker.
+task make-lock-tracker
+  like lock-tracker
+
+  flex empty-identifiers, like list, like number
+    make list
+  flex empty-ranks, like list, like number
+    make list
+
+  back
+    make lock-tracker
+      bind held-identifiers, empty-identifiers
+      bind held-ranks, empty-ranks
+      bind current-highest-rank, subtract(0, 1)
+      bind active-count, 0
+
+# ---- Verified pure lock-order transition contracts ----
+
+# Validate a strict ascending rank transition `held-rank < next-rank`.
+task verified-rank-advance
+  take held-rank, like number
+  take next-rank, like number
+
+  have is-minimum(held-rank, 0)
+  have is-below(held-rank, next-rank)
+
+  like number
+
+  must is-above(read(back), held-rank)
+  must is-minimum(read(back), 1)
+  must is-equal(read(back), next-rank)
+
+  back next-rank
+
+# Verified lock stack depth increment on acquisition.
+task verified-lock-depth-acquire
+  take current-depth, like number
+
+  have is-minimum(current-depth, 0)
+
+  like number
+
+  must is-above(read(back), current-depth)
+  must is-minimum(read(back), 1)
+  must is-equal(read(back), add(current-depth, 1))
+
+  back add(current-depth, 1)
+
+# Verified lock stack depth decrement on release.
+task verified-lock-depth-release
+  take current-depth, like number
+
+  have is-above(current-depth, 0)
+
+  like number
+
+  must is-below(read(back), current-depth)
+  must is-minimum(read(back), 0)
+  must is-equal(read(back), subtract(current-depth, 1))
+
+  back subtract(current-depth, 1)
+
+# ---- Formally proved lock-order DAG acyclicity rules ----
+
+rule lock-rank-irreflexive
+  seat rank, like integer
+  show hold
+    and
+      is-minimum(rank, rank)
+      is-equal(subtract(rank, rank), 0)
+  calm hold
+
+rule lock-rank-asymmetric
+  seat first-rank, like integer
+  seat second-rank, like integer
+  have ordered, is-below(first-rank, second-rank)
+  show hold
+    and
+      is-above(second-rank, first-rank)
+      is-minimum(subtract(second-rank, first-rank), 1)
+  calm hold
+
+rule lock-rank-distinct
+  seat first-rank, like integer
+  seat second-rank, like integer
+  have ordered, is-below(first-rank, second-rank)
+  show hold, is-unequal(second-rank, first-rank)
+  calm hold
+
+rule lock-rank-transitive
+  seat first-rank, like integer
+  seat second-rank, like integer
+  seat third-rank, like integer
+  have first-step, is-below(first-rank, second-rank)
+  have second-step, is-below(second-rank, third-rank)
+  show hold, is-below(first-rank, third-rank)
+  calm hold
+
+rule lock-three-cycle-impossible
+  seat first-rank, like integer
+  seat second-rank, like integer
+  seat third-rank, like integer
+  have first-step, is-below(first-rank, second-rank)
+  have second-step, is-below(second-rank, third-rank)
+  show hold
+    and
+      is-above(third-rank, first-rank)
+      is-minimum(subtract(third-rank, first-rank), 2)
+  calm hold
+
+rule lock-acquire-release-depth-roundtrip
+  seat initial-depth, like integer
+  have non-negative-depth, is-minimum(initial-depth, 0)
+  show hold
+    and
+      is-equal(subtract(add(initial-depth, 1), 1), initial-depth)
+      is-minimum(subtract(add(initial-depth, 1), 1), 0)
+  calm hold

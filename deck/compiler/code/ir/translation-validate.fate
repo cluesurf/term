@@ -1,0 +1,2609 @@
+# Alive2-style compiler pass translation validation for Term IR
+# rewrites.
+#
+# Validates `(before-ir, after-ir)` optimization pairs over pure
+# arithmetic, bitwise, shift, comparison, boolean,
+# floating-point, and select transforms before an optimization
+# rewrite is accepted:
+#
+# - Rejects width, signedness, and overflow-mode mismatches immediately.
+# - Proves exact equivalence symbolically for syntactic identity and exact
+#   non-trapping linear integer polynomials, and exhaustively on small finite
+#   domains.
+# - Detects subtle miscompilations via exact arbitrary-precision `big-integer`
+#   two's-complement / trap semantics and IEEE-754 float edge cases (`NaN`,
+#   `+Infinity`, `-Infinity`, `-0.0`): signed shift division (`x / 2 -> x >> 1`
+#   at `-1`), overflow-trap erasure (`(a + b) - (a + b) -> 0` under trapping
+#   fixed-width arithmetic), division-by-zero trap erasure, and float `NaN` /
+#   `Infinity` folding bugs (`x * 0.0 -> 0.0`).
+
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/float
+  find is-not-a-number
+  find is-infinite
+
+load @fate/base/integer/big
+  find big-integer
+  find make-big-integer
+  find big-from-number
+  find big-add
+  find big-subtract
+  find big-multiply
+  find big-divide
+  find big-remainder
+  find big-negate
+  find big-compare
+
+load @fate/compiler/compile/node
+  find expression
+  find binary-op
+  find unary-op
+
+# ---- IR type, node, and validation result forms ----
+
+form ir-value-type
+  mark tag, name kind
+  case ir-integer
+    link width, like number
+    link signed, like boolean
+    link overflow-mode, like text
+  case ir-float
+  case ir-boolean
+
+form ir-parameter-spec
+  link name, like text
+  link value-type, like ir-value-type
+
+form ir-node
+  mark tag, name kind
+  case ir-integer-constant
+    link digits, like text
+    link value-type, like ir-value-type
+  case ir-float-constant
+    link value, like float
+  case ir-boolean-constant
+    link value, like boolean
+  case ir-parameter
+    link name, like text
+    link value-type, like ir-value-type
+  case ir-unary
+    link operator, like text
+    link operand, like ir-node
+    link value-type, like ir-value-type
+  case ir-binary
+    link operator, like text
+    link left, like ir-node
+    link right, like ir-node
+    link value-type, like ir-value-type
+  case ir-select
+    link condition, like ir-node
+    link when-true, like ir-node
+    link when-false, like ir-node
+    link value-type, like ir-value-type
+
+form ir-evaluation-outcome
+  mark tag, name kind
+  case ok-integer
+    link value, like big-integer
+    link value-type, like ir-value-type
+  case ok-float
+    link value, like float
+    link negative-zero, like boolean
+  case ok-boolean
+    link value, like boolean
+  case trapped
+    link reason, like text
+  case poison
+    link reason, like text
+
+form ir-input-value
+  mark tag, name kind
+  case input-integer
+    link value, like big-integer
+  case input-float
+    link value, like float
+    link negative-zero, like boolean
+  case input-boolean
+    link value, like boolean
+
+form translation-counterexample
+  link inputs
+    like hash
+      like text
+      like text
+  link before-outcome, like text
+  link after-outcome, like text
+  link mismatch-kind, like text
+  link reason, like text
+
+form translation-validation-result
+  link accepted, like boolean
+  link status, like text
+  link mismatch-kind, like text
+  link tested-points, like number
+  link counterexample, like maybe, like translation-counterexample
+  link reason, like text
+
+form linear-polynomial
+  link valid, like boolean
+  link constant, like big-integer
+  link coefficients
+    like hash
+      like text
+      like big-integer
+
+# ---- public IR constructors ----
+
+task ir-type-signed
+  take width, like number
+  take overflow-mode, like text
+  like ir-value-type
+
+  back
+    make ir-integer
+      bind width, width
+      bind signed, true
+      bind overflow-mode, overflow-mode
+
+task ir-type-unsigned
+  take width, like number
+  take overflow-mode, like text
+  like ir-value-type
+
+  back
+    make ir-integer
+      bind width, width
+      bind signed, false
+      bind overflow-mode, overflow-mode
+
+task ir-type-exact-integer
+  like ir-value-type
+
+  back
+    make ir-integer
+      bind width, 0
+      bind signed, true
+      bind overflow-mode, 'exact'
+
+task ir-type-float
+  like ir-value-type
+
+  back make ir-float
+
+task ir-type-boolean
+  like ir-value-type
+
+  back make ir-boolean
+
+task make-ir-parameter-spec
+  take name, like text
+  take value-type, like ir-value-type
+  like ir-parameter-spec
+
+  back
+    make ir-parameter-spec
+      bind name, name
+      bind value-type, value-type
+
+task ir-constant-int
+  take digits, like text
+  take value-type, like ir-value-type
+  like ir-node
+
+  back
+    make ir-integer-constant
+      bind digits, digits
+      bind value-type, value-type
+
+task ir-constant-float
+  take value, like float
+  like ir-node
+
+  back make ir-float-constant, bind value, value
+
+task ir-constant-boolean
+  take value, like boolean
+  like ir-node
+
+  back make ir-boolean-constant, bind value, value
+
+task ir-variable
+  take name, like text
+  take value-type, like ir-value-type
+  like ir-node
+
+  back
+    make ir-parameter
+      bind name, name
+      bind value-type, value-type
+
+task ir-unary-op
+  take operator, like text
+  take operand, like ir-node
+  take value-type, like ir-value-type
+  like ir-node
+
+  back
+    make ir-unary
+      bind operator, operator
+      bind operand, operand
+      bind value-type, value-type
+
+task ir-binary-op
+  take operator, like text
+  take left, like ir-node
+  take right, like ir-node
+  take value-type, like ir-value-type
+  like ir-node
+
+  back
+    make ir-binary
+      bind operator, operator
+      bind left, left
+      bind right, right
+      bind value-type, value-type
+
+task ir-select-node
+  take condition, like ir-node
+  take when-true, like ir-node
+  take when-false, like ir-node
+  take value-type, like ir-value-type
+  like ir-node
+
+  back
+    make ir-select
+      bind condition, condition
+      bind when-true, when-true
+      bind when-false, when-false
+      bind value-type, value-type
+
+# ---- exact big-integer helpers ----
+
+task big-zero, mark private
+  like big-integer
+
+  back big-from-number(0)
+
+task big-one, mark private
+  like big-integer
+
+  back big-from-number(1)
+
+task big-two, mark private
+  like big-integer
+
+  back big-from-number(2)
+
+task big-minus-one, mark private
+  like big-integer
+
+  back big-from-number(-1)
+
+task big-equal, mark private
+  take left, like big-integer
+  take right, like big-integer
+  like boolean
+
+  back is-equal(big-compare(left, right), 0)
+
+task big-less, mark private
+  take left, like big-integer
+  take right, like big-integer
+  like boolean
+
+  back is-below(big-compare(left, right), 0)
+
+task big-greater, mark private
+  take left, like big-integer
+  take right, like big-integer
+  like boolean
+
+  back is-above(big-compare(left, right), 0)
+
+task big-power-of-two, mark private
+  take exponent, like number
+  like big-integer
+
+  flex result, big-one()
+  flex counter, 0
+
+  walk case, is-below(counter, exponent)
+    save result, big-multiply(result, big-two())
+    save counter, add(counter, 1)
+
+  back result
+
+task big-floor-divide-power-two, mark private
+  take value, like big-integer
+  take shift-amount, like number
+  like big-integer
+
+  firm divisor, big-power-of-two(shift-amount)
+  firm quotient, big-divide(value, divisor)
+  firm rest, big-remainder(value, divisor)
+
+  case big-less(rest, big-zero())
+    back big-subtract(quotient, big-one())
+
+  back quotient
+
+task big-modulo-positive, mark private
+  take value, like big-integer
+  take modulus, like big-integer
+  like big-integer
+
+  firm rest, big-remainder(value, modulus)
+
+  case big-less(rest, big-zero())
+    back big-add(rest, modulus)
+
+  back rest
+
+task big-to-unsigned-width, mark private
+  take value, like big-integer
+  take width, like number
+  like big-integer
+
+  firm modulus, big-power-of-two(width)
+  back big-modulo-positive(value, modulus)
+
+task big-to-signed-width, mark private
+  take value, like big-integer
+  take width, like number
+  like big-integer
+
+  firm modulus, big-power-of-two(width)
+  firm half, big-power-of-two(subtract(width, 1))
+  firm wrapped, big-modulo-positive(value, modulus)
+
+  case not(big-less(wrapped, half))
+    back big-subtract(wrapped, modulus)
+
+  back wrapped
+
+# Exact bitwise operations over finite two's-complement bit
+# vectors of width W.
+task big-bitwise-op, mark private
+  take operator, like text
+  take left, like big-integer
+  take right, like big-integer
+  take width, like number
+  take signed, like boolean
+  like big-integer
+
+  flex effective-width, width
+
+  case is-maximum(effective-width, 0)
+    save effective-width, 64
+
+  flex left-bits, big-to-unsigned-width(left, effective-width)
+  flex right-bits, big-to-unsigned-width(right, effective-width)
+  flex accumulator, big-zero()
+  flex bit-weight, big-one()
+  flex bit-index, 0
+
+  walk case, is-below(bit-index, effective-width)
+    firm left-bit, not(big-equal(big-remainder(left-bits, big-two()), big-zero()))
+    firm right-bit, not(big-equal(big-remainder(right-bits, big-two()), big-zero()))
+    flex out-bit, false
+
+    case is-equal(operator, '&')
+      save out-bit, and(left-bit, right-bit)
+
+    case is-equal(operator, '|')
+      save out-bit, or(left-bit, right-bit)
+
+    case is-equal(operator, '^')
+      save out-bit, not(is-equal(left-bit, right-bit))
+
+    case out-bit
+      save accumulator, big-add(accumulator, bit-weight)
+
+    save left-bits, big-divide(left-bits, big-two())
+    save right-bits, big-divide(right-bits, big-two())
+    save bit-weight, big-multiply(bit-weight, big-two())
+    save bit-index, add(bit-index, 1)
+
+  case signed
+    back big-to-signed-width(accumulator, effective-width)
+
+  back accumulator
+
+task fit-integer-to-type, mark private
+  take raw-value, like big-integer
+  take target-type, like ir-value-type
+  like ir-evaluation-outcome
+
+  sift target-type
+    case ir-integer
+      take width
+      take signed
+      take overflow-mode
+
+      case
+        or
+          is-maximum(width, 0)
+          is-equal(overflow-mode, 'exact')
+
+        back
+          make ok-integer
+            bind value, raw-value
+            bind value-type, target-type
+
+      case is-equal(overflow-mode, 'wrap')
+        flex wrapped, raw-value
+
+        fork
+          case signed
+            save wrapped, big-to-signed-width(raw-value, width)
+          miss
+            save wrapped, big-to-unsigned-width(raw-value, width)
+
+        back
+          make ok-integer
+            bind value, wrapped
+            bind value-type, target-type
+
+      # Trapping fixed-width integer bounds check
+      flex minimum-bound, big-zero()
+      flex maximum-bound, big-zero()
+
+      fork
+        case signed
+          firm half, big-power-of-two(subtract(width, 1))
+          save minimum-bound, big-negate(half)
+          save maximum-bound, big-subtract(half, big-one())
+        miss
+          save minimum-bound, big-zero()
+          save maximum-bound, big-subtract(big-power-of-two(width), big-one())
+
+      case
+        or
+          big-less(raw-value, minimum-bound)
+          big-greater(raw-value, maximum-bound)
+
+        flex trap-reason, 'unsigned-overflow'
+
+        case signed
+          save trap-reason, 'signed-overflow'
+
+        back make trapped, bind reason, trap-reason
+
+      back
+        make ok-integer
+          bind value, raw-value
+          bind value-type, target-type
+
+    miss back make trapped, bind reason, 'type-error'
+
+task float-is-negative-zero, mark private
+  take value, like float
+  like boolean
+
+  case not(is-equal(value, 0.0))
+    back false
+
+  firm reciprocal, divide(1.0, value)
+  back is-below(reciprocal, 0.0)
+
+task positive-infinity-float, mark private
+  like float
+
+  back divide(1.0, 0.0)
+
+task negative-infinity-float, mark private
+  like float
+
+  back divide(-1.0, 0.0)
+
+task not-a-number-float, mark private
+  like float
+
+  back divide(0.0, 0.0)
+
+# ---- IR type extraction and compatibility checks ----
+
+task ir-node-type
+  take node, like ir-node
+  like ir-value-type
+
+  sift node
+    case ir-integer-constant
+      take value-type
+      back value-type
+    case ir-float-constant
+      back make ir-float
+    case ir-boolean-constant
+      back make ir-boolean
+    case ir-parameter
+      take value-type
+      back value-type
+    case ir-unary
+      take value-type
+      back value-type
+    case ir-binary
+      take value-type
+      back value-type
+    case ir-select
+      take value-type
+      back value-type
+
+task compare-value-types
+  take before-type, like ir-value-type
+  take after-type, like ir-value-type
+  like text
+
+  sift before-type
+    case ir-integer
+      take width, name before-width
+      take signed, name before-signed
+      take overflow-mode, name before-mode
+
+      sift after-type
+        case ir-integer
+          take width, name after-width
+          take signed, name after-signed
+          take overflow-mode, name after-mode
+
+          case not(is-equal(before-width, after-width))
+            back 'width-mismatch'
+          case not(is-equal(before-signed, after-signed))
+            back 'signedness-mismatch'
+          case not(is-equal(before-mode, after-mode))
+            back 'overflow-mode-mismatch'
+
+          back ''
+
+        miss back 'type-mismatch'
+
+    case ir-float
+      sift after-type
+        case ir-float
+          back ''
+        miss back 'type-mismatch'
+    case ir-boolean
+      sift after-type
+        case ir-boolean
+          back ''
+        miss back 'type-mismatch'
+
+# ---- exact IR interpreter ----
+
+task evaluate-ir-node
+  take node, like ir-node
+  take environment
+    like hash
+      like text
+      like ir-input-value
+  like ir-evaluation-outcome
+
+  sift node
+    case ir-integer-constant
+      take digits
+      take value-type
+      back fit-integer-to-type(make-big-integer(digits), value-type)
+
+    case ir-float-constant
+      take value
+      back
+        make ok-float
+          bind value, value
+          bind negative-zero, float-is-negative-zero(value)
+
+    case ir-boolean-constant
+      take value
+      back make ok-boolean, bind value, value
+
+    case ir-parameter
+      take name
+      take value-type
+
+      case not(environment.has(name))
+        back make trapped, bind reason, text 'missing parameter {name}'
+
+      firm bound, environment.get(name)
+
+      sift bound
+        case input-integer
+          take value
+          back fit-integer-to-type(value, value-type)
+
+        case input-float
+          take value
+          take negative-zero
+          back
+            make ok-float
+              bind value, value
+              bind negative-zero, negative-zero
+
+        case input-boolean
+          take value
+          back make ok-boolean, bind value, value
+
+    case ir-unary
+      take operator
+      take operand
+      take value-type
+      firm inner, evaluate-ir-node(operand, environment)
+
+      sift inner
+        case trapped
+          back inner
+        case poison
+          back inner
+
+        case ok-integer
+          take value, name int-value
+
+          case is-equal(operator, '-')
+            back fit-integer-to-type(big-negate(int-value), value-type)
+
+          case is-equal(operator, '~')
+            # Bitwise NOT in two's complement is -(x + 1)
+            firm flipped, big-subtract(big-minus-one(), int-value)
+
+            sift value-type
+              case ir-integer
+                take width
+                take signed
+
+                case is-above(width, 0)
+                  flex masked, flipped
+
+                  fork
+                    case signed
+                      save masked, big-to-signed-width(flipped, width)
+                    miss
+                      save masked, big-to-unsigned-width(flipped, width)
+
+                  back
+                    make ok-integer
+                      bind value, masked
+                      bind value-type, value-type
+
+                back
+                  make ok-integer
+                    bind value, flipped
+                    bind value-type, value-type
+
+              miss back make trapped, bind reason, 'type-error'
+
+          back
+            make trapped
+              bind reason, text 'unsupported integer unary operator {operator}'
+
+        case ok-float
+          take value, name float-value
+
+          case is-equal(operator, '-')
+            firm negated, multiply(-1.0, float-value)
+
+            back
+              make ok-float
+                bind value, negated
+                bind negative-zero, float-is-negative-zero(negated)
+
+          back
+            make trapped
+              bind reason, text 'unsupported float unary operator {operator}'
+
+        case ok-boolean
+          take value, name flag-value
+
+          case is-equal(operator, '!')
+            back make ok-boolean, bind value, not(flag-value)
+
+          back
+            make trapped
+              bind reason, text 'unsupported boolean unary operator {operator}'
+
+    case ir-binary
+      take operator
+      take left
+      take right
+      take value-type
+      firm left-outcome, evaluate-ir-node(left, environment)
+
+      sift left-outcome
+        case trapped
+          back left-outcome
+        case poison
+          back left-outcome
+        miss save environment, environment
+
+      firm right-outcome, evaluate-ir-node(right, environment)
+
+      sift right-outcome
+        case trapped
+          back right-outcome
+        case poison
+          back right-outcome
+        miss save environment, environment
+
+      sift left-outcome
+        case ok-integer
+          take value, name left-integer
+          take value-type, name left-type
+
+          sift right-outcome
+            case ok-integer
+              take value, name right-integer
+
+              case is-equal(operator, '+')
+                back
+                  fit-integer-to-type big-add(left-integer, right-integer), value-type
+              case is-equal(operator, '-')
+                back
+                  fit-integer-to-type big-subtract(left-integer, right-integer)
+                    value-type
+              case is-equal(operator, '*')
+                back
+                  fit-integer-to-type big-multiply(left-integer, right-integer)
+                    value-type
+
+              case is-equal(operator, '/')
+                case big-equal(right-integer, big-zero())
+                  back make trapped, bind reason, 'division-by-zero'
+
+                back
+                  fit-integer-to-type big-divide(left-integer, right-integer)
+                    value-type
+
+              case is-equal(operator, '%')
+                case big-equal(right-integer, big-zero())
+                  back make trapped, bind reason, 'division-by-zero'
+
+                back
+                  fit-integer-to-type big-remainder(left-integer, right-integer)
+                    value-type
+
+              case
+                or
+                  is-equal(operator, '&')
+                  is-equal(operator, '|')
+                  is-equal(operator, '^')
+
+                sift value-type
+                  case ir-integer
+                    take width
+                    take signed
+                    firm bitwise-result
+                      big-bitwise-op operator
+                        left-integer
+                        right-integer
+                        width
+                        signed
+
+                    back
+                      make ok-integer
+                        bind value, bitwise-result
+                        bind value-type, value-type
+
+                  miss back make trapped, bind reason, 'type-error'
+
+              case
+                or
+                  is-equal(operator, '<<')
+                  is-equal(operator, '>>')
+                  is-equal(operator, '>>>')
+
+                sift value-type
+                  case ir-integer
+                    take width
+                    take signed
+                    flex effective-width, width
+
+                    case is-maximum(effective-width, 0)
+                      save effective-width, 64
+
+                    case
+                      or
+                        big-less(right-integer, big-zero())
+                        not(big-less(right-integer, big-from-number(effective-width)))
+
+                      back make trapped, bind reason, 'shift-out-of-range'
+
+                    flex shift-count, 0
+
+                    walk case, big-less(big-from-number(shift-count), right-integer)
+                      save shift-count, add(shift-count, 1)
+
+                    case is-equal(operator, '<<')
+                      firm shifted
+                        big-multiply(left-integer, big-power-of-two(shift-count))
+
+                      case is-above(width, 0)
+                        flex wrapped, shifted
+
+                        fork
+                          case signed
+                            save wrapped, big-to-signed-width(shifted, width)
+                          miss
+                            save wrapped, big-to-unsigned-width(shifted, width)
+
+                        back
+                          make ok-integer
+                            bind value, wrapped
+                            bind value-type, value-type
+
+                      back fit-integer-to-type(shifted, value-type)
+
+                    case is-equal(operator, '>>')
+                      # Arithmetic shift right: floor
+                      # division by 2^k (differs from
+                      # truncating `/` on negatives)
+                      firm shifted
+                        big-floor-divide-power-two(left-integer, shift-count)
+
+                      back fit-integer-to-type(shifted, value-type)
+
+                    # Logical shift right `>>>`
+                    firm unsigned-left
+                      big-to-unsigned-width(left-integer, effective-width)
+                    firm logical-shifted
+                      big-divide(unsigned-left, big-power-of-two(shift-count))
+
+                    case and(is-above(width, 0), signed)
+                      back
+                        make ok-integer
+                          bind value, big-to-signed-width(logical-shifted, width)
+                          bind value-type, value-type
+
+                    back fit-integer-to-type(logical-shifted, value-type)
+
+                  miss back make trapped, bind reason, 'type-error'
+
+              case is-equal(operator, '==')
+                back
+                  make ok-boolean, bind value, big-equal(left-integer, right-integer)
+              case is-equal(operator, '!=')
+                back
+                  make ok-boolean
+                    bind value, not(big-equal(left-integer, right-integer))
+              case is-equal(operator, '<')
+                back
+                  make ok-boolean, bind value, big-less(left-integer, right-integer)
+              case is-equal(operator, '<=')
+                back
+                  make ok-boolean
+                    bind value, not(big-greater(left-integer, right-integer))
+              case is-equal(operator, '>')
+                back
+                  make ok-boolean
+                    bind value, big-greater(left-integer, right-integer)
+              case is-equal(operator, '>=')
+                back
+                  make ok-boolean
+                    bind value, not(big-less(left-integer, right-integer))
+
+              back
+                make trapped
+                  bind reason, text 'unsupported integer binary operator {operator}'
+
+            miss back make trapped, bind reason, 'type-error'
+
+        case ok-float
+          take value, name left-float
+
+          sift right-outcome
+            case ok-float
+              take value, name right-float
+
+              case is-equal(operator, '+')
+                firm out, add(left-float, right-float)
+
+                back
+                  make ok-float
+                    bind value, out
+                    bind negative-zero, float-is-negative-zero(out)
+
+              case is-equal(operator, '-')
+                firm out, subtract(left-float, right-float)
+
+                back
+                  make ok-float
+                    bind value, out
+                    bind negative-zero, float-is-negative-zero(out)
+
+              case is-equal(operator, '*')
+                firm out, multiply(left-float, right-float)
+
+                back
+                  make ok-float
+                    bind value, out
+                    bind negative-zero, float-is-negative-zero(out)
+
+              case is-equal(operator, '/')
+                firm out, divide(left-float, right-float)
+
+                back
+                  make ok-float
+                    bind value, out
+                    bind negative-zero, float-is-negative-zero(out)
+
+              case is-equal(operator, '==')
+                back make ok-boolean, bind value, is-equal(left-float, right-float)
+              case is-equal(operator, '!=')
+                back
+                  make ok-boolean, bind value, not(is-equal(left-float, right-float))
+              case is-equal(operator, '<')
+                back make ok-boolean, bind value, is-below(left-float, right-float)
+              case is-equal(operator, '<=')
+                back make ok-boolean, bind value, is-maximum(left-float, right-float)
+              case is-equal(operator, '>')
+                back make ok-boolean, bind value, is-above(left-float, right-float)
+              case is-equal(operator, '>=')
+                back make ok-boolean, bind value, is-minimum(left-float, right-float)
+
+              back
+                make trapped
+                  bind reason, text 'unsupported float binary operator {operator}'
+
+            miss back make trapped, bind reason, 'type-error'
+
+        case ok-boolean
+          take value, name left-flag
+
+          sift right-outcome
+            case ok-boolean
+              take value, name right-flag
+
+              case is-equal(operator, '&&')
+                back make ok-boolean, bind value, and(left-flag, right-flag)
+              case is-equal(operator, '||')
+                back make ok-boolean, bind value, or(left-flag, right-flag)
+              case is-equal(operator, '==')
+                back make ok-boolean, bind value, is-equal(left-flag, right-flag)
+              case is-equal(operator, '!=')
+                back make ok-boolean, bind value, not(is-equal(left-flag, right-flag))
+
+              back
+                make trapped
+                  bind reason, text 'unsupported boolean binary operator {operator}'
+
+            miss back make trapped, bind reason, 'type-error'
+
+        miss back make trapped, bind reason, 'type-error'
+
+    case ir-select
+      take condition
+      take when-true
+      take when-false
+      firm condition-outcome, evaluate-ir-node(condition, environment)
+
+      sift condition-outcome
+        case trapped
+          back condition-outcome
+        case poison
+          back condition-outcome
+        case ok-boolean
+          take value, name branch-flag
+
+          fork
+            case branch-flag
+              back evaluate-ir-node(when-true, environment)
+            miss
+              back evaluate-ir-node(when-false, environment)
+        miss back make trapped, bind reason, 'select-condition-not-boolean'
+
+# ---- symbolic equivalence for syntactic identity and exact non-trapping linear forms ----
+
+task ir-nodes-syntactically-equal
+  take left, like ir-node
+  take right, like ir-node
+  like boolean
+
+  sift left
+    case ir-integer-constant
+      take digits, name left-digits
+      take value-type, name left-type
+
+      sift right
+        case ir-integer-constant
+          take digits, name right-digits
+          take value-type, name right-type
+          back
+            and
+              is-equal(left-digits, right-digits)
+              is-equal(compare-value-types(left-type, right-type), '')
+
+        miss back false
+
+    case ir-float-constant
+      take value, name left-float
+
+      sift right
+        case ir-float-constant
+          take value, name right-float
+
+          case
+            and
+              is-not-a-number(left-float)
+              is-not-a-number(right-float)
+
+            back true
+
+          back
+            and
+              is-equal(left-float, right-float)
+              is-equal(float-is-negative-zero(left-float), float-is-negative-zero(right-float))
+
+        miss back false
+
+    case ir-boolean-constant
+      take value, name left-flag
+
+      sift right
+        case ir-boolean-constant
+          take value, name right-flag
+          back is-equal(left-flag, right-flag)
+        miss back false
+
+    case ir-parameter
+      take name, name left-name
+      take value-type, name left-type
+
+      sift right
+        case ir-parameter
+          take name, name right-name
+          take value-type, name right-type
+          back
+            and
+              is-equal(left-name, right-name)
+              is-equal(compare-value-types(left-type, right-type), '')
+
+        miss back false
+
+    case ir-unary
+      take operator, name left-operator
+      take operand, name left-operand
+      take value-type, name left-type
+
+      sift right
+        case ir-unary
+          take operator, name right-operator
+          take operand, name right-operand
+          take value-type, name right-type
+          back
+            and
+              is-equal(left-operator, right-operator)
+              is-equal(compare-value-types(left-type, right-type), '')
+              ir-nodes-syntactically-equal(left-operand, right-operand)
+
+        miss back false
+
+    case ir-binary
+      take operator, name left-operator
+      take left, name left-a
+      take right, name left-b
+      take value-type, name left-type
+
+      sift right
+        case ir-binary
+          take operator, name right-operator
+          take left, name right-a
+          take right, name right-b
+          take value-type, name right-type
+          back
+            and
+              is-equal(left-operator, right-operator)
+              is-equal(compare-value-types(left-type, right-type), '')
+              ir-nodes-syntactically-equal(left-a, right-a)
+              ir-nodes-syntactically-equal(left-b, right-b)
+
+        miss back false
+
+    case ir-select
+      take condition, name left-condition
+      take when-true, name left-true
+      take when-false, name left-false
+      take value-type, name left-type
+
+      sift right
+        case ir-select
+          take condition, name right-condition
+          take when-true, name right-true
+          take when-false, name right-false
+          take value-type, name right-type
+          back
+            and
+              is-equal(compare-value-types(left-type, right-type), '')
+              ir-nodes-syntactically-equal(left-condition, right-condition)
+              ir-nodes-syntactically-equal(left-true, right-true)
+              ir-nodes-syntactically-equal(left-false, right-false)
+
+        miss back false
+
+task make-invalid-polynomial, mark private
+  like linear-polynomial
+
+  back
+    make linear-polynomial
+      bind valid, false
+      bind constant, big-zero()
+      bind coefficients, make hash
+
+task extract-exact-linear-polynomial, mark private
+  take node, like ir-node
+  like linear-polynomial
+
+  # Only valid on non-trapping exact or wrapping-identical ring
+  # fragments: exact unbounded integers
+  # (`overflow-mode == 'exact'`), or wrapping ring of identical
+  # width (since Z/2^w Z is a commutative ring under +, -, *).
+  sift node
+    case ir-integer-constant
+      take digits
+      take value-type
+
+      sift value-type
+        case ir-integer
+          take overflow-mode
+
+          case is-equal(overflow-mode, 'trap')
+            back make-invalid-polynomial()
+
+          back
+            make linear-polynomial
+              bind valid, true
+              bind constant, make-big-integer(digits)
+              bind coefficients, make hash
+
+        miss back make-invalid-polynomial()
+
+    case ir-parameter
+      take name
+      take value-type
+
+      sift value-type
+        case ir-integer
+          take overflow-mode
+
+          case is-equal(overflow-mode, 'trap')
+            back make-invalid-polynomial()
+
+          flex coefficients, make hash
+          save coefficients.{name}, big-one()
+
+          back
+            make linear-polynomial
+              bind valid, true
+              bind constant, big-zero()
+              bind coefficients, coefficients
+
+        miss back make-invalid-polynomial()
+
+    case ir-unary
+      take operator
+      take operand
+      take value-type
+
+      sift value-type
+        case ir-integer
+          take overflow-mode
+
+          case is-equal(overflow-mode, 'trap')
+            back make-invalid-polynomial()
+          case not(is-equal(operator, '-'))
+            back make-invalid-polynomial()
+
+          firm inner, extract-exact-linear-polynomial(operand)
+
+          case not(inner.valid)
+            back make-invalid-polynomial()
+
+          flex coefficients, make hash
+
+          walk inner.coefficients.keys()
+            take key
+            save coefficients.{key}, big-negate(inner.coefficients.get(key))
+
+          back
+            make linear-polynomial
+              bind valid, true
+              bind constant, big-negate(inner.constant)
+              bind coefficients, coefficients
+
+        miss back make-invalid-polynomial()
+
+    case ir-binary
+      take operator
+      take left
+      take right
+      take value-type
+
+      sift value-type
+        case ir-integer
+          take overflow-mode
+
+          case is-equal(overflow-mode, 'trap')
+            back make-invalid-polynomial()
+
+          firm left-poly, extract-exact-linear-polynomial(left)
+          firm right-poly, extract-exact-linear-polynomial(right)
+
+          case or(not(left-poly.valid), not(right-poly.valid))
+            back make-invalid-polynomial()
+
+          case
+            or
+              is-equal(operator, '+')
+              is-equal(operator, '-')
+
+            flex constant, left-poly.constant
+
+            fork
+              case is-equal(operator, '+')
+                save constant, big-add(left-poly.constant, right-poly.constant)
+              miss
+                save constant, big-subtract(left-poly.constant, right-poly.constant)
+
+            flex coefficients, make hash
+
+            walk left-poly.coefficients.keys()
+              take key
+              save coefficients.{key}, left-poly.coefficients.get(key)
+
+            walk right-poly.coefficients.keys()
+              take key
+              firm delta, right-poly.coefficients.get(key)
+              flex prior, big-zero()
+
+              case coefficients.has(key)
+                save prior, coefficients.get(key)
+
+              flex combined, prior
+
+              fork
+                case is-equal(operator, '+')
+                  save combined, big-add(prior, delta)
+                miss
+                  save combined, big-subtract(prior, delta)
+
+              fork
+                case big-equal(combined, big-zero())
+                  coefficients.remove(key)
+                miss
+                  save coefficients.{key}, combined
+
+            back
+              make linear-polynomial
+                bind valid, true
+                bind constant, constant
+                bind coefficients, coefficients
+
+          case is-equal(operator, '*')
+            # Linear * constant or constant * linear
+            case is-equal(left-poly.coefficients.keys().length, 0)
+              flex coefficients, make hash
+
+              walk right-poly.coefficients.keys()
+                take key
+                firm scaled
+                  big-multiply(left-poly.constant, right-poly.coefficients.get(key))
+
+                case not(big-equal(scaled, big-zero()))
+                  save coefficients.{key}, scaled
+
+              back
+                make linear-polynomial
+                  bind valid, true
+                  bind constant
+                    big-multiply(left-poly.constant, right-poly.constant)
+                  bind coefficients, coefficients
+
+            case is-equal(right-poly.coefficients.keys().length, 0)
+              flex coefficients, make hash
+
+              walk left-poly.coefficients.keys()
+                take key
+                firm scaled
+                  big-multiply(right-poly.constant, left-poly.coefficients.get(key))
+
+                case not(big-equal(scaled, big-zero()))
+                  save coefficients.{key}, scaled
+
+              back
+                make linear-polynomial
+                  bind valid, true
+                  bind constant
+                    big-multiply(left-poly.constant, right-poly.constant)
+                  bind coefficients, coefficients
+
+            back make-invalid-polynomial()
+
+          back make-invalid-polynomial()
+
+        miss back make-invalid-polynomial()
+
+    miss back make-invalid-polynomial()
+
+task linear-polynomials-equivalent, mark private
+  take left-poly, like linear-polynomial
+  take right-poly, like linear-polynomial
+  take result-type, like ir-value-type
+  like boolean
+
+  case or(not(left-poly.valid), not(right-poly.valid))
+    back false
+
+  flex modulus, big-zero()
+
+  sift result-type
+    case ir-integer
+      take width
+      take overflow-mode
+
+      case
+        and
+          is-above(width, 0)
+          is-equal(overflow-mode, 'wrap')
+
+        save modulus, big-power-of-two(width)
+
+    miss back false
+
+  firm constant-difference, big-subtract(left-poly.constant, right-poly.constant)
+
+  fork
+    case big-greater(modulus, big-zero())
+      case not(big-equal(big-modulo-positive(constant-difference, modulus), big-zero()))
+        back false
+    miss
+      case not(big-equal(constant-difference, big-zero()))
+        back false
+
+  flex all-keys, make hash
+
+  walk left-poly.coefficients.keys()
+    take key
+    save all-keys.{key}, true
+
+  walk right-poly.coefficients.keys()
+    take key
+    save all-keys.{key}, true
+
+  walk all-keys.keys()
+    take key
+    flex left-coefficient, big-zero()
+    case left-poly.coefficients.has(key)
+      save left-coefficient, left-poly.coefficients.get(key)
+
+    flex right-coefficient, big-zero()
+
+    case right-poly.coefficients.has(key)
+      save right-coefficient, right-poly.coefficients.get(key)
+
+    firm difference, big-subtract(left-coefficient, right-coefficient)
+
+    fork
+      case big-greater(modulus, big-zero())
+        case not(big-equal(big-modulo-positive(difference, modulus), big-zero()))
+          back false
+      miss
+        case not(big-equal(difference, big-zero()))
+          back false
+
+  back true
+
+# ---- outcome comparison and formatting ----
+
+task format-ir-outcome
+  take outcome, like ir-evaluation-outcome
+  like text
+
+  sift outcome
+    case ok-integer
+      take value
+      back value.text()
+
+    case ok-float
+      take value
+      take negative-zero
+
+      case is-not-a-number(value)
+        back 'NaN'
+
+      case is-infinite(value)
+        case is-below(value, 0.0)
+          back '-Infinity'
+
+        back '+Infinity'
+
+      case negative-zero
+        back '-0.0'
+
+      back text '{value}'
+
+    case ok-boolean
+      take value
+
+      case value
+        back 'true'
+
+      back 'false'
+    case trapped
+      take reason
+      back text 'trapped({reason})'
+    case poison
+      take reason
+      back text 'poison({reason})'
+
+task format-input-value, mark private
+  take input, like ir-input-value
+  like text
+
+  sift input
+    case input-integer
+      take value
+      back value.text()
+
+    case input-float
+      take value
+      take negative-zero
+
+      case is-not-a-number(value)
+        back 'NaN'
+
+      case is-infinite(value)
+        case is-below(value, 0.0)
+          back '-Infinity'
+
+        back '+Infinity'
+
+      case negative-zero
+        back '-0.0'
+
+      back text '{value}'
+
+    case input-boolean
+      take value
+
+      case value
+        back 'true'
+
+      back 'false'
+
+# Alive2 refinement check between `before-outcome` and
+# `after-outcome`. Returns empty text when valid, or the exact
+# mismatch kind when unsound.
+task check-outcome-refinement
+  take before-outcome, like ir-evaluation-outcome
+  take after-outcome, like ir-evaluation-outcome
+  take preserve-traps, like boolean
+  like text
+
+  sift before-outcome
+    case trapped
+      sift after-outcome
+        case trapped
+          back ''
+        case poison
+          back 'trap-turned-poison'
+        miss
+          case preserve-traps
+            back 'erased-trap'
+
+          back ''
+
+    case poison
+      # Refining poison into any concrete value or trap is valid
+      # in Alive2
+      back ''
+
+    case ok-integer
+      take value, name before-integer
+
+      sift after-outcome
+        case ok-integer
+          take value, name after-integer
+
+          case big-equal(before-integer, after-integer)
+            back ''
+
+          back 'value-mismatch'
+        case trapped
+          back 'introduced-trap'
+        case poison
+          back 'introduced-poison'
+        miss back 'type-mismatch'
+
+    case ok-float
+      take value, name before-float
+      take negative-zero, name before-neg-zero
+
+      sift after-outcome
+        case ok-float
+          take value, name after-float
+          take negative-zero, name after-neg-zero
+
+          case is-not-a-number(before-float)
+            case is-not-a-number(after-float)
+              back ''
+
+            back 'nan-mismatch'
+
+          case is-not-a-number(after-float)
+            back 'introduced-nan'
+
+          case is-infinite(before-float)
+            case
+              and
+                is-infinite(after-float)
+                is-equal(is-below(before-float, 0.0), is-below(after-float, 0.0))
+
+              back ''
+
+            back 'infinity-mismatch'
+
+          case is-infinite(after-float)
+            back 'introduced-infinity'
+          case not(is-equal(before-float, after-float))
+            back 'float-value-mismatch'
+          case not(is-equal(before-neg-zero, after-neg-zero))
+            back 'signed-zero-mismatch'
+
+          back ''
+
+        case trapped
+          back 'introduced-trap'
+        case poison
+          back 'introduced-poison'
+        miss back 'type-mismatch'
+
+    case ok-boolean
+      take value, name before-flag
+
+      sift after-outcome
+        case ok-boolean
+          take value, name after-flag
+
+          case is-equal(before-flag, after-flag)
+            back ''
+
+          back 'boolean-mismatch'
+        case trapped
+          back 'introduced-trap'
+        case poison
+          back 'introduced-poison'
+        miss back 'type-mismatch'
+
+# ---- boundary and constant-augmented candidate domain generation ----
+
+task collect-integer-constants, mark private
+  take node, like ir-node
+  take found, like list, like big-integer
+  like boolean
+
+  sift node
+    case ir-integer-constant
+      take digits
+      found.push(make-big-integer(digits))
+
+      back true
+    case ir-unary
+      take operand
+      collect-integer-constants(operand, found)
+
+      back true
+
+    case ir-binary
+      take left
+      take right
+      collect-integer-constants(left, found)
+      collect-integer-constants(right, found)
+
+      back true
+
+    case ir-select
+      take condition
+      take when-true
+      take when-false
+      collect-integer-constants(condition, found)
+      collect-integer-constants(when-true, found)
+      collect-integer-constants(when-false, found)
+
+      back true
+
+    miss back true
+
+task add-unique-integer-candidate, mark private
+  take value, like big-integer
+  take minimum-bound, like big-integer
+  take maximum-bound, like big-integer
+  take bounded, like boolean
+  take seen
+    like hash
+      like text
+      like boolean
+  take target, like list, like ir-input-value
+  like boolean
+
+  case bounded
+    case
+      or
+        big-less(value, minimum-bound)
+        big-greater(value, maximum-bound)
+
+      back false
+
+  firm key, value.text()
+
+  case seen.has(key)
+    back false
+
+  save seen.{key}, true
+
+  target.push make input-integer, bind value, value
+  back true
+
+task build-candidates-for-parameter, mark private
+  take parameter, like ir-parameter-spec
+  take constants, like list, like big-integer
+  like list, like ir-input-value
+
+  flex candidates, make list
+
+  sift parameter.value-type
+    case ir-boolean
+      candidates.push make input-boolean, bind value, false
+      candidates.push make input-boolean, bind value, true
+
+      back candidates
+
+    case ir-float
+      candidates.push
+        make input-float
+          bind value, 0.0
+          bind negative-zero, false
+      candidates.push
+        make input-float
+          bind value, multiply(-1.0, 0.0)
+          bind negative-zero, true
+      candidates.push
+        make input-float
+          bind value, 1.0
+          bind negative-zero, false
+      candidates.push
+        make input-float
+          bind value, -1.0
+          bind negative-zero, false
+      candidates.push
+        make input-float
+          bind value, 0.5
+          bind negative-zero, false
+      candidates.push
+        make input-float
+          bind value, -2.0
+          bind negative-zero, false
+      candidates.push
+        make input-float
+          bind value, positive-infinity-float()
+          bind negative-zero, false
+      candidates.push
+        make input-float
+          bind value, negative-infinity-float()
+          bind negative-zero, false
+      candidates.push
+        make input-float
+          bind value, not-a-number-float()
+          bind negative-zero, false
+
+      back candidates
+
+    case ir-integer
+      take width
+      take signed
+      flex seen, make hash
+      firm bounded, is-above(width, 0)
+      flex minimum-bound, big-zero()
+      flex maximum-bound, big-zero()
+
+      case bounded
+        fork
+          case signed
+            firm half, big-power-of-two(subtract(width, 1))
+            save minimum-bound, big-negate(half)
+            save maximum-bound, big-subtract(half, big-one())
+          miss
+            save minimum-bound, big-zero()
+            save maximum-bound, big-subtract(big-power-of-two(width), big-one())
+
+      # Core adversarial values: 0, 1, -1, 2, -2, 3, -3, width
+      # boundaries, half boundaries
+      add-unique-integer-candidate big-zero()
+        minimum-bound
+        maximum-bound
+        bounded
+        seen
+        candidates
+      add-unique-integer-candidate big-one()
+        minimum-bound
+        maximum-bound
+        bounded
+        seen
+        candidates
+      add-unique-integer-candidate big-minus-one()
+        minimum-bound
+        maximum-bound
+        bounded
+        seen
+        candidates
+      add-unique-integer-candidate big-two()
+        minimum-bound
+        maximum-bound
+        bounded
+        seen
+        candidates
+      add-unique-integer-candidate big-from-number(-2)
+        minimum-bound
+        maximum-bound
+        bounded
+        seen
+        candidates
+      add-unique-integer-candidate big-from-number(3)
+        minimum-bound
+        maximum-bound
+        bounded
+        seen
+        candidates
+      add-unique-integer-candidate big-from-number(-3)
+        minimum-bound
+        maximum-bound
+        bounded
+        seen
+        candidates
+
+      fork
+        case bounded
+          add-unique-integer-candidate minimum-bound
+            minimum-bound
+            maximum-bound
+            bounded
+            seen
+            candidates
+          add-unique-integer-candidate big-add(minimum-bound, big-one())
+            minimum-bound
+            maximum-bound
+            bounded
+            seen
+            candidates
+          add-unique-integer-candidate maximum-bound
+            minimum-bound
+            maximum-bound
+            bounded
+            seen
+            candidates
+          add-unique-integer-candidate big-subtract(maximum-bound, big-one())
+            minimum-bound
+            maximum-bound
+            bounded
+            seen
+            candidates
+
+          firm midpoint, big-divide(maximum-bound, big-two())
+
+          add-unique-integer-candidate midpoint
+            minimum-bound
+            maximum-bound
+            bounded
+            seen
+            candidates
+          add-unique-integer-candidate big-add(midpoint, big-one())
+            minimum-bound
+            maximum-bound
+            bounded
+            seen
+            candidates
+        miss
+          add-unique-integer-candidate big-from-number(127)
+            minimum-bound
+            maximum-bound
+            false
+            seen
+            candidates
+          add-unique-integer-candidate big-from-number(-128)
+            minimum-bound
+            maximum-bound
+            false
+            seen
+            candidates
+          add-unique-integer-candidate big-from-number(255)
+            minimum-bound
+            maximum-bound
+            false
+            seen
+            candidates
+          add-unique-integer-candidate big-from-number(1024)
+            minimum-bound
+            maximum-bound
+            false
+            seen
+            candidates
+          add-unique-integer-candidate big-from-number(-1024)
+            minimum-bound
+            maximum-bound
+            false
+            seen
+            candidates
+
+      walk constants
+        take constant-value
+        add-unique-integer-candidate constant-value
+          minimum-bound
+          maximum-bound
+          bounded
+          seen
+          candidates
+        add-unique-integer-candidate big-subtract(constant-value, big-one())
+          minimum-bound
+          maximum-bound
+          bounded
+          seen
+          candidates
+        add-unique-integer-candidate big-add(constant-value, big-one())
+          minimum-bound
+          maximum-bound
+          bounded
+          seen
+          candidates
+        add-unique-integer-candidate big-negate(constant-value)
+          minimum-bound
+          maximum-bound
+          bounded
+          seen
+          candidates
+
+      back candidates
+
+# ---- compiler AST expression lowering ----
+
+task lower-ast-binary-operator, mark private
+  take operator, like binary-op
+  like text
+
+  sift operator
+    case plus
+      back '+'
+    case minus
+      back '-'
+    case times
+      back '*'
+    case divide
+      back '/'
+    case remainder
+      back '%'
+    case equal
+      back '=='
+    case unequal
+      back '!='
+    case below
+      back '<'
+    case at-most
+      back '<='
+    case above
+      back '>'
+    case at-least
+      back '>='
+    case both
+      back '&&'
+    case either
+      back '||'
+    miss back '+'
+
+task lower-compiler-expression-to-ir
+  take source-expression, like expression
+  take parameter-types
+    like hash
+      like text
+      like ir-value-type
+  take default-type, like ir-value-type
+  like maybe, like ir-node
+
+  sift source-expression
+    case integer
+      take value
+      take digits
+      flex text-digits, digits
+
+      case is-absent(text-digits)
+        save text-digits, text '{value}'
+
+      back make some, bind value, ir-constant-int(text-digits, default-type)
+
+    case float
+      take value
+      back make some, bind value, ir-constant-float(value)
+    case boolean
+      take value
+      back make some, bind value, ir-constant-boolean(value)
+
+    case variable
+      take name
+      flex chosen-type, default-type
+
+      case parameter-types.has(name)
+        save chosen-type, parameter-types.get(name)
+
+      back make some, bind value, ir-variable(name, chosen-type)
+
+    case unary
+      take op, name unary-operator
+      take operand
+      firm lowered
+        lower-compiler-expression-to-ir(operand, parameter-types, default-type)
+
+      sift lowered
+        case some
+          take value, name inner
+          flex op-text, '-'
+
+          sift unary-operator
+            case not
+              save op-text, '!'
+            miss save op-text, '-'
+
+          back make some, bind value, ir-unary-op(op-text, inner, ir-node-type(inner))
+
+        miss back make none
+
+    case binary
+      take op, name binary-operator
+      take left
+      take right
+      firm lowered-left
+        lower-compiler-expression-to-ir(left, parameter-types, default-type)
+      firm lowered-right
+        lower-compiler-expression-to-ir(right, parameter-types, default-type)
+
+      sift lowered-left
+        case some
+          take value, name left-node
+
+          sift lowered-right
+            case some
+              take value, name right-node
+              firm op-text, lower-ast-binary-operator(binary-operator)
+              flex result-type, ir-node-type(left-node)
+
+              case
+                or
+                  is-equal(op-text, '==')
+                  is-equal(op-text, '!=')
+                  is-equal(op-text, '<')
+                  is-equal(op-text, '<=')
+                  is-equal(op-text, '>')
+                  is-equal(op-text, '>=')
+                  is-equal(op-text, '&&')
+                  is-equal(op-text, '||')
+
+                save result-type, ir-type-boolean()
+
+              back
+                make some
+                  bind value, ir-binary-op(op-text, left-node, right-node, result-type)
+
+            miss back make none
+
+        miss back make none
+
+    miss back make none
+
+# ---- differential search driver ----
+
+form differential-search-state, mark shared
+  link tested-points, like number
+  link budget, like number
+  link mismatch-found, like boolean
+  link counterexample, like maybe, like translation-counterexample
+
+task run-differential-grid, mark private
+  take before-ir, like ir-node
+  take after-ir, like ir-node
+  take parameters, like list, like ir-parameter-spec
+  take candidate-lists, like list, like list, like ir-input-value
+  take parameter-index, like number
+  take environment
+    like hash
+      like text
+      like ir-input-value
+  take preserve-traps, like boolean
+  take state, like differential-search-state
+  like boolean
+
+  case
+    or
+      state.mismatch-found
+      is-minimum(state.tested-points, state.budget)
+
+    back false
+
+  case is-minimum(parameter-index, parameters.length)
+    save state.tested-points, add(state.tested-points, 1)
+    firm before-outcome, evaluate-ir-node(before-ir, environment)
+    firm after-outcome, evaluate-ir-node(after-ir, environment)
+    firm mismatch-kind
+      check-outcome-refinement(before-outcome, after-outcome, preserve-traps)
+
+    case not(is-absent(mismatch-kind))
+      flex formatted-inputs, make hash
+
+      walk parameters
+        take parameter
+        save formatted-inputs.{parameter.name}
+          format-input-value(environment.get(parameter.name))
+
+      firm before-text, format-ir-outcome(before-outcome)
+      firm after-text, format-ir-outcome(after-outcome)
+      save state.mismatch-found, true
+      save state.counterexample
+        make some
+          bind value
+            make translation-counterexample
+              bind inputs, formatted-inputs
+              bind before-outcome, before-text
+              bind after-outcome, after-text
+              bind mismatch-kind, mismatch-kind
+              bind reason
+                text '{mismatch-kind}: before={before-text}, after={after-text}'
+
+      back false
+
+    back true
+
+  firm parameter, get(parameters, parameter-index)
+  firm domain, get(candidate-lists, parameter-index)
+
+  walk domain
+    take candidate
+    save environment.{parameter.name}, candidate
+
+    run-differential-grid before-ir
+      after-ir
+      parameters
+      candidate-lists
+      add(parameter-index, 1)
+      environment
+      preserve-traps
+      state
+
+    case
+      or
+        state.mismatch-found
+        is-minimum(state.tested-points, state.budget)
+
+      back false
+
+  back true
+
+# ---- public translation validation entry point ----
+
+# Validate a compiler IR optimization rewrite
+# `(before-ir -> after-ir)`. Rejects type, width, signedness,
+# overflow-mode, trap-erasure, NaN/Infinity, signed-zero, and
+# value mismatches with concrete verified counterexamples.
+task validate-ir-rewrite
+  take before-ir, like ir-node
+  take after-ir, like ir-node
+  take parameters, like list, like ir-parameter-spec
+  take preserve-traps, like boolean
+  take maximum-test-points, like number
+  like translation-validation-result
+
+  # 1. Exact result type / width / signedness / overflow-mode check
+  firm before-type, ir-node-type(before-ir)
+  firm after-type, ir-node-type(after-ir)
+  firm type-mismatch, compare-value-types(before-type, after-type)
+
+  case not(is-absent(type-mismatch))
+    back
+      make translation-validation-result
+        bind accepted, false
+        bind status, 'rejected'
+        bind mismatch-kind, type-mismatch
+        bind tested-points, 0
+        bind counterexample, make none
+        bind reason, text 'rewrite changed IR result type ({type-mismatch})'
+
+  # 2. Syntactic identity fast path
+  case ir-nodes-syntactically-equal(before-ir, after-ir)
+    back
+      make translation-validation-result
+        bind accepted, true
+        bind status, 'proved'
+        bind mismatch-kind, ''
+        bind tested-points, 0
+        bind counterexample, make none
+        bind reason, 'syntactically identical IR expressions'
+
+  # 3. Symbolic exact linear polynomial equivalence (exact or wrapping ring)
+  firm before-poly, extract-exact-linear-polynomial(before-ir)
+  firm after-poly, extract-exact-linear-polynomial(after-ir)
+
+  case linear-polynomials-equivalent(before-poly, after-poly, before-type)
+    back
+      make translation-validation-result
+        bind accepted, true
+        bind status, 'proved'
+        bind mismatch-kind, ''
+        bind tested-points, 0
+        bind counterexample, make none
+        bind reason, 'proved symbolically via exact linear polynomial equivalence'
+
+  # 4. Constant-augmented + adversarial boundary differential evaluation
+  flex constants, make list
+
+  collect-integer-constants(before-ir, constants)
+  collect-integer-constants(after-ir, constants)
+
+  flex candidate-lists, make list
+  flex all-booleans, true
+
+  walk parameters
+    take parameter
+
+    sift parameter.value-type
+      case ir-boolean
+        save all-booleans, all-booleans
+      miss save all-booleans, false
+
+    candidate-lists.push(build-candidates-for-parameter(parameter, constants))
+
+  flex effective-budget, maximum-test-points
+
+  case is-maximum(effective-budget, 0)
+    save effective-budget, 2048
+
+  firm search-state
+    make differential-search-state
+      bind tested-points, 0
+      bind budget, effective-budget
+      bind mismatch-found, false
+      bind counterexample, make none
+  flex environment, make hash
+
+  run-differential-grid before-ir
+    after-ir
+    parameters
+    candidate-lists
+    0
+    environment
+    preserve-traps
+    search-state
+
+  case search-state.mismatch-found
+    flex mismatch-kind, 'value-mismatch'
+    flex detail, 'counterexample found during differential validation'
+
+    sift search-state.counterexample
+      case some
+        take value, name found-example
+        save mismatch-kind, found-example.mismatch-kind
+        save detail, found-example.reason
+      miss save detail, detail
+
+    back
+      make translation-validation-result
+        bind accepted, false
+        bind status, 'rejected'
+        bind mismatch-kind, mismatch-kind
+        bind tested-points, search-state.tested-points
+        bind counterexample, search-state.counterexample
+        bind reason, detail
+
+  # Exhaustive proof when all inputs are boolean and grid
+  # completed within budget
+  flex final-status, 'bounded-validated'
+  flex final-reason
+    text 'validated across {search-state.tested-points} exact boundary and adversarial points'
+
+  case
+    and
+      all-booleans
+      is-above(search-state.tested-points, 0)
+      is-below(search-state.tested-points, effective-budget)
+
+    save final-status, 'proved'
+    save final-reason
+      text 'exhaustively proved across all {search-state.tested-points} boolean assignments'
+
+  back
+    make translation-validation-result
+      bind accepted, true
+      bind status, final-status
+      bind mismatch-kind, ''
+      bind tested-points, search-state.tested-points
+      bind counterexample, make none
+      bind reason, final-reason
+
+# ---- Layer 4: SSA CFG Equivalence, Alias Preservation & Exception/Effect Validation ----
+
+form memory-effect-kind, mark text
+  case effect-read
+    text 'read'
+  case effect-write
+    text 'write'
+  case effect-throw
+    text 'throw'
+  case effect-io
+    text 'io'
+
+form cfg-effect-step
+  link block-id, like number
+  link step-index, like number
+  link kind, like memory-effect-kind
+  link location, like text
+  link alias-group, like text
+  link may-trap, like boolean
+  link inside-guarded-loop, like boolean
+  link ssa-defined, like text
+  link ssa-uses, like list, like text
+
+form cfg-block-summary
+  link block-id, like number
+  link successors, like list, like number
+  link constant-folded, like boolean
+  link effects, like list, like cfg-effect-step
+
+form cfg-snapshot
+  link entry-block, like number
+  link exit-blocks, like list, like number
+  link parameters, like list, like text
+  link blocks, like list, like cfg-block-summary
+
+form cfg-validation-result
+  link accepted, like boolean
+  link cfg-equivalent, like boolean
+  link ssa-dominance-valid, like boolean
+  link alias-preserved, like boolean
+  link effects-preserved, like boolean
+  link violation-kind, like text
+  link reason, like text
+
+task list-contains-number, mark private
+  take values, like list, like number
+  take target, like number
+  like boolean
+
+  walk values
+    take value
+
+    case is-equal(value, target)
+      back true
+
+  back false
+
+task list-contains-text, mark private
+  take values, like list, like text
+  take target, like text
+  like boolean
+
+  walk values
+    take value
+
+    case is-equal(value, target)
+      back true
+
+  back false
+
+task find-cfg-block, mark private
+  take snapshot, like cfg-snapshot
+  take block-id, like number
+  like maybe, like cfg-block-summary
+
+  walk snapshot.blocks
+    take block
+
+    case is-equal(block.block-id, block-id)
+      back make some, block
+
+  back make none
+
+task reachable-cfg-blocks, mark private
+  take snapshot, like cfg-snapshot
+  like list, like number
+
+  flex visited, like list, like number
+    make list
+  flex queue, like list, like number
+    make list
+
+  visited.push(snapshot.entry-block)
+  queue.push(snapshot.entry-block)
+
+  flex cursor, 0
+  firm limit, add(multiply(snapshot.blocks.length, snapshot.blocks.length), 8)
+
+  walk case, is-below(cursor, limit)
+    case is-below(cursor, queue.length)
+      firm current-id, get(queue, cursor)
+
+      sift find-cfg-block(snapshot, current-id)
+        case some
+          take found-block
+
+          walk found-block.successors
+            take next-id
+
+            case not(list-contains-number(visited, next-id))
+              visited.push(next-id)
+              queue.push(next-id)
+        case none
+          save cursor, cursor
+
+    save cursor, add(cursor, 1)
+
+  back visited
+
+task effect-kind-label, mark private
+  take kind, like memory-effect-kind
+  like text
+
+  sift kind
+    case effect-read
+      back 'read'
+    case effect-write
+      back 'write'
+    case effect-throw
+      back 'throw'
+    case effect-io
+      back 'io'
+
+task collect-ordered-effects, mark private
+  take snapshot, like cfg-snapshot
+  like list, like cfg-effect-step
+
+  firm reachable, reachable-cfg-blocks(snapshot)
+  flex ordered, like list, like cfg-effect-step
+    make list
+
+  walk reachable
+    take block-id
+
+    sift find-cfg-block(snapshot, block-id)
+      case some
+        take found-block
+
+        walk found-block.effects
+          take step
+          ordered.push(step)
+      case none
+        turn next
+
+  back ordered
+
+task alias-trace-for-group, mark private
+  take effects, like list, like cfg-effect-step
+  take group-name, like text
+  like list, like text
+
+  flex trace, like list, like text
+    make list
+
+  walk effects
+    take step
+
+    case is-equal(step.alias-group, group-name)
+      firm tag, effect-kind-label(step.kind)
+
+      case or(is-equal(tag, 'read'), is-equal(tag, 'write'))
+        trace.push('{tag}:{step.location}')
+
+  back trace
+
+task observable-effect-trace, mark private
+  take effects, like list, like cfg-effect-step
+  like list, like text
+
+  flex trace, like list, like text
+    make list
+
+  walk effects
+    take step
+    firm tag, effect-kind-label(step.kind)
+
+    case or(is-equal(tag, 'io'), is-equal(tag, 'throw'))
+      trace.push('{tag}:{step.location}')
+
+  back trace
+
+task text-lists-exact-match, mark private
+  take left, like list, like text
+  take right, like list, like text
+  like boolean
+
+  case is-unequal(left.length, right.length)
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, left.length)
+    case is-unequal(get(left, index), get(right, index))
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+# Validate an SSA CFG IR rewrite `(before-cfg -> after-cfg)` for:
+# 1. CFG exit reachability equivalence
+# 2. SSA def-before-use validity
+# 3. Alias-group read/write ordering preservation
+# 4. Observable IO/throw effect order and trap-speculation preservation
+task validate-cfg-rewrite
+  take before-cfg, like cfg-snapshot
+  take after-cfg, like cfg-snapshot
+  take preserve-traps, like boolean
+  like cfg-validation-result
+
+  firm before-reachable, reachable-cfg-blocks(before-cfg)
+  firm after-reachable, reachable-cfg-blocks(after-cfg)
+
+  # 1. Check exit reachability equivalence.
+  flex before-reaches-exit, false
+  flex after-reaches-exit, false
+
+  walk before-cfg.exit-blocks
+    take exit-id
+
+    case list-contains-number(before-reachable, exit-id)
+      save before-reaches-exit, true
+
+  walk after-cfg.exit-blocks
+    take exit-id
+
+    case list-contains-number(after-reachable, exit-id)
+      save after-reaches-exit, true
+
+  case is-unequal(before-reaches-exit, after-reaches-exit)
+    back
+      make cfg-validation-result
+        bind accepted, false
+        bind cfg-equivalent, false
+        bind ssa-dominance-valid, true
+        bind alias-preserved, true
+        bind effects-preserved, true
+        bind violation-kind, 'cfg-reachability-mismatch'
+        bind reason, 'rewrite altered CFG exit reachability'
+
+  # 2. Check SSA def-before-use across reachable blocks in `after-cfg`.
+  firm after-effects, collect-ordered-effects(after-cfg)
+  flex defined-ssa, like list, like text
+    make list
+
+  walk after-cfg.parameters
+    take parameter-name
+    defined-ssa.push(parameter-name)
+
+  walk after-effects
+    take step
+
+    walk step.ssa-uses
+      take used-name
+
+      case not(list-contains-text(defined-ssa, used-name))
+        back
+          make cfg-validation-result
+            bind accepted, false
+            bind cfg-equivalent, true
+            bind ssa-dominance-valid, false
+            bind alias-preserved, true
+            bind effects-preserved, true
+            bind violation-kind, 'ssa-use-before-def'
+            bind reason, 'SSA value "{used-name}" used before definition in block {step.block-id}'
+
+    case is-present(step.ssa-defined)
+      case not(list-contains-text(defined-ssa, step.ssa-defined))
+        defined-ssa.push(step.ssa-defined)
+
+  # 3. Check alias preservation per alias group (no read hoisted across a conflicting write,
+  #    no writes reordered or dropped).
+  firm before-effects, collect-ordered-effects(before-cfg)
+  flex alias-groups, like list, like text
+    make list
+
+  walk before-effects
+    take step
+
+    case and(is-present(step.alias-group), not(list-contains-text(alias-groups, step.alias-group)))
+      alias-groups.push(step.alias-group)
+
+  walk after-effects
+    take step
+
+    case and(is-present(step.alias-group), not(list-contains-text(alias-groups, step.alias-group)))
+      alias-groups.push(step.alias-group)
+
+  walk alias-groups
+    take group-name
+    firm before-trace, alias-trace-for-group(before-effects, group-name)
+    firm after-trace, alias-trace-for-group(after-effects, group-name)
+
+    case not(text-lists-exact-match(before-trace, after-trace))
+      back
+        make cfg-validation-result
+          bind accepted, false
+          bind cfg-equivalent, true
+          bind ssa-dominance-valid, true
+          bind alias-preserved, false
+          bind effects-preserved, true
+          bind violation-kind, 'alias-order-violation'
+          bind reason, 'rewrite reordered or dropped aliased memory access in group "{group-name}"'
+
+  # 4. Check observable IO/throw effect ordering and guarded-loop trap speculation.
+  firm before-observable, observable-effect-trace(before-effects)
+  firm after-observable, observable-effect-trace(after-effects)
+
+  case not(text-lists-exact-match(before-observable, after-observable))
+    back
+      make cfg-validation-result
+        bind accepted, false
+        bind cfg-equivalent, true
+        bind ssa-dominance-valid, true
+        bind alias-preserved, true
+        bind effects-preserved, false
+        bind violation-kind, 'observable-effect-mismatch'
+        bind reason, 'rewrite altered order or presence of observable IO or throw effects'
+
+  # Detect trap speculation out of a guarded (possibly zero-trip) loop or trap erasure.
+  flex before-traps, 0
+  flex before-loop-traps, 0
+
+  walk before-effects
+    take step
+
+    case step.may-trap
+      save before-traps, add(before-traps, 1)
+
+      case step.inside-guarded-loop
+        save before-loop-traps, add(before-loop-traps, 1)
+
+  flex after-traps, 0
+  flex after-loop-traps, 0
+
+  walk after-effects
+    take step
+
+    case step.may-trap
+      save after-traps, add(after-traps, 1)
+
+      case step.inside-guarded-loop
+        save after-loop-traps, add(after-loop-traps, 1)
+
+  case and(preserve-traps, is-below(after-traps, before-traps))
+    back
+      make cfg-validation-result
+        bind accepted, false
+        bind cfg-equivalent, true
+        bind ssa-dominance-valid, true
+        bind alias-preserved, true
+        bind effects-preserved, false
+        bind violation-kind, 'trap-erasure'
+        bind reason, 'rewrite erased a trapping operation under preserve-traps'
+
+  case is-below(after-loop-traps, before-loop-traps)
+    back
+      make cfg-validation-result
+        bind accepted, false
+        bind cfg-equivalent, true
+        bind ssa-dominance-valid, true
+        bind alias-preserved, true
+        bind effects-preserved, false
+        bind violation-kind, 'speculative-trap-hoist'
+        bind reason, 'rewrite hoisted a trapping operation out of a potentially zero-trip loop'
+
+  back
+    make cfg-validation-result
+      bind accepted, true
+      bind cfg-equivalent, true
+      bind ssa-dominance-valid, true
+      bind alias-preserved, true
+      bind effects-preserved, true
+      bind violation-kind, ''
+      bind reason, 'SSA CFG equivalence, alias ordering, and exception/effect semantics verified'

@@ -1,0 +1,418 @@
+# Persistent immutable collections with structural sharing.
+# Updates copy only the single affected chunk or hash bucket
+# spine while sharing all untouched chunks, giving O(1)
+# immutable snapshots across every backend.
+mark stable
+
+load @fate/base/bit
+  find bitwise-exclusive-or
+  find bitwise-and
+  find multiply-32
+
+load @fate/base/list
+  find list
+  find get, name list-get
+  find set, name list-set
+  find push, name list-push
+  find copy, name list-copy
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/pair
+  find pair
+
+load @fate/base/text
+  find rune-count
+  find rune-code-at
+
+firm persistent-chunk-size, 32
+firm persistent-bucket-count, 32
+
+# Deterministic 32-bit FNV-1a hash for persistent map keys.
+task hash-text-key, mark private
+  take key, like text
+  like number
+
+  firm total, rune-count(key)
+  flex state, 2166136261
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, rune-code-at(key, index)
+    save state, bitwise-exclusive-or(state, code)
+    save state, multiply-32(state, 16777619)
+    save index, add(index, 1)
+
+  back bitwise-and(state, 2147483647)
+
+# Chunked persistent immutable vector with O(1) snapshot.
+form persistent-list
+  suit t
+  link chunks, like list, like list, like t
+  link count, like number
+
+  task size
+    take self
+    like number
+
+    back self.count
+
+  task is-empty
+    take self
+    like boolean
+
+    back is-equal(self.count, 0)
+
+  task snapshot
+    take self
+    like persistent-list, like t
+
+    back self
+
+  task get
+    take self
+    take index, like number
+    like maybe, like t
+
+    case or(is-below(index, 0), is-minimum(index, self.count))
+      back make none
+
+    firm chunk-index, divide(index, persistent-chunk-size)
+    firm offset, modulo(index, persistent-chunk-size)
+    firm chunk, list-get(self.chunks, chunk-index)
+
+    back make some, bind value, list-get(chunk, offset)
+
+  task set
+    take self
+    take index, like number
+    take value, like t
+    like persistent-list, like t
+
+    case or(is-below(index, 0), is-minimum(index, self.count))
+      back self
+
+    firm chunk-index, divide(index, persistent-chunk-size)
+    firm offset, modulo(index, persistent-chunk-size)
+    firm next-chunks, list-copy(self.chunks)
+    firm next-chunk, list-copy(list-get(self.chunks, chunk-index))
+
+    list-set(next-chunk, offset, value)
+    list-set(next-chunks, chunk-index, next-chunk)
+
+    back
+      make persistent-list
+        bind chunks, next-chunks
+        bind count, self.count
+
+  task push
+    take self
+    take value, like t
+    like persistent-list, like t
+
+    firm next-chunks, list-copy(self.chunks)
+    firm chunk-count, next-chunks.length
+
+    case is-equal(chunk-count, 0)
+      flex fresh-chunk, make list
+      list-push(fresh-chunk, value)
+      list-push(next-chunks, fresh-chunk)
+
+      back
+        make persistent-list
+          bind chunks, next-chunks
+          bind count, add(self.count, 1)
+
+    firm last-index, subtract(chunk-count, 1)
+    firm last-chunk, list-get(next-chunks, last-index)
+
+    fork
+      case is-below(last-chunk.length, persistent-chunk-size)
+        firm cloned-last, list-copy(last-chunk)
+        list-push(cloned-last, value)
+        list-set(next-chunks, last-index, cloned-last)
+      miss
+        flex fresh-chunk, make list
+        list-push(fresh-chunk, value)
+        list-push(next-chunks, fresh-chunk)
+
+    back
+      make persistent-list
+        bind chunks, next-chunks
+        bind count, add(self.count, 1)
+
+  task remove
+    take self
+    take index, like number
+    like persistent-list, like t
+
+    case or(is-below(index, 0), is-minimum(index, self.count))
+      back self
+
+    flex next-chunks, make list
+    flex current-chunk, make list
+    flex global-index, 0
+    flex chunk-index, 0
+
+    walk case, is-below(chunk-index, self.chunks.length)
+      firm source-chunk, list-get(self.chunks, chunk-index)
+      flex inner-index, 0
+
+      walk case, is-below(inner-index, source-chunk.length)
+        case is-unequal(global-index, index)
+          list-push(current-chunk, list-get(source-chunk, inner-index))
+
+          case is-equal(current-chunk.length, persistent-chunk-size)
+            list-push(next-chunks, current-chunk)
+            save current-chunk, make list
+
+        save global-index, add(global-index, 1)
+        save inner-index, add(inner-index, 1)
+
+      save chunk-index, add(chunk-index, 1)
+
+    case is-above(current-chunk.length, 0)
+      list-push(next-chunks, current-chunk)
+
+    back
+      make persistent-list
+        bind chunks, next-chunks
+        bind count, subtract(self.count, 1)
+
+  task to-list
+    take self
+    like list, like t
+
+    flex result, make list
+    flex chunk-index, 0
+
+    walk case, is-below(chunk-index, self.chunks.length)
+      firm chunk, list-get(self.chunks, chunk-index)
+      flex inner-index, 0
+
+      walk case, is-below(inner-index, chunk.length)
+        list-push(result, list-get(chunk, inner-index))
+        save inner-index, add(inner-index, 1)
+
+      save chunk-index, add(chunk-index, 1)
+
+    back result
+
+# Create an empty persistent immutable list.
+task make-persistent-list
+  suit t
+  like persistent-list, like t
+
+  flex empty-chunks, make list
+
+  back
+    make persistent-list
+      bind chunks, empty-chunks
+      bind count, 0
+
+# Build a persistent list from an existing list.
+task persistent-list-from
+  suit t
+  take items, like list, like t
+  like persistent-list, like t
+
+  flex current, make-persistent-list()
+  flex index, 0
+
+  walk case, is-below(index, items.length)
+    save current, current.push(list-get(items, index))
+    save index, add(index, 1)
+
+  back current
+
+# Single key-value entry stored in a persistent map bucket.
+form persistent-map-entry
+  suit v
+  link key, like text
+  link value, like v
+
+# Persistent immutable string-keyed map with bucket-level
+# structural sharing and O(1) snapshots.
+form persistent-map
+  suit v
+  link buckets
+    like list
+      like list
+        like persistent-map-entry
+          like v
+  link count, like number
+
+  task map-size
+    take self
+    like number
+
+    back self.count
+
+  task map-is-empty
+    take self
+    like boolean
+
+    back is-equal(self.count, 0)
+
+  task map-snapshot
+    take self
+    like persistent-map, like v
+
+    back self
+
+  task map-get
+    take self
+    take key, like text
+    like maybe, like v
+
+    firm bucket-index, modulo(hash-text-key(key), persistent-bucket-count)
+    firm bucket, list-get(self.buckets, bucket-index)
+    flex index, 0
+
+    walk case, is-below(index, bucket.length)
+      firm entry, list-get(bucket, index)
+
+      case is-equal(entry.key, key)
+        back make some, bind value, entry.value
+
+      save index, add(index, 1)
+
+    back make none
+
+  task map-has
+    take self
+    take key, like text
+    like boolean
+
+    sift self.map-get(key)
+      case some
+        back true
+      case none
+        back false
+
+  task map-set
+    take self
+    take key, like text
+    take value, like v
+    like persistent-map, like v
+
+    firm bucket-index, modulo(hash-text-key(key), persistent-bucket-count)
+    firm next-buckets, list-copy(self.buckets)
+    firm source-bucket, list-get(self.buckets, bucket-index)
+    flex next-bucket, make list
+    flex found, false
+    flex index, 0
+
+    walk case, is-below(index, source-bucket.length)
+      firm entry, list-get(source-bucket, index)
+
+      fork
+        case is-equal(entry.key, key)
+          save found, true
+          list-push
+            next-bucket
+            make persistent-map-entry
+              bind key, key
+              bind value, value
+        miss
+          list-push(next-bucket, entry)
+
+      save index, add(index, 1)
+
+    case not(found)
+      list-push
+        next-bucket
+        make persistent-map-entry
+          bind key, key
+          bind value, value
+
+    list-set(next-buckets, bucket-index, next-bucket)
+
+    flex next-count, self.count
+
+    case not(found)
+      save next-count, add(self.count, 1)
+
+    back
+      make persistent-map
+        bind buckets, next-buckets
+        bind count, next-count
+
+  task map-remove
+    take self
+    take key, like text
+    like persistent-map, like v
+
+    firm bucket-index, modulo(hash-text-key(key), persistent-bucket-count)
+    firm source-bucket, list-get(self.buckets, bucket-index)
+    flex next-bucket, make list
+    flex removed, false
+    flex index, 0
+
+    walk case, is-below(index, source-bucket.length)
+      firm entry, list-get(source-bucket, index)
+
+      fork
+        case is-equal(entry.key, key)
+          save removed, true
+        miss
+          list-push(next-bucket, entry)
+
+      save index, add(index, 1)
+
+    case not(removed)
+      back self
+
+    firm next-buckets, list-copy(self.buckets)
+    list-set(next-buckets, bucket-index, next-bucket)
+
+    back
+      make persistent-map
+        bind buckets, next-buckets
+        bind count, subtract(self.count, 1)
+
+  task map-entries
+    take self
+    like list
+      like pair
+        like text
+        like v
+
+    flex result, make list
+    flex bucket-index, 0
+
+    walk case, is-below(bucket-index, self.buckets.length)
+      firm bucket, list-get(self.buckets, bucket-index)
+      flex index, 0
+
+      walk case, is-below(index, bucket.length)
+        firm entry, list-get(bucket, index)
+        list-push
+          result
+          make pair
+            bind first, entry.key
+            bind second, entry.value
+        save index, add(index, 1)
+
+      save bucket-index, add(bucket-index, 1)
+
+    back result
+
+# Create an empty persistent immutable map.
+task make-persistent-map
+  suit v
+  like persistent-map, like v
+
+  flex buckets, make list
+  flex index, 0
+
+  walk case, is-below(index, persistent-bucket-count)
+    flex empty-bucket, make list
+    list-push(buckets, empty-bucket)
+    save index, add(index, 1)
+
+  back
+    make persistent-map
+      bind buckets, buckets
+      bind count, 0

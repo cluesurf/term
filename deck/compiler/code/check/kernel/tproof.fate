@@ -1,0 +1,2326 @@
+# Precompiled binary `.tproof` proof artifact serializer,
+# verifier, and relocating arena loader.
+#
+# Binary layout:
+#
+# 1. Header: Magic "TPRF" (4B), Version u32 (4B), Kernel ABI Hash (32B),
+#    Red-Green Public Signature Seal (32B)
+# 2. Import Seals Table: (module-path, 32B expected signature seal)
+# 3. String & Universe Level Pool
+# 4. Interned Kernel Arena Slice (kernel-node + node-metadata)
+# 5. Verified Declarations Table (with proof erasure for theorems)
+# 6. Rule-Registry Delta Table (DiscrTree delta entries)
+# 7. Cryptographic Trailer: 32-byte SHA-256 over Sections 1..6
+
+load @fate/base/bit
+  find bitwise-and
+  find shift-left
+  find unsigned-shift-right
+
+load @fate/base/byte-builder
+  find byte-builder
+  find make-byte-builder
+
+load @fate/base/bytes
+  find bytes
+  find length, name bytes-length
+  find byte-at-or
+  find slice, name bytes-slice
+  find from-text, name bytes-from-text
+  find to-text, name bytes-to-text
+  find to-hex, name bytes-to-hex
+  find from-hex, name bytes-from-hex
+
+load @fate/base/cryptography/digest
+  find digest-sha256-text
+  find digest-sha256-bytes-text
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+  find sort
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/ordering
+  find from-texts
+
+load @fate/base/result
+  find result
+
+load ./arena
+  find quantity
+  find transparency-mode
+  find level-node
+  find kernel-node
+  find node-metadata
+  find universe-constraint
+  find declaration-kind
+  find kernel-declaration
+  find kernel-environment
+  find kernel-arena
+  find get-string
+  find intern-string
+  find get-level
+  find intern-level
+  find get-node
+  find get-metadata
+  find intern-node
+  find transparency-tag
+  find declaration-kind-tag
+  find environment-add-declaration
+
+form tproof-import-seal
+  link module-path, like text
+  link signature-seal, like text
+
+form tproof-rule-key-token
+  link tag, like number
+  link text-value, like text
+  link primary-number, like number
+  link secondary-number, like number
+
+form tproof-rule-delta
+  link registry-tag, like text
+  link rule-name, like text
+  link priority, like number
+  link scope-kind, like number
+  link scope-owner, like text
+  link left-id, like number
+  link right-id, like number
+  link reverse, like boolean
+  link key-tokens, like list, like tproof-rule-key-token
+
+form tproof-declaration
+  link name-id, like number
+  link kind, like declaration-kind
+  link type-id, like number
+  link value-id
+    like maybe
+      like number
+  link universe-parameters, like list, like number
+  link definition-height, like number
+  link transparency, like transparency-mode
+  link axiom-bitmask, like number
+  link proof-erased, like boolean
+
+form tproof-module
+  link module-name, like text
+  link format-version, like number
+  link kernel-abi-hash, like text
+  link signature-seal, like text
+  link import-seals, like list, like tproof-import-seal
+  link strings, like list, like text
+  link levels, like list, like level-node
+  link nodes, like list, like kernel-node
+  link metadata, like list, like node-metadata
+  link declarations, like list, like tproof-declaration
+  link rule-deltas, like list, like tproof-rule-delta
+
+form tproof-load-result
+  link module-name, like text
+  link signature-seal, like text
+  link base-node-offset, like number
+  link base-string-offset, like number
+  link base-level-offset, like number
+  link loaded-declarations, like number
+  link loaded-rule-deltas, like list, like tproof-rule-delta
+
+form tproof-error
+  link code, like text
+  link message, like text
+
+form byte-cursor, mark shared
+  link buffer, like bytes
+  link position, like number
+  link limit, like number
+
+task tproof-format-version
+  like number
+
+  back 1
+
+# Canonical content-addressed proof artifact cache path inside
+# Term's `.base/@fate/code/cache/proof/` tree (zero stray files
+# next to sources).
+task proof-cache-path
+  take workspace-root, like text
+  take signature-seal, like text
+  like text
+
+  case is-equal(workspace-root.length, 0)
+    back '.base/@fate/code/cache/proof/{signature-seal}.bin'
+
+  back '{workspace-root}/.base/@fate/code/cache/proof/{signature-seal}.bin'
+
+task make-tproof-err, mark private
+  take code, like text
+  take message, like text
+  like tproof-error
+
+  back
+    make tproof-error
+      bind code, code
+      bind message, message
+
+# ---- binary little-endian encoding helpers ----
+
+task write-u32-le, mark private
+  take builder, like byte-builder
+  take value, like number
+  like void
+
+  builder.append-byte bitwise-and(value, 255)
+  builder.append-byte bitwise-and(unsigned-shift-right(value, 8), 255)
+  builder.append-byte bitwise-and(unsigned-shift-right(value, 16), 255)
+  builder.append-byte bitwise-and(unsigned-shift-right(value, 24), 255)
+
+task write-signed-i32-le, mark private
+  take builder, like byte-builder
+  take value, like number
+  like void
+
+  flex encoded, value
+
+  case is-below(encoded, 0)
+    save encoded, add(encoded, 4294967296)
+
+  write-u32-le builder, encoded
+
+task write-bool-byte, mark private
+  take builder, like byte-builder
+  take flag, like boolean
+  like void
+
+  fork
+    case flag
+      builder.append-byte 1
+    miss
+      builder.append-byte 0
+
+task write-utf8-text, mark private
+  take builder, like byte-builder
+  take content, like text
+  like void
+
+  firm encoded, bytes-from-text(content)
+
+  write-u32-le builder, bytes-length(encoded)
+  builder.append encoded
+
+task write-fixed-hex-32, mark private
+  take builder, like byte-builder
+  take hex-digest, like text
+  like void
+
+  firm normalized
+    fork
+      case is-equal(hex-digest.length, 64)
+        hex-digest
+      miss
+        digest-sha256-text(hex-digest)
+  firm raw, bytes-from-hex(normalized)
+  flex idx, 0
+
+  walk case, is-below(idx, 32)
+    builder.append-byte byte-at-or(raw, idx, 0)
+
+    save idx, add(idx, 1)
+
+task write-number-list, mark private
+  take builder, like byte-builder
+  take values, like list, like number
+  like void
+
+  write-u32-le builder, values.length
+
+  flex idx, 0
+  firm count, values.length
+
+  walk case, is-below(idx, count)
+    write-u32-le builder, values.get(idx)
+
+    save idx, add(idx, 1)
+
+task cursor-remaining, mark private
+  take cursor, like byte-cursor
+  like number
+
+  back subtract(cursor.limit, cursor.position)
+
+task read-u8, mark private
+  take cursor, like byte-cursor
+  like result
+    like number
+    like tproof-error
+
+  case is-below(cursor-remaining(cursor), 1)
+    back
+      make error
+        bind value
+          make-tproof-err('unexpected-eof', 'Unexpected end of .tproof payload')
+
+  firm octet, byte-at-or(cursor.buffer, cursor.position, 0)
+  save cursor.position, add(cursor.position, 1)
+
+  back make okay, bind value, octet
+
+task read-u32-le, mark private
+  take cursor, like byte-cursor
+  like result
+    like number
+    like tproof-error
+
+  case is-below(cursor-remaining(cursor), 4)
+    back
+      make error
+        bind value
+          make-tproof-err('unexpected-eof', 'Truncated u32 in .tproof payload')
+
+  firm b0, byte-at-or(cursor.buffer, cursor.position, 0)
+  firm b1, byte-at-or(cursor.buffer, add(cursor.position, 1), 0)
+  firm b2, byte-at-or(cursor.buffer, add(cursor.position, 2), 0)
+  firm b3, byte-at-or(cursor.buffer, add(cursor.position, 3), 0)
+  save cursor.position, add(cursor.position, 4)
+  firm combined
+    add(add(b0, multiply(b1, 256)), add(multiply(b2, 65536), multiply(b3, 16777216)))
+
+  back make okay, bind value, combined
+
+task read-signed-i32-le, mark private
+  take cursor, like byte-cursor
+  like result
+    like number
+    like tproof-error
+
+  sift read-u32-le(cursor)
+    case error
+      back make error, bind value, value
+    case okay
+      case is-minimum(value, 2147483648)
+        back make okay, bind value, subtract(value, 4294967296)
+
+      back make okay, bind value, value
+
+task read-bool-byte, mark private
+  take cursor, like byte-cursor
+  like result
+    like boolean
+    like tproof-error
+
+  sift read-u8(cursor)
+    case error
+      back make error, bind value, value
+    case okay
+      back make okay, bind value, is-unequal(value, 0)
+
+task read-utf8-text, mark private
+  take cursor, like byte-cursor
+  like result
+    like text
+    like tproof-error
+
+  sift read-u32-le(cursor)
+    case error
+      back make error, bind value, value
+
+    case okay
+      take value, name byte-count
+
+      case is-below(cursor-remaining(cursor), byte-count)
+        back
+          make error
+            bind value
+              make-tproof-err('truncated-text', 'Truncated UTF-8 string in .tproof')
+
+      firm start, cursor.position
+      firm end-pos, add(start, byte-count)
+      save cursor.position, end-pos
+      firm segment, bytes-slice(cursor.buffer, start, end-pos)
+
+      back make okay, bind value, bytes-to-text(segment)
+
+task read-fixed-hex-32, mark private
+  take cursor, like byte-cursor
+  like result
+    like text
+    like tproof-error
+
+  case is-below(cursor-remaining(cursor), 32)
+    back
+      make error
+        bind value
+          make-tproof-err('truncated-digest', 'Truncated 32-byte digest in .tproof')
+
+  firm start, cursor.position
+  firm end-pos, add(start, 32)
+  save cursor.position, end-pos
+  firm segment, bytes-slice(cursor.buffer, start, end-pos)
+
+  back make okay, bind value, bytes-to-hex(segment)
+
+task read-number-list, mark private
+  take cursor, like byte-cursor
+  like result
+    like list, like number
+    like tproof-error
+
+  sift read-u32-le(cursor)
+    case error
+      back make error, bind value, value
+
+    case okay
+      take value, name count
+      flex values, like list, like number
+        make list
+      flex idx, 0
+
+      walk case, is-below(idx, count)
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            values.push value
+
+        save idx, add(idx, 1)
+
+      back make okay, bind value, values
+
+# ---- Red-Green public signature seal (invariant to theorem proof-body refactors) ----
+
+task canonical-level-fingerprint, mark roam
+  take arena, like kernel-arena
+  take level-id, like number
+  like text
+
+  sift get-level(arena, level-id)
+    case level-zero
+      back 'L0'
+    case level-successor
+      back 'LS({canonical-level-fingerprint(arena, inner-id)})'
+    case level-maximum
+      firm left-fp, canonical-level-fingerprint(arena, left-id)
+      firm right-fp, canonical-level-fingerprint(arena, right-id)
+
+      back 'LM({left-fp},{right-fp})'
+    case level-imax
+      firm left-fp, canonical-level-fingerprint(arena, left-id)
+      firm right-fp, canonical-level-fingerprint(arena, right-id)
+
+      back 'LI({left-fp},{right-fp})'
+    case level-parameter
+      back 'LP({get-string(arena, name-id)})'
+
+task canonical-term-fingerprint, mark roam
+  take arena, like kernel-arena
+  take term-id, like number
+  like text
+
+  sift get-node(arena, term-id)
+    case sort
+      back 'S({canonical-level-fingerprint(arena, level-id)})'
+    case bound
+      back 'B({index})'
+    case free
+      back 'F({free-id})'
+
+    case constant
+      flex parts, 'C({get-string(arena, name-id)}'
+      flex idx, 0
+      firm count, levels.length
+
+      walk case, is-below(idx, count)
+        save parts, '{parts},{canonical-level-fingerprint(arena, levels.get(idx))}'
+        save idx, add(idx, 1)
+
+      back '{parts})'
+
+    case application
+      firm fun-fp, canonical-term-fingerprint(arena, function-id)
+      firm arg-fp, canonical-term-fingerprint(arena, argument-id)
+
+      back 'A({fun-fp},{arg-fp})'
+    case lambda
+      firm dom-fp, canonical-term-fingerprint(arena, domain-id)
+      firm body-fp, canonical-term-fingerprint(arena, body-id)
+
+      back 'Lam({get-string(arena, binder-name)},{dom-fp},{body-fp})'
+    case pi
+      firm dom-fp, canonical-term-fingerprint(arena, domain-id)
+      firm body-fp, canonical-term-fingerprint(arena, body-id)
+
+      back 'Pi({get-string(arena, binder-name)},{dom-fp},{body-fp})'
+    case let-bind
+      firm type-fp, canonical-term-fingerprint(arena, type-id)
+      firm val-fp, canonical-term-fingerprint(arena, value-id)
+      firm body-fp, canonical-term-fingerprint(arena, body-id)
+
+      back 'Let({get-string(arena, binder-name)},{type-fp},{val-fp},{body-fp})'
+    case literal-number
+      back 'N({value})'
+    case literal-text
+      back 'T({get-string(arena, text-id)})'
+    case projection
+      firm struct-fp, canonical-term-fingerprint(arena, structure-id)
+      back 'P({get-string(arena, form-name)},{field-index},{struct-fp})'
+    case metavariable
+      back 'M({meta-id})'
+    case quotient-type
+      firm carrier-fp, canonical-term-fingerprint(arena, carrier-id)
+      firm rel-fp, canonical-term-fingerprint(arena, relation-id)
+
+      back 'QT({carrier-fp},{rel-fp})'
+    case quotient-mk
+      firm qtype-fp, canonical-term-fingerprint(arena, quotient-type-id)
+      firm val-fp, canonical-term-fingerprint(arena, value-id)
+
+      back 'QM({qtype-fp},{val-fp})'
+    case quotient-lift
+      firm fun-fp, canonical-term-fingerprint(arena, function-id)
+      firm respect-fp, canonical-term-fingerprint(arena, respect-proof-id)
+      firm target-fp, canonical-term-fingerprint(arena, target-id)
+
+      back 'QL({fun-fp},{respect-fp},{target-fp})'
+
+    case quotient-sound
+      firm qtype-fp, canonical-term-fingerprint(arena, quotient-type-id)
+      firm left-fp, canonical-term-fingerprint(arena, left-id)
+      firm right-fp, canonical-term-fingerprint(arena, right-id)
+      firm rel-fp, canonical-term-fingerprint(arena, relation-proof-id)
+
+      back 'QS({qtype-fp},{left-fp},{right-fp},{rel-fp})'
+
+# Computes the Red-Green public signature seal for a module.
+# Proof bodies of `theorem-declaration` items are intentionally
+# excluded so refactoring a proof without altering its statement
+# or axiom mask produces the exact same seal and avoids
+# downstream invalidation.
+task compute-signature-seal
+  take arena, like kernel-arena
+  take declarations, like list, like kernel-declaration
+  take import-seals, like list, like tproof-import-seal
+  like text
+
+  flex transcript, 'TPRF-SEAL-V1|'
+  flex imp-idx, 0
+  firm imp-count, import-seals.length
+
+  walk case, is-below(imp-idx, imp-count)
+    firm imp, import-seals.get(imp-idx)
+    save transcript, '{transcript}IMP:{imp.module-path}={imp.signature-seal};'
+    save imp-idx, add(imp-idx, 1)
+
+  flex decl-idx, 0
+  firm decl-count, declarations.length
+
+  walk case, is-below(decl-idx, decl-count)
+    firm decl, declarations.get(decl-idx)
+    firm kind-num, declaration-kind-tag(decl.kind)
+    firm transp-num, transparency-tag(decl.transparency)
+    firm type-fp, canonical-term-fingerprint(arena, decl.type-id)
+    flex body-fp, 'ERASED'
+
+    sift decl.kind
+      case theorem-declaration
+        save body-fp, 'ERASED'
+
+      miss
+        case not(decl.proof-erased)
+          sift decl.value-id
+            case some
+              save body-fp, canonical-term-fingerprint(arena, value)
+            case none
+              save body-fp, 'NONE'
+
+    save transcript
+      '{transcript}DECL:{decl.name}|{kind-num}|{transp-num}|{decl.axiom-bitmask}|{type-fp}|{body-fp};'
+    save decl-idx, add(decl-idx, 1)
+
+  back digest-sha256-text(transcript)
+
+# ---- Full Semantic-Identity Proof Cache Seal ----
+
+form numeric-semantics-mode
+  mark tag, name kind
+  case mathematical
+  case checked-int64
+  case wrapping-uint32
+  case ieee-float64
+
+form semantic-proof-identity
+  link proposition-id, like number
+  link declarations, like list, like kernel-declaration
+  link import-seals, like list, like tproof-import-seal
+  link universe-constraints, like list, like universe-constraint
+  link transitive-axioms, like list, like text
+  link transitive-open-claims, like list, like text
+  link kernel-version, like text
+  link certificate-format-version, like number
+  link numeric-mode, like numeric-semantics-mode
+
+task numeric-semantics-mode-name
+  take mode, like numeric-semantics-mode
+  like text
+
+  sift mode
+    case mathematical
+      back 'mathematical'
+    case checked-int64
+      back 'checked-int64'
+    case wrapping-uint32
+      back 'wrapping-uint32'
+    case ieee-float64
+      back 'ieee-float64'
+
+task sorted-unique-texts, mark private
+  take items, like list, like text
+  like list, like text
+
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+  flex unique-items, like list, like text
+    make list
+
+  walk items
+    take item
+
+    case not(seen.has(item))
+      seen.set(item, true)
+      unique-items.push(item)
+
+  back sort(unique-items, from-texts)
+
+# Computes the full semantic-identity SHA-256 cache seal
+# covering every semantic input: elaborated proposition AST,
+# referenced definition bodies, imported theorem seals, universe
+# constraints, transitive axiom set, transitive open-claim set,
+# kernel version, certificate format version, and numeric
+# semantics mode.
+task compute-semantic-proof-seal
+  take arena, like kernel-arena
+  take identity, like semantic-proof-identity
+  like text
+
+  flex transcript, 'TPRF-SEMANTIC-SEAL-V2|'
+  save transcript, '{transcript}KERNEL:{identity.kernel-version}|'
+  save transcript, '{transcript}CERTFMT:{identity.certificate-format-version}|'
+  save transcript
+    '{transcript}NUMERIC:{numeric-semantics-mode-name(identity.numeric-mode)}|'
+  save transcript
+    '{transcript}PROP:{canonical-term-fingerprint(arena, identity.proposition-id)}|'
+
+  # Imported theorem seals (sorted by module-path=seal).
+  flex import-entries, like list, like text
+    make list
+
+  walk identity.import-seals
+    take imp
+    import-entries.push('{imp.module-path}={imp.signature-seal}')
+
+  walk sorted-unique-texts(import-entries)
+    take entry
+    save transcript, '{transcript}IMP:{entry};'
+
+  # Universe constraints (sorted canonically).
+  flex constraint-entries, like list, like text
+    make list
+
+  walk identity.universe-constraints
+    take edge
+    constraint-entries.push('{edge.from-level}+{edge.weight}<={edge.to-level}')
+
+  walk sorted-unique-texts(constraint-entries)
+    take entry
+    save transcript, '{transcript}UNIV:{entry};'
+
+  # Transitive axiom set (sorted canonically).
+  walk sorted-unique-texts(identity.transitive-axioms)
+    take axiom-name
+    save transcript, '{transcript}AX:{axiom-name};'
+
+  # Transitive open-claim set (sorted canonically).
+  walk sorted-unique-texts(identity.transitive-open-claims)
+    take open-name
+    save transcript, '{transcript}OPEN:{open-name};'
+
+  # Referenced declarations and definition bodies.
+  walk identity.declarations
+    take decl
+    firm kind-num, declaration-kind-tag(decl.kind)
+    firm transp-num, transparency-tag(decl.transparency)
+    firm type-fp, canonical-term-fingerprint(arena, decl.type-id)
+    flex body-fp, 'NONE'
+
+    sift decl.kind
+      case theorem-declaration
+        save body-fp, 'ERASED'
+
+      miss
+        case not(decl.proof-erased)
+          sift decl.value-id
+            case some
+              save body-fp, canonical-term-fingerprint(arena, value)
+            case none
+              save body-fp, 'NONE'
+
+    save transcript
+      '{transcript}DECL:{decl.name}|{kind-num}|{transp-num}|{decl.axiom-bitmask}|{type-fp}|{body-fp};'
+
+  back digest-sha256-text(transcript)
+
+task extract-semantic-tproof-module
+  take module-name, like text
+  take kernel-abi-hash, like text
+  take identity, like semantic-proof-identity
+  take arena, like kernel-arena
+  take rule-deltas, like list, like tproof-rule-delta
+  like tproof-module
+
+  firm base-module
+    extract-tproof-module
+      bind module-name, module-name
+      bind kernel-abi-hash, kernel-abi-hash
+      bind import-seals, identity.import-seals
+      bind arena, arena
+      bind declarations, identity.declarations
+      bind rule-deltas, rule-deltas
+  firm semantic-seal, compute-semantic-proof-seal(arena, identity)
+
+  back
+    make tproof-module
+      bind module-name, base-module.module-name
+      bind format-version, base-module.format-version
+      bind kernel-abi-hash, base-module.kernel-abi-hash
+      bind signature-seal, semantic-seal
+      bind import-seals, base-module.import-seals
+      bind strings, base-module.strings
+      bind levels, base-module.levels
+      bind nodes, base-module.nodes
+      bind metadata, base-module.metadata
+      bind declarations, base-module.declarations
+      bind rule-deltas, base-module.rule-deltas
+
+# ---- module extraction with theorem proof erasure ----
+
+task extract-tproof-module
+  take module-name, like text
+  take kernel-abi-hash, like text
+  take import-seals, like list, like tproof-import-seal
+  take arena, like kernel-arena
+  take declarations, like list, like kernel-declaration
+  take rule-deltas, like list, like tproof-rule-delta
+  take preserve-proof-bodies, like boolean, fall false
+  like tproof-module
+
+  firm normalized-abi
+    fork
+      case is-equal(kernel-abi-hash.length, 64)
+        kernel-abi-hash
+      miss
+        digest-sha256-text(kernel-abi-hash)
+  firm seal, compute-signature-seal(arena, declarations, import-seals)
+
+  flex encoded-decls, like list, like tproof-declaration
+    make list
+  flex idx, 0
+  firm count, declarations.length
+
+  walk case, is-below(idx, count)
+    firm decl, declarations.get(idx)
+    firm name-id, intern-string(arena, decl.name)
+    flex erased-flag, decl.proof-erased
+    flex stored-value
+      like maybe
+        like number
+      decl.value-id
+
+    sift decl.kind
+      case theorem-declaration
+        fork
+          case preserve-proof-bodies
+            save erased-flag, false
+          miss
+            save erased-flag, true
+            save stored-value, make none
+
+      miss
+        case decl.proof-erased
+          save stored-value, make none
+
+    encoded-decls.push
+      make tproof-declaration
+        bind name-id, name-id
+        bind kind, decl.kind
+        bind type-id, decl.type-id
+        bind value-id, stored-value
+        bind universe-parameters, decl.universe-parameters
+        bind definition-height, decl.definition-height
+        bind transparency, decl.transparency
+        bind axiom-bitmask, decl.axiom-bitmask
+        bind proof-erased, erased-flag
+
+    save idx, add(idx, 1)
+
+  back
+    make tproof-module
+      bind module-name, module-name
+      bind format-version, tproof-format-version()
+      bind kernel-abi-hash, normalized-abi
+      bind signature-seal, seal
+      bind import-seals, import-seals
+      bind strings, arena.strings.copy()
+      bind levels, arena.levels.copy()
+      bind nodes, arena.nodes.copy()
+      bind metadata, arena.metadata.copy()
+      bind declarations, encoded-decls
+      bind rule-deltas, rule-deltas
+
+# ---- binary serializer (Sections 1..6 + SHA-256 trailer) ----
+
+task write-quantity-byte, mark private
+  take builder, like byte-builder
+  take value, like quantity
+  like void
+
+  sift value
+    case zero
+      builder.append-byte 0
+    case one
+      builder.append-byte 1
+    case many
+      builder.append-byte 2
+
+task read-quantity-byte, mark private
+  take cursor, like byte-cursor
+  like result
+    like quantity
+    like tproof-error
+
+  sift read-u8(cursor)
+    case error
+      back make error, bind value, value
+
+    case okay
+      sift value
+        case 0
+          back make okay, bind value, make zero
+        case 1
+          back make okay, bind value, make one
+        miss back make okay, bind value, make many
+
+task read-transparency-byte, mark private
+  take cursor, like byte-cursor
+  like result
+    like transparency-mode
+    like tproof-error
+
+  sift read-u8(cursor)
+    case error
+      back make error, bind value, value
+
+    case okay
+      sift value
+        case 0
+          back make okay, bind value, make reducible
+        case 1
+          back make okay, bind value, make semireducible
+        case 2
+          back make okay, bind value, make irreducible
+        miss back make okay, bind value, make all
+
+task read-declaration-kind-byte, mark private
+  take cursor, like byte-cursor
+  like result
+    like declaration-kind
+    like tproof-error
+
+  sift read-u8(cursor)
+    case error
+      back make error, bind value, value
+
+    case okay
+      sift value
+        case 0
+          back make okay, bind value, make axiom-declaration
+        case 1
+          back make okay, bind value, make definition-declaration
+        case 2
+          back make okay, bind value, make theorem-declaration
+        case 3
+          back make okay, bind value, make inductive-declaration
+        miss back make okay, bind value, make constructor-declaration
+
+task serialize-tproof
+  take module, like tproof-module
+  like bytes
+
+  firm builder, make-byte-builder()
+
+  # Section 1: Header (Magic "TPRF", Version u32, Kernel ABI
+  # 32B, Signature Seal 32B)
+  builder.append-byte 84
+  builder.append-byte 80
+  builder.append-byte 82
+  builder.append-byte 70
+  write-u32-le builder, module.format-version
+  write-fixed-hex-32 builder, module.kernel-abi-hash
+  write-fixed-hex-32 builder, module.signature-seal
+  write-utf8-text builder, module.module-name
+
+  # Section 2: Import Seals Table
+  write-u32-le builder, module.import-seals.length
+
+  flex imp-idx, 0
+  firm imp-count, module.import-seals.length
+
+  walk case, is-below(imp-idx, imp-count)
+    firm entry, module.import-seals.get(imp-idx)
+
+    write-utf8-text builder, entry.module-path
+    write-fixed-hex-32 builder, entry.signature-seal
+
+    save imp-idx, add(imp-idx, 1)
+
+  # Section 3: String & Universe Level Pool
+  write-u32-le builder, module.strings.length
+
+  flex str-idx, 0
+  firm str-count, module.strings.length
+
+  walk case, is-below(str-idx, str-count)
+    write-utf8-text builder, module.strings.get(str-idx)
+
+    save str-idx, add(str-idx, 1)
+
+  write-u32-le builder, module.levels.length
+
+  flex lvl-idx, 0
+  firm lvl-count, module.levels.length
+
+  walk case, is-below(lvl-idx, lvl-count)
+    sift module.levels.get(lvl-idx)
+      case level-zero
+        builder.append-byte 0
+      case level-successor
+        builder.append-byte 1
+        write-u32-le builder, inner-id
+      case level-maximum
+        builder.append-byte 2
+        write-u32-le builder, left-id
+        write-u32-le builder, right-id
+      case level-imax
+        builder.append-byte 3
+        write-u32-le builder, left-id
+        write-u32-le builder, right-id
+      case level-parameter
+        builder.append-byte 4
+        write-u32-le builder, name-id
+
+    save lvl-idx, add(lvl-idx, 1)
+
+  # Section 4: Interned Kernel Arena Slice (nodes + metadata)
+  write-u32-le builder, module.nodes.length
+
+  flex node-idx, 0
+  firm node-count, module.nodes.length
+
+  walk case, is-below(node-idx, node-count)
+    sift module.nodes.get(node-idx)
+      case sort
+        builder.append-byte 0
+        write-u32-le builder, level-id
+      case bound
+        builder.append-byte 1
+        write-u32-le builder, index
+      case free
+        builder.append-byte 2
+        write-u32-le builder, free-id
+      case constant
+        builder.append-byte 3
+        write-u32-le builder, name-id
+        write-number-list builder, levels
+      case application
+        builder.append-byte 4
+        write-u32-le builder, function-id
+        write-u32-le builder, argument-id
+
+      case lambda
+        builder.append-byte 5
+        write-u32-le builder, binder-name
+        write-u32-le builder, domain-id
+        write-u32-le builder, body-id
+        write-quantity-byte builder, binder-quantity
+
+      case pi
+        builder.append-byte 6
+        write-u32-le builder, binder-name
+        write-u32-le builder, domain-id
+        write-u32-le builder, body-id
+        write-quantity-byte builder, binder-quantity
+
+      case let-bind
+        builder.append-byte 7
+        write-u32-le builder, binder-name
+        write-u32-le builder, type-id
+        write-u32-le builder, value-id
+        write-u32-le builder, body-id
+
+      case literal-number
+        builder.append-byte 8
+        write-signed-i32-le builder, value
+      case literal-text
+        builder.append-byte 9
+        write-u32-le builder, text-id
+      case projection
+        builder.append-byte 10
+        write-u32-le builder, form-name
+        write-u32-le builder, field-index
+        write-u32-le builder, structure-id
+      case metavariable
+        builder.append-byte 11
+        write-u32-le builder, meta-id
+      case quotient-type
+        builder.append-byte 12
+        write-u32-le builder, carrier-id
+        write-u32-le builder, relation-id
+      case quotient-mk
+        builder.append-byte 13
+        write-u32-le builder, quotient-type-id
+        write-u32-le builder, value-id
+      case quotient-lift
+        builder.append-byte 14
+        write-u32-le builder, function-id
+        write-u32-le builder, respect-proof-id
+        write-u32-le builder, target-id
+
+      case quotient-sound
+        builder.append-byte 15
+        write-u32-le builder, quotient-type-id
+        write-u32-le builder, left-id
+        write-u32-le builder, right-id
+        write-u32-le builder, relation-proof-id
+
+    firm meta, module.metadata.get(node-idx)
+
+    write-u32-le builder, meta.hash-64
+    write-u32-le builder, meta.loose-bound-limit
+    write-u32-le builder, meta.flags
+
+    save node-idx, add(node-idx, 1)
+
+  # Section 5: Verified Declarations Table
+  write-u32-le builder, module.declarations.length
+
+  flex decl-idx, 0
+  firm decl-count, module.declarations.length
+
+  walk case, is-below(decl-idx, decl-count)
+    firm decl, module.declarations.get(decl-idx)
+
+    write-u32-le builder, decl.name-id
+    builder.append-byte declaration-kind-tag(decl.kind)
+    write-u32-le builder, decl.type-id
+
+    sift decl.value-id
+      case some
+        write-bool-byte builder, true
+        write-u32-le builder, value
+      case none
+        write-bool-byte builder, false
+
+    write-number-list builder, decl.universe-parameters
+    write-u32-le builder, decl.definition-height
+    builder.append-byte transparency-tag(decl.transparency)
+    write-u32-le builder, decl.axiom-bitmask
+    write-bool-byte builder, decl.proof-erased
+
+    save decl-idx, add(decl-idx, 1)
+
+  # Section 6: Rule-Registry Delta Table (DiscrTree)
+  write-u32-le builder, module.rule-deltas.length
+
+  flex delta-idx, 0
+  firm delta-count, module.rule-deltas.length
+
+  walk case, is-below(delta-idx, delta-count)
+    firm delta, module.rule-deltas.get(delta-idx)
+
+    write-utf8-text builder, delta.registry-tag
+    write-utf8-text builder, delta.rule-name
+    write-u32-le builder, delta.priority
+    builder.append-byte delta.scope-kind
+    write-utf8-text builder, delta.scope-owner
+    write-u32-le builder, delta.left-id
+    write-u32-le builder, delta.right-id
+    write-bool-byte builder, delta.reverse
+    write-u32-le builder, delta.key-tokens.length
+
+    flex tok-idx, 0
+    firm tok-count, delta.key-tokens.length
+
+    walk case, is-below(tok-idx, tok-count)
+      firm tok, delta.key-tokens.get(tok-idx)
+
+      builder.append-byte tok.tag
+      write-utf8-text builder, tok.text-value
+      write-signed-i32-le builder, tok.primary-number
+      write-u32-le builder, tok.secondary-number
+
+      save tok-idx, add(tok-idx, 1)
+
+    save delta-idx, add(delta-idx, 1)
+
+  # Section 7: Cryptographic Trailer (SHA-256 over Sections
+  # 1..6)
+  firm body-bytes, builder.finish()
+  firm trailer-hex, digest-sha256-bytes-text(body-bytes)
+  firm final-builder, make-byte-builder()
+
+  final-builder.append body-bytes
+  write-fixed-hex-32 final-builder, trailer-hex
+
+  back final-builder.finish()
+
+# ---- fail-closed deserializer with SHA-256 tamper verification ----
+
+task deserialize-tproof
+  take payload, like bytes
+  take expected-kernel-abi-hash, like text
+  like result
+    like tproof-module
+    like tproof-error
+
+  firm total-length, bytes-length(payload)
+
+  case is-below(total-length, 108)
+    back
+      make error
+        bind value
+          make-tproof-err 'invalid-length'
+            'Payload shorter than .tproof header + SHA-256 trailer'
+
+  # Verify Magic "TPRF" before touching anything else.
+  firm m0, byte-at-or(payload, 0, 0)
+  firm m1, byte-at-or(payload, 1, 0)
+  firm m2, byte-at-or(payload, 2, 0)
+  firm m3, byte-at-or(payload, 3, 0)
+
+  case
+    or
+      is-unequal(m0, 84)
+      is-unequal(m1, 80)
+      is-unequal(m2, 82)
+      is-unequal(m3, 70)
+
+    back
+      make error
+        bind value
+          make-tproof-err 'invalid-magic'
+            'Invalid .tproof magic header (expected TPRF)'
+
+  # Verify Section 7 cryptographic SHA-256 trailer over Sections
+  # 1..6.
+  firm body-limit, subtract(total-length, 32)
+  firm body-slice, bytes-slice(payload, 0, body-limit)
+  firm trailer-slice, bytes-slice(payload, body-limit, total-length)
+  firm expected-trailer, bytes-to-hex(trailer-slice)
+  firm actual-trailer, digest-sha256-bytes-text(body-slice)
+
+  case is-unequal(actual-trailer, expected-trailer)
+    back
+      make error
+        bind value
+          make-tproof-err 'tamper-detected'
+            'SHA-256 trailer verification failed: .tproof artifact was tampered with or corrupted'
+
+  firm cursor
+    make byte-cursor
+      bind buffer, payload
+      bind position, 4
+      bind limit, body-limit
+
+  # Section 1: Version, Kernel ABI Hash, Signature Seal, Module
+  # Name
+  flex format-version, 0
+
+  sift read-u32-le(cursor)
+    case error
+      back make error, bind value, value
+    case okay
+      save format-version, value
+
+  case is-unequal(format-version, tproof-format-version())
+    back
+      make error
+        bind value
+          make-tproof-err 'unsupported-version'
+            'Unsupported .tproof format version: {format-version}'
+
+  flex kernel-abi-hash, ''
+
+  sift read-fixed-hex-32(cursor)
+    case error
+      back make error, bind value, value
+    case okay
+      save kernel-abi-hash, value
+
+  firm normalized-expected-abi
+    fork
+      case is-equal(expected-kernel-abi-hash.length, 64)
+        expected-kernel-abi-hash
+      miss
+        digest-sha256-text(expected-kernel-abi-hash)
+
+  case is-unequal(kernel-abi-hash, normalized-expected-abi)
+    back
+      make error
+        bind value
+          make-tproof-err 'kernel-abi-mismatch'
+            'Artifact kernel ABI hash does not match active kernel'
+
+  flex signature-seal, ''
+
+  sift read-fixed-hex-32(cursor)
+    case error
+      back make error, bind value, value
+    case okay
+      save signature-seal, value
+
+  flex module-name, ''
+
+  sift read-utf8-text(cursor)
+    case error
+      back make error, bind value, value
+    case okay
+      save module-name, value
+
+  # Section 2: Import Seals Table
+  flex import-seals, like list, like tproof-import-seal
+    make list
+  flex imp-count, 0
+
+  sift read-u32-le(cursor)
+    case error
+      back make error, bind value, value
+    case okay
+      save imp-count, value
+
+  flex imp-idx, 0
+
+  walk case, is-below(imp-idx, imp-count)
+    flex imp-path, ''
+
+    sift read-utf8-text(cursor)
+      case error
+        back make error, bind value, value
+      case okay
+        save imp-path, value
+
+    flex imp-seal, ''
+
+    sift read-fixed-hex-32(cursor)
+      case error
+        back make error, bind value, value
+      case okay
+        save imp-seal, value
+
+    import-seals.push
+      make tproof-import-seal
+        bind module-path, imp-path
+        bind signature-seal, imp-seal
+
+    save imp-idx, add(imp-idx, 1)
+
+  # Section 3: String & Universe Level Pool
+  flex strings, like list, like text
+    make list
+  flex str-count, 0
+
+  sift read-u32-le(cursor)
+    case error
+      back make error, bind value, value
+    case okay
+      save str-count, value
+
+  flex str-idx, 0
+
+  walk case, is-below(str-idx, str-count)
+    sift read-utf8-text(cursor)
+      case error
+        back make error, bind value, value
+      case okay
+        strings.push value
+
+    save str-idx, add(str-idx, 1)
+
+  flex levels, like list, like level-node
+    make list
+  flex lvl-count, 0
+
+  sift read-u32-le(cursor)
+    case error
+      back make error, bind value, value
+    case okay
+      save lvl-count, value
+
+  flex lvl-idx, 0
+
+  walk case, is-below(lvl-idx, lvl-count)
+    flex lvl-tag, 0
+
+    sift read-u8(cursor)
+      case error
+        back make error, bind value, value
+      case okay
+        save lvl-tag, value
+
+    sift lvl-tag
+      case 0
+        levels.push make level-zero
+
+      case 1
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            levels.push make level-successor, bind inner-id, value
+
+      case 2
+        flex left-id, 0
+        flex right-id, 0
+
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            save left-id, value
+
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            save right-id, value
+
+        levels.push
+          make level-maximum
+            bind left-id, left-id
+            bind right-id, right-id
+
+      case 3
+        flex left-id, 0
+        flex right-id, 0
+
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            save left-id, value
+
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            save right-id, value
+
+        levels.push
+          make level-imax
+            bind left-id, left-id
+            bind right-id, right-id
+
+      case 4
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            levels.push make level-parameter, bind name-id, value
+
+      miss
+        back
+          make error
+            bind value
+              make-tproof-err 'invalid-level-tag'
+                'Unknown universe level tag in .tproof'
+
+    save lvl-idx, add(lvl-idx, 1)
+
+  # Section 4: Interned Kernel Arena Slice
+  flex nodes, like list, like kernel-node
+    make list
+  flex metadata, like list, like node-metadata
+    make list
+  flex node-count, 0
+
+  sift read-u32-le(cursor)
+    case error
+      back make error, bind value, value
+    case okay
+      save node-count, value
+
+  flex node-idx, 0
+
+  walk case, is-below(node-idx, node-count)
+    flex node-tag, 0
+
+    sift read-u8(cursor)
+      case error
+        back make error, bind value, value
+      case okay
+        save node-tag, value
+
+    sift node-tag
+      case 0
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            nodes.push make sort, bind level-id, value
+
+      case 1
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            nodes.push make bound, bind index, value
+
+      case 2
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            nodes.push make free, bind free-id, value
+
+      case 3
+        flex name-id, 0
+        flex const-levels, like list, like number
+          make list
+
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            save name-id, value
+
+        sift read-number-list(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            save const-levels, value
+
+        nodes.push
+          make constant
+            bind name-id, name-id
+            bind levels, const-levels
+
+      case 4
+        flex function-id, 0
+        flex argument-id, 0
+
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            save function-id, value
+
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            save argument-id, value
+
+        nodes.push
+          make application
+            bind function-id, function-id
+            bind argument-id, argument-id
+
+      case 5
+        flex binder-name, 0
+        flex domain-id, 0
+        flex body-id, 0
+        flex binder-quantity, like quantity
+          make many
+
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            save binder-name, value
+
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            save domain-id, value
+
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            save body-id, value
+
+        sift read-quantity-byte(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            save binder-quantity, value
+
+        nodes.push
+          make lambda
+            bind binder-name, binder-name
+            bind domain-id, domain-id
+            bind body-id, body-id
+            bind binder-quantity, binder-quantity
+
+      case 6
+        flex binder-name, 0
+        flex domain-id, 0
+        flex body-id, 0
+        flex binder-quantity, like quantity
+          make many
+
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            save binder-name, value
+
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            save domain-id, value
+
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            save body-id, value
+
+        sift read-quantity-byte(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            save binder-quantity, value
+
+        nodes.push
+          make pi
+            bind binder-name, binder-name
+            bind domain-id, domain-id
+            bind body-id, body-id
+            bind binder-quantity, binder-quantity
+
+      case 7
+        flex binder-name, 0
+        flex type-id, 0
+        flex value-id, 0
+        flex body-id, 0
+
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            save binder-name, value
+
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            save type-id, value
+
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            save value-id, value
+
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            save body-id, value
+
+        nodes.push
+          make let-bind
+            bind binder-name, binder-name
+            bind type-id, type-id
+            bind value-id, value-id
+            bind body-id, body-id
+
+      case 8
+        sift read-signed-i32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            nodes.push make literal-number, bind value, value
+
+      case 9
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            nodes.push make literal-text, bind text-id, value
+
+      case 10
+        flex form-name, 0
+        flex field-index, 0
+        flex structure-id, 0
+
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            save form-name, value
+
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            save field-index, value
+
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            save structure-id, value
+
+        nodes.push
+          make projection
+            bind form-name, form-name
+            bind field-index, field-index
+            bind structure-id, structure-id
+
+      case 11
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            nodes.push make metavariable, bind meta-id, value
+
+      case 12
+        flex carrier-id, 0
+        flex relation-id, 0
+
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            save carrier-id, value
+
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            save relation-id, value
+
+        nodes.push
+          make quotient-type
+            bind carrier-id, carrier-id
+            bind relation-id, relation-id
+
+      case 13
+        flex quotient-type-id, 0
+        flex value-id, 0
+
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            save quotient-type-id, value
+
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            save value-id, value
+
+        nodes.push
+          make quotient-mk
+            bind quotient-type-id, quotient-type-id
+            bind value-id, value-id
+
+      case 14
+        flex function-id, 0
+        flex respect-proof-id, 0
+        flex target-id, 0
+
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            save function-id, value
+
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            save respect-proof-id, value
+
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            save target-id, value
+
+        nodes.push
+          make quotient-lift
+            bind function-id, function-id
+            bind respect-proof-id, respect-proof-id
+            bind target-id, target-id
+
+      case 15
+        flex quotient-type-id, 0
+        flex left-id, 0
+        flex right-id, 0
+        flex relation-proof-id, 0
+
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            save quotient-type-id, value
+
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            save left-id, value
+
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            save right-id, value
+
+        sift read-u32-le(cursor)
+          case error
+            back make error, bind value, value
+          case okay
+            save relation-proof-id, value
+
+        nodes.push
+          make quotient-sound
+            bind quotient-type-id, quotient-type-id
+            bind left-id, left-id
+            bind right-id, right-id
+            bind relation-proof-id, relation-proof-id
+
+      miss
+        back
+          make error
+            bind value
+              make-tproof-err 'invalid-node-tag', 'Unknown kernel-node tag in .tproof'
+
+    flex meta-hash, 0
+    flex meta-loose, 0
+    flex meta-flags, 0
+
+    sift read-u32-le(cursor)
+      case error
+        back make error, bind value, value
+      case okay
+        save meta-hash, value
+
+    sift read-u32-le(cursor)
+      case error
+        back make error, bind value, value
+      case okay
+        save meta-loose, value
+
+    sift read-u32-le(cursor)
+      case error
+        back make error, bind value, value
+      case okay
+        save meta-flags, value
+
+    metadata.push
+      make node-metadata
+        bind hash-64, meta-hash
+        bind loose-bound-limit, meta-loose
+        bind flags, meta-flags
+
+    save node-idx, add(node-idx, 1)
+
+  # Section 5: Verified Declarations Table
+  flex declarations, like list, like tproof-declaration
+    make list
+  flex decl-count, 0
+
+  sift read-u32-le(cursor)
+    case error
+      back make error, bind value, value
+    case okay
+      save decl-count, value
+
+  flex decl-idx, 0
+
+  walk case, is-below(decl-idx, decl-count)
+    flex name-id, 0
+    flex kind, like declaration-kind
+      make theorem-declaration
+    flex type-id, 0
+    flex has-value, false
+    flex value-id
+      like maybe
+        like number
+      make none
+    flex universe-parameters, like list, like number
+      make list
+    flex definition-height, 0
+    flex transparency, like transparency-mode
+      make semireducible
+    flex axiom-bitmask, 0
+    flex proof-erased, false
+
+    sift read-u32-le(cursor)
+      case error
+        back make error, bind value, value
+      case okay
+        save name-id, value
+
+    sift read-declaration-kind-byte(cursor)
+      case error
+        back make error, bind value, value
+      case okay
+        save kind, value
+
+    sift read-u32-le(cursor)
+      case error
+        back make error, bind value, value
+      case okay
+        save type-id, value
+
+    sift read-bool-byte(cursor)
+      case error
+        back make error, bind value, value
+      case okay
+        save has-value, value
+
+    case has-value
+      sift read-u32-le(cursor)
+        case error
+          back make error, bind value, value
+        case okay
+          save value-id, make some, bind value, value
+
+    sift read-number-list(cursor)
+      case error
+        back make error, bind value, value
+      case okay
+        save universe-parameters, value
+
+    sift read-u32-le(cursor)
+      case error
+        back make error, bind value, value
+      case okay
+        save definition-height, value
+
+    sift read-transparency-byte(cursor)
+      case error
+        back make error, bind value, value
+      case okay
+        save transparency, value
+
+    sift read-u32-le(cursor)
+      case error
+        back make error, bind value, value
+      case okay
+        save axiom-bitmask, value
+
+    sift read-bool-byte(cursor)
+      case error
+        back make error, bind value, value
+      case okay
+        save proof-erased, value
+
+    declarations.push
+      make tproof-declaration
+        bind name-id, name-id
+        bind kind, kind
+        bind type-id, type-id
+        bind value-id, value-id
+        bind universe-parameters, universe-parameters
+        bind definition-height, definition-height
+        bind transparency, transparency
+        bind axiom-bitmask, axiom-bitmask
+        bind proof-erased, proof-erased
+
+    save decl-idx, add(decl-idx, 1)
+
+  # Section 6: Rule-Registry Delta Table
+  flex rule-deltas, like list, like tproof-rule-delta
+    make list
+  flex delta-count, 0
+
+  sift read-u32-le(cursor)
+    case error
+      back make error, bind value, value
+    case okay
+      save delta-count, value
+
+  flex delta-idx, 0
+
+  walk case, is-below(delta-idx, delta-count)
+    flex registry-tag, ''
+    flex rule-name, ''
+    flex priority, 0
+    flex scope-kind, 0
+    flex scope-owner, ''
+    flex left-id, 0
+    flex right-id, 0
+    flex reverse, false
+    flex tok-count, 0
+
+    sift read-utf8-text(cursor)
+      case error
+        back make error, bind value, value
+      case okay
+        save registry-tag, value
+
+    sift read-utf8-text(cursor)
+      case error
+        back make error, bind value, value
+      case okay
+        save rule-name, value
+
+    sift read-u32-le(cursor)
+      case error
+        back make error, bind value, value
+      case okay
+        save priority, value
+
+    sift read-u8(cursor)
+      case error
+        back make error, bind value, value
+      case okay
+        save scope-kind, value
+
+    sift read-utf8-text(cursor)
+      case error
+        back make error, bind value, value
+      case okay
+        save scope-owner, value
+
+    sift read-u32-le(cursor)
+      case error
+        back make error, bind value, value
+      case okay
+        save left-id, value
+
+    sift read-u32-le(cursor)
+      case error
+        back make error, bind value, value
+      case okay
+        save right-id, value
+
+    sift read-bool-byte(cursor)
+      case error
+        back make error, bind value, value
+      case okay
+        save reverse, value
+
+    sift read-u32-le(cursor)
+      case error
+        back make error, bind value, value
+      case okay
+        save tok-count, value
+
+    flex key-tokens, like list, like tproof-rule-key-token
+      make list
+    flex tok-idx, 0
+
+    walk case, is-below(tok-idx, tok-count)
+      flex tok-tag, 0
+      flex tok-text, ''
+      flex tok-primary, 0
+      flex tok-secondary, 0
+
+      sift read-u8(cursor)
+        case error
+          back make error, bind value, value
+        case okay
+          save tok-tag, value
+
+      sift read-utf8-text(cursor)
+        case error
+          back make error, bind value, value
+        case okay
+          save tok-text, value
+
+      sift read-signed-i32-le(cursor)
+        case error
+          back make error, bind value, value
+        case okay
+          save tok-primary, value
+
+      sift read-u32-le(cursor)
+        case error
+          back make error, bind value, value
+        case okay
+          save tok-secondary, value
+
+      key-tokens.push
+        make tproof-rule-key-token
+          bind tag, tok-tag
+          bind text-value, tok-text
+          bind primary-number, tok-primary
+          bind secondary-number, tok-secondary
+
+      save tok-idx, add(tok-idx, 1)
+
+    rule-deltas.push
+      make tproof-rule-delta
+        bind registry-tag, registry-tag
+        bind rule-name, rule-name
+        bind priority, priority
+        bind scope-kind, scope-kind
+        bind scope-owner, scope-owner
+        bind left-id, left-id
+        bind right-id, right-id
+        bind reverse, reverse
+        bind key-tokens, key-tokens
+
+    save delta-idx, add(delta-idx, 1)
+
+  firm decoded
+    make tproof-module
+      bind module-name, module-name
+      bind format-version, format-version
+      bind kernel-abi-hash, kernel-abi-hash
+      bind signature-seal, signature-seal
+      bind import-seals, import-seals
+      bind strings, strings
+      bind levels, levels
+      bind nodes, nodes
+      bind metadata, metadata
+      bind declarations, declarations
+      bind rule-deltas, rule-deltas
+
+  back make okay, bind value, decoded
+
+# ---- relocating arena loader (verifies import seals, relocates IDs, registers decls) ----
+
+task map-id, mark private
+  take table, like list, like number
+  take local-id, like number
+  like number
+
+  case
+    and
+      is-minimum(local-id, 0)
+      is-below(local-id, table.length)
+
+    back table.get(local-id)
+
+  back local-id
+
+task map-id-list, mark private
+  take table, like list, like number
+  take items, like list, like number
+  like list, like number
+
+  flex out, like list, like number
+    make list
+  flex idx, 0
+  firm count, items.length
+
+  walk case, is-below(idx, count)
+    out.push map-id(table, items.get(idx))
+
+    save idx, add(idx, 1)
+
+  back out
+
+task load-tproof-into-arena
+  take module, like tproof-module
+  take environment, like kernel-environment
+  take arena, like kernel-arena
+  take expected-import-seals
+    like hash
+      like text
+      like text
+  like result
+    like tproof-load-result
+    like tproof-error
+
+  # 1. Verify transitive import seals.
+  flex imp-idx, 0
+  firm imp-count, module.import-seals.length
+
+  walk case, is-below(imp-idx, imp-count)
+    firm required, module.import-seals.get(imp-idx)
+
+    case not(expected-import-seals.has(required.module-path))
+      back
+        make error
+          bind value
+            make-tproof-err
+              bind code, 'missing-import-seal'
+              bind message, 'Missing loaded import seal for {required.module-path}'
+
+    firm actual-seal, expected-import-seals.get-or(required.module-path, '')
+
+    case is-unequal(actual-seal, required.signature-seal)
+      back
+        make error
+          bind value
+            make-tproof-err
+              bind code, 'import-seal-mismatch'
+              bind message, 'Import seal mismatch for {required.module-path}'
+
+    save imp-idx, add(imp-idx, 1)
+
+  firm base-string-offset, arena.strings.length
+  firm base-level-offset, arena.levels.length
+  firm base-node-offset, arena.nodes.length
+
+  # 2. Relocate strings into target arena.
+  flex string-map, like list, like number
+    make list
+  flex str-idx, 0
+  firm str-count, module.strings.length
+
+  walk case, is-below(str-idx, str-count)
+    string-map.push intern-string(arena, module.strings.get(str-idx))
+
+    save str-idx, add(str-idx, 1)
+
+  # 3. Relocate universe levels into target arena.
+  flex level-map, like list, like number
+    make list
+  flex lvl-idx, 0
+  firm lvl-count, module.levels.length
+
+  walk case, is-below(lvl-idx, lvl-count)
+    sift module.levels.get(lvl-idx)
+      case level-zero
+        level-map.push intern-level(arena, make level-zero)
+      case level-successor
+        firm relocated-lvl
+          make level-successor, bind inner-id, map-id(level-map, inner-id)
+
+        level-map.push intern-level(arena, relocated-lvl)
+
+      case level-maximum
+        firm relocated-lvl
+          make level-maximum
+            bind left-id, map-id(level-map, left-id)
+            bind right-id, map-id(level-map, right-id)
+
+        level-map.push intern-level(arena, relocated-lvl)
+
+      case level-imax
+        firm relocated-lvl
+          make level-imax
+            bind left-id, map-id(level-map, left-id)
+            bind right-id, map-id(level-map, right-id)
+
+        level-map.push intern-level(arena, relocated-lvl)
+
+      case level-parameter
+        firm relocated-lvl
+          make level-parameter, bind name-id, map-id(string-map, name-id)
+
+        level-map.push intern-level(arena, relocated-lvl)
+
+    save lvl-idx, add(lvl-idx, 1)
+
+  # 4. Relocate kernel nodes into target arena (preserving hash-consing).
+  flex node-map, like list, like number
+    make list
+  flex node-idx, 0
+  firm node-count, module.nodes.length
+
+  walk case, is-below(node-idx, node-count)
+    sift module.nodes.get(node-idx)
+      case sort
+        firm rel-node, make sort, bind level-id, map-id(level-map, level-id)
+
+        node-map.push intern-node(arena, rel-node)
+      case bound
+        firm rel-node, make bound, bind index, index
+
+        node-map.push intern-node(arena, rel-node)
+      case free
+        firm rel-node, make free, bind free-id, free-id
+
+        node-map.push intern-node(arena, rel-node)
+
+      case constant
+        firm rel-node
+          make constant
+            bind name-id, map-id(string-map, name-id)
+            bind levels, map-id-list(level-map, levels)
+
+        node-map.push intern-node(arena, rel-node)
+
+      case application
+        firm rel-node
+          make application
+            bind function-id, map-id(node-map, function-id)
+            bind argument-id, map-id(node-map, argument-id)
+
+        node-map.push intern-node(arena, rel-node)
+
+      case lambda
+        firm rel-node
+          make lambda
+            bind binder-name, map-id(string-map, binder-name)
+            bind domain-id, map-id(node-map, domain-id)
+            bind body-id, map-id(node-map, body-id)
+            bind binder-quantity, binder-quantity
+
+        node-map.push intern-node(arena, rel-node)
+
+      case pi
+        firm rel-node
+          make pi
+            bind binder-name, map-id(string-map, binder-name)
+            bind domain-id, map-id(node-map, domain-id)
+            bind body-id, map-id(node-map, body-id)
+            bind binder-quantity, binder-quantity
+
+        node-map.push intern-node(arena, rel-node)
+
+      case let-bind
+        firm rel-node
+          make let-bind
+            bind binder-name, map-id(string-map, binder-name)
+            bind type-id, map-id(node-map, type-id)
+            bind value-id, map-id(node-map, value-id)
+            bind body-id, map-id(node-map, body-id)
+
+        node-map.push intern-node(arena, rel-node)
+
+      case literal-number
+        firm rel-node, make literal-number, bind value, value
+
+        node-map.push intern-node(arena, rel-node)
+      case literal-text
+        firm rel-node, make literal-text, bind text-id, map-id(string-map, text-id)
+
+        node-map.push intern-node(arena, rel-node)
+
+      case projection
+        firm rel-node
+          make projection
+            bind form-name, map-id(string-map, form-name)
+            bind field-index, field-index
+            bind structure-id, map-id(node-map, structure-id)
+
+        node-map.push intern-node(arena, rel-node)
+
+      case metavariable
+        firm rel-node, make metavariable, bind meta-id, meta-id
+
+        node-map.push intern-node(arena, rel-node)
+
+      case quotient-type
+        firm rel-node
+          make quotient-type
+            bind carrier-id, map-id(node-map, carrier-id)
+            bind relation-id, map-id(node-map, relation-id)
+
+        node-map.push intern-node(arena, rel-node)
+
+      case quotient-mk
+        firm rel-node
+          make quotient-mk
+            bind quotient-type-id, map-id(node-map, quotient-type-id)
+            bind value-id, map-id(node-map, value-id)
+
+        node-map.push intern-node(arena, rel-node)
+
+      case quotient-lift
+        firm rel-node
+          make quotient-lift
+            bind function-id, map-id(node-map, function-id)
+            bind respect-proof-id, map-id(node-map, respect-proof-id)
+            bind target-id, map-id(node-map, target-id)
+
+        node-map.push intern-node(arena, rel-node)
+
+      case quotient-sound
+        firm rel-node
+          make quotient-sound
+            bind quotient-type-id, map-id(node-map, quotient-type-id)
+            bind left-id, map-id(node-map, left-id)
+            bind right-id, map-id(node-map, right-id)
+            bind relation-proof-id, map-id(node-map, relation-proof-id)
+
+        node-map.push intern-node(arena, rel-node)
+
+    save node-idx, add(node-idx, 1)
+
+  # 5. Register relocated declarations in environment.
+  flex decl-idx, 0
+  firm decl-count, module.declarations.length
+
+  walk case, is-below(decl-idx, decl-count)
+    firm entry, module.declarations.get(decl-idx)
+    firm decl-name, get-string(arena, map-id(string-map, entry.name-id))
+    flex rel-value
+      like maybe
+        like number
+      make none
+
+    sift entry.value-id
+      case some
+        save rel-value, make some, bind value, map-id(node-map, value)
+      case none
+        save rel-value, make none
+
+    firm decl
+      make kernel-declaration
+        bind name, decl-name
+        bind kind, entry.kind
+        bind type-id, map-id(node-map, entry.type-id)
+        bind value-id, rel-value
+        bind universe-parameters, map-id-list(string-map, entry.universe-parameters)
+        bind definition-height, entry.definition-height
+        bind transparency, entry.transparency
+        bind axiom-bitmask, entry.axiom-bitmask
+        bind proof-erased, entry.proof-erased
+
+    environment-add-declaration environment, arena, decl
+
+    save decl-idx, add(decl-idx, 1)
+
+  # 6. Relocate rule-delta term IDs for downstream DiscrTree registration.
+  flex relocated-deltas, like list, like tproof-rule-delta
+    make list
+  flex delta-idx, 0
+  firm delta-count, module.rule-deltas.length
+
+  walk case, is-below(delta-idx, delta-count)
+    firm delta, module.rule-deltas.get(delta-idx)
+
+    relocated-deltas.push
+      make tproof-rule-delta
+        bind registry-tag, delta.registry-tag
+        bind rule-name, delta.rule-name
+        bind priority, delta.priority
+        bind scope-kind, delta.scope-kind
+        bind scope-owner, delta.scope-owner
+        bind left-id, map-id(node-map, delta.left-id)
+        bind right-id, map-id(node-map, delta.right-id)
+        bind reverse, delta.reverse
+        bind key-tokens, delta.key-tokens
+
+    save delta-idx, add(delta-idx, 1)
+
+  firm outcome
+    make tproof-load-result
+      bind module-name, module.module-name
+      bind signature-seal, module.signature-seal
+      bind base-node-offset, base-node-offset
+      bind base-string-offset, base-string-offset
+      bind base-level-offset, base-level-offset
+      bind loaded-declarations, decl-count
+      bind loaded-rule-deltas, relocated-deltas
+
+  back make okay, bind value, outcome

@@ -1,0 +1,350 @@
+# A child process a program talks to while it runs: `start` it,
+# read its output by line or to the end, write to its standard
+# input and close it, `stop` it or `send` it a signal by name,
+# and `wait` for its end. `run` (process/run) is the one-call
+# form of the same thing. The runner, the limit and the group
+# behave as `run`'s do (D025): `directory` empty is this
+# process's own and one that is not there is a
+# `command-absence`, `environment` is added over the inherited
+# variables less the names in `without`, `limit` is the
+# milliseconds the child may run (0 or below for none), and
+# `group` makes the child lead a new process group, so the limit
+# and `stop` reach everything it started.
+#
+#   save one, start(<sh>, make list(<-c>, <echo a; sleep 1; echo b>))
+#   save first, read-line(one)
+#   save done, wait(one)
+#
+# `attached` passes the three streams through to this process's
+# own (the terminal), with nothing piped: what the child writes
+# goes straight out, it reads this process's input, and
+# `read-line`, `read-any-line` and `read` answer the end at
+# once. With `group` too, the child leads its own process group
+# and session (node's `detached`), so the terminal's ctrl-c no
+# longer reaches it and the program that started it owns its
+# teardown. `read-any-line` reads the next line from either
+# stream, in the order the lines arrived, with the stream it
+# came from. A child that leads its own group and has not ended
+# is stopped hard (KILL to its whole group) when this process
+# exits: at the end of the program, at `exit`, and at a raise
+# nothing caught. No process can run anything when a signal it
+# does not handle ends it (KILL above all), so those exits leave
+# the group running, on every backend.
+#
+# `keep-input` passes only the standard input through, so the
+# child reads this process's input (the terminal) while its
+# output and error stay piped to `read-line` and the rest
+# (node's stdio inherit, pipe, pipe): `write` and `close` then
+# reach nothing. `attached` passes all three and wins over it.
+# `read-state` answers at once, never waiting, whether the child
+# has ended and, once it has, its code and signal as `wait`
+# would (node's exitCode and signalCode, read without waiting):
+# a server a program keeps running beside it is watched this
+# way.
+#
+# Node, Rust, Swift and Kotlin run children with the same
+# observable results (built node and rust, swift and kotlin over
+# posix_spawnp and waitpid; Kotlin needs JDK 22), and the browser
+# runs no processes at all.
+mark unstable
+
+load @fate/base/native/{platform}/process/child
+  find child-start
+  find child-refusal
+  find child-next-line
+  find child-next-any-line
+  find child-rest
+  find child-write
+  find child-close
+  find child-send
+  find child-wait
+  find child-signal
+  find child-ended
+  find child-code
+  find child-ended-signal
+
+load @fate/base/process
+  find child
+
+load @fate/base/process/run
+  find run-result
+  find command-absence
+  find command-timeout
+
+load @fate/base/text
+  find ends-with
+  find starts-with
+  find substring
+
+# one line read from a child's stream: the line without its
+# newline, `kind` the stream it came from (<output> or <error>),
+# and `ended` once there is nothing more, with the empty `line`
+# (and for `read-any-line` the empty `kind`)
+form child-line
+  link line, like text
+  link kind, like text
+  link ended, like boolean
+
+# whether a child has ended, read without waiting, and once it
+# has its code (128 plus the signal's number for a signal death)
+# and the signal that ended it (0 for none). Both are 0 while it
+# runs
+form child-state
+  link ended, like boolean
+  link code, like number
+  link signal, like number
+
+# start `command` with `argument-list`, its three streams piped
+# to this process, or with `attached` passed through to this
+# process's own, or with `keep-input` its standard input passed
+# through and its output and error piped
+task start, mark async
+  take command, like text
+  take argument-list, like list, like text
+  take directory, like text
+    fall text ''
+  take environment
+    like hash
+      like text
+      like text
+    need false
+  take limit, like number
+    fall 0
+  take group, like boolean
+    fall false
+  take attached, like boolean
+    fall false
+  # the names of inherited variables the child does not get,
+  # applied before `environment`, so a name in both is set
+  take without, like list, like text
+    fall make list
+  # the child reads this process's standard input, its output
+  # and error piped all the same
+  take keep-input, like boolean
+    fall false
+  like child
+
+  firm handle
+    child-start command
+      argument-list
+      directory
+      environment
+      limit
+      group
+      attached
+      without
+      keep-input
+  firm refusal, child-refusal(handle)
+
+  case is-present(refusal)
+    halt command-absence
+      bind thing, command
+      bind reason, refusal
+
+  back
+    make child
+      bind dock, handle
+      bind handle, handle
+      bind command, command
+      bind limit, limit
+
+# whether `kind` names the error stream: <error> does, anything
+# else is the output
+task is-error-kind, mark private
+  take kind, like text
+  like boolean
+
+  back is-equal(kind, 'error')
+
+# the next line the child wrote to `kind`'s stream (<output> or
+# <error>), waiting until it comes. A last line with no newline
+# is a line too. At the end of the stream the answer is the
+# empty line with `ended`
+task read-line, mark async
+  take child, like child
+  take kind, like text
+    fall text 'output'
+  like child-line
+
+  firm got, child-next-line(child.handle, is-error-kind(kind))
+
+  case is-absent(got)
+    back
+      make child-line
+        bind line, ''
+        bind kind, kind
+        bind ended, true
+
+  back cut-line(got, kind)
+
+# the next line the child wrote to either stream, in the order
+# the lines arrived (a line arrives when its newline does, a
+# last line with no newline when its stream ends), with `kind`
+# the stream it came from. At the end of both streams the answer
+# is the empty line with the empty `kind` and `ended`
+task read-any-line, mark async
+  take child, like child
+  like child-line
+
+  # the native answers the stream's letter, `o` or `e`, then the
+  # line, or the empty text at the end of both
+  firm got, child-next-any-line(child.handle)
+
+  case is-absent(got)
+    back
+      make child-line
+        bind line, ''
+        bind kind, ''
+        bind ended, true
+
+  back cut-line(substring(got, 1), kind-of(got))
+
+# the stream a native answer of `read-any-line` names by its
+# first letter
+task kind-of, mark private
+  take got, like text
+  like text
+
+  case starts-with(got, 'e')
+    back 'error'
+
+  back 'output'
+
+# a line as a native read answered it, its newline taken off
+# when it has one
+task cut-line, mark private
+  take got, like text
+  take kind, like text
+  like child-line
+
+  case ends-with(got, '\n')
+    back
+      make child-line
+        bind line, substring(got, 0, subtract(got.length, 1))
+        bind kind, kind
+        bind ended, false
+
+  back
+    make child-line
+      bind line, got
+      bind kind, kind
+      bind ended, false
+
+# everything left on `kind`'s stream, once the child has closed
+# it
+task read, mark async
+  take child, like child
+  take kind, like text
+    fall text 'output'
+  like text
+
+  back child-rest(child.handle, is-error-kind(kind))
+
+# write `data` to the child's standard input
+task write, mark async
+  take child, like child
+  take data, like text
+
+  child-write(child.handle, data)
+
+# close the child's standard input, so a child reading it to the
+# end goes on
+task close, mark async
+  take child, like child
+
+  child-close(child.handle)
+
+# end the child: <gentle> sends TERM, <hard> sends KILL, to its
+# group when it leads one. Its `wait` then answers code 143 and
+# signal 15, or 137 and 9. A child already ended is left as it
+# is
+task stop
+  take child, like child
+  take way, like text
+    fall text 'gentle'
+
+  flex number, 15
+
+  case is-equal(way, 'hard')
+    save number, 9
+
+  child-send(child.handle, number)
+
+# the number of a signal `send` names, as process/signal and
+# process/current name them, 0 for a name not here
+task read-sent-number, mark private
+  take signal, like text
+  like number
+
+  case is-equal(signal, 'interrupt')
+    back 2
+  case is-equal(signal, 'terminate')
+    back 15
+  case is-equal(signal, 'hangup')
+    back 1
+  case is-equal(signal, 'kill')
+    back 9
+
+  back 0
+
+# send `signal` (<interrupt>, <terminate>, <hangup> or <kill>)
+# to the child, to its whole group when it leads one, as a
+# terminal's ctrl-c reaches a foreground group. A name not here,
+# and a child already ended, are left as they are. The child's
+# `wait` answers 128 plus the number when the signal ends it
+task send
+  take child, like child
+  take signal, like text
+
+  flex number, read-sent-number(signal)
+
+  case is-above(number, 0)
+    child-send(child.handle, number)
+
+# wait for the child to end, and answer its code and signal with
+# what it wrote that nobody read. A child its limit ended raises
+# `command-timeout` with that output instead, as `run` does
+task wait, mark async
+  take child, like child
+  like run-result
+
+  firm code, child-wait(child.handle)
+  firm output, child-rest(child.handle, false)
+  firm error, child-rest(child.handle, true)
+
+  case is-equal(read(code), -2)
+    halt command-timeout
+      bind thing, child.command
+      bind waited, child.limit
+      bind output, output
+      bind error, error
+
+  back
+    make run-result
+      bind code, read code
+      bind output, output
+      bind error, error
+      bind signal, child-signal(child.handle)
+
+# whether the child has ended, never waiting: ended with its
+# code (128 plus the signal's number for a signal death) and
+# signal once it has exited, and not ended with code and signal
+# 0 while it runs. A child its limit ended answers the code and
+# signal the limit's TERM or KILL gave it. The streams need not
+# have ended, so what it wrote is still there for `read`
+task read-state
+  take child, like child
+  like child-state
+
+  case child-ended(child.handle)
+    back
+      make child-state
+        bind ended, true
+        bind code, child-code(child.handle)
+        bind signal, child-ended-signal(child.handle)
+
+  back
+    make child-state
+      bind ended, false
+      bind code, 0
+      bind signal, 0

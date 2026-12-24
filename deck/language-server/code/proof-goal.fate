@@ -1,0 +1,652 @@
+# `$/term/proofGoal` line-snapshot engine backed directly by
+# `check/tactic/context` (`record-line-snapshot` +
+# `get-line-snapshot`). Pure module with zero server/command
+# dependencies so both the language server and test suites can
+# query proof goal snapshots directly.
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/boolean
+  find not
+
+load @fate/base/text
+  find contains
+
+load @fate/compiler/parser/diagnostic
+  find span
+
+load @fate/compiler/compile/node
+  find statement
+  find expression
+  find proof
+  find type, name surface-type
+
+load @fate/compiler/check/explain
+  find print-expression
+
+load @fate/compiler/check/kernel/arena
+  find kernel-arena
+  find quantity
+  find make-kernel-arena
+  find make-kernel-environment
+  find make-simple-constant
+  find fresh-free-variable-id
+  find get-node
+  find get-string
+
+load @fate/compiler/check/index/registry
+  find make-rule-registry
+  find register-rule-set
+
+load @fate/compiler/check/tactic/context
+  find local-entry
+  find make-meta-context
+  find start-proof-state
+  find get-metavariable-entry
+  find record-line-snapshot
+  find get-line-snapshot
+
+load ./geometry
+  find lsp-position
+  find lsp-range
+  find mapping
+  find outer-range
+
+task to-range, mark private
+  take where, like span
+  like lsp-range
+
+  firm start-line, where.start.line
+  firm start-column, where.start.column
+  flex end-line, where.end.line
+  flex end-column, where.end.column
+  firm inverted
+    or
+      is-below(end-line, start-line)
+      and is-equal(end-line, start-line), is-below(end-column, start-column)
+
+  case inverted
+    save end-line, start-line
+    save end-column, start-column
+
+  back
+    make lsp-range
+      bind start
+        make lsp-position
+          bind line, start-line
+          bind character, start-column
+      bind end
+        make lsp-position
+          bind line, end-line
+          bind character, end-column
+
+form proof-goal-local
+  link name, like text
+  link type-text, like text
+
+form proof-goal-hypothesis
+  link name, like text
+  link proposition-text, like text
+
+form proof-goal-trace-item
+  link line-number, like number
+  link tactic-name, like text
+  link goals-before, like number
+  link goals-after, like number
+  link detail, like text
+
+form proof-goal-snapshot-answer
+  link uri, like text
+  link line, like number
+  link rule-name, like text
+  link found, like boolean
+  link goal-locals, like list, like proof-goal-local
+  link hypotheses, like list, like proof-goal-hypothesis
+  link goal-type, like text
+  link formatted-goals, like list, like text
+  link remaining-goals, like number
+  link suggested-next-tactic, like text
+  link tactic-trace, like list, like proof-goal-trace-item
+
+task format-surface-type-short
+  take maybe-type, like maybe, like surface-type
+  like text
+
+  sift maybe-type
+    case none
+      back 'value'
+
+    case some
+      take resolved-type
+
+      sift resolved-type
+        case number
+          back 'number'
+        case float
+          back 'float'
+        case boolean
+          back 'boolean'
+        case string
+          back 'text'
+        case unit
+          back 'void'
+        case named
+          take name
+          back name
+        case array
+          back 'list'
+        case map
+          back 'hash'
+        miss back 'value'
+
+task render-arena-label, mark private
+  take arena, like kernel-arena
+  take term-id, like number
+  like text
+
+  sift get-node(arena, term-id)
+    case constant
+      take name-id
+      back get-string(arena, name-id)
+    miss back ''
+
+task find-first-hold-in-body, mark private
+  take body, like list, like statement
+  like maybe, like statement
+
+  walk body
+    take item
+
+    sift item
+      case hold
+        back make some, item
+
+      case if
+        take branches
+
+        walk branches
+          take branch
+
+          sift find-first-hold-in-body(branch.body)
+            case some
+              take found
+              back make some, found
+            case none
+              firm skipped, true
+
+      miss firm skipped, true
+
+  back make none
+
+task flatten-tactic-steps, mark private
+  take raw-steps, like list, like proof
+  take collected, like list, like proof
+  like void
+
+  walk raw-steps
+    take step
+
+    fork
+      case
+        and
+          is-equal(step.head, 'show')
+          is-above(step.children.length, 0)
+
+        flatten-tactic-steps(step.children, collected)
+      miss
+        collected.push(step)
+
+task is-closing-tactic-head, mark private
+  take head, like text
+  like boolean
+
+  sift head
+    case 'hammer-algebra'
+      back true
+    case 'close-by-ring'
+      back true
+    case 'close-by-linear'
+      back true
+    case 'close-by-decide'
+      back true
+    case 'ring'
+      back true
+    case 'linear'
+      back true
+    case 'decide'
+      back true
+    case 'grind'
+      back true
+    case 'prove'
+      back true
+    case 'same'
+      back true
+    case 'absurd'
+      back true
+    case 'link'
+      back true
+    case 'exact'
+      back true
+    case 'melt'
+      back true
+    case 'calm'
+      back true
+    case 'seek'
+      back true
+    case 'back'
+      back true
+    miss back false
+
+task suggest-next-tactic
+  take remaining-goals, like number
+  take goal-text, like text
+  take hypotheses, like list, like proof-goal-hypothesis
+  like text
+
+  case is-equal(remaining-goals, 0)
+    back ''
+
+  # Prefer rewriting by an available equality or induction
+  # hypothesis first.
+  walk hypotheses
+    take hyp
+
+    case contains(hyp.name, 'induction-hypothesis')
+      back 'turn {hyp.name}'
+    case contains(hyp.proposition-text, '=')
+      back 'turn {hyp.name}'
+
+  # Suggest algebraic or decision solvers based on goal shape.
+  case
+    or
+      contains(goal-text, '+')
+      contains(goal-text, '*')
+
+    back 'ring'
+  case
+    or
+      contains(goal-text, '<')
+      contains(goal-text, '>')
+
+    back 'linear'
+  case contains(goal-text, '=')
+    back 'simplify'
+
+  back 'decide'
+
+# Compute a `$/term/proofGoal` line snapshot directly through
+# `check/tactic/context` (`record-line-snapshot` +
+# `get-line-snapshot`).
+task build-proof-goal-answer
+  take uri, like text
+  take program, like list, like statement
+  take inner, like text
+  take placing, like mapping
+  take cursor, like maybe, like lsp-position
+  like proof-goal-snapshot-answer
+
+  flex target-line, 0
+
+  sift cursor
+    case some
+      take cursor-position
+      save target-line, cursor-position.line
+    case none
+      save target-line, 0
+
+  firm arena, make-kernel-arena()
+  firm kernel-environment, make-kernel-environment()
+  firm rules, make-rule-registry()
+
+  # Register any custom `mark <name>, like rule-set`
+  # declarations in the file.
+  walk program
+    take item
+
+    sift item
+      case roll
+        take name, name roll-name
+        take like, name roll-like
+
+        case is-equal(roll-like, 'rule-set')
+          register-rule-set(rules, roll-name)
+
+      miss firm skipped, true
+
+  flex found-rule, false
+  flex found-name, ''
+  flex goal-text, ''
+  flex rule-start-line, 0
+  flex raw-steps, make list
+  flex initial-locals, make list
+  flex rule-hypotheses, like list, like proof-goal-hypothesis
+    make list
+
+  walk program
+    take item
+
+    sift item
+      case function
+        take name, name function-name
+        take params, name function-parameters
+        take body, name function-body
+        take span, name function-span
+        take theorem, name function-theorem
+        take axiom, name function-axiom
+        take have, name function-preconditions
+        firm range, outer-range(placing, to-range(function-span))
+
+        case
+          and
+            or(function-theorem, function-axiom)
+            and
+              is-minimum(target-line, range.start.line)
+              is-maximum(target-line, range.end.line)
+
+          save found-rule, true
+          save found-name, function-name
+          save rule-start-line, range.start.line
+          flex pre-idx, 0
+
+          walk function-preconditions
+            take pre-expr
+            rule-hypotheses.push
+              make proof-goal-hypothesis
+                bind name, 'premise-{pre-idx}'
+                bind proposition-text, print-expression(pre-expr, 0)
+
+            save pre-idx, add(pre-idx, 1)
+
+          walk function-parameters
+            take parameter
+            firm parameter-type-text, format-surface-type-short(parameter.type)
+            firm type-id, make-simple-constant(arena, parameter-type-text)
+            firm free-id, fresh-free-variable-id(arena)
+            flex no-value
+              like maybe
+                like number
+              make none
+
+            initial-locals.push
+              make local-entry
+                bind free-id, free-id
+                bind name, parameter.name
+                bind type-id, type-id
+                bind value-id, no-value
+                bind binder-quantity, make many
+
+          sift find-first-hold-in-body(function-body)
+            case some
+              take hold-statement
+
+              sift hold-statement
+                case hold
+                  take expr, name hold-expression
+                  take proof, name hold-proof
+                  save goal-text, print-expression(hold-expression, 0)
+                  save raw-steps, hold-proof
+                miss firm skipped, true
+
+            case none
+              firm skipped, true
+
+          halt
+
+      case hold
+        take name, name hold-name
+        take expr, name hold-expression
+        take proof, name hold-proof
+        take span, name hold-span
+        firm range, outer-range(placing, to-range(hold-span))
+
+        case
+          and
+            is-minimum(target-line, range.start.line)
+            is-maximum(target-line, range.end.line)
+
+          save found-rule, true
+          save found-name, hold-name
+          save rule-start-line, range.start.line
+          save goal-text, print-expression(hold-expression, 0)
+          save raw-steps, hold-proof
+
+          halt
+
+      miss firm skipped, true
+
+  case not(found-rule)
+    back
+      make proof-goal-snapshot-answer
+        bind uri, uri
+        bind line, target-line
+        bind rule-name, ''
+        bind found, false
+        bind goal-locals, make list
+        bind hypotheses, make list
+        bind goal-type, ''
+        bind formatted-goals, make list
+        bind remaining-goals, 0
+        bind suggested-next-tactic, ''
+        bind tactic-trace, make list
+
+  firm goal-type-id, make-simple-constant(arena, goal-text)
+  firm meta-context, make-meta-context(kernel-environment, arena, rules)
+  firm state, start-proof-state(meta-context, goal-type-id)
+
+  sift get-metavariable-entry(state.context, state.root-goal.metavariable-id)
+    case some
+      take root-entry
+      save root-entry.locals, initial-locals
+    case none
+      firm skipped, true
+
+  record-line-snapshot(state, rule-start-line, 'goal', state.goals.length, goal-text)
+
+  flex recorded-lines, make list
+  recorded-lines.push(rule-start-line)
+
+  flex steps, make list
+
+  flatten-tactic-steps(raw-steps, steps)
+
+  walk steps
+    take step
+    firm step-range, outer-range(placing, to-range(step.span))
+    firm step-line, step-range.start.line
+    firm goals-before, state.goals.length
+    firm detail, step.arg
+
+    case is-equal(step.head, 'simplify')
+      sift get-metavariable-entry(state.context, state.root-goal.metavariable-id)
+        case some
+          take entry
+          firm next-label
+            fork
+              case is-present(detail)
+                'simplified[{detail}]({goal-text})'
+              miss
+                'simplified({goal-text})'
+          save entry.type-id, make-simple-constant(arena, next-label)
+
+        case none
+          firm skipped, true
+
+    case
+      and
+        is-closing-tactic-head(step.head)
+        is-above(state.goals.length, 0)
+
+      save state.goals, make list
+
+    record-line-snapshot(state, step-line, step.head, goals-before, detail)
+    recorded-lines.push(step-line)
+
+  # Choose exact snapshot at `target-line` or the nearest
+  # preceding recorded line.
+  flex lookup-line, rule-start-line
+
+  walk recorded-lines
+    take recorded-line
+
+    case
+      and
+        is-maximum(recorded-line, target-line)
+        is-minimum(recorded-line, lookup-line)
+
+      save lookup-line, recorded-line
+
+  flex result-locals, make list
+  flex result-goal-type, goal-text
+  flex result-remaining, state.goals.length
+  flex result-trace, make list
+
+  sift get-line-snapshot(state, lookup-line)
+    case some
+      take snapshot
+      save result-remaining, snapshot.remaining-goals
+
+      sift snapshot.active-goal-type
+        case some
+          take active-id
+          save result-goal-type, render-arena-label(arena, active-id)
+        case none
+          save result-goal-type, 'no goals'
+
+      walk snapshot.active-locals
+        take local-item
+        result-locals.push
+          make proof-goal-local
+            bind name, local-item.name
+            bind type-text, render-arena-label(arena, local-item.type-id)
+
+      flex trace-index, 0
+
+      walk state.context.trace
+        take trace-entry
+
+        case is-below(trace-index, snapshot.trace-count)
+          result-trace.push
+            make proof-goal-trace-item
+              bind line-number, trace-entry.line-number
+              bind tactic-name, trace-entry.tactic-name
+              bind goals-before, trace-entry.goals-before
+              bind goals-after, trace-entry.goals-after
+              bind detail, trace-entry.detail
+
+        save trace-index, add(trace-index, 1)
+
+    case none
+      firm skipped, true
+
+  flex formatted-goals-list, like list, like text
+    make list
+
+  case is-above(result-remaining, 0)
+    formatted-goals-list.push(result-goal-type)
+
+  firm hint-tactic
+    suggest-next-tactic
+      bind remaining-goals, result-remaining
+      bind goal-text, result-goal-type
+      bind hypotheses, rule-hypotheses
+
+  back
+    make proof-goal-snapshot-answer
+      bind uri, uri
+      bind line, target-line
+      bind rule-name, found-name
+      bind found, true
+      bind goal-locals, result-locals
+      bind hypotheses, rule-hypotheses
+      bind goal-type, result-goal-type
+      bind formatted-goals, formatted-goals-list
+      bind remaining-goals, result-remaining
+      bind suggested-next-tactic, hint-tactic
+      bind tactic-trace, result-trace
+
+# Render a `proof-goal-snapshot-answer` as a structured
+# `$/term/proofGoal` JSON payload for the VS Code Infoview
+# panel.
+task render-proof-goal-json
+  take answer, like proof-goal-snapshot-answer
+  like text
+
+  flex locals-json, ''
+  flex loc-idx, 0
+
+  walk answer.goal-locals
+    take loc
+
+    case is-above(loc-idx, 0)
+      save locals-json, '{locals-json},'
+
+    save locals-json, '{locals-json}\{"name":"{loc.name}","type":"{loc.type-text}"\}'
+    save loc-idx, add(loc-idx, 1)
+
+  flex hyps-json, ''
+  flex hyp-idx, 0
+
+  walk answer.hypotheses
+    take hyp
+
+    case is-above(hyp-idx, 0)
+      save hyps-json, '{hyps-json},'
+
+    save hyps-json
+      '{hyps-json}\{"name":"{hyp.name}","proposition":"{hyp.proposition-text}"\}'
+    save hyp-idx, add(hyp-idx, 1)
+
+  flex goals-json, ''
+  flex g-idx, 0
+
+  walk answer.formatted-goals
+    take g-text
+
+    case is-above(g-idx, 0)
+      save goals-json, '{goals-json},'
+
+    save goals-json, '{goals-json}"{g-text}"'
+    save g-idx, add(g-idx, 1)
+
+  firm found-word
+    fork
+      case answer.found
+        'true'
+      miss
+        'false'
+
+  back '\{"rule":"{answer.rule-name}","line":{answer.line},"found":{found-word},"remainingGoals":{answer.remaining-goals},"locals":[{locals-json}],"hypotheses":[{hyps-json}],"goals":[{goals-json}],"suggestedNextTactic":"{answer.suggested-next-tactic}"\}'
+
+# Render a human-readable VS Code Proof Goal Infoview panel
+# card.
+task render-proof-goal-panel
+  take answer, like proof-goal-snapshot-answer
+  like text
+
+  flex out
+    'Term Proof Goal ({answer.rule-name} . line {answer.line} . {answer.remaining-goals} goal remaining)'
+  save out, '{out}\nContext'
+
+  walk answer.goal-locals
+    take loc
+    save out, '{out}\n  {loc.name} : {loc.type-text}'
+
+  walk answer.hypotheses
+    take hyp
+    save out, '{out}\n  {hyp.name} : {hyp.proposition-text}'
+
+  flex g-idx, 0
+
+  walk answer.formatted-goals
+    take g-text
+    save g-idx, add(g-idx, 1)
+    save out, '{out}\nGoal {g-idx} of {answer.formatted-goals.length}\n  {g-text}'
+
+  case is-above(answer.suggested-next-tactic.length, 0)
+    save out, '{out}\nSuggested next step\n  {answer.suggested-next-tactic}'
+
+  back out

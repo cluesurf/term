@@ -17,7 +17,7 @@
 // which is how the tests serve updates.
 //
 // The signature is Ed25519 over the manifest's exact bytes, against `update-key.ed25519` (the 32 raw bytes of the
-// public key). The verify is @term/base's own: `eddsa.verify`, the runtime its cryptography/signature `verify` forwards
+// public key). The verify is @fate/base's own: `eddsa.verify`, the runtime its cryptography/signature `verify` forwards
 // to on Swift, which ../cask.tree docks so it is in every cask program. It is called here, off the main thread, because
 // a Term task cannot run there.
 import CryptoKit

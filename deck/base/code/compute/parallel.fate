@@ -1,0 +1,221 @@
+# Rayon-style data-parallel operations (`parallel-chunks`,
+# `parallel-map`, `parallel-filter`, `parallel-reduce`,
+# `parallel-for-each`). Partitioning is deterministic and pure
+# so work-stealing multi-core Rust lowering and scalar fallback
+# backends always produce identical results.
+mark stable
+
+load @fate/base/list
+  find get
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+form parallel-options
+  link minimum-chunk-size, like number
+    fall 256
+  link maximum-threads
+    like maybe
+      like number
+
+task default-parallel-options
+  like parallel-options
+
+  back
+    make parallel-options
+      bind minimum-chunk-size, 256
+      bind maximum-threads, make none
+
+task make-parallel-options
+  take minimum-chunk-size, like number
+  take maximum-threads
+    like maybe
+      like number
+  like parallel-options
+
+  flex safe-chunk, minimum-chunk-size
+
+  case is-below(safe-chunk, 1)
+    save safe-chunk, 1
+
+  back
+    make parallel-options
+      bind minimum-chunk-size, safe-chunk
+      bind maximum-threads, maximum-threads
+
+# Partition `items` into contiguous slices of at most
+# `chunk-size` elements (clamped to at least 1).
+task parallel-chunks
+  suit item
+  take items, like list, like item
+  take chunk-size, like number
+  like list, like list, like item
+
+  flex effective-size, chunk-size
+
+  case is-below(effective-size, 1)
+    save effective-size, 1
+
+  flex chunks, make list
+  firm total, items.length
+
+  case is-equal(total, 0)
+    back chunks
+
+  firm chunk-count, divide(add(subtract(total, 1), effective-size), effective-size)
+  flex chunk-index, 0
+
+  walk case, is-below(chunk-index, chunk-count)
+    firm start, multiply(chunk-index, effective-size)
+    flex end, add(start, effective-size)
+
+    case is-above(end, total)
+      save end, total
+
+    flex slice, make list
+    flex cursor, start
+
+    walk case, is-below(cursor, end)
+      slice.push(get(items, cursor))
+      save cursor, add(cursor, 1)
+
+    chunks.push(slice)
+    save chunk-index, add(chunk-index, 1)
+
+  back chunks
+
+# Apply `transform` across all elements of `items` grouped into
+# parallelizable chunks, preserving exact element order.
+task parallel-map
+  suit input
+  suit output
+  take items, like list, like input
+  take options, like parallel-options
+  take transform
+    like task
+      take element, like input
+      like output
+  like list, like output
+
+  firm chunks, parallel-chunks(items, options.minimum-chunk-size)
+  flex results, make list
+  flex chunk-index, 0
+  firm chunk-total, chunks.length
+
+  walk case, is-below(chunk-index, chunk-total)
+    firm chunk, get(chunks, chunk-index)
+    flex item-index, 0
+    firm item-total, chunk.length
+
+    walk case, is-below(item-index, item-total)
+      firm mapped, call transform, get(chunk, item-index)
+
+      results.push(mapped)
+      save item-index, add(item-index, 1)
+
+    save chunk-index, add(chunk-index, 1)
+
+  back results
+
+# Filter `items` across parallelizable chunks, preserving exact
+# order of elements matching `predicate`.
+task parallel-filter
+  suit item
+  take items, like list, like item
+  take options, like parallel-options
+  take predicate
+    like task
+      take element, like item
+      like boolean
+  like list, like item
+
+  firm chunks, parallel-chunks(items, options.minimum-chunk-size)
+  flex results, make list
+  flex chunk-index, 0
+  firm chunk-total, chunks.length
+
+  walk case, is-below(chunk-index, chunk-total)
+    firm chunk, get(chunks, chunk-index)
+    flex item-index, 0
+    firm item-total, chunk.length
+
+    walk case, is-below(item-index, item-total)
+      firm element, get(chunk, item-index)
+
+      case call predicate, element
+        results.push(element)
+
+      save item-index, add(item-index, 1)
+
+    save chunk-index, add(chunk-index, 1)
+
+  back results
+
+# Associative chunk-tree map-reduce over `items`. Each chunk is
+# reduced independently from `identity` and then combined via
+# `combine` so parallel workers require zero shared mutation.
+task parallel-reduce
+  suit item
+  suit output
+  take items, like list, like item
+  take options, like parallel-options
+  take identity, like output
+  take combine
+    like task
+      take left, like output
+      take right, like output
+      like output
+  take map-item
+    like task
+      take element, like item
+      like output
+  like output
+
+  firm chunks, parallel-chunks(items, options.minimum-chunk-size)
+  flex total-accumulator, identity
+  flex chunk-index, 0
+  firm chunk-total, chunks.length
+
+  walk case, is-below(chunk-index, chunk-total)
+    firm chunk, get(chunks, chunk-index)
+    flex chunk-accumulator, identity
+    flex item-index, 0
+    firm item-total, chunk.length
+
+    walk case, is-below(item-index, item-total)
+      firm mapped, call map-item, get(chunk, item-index)
+
+      save chunk-accumulator, call combine, chunk-accumulator, mapped
+      save item-index, add(item-index, 1)
+
+    save total-accumulator, call combine, total-accumulator, chunk-accumulator
+    save chunk-index, add(chunk-index, 1)
+
+  back total-accumulator
+
+# Invoke `visitor` for each element across partitioned chunks.
+task parallel-for-each
+  suit item
+  take items, like list, like item
+  take options, like parallel-options
+  take visitor
+    like task
+      take element, like item
+      like void
+  like void
+
+  firm chunks, parallel-chunks(items, options.minimum-chunk-size)
+  flex chunk-index, 0
+  firm chunk-total, chunks.length
+
+  walk case, is-below(chunk-index, chunk-total)
+    firm chunk, get(chunks, chunk-index)
+    flex item-index, 0
+    firm item-total, chunk.length
+
+    walk case, is-below(item-index, item-total)
+      call visitor, get(chunk, item-index)
+      save item-index, add(item-index, 1)
+
+    save chunk-index, add(chunk-index, 1)

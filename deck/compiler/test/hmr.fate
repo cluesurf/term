@@ -1,0 +1,281 @@
+# dev HMR: the module graph's importer edges and pruning, and
+# how an update propagates to a boundary or a reload
+
+# Ported from test/dev/hmr.ts (self-hosting, 2026-10-04). A node
+# names its neighbours by id and every change hands the graph
+# back, so each test threads the graph through its steps.
+load @fate/compiler/dev/module-graph
+  find module-graph
+  find make-module-graph
+  find ensure-module
+  find module-by-id
+  find put-module
+  find set-imports
+
+load @fate/compiler/dev/hmr
+  find hmr-result
+  find propagate-update
+  find affected-modules
+
+load @fate/base/list
+  find list
+  find sort
+
+load @fate/base/ordering
+  find ordering
+  find from-texts
+
+task id-of
+  take name, like text
+  like text
+
+  back '/{name}.tree'
+
+# a node, loaded, self-accepting or not, whose id and url are
+# both its path
+task with-node
+  take graph, like module-graph
+  take name, like text
+  take self-accepting, like boolean
+  like module-graph
+
+  firm id, id-of(name)
+  firm ensured
+    ensure-module
+      bind graph
+      bind id
+      bind url, id
+      bind file, id
+  firm found, module-by-id(ensured, id)
+
+  save found.loaded, true
+  save found.is-self-accepting, self-accepting
+
+  back put-module(ensured, found)
+
+task imports
+  take graph, like module-graph
+  take from, like text
+  take to, like text
+  like module-graph
+
+  firm deps, make list
+  deps.push(id-of(to))
+
+  firm change
+    set-imports
+      bind graph
+      bind id, id-of(from)
+      bind deps
+  back change.graph
+
+# root, plain, imports zone, self-accepting, which imports
+# helper
+task app-graph
+  like module-graph
+
+  firm one
+    with-node
+      bind graph, make-module-graph()
+      bind name, 'root'
+      bind self-accepting, false
+  firm two
+    with-node
+      bind graph, one
+      bind name, 'zone'
+      bind self-accepting, true
+  firm three
+    with-node
+      bind graph, two
+      bind name, 'helper'
+      bind self-accepting, false
+  firm linked
+    imports
+      bind graph, three
+      bind from, 'root'
+      bind to, 'zone'
+
+  back
+    imports
+      bind graph, linked
+      bind from, 'zone'
+      bind to, 'helper'
+
+# one update, with this boundary and this accepted module
+task one-update
+  take result, like hmr-result
+  take boundary, like text
+  take accepted, like text
+  like boolean
+
+  sift result
+    case update
+      case is-different(updates.length, 1)
+        back false
+
+      firm only, updates.get(0)
+
+      back
+        and
+          is-same(only.boundary, id-of(boundary))
+          is-same(only.accepted, id-of(accepted))
+
+    miss back false
+
+task is-full-reload
+  take result, like hmr-result
+  like boolean
+
+  sift result
+    case full-reload
+      back true
+    miss back false
+
+task by-text
+  take left, like text
+  take right, like text
+  like ordering
+
+  back from-texts(left, right)
+
+task two-plain-graph
+  take first-name, like text
+  take second-name, like text
+  like module-graph
+
+  firm one
+    with-node
+      bind graph, make-module-graph()
+      bind name, first-name
+      bind self-accepting, false
+
+  back
+    with-node
+      bind graph, one
+      bind name, second-name
+      bind self-accepting, false
+
+test 'graph: ensure is idempotent'
+  firm g
+    with-node
+      bind graph, make-module-graph()
+      bind name, 'a'
+      bind self-accepting, false
+  firm before, module-by-id(g, id-of('a'))
+  firm again
+    ensure-module
+      bind graph, g
+      bind id, id-of('a')
+      bind url, id-of('a')
+      bind file, id-of('a')
+  firm after, module-by-id(again, id-of('a'))
+
+  want is-same(after, before)
+
+test 'graph: set-imports adds reverse importer edge and records import'
+  firm g
+    imports
+      bind graph, two-plain-graph('a', 'helper')
+      bind from, 'a'
+      bind to, 'helper'
+  firm helper, module-by-id(g, id-of('helper'))
+  firm a, module-by-id(g, id-of('a'))
+
+  want
+    and
+      helper.importers.includes(id-of('a'))
+      a.imported-modules.includes(id-of('helper'))
+
+test 'graph: dropping last importer prunes the dep with no importers'
+  firm g
+    imports
+      bind graph, two-plain-graph('a', 'helper')
+      bind from, 'a'
+      bind to, 'helper'
+  firm none, make list
+  firm change
+    set-imports
+      bind graph, g
+      bind id, id-of('a')
+      bind deps, none
+  firm helper, module-by-id(change.graph, id-of('helper'))
+
+  want
+    and
+      is-same(change.pruned.length, 1)
+      is-same(change.pruned.get(0), id-of('helper'))
+      is-same(helper.importers.length, 0)
+
+test 'hmr: editing a zone updates that zone, which accepts itself'
+  want
+    one-update
+      bind result, propagate-update(app-graph(), id-of('zone'))
+      bind boundary, 'zone'
+      bind accepted, 'zone'
+
+test 'hmr: editing a helper bubbles to the zone that imports it'
+  want
+    one-update
+      bind result, propagate-update(app-graph(), id-of('helper'))
+      bind boundary, 'zone'
+      bind accepted, 'zone'
+
+test 'hmr: a change with no accepting ancestor is a full reload'
+  firm g
+    imports
+      bind graph, two-plain-graph('root', 'orphan')
+      bind from, 'root'
+      bind to, 'orphan'
+
+  want is-full-reload(propagate-update(g, id-of('orphan')))
+
+test 'hmr: a dep-accept makes the accepting importer the boundary'
+  firm g
+    imports
+      bind graph, two-plain-graph('root', 'dep')
+      bind from, 'root'
+      bind to, 'dep'
+  flex root, module-by-id(g, id-of('root'))
+  firm accepted, copy(root.accepted-hmr-deps)
+
+  accepted.push(id-of('dep'))
+
+  save root.accepted-hmr-deps, accepted
+
+  want
+    one-update
+      bind result, propagate-update(put-module(g, root), id-of('dep'))
+      bind boundary, 'root'
+      bind accepted, 'dep'
+
+test 'hmr: a non-accepting cycle is a full reload'
+  firm first-edge
+    imports
+      bind graph, two-plain-graph('a', 'b')
+      bind from, 'a'
+      bind to, 'b'
+  firm g
+    imports
+      bind graph, first-edge
+      bind from, 'b'
+      bind to, 'a'
+
+  want is-full-reload(propagate-update(g, id-of('a')))
+
+test 'hmr: a never-loaded module is a full reload'
+  firm g
+    ensure-module
+      bind graph, make-module-graph()
+      bind id, id-of('a')
+      bind url, id-of('a')
+      bind file, id-of('a')
+
+  want is-full-reload(propagate-update(g, id-of('a')))
+
+test 'hmr: a module the graph never met is a full reload'
+  want is-full-reload(propagate-update(make-module-graph(), id-of('nowhere')))
+
+test 'hmr: affected modules are the change and transitive importers'
+  firm affected, sort(affected-modules(app-graph(), id-of('helper')), by-text)
+
+  want is-same(affected.join(','), '/helper.tree,/root.tree,/zone.tree')

@@ -1,0 +1,4049 @@
+# Dual-Oracle Differential Verifier and Paired Negative-Control Engine.
+#
+# 100% pure deterministic Term (zero PRNGs, zero inline host code):
+#
+# 1. Paired negative-control mutation generator (`generate-negative-control-mutants`,
+#    `run-paired-negative-controls`) synthesizing comparator flips, postcondition
+#    negation, single-hypothesis precondition weakening, and off-by-one numeric
+#    boundary shifts, verifying every mutant fails both the symbolic VC checker
+#    (`verify-negative-controls`) and exact concrete falsification.
+# 2. Deterministic numerical and property dual-oracle evaluator
+#    (`evaluate-pure-task-body`, `run-dual-oracle-program`) harvesting every
+#    numeric constant from the AST alongside deterministic boundary grids
+#    (`-1000, -10, -2, -1, 0, 1, 2, 10, 1000` and `c - 1, c, c + 1`), executing
+#    pure contracted task bodies under an exact `big-integer` step-bounded
+#    interpreter, cross-checking contract predicates against `oracle-bridge`'s
+#    `eval-expression-exact`, and flagging any counterexample or surviving mutant.
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/integer/big
+  find big-integer
+  find big-from-number
+  find big-add
+  find big-subtract
+  find big-multiply
+  find big-divide
+  find big-remainder
+  find big-negate
+  find big-compare
+
+load @fate/compiler/parser/diagnostic
+  find position
+  find span
+
+load @fate/compiler/compile/node
+  find assign-op
+  find binary-op
+  find expression
+  find function-param
+  find refinement
+  find statement
+  find type
+  find unary-op
+
+load @fate/compiler/check/vcg
+  find vc-expression
+
+load @fate/compiler/check/spec-quality
+  find negative-control-case
+  find negative-control-outcome
+  find verify-negative-controls
+
+load @fate/compiler/check/explain
+  find small-task
+
+load @fate/compiler/check/oracle-bridge
+  find exact-val
+  find eval-expression-exact
+
+# ---- 1. Exported report and case forms ----
+
+form negative-control-mutant
+  link name, like text
+  link task-name, like text
+  link mutation-kind, like text
+  link description, like text
+  link hypotheses, like list, like vc-expression
+  link conclusion, like vc-expression
+  link expression-hypotheses, like list, like expression
+  link expression-conclusion, like expression
+
+form negative-control-violation
+  link task-name, like text
+  link mutant-name, like text
+  link mutation-kind, like text
+  link code, like text
+  link detail, like text
+
+form negative-control-report
+  link ok, like boolean
+  link checked-cases, like number
+  link mutants-killed, like number
+  link mutants-survived, like number
+  link violations, like list, like negative-control-violation
+
+form dual-oracle-violation
+  link task-name, like text
+  link code, like text
+  link assignment, like text
+  link detail, like text
+
+form dual-oracle-case
+  link task-name, like text
+  link ok, like boolean
+  link witnesses-checked, like number
+  link witnesses-verified, like number
+  link mutants-killed, like number
+  link mutants-survived, like number
+  link violations, like list, like dual-oracle-violation
+
+form dual-oracle-report
+  link ok, like boolean
+  link checked-cases, like number
+  link witnesses-verified, like number
+  link mutants-killed, like number
+  link mutants-survived, like number
+  link cases, like list, like dual-oracle-case
+  link violations, like list, like dual-oracle-violation
+
+# ---- 2. Internal pure interpreter and contract extraction forms ----
+
+form pure-task-definition
+  link name, like text
+  link parameter-names, like list, like text
+  link body, like list, like statement
+
+form pure-eval-environment, mark shared
+  link values
+    like hash
+      like text
+      like exact-val
+  link tasks
+    like hash
+      like text
+      like pure-task-definition
+  link steps-remaining, like number
+  link call-depth-remaining, like number
+
+form pure-eval-outcome
+  case returned
+    link value, like exact-val
+    link steps-used, like number
+  case completed
+    link steps-used, like number
+  case broke
+    link steps-used, like number
+  case continued
+    link steps-used, like number
+  case halted
+    link reason, like text
+    link steps-used, like number
+  case exhausted
+    link steps-used, like number
+  case unsupported
+    link reason, like text
+
+form extracted-contract
+  link task-name, like text
+  link is-executable, like boolean
+  link is-rule, like boolean
+  link supported, like boolean
+  link parameter-names, like list, like text
+  link parameter-kinds, like list, like text
+  link preconditions, like list, like expression
+  link postconditions, like list, like expression
+  link body, like list, like statement
+
+form single-return-rule-parts
+  link guards, like list, like expression
+  link goal, like maybe, like expression
+
+form input-binding
+  link name, like text
+  link value, like exact-val
+
+form input-tuple
+  link bindings, like list, like input-binding
+
+form constant-collector, mark shared
+  link seen
+    like hash
+      like text
+      like boolean
+  link values, like list, like number
+
+# ---- 3. Synthetic AST builders for deterministic mutations ----
+
+task synthetic-span
+  mark private
+  like span
+
+  firm origin
+    make position
+      bind line, 0
+      bind column, 0
+
+  back
+    make span
+      bind start, origin
+      bind end, origin
+
+task make-integer-expression
+  mark private
+  take amount, like number
+  like expression
+
+  back
+    make expression.integer
+      bind value, amount
+      bind span, synthetic-span()
+
+task make-boolean-expression
+  mark private
+  take flag, like boolean
+  like expression
+
+  back
+    make expression.boolean
+      bind value, flag
+      bind span, synthetic-span()
+
+task make-variable-expression
+  mark private
+  take identifier, like text
+  like expression
+
+  back
+    make expression.variable
+      bind name, identifier
+      bind span, synthetic-span()
+
+task make-binary-expression
+  mark private
+  take operator, like binary-op
+  take left-side, like expression
+  take right-side, like expression
+  like expression
+
+  back
+    make expression.binary
+      bind op, operator
+      bind left, left-side
+      bind right, right-side
+      bind span, synthetic-span()
+
+task make-not-expression
+  mark private
+  take inner, like expression
+  like expression
+
+  back
+    make expression.unary
+      bind op, make unary-op.not
+      bind operand, inner
+      bind span, synthetic-span()
+
+task conjoin-expressions
+  mark private
+  take expressions, like list, like expression
+  like expression
+
+  case is-equal(expressions.length, 0)
+    back make-boolean-expression(true)
+
+  flex combined, expressions.get(0)
+  flex index, 1
+
+  walk case, is-below(index, expressions.length)
+    firm next-expression, expressions.get(index)
+    firm joined
+      make-binary-expression
+        bind operator, make binary-op.both
+        bind left-side, combined
+        bind right-side, next-expression
+
+    save combined, joined
+    save index, add(index, 1)
+
+  back combined
+
+# ---- 4. AST expression to VC expression conversion and substitution ----
+
+task ast-expression-to-vc
+  mark roam
+  take source, like expression
+  like maybe, like vc-expression
+
+  sift source
+    case integer
+      take value, name amount
+
+      firm node
+        make vc-expression.vc-int
+          bind value, amount
+
+      back make some, bind value, node
+    case boolean
+      take value, name flag
+
+      firm node
+        make vc-expression.vc-bool
+          bind value, flag
+
+      back make some, bind value, node
+    case variable
+      take name, name identifier
+
+      firm is-return-name
+        or
+          is-equal(identifier, 'back')
+          is-equal(identifier, 'result')
+
+      case is-return-name
+        firm return-node, make vc-expression.vc-result
+
+        back make some, bind value, return-node
+
+      firm var-node
+        make vc-expression.vc-var
+          bind name, identifier
+
+      back make some, bind value, var-node
+    case unary
+      take op, name operator
+      take operand, name inner-source
+
+      firm converted, ast-expression-to-vc(inner-source)
+
+      sift converted
+        case none
+          back make none
+        case some
+          take value, name inner-vc
+
+          sift operator
+            case not
+              firm not-node
+                make vc-expression.vc-not
+                  bind inner, inner-vc
+
+              back make some, bind value, not-node
+            case negate
+              firm zero-vc
+                make vc-expression.vc-int
+                  bind value, 0
+              firm negated-vc
+                make vc-expression.vc-sub
+                  bind left, zero-vc
+                  bind right, inner-vc
+
+              back make some, bind value, negated-vc
+    case binary
+      take op, name operator
+      take left, name left-source
+      take right, name right-source
+
+      firm left-converted, ast-expression-to-vc(left-source)
+      firm right-converted, ast-expression-to-vc(right-source)
+
+      sift left-converted
+        case none
+          back make none
+        case some
+          take value, name left-vc
+
+          sift right-converted
+            case none
+              back make none
+            case some
+              take value, name right-vc
+
+              back
+                binary-op-to-vc
+                  bind operator, operator
+                  bind left-vc, left-vc
+                  bind right-vc, right-vc
+    case call
+      take callee, name callee-source
+      take args, name argument-sources
+
+      back call-expression-to-vc(callee-source, argument-sources)
+    miss
+      back make none
+
+task binary-op-to-vc
+  mark private
+  take operator, like binary-op
+  take left-vc, like vc-expression
+  take right-vc, like vc-expression
+  like maybe, like vc-expression
+
+  sift operator
+    case plus
+      firm node
+        make vc-expression.vc-add
+          bind left, left-vc
+          bind right, right-vc
+
+      back make some, bind value, node
+    case minus
+      firm node
+        make vc-expression.vc-sub
+          bind left, left-vc
+          bind right, right-vc
+
+      back make some, bind value, node
+    case times
+      firm node
+        make vc-expression.vc-mul
+          bind left, left-vc
+          bind right, right-vc
+
+      back make some, bind value, node
+    case equal
+      firm node
+        make vc-expression.vc-eq
+          bind left, left-vc
+          bind right, right-vc
+
+      back make some, bind value, node
+    case unequal
+      firm node
+        make vc-expression.vc-neq
+          bind left, left-vc
+          bind right, right-vc
+
+      back make some, bind value, node
+    case below
+      firm node
+        make vc-expression.vc-lt
+          bind left, left-vc
+          bind right, right-vc
+
+      back make some, bind value, node
+    case at-most
+      firm node
+        make vc-expression.vc-le
+          bind left, left-vc
+          bind right, right-vc
+
+      back make some, bind value, node
+    case above
+      firm node
+        make vc-expression.vc-gt
+          bind left, left-vc
+          bind right, right-vc
+
+      back make some, bind value, node
+    case at-least
+      firm node
+        make vc-expression.vc-ge
+          bind left, left-vc
+          bind right, right-vc
+
+      back make some, bind value, node
+    case both
+      firm node
+        make vc-expression.vc-and
+          bind left, left-vc
+          bind right, right-vc
+
+      back make some, bind value, node
+    case either
+      firm node
+        make vc-expression.vc-or
+          bind left, left-vc
+          bind right, right-vc
+
+      back make some, bind value, node
+    miss
+      back make none
+
+task call-expression-to-vc
+  mark roam
+  mark private
+  take callee-source, like expression
+  take argument-sources, like list, like expression
+  like maybe, like vc-expression
+
+  flex callee-name, ''
+
+  sift callee-source
+    case variable
+      take name, name identifier
+
+      save callee-name, identifier
+    miss
+      back make none
+
+  firm is-unary-not
+    and
+      is-equal(callee-name, 'not')
+      is-equal(argument-sources.length, 1)
+
+  case is-unary-not
+    sift ast-expression-to-vc(argument-sources.get(0))
+      case none
+        back make none
+      case some
+        take value, name inner-vc
+
+        firm not-node
+          make vc-expression.vc-not
+            bind inner, inner-vc
+
+        back make some, bind value, not-node
+
+  firm is-unary-negate
+    and
+      is-equal(callee-name, 'negate')
+      is-equal(argument-sources.length, 1)
+
+  case is-unary-negate
+    sift ast-expression-to-vc(argument-sources.get(0))
+      case none
+        back make none
+      case some
+        take value, name inner-vc
+
+        firm zero-vc
+          make vc-expression.vc-int
+            bind value, 0
+        firm negated-vc
+          make vc-expression.vc-sub
+            bind left, zero-vc
+            bind right, inner-vc
+
+        back make some, bind value, negated-vc
+
+  firm is-variadic-and
+    and
+      is-equal(callee-name, 'and')
+      is-minimum(argument-sources.length, 2)
+
+  case is-variadic-and
+    sift ast-expression-to-vc(argument-sources.get(0))
+      case none
+        back make none
+      case some
+        take value, name first-vc
+
+        flex combined, first-vc
+        flex index, 1
+
+        walk case, is-below(index, argument-sources.length)
+          sift ast-expression-to-vc(argument-sources.get(index))
+            case none
+              back make none
+            case some
+              take value, name next-vc
+
+              firm joined
+                make vc-expression.vc-and
+                  bind left, combined
+                  bind right, next-vc
+
+              save combined, joined
+
+          save index, add(index, 1)
+
+        back make some, bind value, combined
+
+  firm is-variadic-or
+    and
+      is-equal(callee-name, 'or')
+      is-minimum(argument-sources.length, 2)
+
+  case is-variadic-or
+    sift ast-expression-to-vc(argument-sources.get(0))
+      case none
+        back make none
+      case some
+        take value, name first-vc
+
+        flex combined, first-vc
+        flex index, 1
+
+        walk case, is-below(index, argument-sources.length)
+          sift ast-expression-to-vc(argument-sources.get(index))
+            case none
+              back make none
+            case some
+              take value, name next-vc
+
+              firm joined
+                make vc-expression.vc-or
+                  bind left, combined
+                  bind right, next-vc
+
+              save combined, joined
+
+          save index, add(index, 1)
+
+        back make some, bind value, combined
+
+  case is-unequal(argument-sources.length, 2)
+    back make none
+
+  firm left-converted, ast-expression-to-vc(argument-sources.get(0))
+  firm right-converted, ast-expression-to-vc(argument-sources.get(1))
+
+  sift left-converted
+    case none
+      back make none
+    case some
+      take value, name left-vc
+
+      sift right-converted
+        case none
+          back make none
+        case some
+          take value, name right-vc
+
+          sift callee-name
+            case 'add'
+              back
+                binary-op-to-vc
+                  bind operator, make binary-op.plus
+                  bind left-vc, left-vc
+                  bind right-vc, right-vc
+            case 'subtract'
+              back
+                binary-op-to-vc
+                  bind operator, make binary-op.minus
+                  bind left-vc, left-vc
+                  bind right-vc, right-vc
+            case 'multiply'
+              back
+                binary-op-to-vc
+                  bind operator, make binary-op.times
+                  bind left-vc, left-vc
+                  bind right-vc, right-vc
+            case 'is-equal'
+              back
+                binary-op-to-vc
+                  bind operator, make binary-op.equal
+                  bind left-vc, left-vc
+                  bind right-vc, right-vc
+            case 'is-same'
+              back
+                binary-op-to-vc
+                  bind operator, make binary-op.equal
+                  bind left-vc, left-vc
+                  bind right-vc, right-vc
+            case 'is-unequal'
+              back
+                binary-op-to-vc
+                  bind operator, make binary-op.unequal
+                  bind left-vc, left-vc
+                  bind right-vc, right-vc
+            case 'is-different'
+              back
+                binary-op-to-vc
+                  bind operator, make binary-op.unequal
+                  bind left-vc, left-vc
+                  bind right-vc, right-vc
+            case 'is-below'
+              back
+                binary-op-to-vc
+                  bind operator, make binary-op.below
+                  bind left-vc, left-vc
+                  bind right-vc, right-vc
+            case 'is-maximum'
+              back
+                binary-op-to-vc
+                  bind operator, make binary-op.at-most
+                  bind left-vc, left-vc
+                  bind right-vc, right-vc
+            case 'is-above'
+              back
+                binary-op-to-vc
+                  bind operator, make binary-op.above
+                  bind left-vc, left-vc
+                  bind right-vc, right-vc
+            case 'is-minimum'
+              back
+                binary-op-to-vc
+                  bind operator, make binary-op.at-least
+                  bind left-vc, left-vc
+                  bind right-vc, right-vc
+            miss
+              back make none
+
+task substitute-vc-result
+  mark roam
+  mark private
+  take source, like vc-expression
+  take replacement, like vc-expression
+  like vc-expression
+
+  sift source
+    case vc-result
+      back replacement
+    case vc-not
+      take inner, name inner-vc
+
+      back
+        make vc-expression.vc-not
+          bind inner, substitute-vc-result(inner-vc, replacement)
+    case vc-add
+      take left, name left-vc
+      take right, name right-vc
+
+      back
+        make vc-expression.vc-add
+          bind left, substitute-vc-result(left-vc, replacement)
+          bind right, substitute-vc-result(right-vc, replacement)
+    case vc-sub
+      take left, name left-vc
+      take right, name right-vc
+
+      back
+        make vc-expression.vc-sub
+          bind left, substitute-vc-result(left-vc, replacement)
+          bind right, substitute-vc-result(right-vc, replacement)
+    case vc-mul
+      take left, name left-vc
+      take right, name right-vc
+
+      back
+        make vc-expression.vc-mul
+          bind left, substitute-vc-result(left-vc, replacement)
+          bind right, substitute-vc-result(right-vc, replacement)
+    case vc-eq
+      take left, name left-vc
+      take right, name right-vc
+
+      back
+        make vc-expression.vc-eq
+          bind left, substitute-vc-result(left-vc, replacement)
+          bind right, substitute-vc-result(right-vc, replacement)
+    case vc-neq
+      take left, name left-vc
+      take right, name right-vc
+
+      back
+        make vc-expression.vc-neq
+          bind left, substitute-vc-result(left-vc, replacement)
+          bind right, substitute-vc-result(right-vc, replacement)
+    case vc-lt
+      take left, name left-vc
+      take right, name right-vc
+
+      back
+        make vc-expression.vc-lt
+          bind left, substitute-vc-result(left-vc, replacement)
+          bind right, substitute-vc-result(right-vc, replacement)
+    case vc-le
+      take left, name left-vc
+      take right, name right-vc
+
+      back
+        make vc-expression.vc-le
+          bind left, substitute-vc-result(left-vc, replacement)
+          bind right, substitute-vc-result(right-vc, replacement)
+    case vc-gt
+      take left, name left-vc
+      take right, name right-vc
+
+      back
+        make vc-expression.vc-gt
+          bind left, substitute-vc-result(left-vc, replacement)
+          bind right, substitute-vc-result(right-vc, replacement)
+    case vc-ge
+      take left, name left-vc
+      take right, name right-vc
+
+      back
+        make vc-expression.vc-ge
+          bind left, substitute-vc-result(left-vc, replacement)
+          bind right, substitute-vc-result(right-vc, replacement)
+    case vc-and
+      take left, name left-vc
+      take right, name right-vc
+
+      back
+        make vc-expression.vc-and
+          bind left, substitute-vc-result(left-vc, replacement)
+          bind right, substitute-vc-result(right-vc, replacement)
+    case vc-or
+      take left, name left-vc
+      take right, name right-vc
+
+      back
+        make vc-expression.vc-or
+          bind left, substitute-vc-result(left-vc, replacement)
+          bind right, substitute-vc-result(right-vc, replacement)
+    case vc-implies
+      take premise, name premise-vc
+      take conclusion, name conclusion-vc
+
+      back
+        make vc-expression.vc-implies
+          bind premise, substitute-vc-result(premise-vc, replacement)
+          bind conclusion, substitute-vc-result(conclusion-vc, replacement)
+    miss
+      back source
+
+task single-return-expression-vc
+  mark private
+  take body, like list, like statement
+  like maybe, like vc-expression
+
+  case is-unequal(body.length, 1)
+    back make none
+
+  firm sole-statement, body.get(0)
+
+  sift sole-statement
+    case return
+      take value, name return-option
+
+      sift return-option
+        case none
+          back make none
+        case some
+          take value, name return-expression
+
+          back ast-expression-to-vc(return-expression)
+    miss
+      back make none
+
+# ---- 5. Extracting contracts from tasks and desugared rules ----
+
+task parameter-domain-kind
+  mark private
+  take type-option, like maybe, like type
+  like text
+
+  sift type-option
+    case none
+      back 'integer'
+    case some
+      take value, name declared-type
+
+      sift declared-type
+        case number
+          back 'integer'
+        case boolean
+          back 'boolean'
+        case unknown
+          back 'integer'
+        case named
+          take name, name type-name
+
+          sift type-name
+            case 'number'
+              back 'integer'
+            case 'integer'
+              back 'integer'
+            case 'natural'
+              back 'integer'
+            case 'natural-number'
+              back 'integer'
+            case 'size'
+              back 'integer'
+            case 'i8'
+              back 'integer'
+            case 'i16'
+              back 'integer'
+            case 'i32'
+              back 'integer'
+            case 'i64'
+              back 'integer'
+            case 'u8'
+              back 'integer'
+            case 'u16'
+              back 'integer'
+            case 'u32'
+              back 'integer'
+            case 'u64'
+              back 'integer'
+            case 'boolean'
+              back 'boolean'
+            miss
+              back 'unsupported'
+        miss
+          back 'unsupported'
+
+task parameter-is-natural-type
+  mark private
+  take parameter, like function-param
+  like boolean
+
+  sift parameter.refine
+    case some
+      take value, name refinement-value
+
+      sift refinement-value
+        case natural
+          back true
+    case none
+      void
+
+  sift parameter.type
+    case none
+      back false
+    case some
+      take value, name declared-type
+
+      sift declared-type
+        case named
+          take name, name type-name
+
+          sift type-name
+            case 'natural'
+              back true
+            case 'natural-number'
+              back true
+            case 'u8'
+              back true
+            case 'u16'
+              back true
+            case 'u32'
+              back true
+            case 'u64'
+              back true
+            miss
+              back false
+        miss
+          back false
+
+task result-domain-supported
+  mark private
+  take result-option, like maybe, like type
+  like boolean
+
+  sift result-option
+    case none
+      back true
+    case some
+      take value, name result-type
+
+      sift result-type
+        case unit
+          back true
+        miss
+          firm kind, parameter-domain-kind(result-option)
+
+          back is-unequal(kind, 'unsupported')
+
+task is-none-statements
+  mark private
+  take option, like maybe, like list, like statement
+  like boolean
+
+  sift option
+    case none
+      back true
+    case some
+      back false
+
+task unwrap-rule-guards
+  mark roam
+  mark private
+  take statements, like list, like statement
+  take accumulated-guards, like list, like expression
+  like single-return-rule-parts
+
+  case is-equal(statements.length, 0)
+    back
+      make single-return-rule-parts
+        bind guards, accumulated-guards
+        bind goal, make none
+
+  firm last-index, subtract(statements.length, 1)
+  firm final-statement, statements.get(last-index)
+
+  sift final-statement
+    case hold
+      take expr, name goal-expression
+
+      firm wrapped-goal
+        make some
+          bind value, goal-expression
+
+      back
+        make single-return-rule-parts
+          bind guards, accumulated-guards
+          bind goal, wrapped-goal
+    case if
+      take branches, name if-branches
+      take otherwise, name else-option
+
+      firm is-single-guard
+        and
+          is-equal(if-branches.length, 1)
+          is-none-statements(else-option)
+
+      case is-single-guard
+        firm guard-branch, if-branches.get(0)
+
+        accumulated-guards.push(guard-branch.cond)
+
+        back unwrap-rule-guards(guard-branch.body, accumulated-guards)
+
+      back
+        make single-return-rule-parts
+          bind guards, accumulated-guards
+          bind goal, make none
+    miss
+      back
+        make single-return-rule-parts
+          bind guards, accumulated-guards
+          bind goal, make none
+
+task extract-contract-from-statement
+  mark private
+  take declaration, like statement
+  like maybe, like extracted-contract
+
+  sift declaration
+    case function
+      firm function-name, name
+      firm function-params, params
+      firm function-body, body
+      firm is-axiom, axiom
+      firm is-open, open
+      firm is-stub, stub
+      firm is-claim, claim
+      firm is-theorem, theorem
+      firm raw-preconditions, read have
+      firm raw-postconditions, read must
+
+      firm should-skip
+        or
+          is-axiom
+          is-open
+          is-stub
+
+      case should-skip
+        back make none
+
+      flex preconditions, like list, like expression
+        make list
+      flex postconditions, like list, like expression
+        make list
+      flex parameter-names, like list, like text
+        make list
+      flex parameter-kinds, like list, like text
+        make list
+      flex supported, result-domain-supported(result)
+
+      walk function-params
+        take parameter
+
+        firm kind, parameter-domain-kind(parameter.type)
+
+        case is-equal(kind, 'unsupported')
+          save supported, false
+
+        parameter-names.push(parameter.name)
+        parameter-kinds.push(kind)
+
+        case parameter-is-natural-type(parameter)
+          firm natural-bound
+            make-binary-expression
+              bind operator, make binary-op.at-least
+              bind left-side, make-variable-expression(parameter.name)
+              bind right-side, make-integer-expression(0)
+
+          preconditions.push(natural-bound)
+
+      walk raw-preconditions
+        take pre-expression
+
+        preconditions.push(pre-expression)
+
+      walk raw-postconditions
+        take post-expression
+
+        postconditions.push(post-expression)
+
+      firm has-rule-goal-in-body
+        and
+          or(is-theorem, is-claim)
+          is-equal(postconditions.length, 0)
+          is-above(function-body.length, 0)
+
+      case has-rule-goal-in-body
+        flex initial-guards, like list, like expression
+          make list
+        firm unwrapped, unwrap-rule-guards(function-body, initial-guards)
+
+        sift unwrapped.goal
+          case some
+            take value, name goal-expression
+
+            walk unwrapped.guards
+              take guard-expression
+
+              preconditions.push(guard-expression)
+
+            postconditions.push(goal-expression)
+          case none
+            void
+
+      case is-equal(postconditions.length, 0)
+        back make none
+
+      firm is-rule-kind, or(is-theorem, is-claim)
+      firm is-executable
+        and
+          not(is-rule-kind)
+          is-above(function-body.length, 0)
+
+      firm extracted
+        make extracted-contract
+          bind task-name, function-name
+          bind is-executable, is-executable
+          bind is-rule, is-rule-kind
+          bind supported, supported
+          bind parameter-names, parameter-names
+          bind parameter-kinds, parameter-kinds
+          bind preconditions, preconditions
+          bind postconditions, postconditions
+          bind body, function-body
+
+      back make some, bind value, extracted
+    miss
+      back make none
+
+# ---- 6. Deterministic AST constant harvesting and input grid synthesis ----
+
+task record-constant
+  mark private
+  take collector, like constant-collector
+  take amount, like number
+
+  case is-minimum(collector.values.length, 24)
+    back
+
+  firm key, '{amount}'
+
+  case not(collector.seen.has(key))
+    collector.seen.set(key, true)
+    collector.values.push(amount)
+
+task harvest-expression-constants
+  mark roam
+  mark private
+  take source, like expression
+  take collector, like constant-collector
+
+  case is-minimum(collector.values.length, 24)
+    back
+
+  sift source
+    case integer
+      take value, name amount
+
+      record-constant(collector, amount)
+    case unary
+      take op, name operator
+      take operand, name inner-source
+
+      sift operator
+        case negate
+          sift inner-source
+            case integer
+              take value, name amount
+
+              record-constant(collector, subtract(0, amount))
+            miss
+              harvest-expression-constants(inner-source, collector)
+        miss
+          harvest-expression-constants(inner-source, collector)
+    case binary
+      take left, name left-source
+      take right, name right-source
+
+      harvest-expression-constants(left-source, collector)
+      harvest-expression-constants(right-source, collector)
+    case call
+      take args, name argument-sources
+
+      walk argument-sources
+        take argument-source
+
+        harvest-expression-constants(argument-source, collector)
+    case conditional
+      take branches, name conditional-branches
+      take otherwise, name else-option
+
+      walk conditional-branches
+        take branch
+
+        harvest-expression-constants(branch.cond, collector)
+        harvest-expression-constants(branch.value, collector)
+
+      sift else-option
+        case some
+          take value, name else-expression
+
+          harvest-expression-constants(else-expression, collector)
+        case none
+          void
+    miss
+      void
+
+task harvest-statement-constants
+  mark roam
+  mark private
+  take statements, like list, like statement
+  take collector, like constant-collector
+
+  walk statements
+    take current
+
+    case is-minimum(collector.values.length, 24)
+      back
+
+    sift current
+      case let
+        take init, name initial-expression
+
+        harvest-expression-constants(initial-expression, collector)
+      case assign
+        take value, name assigned-expression
+
+        harvest-expression-constants(assigned-expression, collector)
+      case expression
+        take expr, name inner-expression
+
+        harvest-expression-constants(inner-expression, collector)
+      case if
+        take branches, name if-branches
+        take otherwise, name else-option
+
+        walk if-branches
+          take branch
+
+          harvest-expression-constants(branch.cond, collector)
+          harvest-statement-constants(branch.body, collector)
+
+        sift else-option
+          case some
+            take value, name else-body
+
+            harvest-statement-constants(else-body, collector)
+          case none
+            void
+      case while
+        take cond, name loop-condition
+        take body, name loop-body
+
+        harvest-expression-constants(loop-condition, collector)
+        harvest-statement-constants(loop-body, collector)
+      case return
+        take value, name return-option
+
+        sift return-option
+          case some
+            take value, name return-expression
+
+            harvest-expression-constants(return-expression, collector)
+          case none
+            void
+      case hold
+        take expr, name hold-expression
+
+        harvest-expression-constants(hold-expression, collector)
+      miss
+        void
+
+task build-deterministic-integer-candidates
+  mark private
+  take preconditions, like list, like expression
+  take postconditions, like list, like expression
+  take body, like list, like statement
+  like list, like number
+
+  flex harvested-seen
+    like hash
+      like text
+      like boolean
+    make hash
+  flex harvested-values, like list, like number
+    make list
+  firm collector
+    make constant-collector
+      bind seen, harvested-seen
+      bind values, harvested-values
+
+  walk preconditions
+    take pre-expression
+
+    harvest-expression-constants(pre-expression, collector)
+
+  walk postconditions
+    take post-expression
+
+    harvest-expression-constants(post-expression, collector)
+
+  harvest-statement-constants(body, collector)
+
+  flex raw, like list, like number
+    make list
+
+  # Mandatory deterministic boundary anchors ordered closest-to-zero first,
+  # followed immediately by harvested contract constants so multi-arity
+  # slices always retain contract boundaries alongside wide anchors.
+  raw.push(0)
+  raw.push(1)
+  raw.push(-1)
+  raw.push(2)
+  raw.push(-2)
+
+  walk collector.values
+    take constant-value
+
+    raw.push(constant-value)
+    raw.push(subtract(constant-value, 1))
+    raw.push(add(constant-value, 1))
+
+  raw.push(10)
+  raw.push(-10)
+  raw.push(1000)
+  raw.push(-1000)
+
+  flex candidates, like list, like number
+    make list
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk raw
+    take candidate
+
+    case is-below(candidates.length, 36)
+      firm key, '{candidate}'
+
+      case not(seen.has(key))
+        seen.set(key, true)
+        candidates.push(candidate)
+
+  back candidates
+
+task candidate-values-for-parameter
+  mark private
+  take domain-kind, like text
+  take integer-candidates, like list, like number
+  take maximum-count, like number
+  like list, like exact-val
+
+  flex out, like list, like exact-val
+    make list
+
+  case is-equal(domain-kind, 'boolean')
+    firm false-value
+      make exact-val.exact-truth
+        bind flag, false
+    firm true-value
+      make exact-val.exact-truth
+        bind flag, true
+
+    out.push(false-value)
+    out.push(true-value)
+    back out
+
+  flex index, 0
+
+  walk case, and(is-below(index, integer-candidates.length), is-below(index, maximum-count))
+    firm whole-value, big-from-number(integer-candidates.get(index))
+    firm wrapped
+      make exact-val.exact-whole
+        bind value, whole-value
+
+    out.push(wrapped)
+    save index, add(index, 1)
+
+  back out
+
+task append-tuple-if-new
+  mark private
+  take tuples, like list, like input-tuple
+  take seen
+    like hash
+      like text
+      like boolean
+  take bindings, like list, like input-binding
+
+  firm signature, format-bindings(bindings)
+
+  case not(seen.has(signature))
+    firm entry
+      make input-tuple
+        bind bindings, bindings
+
+    seen.set(signature, true)
+    tuples.push(entry)
+
+task build-cartesian-tuples
+  mark roam
+  mark private
+  take parameter-names, like list, like text
+  take domains, like list, like list, like exact-val
+  take position-index, like number
+  take prefix, like list, like input-binding
+  take tuples, like list, like input-tuple
+  take seen
+    like hash
+      like text
+      like boolean
+  take maximum-tuples, like number
+
+  case is-minimum(tuples.length, maximum-tuples)
+    back
+
+  case is-equal(position-index, parameter-names.length)
+    append-tuple-if-new
+      bind tuples, tuples
+      bind seen, seen
+      bind bindings, prefix.copy()
+    back
+
+  firm parameter-name, parameter-names.get(position-index)
+  firm choices, domains.get(position-index)
+
+  walk choices
+    take choice
+
+    case is-minimum(tuples.length, maximum-tuples)
+      back
+
+    flex extended, prefix.copy()
+
+    extended.push
+      make input-binding
+        bind name, parameter-name
+        bind value, choice
+
+    build-cartesian-tuples
+      bind parameter-names, parameter-names
+      bind domains, domains
+      bind position-index, add(position-index, 1)
+      bind prefix, extended
+      bind tuples, tuples
+      bind seen, seen
+      bind maximum-tuples, maximum-tuples
+
+task make-exact-for-kind
+  mark private
+  take domain-kind, like text
+  take candidate-value, like number
+  like exact-val
+
+  case is-equal(domain-kind, 'boolean')
+    back make exact-val.exact-truth, bind flag, is-unequal(candidate-value, 0)
+
+  back make exact-val.exact-whole, bind value, big-from-number(candidate-value)
+
+task generate-input-tuples
+  mark private
+  take parameter-names, like list, like text
+  take parameter-kinds, like list, like text
+  take integer-candidates, like list, like number
+  like list, like input-tuple
+
+  flex tuples, like list, like input-tuple
+    make list
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  firm arity, parameter-names.length
+
+  case is-equal(arity, 0)
+    flex empty-bindings, like list, like input-binding
+      make list
+    firm empty-tuple
+      make input-tuple
+        bind bindings, empty-bindings
+
+    tuples.push(empty-tuple)
+    back tuples
+
+  flex per-parameter-cap, 36
+  flex cartesian-cap, 216
+
+  case is-equal(arity, 2)
+    save per-parameter-cap, 12
+
+  case is-equal(arity, 3)
+    save per-parameter-cap, 6
+
+  case is-equal(arity, 4)
+    save per-parameter-cap, 4
+    save cartesian-cap, 192
+
+  case is-above(arity, 4)
+    save per-parameter-cap, 3
+    save cartesian-cap, 192
+
+  flex domains, like list, like list, like exact-val
+    make list
+  flex index, 0
+
+  walk case, is-below(index, arity)
+    firm domain-values
+      candidate-values-for-parameter
+        bind domain-kind, parameter-kinds.get(index)
+        bind integer-candidates, integer-candidates
+        bind maximum-count, per-parameter-cap
+
+    domains.push(domain-values)
+    save index, add(index, 1)
+
+  flex empty-prefix, like list, like input-binding
+    make list
+
+  build-cartesian-tuples
+    bind parameter-names, parameter-names
+    bind domains, domains
+    bind position-index, 0
+    bind prefix, empty-prefix
+    bind tuples, tuples
+    bind seen, seen
+    bind maximum-tuples, cartesian-cap
+
+  # For 2+ parameters, sweep diagonal (stride 0) and deterministic Latin
+  # strata (strides 1 and 2) plus single-coordinate anchor perturbations
+  # across all harvested candidates in O(K * arity) time so 3-6+ parameter
+  # tasks cover all boundary anchors without exponential blowup.
+  firm candidate-count, integer-candidates.length
+
+  case and(is-above(arity, 1), is-above(candidate-count, 0))
+    flex strata-strides, like list, like number
+      make list
+
+    strata-strides.push(0)
+    strata-strides.push(1)
+    strata-strides.push(2)
+
+    walk strata-strides
+      take stride
+
+      flex step-index, 0
+
+      walk case, is-below(step-index, candidate-count)
+        case is-minimum(tuples.length, 320)
+          back tuples
+
+        flex stratum, like list, like input-binding
+          make list
+        flex coordinate-index, 0
+        flex cursor, step-index
+
+        walk case, is-below(coordinate-index, arity)
+          firm candidate-value, integer-candidates.get(cursor)
+          firm bound-value
+            make-exact-for-kind(parameter-kinds.get(coordinate-index), candidate-value)
+
+          stratum.push
+            make input-binding
+              bind name, parameter-names.get(coordinate-index)
+              bind value, bound-value
+
+          save cursor, add(cursor, stride)
+
+          walk case, is-minimum(cursor, candidate-count)
+            save cursor, subtract(cursor, candidate-count)
+
+          save coordinate-index, add(coordinate-index, 1)
+
+        append-tuple-if-new
+          bind tuples, tuples
+          bind seen, seen
+          bind bindings, stratum
+
+        save step-index, add(step-index, 1)
+
+    flex base-anchors, like list, like number
+      make list
+
+    base-anchors.push(0)
+    base-anchors.push(1)
+    base-anchors.push(-1)
+
+    walk base-anchors
+      take anchor-value
+
+      flex vary-index, 0
+
+      walk case, is-below(vary-index, arity)
+        walk integer-candidates
+          take candidate-value
+
+          case is-minimum(tuples.length, 384)
+            back tuples
+
+          flex varied, like list, like input-binding
+            make list
+          flex slot-index, 0
+
+          walk case, is-below(slot-index, arity)
+            flex chosen, anchor-value
+
+            case is-equal(slot-index, vary-index)
+              save chosen, candidate-value
+
+            firm bound-value
+              make-exact-for-kind(parameter-kinds.get(slot-index), chosen)
+
+            varied.push
+              make input-binding
+                bind name, parameter-names.get(slot-index)
+                bind value, bound-value
+            save slot-index, add(slot-index, 1)
+
+          append-tuple-if-new
+            bind tuples, tuples
+            bind seen, seen
+            bind bindings, varied
+
+        save vary-index, add(vary-index, 1)
+
+  back tuples
+
+# ---- 7. Formatting exact values and concrete witness assignments ----
+
+task format-exact-value
+  mark private
+  take value, like exact-val
+  like text
+
+  sift value
+    case exact-whole
+      take value, name amount
+
+      back amount.text()
+    case exact-truth
+      take flag, name truth-flag
+
+      fork
+        case truth-flag
+          back 'true'
+        miss
+          back 'false'
+    case exact-unread
+      back 'unread'
+
+task format-bindings
+  mark private
+  take bindings, like list, like input-binding
+  like text
+
+  case is-equal(bindings.length, 0)
+    back '(no parameters)'
+
+  flex parts, like list, like text
+    make list
+
+  walk bindings
+    take entry
+
+    firm rendered, format-exact-value(entry.value)
+
+    parts.push('{entry.name} = {rendered}')
+
+  back parts.join(', ')
+
+task format-assignment-with-return
+  mark private
+  take bindings, like list, like input-binding
+  take return-value, like exact-val
+  like text
+
+  firm input-text, format-bindings(bindings)
+  firm return-text, format-exact-value(return-value)
+
+  back '{input-text}, back = {return-text}'
+
+# ---- 8. Pure-Term exact big-integer and boolean bounded interpreter ----
+
+task exact-values-equal
+  mark private
+  take left-value, like exact-val
+  take right-value, like exact-val
+  like maybe, like boolean
+
+  sift left-value
+    case exact-whole
+      take value, name left-whole
+
+      sift right-value
+        case exact-whole
+          take value, name right-whole
+
+          back make some, bind value, is-equal(big-compare(left-whole, right-whole), 0)
+        miss
+          back make none
+    case exact-truth
+      take flag, name left-flag
+
+      sift right-value
+        case exact-truth
+          take flag, name right-flag
+
+          back make some, bind value, is-equal(left-flag, right-flag)
+        miss
+          back make none
+    case exact-unread
+      back make none
+
+task evaluate-binary-exact
+  mark private
+  take operator, like binary-op
+  take left-value, like exact-val
+  take right-value, like exact-val
+  like exact-val
+
+  sift operator
+    case both
+      sift left-value
+        case exact-truth
+          take flag, name left-flag
+
+          sift right-value
+            case exact-truth
+              take flag, name right-flag
+
+              back make exact-val.exact-truth, bind flag, and(left-flag, right-flag)
+            miss
+              back make exact-val.exact-unread
+        miss
+          back make exact-val.exact-unread
+    case either
+      sift left-value
+        case exact-truth
+          take flag, name left-flag
+
+          sift right-value
+            case exact-truth
+              take flag, name right-flag
+
+              back make exact-val.exact-truth, bind flag, or(left-flag, right-flag)
+            miss
+              back make exact-val.exact-unread
+        miss
+          back make exact-val.exact-unread
+    case equal
+      sift exact-values-equal(left-value, right-value)
+        case some
+          take value, name same
+
+          back make exact-val.exact-truth, bind flag, same
+        case none
+          back make exact-val.exact-unread
+    case unequal
+      sift exact-values-equal(left-value, right-value)
+        case some
+          take value, name same
+
+          back make exact-val.exact-truth, bind flag, not(same)
+        case none
+          back make exact-val.exact-unread
+    miss
+      sift left-value
+        case exact-whole
+          take value, name left-whole
+
+          sift right-value
+            case exact-whole
+              take value, name right-whole
+
+              firm zero, big-from-number(0)
+
+              sift operator
+                case plus
+                  back make exact-val.exact-whole, bind value, big-add(left-whole, right-whole)
+                case minus
+                  back make exact-val.exact-whole, bind value, big-subtract(left-whole, right-whole)
+                case times
+                  back make exact-val.exact-whole, bind value, big-multiply(left-whole, right-whole)
+                case divide
+                  case is-equal(big-compare(right-whole, zero), 0)
+                    back make exact-val.exact-unread
+
+                  back make exact-val.exact-whole, bind value, big-divide(left-whole, right-whole)
+                case remainder
+                  case is-equal(big-compare(right-whole, zero), 0)
+                    back make exact-val.exact-unread
+
+                  back make exact-val.exact-whole, bind value, big-remainder(left-whole, right-whole)
+                case below
+                  back make exact-val.exact-truth, bind flag, is-below(big-compare(left-whole, right-whole), 0)
+                case at-most
+                  back make exact-val.exact-truth, bind flag, is-maximum(big-compare(left-whole, right-whole), 0)
+                case above
+                  back make exact-val.exact-truth, bind flag, is-above(big-compare(left-whole, right-whole), 0)
+                case at-least
+                  back make exact-val.exact-truth, bind flag, is-minimum(big-compare(left-whole, right-whole), 0)
+                miss
+                  back make exact-val.exact-unread
+            miss
+              back make exact-val.exact-unread
+        miss
+          back make exact-val.exact-unread
+
+task evaluate-builtin-call
+  mark roam
+  mark private
+  take callee-name, like text
+  take argument-sources, like list, like expression
+  take environment, like pure-eval-environment
+  like exact-val
+
+  firm is-one-arg, is-equal(argument-sources.length, 1)
+
+  case is-one-arg
+    firm only-value, evaluate-pure-expression(argument-sources.get(0), environment)
+
+    sift callee-name
+      case 'not'
+        sift only-value
+          case exact-truth
+            take flag, name truth-flag
+
+            back make exact-val.exact-truth, bind flag, not(truth-flag)
+          miss
+            back make exact-val.exact-unread
+      case 'negate'
+        sift only-value
+          case exact-whole
+            take value, name whole-value
+
+            back make exact-val.exact-whole, bind value, big-negate(whole-value)
+          miss
+            back make exact-val.exact-unread
+      case 'increment'
+        sift only-value
+          case exact-whole
+            take value, name whole-value
+
+            back make exact-val.exact-whole, bind value, big-add(whole-value, big-from-number(1))
+          miss
+            back make exact-val.exact-unread
+      case 'decrement'
+        sift only-value
+          case exact-whole
+            take value, name whole-value
+
+            back make exact-val.exact-whole, bind value, big-subtract(whole-value, big-from-number(1))
+          miss
+            back make exact-val.exact-unread
+      case 'absolute'
+        sift only-value
+          case exact-whole
+            take value, name whole-value
+
+            case is-below(big-compare(whole-value, big-from-number(0)), 0)
+              back make exact-val.exact-whole, bind value, big-negate(whole-value)
+
+            back only-value
+          miss
+            back make exact-val.exact-unread
+      case 'abs'
+        sift only-value
+          case exact-whole
+            take value, name whole-value
+
+            case is-below(big-compare(whole-value, big-from-number(0)), 0)
+              back make exact-val.exact-whole, bind value, big-negate(whole-value)
+
+            back only-value
+          miss
+            back make exact-val.exact-unread
+      miss
+        void
+
+  firm is-variadic-and
+    and
+      is-equal(callee-name, 'and')
+      is-minimum(argument-sources.length, 2)
+
+  case is-variadic-and
+    flex all-true, true
+
+    walk argument-sources
+      take argument-source
+
+      firm evaluated, evaluate-pure-expression(argument-source, environment)
+
+      sift evaluated
+        case exact-truth
+          take flag, name truth-flag
+
+          case not(truth-flag)
+            save all-true, false
+        miss
+          back make exact-val.exact-unread
+
+    back make exact-val.exact-truth, bind flag, all-true
+
+  firm is-variadic-or
+    and
+      is-equal(callee-name, 'or')
+      is-minimum(argument-sources.length, 2)
+
+  case is-variadic-or
+    flex any-true, false
+
+    walk argument-sources
+      take argument-source
+
+      firm evaluated, evaluate-pure-expression(argument-source, environment)
+
+      sift evaluated
+        case exact-truth
+          take flag, name truth-flag
+
+          case truth-flag
+            save any-true, true
+        miss
+          back make exact-val.exact-unread
+
+    back make exact-val.exact-truth, bind flag, any-true
+
+  firm is-two-args, is-equal(argument-sources.length, 2)
+
+  case is-two-args
+    firm left-value, evaluate-pure-expression(argument-sources.get(0), environment)
+    firm right-value, evaluate-pure-expression(argument-sources.get(1), environment)
+
+    sift callee-name
+      case 'add'
+        back
+          evaluate-binary-exact
+            bind operator, make binary-op.plus
+            bind left-value, left-value
+            bind right-value, right-value
+      case 'subtract'
+        back
+          evaluate-binary-exact
+            bind operator, make binary-op.minus
+            bind left-value, left-value
+            bind right-value, right-value
+      case 'multiply'
+        back
+          evaluate-binary-exact
+            bind operator, make binary-op.times
+            bind left-value, left-value
+            bind right-value, right-value
+      case 'divide'
+        back
+          evaluate-binary-exact
+            bind operator, make binary-op.divide
+            bind left-value, left-value
+            bind right-value, right-value
+      case 'modulo'
+        back
+          evaluate-binary-exact
+            bind operator, make binary-op.remainder
+            bind left-value, left-value
+            bind right-value, right-value
+      case 'remainder'
+        back
+          evaluate-binary-exact
+            bind operator, make binary-op.remainder
+            bind left-value, left-value
+            bind right-value, right-value
+      case 'is-equal'
+        back
+          evaluate-binary-exact
+            bind operator, make binary-op.equal
+            bind left-value, left-value
+            bind right-value, right-value
+      case 'is-same'
+        back
+          evaluate-binary-exact
+            bind operator, make binary-op.equal
+            bind left-value, left-value
+            bind right-value, right-value
+      case 'is-unequal'
+        back
+          evaluate-binary-exact
+            bind operator, make binary-op.unequal
+            bind left-value, left-value
+            bind right-value, right-value
+      case 'is-different'
+        back
+          evaluate-binary-exact
+            bind operator, make binary-op.unequal
+            bind left-value, left-value
+            bind right-value, right-value
+      case 'is-below'
+        back
+          evaluate-binary-exact
+            bind operator, make binary-op.below
+            bind left-value, left-value
+            bind right-value, right-value
+      case 'is-maximum'
+        back
+          evaluate-binary-exact
+            bind operator, make binary-op.at-most
+            bind left-value, left-value
+            bind right-value, right-value
+      case 'is-above'
+        back
+          evaluate-binary-exact
+            bind operator, make binary-op.above
+            bind left-value, left-value
+            bind right-value, right-value
+      case 'is-minimum'
+        back
+          evaluate-binary-exact
+            bind operator, make binary-op.at-least
+            bind left-value, left-value
+            bind right-value, right-value
+      case 'minimum'
+        sift left-value
+          case exact-whole
+            take value, name left-whole
+
+            sift right-value
+              case exact-whole
+                take value, name right-whole
+
+                case is-maximum(big-compare(left-whole, right-whole), 0)
+                  back left-value
+
+                back right-value
+              miss
+                back make exact-val.exact-unread
+          miss
+            back make exact-val.exact-unread
+      case 'min'
+        sift left-value
+          case exact-whole
+            take value, name left-whole
+
+            sift right-value
+              case exact-whole
+                take value, name right-whole
+
+                case is-maximum(big-compare(left-whole, right-whole), 0)
+                  back left-value
+
+                back right-value
+              miss
+                back make exact-val.exact-unread
+          miss
+            back make exact-val.exact-unread
+      case 'maximum'
+        sift left-value
+          case exact-whole
+            take value, name left-whole
+
+            sift right-value
+              case exact-whole
+                take value, name right-whole
+
+                case is-minimum(big-compare(left-whole, right-whole), 0)
+                  back left-value
+
+                back right-value
+              miss
+                back make exact-val.exact-unread
+          miss
+            back make exact-val.exact-unread
+      case 'max'
+        sift left-value
+          case exact-whole
+            take value, name left-whole
+
+            sift right-value
+              case exact-whole
+                take value, name right-whole
+
+                case is-minimum(big-compare(left-whole, right-whole), 0)
+                  back left-value
+
+                back right-value
+              miss
+                back make exact-val.exact-unread
+          miss
+            back make exact-val.exact-unread
+      miss
+        void
+
+  # Fall back to calling another pure task defined in the same module.
+  firm can-call-task
+    and
+      environment.tasks.has(callee-name)
+      is-above(environment.call-depth-remaining, 0)
+
+  case can-call-task
+    firm callee-task, environment.tasks.get(callee-name)
+
+    case is-unequal(callee-task.parameter-names.length, argument-sources.length)
+      back make exact-val.exact-unread
+
+    flex child-values
+      like hash
+        like text
+        like exact-val
+      make hash
+    flex index, 0
+
+    walk case, is-below(index, argument-sources.length)
+      firm arg-value, evaluate-pure-expression(argument-sources.get(index), environment)
+
+      sift arg-value
+        case exact-unread
+          back make exact-val.exact-unread
+        miss
+          child-values.set(callee-task.parameter-names.get(index), arg-value)
+
+      save index, add(index, 1)
+
+    firm child-steps, environment.steps-remaining
+    firm child-depth, subtract(environment.call-depth-remaining, 1)
+    firm child-env
+      make pure-eval-environment
+        bind values, child-values
+        bind tasks, environment.tasks
+        bind steps-remaining, child-steps
+        bind call-depth-remaining, child-depth
+    firm outcome, execute-pure-block(callee-task.body, child-env)
+    firm remaining-after-call, child-env.steps-remaining
+
+    save environment.steps-remaining, remaining-after-call
+
+    sift outcome
+      case returned
+        take value, name result-value
+
+        back result-value
+      miss
+        back make exact-val.exact-unread
+
+  back make exact-val.exact-unread
+
+task evaluate-pure-expression
+  mark roam
+  take source, like expression
+  take environment, like pure-eval-environment
+  like exact-val
+
+  case is-maximum(environment.steps-remaining, 0)
+    back make exact-val.exact-unread
+
+  firm next-steps, subtract(environment.steps-remaining, 1)
+
+  save environment.steps-remaining, next-steps
+
+  sift source
+    case integer
+      take value, name amount
+
+      back make exact-val.exact-whole, bind value, big-from-number(amount)
+    case boolean
+      take value, name flag
+
+      back make exact-val.exact-truth, bind flag, flag
+    case variable
+      take name, name identifier
+
+      case environment.values.has(identifier)
+        back environment.values.get(identifier)
+
+      back make exact-val.exact-unread
+    case unary
+      take op, name operator
+      take operand, name inner-source
+
+      firm evaluated, evaluate-pure-expression(inner-source, environment)
+
+      sift operator
+        case not
+          sift evaluated
+            case exact-truth
+              take flag, name truth-flag
+
+              back make exact-val.exact-truth, bind flag, not(truth-flag)
+            miss
+              back make exact-val.exact-unread
+        case negate
+          sift evaluated
+            case exact-whole
+              take value, name whole-value
+
+              back make exact-val.exact-whole, bind value, big-negate(whole-value)
+            miss
+              back make exact-val.exact-unread
+    case binary
+      take op, name operator
+      take left, name left-source
+      take right, name right-source
+
+      firm left-value, evaluate-pure-expression(left-source, environment)
+      firm right-value, evaluate-pure-expression(right-source, environment)
+
+      back
+        evaluate-binary-exact
+          bind operator, operator
+          bind left-value, left-value
+          bind right-value, right-value
+    case call
+      take callee, name callee-source
+      take args, name argument-sources
+
+      sift callee-source
+        case variable
+          take name, name callee-name
+
+          back
+            evaluate-builtin-call
+              bind callee-name, callee-name
+              bind argument-sources, argument-sources
+              bind environment, environment
+        miss
+          back make exact-val.exact-unread
+    case conditional
+      take branches, name conditional-branches
+      take otherwise, name else-option
+
+      walk conditional-branches
+        take branch
+
+        firm condition-value, evaluate-pure-expression(branch.cond, environment)
+
+        sift condition-value
+          case exact-truth
+            take flag, name matched
+
+            case matched
+              back evaluate-pure-expression(branch.value, environment)
+          miss
+            back make exact-val.exact-unread
+
+      sift else-option
+        case some
+          take value, name else-expression
+
+          back evaluate-pure-expression(else-expression, environment)
+        case none
+          back make exact-val.exact-unread
+    miss
+      back make exact-val.exact-unread
+
+task apply-assignment-operator
+  mark private
+  take operator, like assign-op
+  take current-value, like exact-val
+  take incoming-value, like exact-val
+  like exact-val
+
+  sift operator
+    case set
+      back incoming-value
+    case add
+      back
+        evaluate-binary-exact
+          bind operator, make binary-op.plus
+          bind left-value, current-value
+          bind right-value, incoming-value
+    case subtract
+      back
+        evaluate-binary-exact
+          bind operator, make binary-op.minus
+          bind left-value, current-value
+          bind right-value, incoming-value
+    case multiply
+      back
+        evaluate-binary-exact
+          bind operator, make binary-op.times
+          bind left-value, current-value
+          bind right-value, incoming-value
+    case divide
+      back
+        evaluate-binary-exact
+          bind operator, make binary-op.divide
+          bind left-value, current-value
+          bind right-value, incoming-value
+
+task execute-pure-block
+  mark roam
+  mark private
+  take statements, like list, like statement
+  take environment, like pure-eval-environment
+  like pure-eval-outcome
+
+  walk statements
+    take current
+
+    case is-maximum(environment.steps-remaining, 0)
+      back make pure-eval-outcome.exhausted, bind steps-used, 0
+
+    firm next-steps, subtract(environment.steps-remaining, 1)
+
+    save environment.steps-remaining, next-steps
+
+    sift current
+      case let
+        take name, name variable-name
+        take init, name initial-expression
+
+        firm evaluated, evaluate-pure-expression(initial-expression, environment)
+
+        sift evaluated
+          case exact-unread
+            back make pure-eval-outcome.unsupported, bind reason, 'unreadable let initializer'
+          miss
+            environment.values.set(variable-name, evaluated)
+      case assign
+        take target, name target-expression
+        take op, name operator
+        take value, name assigned-expression
+
+        sift target-expression
+          case variable
+            take name, name target-name
+
+            firm incoming, evaluate-pure-expression(assigned-expression, environment)
+
+            sift incoming
+              case exact-unread
+                back make pure-eval-outcome.unsupported, bind reason, 'unreadable assignment value'
+              miss
+                flex existing, make exact-val.exact-unread
+
+                case environment.values.has(target-name)
+                  save existing, environment.values.get(target-name)
+
+                firm updated
+                  apply-assignment-operator
+                    bind operator, operator
+                    bind current-value, existing
+                    bind incoming-value, incoming
+
+                sift updated
+                  case exact-unread
+                    back make pure-eval-outcome.unsupported, bind reason, 'unreadable compound assignment'
+                  miss
+                    environment.values.set(target-name, updated)
+          miss
+            back make pure-eval-outcome.unsupported, bind reason, 'non-variable assignment target'
+      case expression
+        take expr, name inner-expression
+
+        firm evaluated, evaluate-pure-expression(inner-expression, environment)
+
+        sift evaluated
+          case exact-unread
+            void
+          miss
+            void
+      case if
+        take branches, name if-branches
+        take otherwise, name else-option
+
+        flex matched-branch, false
+
+        walk if-branches
+          take branch
+
+          case not(matched-branch)
+            firm condition-value, evaluate-pure-expression(branch.cond, environment)
+
+            sift condition-value
+              case exact-truth
+                take flag, name truth-flag
+
+                case truth-flag
+                  save matched-branch, true
+                  firm branch-outcome, execute-pure-block(branch.body, environment)
+
+                  sift branch-outcome
+                    case completed
+                      void
+                    miss
+                      back branch-outcome
+              miss
+                back make pure-eval-outcome.unsupported, bind reason, 'non-boolean branch condition'
+
+        case not(matched-branch)
+          sift else-option
+            case some
+              take value, name else-body
+
+              firm else-outcome, execute-pure-block(else-body, environment)
+
+              sift else-outcome
+                case completed
+                  void
+                miss
+                  back else-outcome
+            case none
+              void
+      case while
+        take cond, name loop-condition
+        take body, name loop-body
+
+        flex keep-looping, true
+
+        walk case, keep-looping
+          case is-maximum(environment.steps-remaining, 0)
+            back make pure-eval-outcome.exhausted, bind steps-used, 0
+
+          firm condition-value, evaluate-pure-expression(loop-condition, environment)
+
+          sift condition-value
+            case exact-truth
+              take flag, name truth-flag
+
+              fork
+                case not(truth-flag)
+                  save keep-looping, false
+                miss
+                  firm iteration-outcome, execute-pure-block(loop-body, environment)
+
+                  sift iteration-outcome
+                    case completed
+                      void
+                    case continued
+                      void
+                    case broke
+                      save keep-looping, false
+                    miss
+                      back iteration-outcome
+            miss
+              back make pure-eval-outcome.unsupported, bind reason, 'non-boolean loop condition'
+      case break
+        back make pure-eval-outcome.broke, bind steps-used, 0
+      case continue
+        back make pure-eval-outcome.continued, bind steps-used, 0
+      case return
+        take value, name return-option
+
+        sift return-option
+          case none
+            back
+              make pure-eval-outcome.returned
+                bind value, make exact-val.exact-unread
+                bind steps-used, 0
+          case some
+            take value, name return-expression
+
+            firm evaluated, evaluate-pure-expression(return-expression, environment)
+
+            back
+              make pure-eval-outcome.returned
+                bind value, evaluated
+                bind steps-used, 0
+      case hold
+        take expr, name hold-expression
+
+        firm checked, evaluate-pure-expression(hold-expression, environment)
+
+        sift checked
+          case exact-truth
+            take flag, name holds
+
+            case not(holds)
+              back
+                make pure-eval-outcome.halted
+                  bind reason, 'inline hold assertion evaluated to false'
+                  bind steps-used, 0
+          miss
+            void
+      case throw
+        back
+          make pure-eval-outcome.halted
+            bind reason, 'task raised an exception during dual-oracle execution'
+            bind steps-used, 0
+      miss
+        back make pure-eval-outcome.unsupported, bind reason, 'unsupported statement in pure task body'
+
+  back make pure-eval-outcome.completed, bind steps-used, 0
+
+task evaluate-pure-task-body
+  take body, like list, like statement
+  take initial-values
+    like hash
+      like text
+      like exact-val
+  take task-table
+    like hash
+      like text
+      like pure-task-definition
+  take maximum-steps, like number
+  like pure-eval-outcome
+
+  flex cloned-values
+    like hash
+      like text
+      like exact-val
+    make hash
+
+  walk initial-values.keys()
+    take key
+
+    cloned-values.set(key, initial-values.get(key))
+
+  firm environment
+    make pure-eval-environment
+      bind values, cloned-values
+      bind tasks, task-table
+      bind steps-remaining, maximum-steps
+      bind call-depth-remaining, 16
+  firm raw-outcome, execute-pure-block(body, environment)
+  firm remaining, environment.steps-remaining
+  flex used, subtract(maximum-steps, remaining)
+
+  case is-below(used, 0)
+    save used, maximum-steps
+
+  sift raw-outcome
+    case returned
+      take value, name return-value
+
+      back
+        make pure-eval-outcome.returned
+          bind value, return-value
+          bind steps-used, used
+    case completed
+      back make pure-eval-outcome.completed, bind steps-used, used
+    case broke
+      back make pure-eval-outcome.broke, bind steps-used, used
+    case continued
+      back make pure-eval-outcome.continued, bind steps-used, used
+    case halted
+      take reason, name halt-reason
+
+      back
+        make pure-eval-outcome.halted
+          bind reason, halt-reason
+          bind steps-used, used
+    case exhausted
+      back make pure-eval-outcome.exhausted, bind steps-used, used
+    case unsupported
+      take reason, name skip-reason
+
+      back make pure-eval-outcome.unsupported, bind reason, skip-reason
+
+# Independent cross-check via `oracle-bridge.term` (`eval-expression-exact`)
+# whenever all bound values are exact whole integers.
+task cross-check-predicate-with-oracle-bridge
+  mark private
+  take predicate, like expression
+  take bindings
+    like hash
+      like text
+      like exact-val
+  take primary-result, like exact-val
+  like maybe, like text
+
+  flex big-env
+    like hash
+      like text
+      like big-integer
+    make hash
+
+  walk bindings.keys()
+    take key
+
+    firm bound, bindings.get(key)
+
+    sift bound
+      case exact-whole
+        take value, name amount
+
+        big-env.set(key, amount)
+      miss
+        void
+
+  flex empty-tasks
+    like hash
+      like text
+      like small-task
+    make hash
+  firm bridge-result
+    eval-expression-exact
+      bind expr, predicate
+      bind env, big-env
+      bind small-tasks, empty-tasks
+      bind remaining-depth, 24
+
+  sift bridge-result
+    case exact-truth
+      take flag, name bridge-flag
+
+      sift primary-result
+        case exact-truth
+          take flag, name primary-flag
+
+          case is-unequal(bridge-flag, primary-flag)
+            firm note, 'dual-oracle predicate disagreement: primary={primary-flag}, oracle-bridge={bridge-flag}'
+
+            back make some, bind value, note
+        miss
+          void
+    miss
+      void
+
+  back make none
+
+# ---- 9. Paired negative-control mutation generator ----
+
+task flatten-conjunction-expressions
+  mark roam
+  mark private
+  take source, like expression
+  take output, like list, like expression
+  like list, like expression
+
+  sift source
+    case binary
+      take op, name operator
+      take left, name left-source
+      take right, name right-source
+
+      sift operator
+        case both
+          firm after-left, flatten-conjunction-expressions(left-source, output)
+
+          back flatten-conjunction-expressions(right-source, after-left)
+        miss
+          output.push(source)
+          back output
+    case call
+      take callee, name callee-source
+      take args, name argument-sources
+
+      flex is-and-call, false
+
+      sift callee-source
+        case variable
+          take name, name callee-name
+
+          case and(is-equal(callee-name, 'and'), is-minimum(argument-sources.length, 2))
+            save is-and-call, true
+        miss
+          void
+
+      case is-and-call
+        flex current, output
+
+        walk argument-sources
+          take argument-source
+
+          save current, flatten-conjunction-expressions(argument-source, current)
+
+        back current
+
+      output.push(source)
+      back output
+    miss
+      output.push(source)
+      back output
+
+task extract-comparison-operator-name
+  mark private
+  take source, like expression
+  like text
+
+  sift source
+    case binary
+      take op, name operator
+
+      sift operator
+        case below
+          back 'is-below'
+        case at-most
+          back 'is-maximum'
+        case above
+          back 'is-above'
+        case at-least
+          back 'is-minimum'
+        case equal
+          back 'is-equal'
+        case unequal
+          back 'is-unequal'
+        miss
+          back ''
+    case call
+      take callee, name callee-source
+      take args, name argument-sources
+
+      case is-unequal(argument-sources.length, 2)
+        back ''
+
+      sift callee-source
+        case variable
+          take name, name callee-name
+
+          sift callee-name
+            case 'is-below'
+              back 'is-below'
+            case 'is-maximum'
+              back 'is-maximum'
+            case 'is-above'
+              back 'is-above'
+            case 'is-minimum'
+              back 'is-minimum'
+            case 'is-equal'
+              back 'is-equal'
+            case 'is-same'
+              back 'is-equal'
+            case 'is-unequal'
+              back 'is-unequal'
+            case 'is-different'
+              back 'is-unequal'
+            miss
+              back ''
+        miss
+          back ''
+    miss
+      back ''
+
+task extract-comparison-left
+  mark private
+  take source, like expression
+  like maybe, like expression
+
+  sift source
+    case binary
+      take left, name left-source
+
+      back make some, bind value, left-source
+    case call
+      take args, name argument-sources
+
+      case is-equal(argument-sources.length, 2)
+        back make some, bind value, argument-sources.get(0)
+
+      back make none
+    miss
+      back make none
+
+task extract-comparison-right
+  mark private
+  take source, like expression
+  like maybe, like expression
+
+  sift source
+    case binary
+      take right, name right-source
+
+      back make some, bind value, right-source
+    case call
+      take args, name argument-sources
+
+      case is-equal(argument-sources.length, 2)
+        back make some, bind value, argument-sources.get(1)
+
+      back make none
+    miss
+      back make none
+
+task flip-comparator-op
+  mark private
+  take operator-name, like text
+  like maybe, like binary-op
+
+  sift operator-name
+    case 'is-below'
+      firm flipped, make binary-op.above
+
+      back make some, bind value, flipped
+    case 'is-above'
+      firm flipped, make binary-op.below
+
+      back make some, bind value, flipped
+    case 'is-minimum'
+      firm flipped, make binary-op.below
+
+      back make some, bind value, flipped
+    case 'is-maximum'
+      firm flipped, make binary-op.above
+
+      back make some, bind value, flipped
+    case 'is-equal'
+      firm flipped, make binary-op.unequal
+
+      back make some, bind value, flipped
+    case 'is-same'
+      firm flipped, make binary-op.unequal
+
+      back make some, bind value, flipped
+    case 'is-unequal'
+      firm flipped, make binary-op.equal
+
+      back make some, bind value, flipped
+    case 'is-different'
+      firm flipped, make binary-op.equal
+
+      back make some, bind value, flipped
+    miss
+      back make none
+
+task flipped-comparator-label
+  mark private
+  take operator-name, like text
+  like text
+
+  sift operator-name
+    case 'is-below'
+      back 'is-below -> is-above'
+    case 'is-above'
+      back 'is-above -> is-below'
+    case 'is-minimum'
+      back 'is-minimum -> is-below'
+    case 'is-maximum'
+      back 'is-maximum -> is-above'
+    case 'is-equal'
+      back 'is-equal -> is-unequal'
+    case 'is-same'
+      back 'is-same -> is-different'
+    case 'is-unequal'
+      back 'is-unequal -> is-equal'
+    case 'is-different'
+      back 'is-different -> is-same'
+    miss
+      back operator-name
+
+task operator-name-to-binary-op
+  mark private
+  take operator-name, like text
+  like maybe, like binary-op
+
+  sift operator-name
+    case 'is-below'
+      firm chosen, make binary-op.below
+
+      back make some, bind value, chosen
+    case 'is-maximum'
+      firm chosen, make binary-op.at-most
+
+      back make some, bind value, chosen
+    case 'is-above'
+      firm chosen, make binary-op.above
+
+      back make some, bind value, chosen
+    case 'is-minimum'
+      firm chosen, make binary-op.at-least
+
+      back make some, bind value, chosen
+    case 'is-equal'
+      firm chosen, make binary-op.equal
+
+      back make some, bind value, chosen
+    case 'is-same'
+      firm chosen, make binary-op.equal
+
+      back make some, bind value, chosen
+    case 'is-unequal'
+      firm chosen, make binary-op.unequal
+
+      back make some, bind value, chosen
+    case 'is-different'
+      firm chosen, make binary-op.unequal
+
+      back make some, bind value, chosen
+    miss
+      back make none
+
+task read-integer-literal
+  mark private
+  take source, like expression
+  like maybe, like number
+
+  sift source
+    case integer
+      take value, name amount
+
+      back make some, bind value, amount
+    case unary
+      take op, name operator
+      take operand, name inner-source
+
+      sift operator
+        case negate
+          sift inner-source
+            case integer
+              take value, name amount
+
+              back make some, bind value, subtract(0, amount)
+            miss
+              back make none
+        miss
+          back make none
+    miss
+      back make none
+
+task shift-first-literal-in-expression
+  mark roam
+  mark private
+  take source, like expression
+  take delta, like number
+  like maybe, like expression
+
+  sift read-integer-literal(source)
+    case some
+      take value, name amount
+
+      firm shifted, make-integer-expression(add(amount, delta))
+
+      back make some, bind value, shifted
+    case none
+      void
+
+  sift source
+    case binary
+      take op, name operator
+      take left, name left-source
+      take right, name right-source
+
+      sift shift-first-literal-in-expression(right-source, delta)
+        case some
+          take value, name shifted-right
+
+          firm rebuilt
+            make-binary-expression
+              bind operator, operator
+              bind left-side, left-source
+              bind right-side, shifted-right
+
+          back make some, bind value, rebuilt
+        case none
+          sift shift-first-literal-in-expression(left-source, delta)
+            case some
+              take value, name shifted-left
+
+              firm rebuilt
+                make-binary-expression
+                  bind operator, operator
+                  bind left-side, shifted-left
+                  bind right-side, right-source
+
+              back make some, bind value, rebuilt
+            case none
+              back make none
+    case call
+      take callee, name callee-source
+      take args, name argument-sources
+
+      flex index, 0
+
+      walk case, is-below(index, argument-sources.length)
+        sift shift-first-literal-in-expression(argument-sources.get(index), delta)
+          case some
+            take value, name shifted-arg
+
+            flex rebuilt-args, argument-sources.copy()
+
+            rebuilt-args.set(index, shifted-arg)
+
+            firm rebuilt-call
+              make expression.call
+                bind callee, callee-source
+                bind args, rebuilt-args
+                bind span, synthetic-span()
+
+            back make some, bind value, rebuilt-call
+          case none
+            void
+
+        save index, add(index, 1)
+
+      back make none
+    miss
+      back make none
+
+task convert-hypotheses-to-vc
+  mark private
+  take hypotheses, like list, like expression
+  like list, like vc-expression
+
+  flex result-vcs, like list, like vc-expression
+    make list
+
+  walk hypotheses
+    take hypothesis
+
+    sift ast-expression-to-vc(hypothesis)
+      case some
+        take value, name converted
+
+        result-vcs.push(converted)
+      case none
+        void
+
+  back result-vcs
+
+task resolve-mutant-vc
+  mark private
+  take conclusion-expression, like expression
+  take body-replacement, like maybe, like vc-expression
+  like vc-expression
+
+  sift ast-expression-to-vc(conclusion-expression)
+    case none
+      back make vc-expression.vc-bool, bind value, false
+    case some
+      take value, name raw-vc
+
+      sift body-replacement
+        case none
+          back raw-vc
+        case some
+          take value, name replacement-vc
+
+          back substitute-vc-result(raw-vc, replacement-vc)
+
+task append-boundary-shift-mutants
+  mark private
+  take task-name, like text
+  take atom-index, like number
+  take atomic-predicate, like expression
+  take preconditions, like list, like expression
+  take precondition-vcs, like list, like vc-expression
+  take body-replacement, like maybe, like vc-expression
+  take mutants, like list, like negative-control-mutant
+
+  firm operator-name, extract-comparison-operator-name(atomic-predicate)
+
+  case is-absent(operator-name)
+    back
+
+  firm left-option, extract-comparison-left(atomic-predicate)
+  firm right-option, extract-comparison-right(atomic-predicate)
+
+  sift left-option
+    case none
+      back
+    case some
+      take value, name left-side
+
+      sift right-option
+        case none
+          back
+        case some
+          take value, name right-side
+
+          sift operator-name-to-binary-op(operator-name)
+            case none
+              back
+            case some
+              take value, name binary-operator
+
+              firm right-literal, read-integer-literal(right-side)
+              firm left-literal, read-integer-literal(left-side)
+
+              # Shift direct numeric bound strictly into the tighter/wrong regime
+              # (+1 for >= and >, -1 for <= and <, both +1 and -1 for ==).
+              sift operator-name
+                case 'is-minimum'
+                  sift right-literal
+                    case some
+                      take value, name bound
+
+                      firm shifted-expr
+                        make-binary-expression
+                          bind operator, binary-operator
+                          bind left-side, left-side
+                          bind right-side, make-integer-expression(add(bound, 1))
+
+                      mutants.push
+                        make negative-control-mutant
+                          bind name, '{task-name}:boundary-shift-{atom-index}-plus-1'
+                          bind task-name, task-name
+                          bind mutation-kind, 'boundary-shift'
+                          bind description, 'tightened lower bound {bound} -> {add(bound, 1)} in is-minimum'
+                          bind hypotheses, precondition-vcs
+                          bind conclusion, resolve-mutant-vc(shifted-expr, body-replacement)
+                          bind expression-hypotheses, preconditions
+                          bind expression-conclusion, shifted-expr
+                    case none
+                      sift left-literal
+                        case some
+                          take value, name bound
+
+                          firm shifted-expr
+                            make-binary-expression
+                              bind operator, binary-operator
+                              bind left-side, make-integer-expression(subtract(bound, 1))
+                              bind right-side, right-side
+
+                          mutants.push
+                            make negative-control-mutant
+                              bind name, '{task-name}:boundary-shift-{atom-index}-minus-1'
+                              bind task-name, task-name
+                              bind mutation-kind, 'boundary-shift'
+                              bind description, 'tightened upper bound {bound} -> {subtract(bound, 1)} in is-minimum'
+                              bind hypotheses, precondition-vcs
+                              bind conclusion, resolve-mutant-vc(shifted-expr, body-replacement)
+                              bind expression-hypotheses, preconditions
+                              bind expression-conclusion, shifted-expr
+                        case none
+                          void
+                case 'is-above'
+                  sift right-literal
+                    case some
+                      take value, name bound
+
+                      firm shifted-expr
+                        make-binary-expression
+                          bind operator, binary-operator
+                          bind left-side, left-side
+                          bind right-side, make-integer-expression(add(bound, 1))
+
+                      mutants.push
+                        make negative-control-mutant
+                          bind name, '{task-name}:boundary-shift-{atom-index}-plus-1'
+                          bind task-name, task-name
+                          bind mutation-kind, 'boundary-shift'
+                          bind description, 'tightened strict lower bound {bound} -> {add(bound, 1)} in is-above'
+                          bind hypotheses, precondition-vcs
+                          bind conclusion, resolve-mutant-vc(shifted-expr, body-replacement)
+                          bind expression-hypotheses, preconditions
+                          bind expression-conclusion, shifted-expr
+                    case none
+                      sift left-literal
+                        case some
+                          take value, name bound
+
+                          firm shifted-expr
+                            make-binary-expression
+                              bind operator, binary-operator
+                              bind left-side, make-integer-expression(subtract(bound, 1))
+                              bind right-side, right-side
+
+                          mutants.push
+                            make negative-control-mutant
+                              bind name, '{task-name}:boundary-shift-{atom-index}-minus-1'
+                              bind task-name, task-name
+                              bind mutation-kind, 'boundary-shift'
+                              bind description, 'tightened strict upper bound {bound} -> {subtract(bound, 1)} in is-above'
+                              bind hypotheses, precondition-vcs
+                              bind conclusion, resolve-mutant-vc(shifted-expr, body-replacement)
+                              bind expression-hypotheses, preconditions
+                              bind expression-conclusion, shifted-expr
+                        case none
+                          void
+                case 'is-maximum'
+                  sift right-literal
+                    case some
+                      take value, name bound
+
+                      firm shifted-expr
+                        make-binary-expression
+                          bind operator, binary-operator
+                          bind left-side, left-side
+                          bind right-side, make-integer-expression(subtract(bound, 1))
+
+                      mutants.push
+                        make negative-control-mutant
+                          bind name, '{task-name}:boundary-shift-{atom-index}-minus-1'
+                          bind task-name, task-name
+                          bind mutation-kind, 'boundary-shift'
+                          bind description, 'tightened upper bound {bound} -> {subtract(bound, 1)} in is-maximum'
+                          bind hypotheses, precondition-vcs
+                          bind conclusion, resolve-mutant-vc(shifted-expr, body-replacement)
+                          bind expression-hypotheses, preconditions
+                          bind expression-conclusion, shifted-expr
+                    case none
+                      sift left-literal
+                        case some
+                          take value, name bound
+
+                          firm shifted-expr
+                            make-binary-expression
+                              bind operator, binary-operator
+                              bind left-side, make-integer-expression(add(bound, 1))
+                              bind right-side, right-side
+
+                          mutants.push
+                            make negative-control-mutant
+                              bind name, '{task-name}:boundary-shift-{atom-index}-plus-1'
+                              bind task-name, task-name
+                              bind mutation-kind, 'boundary-shift'
+                              bind description, 'tightened lower bound {bound} -> {add(bound, 1)} in is-maximum'
+                              bind hypotheses, precondition-vcs
+                              bind conclusion, resolve-mutant-vc(shifted-expr, body-replacement)
+                              bind expression-hypotheses, preconditions
+                              bind expression-conclusion, shifted-expr
+                        case none
+                          void
+                case 'is-below'
+                  sift right-literal
+                    case some
+                      take value, name bound
+
+                      firm shifted-expr
+                        make-binary-expression
+                          bind operator, binary-operator
+                          bind left-side, left-side
+                          bind right-side, make-integer-expression(subtract(bound, 1))
+
+                      mutants.push
+                        make negative-control-mutant
+                          bind name, '{task-name}:boundary-shift-{atom-index}-minus-1'
+                          bind task-name, task-name
+                          bind mutation-kind, 'boundary-shift'
+                          bind description, 'tightened strict upper bound {bound} -> {subtract(bound, 1)} in is-below'
+                          bind hypotheses, precondition-vcs
+                          bind conclusion, resolve-mutant-vc(shifted-expr, body-replacement)
+                          bind expression-hypotheses, preconditions
+                          bind expression-conclusion, shifted-expr
+                    case none
+                      sift left-literal
+                        case some
+                          take value, name bound
+
+                          firm shifted-expr
+                            make-binary-expression
+                              bind operator, binary-operator
+                              bind left-side, make-integer-expression(add(bound, 1))
+                              bind right-side, right-side
+
+                          mutants.push
+                            make negative-control-mutant
+                              bind name, '{task-name}:boundary-shift-{atom-index}-plus-1'
+                              bind task-name, task-name
+                              bind mutation-kind, 'boundary-shift'
+                              bind description, 'tightened strict lower bound {bound} -> {add(bound, 1)} in is-below'
+                              bind hypotheses, precondition-vcs
+                              bind conclusion, resolve-mutant-vc(shifted-expr, body-replacement)
+                              bind expression-hypotheses, preconditions
+                              bind expression-conclusion, shifted-expr
+                        case none
+                          void
+                case 'is-equal'
+                  sift shift-first-literal-in-expression(right-side, 1)
+                    case some
+                      take value, name shifted-right-plus
+
+                      firm plus-expr
+                        make-binary-expression
+                          bind operator, binary-operator
+                          bind left-side, left-side
+                          bind right-side, shifted-right-plus
+
+                      mutants.push
+                        make negative-control-mutant
+                          bind name, '{task-name}:boundary-shift-{atom-index}-plus-1'
+                          bind task-name, task-name
+                          bind mutation-kind, 'boundary-shift'
+                          bind description, 'shifted numeric literal by +1 in is-equal postcondition'
+                          bind hypotheses, precondition-vcs
+                          bind conclusion, resolve-mutant-vc(plus-expr, body-replacement)
+                          bind expression-hypotheses, preconditions
+                          bind expression-conclusion, plus-expr
+                    case none
+                      void
+
+                  sift shift-first-literal-in-expression(right-side, -1)
+                    case some
+                      take value, name shifted-right-minus
+
+                      firm minus-expr
+                        make-binary-expression
+                          bind operator, binary-operator
+                          bind left-side, left-side
+                          bind right-side, shifted-right-minus
+
+                      mutants.push
+                        make negative-control-mutant
+                          bind name, '{task-name}:boundary-shift-{atom-index}-minus-1'
+                          bind task-name, task-name
+                          bind mutation-kind, 'boundary-shift'
+                          bind description, 'shifted numeric literal by -1 in is-equal postcondition'
+                          bind hypotheses, precondition-vcs
+                          bind conclusion, resolve-mutant-vc(minus-expr, body-replacement)
+                          bind expression-hypotheses, preconditions
+                          bind expression-conclusion, minus-expr
+                    case none
+                      void
+                miss
+                  void
+
+task generate-mutants-for-contract
+  mark private
+  take contract, like extracted-contract
+  like list, like negative-control-mutant
+
+  flex mutants, like list, like negative-control-mutant
+    make list
+
+  firm precondition-vcs, convert-hypotheses-to-vc(contract.preconditions)
+  firm body-replacement, single-return-expression-vc(contract.body)
+  firm full-post-expression, conjoin-expressions(contract.postconditions)
+  firm full-post-vc, resolve-mutant-vc(full-post-expression, body-replacement)
+
+  # Flatten postconditions into atomic conjuncts for comparator-flip and boundary-shift.
+  flex atoms, like list, like expression
+    make list
+
+  walk contract.postconditions
+    take post-expression
+
+    save atoms, flatten-conjunction-expressions(post-expression, atoms)
+
+  flex atom-index, 0
+
+  walk atoms
+    take atomic-predicate
+
+    firm operator-name, extract-comparison-operator-name(atomic-predicate)
+
+    case is-present(operator-name)
+      sift flip-comparator-op(operator-name)
+        case some
+          take value, name flipped-op
+
+          sift extract-comparison-left(atomic-predicate)
+            case some
+              take value, name left-side
+
+              sift extract-comparison-right(atomic-predicate)
+                case some
+                  take value, name right-side
+
+                  firm flipped-expr
+                    make-binary-expression
+                      bind operator, flipped-op
+                      bind left-side, left-side
+                      bind right-side, right-side
+                  firm flip-label, flipped-comparator-label(operator-name)
+
+                  mutants.push
+                    make negative-control-mutant
+                      bind name, '{contract.task-name}:comparator-flip-{atom-index}'
+                      bind task-name, contract.task-name
+                      bind mutation-kind, 'comparator-flip'
+                      bind description, 'flipped comparator ({flip-label}) in postcondition'
+                      bind hypotheses, precondition-vcs
+                      bind conclusion, resolve-mutant-vc(flipped-expr, body-replacement)
+                      bind expression-hypotheses, contract.preconditions
+                      bind expression-conclusion, flipped-expr
+                case none
+                  void
+            case none
+              void
+        case none
+          void
+
+      append-boundary-shift-mutants
+        bind task-name, contract.task-name
+        bind atom-index, atom-index
+        bind atomic-predicate, atomic-predicate
+        bind preconditions, contract.preconditions
+        bind precondition-vcs, precondition-vcs
+        bind body-replacement, body-replacement
+        bind mutants, mutants
+
+    save atom-index, add(atom-index, 1)
+
+  # 2. Full postcondition negation (`not(post)`).
+  firm negated-expression, make-not-expression(full-post-expression)
+  firm negated-vc
+    make vc-expression.vc-not
+      bind inner, full-post-vc
+
+  mutants.push
+    make negative-control-mutant
+      bind name, '{contract.task-name}:postcondition-negation'
+      bind task-name, contract.task-name
+      bind mutation-kind, 'postcondition-negation'
+      bind description, 'negated full postcondition via not(post)'
+      bind hypotheses, precondition-vcs
+      bind conclusion, negated-vc
+      bind expression-hypotheses, contract.preconditions
+      bind expression-conclusion, negated-expression
+
+  # 3. Single-hypothesis precondition weakening (drop one precondition at a time).
+  flex drop-index, 0
+
+  walk case, is-below(drop-index, contract.preconditions.length)
+    flex weakened-expressions, like list, like expression
+      make list
+    flex keep-index, 0
+
+    walk case, is-below(keep-index, contract.preconditions.length)
+      case is-unequal(keep-index, drop-index)
+        weakened-expressions.push(contract.preconditions.get(keep-index))
+
+      save keep-index, add(keep-index, 1)
+
+    firm weakened-vcs, convert-hypotheses-to-vc(weakened-expressions)
+
+    mutants.push
+      make negative-control-mutant
+        bind name, '{contract.task-name}:precondition-weakening-{drop-index}'
+        bind task-name, contract.task-name
+        bind mutation-kind, 'precondition-weakening'
+        bind description, 'dropped precondition #{drop-index} to verify hypothesis necessity'
+        bind hypotheses, weakened-vcs
+        bind conclusion, full-post-vc
+        bind expression-hypotheses, weakened-expressions
+        bind expression-conclusion, full-post-expression
+
+    save drop-index, add(drop-index, 1)
+
+  back mutants
+
+task generate-negative-control-mutants
+  take statements, like list, like statement
+  like list, like negative-control-mutant
+
+  flex all-mutants, like list, like negative-control-mutant
+    make list
+
+  walk statements
+    take declaration
+
+    sift extract-contract-from-statement(declaration)
+      case none
+        void
+      case some
+        take value, name contract
+
+        case contract.supported
+          firm contract-mutants, generate-mutants-for-contract(contract)
+
+          walk contract-mutants
+            take mutant
+
+            all-mutants.push(mutant)
+
+  back all-mutants
+
+# ---- 10. Evaluating hypotheses and killing mutants deterministically ----
+
+task build-binding-map
+  mark private
+  take tuple, like input-tuple
+  like hash
+    like text
+    like exact-val
+
+  flex map
+    like hash
+      like text
+      like exact-val
+    make hash
+
+  walk tuple.bindings
+    take entry
+
+    map.set(entry.name, entry.value)
+
+  back map
+
+task evaluate-all-expressions-true
+  mark private
+  take predicates, like list, like expression
+  take value-map
+    like hash
+      like text
+      like exact-val
+  take task-table
+    like hash
+      like text
+      like pure-task-definition
+  like maybe, like boolean
+
+  flex index, 0
+
+  walk case, is-below(index, predicates.length)
+    firm env
+      make pure-eval-environment
+        bind values, value-map
+        bind tasks, task-table
+        bind steps-remaining, 128
+        bind call-depth-remaining, 8
+    firm evaluated, evaluate-pure-expression(predicates.get(index), env)
+
+    sift evaluated
+      case exact-truth
+        take flag, name truth-flag
+
+        case not(truth-flag)
+          back make some, bind value, false
+      miss
+        back make none
+
+    save index, add(index, 1)
+
+  back make some, bind value, true
+
+task mutant-killed-by-tuples
+  mark private
+  take contract, like extracted-contract
+  take mutant, like negative-control-mutant
+  take task-table
+    like hash
+      like text
+      like pure-task-definition
+  take tuples, like list, like input-tuple
+  like boolean
+
+  walk tuples
+    take tuple
+
+    firm value-map, build-binding-map(tuple)
+    firm premises-hold
+      evaluate-all-expressions-true
+        bind predicates, mutant.expression-hypotheses
+        bind value-map, value-map
+        bind task-table, task-table
+
+    sift premises-hold
+      case some
+        take value, name satisfied
+
+        case satisfied
+          flex eval-map, value-map
+          flex can-evaluate-conclusion, true
+
+          case contract.is-executable
+            firm outcome
+              evaluate-pure-task-body
+                bind body, contract.body
+                bind initial-values, value-map
+                bind task-table, task-table
+                bind maximum-steps, 256
+
+            sift outcome
+              case returned
+                take value, name return-value
+
+                sift return-value
+                  case exact-unread
+                    save can-evaluate-conclusion, false
+                  miss
+                    eval-map.set('back', return-value)
+                    eval-map.set('result', return-value)
+              case halted
+                # A halt violates the weakened or mutated contract, killing the mutant.
+                back true
+              miss
+                save can-evaluate-conclusion, false
+
+          case can-evaluate-conclusion
+            firm post-env
+              make pure-eval-environment
+                bind values, eval-map
+                bind tasks, task-table
+                bind steps-remaining, 128
+                bind call-depth-remaining, 8
+            firm conclusion-val, evaluate-pure-expression(mutant.expression-conclusion, post-env)
+
+            sift conclusion-val
+              case exact-truth
+                take flag, name conclusion-holds
+
+                case not(conclusion-holds)
+                  back true
+              miss
+                void
+      case none
+        void
+
+  back false
+
+task mutant-killed-by-concrete-witness
+  mark private
+  take contract, like extracted-contract
+  take mutant, like negative-control-mutant
+  take task-table
+    like hash
+      like text
+      like pure-task-definition
+  take base-tuples, like list, like input-tuple
+  like boolean
+
+  firm killed-on-base
+    mutant-killed-by-tuples
+      bind contract, contract
+      bind mutant, mutant
+      bind task-table, task-table
+      bind tuples, base-tuples
+
+  case killed-on-base
+    back true
+
+  case is-unequal(mutant.mutation-kind, 'boundary-shift')
+    back false
+
+  flex mutant-posts, like list, like expression
+    make list
+
+  mutant-posts.push(mutant.expression-conclusion)
+
+  firm candidates
+    build-deterministic-integer-candidates
+      bind preconditions, mutant.expression-hypotheses
+      bind postconditions, mutant-posts
+      bind body, contract.body
+  firm mutant-tuples
+    generate-input-tuples
+      bind parameter-names, contract.parameter-names
+      bind parameter-kinds, contract.parameter-kinds
+      bind integer-candidates, candidates
+
+  back
+    mutant-killed-by-tuples
+      bind contract, contract
+      bind mutant, mutant
+      bind task-table, task-table
+      bind tuples, mutant-tuples
+
+task index-pure-tasks
+  mark private
+  take statements, like list, like statement
+  like hash
+    like text
+    like pure-task-definition
+
+  flex table
+    like hash
+      like text
+      like pure-task-definition
+    make hash
+
+  walk statements
+    take declaration
+
+    sift declaration
+      case function
+        firm function-name, name
+        firm function-params, params
+        firm function-body, body
+        firm is-executable-task
+          and
+            not(axiom)
+            not(claim)
+            not(theorem)
+            not(stub)
+            is-above(function-body.length, 0)
+
+        case is-executable-task
+          flex param-names, like list, like text
+            make list
+
+          walk function-params
+            take parameter
+
+            param-names.push(parameter.name)
+
+          firm task-definition
+            make pure-task-definition
+              bind name, function-name
+              bind parameter-names, param-names
+              bind body, function-body
+
+          table.set(function-name, task-definition)
+      miss
+        void
+
+  back table
+
+task check-contract-negative-controls-with-tuples
+  mark private
+  take contract, like extracted-contract
+  take task-table
+    like hash
+      like text
+      like pure-task-definition
+  take base-tuples, like list, like input-tuple
+  like negative-control-report
+
+  firm mutants, generate-mutants-for-contract(contract)
+  flex control-cases, like list, like negative-control-case
+    make list
+
+  walk mutants
+    take mutant
+
+    control-cases.push
+      make negative-control-case
+        bind name, mutant.name
+        bind paired-claim, contract.task-name
+        bind hypotheses, mutant.hypotheses
+        bind conclusion, mutant.conclusion
+        bind reason, mutant.description
+
+  firm symbolic-outcomes, like list, like negative-control-outcome
+    verify-negative-controls(control-cases)
+  flex violations, like list, like negative-control-violation
+    make list
+  flex killed-count, 0
+  flex survived-count, 0
+  flex index, 0
+
+  walk case, is-below(index, mutants.length)
+    firm mutant, mutants.get(index)
+    firm symbolic-outcome, symbolic-outcomes.get(index)
+
+    fork
+      case symbolic-outcome.unexpectedly-proved
+        save survived-count, add(survived-count, 1)
+        violations.push
+          make negative-control-violation
+            bind task-name, contract.task-name
+            bind mutant-name, mutant.name
+            bind mutation-kind, mutant.mutation-kind
+            bind code, 'negative-control-survived'
+            bind detail, 'mutant "{mutant.name}" ({mutant.description}) unexpectedly proved true under VC verification'
+      miss
+        firm concretely-killed
+          mutant-killed-by-concrete-witness
+            bind contract, contract
+            bind mutant, mutant
+            bind task-table, task-table
+            bind base-tuples, base-tuples
+
+        fork
+          case concretely-killed
+            save killed-count, add(killed-count, 1)
+          miss
+            save survived-count, add(survived-count, 1)
+            violations.push
+              make negative-control-violation
+                bind task-name, contract.task-name
+                bind mutant-name, mutant.name
+                bind mutation-kind, mutant.mutation-kind
+                bind code, 'negative-control-survived'
+                bind detail, 'mutant "{mutant.name}" ({mutant.description}) survived without a concrete falsifying witness'
+
+    save index, add(index, 1)
+
+  back
+    make negative-control-report
+      bind ok, is-equal(survived-count, 0)
+      bind checked-cases, mutants.length
+      bind mutants-killed, killed-count
+      bind mutants-survived, survived-count
+      bind violations, violations
+
+task check-contract-negative-controls
+  mark private
+  take contract, like extracted-contract
+  take task-table
+    like hash
+      like text
+      like pure-task-definition
+  like negative-control-report
+
+  firm candidates
+    build-deterministic-integer-candidates
+      bind preconditions, contract.preconditions
+      bind postconditions, contract.postconditions
+      bind body, contract.body
+  firm base-tuples
+    generate-input-tuples
+      bind parameter-names, contract.parameter-names
+      bind parameter-kinds, contract.parameter-kinds
+      bind integer-candidates, candidates
+
+  back
+    check-contract-negative-controls-with-tuples
+      bind contract, contract
+      bind task-table, task-table
+      bind base-tuples, base-tuples
+
+task run-paired-negative-controls
+  take statements, like list, like statement
+  like negative-control-report
+
+  firm task-table, index-pure-tasks(statements)
+  flex all-violations, like list, like negative-control-violation
+    make list
+  flex total-checked, 0
+  flex total-killed, 0
+  flex total-survived, 0
+
+  walk statements
+    take declaration
+
+    sift extract-contract-from-statement(declaration)
+      case none
+        void
+      case some
+        take value, name contract
+
+        case contract.supported
+          firm sub-report, check-contract-negative-controls(contract, task-table)
+
+          save total-checked, add(total-checked, sub-report.checked-cases)
+          save total-killed, add(total-killed, sub-report.mutants-killed)
+          save total-survived, add(total-survived, sub-report.mutants-survived)
+
+          walk sub-report.violations
+            take violation
+
+            all-violations.push(violation)
+
+  back
+    make negative-control-report
+      bind ok, is-equal(total-survived, 0)
+      bind checked-cases, total-checked
+      bind mutants-killed, total-killed
+      bind mutants-survived, total-survived
+      bind violations, all-violations
+
+# ---- 11. Top-level deterministic dual-oracle program verifier ----
+
+task evaluate-contract-case
+  mark private
+  take contract, like extracted-contract
+  take task-table
+    like hash
+      like text
+      like pure-task-definition
+  like dual-oracle-case
+
+  flex violations, like list, like dual-oracle-violation
+    make list
+  flex witnesses-checked, 0
+  flex witnesses-verified, 0
+  flex recorded-counterexample, false
+
+  firm candidates
+    build-deterministic-integer-candidates
+      bind preconditions, contract.preconditions
+      bind postconditions, contract.postconditions
+      bind body, contract.body
+  firm tuples
+    generate-input-tuples
+      bind parameter-names, contract.parameter-names
+      bind parameter-kinds, contract.parameter-kinds
+      bind integer-candidates, candidates
+
+  walk tuples
+    take tuple
+
+    firm value-map, build-binding-map(tuple)
+    firm premises-hold
+      evaluate-all-expressions-true
+        bind predicates, contract.preconditions
+        bind value-map, value-map
+        bind task-table, task-table
+
+    sift premises-hold
+      case some
+        take value, name satisfied
+
+        case satisfied
+          save witnesses-checked, add(witnesses-checked, 1)
+
+          flex eval-map, value-map
+          flex can-check-post, true
+          flex return-value, make exact-val.exact-unread
+
+          case contract.is-executable
+            firm outcome
+              evaluate-pure-task-body
+                bind body, contract.body
+                bind initial-values, value-map
+                bind task-table, task-table
+                bind maximum-steps, 256
+
+            sift outcome
+              case returned
+                take value, name produced
+
+                sift produced
+                  case exact-unread
+                    save can-check-post, false
+                  miss
+                    save return-value, produced
+                    eval-map.set('back', produced)
+                    eval-map.set('result', produced)
+              case halted
+                take reason, name halt-reason
+
+                save can-check-post, false
+
+                case not(recorded-counterexample)
+                  save recorded-counterexample, true
+                  violations.push
+                    make dual-oracle-violation
+                      bind task-name, contract.task-name
+                      bind code, 'unexpected-halt'
+                      bind assignment, format-bindings(tuple.bindings)
+                      bind detail, 'task halted on valid input: {halt-reason}'
+              miss
+                save can-check-post, false
+
+          case can-check-post
+            flex all-post-ok, true
+            flex post-index, 0
+
+            walk case, is-below(post-index, contract.postconditions.length)
+              firm post-expression, contract.postconditions.get(post-index)
+              firm post-env
+                make pure-eval-environment
+                  bind values, eval-map
+                  bind tasks, task-table
+                  bind steps-remaining, 128
+                  bind call-depth-remaining, 8
+              firm post-val, evaluate-pure-expression(post-expression, post-env)
+
+              # Cross-check against oracle-bridge's independent big-integer evaluator.
+              firm bridge-mismatch
+                cross-check-predicate-with-oracle-bridge
+                  bind predicate, post-expression
+                  bind bindings, eval-map
+                  bind primary-result, post-val
+
+              sift bridge-mismatch
+                case some
+                  take value, name mismatch-detail
+
+                  save all-post-ok, false
+                  violations.push
+                    make dual-oracle-violation
+                      bind task-name, contract.task-name
+                      bind code, 'dual-oracle-disagreement'
+                      bind assignment, format-bindings(tuple.bindings)
+                      bind detail, mismatch-detail
+                case none
+                  void
+
+              sift post-val
+                case exact-truth
+                  take flag, name post-holds
+
+                  case not(post-holds)
+                    save all-post-ok, false
+
+                    case not(recorded-counterexample)
+                      save recorded-counterexample, true
+                      flex witness-text, format-bindings(tuple.bindings)
+                      flex fault-code, 'rule-counterexample'
+                      flex fault-detail, 'rule postcondition #{post-index} evaluated to false'
+
+                      case contract.is-executable
+                        save witness-text, format-assignment-with-return(tuple.bindings, return-value)
+                        save fault-code, 'postcondition-counterexample'
+                        save fault-detail, 'task implementation violated postcondition #{post-index}'
+
+                      violations.push
+                        make dual-oracle-violation
+                          bind task-name, contract.task-name
+                          bind code, fault-code
+                          bind assignment, witness-text
+                          bind detail, fault-detail
+                miss
+                  save all-post-ok, false
+
+              save post-index, add(post-index, 1)
+
+            case all-post-ok
+              save witnesses-verified, add(witnesses-verified, 1)
+      case none
+        void
+
+  # Flag vacuous preconditions when no deterministic grid point satisfied them.
+  firm has-no-valid-witness
+    and
+      is-above(contract.preconditions.length, 0)
+      is-equal(witnesses-checked, 0)
+
+  case has-no-valid-witness
+    violations.push
+      make dual-oracle-violation
+        bind task-name, contract.task-name
+        bind code, 'vacuous-preconditions'
+        bind assignment, '(no satisfying input)'
+        bind detail, 'zero deterministic grid inputs satisfied preconditions'
+
+  # Run paired negative-control mutation gate reusing precomputed contract tuples.
+  firm mutant-report
+    check-contract-negative-controls-with-tuples
+      bind contract, contract
+      bind task-table, task-table
+      bind base-tuples, tuples
+
+  walk mutant-report.violations
+    take mutant-violation
+
+    violations.push
+      make dual-oracle-violation
+        bind task-name, mutant-violation.task-name
+        bind code, mutant-violation.code
+        bind assignment, mutant-violation.mutant-name
+        bind detail, mutant-violation.detail
+
+  firm case-ok
+    and
+      is-equal(violations.length, 0)
+      is-equal(mutant-report.mutants-survived, 0)
+
+  back
+    make dual-oracle-case
+      bind task-name, contract.task-name
+      bind ok, case-ok
+      bind witnesses-checked, witnesses-checked
+      bind witnesses-verified, witnesses-verified
+      bind mutants-killed, mutant-report.mutants-killed
+      bind mutants-survived, mutant-report.mutants-survived
+      bind violations, violations
+
+task run-dual-oracle-program
+  take statements, like list, like statement
+  like dual-oracle-report
+
+  firm task-table, index-pure-tasks(statements)
+  flex cases, like list, like dual-oracle-case
+    make list
+  flex all-violations, like list, like dual-oracle-violation
+    make list
+  flex total-witnesses, 0
+  flex total-killed, 0
+  flex total-survived, 0
+
+  walk statements
+    take declaration
+
+    sift extract-contract-from-statement(declaration)
+      case none
+        void
+      case some
+        take value, name contract
+
+        case contract.supported
+          firm case-result, evaluate-contract-case(contract, task-table)
+
+          cases.push(case-result)
+          save total-witnesses, add(total-witnesses, case-result.witnesses-verified)
+          save total-killed, add(total-killed, case-result.mutants-killed)
+          save total-survived, add(total-survived, case-result.mutants-survived)
+
+          walk case-result.violations
+            take violation
+
+            all-violations.push(violation)
+
+  firm overall-ok
+    and
+      is-equal(all-violations.length, 0)
+      is-equal(total-survived, 0)
+
+  back
+    make dual-oracle-report
+      bind ok, overall-ok
+      bind checked-cases, cases.length
+      bind witnesses-verified, total-witnesses
+      bind mutants-killed, total-killed
+      bind mutants-survived, total-survived
+      bind cases, cases
+      bind violations, all-violations

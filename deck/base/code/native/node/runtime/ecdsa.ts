@@ -1,5 +1,5 @@
 // ECDSA over node:crypto (NIST P-256, P-384, P-521, and secp256k1).
-// Reached only through @term/base/cryptography/ecdsa.
+// Reached only through @fate/base/cryptography/ecdsa.
 import * as ecdsaNodeCrypto from 'node:crypto'
 
 const ecdsa = (() => {

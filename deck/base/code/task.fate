@@ -1,0 +1,237 @@
+# Structured concurrency: spawn a task, wait for its result,
+# cancel it, or gather a group of tasks so they all finish
+# before control returns. A task's result is typed (`handle r`),
+# and crosses the backend's shim boxed as `unknown`, so one shim
+# serves every result type. Each backend's shim reports a job's
+# state (`running`, `done`, `failed`, `cancelled`) and keeps its
+# outcome, and what a state MEANS is decided here, once, so
+# every backend raises the same typed exceptions:
+#
+# wait the result, the job's own raise unchanged, or `outage`
+# when the job was cancelled wait-within the same, or `timeout`
+# after the given milliseconds, cancelling the job it gave up on
+# gather every result in source order, or the FIRST raise, with
+# every other job cancelled before it surfaces wait-all every
+# result of a list of running jobs in list order, each waited to
+# its end, or the raise of the
+#                 first in the list that failed, unchanged
+#
+# Erlang's `Task.await` and its links are the model (G6, G8, G13):
+# a failure is not left running beside the caller that stopped
+# listening. Held by test/compile/concurrency.ts.
+mark stable
+
+load @fate/base/boolean
+  find not
+
+load @fate/base/exception
+  find outage
+  find timeout
+
+load @fate/base/native/{platform}/job
+  find job-spawn
+  find job-settle
+  find job-settle-within
+  find job-settle-group
+  find job-state
+  find job-result
+  find job-rethrow
+  find job-cancel
+  find job-alive
+  find job-handle
+
+# a running concurrent task whose result is an `r`. The platform
+# job object lives in the opaque `dock` handle.
+form handle
+  suit r
+  link dock, like job-handle
+
+  # wait for the task to finish and return its result. A task
+  # that raised raises the same exception here, and a cancelled
+  # one raises `outage`, since its result will never come
+  task wait, mark async
+    take self
+    like r
+
+    job-settle self.dock, wait true
+    back outcome(self, halt kink)
+
+  # Wait at most `milliseconds`. Past it the waiter is released
+  # immediately, `job-cancel` is requested, and `timeout` is
+  # raised with the time waited.
+  #
+  # Cancellation semantics by backend:
+  #
+  # - On Node, Rust, Swift, and Kotlin, cancellation transitions the handle to
+  #   `cancelled`, wakes waiters immediately, and stops work at cooperative wait
+  #   checkpoints and abortable host I/O (such as HTTP exchanges); synchronous
+  #   CPU loops or already-accepted remote writes may still complete unless
+  #   guarded by an operation identifier or commit token.
+  # - On Browser, JavaScript promises cannot be preemptively terminated;
+  #   `cancel` releases the caller and discards late results or raises, so
+  #   cooperative checkpoints, `AbortSignal`, and generation commit guards
+  #   (`@fate/application/scope/cancellation`) are required to stop ongoing
+  #   work and block late state commits.
+  task wait-within, mark async
+    take self
+    take milliseconds, like number
+    like r
+
+    firm settled, job-settle-within(self.dock, milliseconds, wait true)
+
+    case not(settled)
+      job-cancel(self.dock)
+
+      halt timeout
+        bind thing, 'task'
+        bind waited, milliseconds
+
+    back outcome(self, halt kink)
+
+  # stop waiting for the task. Its result, or its raise, is
+  # discarded when it arrives, and a `wait` raises `outage`
+  task cancel
+    take self
+    like void
+
+    job-cancel(self.dock)
+
+  # whether the task is still running
+  task alive
+    take self
+    like boolean
+
+    back job-alive(self.dock)
+
+# what a task that is no longer running gives its waiter
+task outcome
+  suit r
+  take self, like handle r
+  like r
+
+  firm state, job-state(self.dock)
+
+  case is-equal(state, 'failed')
+    back job-rethrow(self.dock)
+  case is-equal(state, 'cancelled')
+    halt outage, bind thing, 'task'
+
+  back job-result(self.dock)
+
+# spawn `work` as a concurrent task and return its handle.
+# `work` starts at once and runs to its first wait, the way an
+# async function called on node does, and the caller goes on
+# from there; its result is collected with `wait`. Two jobs that
+# each wait therefore wait at the same time, on every backend:
+# one thread, interleaved at each wait. Use this when a task
+# should outlive the current scope; use `gather` for structured
+# fan-out / join.
+task spawn
+  suit r
+  take job
+    like task
+      mark async
+      like r
+  like handle r
+
+  # the shim takes a task answering the unknown, so the result
+  # is boxed here, in Term, where every backend already knows
+  # how to box a value into the unknown, rather than asking each
+  # shim to adapt a typed closure
+  back
+    make handle
+      bind dock
+        job-spawn
+          task boxed, mark async
+            like unknown
+
+            back job()
+
+# Run several tasks concurrently and wait for all of them,
+# returning their results in source order. This is the
+# structured-concurrency join. The first task to raise is seen
+# the moment it raises, not after every task before it in the
+# list, and `job-cancel` is requested on every sibling before
+# the exception surfaces.
+#
+# Sibling cancellation is cooperative across backends: on Node,
+# Rust, Swift, and Kotlin siblings stop at runtime wait
+# checkpoints and abortable host I/O, while on Browser an
+# underlying JavaScript promise can continue running side
+# effects after its result is discarded unless the task checks a
+# cooperative cancellation token, propagates `AbortSignal`, and
+# guards state commits with a generation token
+# (`@fate/application/scope/cancellation`).
+task gather, mark async
+  suit r
+  take works
+    like list
+      like task
+        mark async
+        like r
+  like list, like r
+
+  flex jobs, make list
+  flex docks, make list
+
+  walk works
+    take site, name work
+    firm started, spawn(work)
+
+    jobs.push(started)
+    docks.push(started.dock)
+
+  job-settle-group docks, wait true
+
+  # the first job, in source order, that failed or was
+  # cancelled. A job still running is not it: the group settled
+  # because a LATER job failed. Every other job is cancelled,
+  # then that one's outcome raises
+  walk jobs
+    take site, name started
+    firm state, job-state(started.dock)
+    case
+      or
+        is-equal(state, 'failed')
+        is-equal(state, 'cancelled')
+
+      walk jobs
+        take site, name other
+        job-cancel(other.dock)
+
+      back make list, outcome(started, halt kink)
+
+  flex results, make list
+  walk jobs
+    take site, name started
+    results.push call wait, started, wait true
+
+  back results
+
+# wait for every job of a list, and answer their results in the
+# list's order. The jobs already run at the same time (each was
+# started by `spawn` or a tick), and every one of them is waited
+# until it is no longer running, so none is left behind with
+# nobody waiting for it. Then the FIRST job IN THE LIST that
+# failed raises its own exception unchanged (its form, note,
+# link and flow), or `outage` when it was cancelled, whatever a
+# later job raised and whenever it raised it. One list of
+# lookups therefore answers, or refuses, the same way however
+# fast each one is: the original's `Promise.allSettled` with the
+# first rejection in order raised again (deck/package's
+# package/resolution.term)
+task wait-all, mark async
+  suit r
+  take jobs, like list, like handle r
+  like list, like r
+
+  walk jobs
+    take site, name started
+    job-settle started.dock, wait true
+
+  flex results, make list
+  walk jobs
+    take site, name started
+    results.push call wait, started, wait true
+
+  back results

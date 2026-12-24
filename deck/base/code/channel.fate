@@ -1,0 +1,168 @@
+# A message-passing channel between concurrent tasks, typed by
+# what it carries: the portable communication default (message
+# passing over shared memory). Each backend wraps its platform
+# channel (node async queue, rust tokio mpsc, swift buffered
+# queue, kotlin BlockingQueue) behind this API, selected at
+# build time, and carries the message boxed as `unknown`, so one
+# shim serves every message type. send / receive are async; a
+# buffered channel holds a value sent before receive is called,
+# so send-then-receive never races.
+#
+# THE MESSAGE IS A TYPE. `make-channel` answers `channel t` for
+# whatever the first `send` or the declared `like` says, and a
+# message that is a form with `case` variants is received with a
+# `fork case`, which the checker holds to every variant. A message
+# the receiver has no case for is a build error, which is what
+# Erlang's untyped `receive` cannot give. `make-text-channel` is
+# the old text channel by name.
+mark stable
+
+load @fate/base/maybe
+  find maybe
+
+load ./result
+  find result
+
+load @fate/base/exception
+  find outage
+
+load @fate/base/native/{platform}/channel
+  find mailbox-make
+  find mailbox-send
+  find mailbox-send-now
+  find mailbox-receive
+  find mailbox-try-receive
+  find mailbox-close
+  find mailbox-is-closed
+  find mailbox-delivery-ok
+  find mailbox-delivery-item
+  find channel-handle
+  find channel-delivery
+
+form channel-error
+  case closed
+  case invalid-capacity
+    link capacity, like number
+
+# a channel carrying messages of type `t` (one letter, as every
+# stdlib generic is: the native emitters spell a generic by
+# upper-casing it, and a longer name reads differently where it
+# is declared and where it is used)
+form channel
+  suit t
+  link dock, like channel-handle
+
+  # downcast a verified delivery payload to `t`
+  task unpack, mark private
+    take self
+    take delivery, like channel-delivery
+    like t
+
+    back mailbox-delivery-item(delivery)
+
+  # send a message (buffered; raises outage when the channel is
+  # closed)
+  task send, mark async
+    take self
+    take item, like t
+    like void
+
+    firm sent, mailbox-send(self.dock, item, wait true)
+
+    case not(sent)
+      halt outage, bind thing, 'channel-closed'
+
+  # attempt a synchronous non-blocking send; answers false when
+  # closed
+  task try-send
+    take self
+    take item, like t
+    like boolean
+
+    back mailbox-send-now(self.dock, item)
+
+  # Result-returning send (never halts on closed channel)
+  task send-result, mark async
+    take self
+    take item, like t
+    like result
+      like boolean
+      like channel-error
+
+    firm sent, mailbox-send(self.dock, item, wait true)
+
+    fork
+      case sent
+        back make okay, bind value, true
+      miss
+        back make error, bind value, make closed
+
+  # receive the next message, waiting if none is buffered yet;
+  # raises outage once closed and empty
+  task receive, mark async
+    take self
+    like t
+
+    firm delivery, mailbox-receive(self.dock, wait true)
+
+    fork
+      case mailbox-delivery-ok(delivery)
+        back unpack(self, delivery)
+      miss
+        halt outage, bind thing, 'channel-closed'
+
+  # receive the next message, or none once the channel is closed
+  # and drained
+  task receive-maybe, mark async
+    take self
+    like maybe, like t
+
+    firm delivery, mailbox-receive(self.dock, wait true)
+
+    fork
+      case mailbox-delivery-ok(delivery)
+        back make some, bind value, unpack(self, delivery)
+      miss
+        back make none
+
+  # non-blocking receive of the next buffered message, or none
+  # when empty
+  task try-receive
+    take self
+    like maybe, like t
+
+    firm delivery, mailbox-try-receive(self.dock)
+
+    fork
+      case mailbox-delivery-ok(delivery)
+        back make some, bind value, unpack(self, delivery)
+      miss
+        back make none
+
+  # close the channel idempotently, waking all waiting receivers
+  # once drained
+  task close, mark async
+    take self
+    like void
+
+    mailbox-close self.dock, wait true
+
+  # whether the channel has been closed
+  task is-closed
+    take self
+    like boolean
+
+    back mailbox-is-closed(self.dock)
+
+# make a new channel. Its message type comes from how it is used
+task make-channel
+  suit t
+  like channel t
+
+  back make channel, bind dock, mailbox-make()
+
+# make a new channel of text, the old default, spelled out
+task make-text-channel
+  like channel text
+
+  back make-channel()

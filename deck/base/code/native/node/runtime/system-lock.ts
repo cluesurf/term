@@ -1,7 +1,7 @@
 // Node.js advisory file lock runtime shim. Supports exclusive and shared lock
 // modes, cross-process O_EXCL lockfiles, in-process contention tracking, owner
 // PID inspection, and stale lock cleanup. Reached only through
-// `@term/base/system/lock`.
+// `@fate/base/system/lock`.
 import * as systemLockNodeFs from 'node:fs'
 import * as systemLockNodePath from 'node:path'
 

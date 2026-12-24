@@ -38,7 +38,7 @@ toolchain is missing):
   `term prove --lean` verification suites)
 
 ```sh
-git clone https://github.com/cluesurf/term.git
+git clone https://github.com/cluesurf/fate.git
 cd term
 pnpm install:all
 ```
@@ -50,9 +50,9 @@ their own lockfile (`deck/package`, `deck/grammar`, `deck/base`, and
 ## Build the CLI
 
 Building the compiler from source (`pnpm make:cli`) requires the pinned
-stage0 compiler at `~/.base/@term/code/stage0/<id>/compile.mjs` matching
+stage0 compiler at `~/.base/@fate/code/stage0/<id>/compile.mjs` matching
 `task/stage0.json`. On a cold fresh clone without stage0 cached yet,
-place `term/host/compile.mjs` from the matching signed `@term/code`
+place `term/host/compile.mjs` from the matching signed `@fate/code`
 release tarball at that path (in an already-bootstrapped checkout with
 compiled workspace ports, `pnpm term:boot --install` or
 `pnpm stage0:pin` installs it directly).
@@ -84,7 +84,7 @@ pnpm make:cli --by <name>                    # build while you hold it, without 
 A lock whose process died is broken by the next taker. A lock taken by
 hand lapses 15 minutes after it is taken however often it is renewed (or
 sooner if a shorter `--hours` timeout is passed without renewal). The
-lock lives in `.base/@term/code/line-lock/` and is never committed.
+lock lives in `.base/@fate/code/line-lock/` and is never committed.
 
 ## Test one package or suite
 
@@ -176,7 +176,7 @@ Relative paths resolve against your current working directory.
 
 ```sh
 pnpm term:release --dry      # build tmp/release/<version>/term-<platform>.tar.gz for every platform and stop
-pnpm term:release            # build, publish @term/code to ghcr.io/cluesurf/term/code, and update the index
+pnpm term:release            # build, publish @fate/code to ghcr.io/cluesurf/fate/code, and update the index
 ```
 
 Every staged payload passes `term:self-contained --payload` before

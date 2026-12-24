@@ -1,0 +1,331 @@
+# WASI Component Model WIT interface descriptors, renderer, and
+# fail-closed import validation for `@fate/runtime`.
+mark stable
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+  find push
+  find join
+  find length
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text-builder
+  find text-builder
+  find make-text-builder
+
+# Canonical WIT interface type descriptor.
+form wit-type
+  case bool-type
+  case u8-type
+  case u32-type
+  case u64-type
+  case s32-type
+  case s64-type
+  case f32-type
+  case f64-type
+  case rune-type
+  case string-type
+  case list-type
+    link element-type, like wit-type
+  case option-type
+    link inner-type, like wit-type
+  case result-type
+    link okay-type, like maybe, like wit-type
+    link error-type, like maybe, like wit-type
+  case named-type
+    link type-name, like text
+
+# Single named parameter inside a WIT function signature.
+form wit-parameter
+  link name, like text
+  link parameter-type, like wit-type
+
+# Single function declaration inside a WIT interface.
+form wit-function
+  link name, like text
+  link parameters, like list, like wit-parameter
+  link result-type, like maybe, like wit-type
+
+# Versioned WASI Component Model WIT interface descriptor.
+form wit-interface
+  link package-namespace, like text
+  link package-name, like text
+  link interface-name, like text
+  link version, like text
+  link functions, like list, like wit-function
+
+# WASI Component Model WIT world declaring imports and exports.
+form wit-world
+  link name, like text
+  link imports, like list, like wit-interface
+  link exports, like list, like wit-interface
+
+# Validation error produced when auditing a WIT world.
+form component-validation-error
+  link location, like text
+  link reason, like text
+
+# Build the canonical WIT interface path
+# (`namespace:package/interface`).
+task canonical-interface-identifier
+  take descriptor, like wit-interface
+  like text
+
+  firm namespace, descriptor.package-namespace
+  firm package-name, descriptor.package-name
+  firm interface-name, descriptor.interface-name
+
+  back '{namespace}:{package-name}/{interface-name}'
+
+# Render a `wit-type` into canonical WIT syntax.
+task render-wit-type, mark roam
+  take value-type, like wit-type
+  like text
+
+  sift value-type
+    case bool-type
+      back 'bool'
+    case u8-type
+      back 'u8'
+    case u32-type
+      back 'u32'
+    case u64-type
+      back 'u64'
+    case s32-type
+      back 's32'
+    case s64-type
+      back 's64'
+    case f32-type
+      back 'f32'
+    case f64-type
+      back 'f64'
+    case rune-type
+      back 'char'
+    case string-type
+      back 'string'
+    case list-type
+      take element-type
+      firm inner, render-wit-type(element-type)
+
+      back 'list<{inner}>'
+    case option-type
+      take inner-type
+      firm inner, render-wit-type(inner-type)
+
+      back 'option<{inner}>'
+
+    case result-type
+      take okay-type
+      take error-type
+      flex has-okay, false
+      flex okay-text, '_'
+
+      sift okay-type
+        case some
+          take value, name inner-okay
+          save has-okay, true
+          save okay-text, render-wit-type(inner-okay)
+        case none
+          save has-okay, false
+
+      flex has-error, false
+      flex error-text, ''
+
+      sift error-type
+        case some
+          take value, name inner-error
+          save has-error, true
+          save error-text, render-wit-type(inner-error)
+        case none
+          save has-error, false
+
+      case and(not(has-okay), not(has-error))
+        back 'result'
+      case and(has-okay, not(has-error))
+        back 'result<{okay-text}>'
+
+      back 'result<{okay-text}, {error-text}>'
+
+    case named-type
+      take type-name
+      back type-name
+
+# Render a complete WIT `interface` block with its package
+# header.
+task render-wit-interface, mark roam
+  take descriptor, like wit-interface
+  like text
+
+  firm builder, make-text-builder()
+  firm namespace, descriptor.package-namespace
+  firm package-name, descriptor.package-name
+
+  fork
+    case is-absent(descriptor.version)
+      builder.append-line('package {namespace}:{package-name};')
+    miss
+      builder.append-line('package {namespace}:{package-name}@{descriptor.version};')
+
+  builder.append-line('')
+  builder.append-line('interface {descriptor.interface-name} {')
+
+  walk descriptor.functions
+    take item
+    flex rendered-parameters, make list
+
+    walk item.parameters
+      take parameter
+      firm rendered-type, render-wit-type(parameter.parameter-type)
+
+      rendered-parameters.push('{parameter.name}: {rendered-type}')
+
+    firm parameter-list, join(rendered-parameters, ', ')
+
+    sift item.result-type
+      case some
+        take value, name return-value
+        firm rendered-return, render-wit-type(return-value)
+        firm signature, '  {item.name}: func({parameter-list}) -> {rendered-return};'
+
+        builder.append-line(signature)
+      case none
+        builder.append-line('  {item.name}: func({parameter-list});')
+
+  builder.append-line('}')
+  back builder.finish()
+
+# Render a WIT `world` block referencing its imported and
+# exported interfaces.
+task render-wit-world
+  take world, like wit-world
+  like text
+
+  firm builder, make-text-builder()
+
+  builder.append-line('world {world.name} {')
+
+  walk world.imports
+    take item
+    firm identifier, canonical-interface-identifier(item)
+    fork
+      case is-absent(item.version)
+        builder.append-line('  import {identifier};')
+      miss
+        builder.append-line('  import {identifier}@{item.version};')
+
+  walk world.exports
+    take item
+    firm identifier, canonical-interface-identifier(item)
+    fork
+      case is-absent(item.version)
+        builder.append-line('  export {identifier};')
+      miss
+        builder.append-line('  export {identifier}@{item.version};')
+
+  builder.append-line('}')
+  back builder.finish()
+
+# Validate a `wit-world` fail-closed against
+# `allowed-interfaces`. Every imported interface must have valid
+# naming, unique function names, no duplicate import entries,
+# and membership in the host allow-list.
+task validate-component-imports
+  take world, like wit-world
+  take allowed-interfaces, like list, like text
+  like list, like component-validation-error
+
+  flex errors, make list
+
+  case is-absent(world.name)
+    errors.push
+      make component-validation-error
+        bind location, '<world>'
+        bind reason, 'world name must not be empty'
+
+  flex allow-map
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk allowed-interfaces
+    take allowed
+    allow-map.set(allowed, true)
+
+  flex seen-imports
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk world.imports
+    take descriptor
+    firm identifier, canonical-interface-identifier(descriptor)
+    case
+      or
+        is-absent(descriptor.package-namespace)
+        is-absent(descriptor.package-name)
+        is-absent(descriptor.interface-name)
+
+      errors.push
+        make component-validation-error
+          bind location, identifier
+          bind reason, 'interface namespace, package, and name must be non-empty'
+
+    fork
+      case seen-imports.has(identifier)
+        errors.push
+          make component-validation-error
+            bind location, identifier
+            bind reason, 'duplicate imported interface'
+      miss
+        seen-imports.set(identifier, true)
+
+    case not(allow-map.has(identifier))
+      errors.push
+        make component-validation-error
+          bind location, identifier
+          bind reason, 'imported interface is not permitted by host allow-list'
+
+    flex seen-functions
+      like hash
+        like text
+        like boolean
+      make hash
+
+    walk descriptor.functions
+      take item
+
+      fork
+        case seen-functions.has(item.name)
+          errors.push
+            make component-validation-error
+              bind location, '{identifier}.{item.name}'
+              bind reason, 'duplicate function name inside interface'
+        miss
+          seen-functions.set(item.name, true)
+
+  flex seen-exports
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk world.exports
+    take descriptor
+    firm identifier, canonical-interface-identifier(descriptor)
+    fork
+      case seen-exports.has(identifier)
+        errors.push
+          make component-validation-error
+            bind location, identifier
+            bind reason, 'duplicate exported interface'
+      miss
+        seen-exports.set(identifier, true)
+
+  back errors

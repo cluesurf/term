@@ -1,0 +1,342 @@
+# Wadler-Lindig pretty-printer combinators. Builds composable
+# layout documents (`doc-text`, `doc-line`, `doc-soft-line`,
+# `doc-concat`, `doc-nest`, `doc-group`, `doc-join`) and renders
+# them within a target column width (`render-width`).
+mark stable
+
+load @fate/base/list
+  find list
+  find get, name list-get
+  find push, name list-push
+  find pop, name list-pop
+
+load @fate/base/text
+  find rune-count
+
+load @fate/base/text-builder
+  find make-text-builder
+
+# Composable pretty-printer document tree. Children live inside
+# lists so recursive variants stay heap-indirected across every
+# backend including Rust.
+form document
+  case empty
+  case literal
+    link content, like text
+  case line
+    link flat-content, like text
+  case hard-line
+  case sequence
+    link parts, like list, like document
+  case nested
+    link indent, like number
+    link children, like list, like document
+  case grouped
+    link children, like list, like document
+
+# Internal layout mode for the Wadler-Lindig worklist.
+form layout-mode, mark hide
+  case flat
+  case break
+
+# Single command on the Wadler-Lindig rendering stack.
+form layout-command, mark hide
+  link indent, like number
+  link mode, like layout-mode
+  link node, like document
+
+# Empty document producing zero characters.
+task doc-empty
+  like document
+
+  back make document.empty
+
+# Literal text document (assumed to contain no newlines).
+task doc-text
+  take content, like text
+  like document
+
+  case is-absent(content)
+    back make document.empty
+
+  back make document.literal, bind content, content
+
+# Line break that renders as a single space when flattened.
+task doc-line
+  like document
+
+  back make document.line, bind flat-content, ' '
+
+# Line break that renders as empty text when flattened.
+task doc-soft-line
+  like document
+
+  back make document.line, bind flat-content, ''
+
+# Unconditional newline that always breaks enclosing groups.
+task doc-hard-line
+  like document
+
+  back make document.hard-line
+
+# Concatenate two documents in sequence.
+task doc-concat
+  take left, like document
+  take right, like document
+  like document
+
+  flex parts, make list
+  list-push(parts, left)
+  list-push(parts, right)
+
+  back make document.sequence, bind parts, parts
+
+# Increase indentation for line breaks inside `inner` by `indent` spaces.
+task doc-nest
+  take indent, like number
+  take inner, like document
+  like document
+
+  flex children, make list
+  list-push(children, inner)
+
+  back
+    make document.nested
+      bind indent, indent
+      bind children, children
+
+# Mark `inner` as a group that renders flat if it fits on the
+# remaining line width, otherwise breaks.
+task doc-group
+  take inner, like document
+  like document
+
+  flex children, make list
+  list-push(children, inner)
+
+  back make document.grouped, bind children, children
+
+# Join a list of documents with `separator` between adjacent items.
+task doc-join
+  take separator, like document
+  take items, like list, like document
+  like document
+
+  case is-equal(items.length, 0)
+    back make document.empty
+
+  flex parts, make list
+  flex index, 0
+
+  walk case, is-below(index, items.length)
+    case is-above(index, 0)
+      list-push(parts, separator)
+
+    list-push(parts, list-get(items, index))
+    save index, add(index, 1)
+
+  back make document.sequence, bind parts, parts
+
+# Build a string of `count` ASCII space characters.
+task make-spaces, mark private
+  take count, like number
+  like text
+
+  firm builder, make-text-builder()
+  flex index, 0
+
+  walk case, is-below(index, count)
+    builder.append(' ')
+    save index, add(index, 1)
+
+  back builder.finish()
+
+# Test whether rendering `probe-stack` fits within `remaining` columns.
+task command-fits, mark private
+  take remaining, like number
+  take probe-stack, like list, like layout-command
+  like boolean
+
+  flex budget, remaining
+
+  walk case, and(is-minimum(budget, 0), is-above(probe-stack.length, 0))
+    firm command, list-pop(probe-stack)
+
+    sift command.node
+      case empty
+        save budget, budget
+      case literal
+        take content, name piece
+        save budget, subtract(budget, rune-count(piece))
+      case line
+        take flat-content, name flat-piece
+        sift command.mode
+          case flat
+            save budget, subtract(budget, rune-count(flat-piece))
+          case break
+            back true
+      case hard-line
+        sift command.mode
+          case flat
+            back false
+          case break
+            back true
+      case sequence
+        take parts, name seq-parts
+        flex part-index, subtract(seq-parts.length, 1)
+
+        walk case, is-minimum(part-index, 0)
+          list-push
+            probe-stack
+            make layout-command
+              bind indent, command.indent
+              bind mode, command.mode
+              bind node, list-get(seq-parts, part-index)
+          save part-index, subtract(part-index, 1)
+      case nested
+        take indent, name extra-indent
+        take children, name nested-children
+        flex child-index, subtract(nested-children.length, 1)
+
+        walk case, is-minimum(child-index, 0)
+          list-push
+            probe-stack
+            make layout-command
+              bind indent, add(command.indent, extra-indent)
+              bind mode, command.mode
+              bind node, list-get(nested-children, child-index)
+          save child-index, subtract(child-index, 1)
+      case grouped
+        take children, name grouped-children
+        flex child-index, subtract(grouped-children.length, 1)
+
+        walk case, is-minimum(child-index, 0)
+          list-push
+            probe-stack
+            make layout-command
+              bind indent, command.indent
+              bind mode, make layout-mode.flat
+              bind node, list-get(grouped-children, child-index)
+          save child-index, subtract(child-index, 1)
+
+  back is-minimum(budget, 0)
+
+# Copy the remaining stack with a candidate flat group pushed on top.
+task clone-stack-with-group, mark private
+  take source, like list, like layout-command
+  take indent, like number
+  take children, like list, like document
+  like list, like layout-command
+
+  flex copy-stack, make list
+  flex index, 0
+
+  walk case, is-below(index, source.length)
+    list-push(copy-stack, list-get(source, index))
+    save index, add(index, 1)
+
+  flex child-index, subtract(children.length, 1)
+
+  walk case, is-minimum(child-index, 0)
+    list-push
+      copy-stack
+      make layout-command
+        bind indent, indent
+        bind mode, make layout-mode.flat
+        bind node, list-get(children, child-index)
+    save child-index, subtract(child-index, 1)
+
+  back copy-stack
+
+# Render `target` formatted to fit within `maximum-width` columns.
+task render-width
+  take target, like document
+  take maximum-width, like number
+  like text
+
+  firm builder, make-text-builder()
+  flex stack, make list
+
+  list-push
+    stack
+    make layout-command
+      bind indent, 0
+      bind mode, make layout-mode.break
+      bind node, target
+
+  flex column, 0
+
+  walk case, is-above(stack.length, 0)
+    firm command, list-pop(stack)
+
+    sift command.node
+      case empty
+        save column, column
+      case literal
+        take content, name piece
+        builder.append(piece)
+        save column, add(column, rune-count(piece))
+      case line
+        take flat-content, name flat-piece
+        sift command.mode
+          case flat
+            builder.append(flat-piece)
+            save column, add(column, rune-count(flat-piece))
+          case break
+            builder.append('\n')
+            builder.append(make-spaces(command.indent))
+            save column, command.indent
+      case hard-line
+        builder.append('\n')
+        builder.append(make-spaces(command.indent))
+        save column, command.indent
+      case sequence
+        take parts, name seq-parts
+        flex part-index, subtract(seq-parts.length, 1)
+
+        walk case, is-minimum(part-index, 0)
+          list-push
+            stack
+            make layout-command
+              bind indent, command.indent
+              bind mode, command.mode
+              bind node, list-get(seq-parts, part-index)
+          save part-index, subtract(part-index, 1)
+      case nested
+        take indent, name extra-indent
+        take children, name nested-children
+        flex child-index, subtract(nested-children.length, 1)
+
+        walk case, is-minimum(child-index, 0)
+          list-push
+            stack
+            make layout-command
+              bind indent, add(command.indent, extra-indent)
+              bind mode, command.mode
+              bind node, list-get(nested-children, child-index)
+          save child-index, subtract(child-index, 1)
+      case grouped
+        take children, name grouped-children
+        firm probe-stack
+          clone-stack-with-group
+            bind source, stack
+            bind indent, command.indent
+            bind children, grouped-children
+        firm chosen-mode
+          fork
+            case command-fits(subtract(maximum-width, column), probe-stack)
+              make layout-mode.flat
+            miss
+              make layout-mode.break
+        flex child-index, subtract(grouped-children.length, 1)
+
+        walk case, is-minimum(child-index, 0)
+          list-push
+            stack
+            make layout-command
+              bind indent, command.indent
+              bind mode, chosen-mode
+              bind node, list-get(grouped-children, child-index)
+          save child-index, subtract(child-index, 1)
+
+  back builder.finish()

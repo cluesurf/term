@@ -1,0 +1,5319 @@
+# The feed mill compiler: reads a format grammar's mine.tree
+# (deck/grammar/code/text, blob) and GENERATES real Term (.tree)
+# source text implementing the reader, compiled ahead of time
+# through the ordinary parse/mill/check/emit pipeline onto every
+# backend. It reads raw BYTES or CHARACTERS of an arbitrary
+# format against `@fate/grammar/feed.tree`'s `feed-cursor` /
+# `text-cursor` primitives. See
+# note/term/project/feed-compiler.md, and compile/feed-mill.ts
+# for why each construct is read and emitted the way it is.
+#
+# Ported from compile/feed-mill.ts (self-hosting, 2026-10-06),
+# which stays as the face. The decisions:
+#
+# - a rule is `feed-rule`, tagged on `kind` as the original's was, with its kinds'
+# names and its fields in the original's order (its `maybe` case
+# keeps the stdlib's `maybe` its own name since item 0378, so
+# the face hands the
+#     rules through, item 0379)
+# - the original's module counters (`inRepetition`, `inSpan`) and the helper-name
+# closure are one `feed-state`, `mark shared`, which
+# `compile-feed-mine` makes at its start and threads through
+# every compiling task
+#     (decided by item 0009, spec.md section 4.8)
+#
+# Diverges (item term-self-host-001-0058, decision 027): the
+# original's counters were module variables, so a compile that
+# threw inside a list or a span left them raised for every
+# compile after it in the process, and those compiles wrote a
+# repetition's bare `halt` and a span's joined payload where
+# they belonged to neither. Here no counter outlives its
+# compile: a compile that throws, then a second, gives what the
+# second gives alone (test/compile/feed-state-fresh.ts)
+#
+# - whether a rule carries a `send` KEY (`'send' in rule`, which the original asked
+# twice, true even when the value was undefined) is
+# `has-send-key`, by kind as the original's object literals had
+# it
+#
+# - the code points and the numbers printed into the generated text go through binds
+# that are JavaScript's own (`codePointAt`,
+# `String.fromCodePoint`, `String`), so the text is the
+# original's byte for byte
+#
+# - `feedMineLoads` stays in the face: it reads top-level group boundaries through
+# parser/stream.ts `walkGroups`
+load @fate/base/list
+  find list
+  find get
+  find join
+  find sort
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find rune-at
+  find rune-count
+  find starts-with
+  find trim
+  find trim-start
+
+load @fate/base/text/string
+  find repeat
+
+load @fate/compiler/parser/tree
+  find node
+  find root-node
+
+load @fate/compiler/parser/diagnostic
+  find span
+
+load @fate/compiler/compile/mill/running
+  find word-of
+  find head-word
+  find text-of
+
+load @fate/compiler/compile/templates
+  find expand-templates
+  find span-of-whole
+  find template-problem
+  find tree-template
+
+load @fate/compiler/check/eliminate
+  find utf16-order
+
+load @fate/base/float
+  find to-decimal
+
+load @fate/compiler/base/collection-helpers
+  find add-text
+
+load @fate/grammar/stream
+  find default-want-projection
+  find want-projection
+
+load @fate/compiler/compile/mint/fused-stream
+  find compile-fused-streaming-tree
+  find default-fused-stream-configuration
+  find extract-top-level-want
+  find full, name parse-mode-full
+  find fused-stream-configuration
+  find has-fused-stream-directives
+  find parse-kind
+  find select, name parse-mode-select
+  find stream, name parse-mode-stream
+  find stream-select, name parse-mode-stream-select
+
+load @fate/compiler/compile/mint/text-mint
+  find compile-text-mint-source
+  find default-text-mint-configuration
+
+load @fate/compiler/exception
+  find compiler-grammar-failure
+
+# ---- the values ----
+form feed-rule
+  mark tag, name kind
+  # a repetition, count-directed when it says how many
+  case list
+    link children, like list, like feed-rule
+    link count, like maybe, like node
+      need false
+  case any
+    link children, like list, like feed-rule
+    link send, like maybe, like text
+      need false
+  case range
+    link base, like text
+    link head, like text
+  # a reference to another rule, with the arguments its `start`
+  # parameters receive
+  case form
+    link name, like text
+    link send, like maybe, like text
+      need false
+    link args, like maybe, like list, like feed-arg
+      need false
+  case value
+    link expr, like node
+  case send
+    link name, like text
+  case byte
+    link literal, like maybe, like float
+      need false
+    link send, like maybe, like text
+      need false
+  case char
+    link literal, like float
+    link send, like maybe, like text
+      need false
+  case text
+    link literal, like text
+    link send, like maybe, like text
+      need false
+  case not
+    link codes, like list, like float
+  case mark
+    link width, like float
+    link children, like list, like feed-rule
+    link send, like maybe, like text
+      need false
+  case int
+    link width, like float
+    link order, like text
+    link sign, like text
+    link send, like maybe, like text
+      need false
+  case bytes
+    link width, like node
+    link send, like maybe, like text
+      need false
+  case maybe
+    link test, like maybe, like node
+      need false
+    link children, like list, like feed-rule
+    link send, like maybe, like text
+      need false
+  case until
+    link terminator, like float
+    link send, like maybe, like text
+      need false
+  case let
+    link name, like text
+    link expr, like node
+  # a span capture: the text its children consumed
+  case span
+    link children, like list, like feed-rule
+    link send, like text
+  # a rule parameter, with an optional default
+  case start
+    link name, like text
+    link fall, like maybe, like node
+      need false
+  # a read gated on a condition
+  case check
+    link op, like text
+    link base, like node
+    link head, like node
+    link children, like list, like feed-rule
+  # a fused streaming/selective grammar tree compiled through
+  # `compile/mint/fused-stream`
+  case stream-tree
+    link tree, like root-node
+    link has-want, like boolean
+    link want, like want-projection
+  # a text PEG `mint` source block compiled through
+  # `compile/mint/text-mint`
+  case text-mint-tree
+    link source-text, like text
+
+form feed-arg
+  link name, like text
+  link value, like node
+
+# the cursor primitives a substrate reads through
+form feed-ops
+  link cursor-type, like text
+  link peek, like text
+  link peek-code, like text
+  link advance, like text
+  link at-end, like text
+  link remaining, like text
+  link position, like text
+  link describe, like text
+  link imports, like list, like text
+
+# what the original kept in module variables and a closure
+form feed-state, mark shared
+  link in-repetition, like number
+  link in-span, like number
+  link helper-rule, like text
+  link helper-count, like number
+  # the task turning each deeper text shape (`maybe list`,
+  # `list maybe`) into text, by the shape's wrappers joined with
+  # a space: one task per shape per grammar (mill decision 002,
+  # rule 6)
+  link conversions
+    like hash
+      like text
+      like text
+
+# the locals a sequence has bound so far, in order, with the
+# type each one holds
+form feed-scope, mark shared
+  link sends, like list, like text
+  link types
+    like hash
+      like text
+      like list, like text
+
+# an inclusive range of code points a rule can begin with
+form first-span
+  link base, like float
+  link head, like float
+
+# a `share` value rendered, with the outer names it reads
+form shared-value
+  link text, like text
+  link reads, like list, like text
+
+form maybe-built
+  link lines, like list, like text
+  link params, like list, like text
+  # the helper's declared type, `like maybe` over its payload's
+  # (mill decision 002)
+  link declared, like list, like text
+
+# a `check` as the maybe it is
+form maybe-shape
+  link test, like maybe, like node
+    need false
+  link test-text, like maybe, like text
+    need false
+  link test-reads, like maybe, like list, like text
+    need false
+  link children, like list, like feed-rule
+
+# ---- JavaScript's numbers and code points ----
+bind js-text
+  take value, like float
+  like text
+
+  case node
+    role typescript
+      String({value})
+  case browser
+    role typescript
+      String({value})
+  case rust
+    role rust
+      (if {value}.fract() == 0.0 && {value}.abs() < 1e21 { format!("{}", {value} as i64) } else { {value}.to_string() })
+  case swift
+    role swift
+      ({value}.truncatingRemainder(dividingBy: 1) == 0 && abs({value}) < 1e15 ? String(Int64({value})) : String({value}))
+  case kotlin
+    role kotlin
+      (if ({value} % 1.0 == 0.0 && Math.abs({value}) < 1e15) {value}.toLong().toString() else {value}.toString())
+
+# `text.codePointAt(0)`, -1 for the empty text
+bind first-code
+  take value, like text
+  like float
+
+  case node
+    role typescript
+      ({value}.codePointAt(0) ?? -1)
+  case browser
+    role typescript
+      ({value}.codePointAt(0) ?? -1)
+  case rust
+    role rust
+      ({value}.chars().next().map(|c| c as u32 as f64).unwrap_or(-1.0))
+  case swift
+    role swift
+      Double({value}.unicodeScalars.first.map { Int($0.value) } ?? -1)
+  case kotlin
+    role kotlin
+      (if ({value}.isEmpty()) -1.0 else {value}.codePointAt(0).toDouble())
+
+# `String.fromCodePoint(code)`
+bind code-text
+  take value, like float
+  like text
+
+  case node
+    role typescript
+      String.fromCodePoint({value})
+  case browser
+    role typescript
+      String.fromCodePoint({value})
+  case rust
+    role rust
+      (char::from_u32({value} as u32).map(|c| c.to_string()).unwrap_or_default())
+  case swift
+    role swift
+      (Unicode.Scalar(UInt32({value})).map { String($0) } ?? "")
+  case kotlin
+    role kotlin
+      String(Character.toChars({value}.toInt()))
+
+bind utf16-length
+  take value, like text
+  like number
+
+  case node
+    role typescript
+      {value}.length
+  case browser
+    role typescript
+      {value}.length
+  case rust
+    role rust
+      ({value}.encode_utf16().count() as i64)
+  case swift
+    role swift
+      {value}.utf16.count
+  case kotlin
+    role kotlin
+      ({value}.length.toLong())
+
+# ---- reading the tree ----
+task kids-in, mark private
+  take one, like node
+  like list, like node
+
+  sift one
+    case group
+      back nodes
+    miss back make list
+
+task is-group, mark private
+  take one, like node
+  like boolean
+
+  sift one
+    case group
+      back true
+    miss back false
+
+task kid-at, mark private
+  take kids, like list, like node
+  take at, like number
+  like maybe, like node
+
+  case is-below(at, kids.length)
+    firm found, get(kids, at)
+    back make some, found
+
+  back make none
+
+task word-in, mark private
+  take found, like maybe, like node
+  like maybe, like text
+
+  sift found
+    case some
+      take known
+      back word-of(known)
+    case none
+      back make none
+
+task maybe-is, mark private
+  take found, like maybe, like text
+  take word, like text
+  like boolean
+
+  sift found
+    case some
+      take known
+      back is-equal(known, word)
+    case none
+      back false
+
+# a group headed `word`
+task headed, mark private
+  take one, like node
+  take word, like text
+  like boolean
+
+  case not(is-group(one))
+    back false
+
+  back maybe-is(head-word(one), word)
+
+task top-groups, mark private
+  take tree, like root-node
+  like list, like node
+
+  flex out, make list
+
+  sift tree
+    case root
+      walk nodes
+        take one
+
+        case is-group(one)
+          out.push(one)
+
+  back out
+
+# every rule kind's content: `group.nodes.slice(2)`
+task siblings-of, mark private
+  take group, like node
+  like list, like node
+
+  firm kids, kids-in(group)
+
+  flex out, make list
+  flex at, 2
+
+  walk case, is-below(at, kids.length)
+    out.push(get(kids, at))
+
+    save at, add(at, 1)
+
+  back out
+
+task groups-only, mark private
+  take kids, like list, like node
+  like list, like node
+
+  flex out, make list
+
+  walk kids
+    take one
+
+    case is-group(one)
+      out.push(one)
+
+  back out
+
+task is-number-node, mark private
+  take one, like node
+  like boolean
+
+  sift one
+    case integer
+      back true
+    case decimal
+      back true
+    case radix
+      back true
+    miss back false
+
+task number-value, mark private
+  take one, like node
+  like maybe, like float
+
+  sift one
+    case integer
+      firm whole, to-decimal(value)
+      back make some, whole
+    case decimal
+      firm fraction, value
+      back make some, fraction
+    case radix
+      firm whole, to-decimal(value)
+      back make some, whole
+    miss back make none
+
+task is-text-node, mark private
+  take one, like node
+  like boolean
+
+  sift one
+    case text
+      back true
+    miss back false
+
+# ---- reading the mine grammar into rules ----
+task has-send-key, mark private
+  take rule, like feed-rule
+  like boolean
+
+  sift rule
+    case any
+      sift send
+        case some
+          take known
+          back true
+        case none
+          back false
+
+    case form
+      back true
+    case byte
+      back true
+    case char
+      back true
+    case text
+      back true
+    case mark
+      back true
+    case int
+      back true
+    case bytes
+      back true
+    case maybe
+      back true
+    case until
+      back true
+    case span
+      back true
+    miss back false
+
+# the rule's `send` where it has one
+task send-of, mark private
+  take rule, like feed-rule
+  like maybe, like text
+
+  sift rule
+    case any
+      back send
+    case form
+      back send
+    case byte
+      back send
+    case char
+      back send
+    case text
+      back send
+    case mark
+      back send
+    case int
+      back send
+    case bytes
+      back send
+    case maybe
+      back send
+    case until
+      back send
+    case span
+      back make some, send
+    miss back make none
+
+# the same rule with its `send` set, the original's
+# `prior.send = name` and `{ ...only, send: name }`
+task with-send, mark private
+  take rule, like feed-rule
+  take sent-name, like text
+  like feed-rule
+
+  firm named, make some, sent-name
+
+  sift rule
+    case any
+      back
+        make any
+          bind children, children
+          bind send, named
+
+    case form
+      back
+        make form
+          bind name, name
+          bind send, named
+          bind args, args
+
+    case byte
+      back
+        make byte
+          bind literal, literal
+          bind send, named
+    case char
+      back
+        make char
+          bind literal, literal
+          bind send, named
+    case text
+      back
+        make text
+          bind literal, literal
+          bind send, named
+
+    case mark
+      back
+        make mark
+          bind width, width
+          bind children, children
+          bind send, named
+
+    case int
+      back
+        make int
+          bind width, width
+          bind order, order
+          bind sign, sign
+          bind send, named
+
+    case bytes
+      back
+        make bytes
+          bind width, width
+          bind send, named
+
+    case maybe
+      back
+        make maybe
+          bind test, test
+          bind children, children
+          bind send, named
+
+    case until
+      back
+        make until
+          bind terminator, terminator
+          bind send, named
+    case span
+      back
+        make span
+          bind children, children
+          bind send, sent-name
+    miss back rule
+
+task is-sendable, mark private
+  take rule, like feed-rule
+  like boolean
+
+  sift rule
+    case any
+      back true
+    case byte
+      back true
+    case char
+      back true
+    case text
+      back true
+    case mark
+      back true
+    case int
+      back true
+    case bytes
+      back true
+    case until
+      back true
+    case form
+      back true
+    case maybe
+      back true
+    miss back false
+
+# a standalone `send <name>` after a value-producing rule
+# renames that rule's own capture
+task merge-sends, mark private
+  take rules, like list, like feed-rule
+  like list, like feed-rule
+
+  flex out, make list
+
+  walk rules
+    take rule
+
+    sift rule
+      case send
+        take sent
+
+        case is-above(out.length, 0)
+          flex last, subtract(out.length, 1)
+          firm prior, get(out, last)
+          firm prior-send, send-of(prior)
+          flex unsent, true
+
+          sift prior-send
+            case some
+              take known
+              save unsent, is-absent(known)
+            case none
+              firm nothing, 0
+
+          case and(is-sendable(prior), unsent)
+            save out.{last}, with-send(prior, sent)
+            turn next
+
+      miss firm nothing, 0
+
+    out.push(rule)
+
+  back out
+
+# the value of a `bind <name>, <value>`, whatever shape it is
+task bind-value, mark private
+  take group, like node
+  take name, like text
+  like maybe, like node
+
+  walk kids-in(group)
+    take child
+
+    case
+      and
+        headed(child, 'bind')
+        maybe-is(word-in(kid-at(kids-in(child), 1)), name)
+
+      back kid-at(kids-in(child), 2)
+
+  back make none
+
+task bind-text, mark private
+  take group, like node
+  take name, like text
+  like maybe, like text
+
+  sift bind-value(group, name)
+    case some
+      take value
+
+      case is-text-node(value)
+        firm written, text-of(value)
+        back make some, written
+
+      case headed(value, 'text')
+        sift kid-at(kids-in(value), 1)
+          case some
+            take inner
+            firm written, text-of(inner)
+
+            case is-present(written)
+              back make some, written
+          case none
+            firm nothing, 0
+
+    case none
+      firm nothing, 0
+
+  back make none
+
+task bind-code, mark private
+  take group, like node
+  take name, like text
+  like maybe, like float
+
+  sift bind-value(group, name)
+    case some
+      take value
+
+      case is-number-node(value)
+        back number-value(value)
+
+      case
+        or
+          headed(value, 'text')
+          headed(value, 'share')
+          headed(value, 'code')
+
+        sift kid-at(kids-in(value), 1)
+          case some
+            take inner
+
+            case is-number-node(inner)
+              back number-value(inner)
+          case none
+            firm nothing, 0
+
+    case none
+      firm nothing, 0
+
+  back make none
+
+task bind-word, mark private
+  take group, like node
+  take name, like text
+  like maybe, like text
+
+  sift bind-value(group, name)
+    case some
+      take value
+
+      case headed(value, 'term')
+        back word-in(kid-at(kids-in(value), 1))
+    case none
+      firm nothing, 0
+
+  back make none
+
+# the numeric value of a bare `code <n>` group
+task code-value, mark private
+  take group, like node
+  like maybe, like float
+
+  sift kid-at(kids-in(group), 1)
+    case some
+      take inner
+      back number-value(inner)
+    case none
+      back make none
+
+# `share <thing>`: a value passed rather than read from the
+# cursor, rendered to the Term that means it
+task share-value, mark private
+  take given, like maybe, like node
+  like maybe, like shared-value
+
+  sift given
+    case some
+      take one
+      flex none-read, make list
+
+      case is-number-node(one)
+        sift number-value(one)
+          case some
+            take known
+            firm made
+              make shared-value
+                bind text, 'code {js-text(known)}'
+                bind reads, none-read
+
+            back make some, made
+
+          case none
+            firm nothing, 0
+
+      case is-text-node(one)
+        firm made
+          make shared-value
+            bind text, print-node(one, 0)
+            bind reads, none-read
+
+        back make some, made
+
+      case not(is-group(one))
+        back make none
+      case or(headed(one, 'share'), headed(one, 'read'))
+        back share-value(kid-at(kids-in(one), 1))
+
+      sift word-of(one)
+        case some
+          take word
+
+          case is-absent(word)
+            back make none
+
+          flex reads, make list
+          reads.push(word)
+
+          firm made
+            make shared-value
+              bind text, 'read({word})'
+              bind reads, reads
+
+          back make some, made
+
+        case none
+          back make none
+
+    case none
+      back make none
+
+# a rendered expression as an argument a comma follows: the head
+# closed over the rest
+task closed-argument, mark private
+  take given, like text
+  like text
+
+  flex depth, 0
+  flex in-quote, false
+  flex at, 0
+  firm size, rune-count(given)
+  flex before, ''
+
+  walk case, is-below(at, size)
+    firm one, rune-at(given, at)
+
+    fork
+      case is-equal(one, '\'')
+        save in-quote, not(in-quote)
+      miss
+        case not(in-quote)
+          fork
+            case or(is-equal(one, '('), is-equal(one, '\<'))
+              save depth, add(depth, 1)
+            miss
+              fork
+                case or(is-equal(one, ')'), is-equal(one, '\>'))
+                  save depth, subtract(depth, 1)
+                miss
+                  case and(is-equal(one, ' '), is-equal(depth, 0))
+                    flex after, ''
+                    flex rest-at, add(at, 1)
+
+                    walk case, is-below(rest-at, size)
+                      save after, '{after}{rune-at(given, rest-at)}'
+                      save rest-at, add(rest-at, 1)
+
+                    back '{before}({after})'
+
+    save before, '{before}{one}'
+    save at, add(at, 1)
+
+  back given
+
+# the arguments a `mine form` passes
+task args-of, mark private
+  take group, like node
+  like list, like feed-arg
+
+  flex out, make list
+
+  walk siblings-of(group)
+    take child
+
+    case not(headed(child, 'bind'))
+      turn next
+
+    firm kids, kids-in(child)
+
+    sift word-in(kid-at(kids, 1))
+      case some
+        take name
+
+        sift kid-at(kids, 2)
+          case some
+            take value
+            firm arg
+              make feed-arg
+                bind name, name
+                bind value, value
+
+            out.push(arg)
+
+          case none
+            firm nothing, 0
+
+      case none
+        firm nothing, 0
+
+  back out
+
+# a single-line rule's own nested `send`
+task nested-send, mark private
+  take group, like node
+  like maybe, like text
+
+  walk siblings-of(group)
+    take one
+
+    case headed(one, 'send')
+      back word-in(kid-at(kids-in(one), 1))
+
+  back make none
+
+task read-rules, mark private
+  take groups, like list, like node
+  like list, like feed-rule
+
+  flex out, make list
+
+  walk groups
+    take child
+
+    sift read-feed-mine-rule(child)
+      case some
+        take rule
+        out.push(rule)
+      case none
+        firm nothing, 0
+
+  back out
+
+task is-construct, mark private
+  take word, like text
+  like boolean
+
+  walk construct-words()
+    take one
+
+    case is-equal(one, word)
+      back true
+
+  back false
+
+task construct-words, mark private
+  like list, like text
+
+  flex out, make list
+
+  out.push('list')
+  out.push('any')
+  out.push('range')
+  out.push('form')
+  out.push('value')
+  out.push('byte')
+  out.push('rune')
+  out.push('char')
+  out.push('text')
+  out.push('not')
+  out.push('mark')
+  out.push('int')
+  out.push('bytes')
+  out.push('maybe')
+  out.push('until')
+  out.push('let')
+  out.push('send')
+  out.push('at')
+  out.push('case')
+  out.push('bits')
+  out.push('tag')
+  out.push('fixed')
+  out.push('skip')
+  out.push('check')
+
+  back out
+
+task find-headed, mark private
+  take kids, like list, like node
+  take word, like text
+  like maybe, like node
+
+  walk kids
+    take one
+
+    case headed(one, word)
+      back make some, one
+
+  back make none
+
+task read-feed-mine-rule
+  take group, like node
+  like maybe, like feed-rule
+
+  firm kids, kids-in(group)
+  firm head-read, head-word(group)
+
+  # `bind <name>` wrapping a bare `mine text`: a span capture.
+  # Around anything else, a plain named capture
+  case maybe-is(head-read, 'bind')
+    flex name-read, word-in(kid-at(kids, 1))
+    flex inner, make none
+
+    walk groups-only(siblings-of(group))
+      take one
+
+      case
+        and
+          headed(one, 'mine')
+          maybe-is(word-in(kid-at(kids-in(one), 1)), 'text')
+
+        save inner, make some, one
+
+        halt
+
+    flex name, ''
+
+    sift name-read
+      case some
+        take known
+        save name, known
+      case none
+        firm nothing, 0
+
+    case is-absent(name)
+      back make none
+
+    sift inner
+      case none
+        firm rules, read-rules(groups-only(siblings-of(group)))
+
+        case is-equal(rules.length, 1)
+          firm only, get(rules, 0)
+
+          case has-send-key(only)
+            firm renamed, with-send(only, name)
+            back make some, renamed
+
+          back make some, only
+
+        back make none
+
+      case some
+        take text-group
+        firm children, read-rules(groups-only(siblings-of(text-group)))
+
+        case is-above(children.length, 0)
+          firm made
+            make span
+              bind children, children
+              bind send, name
+
+          back make some, made
+
+        back make none
+
+  case maybe-is(head-read, 'send')
+    sift word-in(kid-at(kids, 1))
+      case some
+        take name
+
+        case is-present(name)
+          firm made, make send, bind name, name
+          back make some, made
+
+      case none
+        firm nothing, 0
+
+    back make none
+
+  case maybe-is(head-read, 'start')
+    sift word-in(kid-at(kids, 1))
+      case some
+        take name
+
+        case is-present(name)
+          firm made
+            make start
+              bind name, name
+              bind fall, kid-at(kids, 2)
+
+          back make some, made
+
+      case none
+        firm nothing, 0
+
+    back make none
+
+  case maybe-is(head-read, 'check')
+    firm op-read, word-in(kid-at(kids, 1))
+    firm rule-kids, groups-only(siblings-of(group))
+    flex base-node, make none
+    flex front-node, make none
+
+    walk rule-kids
+      take one
+
+      case
+        and
+          headed(one, 'bind')
+          maybe-is(word-in(kid-at(kids-in(one), 1)), 'start')
+
+        save base-node, kid-at(kids-in(one), 2)
+
+        halt
+
+    walk rule-kids
+      take one
+
+      case
+        and
+          headed(one, 'bind')
+          maybe-is(word-in(kid-at(kids-in(one), 1)), 'front')
+
+        save front-node, kid-at(kids-in(one), 2)
+
+        halt
+
+    flex op, ''
+
+    sift op-read
+      case some
+        take known
+        save op, known
+      case none
+        firm nothing, 0
+
+    case is-absent(op)
+      back make none
+
+    sift base-node
+      case some
+        take base-known
+
+        sift front-node
+          case some
+            take front-known
+            flex children, make list
+
+            walk rule-kids
+              take child
+
+              # the two `bind`s are the condition, not the
+              # body
+              case headed(child, 'bind')
+                flex bound, word-in(kid-at(kids-in(child), 1))
+
+                case
+                  or
+                    maybe-is(bound, 'start')
+                    maybe-is(bound, 'front')
+
+                  turn next
+
+              sift read-feed-mine-rule(child)
+                case some
+                  take rule
+                  children.push(rule)
+                case none
+                  firm nothing, 0
+
+            case is-above(children.length, 0)
+              firm made
+                make check
+                  bind op, op
+                  bind base, base-known
+                  bind head, front-known
+                  bind children, children
+
+              back make some, made
+
+            back make none
+
+          case none
+            back make none
+
+      case none
+        back make none
+
+  # `look after` with `mine form` children is an alternation
+  case
+    and
+      maybe-is(head-read, 'look')
+      maybe-is(word-in(kid-at(kids, 1)), 'after')
+
+    flex out, read-rules(groups-only(siblings-of(group)))
+
+    case is-above(out.length, 0)
+      firm made, make any, bind children, out
+      back make some, made
+
+    back make none
+
+  # Bare combinators (`list`, `any`, `maybe`, `not`) act as
+  # concise aliases for `mine list`, `mine any`, `mine maybe`,
+  # and `mine not`.
+  flex bare-combinator, false
+  flex bare-kind, ''
+
+  case
+    or
+      maybe-is(head-read, 'list')
+      maybe-is(head-read, 'any')
+      maybe-is(head-read, 'maybe')
+      maybe-is(head-read, 'not')
+
+    save bare-combinator, true
+
+    sift head-read
+      case some
+        take known
+        save bare-kind, known
+      case none
+        firm nothing, 0
+
+  case
+    and
+      not(maybe-is(head-read, 'mine'))
+      not(bare-combinator)
+
+    back make none
+
+  # `mine <->`: a bare text literal as the whole body
+  case not(bare-combinator)
+    sift kid-at(kids, 1)
+      case some
+        take bare
+
+        case is-text-node(bare)
+          flex literal, text-of(bare)
+          firm units, rune-count(literal)
+
+          case is-equal(units, 1)
+            firm made
+              make char
+                bind literal, first-code(literal)
+                bind send, nested-send(group)
+
+            back make some, made
+
+          case is-above(units, 1)
+            firm made
+              make text
+                bind literal, literal
+                bind send, nested-send(group)
+
+            back make some, made
+
+      case none
+        firm nothing, 0
+
+  flex kind, bare-kind
+  flex has-kind, bare-combinator
+  flex raw, groups-only(siblings-of(group))
+
+  fork
+    case bare-combinator
+      flex bare-kids, make list
+      flex bare-index, 1
+
+      walk case, is-below(bare-index, kids.length)
+        firm child, get(kids, bare-index)
+
+        case is-group(child)
+          bare-kids.push(child)
+
+        save bare-index, add(bare-index, 1)
+
+      save raw, bare-kids
+    miss
+      sift word-in(kid-at(kids, 1))
+        case some
+          take known
+          save kind, known
+          save has-kind, true
+        case none
+          firm nothing, 0
+
+  case is-equal(kind, 'list')
+    flex count-node, make none
+
+    walk raw
+      take one
+
+      case
+        and
+          headed(one, 'bind')
+          maybe-is(word-in(kid-at(kids-in(one), 1)), 'count')
+
+        save count-node, kid-at(kids-in(one), 2)
+
+        halt
+
+    firm made
+      make list
+        bind children, merge-sends(read-rules(raw))
+        bind count, count-node
+
+    back make some, made
+
+  case is-equal(kind, 'any')
+    firm made, make any, bind children, merge-sends(read-rules(raw))
+    back make some, made
+
+  # a bound is the character itself or its code point, under
+  # `base`/`head` or `start`/`end`
+  case is-equal(kind, 'range')
+    flex base-text, bind-text(group, 'base')
+
+    sift base-text
+      case none
+        save base-text, bind-text(group, 'start')
+      case some
+        take known
+        firm nothing, 0
+
+    flex head-text, bind-text(group, 'head')
+
+    sift head-text
+      case none
+        save head-text, bind-text(group, 'end')
+      case some
+        take known
+        firm nothing, 0
+
+    flex base-code, bind-code(group, 'base')
+
+    sift base-code
+      case none
+        save base-code, bind-code(group, 'start')
+      case some
+        take known
+        firm nothing, 0
+
+    flex head-code, bind-code(group, 'head')
+
+    sift head-code
+      case none
+        save head-code, bind-code(group, 'end')
+      case some
+        take known
+        firm nothing, 0
+
+    flex base-bound, ''
+
+    sift base-text
+      case some
+        take known
+        save base-bound, known
+
+      case none
+        sift base-code
+          case some
+            take known
+            save base-bound, code-text(known)
+          case none
+            firm nothing, 0
+
+    flex head-bound, ''
+
+    sift head-text
+      case some
+        take known
+        save head-bound, known
+
+      case none
+        sift head-code
+          case some
+            take known
+            save head-bound, code-text(known)
+          case none
+            firm nothing, 0
+
+    case
+      and
+        is-present(base-bound)
+        is-present(head-bound)
+
+      firm made
+        make range
+          bind base, base-bound
+          bind head, head-bound
+
+      back make some, made
+
+    back make none
+
+  case is-equal(kind, 'form')
+    flex name-read, make none
+
+    sift find-headed(raw, 'form')
+      case some
+        take form-group
+        save name-read, word-in(kid-at(kids-in(form-group), 1))
+
+      case none
+        walk siblings-of(group)
+          take sibling
+
+          fork
+            case not(is-group(sibling))
+              firm direct-word, word-of(sibling)
+
+              sift direct-word
+                case some
+                  take direct-name
+                  save name-read, make some, direct-name
+
+                  halt
+                case none
+                  firm nothing, 0
+            miss
+              firm sub-kids, kids-in(sibling)
+
+              case is-equal(sub-kids.length, 1)
+                firm single-word, head-word(sibling)
+
+                sift single-word
+                  case some
+                    take direct-name
+
+                    case
+                      and
+                        is-unequal(direct-name, 'form')
+                        is-unequal(direct-name, 'bind')
+                        is-unequal(direct-name, 'send')
+
+                      save name-read, make some, direct-name
+
+                      halt
+
+                  case none
+                    firm nothing, 0
+
+    flex send-read, make none
+
+    sift find-headed(raw, 'send')
+      case some
+        take send-group
+        save send-read, word-in(kid-at(kids-in(send-group), 1))
+      case none
+        firm nothing, 0
+
+    firm args, args-of(group)
+    flex given-args, make none
+
+    case is-above(args.length, 0)
+      save given-args, make some, args
+
+    sift name-read
+      case some
+        take name
+
+        case is-present(name)
+          firm made
+            make form
+              bind name, name
+              bind send, send-read
+              bind args, given-args
+
+          back make some, made
+
+      case none
+        firm nothing, 0
+
+    back make none
+
+  case is-equal(kind, 'value')
+    sift kid-at(raw, 0)
+      case some
+        take expr-group
+        firm made, make value, bind expr, expr-group
+
+        back make some, made
+      case none
+        back make none
+
+  case is-equal(kind, 'byte')
+    flex literal, make none
+
+    sift find-headed(raw, 'code')
+      case some
+        take literal-group
+        save literal, code-value(literal-group)
+
+      case none
+        walk siblings-of(group)
+          take sibling
+
+          case is-number-node(sibling)
+            save literal, number-value(sibling)
+
+            halt
+
+    firm made
+      make byte
+        bind literal, literal
+        bind send, nested-send(group)
+
+    back make some, made
+
+  # one rune/character, by literal or by code point, with or
+  # without its head word (`mine rune` preferred; `mine char`
+  # accepted for backwards compatibility)
+  case
+    or
+      is-equal(kind, 'rune')
+      is-equal(kind, 'char')
+
+    firm siblings, siblings-of(group)
+    flex written-node, make none
+
+    sift find-headed(raw, 'text')
+      case some
+        take text-group
+        save written-node, kid-at(kids-in(text-group), 1)
+      case none
+        firm nothing, 0
+
+    sift written-node
+      case none
+        walk siblings
+          take one
+
+          case is-text-node(one)
+            save written-node, make some, one
+
+            halt
+
+      case some
+        take known
+        firm nothing, 0
+
+    flex literal, make none
+
+    sift written-node
+      case some
+        take known
+        firm written, text-of(known)
+
+        case is-present(written)
+          firm written-code, first-code(written)
+          save literal, make some, written-code
+
+      case none
+        firm nothing, 0
+
+    sift literal
+      case none
+        sift find-headed(raw, 'code')
+          case some
+            take code-group
+            save literal, code-value(code-group)
+
+          case none
+            walk siblings
+              take one
+
+              sift one
+                case integer
+                  firm as-float, to-decimal(value)
+                  save literal, make some, as-float
+
+                  halt
+                case radix
+                  firm as-float, to-decimal(value)
+                  save literal, make some, as-float
+
+                  halt
+                miss firm nothing, 0
+
+      case some
+        take known
+        firm nothing, 0
+
+    sift literal
+      case some
+        take known
+        firm made
+          make char
+            bind literal, known
+            bind send, nested-send(group)
+
+        back make some, made
+
+      case none
+        back make none
+
+  # the codes the next character must not be
+  case is-equal(kind, 'not')
+    flex codes, make list
+
+    gather-codes(merge-sends(read-rules(raw)), codes)
+
+    case is-above(codes.length, 0)
+      firm made, make not, bind codes, codes
+      back make some, made
+
+    back make none
+
+  case is-equal(kind, 'mark')
+    firm width, bind-code(group, 'width')
+    flex inner, make list
+
+    walk raw
+      take one
+
+      case headed(one, 'bind')
+        turn next
+
+      sift read-feed-mine-rule(one)
+        case some
+          take rule
+          inner.push(rule)
+        case none
+          firm nothing, 0
+
+    sift width
+      case some
+        take known
+
+        case is-above(inner.length, 0)
+          firm made
+            make mark
+              bind width, known
+              bind children, inner
+              bind send, nested-send(group)
+
+          back make some, made
+
+      case none
+        firm nothing, 0
+
+    back make none
+
+  case is-equal(kind, 'text')
+    # `mine text 13` nests the code inside the kind group
+    sift kid-at(kids, 1)
+      case some
+        take kind-group
+
+        case is-group(kind-group)
+          sift code-value(kind-group)
+            case some
+              take inline-code
+              firm made
+                make char
+                  bind literal, inline-code
+                  bind send, nested-send(group)
+
+              back make some, made
+
+            case none
+              firm nothing, 0
+
+      case none
+        firm nothing, 0
+
+    flex literal-node, make none
+
+    sift find-headed(raw, 'text')
+      case some
+        take text-group
+        save literal-node, kid-at(kids-in(text-group), 1)
+      case none
+        firm nothing, 0
+
+    sift literal-node
+      case none
+        walk siblings-of(group)
+          take one
+
+          case is-text-node(one)
+            save literal-node, make some, one
+
+            halt
+
+      case some
+        take known
+        firm nothing, 0
+
+    sift literal-node
+      case some
+        take known
+        flex literal, text-of(known)
+
+        case is-above(utf16-length(literal), 0)
+          firm made
+            make text
+              bind literal, literal
+              bind send, nested-send(group)
+
+          back make some, made
+
+      case none
+        firm nothing, 0
+
+    back make none
+
+  case is-equal(kind, 'int')
+    firm width, bind-code(group, 'width')
+    firm order, bind-word(group, 'order')
+    firm sign, bind-word(group, 'sign')
+
+    sift width
+      case some
+        take known
+        flex order-text, ''
+
+        sift order
+          case some
+            take given
+            save order-text, given
+          case none
+            firm nothing, 0
+
+        flex sign-text, ''
+
+        sift sign
+          case some
+            take given
+            save sign-text, given
+          case none
+            firm nothing, 0
+
+        case
+          and
+            or(is-equal(order-text, 'big'), is-equal(order-text, 'little'))
+            or(is-equal(sign-text, 'signed'), is-equal(sign-text, 'unsigned'))
+
+          firm made
+            make int
+              bind width, known
+              bind order, order-text
+              bind sign, sign-text
+              bind send, nested-send(group)
+
+          back make some, made
+
+      case none
+        firm nothing, 0
+
+    back make none
+
+  case is-equal(kind, 'bytes')
+    sift bind-value(group, 'width')
+      case some
+        take width
+
+        case is-group(width)
+          firm made
+            make bytes
+              bind width, width
+              bind send, nested-send(group)
+
+          back make some, made
+
+      case none
+        firm nothing, 0
+
+    back make none
+
+  case is-equal(kind, 'maybe')
+    firm test-group, find-headed(raw, 'test')
+    flex test-expr, make none
+
+    sift test-group
+      case some
+        take known
+        firm test-kids, kids-in(known)
+        flex at, 1
+
+        walk case, is-below(at, test-kids.length)
+          firm one, get(test-kids, at)
+
+          case is-group(one)
+            save test-expr, make some, one
+
+            halt
+
+          save at, add(at, 1)
+
+      case none
+        firm nothing, 0
+
+    firm send-group, find-headed(raw, 'send')
+    flex send-read, make none
+
+    sift send-group
+      case some
+        take known
+        save send-read, word-in(kid-at(kids-in(known), 1))
+      case none
+        firm nothing, 0
+
+    # the original skipped the `test` and `send` groups it
+    # found, by identity: the first of each kind
+    flex skipped-test, false
+    flex skipped-send, false
+    flex body, make list
+
+    walk raw
+      take child
+
+      case and(not(skipped-test), headed(child, 'test'))
+        sift test-group
+          case some
+            take known
+            save skipped-test, true
+
+            turn next
+          case none
+            firm nothing, 0
+
+      case and(not(skipped-send), headed(child, 'send'))
+        sift send-group
+          case some
+            take known
+            save skipped-send, true
+
+            turn next
+          case none
+            firm nothing, 0
+
+      sift read-feed-mine-rule(child)
+        case some
+          take rule
+          body.push(rule)
+        case none
+          firm nothing, 0
+
+    firm made
+      make maybe
+        bind test, test-expr
+        bind children, merge-sends(body)
+        bind send, send-read
+
+    back make some, made
+
+  case is-equal(kind, 'until')
+    sift find-headed(raw, 'mine')
+      case some
+        take inner
+
+        sift read-feed-mine-rule(inner)
+          case some
+            take inner-rule
+
+            sift inner-rule
+              case byte
+                sift literal
+                  case some
+                    take terminator
+                    firm made
+                      make until
+                        bind terminator, terminator
+                        bind send, nested-send(group)
+
+                    back make some, made
+
+                  case none
+                    firm nothing, 0
+
+              miss firm nothing, 0
+
+          case none
+            firm nothing, 0
+
+      case none
+        firm nothing, 0
+
+    back make none
+
+  case is-equal(kind, 'let')
+    firm name-group, find-headed(raw, 'name')
+    flex name-read, make none
+    flex expr-group, make none
+
+    sift name-group
+      case some
+        take known
+        save name-read, word-in(kid-at(kids-in(known), 1))
+
+        # the first group that is not the name group; a second
+        # group headed `name` counts as another one
+        flex skipped, false
+
+        walk raw
+          take one
+
+          case and(not(skipped), headed(one, 'name'))
+            save skipped, true
+            turn next
+
+          save expr-group, make some, one
+
+          halt
+
+      case none
+        save expr-group, kid-at(raw, 0)
+
+    sift name-read
+      case some
+        take name
+
+        case is-present(name)
+          sift expr-group
+            case some
+              take expr
+              firm made
+                make let
+                  bind name, name
+                  bind expr, expr
+
+              back make some, made
+
+            case none
+              firm nothing, 0
+
+      case none
+        firm nothing, 0
+
+    back make none
+
+  # `mine <rule-name>`: the direct rule reference spelling of
+  # `mine form, <rule-name>` (preserving `bind` arguments too)
+  case
+    and
+      has-kind
+      is-present(kind)
+      not(is-construct(kind))
+
+    firm direct-args, args-of(group)
+    flex given-args, like maybe, like list, like feed-arg
+      make none
+
+    case is-above(direct-args.length, 0)
+      save given-args, make some, direct-args
+
+    firm made
+      make form
+        bind name, kind
+        bind send, nested-send(group)
+        bind args, given-args
+
+    back make some, made
+
+  back make none
+
+task gather-codes, mark private
+  take rules, like list, like feed-rule
+  take codes, like list, like float
+
+  walk rules
+    take rule
+
+    sift rule
+      case char
+        codes.push(literal)
+      case any
+        gather-codes(children, codes)
+      case list
+        gather-codes(children, codes)
+      miss firm nothing, 0
+
+task feed-grammar-table, mark private
+  like hash
+    like text
+    like list, like feed-rule
+
+  back make hash
+
+task read-feed-mine-grammar
+  take tree, like root-node
+  like hash
+    like text
+    like list, like feed-rule
+
+  flex external-templates
+    like hash
+      like text
+      like tree-template
+    make hash
+  flex external-enums
+    like hash
+      like text
+      like list, like text
+    make hash
+  flex template-problems, like list, like template-problem
+    make list
+  firm expanded-tree
+    expand-templates
+      bind tree, tree
+      bind external-templates, external-templates
+      bind external-enums, external-enums
+      bind problems, template-problems
+  firm grammar, feed-grammar-table()
+
+  walk top-groups(expanded-tree)
+    take group
+
+    case not(headed(group, 'mine'))
+      turn next
+
+    sift word-in(kid-at(kids-in(group), 1))
+      case some
+        take name
+
+        case is-absent(name)
+          turn next
+
+        firm rules, read-rules(groups-only(siblings-of(group)))
+        grammar.set(name, merge-sends(rules))
+
+      case none
+        void
+
+  # Detect multi-mode streaming/selective directives (`mark stream`,
+  # `mark emit`, `mark seek`, `mark body`, `mark nested`, `want`)
+  # and inline `mint` text-PEG rules so `term build` dispatches them
+  # cleanly to `compile/mint/fused-stream` and `compile/mint/text-mint`.
+  case has-fused-stream-directives(expanded-tree)
+    flex found-want, false
+    flex resolved-want, default-want-projection()
+
+    sift extract-top-level-want(expanded-tree)
+      case some
+        take value, name parsed-want
+        save found-want, true
+        save resolved-want, parsed-want
+      case none
+        void
+
+    flex stream-entries, like list, like feed-rule
+      make list
+    firm stream-rule
+      make stream-tree
+        bind tree, expanded-tree
+        bind has-want, found-want
+        bind want, resolved-want
+
+    stream-entries.push(stream-rule)
+    grammar.set('__fused_stream__', stream-entries)
+
+  flex mint-blocks, like list, like text
+    make list
+
+  walk top-groups(expanded-tree)
+    take group
+
+    case headed(group, 'mint')
+      mint-blocks.push(print-node(group, 0))
+
+  case is-above(mint-blocks.length, 0)
+    flex mint-entries, like list, like feed-rule
+      make list
+    firm mint-rule
+      make text-mint-tree
+        bind source-text, mint-blocks.join('\n\n')
+
+    mint-entries.push(mint-rule)
+    grammar.set('__text_mint__', mint-entries)
+
+  back grammar
+
+# ---- what a grammar reads, refers to, drops and gets wrong ----
+task rule-children, mark private
+  take rule, like feed-rule
+  like list, like feed-rule
+
+  sift rule
+    case list
+      back children
+    case any
+      back children
+    case mark
+      back children
+    case maybe
+      back children
+    case span
+      back children
+    case check
+      back children
+    miss back make list
+
+task kind-word, mark private
+  take rule, like feed-rule
+  like text
+
+  sift rule
+    case list
+      back 'list'
+    case any
+      back 'any'
+    case range
+      back 'range'
+    case form
+      back 'form'
+    case value
+      back 'value'
+    case send
+      back 'send'
+    case byte
+      back 'byte'
+    case char
+      back 'char'
+    case text
+      back 'text'
+    case not
+      back 'not'
+    case mark
+      back 'mark'
+    case int
+      back 'int'
+    case bytes
+      back 'bytes'
+    case maybe
+      back 'maybe'
+    case until
+      back 'until'
+    case let
+      back 'let'
+    case span
+      back 'span'
+    case start
+      back 'start'
+    case check
+      back 'check'
+    case stream-tree
+      back 'stream-tree'
+    case text-mint-tree
+      back 'text-mint-tree'
+
+form substrate-seen, mark shared
+  link byte, like boolean
+  link text, like boolean
+
+task substrate-walk, mark private
+  take rules, like list, like feed-rule
+  take seen, like substrate-seen
+
+  walk rules
+    take rule
+    flex kind, kind-word(rule)
+    case
+      or
+        is-equal(kind, 'byte')
+        is-equal(kind, 'int')
+        is-equal(kind, 'bytes')
+
+      save seen.byte, true
+
+    case
+      or
+        is-equal(kind, 'char')
+        is-equal(kind, 'text')
+        is-equal(kind, 'range')
+        is-equal(kind, 'span')
+
+      save seen.text, true
+
+    substrate-walk(rule-children(rule), seen)
+
+# which substrate a grammar reads, inferred from the constructs
+# it uses: `<>` when it uses both or neither
+task feed-mine-substrate
+  take grammar
+    like hash
+      like text
+      like list, like feed-rule
+  like text
+
+  case grammar.has('__fused_stream__')
+    firm stream-rules, grammar.get('__fused_stream__')
+
+    case is-above(stream-rules.length, 0)
+      firm first-stream, stream-rules.get(0)
+
+      sift first-stream
+        case stream-tree
+          take has-want
+
+          case has-want
+            back 'stream-select'
+
+          back 'stream'
+        miss
+          back 'stream'
+
+    back 'stream'
+
+  case and(grammar.has('__text_mint__'), is-equal(grammar.length(), 1))
+    back 'text-peg'
+
+  firm seen
+    make substrate-seen
+      bind byte, false
+      bind text, false
+
+  walk grammar.values()
+    take rules
+    substrate-walk(rules, seen)
+
+  case is-equal(seen.byte, seen.text)
+    back ''
+  case seen.byte
+    back 'byte'
+
+  back 'text'
+
+task unknown-walk, mark private
+  take rules, like list, like feed-rule
+  take grammar
+    like hash
+      like text
+      like list, like feed-rule
+  take missing, like list, like text
+
+  walk rules
+    take rule
+
+    sift rule
+      case form
+        take name, name form-name
+
+        case not(grammar.has(form-name))
+          add-text(missing, form-name)
+      miss firm nothing, 0
+
+    unknown-walk(rule-children(rule), grammar, missing)
+
+# the rule names a grammar refers to and never defines, sorted
+task feed-mine-unknown-refs
+  take grammar
+    like hash
+      like text
+      like list, like feed-rule
+  like list, like text
+
+  flex missing, make list
+
+  walk grammar.values()
+    take rules
+    unknown-walk(rules, grammar, missing)
+
+  back sort(missing, utf16-order)
+
+# the rules a grammar declares with a body that read to nothing
+task feed-mine-drops
+  take tree, like root-node
+  like list, like text
+
+  firm grammar, read-feed-mine-grammar(tree)
+  flex out, make list
+
+  walk top-groups(tree)
+    take group
+
+    case not(headed(group, 'mine'))
+      turn next
+
+    sift word-in(kid-at(kids-in(group), 1))
+      case some
+        take name
+
+        case is-absent(name)
+          turn next
+
+        case grammar.has(name)
+          case is-above(grammar.get(name).length, 0)
+            turn next
+
+        flex has-body, false
+
+        walk siblings-of(group)
+          take one
+
+          case is-group(one)
+            save has-body, true
+
+            halt
+
+        case has-body
+          out.push(name)
+
+      case none
+        firm nothing, 0
+
+  back out
+
+task fault-walk, mark private
+  take one, like node
+  take out, like list, like text
+
+  case not(is-group(one))
+    back
+
+  # a `bind <name>` over a bare `mine text` with rules under it
+  # is a span capture (read-feed-mine-rule): that `mine
+  # text` names no literal by design, so only the rules under it are walked (item
+  # term-self-host-001-1352: json's number, line 66, was refused
+  # as "names no text")
+  case headed(one, 'bind')
+    flex spanned, false
+
+    walk groups-only(siblings-of(one))
+      take probe
+
+      case
+        and
+          headed(probe, 'mine')
+          maybe-is(word-in(kid-at(kids-in(probe), 1)), 'text')
+
+        sift find-headed(groups-only(siblings-of(probe)), 'mine')
+          case some
+            take first-rule
+            save spanned, true
+          case none
+            firm nothing, 0
+
+    case spanned
+      walk kids-in(one)
+        take part
+
+        fork
+          case
+            and
+              headed(part, 'mine')
+              maybe-is(word-in(kid-at(kids-in(part), 1)), 'text')
+
+            walk kids-in(part)
+              take inner-part
+              fault-walk(inner-part, out)
+          miss
+            fault-walk(part, out)
+
+      back
+
+  case headed(one, 'mine')
+    firm kind-read, word-in(kid-at(kids-in(one), 1))
+
+    case
+      or
+        maybe-is(kind-read, 'rune')
+        maybe-is(kind-read, 'char')
+        maybe-is(kind-read, 'text')
+
+      sift read-feed-mine-rule(one)
+        case none
+          flex kind, 'rune'
+          flex noun, 'rune'
+          flex extra, ' or `mine rune, 46`'
+
+          case maybe-is(kind-read, 'char')
+            save kind, 'char'
+            save noun, 'character'
+            save extra, ' or `mine char, code 46`'
+
+          case maybe-is(kind-read, 'text')
+            save kind, 'text'
+            save noun, 'text'
+            save extra, ''
+
+          firm line, add(span-of-whole(one).start.line, 1)
+
+          out.push
+            '`mine {kind}` at line {line} names no {noun}, so the reader would stop checking it. Write the literal after it: `mine {kind}, \'.\'`, `mine {kind}, text \'.\'`{extra}'
+
+        case some
+          take rule
+          firm nothing, 0
+
+    # a `mine form` whose name is not on its own line reads to
+    # nothing, and a repetition or choice whose children all
+    # read to nothing generates a loop that never moves the
+    # cursor and captures a name nothing defines (item
+    # term-self-host-001-0516: json's whitespace lists were
+    # spelled `mine` / `list` / `mine form` /
+    # `form whitespace`) a `mine form` with `mine` rules under
+    # it is a rule NAMED form (otf/table/shared), not a
+    # reference
+    case maybe-is(kind-read, 'form')
+      sift find-headed(groups-only(siblings-of(one)), 'mine')
+        case none
+          sift read-feed-mine-rule(one)
+            case none
+              firm line, add(span-of-whole(one).start.line, 1)
+
+              out.push
+                '`mine form` at line {line} names no form, so the reader would skip that position. Write the name after it: `mine form, <name>`'
+            case some
+              take rule
+              firm nothing, 0
+
+        case some
+          take body
+          firm nothing, 0
+
+    case
+      or
+        maybe-is(kind-read, 'list')
+        maybe-is(kind-read, 'any')
+        maybe-is(kind-read, 'maybe')
+
+      sift read-feed-mine-rule(one)
+        case some
+          take rule
+
+          case is-equal(rule-children(rule).length, 0)
+            firm said, kind-word(rule)
+            firm line, add(span-of-whole(one).start.line, 1)
+
+            out.push
+              '`mine {said}` at line {line} reads no rule, so the reader would loop or choose over nothing. Write its rules indented under it: `mine {said}` then `mine form, form <name>`'
+
+        case none
+          firm nothing, 0
+
+  walk kids-in(one)
+    take child
+    fault-walk(child, out)
+
+# the leaf rules that read to nothing anywhere in the grammar,
+# each as a message naming its line
+task feed-mine-faults
+  take tree, like root-node
+  like list, like text
+
+  flex out, make list
+
+  case has-fused-stream-directives(tree)
+    back out
+
+  walk top-groups(tree)
+    take group
+    fault-walk(group, out)
+
+  back out
+
+# ---- printing an embedded Term expression back to source ----
+task escape-feed-text, mark private
+  take value, like text
+  like text
+
+  flex out, ''
+  flex at, 0
+  firm size, rune-count(value)
+
+  walk case, is-below(at, size)
+    firm one, rune-at(value, at)
+    save at, add(at, 1)
+
+    case is-equal(one, '\\')
+      save out, '{out}\\\\'
+      turn next
+
+    case is-equal(one, '\'')
+      save out, '{out}\\\''
+      turn next
+
+    case is-equal(one, '\{')
+      save out, '{out}\\\{'
+      turn next
+
+    case is-equal(one, '\}')
+      save out, '{out}\\\}'
+      turn next
+
+    case is-equal(one, '\n')
+      save out, '{out}\\n'
+      turn next
+
+    case is-equal(one, '\r')
+      save out, '{out}\\r'
+      turn next
+
+    case is-equal(one, '\t')
+      save out, '{out}\\t'
+      turn next
+
+    save out, '{out}{one}'
+
+  back out
+
+task print-node
+  take one, like node
+  take depth, like number
+  like text
+
+  sift one
+    case name
+      sift word-of(one)
+        case some
+          take word
+          back word
+        case none
+          back ''
+
+    case text
+      back 'text \'{escape-feed-text(text-of(one))}\''
+    case integer
+      back 'code {js-text(to-decimal(value))}'
+    case decimal
+      back 'code {js-text(value)}'
+    case radix
+      back 'code {js-text(to-decimal(value))}'
+
+    case group
+      case is-equal(nodes.length, 0)
+        back ''
+
+      firm head-node, get(nodes, 0)
+      firm head-name, word-of(head-node)
+      firm tail-args, siblings-from(nodes, 1)
+
+      # `make X / bind a, V1` stays stacked: a `bind` pair
+      # inside an outer paren loses its value
+      case
+        and
+          maybe-is(head-name, 'make')
+          is-minimum(nodes.length, 2)
+
+        firm form-node, get(nodes, 1)
+        flex form-name, ''
+        flex all-args, make list
+
+        sift form-node
+          case group
+            take nodes, name form-kids
+            save form-name, print-node(get(form-kids, 0), depth)
+
+            walk siblings-from(form-kids, 1)
+              take arg
+              all-args.push(arg)
+
+          miss save form-name, print-node(form-node, depth)
+
+        walk siblings-from(nodes, 2)
+          take arg
+          all-args.push(arg)
+
+        case is-equal(all-args.length, 0)
+          back 'make {form-name}'
+
+        flex bind-lines, make list
+        walk all-args
+          take arg
+          bind-lines.push(print-bind(arg, add(depth, 1)))
+
+        back 'make {form-name}\n{join(bind-lines, '\n')}'
+
+      # `code <n>` and `text <...>` are literal prefixes, not
+      # calls
+      case
+        and
+          or(maybe-is(head-name, 'code'), maybe-is(head-name, 'text'))
+          is-equal(nodes.length, 2)
+
+        flex literal, get(nodes, 1)
+
+        sift literal
+          case integer
+            back 'code {js-text(to-decimal(value))}'
+          case decimal
+            back 'code {js-text(value)}'
+          case radix
+            back 'code {js-text(to-decimal(value))}'
+          case text
+            back 'text \'{escape-feed-text(text-of(literal))}\''
+          miss firm nothing, 0
+
+      # `call f, a, b`, `call f(a, b)` and the stacked form are
+      # one call
+      case
+        and
+          maybe-is(head-name, 'call')
+          is-minimum(nodes.length, 2)
+
+        firm callee-node, get(nodes, 1)
+        flex callee-name, ''
+        flex all-args, make list
+
+        sift callee-node
+          case group
+            take nodes, name callee-kids
+            save callee-name, print-node(get(callee-kids, 0), 0)
+
+            walk siblings-from(callee-kids, 1)
+              take arg
+              all-args.push(arg)
+
+          miss save callee-name, print-node(callee-node, 0)
+
+        walk siblings-from(nodes, 2)
+          take arg
+          all-args.push(arg)
+
+        case is-equal(all-args.length, 0)
+          back 'call {callee-name}'
+
+        flex printed, make list
+        walk all-args
+          take arg
+          printed.push(closed-argument(print-node(arg, 0)))
+
+        back 'call {callee-name}({join(printed, ', ')})'
+
+      flex head-text, print-node(head-node, 0)
+
+      case is-equal(tail-args.length, 0)
+        back head-text
+
+      flex printed, make list
+      walk tail-args
+        take arg
+        printed.push(closed-argument(print-node(arg, 0)))
+
+      back '{head-text}({join(printed, ', ')})'
+
+    miss back ''
+
+task siblings-from, mark private
+  take kids, like list, like node
+  take from, like number
+  like list, like node
+
+  flex out, make list
+  flex at, from
+
+  walk case, is-below(at, kids.length)
+    out.push(get(kids, at))
+
+    save at, add(at, 1)
+
+  back out
+
+# one `bind key, value` line of a `make` at the given depth
+task print-bind, mark private
+  take one, like node
+  take depth, like number
+  like text
+
+  firm pad, repeat('  ', depth)
+
+  case
+    not
+      and(is-group(one), maybe-is(word-in(kid-at(kids-in(one), 0)), 'bind'))
+
+    back '{pad}{print-node(one, depth)}'
+
+  firm kids, kids-in(one)
+  flex key-name, ''
+
+  sift kid-at(kids, 1)
+    case some
+      take key-node
+
+      sift key-node
+        case group
+          take nodes, name key-kids
+          save key-name, print-node(get(key-kids, 0), depth)
+        miss save key-name, print-node(key-node, depth)
+
+    case none
+      firm nothing, 0
+
+  sift kid-at(kids, 2)
+    case some
+      take value-node
+      back '{pad}bind {key-name}, {print-node(value-node, depth)}'
+    case none
+      back '{pad}bind {key-name}'
+
+# ---- compiling a mine grammar to .tree source ----
+task ops-of, mark private
+  take substrate, like text
+  like feed-ops
+
+  flex imports, make list
+
+  case is-equal(substrate, 'text')
+    imports.push('find get-text-cursor-position')
+    imports.push('find describe-text-cursor-next')
+    imports.push('find text-cursor')
+    imports.push('find make-text-cursor')
+    imports.push('find is-text-cursor-at-end')
+    imports.push('find peek-text-cursor')
+    imports.push('find peek-text-cursor-code')
+    imports.push('find read-text-cursor')
+
+    back
+      make feed-ops
+        bind cursor-type, 'text-cursor'
+        bind peek, 'peek-text-cursor'
+        bind peek-code, 'peek-text-cursor-code'
+        bind advance, 'read-text-cursor'
+        bind at-end, 'is-text-cursor-at-end'
+        bind remaining, ''
+        bind position, 'get-text-cursor-position'
+        bind describe, 'describe-text-cursor-next'
+        bind imports, imports
+
+  imports.push('find get-cursor-position')
+  imports.push('find describe-byte-cursor-next')
+  imports.push('find feed-cursor')
+  imports.push('find make-cursor')
+  imports.push('find at-end')
+  imports.push('find peek-byte')
+  imports.push('find read-byte')
+  imports.push('find read-bytes')
+  imports.push('find read-int')
+  imports.push('find remaining')
+  imports.push('find byte-order')
+  imports.push('find integer-sign')
+
+  back
+    make feed-ops
+      bind cursor-type, 'feed-cursor'
+      bind peek, 'peek-byte'
+      bind peek-code, 'peek-byte'
+      bind advance, 'read-byte'
+      bind at-end, 'at-end'
+      bind remaining, 'remaining'
+      bind position, 'get-cursor-position'
+      bind describe, 'describe-byte-cursor-next'
+      bind imports, imports
+
+# a miss as the generated reader raises it
+task miss-text, mark private
+  take ops, like feed-ops
+  take expected, like text
+  like text
+
+  back 'halt \'expected {expected} at position \{{ops.position}(cursor)\}, found \{{ops.describe}(cursor)\}\''
+
+# one character as a miss names it: quoted when it can be
+# written inside a text literal as itself, else its code
+task shown-character, mark private
+  take code, like float
+  like text
+
+  firm character, code-text(code)
+  flex plain, and(is-above(code, 32.0), is-below(code, 127.0))
+
+  walk special-characters()
+    take one
+
+    case is-equal(one, character)
+      save plain, false
+
+  case plain
+    back '"{character}"'
+
+  back 'character {js-text(code)}'
+
+task special-characters, mark private
+  like list, like text
+
+  flex out, make list
+
+  out.push('\'')
+  out.push('\{')
+  out.push('\}')
+  out.push('\\')
+  out.push('"')
+
+  back out
+
+task push-all, mark private
+  take into, like list, like text
+  take lines, like list, like text
+
+  walk lines
+    take one
+    into.push(one)
+
+# the counters a compile starts from, made by each compile for
+# itself (the Diverges at the top of this file)
+task fresh-feed-state
+  like feed-state
+
+  back
+    make feed-state
+      bind in-repetition, 0
+      bind in-span, 0
+      bind helper-rule, ''
+      bind helper-count, 0
+      bind conversions, make hash
+
+task parse-kind-for-substrate, mark private
+  take substrate, like text
+  take has-want, like boolean
+  like parse-kind
+
+  sift substrate
+    case 'full'
+      back make parse-mode-full
+    case 'select'
+      back make parse-mode-select
+    case 'stream-select'
+      back make parse-mode-stream-select
+    case 'stream'
+      back make parse-mode-stream
+    miss
+      case has-want
+        back make parse-mode-stream-select
+
+      back make parse-mode-stream
+
+task compile-feed-mine
+  take grammar
+    like hash
+      like text
+      like list, like feed-rule
+  take substrate, like text
+  take cursor-import-path, like text
+  take extra-imports, like list, like text
+  like text
+
+  flex inline-mint-source, ''
+
+  case grammar.has('__text_mint__')
+    firm mint-rules, grammar.get('__text_mint__')
+
+    case is-above(mint-rules.length, 0)
+      firm first-mint, mint-rules.get(0)
+
+      sift first-mint
+        case text-mint-tree
+          take source-text
+          save inline-mint-source, source-text
+        miss
+          void
+
+  case grammar.has('__fused_stream__')
+    firm stream-rules, grammar.get('__fused_stream__')
+
+    case is-above(stream-rules.length, 0)
+      firm first-stream, stream-rules.get(0)
+
+      sift first-stream
+        case stream-tree
+          take tree, name stream-root
+          take has-want
+          take want, name parsed-want
+          firm selected-kind, parse-kind-for-substrate(substrate, has-want)
+          firm configuration
+            make fused-stream-configuration
+              bind module-name, 'stream'
+              bind entry-rule, ''
+              bind kind, selected-kind
+              bind want, parsed-want
+              bind emit-comments, true
+          firm fused-outcome
+            compile-fused-streaming-tree
+              bind tree, stream-root
+              bind mint-source, inline-mint-source
+              bind configuration, configuration
+
+          case not(fused-outcome.okay)
+            flex failure-message, 'fused streaming grammar compilation failed'
+
+            case is-above(fused-outcome.diagnostics.length, 0)
+              save failure-message, fused-outcome.diagnostics.get(0).message
+
+            halt compiler-grammar-failure
+              bind stage, 'feed-compile'
+              bind detail, failure-message
+
+          case is-above(extra-imports.length, 0)
+            firm imports-block, extra-imports.join('\n')
+            back '{imports-block}\n{fused-outcome.source-text}'
+
+          back fused-outcome.source-text
+
+        miss
+          void
+
+  case and(is-present(inline-mint-source), is-equal(substrate, 'text-peg'))
+    firm mint-outcome
+      compile-text-mint-source
+        bind source, inline-mint-source
+        bind configuration, default-text-mint-configuration()
+
+    sift mint-outcome
+      case okay
+        take value, name generated-mint
+        back generated-mint
+      case error
+        take value, name mint-diagnostics
+        flex failure-message, 'text PEG mint compilation failed'
+
+        case is-above(mint-diagnostics.length, 0)
+          save failure-message, mint-diagnostics.get(0).message
+
+        halt compiler-grammar-failure
+          bind stage, 'feed-compile'
+          bind detail, failure-message
+
+  firm state, fresh-feed-state()
+  firm ops, ops-of(substrate)
+  flex lines, make list
+
+  lines.push('load {cursor-import-path}')
+
+  walk ops.imports
+    take line
+    lines.push('  {line}')
+
+  lines.push('')
+  lines.push('load @fate/base/code/list')
+  lines.push('  find push')
+  lines.push('  find size')
+  lines.push('  find join')
+  lines.push('')
+  lines.push('load @fate/base/code/maybe')
+  lines.push('  find unwrap-or')
+  lines.push('')
+  lines.push('load @fate/base/code/boolean')
+  lines.push('  find and')
+  lines.push('  find not')
+  lines.push('')
+  push-all(lines, extra-imports)
+
+  flex helpers, make list
+
+  walk grammar.keys()
+    take name
+
+    case or(is-equal(name, '__fused_stream__'), is-equal(name, '__text_mint__'))
+      turn next
+
+    save state.helper-rule, name
+    save state.helper-count, 0
+    flex rule-lines, make list
+
+    compile-named-rule name, grammar.get(name), ops, grammar, state, rule-lines, helpers
+    push-all(lines, rule-lines)
+    lines.push('')
+
+  flex all, make list
+
+  push-all(all, helpers)
+  all.push('')
+  push-all(all, lines)
+
+  back all.join('\n')
+
+task next-helper, mark private
+  take state, like feed-state
+  like text
+
+  flex name, '{state.helper-rule}-helper-{state.helper-count}'
+  save state.helper-count, add(state.helper-count, 1)
+
+  back name
+
+# ---- types ----
+task indented, mark private
+  take lines, like list, like text
+  like list, like text
+
+  flex out, make list
+  walk lines
+    take one
+    out.push('  {one}')
+
+  back out
+
+task with-head, mark private
+  take head, like text
+  take rest, like list, like text
+  like list, like text
+
+  flex out, make list
+
+  out.push(head)
+  push-all(out, rest)
+
+  back out
+
+task one-line, mark private
+  take line, like text
+  like list, like text
+
+  flex out, make list
+  out.push(line)
+
+  back out
+
+task is-text-cursor, mark private
+  take ops, like feed-ops
+  like boolean
+
+  back is-equal(ops.cursor-type, 'text-cursor')
+
+task byte-block, mark private
+  like list, like text
+
+  flex out, make list
+
+  out.push('like list')
+  out.push('  like u8')
+
+  back out
+
+# the type of the value one rule captures
+task capture-type-of, mark private
+  take rule, like feed-rule
+  take ops, like feed-ops
+  take grammar
+    like hash
+      like text
+      like list, like feed-rule
+  take seen, like list, like text
+  like list, like text
+
+  firm on-text, is-text-cursor(ops)
+
+  sift rule
+    case form
+      back return-type-of(name, ops, grammar, seen)
+    case any
+      case on-text
+        back one-line('like text')
+
+      back one-line('like u8')
+    case byte
+      back one-line('like u8')
+    case char
+      case on-text
+        back one-line('like text')
+
+      back one-line('like u8')
+    case text
+      back one-line('like text')
+    case not
+      back one-line('like number')
+    case range
+      case on-text
+        back one-line('like text')
+
+      back one-line('like u8')
+    case span
+      back one-line('like text')
+    case mark
+      flex out, make list
+
+      out.push('like list')
+      out.push('  like text')
+
+      back out
+    case bytes
+      back byte-block()
+    case until
+      case on-text
+        back one-line('like text')
+
+      back byte-block()
+
+    # a maybe of its payload's type, as its helper answers
+    # outside a span (mill decision 002)
+    case check
+      back
+        with-head 'like maybe'
+          indented(maybe-payload-type(children, false, ops, grammar, seen))
+    case maybe
+      back
+        with-head 'like maybe'
+          indented(maybe-payload-type(children, false, ops, grammar, seen))
+
+    case list
+      firm kids, capturing-rules(children)
+
+      case is-above(kids.length, 0)
+        flex last, get(kids, subtract(kids.length, 1))
+
+        back
+          with-head('like list', indented(capture-type-of(last, ops, grammar, seen)))
+
+      back with-head('like list', indented(one-line('like unknown')))
+
+    miss back one-line('like number')
+
+# the rules of a sequence that bind a local, in order
+task capturing-rules, mark private
+  take rules, like list, like feed-rule
+  like list, like feed-rule
+
+  flex out, make list
+
+  walk rules
+    take rule
+
+    sift rule
+      case value
+        turn next
+      case send
+        turn next
+      case not
+        turn next
+      case list
+        turn next
+      miss firm nothing, 0
+
+    out.push(rule)
+
+  back out
+
+task has-text-in, mark private
+  take names, like list, like text
+  take name, like text
+  like boolean
+
+  walk names
+    take one
+
+    case is-equal(one, name)
+      back true
+
+  back false
+
+task without-starts, mark private
+  take rules, like list, like feed-rule
+  like list, like feed-rule
+
+  flex out, make list
+
+  walk rules
+    take rule
+
+    sift rule
+      case start
+        turn next
+      miss firm nothing, 0
+
+    out.push(rule)
+
+  back out
+
+# a named rule's declared return type: a cycle falls back to
+# `like unknown`
+task return-type-of, mark private
+  take name, like text
+  take ops, like feed-ops
+  take grammar
+    like hash
+      like text
+      like list, like feed-rule
+  take seen, like list, like text
+  like list, like text
+
+  case has-text-in(seen, name)
+    back one-line('like unknown')
+  case not(grammar.has(name))
+    back one-line('like number')
+
+  firm rules, grammar.get(name)
+  flex inner, make list
+  walk seen
+    take one
+    inner.push(one)
+
+  inner.push(name)
+
+  firm body, without-starts(rules)
+
+  case is-equal(body.length, 1)
+    firm only, get(body, 0)
+
+    sift only
+      case list
+        take children, name only-children
+        firm kids, capturing-rules(only-children)
+
+        case is-above(kids.length, 0)
+          flex last, get(kids, subtract(kids.length, 1))
+
+          back
+            with-head 'like list'
+              indented(capture-type-of(last, ops, grammar, inner))
+
+        back with-head('like list', indented(one-line('like number')))
+
+      miss firm nothing, 0
+
+  back infer-return-type(body, ops, grammar, inner)
+
+task first-value, mark private
+  take rules, like list, like feed-rule
+  like maybe, like node
+
+  walk rules
+    take rule
+
+    sift rule
+      case value
+        back make some, expr
+      miss firm nothing, 0
+
+  back make none
+
+# the type a `value` expression carries among these rules:
+# `make <form>` its form, a bare `read <name>` the named
+# capture's own type, none for anything else
+task value-type, mark private
+  take expr, like node
+  take rules, like list, like feed-rule
+  take ops, like feed-ops
+  take grammar
+    like hash
+      like text
+      like list, like feed-rule
+  take seen, like list, like text
+  like maybe, like list, like text
+
+  firm expr-kids, kids-in(expr)
+
+  case maybe-is(word-in(kid-at(expr-kids, 0)), 'make')
+    flex form-name, make none
+
+    sift kid-at(expr-kids, 1)
+      case some
+        take form-node
+
+        sift form-node
+          case group
+            take nodes, name form-kids
+            save form-name, word-in(kid-at(form-kids, 0))
+          miss save form-name, word-of(form-node)
+
+      case none
+        firm nothing, 0
+
+    sift form-name
+      case some
+        take known
+
+        case is-present(known)
+          firm made, one-line('like {known}')
+          back make some, made
+
+      case none
+        firm nothing, 0
+
+  # a bare `read <name>` value carries the named capture's own
+  # type
+  case
+    and
+      maybe-is(word-in(kid-at(expr-kids, 0)), 'read')
+      is-equal(expr-kids.length, 2)
+
+    firm captured-name, word-in(kid-at(expr-kids, 1))
+
+    walk rules
+      take rule
+
+      case not(has-send-key(rule))
+        turn next
+
+      firm sent, send-of(rule)
+      flex matches, false
+
+      sift sent
+        case some
+          take known
+
+          sift captured-name
+            case some
+              take wanted
+              save matches, is-equal(known, wanted)
+            case none
+              firm nothing, 0
+
+        case none
+          sift captured-name
+            case none
+              save matches, true
+            case some
+              take wanted
+              firm nothing, 0
+
+      case matches
+        flex captured, capture-type-of(rule, ops, grammar, seen)
+        back make some, captured
+
+  back make none
+
+# the last rule of a sequence that binds: a nested list binds,
+# so it is a candidate too
+task last-capture, mark private
+  take rules, like list, like feed-rule
+  like maybe, like feed-rule
+
+  flex last, make none
+
+  walk rules
+    take rule
+
+    sift rule
+      case list
+        save last, make some, rule
+
+      miss
+        flex solo, make list
+        solo.push(rule)
+
+        case is-above(capturing-rules(solo).length, 0)
+          save last, make some, rule
+
+  back last
+
+task infer-return-type, mark private
+  take rules, like list, like feed-rule
+  take ops, like feed-ops
+  take grammar
+    like hash
+      like text
+      like list, like feed-rule
+  take seen, like list, like text
+  like list, like text
+
+  sift first-value(rules)
+    case some
+      take expr
+
+      sift value-type(expr, rules, ops, grammar, seen)
+        case some
+          take known
+          back known
+        case none
+          back one-line('like number')
+
+    case none
+      firm nothing, 0
+
+  sift last-capture(rules)
+    case some
+      take known
+      back capture-type-of(known, ops, grammar, seen)
+    case none
+      back one-line('like number')
+
+# the type of what a maybe helper over these children sends back
+# (mill decision 002): what its `value` child carries, text
+# inside a span (`spanned`: in a span, with parts bound), else
+# the last capture's type. Where nothing types it (a value
+# nothing infers, a sequence binding nothing) it is unknown, and
+# a cycle cut by `seen` answers unknown as well
+task maybe-payload-type, mark private
+  take children, like list, like feed-rule
+  take spanned, like boolean
+  take ops, like feed-ops
+  take grammar
+    like hash
+      like text
+      like list, like feed-rule
+  take seen, like list, like text
+  like list, like text
+
+  sift first-value(children)
+    case some
+      take expr
+
+      sift value-type(expr, children, ops, grammar, seen)
+        case some
+          take known
+          back known
+        case none
+          back one-line('like unknown')
+
+    case none
+      firm nothing, 0
+
+  case spanned
+    back one-line('like text')
+
+  sift last-capture(children)
+    case some
+      take known
+      back capture-type-of(known, ops, grammar, seen)
+    case none
+      back one-line('like unknown')
+
+task fresh-scope, mark private
+  like feed-scope
+
+  flex sends, make list
+  firm types, type-table()
+
+  back
+    make feed-scope
+      bind sends, sends
+      bind types, types
+
+task type-table, mark private
+  like hash
+    like text
+    like list, like text
+
+  back make hash
+
+task last-send, mark private
+  take scope, like feed-scope
+  like maybe, like text
+
+  case is-above(scope.sends.length, 0)
+    flex last, get(scope.sends, subtract(scope.sends.length, 1))
+    back make some, last
+
+  back make none
+
+task text-or, mark private
+  take given, like maybe, like text
+  take fallback, like text
+  like text
+
+  sift given
+    case some
+      take known
+      back known
+    case none
+      back fallback
+
+# a whole rule, as a task reading it
+task compile-named-rule, mark private
+  take name, like text
+  take rules, like list, like feed-rule
+  take ops, like feed-ops
+  take grammar
+    like hash
+      like text
+      like list, like feed-rule
+  take state, like feed-state
+  take out, like list, like text
+  take helpers, like list, like text
+
+  firm task-name, 'read-{name}'
+  firm scope, fresh-scope()
+
+  flex none-seen, make list
+
+  # the rule's parameters, typed by their default
+  flex takes, make list
+
+  walk rules
+    take rule
+
+    sift rule
+      case start
+        take name, name start-name
+        take fall, name start-fall
+        firm default-value, share-value(start-fall)
+        flex declared, 'like unknown'
+        flex fall-text, ''
+
+        sift default-value
+          case some
+            take known
+            save fall-text, ', fall {known.text}'
+
+            fork
+              case starts-with(known.text, 'text ')
+                save declared, 'like text'
+              miss
+                case starts-with(known.text, 'code ')
+                  save declared, 'like number'
+
+          case none
+            firm nothing, 0
+
+        save scope.types.{start-name}, one-line(declared)
+
+        takes.push('  take {start-name}, {declared}{fall-text}')
+
+      miss firm nothing, 0
+
+  firm body0, without-starts(rules)
+
+  case is-equal(body0.length, 1)
+    firm only, get(body0, 0)
+
+    sift only
+      case list
+        take children, name inner-children
+        take count, name inner-count
+        out.push('task {task-name}')
+        out.push('  take cursor, like {ops.cursor-type}')
+        push-all(out, takes)
+        push-all(out, indented(return-type-of(name, ops, grammar, none-seen)))
+        out.push('  firm result')
+        out.push('    make list')
+        out.push('  walk test')
+        out.push('    hook test')
+
+        # a count-less list stops on its children's whole
+        # FIRST set (item 1352); this path has never read a
+        # count, so a counted one keeps the end of input as
+        # its only stop, as before
+        sift inner-count
+          case none
+            push-all(out, list-test(inner-children, ops, grammar, '      '))
+          case some
+            take counted
+            out.push('      call not, call {ops.at-end}(read(cursor))')
+
+        out.push('    hook hold')
+
+        save state.in-repetition, add(state.in-repetition, 1)
+
+        compile-sequence inner-children, 3, ops, grammar, scope, state, out, helpers
+
+        save state.in-repetition, subtract(state.in-repetition, 1)
+        flex captured, text-or(last-send(scope), 'item')
+
+        out.push('      call push(read(result), read({captured}))')
+        out.push('  send back, read result')
+
+        back
+
+      miss firm nothing, 0
+
+  flex body, make list
+  flex value-expr, make none
+
+  walk body0
+    take rule
+
+    sift rule
+      case value
+        save value-expr, make some, expr
+        turn next
+      miss firm nothing, 0
+
+    compile-expr(rule, 1, ops, grammar, scope, state, body, helpers)
+
+  out.push('task {task-name}')
+  out.push('  take cursor, like {ops.cursor-type}')
+  push-all(out, takes)
+  push-all(out, indented(return-type-of(name, ops, grammar, none-seen)))
+  push-all(out, body)
+
+  sift value-expr
+    case some
+      take expr
+      out.push('  send back')
+      out.push('    {print-node(expr, 2)}')
+
+    case none
+      sift last-send(scope)
+        case some
+          take last
+          out.push('  send back, read {last}')
+        case none
+          firm nothing, 0
+
+task bind-capture, mark private
+  take scope, like feed-scope
+  take name, like text
+  take rule, like feed-rule
+  take ops, like feed-ops
+  take grammar
+    like hash
+      like text
+      like list, like feed-rule
+
+  scope.sends.push(name)
+
+  flex none-seen, make list
+  save scope.types.{name}, capture-type-of(rule, ops, grammar, none-seen)
+
+# a local bound with the type its helper declares (an optional
+# or a check, mill decision 002: inside a span its payload is
+# text, which `capture-type-of` never sees)
+task bind-typed, mark private
+  take scope, like feed-scope
+  take name, like text
+  take declared, like list, like text
+
+  scope.sends.push(name)
+
+  save scope.types.{name}, declared
+
+task compile-sequence, mark private
+  take rules, like list, like feed-rule
+  take indent, like number
+  take ops, like feed-ops
+  take grammar
+    like hash
+      like text
+      like list, like feed-rule
+  take scope, like feed-scope
+  take state, like feed-state
+  take out, like list, like text
+  take helpers, like list, like text
+
+  walk rules
+    take rule
+    compile-expr(rule, indent, ops, grammar, scope, state, out, helpers)
+
+task count-text, mark private
+  take scope, like feed-scope
+  like text
+
+  back '{scope.sends.length}'
+
+# one peek-code comparison against a code
+task peek-equals, mark private
+  take ops, like feed-ops
+  take code, like float
+  like text
+
+  back 'call is-equal(call({ops.peek-code}(read(cursor))), code {js-text(code)})'
+
+task compile-expr, mark private
+  take rule, like feed-rule
+  take indent, like number
+  take ops, like feed-ops
+  take grammar
+    like hash
+      like text
+      like list, like feed-rule
+  take scope, like feed-scope
+  take state, like feed-state
+  take out, like list, like text
+  take helpers, like list, like text
+
+  firm p, repeat('  ', indent)
+  firm nth, count-text(scope)
+
+  sift rule
+    case form
+      take name, name form-name
+      take send, name form-send
+      take args, name form-args
+      firm local-name, text-or(form-send, 'match-{nth}')
+
+      bind-capture(scope, local-name, rule, ops, grammar)
+
+      # the arguments, as named arguments; the cursor is
+      # positional and first
+      flex rendered, make list
+
+      sift form-args
+        case some
+          take given
+
+          walk given
+            take arg
+            firm arg-value, arg.value
+            firm given-value, make some, arg-value
+
+            sift share-value(given-value)
+              case some
+                take value
+                rendered.push('{p}    bind {arg.name}, {value.text}')
+              case none
+                firm nothing, 0
+
+        case none
+          firm nothing, 0
+
+      case is-equal(rendered.length, 0)
+        out.push('{p}firm {local-name}')
+        out.push('{p}  call read-{form-name}(read(cursor))')
+
+        back
+
+      out.push('{p}firm {local-name}')
+      out.push('{p}  call read-{form-name}')
+      out.push('{p}    read cursor')
+      push-all(out, rendered)
+
+    case any
+      take children, name any-children
+      take send, name any-send
+      firm helper-name, next-helper(state)
+
+      push-all helpers
+        compile-any-helper(helper-name, any-children, ops, grammar, state)
+
+      firm local-name, text-or(any-send, 'char-{nth}')
+
+      bind-capture(scope, local-name, rule, ops, grammar)
+      out.push('{p}firm {local-name}')
+      out.push('{p}  call {helper-name}(read(cursor))')
+
+    case byte
+      take literal, name byte-literal
+      take send, name byte-send
+      firm local-name, text-or(byte-send, 'byte-{nth}')
+
+      bind-capture(scope, local-name, rule, ops, grammar)
+
+      sift byte-literal
+        case none
+          out.push('{p}firm {local-name}')
+          out.push('{p}  call {ops.advance}(read(cursor))')
+
+        case some
+          take known
+          out.push('{p}fork test')
+          out.push('{p}  hook test')
+          out.push('{p}    call not, {peek-equals(ops, known)}')
+          out.push('{p}  hook hold')
+          out.push('{p}    {miss-text(ops, 'byte {js-text(known)}')}')
+          out.push('{p}firm {local-name}')
+          out.push('{p}  call {ops.advance}(read(cursor))')
+
+    case char
+      take literal, name char-literal
+      take send, name char-send
+      firm local-name, text-or(char-send, 'char-{nth}')
+
+      bind-capture(scope, local-name, rule, ops, grammar)
+      out.push('{p}fork test')
+      out.push('{p}  hook test')
+      out.push('{p}    call not, {peek-equals(ops, char-literal)}')
+      out.push('{p}  hook hold')
+
+      fork
+        case is-above(state.in-repetition, 0)
+          out.push('{p}    halt')
+        miss
+          out.push('{p}    {miss-text(ops, shown-character(char-literal))}')
+
+      out.push('{p}firm {local-name}')
+      out.push('{p}  call {ops.advance}(read(cursor))')
+
+    case text
+      take literal, name text-literal
+      take send, name text-send
+      firm local-name, text-or(text-send, 'text-{nth}')
+
+      bind-capture(scope, local-name, rule, ops, grammar)
+
+      flex at, 0
+      firm size, rune-count(text-literal)
+
+      walk case, is-below(at, size)
+        firm code, first-code(rune-at(text-literal, at))
+
+        out.push('{p}fork test')
+        out.push('{p}  hook test')
+        out.push('{p}    call not, {peek-equals(ops, code)}')
+        out.push('{p}  hook hold')
+
+        fork
+          case is-above(state.in-repetition, 0)
+            out.push('{p}    halt')
+          miss
+            out.push('{p}    {miss-text(ops, shown-character(code))}')
+
+        out.push('{p}  hook miss')
+        out.push('{p}    call {ops.advance}(read(cursor))')
+
+        save at, add(at, 1)
+
+      out.push('{p}firm {local-name}')
+      out.push('{p}  text \'{escape-feed-text(text-literal)}\'')
+
+    case range
+      take base, name range-base
+      take head, name range-head
+      firm local-name, 'char-{nth}'
+      flex base-code, first-code(range-base)
+      flex head-code, first-code(range-head)
+
+      bind-capture(scope, local-name, rule, ops, grammar)
+      out.push('{p}fork test')
+      out.push('{p}  hook test')
+      out.push('{p}    call not')
+      out.push('{p}      call and')
+      out.push
+        '{p}        call is-minimum(call({ops.peek-code}(read(cursor))), code {js-text(base-code)})'
+      out.push
+        '{p}        call is-maximum(call({ops.peek-code}(read(cursor))), code {js-text(head-code)})'
+      out.push('{p}  hook hold')
+
+      fork
+        case is-above(state.in-repetition, 0)
+          out.push('{p}    halt')
+        miss
+          out.push
+            '{p}    {miss-text(ops, 'a character from {shown-character(base-code)} to {shown-character(head-code)}')}'
+
+      out.push('{p}firm {local-name}')
+      out.push('{p}  call {ops.advance}(read(cursor))')
+
+    case not
+      take not-codes
+      flex chain, ''
+      flex first, true
+
+      walk not-codes
+        take code
+        firm one
+          'call is-equal(call({ops.peek-code}(read(cursor))), code {js-text(code)})'
+
+        fork
+          case first
+            save chain, one
+            save first, false
+          miss
+            save chain, 'call or({closed-argument(chain)}, {one})'
+
+      out.push('{p}fork test')
+      out.push('{p}  hook test')
+      out.push('{p}    {chain}')
+      out.push('{p}  hook hold')
+      out.push
+        '{p}    halt \'unexpected \{{ops.describe}(cursor)\} at position \{{ops.position}(cursor)\}\''
+
+    # the nested rules that many times, unrolled
+    case mark
+      take width, name mark-width
+      take children, name mark-children
+      take send, name mark-send
+      firm local-name, text-or(mark-send, 'mark-{nth}')
+      flex parts, make list
+      flex round, 0.0
+
+      walk case, is-below(round, mark-width)
+        flex inner, make list
+
+        compile-sequence mark-children
+          indent
+          ops
+          grammar
+          scope
+          state
+          inner
+          helpers
+
+        flex bound, make none
+
+        walk inner
+          take line
+
+          case starts-with(trim-start(line), 'firm ')
+            save bound, make some, line
+
+        sift bound
+          case some
+            take known
+            parts.push(drop-save(trim(known)))
+          case none
+            firm nothing, 0
+
+        push-all(out, inner)
+
+        save round, add(round, 1.0)
+
+      bind-capture(scope, local-name, rule, ops, grammar)
+      out.push('{p}firm {local-name}')
+      out.push('{p}  make list')
+
+      walk parts
+        take part
+        out.push('{p}    read {part}')
+
+    # a list nested inside another rule: repeat the children
+    # while the cursor has more
+    case list
+      take children, name list-children
+      take count, name list-count
+      firm local-name, 'list-{nth}'
+
+      out.push('{p}firm {local-name}')
+      out.push('{p}  make list')
+      out.push('{p}walk test')
+      out.push('{p}  hook test')
+
+      flex bound, make none
+
+      sift list-count
+        case some
+          take given
+          firm given-count, make some, given
+          save bound, share-value(given-count)
+        case none
+          firm nothing, 0
+
+      sift bound
+        case some
+          take known
+          out.push('{p}    call and')
+          out.push('{p}      call not, call {ops.at-end}(read(cursor))')
+          out.push
+            '{p}      call is-below(call(size(read({local-name}))), {known.text})'
+
+        case none
+          push-all(out, list-test(list-children, ops, grammar, '{p}    '))
+
+      out.push('{p}  hook hold')
+
+      flex before, scope.sends.length
+      flex inner, make list
+      save state.in-repetition, add(state.in-repetition, 1)
+
+      compile-sequence list-children
+        add(indent, 2)
+        ops
+        grammar
+        scope
+        state
+        inner
+        helpers
+
+      save state.in-repetition, subtract(state.in-repetition, 1)
+
+      push-all(out, inner)
+
+      flex captured, 'item'
+
+      sift last-send(scope)
+        case some
+          take known
+          save captured, known
+        case none
+          case is-below(before, scope.sends.length)
+            save captured, get(scope.sends, before)
+
+      out.push('{p}    call push(read({local-name}), read({captured}))')
+      scope.sends.push(local-name)
+
+    # run the children, then join what they consumed
+    case span
+      take children, name span-children
+      take send, name span-send
+      flex inner, make list
+      save state.in-span, add(state.in-span, 1)
+
+      compile-sequence span-children, indent, ops, grammar, scope, state, inner, helpers
+
+      save state.in-span, subtract(state.in-span, 1)
+
+      push-all(out, inner)
+
+      flex bound, make list
+
+      walk inner
+        take line
+
+        case starts-with(line, '{p}firm ')
+          bound.push(drop-save(trim(line)))
+
+      bind-capture(scope, span-send, rule, ops, grammar)
+      out.push('{p}firm {span-send}-parts')
+      out.push('{p}  make list')
+
+      walk bound
+        take part
+
+        sift part-as-text(part, scope, state, helpers)
+          case some
+            take converted
+            out.push('{p}    {converted}')
+          case none
+            out.push('{p}    read {part}')
+
+      out.push('{p}firm {span-send}')
+      out.push('{p}  call join(read({span-send}-parts), text \'\')')
+
+    case int
+      take width, name int-width
+      take order, name int-order
+      take sign, name int-sign
+      take send, name int-send
+      firm local-name, text-or(int-send, 'int-{nth}')
+
+      bind-capture(scope, local-name, rule, ops, grammar)
+      out.push('{p}firm {local-name}')
+      out.push
+        '{p}  call read-int(read(cursor), code({js-text(int-width)}), make({int-order}), make({int-sign}))'
+
+    case bytes
+      take width, name bytes-width
+      take send, name bytes-send
+      firm local-name, text-or(bytes-send, 'bytes-{nth}')
+
+      bind-capture(scope, local-name, rule, ops, grammar)
+      out.push('{p}firm {local-name}')
+      out.push('{p}  call read-bytes(read(cursor), {print-node(bytes-width, 0)})')
+
+    case until
+      take terminator, name until-terminator
+      take send, name until-send
+      firm local-name, text-or(until-send, 'until-{nth}')
+      firm helper-name, next-helper(state)
+
+      push-all(helpers, compile-until-helper(helper-name, until-terminator, ops))
+      bind-capture(scope, local-name, rule, ops, grammar)
+      out.push('{p}firm {local-name}')
+      out.push('{p}  call {helper-name}(read(cursor))')
+
+    # a `check` is a maybe with an explicit test, compiled
+    # through the same helper
+    case check
+      take op, name check-op
+      take base, name check-base
+      take head, name check-head
+      take children, name check-children
+      firm local-name, 'maybe-{nth}'
+      firm helper-name, next-helper(state)
+      firm built
+        compile-maybe-helper helper-name
+          as-maybe(check-op, check-base, check-head, check-children)
+          ops
+          grammar
+          scope
+          state
+
+      push-all(helpers, built.lines)
+      bind-typed(scope, local-name, built.declared)
+      out.push('{p}firm {local-name}')
+      out.push('{p}  call {helper-name}({helper-args(built.params)})')
+
+    case maybe
+      take test, name maybe-test
+      take children, name maybe-children
+      take send, name maybe-send
+      firm local-name, text-or(maybe-send, 'maybe-{nth}')
+      firm helper-name, next-helper(state)
+      firm none-text, make none
+      firm none-reads, make none
+      firm shape
+        make maybe-shape
+          bind test, maybe-test
+          bind test-text, none-text
+          bind test-reads, none-reads
+          bind children, maybe-children
+      firm built, compile-maybe-helper(helper-name, shape, ops, grammar, scope, state)
+
+      push-all(helpers, built.lines)
+      bind-typed(scope, local-name, built.declared)
+      out.push('{p}firm {local-name}')
+      out.push('{p}  call {helper-name}({helper-args(built.params)})')
+
+    case let
+      take name, name let-name
+      take expr, name let-expr
+      bind-capture(scope, let-name, rule, ops, grammar)
+      out.push('{p}firm {let-name}')
+      out.push('{p}  {print-node(let-expr, 0)}')
+
+    case send
+      take send-name
+      scope.sends.push(send-name)
+    miss firm nothing, 0
+
+task helper-args, mark private
+  take params, like list, like text
+  like text
+
+  flex args, make list
+  args.push('read(cursor)')
+
+  walk params
+    take name
+    args.push('read({name})')
+
+  back join(args, ', ')
+
+# `line.trim().slice('firm '.length)`
+task drop-save, mark private
+  take line, like text
+  like text
+
+  flex out, ''
+  flex at, 5
+  firm size, rune-count(line)
+
+  walk case, is-below(at, size)
+    save out, '{out}{rune-at(line, at)}'
+    save at, add(at, 1)
+
+  back out
+
+# the words of a local's recorded type, joined, `<>` for none
+task type-words, mark private
+  take scope, like feed-scope
+  take name, like text
+  like text
+
+  case scope.types.has(name)
+    back join(scope.types.get(name), ' ')
+
+  back ''
+
+# ---- FIRST sets ----
+task single-span, mark private
+  take base, like float
+  take head, like float
+  like list, like first-span
+
+  flex out, make list
+  firm one
+    make first-span
+      bind base, base
+      bind head, head
+
+  out.push(one)
+  back out
+
+task code-or-zero, mark private
+  take given, like text
+  like float
+
+  firm code, first-code(given)
+
+  case is-below(code, 0.0)
+    back 0.0
+
+  back code
+
+# the code points a rule can begin with, none when it cannot be
+# decided
+task first-of, mark private
+  take rule, like feed-rule
+  take grammar
+    like hash
+      like text
+      like list, like feed-rule
+  take seen, like list, like text
+  like maybe, like list, like first-span
+
+  sift rule
+    case char
+      firm spans, single-span(literal, literal)
+      back make some, spans
+
+    case text
+      firm code, first-code(literal)
+
+      case is-below(code, 0.0)
+        back make none
+
+      firm spans, single-span(code, code)
+      back make some, spans
+
+    case range
+      firm spans, single-span(code-or-zero(base), code-or-zero(head))
+      back make some, spans
+    case form
+      back first-of-rule(name, grammar, seen)
+    case span
+      back first-of-sequence(children, grammar, seen)
+    case check
+      back first-of-sequence(children, grammar, seen)
+    case maybe
+      back first-of-sequence(children, grammar, seen)
+    case list
+      back first-of-sequence(children, grammar, seen)
+
+    case any
+      flex out, make list
+
+      walk children
+        take child
+
+        sift first-of(child, grammar, seen)
+          case some
+            take spans
+
+            walk spans
+              take one
+              out.push(one)
+          case none
+            back make none
+
+      back make some, out
+
+    miss back make none
+
+task is-optional, mark private
+  take rule, like feed-rule
+  like boolean
+
+  sift rule
+    case maybe
+      back true
+    miss back false
+
+# the first characters a sequence can begin with: every optional
+# rule's own, then the first required rule's
+task first-of-sequence, mark private
+  take rules, like list, like feed-rule
+  take grammar
+    like hash
+      like text
+      like list, like feed-rule
+  take seen, like list, like text
+  like maybe, like list, like first-span
+
+  flex out, make list
+
+  walk rules
+    take rule
+
+    sift rule
+      case not
+        turn next
+      case send
+        turn next
+      case let
+        turn next
+      case value
+        turn next
+      miss firm nothing, 0
+
+    sift first-of(rule, grammar, seen)
+      case some
+        take spans
+
+        walk spans
+          take one
+          out.push(one)
+
+        case not(is-optional(rule))
+          back make some, out
+
+      case none
+        case is-above(out.length, 0)
+          back make some, out
+
+        back make none
+
+  case is-above(out.length, 0)
+    back make some, out
+
+  back make none
+
+task first-of-rule, mark private
+  take name, like text
+  take grammar
+    like hash
+      like text
+      like list, like feed-rule
+  take seen, like list, like text
+  like maybe, like list, like first-span
+
+  case has-text-in(seen, name)
+    back make none
+  case not(grammar.has(name))
+    back make none
+
+  firm rules, grammar.get(name)
+
+  case is-equal(rules.length, 0)
+    back make none
+
+  flex inner, make list
+  walk seen
+    take one
+    inner.push(one)
+
+  inner.push(name)
+  back first-of-sequence(rules, grammar, inner)
+
+# the WHOLE set of code points a rule can begin with, none when
+# any part of it cannot be decided. `first-of` may answer part
+# of the set (the optional rules before an undecided one), which
+# is enough to choose a branch but not to stop a repetition: a
+# count-less list stops where the next code is outside this set,
+# so a part of it would stop the list early (decision for
+# term-self-host-001-1325, option a; item 1352). A repetition,
+# an optional and a rule that can match nothing let the rules
+# after them begin too, and a `not` takes its codes out of what
+# follows it
+task whole-first-of, mark private
+  take rule, like feed-rule
+  take grammar
+    like hash
+      like text
+      like list, like feed-rule
+  take seen, like list, like text
+  like maybe, like list, like first-span
+
+  sift rule
+    case char
+      back first-of(rule, grammar, seen)
+    case text
+      back first-of(rule, grammar, seen)
+    case range
+      back first-of(rule, grammar, seen)
+    case form
+      back whole-first-of-rule(name, grammar, seen)
+    case span
+      back whole-first-of-sequence(children, grammar, seen)
+    case check
+      back whole-first-of-sequence(children, grammar, seen)
+    case maybe
+      back whole-first-of-sequence(children, grammar, seen)
+    case list
+      back whole-first-of-sequence(children, grammar, seen)
+
+    case any
+      flex out, make list
+
+      walk children
+        take child
+
+        sift whole-first-of(child, grammar, seen)
+          case some
+            take spans
+
+            walk spans
+              take one
+              out.push(one)
+          case none
+            back make none
+
+      back make some, out
+
+    miss back make none
+
+# the whole set a sequence can begin with: each rule's own until
+# one that must match, none when a rule on the way cannot be
+# decided or when every rule can match nothing (then nothing
+# tells when the sequence stops)
+task whole-first-of-sequence, mark private
+  take rules, like list, like feed-rule
+  take grammar
+    like hash
+      like text
+      like list, like feed-rule
+  take seen, like list, like text
+  like maybe, like list, like first-span
+
+  flex out, make list
+  flex banned, make list
+
+  walk rules
+    take rule
+
+    sift rule
+      case not
+        walk codes
+          take code
+          banned.push(code)
+
+        turn next
+      case send
+        turn next
+      case let
+        turn next
+      case value
+        turn next
+      case start
+        turn next
+      miss firm nothing, 0
+
+    sift whole-first-of(rule, grammar, seen)
+      case some
+        take spans
+
+        walk spans-without(spans, banned)
+          take one
+          out.push(one)
+
+        case not(is-nullable(rule, grammar, seen))
+          back make some, out
+
+      case none
+        back make none
+
+  back make none
+
+task whole-first-of-rule, mark private
+  take name, like text
+  take grammar
+    like hash
+      like text
+      like list, like feed-rule
+  take seen, like list, like text
+  like maybe, like list, like first-span
+
+  case has-text-in(seen, name)
+    back make none
+  case not(grammar.has(name))
+    back make none
+
+  firm rules, grammar.get(name)
+  flex inner, make list
+  walk seen
+    take one
+    inner.push(one)
+
+  inner.push(name)
+  back whole-first-of-sequence(rules, grammar, inner)
+
+# whether a rule can match without reading anything: a
+# repetition (it may repeat no times), an optional, a span or a
+# rule whose every part can, a choice one of whose branches can.
+# A rule met again while it is being asked (left recursion) is
+# taken to read something
+task is-nullable, mark private
+  take rule, like feed-rule
+  take grammar
+    like hash
+      like text
+      like list, like feed-rule
+  take seen, like list, like text
+  like boolean
+
+  sift rule
+    case maybe
+      back true
+    case check
+      back true
+    case list
+      back true
+    case span
+      back all-nullable(children, grammar, seen)
+
+    case any
+      walk children
+        take child
+
+        case is-nullable(child, grammar, seen)
+          back true
+
+      back false
+
+    case form
+      case has-text-in(seen, name)
+        back false
+      case not(grammar.has(name))
+        back false
+
+      flex inner, make list
+      walk seen
+        take one
+        inner.push(one)
+
+      inner.push(name)
+      back all-nullable(grammar.get(name), grammar, inner)
+
+    miss back false
+
+task all-nullable, mark private
+  take rules, like list, like feed-rule
+  take grammar
+    like hash
+      like text
+      like list, like feed-rule
+  take seen, like list, like text
+  like boolean
+
+  walk rules
+    take rule
+
+    sift rule
+      case not
+        turn next
+      case send
+        turn next
+      case let
+        turn next
+      case value
+        turn next
+      case start
+        turn next
+      miss firm nothing, 0
+
+    case not(is-nullable(rule, grammar, seen))
+      back false
+
+  back true
+
+# the spans with every banned code taken out, a span split
+# around a code inside it
+task spans-without, mark private
+  take spans, like list, like first-span
+  take banned, like list, like float
+  like list, like first-span
+
+  flex current, make list
+  walk spans
+    take one
+    current.push(one)
+
+  walk banned
+    take code
+    flex kept, make list
+
+    walk current
+      take one
+
+      case
+        or
+          is-below(code, one.base)
+          is-above(code, one.head)
+
+        kept.push(one)
+        turn next
+
+      case is-above(code, one.base)
+        firm below
+          make first-span
+            bind base, one.base
+            bind head, subtract(code, 1.0)
+
+        kept.push(below)
+
+      case is-below(code, one.head)
+        firm above
+          make first-span
+            bind base, add(code, 1.0)
+            bind head, one.head
+
+        kept.push(above)
+
+    save current, kept
+
+  back current
+
+# the test a count-less list repeats on: not at the end, and the
+# next code in its children's whole FIRST set; only not at the
+# end where that set cannot be decided (the decision for
+# term-self-host-001-1325, option a)
+task list-test, mark private
+  take children, like list, like feed-rule
+  take ops, like feed-ops
+  take grammar
+    like hash
+      like text
+      like list, like feed-rule
+  take p, like text
+  like list, like text
+
+  flex lines, make list
+  flex none-seen, make list
+
+  sift whole-first-of-sequence(children, grammar, none-seen)
+    case some
+      take spans
+
+      case is-above(spans.length, 0)
+        lines.push('{p}call and')
+        lines.push('{p}  call not, call {ops.at-end}(read(cursor))')
+        lines.push('{p}  {span-test(spans, 'call({ops.peek-code}(read(cursor)))')}')
+
+        back lines
+
+    case none
+      firm nothing, 0
+
+  lines.push('{p}call not, call {ops.at-end}(read(cursor))')
+  back lines
+
+task is-form-rule, mark private
+  take rule, like feed-rule
+  like boolean
+
+  sift rule
+    case form
+      back true
+    miss back false
+
+# the spans as one test of `subject`, joined by nested `or`s
+task span-test, mark private
+  take spans, like list, like first-span
+  take subject, like text
+  like text
+
+  flex chain, ''
+  flex first, true
+
+  walk spans
+    take one
+    flex part
+      'call and(call(is-minimum({subject}, code {js-text(one.base)})), call is-maximum({subject}, code {js-text(one.head)}))'
+
+    case is-equal(one.base, one.head)
+      save part, 'call is-equal({subject}, code {js-text(one.base)})'
+
+    fork
+      case first
+        save chain, part
+        save first, false
+      miss
+        save chain, 'call or({closed-argument(chain)}, {part})'
+
+  back chain
+
+# how a captured value of these type words is turned into text
+# one level deep: a maybe by `unwrap-or`, a list by `join`, and
+# `<>` for a value used as it is. Since mill decision 002 a type
+# ending in text is converted structurally (`text-shape`,
+# `text-of-shape`), and this is only what a span does with a
+# part whose type holds an unknown
+task text-conversion, mark private
+  take kind, like text
+  like text
+
+  case starts-with(kind, 'like maybe')
+    back 'unwrap-or'
+  case starts-with(kind, 'like list')
+    back 'join'
+
+  back ''
+
+# the wrappers of a type that ends in text, outermost first
+# (`maybe`, `list`), or none when it ends in anything else (a
+# number, a form, an unknown) or holds anything but maybes and
+# lists over that text
+task text-shape, mark private
+  take lines, like list, like text
+  like maybe, like list, like text
+
+  flex wrappers, make list
+  flex at, 0
+
+  walk lines
+    take line
+    firm word, trim(line)
+    save at, add(at, 1)
+
+    case is-equal(at, lines.length)
+      case is-equal(word, 'like text')
+        back make some, wrappers
+
+      back make none
+
+    case is-equal(word, 'like maybe')
+      wrappers.push('maybe')
+      turn next
+
+    case is-equal(word, 'like list')
+      wrappers.push('list')
+      turn next
+
+    back make none
+
+  back make none
+
+# `value`, a Term expression of a type ending in text, turned
+# into text (mill decision 002, rule 6): as it is with no
+# wrapper, by `unwrap-or` or `join` one level deep, and deeper
+# by the task generated once for its shape
+task text-of-shape, mark private
+  take value, like text
+  take wrappers, like list, like text
+  take state, like feed-state
+  take helpers, like list, like text
+  like text
+
+  case is-equal(wrappers.length, 0)
+    back value
+
+  case is-equal(wrappers.length, 1)
+    case is-equal(get(wrappers, 0), 'maybe')
+      back 'call unwrap-or({value}, text \'\')'
+
+    back 'call join({value}, text \'\')'
+
+  back 'call {shape-converter(wrappers, state, helpers)}({value})'
+
+# the private task turning a value of this deeper shape into
+# text, written into `helpers` the first time the grammar meets
+# the shape: a maybe is `<>` when none and its value converted
+# when some, a list each item converted and joined
+task shape-converter, mark private
+  take wrappers, like list, like text
+  take state, like feed-state
+  take helpers, like list, like text
+  like text
+
+  firm key, join(wrappers, ' ')
+
+  case state.conversions.has(key)
+    back state.conversions.get(key)
+
+  flex name, next-helper(state)
+
+  state.conversions.set(key, name)
+
+  flex rest, make list
+  flex at, 1
+
+  walk case, is-below(at, wrappers.length)
+    rest.push(get(wrappers, at))
+
+    save at, add(at, 1)
+
+  flex lines, make list
+
+  lines.push('task {name}')
+  lines.push('  take given')
+
+  flex depth, 2
+
+  walk wrappers
+    take one
+    lines.push('{repeat('  ', depth)}like {one}')
+
+    save depth, add(depth, 1)
+
+  lines.push('{repeat('  ', depth)}like text')
+  lines.push('  like text')
+  lines.push('  mark private')
+
+  fork
+    case is-equal(get(wrappers, 0), 'maybe')
+      lines.push('  fork case, read given')
+      lines.push('    case some')
+      lines.push('      take inner')
+      lines.push('      send back')
+      lines.push('        {text-of-shape('read(inner)', rest, state, helpers)}')
+      lines.push('    case none')
+      lines.push('      send back, text \'\'')
+    miss
+      lines.push('  firm parts')
+      lines.push('    make list')
+      lines.push('  walk list')
+      lines.push('    read given')
+      lines.push('    hook next')
+      lines.push('      take site, name item')
+      lines.push
+        '      call push(read(parts), {closed-argument(text-of-shape('read(item)', rest, state, helpers))})'
+      lines.push('  send back')
+      lines.push('    call join(read(parts), text \'\')')
+
+  push-all(helpers, lines)
+  back name
+
+# a local a span joins, turned into text: structurally when its
+# type ends in text, else (an unknown inside) by the one-level
+# conversion its outer type names, none for a value used as it
+# is
+task part-as-text, mark private
+  take part, like text
+  take scope, like feed-scope
+  take state, like feed-state
+  take helpers, like list, like text
+  like maybe, like text
+
+  case scope.types.has(part)
+    sift text-shape(scope.types.get(part))
+      case some
+        take wrappers
+
+        case is-equal(wrappers.length, 0)
+          back make none
+
+        firm converted, text-of-shape('read({part})', wrappers, state, helpers)
+        back make some, converted
+
+      case none
+        firm nothing, 0
+
+  firm conversion, text-conversion(type-words(scope, part))
+
+  case is-absent(conversion)
+    back make none
+
+  firm one-level, 'call {conversion}(read({part}), text \'\')'
+  back make some, one-level
+
+task compile-any-helper, mark private
+  take name, like text
+  take branches, like list, like feed-rule
+  take ops, like feed-ops
+  take grammar
+    like hash
+      like text
+      like list, like feed-rule
+  take state, like feed-state
+  like list, like text
+
+  flex element, 'like u8'
+
+  case is-text-cursor(ops)
+    save element, 'like text'
+
+  # the type every branch shares: a character, a text or a range
+  # answers the element, a form rule its own result. The helper
+  # is written with it, and with `like unknown` only where the
+  # branches differ (seam decision 002, group D): it used to be
+  # unknown as soon as any branch was a form rule, so a rule
+  # returning what it matched as a text returned an unknown On a
+  # text cursor a form branch whose result ends in text (a list
+  # of text, a maybe of one, a maybe of a list, ...) is turned
+  # into text where the helper calls it, structurally (mill
+  # decisions 001 and 002), so the helper still answers text.
+  # Any other shape leaves the helper `like unknown`
+  flex shared, element
+  flex converts
+    like hash
+      like text
+      like list, like text
+    make hash
+  firm on-text, is-text-cursor(ops)
+  flex fresh, like list, like text
+    make list
+
+  walk branches
+    take branch
+
+    sift branch
+      case form
+        take name, name branch-name
+        firm own-lines, return-type-of(branch-name, ops, grammar, fresh)
+
+        case is-equal(join(own-lines, '\n'), element)
+          turn next
+
+        case not(on-text)
+          save shared, 'like unknown'
+          turn next
+
+        sift text-shape(own-lines)
+          case some
+            take wrappers
+            converts.set(branch-name, wrappers)
+          case none
+            save shared, 'like unknown'
+
+      miss firm nothing, 0
+
+  flex extra, make list
+  flex lines, make list
+
+  lines.push('task {name}')
+  lines.push('  take cursor, like {ops.cursor-type}')
+  lines.push('  {shared}')
+  lines.push('  firm code')
+  lines.push('    call {ops.peek-code}(read(cursor))')
+
+  flex ranges, 0
+
+  walk branches
+    take branch
+
+    sift branch
+      case range
+        take base, name range-base
+        take head, name range-head
+
+        case is-equal(ranges, 0)
+          lines.push('  fork test')
+
+        lines.push('    hook test')
+        lines.push('      call and')
+        lines.push
+          '        call is-minimum(read(code), code {js-text(code-or-zero(range-base))})'
+        lines.push
+          '        call is-maximum(read(code), code {js-text(code-or-zero(range-head))})'
+        lines.push('    hook hold')
+        lines.push('      send back')
+        lines.push('        call {ops.advance}(read(cursor))')
+
+        save ranges, add(ranges, 1)
+
+      miss firm nothing, 0
+
+  # dispatch on the first character for alternatives that are
+  # forms or literals
+  flex dispatched, 0
+  flex none-seen, make list
+
+  walk branches
+    take branch
+    flex candidate, false
+    flex form-name, make none
+
+    sift branch
+      case form
+        take name, name branch-name
+        save candidate, true
+        save form-name, make some, branch-name
+      case char
+        save candidate, true
+      case text
+        save candidate, true
+      miss firm nothing, 0
+
+    case not(candidate)
+      turn next
+
+    sift first-of(branch, grammar, none-seen)
+      case some
+        take spans
+
+        case is-equal(spans.length, 0)
+          turn next
+
+        case and(is-equal(dispatched, 0), is-equal(ranges, 0))
+          lines.push('  fork test')
+
+        lines.push('    hook test')
+        lines.push('      {span-test(spans, 'read(code)')}')
+        lines.push('    hook hold')
+        lines.push('      send back')
+
+        sift form-name
+          case some
+            take known
+
+            fork
+              case
+                and
+                  is-equal(shared, element)
+                  converts.has(known)
+
+                lines.push
+                  '        {text-of-shape('call(read-{known}(read(cursor)))', converts.get(known), state, extra)}'
+              miss
+                lines.push('        call read-{known}(read(cursor))')
+
+          case none
+            lines.push('        call {ops.advance}(read(cursor))')
+
+        save dispatched, add(dispatched, 1)
+
+      case none
+        firm nothing, 0
+
+  lines.push('  {miss-text(ops, 'a match for {name}')}')
+
+  # the shape tasks this helper's branches needed first, written
+  # beside it
+  push-all(extra, lines)
+  back extra
+
+# `mine until`: what comes before the terminator, the terminator
+# consumed, end of input stopping it too
+task compile-until-helper, mark private
+  take name, like text
+  take terminator, like float
+  take ops, like feed-ops
+  like list, like text
+
+  firm on-text, is-text-cursor(ops)
+  flex lines, make list
+
+  lines.push('task {name}')
+  lines.push('  take cursor, like {ops.cursor-type}')
+
+  fork
+    case on-text
+      lines.push('  like text')
+    miss
+      lines.push('  like list')
+      lines.push('    like u8')
+
+  lines.push('  firm result')
+  lines.push('    make list')
+  lines.push('  walk test')
+  lines.push('    hook test')
+  lines.push('      call and')
+  lines.push('        call not, call {ops.at-end}(read(cursor))')
+  lines.push('        call not, {peek-equals(ops, terminator)}')
+  lines.push('    hook hold')
+  lines.push('      call push(read(result), call {ops.advance}(read(cursor)))')
+  lines.push('  fork test')
+  lines.push('    hook test')
+  lines.push('      call not, call {ops.at-end}(read(cursor))')
+  lines.push('    hook hold')
+  lines.push('      call {ops.advance}(read(cursor))')
+
+  case on-text
+    lines.push('  send back')
+    lines.push('    call join(read(result), text \'\')')
+
+    back lines
+
+  lines.push('  send back, read result')
+  back lines
+
+# every `read <name>` but `read cursor` an expression
+# references, in the order first met
+task free-reads, mark private
+  take one, like node
+  take out, like list, like text
+
+  sift one
+    case group
+      case
+        and
+          maybe-is(word-in(kid-at(nodes, 0)), 'read')
+          is-equal(nodes.length, 2)
+
+        sift word-in(kid-at(nodes, 1))
+          case some
+            take name
+
+            case
+              and
+                is-present(name)
+                is-unequal(name, 'cursor')
+
+              add-text(out, name)
+
+          case none
+            firm nothing, 0
+
+      walk nodes
+        take child
+        free-reads(child, out)
+
+    miss firm nothing, 0
+
+# the condition of a maybe with no explicit test: the next
+# character is in its own FIRST set
+task first-test, mark private
+  take children, like list, like feed-rule
+  take ops, like feed-ops
+  take grammar
+    like hash
+      like text
+      like list, like feed-rule
+  like text
+
+  flex none-seen, make list
+
+  # the whole set first, where it can be decided: the first
+  # child's own set misses what an optional or a repetition at
+  # its start lets begin (json's `pair` begins with whitespace
+  # OR a quote, item 1352)
+  sift whole-first-of-sequence(children, grammar, none-seen)
+    case some
+      take whole
+
+      case is-above(whole.length, 0)
+        back span-test(whole, 'call({ops.peek-code}(read(cursor)))')
+    case none
+      firm nothing, 0
+
+  flex spans, make list
+
+  walk children
+    take child
+
+    sift first-of(child, grammar, none-seen)
+      case some
+        take got
+
+        walk got
+          take one
+          spans.push(one)
+
+        halt
+
+      case none
+        firm nothing, 0
+
+  case is-equal(spans.length, 0)
+    back 'false'
+
+  back span-test(spans, 'call({ops.peek-code}(read(cursor)))')
+
+# a `check` as the maybe it is
+task as-maybe, mark private
+  take op, like text
+  take base, like node
+  take head, like node
+  take children, like list, like feed-rule
+  like maybe-shape
+
+  firm given-base, make some, base
+  firm given-front, make some, head
+  firm base-value, share-value(given-base)
+  firm front-value, share-value(given-front)
+  firm none-test, make none
+
+  sift base-value
+    case some
+      take base-known
+
+      sift front-value
+        case some
+          take front-known
+          flex reads, make list
+
+          push-all(reads, base-known.reads)
+          push-all(reads, front-known.reads)
+
+          firm test-text, 'call {op}({base-known.text}, {front-known.text})'
+
+          back
+            make maybe-shape
+              bind test, none-test
+              bind test-text, make some, test-text
+              bind test-reads, make some, reads
+              bind children, children
+
+        case none
+          firm nothing, 0
+
+    case none
+      firm nothing, 0
+
+  firm none-text, make none
+  firm none-reads, make none
+
+  back
+    make maybe-shape
+      bind test, none-test
+      bind test-text, none-text
+      bind test-reads, none-reads
+      bind children, children
+
+task compile-maybe-helper, mark private
+  take name, like text
+  take shape, like maybe-shape
+  take ops, like feed-ops
+  take grammar
+    like hash
+      like text
+      like list, like feed-rule
+  take outer, like feed-scope
+  take state, like feed-state
+  like maybe-built
+
+  flex helpers, make list
+  flex body, make list
+  firm scope, fresh-scope()
+  flex value-expr, make none
+
+  walk shape.children
+    take child
+
+    sift child
+      case value
+        save value-expr, make some, expr
+        turn next
+      miss firm nothing, 0
+
+    compile-expr(child, 3, ops, grammar, scope, state, body, helpers)
+
+  # inside a span the payload is the text this maybe consumed,
+  # joined from every part it bound
+  flex spanned
+    and
+      is-above(state.in-span, 0)
+      is-above(scope.sends.length, 0)
+  flex payload, ''
+
+  sift value-expr
+    case some
+      take expr
+      save payload, print-node(expr, 0)
+
+    case none
+      fork
+        case spanned
+          flex joined, ''
+
+          walk scope.sends
+            take sent
+
+            sift part-as-text(sent, scope, state, helpers)
+              case some
+                take converted
+                save joined, '{joined}, {closed-argument(converted)}'
+              case none
+                save joined, '{joined}, read({sent})'
+
+          save payload, 'call join(make(list{joined}), text \'\')'
+        miss
+          save payload, 'read {text-or(last-send(scope), 'result')}'
+
+  # the helper answers a maybe of its payload's type (mill
+  # decision 002)
+  flex none-seen, make list
+  flex declared
+    with-head 'like maybe'
+      indented(maybe-payload-type(shape.children, spanned, ops, grammar, none-seen))
+
+  # only the names the test reads from outside this helper, each
+  # typed as the enclosing capture is
+  flex candidates, make list
+
+  sift shape.test
+    case some
+      take test-node
+      free-reads(test-node, candidates)
+
+    case none
+      sift shape.test-reads
+        case some
+          take reads
+          push-all(candidates, reads)
+        case none
+          firm nothing, 0
+
+  flex params, make list
+
+  walk candidates
+    take one
+
+    case outer.types.has(one)
+      params.push(one)
+
+  flex lines, make list
+
+  push-all(lines, helpers)
+  lines.push('task {name}')
+  lines.push('  take cursor, like {ops.cursor-type}')
+
+  walk params
+    take param
+    firm typed, outer.types.get(param)
+    flex first-line, 'like number'
+
+    case is-above(typed.length, 0)
+      save first-line, get(typed, 0)
+
+    lines.push('  take {param}, {first-line}')
+
+    flex at, 1
+
+    walk case, is-below(at, typed.length)
+      lines.push('  {get(typed, at)}')
+
+      save at, add(at, 1)
+
+  push-all(lines, indented(declared))
+  lines.push('  fork test')
+  lines.push('    hook test')
+
+  flex test-line, ''
+
+  sift shape.test
+    case some
+      take test-node
+      save test-line
+        'call is-above({closed-argument(print-node(test-node, 0))}, code 0)'
+
+    case none
+      sift shape.test-text
+        case some
+          take written
+          save test-line, 'call is-above({closed-argument(written)}, code 0)'
+        case none
+          save test-line, first-test(shape.children, ops, grammar)
+
+  lines.push('      {test-line}')
+  lines.push('    hook hold')
+  push-all(lines, body)
+  lines.push('      send back')
+  lines.push('        make some')
+  lines.push('          bind value, {payload}')
+  lines.push('  send back')
+  lines.push('    make none')
+
+  back
+    make maybe-built
+      bind lines, lines
+      bind params, params
+      bind declared, declared

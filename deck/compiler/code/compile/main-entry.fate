@@ -1,0 +1,2011 @@
+# THE MAIN THAT CALLS A PROGRAM, written once for every backend:
+# a Term task's name as each backend spells it, the entry an
+# emitted program defines, the `main` appended to run it, and
+# the crates a Rust source names.
+#
+# Ported from compile/native-main.ts (self-hosting, 2026-10-06),
+# which stays as the face and says why each main is shaped as it
+# is. Its regular expressions over the emitted text are written
+# out by character here:
+#
+# - `\b` before a name is a start of text or a character that is not `[A-Za-z0-9_]`
+# - `\s` is JavaScript's whitespace, every code point `whitespace-code` lists, and
+# `trim` removes the same
+#
+# - `( -> ([^{]+))?\s*\{` takes the arrow's type up to the first `{` when one
+# follows; otherwise only whitespace may
+#     stand between the parentheses and the `{`
+# - a pattern finds its LEFTMOST match: the occurrences are tried in order, and an
+# `async ` in front of the first that
+#     fits is its start
+# The entry is placed in each pattern as written, where the
+# original placed it unescaped: an entry holding a regular
+# expression's own characters would differ, and every entry is a
+# backend identifier.
+load @fate/base/byte-builder
+  find byte-builder
+  find make-byte-builder
+
+load @fate/base/bytes
+  find bytes
+  find from-text, name bytes-from-text
+  find to-text, name bytes-to-text
+  find length, name bytes-length
+  find byte-at-or
+  find slice, name bytes-slice
+
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains
+  find rune-at
+  find rune-code-at
+  find substring
+  find starts-with
+  find split
+  find to-upper-case
+
+load ./node
+  find statement
+  find type
+
+# the stack an entry runs on, 16 MiB (safe across macOS, Linux,
+# mobile, and containers)
+task entry-stack-bytes
+  like number
+
+  back 16777216
+
+# the entries a program is run by, in the order one is chosen
+# when none is named
+task entry-names
+  like list, like text
+
+  flex out, make list
+
+  out.push('run')
+  out.push('boot')
+  out.push('main')
+
+  back out
+
+# ---- characters ----
+# JavaScript's `\s`: whitespace and line terminators
+task whitespace-code
+  take code, like number
+  like boolean
+
+  case
+    or
+      and is-minimum(code, 9), is-maximum(code, 13)
+      is-equal(code, 32)
+
+    back true
+  case
+    or
+      is-equal(code, 160)
+      is-equal(code, 5760)
+      and is-minimum(code, 8192), is-maximum(code, 8202)
+
+    back true
+  case
+    or
+      is-equal(code, 8232)
+      is-equal(code, 8233)
+      is-equal(code, 8239)
+      is-equal(code, 8287)
+
+    back true
+
+  back or(is-equal(code, 12288), is-equal(code, 65279))
+
+task word-code, mark private
+  take code, like number
+  like boolean
+
+  back
+    or
+      and is-minimum(code, 65), is-maximum(code, 90)
+      and is-minimum(code, 97), is-maximum(code, 122)
+      and is-minimum(code, 48), is-maximum(code, 57)
+      is-equal(code, 95)
+
+# JavaScript's `trim`
+task js-trim
+  take text, like text
+  like text
+
+  firm size, text.length
+  flex start, 0
+
+  walk case
+    and
+      is-below(start, size)
+      whitespace-code(rune-code-at(text, start))
+
+    save start, add(start, 1)
+
+  flex end, size
+
+  walk case
+    and
+      is-above(end, start)
+      whitespace-code(rune-code-at(text, subtract(end, 1)))
+
+    save end, subtract(end, 1)
+
+  back substring(text, start, end)
+
+# ---- UTF-8 byte helpers ----
+# All delimiters, keywords, and ASCII identifiers are 7-bit ASCII
+# (< 128), which never appear inside any multi-byte UTF-8 sequence.
+# Scanning raw UTF-8 bytes directly is strictly O(N) across every
+# backend and never invokes UTF-16/code-point cursor conversion.
+task whitespace-width-at, mark private
+  take raw, like bytes
+  take at, like number
+  take size, like number
+  like number
+
+  case is-minimum(at, size)
+    back 0
+
+  firm first, byte-at-or(raw, at, -1)
+
+  case is-below(first, 128)
+    case
+      or
+        is-equal(first, 32)
+        and is-minimum(first, 9), is-maximum(first, 13)
+
+      back 1
+
+    back 0
+
+  # U+00A0 (0xC2 0xA0)
+  case
+    and
+      is-equal(first, 194)
+      is-below(add(at, 1), size)
+      is-equal(byte-at-or(raw, add(at, 1), -1), 160)
+
+    back 2
+
+  case is-minimum(add(at, 2), size)
+    back 0
+
+  firm second, byte-at-or(raw, add(at, 1), -1)
+  firm third, byte-at-or(raw, add(at, 2), -1)
+
+  # U+1680 (0xE1 0x9A 0x80)
+  case and(is-equal(first, 225), is-equal(second, 154), is-equal(third, 128))
+    back 3
+
+  # U+2000..U+200A, U+2028..U+2029, U+202F, U+205F
+  case is-equal(first, 226)
+    case is-equal(second, 128)
+      case
+        or
+          and is-minimum(third, 128), is-maximum(third, 138)
+          is-equal(third, 168)
+          is-equal(third, 169)
+          is-equal(third, 175)
+
+        back 3
+
+      back 0
+
+    case and(is-equal(second, 129), is-equal(third, 159))
+      back 3
+
+    back 0
+
+  # U+3000 (0xE3 0x80 0x80)
+  case and(is-equal(first, 227), is-equal(second, 128), is-equal(third, 128))
+    back 3
+
+  # U+FEFF (0xEF 0xBB 0xBF)
+  case and(is-equal(first, 239), is-equal(second, 187), is-equal(third, 191))
+    back 3
+
+  back 0
+
+task bytes-matches-at, mark private
+  take haystack, like bytes
+  take at, like number
+  take needle, like bytes
+  like boolean
+
+  firm needle-size, bytes-length(needle)
+  firm haystack-size, bytes-length(haystack)
+
+  case or(is-below(at, 0), is-above(add(at, needle-size), haystack-size))
+    back false
+
+  flex offset, 0
+
+  walk case, is-below(offset, needle-size)
+    case
+      is-unequal
+        byte-at-or(haystack, add(at, offset), -1)
+        byte-at-or(needle, offset, -2)
+
+      back false
+
+    save offset, add(offset, 1)
+
+  back true
+
+task bytes-index-of-byte, mark private
+  take haystack, like bytes
+  take target, like number
+  take from, like number
+  like number
+
+  firm size, bytes-length(haystack)
+  flex index, from
+
+  case is-below(index, 0)
+    save index, 0
+
+  walk case, is-below(index, size)
+    case is-equal(byte-at-or(haystack, index, -1), target)
+      back index
+
+    save index, add(index, 1)
+
+  back -1
+
+task bytes-index-of, mark private
+  take haystack, like bytes
+  take needle, like bytes
+  take from, like number
+  like number
+
+  firm haystack-size, bytes-length(haystack)
+  firm needle-size, bytes-length(needle)
+
+  case is-equal(needle-size, 0)
+    case is-below(from, 0)
+      back 0
+
+    case is-above(from, haystack-size)
+      back haystack-size
+
+    back from
+
+  case is-above(needle-size, haystack-size)
+    back -1
+
+  firm first-byte, byte-at-or(needle, 0, -1)
+  firm last-offset, subtract(needle-size, 1)
+  firm last-byte, byte-at-or(needle, last-offset, -1)
+  firm limit, add(subtract(haystack-size, needle-size), 1)
+  flex index, from
+
+  case is-below(index, 0)
+    save index, 0
+
+  walk case, is-below(index, limit)
+    case
+      and
+        is-equal(byte-at-or(haystack, index, -1), first-byte)
+        is-equal(byte-at-or(haystack, add(index, last-offset), -1), last-byte)
+
+      flex offset, 1
+      flex matched, true
+
+      walk case, is-below(offset, last-offset)
+        case
+          is-unequal
+            byte-at-or(haystack, add(index, offset), -1)
+            byte-at-or(needle, offset, -2)
+
+          save matched, false
+          halt
+
+        save offset, add(offset, 1)
+
+      case matched
+        back index
+
+    save index, add(index, 1)
+
+  back -1
+
+task append-masked-byte, mark private
+  take builder, like byte-builder
+  take octet, like number
+  like void
+
+  case is-equal(octet, 10)
+    builder.append-byte(10)
+    back
+
+  # Skip UTF-8 continuation bytes (0x80..0xBF) so each multi-byte
+  # scalar inside a masked span emits exactly one ASCII space,
+  # preserving exact rune count and character offsets.
+  case or(is-below(octet, 128), is-minimum(octet, 192))
+    builder.append-byte(32)
+
+task append-spaces, mark private
+  take builder, like byte-builder
+  take count, like number
+  like void
+
+  flex remaining, count
+
+  walk case, is-above(remaining, 0)
+    builder.append-byte(32)
+    save remaining, subtract(remaining, 1)
+
+# ---- names ----
+# a Term task name as each backend spells it: `run-all` is
+# `run_all` on Rust and `runAll` elsewhere, a hyphen before
+# anything but a lowercase letter or a digit kept. `main` is
+# `main_` on Rust and Kotlin
+task entry-spelling
+  take backend, like text
+  take name, like text
+  like text
+
+  flex spelled, ''
+  firm size, name.length
+  flex at, 0
+
+  walk case, is-below(at, size)
+    firm one, rune-at(name, at)
+
+    fork
+      case is-equal(one, '-')
+        fork
+          case is-equal(backend, 'rust')
+            save spelled, '{spelled}_'
+          miss
+            flex next-code, -1
+
+            case is-below(add(at, 1), size)
+              save next-code, rune-code-at(name, add(at, 1))
+
+            fork
+              case
+                or
+                  and is-minimum(next-code, 97), is-maximum(next-code, 122)
+                  and is-minimum(next-code, 48), is-maximum(next-code, 57)
+
+                save spelled, '{spelled}{to-upper-case(rune-at(name, add(at, 1)))}'
+                save at, add(at, 1)
+              miss
+                save spelled, '{spelled}-'
+      miss
+        save spelled, '{spelled}{one}'
+
+    save at, add(at, 1)
+
+  case
+    and
+      is-equal(spelled, 'main')
+      or(is-equal(backend, 'rust'), is-equal(backend, 'kotlin'))
+
+    back 'main_'
+
+  back spelled
+
+task is-raw-string-prefix-boundary-bytes, mark private
+  take raw, like bytes
+  take index, like number
+  like boolean
+
+  case is-equal(index, 0)
+    back true
+
+  firm prev-code, byte-at-or(raw, subtract(index, 1), -1)
+
+  case not(word-code(prev-code))
+    back true
+
+  # allow Rust byte / C raw string prefixes `br"..."` and `cr"..."`
+  case or(is-equal(prev-code, 98), is-equal(prev-code, 99))
+    case is-equal(index, 1)
+      back true
+
+    back not(word-code(byte-at-or(raw, subtract(index, 2), -1)))
+
+  back false
+
+# Single-pass O(N) UTF-8 byte masker: replaces double-quoted string
+# contents, optional single-quoted string contents and template
+# literal text (for JS/TS), Rust raw strings, Rust `'"'` char
+# literals, and `//` / `/* ... */` comments (nested when
+# `mask-single` is false) with ASCII spaces while keeping `\n` and
+# exact Unicode scalar counts.
+task mask-bytes, mark private
+  take raw, like bytes
+  take mask-single, like boolean
+  like bytes
+
+  firm size, bytes-length(raw)
+  firm builder, make-byte-builder()
+  flex reserved, false
+  flex template-depths, make list
+  flex in-template-text, false
+  flex chunk-start, 0
+  flex index, 0
+
+  walk case, is-below(index, size)
+    # JS/TS template literal text segment (`...` outside ${...})
+    case in-template-text
+      walk case, and(in-template-text, is-below(index, size))
+        firm octet, byte-at-or(raw, index, -1)
+
+        case is-equal(octet, 92)
+          builder.append-byte(32)
+          save index, add(index, 1)
+
+          case is-below(index, size)
+            append-masked-byte(builder, byte-at-or(raw, index, -1))
+            save index, add(index, 1)
+
+          turn next
+
+        case
+          and
+            is-equal(octet, 36)
+            is-equal(byte-at-or(raw, add(index, 1), -1), 123)
+
+          append-spaces(builder, 2)
+          template-depths.push(0)
+          save in-template-text, false
+          save index, add(index, 2)
+          save chunk-start, index
+          halt
+
+        case is-equal(octet, 96)
+          builder.append-byte(32)
+          save in-template-text, false
+          save index, add(index, 1)
+          save chunk-start, index
+          halt
+
+        append-masked-byte(builder, octet)
+        save index, add(index, 1)
+
+      save chunk-start, index
+      turn next
+
+    firm one, byte-at-or(raw, index, -1)
+
+    # line comment `// ...` or block comment `/* ... */`
+    case is-equal(one, 47)
+      firm next, byte-at-or(raw, add(index, 1), -1)
+
+      case is-equal(next, 47)
+        case not(reserved)
+          builder.reserve(size)
+          save reserved, true
+
+        case is-above(index, chunk-start)
+          builder.append(bytes-slice(raw, chunk-start, index))
+
+        append-spaces(builder, 2)
+        save index, add(index, 2)
+
+        walk case, is-below(index, size)
+          firm current, byte-at-or(raw, index, -1)
+
+          case is-equal(current, 10)
+            halt
+
+          append-masked-byte(builder, current)
+          save index, add(index, 1)
+
+        save chunk-start, index
+        turn next
+
+      case is-equal(next, 42)
+        case not(reserved)
+          builder.reserve(size)
+          save reserved, true
+
+        case is-above(index, chunk-start)
+          builder.append(bytes-slice(raw, chunk-start, index))
+
+        append-spaces(builder, 2)
+        flex depth, 1
+        save index, add(index, 2)
+
+        walk case, is-below(index, size)
+          firm current, byte-at-or(raw, index, -1)
+
+          case
+            and
+              not(mask-single)
+              is-equal(current, 47)
+              is-equal(byte-at-or(raw, add(index, 1), -1), 42)
+
+            save depth, add(depth, 1)
+            append-spaces(builder, 2)
+            save index, add(index, 2)
+            turn next
+
+          case
+            and
+              is-equal(current, 42)
+              is-equal(byte-at-or(raw, add(index, 1), -1), 47)
+
+            append-spaces(builder, 2)
+            save index, add(index, 2)
+            save depth, subtract(depth, 1)
+
+            case is-equal(depth, 0)
+              halt
+
+            turn next
+
+          append-masked-byte(builder, current)
+          save index, add(index, 1)
+
+        save chunk-start, index
+        turn next
+
+      save index, add(index, 1)
+      turn next
+
+    # Rust raw string literal `r"..."`, `r#"..."#`, `br#"..."#`
+    case and(not(mask-single), is-equal(one, 114))
+      firm next, byte-at-or(raw, add(index, 1), -1)
+
+      case
+        and
+          or(is-equal(next, 34), is-equal(next, 35))
+          is-raw-string-prefix-boundary-bytes(raw, index)
+
+        flex probe, add(index, 1)
+        flex hashes, 0
+
+        walk case
+          and
+            is-below(probe, size)
+            is-equal(byte-at-or(raw, probe, -1), 35)
+
+          save hashes, add(hashes, 1)
+          save probe, add(probe, 1)
+
+        case
+          and
+            is-below(probe, size)
+            is-equal(byte-at-or(raw, probe, -1), 34)
+
+          case not(reserved)
+            builder.reserve(size)
+            save reserved, true
+
+          case is-above(index, chunk-start)
+            builder.append(bytes-slice(raw, chunk-start, index))
+
+          firm raw-body-start, add(probe, 1)
+          append-spaces(builder, subtract(raw-body-start, index))
+          save index, raw-body-start
+
+          walk case, is-below(index, size)
+            firm current, byte-at-or(raw, index, -1)
+
+            case is-equal(current, 34)
+              flex matched, 0
+              flex check-index, add(index, 1)
+
+              walk case
+                and
+                  is-below(matched, hashes)
+                  is-below(check-index, size)
+                  is-equal(byte-at-or(raw, check-index, -1), 35)
+
+                save matched, add(matched, 1)
+                save check-index, add(check-index, 1)
+
+              case is-equal(matched, hashes)
+                append-spaces(builder, add(1, hashes))
+                save index, check-index
+                halt
+
+            append-masked-byte(builder, current)
+            save index, add(index, 1)
+
+          save chunk-start, index
+          turn next
+
+      save index, add(index, 1)
+      turn next
+
+    # Rust character literal containing `"` (`'"'`)
+    case and(not(mask-single), is-equal(one, 39))
+      case
+        and
+          is-equal(byte-at-or(raw, add(index, 1), -1), 34)
+          is-equal(byte-at-or(raw, add(index, 2), -1), 39)
+
+        case not(reserved)
+          builder.reserve(size)
+          save reserved, true
+
+        case is-above(index, chunk-start)
+          builder.append(bytes-slice(raw, chunk-start, index))
+
+        append-spaces(builder, 3)
+        save index, add(index, 3)
+        save chunk-start, index
+        turn next
+
+      save index, add(index, 1)
+      turn next
+
+    # quoted string literal
+    case
+      or
+        is-equal(one, 34)
+        and mask-single, is-equal(one, 39)
+
+      case not(reserved)
+        builder.reserve(size)
+        save reserved, true
+
+      case is-above(index, chunk-start)
+        builder.append(bytes-slice(raw, chunk-start, index))
+
+      firm quote, one
+      builder.append-byte(32)
+      save index, add(index, 1)
+
+      walk case, is-below(index, size)
+        firm current, byte-at-or(raw, index, -1)
+
+        case is-equal(current, 92)
+          builder.append-byte(32)
+          save index, add(index, 1)
+
+          case is-below(index, size)
+            append-masked-byte(builder, byte-at-or(raw, index, -1))
+            save index, add(index, 1)
+
+          turn next
+
+        case is-equal(current, quote)
+          builder.append-byte(32)
+          save index, add(index, 1)
+          halt
+
+        append-masked-byte(builder, current)
+        save index, add(index, 1)
+
+      save chunk-start, index
+      turn next
+
+    # JS/TS template literal opener and interpolation brace tracking
+    case and(mask-single, is-equal(one, 96))
+      case not(reserved)
+        builder.reserve(size)
+        save reserved, true
+
+      case is-above(index, chunk-start)
+        builder.append(bytes-slice(raw, chunk-start, index))
+
+      save in-template-text, true
+      builder.append-byte(32)
+      save index, add(index, 1)
+      save chunk-start, index
+      turn next
+
+    case
+      and
+        mask-single
+        is-above(template-depths.length, 0)
+
+      case is-equal(one, 123)
+        firm top-index, subtract(template-depths.length, 1)
+        save template-depths.{top-index}, add(template-depths.{top-index}, 1)
+        save index, add(index, 1)
+        turn next
+
+      case is-equal(one, 125)
+        firm top-index, subtract(template-depths.length, 1)
+
+        fork
+          case is-above(template-depths.{top-index}, 0)
+            save template-depths.{top-index}
+              subtract(template-depths.{top-index}, 1)
+
+            save index, add(index, 1)
+            turn next
+          miss
+            case not(reserved)
+              builder.reserve(size)
+              save reserved, true
+
+            case is-above(index, chunk-start)
+              builder.append(bytes-slice(raw, chunk-start, index))
+
+            firm dropped-depth, template-depths.pop()
+            fork
+              case is-above(dropped-depth, -1)
+                save in-template-text, true
+              miss
+                save in-template-text, true
+
+            builder.append-byte(32)
+            save index, add(index, 1)
+            save chunk-start, index
+            turn next
+
+    save index, add(index, 1)
+
+  case not(reserved)
+    back raw
+
+  case is-above(size, chunk-start)
+    builder.append(bytes-slice(raw, chunk-start, size))
+
+  back builder.finish()
+
+# replace double-quoted string contents, optional single-quoted
+# string contents (for JS/TS), Rust raw strings, and `//` /
+# `/* ... */` comments (including nested block comments for
+# Rust/Swift/Kotlin) with spaces while keeping newlines and
+# exact character offsets so text fallback scanners never match
+# inside strings or comments
+task mask-strings-and-comments
+  take source, like text
+  take mask-single, like boolean
+  like text
+
+  back bytes-to-text(mask-bytes(bytes-from-text(source), mask-single))
+
+# `\b<keyword> <name>\(\)`: the declaration of a task that takes
+# nothing, ignoring occurrences inside comments and string
+# literals, given already-masked UTF-8 bytes
+task declares-entry-in-masked-bytes, mark private
+  take masked, like bytes
+  take keyword, like text
+  take spelled, like text
+  like boolean
+
+  firm needle, bytes-from-text('{keyword} {spelled}()')
+  flex from, 0
+
+  walk case, true
+    firm at, bytes-index-of(masked, needle, from)
+
+    case is-below(at, 0)
+      back false
+
+    case is-equal(at, 0)
+      back true
+
+    case not(word-code(byte-at-or(masked, subtract(at, 1), -1)))
+      back true
+
+    save from, add(at, 1)
+
+  back false
+
+# AST-based entry lookup: finds a zero-parameter top-level
+# `statement/function` matching `named` (or `entry-names()` in
+# order) and returns its backend spelling
+task entry-of-program
+  take backend, like text
+  take program, like list, like statement
+  take named, like maybe, like text
+  like maybe, like text
+
+  flex names, make list
+
+  sift named
+    case some
+      take one
+      names.push(one)
+    case none
+      save names, entry-names()
+
+  walk names
+    take candidate
+
+    walk program
+      take item
+
+      sift item
+        case function
+          take name, name fn-name
+          take params, name fn-params
+
+          case
+            and
+              is-equal(fn-name, candidate)
+              is-equal(fn-params.length, 0)
+
+            flex spelled, entry-spelling(backend, candidate)
+            back make some, spelled
+
+        miss firm nothing, 0
+
+  back make none
+
+# the entry `emitted` defines: `named`, or the first of the
+# entry names it has, as the backend spells it
+task entry-of
+  take backend, like text
+  take emitted, like text
+  take named, like maybe, like text
+  like maybe, like text
+
+  flex keyword, 'function'
+
+  case is-equal(backend, 'rust')
+    save keyword, 'fn'
+
+  case is-equal(backend, 'swift')
+    save keyword, 'func'
+
+  case is-equal(backend, 'kotlin')
+    save keyword, 'fun'
+
+  flex names, make list
+
+  sift named
+    case some
+      take one
+      names.push(one)
+    case none
+      save names, entry-names()
+
+  # Fast-path: check whether any candidate signature even exists in
+  # `emitted` via native SIMD `contains` before allocating or masking
+  # bytes. Masking only replaces spans of length >= 2 with spaces, so
+  # it can never synthesize `<keyword> <spelled>()`.
+  flex candidates, make list
+
+  walk names
+    take name
+    firm spelled, entry-spelling(backend, name)
+
+    case contains(emitted, '{keyword} {spelled}()')
+      candidates.push(spelled)
+
+  case is-equal(candidates.length, 0)
+    back make none
+
+  firm masked
+    mask-bytes(bytes-from-text(emitted), is-equal(keyword, 'function'))
+
+  walk candidates
+    take spelled
+
+    case declares-entry-in-masked-bytes(masked, keyword, spelled)
+      back make some, spelled
+
+  back make none
+
+# ---- the signature of the entry ----
+form signature
+  # an `async` (or, on Swift, a following ` async`) on the
+  # declaration
+  link async, like boolean
+  # Swift's ` throws`
+  link throws, like boolean
+  # the type after ` -> `, none when there is no arrow
+  link answers, like maybe, like text
+    need false
+
+# from `at`, ` -> <type>` up to the first `{`, or only
+# whitespace up to it: the type, `''` with no arrow, or none
+# when neither fits
+form arrow-tail
+  case typed
+    link answers, like text
+  case bare
+  case refused
+
+task arrow-tail-at-bytes, mark private
+  take masked, like bytes
+  take at, like number
+  like arrow-tail
+
+  firm size, bytes-length(masked)
+
+  # ` -> ` and one or more characters that are not `{`, the run
+  # ending at a `{`
+  case
+    and
+      is-maximum(add(at, 4), size)
+      is-equal(byte-at-or(masked, at, -1), 32)
+      is-equal(byte-at-or(masked, add(at, 1), -1), 45)
+      is-equal(byte-at-or(masked, add(at, 2), -1), 62)
+      is-equal(byte-at-or(masked, add(at, 3), -1), 32)
+
+    firm from, add(at, 4)
+    firm brace, bytes-index-of-byte(masked, 123, from)
+
+    case is-above(brace, from)
+      firm answers, bytes-to-text(bytes-slice(masked, from, brace))
+      back make arrow-tail.typed, bind answers, answers
+
+  # whitespace, then `{`
+  flex k, at
+
+  walk case, is-below(k, size)
+    firm width, whitespace-width-at(masked, k, size)
+
+    case is-equal(width, 0)
+      halt
+
+    save k, add(k, width)
+
+  case
+    and
+      is-below(k, size)
+      is-equal(byte-at-or(masked, k, -1), 123)
+
+    back make arrow-tail.bare
+
+  back make arrow-tail.refused
+
+task preceded-by-bytes, mark private
+  take masked, like bytes
+  take at, like number
+  take before, like bytes
+  like boolean
+
+  firm size, bytes-length(before)
+
+  case is-below(at, size)
+    back false
+
+  back bytes-matches-at(masked, subtract(at, size), before)
+
+# `(async )?fn <entry>\(\)( -> ([^{]+))?\s*\{`, its leftmost
+# match outside comments and string literals, over masked bytes
+task rust-signature-in-masked-bytes, mark private
+  take masked, like bytes
+  take entry, like text
+  like maybe, like signature
+
+  firm head-bytes, bytes-from-text('fn {entry}()')
+  firm head-size, bytes-length(head-bytes)
+  firm async-bytes, bytes-from-text('async ')
+  flex from, 0
+
+  walk case, true
+    firm at, bytes-index-of(masked, head-bytes, from)
+
+    case is-below(at, 0)
+      back make none
+
+    save from, add(at, 1)
+
+    case
+      and
+        is-above(at, 0)
+        word-code(byte-at-or(masked, subtract(at, 1), -1))
+
+      turn next
+
+    sift arrow-tail-at-bytes(masked, add(at, head-size))
+      case typed
+        take answers
+        firm found
+          make signature
+            bind async, preceded-by-bytes(masked, at, async-bytes)
+            bind throws, false
+            bind answers, make some, answers
+
+        back make some, found
+
+      case bare
+        firm found
+          make signature
+            bind async, preceded-by-bytes(masked, at, async-bytes)
+            bind throws, false
+
+        back make some, found
+
+      case refused
+        firm nothing, 0
+
+  back make none
+
+task rust-signature, mark private
+  take emitted, like text
+  take entry, like text
+  like maybe, like signature
+
+  case not(contains(emitted, 'fn {entry}()'))
+    back make none
+
+  firm masked, mask-bytes(bytes-from-text(emitted), false)
+  back rust-signature-in-masked-bytes(masked, entry)
+
+# `func <entry>\(\)( async)?( throws)?( -> ([^{]+))?\s*\{`, its
+# leftmost match outside comments and string literals, over masked bytes
+task swift-signature-in-masked-bytes, mark private
+  take masked, like bytes
+  take entry, like text
+  like maybe, like signature
+
+  firm head-bytes, bytes-from-text('func {entry}()')
+  firm head-size, bytes-length(head-bytes)
+  firm async-word, bytes-from-text(' async')
+  firm throws-word, bytes-from-text(' throws')
+  flex from, 0
+
+  walk case, true
+    firm at, bytes-index-of(masked, head-bytes, from)
+
+    case is-below(at, 0)
+      back make none
+
+    save from, add(at, 1)
+
+    case
+      and
+        is-above(at, 0)
+        word-code(byte-at-or(masked, subtract(at, 1), -1))
+
+      turn next
+
+    flex k, add(at, head-size)
+
+    # each optional word is taken when it is there;
+    # `( async)?( throws)?` backtracks only to fit the tail, and
+    # the tail cannot start with either word, so taking them is
+    # the only way it fits
+    firm is-async, bytes-matches-at(masked, k, async-word)
+
+    case is-async
+      save k, add(k, 6)
+
+    firm throws, bytes-matches-at(masked, k, throws-word)
+
+    case throws
+      save k, add(k, 7)
+
+    sift arrow-tail-at-bytes(masked, k)
+      case typed
+        take answers
+        firm found
+          make signature
+            bind async, is-async
+            bind throws, throws
+            bind answers, make some, answers
+
+        back make some, found
+
+      case bare
+        firm found
+          make signature
+            bind async, is-async
+            bind throws, throws
+
+        back make some, found
+
+      case refused
+        firm nothing, 0
+
+  back make none
+
+task swift-signature, mark private
+  take emitted, like text
+  take entry, like text
+  like maybe, like signature
+
+  case not(contains(emitted, 'func {entry}()'))
+    back make none
+
+  firm masked, mask-bytes(bytes-from-text(emitted), false)
+  back swift-signature-in-masked-bytes(masked, entry)
+
+# `fun <entry>\(\)\s*:\s*([^={]+)`, its leftmost match's type
+# outside comments and string literals, as `trim` leaves it, over masked bytes
+task kotlin-answers-in-masked-bytes, mark private
+  take masked, like bytes
+  take entry, like text
+  like maybe, like text
+
+  firm head-bytes, bytes-from-text('fun {entry}()')
+  firm head-size, bytes-length(head-bytes)
+  firm size, bytes-length(masked)
+  flex from, 0
+
+  walk case, true
+    firm at, bytes-index-of(masked, head-bytes, from)
+
+    case is-below(at, 0)
+      back make none
+
+    save from, add(at, 1)
+
+    case
+      and
+        is-above(at, 0)
+        word-code(byte-at-or(masked, subtract(at, 1), -1))
+
+      turn next
+
+    flex k, add(at, head-size)
+
+    walk case, is-below(k, size)
+      firm width, whitespace-width-at(masked, k, size)
+
+      case is-equal(width, 0)
+        halt
+
+      save k, add(k, width)
+
+    case
+      and
+        is-below(k, size)
+        is-equal(byte-at-or(masked, k, -1), 58)
+
+      save k, add(k, 1)
+      firm spaces, k
+
+      walk case, is-below(k, size)
+        firm width, whitespace-width-at(masked, k, size)
+
+        case is-equal(width, 0)
+          halt
+
+        save k, add(k, width)
+
+      # one or more characters that are neither `=` nor `{`;
+      # the whitespace before gives one back when none follow
+      flex end, k
+
+      walk case, is-below(end, size)
+        firm octet, byte-at-or(masked, end, -1)
+
+        case or(is-equal(octet, 61), is-equal(octet, 123))
+          halt
+
+        save end, add(end, 1)
+
+      case is-above(end, k)
+        firm found, js-trim(bytes-to-text(bytes-slice(masked, k, end)))
+        back make some, found
+
+      case is-above(k, spaces)
+        back make some, ''
+
+  back make none
+
+task kotlin-answers, mark private
+  take emitted, like text
+  take entry, like text
+  like maybe, like text
+
+  case not(contains(emitted, 'fun {entry}()'))
+    back make none
+
+  firm masked, mask-bytes(bytes-from-text(emitted), false)
+  back kotlin-answers-in-masked-bytes(masked, entry)
+
+# AST-derived entry characteristics (async, raises, silent) for
+# a top-level zero-parameter `statement/function` matching
+# `entry`, merging inferred raises or return types from masked
+# `emitted` when not explicitly annotated on the AST
+form entry-metadata
+  link async, like boolean
+  link raises, like boolean
+  link silent, like boolean
+
+task program-entry-metadata-with-masked, mark private
+  take program, like list, like statement
+  take backend, like text
+  take emitted, like text
+  take entry, like text
+  take masked-cache, like maybe, like bytes
+  like maybe, like entry-metadata
+
+  walk program
+    take item
+
+    sift item
+      case function
+        case
+          and
+            is-equal(entry-spelling(backend, name), entry)
+            is-equal(params.length, 0)
+
+          flex is-async, async
+          flex does-raise, is-above(raises.length, 0)
+          flex silent, true
+          flex has-explicit-result, false
+
+          sift result
+            case some
+              take result-type
+              save has-explicit-result, true
+
+              sift result-type
+                case unit
+                  save silent, true
+                miss save silent, false
+
+            case none
+              save silent, true
+
+          # merge backend-inferred raise / return annotations
+          # (e.g. inferred `Result` or `throws` from body
+          # effects) via masked signature scan
+          case is-equal(backend, 'rust')
+            flex rust-sig, make none
+
+            sift masked-cache
+              case some
+                take cached
+                save rust-sig, rust-signature-in-masked-bytes(cached, entry)
+              case none
+                save rust-sig, rust-signature(emitted, entry)
+
+            sift rust-sig
+              case some
+                take known
+
+                case known.async
+                  save is-async, true
+
+                sift known.answers
+                  case some
+                    take written
+                    firm trimmed, js-trim(written)
+
+                    case starts-with(trimmed, 'std::result::Result')
+                      save does-raise, true
+
+                    case not(has-explicit-result)
+                      save silent
+                        or
+                          is-equal(trimmed, '()')
+                          answers-unit-result(trimmed)
+
+                  case none
+                    firm nothing, 0
+
+              case none
+                firm nothing, 0
+
+          case is-equal(backend, 'swift')
+            flex swift-sig, make none
+
+            sift masked-cache
+              case some
+                take cached
+                save swift-sig, swift-signature-in-masked-bytes(cached, entry)
+              case none
+                save swift-sig, swift-signature(emitted, entry)
+
+            sift swift-sig
+              case some
+                take known
+
+                case known.async
+                  save is-async, true
+
+                case known.throws
+                  save does-raise, true
+
+                case not(has-explicit-result)
+                  sift known.answers
+                    case some
+                      take written
+                      save silent, is-equal(js-trim(written), 'Void')
+                    case none
+                      save silent, true
+
+              case none
+                firm nothing, 0
+
+          case is-equal(backend, 'kotlin')
+            case not(has-explicit-result)
+              flex kotlin-ans, make none
+
+              sift masked-cache
+                case some
+                  take cached
+                  save kotlin-ans, kotlin-answers-in-masked-bytes(cached, entry)
+                case none
+                  save kotlin-ans, kotlin-answers(emitted, entry)
+
+              sift kotlin-ans
+                case some
+                  take answers
+                  save silent, is-equal(answers, 'Unit')
+                case none
+                  save silent, true
+
+          firm found
+            make entry-metadata
+              bind async, is-async
+              bind raises, does-raise
+              bind silent, silent
+
+          back make some, found
+
+      miss firm nothing, 0
+
+  back make none
+
+task program-entry-metadata
+  take program, like list, like statement
+  take backend, like text
+  take emitted, like text
+  take entry, like text
+  like maybe, like entry-metadata
+
+  back
+    program-entry-metadata-with-masked program
+      backend
+      emitted
+      entry
+      make none
+
+# whether a Rust answer is `std::result::Result<(), ...>`
+task answers-unit-result, mark private
+  take answers, like text
+  like boolean
+
+  back starts-with(answers, 'std::result::Result<(),')
+
+# end byte index (at the closing `"`) of a Rust string literal
+# whose opening `"` is at `open`, or -1
+task rust-string-end-bytes, mark private
+  take raw, like bytes
+  take open, like number
+  like number
+
+  firm size, bytes-length(raw)
+  flex k, add(open, 1)
+
+  walk case, is-below(k, size)
+    firm one, byte-at-or(raw, k, -1)
+
+    case is-equal(one, 92)
+      save k, add(k, 2)
+      turn next
+
+    case is-equal(one, 34)
+      back k
+
+    save k, add(k, 1)
+
+  back -1
+
+# the raw Rust-escaped version mark passed as the 2nd string
+# literal to `console_decide("...", "<mark>", ...)` in a lowered
+# console, or the empty text when the program is not one or has
+# no mark. Splits the needle so the compiler's own self-hosted
+# Rust source never matches inside this helper
+task console-mark-literal-in-bytes, mark private
+  take emitted, like text
+  take raw, like bytes
+  like text
+
+  firm prefix, 'console_'
+  firm head, '{prefix}decide('
+
+  case not(contains(emitted, head))
+    back ''
+
+  firm head-bytes, bytes-from-text(head)
+  firm head-size, bytes-length(head-bytes)
+  firm to-string-comma, bytes-from-text('.to_string(), "')
+  firm plain-comma, bytes-from-text(', "')
+  firm size, bytes-length(raw)
+  flex from, 0
+
+  walk case, true
+    firm at, bytes-index-of(raw, head-bytes, from)
+
+    case is-below(at, 0)
+      back ''
+
+    save from, add(at, 1)
+
+    case
+      and
+        is-above(at, 0)
+        is-equal(byte-at-or(raw, subtract(at, 1), -1), 34)
+
+      turn next
+
+    firm first-open, add(at, head-size)
+
+    case
+      or
+        is-minimum(first-open, size)
+        is-unequal(byte-at-or(raw, first-open, -1), 34)
+
+      turn next
+
+    firm first-close, rust-string-end-bytes(raw, first-open)
+
+    case is-below(first-close, 0)
+      turn next
+
+    # immediately after the 1st string literal comes either
+    # `, "` or `.to_string(), "`
+    firm after-first, add(first-close, 1)
+    flex second-open, -1
+
+    case bytes-matches-at(raw, after-first, to-string-comma)
+      save second-open, add(first-close, 15)
+
+    case
+      and
+        is-below(second-open, 0)
+        bytes-matches-at(raw, after-first, plain-comma)
+
+      save second-open, add(first-close, 3)
+
+    case is-below(second-open, 0)
+      turn next
+
+    firm second-close, rust-string-end-bytes(raw, second-open)
+
+    case is-above(second-close, add(second-open, 1))
+      back bytes-to-text(bytes-slice(raw, add(second-open, 1), second-close))
+
+  back ''
+
+# ---- the main ----
+# AST-aware entry point: inspects `program` directly when
+# available, falling back to masked source inspection only if
+# `entry` is not a top-level AST task
+task native-main-for-program
+  take backend, like text
+  take program, like list, like statement
+  take emitted, like text
+  take entry, like text
+  take threads, like boolean
+  like text
+
+  flex raw-cache, make none
+  flex masked-cache, make none
+
+  case is-equal(backend, 'rust')
+    firm raw, bytes-from-text(emitted)
+    save raw-cache, make some, raw
+    save masked-cache, make some, mask-bytes(raw, false)
+
+  firm meta
+    program-entry-metadata-with-masked program
+      backend
+      emitted
+      entry
+      masked-cache
+
+  back
+    native-main-with backend
+      emitted
+      entry
+      threads
+      meta
+      raw-cache
+      masked-cache
+
+# the main for `entry` (already spelled for the backend) in
+# `emitted`, to be appended to it. `threads` false is a Rust
+# main with no thread of its own, for WebAssembly under WASI
+task native-main
+  take backend, like text
+  take emitted, like text
+  take entry, like text
+  take threads, like boolean
+  like text
+
+  back
+    native-main-with backend
+      emitted
+      entry
+      threads
+      make none
+      make none
+      make none
+
+task native-main-with, mark private
+  take backend, like text
+  take emitted, like text
+  take entry, like text
+  take threads, like boolean
+  take meta, like maybe, like entry-metadata
+  take raw-cache, like maybe, like bytes
+  take masked-cache, like maybe, like bytes
+  like text
+
+  # node runs the entry on its own event loop, which ends the
+  # process when nothing is left pending. An entry still
+  # unsettled then waits on work that nothing can finish, and it
+  # stops as Rust, Swift and Kotlin do, with the defect and exit
+  # 1, never silently with exit 0 (term-stdlib-parity-0016).
+  # `beforeExit` fires exactly when the loop is empty, so it
+  # never cuts a pending timer, handle or hand-back short
+  case is-equal(backend, 'node')
+    flex lines, make list
+
+    lines.push('let __termSettled = false')
+    lines.push
+      'process.on(\'beforeExit\', () => \{ if (!__termSettled) \{ process.stderr.write(\'defect: the program waits on work that nothing can finish\\n\'); process.exit(1) \} \})'
+
+    # a raise nothing caught is printed by the exception
+    # prelude's `__termUnhandled` where the program has one
+    # (form, note, a frame a line, exit 1), as the native
+    # mains print it; anything else is node's own text
+    lines.push
+      'Promise.resolve().then(() => {entry}()).then(answer => \{ __termSettled = true; if (answer !== undefined) process.stdout.write(String(answer)) \}, error => \{ __termSettled = true; if (typeof __termUnhandled === \'function\') __termUnhandled(error); console.error(error); process.exit(1) \})'
+
+    # a program with worker entries or parallel walks is
+    # loaded again inside each worker it starts (ruling 1747,
+    # D021), where its own table runs the entry or turn the
+    # worker was started for and the main never runs
+    case
+      or
+        contains(emitted, '__termWorkerTable')
+        contains(emitted, '__termTurns')
+
+      flex guarded, make list
+
+      guarded.push
+        'if (!(globalThis as any).__termWorker && !(process.getBuiltinModule("node:worker_threads").workerData?.__termWorker !== undefined)) \{'
+
+      walk lines
+        take line
+        guarded.push('  {line}')
+
+      guarded.push('\}')
+      back join-lines(guarded)
+
+    back join-lines(lines)
+
+  case is-equal(backend, 'rust')
+    flex is-async, false
+    flex raises, false
+    flex silent, true
+    flex cached-raw, raw-cache
+    flex cached-masked, masked-cache
+
+    sift meta
+      case some
+        take known-meta
+        save is-async, known-meta.async
+        save raises, known-meta.raises
+        save silent, known-meta.silent
+
+      case none
+        flex rust-sig, make none
+
+        case contains(emitted, 'fn {entry}()')
+          flex raw-value, bytes-from-text('')
+
+          sift cached-raw
+            case some
+              take existing-raw
+              save raw-value, existing-raw
+            case none
+              save raw-value, bytes-from-text(emitted)
+              save cached-raw, make some, raw-value
+
+          flex masked-value, bytes-from-text('')
+
+          sift cached-masked
+            case some
+              take existing-masked
+              save masked-value, existing-masked
+            case none
+              save masked-value, mask-bytes(raw-value, false)
+              save cached-masked, make some, masked-value
+
+          save rust-sig, rust-signature-in-masked-bytes(masked-value, entry)
+
+        flex answers, make none
+
+        sift rust-sig
+          case some
+            take known
+            save is-async, known.async
+
+            sift known.answers
+              case some
+                take written
+                firm trimmed, js-trim(written)
+                save answers, make some, trimmed
+              case none
+                firm nothing, 0
+
+          case none
+            firm nothing, 0
+
+        sift answers
+          case some
+            take text
+            save raises, starts-with(text, 'std::result::Result')
+            save silent
+              or
+                is-equal(text, '()')
+                answers-unit-result(text)
+
+          case none
+            firm nothing, 0
+
+    flex called, '{entry}()'
+
+    case is-async
+      save called, '__term_block_on({entry}())'
+
+    flex finished, called
+
+    case raises
+      # the raise nothing caught, its form, note and Term
+      # frames on stderr, exit 1 (term/hive decision 001)
+      save finished, '{called}.unwrap_or_else(|e| __term_unhandled(e))'
+
+    case not(threads)
+      case silent
+        back 'fn main() \{ {finished}; \}'
+
+      back 'fn main() \{ print!("\{\}", {finished}); \}'
+
+    flex body, 'format!("\{\}", {finished})'
+
+    case silent
+      save body, '\{ {finished}; String::new() \}'
+
+    flex lines, make list
+    lines.push('fn main() \{')
+
+    # a lowered console with a version mark and no
+    # `before_console` pre-dispatch hook answers `--version`
+    # and `-V` directly without spawning a thread; when
+    # `before_console` is defined, always dispatch through the
+    # program so custom pre-dispatch logic runs (never inject
+    # compiler-specific env/file probes)
+    firm console-prefix, 'console_'
+    flex mark-literal, ''
+
+    case contains(emitted, '{console-prefix}decide(')
+      flex raw-for-console, bytes-from-text('')
+
+      sift cached-raw
+        case some
+          take existing-raw
+          save raw-for-console, existing-raw
+        case none
+          save raw-for-console, bytes-from-text(emitted)
+          save cached-raw, make some, raw-for-console
+
+      save mark-literal, console-mark-literal-in-bytes(emitted, raw-for-console)
+
+    case is-present(mark-literal)
+      firm before-head, 'fn before'
+      firm before-needle, '{before-head}_console('
+      flex has-before, false
+
+      case contains(emitted, before-needle)
+        flex masked-for-before, bytes-from-text('')
+
+        sift cached-masked
+          case some
+            take existing-masked
+            save masked-for-before, existing-masked
+          case none
+            flex raw-for-before, bytes-from-text('')
+
+            sift cached-raw
+              case some
+                take existing-raw
+                save raw-for-before, existing-raw
+              case none
+                save raw-for-before, bytes-from-text(emitted)
+
+            save masked-for-before, mask-bytes(raw-for-before, false)
+
+        save has-before
+          is-above(bytes-index-of(masked-for-before, bytes-from-text(before-needle), 0), -1)
+
+      case not(has-before)
+        lines.push('    let mut __args = std::env::args_os();')
+        lines.push
+          '    if let (Some(_), Some(__flag), None) = (__args.next(), __args.next(), __args.next()) \{'
+        lines.push('        if __flag == "--version" || __flag == "-V" \{')
+        lines.push('            println!("\{\}", "{mark-literal}");')
+        lines.push('            return;')
+        lines.push('        \}')
+        lines.push('    \}')
+
+    lines.push('    fn __term_entry_run() -> String \{ {body} \}')
+    lines.push
+      '    let answer = match std::thread::Builder::new().stack_size({entry-stack-bytes()}).spawn(__term_entry_run) \{'
+    lines.push('        Ok(handle) => handle.join(),')
+    lines.push
+      '        Err(_) => match std::thread::Builder::new().spawn(__term_entry_run) \{'
+    lines.push('            Ok(handle) => handle.join(),')
+    lines.push('            Err(_) => Ok(__term_entry_run()),')
+    lines.push('        \},')
+    lines.push('    \};')
+    lines.push
+      '    match answer \{ Ok(text) => print!("\{\}", text), Err(_) => std::process::exit(101) \}'
+    lines.push('\}')
+
+    back join-lines(lines)
+
+  case is-equal(backend, 'swift')
+    flex is-async, false
+    flex raises, false
+    flex silent, true
+
+    sift meta
+      case some
+        take known-meta
+        save is-async, known-meta.async
+        save raises, known-meta.raises
+        save silent, known-meta.silent
+
+      case none
+        firm signature, swift-signature(emitted, entry)
+
+        sift signature
+          case some
+            take known
+            save is-async, known.async
+            save raises, known.throws
+
+            sift known.answers
+              case some
+                take written
+                save silent, is-equal(js-trim(written), 'Void')
+              case none
+                firm nothing, 0
+
+          case none
+            firm nothing, 0
+
+    flex attempt, ''
+
+    case raises
+      save attempt, 'try '
+
+    # an asynchronous entry runs on Swift's own executor,
+    # awaited at the top level. In a program that has the loop
+    # (native/swift/runtime/loop.swift, which defines
+    # `__termLoopEntry`) it runs inside it, counted, so a wait
+    # that nothing can finish stops as on Rust and Kotlin
+    case is-async
+      flex called, '{attempt}await {entry}()'
+
+      case contains(emitted, 'func __termLoopEntry')
+        save called
+          '{attempt}await __termLoopEntry \{ {attempt}await {entry}() \}'
+
+      flex run, 'print({called}, terminator: "")'
+
+      case silent
+        save run, called
+
+      # a raise nothing caught ends the program as the
+      # synchronous path ends it, exit 1 or the report,
+      # never by Swift's top-level trap, which skips every
+      # exit hook (item term-self-host-001-1785)
+      case raises
+        flex handler
+          'FileHandle.standardError.write("\\(error)\\n".data(using: .utf8)!); exit(1)'
+
+        case contains(emitted, 'func termUnhandled')
+          save handler, 'termUnhandled(error)'
+
+        back 'do \{ {run} \} catch \{ {handler} \}'
+
+      back run
+
+    flex value, '__termResult.set("\\({attempt}{entry}())")'
+
+    case silent
+      save value, '{attempt}{entry}()'
+
+    flex call, value
+
+    case raises
+      save call
+        'do \{ {value} \} catch \{ FileHandle.standardError.write("\\(error)\\n".data(using: .utf8)!); exit(1) \}'
+
+      # the raise nothing caught, its form, note and Term
+      # frames on stderr, exit 1 (term/hive decision 001)
+      case contains(emitted, 'func termUnhandled')
+        save call, 'do \{ {value} \} catch \{ termUnhandled(error) \}'
+
+    flex lines, make list
+
+    case not(silent)
+      lines.push('final class __TermEntryResult: @unchecked Sendable \{')
+      lines.push('    private let lock = NSLock()')
+      lines.push('    private var value = ""')
+      lines.push
+        '    func set(_ next: String) \{ lock.lock(); value = next; lock.unlock() \}'
+      lines.push
+        '    func get() -> String \{ lock.lock(); defer \{ lock.unlock() \}; return value \}'
+      lines.push('\}')
+      lines.push('let __termResult = __TermEntryResult()')
+
+    lines.push('let __termDone = DispatchSemaphore(value: 0)')
+    lines.push('let __termThread = Thread \{ {call}; __termDone.signal() \}')
+    lines.push('__termThread.stackSize = {entry-stack-bytes()}')
+    lines.push('__termThread.start()')
+    lines.push('__termDone.wait()')
+
+    case not(silent)
+      lines.push('print(__termResult.get(), terminator: "")')
+
+    back join-lines(lines)
+
+  flex suspending, false
+  flex silent, true
+
+  sift meta
+    case some
+      take known-meta
+      save suspending, known-meta.async
+      save silent, known-meta.silent
+
+    case none
+      case contains(emitted, 'fun {entry}()')
+        firm masked-kotlin, mask-bytes(bytes-from-text(emitted), false)
+        firm suspend-needle, bytes-from-text('suspend fun {entry}()')
+
+        case is-above(bytes-index-of(masked-kotlin, suspend-needle, 0), -1)
+          save suspending, true
+
+        sift kotlin-answers-in-masked-bytes(masked-kotlin, entry)
+          case some
+            take answers
+            save silent, is-equal(answers, 'Unit')
+          case none
+            firm nothing, 0
+
+  flex called, '{entry}()'
+
+  case suspending
+    save called, 'termLoop.block \{ {entry}() \}'
+
+  flex run, 'answer = "" + {called}'
+
+  case silent
+    save run, called
+
+  flex lines, make list
+
+  lines.push('fun main() \{')
+  lines.push('    var answer = ""')
+  lines.push('    var failure: Throwable? = null')
+  lines.push
+    '    val thread = Thread(null, \{ try \{ {run} \} catch (e: Throwable) \{ failure = e \} \}, "term", {entry-stack-bytes()}L)'
+  lines.push('    thread.start()')
+  lines.push('    thread.join()')
+
+  # the raise nothing caught, its form, note and Term frames on
+  # stderr, exit 1 (term/hive decision 001)
+  flex report, ''
+
+  case contains(emitted, 'fun termUnhandled')
+    save report, 'termUnhandled(it); '
+
+  lines.push('    failure?.let \{ {report}throw it \}')
+
+  # Kotlin's own `print`, named whole: a task called `print`
+  # (@fate/base/debug) would win over the implicit import
+  lines.push('    kotlin.io.print(answer)')
+  lines.push('\}')
+
+  back join-lines(lines)
+
+task join-lines, mark private
+  take lines, like list, like text
+  like text
+
+  flex out, ''
+  flex first, true
+
+  walk lines
+    take line
+
+    fork
+      case first
+        save out, line
+        save first, false
+      miss
+        save out, '{out}\n{line}'
+
+  back out
+
+# ---- crates ----
+# `^([A-Za-z0-9_-]+)\s*=`: the crate a manifest line names, `''`
+# for none
+task crate-of, mark private
+  take line, like text
+  like text
+
+  firm size, line.length
+  flex k, 0
+
+  walk case
+    and
+      is-below(k, size)
+      or(word-code(rune-code-at(line, k)), is-equal(rune-at(line, k), '-'))
+
+    save k, add(k, 1)
+
+  case is-equal(k, 0)
+    back ''
+
+  firm name-end, k
+
+  walk case
+    and
+      is-below(k, size)
+      whitespace-code(rune-code-at(line, k))
+
+    save k, add(k, 1)
+
+  case
+    and
+      is-below(k, size)
+      is-equal(rune-at(line, k), '=')
+
+    back substring(line, 0, name-end)
+
+  back ''
+
+# the stdlib's crates (`cargo-toml`, its Cargo.toml) a Rust
+# source names, each as its manifest line
+task crates-named
+  take source, like text
+  take cargo-toml, like text
+  like list, like text
+
+  firm parts, split(cargo-toml, '[dependencies]')
+  flex table, ''
+
+  case is-above(parts.length, 1)
+    save table, get(parts, 1)
+
+  # up to the first line that opens another section
+  save table, get(split(table, '\n['), 0)
+  flex out, make list
+
+  walk split(table, '\n')
+    take line
+    firm crate, crate-of(line)
+
+    case is-present(crate)
+      firm named, '{replace-hyphens(crate)}::'
+
+      case contains(source, named)
+        out.push(line)
+
+  back out
+
+task replace-hyphens, mark private
+  take value, like text
+  like text
+
+  flex out, ''
+
+  walk split(value, '')
+    take one
+
+    fork
+      case is-equal(one, '-')
+        save out, '{out}_'
+      miss
+        save out, '{out}{one}'
+
+  back out

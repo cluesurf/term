@@ -1,0 +1,760 @@
+# Instant incremental feedback loop tests covering:
+# 1. Per-unit content-addressed disk emit cache keys, diffing,
+#    `.base/@fate/emit/<target>/` storage, and skip-unchanged
+#    disk writes preserving mtimes
+# 2. Cached per-unit ESM test layout planning under
+#    `.base/@fate/test-units/` with `_runtime/index.mjs`,
+#    dirty-unit invalidation, and `--enable-source-maps`
+# 3. Fast per-crate `cargo check -p <crate> --message-format=json`
+#    dirty-crate resolution, command planning, and JSON diagnostic
+#    parsing
+
+load @fate/base/list
+  find list
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/text
+  find contains
+  find ends-with
+  find starts-with
+
+load @fate/base/path
+  find join, name instant-test-path-join
+
+load @fate/base/file/blocking
+  find exists, name instant-test-path-exists
+  find read, name instant-test-read-file
+  find stat, name instant-test-path-stat
+
+load @fate/base/file/remove
+  find remove-all
+
+load @fate/base/test/temp
+  find temp-folder
+
+load @fate/compiler/compile/separate-units
+  find unit-emit-cache-entry
+  find unit-emit-extension-for-target
+  find compute-unit-emit-cache-key
+  find unit-emit-cache-relative-path
+  find make-unit-emit-cache-entry
+  find plan-dirty-unit-emissions
+
+load @fate/compiler/compile/target-source
+  find file-text
+  find module-edge
+  find rust-scc-crate
+
+load @fate/compiler/compile/typescript-modules
+  find typescript-module-input
+  find plan-typescript-esm-tree
+  find plan-incremental-typescript-esm-tree
+
+load @fate/command/work/context/emission
+  find unit-emit-cache-directory
+  find unit-emit-cache-disk-path
+  find read-cached-emitted-unit
+  find write-cached-emitted-unit
+  find sync-units-to-disk-if-changed
+
+load @fate/command/work/testing/running
+  find test-units-directory
+  find test-units-runtime-path
+  find cached-test-unit-entry
+  find plan-cached-test-units-layout
+  find node-test-command
+  find write-whole-if-changed
+
+load @fate/command/work/native/building
+  find resolve-dirty-crates-for-check
+  find plan-cargo-check-command
+  find parse-cargo-check-json-diagnostics
+
+task make-unit-pair, mark private
+  take relative-name, like text
+  take body-text, like text
+  like list, like text
+
+  flex pair, like list, like text
+    make list
+
+  pair.push(relative-name)
+  pair.push(body-text)
+  back pair
+
+task make-scc-crate-fixture, mark private
+  take crate-name, like text
+  take module-files, like list, like text
+  take dependencies, like list, like text
+  like rust-scc-crate
+
+  flex files, like list, like file-text
+    make list
+
+  walk module-files
+    take file-name
+
+    files.push
+      make file-text
+        bind name, file-name
+        bind text, 'pub fn stub() \{\}'
+
+  back
+    make rust-scc-crate
+      bind name, crate-name
+      bind path, 'crates/{crate-name}'
+      bind modules, module-files
+      bind dependencies, dependencies
+      bind manifest, ''
+      bind source, ''
+      bind files, files
+
+# ---- 1. Per-unit incremental disk emit cache ----
+
+test 'compute-unit-emit-cache-key is deterministic and isolates target, flags, interface, body, and compiler digest'
+  firm key-one
+    compute-unit-emit-cache-key
+      bind unit-identifier, 'deck/compiler/code/check/types.term'
+      bind interface-hash, 'iface-aaa'
+      bind body-hash, 'body-111'
+      bind target, 'rust'
+      bind target-flags, 'dev'
+      bind compiler-digest, 'compiler-v1'
+  firm key-same
+    compute-unit-emit-cache-key
+      bind unit-identifier, 'deck/compiler/code/check/types.term'
+      bind interface-hash, 'iface-aaa'
+      bind body-hash, 'body-111'
+      bind target, 'rust'
+      bind target-flags, 'debug'
+      bind compiler-digest, 'compiler-v1'
+  firm key-body-changed
+    compute-unit-emit-cache-key
+      bind unit-identifier, 'deck/compiler/code/check/types.term'
+      bind interface-hash, 'iface-aaa'
+      bind body-hash, 'body-222'
+      bind target, 'rust'
+      bind target-flags, 'dev'
+      bind compiler-digest, 'compiler-v1'
+  firm key-interface-changed
+    compute-unit-emit-cache-key
+      bind unit-identifier, 'deck/compiler/code/check/types.term'
+      bind interface-hash, 'iface-bbb'
+      bind body-hash, 'body-111'
+      bind target, 'rust'
+      bind target-flags, 'dev'
+      bind compiler-digest, 'compiler-v1'
+  firm key-node
+    compute-unit-emit-cache-key
+      bind unit-identifier, 'deck/compiler/code/check/types.term'
+      bind interface-hash, 'iface-aaa'
+      bind body-hash, 'body-111'
+      bind target, 'node'
+      bind target-flags, 'dev'
+      bind compiler-digest, 'compiler-v1'
+
+  want is-same(key-one, key-same)
+  want is-different(key-one, key-body-changed)
+  want is-different(key-one, key-interface-changed)
+  want is-different(key-one, key-node)
+
+  want is-same(unit-emit-extension-for-target('node'), 'mjs')
+  want is-same(unit-emit-extension-for-target('rust'), 'rs')
+  want is-same(unit-emit-extension-for-target('swift'), 'swift')
+  want is-same(unit-emit-extension-for-target('kotlin'), 'kt')
+  want is-same(unit-emit-extension-for-target('machine'), 'o')
+
+  firm relative-cache-path
+    unit-emit-cache-relative-path
+      bind target, 'rust'
+      bind cache-key, key-one
+      bind extension, 'rs'
+
+  want starts-with(relative-cache-path, '.base/@fate/emit/rust/')
+  want ends-with(relative-cache-path, '.rs')
+  want contains(relative-cache-path, key-one)
+
+test 'plan-dirty-unit-emissions marks only modified units dirty and preserves unchanged units'
+  firm entry-base
+    make-unit-emit-cache-entry
+      bind unit-identifier, 'u_base.rs'
+      bind relative-output-path, 'u_base.rs'
+      bind interface-hash, 'iface-base'
+      bind body-hash, 'body-base-v1'
+      bind target, 'rust'
+      bind target-flags, 'dev'
+      bind compiler-digest, 'v1'
+  firm entry-parser
+    make-unit-emit-cache-entry
+      bind unit-identifier, 'u_parser.rs'
+      bind relative-output-path, 'u_parser.rs'
+      bind interface-hash, 'iface-parser'
+      bind body-hash, 'body-parser-v1'
+      bind target, 'rust'
+      bind target-flags, 'dev'
+      bind compiler-digest, 'v1'
+  firm entry-check-v1
+    make-unit-emit-cache-entry
+      bind unit-identifier, 'u_check.rs'
+      bind relative-output-path, 'u_check.rs'
+      bind interface-hash, 'iface-check'
+      bind body-hash, 'body-check-v1'
+      bind target, 'rust'
+      bind target-flags, 'dev'
+      bind compiler-digest, 'v1'
+
+  flex first-entries, like list, like unit-emit-cache-entry
+    make list
+
+  first-entries.push(entry-base)
+  first-entries.push(entry-parser)
+  first-entries.push(entry-check-v1)
+
+  flex empty-previous
+    like hash
+      like text
+      like text
+    make hash
+  firm cold-plan
+    plan-dirty-unit-emissions
+      bind target, 'rust'
+      bind entries, first-entries
+      bind previous-keys, empty-previous
+
+  want is-same(cold-plan.total-count, 3)
+  want is-same(cold-plan.dirty-count, 3)
+  want is-same(cold-plan.clean-count, 0)
+
+  firm entry-check-v2
+    make-unit-emit-cache-entry
+      bind unit-identifier, 'u_check.rs'
+      bind relative-output-path, 'u_check.rs'
+      bind interface-hash, 'iface-check'
+      bind body-hash, 'body-check-v2'
+      bind target, 'rust'
+      bind target-flags, 'dev'
+      bind compiler-digest, 'v1'
+  flex second-entries, like list, like unit-emit-cache-entry
+    make list
+
+  second-entries.push(entry-base)
+  second-entries.push(entry-parser)
+  second-entries.push(entry-check-v2)
+
+  firm incremental-plan
+    plan-dirty-unit-emissions
+      bind target, 'rust'
+      bind entries, second-entries
+      bind previous-keys, cold-plan.next-keys
+
+  want is-same(incremental-plan.total-count, 3)
+  want is-same(incremental-plan.dirty-count, 1)
+  want is-same(incremental-plan.clean-count, 2)
+  want is-same(incremental-plan.dirty-units.get(0).unit-identifier, 'u_check.rs')
+
+test 'sync-units-to-disk-if-changed populates .base/@fate/emit and skips unchanged writes preserving mtimes'
+  firm scratch, temp-folder('instant-emit-cache-')
+  firm output-directory, instant-test-path-join(scratch, 'workspace')
+
+  flex first-pairs, like list, like list, like text
+    make list
+
+  first-pairs.push(make-unit-pair('u_alpha.rs', 'pub fn alpha() -> i64 \{ 1 \}\n'))
+  first-pairs.push(make-unit-pair('u_beta.rs', 'pub fn beta() -> i64 \{ 2 \}\n'))
+
+  firm first-summary
+    sync-units-to-disk-if-changed
+      bind destination-directory, output-directory
+      bind unit-pairs, first-pairs
+      bind project-root, scratch
+      bind target, 'rust'
+      bind target-flags, 'dev'
+      bind compiler-digest, 'digest-1'
+      bind populate-emit-cache, true
+
+  want is-same(first-summary.total-units, 2)
+  want is-same(first-summary.written-files, 2)
+  want is-same(first-summary.skipped-files, 0)
+  want is-same(first-summary.cache-misses, 2)
+  want is-same(first-summary.cache-hits, 0)
+
+  firm alpha-disk, instant-test-path-join(output-directory, 'u_alpha.rs')
+  firm beta-disk, instant-test-path-join(output-directory, 'u_beta.rs')
+  firm alpha-mtime-before, instant-test-path-stat(alpha-disk).changed
+  firm beta-mtime-before, instant-test-path-stat(beta-disk).changed
+
+  firm cache-directory, unit-emit-cache-directory(scratch, 'rust')
+
+  want ends-with(cache-directory, '.base/@fate/emit/rust')
+  want instant-test-path-exists(cache-directory)
+
+  firm second-summary
+    sync-units-to-disk-if-changed
+      bind destination-directory, output-directory
+      bind unit-pairs, first-pairs
+      bind project-root, scratch
+      bind target, 'rust'
+      bind target-flags, 'dev'
+      bind compiler-digest, 'digest-1'
+      bind populate-emit-cache, true
+
+  want is-same(second-summary.written-files, 0)
+  want is-same(second-summary.skipped-files, 2)
+  want is-same(second-summary.cache-hits, 2)
+  want is-same(second-summary.cache-misses, 0)
+  want is-same(instant-test-path-stat(alpha-disk).changed, alpha-mtime-before)
+  want is-same(instant-test-path-stat(beta-disk).changed, beta-mtime-before)
+
+  flex third-pairs, like list, like list, like text
+    make list
+
+  third-pairs.push(make-unit-pair('u_alpha.rs', 'pub fn alpha() -> i64 \{ 1 \}\n'))
+  third-pairs.push(make-unit-pair('u_beta.rs', 'pub fn beta() -> i64 \{ 99 \}\n'))
+
+  firm third-summary
+    sync-units-to-disk-if-changed
+      bind destination-directory, output-directory
+      bind unit-pairs, third-pairs
+      bind project-root, scratch
+      bind target, 'rust'
+      bind target-flags, 'dev'
+      bind compiler-digest, 'digest-1'
+      bind populate-emit-cache, true
+
+  want is-same(third-summary.written-files, 1)
+  want is-same(third-summary.skipped-files, 1)
+  want is-same(third-summary.cache-hits, 1)
+  want is-same(third-summary.cache-misses, 1)
+  want is-same(third-summary.dirty-files.get(0), 'u_beta.rs')
+  want is-same(third-summary.clean-files.get(0), 'u_alpha.rs')
+  want is-same(instant-test-path-stat(alpha-disk).changed, alpha-mtime-before)
+  want contains(instant-test-read-file(beta-disk), '99')
+
+  firm wrote-cache
+    write-cached-emitted-unit
+      bind project-root, scratch
+      bind target, 'node'
+      bind cache-key, 'abcdef0123456789'
+      bind extension, 'mjs'
+      bind content, 'export const ok = true;\n'
+  firm disk-cache-path
+    unit-emit-cache-disk-path
+      bind project-root, scratch
+      bind target, 'node'
+      bind cache-key, 'abcdef0123456789'
+      bind extension, 'mjs'
+
+  want wrote-cache
+  want instant-test-path-exists(disk-cache-path)
+
+  firm loaded-cache
+    read-cached-emitted-unit
+      bind project-root, scratch
+      bind target, 'node'
+      bind cache-key, 'abcdef0123456789'
+      bind extension, 'mjs'
+
+  sift loaded-cache
+    case some
+      take content
+      want is-same(content, 'export const ok = true;\n')
+    case none
+      want false
+
+  remove-all(scratch)
+
+test 'plan-incremental-typescript-esm-tree skips unchanged modules and shared runtime'
+  flex modules-v1, like list, like typescript-module-input
+    make list
+
+  modules-v1.push
+    make typescript-module-input
+      bind file, 'deck/base/code/math.term'
+      bind source-code, 'export function addOne(n: number): number \{ return __termInt(n + 1); \}'
+  modules-v1.push
+    make typescript-module-input
+      bind file, 'deck/app/code/run.term'
+      bind source-code, 'export function run(): number \{ return 41; \}'
+
+  flex edges, like list, like module-edge
+    make list
+
+  edges.push
+    make module-edge
+      bind from, 'deck/app/code/run.term'
+      bind to, 'deck/base/code/math.term'
+
+  firm tree-v1
+    plan-typescript-esm-tree
+      bind modules, modules-v1
+      bind edges, edges
+      bind output-root, 'dist'
+      bind package-name, 'incremental-demo'
+  flex empty-hashes
+    like hash
+      like text
+      like text
+    make hash
+  firm cold-esm
+    plan-incremental-typescript-esm-tree
+      bind tree, tree-v1
+      bind previous-hashes, empty-hashes
+      bind entry-source-file, 'deck/app/code/run.term'
+
+  want is-same(cold-esm.entry-module-path, 'dist/app/run.mjs')
+  want cold-esm.runtime-dirty
+  want cold-esm.manifest-dirty
+  want is-same(cold-esm.clean-paths.length, 0)
+  want is-above(cold-esm.dirty-files.length, 0)
+
+  firm warm-esm
+    plan-incremental-typescript-esm-tree
+      bind tree, tree-v1
+      bind previous-hashes, cold-esm.unit-hashes
+      bind entry-source-file, 'deck/app/code/run.term'
+
+  want is-same(warm-esm.dirty-files.length, 0)
+  want not(warm-esm.runtime-dirty)
+  want not(warm-esm.manifest-dirty)
+
+  flex modules-v2, like list, like typescript-module-input
+    make list
+
+  modules-v2.push
+    make typescript-module-input
+      bind file, 'deck/base/code/math.term'
+      bind source-code, 'export function addOne(n: number): number \{ return __termInt(n + 1); \}'
+  modules-v2.push
+    make typescript-module-input
+      bind file, 'deck/app/code/run.term'
+      bind source-code, 'export function run(): number \{ return 42; \}'
+
+  firm tree-v2
+    plan-typescript-esm-tree
+      bind modules, modules-v2
+      bind edges, edges
+      bind output-root, 'dist'
+      bind package-name, 'incremental-demo'
+  firm edited-esm
+    plan-incremental-typescript-esm-tree
+      bind tree, tree-v2
+      bind previous-hashes, cold-esm.unit-hashes
+      bind entry-source-file, 'deck/app/code/run.term'
+
+  want not(edited-esm.runtime-dirty)
+  want not(edited-esm.manifest-dirty)
+  want is-same(edited-esm.dirty-files.length, 1)
+  want is-same(edited-esm.dirty-files.get(0).name, 'dist/app/run.mjs')
+
+# ---- 2. Cached per-unit ESM test layout and invalidation ----
+
+test 'plan-cached-test-units-layout resolves .base/@fate/test-units with _runtime/index.mjs and invalidates only dirty units'
+  firm root, '/workspace/sample-project'
+  firm units-root, test-units-directory(root)
+  firm runtime-path, test-units-runtime-path(root)
+
+  want is-same(units-root, '/workspace/sample-project/.base/@fate/test-units')
+  want is-same(runtime-path, '/workspace/sample-project/.base/@fate/test-units/_runtime/index.mjs')
+
+  flex entries-v1, like list, like cached-test-unit-entry
+    make list
+
+  entries-v1.push
+    make cached-test-unit-entry
+      bind source-file, 'deck/base/code/list.term'
+      bind module-slug, 'deck/base/list'
+      bind cache-key, 'key-list-v1'
+      bind output-path, ''
+  entries-v1.push
+    make cached-test-unit-entry
+      bind source-file, 'deck/compiler/code/check/types.term'
+      bind module-slug, 'deck/compiler/check/types'
+      bind cache-key, 'key-types-v1'
+      bind output-path, ''
+  entries-v1.push
+    make cached-test-unit-entry
+      bind source-file, 'test/format/run.term'
+      bind module-slug, 'test/format/run'
+      bind cache-key, 'key-test-v1'
+      bind output-path, ''
+
+  flex empty-hashes
+    like hash
+      like text
+      like text
+    make hash
+  flex none-on-disk
+    like hash
+      like text
+      like boolean
+    make hash
+  firm cold-layout
+    plan-cached-test-units-layout
+      bind root, root
+      bind bucket-key, 'bucket01'
+      bind entry-key, 'entry01'
+      bind unit-entries, entries-v1
+      bind previous-hashes, empty-hashes
+      bind existing-paths, none-on-disk
+      bind check-disk, false
+
+  want is-same(cold-layout.total-units, 3)
+  want is-same(cold-layout.dirty-count, 3)
+  want is-same(cold-layout.clean-count, 0)
+  want is-same(cold-layout.runtime-path, runtime-path)
+  want ends-with(cold-layout.entry-path, '/u-bucket01/_entries/entry01.mjs')
+
+  flex all-on-disk
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk cold-layout.dirty-entries
+    take entry
+
+    all-on-disk.set(entry.output-path, true)
+
+  flex entries-v2, like list, like cached-test-unit-entry
+    make list
+
+  entries-v2.push
+    make cached-test-unit-entry
+      bind source-file, 'deck/base/code/list.term'
+      bind module-slug, 'deck/base/list'
+      bind cache-key, 'key-list-v1'
+      bind output-path, ''
+  entries-v2.push
+    make cached-test-unit-entry
+      bind source-file, 'deck/compiler/code/check/types.term'
+      bind module-slug, 'deck/compiler/check/types'
+      bind cache-key, 'key-types-v1'
+      bind output-path, ''
+  entries-v2.push
+    make cached-test-unit-entry
+      bind source-file, 'test/format/run.term'
+      bind module-slug, 'test/format/run'
+      bind cache-key, 'key-test-v2'
+      bind output-path, ''
+
+  firm warm-layout
+    plan-cached-test-units-layout
+      bind root, root
+      bind bucket-key, 'bucket01'
+      bind entry-key, 'entry02'
+      bind unit-entries, entries-v2
+      bind previous-hashes, cold-layout.next-hashes
+      bind existing-paths, all-on-disk
+      bind check-disk, false
+
+  want is-same(warm-layout.dirty-count, 1)
+  want is-same(warm-layout.clean-count, 2)
+  want is-same(warm-layout.dirty-entries.get(0).module-slug, 'test/format/run')
+
+  # Deleting one cached unit file invalidates it even when its hash matches.
+  firm missing-output, warm-layout.clean-entries.get(0).output-path
+  all-on-disk.set(missing-output, false)
+
+  firm missing-file-layout
+    plan-cached-test-units-layout
+      bind root, root
+      bind bucket-key, 'bucket01'
+      bind entry-key, 'entry02'
+      bind unit-entries, entries-v2
+      bind previous-hashes, cold-layout.next-hashes
+      bind existing-paths, all-on-disk
+      bind check-disk, false
+
+  want is-same(missing-file-layout.dirty-count, 2)
+  want is-same(missing-file-layout.clean-count, 1)
+
+test 'node-test-command enables source maps once and write-whole-if-changed skips unchanged files'
+  firm plain-command, node-test-command('/workspace/start.mjs', '')
+
+  want is-same(plain-command.length, 3)
+  want is-same(plain-command.get(1), '--enable-source-maps')
+  want is-same(plain-command.get(2), '/workspace/start.mjs')
+
+  firm existing-flag-command, node-test-command('/workspace/start.mjs', '--enable-source-maps')
+
+  want is-same(existing-flag-command.length, 2)
+  want is-same(existing-flag-command.get(1), '/workspace/start.mjs')
+
+  firm scratch, temp-folder('instant-test-write-')
+  firm unit-file, instant-test-path-join(scratch, 'unit.mjs')
+
+  want write-whole-if-changed(unit-file, 'export const value = 1;\n')
+
+  firm stamp-before, instant-test-path-stat(unit-file).changed
+
+  want not(write-whole-if-changed(unit-file, 'export const value = 1;\n'))
+  want is-same(instant-test-path-stat(unit-file).changed, stamp-before)
+  want write-whole-if-changed(unit-file, 'export const value = 2;\n')
+  want is-same(instant-test-read-file(unit-file), 'export const value = 2;\n')
+
+  remove-all(scratch)
+
+# ---- 3. Fast per-crate cargo check planning and diagnostics ----
+
+test 'resolve-dirty-crates-for-check maps dirty modules to owning crates and optional dependents'
+  flex base-files, like list, like text
+    make list
+  base-files.push('u_list.rs')
+  flex base-deps, like list, like text
+    make list
+
+  flex parser-files, like list, like text
+    make list
+  parser-files.push('u_token.rs')
+  flex parser-deps, like list, like text
+    make list
+  parser-deps.push('u_base')
+
+  flex check-files, like list, like text
+    make list
+  check-files.push('u_types.rs')
+  flex check-deps, like list, like text
+    make list
+  check-deps.push('u_parser')
+
+  flex unrelated-files, like list, like text
+    make list
+  unrelated-files.push('u_format.rs')
+  flex unrelated-deps, like list, like text
+    make list
+  unrelated-deps.push('u_base')
+
+  flex components, like list, like rust-scc-crate
+    make list
+
+  components.push
+    make-scc-crate-fixture
+      bind crate-name, 'u_base'
+      bind module-files, base-files
+      bind dependencies, base-deps
+  components.push
+    make-scc-crate-fixture
+      bind crate-name, 'u_parser'
+      bind module-files, parser-files
+      bind dependencies, parser-deps
+  components.push
+    make-scc-crate-fixture
+      bind crate-name, 'u_check'
+      bind module-files, check-files
+      bind dependencies, check-deps
+  components.push
+    make-scc-crate-fixture
+      bind crate-name, 'u_format'
+      bind module-files, unrelated-files
+      bind dependencies, unrelated-deps
+
+  flex dirty-modules, like list, like text
+    make list
+  dirty-modules.push('u_token.rs')
+
+  flex no-explicit, like list, like text
+    make list
+  firm direct-crates
+    resolve-dirty-crates-for-check
+      bind components, components
+      bind dirty-module-files, dirty-modules
+      bind explicit-crates, no-explicit
+      bind root-binary-name, 'term'
+      bind include-dependents, false
+
+  want is-same(direct-crates.length, 1)
+  want is-same(direct-crates.get(0), 'u_parser')
+
+  firm transitive-crates
+    resolve-dirty-crates-for-check
+      bind components, components
+      bind dirty-module-files, dirty-modules
+      bind explicit-crates, no-explicit
+      bind root-binary-name, 'term'
+      bind include-dependents, true
+
+  want is-same(transitive-crates.length, 2)
+  want is-same(transitive-crates.get(0), 'u_check')
+  want is-same(transitive-crates.get(1), 'u_parser')
+
+  flex empty-dirty, like list, like text
+    make list
+  firm fallback-crates
+    resolve-dirty-crates-for-check
+      bind components, components
+      bind dirty-module-files, empty-dirty
+      bind explicit-crates, no-explicit
+      bind root-binary-name, 'term'
+      bind include-dependents, false
+
+  want is-same(fallback-crates.length, 1)
+  want is-same(fallback-crates.get(0), 'term')
+
+test 'plan-cargo-check-command builds cargo check -p <crate> --message-format=json without codegen'
+  flex dirty-crates, like list, like text
+    make list
+
+  dirty-crates.push('u_parser')
+  dirty-crates.push('u_check')
+  dirty-crates.push('u_parser')
+
+  firm dev-plan
+    plan-cargo-check-command
+      bind workspace-directory, '/workspace/host/rust/term-cargo'
+      bind crates, dirty-crates
+      bind profile, 'dev'
+      bind target-directory, '/workspace/.base/cargo-target'
+      bind target-triple, ''
+      bind locked, true
+      bind message-format, 'json'
+
+  want not(dev-plan.check-all-workspace)
+  want is-same(dev-plan.crates.length, 2)
+  want is-same(dev-plan.crates.get(0), 'u_check')
+  want is-same(dev-plan.crates.get(1), 'u_parser')
+  want is-same(dev-plan.arguments.get(0), 'check')
+  want is-same(dev-plan.arguments.get(1), '-p')
+  want is-same(dev-plan.arguments.get(2), 'u_check')
+  want is-same(dev-plan.arguments.get(3), '-p')
+  want is-same(dev-plan.arguments.get(4), 'u_parser')
+  want is-same(dev-plan.arguments.get(5), '--target-dir')
+  want is-same(dev-plan.arguments.get(6), '/workspace/.base/cargo-target')
+  want is-same(dev-plan.arguments.get(7), '--locked')
+  want is-same(dev-plan.arguments.get(8), '--message-format=json')
+
+  flex no-crates, like list, like text
+    make list
+  firm workspace-plan
+    plan-cargo-check-command
+      bind workspace-directory, '/workspace/host/rust/term-cargo'
+      bind crates, no-crates
+      bind profile, 'standard'
+      bind target-directory, ''
+      bind target-triple, ''
+      bind locked, false
+      bind message-format, ''
+
+  want workspace-plan.check-all-workspace
+  want is-same(workspace-plan.arguments.get(0), 'check')
+  want is-same(workspace-plan.arguments.get(1), '--workspace')
+  want is-same(workspace-plan.arguments.get(2), '--profile')
+  want is-same(workspace-plan.arguments.get(3), 'standard')
+  want is-same(workspace-plan.arguments.get(4), '--message-format=json')
+
+test 'parse-cargo-check-json-diagnostics extracts Rust compiler errors cleanly and skips artifacts and warnings'
+  firm sample-ndjson
+    text
+      \{"reason":"compiler-artifact","target":\{"name":"u_base"\}\}
+      \{"reason":"compiler-message","target":\{"name":"u_check"\},"message":\{"level":"warning","code":\{"code":"unused_variables"\},"message":"unused variable","rendered":"warning: unused variable"\}\}
+      \{"reason":"compiler-message","target":\{"name":"u_check"\},"message":\{"level":"error","code":\{"code":"E0308"\},"message":"mismatched types","rendered":"error[E0308]: mismatched types"\}\}
+
+  firm diagnostics, parse-cargo-check-json-diagnostics(sample-ndjson)
+
+  want is-same(diagnostics.length, 1)
+  want is-same(diagnostics.get(0).crate-name, 'u_check')
+  want is-same(diagnostics.get(0).level, 'error')
+  want is-same(diagnostics.get(0).code, 'E0308')
+  want is-same(diagnostics.get(0).message, 'mismatched types')
+  want is-same(diagnostics.get(0).rendered, 'error[E0308]: mismatched types')

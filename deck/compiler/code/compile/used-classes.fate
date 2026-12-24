@@ -1,0 +1,248 @@
+# Tailwind JIT, step one: scan a milled program for the utility
+# classes it actually uses. It walks every component's elements
+# and collects the literal `class` tokens
+# (`bind class, <flex gap-2
+# md:flex>` gives flex, gap-2 and md:flex). Only text literals
+# are collected: a dynamic `class` (a `read` or a call) can name
+# any class, so one is reported as the `dynamic` escape, and the
+# build falls back to the full catalog.
+#
+# It pairs with the incremental query graph
+# (compile/incremental.ts): a `usedClasses` query derived from
+# the milled program backdates while the class set is unchanged,
+# so editing a component recomputes the stylesheet only when its
+# classes change. See
+# note/project/term/face/research/tailwind-jit.md.
+#
+# Ported from compile/used-classes.ts (self-hosting,
+# 2026-10-05). Its set is a list, each token once, sorted.
+load @fate/base/list
+  find list
+  find sort
+
+load @fate/base/ordering
+  find ordering
+  find from-texts
+
+load @fate/base/text
+  find rune-at
+  find rune-count
+
+load @fate/base/rune
+  find rune-to-text
+
+load ./node
+  find statement
+  find view-node
+  find expression
+
+load @fate/compiler/base/collection-helpers
+  find has-text
+
+# what the scan has found so far: each step adds to the one
+# record the scan holds, so it is `mark shared` (D1), a
+# reference rather than a value copied into each call
+form class-scan, mark shared
+  link classes, like list, like text
+  link dynamic, like boolean
+
+form used-classes
+  # the sorted set of statically known class tokens (the JIT
+  # keep-list)
+  link classes, like list, like text
+  # whether any element has a non-literal `class`, so the JIT
+  # cannot be sure it saw every class
+  link dynamic, like boolean
+
+# what JavaScript's `\s` matches: the ASCII spaces, the no-break
+# and the other Unicode spaces, the line and paragraph
+# separators and the byte-order mark, by code point (a text
+# literal has no escape for most of them)
+task whitespace-codes, mark private
+  like list, like number
+
+  flex out, make list
+
+  out.push(32)
+  out.push(9)
+  out.push(10)
+  out.push(13)
+  out.push(11)
+  out.push(12)
+  out.push(160)
+  out.push(5760)
+  out.push(8192)
+  out.push(8193)
+  out.push(8194)
+  out.push(8195)
+  out.push(8196)
+  out.push(8197)
+  out.push(8198)
+  out.push(8199)
+  out.push(8200)
+  out.push(8201)
+  out.push(8202)
+  out.push(8232)
+  out.push(8233)
+  out.push(8239)
+  out.push(8287)
+  out.push(12288)
+  out.push(65279)
+
+  back out
+
+task is-space, mark private
+  take one, like text
+  like boolean
+
+  walk whitespace-codes()
+    take code
+
+    case is-equal(rune-to-text(code), one)
+      back true
+
+  back false
+
+# each token of a class list, split on runs of whitespace, added
+# once
+task add-tokens, mark private
+  take value, like text
+  take scan, like class-scan
+  like void
+
+  flex token, ''
+  flex at, 0
+  firm size, rune-count(value)
+
+  walk case, is-maximum(at, size)
+    flex one, ''
+
+    case is-below(at, size)
+      save one, rune-at(value, at)
+
+    fork
+      case or(is-equal(at, size), is-space(one))
+        case and(is-present(token), is-equal(has-text(scan.classes, token), false))
+          scan.classes.push(token)
+
+        save token, ''
+      miss
+        save token, '{token}{one}'
+
+    save at, add(at, 1)
+
+# a `class` carrier's value: extracts static tokens from string
+# literals, template chunks, and conditional branches; marks
+# `scan.dynamic` only when an expression cannot be statically
+# resolved to literal class tokens
+task add-carrier, mark private
+  mark roam
+  take value, like expression
+  take scan, like class-scan
+  like void
+
+  sift value
+    case string
+      take value, name written
+      add-tokens(written, scan)
+    case template
+      take parts, name template-parts
+      walk template-parts
+        take part
+        sift part
+          case chunk
+            take value, name chunk-text
+            add-tokens(chunk-text, scan)
+          case value
+            take value, name expr-part
+            add-carrier(expr-part, scan)
+    case conditional
+      take branches, name cond-branches
+      take otherwise, name cond-else
+      walk cond-branches
+        take branch
+        add-carrier(branch.value, scan)
+      sift cond-else
+        case some
+          take fallback-expr
+          add-carrier(fallback-expr, scan)
+        case none
+          firm skip-else, 0
+    miss save scan.dynamic, true
+
+task walk-views, mark private
+  take nodes, like list, like view-node
+  take scan, like class-scan
+  like void
+
+  walk nodes
+    take node
+
+    sift node
+      case element
+        # `class` arrives as an element prop (`bind class, ...`)
+        # or an attribute (`seed class, ...`)
+        walk props
+          take prop
+
+          case or(is-equal(prop.name, 'class'), is-equal(prop.name, 'knit'))
+            add-carrier(prop.value, scan)
+
+        walk attributes
+          take attribute
+
+          case and(is-equal(attribute.name, 'class'), is-equal(attribute.event, false))
+            add-carrier(attribute.value, scan)
+
+        walk-views(children, scan)
+
+      case fork
+        walk branches
+          take branch
+          walk-views(branch.body, scan)
+
+        # a `need false` list, copied where it is read: handed
+        # to a call it was written into the view node
+        flex last, make list
+        walk otherwise
+          take inner
+          last.push(inner)
+
+        walk-views(last, scan)
+
+      case walk
+        walk-views(body, scan)
+      miss turn next
+
+# every statically known utility class the program's components
+# use
+task collect-used-classes
+  take program, like list, like statement
+  like used-classes
+
+  firm scan
+    make class-scan
+      bind classes, make list
+      bind dynamic, false
+
+  walk program
+    take one
+
+    sift one
+      case view
+        walk-views(body, scan)
+      miss turn next
+
+  firm classes, sort(scan.classes, by-text)
+
+  back
+    make used-classes
+      bind classes, classes
+      bind dynamic, scan.dynamic
+
+task by-text, mark private
+  take left, like text
+  take right, like text
+  like ordering
+
+  back from-texts(left, right)

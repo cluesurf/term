@@ -1,0 +1,2616 @@
+# What the hold walk knows across a loop's turns and across a
+# write: the facts a walk keeps from before it
+# (`keep-across-turns`), the relations no turn changes
+# (`relational-invariants`), a counter's ceiling
+# (`bound-invariant`), the fixed step each name and list moves
+# by per turn (`exact-deltas`, through nested counted walks),
+# and the equations a binding or a write states
+# (`defining-equalities`, `field-write-equalities`,
+# `shift-facts`).
+#
+# - A WALK THAT ONLY COUNTS UP keeps a lower bound on its counter, and one that only
+# counts down an upper bound: a fact keeps only if every written
+# name in it moves the way that preserves it. A body that only
+# pushes keeps a
+#     lower bound on a length; any other change to state keeps none
+# - RELATIONS THAT NO TURN CHANGES: when every turn runs the whole body and two
+# names move by fixed amounts, `dy*x - dx*y` is the same at the
+# top of every turn, read off the facts at entry
+#
+# - THE COUNTER'S CEILING: `while x < e` moving x by exactly +1 a turn, with e
+# unchanged, keeps `x <= e`
+#
+# Ported from check/holds.ts (self-hosting, 2026-10-06), part
+# four. Every translation into a linear form here makes fresh
+# atoms as the original's did, in the same order and only where
+# it did, since an atom's name is a counter
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find split
+  find starts-with
+  find substring
+
+load @fate/compiler/compile/node
+  find expression
+  find statement
+  find expression-type
+  find field-value
+
+load @fate/compiler/compile/node/children
+  find node-handle
+  find block-handles
+
+load @fate/compiler/check/certificate
+  find linear
+  find inequality
+
+load @fate/compiler/check/eliminate
+  find at-least
+  find at-most
+  find proves-in
+
+load @fate/compiler/check/fast-relational
+  find fast-relational-proves
+  find infer-variable-intervals
+  find interval-to-safe-float
+
+load @fate/compiler/check/inequality
+  find to-linear
+  find atom-linear
+  find constant-linear
+  find add-linear
+  find scale-linear
+  find binding-equalities
+  find field-atom
+  find condition-facts
+  find goal-provable
+  find goal-verdict
+
+load @fate/compiler/check/nonlinear
+  find plain-path
+
+load @fate/compiler/check/universal
+  find hold-calls
+
+load ./state
+  find hold-state
+
+load ./facts
+  find forget
+  find forget-compound-keys
+  find key-mentions-any
+  find key-mentions-name
+  find scaled-linear-safe
+  find literal-length
+  find drop-element-paths
+  find alias-facts
+  find exact-value
+  find key-root
+  find is-state-atom
+  find length-prefix
+  find field-prefix
+  find after-prefix
+  find text-prefix
+  find contradiction
+
+load ./reach
+  find hold-walk
+  find handles
+  find block-parts
+  find statement-parts
+  find expression-parts
+  find impure-in
+  find impure-effect
+  find forget-mutable-globals
+  find forget-writes
+  find written-in-block
+  find root-of
+  find kind-of
+  find is-array-typed
+  find pushed-path
+  find body-only-pushes
+  find writes-through-member
+  find exits-early
+  find only-keeps-lengths
+  find push-targets
+  find direction-of-with-nested
+  find nested-written-in-block
+  find step-of
+  find flags
+
+load @fate/compiler/check/purity
+  find written-names
+  find read-names
+  find reads-any
+  find everything
+
+load @fate/compiler/check/oracle-bridge
+  find invariant-candidate
+  find counterexample-report
+  find no-counterexample
+  find find-counterexample
+  find suggest-loop-invariant
+  find suggest-cegis-loop-invariants
+  find make-candidate
+
+load @fate/compiler/base/collection-helpers
+  find has-text
+  find add-text
+
+load @fate/compiler/compile/node/query
+  find expression-handle-of
+  find statement-handle-of
+
+bind whole-float
+  take value, like float
+  like boolean
+
+  case node
+    role typescript
+      Number.isInteger({value})
+  case browser
+    role typescript
+      Number.isInteger({value})
+  case rust
+    role rust
+      ({value}.is_finite() && {value}.fract() == 0.0)
+  case swift
+    role swift
+      ({value}.isFinite && {value}.truncatingRemainder(dividingBy: 1) == 0)
+  case kotlin
+    role kotlin
+      ({value}.isFinite() && {value} % 1.0 == 0.0)
+
+# ---- makers ----
+task facts, mark private
+  like list, like inequality
+
+  back make list
+
+task texts, mark private
+  like list, like text
+
+  back make list
+
+task number-terms, mark private
+  like hash
+    like text
+    like float
+
+  back make hash
+
+task step-table
+  like hash
+    like text
+    like float
+
+  back make hash
+
+task both-facts, mark private
+  take a, like list, like inequality
+  take b, like list, like inequality
+  like list, like inequality
+
+  flex out, facts()
+
+  walk a
+    take item
+    out.push(item)
+
+  walk b
+    take item
+    out.push(item)
+
+  back out
+
+# `[atMost(atom, v), atLeast(atom, v)]`
+task equal-facts, mark private
+  take atom, like linear
+  take value, like linear
+  like list, like inequality
+
+  flex out, facts()
+
+  out.push(at-most(atom, value))
+  out.push(at-least(atom, value))
+
+  back out
+
+# does a value read one of the walk's volatile names
+task reads-volatile
+  take value, like expression
+  take walk, like hold-walk
+  like boolean
+
+  firm wanted
+    task
+      take name, like text
+      like boolean
+
+      back walk.volatile.has name
+
+  back reads-any(expression-parts(value), wanted)
+
+task reads-name, mark private
+  take value, like expression
+  take name, like text
+  like boolean
+
+  back has-text(read-names(expression-parts(value)), name)
+
+# ---- constants ----
+# the integer an expression always is, when it reads nothing
+# (`code 0`, `call add(code 2, code 2)`)
+task constant-of-expression
+  take state, like hold-state
+  take calls, like hold-calls
+  take expr, like expression
+  like maybe, like float
+
+  firm side, facts()
+
+  sift to-linear(state, calls, expr, side)
+    case some
+      take value
+
+      case
+        and
+          is-equal(side.length, 0)
+          is-equal(value.terms.keys().length, 0)
+          whole-float(value.constant)
+
+        firm constant, value.constant
+        back make some, constant
+
+      back make none
+
+    case none
+      back make none
+
+# ---- fixed steps ----
+form counted
+  link counter, like text
+  link turns, like float
+  link deltas
+    like hash
+      like text
+      like float
+  link pushes, like number
+
+task add-step, mark private
+  take deltas
+    like hash
+      like text
+      like float
+  take key, like text
+  take step, like float
+
+  flex had, 0.0
+
+  case deltas.has(key)
+    save had, deltas.get(key)
+
+  save deltas.{key}, add(had, step)
+
+# the fixed per-turn change of every name the body writes ONLY
+# at its top level by a constant step, and of every list it
+# grows ONLY by top-level pushes. A name or list touched
+# anywhere else gets no entry
+task exact-deltas
+  take state, like hold-state
+  take calls, like hold-calls
+  take body, like list, like statement
+  take walk, like hold-walk
+  like hash
+    like text
+    like float
+
+  firm deltas, step-table()
+  firm disqualified, texts()
+
+  # names the body has just set to a constant, at its top level,
+  # with nothing writing them since
+  firm reset, step-table()
+
+  # pushes made inside nested counted walks whose growth is
+  # already in `deltas`
+  flex counted-pushes, 0
+
+  walk body
+    take statement
+
+    sift statement
+      case assign
+        take target
+        take op
+        take value
+
+        sift target
+          case variable
+            take name
+            firm step-read, step-of(state, calls, name, statement)
+            flex constant-read, make none
+
+            sift op
+              case set
+                save constant-read, constant-of-expression(state, calls, value)
+              miss firm nothing, 0
+
+            reset.remove(name)
+
+            sift constant-read
+              case some
+                take constant
+
+                case not(walk.volatile.has(name))
+                  save reset.{name}, constant
+              case none
+                firm nothing, 0
+
+            sift step-read
+              case some
+                take step
+
+                fork
+                  case walk.volatile.has name
+                    add-text(disqualified, name)
+                  miss
+                    add-step(deltas, name, step)
+
+              case none
+                add-text(disqualified, name)
+
+            turn next
+
+          miss firm nothing, 0
+
+      # a binding made afresh each turn is no step, but a
+      # constant one is a reset a nested walk can count from
+      case let
+        take name
+        take init
+        flex constant-read, constant-of-expression(state, calls, init)
+
+        add-text(disqualified, name)
+        reset.remove(name)
+
+        sift constant-read
+          case some
+            take constant
+
+            case not(walk.volatile.has(name))
+              save reset.{name}, constant
+          case none
+            firm nothing, 0
+
+        turn next
+
+      miss firm nothing, 0
+
+    sift pushed-path(state, statement, walk, state.list-pushes)
+      case some
+        take pushed
+        add-step(deltas, '{length-prefix()}{pushed}', 1.0)
+
+        turn next
+      case none
+        firm nothing, 0
+
+    # A NESTED COUNTED WALK: it runs K - r0 turns every time, so
+    # whatever moves by a fixed step per inner turn moves by
+    # that step times K - r0 per outer turn
+    flex nested-read, make none
+
+    sift statement
+      case while
+        save nested-read, counted-turns(state, calls, statement, reset, walk)
+      miss firm nothing, 0
+
+    sift nested-read
+      case some
+        take nested
+
+        walk nested.deltas.keys()
+          take key
+
+          case is-equal(key, nested.counter)
+            turn next
+
+          add-step(deltas, key, multiply(nested.deltas.get(key), nested.turns))
+
+        save counted-pushes, add(counted-pushes, nested.pushes)
+
+        # the counter ends at K, which is a reset, not a step
+        add-text(disqualified, nested.counter)
+
+        save reset.{nested.counter}, add(nested.turns, reset.get(nested.counter))
+
+        walk written-names(statement-parts(statement))
+          take name
+
+          case not(nested.deltas.has(name))
+            add-text(disqualified, name)
+            reset.remove(name)
+
+        turn next
+
+      case none
+        firm nothing, 0
+
+    firm written, written-names(statement-parts(statement))
+
+    walk written
+      take name
+      reset.remove(name)
+
+    # any other statement: whatever it writes, nested, is not a
+    # fixed step
+    walk written
+      take name
+      add-text(disqualified, name)
+
+  # a list touched by anything but those pushes (a nested push,
+  # an impure call, a member write) has no fixed step
+  firm all-pushes, body-only-pushes(state, body, walk, state.list-pushes)
+  firm other-state
+    or
+      is-below(all-pushes, 0)
+      writes-through-member(body)
+  flex top-pushes, counted-pushes
+
+  walk body
+    take s
+
+    sift pushed-path(state, s, walk, state.list-pushes)
+      case some
+        take found
+        save top-pushes, add(top-pushes, 1)
+      case none
+        firm nothing, 0
+
+  # a push somewhere below the top level runs on some turns and
+  # not others
+  firm nested-pushes
+    and
+      is-minimum(all-pushes, 0)
+      is-unequal(all-pushes, top-pushes)
+  firm keys, texts()
+
+  walk deltas.keys()
+    take key
+    keys.push(key)
+
+  walk keys
+    take key
+
+    fork
+      case has-text(disqualified, key)
+        deltas.remove(key)
+      miss
+        case
+          and
+            starts-with(key, '@')
+            or(other-state, nested-pushes)
+
+          deltas.remove(key)
+
+  back deltas
+
+# how many turns a walk `while r < K` (or `r <= K`) takes when r
+# was just reset to a constant, K is a constant, r moves by
+# exactly +1 a turn and no turn ends early, with the fixed
+# per-turn steps of its body and the pushes they account for
+task counted-turns
+  take state, like hold-state
+  take calls, like hold-calls
+  take statement, like statement
+  take reset
+    like hash
+      like text
+      like float
+  take walk, like hold-walk
+  like maybe, like counted
+
+  sift statement
+    case while
+      take cond
+      take body
+
+      sift cond
+        case binary
+          take op
+          take left
+          take right
+          flex strict, false
+
+          sift op
+            case below
+              save strict, true
+            case at-most
+              save strict, false
+            miss back make none
+
+          sift left
+            case variable
+              take name, name counter
+
+              case exits-early(body)
+                back make none
+              case impure-in(expression-parts(cond), walk)
+                back make none
+
+              flex start-read, make none
+
+              case reset.has(counter)
+                firm start-value, reset.get(counter)
+                save start-read, make some, start-value
+
+              firm limit-read, constant-of-expression(state, calls, right)
+
+              sift start-read
+                case some
+                  take start
+
+                  sift limit-read
+                    case some
+                      take limit
+
+                      case walk.volatile.has counter
+                        back make none
+
+                      firm deltas, exact-deltas(state, calls, body, walk)
+
+                      case
+                        or
+                          not(deltas.has(counter))
+                          is-unequal(deltas.get(counter), 1.0)
+
+                        back make none
+
+                      firm pushes
+                        body-only-pushes(state, body, walk, state.list-pushes)
+
+                      case is-below(pushes, 0)
+                        back make none
+
+                      # every push in the body must be a fixed
+                      # step, or the lengths it grows are not
+                      # known
+                      case is-above(pushes, 0)
+                        flex stepped, false
+
+                        walk deltas.keys()
+                          take key
+
+                          case starts-with(key, '@')
+                            save stepped, true
+
+                            halt
+
+                        case not(stepped)
+                          back make none
+
+                      flex end, limit
+
+                      case not(strict)
+                        save end, add(limit, 1.0)
+
+                      flex turns, subtract(end, start)
+
+                      case is-below(turns, 0.0)
+                        save turns, 0.0
+
+                      firm found
+                        make counted
+                          bind counter, counter
+                          bind turns, turns
+                          bind deltas, deltas
+                          bind pushes, pushes
+
+                      back make some, found
+
+                    case none
+                      back make none
+
+                case none
+                  back make none
+
+            miss back make none
+
+        miss back make none
+
+    miss back make none
+
+# ---- across turns ----
+# RELATIONS THAT NO TURN CHANGES: two names that move by fixed
+# amounts keep `dy*x - dx*y`, read off the facts at entry
+task relational-invariants
+  take state, like hold-state
+  take calls, like hold-calls
+  take current, like list, like inequality
+  take body, like list, like statement
+  take walk, like hold-walk
+  like list, like inequality
+
+  case exits-early(body)
+    back facts()
+
+  firm deltas, exact-deltas(state, calls, body, walk)
+
+  case is-below(deltas.keys().length, 2)
+    back facts()
+
+  firm keys, texts()
+  flex known, step-table()
+
+  walk deltas.keys()
+    take key
+
+    sift exact-value(calls, current, key)
+      case some
+        take value
+        keys.push(key)
+
+        save known.{key}, value
+      case none
+        firm nothing, 0
+
+  flex out, facts()
+  flex a, 0
+
+  walk case, is-below(a, keys.length)
+    flex b, add(a, 1)
+
+    walk case, is-below(b, keys.length)
+      firm x, get(keys, a)
+      firm y, get(keys, b)
+      firm dx, deltas.get(x)
+      firm dy, deltas.get(y)
+      save b, add(b, 1)
+
+      case and(is-equal(dx, 0.0), is-equal(dy, 0.0))
+        turn next
+
+      # dy*x - dx*y never changes, and at entry it is dy*x0
+      #
+      # - dx*y0
+      firm terms, number-terms()
+      save terms.{x}, dy
+      save terms.{y}, multiply(-1.0, dx)
+      firm combination
+        make linear
+          bind terms, terms
+          bind constant, 0.0
+      firm value
+        constant-linear
+          subtract(multiply(dy, known.get(x)), multiply(dx, known.get(y)))
+
+      out.push(at-most(combination, value))
+      out.push(at-least(combination, value))
+
+    save a, add(a, 1)
+
+  back out
+
+# THE COUNTER'S CEILING: `while x < e` (or `x <= e`) moving x by
+# exactly +1 a turn, with nothing e reads changed, keeps
+# `x <= e` (`x <= e + 1`) when it held on entry
+task bound-invariant
+  take state, like hold-state
+  take calls, like hold-calls
+  take current, like list, like inequality
+  take statement, like statement
+  take walk, like hold-walk
+  like list, like inequality
+
+  sift statement
+    case while
+      take cond
+      take body
+
+      sift cond
+        case binary
+          take op
+          take left, name left-expr
+          take right, name right-expr
+          flex strict, false
+
+          sift op
+            case below
+              save strict, true
+            case at-most
+              save strict, false
+            miss back facts()
+
+          case exits-early(body)
+            back facts()
+
+          firm left-read, to-linear(state, calls, left-expr, facts())
+          firm right-read, to-linear(state, calls, right-expr, facts())
+
+          sift left-read
+            case some
+              take left
+
+              sift right-read
+                case some
+                  take right
+
+                  case is-unequal(left.terms.keys().length, 1)
+                    back facts()
+
+                  firm name, get(left.terms.keys(), 0)
+
+                  case is-unequal(left.terms.get(name), 1.0)
+                    back facts()
+
+                  firm deltas, exact-deltas(state, calls, body, walk)
+
+                  case
+                    or
+                      not(deltas.has(name))
+                      is-unequal(deltas.get(name), 1.0)
+
+                    back facts()
+
+                  # e must not move: nothing the body writes
+                  # appears in it
+                  firm written, written-in-block(body)
+
+                  walk right.terms.keys()
+                    take key
+
+                    case
+                      or
+                        has-text(written, key-root(key))
+                        is-state-atom(key)
+
+                      back facts()
+
+                  flex ceiling, right
+
+                  case not(strict)
+                    save ceiling, add-linear(right, constant-linear(1.0))
+
+                  firm fact, at-most(left, ceiling)
+                  firm fast-entry, fast-relational-proves(current, fact)
+
+                  case fast-entry.proved
+                    flex out, facts()
+
+                    out.push(fact)
+                    back out
+
+                  case proves-in(calls.provers.refine, current, fact)
+                    flex out, facts()
+
+                    out.push(fact)
+                    back out
+
+                  back facts()
+
+                case none
+                  back facts()
+
+            case none
+              back facts()
+
+        miss back facts()
+
+    miss back facts()
+
+# a length's list is provably not one the body pushes to: every
+# target a fresh list of the task, and the other a fresh list, a
+# parameter never rebound, or a module binding nothing can
+# rebind
+task untouched-length, mark private
+  take key, like text
+  take pushed-to, like list, like text
+  take walk, like hold-walk
+  like boolean
+
+  sift after-prefix(key, length-prefix())
+    case some
+      take other
+
+      case is-unequal(split(other, '.').length, 1)
+        back false
+
+      walk pushed-to
+        take target
+
+        case is-equal(target, other)
+          back false
+        case not(walk.fresh.has(target))
+          back false
+        case
+          not
+            or
+              walk.fresh.has other
+              walk.params.has other
+              and
+                walk.constants.has(other)
+                not(walk.local.has(other))
+
+          back false
+
+      back true
+
+    case none
+      back false
+
+# A WALK THAT ONLY COUNTS UP keeps a lower bound on its counter
+# (and one that counts down an upper bound). State across turns:
+# a body that only pushes keeps a lower bound on a length, and
+# any other change to state keeps none
+task keep-monotone
+  take state, like hold-state
+  take calls, like hold-calls
+  take current, like list, like inequality
+  take body, like list, like statement
+  take walk, like hold-walk
+  like list, like inequality
+
+  firm written, written-in-block(body)
+
+  case has-text(written, everything())
+    back facts()
+
+  firm direction, direction-table()
+  firm nested-written, nested-written-in-block(body)
+
+  walk written
+    take name
+
+    fork
+      case walk.volatile.has name
+        save direction.{name}, 'any'
+      miss
+        save direction.{name}, direction-of-with-nested(state, calls, name, body, nested-written)
+
+  firm start, block-handles(body)
+  firm pushes, body-only-pushes(state, body, walk, state.list-pushes)
+  flex changes-state, false
+  firm keeps-only, only-keeps-lengths(start, walk, false)
+  flex keeps-and-reads, false
+
+  case keeps-only
+    save keeps-and-reads, not(writes-through-member(body))
+
+  case not(keeps-and-reads)
+    save changes-state, true
+
+    case not(is-below(pushes, 0))
+      case not(is-above(pushes, 0))
+        save changes-state, writes-through-member(body)
+
+  flex known, current
+  firm impure, impure-in(block-parts(body), walk)
+
+  # an impure call may mutate globals or list elements
+  case impure
+    save known, forget-mutable-globals(drop-element-paths(known), walk)
+
+  # any impure call at all may change state outside fresh
+  # unaliased locals, unless every one changes no length or
+  # pushes onto a fresh list this task made
+  case impure
+    case not(only-keeps-lengths(start, walk, true))
+      firm kept, facts()
+
+      walk known
+        take q
+        flex keep, true
+
+        walk q.linear.terms.keys()
+          take key
+
+          case
+            and
+              is-state-atom(key)
+              starts-with(key, '@')
+              not(walk.fresh.has(key-root(key)))
+
+            save keep, false
+
+            halt
+
+        case keep
+          kept.push(q)
+
+      save known, kept
+
+  case changes-state
+    flex has-targets, false
+    flex pushed-to, texts()
+
+    case
+      and
+        not(is-below(pushes, 0))
+        not(writes-through-member(body))
+
+      save has-targets, true
+      save pushed-to, push-targets(state, body, walk, state.list-pushes)
+
+    firm kept, facts()
+
+    walk known
+      take q
+      flex keep, true
+
+      walk q.linear.terms.keys()
+        take key
+
+        case
+          or
+            not(starts-with(key, '@'))
+            starts-with(key, text-prefix())
+
+          turn next
+        case
+          and
+            has-targets
+            untouched-length(key, pushed-to, walk)
+
+          turn next
+
+        # a push changes a length and no field: a field fact
+        # goes only when something else changes state
+        case starts-with(key, field-prefix())
+          case
+            or
+              is-below(pushes, 0)
+              writes-through-member(body)
+
+            save keep, false
+
+            halt
+
+          turn next
+
+        # only `@length:` grows monotonically under pure
+        # pushes; `@poly:`/`@apply:` and other state atoms do
+        # not
+        case not(starts-with(key, length-prefix()))
+          save keep, false
+
+          halt
+
+        case
+          or
+            is-below(pushes, 0)
+            writes-through-member(body)
+            is-minimum(q.linear.terms.get(key), 0.0)
+
+          save keep, false
+
+          halt
+
+      case keep
+        kept.push(q)
+
+    save known, kept
+
+  firm written-names-list, texts()
+
+  walk direction.keys()
+    take written-name
+    written-names-list.push(written-name)
+
+  flex out, facts()
+
+  walk known
+    take q
+    flex keep, true
+
+    walk q.linear.terms.keys()
+      take key
+
+      case
+        and
+          starts-with(key, '@')
+          key-mentions-any(key, written-names-list)
+
+        save keep, false
+
+        halt
+
+      flex root, key-root(key)
+
+      case not(direction.has(root))
+        turn next
+
+      firm way, direction.get(root)
+      firm coefficient, q.linear.terms.get(key)
+
+      # a length atom moves with whatever the body does to its
+      # list, which this does not track
+      case starts-with(key, '@')
+        save keep, false
+
+        halt
+
+      case is-equal(way, 'any')
+        save keep, false
+
+        halt
+
+      case
+        and
+          is-equal(way, 'up')
+          is-minimum(coefficient, 0.0)
+
+        save keep, false
+
+        halt
+
+      case
+        and
+          is-equal(way, 'down')
+          is-maximum(coefficient, 0.0)
+
+        save keep, false
+
+        halt
+
+    case keep
+      out.push(q)
+
+  # Materialize exact pre-loop single-variable intervals derived by
+  # `fast-relational` so bounds inferred via LUF/DiffGraph/UTVPI/Kahn
+  # survive when auxiliary variables are mutated in the loop body:
+  #   - 'up' variables keep their lower bound (`v >= lo`)
+  #   - 'down' variables keep their upper bound (`v <= hi`)
+  #   - untouched non-state variables keep both bounds (`lo <= v <= hi`)
+  firm pre-intervals, infer-variable-intervals(known)
+
+  case and(pre-intervals.valid, pre-intervals.consistent)
+    walk pre-intervals.intervals.keys()
+      take variable
+
+      case and(and(not(starts-with(variable, '@')), not(starts-with(variable, '__'))), not(walk.volatile.has(variable)))
+        firm bound, pre-intervals.intervals.get(variable)
+        firm atom, atom-linear(variable)
+
+        fork
+          case direction.has(variable)
+            firm way, direction.get(variable)
+
+            case and(is-equal(way, 'up'), bound.has-lower)
+              sift interval-to-safe-float(bound.lower)
+                case some
+                  take lower-value
+                  out.push(at-least(atom, constant-linear(lower-value)))
+                case none
+                  firm nothing, 0
+
+            case and(is-equal(way, 'down'), bound.has-upper)
+              sift interval-to-safe-float(bound.upper)
+                case some
+                  take upper-value
+                  out.push(at-most(atom, constant-linear(upper-value)))
+                case none
+                  firm nothing, 0
+          miss
+            case bound.has-lower
+              sift interval-to-safe-float(bound.lower)
+                case some
+                  take lower-value
+                  out.push(at-least(atom, constant-linear(lower-value)))
+                case none
+                  firm nothing, 0
+
+            case bound.has-upper
+              sift interval-to-safe-float(bound.upper)
+                case some
+                  take upper-value
+                  out.push(at-most(atom, constant-linear(upper-value)))
+                case none
+                  firm nothing, 0
+
+  back out
+
+task direction-table, mark private
+  like hash
+    like text
+    like text
+
+  back make hash
+
+# before a loop: what survives a later turn, which sees values
+# an earlier turn wrote
+task keep-across-turns
+  take state, like hold-state
+  take calls, like hold-calls
+  take current, like list, like inequality
+  take body, like list, like statement
+  take walk, like hold-walk
+  like list, like inequality
+
+  firm monotone, keep-monotone(state, calls, current, body, walk)
+  back both-facts(monotone, relational-invariants(state, calls, current, body, walk))
+
+# ---- writes ----
+# the facts after `x = x + d` (or `x += d`, `x -= d`) where d is
+# linear and does not read x: the old x is the new x less d.
+# None when the assignment is not such a shift, and the caller
+# forgets x instead
+task shift-facts
+  take state, like hold-state
+  take calls, like hold-calls
+  take current, like list, like inequality
+  take name, like text
+  take statement, like statement
+  take walk, like hold-walk
+  like maybe, like list, like inequality
+
+  sift statement
+    case assign
+      take target
+      take op
+      take value
+
+      case
+        or
+          walk.volatile.has(name)
+          reads-volatile(value, walk)
+
+        back make none
+
+      firm side, facts()
+
+      sift to-linear(state, calls, value, side)
+        case some
+          take v
+
+          case is-above(side.length, 0)
+            back make none
+
+          flex delta, v
+
+          sift op
+            case set
+              flex own, 0.0
+
+              case v.terms.has(name)
+                save own, v.terms.get(name)
+
+              case is-unequal(own, 1.0)
+                back make none
+
+              firm terms, number-terms()
+
+              walk v.terms.keys()
+                take key
+
+                case is-unequal(key, name)
+                  save terms.{key}, v.terms.get(key)
+
+              save delta
+                make linear
+                  bind terms, terms
+                  bind constant, v.constant
+
+            case add
+              case v.terms.has(name)
+                back make none
+            case subtract
+              case v.terms.has(name)
+                back make none
+
+              save delta, scale-linear(v, -1.0)
+            miss back make none
+
+          # if delta still mentions `name` through a compound or
+          # state key (`@poly:`, `@apply:`, `@field:`,
+          # `@length:`, `@text:`), it is not a linear shift
+          walk delta.terms.keys()
+            take delta-key
+
+            case key-mentions-name(delta-key, name)
+              back make none
+
+          # project out any compound or state atoms mentioning
+          # `name` before shifting linear facts over plain
+          # `name`
+          firm cleaned, forget-compound-keys(current, name)
+          flex out, facts()
+
+          walk cleaned
+            take q
+            flex a, 0.0
+            case q.linear.terms.has(name)
+              save a, q.linear.terms.get(name)
+
+            fork
+              case is-equal(a, 0.0)
+                out.push(q)
+              miss
+                firm factor, multiply(-1.0, a)
+
+                case
+                  and
+                    scaled-linear-safe(q.linear, 1.0)
+                    scaled-linear-safe(delta, factor)
+
+                  firm moved
+                    make inequality
+                      bind linear, add-linear(q.linear, scale-linear(delta, factor))
+                      bind strict, q.strict
+
+                  out.push(moved)
+
+          back make some, out
+
+        case none
+          back make none
+
+    miss back make none
+
+# `x = y` with y a record: every fact through y is a fact
+# through x too
+task binding-aliases
+  take current, like list, like inequality
+  take name, like text
+  take value, like expression
+  take walk, like hold-walk
+  like list, like inequality
+
+  sift value
+    case variable
+      take name, name from
+
+      case or(is-equal(from, name), walk.volatile.has(name))
+        back facts()
+      case is-unequal(kind-of(expression-type(value)), 'named')
+        back facts()
+
+      back alias-facts(current, name, from)
+
+    miss back facts()
+
+task mentions-root, mark private
+  take q, like inequality
+  take name, like text
+  like boolean
+
+  walk q.linear.terms.keys()
+    take key
+
+    case key-mentions-name(key, name)
+      back true
+
+  back false
+
+# `@length:a == @length:b`
+task same-length, mark private
+  take a, like text
+  take b, like text
+  like list, like inequality
+
+  firm terms, number-terms()
+  firm key-a, '{length-prefix()}{a}'
+  firm key-b, '{length-prefix()}{b}'
+
+  save terms.{key-a}, 1.0
+  save terms.{key-b}, -1.0
+  firm same
+    make linear
+      bind terms, terms
+      bind constant, 0.0
+
+  back equal-facts(same, constant-linear(0.0))
+
+# the equality a binding or an assignment `x = e` contributes,
+# or nothing when it is not a stable fact
+task defining-equalities
+  take state, like hold-state
+  take calls, like hold-calls
+  take name, like text
+  take value, like expression
+  take walk, like hold-walk
+  like list, like inequality
+
+  case
+    or
+      walk.volatile.has(name)
+      reads-volatile(value, walk)
+
+    back facts()
+
+  # `x = e` where e reads the OLD x: the new x is e's linear
+  # form when that does not mention x, and every side fact that
+  # mentions the old x is dropped
+  case reads-name(value, name)
+    firm side, facts()
+
+    sift to-linear(state, calls, value, side)
+      case some
+        take v
+
+        walk v.terms.keys()
+          take key
+
+          case key-mentions-name(key, name)
+            back facts()
+
+        flex out, facts()
+
+        walk side
+          take q
+
+          case not(mentions-root(q, name))
+            out.push(q)
+
+        firm atom, atom-linear(name)
+
+        out.push(at-most(atom, v))
+        out.push(at-least(atom, v))
+
+        back out
+
+      case none
+        back facts()
+
+  sift value
+    # a list literal: its length is the number of items written
+    case array
+      take items
+      back literal-length(name, items.length)
+
+    # a record built in place: each number field is its value,
+    # and each list field written as a literal has that
+    # literal's length
+    case record
+      take name, name record-name
+      take fields
+      flex out, facts()
+      firm has-numbers, state.number-fields.has(record-name)
+
+      walk fields
+        take field
+        firm field-value, field.value
+
+        sift field-value
+          case array
+            take items
+
+            walk literal-length('{name}.{field.name}', items.length)
+              take q
+              out.push(q)
+
+            turn next
+
+          case variable
+            take name, name list-name
+
+            case is-array-typed(field-value)
+              walk same-length('{name}.{field.name}', list-name)
+                take q
+                out.push(q)
+
+              turn next
+
+          miss firm nothing, 0
+
+        case not(has-numbers)
+          turn next
+        case not(has-text(state.number-fields.get(record-name), field.name))
+          turn next
+        case reads-volatile(field-value, walk)
+          turn next
+
+        firm side, facts()
+
+        sift to-linear(state, calls, field-value, side)
+          case some
+            take v
+
+            walk side
+              take q
+              out.push(q)
+
+            walk equal-facts(atom-linear('{field-prefix()}{name}.{field.name}'), v)
+              take q
+              out.push(q)
+
+          case none
+            firm nothing, 0
+
+      back out
+
+    # `x = y` with y a list: the two names hold ONE list, so
+    # their lengths are equal
+    case variable
+      take name, name list-name
+
+      case is-array-typed(value)
+        back same-length(name, list-name)
+    miss firm nothing, 0
+
+  firm side, facts()
+  firm equalities, binding-equalities(state, calls, name, value, side)
+
+  back both-facts(side, equalities)
+
+# the steps of a dotted path after its root
+task after-root, mark private
+  take path, like text
+  like list, like text
+
+  firm steps, split(path, '.')
+
+  flex out, texts()
+  flex at, 1
+
+  walk case, is-below(at, steps.length)
+    out.push(get(steps, at))
+
+    save at, add(at, 1)
+
+  back out
+
+# what a write into a field through a plain path states, after
+# the facts through that field were dropped: a number field
+# equals its new value, and a list field holds the same list as
+# the plain path it was given
+task field-write-equalities
+  take state, like hold-state
+  take calls, like hold-calls
+  take target, like expression
+  take value, like expression
+  take walk, like hold-walk
+  like list, like inequality
+
+  sift target
+    case member
+      take target, name member-target
+      take name, name member-name
+
+      sift plain-path(target)
+        case some
+          take path
+
+          sift root-of(target)
+            case some
+              take root
+
+              case
+                or
+                  is-equal(member-name, 'length')
+                  digits-name(member-name)
+                  walk.volatile.has root
+                  reads-volatile(value, walk)
+
+                back facts()
+
+              sift field-atom(state, target)
+                case some
+                  take field
+                  firm side, facts()
+
+                  sift to-linear(state, calls, value, side)
+                    case some
+                      take v
+
+                      walk v.terms.keys()
+                        take key
+
+                        case has-text(after-root(key), member-name)
+                          back facts()
+
+                      walk side
+                        take q
+
+                        walk q.linear.terms.keys()
+                          take key
+
+                          case has-text(after-root(key), member-name)
+                            back facts()
+
+                      back both-facts(side, equal-facts(atom-linear(field), v))
+
+                    case none
+                      back facts()
+
+                case none
+                  firm nothing, 0
+
+              flex from-read, make none
+
+              sift value
+                case variable
+                  save from-read, plain-path(value)
+                case member
+                  save from-read, plain-path(value)
+                miss firm nothing, 0
+
+              sift from-read
+                case some
+                  take from
+
+                  case
+                    and
+                      is-array-typed(value)
+                      not(has-text(after-root(from), member-name))
+
+                    back
+                      equal-facts atom-linear('{length-prefix()}{path}')
+                        atom-linear('{length-prefix()}{from}')
+
+                case none
+                  firm nothing, 0
+
+              back facts()
+
+            case none
+              back facts()
+
+        case none
+          back facts()
+
+    miss back facts()
+
+# `/^[0-9]+$/`
+bind digits-name
+  take value, like text
+  like boolean
+
+  case node
+    role typescript
+      /^[0-9]+$/.test({value})
+  case browser
+    role typescript
+      /^[0-9]+$/.test({value})
+  case rust
+    role rust
+      (!{value}.is_empty() && {value}.chars().all(|c| c.is_ascii_digit()))
+  case swift
+    role swift
+      (!{value}.isEmpty && {value}.allSatisfy({ $0.isASCII && $0.isNumber }))
+  case kotlin
+    role kotlin
+      ({value}.isNotEmpty() && {value}.all { it in '0'..'9' })
+
+# ---- untrusted loop-invariant synthesis with mandatory certified replay ----
+# Every candidate from `oracle-bridge.suggest-loop-invariant` is
+# UNTRUSTED and MUST pass Term's own certified prover
+# (`proves-in` -> `certificate.term`) for:
+#   1. Initiation:    pre => inv
+#   2. Consecution:   base && inv && cond && step(body) => inv'
+#   3. Postcondition: base && inv && !cond => post (when a postcondition is given)
+form certified-invariant-result
+  link certified, like boolean
+  link initiation-ok, like boolean
+  link consecution-ok, like boolean
+  link postcondition-ok, like boolean
+  link invariant, like list, like inequality
+  link label, like text
+  link counterexample, like counterexample-report
+
+form loop-step-paths
+  link ok, like boolean
+  link active, like list, like list, like inequality
+  link escaped, like list, like list, like inequality
+
+task empty-path-list, mark private
+  like list, like list, like inequality
+
+  back make list
+
+task one-text-list, mark private
+  take name, like text
+  like list, like text
+
+  flex out, texts()
+
+  out.push(name)
+  back out
+
+task has-contradiction, mark private
+  take known, like list, like inequality
+  like boolean
+
+  walk known
+    take q
+
+    case contradiction(q)
+      back true
+
+  back false
+
+task rename-terms-for-step, mark private
+  take terms
+    like hash
+      like text
+      like float
+  take root, like text
+  take old, like text
+  like hash
+    like text
+    like float
+
+  flex out, number-terms()
+
+  walk terms.keys()
+    take k
+    save out.{k}, terms.get(k)
+
+  save out.{old}, terms.get(root)
+
+  out.remove(root)
+  back out
+
+task rename-linear-for-step, mark private
+  take v, like linear
+  take root, like text
+  take old, like text
+  like linear
+
+  case not(v.terms.has(root))
+    back v
+
+  back
+    make linear
+      bind terms, rename-terms-for-step(v.terms, root, old)
+      bind constant, v.constant
+
+task rename-ineq-for-step, mark private
+  take q, like inequality
+  take root, like text
+  take old, like text
+  like inequality
+
+  case not(q.linear.terms.has(root))
+    back q
+
+  back
+    make inequality
+      bind linear, rename-linear-for-step(q.linear, root, old)
+      bind strict, q.strict
+
+task loop-cond-facts, mark private
+  take state, like hold-state
+  take calls, like hold-calls
+  take cond, like expression
+  take negated, like boolean
+  take side, like list, like inequality
+  take walk, like hold-walk
+  take known, like list, like inequality
+  like list, like inequality
+
+  back
+    condition-facts state, calls, cond, negated, side
+      task
+        take e, like expression
+        like boolean
+
+        back impure-in(expression-parts(e), walk)
+      known
+
+task step-one-statement, mark private
+  take state, like hold-state
+  take calls, like hold-calls
+  take stmt, like statement
+  take path, like list, like inequality
+  take walk, like hold-walk
+  take remaining-depth, like number
+  like loop-step-paths
+
+  firm empty-a, empty-path-list()
+  firm empty-e, empty-path-list()
+
+  case has-contradiction(path)
+    back
+      make loop-step-paths
+        bind ok, true
+        bind active, empty-a
+        bind escaped, empty-e
+
+  sift stmt
+    case hold
+      # NEVER assume an unproven `hold` inside a loop body while
+      # certifying an invariant
+      flex next-p, path
+
+      case impure-in(statement-parts(stmt), walk)
+        firm start, handles()
+
+        start.push(statement-handle-of(stmt))
+
+        save next-p
+          impure-effect state
+            path
+            start
+            statement-parts(stmt)
+            walk
+            state.list-pushes
+
+      firm out-a, empty-path-list()
+
+      out-a.push(next-p)
+
+      back
+        make loop-step-paths
+          bind ok, true
+          bind active, out-a
+          bind escaped, empty-e
+
+    case return
+      back
+        make loop-step-paths
+          bind ok, true
+          bind active, empty-a
+          bind escaped, empty-e
+
+    case throw
+      back
+        make loop-step-paths
+          bind ok, true
+          bind active, empty-a
+          bind escaped, empty-e
+
+    case exit
+      back
+        make loop-step-paths
+          bind ok, true
+          bind active, empty-a
+          bind escaped, empty-e
+
+    case continue
+      firm out-e, empty-path-list()
+
+      out-e.push(path)
+
+      back
+        make loop-step-paths
+          bind ok, true
+          bind active, empty-a
+          bind escaped, out-e
+
+    case break
+      firm out-e, empty-path-list()
+
+      out-e.push(path)
+
+      back
+        make loop-step-paths
+          bind ok, true
+          bind active, empty-a
+          bind escaped, out-e
+
+    case let
+      take name, name let-name
+      take init
+      flex cur, forget(path, one-text-list(let-name))
+      firm def, defining-equalities(state, calls, let-name, init, walk)
+      firm ali, binding-aliases(cur, let-name, init, walk)
+      save cur, both-facts(both-facts(cur, def), ali)
+
+      case impure-in(statement-parts(stmt), walk)
+        firm start, handles()
+
+        start.push(statement-handle-of(stmt))
+
+        save cur
+          impure-effect state
+            cur
+            start
+            statement-parts(stmt)
+            walk
+            state.list-pushes
+
+      firm out-a, empty-path-list()
+
+      out-a.push(cur)
+
+      back
+        make loop-step-paths
+          bind ok, true
+          bind active, out-a
+          bind escaped, empty-e
+
+    case assign
+      take target
+      take op
+      take value
+      flex root, everything()
+
+      sift root-of(target)
+        case some
+          take known-root
+          save root, known-root
+        case none
+          save root, everything()
+
+      flex is-var, false
+
+      sift target
+        case variable
+          save is-var, true
+        miss save is-var, false
+
+      flex is-set, false
+
+      sift op
+        case set
+          save is-set, true
+        miss save is-set, false
+
+      flex shifted, make none
+
+      case is-var
+        save shifted, shift-facts(state, calls, path, root, stmt, walk)
+
+      flex not-shifted, true
+
+      sift shifted
+        case some
+          take mv
+          save not-shifted, false
+        case none
+          save not-shifted, true
+
+      flex reread, false
+
+      case
+        and
+          not-shifted
+          is-set
+          is-var
+          not(walk.volatile.has(root))
+
+        save reread, reads-name(value, root)
+
+      flex cur, path
+      flex done, false
+
+      case reread
+        firm old, '{root}#inv{state.mod-counter}'
+        save state.mod-counter, add(state.mod-counter, 1)
+        firm side, facts()
+
+        sift to-linear(state, calls, value, side)
+          case some
+            take v
+            flex compound-in-value, false
+
+            walk v.terms.keys()
+              take value-key
+
+              case
+                and
+                  is-unequal(value-key, root)
+                  key-mentions-name(value-key, root)
+
+                save compound-in-value, true
+
+                halt
+
+            case not(compound-in-value)
+              firm now, atom-linear(root)
+              firm new-val, rename-linear-for-step(v, root, old)
+              firm clean-path, forget-compound-keys(path, root)
+              firm clean-side, forget-compound-keys(side, root)
+              firm gathered, facts()
+
+              walk clean-path
+                take q
+                gathered.push(rename-ineq-for-step(q, root, old))
+
+              walk clean-side
+                take q
+                gathered.push(rename-ineq-for-step(q, root, old))
+
+              gathered.push(at-most(now, new-val))
+              gathered.push(at-least(now, new-val))
+
+              save cur, forget(gathered, one-text-list(old))
+              save done, true
+
+          case none
+            save done, false
+
+      case not(done)
+        flex is-mem, false
+
+        sift target
+          case member
+            save is-mem, true
+          miss save is-mem, false
+
+        fork
+          case is-mem
+            firm start, handles()
+
+            start.push(statement-handle-of(stmt))
+
+            save cur, forget-writes(path, start)
+          miss
+            sift shifted
+              case some
+                take moved
+                save cur, moved
+              case none
+                save cur, forget(path, one-text-list(root))
+
+        case and(is-mem, is-set)
+          save cur
+            both-facts cur
+              field-write-equalities(state, calls, target, value, walk)
+
+        case
+          and
+            not-shifted
+            is-set
+            is-var
+
+          save cur
+            both-facts(cur, defining-equalities(state, calls, root, value, walk))
+
+      case impure-in(statement-parts(stmt), walk)
+        firm start, handles()
+
+        start.push(statement-handle-of(stmt))
+
+        save cur
+          impure-effect state
+            cur
+            start
+            statement-parts(stmt)
+            walk
+            state.list-pushes
+
+      firm out-a, empty-path-list()
+
+      out-a.push(cur)
+
+      back
+        make loop-step-paths
+          bind ok, true
+          bind active, out-a
+          bind escaped, empty-e
+
+    case if
+      take branches
+      take otherwise
+
+      case is-maximum(remaining-depth, 0)
+        back
+          make loop-step-paths
+            bind ok, false
+            bind active, empty-a
+            bind escaped, empty-e
+
+      flex cur, path
+
+      walk branches
+        take br
+        firm start, handles()
+
+        start.push(expression-handle-of(br.cond))
+
+        save cur
+          impure-effect state
+            cur
+            start
+            expression-parts(br.cond)
+            walk
+            state.list-pushes
+
+      firm negs, facts()
+      firm all-active, empty-path-list()
+      firm all-escaped, empty-path-list()
+
+      walk branches
+        take br
+        firm side, facts()
+        firm conds
+          loop-cond-facts state
+            calls
+            br.cond
+            false
+            side
+            walk
+            both-facts(cur, negs)
+        firm branch-start, both-facts(both-facts(both-facts(cur, negs), side), conds)
+        firm branch-res
+          step-loop-body state
+            calls
+            br.body
+            branch-start
+            walk
+            subtract(remaining-depth, 1)
+
+        case not(branch-res.ok)
+          back branch-res
+
+        walk branch-res.active
+          take p
+          all-active.push(p)
+
+        walk branch-res.escaped
+          take p
+          all-escaped.push(p)
+
+        walk
+          loop-cond-facts state
+            calls
+            br.cond
+            true
+            facts()
+            walk
+            both-facts(cur, negs)
+          take nq
+          negs.push(nq)
+
+      sift otherwise
+        case some
+          take else-body
+          firm else-res
+            step-loop-body state
+              calls
+              else-body
+              both-facts(cur, negs)
+              walk
+              subtract(remaining-depth, 1)
+
+          case not(else-res.ok)
+            back else-res
+
+          walk else-res.active
+            take p
+            all-active.push(p)
+
+          walk else-res.escaped
+            take p
+            all-escaped.push(p)
+
+        case none
+          all-active.push(both-facts(cur, negs))
+
+      case is-above(add(all-active.length, all-escaped.length), 8)
+        back
+          make loop-step-paths
+            bind ok, false
+            bind active, empty-a
+            bind escaped, empty-e
+
+      back
+        make loop-step-paths
+          bind ok, true
+          bind active, all-active
+          bind escaped, all-escaped
+
+    case expression
+      # an expression statement cannot break or continue out of
+      # this loop
+      flex cur, forget(path, written-names(statement-parts(stmt)))
+
+      case impure-in(statement-parts(stmt), walk)
+        firm start, handles()
+
+        start.push(statement-handle-of(stmt))
+
+        save cur
+          impure-effect state
+            cur
+            start
+            statement-parts(stmt)
+            walk
+            state.list-pushes
+
+      firm out-a, empty-path-list()
+
+      out-a.push(cur)
+
+      back
+        make loop-step-paths
+          bind ok, true
+          bind active, out-a
+          bind escaped, empty-e
+
+    case debug
+      firm out-a, empty-path-list()
+
+      out-a.push(path)
+
+      back
+        make loop-step-paths
+          bind ok, true
+          bind active, out-a
+          bind escaped, empty-e
+
+    case probe
+      firm out-a, empty-path-list()
+
+      out-a.push(path)
+
+      back
+        make loop-step-paths
+          bind ok, true
+          bind active, out-a
+          bind escaped, empty-e
+
+    miss
+      # fail closed on unhandled control flow (`match`, `guard`,
+      # nested loops, etc.) so early escapes
+      # (`break`/`continue`) cannot be dropped during invariant
+      # certification
+      back
+        make loop-step-paths
+          bind ok, false
+          bind active, empty-a
+          bind escaped, empty-e
+
+# sound symbolic transition over a loop body, returning all
+# reachable end-of-turn and early-exit paths (or `ok: false` if
+# path bound or nesting limit is exceeded)
+task step-loop-body
+  take state, like hold-state
+  take calls, like hold-calls
+  take body, like list, like statement
+  take start-facts, like list, like inequality
+  take walk, like hold-walk
+  take remaining-depth, like number
+  like loop-step-paths
+
+  flex active, empty-path-list()
+  firm escaped, empty-path-list()
+
+  active.push(start-facts)
+
+  walk body
+    take stmt
+    firm next-active, empty-path-list()
+
+    walk active
+      take path
+      firm res, step-one-statement(state, calls, stmt, path, walk, remaining-depth)
+      case not(res.ok)
+        back res
+
+      walk res.active
+        take ap
+        next-active.push(ap)
+
+      walk res.escaped
+        take ep
+        escaped.push(ep)
+
+    save active, next-active
+
+    case is-above(add(active.length, escaped.length), 8)
+      back
+        make loop-step-paths
+          bind ok, false
+          bind active, empty-path-list()
+          bind escaped, empty-path-list()
+
+  back
+    make loop-step-paths
+      bind ok, true
+      bind active, active
+      bind escaped, escaped
+
+task candidate-safe-for-loop, mark private
+  take candidate, like list, like inequality
+  take body, like list, like statement
+  take walk, like hold-walk
+  like boolean
+
+  case is-equal(candidate.length, 0)
+    back false
+
+  firm body-impure
+    or
+      impure-in(block-parts(body), walk)
+      writes-through-member(body)
+
+  walk candidate
+    take q
+
+    case not(whole-float(q.linear.constant))
+      back false
+
+    walk q.linear.terms.keys()
+      take key
+
+      case not(whole-float(q.linear.terms.get(key)))
+        back false
+      case walk.volatile.has key-root(key)
+        back false
+      case and(body-impure, is-state-atom(key))
+        back false
+
+  back true
+
+task goal-verdict-proven, mark private
+  take v, like goal-verdict
+  like boolean
+
+  sift v
+    case proven
+      back true
+    miss back false
+
+# MANDATORY CERTIFIED REPLAY FOR AN UNTRUSTED LOOP-INVARIANT
+# CANDIDATE. Checks initiation (`pre => inv`), consecution
+# (`base && inv && cond && step => inv'`), and postcondition
+# (`base && inv && !cond => post`, when `post-opt` is `some`)
+# strictly through Term's own certified prover (`proves-in` /
+# `certificate.term` / `goal-provable`).
+task certify-loop-invariant
+  take state, like hold-state
+  take calls, like hold-calls
+  take pre, like list, like inequality
+  take base-facts, like list, like inequality
+  take cond, like expression
+  take body, like list, like statement
+  take candidate, like invariant-candidate
+  take post-opt, like maybe, like expression
+  take walk, like hold-walk
+  like certified-invariant-result
+
+  firm inv, candidate.inequalities
+
+  # 0. reject empty, volatile, or unsafe candidates outright
+  case not(candidate-safe-for-loop(inv, body, walk))
+    back
+      make certified-invariant-result
+        bind certified, false
+        bind initiation-ok, false
+        bind consecution-ok, false
+        bind postcondition-ok, false
+        bind invariant, facts()
+        bind label, candidate.label
+        bind counterexample, no-counterexample()
+
+  # 1. INITIATION: `pre => inv` (every inequality certified via `proves-in` / `certificate.term`)
+  flex init-ok, true
+
+  walk inv
+    take q
+
+    case not(proves-in(calls.provers.refine, pre, q))
+      save init-ok, false
+
+      halt
+
+  case not(init-ok)
+    back
+      make certified-invariant-result
+        bind certified, false
+        bind initiation-ok, false
+        bind consecution-ok, false
+        bind postcondition-ok, false
+        bind invariant, facts()
+        bind label, candidate.label
+        bind counterexample, no-counterexample()
+
+  # 2. CONSECUTION: `base && inv && cond && step(body) => inv'` on EVERY reachable path
+  firm side, facts()
+  flex start-known, both-facts(base-facts, inv)
+
+  case impure-in(expression-parts(cond), walk)
+    firm cond-start, handles()
+
+    cond-start.push(expression-handle-of(cond))
+
+    save start-known
+      impure-effect state
+        start-known
+        cond-start
+        expression-parts(cond)
+        walk
+        state.list-pushes
+
+  firm cond-facts, loop-cond-facts(state, calls, cond, false, side, walk, start-known)
+  firm turn-start, both-facts(both-facts(start-known, side), cond-facts)
+
+  flex stepped, step-loop-body(state, calls, body, turn-start, walk, 6)
+  flex step-ok, stepped.ok
+
+  case step-ok
+    walk stepped.active
+      take end-path
+
+      walk inv
+        take q
+
+        case not(proves-in(calls.provers.refine, end-path, q))
+          save step-ok, false
+
+          halt
+
+      case not(step-ok)
+        halt
+
+  case step-ok
+    walk stepped.escaped
+      take esc-path
+
+      walk inv
+        take q
+
+        case not(proves-in(calls.provers.refine, esc-path, q))
+          save step-ok, false
+
+          halt
+
+      case not(step-ok)
+        halt
+
+  case not(step-ok)
+    back
+      make certified-invariant-result
+        bind certified, false
+        bind initiation-ok, true
+        bind consecution-ok, false
+        bind postcondition-ok, false
+        bind invariant, facts()
+        bind label, candidate.label
+        bind counterexample, no-counterexample()
+
+  # 3. POSTCONDITION: `base && inv && !cond => post` (when `post-opt` is `some`)
+  flex post-ok, true
+  flex ce, no-counterexample()
+
+  sift post-opt
+    case some
+      take post-expr
+      flex exit-facts, both-facts(base-facts, inv)
+
+      case not(exits-early(body))
+        case impure-in(expression-parts(cond), walk)
+          firm exit-cond-start, handles()
+
+          exit-cond-start.push(expression-handle-of(cond))
+
+          save exit-facts
+            impure-effect state
+              exit-facts
+              exit-cond-start
+              expression-parts(cond)
+              walk
+              state.list-pushes
+
+        firm ended
+          loop-cond-facts(state, calls, cond, true, facts(), walk, exit-facts)
+        save exit-facts, both-facts(exit-facts, ended)
+
+      save post-ok
+        goal-verdict-proven(goal-provable(state, calls, post-expr, exit-facts))
+
+      case not(post-ok)
+        save ce, find-counterexample(exit-facts, post-expr, state.small-tasks)
+
+    case none
+      save post-ok, true
+
+  back
+    make certified-invariant-result
+      bind certified, post-ok
+      bind initiation-ok, true
+      bind consecution-ok, true
+      bind postcondition-ok, post-ok
+      bind invariant, inv
+      bind label, candidate.label
+      bind counterexample, ce
+
+# Synthesize candidate loop invariants via the untrusted oracle
+# bridge and accept ONLY those that pass Term's own certified
+# checker (Initiation + Consecution).
+task synthesized-invariants
+  take state, like hold-state
+  take calls, like hold-calls
+  take pre, like list, like inequality
+  take base-facts, like list, like inequality
+  take statement, like statement
+  take post-hints, like list, like expression
+  take walk, like hold-walk
+  like list, like inequality
+
+  sift statement
+    case while
+      take cond
+      take body
+      firm candidates
+        suggest-cegis-loop-invariants(state, calls, pre, cond, body, post-hints, walk)
+      flex accepted, facts()
+      flex working, base-facts
+      firm no-post, make none
+
+      # pass 1: certify each individual candidate incrementally
+      # (certified facts immediately become available to support
+      # subsequent candidates!)
+      flex rejected, make list
+
+      walk candidates
+        take cand
+        firm res
+          certify-loop-invariant state
+            calls
+            pre
+            working
+            cond
+            body
+            cand
+            no-post
+            walk
+
+        fork
+          case res.certified
+            save accepted, both-facts(accepted, res.invariant)
+            save working, both-facts(working, res.invariant)
+          miss
+            case
+              and
+                res.initiation-ok
+                is-below(rejected.length, 6)
+
+              rejected.push(cand)
+
+      # pass 2: try pairwise simultaneous induction for mutually
+      # supporting candidates whose initiation held individually
+      walk rejected
+        take a
+        take i
+
+        walk rejected
+          take b
+          take j
+
+          case is-maximum(j, i)
+            turn next
+
+          firm joint
+            make-candidate '{a.label} && {b.label}'
+              both-facts(a.inequalities, b.inequalities)
+              'cegis-joint'
+          firm res
+            certify-loop-invariant state
+              calls
+              pre
+              working
+              cond
+              body
+              joint
+              no-post
+              walk
+
+          case res.certified
+            save accepted, both-facts(accepted, res.invariant)
+            save working, both-facts(working, res.invariant)
+
+      back accepted
+
+    miss back facts()
+
+# Full oracle-assisted certified loop check against a required
+# postcondition: synthesizes candidates via `oracle-bridge`,
+# certifies Initiation + Consecution
+#
+# + Postcondition via Term's own prover, and on failure reports any verified
+# concrete counterexample.
+task certify-loop-with-oracle
+  take state, like hold-state
+  take calls, like hold-calls
+  take pre, like list, like inequality
+  take base-facts, like list, like inequality
+  take cond, like expression
+  take body, like list, like statement
+  take post, like expression
+  take walk, like hold-walk
+  like certified-invariant-result
+
+  flex hints, make list
+  hints.push(post)
+
+  firm candidates
+    suggest-cegis-loop-invariants(state, calls, pre, cond, body, hints, walk)
+
+  flex working, base-facts
+  flex accumulated, facts()
+  firm labels, texts()
+  firm no-post, make none
+  firm some-post, make some, bind value, post
+
+  walk candidates
+    take cand
+
+    # first check if this single candidate (with
+    # already-certified facts) closes initiation + consecution +
+    # post
+    firm direct
+      certify-loop-invariant state
+        calls
+        pre
+        working
+        cond
+        body
+        cand
+        some-post
+        walk
+
+    case direct.certified
+      case is-equal(accumulated.length, 0)
+        back direct
+
+      labels.push(cand.label)
+
+      back
+        make certified-invariant-result
+          bind certified, true
+          bind initiation-ok, true
+          bind consecution-ok, true
+          bind postcondition-ok, true
+          bind invariant, both-facts(accumulated, direct.invariant)
+          bind label, join-labels(labels)
+          bind counterexample, no-counterexample()
+
+    # otherwise if initiation + consecution held, accumulate it
+    # toward closing post
+    case and(direct.initiation-ok, direct.consecution-ok)
+      save accumulated, both-facts(accumulated, cand.inequalities)
+      save working, both-facts(working, cand.inequalities)
+
+      labels.push(cand.label)
+
+  # check if the accumulated certified invariant closes the
+  # postcondition
+  case is-above(accumulated.length, 0)
+    firm combined
+      make-candidate(join-labels(labels), accumulated, 'certified-combined')
+
+    back
+      certify-loop-invariant state
+        calls
+        pre
+        base-facts
+        cond
+        body
+        combined
+        some-post
+        walk
+
+  # no candidate certified: report failure with any verified
+  # concrete counterexample
+  flex exit-facts, base-facts
+
+  case not(exits-early(body))
+    firm ended, loop-cond-facts(state, calls, cond, true, facts(), walk, exit-facts)
+    save exit-facts, both-facts(exit-facts, ended)
+
+  back
+    make certified-invariant-result
+      bind certified, false
+      bind initiation-ok, false
+      bind consecution-ok, false
+      bind postcondition-ok, false
+      bind invariant, facts()
+      bind label, ''
+      bind counterexample, find-counterexample(exit-facts, post, state.small-tasks)
+
+task join-labels, mark private
+  take parts, like list, like text
+  like text
+
+  flex out, ''
+
+  walk parts
+    take part
+
+    fork
+      case is-absent(out)
+        save out, part
+      miss
+        save out, '{out} && {part}'
+
+  back out

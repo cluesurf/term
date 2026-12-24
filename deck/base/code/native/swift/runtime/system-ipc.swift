@@ -7,7 +7,7 @@ import Darwin
 
 // Swift local IPC Unix domain socket runtime shim over POSIX `AF_UNIX`
 // `SOCK_STREAM` descriptors. Returns `fd + 1` as handle ids so `0` means
-// failure or timeout. Reached only through `@term/base/system/ipc`.
+// failure or timeout. Reached only through `@fate/base/system/ipc`.
 enum systemIpc {
     private static func posixUnlink(_ path: String) -> Int32 {
         #if canImport(Glibc)

@@ -1,0 +1,708 @@
+# Multi-module backend tests for TypeScript ESM trees, SwiftPM
+# multi-target packages, and Kotlin Gradle multi-module workspaces:
+#
+# 1. TypeScript ESM tree planning and `lace` emission:
+#    `dist/<deck>/<path>.mjs` + `.d.ts`, once-emitted
+#    `dist/_runtime/index.mjs` (+ `.d.ts`), POSIX relative ESM
+#    import specifiers, zero duplicated runtime shims, and
+#    `dist/package.json` exports
+# 2. SwiftPM multi-target workspace planning and `Package.swift`
+#    `lace` emission: `TermRuntime` + acyclic per-SCC library
+#    targets + executable target, `Sources/<Target>/<Path>.swift`,
+#    upstream `import <Target>` injection, cycle condensation via
+#    `tarjan-condense-modules`, and Swift `public` visibility
+#    promotion (respecting `private`, `enum case`, and `protocol`)
+# 3. Kotlin Gradle multi-module workspace planning and
+#    `settings.gradle.kts` / `build.gradle.kts` `lace` emission:
+#    `package term.<deck>.<subpath>`, keyword sanitization,
+#    `src/main/kotlin/term/<deck>/<subpath>/<Module>.kt`, shared
+#    `term.runtime`, `implementation(project(":..."))`, and
+#    `hoist-kotlin-imports` keeping `package` above `import`
+# 4. Live `emit-swift` and `emit-kotlin` integration checks for
+#    unit-marking, Swift `public-declarations`, and Kotlin
+#    `package-name` headers without breaking monolith mode
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find contains
+  find starts-with
+  find ends-with
+  find index-of
+
+load @fate/base/path
+  find join, name target-test-path-join
+
+load @fate/base/file/blocking
+  find resolve-real, name target-test-resolve-real
+  find write-path
+
+load @fate/base/file/remove
+  find remove-all
+
+load @fate/base/test/temp
+  find temp-folder
+
+load @fate/command/work/context/emission
+  find emit-program
+  find program-emit
+
+load @fate/compiler/compile/target-source
+  find file-text
+  find unit-files
+  find module-edge
+
+load @fate/compiler/compile/typescript-modules
+  find typescript-module-import
+  find typescript-module-input
+  find typescript-module-output-path
+  find typescript-declaration-output-path
+  find relative-esm-specifier
+  find plan-typescript-esm-tree
+  find plan-typescript-esm-from-units
+
+load @fate/compiler/compile/typescript/program
+  find relative-esm-import-path
+  find shared-runtime-esm-import
+
+load @fate/compiler/compile/swift-package
+  find promote-swift-visibility
+  find swift-module-relative-path
+  find plan-swift-package-workspace
+  find plan-swift-package-from-marked-source
+
+load @fate/compiler/compile/swift/program
+  find emit-swift
+
+load @fate/compiler/compile/kotlin-package
+  find kotlin-module-package-name
+  find kotlin-module-source-path
+  find plan-kotlin-gradle-workspace
+  find plan-kotlin-gradle-from-marked-source
+
+load @fate/compiler/compile/kotlin/program
+  find emit-kotlin
+  find hoist-kotlin-imports
+
+load @fate/compiler/compile/program/warnings
+  find wake-group
+
+load ../support/compiling
+  find compile-text
+  find compile-choice
+
+task make-unit-file, mark private
+  take file-name, like text
+  take body-text, like text
+  like file-text
+
+  back
+    make file-text
+      bind name, file-name
+      bind text, body-text
+
+task make-dependency-edge, mark private
+  take source-unit, like text
+  take target-unit, like text
+  like module-edge
+
+  back
+    make module-edge
+      bind from, source-unit
+      bind to, target-unit
+
+task find-file-text, mark private
+  take files, like list, like file-text
+  take target-name, like text
+  like text
+
+  walk files
+    take entry
+
+    case is-equal(entry.name, target-name)
+      back entry.text
+
+  back ''
+
+task has-file-named, mark private
+  take files, like list, like file-text
+  take target-name, like text
+  like boolean
+
+  walk files
+    take entry
+
+    case is-equal(entry.name, target-name)
+      back true
+
+  back false
+
+task fail-emit-callback, mark private
+  take reason, like text
+  like boolean
+
+  back false
+
+# ---- 1. TypeScript ESM module tree tests ----
+
+test 'typescript-modules resolves clean dist/<deck>/<path>.mjs paths and POSIX relative ESM specifiers'
+  firm list-path, typescript-module-output-path('deck/base/code/list.term', 'dist')
+  firm traits-path, typescript-module-output-path('deck/compiler/code/check/traits.term', 'dist')
+  firm sibling-path, typescript-module-output-path('deck/compiler/code/check/types.term', 'dist')
+
+  want is-equal(list-path, 'dist/base/list.mjs')
+  want is-equal(traits-path, 'dist/compiler/check/traits.mjs')
+  want is-equal(typescript-declaration-output-path(traits-path), 'dist/compiler/check/traits.d.ts')
+  want is-equal(relative-esm-specifier(traits-path, sibling-path), './types.mjs')
+  want is-equal(relative-esm-import-path(traits-path, list-path), '../../base/list.mjs')
+  want is-equal(shared-runtime-esm-import(list-path), '../_runtime/index.mjs')
+  want is-equal(shared-runtime-esm-import(traits-path), '../../_runtime/index.mjs')
+
+test 'plan-typescript-esm-tree emits clean ESM modules, .d.ts files, package.json, and once-emitted _runtime'
+  flex base-imports, like list, like typescript-module-import
+    make list
+  flex compiler-imports, like list, like typescript-module-import
+    make list
+  flex list-symbols, like list, like text
+    make list
+  list-symbols.push('sumList')
+  flex type-symbols, like list, like text
+    make list
+  type-symbols.push('ListSlice')
+
+  compiler-imports.push
+    make typescript-module-import
+      bind target-file, 'deck/base/code/list.term'
+      bind symbols, list-symbols
+      bind is-type-only, false
+  compiler-imports.push
+    make typescript-module-import
+      bind target-file, 'deck/base/code/list.term'
+      bind symbols, type-symbols
+      bind is-type-only, true
+
+  firm base-source
+    text
+      import \{ __termInt \} from "./runtime.mjs";
+
+      export type ListSlice = \{ count: number \};
+      export function sumList(a: number, b: number): number \{
+        return __termInt(a + b);
+      \}
+
+  firm compiler-source
+    text
+      export function checkTrait(x: number, y: number): boolean \{
+        return __termEqual(sumList(x, y), x);
+      \}
+
+  flex inputs, like list, like typescript-module-input
+    make list
+  inputs.push
+    make typescript-module-input
+      bind file, 'deck/base/code/list.term'
+      bind source-code, base-source
+      bind imports, base-imports
+  inputs.push
+    make typescript-module-input
+      bind file, 'deck/compiler/code/check/traits.term'
+      bind source-code, compiler-source
+      bind imports, compiler-imports
+
+  flex edges, like list, like module-edge
+    make list
+  edges.push(make-dependency-edge('deck/compiler/code/check/traits.term', 'deck/base/code/list.term'))
+
+  firm tree
+    plan-typescript-esm-tree
+      bind modules, inputs
+      bind edges, edges
+      bind output-root, 'dist'
+      bind package-name, '@fate/demo'
+
+  want tree.uses-runtime
+  want is-equal(tree.runtime-path, 'dist/_runtime/index.mjs')
+  want is-equal(tree.runtime-declaration-path, 'dist/_runtime/index.d.ts')
+  want is-equal(tree.modules.length, 2)
+  want is-equal(tree.parallel-waves.length, 2)
+  want is-equal(tree.critical-path-length, 2)
+
+  want has-file-named(tree.files, 'dist/base/list.mjs')
+  want has-file-named(tree.files, 'dist/base/list.d.ts')
+  want has-file-named(tree.files, 'dist/compiler/check/traits.mjs')
+  want has-file-named(tree.files, 'dist/compiler/check/traits.d.ts')
+  want has-file-named(tree.files, 'dist/_runtime/index.mjs')
+  want has-file-named(tree.files, 'dist/_runtime/index.d.ts')
+  want has-file-named(tree.files, 'dist/package.json')
+
+  firm list-mjs, find-file-text(tree.files, 'dist/base/list.mjs')
+  firm traits-mjs, find-file-text(tree.files, 'dist/compiler/check/traits.mjs')
+  firm traits-dts, find-file-text(tree.files, 'dist/compiler/check/traits.d.ts')
+  firm manifest-json, find-file-text(tree.files, 'dist/package.json')
+
+  want contains(list-mjs, 'import \{ __termInt \} from \'../_runtime/index.mjs\';')
+  want not(contains(list-mjs, './runtime.mjs'))
+  want contains(traits-mjs, 'import \{ __termEqual \} from \'../../_runtime/index.mjs\';')
+  want contains(traits-mjs, 'import \{ sumList \} from \'../../base/list.mjs\';')
+  want contains(traits-mjs, 'import type \{ ListSlice \} from \'../../base/list.mjs\';')
+  want contains(traits-dts, 'import type \{ ListSlice \} from \'../../base/list.mjs\';')
+  want contains(traits-dts, 'export declare function checkTrait')
+  want contains(manifest-json, '"type": "module"')
+  want contains(manifest-json, '"./base/list"')
+  want contains(manifest-json, '"./_runtime"')
+
+test 'plan-typescript-esm-from-units adapts unit-files cleanly without emitting unused runtime'
+  flex files, like list, like file-text
+    make list
+  files.push(make-unit-file('deck/app/code/math.term', 'export function doubleValue(n: number): number \{ return n * 2; \}'))
+
+  firm units
+    make unit-files
+      bind main, 'deck/app/code/math.term'
+      bind files, files
+  flex edges, like list, like module-edge
+    make list
+
+  firm tree
+    plan-typescript-esm-from-units
+      bind units, units
+      bind edges, edges
+      bind output-root, 'dist'
+      bind package-name, 'plain-app'
+
+  want not(tree.uses-runtime)
+  want not(has-file-named(tree.files, 'dist/_runtime/index.mjs'))
+  want has-file-named(tree.files, 'dist/app/math.mjs')
+  want has-file-named(tree.files, 'dist/app/math.d.ts')
+
+# ---- 2. SwiftPM multi-target workspace tests ----
+
+test 'promote-swift-visibility promotes cross-target declarations while keeping private, enum case, and protocol legal'
+  firm swift-source
+    text
+      import Foundation
+
+      struct Point \{
+        var x: Int
+        var y: Int
+        private var cache: Int
+        init(x: Int, y: Int) \{
+          self.x = x
+          self.y = y
+          self.cache = 0
+        \}
+      \}
+
+      enum TokenKind \{
+        case word(String)
+        case number(Int)
+        func label() -> String \{ return "tok" \}
+      \}
+
+      protocol TermKeyed \{
+        func termHash(into hasher: inout Hasher)
+      \}
+
+      extension Point: TermKeyed \{
+        func termHash(into hasher: inout Hasher) \{ hasher.combine(x) \}
+      \}
+
+      public func alreadyPublic() -> Int \{ return 1 \}
+      private func keepPrivate() -> Int \{ return 2 \}
+      func helper(_ p: Point) -> Int \{ return p.x \}
+
+  firm promoted, promote-swift-visibility(swift-source)
+
+  want contains(promoted, 'public struct Point \{')
+  want contains(promoted, '  public var x: Int')
+  want contains(promoted, '  private var cache: Int')
+  want not(contains(promoted, 'public private var cache'))
+  want contains(promoted, '  public init(x: Int, y: Int) \{')
+  want contains(promoted, 'public enum TokenKind \{')
+  want contains(promoted, '  case word(String)')
+  want not(contains(promoted, 'public case word'))
+  want contains(promoted, '  public func label() -> String')
+  want contains(promoted, 'public protocol TermKeyed \{')
+  want contains(promoted, '  func termHash(into hasher: inout Hasher)')
+  want not(contains(promoted, 'public func termHash(into hasher: inout Hasher)\n\}'))
+  want contains(promoted, '  public func termHash(into hasher: inout Hasher) \{ hasher.combine(x) \}')
+  want contains(promoted, 'public func alreadyPublic() -> Int')
+  want not(contains(promoted, 'public public func'))
+  want contains(promoted, 'private func keepPrivate() -> Int')
+  want contains(promoted, 'public func helper(_ p: Point) -> Int')
+
+test 'plan-swift-package-workspace builds acyclic Package.swift, TermRuntime, Sources/<Target>/<Path>.swift, and collapses cycles'
+  flex unit-list, like list, like file-text
+    make list
+  unit-list.push(make-unit-file('Term.swift', 'import Foundation\nstruct TermRuntimeBox \{ var value: Int \}'))
+  unit-list.push(make-unit-file('deck/base/code/list.term', 'import Foundation\nfunc baseCount() -> Int \{ return 1 \}'))
+  unit-list.push(make-unit-file('deck/grammar/code/token.term', 'import Foundation\nstruct Token \{ var text: String \}\nfunc nextToken() -> Int \{ return baseCount() \}'))
+  unit-list.push(make-unit-file('deck/compiler/code/check/alpha.term', 'import Foundation\nfunc checkAlpha() -> Int \{ return checkBeta() + nextToken() \}'))
+  unit-list.push(make-unit-file('deck/compiler/code/check/beta.term', 'import Foundation\nfunc checkBeta() -> Int \{ return checkAlpha() \}'))
+
+  firm units
+    make unit-files
+      bind main, 'Term.swift'
+      bind files, unit-list
+
+  flex edges, like list, like module-edge
+    make list
+  edges.push(make-dependency-edge('deck/grammar/code/token.term', 'deck/base/code/list.term'))
+  edges.push(make-dependency-edge('deck/compiler/code/check/alpha.term', 'deck/grammar/code/token.term'))
+  edges.push(make-dependency-edge('deck/compiler/code/check/alpha.term', 'deck/compiler/code/check/beta.term'))
+  edges.push(make-dependency-edge('deck/compiler/code/check/beta.term', 'deck/compiler/code/check/alpha.term'))
+
+  firm workspace
+    plan-swift-package-workspace
+      bind units, units
+      bind edges, edges
+      bind package-name, 'term-demo'
+      bind main-source, 'print(checkAlpha())'
+      bind target-limit, 16
+
+  want workspace.uses-runtime-target
+  want is-equal(workspace.package-name, 'TermDemo')
+  # TermRuntime + TermBase + TermGrammar + TermCompiler (alpha+beta SCC) + TermDemo executable
+  want is-equal(workspace.targets.length, 5)
+  want is-equal(workspace.parallel-waves.length, 5)
+  want is-equal(swift-module-relative-path('deck/compiler/code/check/alpha.term'), 'Check/Alpha.swift')
+
+  want contains(workspace.package-manifest, '// swift-tools-version: 5.9')
+  want contains(workspace.package-manifest, 'import PackageDescription')
+  want contains(workspace.package-manifest, 'name: "TermRuntime"')
+  want contains(workspace.package-manifest, 'name: "TermBase"')
+  want contains(workspace.package-manifest, 'name: "TermGrammar"')
+  want contains(workspace.package-manifest, 'name: "TermCompiler"')
+  want contains(workspace.package-manifest, '.executableTarget(')
+
+  want has-file-named(workspace.files, 'Package.swift')
+  want has-file-named(workspace.files, 'Sources/TermRuntime/TermRuntime.swift')
+  want has-file-named(workspace.files, 'Sources/TermBase/List.swift')
+  want has-file-named(workspace.files, 'Sources/TermGrammar/Token.swift')
+  want has-file-named(workspace.files, 'Sources/TermCompiler/Check/Alpha.swift')
+  want has-file-named(workspace.files, 'Sources/TermCompiler/Check/Beta.swift')
+  want has-file-named(workspace.files, 'Sources/TermDemo/main.swift')
+
+  firm grammar-file, find-file-text(workspace.files, 'Sources/TermGrammar/Token.swift')
+  firm alpha-file, find-file-text(workspace.files, 'Sources/TermCompiler/Check/Alpha.swift')
+
+  want contains(grammar-file, 'import TermBase')
+  want contains(grammar-file, 'import TermRuntime')
+  want contains(grammar-file, 'public struct Token')
+  want contains(alpha-file, 'import TermGrammar')
+  want contains(alpha-file, 'public func checkAlpha()')
+
+test 'emit-swift marks units cleanly and supports public-declarations without breaking monolith mode'
+  firm swift-fixture
+    role fate
+      form sample-point
+        link x, like number
+        link y, like number
+
+      task sum-point
+        take point, like sample-point
+        like number
+
+        back add(point.x, point.y)
+
+  firm compiled
+    compile-text swift-fixture
+      make compile-choice
+        bind file, 'deck/app/code/point.term'
+        bind stdlib, 'swift'
+        bind env, 'swift'
+
+  want compiled.ok
+
+  flex no-wake, like list, like wake-group
+    make list
+  firm monolith-swift
+    emit-swift
+      bind written, compiled.program
+      bind wake, no-wake
+      bind units, false
+  firm marked-public-swift
+    emit-swift
+      bind written, compiled.program
+      bind wake, no-wake
+      bind units, true
+      bind public-declarations, true
+
+  want contains(monolith-swift, 'struct SamplePoint')
+  want not(contains(monolith-swift, 'public struct SamplePoint'))
+  want contains(marked-public-swift, 'public struct SamplePoint')
+  want contains(marked-public-swift, 'public func sumPoint(')
+
+  flex no-edges, like list, like module-edge
+    make list
+  firm from-marked
+    plan-swift-package-from-marked-source
+      bind marked-source, marked-public-swift
+      bind edges, no-edges
+      bind package-name, 'point-app'
+
+  want has-file-named(from-marked.files, 'Package.swift')
+  want contains(from-marked.package-manifest, 'name: "PointApp"')
+
+# ---- 3. Kotlin Gradle multi-module workspace tests ----
+
+test 'kotlin-package computes package term.<deck>.<subpath>, escapes keywords, and preserves package above hoisted imports'
+  want is-equal(kotlin-module-package-name('deck/base/code/list.term'), 'term.base')
+  want is-equal(kotlin-module-package-name('deck/compiler/code/check/traits.term'), 'term.compiler.check')
+  want is-equal(kotlin-module-package-name('deck/compiler/code/object/node.term'), 'term.compiler.object_pkg')
+  want is-equal(kotlin-module-source-path('term-compiler', 'deck/compiler/code/check/traits.term'), 'term-compiler/src/main/kotlin/term/compiler/check/Traits.kt')
+
+  firm mixed-kotlin
+    text
+      package term.compiler.check
+
+      fun top(): Long = 1L
+      import kotlin.math.abs
+      import java.io.File
+      import kotlin.math.abs
+
+  firm hoisted, hoist-kotlin-imports(mixed-kotlin)
+
+  want starts-with(hoisted, 'package term.compiler.check\n')
+  want is-below(index-of(hoisted, 'package term.compiler.check'), index-of(hoisted, 'import kotlin.math.abs'))
+  want is-below(index-of(hoisted, 'import java.io.File'), index-of(hoisted, 'fun top(): Long = 1L'))
+
+test 'plan-kotlin-gradle-workspace builds acyclic settings.gradle.kts, build.gradle.kts, term.runtime, and package term.* files'
+  flex unit-list, like list, like file-text
+    make list
+  unit-list.push(make-unit-file('Term.kt', 'import kotlin.math.abs\nfun termAbs(x: Long): Long = abs(x)'))
+  unit-list.push(make-unit-file('deck/base/code/list.term', 'fun baseTotal(): Long = termAbs(-3L)'))
+  unit-list.push(make-unit-file('deck/compiler/code/check/traits.term', 'fun checkTotal(): Long = baseTotal() + 1L'))
+
+  firm units
+    make unit-files
+      bind main, 'Term.kt'
+      bind files, unit-list
+
+  flex edges, like list, like module-edge
+    make list
+  edges.push(make-dependency-edge('deck/compiler/code/check/traits.term', 'deck/base/code/list.term'))
+
+  firm workspace
+    plan-kotlin-gradle-workspace
+      bind units, units
+      bind edges, edges
+      bind project-name, 'term-demo'
+      bind main-source, 'fun main() \{ println(checkTotal()) \}'
+      bind module-limit, 16
+
+  want workspace.uses-runtime-module
+  want is-equal(workspace.project-name, 'term-demo')
+  # :term-runtime + :term-base + :term-compiler + :term-app
+  want is-equal(workspace.subprojects.length, 4)
+  want is-equal(workspace.parallel-waves.length, 4)
+
+  want contains(workspace.root-settings, 'rootProject.name = "term-demo"')
+  want contains(workspace.root-settings, 'include(":term-runtime")')
+  want contains(workspace.root-settings, 'include(":term-base")')
+  want contains(workspace.root-settings, 'include(":term-compiler")')
+  want contains(workspace.root-settings, 'include(":term-app")')
+  want contains(workspace.root-build, 'kotlin("jvm") version "2.0.21" apply false')
+
+  want has-file-named(workspace.files, 'settings.gradle.kts')
+  want has-file-named(workspace.files, 'build.gradle.kts')
+  want has-file-named(workspace.files, 'term-runtime/build.gradle.kts')
+  want has-file-named(workspace.files, 'term-runtime/src/main/kotlin/term/runtime/TermRuntime.kt')
+  want has-file-named(workspace.files, 'term-base/src/main/kotlin/term/base/List.kt')
+  want has-file-named(workspace.files, 'term-compiler/build.gradle.kts')
+  want has-file-named(workspace.files, 'term-compiler/src/main/kotlin/term/compiler/check/Traits.kt')
+  want has-file-named(workspace.files, 'term-app/build.gradle.kts')
+  want has-file-named(workspace.files, 'term-app/src/main/kotlin/term/app/Main.kt')
+
+  firm compiler-build, find-file-text(workspace.files, 'term-compiler/build.gradle.kts')
+  firm compiler-kt, find-file-text(workspace.files, 'term-compiler/src/main/kotlin/term/compiler/check/Traits.kt')
+  firm app-build, find-file-text(workspace.files, 'term-app/build.gradle.kts')
+
+  want contains(compiler-build, 'implementation(project(":term-base"))')
+  want contains(compiler-build, 'implementation(project(":term-runtime"))')
+  want contains(compiler-kt, 'package term.compiler.check')
+  want contains(compiler-kt, 'import term.base.*')
+  want contains(compiler-kt, 'import term.runtime.*')
+  want contains(app-build, 'application')
+  want contains(app-build, 'mainClass.set("term.app.MainKt")')
+
+test 'emit-kotlin supports package headers and unit marking without breaking monolith mode'
+  firm kotlin-fixture
+    role fate
+      form sample-item
+        link count, like number
+
+      task bump-item
+        take item, like sample-item
+        like number
+
+        back add(item.count, 1)
+
+  firm compiled
+    compile-text kotlin-fixture
+      make compile-choice
+        bind file, 'deck/app/code/item.term'
+        bind stdlib, 'kotlin'
+        bind env, 'kotlin'
+
+  want compiled.ok
+
+  flex no-wake, like list, like wake-group
+    make list
+  firm monolith-kotlin
+    emit-kotlin
+      bind written, compiled.program
+      bind wake, no-wake
+      bind units, false
+      bind fail, fail-emit-callback
+  firm packaged-kotlin
+    emit-kotlin
+      bind written, compiled.program
+      bind wake, no-wake
+      bind units, true
+      bind fail, fail-emit-callback
+      bind package-name, 'term.app'
+
+  want not(contains(monolith-kotlin, 'package term.app'))
+  want contains(packaged-kotlin, 'package term.app')
+
+  flex no-edges, like list, like module-edge
+    make list
+  firm from-marked
+    plan-kotlin-gradle-from-marked-source
+      bind marked-source, packaged-kotlin
+      bind edges, no-edges
+      bind project-name, 'item-app'
+
+  want has-file-named(from-marked.files, 'settings.gradle.kts')
+  want contains(from-marked.root-settings, 'rootProject.name = "item-app"')
+
+# ---- 4. CLI emission integration checks ----
+
+test 'emit-program supports node --units ESM trees, preserves node --monolith, and keeps swift/kotlin semantic unit edges'
+  firm scratch, temp-folder('multi-module-cli-')
+  firm real-scratch, target-test-resolve-real(scratch)
+  firm math-file, target-test-path-join(real-scratch, 'math.term')
+  firm main-file, target-test-path-join(real-scratch, 'main.term')
+  firm math-source
+    text
+      task triple-number
+        take value, like number
+        like number
+
+        back multiply(value, 3)
+  firm main-source
+    text
+      load ./math
+        find triple-number
+
+      task run
+        like number
+
+        back triple-number(14)
+
+  write-path(math-file, math-source)
+  write-path(main-file, main-source)
+
+  firm node-units-result
+    emit-program
+      make program-emit
+        bind root, real-scratch
+        bind file, 'main.term'
+        bind target, 'node'
+        bind units, true
+        bind one-shot, true
+
+  want node-units-result.ok
+
+  sift node-units-result.files
+    case some
+      take emitted-units
+      flex has-package-manifest, false
+      flex has-declaration-file, false
+      flex has-relative-import, false
+
+      walk emitted-units.files
+        take pair
+
+        case is-minimum(pair.length, 2)
+          firm relative-name, pair.get(0)
+          firm body-text, pair.get(1)
+
+          case is-equal(relative-name, 'dist/package.json')
+            save has-package-manifest, true
+
+          case ends-with(relative-name, '.d.ts')
+            save has-declaration-file, true
+
+          case and(ends-with(relative-name, '.mjs'), contains(body-text, 'tripleNumber'))
+            case contains(body-text, 'from \'./')
+              save has-relative-import, true
+
+          case ends-with(relative-name, '.mjs')
+            want not(contains(body-text, './deck/term/runtime'))
+            want not(contains(body-text, './__term_esm_ref__/'))
+
+      want has-package-manifest
+      want has-declaration-file
+      want has-relative-import
+      want ends-with(emitted-units.main, '.mjs')
+    case none
+      want false
+
+  firm node-monolith-result
+    emit-program
+      make program-emit
+        bind root, real-scratch
+        bind file, 'main.term'
+        bind target, 'node'
+        bind units, true
+        bind monolith, true
+        bind one-shot, true
+
+  want node-monolith-result.ok
+
+  sift node-monolith-result.files
+    case some
+      want false
+    case none
+      want contains(node-monolith-result.source, 'function run()')
+
+  firm swift-units-result
+    emit-program
+      make program-emit
+        bind root, real-scratch
+        bind file, 'main.term'
+        bind target, 'swift'
+        bind units, true
+        bind one-shot, true
+
+  want swift-units-result.ok
+
+  sift swift-units-result.files
+    case some
+      take swift-units
+      want is-above(swift-units.edges.length, 0)
+    case none
+      want false
+
+  firm kotlin-units-result
+    emit-program
+      make program-emit
+        bind root, real-scratch
+        bind file, 'main.term'
+        bind target, 'kotlin'
+        bind units, true
+        bind one-shot, true
+
+  want kotlin-units-result.ok
+
+  sift kotlin-units-result.files
+    case some
+      take kotlin-units
+      want is-above(kotlin-units.edges.length, 0)
+    case none
+      want false
+
+  remove-all(scratch)

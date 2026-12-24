@@ -1,0 +1,993 @@
+# FoundationDB / TigerBeetle-style Deterministic Fault-Injection
+# Simulator (`@fate/test/deterministic-sim`).
+#
+# Pure Term implementation with zero ambient randomness and zero
+# host clock dependency:
+#
+# - Seeded deterministic PRNG (`sim-prng`: xorshift32 over 32-bit words)
+# - Virtual monotonic clock (`virtual-clock`) with scheduled timers
+# - Virtual filesystem (`virtual-fs`) separating volatile page cache
+#   from durable storage (`write-temporary`, `fsync`, `atomic-rename`,
+#   `write-direct-torn`, `simulate-crash`, `recover-temporaries`,
+#   open-handle leak tracking, and `ENOSPC` injection)
+# - Virtual network (`virtual-network`) with deterministic packet drop,
+#   reorder, timeout, and connection reset (`ECONNRESET`)
+# - Exhaustive single-point crash/fault injector
+#   (`run-exhaustive-crash-matrix`) crashing at every single I/O step
+#   `0..N` and verifying crash atomicity, zero leaked handles, and
+#   zero orphan temporaries with reproducible failure traces.
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-exclusive-or
+  find shift-left
+  find unsigned-shift-right
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find rune-count
+  find substring
+
+# ---- 1. Pure deterministic PRNG (xorshift32, zero ambient randomness) ----
+
+firm mask-32, 4294967295
+
+form sim-prng
+  link state, like list, like number
+
+task make-sim-prng
+  take seed, like number
+  like sim-prng
+
+  flex initial, bitwise-and(seed, mask-32)
+
+  case is-equal(initial, 0)
+    save initial, 2463534242
+
+  flex words, like list, like number
+    make list
+
+  words.push(initial)
+
+  back
+    make sim-prng
+      bind state, words
+
+task prng-next-word
+  take generator, like sim-prng
+  like number
+
+  flex word, 2463534242
+
+  case is-above(generator.state.length, 0)
+    save word, generator.state.get(0)
+
+  save word, bitwise-and(bitwise-exclusive-or(word, bitwise-and(shift-left(word, 13), mask-32)), mask-32)
+  save word, bitwise-and(bitwise-exclusive-or(word, unsigned-shift-right(word, 17)), mask-32)
+  save word, bitwise-and(bitwise-exclusive-or(word, bitwise-and(shift-left(word, 5), mask-32)), mask-32)
+
+  case is-above(generator.state.length, 0)
+    generator.state.set(0, word)
+
+  back word
+
+task prng-next-bounded
+  take generator, like sim-prng
+  take upper-bound, like number
+  have is-above(upper-bound, 0)
+  like number
+
+  back modulo(prng-next-word(generator), upper-bound)
+
+task prng-hits-percent
+  take generator, like sim-prng
+  take threshold-percent, like number
+  like boolean
+
+  case is-maximum(threshold-percent, 0)
+    back false
+
+  case is-minimum(threshold-percent, 100)
+    back true
+
+  back is-below(prng-next-bounded(generator, 100), threshold-percent)
+
+# ---- 2. Virtual monotonic clock ----
+
+form scheduled-timer
+  link label, like text
+  link fire-tick, like number
+
+form virtual-clock
+  link tick-slot, like list, like number
+  link timers, like list, like scheduled-timer
+
+task make-virtual-clock
+  like virtual-clock
+
+  flex ticks, like list, like number
+    make list
+
+  ticks.push(0)
+
+  flex empty-timers, like list, like scheduled-timer
+    make list
+
+  back
+    make virtual-clock
+      bind tick-slot, ticks
+      bind timers, empty-timers
+
+task clock-now
+  take clock, like virtual-clock
+  like number
+
+  case is-above(clock.tick-slot.length, 0)
+    back clock.tick-slot.get(0)
+
+  back 0
+
+task clock-advance
+  take clock, like virtual-clock
+  take delta, like number
+  have is-minimum(delta, 0)
+  like number
+
+  firm next-tick, add(clock-now(clock), delta)
+
+  case is-above(clock.tick-slot.length, 0)
+    clock.tick-slot.set(0, next-tick)
+
+  back next-tick
+
+task clock-schedule-timer
+  take clock, like virtual-clock
+  take label, like text
+  take delay, like number
+  have is-minimum(delay, 0)
+  like number
+
+  firm fire-at, add(clock-now(clock), delay)
+
+  clock.timers.push
+    make scheduled-timer
+      bind label, label
+      bind fire-tick, fire-at
+
+  back fire-at
+
+task clock-poll-expired
+  take clock, like virtual-clock
+  like list, like text
+
+  firm now, clock-now(clock)
+  flex fired, like list, like text
+    make list
+  flex remaining, like list, like scheduled-timer
+    make list
+
+  walk clock.timers
+    take timer
+
+    fork
+      case is-maximum(timer.fire-tick, now)
+        fired.push(timer.label)
+      miss
+        remaining.push(timer)
+
+  walk clock.timers
+    take ignored
+
+    clock.timers.pop()
+
+  walk remaining
+    take kept
+
+    clock.timers.push(kept)
+
+  back fired
+
+# ---- 3. Virtual filesystem with crash rollback & leak tracking ----
+
+form vfs-counters
+  link step-slot, like list, like number
+  link crashed-slot, like list, like boolean
+
+form virtual-fs
+  link durable-files
+    like hash
+      like text
+      like text
+  link volatile-files
+    like hash
+      like text
+      like text
+  link temporary-paths, like list, like text
+  link open-handles, like list, like text
+  link trace-log, like list, like text
+  link counters, like vfs-counters
+  link crash-at-step, like number
+  link enospc-at-step, like number
+
+task make-virtual-fs
+  take crash-at-step, like number
+  take enospc-at-step, like number
+  like virtual-fs
+
+  flex steps, like list, like number
+    make list
+
+  steps.push(0)
+
+  flex flags, like list, like boolean
+    make list
+
+  flags.push(false)
+
+  flex empty-temps, like list, like text
+    make list
+  flex empty-handles, like list, like text
+    make list
+  flex empty-trace, like list, like text
+    make list
+
+  firm counters
+    make vfs-counters
+      bind step-slot, steps
+      bind crashed-slot, flags
+
+  back
+    make virtual-fs
+      bind durable-files, make hash
+      bind volatile-files, make hash
+      bind temporary-paths, empty-temps
+      bind open-handles, empty-handles
+      bind trace-log, empty-trace
+      bind counters, counters
+      bind crash-at-step, crash-at-step
+      bind enospc-at-step, enospc-at-step
+
+task vfs-current-step
+  take filesystem, like virtual-fs
+  like number
+
+  case is-above(filesystem.counters.step-slot.length, 0)
+    back filesystem.counters.step-slot.get(0)
+
+  back 0
+
+task vfs-is-crashed
+  take filesystem, like virtual-fs
+  like boolean
+
+  case is-above(filesystem.counters.crashed-slot.length, 0)
+    back filesystem.counters.crashed-slot.get(0)
+
+  back false
+
+task vfs-set-crashed, mark private
+  take filesystem, like virtual-fs
+  take flag, like boolean
+  like boolean
+
+  case is-above(filesystem.counters.crashed-slot.length, 0)
+    filesystem.counters.crashed-slot.set(0, flag)
+
+  back flag
+
+task vfs-advance-step, mark private
+  take filesystem, like virtual-fs
+  take label, like text
+  like number
+
+  firm step, vfs-current-step(filesystem)
+
+  filesystem.trace-log.push('step {step}: {label}')
+
+  case is-above(filesystem.counters.step-slot.length, 0)
+    filesystem.counters.step-slot.set(0, add(step, 1))
+
+  back step
+
+# Seed initial durable content prior to the transaction without
+# consuming fault-injection step numbers.
+task vfs-seed-durable
+  take filesystem, like virtual-fs
+  take path, like text
+  take content, like text
+  like boolean
+
+  filesystem.durable-files.set(path, content)
+  filesystem.volatile-files.set(path, content)
+  filesystem.trace-log.push('seed durable {path}')
+
+  back true
+
+task vfs-read-durable
+  take filesystem, like virtual-fs
+  take path, like text
+  like text
+
+  case filesystem.durable-files.has(path)
+    back filesystem.durable-files.get(path)
+
+  back ''
+
+task vfs-remove-from-list, mark private
+  take items, like list, like text
+  take target, like text
+  like boolean
+
+  flex kept, like list, like text
+    make list
+  flex removed, false
+
+  walk items
+    take item
+
+    fork
+      case and(not(removed), is-equal(item, target))
+        save removed, true
+      miss
+        kept.push(item)
+
+  walk items
+    take ignored
+
+    items.pop()
+
+  walk kept
+    take item
+
+    items.push(item)
+
+  back removed
+
+task vfs-simulate-crash
+  take filesystem, like virtual-fs
+  like boolean
+
+  vfs-set-crashed(filesystem, true)
+  filesystem.trace-log.push('crash: power-loss rollback of volatile page cache')
+
+  # Drop all volatile page-cache writes (un-fsynced data is lost).
+  walk filesystem.temporary-paths
+    take temp-path
+
+    filesystem.volatile-files.remove(temp-path)
+
+  # Process crash releases OS file descriptors on reboot.
+  walk filesystem.open-handles
+    take ignored
+
+    filesystem.open-handles.pop()
+
+  back true
+
+# Boot-time recovery sweep removes any orphan temporary files
+# left behind on durable storage after a crash.
+task vfs-recover-temporaries
+  take filesystem, like virtual-fs
+  like number
+
+  flex cleaned, 0
+
+  walk filesystem.temporary-paths
+    take temp-path
+
+    filesystem.durable-files.remove(temp-path)
+    filesystem.volatile-files.remove(temp-path)
+    filesystem.trace-log.push('recover: removed orphan temporary {temp-path}')
+    save cleaned, add(cleaned, 1)
+
+  walk filesystem.temporary-paths
+    take ignored
+
+    filesystem.temporary-paths.pop()
+
+  back cleaned
+
+task vfs-check-fault, mark private
+  take filesystem, like virtual-fs
+  take label, like text
+  like text
+
+  case vfs-is-crashed(filesystem)
+    back 'crashed'
+
+  firm step, vfs-advance-step(filesystem, label)
+
+  case is-equal(step, filesystem.crash-at-step)
+    vfs-simulate-crash(filesystem)
+    back 'crashed'
+
+  case is-equal(step, filesystem.enospc-at-step)
+    filesystem.trace-log.push('fault: enospc at step {step}')
+    back 'enospc'
+
+  back 'ok'
+
+task vfs-open-handle
+  take filesystem, like virtual-fs
+  take handle-name, like text
+  like boolean
+
+  firm status, vfs-check-fault(filesystem, 'open-handle {handle-name}')
+
+  case is-unequal(status, 'ok')
+    back false
+
+  filesystem.open-handles.push(handle-name)
+
+  back true
+
+task vfs-close-handle
+  take filesystem, like virtual-fs
+  take handle-name, like text
+  like boolean
+
+  firm status, vfs-check-fault(filesystem, 'close-handle {handle-name}')
+
+  case is-unequal(status, 'ok')
+    back false
+
+  back vfs-remove-from-list(filesystem.open-handles, handle-name)
+
+task vfs-write-temporary
+  take filesystem, like virtual-fs
+  take temporary-path, like text
+  take content, like text
+  like boolean
+
+  firm status, vfs-check-fault(filesystem, 'write-temporary {temporary-path}')
+
+  case is-unequal(status, 'ok')
+    back false
+
+  filesystem.volatile-files.set(temporary-path, content)
+  filesystem.temporary-paths.push(temporary-path)
+
+  back true
+
+task vfs-fsync-file
+  take filesystem, like virtual-fs
+  take path, like text
+  like boolean
+
+  firm status, vfs-check-fault(filesystem, 'fsync {path}')
+
+  case is-unequal(status, 'ok')
+    back false
+
+  case filesystem.volatile-files.has(path)
+    firm buffered, filesystem.volatile-files.get(path)
+    filesystem.durable-files.set(path, buffered)
+    back true
+
+  back false
+
+task vfs-atomic-rename
+  take filesystem, like virtual-fs
+  take temporary-path, like text
+  take target-path, like text
+  like boolean
+
+  firm status, vfs-check-fault(filesystem, 'atomic-rename {temporary-path} -> {target-path}')
+
+  case is-unequal(status, 'ok')
+    back false
+
+  case filesystem.durable-files.has(temporary-path)
+    firm durable-content, filesystem.durable-files.get(temporary-path)
+    filesystem.durable-files.set(target-path, durable-content)
+    filesystem.volatile-files.set(target-path, durable-content)
+    filesystem.durable-files.remove(temporary-path)
+    filesystem.volatile-files.remove(temporary-path)
+    vfs-remove-from-list(filesystem.temporary-paths, temporary-path)
+    back true
+
+  back false
+
+task vfs-remove-temporary
+  take filesystem, like virtual-fs
+  take temporary-path, like text
+  like boolean
+
+  filesystem.durable-files.remove(temporary-path)
+  filesystem.volatile-files.remove(temporary-path)
+  vfs-remove-from-list(filesystem.temporary-paths, temporary-path)
+  filesystem.trace-log.push('cleanup: removed temporary {temporary-path}')
+
+  back true
+
+# Deliberately buggy non-fsynced direct overwrite writer: writes
+# the first half directly into durable storage, then yields an
+# I/O step where a crash leaves a torn half-written file!
+task vfs-write-direct-torn
+  take filesystem, like virtual-fs
+  take target-path, like text
+  take content, like text
+  like boolean
+
+  firm first-status, vfs-check-fault(filesystem, 'write-direct-head {target-path}')
+
+  case is-unequal(first-status, 'ok')
+    back false
+
+  firm total-runes, rune-count(content)
+  firm half-runes, divide(total-runes, 2)
+  firm partial, substring(content, 0, half-runes)
+
+  filesystem.durable-files.set(target-path, partial)
+  filesystem.volatile-files.set(target-path, partial)
+
+  firm second-status, vfs-check-fault(filesystem, 'write-direct-tail {target-path}')
+
+  case is-unequal(second-status, 'ok')
+    back false
+
+  filesystem.durable-files.set(target-path, content)
+  filesystem.volatile-files.set(target-path, content)
+
+  back true
+
+# ---- 4. Virtual network with deterministic drops, resets, timeouts, reorder ----
+
+form network-fault-policy
+  link drop-percent, like number
+  link reorder-percent, like number
+  link reset-percent, like number
+  link timeout-percent, like number
+  link base-latency-ticks, like number
+
+form network-packet
+  link packet-id, like number
+  link sender, like text
+  link receiver, like text
+  link idempotency-key, like text
+  link payload, like text
+  link deliver-at-tick, like number
+
+form network-stats
+  link next-id-slot, like list, like number
+  link dropped-slot, like list, like number
+  link reset-slot, like list, like number
+  link timeout-slot, like list, like number
+  link reordered-slot, like list, like number
+
+form virtual-network
+  link generator, like sim-prng
+  link clock, like virtual-clock
+  link policy, like network-fault-policy
+  link in-flight, like list, like network-packet
+  link delivered, like list, like network-packet
+  link stats, like network-stats
+  link trace-log, like list, like text
+
+task make-counter-slot, mark private
+  like list, like number
+
+  flex slot, like list, like number
+    make list
+
+  slot.push(0)
+
+  back slot
+
+task bump-counter-slot, mark private
+  take slot, like list, like number
+  like number
+
+  case is-above(slot.length, 0)
+    firm next-value, add(slot.get(0), 1)
+    slot.set(0, next-value)
+    back next-value
+
+  back 0
+
+task read-counter-slot, mark private
+  take slot, like list, like number
+  like number
+
+  case is-above(slot.length, 0)
+    back slot.get(0)
+
+  back 0
+
+task make-virtual-network
+  take seed, like number
+  take policy, like network-fault-policy
+  like virtual-network
+
+  firm stats
+    make network-stats
+      bind next-id-slot, make-counter-slot()
+      bind dropped-slot, make-counter-slot()
+      bind reset-slot, make-counter-slot()
+      bind timeout-slot, make-counter-slot()
+      bind reordered-slot, make-counter-slot()
+
+  flex empty-flight, like list, like network-packet
+    make list
+  flex empty-delivered, like list, like network-packet
+    make list
+  flex empty-trace, like list, like text
+    make list
+
+  back
+    make virtual-network
+      bind generator, make-sim-prng(seed)
+      bind clock, make-virtual-clock()
+      bind policy, policy
+      bind in-flight, empty-flight
+      bind delivered, empty-delivered
+      bind stats, stats
+      bind trace-log, empty-trace
+
+task vnet-send
+  take network, like virtual-network
+  take sender, like text
+  take receiver, like text
+  take idempotency-key, like text
+  take payload, like text
+  like text
+
+  firm packet-id, bump-counter-slot(network.stats.next-id-slot)
+
+  case prng-hits-percent(network.generator, network.policy.drop-percent)
+    bump-counter-slot(network.stats.dropped-slot)
+    network.trace-log.push('packet {packet-id} dropped ({idempotency-key})')
+    back 'dropped'
+
+  case prng-hits-percent(network.generator, network.policy.reset-percent)
+    bump-counter-slot(network.stats.reset-slot)
+    network.trace-log.push('packet {packet-id} ECONNRESET ({idempotency-key})')
+    back 'reset'
+
+  case prng-hits-percent(network.generator, network.policy.timeout-percent)
+    bump-counter-slot(network.stats.timeout-slot)
+    network.trace-log.push('packet {packet-id} timeout ({idempotency-key})')
+    back 'timeout'
+
+  flex latency, network.policy.base-latency-ticks
+
+  case prng-hits-percent(network.generator, network.policy.reorder-percent)
+    bump-counter-slot(network.stats.reordered-slot)
+    save latency, add(latency, add(2, prng-next-bounded(network.generator, 5)))
+    network.trace-log.push('packet {packet-id} reordered +{latency}t ({idempotency-key})')
+
+  firm deliver-at, add(clock-now(network.clock), latency)
+
+  network.in-flight.push
+    make network-packet
+      bind packet-id, packet-id
+      bind sender, sender
+      bind receiver, receiver
+      bind idempotency-key, idempotency-key
+      bind payload, payload
+      bind deliver-at-tick, deliver-at
+
+  network.trace-log.push('packet {packet-id} queued for tick {deliver-at} ({idempotency-key})')
+
+  back 'queued'
+
+task vnet-deliver-ready
+  take network, like virtual-network
+  like list, like network-packet
+
+  firm now, clock-now(network.clock)
+  flex ready, like list, like network-packet
+    make list
+  flex pending, like list, like network-packet
+    make list
+
+  walk network.in-flight
+    take packet
+
+    fork
+      case is-maximum(packet.deliver-at-tick, now)
+        ready.push(packet)
+        network.delivered.push(packet)
+        network.trace-log.push('packet {packet.packet-id} delivered at tick {now}')
+      miss
+        pending.push(packet)
+
+  walk network.in-flight
+    take ignored
+
+    network.in-flight.pop()
+
+  walk pending
+    take kept
+
+    network.in-flight.push(kept)
+
+  back ready
+
+# ---- 5. Exhaustive single-point crash / fault matrix runner ----
+
+form crash-step-result
+  link crash-step, like number
+  link durable-content, like text
+  link is-atomic, like boolean
+  link open-handle-count, like number
+  link orphan-temporary-count, like number
+  link passed, like boolean
+  link detail, like text
+
+form crash-matrix-report
+  link workload-name, like text
+  link all-passed, like boolean
+  link total-crash-points, like number
+  link passed-crash-points, like number
+  link failed-crash-points, like number
+  link first-failed-step, like number
+  link first-failure-detail, like text
+  link first-failure-trace, like list, like text
+  link step-results, like list, like crash-step-result
+
+# Reference atomic file-store workload:
+# `open -> write-temporary -> fsync -> atomic-rename -> close`
+# with cleanup of handles/temporaries on fault.
+task run-atomic-file-store-workload
+  take filesystem, like virtual-fs
+  take target-path, like text
+  take temporary-path, like text
+  take new-content, like text
+  like boolean
+
+  firm opened, vfs-open-handle(filesystem, temporary-path)
+
+  case not(opened)
+    back false
+
+  firm wrote, vfs-write-temporary(filesystem, temporary-path, new-content)
+
+  case not(wrote)
+    vfs-close-handle(filesystem, temporary-path)
+    vfs-remove-temporary(filesystem, temporary-path)
+    back false
+
+  firm synced, vfs-fsync-file(filesystem, temporary-path)
+
+  case not(synced)
+    vfs-close-handle(filesystem, temporary-path)
+    vfs-remove-temporary(filesystem, temporary-path)
+    back false
+
+  firm renamed, vfs-atomic-rename(filesystem, temporary-path, target-path)
+
+  case not(renamed)
+    vfs-close-handle(filesystem, temporary-path)
+    vfs-remove-temporary(filesystem, temporary-path)
+    back false
+
+  vfs-close-handle(filesystem, temporary-path)
+
+  back true
+
+# Deliberately buggy non-fsynced direct-overwrite workload that
+# exposes a torn half-written file when crashed mid-write.
+task run-buggy-direct-overwrite-workload
+  take filesystem, like virtual-fs
+  take target-path, like text
+  take new-content, like text
+  like boolean
+
+  back vfs-write-direct-torn(filesystem, target-path, new-content)
+
+# Run a scripted workload with single-point crash injection at
+# EVERY I/O step `0..maximum-steps` plus a clean no-crash run
+# (`-1`), verifying crash atomicity (`durable == before` or
+# `durable == committed`), zero leaked open handles, and zero
+# orphan temporaries after recovery.
+task run-exhaustive-crash-matrix
+  take workload-name, like text
+  take target-path, like text
+  take before-content, like text
+  take committed-content, like text
+  take maximum-steps, like number
+  take workload
+    like task
+      take filesystem, like virtual-fs
+      like boolean
+  like crash-matrix-report
+
+  flex step-results, like list, like crash-step-result
+    make list
+  flex first-failure-trace, like list, like text
+    make list
+  flex first-failed-step, subtract(0, 1)
+  flex first-failure-detail, ''
+  flex passed-count, 0
+  flex failed-count, 0
+
+  # Step list: clean run (-1) followed by every crash step 0..maximum-steps
+  flex schedule, like list, like number
+    make list
+
+  schedule.push(subtract(0, 1))
+
+  flex step-cursor, 0
+
+  walk case, is-maximum(step-cursor, maximum-steps)
+    schedule.push(step-cursor)
+    save step-cursor, add(step-cursor, 1)
+
+  walk schedule
+    take crash-point
+
+    firm filesystem, make-virtual-fs(crash-point, subtract(0, 1))
+
+    vfs-seed-durable(filesystem, target-path, before-content)
+    workload(filesystem)
+    vfs-recover-temporaries(filesystem)
+
+    firm durable, vfs-read-durable(filesystem, target-path)
+    firm handle-count, filesystem.open-handles.length
+    firm orphan-count, filesystem.temporary-paths.length
+    firm atomic
+      or
+        is-equal(durable, before-content)
+        is-equal(durable, committed-content)
+    firm clean-ok
+      or
+        is-minimum(crash-point, 0)
+        is-equal(durable, committed-content)
+    firm step-passed
+      and
+        atomic
+        clean-ok
+        is-equal(handle-count, 0)
+        is-equal(orphan-count, 0)
+    flex detail, 'crash-atomic and resource-clean at step {crash-point}'
+
+    case not(atomic)
+      save detail, 'torn durable state at crash step {crash-point}: got "{durable}"'
+
+    case and(atomic, not(clean-ok))
+      save detail, 'clean run did not commit expected content: got "{durable}"'
+
+    case and(atomic, clean-ok, is-above(handle-count, 0))
+      save detail, 'leaked {handle-count} open handles at step {crash-point}'
+
+    case and(atomic, clean-ok, is-equal(handle-count, 0), is-above(orphan-count, 0))
+      save detail, 'leaked {orphan-count} orphan temporary files at step {crash-point}'
+
+    step-results.push
+      make crash-step-result
+        bind crash-step, crash-point
+        bind durable-content, durable
+        bind is-atomic, atomic
+        bind open-handle-count, handle-count
+        bind orphan-temporary-count, orphan-count
+        bind passed, step-passed
+        bind detail, detail
+
+    fork
+      case step-passed
+        save passed-count, add(passed-count, 1)
+      miss
+        save failed-count, add(failed-count, 1)
+
+        case is-equal(first-failed-step, subtract(0, 1))
+          save first-failed-step, crash-point
+          save first-failure-detail, detail
+
+          walk filesystem.trace-log
+            take line
+
+            first-failure-trace.push(line)
+
+  back
+    make crash-matrix-report
+      bind workload-name, workload-name
+      bind all-passed, is-equal(failed-count, 0)
+      bind total-crash-points, schedule.length
+      bind passed-crash-points, passed-count
+      bind failed-crash-points, failed-count
+      bind first-failed-step, first-failed-step
+      bind first-failure-detail, first-failure-detail
+      bind first-failure-trace, first-failure-trace
+      bind step-results, step-results
+
+# ---- 6. Deterministic idempotent HTTP/registry retry simulation ----
+
+form retry-simulation-report
+  link seed, like number
+  link attempts, like number
+  link delivered-count, like number
+  link commit-count, like number
+  link dropped-count, like number
+  link reset-count, like number
+  link timeout-count, like number
+  link reordered-count, like number
+  link final-value, like text
+  link trace-log, like list, like text
+
+task run-idempotent-retry-network-sim
+  take seed, like number
+  take attempts, like number
+  take idempotency-key, like text
+  take payload, like text
+  like retry-simulation-report
+
+  firm policy
+    make network-fault-policy
+      bind drop-percent, 20
+      bind reorder-percent, 25
+      bind reset-percent, 15
+      bind timeout-percent, 15
+      bind base-latency-ticks, 1
+  firm network, make-virtual-network(seed, policy)
+  flex committed-keys
+    like hash
+      like text
+      like boolean
+    make hash
+  flex commit-count, 0
+  flex final-value, ''
+  flex attempt-index, 0
+
+  walk case, is-below(attempt-index, attempts)
+    vnet-send
+      bind network, network
+      bind sender, 'client'
+      bind receiver, 'registry'
+      bind idempotency-key, idempotency-key
+      bind payload, payload
+    clock-advance(network.clock, 2)
+
+    firm arrived, vnet-deliver-ready(network)
+
+    walk arrived
+      take packet
+
+      fork
+        case committed-keys.has(packet.idempotency-key)
+          network.trace-log.push('deduplicated retry for {packet.idempotency-key}')
+        miss
+          committed-keys.set(packet.idempotency-key, true)
+          save commit-count, add(commit-count, 1)
+          save final-value, packet.payload
+          network.trace-log.push('committed {packet.idempotency-key} once')
+
+    save attempt-index, add(attempt-index, 1)
+
+  # Flush remaining reordered in-flight packets.
+  clock-advance(network.clock, 20)
+
+  firm flushed, vnet-deliver-ready(network)
+
+  walk flushed
+    take packet
+
+    fork
+      case committed-keys.has(packet.idempotency-key)
+        network.trace-log.push('deduplicated late retry for {packet.idempotency-key}')
+      miss
+        committed-keys.set(packet.idempotency-key, true)
+        save commit-count, add(commit-count, 1)
+        save final-value, packet.payload
+        network.trace-log.push('committed late {packet.idempotency-key} once')
+
+  back
+    make retry-simulation-report
+      bind seed, seed
+      bind attempts, attempts
+      bind delivered-count, network.delivered.length
+      bind commit-count, commit-count
+      bind dropped-count, read-counter-slot(network.stats.dropped-slot)
+      bind reset-count, read-counter-slot(network.stats.reset-slot)
+      bind timeout-count, read-counter-slot(network.stats.timeout-slot)
+      bind reordered-count, read-counter-slot(network.stats.reordered-slot)
+      bind final-value, final-value
+      bind trace-log, network.trace-log

@@ -1,0 +1,2668 @@
+# End-to-End Verification Suite for Exact IEEE-754 Float Constants,
+# x86-64 FP Emitter (`f32`/`f64` + `fneg`), Inline Hardware FP
+# Intrinsics (`__term_sqrt`, `__term_abs`, `__term_floor`),
+# PC-Relative Rodata Addressing, and Fat-Span Length Tracking.
+
+load @fate/base/bytes
+  find bytes
+  find from-text
+  find to-text
+
+load @fate/base/file
+  find write-bytes
+
+load @fate/base/file/permission
+  find write, name write-permission
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/process/run-wait
+  find run-wait
+  find wait-result
+
+load @fate/base/test/temp
+  find temp-folder
+
+load @fate/base/text
+  find contains, name text-contains
+
+load @fate/machine/driver/emit-aarch64
+  find allocated-lir-function
+  find emit-a64-module
+
+load @fate/machine/driver/emit-x86-64
+  find emit-x64-module
+  find x64-os-kind
+
+load @fate/machine/driver/select
+  find select-tir-module-to-lir
+
+load @fate/machine/regalloc/coalesce
+  find allocate-coalescing
+
+load @fate/machine/tir/pass
+  find optimize-tir-module-with-report
+
+load @fate/machine/emit/elf
+  find elf-file-kind
+  find elf-image-input
+  find elf-machine
+  find elf-relocation
+  find elf-relocation-kind
+  find elf-section-kind
+  find elf-symbol
+  find emit-elf-executable
+  find verify-elf-wx-invariants
+
+load @fate/machine/emit/macho
+  find emit-macho-executable
+  find macho-architecture
+  find macho-image-input
+  find macho-relocation
+  find macho-relocation-kind
+  find macho-section-kind
+  find macho-symbol
+  find verify-macho-code-signature
+
+load @fate/machine/isa/aarch64/form
+  find a64-reloc-kind
+
+load @fate/machine/isa/x86-64/form
+  find x64-reloc-kind
+
+load @fate/machine/lir/abi
+  find lower-abi-prologue-epilogue
+  find plan-function-frame
+
+load @fate/machine/lir/form
+  find target-by-name
+
+load @fate/machine/lir/legalize
+  find legalize-function
+
+load @fate/machine/regalloc/linear-scan
+  find allocate-linear-scan
+  find register-assignment
+
+load @fate/machine/regalloc/liveness
+  find compute-liveness
+
+load @fate/machine/tir/form
+  find tir-block
+  find tir-block-param
+  find tir-calling-convention
+  find tir-function
+  find tir-global
+  find tir-instruction
+  find tir-module
+  find tir-op
+  find tir-proof-fact
+  find tir-record-schema
+  find tir-rodata-blob
+  find tir-terminator
+  find tir-type
+  find tir-typed-ptr
+
+# ---- Subprocess & Host Verification Helpers ----
+
+task run-tool
+  mark private
+  mark unsafe
+  take command, like text
+  take arguments, like list, like text
+  like wait-result
+
+  back run-wait(command, arguments, '')
+
+task write-executable-file
+  mark private
+  mark unsafe
+  take directory, like text
+  take file-name, like text
+  take binary, like bytes
+  like text
+
+  firm full-path, '{directory}/{file-name}'
+  write-bytes(full-path, binary)
+  write-permission(full-path, 493)
+
+  back full-path
+
+task verify-macho-with-host-tools
+  mark private
+  mark unsafe
+  take binary-path, like text
+  like boolean
+
+  flex sign-args, like list, like text
+    make list
+  sign-args.push('--verify')
+  sign-args.push('--strict')
+  sign-args.push(binary-path)
+
+  firm sign-res, run-tool('/usr/bin/codesign', sign-args)
+
+  case is-unequal(sign-res.code, 0)
+    back false
+
+  flex dump-args, like list, like text
+    make list
+  dump-args.push('-d')
+  dump-args.push(binary-path)
+
+  firm dump-res, run-tool('/usr/bin/objdump', dump-args)
+
+  case is-unequal(dump-res.code, 0)
+    back false
+
+  firm disasm, to-text(dump-res.output)
+
+  case text-contains(disasm, '<unknown>')
+    back false
+
+  back true
+
+task disassemble-x64-elf
+  mark private
+  mark unsafe
+  take binary-path, like text
+  like text
+
+  flex dump-args, like list, like text
+    make list
+  dump-args.push('-d')
+  dump-args.push('--arch-name=x86-64')
+  dump-args.push(binary-path)
+
+  firm dump-res, run-tool('/usr/bin/objdump', dump-args)
+
+  case is-unequal(dump-res.code, 0)
+    back ''
+
+  back to-text(dump-res.output)
+
+form direct-compile-result
+  link ok, like boolean
+  link binary, like bytes
+  link assembly, like text
+  link diagnostics, like list, like text
+
+task compile-direct, mark private
+  take mod, like tir-module
+  take target-name, like text
+  like direct-compile-result
+
+  flex diagnostics, like list, like text
+    make list
+  firm empty-bytes, from-text('')
+
+  firm opt-res, optimize-tir-module-with-report(mod)
+  firm opt-mod, opt-res.module
+
+  sift target-by-name(target-name)
+    case none
+      diagnostics.push('unsupported target {target-name}')
+      back
+        make direct-compile-result
+          bind ok, false
+          bind binary, empty-bytes
+          bind assembly, ''
+          bind diagnostics, diagnostics
+    case some
+      take value, name target
+      firm lir-mod, select-tir-module-to-lir(opt-mod, target)
+
+      flex allocated, like list, like allocated-lir-function
+        make list
+
+      walk lir-mod.functions
+        take func
+        firm leg-res, legalize-function(func, target)
+        flex empty-callee, make list
+        firm frame-plan
+          plan-function-frame
+            bind func, leg-res.function
+            bind target, target
+            bind used-regs, empty-callee
+            bind spill-slots, 0
+            bind outgoing-arg-slots, 0
+            bind zero-page-base, 0
+        firm abi-fn, lower-abi-prologue-epilogue(leg-res.function, target, frame-plan)
+        firm t1, allocate-coalescing(abi-fn, target)
+        firm alloc, t1.alloc
+
+        fork test, is-above(alloc.conflicts, 0)
+          hold
+            firm live-dbg, compute-liveness(abi-fn, target)
+            flex detail, 'regalloc conflict ({alloc.conflicts}) in {func.name}:'
+            walk live-dbg.intervals
+              take iv
+              flex asgn, '?'
+              case alloc.assignments.has(iv.vreg-id)
+                sift alloc.assignments.get(iv.vreg-id)
+                  case assigned-register
+                    take register
+                    save asgn, 'p{register}'
+                  case assigned-slot
+                    take slot
+                    save asgn, 's{slot}'
+                  case assigned-rematerialized
+                    take immediate
+                    save asgn, 'r{immediate}'
+              flex fx, '-'
+              sift iv.fixed-preg
+                case some
+                  take value
+                  save fx, '{value}'
+                case none
+                  save fx, '-'
+              save detail, '{detail} v{iv.vreg-id}[{iv.start}..{iv.finish}](f={fx})->{asgn}'
+            diagnostics.push(detail)
+        case is-above(alloc.clobber-violations, 0)
+          diagnostics.push('clobber violation in {func.name}')
+
+        allocated.push
+          make allocated-lir-function
+            bind function, alloc.function
+            bind used-callee-saved, alloc.used-callee-saved
+            bind spill-slot-count, alloc.spill-slot-count
+
+      case is-above(diagnostics.length, 0)
+        back
+          make direct-compile-result
+            bind ok, false
+            bind binary, empty-bytes
+            bind assembly, ''
+            bind diagnostics, diagnostics
+
+      sift target-name
+        case 'aarch64-darwin'
+          firm emitted
+            emit-a64-module
+              bind functions, allocated
+              bind entry-name, 'main'
+              bind is-macos, true
+              bind hot-patch-slots, false
+              bind emit-asm, true
+
+          flex symbols, like list, like macho-symbol
+            make list
+          walk emitted.symbols
+            take sym
+            symbols.push
+              make macho-symbol
+                bind name, sym.name
+                bind section, make macho-section-kind.text
+                bind offset, sym.offset
+                bind is-external, sym.is-external
+
+          flex relocations, like list, like macho-relocation
+            make list
+          walk emitted.relocations
+            take rel
+            sift rel.kind
+              case b26
+                relocations.push
+                  make macho-relocation
+                    bind kind, make macho-relocation-kind.aarch64-call-26
+                    bind at-offset, rel.offset
+                    bind target-symbol, rel.symbol
+                    bind addend, rel.addend
+              case adrp21
+                relocations.push
+                  make macho-relocation
+                    bind kind, make macho-relocation-kind.aarch64-adr-21
+                    bind at-offset, rel.offset
+                    bind target-symbol, rel.symbol
+                    bind addend, rel.addend
+              miss turn next
+
+          flex no-imports, like list, like text
+            make list
+          firm macho-res
+            emit-macho-executable
+              make macho-image-input
+                bind architecture, make macho-architecture.aarch64
+                bind identifier, 'float-math-spans'
+                bind text-bytes, emitted.text-bytes
+                bind const-bytes, empty-bytes
+                bind cstring-bytes, empty-bytes
+                bind data-bytes, empty-bytes
+                bind bss-size, 0
+                bind entry-offset, emitted.entry-offset
+                bind entry-symbol-name, emitted.entry-symbol
+                bind symbols, symbols
+                bind relocations, relocations
+                bind libsystem-imports, no-imports
+
+          firm sig-ok, verify-macho-code-signature(macho-res.binary)
+          back
+            make direct-compile-result
+              bind ok, sig-ok
+              bind binary, macho-res.binary
+              bind assembly, emitted.assembly
+              bind diagnostics, diagnostics
+
+        case 'x86-64-linux'
+          firm os-linux, make x64-os-kind.linux
+          firm emitted
+            emit-x64-module
+              bind functions, allocated
+              bind target, target
+              bind entry-name, 'main'
+              bind os-kind, os-linux
+              bind hot-patch-slots, false
+              bind emit-asm, true
+
+          flex symbols, like list, like elf-symbol
+            make list
+          walk emitted.symbols
+            take sym
+            symbols.push
+              make elf-symbol
+                bind name, sym.name
+                bind section, make elf-section-kind.text
+                bind offset, sym.offset
+                bind size, sym.size
+                bind is-global, sym.is-external
+
+          flex relocations, like list, like elf-relocation
+            make list
+          walk emitted.relocations
+            take rel
+            sift rel.kind
+              case rel32
+                relocations.push
+                  make elf-relocation
+                    bind kind, make elf-relocation-kind.x86-64-relative-32
+                    bind at-offset, rel.offset
+                    bind target-symbol, rel.symbol
+                    bind addend, rel.addend
+              case rip32
+                relocations.push
+                  make elf-relocation
+                    bind kind, make elf-relocation-kind.x86-64-relative-32
+                    bind at-offset, rel.offset
+                    bind target-symbol, rel.symbol
+                    bind addend, rel.addend
+              case abs64
+                relocations.push
+                  make elf-relocation
+                    bind kind, make elf-relocation-kind.x86-64-absolute-64
+                    bind at-offset, rel.offset
+                    bind target-symbol, rel.symbol
+                    bind addend, rel.addend
+
+          firm elf-res
+            emit-elf-executable
+              make elf-image-input
+                bind machine, make elf-machine.x86-64
+                bind kind, make elf-file-kind.executable
+                bind text-bytes, emitted.text-bytes
+                bind rodata-bytes, empty-bytes
+                bind data-bytes, empty-bytes
+                bind bss-size, 0
+                bind entry-offset, emitted.entry-offset
+                bind entry-symbol-name, emitted.entry-symbol
+                bind symbols, symbols
+                bind relocations, relocations
+                bind tiny-mode, false
+
+          firm wx-ok, verify-elf-wx-invariants(elf-res.binary)
+          back
+            make direct-compile-result
+              bind ok, wx-ok
+              bind binary, elf-res.binary
+              bind assembly, emitted.assembly
+              bind diagnostics, diagnostics
+
+        miss
+          diagnostics.push('unsupported direct target {target-name}')
+          back
+            make direct-compile-result
+              bind ok, false
+              bind binary, empty-bytes
+              bind assembly, ''
+              bind diagnostics, diagnostics
+
+# ---- Compact TIR Builder Helpers ----
+
+task ty-i64, mark private
+  like tir-type
+
+  back make tir-type.i64
+
+task make-inst-node, mark private
+  take result, like number
+  take result-type, like tir-type
+  take op, like tir-op
+  take label, like text
+  like tir-instruction
+
+  back
+    make tir-instruction
+      bind result, result
+      bind result-type, result-type
+      bind op, op
+      bind proof-proven-safe, false
+      bind source-label, label
+
+task make-param-node, mark private
+  take value-id, like number
+  take param-type, like tir-type
+  take name, like text
+  like tir-block-param
+
+  back
+    make tir-block-param
+      bind value-id, value-id
+      bind param-type, param-type
+      bind name, name
+
+task make-block-node, mark private
+  take id, like number
+  take label, like text
+  take instructions, like list, like tir-instruction
+  take terminator, like tir-terminator
+  like tir-block
+
+  flex empty-params, like list, like tir-block-param
+    make list
+
+  back
+    make tir-block
+      bind id, id
+      bind label, label
+      bind parameters, empty-params
+      bind instructions, instructions
+      bind terminator, terminator
+
+task make-ret-value, mark private
+  take value-id, like number
+  like tir-terminator
+
+  back
+    make tir-terminator.ret
+      bind has-value, true
+      bind value, value-id
+
+task make-branch-term, mark private
+  take cond-id, like number
+  take then-id, like number
+  take else-id, like number
+  like tir-terminator
+
+  flex no-then-args, like list, like number
+    make list
+  flex no-else-args, like list, like number
+    make list
+
+  back
+    make tir-terminator.branch
+      bind condition, cond-id
+      bind then-target, then-id
+      bind then-arguments, no-then-args
+      bind else-target, else-id
+      bind else-arguments, no-else-args
+
+task make-fn-node, mark private
+  take name, like text
+  take params, like list, like tir-block-param
+  take return-type, like tir-type
+  take blocks, like list, like tir-block
+  take next-value-id, like number
+  take is-leaf, like boolean
+  like tir-function
+
+  flex empty-facts, like list, like tir-proof-fact
+    make list
+
+  back
+    make tir-function
+      bind name, name
+      bind parameters, params
+      bind return-type, return-type
+      bind blocks, blocks
+      bind next-value-id, next-value-id
+      bind alloc-zero, true
+      bind leaf, is-leaf
+      bind calling-convention, make tir-calling-convention.term-fast
+      bind proof-facts, empty-facts
+      bind is-exported, true
+
+task make-mod-node, mark private
+  take name, like text
+  take rodata, like list, like tir-rodata-blob
+  take functions, like list, like tir-function
+  like tir-module
+
+  flex empty-globals, like list, like tir-global
+    make list
+  flex empty-records, like list, like tir-record-schema
+    make list
+
+  back
+    make tir-module
+      bind name, name
+      bind rodata, rodata
+      bind globals, empty-globals
+      bind records, empty-records
+      bind functions, functions
+      bind fragment-gaps, make list
+      bind elided-checks, 0
+
+task one-arg-list, mark private
+  take first, like number
+  like list, like number
+
+  flex out, make list
+  out.push(first)
+  back out
+
+# Build a `check-eq` block that branches to `next-id` when `lhs == rhs`
+# or returns `fail-code` via `fail-id`.
+task make-fail-return-block, mark private
+  take block-id, like number
+  take label, like text
+  take val-id, like number
+  take fail-code, like number
+  like tir-block
+
+  flex insts, make list
+  insts.push
+    make-inst-node
+      bind result, val-id
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, fail-code
+          bind result-type, make tir-type.i64
+      bind label, 'fail-code'
+
+  back make-block-node(block-id, label, insts, make-ret-value(val-id))
+
+# ---- TEST 1: Exact IEEE-754 Float Constants (`f64` and `f32`) ----
+
+test 'exact non-zero f64 and f32 float constants survive live ARM64 execution and x86-64 ELF64 encoding'
+  # Helper 1: `pi-scaled(scale: i64) -> i64 = ftoi(3.141592653589793 * itof(scale))`
+  # Passing `scale = 1000000000` yields `3141592653` (distinct from f32 `3141592741`
+  # and impossible if const-float emitted 0.0!).
+  flex pi-params, like list, like tir-block-param
+    make list
+  pi-params.push(make-param-node(0, ty-i64(), 'scale'))
+
+  flex pi-insts, make list
+  pi-insts.push
+    make-inst-node
+      bind result, 1
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.const-float
+          bind value, 3.141592653589793
+          bind result-type, make tir-type.f64
+      bind label, 'pi'
+  pi-insts.push
+    make-inst-node
+      bind result, 2
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.int-to-float
+          bind operand, 0
+          bind target-type, make tir-type.f64
+      bind label, 'scale-f64'
+  pi-insts.push
+    make-inst-node
+      bind result, 3
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.fmul
+          bind left, 1
+          bind right, 2
+      bind label, 'pi-times-scale'
+  pi-insts.push
+    make-inst-node
+      bind result, 4
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.float-to-int
+          bind operand, 3
+          bind target-type, make tir-type.i64
+      bind label, 'pi-int'
+
+  flex pi-blocks, make list
+  pi-blocks.push(make-block-node(0, 'entry', pi-insts, make-ret-value(4)))
+  firm fn-pi, make-fn-node('pi-scaled', pi-params, ty-i64(), pi-blocks, 5, true)
+
+  # Helper 2: `roundtrip-f64(factor: i64) -> i64`
+  # Computes `ftoi(((3.141592653589793 * itof(factor)) + (-2.5)) / 0.125)`.
+  # For `factor = 100`: `((314.1592653589793 - 2.5) / 0.125) = 2493.274... -> 2493`.
+  flex rt-params, like list, like tir-block-param
+    make list
+  rt-params.push(make-param-node(0, ty-i64(), 'factor'))
+
+  flex rt-insts, make list
+  rt-insts.push
+    make-inst-node
+      bind result, 1
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.const-float
+          bind value, 3.141592653589793
+          bind result-type, make tir-type.f64
+      bind label, 'c-pi'
+  rt-insts.push
+    make-inst-node
+      bind result, 2
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.const-float
+          bind value, -2.5
+          bind result-type, make tir-type.f64
+      bind label, 'c-neg-two-half'
+  rt-insts.push
+    make-inst-node
+      bind result, 3
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.const-float
+          bind value, 0.125
+          bind result-type, make tir-type.f64
+      bind label, 'c-eighth'
+  rt-insts.push
+    make-inst-node
+      bind result, 4
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.int-to-float
+          bind operand, 0
+          bind target-type, make tir-type.f64
+      bind label, 'factor-f64'
+  rt-insts.push
+    make-inst-node
+      bind result, 5
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.fmul
+          bind left, 1
+          bind right, 4
+      bind label, 'mul-pi'
+  rt-insts.push
+    make-inst-node
+      bind result, 6
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.fadd
+          bind left, 5
+          bind right, 2
+      bind label, 'add-neg'
+  rt-insts.push
+    make-inst-node
+      bind result, 7
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.fdiv
+          bind left, 6
+          bind right, 3
+      bind label, 'div-eighth'
+  rt-insts.push
+    make-inst-node
+      bind result, 8
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.float-to-int
+          bind operand, 7
+          bind target-type, make tir-type.i64
+      bind label, 'rt-int'
+
+  flex rt-blocks, make list
+  rt-blocks.push(make-block-node(0, 'entry', rt-insts, make-ret-value(8)))
+  firm fn-rt, make-fn-node('roundtrip-f64', rt-params, ty-i64(), rt-blocks, 9, true)
+
+  # Helper 3: `roundtrip-f32(scale: i64) -> i64`
+  # Computes `ftoi(fneg((itof_f32(scale) * 0.125f) + -2.5f) / 0.125f)`.
+  # Every op depends on runtime `scale` so SCCP cannot fold `mulss`/`addss`/`divss`.
+  # For `scale = 8`: `(8.0f * 0.125f) = 1.0f`, `+ -2.5f = -1.5f`,
+  # `fneg = +1.5f`, `/ 0.125f = 12.0f -> 12`.
+  flex f32-params, like list, like tir-block-param
+    make list
+  f32-params.push(make-param-node(0, ty-i64(), 'scale'))
+
+  flex f32-insts, make list
+  f32-insts.push
+    make-inst-node
+      bind result, 1
+      bind result-type, make tir-type.f32
+      bind op
+        make tir-op.const-float
+          bind value, -2.5
+          bind result-type, make tir-type.f32
+      bind label, 'f32-neg-two-half'
+  f32-insts.push
+    make-inst-node
+      bind result, 2
+      bind result-type, make tir-type.f32
+      bind op
+        make tir-op.const-float
+          bind value, 0.125
+          bind result-type, make tir-type.f32
+      bind label, 'f32-eighth'
+  f32-insts.push
+    make-inst-node
+      bind result, 3
+      bind result-type, make tir-type.f32
+      bind op
+        make tir-op.int-to-float
+          bind operand, 0
+          bind target-type, make tir-type.f32
+      bind label, 'scale-f32'
+  f32-insts.push
+    make-inst-node
+      bind result, 4
+      bind result-type, make tir-type.f32
+      bind op
+        make tir-op.fmul
+          bind left, 3
+          bind right, 2
+      bind label, 'f32-prod'
+  f32-insts.push
+    make-inst-node
+      bind result, 5
+      bind result-type, make tir-type.f32
+      bind op
+        make tir-op.fadd
+          bind left, 4
+          bind right, 1
+      bind label, 'f32-sum'
+  f32-insts.push
+    make-inst-node
+      bind result, 6
+      bind result-type, make tir-type.f32
+      bind op
+        make tir-op.fneg
+          bind operand, 5
+      bind label, 'f32-neg'
+  f32-insts.push
+    make-inst-node
+      bind result, 7
+      bind result-type, make tir-type.f32
+      bind op
+        make tir-op.fdiv
+          bind left, 6
+          bind right, 2
+      bind label, 'f32-div'
+  f32-insts.push
+    make-inst-node
+      bind result, 8
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.float-to-int
+          bind operand, 7
+          bind target-type, make tir-type.i64
+      bind label, 'f32-int'
+
+  flex f32-blocks, make list
+  f32-blocks.push(make-block-node(0, 'entry', f32-insts, make-ret-value(8)))
+  firm fn-f32, make-fn-node('roundtrip-f32', f32-params, ty-i64(), f32-blocks, 9, true)
+
+  # Helper 4: `neg-zero-sign-bit(zero-in: i64) -> i64`
+  # Verifies `fneg(itof(0))` produces exact `-0.0` (sign bit 63 set -> `< 0` as signed i64).
+  flex nz-params, like list, like tir-block-param
+    make list
+  nz-params.push(make-param-node(0, ty-i64(), 'zero-in'))
+
+  flex nz-insts, make list
+  nz-insts.push
+    make-inst-node
+      bind result, 1
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.int-to-float
+          bind operand, 0
+          bind target-type, make tir-type.f64
+      bind label, 'z-f64'
+  nz-insts.push
+    make-inst-node
+      bind result, 2
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.fneg
+          bind operand, 1
+      bind label, 'neg-z'
+  nz-insts.push
+    make-inst-node
+      bind result, 3
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.bitcast
+          bind operand, 2
+          bind target-type, make tir-type.i64
+      bind label, 'neg-z-bits'
+  nz-insts.push
+    make-inst-node
+      bind result, 4
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 0
+          bind result-type, make tir-type.i64
+      bind label, 'zero-i64'
+  nz-insts.push
+    make-inst-node
+      bind result, 5
+      bind result-type, make tir-type.bool
+      bind op
+        make tir-op.cmp-lt
+          bind left, 3
+          bind right, 4
+      bind label, 'is-neg-zero'
+
+  flex nz-blocks, make list
+  nz-blocks.push(make-block-node(0, 'entry', nz-insts, make-ret-value(5)))
+  firm fn-nz, make-fn-node('neg-zero-sign-bit', nz-params, ty-i64(), nz-blocks, 6, true)
+
+  # `main() -> i64`: verify all 4 helpers and return 77 on exact match.
+  flex m0-clean, make list
+  m0-clean.push
+    make-inst-node
+      bind result, 0
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 1000000000
+          bind result-type, make tir-type.i64
+      bind label, 'c-1e9'
+  m0-clean.push
+    make-inst-node
+      bind result, 1
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.call
+          bind callee, 'pi-scaled'
+          bind arguments, one-arg-list(0)
+      bind label, 'call-pi'
+  m0-clean.push
+    make-inst-node
+      bind result, 2
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 3141592653
+          bind result-type, make tir-type.i64
+      bind label, 'exp-pi'
+  m0-clean.push
+    make-inst-node
+      bind result, 3
+      bind result-type, make tir-type.bool
+      bind op
+        make tir-op.cmp-eq
+          bind left, 1
+          bind right, 2
+      bind label, 'eq-pi'
+
+  flex m1, make list
+  m1.push
+    make-inst-node
+      bind result, 4
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 100
+          bind result-type, make tir-type.i64
+      bind label, 'c-100'
+  m1.push
+    make-inst-node
+      bind result, 5
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.call
+          bind callee, 'roundtrip-f64'
+          bind arguments, one-arg-list(4)
+      bind label, 'call-rt'
+  m1.push
+    make-inst-node
+      bind result, 6
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 2493
+          bind result-type, make tir-type.i64
+      bind label, 'exp-rt'
+  m1.push
+    make-inst-node
+      bind result, 7
+      bind result-type, make tir-type.bool
+      bind op
+        make tir-op.cmp-eq
+          bind left, 5
+          bind right, 6
+      bind label, 'eq-rt'
+
+  flex m2, make list
+  m2.push
+    make-inst-node
+      bind result, 8
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 8
+          bind result-type, make tir-type.i64
+      bind label, 'c-8'
+  m2.push
+    make-inst-node
+      bind result, 9
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.call
+          bind callee, 'roundtrip-f32'
+          bind arguments, one-arg-list(8)
+      bind label, 'call-f32'
+  m2.push
+    make-inst-node
+      bind result, 10
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 12
+          bind result-type, make tir-type.i64
+      bind label, 'exp-f32'
+  m2.push
+    make-inst-node
+      bind result, 11
+      bind result-type, make tir-type.bool
+      bind op
+        make tir-op.cmp-eq
+          bind left, 9
+          bind right, 10
+      bind label, 'eq-f32'
+
+  flex m3, make list
+  m3.push
+    make-inst-node
+      bind result, 12
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 0
+          bind result-type, make tir-type.i64
+      bind label, 'c-0'
+  m3.push
+    make-inst-node
+      bind result, 13
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.call
+          bind callee, 'neg-zero-sign-bit'
+          bind arguments, one-arg-list(12)
+      bind label, 'call-nz'
+  m3.push
+    make-inst-node
+      bind result, 14
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 1
+          bind result-type, make tir-type.i64
+      bind label, 'exp-nz'
+  m3.push
+    make-inst-node
+      bind result, 15
+      bind result-type, make tir-type.bool
+      bind op
+        make tir-op.cmp-eq
+          bind left, 13
+          bind right, 14
+      bind label, 'eq-nz'
+
+  flex main-blocks, make list
+  main-blocks.push(make-block-node(0, 'check_pi', m0-clean, make-branch-term(3, 1, 5)))
+  main-blocks.push(make-block-node(1, 'check_rt', m1, make-branch-term(7, 2, 6)))
+  main-blocks.push(make-block-node(2, 'check_f32', m2, make-branch-term(11, 3, 7)))
+  main-blocks.push(make-block-node(3, 'check_nz', m3, make-branch-term(15, 4, 8)))
+  main-blocks.push(make-fail-return-block(4, 'ok', 16, 77))
+  main-blocks.push(make-fail-return-block(5, 'fail_pi', 17, 11))
+  main-blocks.push(make-fail-return-block(6, 'fail_rt', 18, 12))
+  main-blocks.push(make-fail-return-block(7, 'fail_f32', 19, 13))
+  main-blocks.push(make-fail-return-block(8, 'fail_nz', 20, 14))
+
+  flex main-params, like list, like tir-block-param
+    make list
+  firm fn-main, make-fn-node('main', main-params, ty-i64(), main-blocks, 21, false)
+
+  flex fns, like list, like tir-function
+    make list
+  fns.push(fn-pi)
+  fns.push(fn-rt)
+  fns.push(fn-f32)
+  fns.push(fn-nz)
+  fns.push(fn-main)
+
+  flex no-rodata, like list, like tir-rodata-blob
+    make list
+  firm mod, make-mod-node('float-consts', no-rodata, fns)
+
+  # Compile and LIVE EXECUTE on Apple Silicon ARM64 Mach-O.
+  firm a64-res, compile-direct(mod, 'aarch64-darwin')
+  want is-absent(a64-res.diagnostics.join(' | '))
+  want a64-res.ok
+  want text-contains(a64-res.assembly, 'fmov d')
+  want text-contains(a64-res.assembly, 'fmov s')
+  want text-contains(a64-res.assembly, 'fneg ')
+
+  firm dir, temp-folder('machine-e2e-float-consts')
+  firm a64-bin, write-executable-file(dir, 'float-consts-arm64', a64-res.binary)
+  want verify-macho-with-host-tools(a64-bin)
+
+  flex no-args, like list, like text
+    make list
+  firm run-res, run-tool(a64-bin, no-args)
+  want is-equal(run-res.code, 77)
+
+  # Compile to Linux x86-64 ELF64 and verify exact instructions.
+  firm x64-res, compile-direct(mod, 'x86-64-linux')
+  want x64-res.ok
+  want verify-elf-wx-invariants(x64-res.binary)
+  want text-contains(x64-res.assembly, 'movabs ')
+  want text-contains(x64-res.assembly, '0x400921fb54442d18')
+  want text-contains(x64-res.assembly, '0xc004000000000000')
+  want text-contains(x64-res.assembly, '0x3fc0000000000000')
+  want text-contains(x64-res.assembly, 'movq xmm')
+  want text-contains(x64-res.assembly, 'addsd ')
+  want text-contains(x64-res.assembly, 'mulsd ')
+  want text-contains(x64-res.assembly, 'divsd ')
+  want text-contains(x64-res.assembly, 'addss ')
+  want text-contains(x64-res.assembly, 'mulss ')
+  want text-contains(x64-res.assembly, 'divss ')
+  want text-contains(x64-res.assembly, 'cvtsi2ss ')
+  want text-contains(x64-res.assembly, 'cvttss2si ')
+  want text-contains(x64-res.assembly, 'xorps ')
+  want not(text-contains(x64-res.assembly, '  nop'))
+
+  firm x64-bin, write-executable-file(dir, 'float-consts-x64', x64-res.binary)
+  firm x64-disasm, disassemble-x64-elf(x64-bin)
+  want text-contains(x64-disasm, 'xorps')
+  want text-contains(x64-disasm, 'addss')
+  want text-contains(x64-disasm, 'mulss')
+  want text-contains(x64-disasm, 'divss')
+  want not(text-contains(x64-disasm, '<unknown>'))
+
+# ---- TEST 2: Inline Hardware FP Intrinsics (`fneg`, `__term_sqrt`, `__term_abs`, `__term_floor`) ----
+
+test 'inline hardware FP intrinsics execute live on ARM64 Mach-O and encode cleanly on x86-64 ELF64'
+  # `test-sqrt-abs(n: i64) -> i64`:
+  #   `a = __term_sqrt(itof(n))` (for n=81 -> 9.0)
+  #   `b = __term_abs(fneg(a))` (-> 9.0)
+  #   `c = __term_sqrt(2.25)` (-> 1.5)
+  #   `d = __term_abs(-17.5)` (-> 17.5)
+  #   returns `ftoi((b + c + d) * 2.0)` = `ftoi(28.0 * 2.0)` = `56`.
+  flex sa-params, like list, like tir-block-param
+    make list
+  sa-params.push(make-param-node(0, ty-i64(), 'n'))
+
+  flex sa-insts, make list
+  sa-insts.push
+    make-inst-node
+      bind result, 1
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.int-to-float
+          bind operand, 0
+          bind target-type, make tir-type.f64
+      bind label, 'n-f64'
+  sa-insts.push
+    make-inst-node
+      bind result, 2
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.call
+          bind callee, '__term_sqrt'
+          bind arguments, one-arg-list(1)
+      bind label, 'sqrt-n'
+  sa-insts.push
+    make-inst-node
+      bind result, 3
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.fneg
+          bind operand, 2
+      bind label, 'neg-sqrt'
+  sa-insts.push
+    make-inst-node
+      bind result, 4
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.call
+          bind callee, '__term_abs'
+          bind arguments, one-arg-list(3)
+      bind label, 'abs-neg-sqrt'
+  sa-insts.push
+    make-inst-node
+      bind result, 5
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.const-float
+          bind value, 2.25
+          bind result-type, make tir-type.f64
+      bind label, 'c-2-25'
+  sa-insts.push
+    make-inst-node
+      bind result, 6
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.call
+          bind callee, '__term_sqrt'
+          bind arguments, one-arg-list(5)
+      bind label, 'sqrt-2-25'
+  sa-insts.push
+    make-inst-node
+      bind result, 7
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.const-float
+          bind value, -17.5
+          bind result-type, make tir-type.f64
+      bind label, 'c-neg-17-5'
+  sa-insts.push
+    make-inst-node
+      bind result, 8
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.call
+          bind callee, '__term_abs'
+          bind arguments, one-arg-list(7)
+      bind label, 'abs-neg-17-5'
+  sa-insts.push
+    make-inst-node
+      bind result, 9
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.fadd
+          bind left, 4
+          bind right, 6
+      bind label, 'sum1'
+  sa-insts.push
+    make-inst-node
+      bind result, 10
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.fadd
+          bind left, 9
+          bind right, 8
+      bind label, 'sum2'
+  sa-insts.push
+    make-inst-node
+      bind result, 11
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.const-float
+          bind value, 2.0
+          bind result-type, make tir-type.f64
+      bind label, 'c-two'
+  sa-insts.push
+    make-inst-node
+      bind result, 12
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.fmul
+          bind left, 10
+          bind right, 11
+      bind label, 'scaled'
+  sa-insts.push
+    make-inst-node
+      bind result, 13
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.float-to-int
+          bind operand, 12
+          bind target-type, make tir-type.i64
+      bind label, 'res'
+
+  flex sa-blocks, make list
+  sa-blocks.push(make-block-node(0, 'entry', sa-insts, make-ret-value(13)))
+  firm fn-sa, make-fn-node('test-sqrt-abs', sa-params, ty-i64(), sa-blocks, 14, true)
+
+  # `test-floor-cases(k: i64) -> i64`:
+  #   `f1 = __term_floor(itof(k) + 0.75)`    (k=3 -> floor(3.75) = 3.0)
+  #   `f2 = __term_floor(fneg(itof(k)) + 0.5)` (k=3 -> floor(-2.5) = -3.0)
+  #   `f3 = __term_floor(-0.125)`            (floor(-0.125) = -1.0)
+  #   `f4 = __term_floor(-5.0)`              (floor(-5.0) = -5.0, exact negative int!)
+  #   `f5 = __term_floor(0.0)`               (floor(0.0) = 0.0)
+  #   returns `ftoi(f1 * 100.0 + f2 * 10.0 + f3 + f4 + f5)` = `300 - 30 - 1 - 5 + 0 = 264`.
+  flex fl-params, like list, like tir-block-param
+    make list
+  fl-params.push(make-param-node(0, ty-i64(), 'k'))
+
+  flex fl-insts, make list
+  fl-insts.push
+    make-inst-node
+      bind result, 1
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.int-to-float
+          bind operand, 0
+          bind target-type, make tir-type.f64
+      bind label, 'kf'
+  fl-insts.push
+    make-inst-node
+      bind result, 2
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.const-float
+          bind value, 0.75
+          bind result-type, make tir-type.f64
+      bind label, 'c-075'
+  fl-insts.push
+    make-inst-node
+      bind result, 3
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.fadd
+          bind left, 1
+          bind right, 2
+      bind label, 'pos-frac'
+  fl-insts.push
+    make-inst-node
+      bind result, 4
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.call
+          bind callee, '__term_floor'
+          bind arguments, one-arg-list(3)
+      bind label, 'fl-1'
+  fl-insts.push
+    make-inst-node
+      bind result, 5
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.fneg
+          bind operand, 1
+      bind label, 'neg-kf'
+  fl-insts.push
+    make-inst-node
+      bind result, 6
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.const-float
+          bind value, 0.5
+          bind result-type, make tir-type.f64
+      bind label, 'c-05'
+  fl-insts.push
+    make-inst-node
+      bind result, 7
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.fadd
+          bind left, 5
+          bind right, 6
+      bind label, 'neg-frac'
+  fl-insts.push
+    make-inst-node
+      bind result, 8
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.call
+          bind callee, '__term_floor'
+          bind arguments, one-arg-list(7)
+      bind label, 'fl-2'
+  fl-insts.push
+    make-inst-node
+      bind result, 9
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.const-float
+          bind value, -0.125
+          bind result-type, make tir-type.f64
+      bind label, 'c-neg-0125'
+  fl-insts.push
+    make-inst-node
+      bind result, 10
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.call
+          bind callee, '__term_floor'
+          bind arguments, one-arg-list(9)
+      bind label, 'fl-3'
+  fl-insts.push
+    make-inst-node
+      bind result, 11
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.const-float
+          bind value, -5.0
+          bind result-type, make tir-type.f64
+      bind label, 'c-neg-5'
+  fl-insts.push
+    make-inst-node
+      bind result, 12
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.call
+          bind callee, '__term_floor'
+          bind arguments, one-arg-list(11)
+      bind label, 'fl-4'
+  fl-insts.push
+    make-inst-node
+      bind result, 13
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.const-float
+          bind value, 0.0
+          bind result-type, make tir-type.f64
+      bind label, 'c-zero'
+  fl-insts.push
+    make-inst-node
+      bind result, 14
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.call
+          bind callee, '__term_floor'
+          bind arguments, one-arg-list(13)
+      bind label, 'fl-5'
+  fl-insts.push
+    make-inst-node
+      bind result, 15
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.const-float
+          bind value, 100.0
+          bind result-type, make tir-type.f64
+      bind label, 'c-100'
+  fl-insts.push
+    make-inst-node
+      bind result, 16
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.const-float
+          bind value, 10.0
+          bind result-type, make tir-type.f64
+      bind label, 'c-10'
+  fl-insts.push
+    make-inst-node
+      bind result, 17
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.fmul
+          bind left, 4
+          bind right, 15
+      bind label, 'f1-100'
+  fl-insts.push
+    make-inst-node
+      bind result, 18
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.fmul
+          bind left, 8
+          bind right, 16
+      bind label, 'f2-10'
+  fl-insts.push
+    make-inst-node
+      bind result, 19
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.fadd
+          bind left, 17
+          bind right, 18
+      bind label, 'acc1'
+  fl-insts.push
+    make-inst-node
+      bind result, 20
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.fadd
+          bind left, 19
+          bind right, 10
+      bind label, 'acc2'
+  fl-insts.push
+    make-inst-node
+      bind result, 21
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.fadd
+          bind left, 20
+          bind right, 12
+      bind label, 'acc3'
+  fl-insts.push
+    make-inst-node
+      bind result, 22
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.fadd
+          bind left, 21
+          bind right, 14
+      bind label, 'acc4'
+  fl-insts.push
+    make-inst-node
+      bind result, 23
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.float-to-int
+          bind operand, 22
+          bind target-type, make tir-type.i64
+      bind label, 'out-i64'
+
+  flex fl-blocks, make list
+  fl-blocks.push(make-block-node(0, 'entry', fl-insts, make-ret-value(23)))
+  firm fn-fl, make-fn-node('test-floor-cases', fl-params, ty-i64(), fl-blocks, 24, true)
+
+  # `test-f32-intrinsics(v: i64) -> i64`:
+  #   `s = __term_sqrt(itof_f32(v))` (v=16 -> 4.0f)
+  #   `a = __term_abs(-3.5f)` (-> 3.5f)
+  #   `fl = __term_floor(-1.25f)` (-> -2.0f)
+  #   returns `ftoi((s + a + fl) * 2.0f)` = `ftoi(5.5f * 2.0f)` = `11`.
+  flex f32i-params, like list, like tir-block-param
+    make list
+  f32i-params.push(make-param-node(0, ty-i64(), 'v'))
+
+  flex f32i-insts, make list
+  f32i-insts.push
+    make-inst-node
+      bind result, 1
+      bind result-type, make tir-type.f32
+      bind op
+        make tir-op.int-to-float
+          bind operand, 0
+          bind target-type, make tir-type.f32
+      bind label, 'v-f32'
+  f32i-insts.push
+    make-inst-node
+      bind result, 2
+      bind result-type, make tir-type.f32
+      bind op
+        make tir-op.call
+          bind callee, '__term_sqrt'
+          bind arguments, one-arg-list(1)
+      bind label, 'sqrt-f32'
+  f32i-insts.push
+    make-inst-node
+      bind result, 3
+      bind result-type, make tir-type.f32
+      bind op
+        make tir-op.const-float
+          bind value, -3.5
+          bind result-type, make tir-type.f32
+      bind label, 'c-neg-3-5'
+  f32i-insts.push
+    make-inst-node
+      bind result, 4
+      bind result-type, make tir-type.f32
+      bind op
+        make tir-op.call
+          bind callee, '__term_abs'
+          bind arguments, one-arg-list(3)
+      bind label, 'abs-f32'
+  f32i-insts.push
+    make-inst-node
+      bind result, 5
+      bind result-type, make tir-type.f32
+      bind op
+        make tir-op.const-float
+          bind value, -1.25
+          bind result-type, make tir-type.f32
+      bind label, 'c-neg-1-25'
+  f32i-insts.push
+    make-inst-node
+      bind result, 6
+      bind result-type, make tir-type.f32
+      bind op
+        make tir-op.call
+          bind callee, '__term_floor'
+          bind arguments, one-arg-list(5)
+      bind label, 'floor-f32'
+  f32i-insts.push
+    make-inst-node
+      bind result, 7
+      bind result-type, make tir-type.f32
+      bind op
+        make tir-op.fadd
+          bind left, 2
+          bind right, 4
+      bind label, 'f32-s1'
+  f32i-insts.push
+    make-inst-node
+      bind result, 8
+      bind result-type, make tir-type.f32
+      bind op
+        make tir-op.fadd
+          bind left, 7
+          bind right, 6
+      bind label, 'f32-s2'
+  f32i-insts.push
+    make-inst-node
+      bind result, 9
+      bind result-type, make tir-type.f32
+      bind op
+        make tir-op.const-float
+          bind value, 2.0
+          bind result-type, make tir-type.f32
+      bind label, 'f32-two'
+  f32i-insts.push
+    make-inst-node
+      bind result, 10
+      bind result-type, make tir-type.f32
+      bind op
+        make tir-op.fmul
+          bind left, 8
+          bind right, 9
+      bind label, 'f32-mul'
+  f32i-insts.push
+    make-inst-node
+      bind result, 11
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.float-to-int
+          bind operand, 10
+          bind target-type, make tir-type.i64
+      bind label, 'f32-out'
+
+  flex f32i-blocks, make list
+  f32i-blocks.push(make-block-node(0, 'entry', f32i-insts, make-ret-value(11)))
+  firm fn-f32i, make-fn-node('test-f32-intrinsics', f32i-params, ty-i64(), f32i-blocks, 12, true)
+
+  # `main()`: check `test-sqrt-abs(81) == 56`, `test-floor-cases(3) == 264`,
+  # `test-f32-intrinsics(16) == 11`, return 88 on success.
+  flex b0, make list
+  b0.push
+    make-inst-node
+      bind result, 0
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 81
+          bind result-type, make tir-type.i64
+      bind label, 'c-81'
+  b0.push
+    make-inst-node
+      bind result, 1
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.call
+          bind callee, 'test-sqrt-abs'
+          bind arguments, one-arg-list(0)
+      bind label, 'r-sa'
+  b0.push
+    make-inst-node
+      bind result, 2
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 56
+          bind result-type, make tir-type.i64
+      bind label, 'exp-sa'
+  b0.push
+    make-inst-node
+      bind result, 3
+      bind result-type, make tir-type.bool
+      bind op
+        make tir-op.cmp-eq
+          bind left, 1
+          bind right, 2
+      bind label, 'eq-sa'
+
+  flex b1, make list
+  b1.push
+    make-inst-node
+      bind result, 4
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 3
+          bind result-type, make tir-type.i64
+      bind label, 'c-3'
+  b1.push
+    make-inst-node
+      bind result, 5
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.call
+          bind callee, 'test-floor-cases'
+          bind arguments, one-arg-list(4)
+      bind label, 'r-fl'
+  b1.push
+    make-inst-node
+      bind result, 6
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 264
+          bind result-type, make tir-type.i64
+      bind label, 'exp-fl'
+  b1.push
+    make-inst-node
+      bind result, 7
+      bind result-type, make tir-type.bool
+      bind op
+        make tir-op.cmp-eq
+          bind left, 5
+          bind right, 6
+      bind label, 'eq-fl'
+
+  flex b2, make list
+  b2.push
+    make-inst-node
+      bind result, 8
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 16
+          bind result-type, make tir-type.i64
+      bind label, 'c-16'
+  b2.push
+    make-inst-node
+      bind result, 9
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.call
+          bind callee, 'test-f32-intrinsics'
+          bind arguments, one-arg-list(8)
+      bind label, 'r-f32'
+  b2.push
+    make-inst-node
+      bind result, 10
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 11
+          bind result-type, make tir-type.i64
+      bind label, 'exp-f32'
+  b2.push
+    make-inst-node
+      bind result, 11
+      bind result-type, make tir-type.bool
+      bind op
+        make tir-op.cmp-eq
+          bind left, 9
+          bind right, 10
+      bind label, 'eq-f32'
+
+  flex m-blocks, make list
+  m-blocks.push(make-block-node(0, 'check_sa', b0, make-branch-term(3, 1, 4)))
+  m-blocks.push(make-block-node(1, 'check_fl', b1, make-branch-term(7, 2, 5)))
+  m-blocks.push(make-block-node(2, 'check_f32i', b2, make-branch-term(11, 3, 6)))
+  m-blocks.push(make-fail-return-block(3, 'ok', 12, 88))
+  m-blocks.push(make-fail-return-block(4, 'fail_sa', 13, 21))
+  m-blocks.push(make-fail-return-block(5, 'fail_fl', 14, 22))
+  m-blocks.push(make-fail-return-block(6, 'fail_f32i', 15, 23))
+
+  flex empty-params, like list, like tir-block-param
+    make list
+  firm fn-main, make-fn-node('main', empty-params, ty-i64(), m-blocks, 16, false)
+
+  flex fns, like list, like tir-function
+    make list
+  fns.push(fn-sa)
+  fns.push(fn-fl)
+  fns.push(fn-f32i)
+  fns.push(fn-main)
+
+  flex no-rodata, like list, like tir-rodata-blob
+    make list
+  firm mod, make-mod-node('fp-intrinsics', no-rodata, fns)
+
+  # Compile and LIVE EXECUTE on Apple Silicon ARM64 Mach-O.
+  firm a64-res, compile-direct(mod, 'aarch64-darwin')
+  want is-absent(a64-res.diagnostics.join(' | '))
+  want a64-res.ok
+  want text-contains(a64-res.assembly, 'fsqrt d')
+  want text-contains(a64-res.assembly, 'fsqrt s')
+  want text-contains(a64-res.assembly, 'fabs d')
+  want text-contains(a64-res.assembly, 'fabs s')
+  want text-contains(a64-res.assembly, 'fneg d')
+  want not(text-contains(a64-res.assembly, '___term_sqrt'))
+  want not(text-contains(a64-res.assembly, '___term_abs'))
+  want not(text-contains(a64-res.assembly, '___term_floor'))
+
+  firm dir, temp-folder('machine-e2e-fp-intrinsics')
+  firm a64-bin, write-executable-file(dir, 'fp-intrinsics-arm64', a64-res.binary)
+  want verify-macho-with-host-tools(a64-bin)
+
+  flex no-args, like list, like text
+    make list
+  firm run-res, run-tool(a64-bin, no-args)
+  want is-equal(run-res.code, 88)
+
+  # Compile to Linux x86-64 ELF64 and assert direct SSE2 encodings.
+  firm x64-res, compile-direct(mod, 'x86-64-linux')
+  want x64-res.ok
+  want verify-elf-wx-invariants(x64-res.binary)
+  want text-contains(x64-res.assembly, 'sqrtsd ')
+  want text-contains(x64-res.assembly, 'sqrtss ')
+  want text-contains(x64-res.assembly, 'andps ')
+  want text-contains(x64-res.assembly, 'xorps ')
+  want text-contains(x64-res.assembly, 'ucomisd ')
+  want text-contains(x64-res.assembly, 'ucomiss ')
+  want not(text-contains(x64-res.assembly, '__term_sqrt'))
+  want not(text-contains(x64-res.assembly, '__term_abs'))
+  want not(text-contains(x64-res.assembly, '__term_floor'))
+
+  firm x64-bin, write-executable-file(dir, 'fp-intrinsics-x64', x64-res.binary)
+  firm x64-disasm, disassemble-x64-elf(x64-bin)
+  want text-contains(x64-disasm, 'sqrtsd')
+  want text-contains(x64-disasm, 'sqrtss')
+  want text-contains(x64-disasm, 'andps')
+  want text-contains(x64-disasm, 'xorps')
+  want not(text-contains(x64-disasm, '<unknown>'))
+
+# ---- TEST 3: Fat Spans (`span-make`, `span-ptr`, `span-len`, `bounds-check`) ----
+
+test 'span-make tracks real runtime length through span-len, bounds-check, calls, and memory load/store'
+  # Helper: `inspect-span(s: span<i64>) -> i64`
+  # Checks `bounds-check(41, span-len(s))` and returns `span-len(s)` (42!).
+  firm span-i64, make tir-type.span, bind element, make tir-type.i64
+  flex sp-params, like list, like tir-block-param
+    make list
+  sp-params.push(make-param-node(0, span-i64, 's'))
+
+  flex sp-insts, make list
+  sp-insts.push
+    make-inst-node
+      bind result, 1
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.span-len
+          bind span-value, 0
+      bind label, 'param-span-len'
+  sp-insts.push
+    make-inst-node
+      bind result, 2
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 41
+          bind result-type, make tir-type.i64
+      bind label, 'idx-41'
+  sp-insts.push
+    make-inst-node
+      bind result, -1
+      bind result-type, make tir-type.void
+      bind op
+        make tir-op.bounds-check
+          bind index, 2
+          bind length, 1
+      bind label, 'check-in-bounds'
+
+  flex sp-blocks, make list
+  sp-blocks.push(make-block-node(0, 'entry', sp-insts, make-ret-value(1)))
+  firm fn-inspect, make-fn-node('inspect-span', sp-params, ty-i64(), sp-blocks, 3, true)
+
+  # `main()`:
+  #   1. `buf = alloca(8)` and store `99` at `buf`
+  #   2. `sp = span-make(buf, 42)`
+  #   3. `len1 = span-len(sp)` (must be 42!)
+  #   4. `slot = alloca(16)`, store `sp` into `slot`, load `sp2 = load(slot, span)`
+  #   5. `len2 = inspect-span(sp2)` (passes span across ABI call + bounds-check(41, 42)!)
+  #   6. `elem = load(span-ptr(sp2), i64)` (must be 99!)
+  #   7. Verify `len1 == 42`, `len2 == 42`, `elem == 99` -> return `len1` (42)!
+  flex m0, make list
+  m0.push
+    make-inst-node
+      bind result, 0
+      bind result-type, tir-typed-ptr(make tir-type.i64)
+      bind op
+        make tir-op.alloca
+          bind allocated-type, make tir-type.i64
+          bind count, 1
+          bind byte-size, 8
+          bind alignment, 8
+      bind label, 'buf'
+  m0.push
+    make-inst-node
+      bind result, 1
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 99
+          bind result-type, make tir-type.i64
+      bind label, 'c-99'
+  m0.push
+    make-inst-node
+      bind result, -1
+      bind result-type, make tir-type.void
+      bind op
+        make tir-op.store
+          bind address, 0
+          bind value, 1
+          bind value-type, make tir-type.i64
+          bind alignment, 8
+      bind label, 'store-elem'
+  m0.push
+    make-inst-node
+      bind result, 2
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 42
+          bind result-type, make tir-type.i64
+      bind label, 'c-42'
+  m0.push
+    make-inst-node
+      bind result, 3
+      bind result-type, span-i64
+      bind op
+        make tir-op.span-make
+          bind pointer, 0
+          bind length, 2
+      bind label, 'sp'
+  m0.push
+    make-inst-node
+      bind result, 4
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.span-len
+          bind span-value, 3
+      bind label, 'len1'
+  m0.push
+    make-inst-node
+      bind result, 5
+      bind result-type, tir-typed-ptr(span-i64)
+      bind op
+        make tir-op.alloca
+          bind allocated-type, span-i64
+          bind count, 1
+          bind byte-size, 16
+          bind alignment, 8
+      bind label, 'span-slot'
+  m0.push
+    make-inst-node
+      bind result, -1
+      bind result-type, make tir-type.void
+      bind op
+        make tir-op.store
+          bind address, 5
+          bind value, 3
+          bind value-type, span-i64
+          bind alignment, 8
+      bind label, 'store-span'
+  m0.push
+    make-inst-node
+      bind result, 6
+      bind result-type, span-i64
+      bind op
+        make tir-op.load
+          bind address, 5
+          bind value-type, span-i64
+          bind alignment, 8
+      bind label, 'load-span'
+  m0.push
+    make-inst-node
+      bind result, 7
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.call
+          bind callee, 'inspect-span'
+          bind arguments, one-arg-list(6)
+      bind label, 'len2'
+  m0.push
+    make-inst-node
+      bind result, 8
+      bind result-type, tir-typed-ptr(make tir-type.i64)
+      bind op
+        make tir-op.span-ptr
+          bind span-value, 6
+      bind label, 'ptr2'
+  m0.push
+    make-inst-node
+      bind result, 9
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.load
+          bind address, 8
+          bind value-type, make tir-type.i64
+          bind alignment, 8
+      bind label, 'elem-loaded'
+  m0.push
+    make-inst-node
+      bind result, 10
+      bind result-type, make tir-type.bool
+      bind op
+        make tir-op.cmp-eq
+          bind left, 4
+          bind right, 7
+      bind label, 'lens-match'
+
+  flex m1, make list
+  m1.push
+    make-inst-node
+      bind result, 11
+      bind result-type, make tir-type.bool
+      bind op
+        make tir-op.cmp-eq
+          bind left, 9
+          bind right, 1
+      bind label, 'elem-match'
+
+  flex m-blocks, make list
+  m-blocks.push(make-block-node(0, 'entry', m0, make-branch-term(10, 1, 3)))
+  m-blocks.push(make-block-node(1, 'check_elem', m1, make-branch-term(11, 2, 4)))
+  m-blocks.push(make-block-node(2, 'ret_len', make(list), make-ret-value(4)))
+  m-blocks.push(make-fail-return-block(3, 'fail_len', 12, 31))
+  m-blocks.push(make-fail-return-block(4, 'fail_elem', 13, 32))
+
+  flex empty-params, like list, like tir-block-param
+    make list
+  firm fn-main, make-fn-node('main', empty-params, ty-i64(), m-blocks, 14, false)
+
+  flex fns, like list, like tir-function
+    make list
+  fns.push(fn-inspect)
+  fns.push(fn-main)
+
+  flex no-rodata, like list, like tir-rodata-blob
+    make list
+  firm mod, make-mod-node('span-tracking', no-rodata, fns)
+
+  # Compile and LIVE EXECUTE on Apple Silicon ARM64 Mach-O.
+  firm a64-res, compile-direct(mod, 'aarch64-darwin')
+  want is-absent(a64-res.diagnostics.join(' | '))
+  want a64-res.ok
+
+  firm dir, temp-folder('machine-e2e-spans')
+  firm a64-bin, write-executable-file(dir, 'spans-arm64', a64-res.binary)
+  want verify-macho-with-host-tools(a64-bin)
+
+  flex no-args, like list, like text
+    make list
+  firm run-res, run-tool(a64-bin, no-args)
+  want is-equal(run-res.code, 42)
+
+  # Compile to Linux x86-64 ELF64 and verify W^X + disassembly.
+  firm x64-res, compile-direct(mod, 'x86-64-linux')
+  want x64-res.ok
+  want verify-elf-wx-invariants(x64-res.binary)
+
+  firm x64-bin, write-executable-file(dir, 'spans-x64', x64-res.binary)
+  firm x64-disasm, disassemble-x64-elf(x64-bin)
+  want not(text-contains(x64-disasm, '<unknown>'))
+
+# ---- TEST 4: PC-Relative Rodata Addressing (`const-rodata` + `__term_rodata_addr`) ----
+
+test 'const-rodata and __term_rodata_addr emit PC-relative adr/lea relocations and read live rodata on ARM64'
+  # Function `main() -> i64`:
+  #   `p1 = const-rodata(0, 5)` -> points to "Hello"
+  #   `b0 = load(p1, u8)`       -> 'H' (72)
+  #   `p2 = __term_rodata_addr(0)` -> also points to "Hello"
+  #   `b1 = load(p2, u8)`       -> 'H' (72)
+  #   returns `b0 + (b1 - 72)` = `72`!
+  flex m-insts, make list
+  m-insts.push
+    make-inst-node
+      bind result, 0
+      bind result-type, tir-typed-ptr(make tir-type.u8)
+      bind op
+        make tir-op.const-rodata
+          bind blob-index, 0
+          bind byte-length, 5
+      bind label, 'ro-ptr-1'
+  m-insts.push
+    make-inst-node
+      bind result, 1
+      bind result-type, make tir-type.u8
+      bind op
+        make tir-op.load
+          bind address, 0
+          bind value-type, make tir-type.u8
+          bind alignment, 1
+      bind label, 'load-b0'
+  m-insts.push
+    make-inst-node
+      bind result, 2
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 0
+          bind result-type, make tir-type.i64
+      bind label, 'blob-id-0'
+  m-insts.push
+    make-inst-node
+      bind result, 3
+      bind result-type, tir-typed-ptr(make tir-type.u8)
+      bind op
+        make tir-op.call
+          bind callee, '__term_rodata_addr'
+          bind arguments, one-arg-list(2)
+      bind label, 'ro-ptr-2'
+  m-insts.push
+    make-inst-node
+      bind result, 4
+      bind result-type, make tir-type.u8
+      bind op
+        make tir-op.load
+          bind address, 3
+          bind value-type, make tir-type.u8
+          bind alignment, 1
+      bind label, 'load-b1'
+  m-insts.push
+    make-inst-node
+      bind result, 5
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 72
+          bind result-type, make tir-type.i64
+      bind label, 'c-72'
+  m-insts.push
+    make-inst-node
+      bind result, 6
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.sub-unchecked
+          bind left, 4
+          bind right, 5
+      bind label, 'diff'
+  m-insts.push
+    make-inst-node
+      bind result, 7
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.add-unchecked
+          bind left, 1
+          bind right, 6
+      bind label, 'sum'
+
+  flex m-blocks, make list
+  m-blocks.push(make-block-node(0, 'entry', m-insts, make-ret-value(7)))
+
+  flex empty-params, like list, like tir-block-param
+    make list
+  firm fn-main, make-fn-node('main', empty-params, ty-i64(), m-blocks, 8, true)
+
+  flex fns, like list, like tir-function
+    make list
+  fns.push(fn-main)
+
+  flex octets, make list
+  octets.push(72)
+  octets.push(101)
+  octets.push(108)
+  octets.push(108)
+  octets.push(111)
+
+  flex rodata, like list, like tir-rodata-blob
+    make list
+  rodata.push
+    make tir-rodata-blob
+      bind id, 0
+      bind name, '__term_rodata_0'
+      bind octets, octets
+      bind alignment, 8
+      bind is-string, true
+      bind text-preview, 'Hello'
+
+  firm mod, make-mod-node('rodata-reloc', rodata, fns)
+  firm rodata-bytes, from-text('Hello')
+  firm empty-bytes, from-text('')
+
+  # AArch64 Darwin: verify `adr` + `adrp21` relocation, link with
+  # `const-bytes`, sign, and execute live reading `'H'` (72)!
+  sift target-by-name('aarch64-darwin')
+    case none
+      want false
+    case some
+      take value, name a64-target
+      firm a64-lir, select-tir-module-to-lir(mod, a64-target)
+      firm a64-leg, legalize-function(a64-lir.functions.get(0), a64-target)
+      firm a64-plan
+        plan-function-frame
+          bind func, a64-leg.function
+          bind target, a64-target
+          bind used-regs, make list
+          bind spill-slots, 0
+          bind outgoing-arg-slots, 0
+          bind zero-page-base, 0
+      firm a64-abi, lower-abi-prologue-epilogue(a64-leg.function, a64-target, a64-plan)
+      firm a64-alloc, allocate-linear-scan(a64-abi, a64-target)
+      want is-equal(a64-alloc.conflicts, 0)
+
+      flex a64-fns, like list, like allocated-lir-function
+        make list
+      a64-fns.push
+        make allocated-lir-function
+          bind function, a64-alloc.function
+          bind used-callee-saved, a64-alloc.used-callee-saved
+          bind spill-slot-count, a64-alloc.spill-slot-count
+
+      firm a64-emitted
+        emit-a64-module
+          bind functions, a64-fns
+          bind entry-name, 'main'
+          bind is-macos, true
+          bind hot-patch-slots, false
+          bind emit-asm, true
+
+      want text-contains(a64-emitted.assembly, 'adr x')
+      want text-contains(a64-emitted.assembly, '__term_rodata_0')
+      want is-equal(a64-emitted.relocations.length, 2)
+
+      flex macho-syms, like list, like macho-symbol
+        make list
+      walk a64-emitted.symbols
+        take sym
+        macho-syms.push
+          make macho-symbol
+            bind name, sym.name
+            bind section, make macho-section-kind.text
+            bind offset, sym.offset
+            bind is-external, sym.is-external
+      macho-syms.push
+        make macho-symbol
+          bind name, '__term_rodata_0'
+          bind section, make macho-section-kind.const-data
+          bind offset, 0
+          bind is-external, false
+
+      flex macho-relocs, like list, like macho-relocation
+        make list
+      walk a64-emitted.relocations
+        take rel
+        sift rel.kind
+          case adrp21
+            macho-relocs.push
+              make macho-relocation
+                bind kind, make macho-relocation-kind.aarch64-adr-21
+                bind at-offset, rel.offset
+                bind target-symbol, rel.symbol
+                bind addend, rel.addend
+          miss turn next
+
+      want is-equal(macho-relocs.length, 2)
+
+      flex no-imports, like list, like text
+        make list
+      firm macho-res
+        emit-macho-executable
+          make macho-image-input
+            bind architecture, make macho-architecture.aarch64
+            bind identifier, 'rodata-reloc-test'
+            bind text-bytes, a64-emitted.text-bytes
+            bind const-bytes, rodata-bytes
+            bind cstring-bytes, empty-bytes
+            bind data-bytes, empty-bytes
+            bind bss-size, 0
+            bind entry-offset, a64-emitted.entry-offset
+            bind entry-symbol-name, a64-emitted.entry-symbol
+            bind symbols, macho-syms
+            bind relocations, macho-relocs
+            bind libsystem-imports, no-imports
+
+      want verify-macho-code-signature(macho-res.binary)
+
+      firm dir, temp-folder('machine-e2e-rodata')
+      firm a64-bin, write-executable-file(dir, 'rodata-arm64', macho-res.binary)
+      want verify-macho-with-host-tools(a64-bin)
+
+      flex no-args, like list, like text
+        make list
+      firm run-res, run-tool(a64-bin, no-args)
+      want is-equal(run-res.code, 72)
+
+  # x86-64 Linux: verify `lea reg, [rip + __term_rodata_0]` + `rip32` relocation
+  # and valid ELF64 linking + objdump!
+  sift target-by-name('x86-64-linux')
+    case none
+      want false
+    case some
+      take value, name x64-target
+      firm x64-lir, select-tir-module-to-lir(mod, x64-target)
+      firm x64-leg, legalize-function(x64-lir.functions.get(0), x64-target)
+      firm x64-plan
+        plan-function-frame
+          bind func, x64-leg.function
+          bind target, x64-target
+          bind used-regs, make list
+          bind spill-slots, 0
+          bind outgoing-arg-slots, 0
+          bind zero-page-base, 0
+      firm x64-abi, lower-abi-prologue-epilogue(x64-leg.function, x64-target, x64-plan)
+      firm x64-alloc, allocate-linear-scan(x64-abi, x64-target)
+      want is-equal(x64-alloc.conflicts, 0)
+
+      flex x64-fns, like list, like allocated-lir-function
+        make list
+      x64-fns.push
+        make allocated-lir-function
+          bind function, x64-alloc.function
+          bind used-callee-saved, x64-alloc.used-callee-saved
+          bind spill-slot-count, x64-alloc.spill-slot-count
+
+      firm x64-emitted
+        emit-x64-module
+          bind functions, x64-fns
+          bind target, x64-target
+          bind entry-name, 'main'
+          bind os-kind, make x64-os-kind.linux
+          bind hot-patch-slots, false
+          bind emit-asm, true
+
+      want text-contains(x64-emitted.assembly, 'lea ')
+      want text-contains(x64-emitted.assembly, '[rip + __term_rodata_0]')
+      want is-equal(x64-emitted.relocations.length, 2)
+
+      flex elf-syms, like list, like elf-symbol
+        make list
+      walk x64-emitted.symbols
+        take sym
+        elf-syms.push
+          make elf-symbol
+            bind name, sym.name
+            bind section, make elf-section-kind.text
+            bind offset, sym.offset
+            bind size, sym.size
+            bind is-global, sym.is-external
+      elf-syms.push
+        make elf-symbol
+          bind name, '__term_rodata_0'
+          bind section, make elf-section-kind.rodata
+          bind offset, 0
+          bind size, 5
+          bind is-global, false
+
+      flex elf-relocs, like list, like elf-relocation
+        make list
+      walk x64-emitted.relocations
+        take rel
+        sift rel.kind
+          case rip32
+            elf-relocs.push
+              make elf-relocation
+                bind kind, make elf-relocation-kind.x86-64-relative-32
+                bind at-offset, rel.offset
+                bind target-symbol, rel.symbol
+                bind addend, rel.addend
+          miss turn next
+
+      want is-equal(elf-relocs.length, 2)
+
+      firm elf-res
+        emit-elf-executable
+          make elf-image-input
+            bind machine, make elf-machine.x86-64
+            bind kind, make elf-file-kind.executable
+            bind text-bytes, x64-emitted.text-bytes
+            bind rodata-bytes, rodata-bytes
+            bind data-bytes, empty-bytes
+            bind bss-size, 0
+            bind entry-offset, x64-emitted.entry-offset
+            bind entry-symbol-name, x64-emitted.entry-symbol
+            bind symbols, elf-syms
+            bind relocations, elf-relocs
+            bind tiny-mode, false
+
+      want verify-elf-wx-invariants(elf-res.binary)
+
+      firm dir, temp-folder('machine-e2e-rodata-x64')
+      firm x64-bin, write-executable-file(dir, 'rodata-x64', elf-res.binary)
+      firm x64-disasm, disassemble-x64-elf(x64-bin)
+      want text-contains(x64-disasm, 'leaq')
+      want not(text-contains(x64-disasm, '<unknown>'))
+
+# ---- TEST 5: IEEE-754 NaN-safe FP Comparisons on ARM64 & x86-64 ----
+
+test 'IEEE-754 NaN-safe FP comparisons execute live on ARM64 Mach-O and emit parity guards on x86-64 ELF64'
+  # `check-nan(a: f64, b: f64) -> i64`:
+  #   Computes bitmask over all 6 comparisons on `(a, b)`:
+  #     bit 0: a < b
+  #     bit 1: a <= b
+  #     bit 2: a == b
+  #     bit 3: a != b
+  #     bit 4: a > b
+  #     bit 5: a >= b
+  #   For `(NaN, 1.0)` or `(NaN, NaN)`, ONLY bit 3 (`!=`) must be set -> `8`!
+  #   For `(1.0, 2.0)`, bits 0, 1, 3 (`<`, `<=`, `!=`) must be set -> `11`!
+  firm f64-type, make tir-type.f64
+  flex cmp-params, like list, like tir-block-param
+    make list
+  cmp-params.push(make-param-node(0, f64-type, 'a'))
+  cmp-params.push(make-param-node(1, f64-type, 'b'))
+
+  flex cmp-insts, make list
+  cmp-insts.push
+    make-inst-node
+      bind result, 2
+      bind result-type, make tir-type.bool
+      bind op
+        make tir-op.fcmp-lt
+          bind left, 0
+          bind right, 1
+      bind label, 'c-lt'
+  cmp-insts.push
+    make-inst-node
+      bind result, 3
+      bind result-type, make tir-type.bool
+      bind op
+        make tir-op.fcmp-le
+          bind left, 0
+          bind right, 1
+      bind label, 'c-le'
+  cmp-insts.push
+    make-inst-node
+      bind result, 4
+      bind result-type, make tir-type.bool
+      bind op
+        make tir-op.fcmp-eq
+          bind left, 0
+          bind right, 1
+      bind label, 'c-eq'
+  cmp-insts.push
+    make-inst-node
+      bind result, 5
+      bind result-type, make tir-type.bool
+      bind op
+        make tir-op.fcmp-ne
+          bind left, 0
+          bind right, 1
+      bind label, 'c-ne'
+  cmp-insts.push
+    make-inst-node
+      bind result, 6
+      bind result-type, make tir-type.bool
+      bind op
+        make tir-op.fcmp-gt
+          bind left, 0
+          bind right, 1
+      bind label, 'c-gt'
+  cmp-insts.push
+    make-inst-node
+      bind result, 7
+      bind result-type, make tir-type.bool
+      bind op
+        make tir-op.fcmp-ge
+          bind left, 0
+          bind right, 1
+      bind label, 'c-ge'
+  cmp-insts.push
+    make-inst-node
+      bind result, 8
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 1
+          bind result-type, make tir-type.i64
+      bind label, 'k1'
+  cmp-insts.push
+    make-inst-node
+      bind result, 9
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 2
+          bind result-type, make tir-type.i64
+      bind label, 'k2'
+  cmp-insts.push
+    make-inst-node
+      bind result, 10
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 4
+          bind result-type, make tir-type.i64
+      bind label, 'k4'
+  cmp-insts.push
+    make-inst-node
+      bind result, 11
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 8
+          bind result-type, make tir-type.i64
+      bind label, 'k8'
+  cmp-insts.push
+    make-inst-node
+      bind result, 12
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 16
+          bind result-type, make tir-type.i64
+      bind label, 'k16'
+  cmp-insts.push
+    make-inst-node
+      bind result, 13
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 32
+          bind result-type, make tir-type.i64
+      bind label, 'k32'
+  cmp-insts.push
+    make-inst-node
+      bind result, 14
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.mul-unchecked
+          bind left, 3
+          bind right, 9
+      bind label, 'm-le'
+  cmp-insts.push
+    make-inst-node
+      bind result, 15
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.add-unchecked
+          bind left, 2
+          bind right, 14
+      bind label, 's01'
+  cmp-insts.push
+    make-inst-node
+      bind result, 16
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.mul-unchecked
+          bind left, 4
+          bind right, 10
+      bind label, 'm-eq'
+  cmp-insts.push
+    make-inst-node
+      bind result, 17
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.add-unchecked
+          bind left, 15
+          bind right, 16
+      bind label, 's02'
+  cmp-insts.push
+    make-inst-node
+      bind result, 18
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.mul-unchecked
+          bind left, 5
+          bind right, 11
+      bind label, 'm-ne'
+  cmp-insts.push
+    make-inst-node
+      bind result, 19
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.add-unchecked
+          bind left, 17
+          bind right, 18
+      bind label, 's03'
+  cmp-insts.push
+    make-inst-node
+      bind result, 20
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.mul-unchecked
+          bind left, 6
+          bind right, 12
+      bind label, 'm-gt'
+  cmp-insts.push
+    make-inst-node
+      bind result, 21
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.add-unchecked
+          bind left, 19
+          bind right, 20
+      bind label, 's04'
+  cmp-insts.push
+    make-inst-node
+      bind result, 22
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.mul-unchecked
+          bind left, 7
+          bind right, 13
+      bind label, 'm-ge'
+  cmp-insts.push
+    make-inst-node
+      bind result, 23
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.add-unchecked
+          bind left, 21
+          bind right, 22
+      bind label, 's05'
+
+  flex cmp-blocks, make list
+  cmp-blocks.push(make-block-node(0, 'entry', cmp-insts, make-ret-value(23)))
+  firm fn-cmp, make-fn-node('check-nan', cmp-params, ty-i64(), cmp-blocks, 24, true)
+
+  # `main() -> i64`:
+  #   `nan = 0.0 / 0.0`
+  #   returns `check-nan(nan, 1.0) + check-nan(nan, nan) + check-nan(1.0, 2.0)` = 8 + 8 + 11 = 27.
+  flex m-insts, make list
+  m-insts.push
+    make-inst-node
+      bind result, 0
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.const-float
+          bind value, 0.0
+          bind result-type, make tir-type.f64
+      bind label, 'f0'
+  m-insts.push
+    make-inst-node
+      bind result, 1
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.const-float
+          bind value, 1.0
+          bind result-type, make tir-type.f64
+      bind label, 'f1'
+  m-insts.push
+    make-inst-node
+      bind result, 2
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.const-float
+          bind value, 2.0
+          bind result-type, make tir-type.f64
+      bind label, 'f2'
+  m-insts.push
+    make-inst-node
+      bind result, 3
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.fdiv
+          bind left, 0
+          bind right, 0
+      bind label, 'nan'
+
+  flex args-nan-one, like list, like number
+    make list
+  args-nan-one.push(3)
+  args-nan-one.push(1)
+
+  flex args-nan-nan, like list, like number
+    make list
+  args-nan-nan.push(3)
+  args-nan-nan.push(3)
+
+  flex args-one-two, like list, like number
+    make list
+  args-one-two.push(1)
+  args-one-two.push(2)
+
+  m-insts.push
+    make-inst-node
+      bind result, 4
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.call
+          bind callee, 'check-nan'
+          bind arguments, args-nan-one
+      bind label, 'r1'
+  m-insts.push
+    make-inst-node
+      bind result, 5
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.call
+          bind callee, 'check-nan'
+          bind arguments, args-nan-nan
+      bind label, 'r2'
+  m-insts.push
+    make-inst-node
+      bind result, 6
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.call
+          bind callee, 'check-nan'
+          bind arguments, args-one-two
+      bind label, 'r3'
+  m-insts.push
+    make-inst-node
+      bind result, 7
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.add-unchecked
+          bind left, 4
+          bind right, 5
+      bind label, 's1'
+  m-insts.push
+    make-inst-node
+      bind result, 8
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.add-unchecked
+          bind left, 7
+          bind right, 6
+      bind label, 's2'
+
+  flex m-blocks, make list
+  m-blocks.push(make-block-node(0, 'entry', m-insts, make-ret-value(8)))
+  flex m-params, like list, like tir-block-param
+    make list
+  firm fn-main, make-fn-node('main', m-params, ty-i64(), m-blocks, 9, false)
+
+  flex fns, like list, like tir-function
+    make list
+  fns.push(fn-cmp)
+  fns.push(fn-main)
+
+  flex no-rodata, like list, like tir-rodata-blob
+    make list
+  firm mod, make-mod-node('nan-cmp', no-rodata, fns)
+
+  # Live ARM64 Mach-O execution verifies `mi`/`ls` FP compare codes.
+  firm a64-res, compile-direct(mod, 'aarch64-darwin')
+  want is-absent(a64-res.diagnostics.join(' | '))
+  want a64-res.ok
+  want text-contains(a64-res.assembly, 'cset ')
+  want text-contains(a64-res.assembly, ', mi')
+  want text-contains(a64-res.assembly, ', ls')
+
+  firm dir, temp-folder('machine-e2e-nan-cmp')
+  firm a64-bin, write-executable-file(dir, 'nan-cmp-arm64', a64-res.binary)
+  want verify-macho-with-host-tools(a64-bin)
+
+  flex no-args, like list, like text
+    make list
+  firm run-res, run-tool(a64-bin, no-args)
+  want is-equal(run-res.code, 27)
+
+  # x86-64 Linux ELF64 verifies `ucomisd` + `jnp` parity-flag NaN guards.
+  firm x64-res, compile-direct(mod, 'x86-64-linux')
+  want x64-res.ok
+  want verify-elf-wx-invariants(x64-res.binary)
+  want text-contains(x64-res.assembly, 'ucomisd ')
+  want text-contains(x64-res.assembly, 'jnp ')
+
+  firm x64-bin, write-executable-file(dir, 'nan-cmp-x64', x64-res.binary)
+  firm x64-disasm, disassemble-x64-elf(x64-bin)
+  want text-contains(x64-disasm, 'ucomisd')
+  want text-contains(x64-disasm, 'jnp')
+  want not(text-contains(x64-disasm, '<unknown>'))

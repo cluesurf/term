@@ -1,4 +1,4 @@
-// Thin Kotlin Unicode normalization shim for `@term/base/text/unicode`.
+// Thin Kotlin Unicode normalization shim for `@fate/base/text/unicode`.
 // Rune counting, byte counting, and scalar codecs run in pure Term.
 object unicode {
     fun toNfc(value: String): String =

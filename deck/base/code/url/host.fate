@@ -1,0 +1,603 @@
+# The WHATWG URL host parser and serializer, in Term, the same on
+# every backend: an ASCII domain, an IPv4 address (decimal, octal,
+# hexadecimal, and the one to four part forms), an IPv6 address
+# (parsed, then serialized with its longest run of zero pieces
+# compressed) and an opaque host. WHATWG URL Standard section 3.5
+# (host parsing), 3.6 (host serializing) and the IPv4 / IPv6 /
+# opaque host parsers, read at the pinned corpus commit
+# (test/stdlib/url/readme.md). Everything works over lists of code
+# points, never by position in a text.
+#
+# A domain with a code point past U+007F, or a label starting
+# `xn--`, goes through UTS #46 ToASCII (url/idna). Any other
+# domain is made lower case here.
+mark unstable
+
+load @fate/base/list
+  find list
+  find get
+  find length
+  find push
+  find join
+
+load @fate/base/text/unicode
+  find to-runes
+  find from-runes
+  find rune-to-text
+
+load @fate/base/url/idna
+  find domain-to-ascii-runes
+
+load @fate/base/url/percent
+  find percent-decode
+  find utf-8-decode
+  find percent-encode-runes
+  find encode-set-c0-control
+  find hex-value
+  find remainder-of
+  find is-among
+
+# the answer of the host parser: `ok` and the serialized
+# `value`, or a failure
+form host-answer
+  link ok, like boolean
+  link value, like text
+
+task host-accepted, mark private
+  take value, like text
+  like host-answer
+
+  back
+    make host-answer
+      bind ok, true
+      bind value, value
+
+task host-refused, mark private
+  like host-answer
+
+  back
+    make host-answer
+      bind ok, false
+      bind value, ''
+
+# the code point at `at`, or -1 past either end
+task rune-at, mark private
+  take runes, like list, like number
+  take at, like number
+  like number
+
+  case and(is-minimum(at, 0), is-below(at, runes.length))
+    back get(runes, at)
+
+  back -1
+
+# a forbidden host code point: NUL, tab, line feed, carriage
+# return, space, # / : <
+# > ? @ [ \ ] ^ |
+task is-forbidden-host, mark private
+  take c, like number
+  like boolean
+
+  back is-among(c, '00090a0d20232f3a3c3e3f405b5c5d5e7c')
+
+# a forbidden domain code point: a forbidden host code point, a
+# C0 control, %, and U+007F
+task is-forbidden-domain, mark private
+  take c, like number
+  like boolean
+
+  case is-forbidden-host(c)
+    back true
+
+  back
+    or
+      is-below(c, 32)
+      is-equal(c, 37)
+      is-equal(c, 127)
+
+# the runes cut at every full stop
+task split-dots, mark private
+  take runes, like list, like number
+  like list, like list, like number
+
+  flex parts, make list
+  flex part, make list
+  flex at, 0
+
+  walk case, is-below(at, runes.length)
+    firm c, get(runes, at)
+    fork
+      case is-equal(c, 46)
+        parts.push(part)
+
+        save part, make list
+      miss
+        part.push(c)
+    save at, add(at, 1)
+
+  parts.push(part)
+  back parts
+
+# an IPv4 part: an optional 0x or 0X (hexadecimal) or a leading
+# 0 (octal), then the digits. -1 when it is empty or holds a
+# digit past its radix. A value too big for any address stops
+# growing (it fails every range check the same)
+task parse-ipv4-number, mark private
+  take part, like list, like number
+  like number
+
+  case is-equal(part.length, 0)
+    back -1
+
+  flex radix, 10
+  flex at, 0
+
+  case and(is-minimum(part.length, 2), is-equal(rune-at(part, 0), 48))
+    fork
+      case or(is-equal(rune-at(part, 1), 120), is-equal(rune-at(part, 1), 88))
+        save at, 2
+        save radix, 16
+      miss
+        save at, 1
+        save radix, 8
+
+  flex value, 0
+
+  walk case, is-below(at, part.length)
+    firm digit, hex-value(get(part, at))
+    case or(is-below(digit, 0), is-minimum(digit, radix))
+      back -1
+    save value, add(multiply(value, radix), digit)
+    case is-above(value, 100000000000)
+      save value, 100000000000
+    save at, add(at, 1)
+
+  back value
+
+# the "ends in a number" test: the last part (the one before a
+# trailing full stop) is all ASCII digits, or reads as an IPv4
+# number
+task ends-in-number, mark private
+  take runes, like list, like number
+  like boolean
+
+  firm parts, split-dots(runes)
+  flex last, get(parts, subtract(parts.length, 1))
+
+  case is-equal(last.length, 0)
+    case is-equal(parts.length, 1)
+      back false
+
+    save last, get(parts, subtract(parts.length, 2))
+
+  case is-equal(last.length, 0)
+    back false
+
+  flex digits, true
+  flex at, 0
+
+  walk case, is-below(at, last.length)
+    firm c, get(last, at)
+    case or(is-below(c, 48), is-above(c, 57))
+      save digits, false
+    save at, add(at, 1)
+
+  case digits
+    back true
+
+  back is-minimum(parse-ipv4-number(last), 0)
+
+# the IPv4 parser: the address as one number, or -1 on failure
+task parse-ipv4, mark private
+  take runes, like list, like number
+  like number
+
+  firm parts, split-dots(runes)
+  firm tail, get(parts, subtract(parts.length, 1))
+
+  case and(is-above(parts.length, 1), is-equal(tail.length, 0))
+    parts.pop()
+
+  case is-above(parts.length, 4)
+    back -1
+
+  flex numbers, make list
+  flex at, 0
+
+  walk case, is-below(at, parts.length)
+    firm number, parse-ipv4-number(get(parts, at))
+    case is-below(number, 0)
+      back -1
+    numbers.push(number)
+    save at, add(at, 1)
+
+  flex last, get(numbers, subtract(numbers.length, 1))
+  save at, 0
+
+  walk case, is-below(at, subtract(numbers.length, 1))
+    case is-above(get(numbers, at), 255)
+      back -1
+    save at, add(at, 1)
+
+  # the last part fills the 256 to the power of what is left
+  # over
+  flex room, 1
+  flex k, subtract(5, numbers.length)
+
+  walk case, is-above(k, 0)
+    save room, multiply(room, 256)
+    save k, subtract(k, 1)
+
+  case is-minimum(last, room)
+    back -1
+
+  flex address, last
+  flex scale, 16777216
+  save at, 0
+
+  walk case, is-below(at, subtract(numbers.length, 1))
+    save address, add(address, multiply(get(numbers, at), scale))
+    save scale, divide(scale, 256)
+    save at, add(at, 1)
+
+  back address
+
+# an IPv4 address as its four decimal parts
+task serialize-ipv4, mark private
+  take address, like number
+  like text
+
+  firm a, divide(address, 16777216)
+  firm b, remainder-of(divide(address, 65536), 256)
+  firm c, remainder-of(divide(address, 256), 256)
+  firm d, remainder-of(address, 256)
+
+  back '{a}.{b}.{c}.{d}'
+
+# the IPv6 parser, over the code points between the brackets:
+# eight pieces, or an empty list on failure
+task parse-ipv6, mark private
+  take r, like list, like number
+  like list, like number
+
+  flex fail, make list
+  flex address, make list
+  flex zeros, 0
+
+  walk case, is-below(zeros, 8)
+    address.push(0)
+    save zeros, add(zeros, 1)
+
+  flex piece, 0
+  flex compress, -1
+  flex p, 0
+  flex done, false
+
+  case is-equal(rune-at(r, p), 58)
+    case is-unequal(rune-at(r, add(p, 1)), 58)
+      back fail
+
+    save p, add(p, 2)
+    save piece, add(piece, 1)
+    save compress, piece
+
+  walk case, and(is-unequal(rune-at(r, p), -1), not(done))
+    case is-equal(piece, 8)
+      back fail
+    case is-equal(rune-at(r, p), 58)
+      case is-unequal(compress, -1)
+        back fail
+
+      save p, add(p, 1)
+      save piece, add(piece, 1)
+      save compress, piece
+
+      turn next
+    flex value, 0
+    flex width, 0
+    walk case, and(is-below(width, 4), is-minimum(hex-value(rune-at(r, p)), 0))
+      save value, add(multiply(value, 16), hex-value(rune-at(r, p)))
+      save p, add(p, 1)
+      save width, add(width, 1)
+    firm c, rune-at(r, p)
+    fork
+      case is-equal(c, 46)
+        case is-equal(width, 0)
+          back fail
+
+        save p, subtract(p, width)
+
+        case is-above(piece, 6)
+          back fail
+
+        flex seen, 0
+
+        walk case, is-unequal(rune-at(r, p), -1)
+          flex part, -1
+          case is-above(seen, 0)
+            fork
+              case and(is-equal(rune-at(r, p), 46), is-below(seen, 4))
+                save p, add(p, 1)
+              miss
+                back fail
+          case not(is-digit(rune-at(r, p)))
+            back fail
+          walk case, is-digit(rune-at(r, p))
+            firm number, subtract(rune-at(r, p), 48)
+            fork
+              case is-equal(part, -1)
+                save part, number
+              case is-equal(part, 0)
+                back fail
+              miss
+                save part, add(multiply(part, 10), number)
+            case is-above(part, 255)
+              back fail
+            save p, add(p, 1)
+          address.set(piece, add(multiply(get(address, piece), 256), part))
+          save seen, add(seen, 1)
+          case or(is-equal(seen, 2), is-equal(seen, 4))
+            save piece, add(piece, 1)
+
+        case is-unequal(seen, 4)
+          back fail
+
+        save done, true
+      case is-equal(c, 58)
+        save p, add(p, 1)
+
+        case is-equal(rune-at(r, p), -1)
+          back fail
+      case is-unequal(c, -1)
+        back fail
+    case not(done)
+      address.set(piece, value)
+
+      save piece, add(piece, 1)
+
+  case and(is-equal(compress, -1), is-unequal(piece, 8))
+    back fail
+
+  case is-unequal(compress, -1)
+    flex swaps, subtract(piece, compress)
+    save piece, 7
+
+    walk case, and(is-unequal(piece, 0), is-above(swaps, 0))
+      firm other, subtract(add(compress, swaps), 1)
+      firm held, get(address, piece)
+      address.set(piece, get(address, other))
+      address.set(other, held)
+      save piece, subtract(piece, 1)
+      save swaps, subtract(swaps, 1)
+
+  back address
+
+task is-digit, mark private
+  take c, like number
+  like boolean
+
+  back and(is-minimum(c, 48), is-maximum(c, 57))
+
+# one IPv6 piece in lower-case hexadecimal, with no leading zero
+task hex-piece, mark private
+  take piece, like number
+  like text
+
+  case is-equal(piece, 0)
+    back '0'
+
+  flex out, ''
+  flex rest, piece
+
+  walk case, is-above(read(rest), 0)
+    firm digit, remainder-of(read(rest), 16)
+    fork
+      case is-below(digit, 10)
+        firm glyph, rune-to-text(add(48, digit))
+        save out, '{glyph}{out}'
+      miss
+        firm glyph, rune-to-text(add(87, digit))
+        save out, '{glyph}{out}'
+    save rest, divide(read(rest), 16)
+
+  back out
+
+# an IPv6 address: pieces in lower-case hexadecimal joined by
+# colons, the first longest run of two or more zero pieces
+# written as `::`, in brackets
+task serialize-ipv6, mark private
+  take address, like list, like number
+  like text
+
+  flex compress, -1
+  flex longest, 1
+  flex at, 0
+
+  walk case, is-below(at, 8)
+    fork
+      case is-equal(get(address, at), 0)
+        flex end, at
+
+        walk case, and(is-below(end, 8), is-equal(get(address, end), 0))
+          save end, add(end, 1)
+
+        case is-above(subtract(end, at), longest)
+          save longest, subtract(end, at)
+          save compress, at
+
+        save at, end
+      miss
+        save at, add(at, 1)
+
+  flex parts, make list
+  flex skipping, false
+  save at, 0
+
+  walk case, is-below(at, 8)
+    case and(skipping, is-equal(get(address, at), 0))
+      save at, add(at, 1)
+      turn next
+    save skipping, false
+    case is-equal(compress, at)
+      fork
+        case is-equal(at, 0)
+          parts.push('::')
+        miss
+          parts.push(':')
+
+      save skipping, true
+      save at, add(at, 1)
+
+      turn next
+    parts.push(hex-piece(get(address, at)))
+    case is-unequal(at, 7)
+      parts.push(':')
+    save at, add(at, 1)
+
+  firm joined, join(parts, '')
+  back '[{joined}]'
+
+# an opaque host (the host of a URL whose scheme is not
+# special): no forbidden host code point, then each code point
+# percent-encoded by the C0 control set
+task parse-opaque-host, mark private
+  take runes, like list, like number
+  like host-answer
+
+  flex at, 0
+
+  walk case, is-below(at, runes.length)
+    case is-forbidden-host(get(runes, at))
+      back host-refused()
+    save at, add(at, 1)
+
+  back
+    host-accepted(percent-encode-runes(runes, 0, runes.length, encode-set-c0-control))
+
+# UTS #46 ToASCII of a domain, a failure when it fails or leaves
+# nothing
+task idna-host, mark private
+  take runes, like list, like number
+  like host-answer
+
+  firm answer, domain-to-ascii-runes(runes)
+
+  case not(answer.ok)
+    back host-refused()
+  case is-absent(answer.value)
+    back host-refused()
+
+  back host-accepted(answer.value)
+
+# an ASCII domain made lower case. A domain with a code point
+# past U+007F, or a label that starts with `xn--`, is the work
+# of UTS #46 (idna-host)
+task domain-to-ascii, mark private
+  take runes, like list, like number
+  like host-answer
+
+  case is-equal(runes.length, 0)
+    back host-refused()
+
+  flex lower, make list
+  flex at, 0
+  flex pending, false
+
+  walk case, is-below(at, runes.length)
+    firm c, get(runes, at)
+    case is-above(c, 127)
+      save pending, true
+    fork
+      case and(is-minimum(c, 65), is-maximum(c, 90))
+        lower.push(add(c, 32))
+      miss
+        lower.push(c)
+    save at, add(at, 1)
+
+  case pending
+    back idna-host(runes)
+
+  # a label starting xn--: the start of the domain, or the code
+  # point after a full stop
+  save at, 0
+
+  walk case, is-below(at, lower.length)
+    case
+      and
+        or(is-equal(at, 0), is-equal(rune-at(lower, subtract(at, 1)), 46))
+        is-among-label(lower, at)
+
+      back idna-host(runes)
+    save at, add(at, 1)
+
+  back host-accepted(from-runes(lower))
+
+# whether the runes from `at` begin `xn--`
+task is-among-label, mark private
+  take runes, like list, like number
+  take at, like number
+  like boolean
+
+  back
+    and
+      is-equal(rune-at(runes, at), 120)
+      is-equal(rune-at(runes, add(at, 1)), 110)
+      is-equal(rune-at(runes, add(at, 2)), 45)
+      is-equal(rune-at(runes, add(at, 3)), 45)
+
+# the host parser over code points. `opaque` is true for a URL
+# whose scheme is not special
+task parse-host-runes
+  take runes, like list, like number
+  take opaque, like boolean
+  like host-answer
+
+  firm n, runes.length
+
+  case and(is-above(n, 0), is-equal(rune-at(runes, 0), 91))
+    case is-unequal(rune-at(runes, subtract(n, 1)), 93)
+      back host-refused()
+
+    firm inner, runes.slice(1, subtract(n, 1))
+    flex address, parse-ipv6(inner)
+
+    case is-equal(address.length, 0)
+      back host-refused()
+
+    back host-accepted(serialize-ipv6(address))
+
+  case opaque
+    back parse-opaque-host(runes)
+
+  firm decoded, utf-8-decode(percent-decode(runes))
+  firm ascii, domain-to-ascii(decoded)
+
+  case not(ascii.ok)
+    back ascii
+
+  firm lower, to-runes(ascii.value)
+  flex at, 0
+
+  walk case, is-below(at, lower.length)
+    case is-forbidden-domain(get(lower, at))
+      back host-refused()
+    save at, add(at, 1)
+
+  case ends-in-number(lower)
+    flex address, parse-ipv4(lower)
+
+    case is-below(address, 0)
+      back host-refused()
+
+    back host-accepted(serialize-ipv4(address))
+
+  back ascii
+
+# the host parser: `input` the host as written, `opaque` true
+# for a URL whose scheme is not special
+task parse-host
+  take input, like text
+  take opaque, like boolean
+  like host-answer
+
+  back parse-host-runes(to-runes(input), opaque)

@@ -1,0 +1,265 @@
+# Tone code: encode a hex string into a compact, human-readable
+# code by re-lettering each hex nibble through the 16-character
+# consonant-only alphabet `mndbtkhsfvzxcwlr` (from
+# termsurf/tone), grouped into 4-letter runs with `-`. Ported
+# from the platform tone-code encoder (the encode half). Used
+# for content-hashed asset names (`/base/look-<tone>.css`,
+# cutting-edge cache-busting) and opaque ids. A 16-hex-char
+# input -> `4-4-4-4` (16 letters).
+mark unstable
+
+load @fate/base/list
+  find list
+  find push
+  find join
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find rune-at
+  find index-of
+  find split
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+  find unsigned-shift-right
+
+load @fate/base/bytes
+  find bytes
+  find to-hex
+  find from-hex
+
+firm hex-alpha, '0123456789abcdef'
+
+firm tone-alpha, 'mndbtkhsfvzxcwlr'
+
+# maximum accumulator before multiplying by 16 would exceed 2^53 - 1
+firm tone-decode-limit, 562949953421311
+
+task tone-encode
+  take hex, like text
+  like text
+
+  firm chars, split(hex, '')
+
+  flex out, make list
+  flex count, 0
+
+  walk chars
+    take site, name ch
+
+    case is-equal(count, 4)
+      call push
+        bind list, out
+        bind item, '-'
+
+      save count, 0
+
+    firm i, index-of(hex-alpha, ch, 0)
+
+    call push
+      bind list, out
+      bind item, rune-at(tone-alpha, i)
+
+    save count, add(count, 1)
+
+  back join(out, '')
+
+# Whether `value` is a valid 16-symbol tone code over `mndbtkhsfvzxcwlr`
+# with optional single `-` group separators (no leading, trailing, or
+# consecutive dashes, and at least one tone letter).
+task is-tone-code
+  take value, like text
+  like boolean
+
+  firm runes, split(value, '')
+  case is-equal(runes.length, 0)
+    back false
+
+  flex digit-count, 0
+  flex previous-was-dash, true
+
+  walk runes
+    take symbol
+    case is-equal(symbol, '-')
+      case is-equal(previous-was-dash, true)
+        back false
+      save previous-was-dash, true
+      turn next
+    firm nibble, index-of(tone-alpha, symbol, 0)
+    case is-below(nibble, 0)
+      back false
+    save digit-count, add(digit-count, 1)
+    save previous-was-dash, false
+
+  case is-equal(previous-was-dash, true)
+    back false
+
+  back is-above(digit-count, 0)
+
+# Exact inverse of `tone-encode` for non-negative integers up to 2^53 - 1:
+# decodes a 16-symbol tone code (ignoring valid `-` group separators) back
+# into its numeric value, or `none` on malformed input or integer overflow.
+task tone-decode
+  take value, like text
+  like maybe, like number
+
+  firm runes, split(value, '')
+  case is-equal(runes.length, 0)
+    back make none
+
+  flex total, 0
+  flex digit-count, 0
+  flex previous-was-dash, true
+
+  walk runes
+    take symbol
+    case is-equal(symbol, '-')
+      case is-equal(previous-was-dash, true)
+        back make none
+      save previous-was-dash, true
+      turn next
+    firm nibble, index-of(tone-alpha, symbol, 0)
+    case is-below(nibble, 0)
+      back make none
+    case is-above(total, tone-decode-limit)
+      back make none
+    save total, add(multiply(total, 16), nibble)
+    save digit-count, add(digit-count, 1)
+    save previous-was-dash, false
+
+  case or(previous-was-dash, is-equal(digit-count, 0))
+    back make none
+
+  back make some, bind value, total
+
+# Tone at 32 symbols, for a PAYLOAD rather than an identifier.
+#
+# `tone-encode` above is 16 symbols, one per hex nibble, so it
+# is exactly as long as hex. Adding the uppercase letters gives
+# 32 symbols and five bits a character, which is a fifth
+# shorter. Eight characters carry exactly five bytes, so
+# grouping in eights leaves every group a whole number of bytes.
+#
+# WHICH ALPHABET TO USE. Sixteen, lowercase, for anything a
+# person types, dictates or compares by eye: a uuid, a sha256, a
+# request id. Those stay case-insensitive and keep their shapes.
+# Thirty-two, mixed case, for a payload nobody reads, where the
+# density is free. A sealed secret is the case this was written
+# for.
+#
+# There is no padding character. The decoder takes the byte
+# count from the character count, which is unambiguous because
+# the encoder emits exactly ceil(n * 8 / 5) characters and
+# leaves the trailing bits zero. So the output holds nothing
+# outside the alphabet and the dash.
+firm tone-wide-alpha, 'mndbtkhsfvzxcwlrMNDBTKHSFVZXCWLR'
+
+# bytes -> 32-symbol tone, grouped in eights. Reads the input as
+# hex so it never indexes bytes directly, which keeps this
+# portable across every backend.
+task tone-pack
+  take value, like bytes
+  like text
+
+  firm hex, to-hex(value)
+  firm chars, split(hex, '')
+
+  flex out, make list
+  flex buffer, 0
+  flex bits, 0
+  flex count, 0
+  flex half, 0
+  flex held, 0
+
+  walk chars
+    take site, name ch
+    firm nibble, index-of(hex-alpha, ch, 0)
+    fork
+      case is-equal(held, 0)
+        save half, nibble
+        save held, 1
+      miss
+        save held, 0
+
+        # mask the window to 32 bits: the bit ops are 64-bit on
+        # every backend now, so the buffer would otherwise grow
+        # one byte per step past the JS host's 2^53 exact range
+        save buffer
+          bitwise-and 4294967295
+            bitwise-or(shift-left(buffer, 8), bitwise-or(shift-left(half, 4), nibble))
+        save bits, add(bits, 8)
+
+        walk case, is-minimum(bits, 5)
+          save bits, subtract(bits, 5)
+
+          case is-equal(modulo(count, 8), 0)
+            case is-above(count, 0)
+              call push
+                bind list, out
+                bind item, '-'
+
+          call push
+            bind list, out
+            bind item
+              rune-at tone-wide-alpha
+                bitwise-and(unsigned-shift-right(buffer, bits), 31)
+
+          save count, add(count, 1)
+
+  case is-above(bits, 0)
+    case is-equal(modulo(count, 8), 0)
+      case is-above(count, 0)
+        call push
+          bind list, out
+          bind item, '-'
+
+    call push
+      bind list, out
+      bind item
+        rune-at tone-wide-alpha
+          bitwise-and(shift-left(buffer, subtract(5, bits)), 31)
+
+  back join(out, '')
+
+# 32-symbol tone -> bytes. Dashes are ignored wherever they
+# fall, so a code may be regrouped or joined without changing
+# what it means. Trailing bits shorter than a byte are the
+# encoder's zero padding and are dropped.
+task tone-unpack
+  take code, like text
+  like bytes
+
+  firm chars, split(read(code), '')
+
+  flex out, make list
+  flex buffer, 0
+  flex bits, 0
+
+  walk chars
+    take site, name ch
+
+    case is-equal(ch, '-')
+      turn next
+
+    firm value, index-of(tone-wide-alpha, ch, 0)
+
+    # the same 32-bit window mask as the pack side
+    save buffer, bitwise-and(4294967295, bitwise-or(shift-left(buffer, 5), value))
+    save bits, add(bits, 5)
+
+    case is-minimum(bits, 8)
+      save bits, subtract(bits, 8)
+      firm byte, bitwise-and(unsigned-shift-right(buffer, bits), 255)
+
+      call push
+        bind list, out
+        bind item, rune-at(hex-alpha, unsigned-shift-right(byte, 4))
+      call push
+        bind list, out
+        bind item, rune-at(hex-alpha, bitwise-and(byte, 15))
+
+  back from-hex(join(out, ''))

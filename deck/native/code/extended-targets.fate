@@ -1,0 +1,489 @@
+# Spatial computing, automotive template-only guards, WASI
+# component host capability imports, and secondary runtime
+# conformance profiles (Wave D6).
+#
+# Covers:
+#
+# - `visionOS` and `Android XR`: windowed-first presentation, bounded 3D
+#   volumes, and deterministic tracking-loss anchor pause/resume.
+# - `CarPlay` and `Android Auto`: strictly permitted system templates only,
+#   refusing custom views, raw DOM, WebViews, or unrestricted video players.
+# - `WASI` component host: explicit capability imports (preopened directories
+#   with path-traversal confinement, monotonic/wall clocks, stdio streams, and
+#   outgoing HTTP).
+# - Secondary runtimes (`Deno`, `Bun`, `Swift Linux`, `Kotlin/Native`):
+#   explicit conformance profiles with zero assumed import compatibility.
+load @fate/base/list
+  find list
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find contains
+  find starts-with
+  find trim
+
+load @fate/base/device
+  find native-problem
+
+# ---------------------------------------------------------------------------
+# 1. Spatial computing (`visionOS` / `Android XR`)
+# ---------------------------------------------------------------------------
+form spatial-platform, mark text
+  case visionos
+  case android-xr
+    text 'android-xr'
+
+form spatial-presentation-mode, mark text
+  case windowed
+  case bounded-volume
+    text 'bounded-volume'
+  case mixed-immersive
+    text 'mixed-immersive'
+  case full-immersive
+    text 'full-immersive'
+
+form spatial-tracking-state, mark text
+  case normal
+  case limited-relocalizing
+    text 'limited-relocalizing'
+  case limited-insufficient-light
+    text 'limited-insufficient-light'
+  case tracking-lost
+    text 'tracking-lost'
+
+form spatial-session, mark shared
+  link platform, like spatial-platform
+  link mode, like spatial-presentation-mode
+  link tracking-state, like spatial-tracking-state
+  link anchors-paused, like boolean
+  link volume-width-meters, like float
+  link volume-height-meters, like float
+  link volume-depth-meters, like float
+  link tracking-loss-events, like number
+
+# Always open spatial sessions windowed-first before promoting
+# to volumes or immersive spaces.
+task open-spatial-windowed-session
+  take platform, like spatial-platform
+  like spatial-session
+
+  back
+    make spatial-session
+      bind platform, platform
+      bind mode, make spatial-presentation-mode.windowed
+      bind tracking-state, make spatial-tracking-state.normal
+      bind anchors-paused, false
+      bind volume-width-meters, 0.0
+      bind volume-height-meters, 0.0
+      bind volume-depth-meters, 0.0
+      bind tracking-loss-events, 0
+
+# Promote a spatial session to a bounded 3D volume, rejecting
+# invalid non-positive or excessive dimensions.
+task request-spatial-volume
+  take session, like spatial-session
+  take width-meters, like float
+  take height-meters, like float
+  take depth-meters, like float
+  like result
+    like spatial-presentation-mode
+    like native-problem
+
+  case
+    or
+      is-maximum(width-meters, 0.0)
+      is-maximum(height-meters, 0.0)
+      is-maximum(depth-meters, 0.0)
+
+    back
+      make error
+        bind value
+          make native-problem.failed
+            bind code, 'invalid-volume-bounds'
+            bind message
+              'spatial bounded volume dimensions must be strictly positive'
+  case
+    or
+      is-above(width-meters, 4.0)
+      is-above(height-meters, 4.0)
+      is-above(depth-meters, 4.0)
+
+    back
+      make error
+        bind value
+          make native-problem.restricted
+            bind reason, 'spatial bounded volume exceeds maximum 4.0m extent'
+
+  save session.mode, make spatial-presentation-mode.bounded-volume
+  save session.volume-width-meters, width-meters
+  save session.volume-height-meters, height-meters
+  save session.volume-depth-meters, depth-meters
+
+  back make okay, bind value, session.mode
+
+# Handle spatial tracking-state transitions: pauses spatial
+# anchors immediately on `tracking-lost` or limited tracking and
+# resumes cleanly on `normal`.
+task update-spatial-tracking
+  take session, like spatial-session
+  take next-state, like spatial-tracking-state
+  like boolean
+
+  save session.tracking-state, next-state
+
+  sift next-state
+    case normal
+      save session.anchors-paused, false
+      back false
+    case tracking-lost
+      save session.anchors-paused, true
+      save session.tracking-loss-events, add(session.tracking-loss-events, 1)
+
+      back true
+    case limited-relocalizing
+      save session.anchors-paused, true
+      back true
+    case limited-insufficient-light
+      save session.anchors-paused, true
+      back true
+
+# ---------------------------------------------------------------------------
+# 2. Automotive (`CarPlay` / `Android Auto`) template-only guard
+# ---------------------------------------------------------------------------
+form automotive-platform, mark text
+  case carplay
+  case android-auto
+    text 'android-auto'
+
+form automotive-template-kind, mark text
+  case list-template
+    text 'list-template'
+  case grid-template
+    text 'grid-template'
+  case map-template
+    text 'map-template'
+  case now-playing-template
+    text 'now-playing-template'
+  case information-template
+    text 'information-template'
+  case tab-bar-template
+    text 'tab-bar-template'
+
+# Validate an automotive UI surface strictly against permitted
+# system templates. Unconditionally rejects custom views, raw
+# DOM, WebViews, video players, and freeform keyboards, and
+# enforces driving-safety list depth ceilings.
+task validate-automotive-surface
+  take platform, like automotive-platform
+  take surface-kind, like text
+  take item-count, like number
+  like result
+    like automotive-template-kind
+    like native-problem
+
+  firm cleaned, trim(surface-kind)
+
+  case is-above(item-count, 12)
+    back
+      make error
+        bind value
+          make native-problem.restricted
+            bind reason
+              'automotive template on "{to-text(platform)}" exceeds maximum 12 driving-safe items'
+  case is-equal(cleaned, 'list-template')
+    back make okay, bind value, make automotive-template-kind.list-template
+  case is-equal(cleaned, 'grid-template')
+    back make okay, bind value, make automotive-template-kind.grid-template
+  case is-equal(cleaned, 'map-template')
+    back make okay, bind value, make automotive-template-kind.map-template
+  case is-equal(cleaned, 'now-playing-template')
+    back make okay, bind value, make automotive-template-kind.now-playing-template
+  case is-equal(cleaned, 'information-template')
+    back make okay, bind value, make automotive-template-kind.information-template
+  case is-equal(cleaned, 'tab-bar-template')
+    back make okay, bind value, make automotive-template-kind.tab-bar-template
+
+  back
+    make error
+      bind value
+        make native-problem.restricted
+          bind reason
+            'automotive target "{to-text(platform)}" permits system templates only and rejects "{cleaned}"'
+
+# ---------------------------------------------------------------------------
+# 3. WASI component host capability imports
+# ---------------------------------------------------------------------------
+form wasi-preopened-directory
+  link guest-path, like text
+  link read-only, like boolean
+  link allow-create, like boolean
+
+form wasi-host-imports
+  link preopened-directories, like list, like wasi-preopened-directory
+  link monotonic-clock, like boolean
+  link wall-clock, like boolean
+  link stdin-stream, like boolean
+  link stdout-stream, like boolean
+  link stderr-stream, like boolean
+  link outgoing-http, like boolean
+  link random-source, like boolean
+
+task make-wasi-preopened-directory
+  take guest-path, like text
+  take read-only, like boolean
+  take allow-create, like boolean
+  like wasi-preopened-directory
+
+  back
+    make wasi-preopened-directory
+      bind guest-path, guest-path
+      bind read-only, read-only
+      bind allow-create, allow-create
+
+task make-wasi-host-imports
+  take preopened-directories, like list, like wasi-preopened-directory
+  take monotonic-clock, like boolean
+  take wall-clock, like boolean
+  take stdin-stream, like boolean
+  take stdout-stream, like boolean
+  take stderr-stream, like boolean
+  take outgoing-http, like boolean
+  take random-source, like boolean
+  like wasi-host-imports
+
+  back
+    make wasi-host-imports
+      bind preopened-directories, preopened-directories
+      bind monotonic-clock, monotonic-clock
+      bind wall-clock, wall-clock
+      bind stdin-stream, stdin-stream
+      bind stdout-stream, stdout-stream
+      bind stderr-stream, stderr-stream
+      bind outgoing-http, outgoing-http
+      bind random-source, random-source
+
+# Enforce WASI preopened directory confinement: rejects path
+# traversal (`..`), paths outside every preopened mount, and
+# writes to read-only mounts.
+task validate-wasi-path-access
+  take imports, like wasi-host-imports
+  take requested-path, like text
+  take write-requested, like boolean
+  like result
+    like text
+    like native-problem
+
+  firm cleaned, trim(requested-path)
+
+  case
+    or
+      is-absent(cleaned)
+      contains(cleaned, '..')
+      not(starts-with(cleaned, '/'))
+
+    back
+      make error
+        bind value
+          make native-problem.restricted
+            bind reason
+              'WASI path "{cleaned}" must be a normalized absolute path without parent traversal'
+
+  walk imports.preopened-directories
+    take mount
+    firm exact, is-equal(cleaned, mount.guest-path)
+    firm nested
+      or(is-equal(mount.guest-path, '/'), starts-with(cleaned, '{mount.guest-path}/'))
+
+    case or(exact, nested)
+      case and(write-requested, mount.read-only)
+        back
+          make error
+            bind value
+              make native-problem.denied
+                bind permission, 'wasi:filesystem/write:{mount.guest-path}'
+
+      back make okay, bind value, mount.guest-path
+
+  back
+    make error
+      bind value
+        make native-problem.denied
+          bind permission, 'wasi:filesystem/preopens:{cleaned}'
+
+# Verify that a WASI component explicitly declared a
+# non-filesystem host import (`monotonic-clock`, `wall-clock`,
+# `stdin`, `stdout`, `stderr`, `http`, `random`).
+task validate-wasi-import
+  take imports, like wasi-host-imports
+  take interface-name, like text
+  like result
+    like boolean
+    like native-problem
+
+  case is-equal(interface-name, 'wasi:clocks/monotonic-clock')
+    case imports.monotonic-clock
+      back make okay, bind value, true
+
+  case is-equal(interface-name, 'wasi:clocks/wall-clock')
+    case imports.wall-clock
+      back make okay, bind value, true
+
+  case is-equal(interface-name, 'wasi:cli/stdin')
+    case imports.stdin-stream
+      back make okay, bind value, true
+
+  case is-equal(interface-name, 'wasi:cli/stdout')
+    case imports.stdout-stream
+      back make okay, bind value, true
+
+  case is-equal(interface-name, 'wasi:cli/stderr')
+    case imports.stderr-stream
+      back make okay, bind value, true
+
+  case is-equal(interface-name, 'wasi:http/outgoing-handler')
+    case imports.outgoing-http
+      back make okay, bind value, true
+
+  case is-equal(interface-name, 'wasi:random/random')
+    case imports.random-source
+      back make okay, bind value, true
+
+  back
+    make error, bind value, make native-problem.denied, bind permission, interface-name
+
+# ---------------------------------------------------------------------------
+# 4. Secondary runtime conformance profiles (`Deno`, `Bun`, `Swift Linux`, `Kotlin/Native`)
+# ---------------------------------------------------------------------------
+form secondary-runtime-kind, mark text
+  case deno
+  case bun
+  case swift-linux
+    text 'swift-linux'
+  case kotlin-native
+    text 'kotlin-native'
+
+form runtime-conformance-profile
+  link runtime, like secondary-runtime-kind
+  link permission-sandbox-model, like text
+  link supported-capabilities, like list, like text
+  link unsupported-capabilities, like list, like text
+  link assumes-node-or-jvm-parity, like boolean
+
+task runtime-conformance-profile-for
+  take runtime, like secondary-runtime-kind
+  like runtime-conformance-profile
+
+  flex supported, like list, like text
+    make list
+  flex unsupported, like list, like text
+    make list
+
+  sift runtime
+    case deno
+      supported.push('fetch')
+      supported.push('crypto')
+      supported.push('streams')
+      supported.push('file')
+      supported.push('network/http')
+      supported.push('network/websocket')
+      supported.push('process')
+      supported.push('sqlite')
+      unsupported.push('dom')
+      unsupported.push('camera')
+      unsupported.push('biometric')
+      unsupported.push('cask')
+
+      back
+        make runtime-conformance-profile
+          bind runtime, runtime
+          bind permission-sandbox-model, 'explicit-cli-permission-flags'
+          bind supported-capabilities, supported
+          bind unsupported-capabilities, unsupported
+          bind assumes-node-or-jvm-parity, false
+
+    case bun
+      supported.push('fetch')
+      supported.push('crypto')
+      supported.push('streams')
+      supported.push('file')
+      supported.push('network/http')
+      supported.push('network/websocket')
+      supported.push('process')
+      supported.push('sqlite')
+      unsupported.push('dom')
+      unsupported.push('camera')
+      unsupported.push('biometric')
+      unsupported.push('cask')
+
+      back
+        make runtime-conformance-profile
+          bind runtime, runtime
+          bind permission-sandbox-model, 'host-process'
+          bind supported-capabilities, supported
+          bind unsupported-capabilities, unsupported
+          bind assumes-node-or-jvm-parity, false
+
+    case swift-linux
+      supported.push('file')
+      supported.push('network/http')
+      supported.push('network/tcp')
+      supported.push('process')
+      supported.push('sqlite')
+      supported.push('crypto')
+      unsupported.push('appkit')
+      unsupported.push('uikit')
+      unsupported.push('keychain')
+      unsupported.push('biometric')
+      unsupported.push('camera')
+
+      back
+        make runtime-conformance-profile
+          bind runtime, runtime
+          bind permission-sandbox-model, 'posix-linux-without-apple-frameworks'
+          bind supported-capabilities, supported
+          bind unsupported-capabilities, unsupported
+          bind assumes-node-or-jvm-parity, false
+
+    case kotlin-native
+      supported.push('file')
+      supported.push('network/http')
+      supported.push('sqlite')
+      supported.push('crypto')
+      unsupported.push('jvm-reflection')
+      unsupported.push('awt-desktop')
+      unsupported.push('android-activity')
+      unsupported.push('dom')
+
+      back
+        make runtime-conformance-profile
+          bind runtime, runtime
+          bind permission-sandbox-model, 'native-binary-without-jvm'
+          bind supported-capabilities, supported
+          bind unsupported-capabilities, unsupported
+          bind assumes-node-or-jvm-parity, false
+
+# Check whether every requested capability passes the secondary
+# runtime's explicit conformance gate (zero assumed
+# compatibility with Node/macOS/JVM).
+task check-secondary-runtime-conformance
+  take runtime, like secondary-runtime-kind
+  take requested-capabilities, like list, like text
+  like result
+    like boolean
+    like native-problem
+
+  firm profile, runtime-conformance-profile-for(runtime)
+
+  walk requested-capabilities
+    take capability
+
+    case not(profile.supported-capabilities.contains(capability))
+      back
+        make error
+          bind value
+            make native-problem.unavailable
+              bind operation, '{to-text(runtime)}:{capability}'
+
+  back make okay, bind value, true

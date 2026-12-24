@@ -1,0 +1,602 @@
+# Deterministic dual-oracle differential verifier, paired negative-control
+# mutation gate, and CLI oracle-gate adapter tests.
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains
+
+load @fate/compiler/parser/diagnostic
+  find position
+  find span
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse
+
+load @fate/compiler/compile/minting
+  find mill
+
+load @fate/compiler/compile/node
+  find binary-op
+  find expression
+  find function-param
+  find generic-param
+  find statement
+  find statement-branch
+  find type
+
+load @fate/compiler/check/prove/dual-oracle
+  find dual-oracle-report
+  find negative-control-mutant
+  find generate-negative-control-mutants
+  find run-paired-negative-controls
+  find run-dual-oracle-program
+
+load @fate/command/work/hold/oracle-gate
+  find run-oracle-gate
+  find format-oracle-gate-summary
+
+# ---- Typed AST helpers ----
+
+task test-span
+  mark private
+  like span
+
+  firm origin
+    make position
+      bind line, 0
+      bind column, 0
+
+  back
+    make span
+      bind start, origin
+      bind end, origin
+
+task int-lit
+  mark private
+  take amount, like number
+  like expression
+
+  back
+    make expression.integer
+      bind value, amount
+      bind span, test-span()
+
+task var-ref
+  mark private
+  take identifier, like text
+  like expression
+
+  back
+    make expression.variable
+      bind name, identifier
+      bind span, test-span()
+
+task bin-expr
+  mark private
+  take operator, like binary-op
+  take left-side, like expression
+  take right-side, like expression
+  like expression
+
+  back
+    make expression.binary
+      bind op, operator
+      bind left, left-side
+      bind right, right-side
+      bind span, test-span()
+
+task return-expr
+  mark private
+  take value, like expression
+  like statement
+
+  firm wrapped
+    make some
+      bind value, value
+
+  back
+    make statement.return
+      bind value, wrapped
+      bind span, test-span()
+
+task number-param
+  mark private
+  take identifier, like text
+  like function-param
+
+  firm number-type-node, make type.number
+  firm wrapped
+    make some
+      bind value, number-type-node
+
+  back
+    make function-param
+      bind name, identifier
+      bind type, wrapped
+
+task build-contracted-task
+  mark private
+  take task-name, like text
+  take parameters, like list, like function-param
+  take preconditions, like list, like expression
+  take postconditions, like list, like expression
+  take body-statements, like list, like statement
+  like statement
+
+  firm number-type-node, make type.number
+  firm wrapped-result
+    make some
+      bind value, number-type-node
+  flex empty-generics, like list, like generic-param
+    make list
+
+  back
+    make statement.function
+      bind name, task-name
+      bind params, parameters
+      bind body, body-statements
+      bind result, wrapped-result
+      bind generics, empty-generics
+      bind have, preconditions
+      bind must, postconditions
+      bind span, test-span()
+
+task build-contracted-rule
+  mark private
+  take rule-name, like text
+  take parameters, like list, like function-param
+  take preconditions, like list, like expression
+  take postconditions, like list, like expression
+  like statement
+
+  flex empty-body, like list, like statement
+    make list
+  flex empty-generics, like list, like generic-param
+    make list
+
+  back
+    make statement.function
+      bind name, rule-name
+      bind params, parameters
+      bind body, empty-body
+      bind generics, empty-generics
+      bind theorem, true
+      bind have, preconditions
+      bind must, postconditions
+      bind span, test-span()
+
+task has-dual-oracle-code
+  mark private
+  take report, like dual-oracle-report
+  take expected-code, like text
+  like boolean
+
+  walk report.violations
+    take violation
+
+    case is-equal(violation.code, expected-code)
+      back true
+
+  back false
+
+task has-mutant-kind
+  mark private
+  take mutants, like list, like negative-control-mutant
+  take expected-kind, like text
+  like boolean
+
+  walk mutants
+    take mutant
+
+    case is-equal(mutant.mutation-kind, expected-kind)
+      back true
+
+  back false
+
+task parse-and-mill-source
+  mark private
+  take file-name, like text
+  take source-text, like text
+  like list, like statement
+
+  firm parsed
+    parse
+      make token-source
+        bind file, file-name
+        bind text, source-text
+
+  case not(parsed.ok)
+    flex empty-program, like list, like statement
+      make list
+
+    back empty-program
+
+  firm no-role, like maybe, like text
+    make none
+  firm milled
+    mill
+      bind tree, parsed.tree
+      bind file, file-name
+      bind role, no-role
+      bind lean, false
+
+  case not(milled.ok)
+    flex empty-program, like list, like statement
+      make list
+
+    back empty-program
+
+  back milled.program
+
+# ---- 1. Valid contracted pure tasks (abs-value, clamp, add-positive) ----
+
+test 'abs-value verifies deterministic witnesses and kills every negative-control mutant'
+  flex params, like list, like function-param
+    make list
+
+  params.push(number-param('input'))
+
+  flex preconditions, like list, like expression
+    make list
+  flex postconditions, like list, like expression
+    make list
+
+  postconditions.push
+    bin-expr
+      bind operator, make binary-op.at-least
+      bind left-side, var-ref('back')
+      bind right-side, int-lit(0)
+
+  flex neg-branch-body, like list, like statement
+    make list
+
+  neg-branch-body.push
+    return-expr
+      bin-expr
+        bind operator, make binary-op.minus
+        bind left-side, int-lit(0)
+        bind right-side, var-ref('input')
+
+  flex else-branch-body, like list, like statement
+    make list
+
+  else-branch-body.push(return-expr(var-ref('input')))
+
+  flex branches, like list, like statement-branch
+    make list
+
+  branches.push
+    make statement-branch
+      bind cond
+        bin-expr
+          bind operator, make binary-op.below
+          bind left-side, var-ref('input')
+          bind right-side, int-lit(0)
+      bind body, neg-branch-body
+
+  flex body, like list, like statement
+    make list
+  firm else-option
+    make some
+      bind value, else-branch-body
+
+  body.push
+    make statement.if
+      bind branches, branches
+      bind otherwise, else-option
+      bind span, test-span()
+
+  firm abs-task
+    build-contracted-task
+      bind task-name, 'abs-value'
+      bind parameters, params
+      bind preconditions, preconditions
+      bind postconditions, postconditions
+      bind body-statements, body
+
+  flex program, like list, like statement
+    make list
+
+  program.push(abs-task)
+
+  firm mutants, generate-negative-control-mutants(program)
+
+  want has-mutant-kind(mutants, 'comparator-flip')
+  want has-mutant-kind(mutants, 'postcondition-negation')
+  want has-mutant-kind(mutants, 'boundary-shift')
+
+  firm report, run-dual-oracle-program(program)
+
+  want report.ok
+  want is-equal(report.checked-cases, 1)
+  want is-above(report.witnesses-verified, 0)
+  want is-above(report.mutants-killed, 0)
+  want is-equal(report.mutants-survived, 0)
+  want is-equal(report.violations.length, 0)
+
+test 'clamp verifies witnesses and kills comparator-flip, negation, and precondition-weakening mutants'
+  flex params, like list, like function-param
+    make list
+
+  params.push(number-param('value'))
+  params.push(number-param('lower'))
+  params.push(number-param('upper'))
+
+  flex preconditions, like list, like expression
+    make list
+
+  preconditions.push
+    bin-expr
+      bind operator, make binary-op.at-most
+      bind left-side, var-ref('lower')
+      bind right-side, var-ref('upper')
+
+  flex postconditions, like list, like expression
+    make list
+
+  postconditions.push
+    bin-expr
+      bind operator, make binary-op.at-least
+      bind left-side, var-ref('back')
+      bind right-side, var-ref('lower')
+  postconditions.push
+    bin-expr
+      bind operator, make binary-op.at-most
+      bind left-side, var-ref('back')
+      bind right-side, var-ref('upper')
+
+  flex low-body, like list, like statement
+    make list
+
+  low-body.push(return-expr(var-ref('lower')))
+
+  flex high-body, like list, like statement
+    make list
+
+  high-body.push(return-expr(var-ref('upper')))
+
+  flex mid-body, like list, like statement
+    make list
+
+  mid-body.push(return-expr(var-ref('value')))
+
+  flex branches, like list, like statement-branch
+    make list
+
+  branches.push
+    make statement-branch
+      bind cond
+        bin-expr
+          bind operator, make binary-op.below
+          bind left-side, var-ref('value')
+          bind right-side, var-ref('lower')
+      bind body, low-body
+  branches.push
+    make statement-branch
+      bind cond
+        bin-expr
+          bind operator, make binary-op.above
+          bind left-side, var-ref('value')
+          bind right-side, var-ref('upper')
+      bind body, high-body
+
+  flex body, like list, like statement
+    make list
+  firm else-option
+    make some
+      bind value, mid-body
+
+  body.push
+    make statement.if
+      bind branches, branches
+      bind otherwise, else-option
+      bind span, test-span()
+
+  firm clamp-task
+    build-contracted-task
+      bind task-name, 'clamp'
+      bind parameters, params
+      bind preconditions, preconditions
+      bind postconditions, postconditions
+      bind body-statements, body
+
+  flex program, like list, like statement
+    make list
+
+  program.push(clamp-task)
+
+  firm mutants, generate-negative-control-mutants(program)
+
+  want has-mutant-kind(mutants, 'comparator-flip')
+  want has-mutant-kind(mutants, 'postcondition-negation')
+  want has-mutant-kind(mutants, 'precondition-weakening')
+
+  firm report, run-dual-oracle-program(program)
+
+  want report.ok
+  want is-equal(report.checked-cases, 1)
+  want is-above(report.witnesses-verified, 0)
+  want is-above(report.mutants-killed, 0)
+  want is-equal(report.mutants-survived, 0)
+
+test 'parsed add-positive task passes dual-oracle and CLI oracle-gate summary'
+  firm source-code
+    text
+      task add-positive
+        take left, like number
+        take right, like number
+        like number
+
+        lead is-minimum(left, 1)
+        lead is-minimum(right, 1)
+        land is-minimum(back, 2)
+
+        back add(left, right)
+  firm program, parse-and-mill-source('add-positive.term', source-code)
+
+  want is-above(program.length, 0)
+
+  firm gate-summary, run-oracle-gate(program, 'add-positive.term')
+
+  want gate-summary.ok
+  want is-equal(gate-summary.tasks-checked, 1)
+  want is-above(gate-summary.witnesses-verified, 0)
+  want is-above(gate-summary.mutants-killed, 0)
+  want is-equal(gate-summary.mutants-survived, 0)
+  want is-equal(gate-summary.findings.length, 0)
+
+  firm rendered, format-oracle-gate-summary(gate-summary)
+
+  want contains(rendered, 'dual-oracle: PASS')
+  want contains(rendered, '0 survived')
+
+# ---- 2. Buggy task whose implementation disagrees with its postcondition ----
+
+test 'buggy task implementation triggers concrete postcondition counterexample'
+  firm buggy-source
+    text
+      task broken-abs
+        take input, like number
+        like number
+
+        land is-minimum(back, 0)
+
+        back input
+  firm program, parse-and-mill-source('broken-abs.term', buggy-source)
+
+  want is-above(program.length, 0)
+
+  firm report, run-dual-oracle-program(program)
+
+  want not(report.ok)
+  want is-equal(report.checked-cases, 1)
+  want has-dual-oracle-code(report, 'postcondition-counterexample')
+
+  firm gate-summary, run-oracle-gate(program, 'broken-abs.term')
+
+  want not(gate-summary.ok)
+  want is-above(gate-summary.findings.length, 0)
+
+  firm rendered, format-oracle-gate-summary(gate-summary)
+
+  want contains(rendered, 'dual-oracle: FAIL')
+  want contains(rendered, 'postcondition-counterexample')
+
+# ---- 3. Vacuous and over-weakened specifications let mutants survive ----
+
+test 'vacuous contradictory preconditions cause negative-control-survived failure'
+  flex params, like list, like function-param
+    make list
+
+  params.push(number-param('value'))
+
+  flex preconditions, like list, like expression
+    make list
+
+  preconditions.push
+    bin-expr
+      bind operator, make binary-op.above
+      bind left-side, var-ref('value')
+      bind right-side, int-lit(10)
+  preconditions.push
+    bin-expr
+      bind operator, make binary-op.below
+      bind left-side, var-ref('value')
+      bind right-side, int-lit(5)
+
+  flex postconditions, like list, like expression
+    make list
+
+  postconditions.push
+    bin-expr
+      bind operator, make binary-op.below
+      bind left-side, var-ref('value')
+      bind right-side, int-lit(0)
+
+  firm vacuous-rule
+    build-contracted-rule
+      bind rule-name, 'vacuous-range-rule'
+      bind parameters, params
+      bind preconditions, preconditions
+      bind postconditions, postconditions
+
+  flex program, like list, like statement
+    make list
+
+  program.push(vacuous-rule)
+
+  firm control-report, run-paired-negative-controls(program)
+
+  want not(control-report.ok)
+  want is-above(control-report.mutants-survived, 0)
+
+  firm report, run-dual-oracle-program(program)
+
+  want not(report.ok)
+  want is-above(report.mutants-survived, 0)
+  want has-dual-oracle-code(report, 'negative-control-survived')
+
+test 'over-weakened spec with unused hypothesis lets precondition-weakening mutant survive'
+  firm over-weakened-source
+    text
+      task unused-hypothesis-abs
+        take input, like number
+        take unused-guard, like number
+        like number
+
+        lead is-above(unused-guard, 100)
+        land is-minimum(back, 0)
+
+        fork
+          case is-below(input, 0)
+            back subtract(0, input)
+          miss
+            back input
+  firm program, parse-and-mill-source('unused-hypothesis.term', over-weakened-source)
+
+  want is-above(program.length, 0)
+
+  firm control-report, run-paired-negative-controls(program)
+
+  want not(control-report.ok)
+  want is-above(control-report.mutants-survived, 0)
+
+  firm report, run-dual-oracle-program(program)
+
+  want not(report.ok)
+  want is-above(report.mutants-survived, 0)
+  want has-dual-oracle-code(report, 'negative-control-survived')
+
+test 'over-weakened numeric bound lets boundary-shift mutant survive'
+  firm loose-bound-source
+    text
+      task loose-lower-bound
+        take input, like number
+        like number
+
+        lead is-minimum(input, 5)
+        land is-minimum(back, 0)
+
+        back add(input, 1)
+  firm program, parse-and-mill-source('loose-bound.term', loose-bound-source)
+
+  want is-above(program.length, 0)
+
+  firm control-report, run-paired-negative-controls(program)
+
+  want not(control-report.ok)
+  want is-above(control-report.mutants-survived, 0)
+
+  firm report, run-dual-oracle-program(program)
+
+  want not(report.ok)
+  want is-above(report.mutants-survived, 0)
+  want has-dual-oracle-code(report, 'negative-control-survived')

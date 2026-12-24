@@ -1,0 +1,445 @@
+# native work that finishes on another thread is handed back to
+# the program's one loop, on TypeScript, Rust, Swift and Kotlin
+
+# Ported from hand-back-native.ts by statement (item
+# term-self-host-001-0692), one test per `ok` in its order, its
+# loop over the literal list of backends written out, a
+# backend's three cases one test each (Term decision 001, native
+# work hands back to the loop). A file read or an HTTP request
+# runs on the runtime's pool of 4, and the loop runs the other
+# jobs while it waits. Each case fails on a loop that blocks:
+#
+# fifo one job reads a FIFO, a second job writes it after a 50
+# ms clock delay. A loop that ran the read on its own
+#            thread never reaches the writer, and the program hangs
+# http a ticked clock job takes four 40 ms beats while an HTTP
+# request waits 400 ms on a local server: its last
+#            beat lands before the response, not after it
+# stall a job that waits on a channel nothing sends to, after a
+# file read that came back: the read's hand-back
+#            leaves the count, and the wait still stops with the defect
+#
+# Every run has a 20 s limit, so a hang is a failure and never a
+# stuck suite. Each program is built once per backend
+# (../support/running build-text) and run once, by the test that
+# asks.
+#
+# Mapping: the original read a backend whose toolchain is absent
+# as one skip line per case, the port as the case's test saying
+# `skip`. The original ran the local server in a node child of
+# its own, since it ran the program with spawnSync, which blocks
+# its event loop. `run` waits without blocking, so the port
+# serves in this process, by one bind. A run past its limit
+# raises `command-timeout`, read as a hang.
+load ../support/running
+  find build-text
+  find built-program
+
+load ../support/temp
+  find temp-folder
+
+load @fate/base/process/run
+  find run
+  find run-result
+
+load @fate/base/file
+  find write, name write-file
+
+load @fate/base/list
+  find push
+
+load @fate/base/text
+  find contains
+
+firm limit, 20000
+
+firm stall-defect, 'defect: the program waits on work that nothing can finish'
+
+# host native: a server on 127.0.0.1 whose one route answers
+# pong after 400 ms, its port. It runs in this process, which
+# `run` never blocks while the program runs in its child, and
+# `unref` lets the process end
+bind pong-server
+  take seed, like number
+  like number
+  mark async
+
+  case node
+    role typescript
+      (await new Promise(done => {
+        const server = process.getBuiltinModule("node:http").createServer((ask, answer) => setTimeout(() => answer.end("pong"), 400));
+        server.listen(0, "127.0.0.1", () => {
+          server.unref();
+          done(server.address().port)
+        })
+      }))
+
+# one case's run: `state` <ran>, <skipped>, <failed> (did not
+# build) or <hung> (past the limit)
+form hand-run
+  link state, like text
+  link reason, like text, fall ''
+  link code, like number, fall -1
+  link output, like text, fall ''
+  link error, like text, fall ''
+
+form hand-state, mark shared
+  link folder, like text
+  link port, like text
+  link pipes
+    like hash
+      like text
+      like boolean
+
+firm hand-now
+  make hand-state
+    bind folder, ''
+    bind port, ''
+    bind pipes, make hash
+
+task hand-folder, mark async
+  take seed, like number
+  like text
+
+  case is-absent(hand-now.folder)
+    firm made, temp-folder('term-hand-back-native-')
+
+    write-file('{made}/plain.txt', 'x')
+
+    save hand-now.folder, made
+
+  back hand-now.folder
+
+# the local server, started once: its port
+task server-port, mark async
+  take seed, like number
+  like text
+
+  case is-absent(hand-now.port)
+    firm port, pong-server(0)
+    save hand-now.port, '{port}'
+
+  back hand-now.port
+
+# the FIFO a backend's fifo case reads, made once
+task pipe-of, mark async
+  take backend, like text
+  like text
+
+  firm pipe, '{hand-folder(0)}/pipe-{backend}'
+
+  case not(hand-now.pipes.has(backend))
+    run 'mkfifo', make list, pipe
+
+    save hand-now.pipes.{backend}, true
+
+  back pipe
+
+task fifo-program
+  take pipe, like text
+  like text
+
+  back
+    role fate
+      load @fate/base/task
+        find spawn
+        find handle
+
+      load @fate/base/clock
+        find delay
+
+      load @fate/base/file
+        find read, name file-read
+        find write, name file-write
+
+      task feed
+        mark async
+        like text
+        call delay(50)
+        call file-write(<{pipe}\>, <hello>)
+        back <wrote>
+
+      task run
+        mark async
+        like text
+        flex got, tick file-read(<{pipe}\>)
+        flex put, tick feed()
+        flex a
+          call wait
+            read got
+            wait true
+        flex b
+          call wait
+            read put
+            wait true
+        back <\{a\} \{b\}>
+
+task http-program
+  take port, like text
+  like text
+
+  back
+    role fate
+      load @fate/base/task
+        find spawn
+        find handle
+
+      load @fate/base/clock
+        find delay
+        find current-time
+
+      load @fate/base/network/http
+        find fetch
+
+      task beat
+        mark async
+        like number
+        call delay(40)
+        call delay(40)
+        call delay(40)
+        call delay(40)
+        back current-time()
+
+      task run
+        mark async
+        like text
+        flex clock, tick beat()
+        flex answer, fetch(<http://127.0.0.1:{port}/>)
+        flex fetched, current-time()
+        flex beaten
+          call wait
+            read clock
+            wait true
+        flex during
+          fork test, is-below(beaten, fetched)
+            hold, <during>
+            miss, <after>
+        back <\{answer.body\} \{during\}>
+
+task stall-program
+  take file, like text
+  like text
+
+  back
+    role fate
+      load @fate/base/task
+        find spawn
+        find handle
+
+      load @fate/base/channel
+        find make-text-channel
+
+      load @fate/base/file
+        find read, name file-read
+
+      task never
+        mark async
+        like text
+        flex first, file-read(<{file}\>)
+        flex box, make-text-channel()
+        call box.receive()
+        back first
+
+      task run
+        mark async
+        like text
+        flex job, tick never()
+        flex got
+          call wait
+            read job
+            wait true
+        back got
+
+# a built program run once under the limit
+task run-limited, mark async
+  take built, like built-program
+  like run-result
+
+  flex rest, make list
+  flex at, 0
+
+  walk built.command
+    take part, like text
+
+    case is-above(at, 0)
+      rest.push part
+
+    save at, add(at, 1)
+
+  back run(built.command.0, rest, bind(limit, limit))
+
+# a run past the limit raises: read as a hang
+task run-or-hung, mark async
+  take built, like built-program
+  like hand-run
+
+  fork
+    mark unsafe
+    firm ran, run-limited(built)
+    back
+      make hand-run
+        bind state, 'ran'
+        bind code, ran.code
+        bind output, ran.output
+        bind error, ran.error
+
+  halt take
+    take cause
+    back
+      make hand-run
+        bind state, 'hung'
+        bind reason, 'hung past {limit} ms'
+
+# one case on one backend: its program built and run
+task case-run, mark async
+  take backend, like text
+  take name, like text
+  like hand-run
+
+  firm folder, hand-folder(0)
+  flex program, stall-program('{folder}/plain.txt')
+
+  case is-equal(name, 'fifo')
+    save program, fifo-program(pipe-of(backend))
+
+  case is-equal(name, 'http')
+    save program, http-program(server-port(0))
+
+  firm built, build-text(program, backend, folder, name)
+
+  case is-equal(built.state, 'skipped')
+    back
+      make hand-run
+        bind state, 'skipped'
+        bind reason, built.reason
+  case is-equal(built.state, 'failed')
+    back
+      make hand-run
+        bind state, 'failed'
+        bind reason, '{built.stage}: {built.reason}'
+
+  back run-or-hung(built)
+
+# ---- typescript ----
+test 'typescript: a FIFO read by one job and written by another after a clock delay: both end (fifo)'
+  flex got, case-run('typescript', 'fifo')
+
+  case is-equal(got.state, 'skipped')
+    skip got.reason
+
+  want is-equal(got.state, 'ran')
+  want is-equal(got.code, 0)
+  want is-equal(got.output, 'hello wrote')
+
+test 'typescript: a ticked clock job beats while an HTTP request waits (http)'
+  flex got, case-run('typescript', 'http')
+
+  case is-equal(got.state, 'skipped')
+    skip got.reason
+
+  want is-equal(got.state, 'ran')
+  want is-equal(got.code, 0)
+  want is-equal(got.output, 'pong during')
+
+test 'typescript: a wait on a job that never ends stops with the defect, after a hand-back came back (stall)'
+  flex got, case-run('typescript', 'stall')
+
+  case is-equal(got.state, 'skipped')
+    skip got.reason
+
+  want is-equal(got.state, 'ran')
+  want is-unequal(got.code, 0)
+  want contains(got.error, stall-defect)
+
+# ---- rust ----
+test 'rust: a FIFO read by one job and written by another after a clock delay: both end (fifo)'
+  flex got, case-run('rust', 'fifo')
+
+  case is-equal(got.state, 'skipped')
+    skip got.reason
+
+  want is-equal(got.state, 'ran')
+  want is-equal(got.code, 0)
+  want is-equal(got.output, 'hello wrote')
+
+test 'rust: a ticked clock job beats while an HTTP request waits (http)'
+  flex got, case-run('rust', 'http')
+
+  case is-equal(got.state, 'skipped')
+    skip got.reason
+
+  want is-equal(got.state, 'ran')
+  want is-equal(got.code, 0)
+  want is-equal(got.output, 'pong during')
+
+test 'rust: a wait on a job that never ends stops with the defect, after a hand-back came back (stall)'
+  flex got, case-run('rust', 'stall')
+
+  case is-equal(got.state, 'skipped')
+    skip got.reason
+
+  want is-equal(got.state, 'ran')
+  want is-unequal(got.code, 0)
+  want contains(got.error, stall-defect)
+
+# ---- swift ----
+test 'swift: a FIFO read by one job and written by another after a clock delay: both end (fifo)'
+  flex got, case-run('swift', 'fifo')
+
+  case is-equal(got.state, 'skipped')
+    skip got.reason
+
+  want is-equal(got.state, 'ran')
+  want is-equal(got.code, 0)
+  want is-equal(got.output, 'hello wrote')
+
+test 'swift: a ticked clock job beats while an HTTP request waits (http)'
+  flex got, case-run('swift', 'http')
+
+  case is-equal(got.state, 'skipped')
+    skip got.reason
+
+  want is-equal(got.state, 'ran')
+  want is-equal(got.code, 0)
+  want is-equal(got.output, 'pong during')
+
+test 'swift: a wait on a job that never ends stops with the defect, after a hand-back came back (stall)'
+  flex got, case-run('swift', 'stall')
+
+  case is-equal(got.state, 'skipped')
+    skip got.reason
+
+  want is-equal(got.state, 'ran')
+  want is-unequal(got.code, 0)
+  want contains(got.error, stall-defect)
+
+# ---- kotlin ----
+test 'kotlin: a FIFO read by one job and written by another after a clock delay: both end (fifo)'
+  flex got, case-run('kotlin', 'fifo')
+
+  case is-equal(got.state, 'skipped')
+    skip got.reason
+
+  want is-equal(got.state, 'ran')
+  want is-equal(got.code, 0)
+  want is-equal(got.output, 'hello wrote')
+
+test 'kotlin: a ticked clock job beats while an HTTP request waits (http)'
+  flex got, case-run('kotlin', 'http')
+
+  case is-equal(got.state, 'skipped')
+    skip got.reason
+
+  want is-equal(got.state, 'ran')
+  want is-equal(got.code, 0)
+  want is-equal(got.output, 'pong during')
+
+test 'kotlin: a wait on a job that never ends stops with the defect, after a hand-back came back (stall)'
+  flex got, case-run('kotlin', 'stall')
+
+  case is-equal(got.state, 'skipped')
+    skip got.reason
+
+  want is-equal(got.state, 'ran')
+  want is-unequal(got.code, 0)
+  want contains(got.error, stall-defect)

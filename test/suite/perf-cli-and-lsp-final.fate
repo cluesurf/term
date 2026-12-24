@@ -1,0 +1,454 @@
+# Regression suite for CLI, LSP, and peak-RSS performance wins:
+# T-02 (shared check session), T-05 & T-12 (incremental JSONL
+# report log & explicit path filter skip), T-10 (single-parse
+# findings-of parity), T-11 (LSP memoized package-root, scoped
+# preamble invalidation, and CST-reusing build-index), and C-07
+# (build-graph one-shot parse-memo release preserving entry-warnings).
+
+load @fate/base/boolean
+  find and
+  find not
+
+load @fate/base/file/blocking
+  find read, name read-file
+  find write-path, name write-file
+
+load @fate/base/file/directory
+  find make, name make-directory
+  find remove, name remove-directory
+
+load @fate/base/file/temporary
+  find make, name make-temporary
+
+load @fate/base/float
+  find to-decimal
+
+load @fate/base/json
+  find parse, name parse-json
+  find make-object, name json-object
+  find set-field, name json-set
+  find get-field, name json-field
+  find from-text, name json-text
+  find from-number, name json-number
+  find as-text, name json-as-text
+  find as-number, name json-as-number
+
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/path
+  find join, name path-join
+
+load @fate/base/text
+  find contains
+  find split
+  find trim
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse
+
+load @fate/compiler/compile/minting
+  find mill
+
+load @fate/compiler/compile/memory-sources
+  find memory-source
+
+load @fate/compiler/compile/loading-parses
+  find fresh-parse-memo
+  find fresh-one-shot-parse-memo
+
+load @fate/compiler/compile/program/entry
+  find compile-text
+  find text-request
+  find fresh-compile-state
+
+load @fate/command/work/build/project/resolving
+  find make-project-resolver
+
+load @fate/command/work/inspect/linting
+  find readers
+  find findings-of
+  find manifest-findings
+  find inert-manifest-fields
+  find escaped-multiline-findings
+
+load @fate/command/work/testing/report-log
+  find make-report-log
+  find push-report-event
+  find close-report-log
+
+load @fate/language-server/path-cache
+  find make-path-cache
+  find clear-path-cache
+  find uncached-package-root
+  find cached-package-root
+  find cached-graph-root
+  find is-preamble-affected
+
+load @fate/language-server/symbol/index
+  find build-index
+
+# ---- T-12: Incremental JSONL --report-file output ----
+
+test 'T-12: report-event-log appends JSONL lines incrementally in O(1) per event'
+  firm temp-dir, make-temporary('directory', 'term-perf-report-', '', wait true)
+  firm report-path, path-join(temp-dir, 'events.jsonl')
+  firm report-log, make-report-log(report-path)
+  flex index, 0
+
+  walk case, is-below(index, 40)
+    firm event, json-object()
+
+    json-set(event, 'kind', json-text('case_end'))
+    json-set(event, 'seq', json-number(to-decimal(index)))
+    push-report-event(report-log, event)
+
+    save index, add(index, 1)
+
+  close-report-log(report-log)
+
+  want, is-equal(report-log.event-count, 40)
+
+  firm raw, trim(read-file(report-path))
+  firm lines, split(raw, '\n')
+
+  want, is-equal(lines.length, 40)
+
+  firm first-obj, parse-json(lines.get(0))
+  firm middle-obj, parse-json(lines.get(20))
+  firm last-obj, parse-json(lines.get(39))
+
+  want, is-equal(json-as-text(json-field(first-obj, 'kind')), 'case_end')
+  want, is-equal(json-as-number(json-field(first-obj, 'seq')), 0.0)
+  want, is-equal(json-as-number(json-field(middle-obj, 'seq')), 20.0)
+  want, is-equal(json-as-number(json-field(last-obj, 'seq')), 39.0)
+
+  remove-directory(temp-dir)
+
+# ---- T-10: Single-parse findings-of parity ----
+
+test 'T-10: findings-of matches standalone manifest and escaped-multiline checks'
+  firm temp-dir, make-temporary('directory', 'term-perf-lint-', '', wait true)
+  firm resolve, make-project-resolver(temp-dir)
+  firm default-readers
+    make readers
+      bind role, make none
+      bind lean, false
+
+  firm manifest-sample
+    text
+      deck @demo/pkg
+        mark '1.0.0'
+        bear ./code
+        book 'Guide'
+  firm manifest-file, path-join(temp-dir, 'deck.term')
+  firm single-pass, findings-of(manifest-sample, 'deck.term', manifest-file, default-readers, resolve)
+  firm standalone-manifest, manifest-findings(manifest-sample, manifest-file)
+  firm standalone-inert, inert-manifest-fields(manifest-sample, manifest-file)
+
+  flex has-l051, false
+  flex has-l055, false
+
+  walk single-pass
+    take item
+
+    case is-equal(item.code, 'L051')
+      save has-l051, true
+
+    case is-equal(item.code, 'L055')
+      save has-l055, true
+
+  want, is-above(standalone-manifest.length, 0)
+  want, is-above(standalone-inert.length, 0)
+  want, has-l051
+  want, has-l055
+
+  firm code-sample
+    role fate
+      task greet
+        like text
+
+        back 'line one\\nline two\\nline three'
+  firm code-file, path-join(temp-dir, 'greet.term')
+  firm code-single, findings-of(code-sample, 'greet.term', code-file, default-readers, resolve)
+  firm code-escaped, escaped-multiline-findings(code-sample, code-file)
+
+  flex single-l056, 0
+
+  walk code-single
+    take item
+
+    case
+      and
+        is-equal(item.code, 'L056')
+        is-equal(item.rule, 'no-escaped-multiline-text')
+
+      save single-l056, add(single-l056, 1)
+
+  want, is-equal(code-escaped.length, 1)
+  want, is-equal(single-l056, code-escaped.length)
+
+  firm clean-sample
+    text
+      task clean
+        like text
+
+        back 'hello world'
+  firm clean-escaped, escaped-multiline-findings(clean-sample, path-join(temp-dir, 'clean.term'))
+
+  want, is-equal(clean-escaped.length, 0)
+
+  remove-directory(temp-dir)
+
+# ---- T-11: LSP memoized package-root, scoped preamble invalidation, and CST-reusing build-index ----
+
+test 'T-11: cached-package-root memoizes per file and folder and clears cleanly'
+  firm temp-dir, make-temporary('directory', 'term-perf-lsp-root-', '', wait true)
+  firm code-dir, path-join(temp-dir, 'code')
+
+  make-directory(code-dir)
+  write-file(path-join(temp-dir, 'deck.term'), 'deck @demo/lsp-cache\n')
+
+  firm file-a, path-join(code-dir, 'a.term')
+  firm file-b, path-join(code-dir, 'b.term')
+
+  write-file(file-a, 'task a\n  like number\n  back 1\n')
+  write-file(file-b, 'task b\n  like number\n  back 2\n')
+
+  firm cache, make-path-cache()
+  firm root-a, cached-package-root(cache, file-a)
+  firm direct-a, uncached-package-root(file-a)
+
+  want, is-equal(root-a, direct-a)
+  want, cache.package-roots.has(file-a)
+  want, cache.package-roots.has(code-dir)
+
+  firm root-b, cached-package-root(cache, file-b)
+
+  want, is-equal(root-b, root-a)
+  want, cache.package-roots.has(file-b)
+
+  clear-path-cache(cache)
+
+  want, not(cache.package-roots.has(file-a))
+  want, not(cache.package-roots.has(code-dir))
+
+  remove-directory(temp-dir)
+
+test 'T-11: scoped preamble invalidation only clears affected roots and closures'
+  firm temp-dir, make-temporary('directory', 'term-perf-lsp-scope-', '', wait true)
+  firm root-a, path-join(temp-dir, 'pkg-a')
+  firm root-b, path-join(temp-dir, 'pkg-b')
+  firm code-a, path-join(root-a, 'code')
+  firm code-b, path-join(root-b, 'code')
+
+  make-directory(code-a)
+  make-directory(code-b)
+  write-file(path-join(root-a, 'deck.term'), 'deck @demo/a\n')
+  write-file(path-join(root-b, 'deck.term'), 'deck @demo/b\n')
+
+  firm file-a, path-join(code-a, 'main.term')
+  firm file-b, path-join(code-b, 'main.term')
+  firm sibling-a, path-join(code-a, 'helper.term')
+
+  write-file(file-a, 'task a\n  like number\n  back 1\n')
+  write-file(file-b, 'task b\n  like number\n  back 2\n')
+  write-file(sibling-a, 'task h\n  like number\n  back 3\n')
+
+  firm cache, make-path-cache()
+  firm graph-root-a, cached-graph-root(cache, file-a)
+  firm graph-root-b, cached-graph-root(cache, file-b)
+
+  flex closure-a
+    like hash
+      like text
+      like boolean
+    make hash
+  flex closure-b
+    like hash
+      like text
+      like boolean
+    make hash
+  flex affected-roots
+    like hash
+      like text
+      like boolean
+    make hash
+
+  affected-roots.set(graph-root-a, true)
+
+  flex changed-files, like list, like text
+    make list
+  flex no-configs, like list, like text
+    make list
+
+  changed-files.push(sibling-a)
+
+  firm identity-path
+    task
+      take value, like text
+      like text
+
+      back value
+
+  firm hit-a
+    call is-preamble-affected
+      bind open-path, file-a
+      bind open-file, file-a
+      bind open-root, graph-root-a
+      bind open-closure, closure-a
+      bind files, changed-files
+      bind config-roots, no-configs
+      bind affected-roots, affected-roots
+      bind canonical-of, identity-path
+
+  firm hit-b
+    call is-preamble-affected
+      bind open-path, file-b
+      bind open-file, file-b
+      bind open-root, graph-root-b
+      bind open-closure, closure-b
+      bind files, changed-files
+      bind config-roots, no-configs
+      bind affected-roots, affected-roots
+      bind canonical-of, identity-path
+
+  want, hit-a
+  want, not(hit-b)
+
+  # When doc B explicitly imports `sibling-a` in its closure, doc B IS invalidated.
+  closure-b.set(sibling-a, true)
+
+  firm hit-b-via-closure
+    call is-preamble-affected
+      bind open-path, file-b
+      bind open-file, file-b
+      bind open-root, graph-root-b
+      bind open-closure, closure-b
+      bind files, changed-files
+      bind config-roots, no-configs
+      bind affected-roots, affected-roots
+      bind canonical-of, identity-path
+
+  want, hit-b-via-closure
+
+  remove-directory(temp-dir)
+
+test 'T-11: build-index with pre-parsed CST matches fresh-parse build-index'
+  firm sample
+    text
+      load @fate/base/text
+        find trim, name clean-text
+
+      task run-demo
+        take value, like text
+        like text
+
+        back clean-text(value)
+  firm parsed
+    parse
+      make token-source
+        bind file, 'demo.term'
+        bind text, sample
+
+  want, parsed.ok
+
+  firm no-role, like maybe, like text
+    make none
+  firm milled
+    mill
+      bind tree, parsed.tree
+      bind file, 'demo.term'
+      bind role, no-role
+      bind lean, false
+
+  want, milled.ok
+
+  firm parsed-opt, make some, parsed.tree
+  firm without-cst, build-index(milled.program, sample)
+  firm with-cst, build-index(milled.program, sample, parsed-opt)
+
+  want, is-equal(with-cst.definitions.size, without-cst.definitions.size)
+  want, is-equal(with-cst.references.length, without-cst.references.length)
+  want, is-equal(with-cst.signatures.size, without-cst.signatures.size)
+
+# ---- C-07: One-shot build-graph parse-memo release without losing entry-warnings ----
+
+test 'C-07: one-shot compile releases non-entry CSTs while keeping entry-warnings'
+  firm helper-code
+    text
+      task helper-add
+        take left, like number
+        take right, like number
+        like number
+
+        back add(left, right)
+  firm entry-code
+    text
+      load ./helper
+        find helper-add
+
+      task entry-main
+        note roam
+        like number
+
+        back helper-add(2, 3)
+
+  firm helper-source
+    make memory-source
+      bind file, './helper'
+      bind text, helper-code
+      bind answer, 'helper.term'
+  flex extra-sources, like list, like memory-source
+    make list
+
+  extra-sources.push(helper-source)
+
+  # One-shot build (default `one-shot: true`): releases `helper.term`
+  # CST right after milling, keeps `entry.term` and emits `note-metadata`.
+  firm one-shot-state, fresh-compile-state()
+  firm one-shot-req, text-request('entry.term', entry-code)
+
+  save one-shot-req.state, make some, one-shot-state
+  save one-shot-req.sources, extra-sources
+
+  firm one-shot-res, compile-text(one-shot-req)
+
+  want, one-shot-res.ok
+  want, one-shot-state.parsed.kept.has('entry.term')
+  want, not(one-shot-state.parsed.kept.has('helper.term'))
+  want, is-equal(one-shot-state.parsed.kept.length(), 1)
+
+  flex saw-note-warning, false
+
+  walk one-shot-res.warnings
+    take warning
+
+    case is-equal(warning.name, 'note-metadata')
+      save saw-note-warning, true
+
+  want, saw-note-warning
+
+  # Persistent parse memo (`one-shot: false`): retains both CSTs.
+  firm kept-state, fresh-compile-state()
+
+  save kept-state.parsed, fresh-parse-memo(64)
+
+  firm kept-req, text-request('entry.term', entry-code)
+
+  save kept-req.state, make some, kept-state
+  save kept-req.sources, extra-sources
+
+  firm kept-res, compile-text(kept-req)
+
+  want, kept-res.ok
+  want, kept-state.parsed.kept.has('entry.term')
+  want, kept-state.parsed.kept.has('helper.term')
+  want, is-equal(kept-state.parsed.kept.length(), 2)

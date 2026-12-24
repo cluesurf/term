@@ -1,0 +1,689 @@
+# Reading `.term` with the real parser, flattened into one
+# uniform shape a manifest reader walks:
+#
+#   deck @fate/base          -> head deck, terms [@fate/base]
+#   code <0.0.4>             -> head code, value 0.0.4
+#   link @fate/platform, code <0.0.x>
+# -> head link, terms [@fate/platform], forms [head code, value
+# 0.0.x]
+#
+# Indented children arrive as `forms` too, so a nested block
+# reads the same way as an inline comma chain. Comments never
+# appear: the parser keeps them as trivia on the group.
+#
+# Ported from deck/package/code/read.ts. The decisions:
+#
+# - a literal's text is the SOURCE across the node's whole token extent, as the
+# original sliced it, so `{code,view}` in a glob comes back as
+# written. The extent is the earliest and latest span under the
+# node, through its parts, its nodes and an interpolation's
+# group, the fields the original's reflective walk visited
+#
+# - a column counts UTF-16 units, so a line is cut through
+# `units-of` / `units-text`
+#
+# - `value` is a `maybe` with `need false`, stored bare on TypeScript as the
+# original's optional field, because
+#     `<>` and no value read differently (`value ?? terms[0]`)
+# - `read-tree` answers a `tree-reading`: `ok`, the forms, and the parser's
+# diagnostics, each list empty when the
+#     original's answer had no such field
+load @fate/base/list
+  find list
+  find get
+  find join
+
+load @fate/base/text
+  find split
+
+load @fate/base/text/unicode
+  find to-runes
+  find from-runes
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/compiler/parser/tree
+  find node
+  find root-node
+  find parse
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/diagnostic
+  find position
+  find span
+  find diagnostic
+
+# a text as its UTF-16 code units, the units a column counts in:
+# a code point past U+FFFF is two
+task units-of
+  take value, like text
+  like list, like number
+
+  flex units, make list
+
+  walk to-runes(value)
+    take rune
+
+    fork
+      case is-above(rune, 65535)
+        flex rest, subtract(rune, 65536)
+        flex low, modulo(rest, 1024)
+
+        units.push(add(55296, divide(subtract(rest, low), 1024)))
+        units.push(add(56320, low))
+      miss
+        units.push(rune)
+
+  back units
+
+# the units from `start` up to `stop` as text, a high and a low
+# surrogate in a row joined into their code point
+task units-text
+  take units, like list, like number
+  take start, like number
+  take stop, like number
+  like text
+
+  flex runes, make list
+  flex at, start
+
+  walk case, is-below(at, stop)
+    flex unit, get(units, at)
+    flex paired, false
+
+    case
+      and
+        is-minimum(unit, 55296)
+        is-maximum(unit, 56319)
+        is-below(add(at, 1), stop)
+
+      flex next, get(units, add(at, 1))
+
+      case
+        and
+          is-minimum(next, 56320)
+          is-maximum(next, 57343)
+
+        runes.push
+          add(65536, add(multiply(subtract(unit, 55296), 1024), subtract(next, 56320)))
+
+        save paired, true
+        save at, add(at, 2)
+
+    case is-equal(paired, false)
+      runes.push(unit)
+
+      save at, add(at, 1)
+
+  back from-runes(runes)
+
+# one head-led line and everything hanging off it
+form tree-form
+  link head, like text
+  # bare-word arguments in order: a package name, a path, a
+  # keyword
+  link terms, like list, like text
+  # the first `<...>` value, when the line carries one
+  link value, like maybe, like text
+    need false
+  # every `<...>` on the line, in order: `time <made>, <toss>`
+  # is a range
+  link values, like list, like text
+  # nested forms, whether written inline after a comma or
+  # indented beneath
+  link forms, like list, like tree-form
+
+form tree-reading
+  link ok, like boolean
+  link forms, like list, like tree-form
+  link diagnostics, like list, like diagnostic
+
+# the earliest and latest position under a node, `found` false
+# when none carries a span
+form token-extent
+  link found, like boolean
+  link start, like position
+  link end, like position
+
+task is-before, mark private
+  take a, like position
+  take b, like position
+  like boolean
+
+  case not(is-equal(a.line, b.line))
+    back is-below(a.line, b.line)
+
+  back is-below(a.column, b.column)
+
+task widen, mark private
+  take extent, like token-extent
+  take at, like span
+  like token-extent
+
+  flex start, extent.start
+  flex end, extent.end
+
+  case
+    or
+      not(extent.found)
+      is-before(at.start, start)
+
+    save start, at.start
+
+  case or(not(extent.found), is-before(end, at.end))
+    save end, at.end
+
+  back
+    make token-extent
+      bind found, true
+      bind start, start
+      bind end, end
+
+# the original's walk: a node's own span, then its parts, its
+# nodes, and an interpolation's group
+task extent-under, mark private
+  take one, like node
+  take extent, like token-extent
+  like token-extent
+
+  flex out, extent
+
+  sift one
+    case chunk
+      take text, name chunk-text
+      take span, name chunk-span
+      save out, widen(out, chunk-span)
+    case integer
+      take value, name integer-value
+      take text, name integer-text
+      take span, name integer-span
+      save out, widen(out, integer-span)
+    case decimal
+      take value, name decimal-value
+      take text, name decimal-text
+      take span, name decimal-span
+      save out, widen(out, decimal-span)
+    case radix
+      take value, name radix-value
+      take text, name radix-text
+      take span, name radix-span
+      save out, widen(out, radix-span)
+    case name
+      take name-parts
+
+      walk name-parts
+        take part
+        save out, extent-under(part, out)
+    case text
+      take parts, name text-parts
+
+      walk text-parts
+        take part
+        save out, extent-under(part, out)
+    case group
+      take nodes, name group-nodes
+
+      walk group-nodes
+        take member
+        save out, extent-under(member, out)
+
+    case interpolation
+      take depth, name interpolation-depth
+      take group, name interpolation-group
+
+      sift interpolation-group
+        case some
+          take inner
+          save out, extent-under(inner, out)
+        case none
+          firm nothing, 0
+
+  back out
+
+# `\'`, `\<`, `\>`, `\{`, `\}` and `\\` are how those characters
+# are written in a literal: each comes back as itself
+task unescape-literal, mark private
+  take value, like text
+  like text
+
+  firm runes, to-runes(value)
+
+  flex out, make list
+  flex at, 0
+
+  walk case, is-below(at, runes.length)
+    firm rune, get(runes, at)
+    flex next-rune, -1
+
+    case is-below(add(at, 1), runes.length)
+      save next-rune, get(runes, add(at, 1))
+
+    firm escaped
+      or
+        is-equal(next-rune, 39)
+        is-equal(next-rune, 60)
+        is-equal(next-rune, 62)
+        is-equal(next-rune, 123)
+        is-equal(next-rune, 125)
+        is-equal(next-rune, 92)
+
+    fork
+      case and(is-equal(rune, 92), escaped)
+        out.push(next-rune)
+
+        save at, add(at, 2)
+      miss
+        out.push(rune)
+
+        save at, add(at, 1)
+
+  back from-runes(out)
+
+# the units of a line from `start` to `stop`, each clamped as a
+# JavaScript slice clamps it
+task slice-line, mark private
+  take line, like text
+  take start, like number
+  take stop, like number
+  like text
+
+  firm units, units-of(line)
+  flex from, start
+
+  case is-above(from, units.length)
+    save from, units.length
+
+  flex to, stop
+
+  case is-above(to, units.length)
+    save to, units.length
+
+  case is-below(to, from)
+    back ''
+
+  back units-text(units, from, to)
+
+task line-at, mark private
+  take lines, like list, like text
+  take at, like number
+  like text
+
+  case
+    and
+      is-minimum(at, 0)
+      is-below(at, lines.length)
+
+    back get(lines, at)
+
+  back ''
+
+# the source text a span covers, across lines
+task source-slice, mark private
+  take lines, like list, like text
+  take start, like position
+  take end, like position
+  like text
+
+  case is-equal(start.line, end.line)
+    back slice-line(line-at(lines, start.line), start.column, end.column)
+
+  flex out, make list
+
+  out.push(slice-line(line-at(lines, start.line), start.column, 9007199254740991))
+
+  flex line, add(start.line, 1)
+
+  walk case, is-below(line, end.line)
+    out.push(line-at(lines, line))
+
+    save line, add(line, 1)
+
+  out.push(slice-line(line-at(lines, end.line), 0, end.column))
+  back join(out, '\n')
+
+# the literal source text of a name or a text node
+task literal-of, mark private
+  take one, like node
+  take lines, like list, like text
+  like text
+
+  firm blank
+    make position
+      bind line, 0
+      bind column, 0
+  firm extent
+    extent-under one
+      make token-extent
+        bind found, false
+        bind start, blank
+        bind end, blank
+
+  case extent.found
+    back unescape-literal(source-slice(lines, extent.start, extent.end))
+
+  # no span under it: the chunks' texts
+  flex out, ''
+  flex parts, make list
+
+  sift one
+    case name
+      take name-parts
+      save parts, name-parts
+    case text
+      take parts, name text-parts
+      save parts, text-parts
+    miss firm nothing, 0
+
+  walk parts
+    take part
+
+    sift part
+      case chunk
+        take text, name chunk-text
+        save out, '{out}{chunk-text}'
+      miss firm nothing, 0
+
+  back out
+
+# a group is a bare TERM when it holds exactly one name and
+# nothing else: `bear ./code` carries `./code`
+task term-name, mark private
+  take members, like list, like node
+  like maybe, like node
+
+  case is-equal(members.length, 1)
+    firm only, get(members, 0)
+
+    sift only
+      case name
+        back make some, only
+      miss back make none
+
+  back make none
+
+task add-value, mark private
+  take form, like tree-form
+  take value, like text
+  like tree-form
+
+  flex out, form
+
+  out.values.push(value)
+
+  sift out.value
+    case some
+      firm nothing, 0
+    case none
+      save out.value, make some, value
+
+  back out
+
+task form-of-group, mark private
+  take members, like list, like node
+  take lines, like list, like text
+  like maybe, like tree-form
+
+  case is-equal(members.length, 0)
+    back make none
+
+  firm first, get(members, 0)
+
+  sift first
+    case name
+      firm nothing, 0
+    miss back make none
+
+  flex form
+    make tree-form
+      bind head, literal-of(first, lines)
+      bind terms, make list
+      bind values, make list
+      bind forms, make list
+  flex at, 0
+
+  walk members
+    take member
+
+    case is-above(at, 0)
+      save form, read-into(form, member, lines)
+
+    save at, add(at, 1)
+
+  back make some, form
+
+task read-into, mark private
+  take form, like tree-form
+  take one, like node
+  take lines, like list, like text
+  like tree-form
+
+  flex out, form
+
+  sift one
+    case text
+      save out, add-value(out, literal-of(one, lines))
+    case name
+      out.terms.push(literal-of(one, lines))
+    case integer
+      take value, name integer-value
+      save out, add-value(out, '{integer-value}')
+    case decimal
+      take value, name decimal-value
+      save out, add-value(out, '{decimal-value}')
+    case radix
+      take value, name radix-value
+      save out, add-value(out, '{radix-value}')
+
+    case group
+      take nodes, name group-nodes
+      firm only, term-name(group-nodes)
+
+      sift only
+        case some
+          take only-name
+          out.terms.push(literal-of(only-name, lines))
+
+        case none
+          firm nested, form-of-group(group-nodes, lines)
+
+          sift nested
+            case some
+              take nested-form
+              out.forms.push(nested-form)
+            case none
+              firm nothing, 0
+
+    miss firm nothing, 0
+
+  back out
+
+# Parse `.term` source into top-level forms. A source that does
+# not parse answers the parser's own diagnostics, so a malformed
+# manifest reports with a span and a caret like every other Term
+# error
+task read-tree
+  take file, like text
+  take text, like text
+  like tree-reading
+
+  firm parsed
+    parse
+      make token-source
+        bind file, file
+        bind text, text
+
+  case not(parsed.ok)
+    back
+      make tree-reading
+        bind ok, false
+        bind forms, make list
+        bind diagnostics, parsed.diagnostics
+
+  firm lines, split(text, '\n')
+  flex forms, make list
+
+  sift parsed.tree
+    case root
+      take root-nodes
+
+      walk root-nodes
+        take one
+
+        sift one
+          case group
+            take nodes, name group-nodes
+            firm found, form-of-group(group-nodes, lines)
+
+            sift found
+              case some
+                take found-form
+                forms.push(found-form)
+              case none
+                firm nothing, 0
+
+          miss firm nothing, 0
+
+  back
+    make tree-reading
+      bind ok, true
+      bind forms, forms
+      bind diagnostics, make list
+
+# the first nested form with this head
+task form-of
+  take form, like tree-form
+  take head, like text
+  like maybe, like tree-form
+
+  walk form.forms
+    take nested
+
+    case is-equal(nested.head, head)
+      back make some, nested
+
+  back make none
+
+# every nested form with this head
+task forms-with
+  take form, like tree-form
+  take head, like text
+  like list, like tree-form
+
+  flex out, make list
+
+  walk form.forms
+    take nested
+
+    case is-equal(nested.head, head)
+      out.push(nested)
+
+  back out
+
+# the `<...>` value of the first nested form with this head
+task value-of
+  take form, like tree-form
+  take head, like text
+  like maybe, like text
+
+  firm found, form-of(form, head)
+
+  sift found
+    case some
+      take found-form
+      back found-form.value
+    case none
+      back make none
+
+# the first bare-word argument of the first nested form with
+# this head
+task term-of
+  take form, like tree-form
+  take head, like text
+  like maybe, like text
+
+  firm found, form-of(form, head)
+
+  sift found
+    case some
+      take found-form
+
+      case is-above(found-form.terms.length, 0)
+        firm first, get(found-form.terms, 0)
+        back make some, first
+
+      back make none
+
+    case none
+      back make none
+
+# A COMMA CHAIN NESTS: `link @x, code <1.x.x>, have 1` hangs
+# `have` off `code`, so the whole chain is searched
+task deep-form-of
+  take form, like tree-form
+  take head, like text
+  like maybe, like tree-form
+
+  walk form.forms
+    take nested
+
+    case is-equal(nested.head, head)
+      back make some, nested
+
+    firm deeper, deep-form-of(nested, head)
+
+    sift deeper
+      case some
+        back deeper
+      case none
+        firm nothing, 0
+
+  back make none
+
+task deep-value-of
+  take form, like tree-form
+  take head, like text
+  like maybe, like text
+
+  firm found, deep-form-of(form, head)
+
+  sift found
+    case some
+      take found-form
+      back found-form.value
+    case none
+      back make none
+
+# the bare words a form carries, WITHOUT its nested forms: a
+# role's `take <glob>` has `miss` children
+task terms-of
+  take form, like tree-form
+  like text
+
+  back join(form.terms, ' ')
+
+# A MULTI-WORD VALUE BECOMES A NESTED GROUP: `task vitest run`
+# is a `vitest` group holding `run`. This walks the payload back
+# into the phrase that was written, descending into EVERY nested
+# form
+task phrase-of
+  take form, like tree-form
+  like text
+
+  flex words, make list
+  walk form.terms
+    take word
+    words.push(word)
+
+  walk form.forms
+    take nested
+    words.push(nested.head)
+
+    firm rest, phrase-of(nested)
+
+    case not(is-absent(rest))
+      words.push(rest)
+
+  back join(words, ' ')

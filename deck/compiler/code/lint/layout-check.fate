@@ -1,0 +1,862 @@
+# L044: in a lean file, every line is written the way
+# `term format` writes it, by the five rules in
+# note/project/term/compiler/format-rules.md, "Where each part
+# of a line goes". The fix writes the formatter's lines.
+#
+# It does not restate the rules: it asks the formatter
+# (format/layout.tree `format-group-lines`) how each group is
+# laid out and reports the outermost group written otherwise,
+# with a fix that writes the formatter's lines. A group whose
+# head line already matches is not reported as a whole: the
+# difference is further in, and the finding goes there. Blank
+# lines are not this rule's business, so they are ignored in the
+# comparison, and the fix writes the formatter's lines as
+# `term format` would, blank lines included. LEAN FILES ONLY,
+# and the fix is offered only when the fixed file mills to the
+# same program, so it cannot change what a program means.
+#
+# Ported from lint/rules/line-layout.ts (self-hosting,
+# 2026-10-06), which stays as the face: it is the rule object
+# the lint driver holds, and it hands in the file's milled
+# program (format/meaning.ts) as a task. A column is counted in
+# UTF-16 units, as the parser's spans count it and as the
+# original's `search` and `length` did.
+load @fate/base/list
+  find list
+  find get
+  find join
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains
+  find rune-at
+  find rune-count
+  find split
+  find starts-with
+  find substring
+  find trim
+  find trim-end
+
+load @fate/compiler/parser/tree
+  find node
+  find root-node
+  find parse
+
+load @fate/compiler/parser/token
+  find token-source
+  find grammar-names-of
+
+load @fate/compiler/parser/diagnostic
+  find span
+  find position
+
+load @fate/compiler/format/layout
+  find layout-options
+  find format-group-lines
+  find value-places
+  find is-scalar-make-list
+
+load ./rule/check
+  find rule-report
+  find rule-fix
+
+bind utf16-length
+  take value, like text
+  like number
+
+  case node
+    role typescript
+      {value}.length
+  case browser
+    role typescript
+      {value}.length
+  case rust
+    role rust
+      ({value}.encode_utf16().count() as i64)
+  case swift
+    role swift
+      {value}.utf16.count
+  case kotlin
+    role kotlin
+      ({value}.length.toLong())
+
+bind js-space
+  take value, like text
+  like boolean
+
+  case node
+    role typescript
+      /^\s$/u.test({value})
+  case browser
+    role typescript
+      /^\s$/u.test({value})
+  case rust
+    role rust
+      ({value}.chars().next().map(|c| c.is_whitespace() || c == '\u{feff}').unwrap_or(false))
+  case swift
+    role swift
+      ({value}.unicodeScalars.first.map { $0.properties.isWhitespace || $0 == "\u{feff}" } ?? false)
+  case kotlin
+    role kotlin
+      ({value}.isNotEmpty() && ({value}[0].isWhitespace() || {value}[0] == '\uFEFF' || {value}[0] == '\u00A0'))
+
+# the first and last source position a node's own tokens cover
+form extent
+  link first, like maybe, like position
+  link last, like maybe, like position
+
+task earlier, mark private
+  take a, like position
+  take b, like position
+  like boolean
+
+  back
+    or
+      is-below(a.line, b.line)
+      and is-equal(a.line, b.line), is-below(a.column, b.column)
+
+task take-span, mark private
+  take found, like extent
+  take at, like span
+  like extent
+
+  flex first, found.first
+
+  sift found.first
+    case some
+      take known
+
+      case earlier(at.start, known)
+        save first, make some, at.start
+    case none
+      save first, make some, at.start
+
+  flex last, found.last
+
+  sift found.last
+    case some
+      take known
+
+      case earlier(known, at.end)
+        save last, make some, at.end
+    case none
+      save last, make some, at.end
+
+  back
+    make extent
+      bind first, first
+      bind last, last
+
+task extent-of, mark private
+  take value, like node
+  take found, like extent
+  like extent
+
+  flex out, found
+
+  sift value
+    case group
+      walk nodes
+        take inner
+        save out, extent-of(inner, out)
+
+    case name
+      walk parts
+        take part
+
+        sift part
+          case chunk
+            take text, name chunk-text
+            take span, name chunk-span
+            save out, take-span(out, chunk-span)
+
+          case interpolation
+            take depth, name part-depth
+            take group, name held
+
+            sift held
+              case some
+                take inner
+
+                sift inner
+                  case group
+                    save out, extent-of(inner, out)
+                  miss firm nothing, 0
+
+              case none
+                firm nothing, 0
+
+          miss firm nothing, 0
+
+    case text
+      sift span
+        case some
+          take text-span
+          save out, take-span(out, text-span)
+        case none
+          firm nothing, 0
+
+      walk parts
+        take part
+
+        sift part
+          case chunk
+            take text, name chunk-text
+            take span, name chunk-span
+            save out, take-span(out, chunk-span)
+
+          case interpolation
+            take depth, name part-depth
+            take group, name held
+
+            sift held
+              case some
+                take inner
+
+                sift inner
+                  case group
+                    save out, extent-of(inner, out)
+                  miss firm nothing, 0
+
+              case none
+                firm nothing, 0
+
+          miss firm nothing, 0
+
+    case integer
+      save out, take-span(out, span)
+    case decimal
+      save out, take-span(out, span)
+    case radix
+      save out, take-span(out, span)
+    miss firm nothing, 0
+
+  back out
+
+# the UTF-16 index of a line's first character that is not a
+# space, -1 for none (`line.search(/\S/)`)
+task first-solid, mark private
+  take line, like text
+  like number
+
+  flex units, 0
+  flex at, 0
+
+  walk case, is-below(at, rune-count(line))
+    flex one, rune-at(line, at)
+
+    case not(js-space(one))
+      back units
+
+    save units, add(units, utf16-length(one))
+    save at, add(at, 1)
+
+  back -1
+
+# the lines between two indexes, each without its trailing
+# space, blank ones left out
+task dense, mark private
+  take lines, like list, like text
+  like list, like text
+
+  flex out, make list
+
+  walk lines
+    take line
+
+    case is-unequal(trim(line), '')
+      out.push(trim-end(line))
+
+  back out
+
+task slice-lines, mark private
+  take lines, like list, like text
+  take from, like number
+  take to, like number
+  like list, like text
+
+  flex out, make list
+  flex at, from
+
+  walk case
+    and
+      is-below(at, to)
+      is-below(at, lines.length)
+
+    out.push(get(lines, at))
+
+    save at, add(at, 1)
+
+  back out
+
+# `lines.join('\n').replace(/[(),]/g, ' ').replace(/\s+/g, ' ')`
+task bare, mark private
+  take lines, like list, like text
+  like text
+
+  firm joined, join(lines, '\n')
+
+  flex out, ''
+  flex spacing, false
+  flex at, 0
+
+  walk case, is-below(at, rune-count(joined))
+    flex one, rune-at(joined, at)
+
+    case
+      or
+        is-equal(one, '(')
+        is-equal(one, ')')
+        is-equal(one, ',')
+
+      save one, ' '
+
+    fork
+      case js-space(one)
+        case not(spacing)
+          save out, '{out} '
+
+        save spacing, true
+      miss
+        save out, '{out}{one}'
+        save spacing, false
+
+    save at, add(at, 1)
+
+  back out
+
+task is-identifier-tail-rune, mark private
+  take one, like text
+  like boolean
+
+  case is-absent(one)
+    back false
+
+  back
+    or
+      contains('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-', one)
+      is-same(one, '(')
+
+task has-inline-bind-line, mark private
+  take line, like text
+  like boolean
+
+  firm count, rune-count(line)
+  flex index, 0
+  flex in-quote, false
+
+  walk case, is-below(index, count)
+    firm current, rune-at(line, index)
+
+    case in-quote
+      case and(is-same(current, '\\'), is-below(add(index, 1), count))
+        save index, add(index, 2)
+        turn next
+
+      case is-same(current, '\'')
+        save in-quote, false
+
+      save index, add(index, 1)
+      turn next
+
+    case is-same(current, '\'')
+      save in-quote, true
+      save index, add(index, 1)
+      turn next
+
+    case is-same(current, '#')
+      back false
+
+    case or(is-same(current, ','), is-same(current, '('))
+      flex cursor, add(index, 1)
+
+      walk case, and(is-below(cursor, count), js-space(rune-at(line, cursor)))
+        save cursor, add(cursor, 1)
+
+      case
+        and
+          is-maximum(add(cursor, 5), count)
+          is-same(substring(line, cursor, add(cursor, 4)), 'bind')
+
+        firm after-bind, rune-at(line, add(cursor, 4))
+
+        case is-same(after-bind, '(')
+          back true
+
+        case js-space(after-bind)
+          flex name-cursor, add(cursor, 5)
+
+          walk case, and(is-below(name-cursor, count), js-space(rune-at(line, name-cursor)))
+            save name-cursor, add(name-cursor, 1)
+
+          case
+            and
+              is-below(name-cursor, count)
+              is-identifier-tail-rune(rune-at(line, name-cursor))
+
+            back true
+
+    save index, add(index, 1)
+
+  back false
+
+task has-inline-bind, mark private
+  take lines, like list, like text
+  like boolean
+
+  walk lines
+    take line
+
+    case has-inline-bind-line(line)
+      back true
+
+  back false
+
+task has-top-level-comma, mark private
+  take line, like text
+  like boolean
+
+  firm count, rune-count(line)
+  flex index, 0
+  flex in-quote, false
+
+  walk case, is-below(index, count)
+    firm current, rune-at(line, index)
+
+    case in-quote
+      case and(is-same(current, '\\'), is-below(add(index, 1), count))
+        save index, add(index, 2)
+        turn next
+
+      case is-same(current, '\'')
+        save in-quote, false
+
+      save index, add(index, 1)
+      turn next
+
+    case is-same(current, '\'')
+      save in-quote, true
+      save index, add(index, 1)
+      turn next
+
+    case is-same(current, '#')
+      back false
+
+    case is-same(current, ',')
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+task is-packed-scalar-make-list-written, mark private
+  take group, like node
+  take written, like list, like text
+  like boolean
+
+  case not(is-scalar-make-list(group))
+    back false
+  case is-below(written.length, 2)
+    back false
+  case is-different(trim(written.get(0)), 'make list')
+    back false
+
+  flex has-packed-row, false
+  flex index, 1
+
+  walk case, is-below(index, written.length)
+    firm row, written.get(index)
+
+    case is-above(utf16-length(row), 88)
+      back false
+
+    case has-top-level-comma(row)
+      save has-packed-row, true
+
+    save index, add(index, 1)
+
+  back has-packed-row
+
+# which of the five rules a difference falls under, for the
+# message
+task rule-of, mark private
+  take written, like list, like text
+  take laid, like list, like text
+  like text
+
+  case
+    and
+      has-inline-bind(written)
+      is-above(laid.length, written.length)
+
+    back 'a `bind` clause must be placed on its own indented line below its caller'
+  case
+    and
+      is-equal(laid.length, 1)
+      is-above(written.length, 1)
+
+    back 'a statement is one line (rules 1 and 2)'
+  case
+    and
+      is-above(laid.length, 1)
+      is-equal(written.length, 1)
+
+    back 'a block, a line past 88 columns or a comment inside stacks (rules 4 and 5)'
+  case
+    and
+      is-equal(written.length, laid.length)
+      is-equal(bare(written), bare(laid))
+
+    back 'a call in a value or condition position takes parentheses, and one in a statement reads with commas (rule 3)'
+
+  back 'a block stacks from the block on, and the parts before it stay on the head line (rule 4)'
+
+# `/\s#(\s|$)/`: a comment after code on the line, ignoring `#`
+# inside single-quoted string literals `'...'`
+task has-trailing-comment, mark private
+  take line, like text
+  like boolean
+
+  firm count, rune-count(line)
+  flex at, 0
+  flex in-quote, false
+
+  walk case, is-below(at, count)
+    firm ch, rune-at(line, at)
+
+    case in-quote
+      case and(is-equal(ch, '\\'), is-below(add(at, 1), count))
+        save at, add(at, 2)
+        turn next
+
+      case is-equal(ch, '\'')
+        save in-quote, false
+
+      save at, add(at, 1)
+      turn next
+
+    case is-equal(ch, '\'')
+      save in-quote, true
+      save at, add(at, 1)
+      turn next
+
+    case
+      and
+        is-above(at, 0)
+        is-equal(ch, '#')
+        js-space(rune-at(line, subtract(at, 1)))
+
+      case is-equal(add(at, 1), count)
+        back true
+      case js-space(rune-at(line, add(at, 1)))
+        back true
+
+    save at, add(at, 1)
+
+  back false
+
+# the file's program, read once, for the fix's own meaning check
+form layout-state, mark shared
+  link read, like boolean
+  link before, like maybe, like text
+
+task same-meaning, mark private
+  take state, like layout-state
+  take file, like text
+  take source, like text
+  take fixed, like text
+  take program-of
+    like task
+      take tree, like root-node
+      take file, like text
+      take lean, like boolean
+      like maybe, like text
+  like boolean
+
+  case not(state.read)
+    save state.read, true
+    firm written
+      make token-source
+        bind file, file
+        bind text, source
+    firm parsed, parse(written)
+
+    case parsed.ok
+      save state.before, program-of(parsed.tree, file, true)
+
+  sift state.before
+    case none
+      back false
+
+    case some
+      take before
+      firm again
+        make token-source
+          bind file, file
+          bind text, fixed
+      firm reparsed, parse(again)
+
+      case not(reparsed.ok)
+        back false
+
+      sift program-of(reparsed.tree, file, true)
+        case some
+          take after
+          back is-equal(after, before)
+        case none
+          back false
+
+task lean-options, mark private
+  take grammars, like list, like text
+  like layout-options
+
+  back
+    make layout-options
+      bind wrap, make some, false
+      bind stack, make list
+      bind calls, make none
+      bind lean, make some, true
+      bind role, make none
+      bind dialect, make none
+      bind grammars, make some, grammars
+
+task position-of, mark private
+  take line, like number
+  take column, like number
+  like position
+
+  back
+    make position
+      bind line, line
+      bind column, column
+
+task visit, mark private
+  take group, like node
+  take in-value, like boolean
+  take parent, like maybe, like node
+  take lines, like list, like text
+  take file, like text
+  take source, like text
+  take options, like layout-options
+  take state, like layout-state
+  take out, like list, like rule-report
+  take program-of
+    like task
+      take tree, like root-node
+      take file, like text
+      take lean, like boolean
+      like maybe, like text
+  like void
+
+  firm empty
+    make extent
+      bind first, make none
+      bind last, make none
+  firm own, extent-of(group, empty)
+
+  sift own.first
+    case none
+      back
+
+    case some
+      take first
+
+      sift own.last
+        case none
+          back
+
+        case some
+          take last
+          firm line, first.line
+          firm column, first.column
+
+          # only a group that opens its own line can be laid out
+          # on its own
+          flex opening, ''
+
+          case is-below(line, lines.length)
+            save opening, get(lines, line)
+
+          case is-unequal(first-solid(opening), column)
+            back
+
+          firm written, dense(slice-lines(lines, line, add(last.line, 1)))
+          firm laid-all
+            format-group-lines group
+              divide-down(column, 2)
+              options
+              in-value
+              parent
+
+          # the group's own leading comments sit above its first
+          # line, outside what was written
+          flex laid, make list
+          flex leading, true
+
+          walk laid-all
+            take one
+
+            case
+              and
+                leading
+                or(starts-with(trim(one), '#'), is-equal(trim(one), ''))
+
+              turn next
+
+            save leading, false
+
+            laid.push(one)
+
+          firm target, dense(laid)
+
+          case is-equal(join(target, '\n'), join(written, '\n'))
+            back
+          case is-packed-scalar-make-list-written(group, written)
+            back
+
+          # the head line is already right: the difference is in
+          # a part below it (do not skip scalar `make list` tables
+          # whose leaf children differ from packed rows)
+          case
+            and
+              not(is-scalar-make-list(group))
+              is-above(target.length, 1)
+              is-above(written.length, 1)
+              is-equal(get(target, 0), get(written, 0))
+
+            firm places, value-places(group)
+            firm above, make some, group
+            flex at, 0
+
+            sift group
+              case group
+                walk nodes
+                  take kid
+
+                  case is-above(at, 0)
+                    sift kid
+                      case group
+                        flex place, false
+
+                        case is-below(subtract(at, 1), places.length)
+                          save place, get(places, subtract(at, 1))
+
+                        visit kid
+                          place
+                          above
+                          lines
+                          file
+                          source
+                          options
+                          state
+                          out
+                          program-of
+
+                      miss firm nothing, 0
+
+                  save at, add(at, 1)
+
+              miss firm nothing, 0
+
+            back
+
+          # a line holding a comment after its code is left as
+          # written: there is nowhere for the formatter to put
+          # it
+          walk written
+            take one
+
+            case has-trailing-comment(one)
+              back
+
+          flex last-text, ''
+
+          case is-below(last.line, lines.length)
+            save last-text, get(lines, last.line)
+
+          firm start, position-of(line, 0)
+          firm end, position-of(last.line, utf16-length(last-text))
+          firm text, join(laid, '\n')
+          firm fixed-lines, slice-lines(lines, 0, line)
+
+          fixed-lines.push(text)
+
+          walk slice-lines(lines, add(last.line, 1), lines.length)
+            take one
+            fixed-lines.push(one)
+
+          firm fixed, join(fixed-lines, '\n')
+
+          case not(same-meaning(state, file, source, fixed, program-of))
+            back
+
+          firm fix-span
+            make span
+              bind start, start
+              bind end, end
+          firm report-span
+            make span
+              bind start, position-of(line, column)
+              bind end, end
+          firm fix
+            make put
+              bind span, fix-span
+              bind text, text
+          firm report
+            make rule-report
+              bind message, '{rule-of(written, target)}: `{trim(get(target, 0))}`'
+              bind span, report-span
+              bind fix, make some, fix
+
+          out.push(report)
+
+task divide-down, mark private
+  take value, like number
+  take by, like number
+  like number
+
+  flex at, 0
+
+  walk case, is-maximum(multiply(add(at, 1), by), value)
+    save at, add(at, 1)
+
+  back at
+
+# L044's findings in one lean file: each outermost group written
+# otherwise than `term format` writes it, with the formatter's
+# lines as the fix
+task line-layout-reports
+  take tree, like root-node
+  take source, like text
+  take file, like text
+  take program-of
+    like task
+      take tree, like root-node
+      take file, like text
+      take lean, like boolean
+      like maybe, like text
+  like list, like rule-report
+
+  flex out, make list
+  firm lines, split(source, '\n')
+  firm options, lean-options(grammar-names-of(lines))
+  firm state
+    make layout-state
+      bind read, false
+      bind before, make none
+
+  sift tree
+    case root
+      walk nodes
+        take one
+
+        sift one
+          case group
+            firm no-parent, make none
+
+            visit one, false, no-parent, lines, file, source, options, state, out, program-of
+          miss firm nothing, 0
+
+  back out

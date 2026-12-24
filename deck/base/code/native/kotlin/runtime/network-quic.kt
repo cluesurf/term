@@ -1,6 +1,6 @@
 // Kotlin QUIC and HTTP/3 transport runtime. Uses `java.net.http.HttpClient` and
 // optional Cronet QUIC detection, reporting the real negotiated HTTP protocol
-// version. Reached only through `@term/base/network/quic`.
+// version. Reached only through `@fate/base/network/quic`.
 object networkQuic {
     fun makeEndpoint(host: String, port: Long): Any {
         val cronetAvailable = try {

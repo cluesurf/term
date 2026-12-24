@@ -1,0 +1,248 @@
+# WASI Preview 1/2 capability configuration and fail-closed
+# preopened directory path confinement for `@fate/runtime`.
+mark stable
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+  find push
+  find join
+  find length
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find split
+  find contains
+  find starts-with
+  find substring
+  find rune-count
+
+# Preopened directory mapping a guest mount prefix to a host
+# path.
+form wasi-preopen
+  link guest-path, like text
+  link host-path, like text
+  link read-only, like boolean
+
+# Clock capability grant for a WASI guest instance.
+form wasi-clock-grant
+  case none
+  case monotonic-only
+  case wall-and-monotonic
+
+# Deny-by-default WASI sandbox capability flags.
+form wasi-sandbox-policy
+  link allow-network, like boolean
+  link allow-random, like boolean
+  link allow-stdout, like boolean
+  link allow-stderr, like boolean
+  link allow-environment-variables, like boolean
+  link clock-grant, like wasi-clock-grant
+
+# Complete WASI Preview 1/2 instance configuration.
+form wasi-configuration
+  link preopens, like list, like wasi-preopen
+  link arguments, like list, like text
+  link environment
+    like hash
+      like text
+      like text
+  link policy, like wasi-sandbox-policy
+
+# Fail-closed error returned when validating a guest WASI path.
+form wasi-path-error
+  case empty-path
+  case null-byte-detected
+  case traversal-escape
+    link candidate-path, like text
+  case outside-preopen
+    link candidate-path, like text
+  case write-denied
+    link candidate-path, like text
+    link preopen-guest, like text
+
+# Confined guest path matched to its owning preopened directory.
+form wasi-resolved-path
+  link preopen-guest, like text
+  link preopen-host, like text
+  link relative-path, like text
+  link read-only, like boolean
+
+# Deny-by-default WASI sandbox policy granting zero host
+# privileges.
+task default-wasi-policy
+  like wasi-sandbox-policy
+
+  back
+    make wasi-sandbox-policy
+      bind allow-network, false
+      bind allow-random, false
+      bind allow-stdout, false
+      bind allow-stderr, false
+      bind allow-environment-variables, false
+      bind clock-grant, make wasi-clock-grant.none
+
+# Deny-by-default WASI configuration with zero preopens, zero
+# arguments, empty environment, and locked-down sandbox policy.
+task default-wasi-configuration
+  like wasi-configuration
+
+  flex preopens, make list
+  flex arguments, make list
+  flex environment
+    like hash
+      like text
+      like text
+    make hash
+
+  back
+    make wasi-configuration
+      bind preopens, preopens
+      bind arguments, arguments
+      bind environment, environment
+      bind policy, default-wasi-policy()
+
+# Normalize a slash-separated path into canonical `/a/b` form
+# without resolving `..` (which is rejected before calling
+# this).
+task normalize-guest-path, mark private
+  take raw-path, like text
+  like text
+
+  firm segments, split(raw-path, '/')
+  flex kept, make list
+
+  walk segments
+    take segment
+
+    case
+      and
+        is-present(segment)
+        is-unequal(segment, '.')
+
+      kept.push(segment)
+
+  case is-equal(length(kept), 0)
+    back '/'
+
+  firm joined, join(kept, '/')
+  back '/{joined}'
+
+# Check whether `candidate` contains any `..` parent traversal
+# segment.
+task has-parent-traversal, mark private
+  take candidate, like text
+  like boolean
+
+  firm segments, split(candidate, '/')
+
+  walk segments
+    take segment
+
+    case is-equal(segment, '..')
+      back true
+
+  back false
+
+# Validate `guest-candidate` against `configuration.preopens`,
+# rejecting empty paths, NUL bytes, backslashes, `..` traversal,
+# paths outside every preopen boundary, and writes into
+# read-only mounts.
+task validate-wasi-path
+  take configuration, like wasi-configuration
+  take guest-candidate, like text
+  take require-write, like boolean
+  like result
+    like wasi-resolved-path
+    like wasi-path-error
+
+  case is-absent(guest-candidate)
+    back make error, bind value, make wasi-path-error.empty-path
+  case contains(guest-candidate, '\0')
+    back make error, bind value, make wasi-path-error.null-byte-detected
+  case
+    or
+      contains(guest-candidate, '\\')
+      has-parent-traversal(guest-candidate)
+
+    back
+      make error
+        bind value
+          make wasi-path-error.traversal-escape, bind candidate-path, guest-candidate
+
+  firm canonical, normalize-guest-path(guest-candidate)
+
+  flex matched-preopen, like maybe, like wasi-preopen
+    make none
+  flex best-prefix-length, -1
+  flex best-relative, ''
+
+  walk configuration.preopens
+    take preopen
+    firm mount-prefix, normalize-guest-path(preopen.guest-path)
+    firm prefix-length, rune-count(mount-prefix)
+    flex matches, false
+    flex relative-tail, ''
+
+    fork
+      case is-equal(mount-prefix, '/')
+        save matches, true
+
+        fork
+          case is-equal(canonical, '/')
+            save relative-tail, ''
+          miss
+            save relative-tail, substring(canonical, 1, rune-count(canonical))
+      case is-equal(canonical, mount-prefix)
+        save matches, true
+        save relative-tail, ''
+      miss
+        firm boundary-prefix, '{mount-prefix}/'
+
+        case starts-with(canonical, boundary-prefix)
+          save matches, true
+          save relative-tail
+            substring(canonical, rune-count(boundary-prefix), rune-count(canonical))
+
+    case
+      and
+        matches
+        is-above(prefix-length, best-prefix-length)
+
+      save best-prefix-length, prefix-length
+      save best-relative, relative-tail
+      save matched-preopen, make some, bind value, preopen
+
+  sift matched-preopen
+    case none
+      back
+        make error
+          bind value
+            make wasi-path-error.outside-preopen, bind candidate-path, canonical
+
+    case some
+      take value, name chosen
+
+      case and(require-write, chosen.read-only)
+        back
+          make error
+            bind value
+              make wasi-path-error.write-denied
+                bind candidate-path, canonical
+                bind preopen-guest, chosen.guest-path
+
+      back
+        make okay
+          bind value
+            make wasi-resolved-path
+              bind preopen-guest, chosen.guest-path
+              bind preopen-host, chosen.host-path
+              bind relative-path, best-relative
+              bind read-only, chosen.read-only

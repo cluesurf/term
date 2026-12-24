@@ -1,6 +1,6 @@
 // Thin browser and edge (Cloudflare Workers) console transport shim.
 // All `%c` formatting, tree layout, and error rendering run in pure Term
-// (`@term/base/log/browser-format`). Reached only through `@term/base/log`.
+// (`@fate/base/log/browser-format`). Reached only through `@fate/base/log`.
 
 type TermLogBrowserGlobals = {
   __termLogContextStack?: number[]

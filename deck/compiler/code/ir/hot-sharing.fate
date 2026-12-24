@@ -1,0 +1,1919 @@
+# Per-form unshared and hot-sharing inference over the typed
+# Term AST.
+#
+# Classifies every declared `form` (`record-type`) in a module
+# as either:
+#
+# - `unshared`: every value of the form has a single linear owner along every
+#   execution path, never escapes into shared globals, closures, concurrent tasks,
+#   collection copies, or native boundaries, and is not contained inside any
+#   hot-shared form. Backends can lower unshared forms as plain owned values with
+#   zero `Rc`, `Arc`, or `clone` overhead.
+# - `hot-shared`: values of the form may be duplicated, aliased, captured,
+#   concurrently accessed, or transitively held inside a hot-shared container.
+load @fate/base/list
+  find list
+  find get
+  find sort
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/ordering
+  find from-texts
+
+load @fate/base/text
+  find split
+
+load @fate/compiler/compile/node
+  find expression
+  find expression-type
+  find native-kind
+  find statement
+  find type
+
+load ./reuse
+  find analyze-ast-reuse
+  find reuse-slot-arities
+
+form sharing-classification, mark text
+  case unshared
+    text 'unshared'
+  case hot-shared
+    text 'hot-shared'
+
+form form-sharing-entry
+  link name, like text
+  link classification, like sharing-classification
+  link reason, like text
+
+form form-sharing-report
+  link unshared, like list, like text
+  link hot-shared, like list, like text
+  link entries, like list, like form-sharing-entry
+
+form sharing-scan-state, mark shared
+  link hot-reasons
+    like hash
+      like text
+      like text
+  link records
+    like hash
+      like text
+      like statement
+  link record-order, like list, like text
+  link module-bindings
+    like hash
+      like text
+      like boolean
+  link native-modules
+    like hash
+      like text
+      like boolean
+  link dynamic-escape, like boolean
+
+task has-text-item, mark private
+  take items, like list, like text
+  take target, like text
+  like boolean
+
+  walk items
+    take item
+
+    case is-equal(item, target)
+      back true
+
+  back false
+
+task copy-boolean-table, mark private
+  take source
+    like hash
+      like text
+      like boolean
+  like hash
+    like text
+    like boolean
+
+  flex output, make hash
+
+  walk source.keys()
+    take key
+    output.set(key, source.get(key))
+
+  back output
+
+task copy-count-table, mark private
+  take source
+    like hash
+      like text
+      like number
+  like hash
+    like text
+    like number
+
+  flex output, make hash
+
+  walk source.keys()
+    take key
+    output.set(key, source.get(key))
+
+  back output
+
+task merge-maximum-counts, mark private
+  take baseline
+    like hash
+      like text
+      like number
+  take branch
+    like hash
+      like text
+      like number
+  like hash
+    like text
+    like number
+
+  firm merged, copy-count-table(baseline)
+
+  walk branch.keys()
+    take key
+    firm branch-value, branch.get(key)
+    flex baseline-value, 0
+
+    case merged.has(key)
+      save baseline-value, merged.get(key)
+
+    case is-above(branch-value, baseline-value)
+      merged.set(key, branch-value)
+
+  back merged
+
+task record-hot-form, mark private
+  take form-name, like text
+  take reason, like text
+  take state, like sharing-scan-state
+
+  case not(state.hot-reasons.has(form-name))
+    state.hot-reasons.set(form-name, reason)
+
+task collect-named-forms, mark private
+  take given, like type
+  like list, like text
+
+  flex names, make list
+
+  sift given
+    case named
+      take name
+      take args
+      names.push(name)
+
+      walk args
+        take argument
+
+        walk collect-named-forms(argument)
+          take nested
+          names.push(nested)
+
+    case array
+      take element
+
+      walk collect-named-forms(element)
+        take nested
+        names.push(nested)
+
+    case map
+      take key
+      take value
+
+      walk collect-named-forms(key)
+        take nested
+        names.push(nested)
+
+      walk collect-named-forms(value)
+        take nested
+        names.push(nested)
+
+    case function
+      take params
+      take result
+
+      walk params
+        take parameter
+
+        walk collect-named-forms(parameter)
+          take nested
+          names.push(nested)
+
+      walk collect-named-forms(result)
+        take nested
+        names.push(nested)
+
+    miss firm idle, 0
+
+  back names
+
+task mark-known-type-hot, mark private
+  take known, like type
+  take reason, like text
+  take state, like sharing-scan-state
+
+  sift known
+    case named
+      take name
+      take args
+      record-hot-form(name, reason, state)
+
+      walk args
+        take argument
+        mark-known-type-hot(argument, reason, state)
+
+    case array
+      take element
+      mark-known-type-hot(element, reason, state)
+    case map
+      take key
+      take value
+      mark-known-type-hot(key, reason, state)
+      mark-known-type-hot(value, reason, state)
+
+    case function
+      take params
+      take result
+
+      walk params
+        take parameter
+        mark-known-type-hot(parameter, reason, state)
+
+      mark-known-type-hot(result, reason, state)
+
+    case unknown
+      save state.dynamic-escape, true
+    case dynamic
+      save state.dynamic-escape, true
+    case variable
+      save state.dynamic-escape, true
+    miss firm idle, 0
+
+task mark-maybe-type-hot, mark private
+  take given, like maybe, like type
+  take reason, like text
+  take state, like sharing-scan-state
+
+  sift given
+    case some
+      take known
+      mark-known-type-hot(known, reason, state)
+    case none
+      save state.dynamic-escape, true
+
+task mark-named-forms-hot, mark private
+  take given, like maybe, like type
+  take reason, like text
+  take state, like sharing-scan-state
+
+  sift given
+    case some
+      take known
+
+      walk collect-named-forms(known)
+        take form-name
+        record-hot-form(form-name, reason, state)
+    case none
+      firm idle, 0
+
+task is-type-only-native, mark private
+  take kind, like maybe, like native-kind
+  like boolean
+
+  sift kind
+    case some
+      take known
+
+      sift known
+        case type
+          back true
+        case module
+          back false
+
+    case none
+      back false
+
+task is-collection-read-operation, mark private
+  take operation-name, like text
+  like boolean
+
+  back
+    has-text-item
+      split('get at concat slice to-reversed toReversed map filter some every reduce find-index findIndex flat keys values', ' ')
+      operation-name
+
+task record-variable-read, mark private
+  take variable-name, like text
+  take value-type, like maybe, like type
+  take read-counts
+    like hash
+      like text
+      like number
+  take local-bindings
+    like hash
+      like text
+      like boolean
+  take loop-bindings
+    like hash
+      like text
+      like boolean
+  take inside-loop, like boolean
+  take inside-concurrent, like boolean
+  take state, like sharing-scan-state
+
+  case inside-concurrent
+    mark-named-forms-hot(value-type, 'concurrent-escape', state)
+
+  case and state.module-bindings.has(variable-name), not(local-bindings.has(variable-name))
+    mark-maybe-type-hot(value-type, 'module-global', state)
+    back
+
+  case
+    and
+      inside-loop
+      local-bindings.has(variable-name)
+      not(loop-bindings.has(variable-name))
+
+    mark-maybe-type-hot(value-type, 'loop-multi-read', state)
+    read-counts.set(variable-name, 2)
+
+    back
+
+  flex previous, 0
+
+  case read-counts.has(variable-name)
+    save previous, read-counts.get(variable-name)
+
+  firm updated, add(previous, 1)
+
+  read-counts.set(variable-name, updated)
+
+  case is-above(updated, 1)
+    mark-maybe-type-hot(value-type, 'multi-read', state)
+
+task scan-expression, mark private
+  take node, like expression
+  take read-counts
+    like hash
+      like text
+      like number
+  take local-bindings
+    like hash
+      like text
+      like boolean
+  take loop-bindings
+    like hash
+      like text
+      like boolean
+  take inside-loop, like boolean
+  take inside-concurrent, like boolean
+  take state, like sharing-scan-state
+
+  firm node-type, expression-type(node)
+
+  case inside-concurrent
+    mark-named-forms-hot(node-type, 'concurrent-escape', state)
+
+  sift node
+    case variable
+      record-variable-read name
+        node-type
+        read-counts
+        local-bindings
+        loop-bindings
+        inside-loop
+        inside-concurrent
+        state
+
+    case binary
+      scan-expression left
+        read-counts
+        local-bindings
+        loop-bindings
+        inside-loop
+        inside-concurrent
+        state
+      scan-expression right
+        read-counts
+        local-bindings
+        loop-bindings
+        inside-loop
+        inside-concurrent
+        state
+
+    case unary
+      scan-expression operand
+        read-counts
+        local-bindings
+        loop-bindings
+        inside-loop
+        inside-concurrent
+        state
+
+    case template
+      walk parts
+        take part
+
+        sift part
+          case value
+            take part-expr
+            scan-expression part-expr
+              read-counts
+              local-bindings
+              loop-bindings
+              inside-loop
+              inside-concurrent
+              state
+
+          case chunk
+            firm idle, 0
+
+    case array
+      walk items
+        take item
+        scan-expression item
+          read-counts
+          local-bindings
+          loop-bindings
+          inside-loop
+          inside-concurrent
+          state
+
+    case map
+      walk entries
+        take entry
+        scan-expression entry.key
+          read-counts
+          local-bindings
+          loop-bindings
+          inside-loop
+          inside-concurrent
+          state
+        scan-expression entry.value
+          read-counts
+          local-bindings
+          loop-bindings
+          inside-loop
+          inside-concurrent
+          state
+
+    case record
+      walk fields
+        take field
+        scan-expression field.value
+          read-counts
+          local-bindings
+          loop-bindings
+          inside-loop
+          inside-concurrent
+          state
+
+      walk positional
+        take position-value
+        scan-expression position-value
+          read-counts
+          local-bindings
+          loop-bindings
+          inside-loop
+          inside-concurrent
+          state
+
+      case inside-concurrent
+        record-hot-form(name, 'concurrent-escape', state)
+
+    case member
+      scan-expression target
+        read-counts
+        local-bindings
+        loop-bindings
+        inside-loop
+        inside-concurrent
+        state
+
+      sift index
+        case some
+          take index-expression
+          scan-expression index-expression
+            read-counts
+            local-bindings
+            loop-bindings
+            inside-loop
+            inside-concurrent
+            state
+          mark-maybe-type-hot(expression-type(target), 'collection-read', state)
+
+        case none
+          firm idle, 0
+
+      # Projecting a nested form field out of a record aliases
+      # that field's form; scalar field projections do not alias
+      # the parent record.
+      mark-named-forms-hot(node-type, 'field-projection', state)
+
+    case await
+      scan-expression expr
+        read-counts
+        local-bindings
+        loop-bindings
+        inside-loop
+        true
+        state
+
+    case call
+      firm background-call, background
+      firm call-concurrent, or(inside-concurrent, background-call)
+      flex callee-name, ''
+      flex native-call, false
+      flex collection-call, false
+      flex collection-target, make none
+
+      sift callee
+        case variable
+          take name, name variable-name
+          save callee-name, variable-name
+
+          case
+            and
+              state.native-modules.has(variable-name)
+              not(local-bindings.has(variable-name))
+
+            save native-call, true
+
+        case member
+          take target
+          take name
+          save callee-name, name
+
+          sift target
+            case variable
+              take name, name root-name
+
+              case
+                and
+                  state.native-modules.has(root-name)
+                  not(local-bindings.has(root-name))
+
+                save native-call, true
+
+            miss firm idle, 0
+
+          case is-collection-read-operation(name)
+            save collection-call, true
+            save collection-target, make some, target
+
+        miss firm idle, 0
+
+      case collection-call
+        sift collection-target
+          case some
+            take target-expression
+
+            sift expression-type(target-expression)
+              case some
+                take collection-type
+
+                sift collection-type
+                  case array
+                    take element
+                    mark-known-type-hot(element, 'collection-read', state)
+                  case map
+                    take key
+                    take value
+                    mark-known-type-hot(key, 'collection-read', state)
+                    mark-known-type-hot(value, 'collection-read', state)
+                  miss save state.dynamic-escape, true
+
+              case none
+                save state.dynamic-escape, true
+
+          case none
+            firm idle, 0
+
+      case
+        and
+          not(collection-call)
+          is-collection-read-operation(callee-name)
+          is-above(args.length, 0)
+
+        firm first-argument, get(args, 0)
+
+        sift expression-type(first-argument)
+          case some
+            take first-type
+
+            sift first-type
+              case array
+                take element
+                mark-known-type-hot(element, 'collection-read', state)
+              case map
+                take key
+                take value
+                mark-known-type-hot(key, 'collection-read', state)
+                mark-known-type-hot(value, 'collection-read', state)
+              miss firm idle, 0
+
+          case none
+            firm idle, 0
+
+      case or(is-equal(callee-name, 'melt'), is-equal(callee-name, 'fill'))
+        sift into
+          case some
+            take target-type
+            mark-known-type-hot(target-type, 'serialization-clone', state)
+          case none
+            firm idle, 0
+
+        walk args
+          take argument
+          mark-maybe-type-hot(expression-type(argument), 'serialization-clone', state)
+
+      case native-call
+        mark-named-forms-hot(node-type, 'native-boundary', state)
+
+        walk args
+          take argument
+          mark-named-forms-hot(expression-type(argument), 'native-boundary', state)
+
+      sift callee
+        case variable
+          take name, name variable-name
+
+          case local-bindings.has(variable-name)
+            scan-expression callee
+              read-counts
+              local-bindings
+              loop-bindings
+              inside-loop
+              call-concurrent
+              state
+
+        miss
+          scan-expression callee
+            read-counts
+            local-bindings
+            loop-bindings
+            inside-loop
+            call-concurrent
+            state
+
+      walk args
+        take argument
+        scan-expression argument
+          read-counts
+          local-bindings
+          loop-bindings
+          inside-loop
+          call-concurrent
+          state
+
+    case closure
+      firm closure-async, async
+      firm inner-concurrent, or(inside-concurrent, closure-async)
+      flex inner-locals, make hash
+
+      walk params
+        take parameter
+        inner-locals.set(parameter.name, true)
+
+        case inner-concurrent
+          mark-named-forms-hot(parameter.type, 'concurrent-escape', state)
+
+      flex inner-counts, make hash
+      flex empty-loop, make hash
+
+      scan-closure-statements body
+        inner-counts
+        inner-locals
+        local-bindings
+        empty-loop
+        false
+        inner-concurrent
+        state
+
+    case conditional
+      take branches
+      take otherwise
+      flex maximum-counts, make hash
+
+      walk branches
+        take branch
+        scan-expression branch.cond
+          read-counts
+          local-bindings
+          loop-bindings
+          inside-loop
+          inside-concurrent
+          state
+
+        firm branch-counts, copy-count-table(read-counts)
+
+        scan-expression branch.value
+          branch-counts
+          local-bindings
+          loop-bindings
+          inside-loop
+          inside-concurrent
+          state
+
+        save maximum-counts, merge-maximum-counts(maximum-counts, branch-counts)
+
+      sift otherwise
+        case some
+          take fallback
+          firm fallback-counts, copy-count-table(read-counts)
+
+          scan-expression fallback
+            fallback-counts
+            local-bindings
+            loop-bindings
+            inside-loop
+            inside-concurrent
+            state
+
+          save maximum-counts, merge-maximum-counts(maximum-counts, fallback-counts)
+
+        case none
+          firm idle, 0
+
+      walk maximum-counts.keys()
+        take key
+        read-counts.set(key, maximum-counts.get(key))
+
+    miss firm idle, 0
+
+task scan-assign-target, mark private
+  take node, like expression
+  take read-counts
+    like hash
+      like text
+      like number
+  take local-bindings
+    like hash
+      like text
+      like boolean
+  take loop-bindings
+    like hash
+      like text
+      like boolean
+  take inside-loop, like boolean
+  take inside-concurrent, like boolean
+  take state, like sharing-scan-state
+
+  firm node-type, expression-type(node)
+
+  case inside-concurrent
+    mark-named-forms-hot(node-type, 'concurrent-escape', state)
+
+  sift node
+    case variable
+      case and(state.module-bindings.has(name), not(local-bindings.has(name)))
+        mark-maybe-type-hot(node-type, 'module-global', state)
+
+    case member
+      scan-assign-target target
+        read-counts
+        local-bindings
+        loop-bindings
+        inside-loop
+        inside-concurrent
+        state
+
+      sift index
+        case some
+          take index-expression
+          scan-expression index-expression
+            read-counts
+            local-bindings
+            loop-bindings
+            inside-loop
+            inside-concurrent
+            state
+
+        case none
+          firm idle, 0
+
+    miss
+      scan-expression node
+        read-counts
+        local-bindings
+        loop-bindings
+        inside-loop
+        inside-concurrent
+        state
+
+task scan-closure-expression, mark private
+  take node, like expression
+  take inner-counts
+    like hash
+      like text
+      like number
+  take inner-locals
+    like hash
+      like text
+      like boolean
+  take outer-locals
+    like hash
+      like text
+      like boolean
+  take loop-bindings
+    like hash
+      like text
+      like boolean
+  take inside-loop, like boolean
+  take inside-concurrent, like boolean
+  take state, like sharing-scan-state
+
+  firm node-type, expression-type(node)
+
+  sift node
+    case variable
+      case and(outer-locals.has(name), not(inner-locals.has(name)))
+        mark-maybe-type-hot(node-type, 'closure-capture', state)
+        back
+
+      record-variable-read name
+        node-type
+        inner-counts
+        inner-locals
+        loop-bindings
+        inside-loop
+        inside-concurrent
+        state
+
+    case binary
+      scan-closure-expression left
+        inner-counts
+        inner-locals
+        outer-locals
+        loop-bindings
+        inside-loop
+        inside-concurrent
+        state
+      scan-closure-expression right
+        inner-counts
+        inner-locals
+        outer-locals
+        loop-bindings
+        inside-loop
+        inside-concurrent
+        state
+
+    case unary
+      scan-closure-expression operand
+        inner-counts
+        inner-locals
+        outer-locals
+        loop-bindings
+        inside-loop
+        inside-concurrent
+        state
+
+    case array
+      walk items
+        take item
+        scan-closure-expression item
+          inner-counts
+          inner-locals
+          outer-locals
+          loop-bindings
+          inside-loop
+          inside-concurrent
+          state
+
+    case record
+      walk fields
+        take field
+        scan-closure-expression field.value
+          inner-counts
+          inner-locals
+          outer-locals
+          loop-bindings
+          inside-loop
+          inside-concurrent
+          state
+
+      walk positional
+        take position-value
+        scan-closure-expression position-value
+          inner-counts
+          inner-locals
+          outer-locals
+          loop-bindings
+          inside-loop
+          inside-concurrent
+          state
+
+    case member
+      scan-closure-expression target
+        inner-counts
+        inner-locals
+        outer-locals
+        loop-bindings
+        inside-loop
+        inside-concurrent
+        state
+
+      sift index
+        case some
+          take index-expression
+          scan-closure-expression index-expression
+            inner-counts
+            inner-locals
+            outer-locals
+            loop-bindings
+            inside-loop
+            inside-concurrent
+            state
+          mark-maybe-type-hot(expression-type(target), 'collection-read', state)
+
+        case none
+          firm idle, 0
+
+      mark-named-forms-hot(node-type, 'field-projection', state)
+
+    case call
+      sift callee
+        case variable
+          take name, name variable-name
+
+          case or(inner-locals.has(variable-name), outer-locals.has(variable-name))
+            scan-closure-expression callee
+              inner-counts
+              inner-locals
+              outer-locals
+              loop-bindings
+              inside-loop
+              inside-concurrent
+              state
+
+        miss
+          scan-closure-expression callee
+            inner-counts
+            inner-locals
+            outer-locals
+            loop-bindings
+            inside-loop
+            inside-concurrent
+            state
+
+      walk args
+        take argument
+        scan-closure-expression argument
+          inner-counts
+          inner-locals
+          outer-locals
+          loop-bindings
+          inside-loop
+          inside-concurrent
+          state
+
+    case conditional
+      flex maximum-counts, make hash
+
+      walk branches
+        take branch
+        scan-closure-expression branch.cond
+          inner-counts
+          inner-locals
+          outer-locals
+          loop-bindings
+          inside-loop
+          inside-concurrent
+          state
+
+        firm branch-counts, copy-count-table(inner-counts)
+
+        scan-closure-expression branch.value
+          branch-counts
+          inner-locals
+          outer-locals
+          loop-bindings
+          inside-loop
+          inside-concurrent
+          state
+
+        save maximum-counts, merge-maximum-counts(maximum-counts, branch-counts)
+
+      sift otherwise
+        case some
+          take fallback
+          firm fallback-counts, copy-count-table(inner-counts)
+
+          scan-closure-expression fallback
+            fallback-counts
+            inner-locals
+            outer-locals
+            loop-bindings
+            inside-loop
+            inside-concurrent
+            state
+
+          save maximum-counts, merge-maximum-counts(maximum-counts, fallback-counts)
+
+        case none
+          firm idle, 0
+
+      walk maximum-counts.keys()
+        take key
+        inner-counts.set(key, maximum-counts.get(key))
+
+    miss
+      scan-expression node
+        inner-counts
+        inner-locals
+        loop-bindings
+        inside-loop
+        inside-concurrent
+        state
+
+task scan-closure-assign-target, mark private
+  take node, like expression
+  take inner-counts
+    like hash
+      like text
+      like number
+  take inner-locals
+    like hash
+      like text
+      like boolean
+  take outer-locals
+    like hash
+      like text
+      like boolean
+  take loop-bindings
+    like hash
+      like text
+      like boolean
+  take inside-loop, like boolean
+  take inside-concurrent, like boolean
+  take state, like sharing-scan-state
+
+  firm node-type, expression-type(node)
+
+  case inside-concurrent
+    mark-named-forms-hot(node-type, 'concurrent-escape', state)
+
+  sift node
+    case variable
+      case and(outer-locals.has(name), not(inner-locals.has(name)))
+        mark-maybe-type-hot(node-type, 'closure-capture', state)
+        back
+
+      case and(state.module-bindings.has(name), not(inner-locals.has(name)))
+        mark-maybe-type-hot(node-type, 'module-global', state)
+
+    case member
+      scan-closure-assign-target target
+        inner-counts
+        inner-locals
+        outer-locals
+        loop-bindings
+        inside-loop
+        inside-concurrent
+        state
+
+      sift index
+        case some
+          take index-expression
+          scan-closure-expression index-expression
+            inner-counts
+            inner-locals
+            outer-locals
+            loop-bindings
+            inside-loop
+            inside-concurrent
+            state
+
+        case none
+          firm idle, 0
+
+    miss
+      scan-closure-expression node
+        inner-counts
+        inner-locals
+        outer-locals
+        loop-bindings
+        inside-loop
+        inside-concurrent
+        state
+
+task scan-closure-statements, mark private
+  take statements, like list, like statement
+  take inner-counts
+    like hash
+      like text
+      like number
+  take inner-locals
+    like hash
+      like text
+      like boolean
+  take outer-locals
+    like hash
+      like text
+      like boolean
+  take loop-bindings
+    like hash
+      like text
+      like boolean
+  take inside-loop, like boolean
+  take inside-concurrent, like boolean
+  take state, like sharing-scan-state
+
+  walk statements
+    take current
+
+    sift current
+      case let
+        scan-closure-expression init
+          inner-counts
+          inner-locals
+          outer-locals
+          loop-bindings
+          inside-loop
+          inside-concurrent
+          state
+        inner-locals.set(name, true)
+        inner-counts.set(name, 0)
+
+        case inside-loop
+          loop-bindings.set(name, true)
+
+      case assign
+        scan-closure-assign-target target
+          inner-counts
+          inner-locals
+          outer-locals
+          loop-bindings
+          inside-loop
+          inside-concurrent
+          state
+        scan-closure-expression value
+          inner-counts
+          inner-locals
+          outer-locals
+          loop-bindings
+          inside-loop
+          inside-concurrent
+          state
+
+      case expression
+        scan-closure-expression expr
+          inner-counts
+          inner-locals
+          outer-locals
+          loop-bindings
+          inside-loop
+          inside-concurrent
+          state
+
+      case return
+        sift value
+          case some
+            take returned
+            scan-closure-expression returned
+              inner-counts
+              inner-locals
+              outer-locals
+              loop-bindings
+              inside-loop
+              inside-concurrent
+              state
+
+          case none
+            firm idle, 0
+
+      case throw
+        scan-closure-expression value
+          inner-counts
+          inner-locals
+          outer-locals
+          loop-bindings
+          inside-loop
+          inside-concurrent
+          state
+        mark-maybe-type-hot(expression-type(value), 'exception-escape', state)
+
+      case if
+        flex maximum-counts, make hash
+
+        walk branches
+          take branch
+          scan-closure-expression branch.cond
+            inner-counts
+            inner-locals
+            outer-locals
+            loop-bindings
+            inside-loop
+            inside-concurrent
+            state
+
+          firm branch-counts, copy-count-table(inner-counts)
+          firm branch-locals, copy-boolean-table(inner-locals)
+          firm branch-loop, copy-boolean-table(loop-bindings)
+
+          scan-closure-statements branch.body
+            branch-counts
+            branch-locals
+            outer-locals
+            branch-loop
+            inside-loop
+            inside-concurrent
+            state
+
+          save maximum-counts, merge-maximum-counts(maximum-counts, branch-counts)
+
+        sift otherwise
+          case some
+            take fallback-body
+            firm fallback-counts, copy-count-table(inner-counts)
+            firm fallback-locals, copy-boolean-table(inner-locals)
+            firm fallback-loop, copy-boolean-table(loop-bindings)
+
+            scan-closure-statements fallback-body
+              fallback-counts
+              fallback-locals
+              outer-locals
+              fallback-loop
+              inside-loop
+              inside-concurrent
+              state
+
+            save maximum-counts, merge-maximum-counts(maximum-counts, fallback-counts)
+
+          case none
+            firm idle, 0
+
+        walk maximum-counts.keys()
+          take key
+          inner-counts.set(key, maximum-counts.get(key))
+
+      case while
+        scan-closure-expression cond
+          inner-counts
+          inner-locals
+          outer-locals
+          loop-bindings
+          true
+          inside-concurrent
+          state
+
+        firm body-locals, copy-boolean-table(inner-locals)
+        flex body-loop, make hash
+
+        scan-closure-statements body
+          inner-counts
+          body-locals
+          outer-locals
+          body-loop
+          true
+          inside-concurrent
+          state
+
+      case for-each
+        firm loop-concurrent, or(inside-concurrent, parallel)
+
+        scan-closure-expression iterable
+          inner-counts
+          inner-locals
+          outer-locals
+          loop-bindings
+          inside-loop
+          loop-concurrent
+          state
+
+        firm body-locals, copy-boolean-table(inner-locals)
+
+        body-locals.set(item, true)
+
+        flex body-loop, make hash
+
+        body-loop.set(item, true)
+        inner-counts.set(item, 0)
+        scan-closure-statements body
+          inner-counts
+          body-locals
+          outer-locals
+          body-loop
+          true
+          loop-concurrent
+          state
+
+      miss firm idle, 0
+
+task scan-statement-list, mark private
+  take statements, like list, like statement
+  take read-counts
+    like hash
+      like text
+      like number
+  take local-bindings
+    like hash
+      like text
+      like boolean
+  take loop-bindings
+    like hash
+      like text
+      like boolean
+  take inside-loop, like boolean
+  take inside-concurrent, like boolean
+  take state, like sharing-scan-state
+
+  walk statements
+    take current
+    scan-statement current
+      read-counts
+      local-bindings
+      loop-bindings
+      inside-loop
+      inside-concurrent
+      state
+
+task scan-statement, mark private
+  take node, like statement
+  take read-counts
+    like hash
+      like text
+      like number
+  take local-bindings
+    like hash
+      like text
+      like boolean
+  take loop-bindings
+    like hash
+      like text
+      like boolean
+  take inside-loop, like boolean
+  take inside-concurrent, like boolean
+  take state, like sharing-scan-state
+
+  sift node
+    case let
+      scan-expression init
+        read-counts
+        local-bindings
+        loop-bindings
+        inside-loop
+        inside-concurrent
+        state
+      local-bindings.set(name, true)
+      read-counts.set(name, 0)
+
+      case inside-loop
+        loop-bindings.set(name, true)
+
+    case assign
+      scan-assign-target target
+        read-counts
+        local-bindings
+        loop-bindings
+        inside-loop
+        inside-concurrent
+        state
+      scan-expression value
+        read-counts
+        local-bindings
+        loop-bindings
+        inside-loop
+        inside-concurrent
+        state
+
+    case expression
+      scan-expression expr
+        read-counts
+        local-bindings
+        loop-bindings
+        inside-loop
+        inside-concurrent
+        state
+
+    case return
+      sift value
+        case some
+          take returned
+          scan-expression returned
+            read-counts
+            local-bindings
+            loop-bindings
+            inside-loop
+            inside-concurrent
+            state
+
+        case none
+          firm idle, 0
+
+    case throw
+      scan-expression value
+        read-counts
+        local-bindings
+        loop-bindings
+        inside-loop
+        inside-concurrent
+        state
+      mark-maybe-type-hot(expression-type(value), 'exception-escape', state)
+
+    case if
+      flex maximum-counts, make hash
+
+      walk branches
+        take branch
+        scan-expression branch.cond
+          read-counts
+          local-bindings
+          loop-bindings
+          inside-loop
+          inside-concurrent
+          state
+
+        firm branch-counts, copy-count-table(read-counts)
+        firm branch-locals, copy-boolean-table(local-bindings)
+        firm branch-loop, copy-boolean-table(loop-bindings)
+
+        scan-statement-list branch.body
+          branch-counts
+          branch-locals
+          branch-loop
+          inside-loop
+          inside-concurrent
+          state
+
+        save maximum-counts, merge-maximum-counts(maximum-counts, branch-counts)
+
+      sift otherwise
+        case some
+          take fallback-body
+          firm fallback-counts, copy-count-table(read-counts)
+          firm fallback-locals, copy-boolean-table(local-bindings)
+          firm fallback-loop, copy-boolean-table(loop-bindings)
+
+          scan-statement-list fallback-body
+            fallback-counts
+            fallback-locals
+            fallback-loop
+            inside-loop
+            inside-concurrent
+            state
+
+          save maximum-counts, merge-maximum-counts(maximum-counts, fallback-counts)
+
+        case none
+          firm idle, 0
+
+      walk maximum-counts.keys()
+        take key
+        read-counts.set(key, maximum-counts.get(key))
+
+    case match
+      scan-expression subject
+        read-counts
+        local-bindings
+        loop-bindings
+        inside-loop
+        inside-concurrent
+        state
+
+      flex maximum-counts, make hash
+
+      walk cases
+        take match-arm
+        firm arm-counts, copy-count-table(read-counts)
+        firm arm-locals, copy-boolean-table(local-bindings)
+        firm arm-loop, copy-boolean-table(loop-bindings)
+
+        walk match-arm.binds
+          take bound-name
+          arm-locals.set(bound-name, true)
+          arm-counts.set(bound-name, 0)
+
+          case inside-loop
+            arm-loop.set(bound-name, true)
+
+        scan-statement-list match-arm.body
+          arm-counts
+          arm-locals
+          arm-loop
+          inside-loop
+          inside-concurrent
+          state
+
+        save maximum-counts, merge-maximum-counts(maximum-counts, arm-counts)
+
+      sift otherwise
+        case some
+          take fallback-body
+          firm fallback-counts, copy-count-table(read-counts)
+          firm fallback-locals, copy-boolean-table(local-bindings)
+          firm fallback-loop, copy-boolean-table(loop-bindings)
+
+          scan-statement-list fallback-body
+            fallback-counts
+            fallback-locals
+            fallback-loop
+            inside-loop
+            inside-concurrent
+            state
+
+          save maximum-counts, merge-maximum-counts(maximum-counts, fallback-counts)
+
+        case none
+          firm idle, 0
+
+      walk maximum-counts.keys()
+        take key
+        read-counts.set(key, maximum-counts.get(key))
+
+    case while
+      scan-expression cond
+        read-counts
+        local-bindings
+        loop-bindings
+        true
+        inside-concurrent
+        state
+
+      firm body-locals, copy-boolean-table(local-bindings)
+      flex body-loop, make hash
+
+      scan-statement-list body
+        read-counts
+        body-locals
+        body-loop
+        true
+        inside-concurrent
+        state
+
+    case for-each
+      firm loop-concurrent, or(inside-concurrent, parallel)
+
+      scan-expression iterable
+        read-counts
+        local-bindings
+        loop-bindings
+        inside-loop
+        loop-concurrent
+        state
+
+      firm body-locals, copy-boolean-table(local-bindings)
+
+      body-locals.set(item, true)
+
+      flex body-loop, make hash
+
+      body-loop.set(item, true)
+      read-counts.set(item, 0)
+      scan-statement-list body
+        read-counts
+        body-locals
+        body-loop
+        true
+        loop-concurrent
+        state
+
+    case guard
+      scan-statement-list body
+        read-counts
+        local-bindings
+        loop-bindings
+        inside-loop
+        inside-concurrent
+        state
+
+      walk catches
+        take clause
+        firm handler-locals, copy-boolean-table(local-bindings)
+
+        case is-present(clause.name)
+          handler-locals.set(clause.name, true)
+
+        scan-statement-list
+          bind statements, clause.body
+          bind read-counts
+          bind local-bindings, handler-locals
+          bind loop-bindings
+          bind inside-loop
+          bind inside-concurrent
+          bind state
+
+      sift finally
+        case some
+          take final-body
+          scan-statement-list
+            bind statements, final-body
+            bind read-counts
+            bind local-bindings
+            bind loop-bindings
+            bind inside-loop
+            bind inside-concurrent
+            bind state
+        case none
+          firm idle, 0
+
+    case function
+      scan-function-statement(node, state)
+    miss firm idle, 0
+
+task scan-function-statement, mark private
+  take node, like statement
+  take state, like sharing-scan-state
+
+  sift node
+    case function
+      firm function-async, async
+      flex local-bindings, make hash
+      flex read-counts, make hash
+      flex empty-loop, make hash
+
+      walk params
+        take parameter
+        local-bindings.set(parameter.name, true)
+        read-counts.set(parameter.name, 0)
+
+        case function-async
+          mark-named-forms-hot(parameter.type, 'concurrent-escape', state)
+
+      scan-statement-list body
+        read-counts
+        local-bindings
+        empty-loop
+        false
+        function-async
+        state
+
+    miss firm idle, 0
+
+# Propagate hot-sharing transitively from any hot-shared
+# container form to every nested form stored in its fields or
+# variant payloads.
+task close-hot-forms-transitively, mark private
+  take state, like sharing-scan-state
+
+  flex queue, make list
+  walk state.hot-reasons.keys()
+    take form-name
+    queue.push(form-name)
+
+  flex position, 0
+
+  walk case, is-below(position, queue.length)
+    firm current-name, get(queue, position)
+    save position, add(position, 1)
+
+    case state.records.has(current-name)
+      firm record-node, state.records.get(current-name)
+      flex child-names, make list
+
+      sift record-node
+        case record-type
+          walk fields
+            take field
+
+            walk collect-named-forms(field.type)
+              take nested
+              child-names.push(nested)
+
+          walk variants
+            take variant
+
+            walk variant.fields
+              take field
+
+              walk collect-named-forms(field.type)
+                take nested
+                child-names.push(nested)
+
+        miss firm idle, 0
+
+      walk child-names
+        take child-name
+
+        case not(state.hot-reasons.has(child-name))
+          state.hot-reasons.set(child-name, 'transitive-container')
+          queue.push(child-name)
+
+# Classify every declared form in a module as `unshared` or
+# `hot-shared`.
+task analyze-form-sharing
+  take program, like list, like statement
+  like form-sharing-report
+
+  firm state
+    make sharing-scan-state
+      bind hot-reasons, make hash
+      bind records, make hash
+      bind record-order, make list
+      bind module-bindings, make hash
+      bind native-modules, make hash
+      bind dynamic-escape, false
+
+  # Pass 1: index all declared forms, module bindings, and
+  # native modules.
+  walk program
+    take current
+
+    sift current
+      case record-type
+        case not(state.records.has(name))
+          state.record-order.push(name)
+
+        state.records.set(name, current)
+
+        case shared
+          record-hot-form(name, 'mark-shared', state)
+
+      case let
+        state.module-bindings.set(name, true)
+        mark-named-forms-hot(type, 'module-global', state)
+      case native
+        case not(is-type-only-native(kind))
+          state.native-modules.set(alias, true)
+      miss firm idle, 0
+
+  # Pass 2: walk every function and top-level statement for
+  # reads, captures, and escapes.
+  flex top-locals, make hash
+  flex top-counts, make hash
+  flex empty-loop, make hash
+
+  walk program
+    take current
+
+    sift current
+      case function
+        scan-function-statement(current, state)
+      case let
+        scan-expression(init, top-counts, top-locals, empty-loop, false, false, state)
+        mark-named-forms-hot(expression-type(init), 'module-global', state)
+      miss
+        scan-statement(current, top-counts, top-locals, empty-loop, false, false, state)
+
+  # Pass 3: transitive closure over container fields and
+  # variants.
+  close-hot-forms-transitively(state)
+
+  firm sorted-names, sort(state.record-order, from-texts)
+
+  flex unshared-names, make list
+  flex hot-shared-names, make list
+  flex entries, make list
+
+  walk sorted-names
+    take form-name
+    firm record-node, state.records.get(form-name)
+    flex is-sole, false
+
+    sift record-node
+      case record-type
+        save is-sole, sole
+      miss firm idle, 0
+
+    flex is-hot, state.hot-reasons.has(form-name)
+    flex reason, 'single-owner'
+
+    case is-sole
+      save reason, 'sole-linear'
+
+    fork
+      case is-hot
+        save reason, state.hot-reasons.get(form-name)
+      miss
+        case and(state.dynamic-escape, not(is-sole))
+          save is-hot, true
+          save reason, 'dynamic-escape'
+
+    fork
+      case is-hot
+        hot-shared-names.push(form-name)
+        entries.push
+          make form-sharing-entry
+            bind name, form-name
+            bind classification, make hot-shared
+            bind reason, reason
+      miss
+        unshared-names.push(form-name)
+        entries.push
+          make form-sharing-entry
+            bind name, form-name
+            bind classification, make unshared
+            bind reason, reason
+
+  back
+    make form-sharing-report
+      bind unshared, unshared-names
+      bind hot-shared, hot-shared-names
+      bind entries, entries
+
+task is-form-unshared
+  take report, like form-sharing-report
+  take form-name, like text
+  like boolean
+
+  back has-text-item(report.unshared, form-name)
+
+task is-form-hot-shared
+  take report, like form-sharing-report
+  take form-name, like text
+  like boolean
+
+  back has-text-item(report.hot-shared, form-name)
+
+task unshared-form-names
+  take program, like list, like statement
+  like list, like text
+
+  firm report, analyze-form-sharing(program)
+  back report.unshared
+
+# Unified backend-neutral ownership tier for every declared
+# form:
+#
+# - `unshared-owned`: strictly single-owner, never aliased; emit plain stack/owned values with zero RC.
+# - `reusable-linear`: recursive single-owner variant eligible for Perceus FBIP in-place cell reuse.
+# - `shared-counted`: aliased, captured, concurrent, or transitive container; requires reference counting.
+form ownership-tier, mark text
+  case unshared-owned
+    text 'unshared-owned'
+  case reusable-linear
+    text 'reusable-linear'
+  case shared-counted
+    text 'shared-counted'
+
+form form-ownership-entry
+  link name, like text
+  link classification, like sharing-classification
+  link reusable, like boolean
+  link tier, like ownership-tier
+  link slot-arity, like number
+  link reason, like text
+
+form form-ownership-table
+  link entries, like list, like form-ownership-entry
+  link unshared, like list, like text
+  link reusable, like list, like text
+  link hot-shared, like list, like text
+  link by-form
+    like hash
+      like text
+      like form-ownership-entry
+
+# Combine hot-sharing inference, AST recursive reuse analysis,
+# and slot arities into one backend-neutral ownership table
+# ready for Rust, Swift, Kotlin, WASM, and LLVM emitters.
+task form-ownership-summary
+  take program, like list, like statement
+  like form-ownership-table
+
+  firm sharing, analyze-form-sharing(program)
+  firm reuse-report, analyze-ast-reuse(program)
+  firm slot-arities, reuse-slot-arities(program)
+
+  flex entries, make list
+  flex by-form, make hash
+
+  walk sharing.entries
+    take entry
+    firm is-reusable, has-text-item(reuse-report.reusable, entry.name)
+    flex width, 0
+
+    case slot-arities.has(entry.name)
+      save width, slot-arities.get(entry.name)
+
+    flex tier, make shared-counted
+
+    sift entry.classification
+      case unshared
+        fork
+          case is-reusable
+            save tier, make reusable-linear
+          miss
+            save tier, make unshared-owned
+
+      case hot-shared
+        fork
+          case is-reusable
+            save tier, make reusable-linear
+          miss
+            save tier, make shared-counted
+
+    firm combined
+      make form-ownership-entry
+        bind name, entry.name
+        bind classification, entry.classification
+        bind reusable, is-reusable
+        bind tier, tier
+        bind slot-arity, width
+        bind reason, entry.reason
+
+    entries.push(combined)
+    by-form.set(entry.name, combined)
+
+  back
+    make form-ownership-table
+      bind entries, entries
+      bind unshared, sharing.unshared
+      bind reusable, reuse-report.reusable
+      bind hot-shared, sharing.hot-shared
+      bind by-form, by-form

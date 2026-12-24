@@ -1,0 +1,370 @@
+# Declarative RFC 8259 JSON reader: runs `./mine.term` through
+# `@fate/compiler/compile/mine-text` from `./generated/grammar.term`
+# and shapes matched trees into `json-document` values with complete
+# escape and UTF-16 surrogate pair decoding.
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/rune
+  find rune-to-text
+
+load @fate/base/text/unicode
+  find to-runes
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse
+
+load @fate/compiler/compile/feed/compile
+  find read-feed-mine-grammar
+
+load @fate/compiler/compile/mine-text
+  find make-mine-engine
+  find match-named
+  find match-text
+  find matches-named
+  find mine-engine
+  find mine-match
+  find run-mine
+
+load ./generated/grammar
+  find json-grammar-text
+
+load ./form
+  find json-document
+  find json-member
+  find json-problem
+  find json-value
+
+firm json-engine-cache
+  like hash text, mine-engine
+  make hash
+
+# Build the Packrat PEG engine for `./mine.term`.
+task json-engine
+  like mine-engine
+
+  firm source
+    make token-source
+      bind file, '@fate/grammar/text/json/mine.term'
+      bind text, json-grammar-text()
+  firm parsed, parse(source)
+  firm rules, read-feed-mine-grammar(parsed.tree)
+
+  back make-mine-engine(rules, make hash)
+
+task cached-json-engine, mark private
+  like mine-engine
+
+  case json-engine-cache.has('default')
+    back json-engine-cache.get('default')
+
+  firm engine, json-engine()
+
+  json-engine-cache.set('default', engine)
+  back engine
+
+task hex-nibble-value, mark private
+  take code, like number
+  like number
+
+  case and(is-minimum(code, 48), is-maximum(code, 57))
+    back subtract(code, 48)
+  case and(is-minimum(code, 65), is-maximum(code, 70))
+    back subtract(code, 55)
+  case and(is-minimum(code, 97), is-maximum(code, 102))
+    back subtract(code, 87)
+
+  back 0
+
+task parse-hex-quad, mark private
+  take raw, like text
+  like number
+
+  flex total, 0
+
+  walk to-runes(raw)
+    take code
+
+    save total, add(multiply(total, 16), hex-nibble-value(code))
+
+  back total
+
+task decode-simple-json-escape, mark private
+  take symbol, like text
+  like text
+
+  sift symbol
+    case '"'
+      back '"'
+    case '\\'
+      back '\\'
+    case '/'
+      back '/'
+    case 'b'
+      back rune-to-text(8)
+    case 'f'
+      back rune-to-text(12)
+    case 'n'
+      back '\n'
+    case 'r'
+      back '\r'
+    case 't'
+      back '\t'
+    miss
+      back symbol
+
+task decode-json-string, mark private
+  take source, like text
+  take string-match, like mine-match
+  like text
+
+  sift match-named(string-match, 'json-string-body')
+    case none
+      back ''
+    case some
+      take body-match
+      firm children, body-match.children
+      firm count, children.length
+      firm pieces
+        like list text
+        make list
+      flex index, 0
+
+      walk case, is-below(index, count)
+        firm piece, children.get(index)
+
+        fork
+          case is-same(piece.rule, 'json-string-escape')
+            sift match-named(piece, 'json-unicode-escape')
+              case some
+                take unicode-match
+
+                sift match-named(unicode-match, 'json-hex-quad')
+                  case some
+                    take quad-match
+                    firm code, parse-hex-quad(match-text(quad-match, source))
+                    firm is-high-surrogate
+                      and(is-minimum(code, 55296), is-maximum(code, 56319))
+
+                    flex combined, false
+
+                    case and(is-high-surrogate, is-below(add(index, 1), count))
+                      firm next-piece, children.get(add(index, 1))
+
+                      case is-same(next-piece.rule, 'json-string-escape')
+                        sift match-named(next-piece, 'json-unicode-escape')
+                          case some
+                            take next-unicode
+
+                            sift match-named(next-unicode, 'json-hex-quad')
+                              case some
+                                take next-quad
+                                firm low-code, parse-hex-quad(match-text(next-quad, source))
+
+                                case and(is-minimum(low-code, 56320), is-maximum(low-code, 57343))
+                                  firm high-offset, subtract(code, 55296)
+                                  firm low-offset, subtract(low-code, 56320)
+                                  firm scalar
+                                    add(65536, add(multiply(high-offset, 1024), low-offset))
+
+                                  pieces.push(rune-to-text(scalar))
+                                  save index, add(index, 1)
+                                  save combined, true
+                              case none
+                                firm no-low-quad, 0
+                          case none
+                            firm no-low-unicode, 0
+
+                    case not(combined)
+                      pieces.push(rune-to-text(code))
+                  case none
+                    firm no-quad, 0
+              case none
+                sift match-named(piece, 'json-simple-escape')
+                  case some
+                    take simple-match
+
+                    pieces.push(decode-simple-json-escape(match-text(simple-match, source)))
+                  case none
+                    firm no-simple, 0
+          miss
+            pieces.push(match-text(piece, source))
+
+        save index, add(index, 1)
+
+      back pieces.join('')
+
+task has-named-child, mark private
+  take match, like mine-match
+  take rule, like text
+  like boolean
+
+  sift match-named(match, rule)
+    case some
+      back true
+    case none
+      back false
+
+task shape-json-value, mark private
+  take source, like text
+  take value-match, like mine-match
+  like json-value
+
+  case is-same(value-match.children.length, 0)
+    back make json-null
+
+  firm inner, value-match.children.get(0)
+  firm rule, inner.rule
+
+  case is-same(rule, 'json-object')
+    firm members
+      like list json-member
+      make list
+
+    walk matches-named(inner, 'json-member')
+      take member-match
+
+      flex key, ''
+
+      sift match-named(member-match, 'json-string')
+        case some
+          take key-match
+          save key, decode-json-string(source, key-match)
+        case none
+          save key, ''
+
+      flex value, make json-null
+
+      sift match-named(member-match, 'json-value')
+        case some
+          take nested-value
+          save value, shape-json-value(source, nested-value)
+        case none
+          save value, make json-null
+
+      members.push
+        make json-member
+          bind key
+          bind value
+
+    back
+      make json-object
+        bind members
+
+  case is-same(rule, 'json-array')
+    firm items
+      like list json-value
+      make list
+
+    walk matches-named(inner, 'json-value')
+      take item-match
+
+      items.push(shape-json-value(source, item-match))
+
+    back
+      make json-array
+        bind items
+
+  case is-same(rule, 'json-string')
+    back
+      make json-string
+        bind value, decode-json-string(source, inner)
+
+  case is-same(rule, 'json-number')
+    back
+      make json-number
+        bind raw, match-text(inner, source)
+        bind has-fraction, has-named-child(inner, 'json-fraction')
+        bind has-exponent, has-named-child(inner, 'json-exponent')
+
+  case is-same(rule, 'json-true')
+    back
+      make json-boolean
+        bind value, true
+
+  case is-same(rule, 'json-false')
+    back
+      make json-boolean
+        bind value, false
+
+  back make json-null
+
+task fail-json, mark private
+  take at, like number
+  take message, like text
+  take hint, like text
+  like json-document
+
+  firm problems
+    like list json-problem
+    make list
+
+  problems.push
+    make json-problem
+      bind at
+      bind message
+      bind hint
+
+  back
+    make json-document
+      bind ok, false
+      bind value, make none
+      bind problems
+
+# Parse RFC 8259 JSON text into a structured `json-document` via the
+# declarative JSON mill.
+task parse-json-document
+  take input, like text
+  like json-document
+
+  firm engine, cached-json-engine()
+
+  case is-above(engine.refused.length, 0)
+    back
+      fail-json
+        bind at, 0
+        bind message, engine.refused.get(0)
+        bind hint, 'check @fate/grammar/text/json/mine.term'
+
+  firm outcome
+    run-mine
+      bind engine
+      bind start, 'json-document'
+      bind input
+
+  sift outcome.match
+    case none
+      back
+        fail-json
+          bind at, outcome.at
+          bind message, 'JSON document could not be parsed at position {outcome.at}'
+          bind hint, 'check JSON syntax near position {outcome.at}'
+
+    case some
+      take root-match
+
+      sift match-named(root-match, 'json-value')
+        case some
+          take value-match
+
+          back
+            make json-document
+              bind ok, true
+              bind value, make some, shape-json-value(input, value-match)
+              bind problems, make list
+        case none
+          back
+            fail-json
+              bind at, 0
+              bind message, 'JSON document has no root value'
+              bind hint, 'provide a JSON value'

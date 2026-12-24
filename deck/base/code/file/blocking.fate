@@ -1,0 +1,403 @@
+# Whole-file reads, existence, stat, listing and the real path
+# of a file system path, answered WITHOUT awaiting. The clean
+# uniform interface, the per-env native implementation selected
+# at build time and hidden.
+#
+# A new module rather than more tasks in
+# [synchronous.term](synchronous.term), which is defined as
+# [handle.term](handle.term) with the awaits taken out (an open
+# file with a cursor). These are the whole-path calls a caller
+# that is itself synchronous needs (a package resolver, a mill
+# loader), so that it need not become async and drag every
+# caller after it. Nothing here awaits, on any backend. Reach
+# for `file` (async) unless the caller cannot wait.
+#
+# `read` and `list` raise `absence`, its `thing` the path, only when
+# the host says nothing is there (ENOENT), and every other refusal as
+# `failure`, its note node's own message (`ENOTDIR: not a directory,
+# scandir '/x/memory'`, `ELOOP: too many symbolic links encountered,
+# open '/x/deck.term'`), on every backend: each binding answers the
+# refusal's code name, step and host text first in its list of text,
+# and [failure.term](failure.term) words and raises it. `exists` is
+# not asked first: it is false for a file linked to itself and for a
+# path under a folder no one may search or under a file, which are
+# refusals, not absence.
+#
+# A path `exists` calls absent makes `stat` and `resolve-real`
+# raise `absence`, its `thing` the path, decided here in Term
+# before the binding runs: their bindings answer no refusal yet.
+# `exists` never raises.
+#
+# `path-kind` asks the path itself with links not followed, so a
+# link to nothing is a `link`, and it raises `absence` only when
+# not even a link is there. The four that change the disk
+# (`rename-path`, `remove-empty-folder`, `make-folder-link`,
+# `write-path`) never raise: each answers whether it was made, so
+# a caller that tries and carries on (the toolchain's home-folder
+# move, which must not fail a command's start) needs no guard.
+# Added for deck/command's work/small/home-folder.term, which
+# settles `.base/@fate/code` on every command's start and cannot
+# wait.
+#
+# `link-target` is `read` of [link.term](link.term) without the
+# await (node's `readlinkSync`): where a symbolic link points, its
+# target as written, or the empty text when the path is no link or
+# nothing is there. It never raises. Added for deck/command's
+# work/need/version-choice.term, whose `front-of` reads the front
+# link on every dispatch start and cannot wait.
+#
+# `read-bytes` is `read` with nothing decoded (node's
+# `readFileSync(path)`), raising as `read` raises, and
+# `read-input` is all of standard input's bytes, read to its end
+# (node's `readFileSync(0)`), a refused read raised as `failure`.
+# Each binding answers one `bytes-raw` record, the refusal beside
+# the bytes. Added for deck/compiler's work/inspect/molding.term,
+# whose `call-mold` reads a binary tree file or its standard input
+# inside a task that cannot wait. `read-input` takes the whole
+# input, so a program reads standard input through it or through
+# `@fate/base/process/input`, never both.
+#
+# Browser: there is no file system there, so this module has no
+# browser binding.
+mark unstable
+
+load @fate/base/native/{platform}/file/blocking
+  find blocking-read
+  find blocking-exists
+  find blocking-stat
+  find blocking-list
+  find blocking-real
+  find blocking-kind
+  find blocking-rename
+  find blocking-remove-folder
+  find blocking-link
+  find blocking-write
+  find blocking-read-link
+  find blocking-read-bytes
+  find blocking-read-input
+
+load @fate/base/exception
+  find absence
+
+load @fate/base/file/failure
+  find raise-read-failure
+  find raise-file-failure
+
+load @fate/base/list
+  find length, name list-length
+
+load @fate/base/maybe
+  find maybe
+
+# what a directory entry or a path is. A link is a symbolic
+# link, `other` is anything else (a socket, a device, a pipe)
+form entry-kind, mark text
+  case file
+  case directory
+  case link
+  case other
+
+# a path's kind, its size in bytes, when it last changed in
+# milliseconds since the epoch WITH the fraction (seconds times
+# 1000 plus nanoseconds over 1e6, which is node's `mtimeMs`),
+# and its inode number. The inode is a float, as node's `ino`
+# is: the host's 64-bit number rounded to the nearest double, so
+# its text (`<{stat/inode}>`) is the digits node prints on every
+# backend, past 2^53 included. Zero where the system has no
+# inode (Windows, but on node)
+form path-stat
+  link kind, like entry-kind
+  link size, like size
+  link changed, like float
+  link inode, like float
+
+# one entry of a directory: its name, and what it is, asked of
+# the entry itself with links not followed
+form path-entry
+  link name, like text
+  link kind, like entry-kind
+
+# the record below is what `blocking-stat` hands back, with the
+# kind as the text it read. It is declared here, once, because all
+# four backends build it and a form declared per backend is four
+# forms sharing a name. Internal: `stat` turns it into
+# `path-stat`. Named apart from the binding's tasks
+# (`blocking-stat`), since the binding and this module load each
+# other. A listing crosses as a list of text instead (its refusal,
+# then each entry's name and kind), since a refusal crosses as
+# text on every backend
+form stat-raw
+  link kind, like text
+  link size, like size
+  link changed, like float
+  link inode, like float
+
+# what `blocking-read-bytes` and `blocking-read-input` hand
+# back: the refusal's code name (empty when carried out), its
+# step and the host's text, then the bytes read (empty on a
+# refusal). Declared here, once, as `stat-raw` is. Internal:
+# `read-bytes` and `read-input` raise the refusal and answer the
+# bytes
+form bytes-raw
+  link refusal, like text
+  link step, like text
+  link note, like text
+  link body, like bytes
+
+# the refusal of a `bytes-raw`, as the list of text
+# @fate/base/file/failure reads
+task bytes-refusal
+  take raw, like bytes-raw
+  like list, like text
+
+  flex out, like list, like text
+    make list
+
+  out.push(raw.refusal)
+  out.push(raw.step)
+  out.push(raw.note)
+
+  back out
+
+# the whole file as UTF-8 text. The binding answers a list of
+# text: the refusal's code name (empty when carried out), step
+# and host text, then the text
+task read
+  take path, like text
+  like text
+
+  firm raw, blocking-read(path)
+
+  raise-read-failure(raw, path)
+
+  case is-below(raw.length, 4)
+    back ''
+
+  back raw.get(3)
+
+# whether a path exists, a file or a directory. A symbolic link
+# is followed, so a link to nothing is not there
+task exists
+  take path, like text
+  like boolean
+
+  back blocking-exists(path)
+
+# a path's kind, size, change time and inode. A symbolic link is
+# followed, so it describes what the link points at
+task stat
+  take path, like text
+  like path-stat
+
+  case not(blocking-exists(path))
+    halt absence, bind thing, path
+
+  firm raw, blocking-stat(path)
+
+  back
+    make path-stat
+      bind kind, from-text(raw.kind, make other)
+      bind size, raw.size
+      bind changed, raw.changed
+      bind inode, raw.inode
+
+# the entries of a directory in the platform's order, never `.`
+# or `..`. Each kind is the entry's own, links not followed. The
+# binding answers a list of text: the refusal's code name (empty
+# when carried out), step and host text, then each entry's name
+# and kind
+task list
+  take path, like text
+  like list, like path-entry
+
+  firm raw, blocking-list(path)
+
+  raise-read-failure(raw, path)
+
+  flex entries, make list
+  firm count, raw.length
+  flex at, 3
+
+  walk case, and(is-below(at, count), is-below(add(at, 1), raw.length))
+    hold is-minimum(at, 3)
+    fall subtract(add(count, 1), at)
+
+    firm after, add(at, 1)
+
+    entries.push
+      make path-entry
+        bind name, raw.get(at)
+        bind kind, from-text(raw.get(after), make other)
+
+    save at, add(at, 2)
+
+  back entries
+
+# the path with every symbolic link in it followed and every `.`
+# and `..` settled
+task resolve-real
+  take path, like text
+  like text
+
+  case not(blocking-exists(path))
+    halt absence, bind thing, path
+
+  back blocking-real(path)
+
+# the kind of the path itself, a symbolic link NOT followed
+# (node's `lstat`): a link is `link` whatever it points at, a
+# link to nothing included. A path where not even a link is
+# raises `absence`, its `thing` the path. The binding answers
+# the empty text for that, since `exists` follows links and
+# would call a link to nothing absent
+task path-kind
+  take path, like text
+  like entry-kind
+
+  firm raw, blocking-kind(path)
+
+  case is-absent(raw)
+    halt absence, bind thing, path
+
+  back from-text(raw, make other)
+
+# one rename of `from` to `to` (node's `renameSync`, atomic on
+# one file system): a file at `to` or an empty folder there is
+# replaced. True when it was made. A missing `from`, a folder at
+# `to` that is not empty, another file system or a refusal
+# answers false and changes nothing
+task rename-path
+  take from, like text
+  take to, like text
+  like boolean
+
+  back blocking-rename(from, to)
+
+# one EMPTY folder removed (node's `rmdirSync`, never
+# recursive): true when it was. A folder that holds anything, a
+# file, a link or nothing at all answers false and is left as it
+# is
+task remove-empty-folder
+  take path, like text
+  like boolean
+
+  back blocking-remove-folder(path)
+
+# a link at `at` to the folder `target` (node's `symlinkSync`
+# with the `junction` type): a symbolic link, its target written
+# as given (a relative target is read from the link's own
+# folder), and on Windows a junction, whose target must be
+# absolute. True when it was made. A path already at `at`
+# answers false
+task make-folder-link
+  take target, like text
+  take at, like text
+  like boolean
+
+  back blocking-link(target, at)
+
+# the whole file written as UTF-8 text (node's `writeFileSync`),
+# made when it is not there and cut to the new text when it is.
+# True when it was written. A missing folder or a refusal
+# answers false
+task write-path
+  take path, like text
+  take body, like text
+  like boolean
+
+  back blocking-write(path, body)
+
+# where a symbolic link points (node's `readlinkSync`), its
+# target as written and never resolved, so a relative target
+# stays relative and a link to nothing still answers its target.
+# The empty text when the path is a file, a folder or not there
+# at all
+task link-target
+  take path, like text
+  like text
+
+  back blocking-read-link(path)
+
+# the whole file's bytes, nothing decoded (node's
+# `readFileSync(path)`). Nothing there raises `absence`, its
+# `thing` the path, and any other refusal `failure` with node's
+# message, as `read` does
+task read-bytes
+  take path, like text
+  like bytes
+
+  firm raw, blocking-read-bytes(path)
+
+  raise-read-failure(bytes-refusal(raw), path)
+  back raw.body
+
+# all of standard input's bytes, read to its end (node's
+# `readFileSync(0)`): the empty bytes for an input that is empty
+# or already ended. A refused read raises `failure` with node's
+# message, which names no path
+task read-input
+  like bytes
+
+  firm raw, blocking-read-input()
+
+  raise-file-failure(bytes-refusal(raw), '')
+  back raw.body
+
+# Non-throwing UTF-8 file read returning `none` on any refusal or
+# missing file (used by capability-confined directory handles).
+task try-read
+  take path, like text
+  like maybe, like text
+
+  firm raw, blocking-read(path)
+
+  case or(is-below(raw.length, 4), is-unequal(raw.get(0), ''))
+    back make none
+
+  back make some, bind value, raw.get(3)
+
+# Non-throwing directory entry name listing returning `none` on
+# any refusal or non-directory path.
+task try-list-names
+  take path, like text
+  like maybe
+    like list, like text
+
+  firm raw, blocking-list(path)
+
+  case or(is-below(raw.length, 3), is-unequal(raw.get(0), ''))
+    back make none
+
+  flex names, like list, like text
+    make list
+
+  firm count, raw.length
+  flex at, 3
+
+  walk case, and(is-below(at, count), is-below(at, raw.length))
+    hold is-minimum(at, 3)
+    fall subtract(add(count, 1), at)
+
+    names.push(raw.get(at))
+    save at, add(at, 2)
+
+  back make some, bind value, names
+
+# Non-throwing canonical path resolution returning `''` when the
+# path does not exist or forms a symlink loop.
+task try-resolve-real
+  take path, like text
+  like text
+
+  case not(blocking-exists(path))
+    back ''
+
+  back blocking-real(path)
+
+# Non-throwing `lstat` entry kind name (`'file'`, `'directory'`,
+# `'link'`, `'other'`, or `''` when absent).
+task try-path-kind-name
+  take path, like text
+  like text
+
+  back blocking-kind(path)

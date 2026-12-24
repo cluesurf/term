@@ -1,0 +1,597 @@
+# Backend parity P0/P1 closures: B-03 TS guards, O-01 >2^53
+# constant folding, GLSL registry, WGSL recursion, Cloudflare
+# fallback guard, honest DB/graphics/cask errors, Swift/Kotlin
+# parallel walks, and Kotlin retroactive wear traits
+
+load ../support/compiling
+  find compile-text
+  find compile-choice
+  find emit-text
+  find front-end
+  find project-path
+
+load @fate/base/file/blocking
+  find read, name read-file
+
+load @fate/base/list
+  find list
+  find get
+  find join
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains, name text-contains
+  find starts-with
+
+load @fate/compiler/compile/typescript/preludes
+  find int-prelude
+  find host-value-prelude
+
+load @fate/compiler/compile/backend/registry
+  find backend-info
+  find list-backends
+  find is-experimental-backend
+  find experimental-notice
+  find experimental-banner
+
+load @fate/compiler/compile/native-env
+  find native-env
+  find native-env-of
+  find env-chain-for
+  find is-cloudflare-blocked-browser-path
+  find is-cloudflare-blocked-browser-runtime
+  find cloudflare-unsupported-reason
+
+load @fate/compiler/compile/wgsl
+  find emit-wgsl
+
+load @fate/compiler/compile/hvm
+  find fragment-gap
+
+# Evaluate emitted TS `__termInt` prelude against a JS probe
+# expression (stripping TS types with Node's built-in
+# `stripTypeScriptTypes`) and return `"ok:<value>"` or
+# `"<name>|<form>|<actual>|<message>"`.
+bind eval-term-int-probe
+  take prelude, like text
+  take expr, like text
+  like text
+
+  case node
+    role typescript
+      (() => {
+        const mod = process.getBuiltinModule("node:module");
+        const tsSrc = "function __probe() {\nclass TermException extends Error { constructor(base: any) { super(base.note); Object.assign(this, base); this.name = 'TermException'; } }\n" + {prelude} + "\nreturn __termInt(" + {expr} + ");\n}";
+        const jsSrc = mod.stripTypeScriptTypes(tsSrc);
+        const fn = new Function(jsSrc + "\nreturn __probe();");
+        try {
+          return "ok:" + String(fn());
+        } catch (e: any) {
+          return [e?.name ?? "", e?.form ?? "", e?.link?.actual ?? "", e?.message ?? ""].join("|");
+        }
+      })()
+
+# Evaluate emitted TS `__termHost` prelude against a JS probe
+# expression and return `"ok:<value>"` or `"<form>|<reason>"`.
+bind eval-term-host-probe
+  take prelude, like text
+  take value-expr, like text
+  take kind-name, like text
+  like text
+
+  case node
+    role typescript
+      (() => {
+        const mod = process.getBuiltinModule("node:module");
+        const tsSrc = "function __probe() {\nclass TermException extends Error { constructor(base: any) { super(base.note); Object.assign(this, base); this.name = 'TermException'; } }\n" + {prelude} + "\nreturn __termHost(" + {value-expr} + ", " + JSON.stringify({kind-name}) + ", 'val');\n}";
+        const jsSrc = mod.stripTypeScriptTypes(tsSrc);
+        const fn = new Function(jsSrc + "\nreturn __probe();");
+        try {
+          return "ok:" + String(fn());
+        } catch (e: any) {
+          return [e?.form ?? "", e?.link?.reason ?? ""].join("|");
+        }
+      })()
+
+# ---- 1. B-03: TypeScript __termInt & __termHost strict safe-integer guards ----
+test 'B-03: __termInt accepts safe integers and rejects strings, floats, NaN, Infinity, and > 2^53 - 1'
+  firm with-cls, int-prelude(true)
+  firm plain-cls, int-prelude(false)
+
+  want text-contains(with-cls, 'Number.isSafeInteger(x)')
+  want text-contains(plain-cls, 'Number.isSafeInteger(x)')
+  want is-equal(eval-term-int-probe(with-cls, '0'), 'ok:0')
+  want is-equal(eval-term-int-probe(with-cls, '42'), 'ok:42')
+  want
+    is-equal eval-term-int-probe(with-cls, '9007199254740991')
+      'ok:9007199254740991'
+  want
+    is-equal eval-term-int-probe(with-cls, '-9007199254740991')
+      'ok:-9007199254740991'
+
+  # String "5" must NEVER be coerced via JS `<`/`>=` into a
+  # passing integer
+  firm str-res, eval-term-int-probe(with-cls, '"5"')
+
+  want starts-with(str-res, 'TermException|mismatch|text|')
+
+  firm bool-res, eval-term-int-probe(with-cls, 'true')
+
+  want starts-with(bool-res, 'TermException|mismatch|boolean|')
+
+  # Fractional float 0.5 must be rejected as mismatch (float),
+  # not excess
+  firm frac-res, eval-term-int-probe(with-cls, '0.5')
+
+  want starts-with(frac-res, 'TermException|mismatch|float|')
+
+  firm nan-res, eval-term-int-probe(with-cls, 'NaN')
+
+  want starts-with(nan-res, 'TermException|defect||')
+
+  firm inf-res, eval-term-int-probe(with-cls, 'Infinity')
+
+  want starts-with(inf-res, 'TermException|defect||')
+
+  firm hi-res, eval-term-int-probe(with-cls, '9007199254740992')
+
+  want text-contains(hi-res, '__TermStop')
+  want text-contains(hi-res, 'excess')
+
+  firm lo-res, eval-term-int-probe(with-cls, '-9007199254740992')
+
+  want text-contains(lo-res, '__TermStop')
+  want text-contains(lo-res, 'shortage')
+
+  # Plain (class-free) variant must enforce the same boundary
+  want
+    starts-with eval-term-int-probe(plain-cls, '"5"')
+      'TermException|mismatch|text|'
+  want
+    starts-with eval-term-int-probe(plain-cls, '0.5')
+      'TermException|mismatch|float|'
+
+test 'B-03: __termHost rejects 0.5, NaN, Infinity, 2^60, and strings for number while accepting safe integers and finite floats'
+  firm host-src, host-value-prelude()
+
+  want text-contains(host-src, 'Number.isSafeInteger(value)')
+  want
+    is-equal(eval-term-host-probe(host-src, '42', 'number'), 'ok:42')
+  want
+    is-equal eval-term-host-probe(host-src, '9007199254740991', 'number')
+      'ok:9007199254740991'
+  want
+    is-equal eval-term-host-probe(host-src, '-9007199254740991', 'number')
+      'ok:-9007199254740991'
+  want
+    is-equal eval-term-host-probe(host-src, '0.5', 'number')
+      'data-mismatch|is a float where a number belongs'
+  want
+    is-equal eval-term-host-probe(host-src, 'NaN', 'number')
+      'data-mismatch|is NaN where a number belongs'
+  want
+    is-equal eval-term-host-probe(host-src, 'Infinity', 'number')
+      'data-mismatch|is Infinity where a number belongs'
+  want
+    is-equal eval-term-host-probe(host-src, 'Math.pow(2, 60)', 'number')
+      'data-mismatch|is an out-of-range integer where a number belongs'
+  want
+    is-equal eval-term-host-probe(host-src, '"5"', 'number')
+      'data-mismatch|is a text where a number belongs'
+  want
+    is-equal(eval-term-host-probe(host-src, '0.5', 'float'), 'ok:0.5')
+  want
+    is-equal eval-term-host-probe(host-src, 'NaN', 'float')
+      'data-mismatch|is NaN where a float belongs'
+  want
+    is-equal(eval-term-host-probe(host-src, '"ok"', 'string'), 'ok:ok')
+  want
+    is-equal(eval-term-host-probe(host-src, 'true', 'boolean'), 'ok:true')
+
+# ---- 2. O-01: ir/simplifying preserves exact integers above 2^53 ----
+test 'O-01: ir/simplifying never corrupts 9007199254740993 - 1 into 9007199254740991 or folds >2^53 comparisons falsely'
+  flex src
+    role fate
+      task big-diff
+        like number
+
+        send back
+          call subtract
+            code 9007199254740993
+            code 1
+
+      task big-cmp
+        like boolean
+
+        send back
+          call is-equal
+            code 9007199254740993
+            code 9007199254740992
+
+      task safe-diff
+        like number
+
+        send back
+          call subtract
+            code 100
+            code 1
+
+  firm built
+    compile-text src
+      make compile-choice
+        bind file, 'o01-big-int.term'
+        bind env, 'rust'
+
+  want built.ok
+
+  flex rust-code, emit-text(built, 'rust')
+  flex swift-code, emit-text(built, 'swift')
+  flex kotlin-code, emit-text(built, 'kotlin')
+
+  # Exact literal 9007199254740993 must survive simplification
+  # on all native backends
+  want text-contains(rust-code, '9007199254740993')
+  want not(text-contains(rust-code, '9007199254740991'))
+  want text-contains(swift-code, '9007199254740993')
+  want not(text-contains(swift-code, '9007199254740991'))
+  want text-contains(kotlin-code, '9007199254740993')
+  want not(text-contains(kotlin-code, '9007199254740991'))
+
+  # Comparison 9007199254740993 == 9007199254740992 must NOT
+  # fold to constant true
+  want text-contains(rust-code, '9007199254740992')
+
+  # Safe integer folding (100 - 1 -> 99) still works
+  want text-contains(rust-code, '99')
+
+# ---- 3. GLSL registration in backend-registry & legacy WGSL recursion check ----
+test 'backend-registry registers glsl cleanly alongside wgsl as experimental'
+  flex names, make list
+  flex found-glsl, false
+  flex glsl-lang, ''
+  flex glsl-limits, 0
+
+  walk list-backends()
+    take info
+
+    names.push(info.name)
+
+    case is-equal(info.name, 'glsl')
+      save found-glsl, true
+      save glsl-lang, info.language
+      save glsl-limits, info.limitations.length
+
+  want found-glsl
+  want is-equal(glsl-lang, 'GLSL')
+  want is-minimum(glsl-limits, 1)
+  want is-experimental-backend('glsl')
+  want text-contains(join(names, ','), 'wgsl,glsl,hvm')
+
+  firm notice, experimental-notice('glsl')
+
+  want is-minimum(notice.length, 2)
+  want starts-with(notice.get(0), 'EXPERIMENTAL backend: GLSL')
+  want
+    starts-with experimental-banner('glsl', '//')
+      '// EXPERIMENTAL backend: GLSL'
+
+test 'legacy emit-wgsl rejects direct and mutual recursion with fragment gaps and diagnostic markers'
+  flex direct-src
+    role fate
+      task fact
+        take n, like number
+
+        like number
+
+        fork test
+          hook test
+            call is-at-most
+              read n
+              code 1
+          hook hold
+            send back, code 1
+        send back
+          call multiply
+            read n
+            call fact
+              call subtract
+                read n
+                code 1
+
+  firm direct-checked
+    front-end direct-src
+      make compile-choice, bind file, 'wgsl-direct-rec.term'
+
+  flex direct-gaps, like list, like fragment-gap
+    make list
+
+  firm direct-wgsl, emit-wgsl(direct-checked.program, direct-gaps)
+
+  want is-minimum(direct-gaps.length, 1)
+  want is-equal(direct-gaps.get(0).form, 'recursion')
+  want
+    text-contains direct-wgsl
+      'SEED-UNSUPPORTED on WGSL: direct recursion in "fact"'
+
+  flex mutual-src
+    role fate
+      task ping
+        take n, like number
+
+        like number
+
+        fork test
+          hook test
+            call is-at-most
+              read n
+              code 0
+          hook hold
+            send back, code 0
+        send back
+          call pong
+            call subtract
+              read n
+              code 1
+
+      task pong
+        take n, like number
+
+        like number
+
+        fork test
+          hook test
+            call is-at-most
+              read n
+              code 0
+          hook hold
+            send back, code 1
+        send back
+          call ping
+            call subtract
+              read n
+              code 1
+
+  firm mutual-checked
+    front-end mutual-src
+      make compile-choice, bind file, 'wgsl-mutual-rec.term'
+
+  flex mutual-gaps, like list, like fragment-gap
+    make list
+
+  firm mutual-wgsl, emit-wgsl(mutual-checked.program, mutual-gaps)
+
+  want is-minimum(mutual-gaps.length, 2)
+  want
+    text-contains mutual-wgsl
+      'SEED-UNSUPPORTED on WGSL: mutual recursion involving "ping"'
+  want
+    text-contains mutual-wgsl
+      'SEED-UNSUPPORTED on WGSL: mutual recursion involving "pong"'
+
+  flex nonrec-src
+    role fate
+      task double
+        take n, like number
+
+        like number
+
+        send back
+          call add
+            read n
+            read n
+
+  firm nonrec-checked
+    front-end nonrec-src, make compile-choice, bind file, 'wgsl-nonrec.term'
+
+  flex nonrec-gaps, like list, like fragment-gap
+    make list
+
+  firm nonrec-wgsl, emit-wgsl(nonrec-checked.program, nonrec-gaps)
+
+  want is-equal(nonrec-gaps.length, 0)
+  want text-contains(nonrec-wgsl, 'fn double(n: i32) -> i32')
+
+# ---- 4. Cloudflare -> browser path-aware fallback guard ----
+test 'native-env blocks cloudflare -> browser fallback for OPFS file, environment, and process while preserving portable Web APIs'
+  want
+    is-cloudflare-blocked-browser-path '@fate/base/native/\{platform\}/file'
+  want
+    is-cloudflare-blocked-browser-path '@fate/base/native/\{platform\}/file/blocking'
+  want
+    is-cloudflare-blocked-browser-path '@fate/base/native/\{platform\}/environment'
+  want
+    is-cloudflare-blocked-browser-path '@fate/base/native/\{platform\}/environment/variable'
+  want
+    is-cloudflare-blocked-browser-path '@fate/base/native/\{platform\}/process'
+  want
+    is-cloudflare-blocked-browser-path '@fate/base/native/\{platform\}/process/child'
+  want
+    is-cloudflare-blocked-browser-path '@fate/base/native/\{platform\}/storage'
+  want
+    not
+      is-cloudflare-blocked-browser-path('@fate/base/native/\{platform\}/network/http')
+  want
+    not
+      is-cloudflare-blocked-browser-path('@fate/base/native/\{platform\}/cryptography/digest')
+  want
+    not
+      is-cloudflare-blocked-browser-path('@fate/base/native/\{platform\}/time')
+  want is-cloudflare-blocked-browser-runtime('io')
+  want is-cloudflare-blocked-browser-runtime('environment')
+  want is-cloudflare-blocked-browser-runtime('process')
+  want not(is-cloudflare-blocked-browser-runtime('crypto'))
+
+  flex cf-chains-ok, false
+
+  sift native-env-of('cloudflare')
+    case some
+      take cf-env
+
+      flex file-chain
+        env-chain-for(cf-env, '@fate/base/native/\{platform\}/file')
+
+      flex env-chain-list
+        env-chain-for(cf-env, '@fate/base/native/\{platform\}/environment')
+
+      flex proc-chain
+        env-chain-for(cf-env, '@fate/base/native/\{platform\}/process')
+
+      flex http-chain
+        env-chain-for(cf-env, '@fate/base/native/\{platform\}/network/http')
+
+      save cf-chains-ok
+        and
+          is-equal(file-chain.length, 1)
+          is-equal(env-chain-list.length, 1)
+          is-equal(proc-chain.length, 1)
+          is-equal(http-chain.length, 2)
+
+    case none
+      save cf-chains-ok, false
+
+  want cf-chains-ok
+
+  flex cf-reason-ok, false
+
+  sift
+    cloudflare-unsupported-reason('@fate/base/native/\{platform\}/file')
+
+    case some
+      take reason
+
+      save cf-reason-ok
+        and
+          text-contains(reason, 'OPFS')
+          text-contains(reason, 'r2')
+
+    case none
+      save cf-reason-ok, false
+
+  want cf-reason-ok
+
+# ---- 5. Zero silent no-op stubs in node/graphics and cask ----
+test 'node/graphics.term fails loudly with halt and cask.term accurately documents fail-loud node behavior'
+  flex gfx-src
+    read-file
+      project-path('.', 'deck/application/code/graphics/native/node/graphics.term')
+
+  want
+    text-contains gfx-src
+      'halt \'Graphics surface "open" is not available on node'
+  want
+    text-contains gfx-src, 'halt \'Graphics "draw" is not available on node'
+  want not(text-contains(gfx-src, 'bind handle, code 0'))
+
+  flex cask-src
+    read-file(project-path('.', 'deck/native/code/cask.term'))
+
+  want not(text-contains(cask-src, 'node stubs them'))
+  want text-contains(cask-src, 'node fails loudly')
+
+# ---- 6. Swift & Kotlin walk ... mark parallel emit real concurrent execution ----
+test 'Swift and Kotlin emit real parallel execution for walk ... mark parallel with thread-safe slot staging'
+  flex par-src
+    role fate
+      load @fate/base/list
+        find list
+
+      task square
+        take x, like number
+
+        like number
+
+        back multiply(x, x)
+
+      task parallel-squares
+        take xs, like list, like number
+
+        like list, like number
+
+        flex out, make list
+        walk xs, mark parallel
+          take x
+          take at
+          save out.\{at\}, square(x)
+        back out
+
+  firm par-built
+    compile-text par-src
+      make compile-choice
+        bind file, 'par-squares.term'
+        bind lean, true
+        bind project, '.'
+
+  want par-built.ok
+
+  flex swift-par, emit-text(par-built, 'swift')
+  flex kotlin-par, emit-text(par-built, 'kotlin')
+
+  want
+    text-contains(swift-par, 'DispatchQueue.concurrentPerform(iterations:')
+  want text-contains(swift-par, 'NSLock()')
+  want text-contains(swift-par, '__parSlot')
+  want
+    text-contains(kotlin-par, 'java.util.stream.IntStream.range(0,')
+  want text-contains(kotlin-par, '.parallel().forEach')
+  want text-contains(kotlin-par, 'AtomicReference')
+  want text-contains(kotlin-par, 'synchronized(')
+  want text-contains(kotlin-par, '__parSlot')
+
+# ---- 7. Kotlin retroactive wear traits emit extension functions + dictionary adapter ----
+test 'Kotlin emits extension functions and dictionary adapter for retroactive wear traits on built-in types'
+  flex wear-src
+    role fate
+      mask describer
+        task describe
+          take self
+
+          like text
+
+      suit number
+        wear describer
+          task describe
+            take self, like number
+
+            like text
+
+            back 'n:\{self\}'
+
+      task show-it
+        head t, need describer
+        take x, like t
+
+        like text
+
+        flex shown, describe(x)
+        back '[\{shown\}]'
+
+      task run
+        like text
+
+        flex direct, describe(7)
+        flex generic, show-it(42)
+        back '\{direct\}|\{generic\}'
+
+  firm wear-built
+    compile-text wear-src
+      make compile-choice
+        bind file, 'kotlin-retroactive-wear.term'
+        bind lean, true
+        bind project, '.'
+
+  want wear-built.ok
+
+  flex kt-wear, emit-text(wear-built, 'kotlin')
+
+  want text-contains(kt-wear, 'interface Describer')
+  want text-contains(kt-wear, 'fun Long.describe(): String')
+  want
+    text-contains kt-wear
+      'class DescriberForLong(val value: Long) : Describer'
+  want
+    text-contains kt-wear
+      'companion object \{ fun wrap(value: Long): Describer = DescriberForLong(value) \}'
+  want text-contains(kt-wear, 'DescriberForLong.wrap(42L)')
+  want text-contains(kt-wear, '7L.describe()')

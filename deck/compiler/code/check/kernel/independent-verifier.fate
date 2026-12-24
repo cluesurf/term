@@ -1,0 +1,310 @@
+# Independent Second Kernel Verifier
+# (`check/kernel/independent-verifier.term`).
+#
+# Self-contained second-opinion proof artifact checker with ZERO
+# imports from `judging.term`, `live-bridge.term`, or any tactic
+# or elaboration layer. Re-parses serialized `tproof` binary
+# artifacts from raw bytes, checks SHA-256 tamper seals,
+# reconstructs declarations in a fresh isolated
+# arena/environment, re-checks every theorem and attached solver
+# certificate independently, and emits an explicit
+# trust-boundary audit report.
+
+load @fate/base/bytes
+  find bytes
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/result
+  find result
+
+load ./arena
+  find declaration-kind
+  find kernel-arena
+  find kernel-environment
+  find make-kernel-arena
+  find make-kernel-environment
+  find environment-set-axiom-policy
+  find check-universe-acyclicity
+  find kernel-verify
+
+load ./tproof
+  find tproof-format-version
+  find deserialize-tproof
+  find load-tproof-into-arena
+
+load @fate/compiler/check/cert-tcb
+  find verification-verdict
+  find verified-certificate
+  find verify-certificate-exact
+
+form portable-certificate-bundle
+  link solver-name, like text
+  link expected-interface-digest, like text
+  link certificate, like verified-certificate
+
+form independent-theorem-audit
+  link theorem-name, like text
+  link accepted, like boolean
+  link verdict, like text
+  link axiom-names, like list, like text
+  link open-dependencies, like list, like text
+  link detail, like text
+
+form independent-audit-report
+  link kernel-agree, like boolean
+  link verdict, like verification-verdict
+  link artifact-version, like number
+  link module-seal, like text
+  link verified-theorems, like number
+  link verified-certificates, like number
+  link axioms, like list, like text
+  link open-dependencies, like list, like text
+  link oracle-count, like number
+  link theorem-audits, like list, like independent-theorem-audit
+  link error-message, like text
+
+task append-unique-text, mark private
+  take target, like list, like text
+  take value, like text
+  like list, like text
+
+  walk target
+    take item
+
+    case is-equal(item, value)
+      back target
+
+  target.push(value)
+  back target
+
+task make-failed-audit-report, mark private
+  take message, like text
+  take version, like number
+  take seal, like text
+  like independent-audit-report
+
+  back
+    make independent-audit-report
+      bind kernel-agree, false
+      bind verdict, make verification-verdict.invalid
+      bind artifact-version, version
+      bind module-seal, seal
+      bind verified-theorems, 0
+      bind verified-certificates, 0
+      bind axioms, make list
+      bind open-dependencies, make list
+      bind oracle-count, 0
+      bind theorem-audits, make list
+      bind error-message, message
+
+task independently-verify-proof-artifact
+  take raw-tproof-bytes, like bytes
+  take expected-kernel-abi-hash, like text
+  take expected-import-seals
+    like hash
+      like text
+      like text
+  take certificates, like list, like portable-certificate-bundle
+  take enforce-pure-constructive, like boolean, fall false
+  take allowed-axioms, like list, like text, fall make list
+  like independent-audit-report
+
+  # 1. Independently decode and SHA-256 tamper-verify raw binary artifact.
+  sift deserialize-tproof(raw-tproof-bytes, expected-kernel-abi-hash)
+    case error
+      back
+        make-failed-audit-report
+          bind message, 'Binary tproof integrity/decode failure: {value.message}'
+          bind version, 0
+          bind seal, ''
+
+    case okay
+      take value, name decoded-module
+
+      # 2. Enforce exact format version agreement.
+      firm expected-version, tproof-format-version()
+
+      case is-unequal(decoded-module.format-version, expected-version)
+        back
+          make-failed-audit-report
+            bind message
+              'Unsupported tproof format version {decoded-module.format-version}'
+            bind version, decoded-module.format-version
+            bind seal, decoded-module.signature-seal
+
+      # 3. Reconstruct in a brand-new isolated kernel arena & environment.
+      firm fresh-arena, make-kernel-arena()
+      firm fresh-env, make-kernel-environment()
+
+      case enforce-pure-constructive
+        environment-set-axiom-policy
+          bind environment, fresh-env
+          bind policy-name, 'pure-constructive'
+          bind allowed-axioms, allowed-axioms
+          bind enforce, true
+
+      sift
+        load-tproof-into-arena decoded-module
+          fresh-env
+          fresh-arena
+          expected-import-seals
+
+        case error
+          back
+            make-failed-audit-report
+              bind message
+                'Failed to reload tproof into isolated kernel: {value.message}'
+              bind version, decoded-module.format-version
+              bind seal, decoded-module.signature-seal
+
+        case okay
+          # 4. Independently verify universe acyclicity on reloaded environment.
+          firm univ-check, check-universe-acyclicity(fresh-env)
+
+          case not(univ-check.acyclic)
+            back
+              make-failed-audit-report
+                bind message
+                  'Universe cycle detected in reloaded artifact: {univ-check.message}'
+                bind version, decoded-module.format-version
+                bind seal, decoded-module.signature-seal
+
+          # 5. Re-verify every theorem declaration inside the fresh kernel.
+          flex audits, like list, like independent-theorem-audit
+            make list
+          flex all-axioms, like list, like text
+            make list
+          flex all-open, like list, like text
+            make list
+          flex theorem-ok-count, 0
+          flex all-theorems-ok, true
+          flex first-err, ''
+
+          walk fresh-env.declaration-order
+            take decl-name
+
+            case fresh-env.declarations.has(decl-name)
+              firm decl, fresh-env.declarations.get(decl-name)
+
+              sift decl.kind
+                case theorem-declaration
+                  sift decl.value-id
+                    case none
+                      save all-theorems-ok, false
+
+                      case is-absent(first-err)
+                        save first-err, 'Theorem "{decl-name}" has no proof body'
+
+                      audits.push
+                        make independent-theorem-audit
+                          bind theorem-name, decl-name
+                          bind accepted, false
+                          bind verdict, 'invalid'
+                          bind axiom-names, make list
+                          bind open-dependencies, make list
+                          bind detail, 'Missing proof term body'
+
+                    case some
+                      take value, name proof-term-id
+
+                      sift
+                        kernel-verify fresh-env
+                          fresh-arena
+                          decl-name
+                          proof-term-id
+                          decl.type-id
+
+                        case error
+                          save all-theorems-ok, false
+
+                          case is-absent(first-err)
+                            save first-err
+                              'Kernel rejected "{decl-name}": {value.message}'
+
+                          audits.push
+                            make independent-theorem-audit
+                              bind theorem-name, decl-name
+                              bind accepted, false
+                              bind verdict, 'invalid'
+                              bind axiom-names, make list
+                              bind open-dependencies, make list
+                              bind detail, value.message
+
+                        case okay
+                          take value, name verified-thm
+                          save theorem-ok-count, add(theorem-ok-count, 1)
+
+                          walk verified-thm.axiom-names
+                            take ax-name
+                            save all-axioms, append-unique-text(all-axioms, ax-name)
+
+                          walk verified-thm.open-dependencies
+                            take op-name
+                            save all-open, append-unique-text(all-open, op-name)
+
+                          audits.push
+                            make independent-theorem-audit
+                              bind theorem-name, decl-name
+                              bind accepted
+                                is-equal(verified-thm.verdict, 'verified')
+                              bind verdict, verified-thm.verdict
+                              bind axiom-names, verified-thm.axiom-names
+                              bind open-dependencies, verified-thm.open-dependencies
+                              bind detail
+                                'Independently re-verified by isolated kernel'
+
+                miss void
+
+          # 6. Replay every attached solver certificate via `cert-tcb`.
+          flex cert-ok-count, 0
+
+          walk certificates
+            take cert-bundle
+            firm replay-ok
+              verify-certificate-exact
+                bind envelope, cert-bundle.certificate
+                bind expected-interface-digest, cert-bundle.expected-interface-digest
+
+            fork
+              case replay-ok
+                save cert-ok-count, add(cert-ok-count, 1)
+              miss
+                save all-theorems-ok, false
+
+                case is-absent(first-err)
+                  save first-err
+                    'Certificate replay failed for solver "{cert-bundle.solver-name}"'
+
+          # 7. Compute final verdict with open-claim tainting & axioms.
+          flex final-verdict, make verification-verdict.verified
+
+          case is-above(all-axioms.length, 0)
+            save final-verdict, make verification-verdict.axiomatic
+
+          case is-above(all-open.length, 0)
+            save final-verdict, make verification-verdict.open
+
+          case not(all-theorems-ok)
+            save final-verdict, make verification-verdict.invalid
+
+          back
+            make independent-audit-report
+              bind kernel-agree, all-theorems-ok
+              bind verdict, final-verdict
+              bind artifact-version, decoded-module.format-version
+              bind module-seal, decoded-module.signature-seal
+              bind verified-theorems, theorem-ok-count
+              bind verified-certificates, cert-ok-count
+              bind axioms, all-axioms
+              bind open-dependencies, all-open
+              bind oracle-count, 0
+              bind theorem-audits, audits
+              bind error-message, first-err

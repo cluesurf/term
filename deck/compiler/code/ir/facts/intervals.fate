@@ -1,0 +1,3854 @@
+# Integer operations proven inside the safe integers by
+# intervals (note/project/term/compiler/codegen/passes.md, P2).
+# Every `+`, `-` and `*` on two numbers is checked on every
+# backend, because a result past the range is a different
+# integer or a rounded one. A check whose operands are bounded
+# can never fire, and this fact names the operations where that
+# is proven, so an emitter writes them plain; and a `/` or `%`
+# whose divisor is proven not zero (nor -1 for a quotient of an
+# unknown, the one quotient that overflows).
+#
+# Two levels, solved together. IN A TASK, FLOW-SENSITIVE: each
+# task is walked forward with a state of intervals for its
+# locals, an `if` refining each branch by its condition and
+# joining after, a `while` iterated to a fixpoint (widened after
+# a few turns, then narrowed once), a guard's handler starting
+# with every name its body assigns unknown, and a closure seeing
+# only the names that never change. ACROSS THE PROGRAM, A
+# FIXPOINT of what the walks find: the parameters of a task only
+# the program calls, the answers of a task defined once, the
+# slots of a list a record owns, and the number fields of a
+# plain record. A task whose walk takes more than its step
+# budget proves nothing.
+#
+# Ported from ir/facts/interval.ts (self-hosting, 2026-10-06),
+# which stays as the face and says why each rule is shaped as it
+# is. The decisions:
+#
+# - THE ORIGINAL KEYS ITS FACTS BY NODE IDENTITY: what each node gives a global, and
+# what each expression evaluated to. Term has none, so a node is
+# its place in compile/node-reach.tree's walk of its task's
+# body, with `type` and `span` skipped as the original's every
+# walk skipped them: `order`, statements and expressions
+# interleaved. The walk carries each node's place, a child's
+# place being its parent's plus the sizes of the subtrees before
+# it, each size read off node-reach (`extent`) so the order is
+# node-reach's alone. The answer is the proven nodes themselves,
+# the
+#     same objects on TypeScript, and the face makes the `WeakSet`
+# - A PLACE IS NOT AN IDENTITY where the program shares a node: a compiled program
+# does (an inlined task's body shares its literals with every
+# copy and with the task's own body), and the original read one
+# value recorded for the object wherever it stood, so a copy
+# that never runs proved a divisor another copy recorded. So the
+# face hands in each place's identity, the first place across
+# every task that holds the same object (`ids`), and what a node
+# gives and what it evaluated to are kept by identity. The
+# pairing found it: a `% 100` the original proved and the
+#     place alone did not
+# - every reflective walk of the original (the static scan, a stored local's
+# elements, the names a guard's body assigns, the names a
+# closure writes, the names read as values) is a pass over that
+# order. A closure's subtree is the places from it up to its
+# size, and a call's callee is the place after the call
+#
+# - an interval is `span-value`: `no-value` the original's `null`, `any-value` its
+# `'top'`, `within` a pair of floats. Infinity is `1.0 / 0.0`
+# and every operation on the floats is JavaScript's, so
+# `Infinity - Infinity` is NaN and
+#     `make-span` turns it into `any-value` as `span` did
+# - a walk over budget threw `Spent` out of the walk. Here it sets `spent`, after
+# which every evaluation answers at once and every loop stops:
+# what the rest of that walk would write is never read, since a
+# spent task gives
+#     `any-value` to every global it reaches and is never asked for a proof
+# - `list_push` handed one argument made the original throw (a `WeakMap` key of
+# `undefined`). Here it gives nothing.
+#     The checker gives every `list_push` two
+load @fate/base/list
+  find list
+  find get
+  find contains
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find split
+  find substring
+
+load @fate/base/float
+  find to-decimal
+  find is-not-a-number
+  find is-finite
+
+load @fate/compiler/compile/node
+  find expression
+  find expression-type
+  find statement
+  find type
+  find binding
+  find method-of
+  find view-node
+  find dock-route
+  find dock-call
+  find form-extend
+  find dock-component
+  find proof
+
+load @fate/compiler/compile/node/reach
+  find reached
+  find reach-statements
+  find reach-expression
+
+load @fate/compiler/compile/lowered-members
+  find list-length-tasks
+
+# ---- the constants ----
+# the largest safe integer, 2^53 - 1: a side past it is infinite
+task safe-limit, mark private
+  like float
+
+  back 9007199254740991.0
+
+task infinity, mark private
+  like float
+
+  back divide(1.0, 0.0)
+
+task minus-infinity, mark private
+  like float
+
+  back subtract(0.0, infinity())
+
+# rounds a global may grow before the side that grows is widened
+task widen-rounds, mark private
+  like number
+
+  back 16
+
+# turns a loop may grow before the side that grows is widened
+task widen-turns, mark private
+  like number
+
+  back 6
+
+# the steps one task's walk may take in one round before it
+# gives up
+task step-budget, mark private
+  like number
+
+  back 400000
+
+# ---- intervals ----
+# what an expression may evaluate to: nothing (unreachable, or
+# the fixpoint's bottom), any value, or a range whose sides may
+# be infinite, which is unknown on that side only
+form span-value
+  case no-value
+  case any-value
+  case within
+    link lo, like float
+    link hi, like float
+
+task nothing, mark private
+  like span-value
+
+  back make no-value
+
+task anything, mark private
+  like span-value
+
+  back make any-value
+
+task lesser, mark private
+  take a, like float
+  take b, like float
+  like float
+
+  case is-below(b, a)
+    back b
+
+  back a
+
+task greater, mark private
+  take a, like float
+  take b, like float
+  like float
+
+  case is-above(b, a)
+    back b
+
+  back a
+
+task absolute-of, mark private
+  take a, like float
+  like float
+
+  case is-below(a, 0.0)
+    back subtract(0.0, a)
+
+  back a
+
+# a range, a side past the safe integers infinite, and both
+# sides infinite (or either not a number) any value
+task make-span, mark private
+  take lo, like float
+  take hi, like float
+  like span-value
+
+  case or(is-not-a-number(lo), is-not-a-number(hi))
+    back make any-value
+
+  flex low, lo
+
+  case is-below(lo, subtract(0.0, safe-limit()))
+    save low, minus-infinity()
+
+  flex high, hi
+
+  case is-above(hi, safe-limit())
+    save high, infinity()
+
+  case
+    and
+      is-equal(low, minus-infinity())
+      is-equal(high, infinity())
+
+    back make any-value
+
+  back
+    make within
+      bind lo, low
+      bind hi, high
+
+# a range with both sides known, the only kind that proves
+# anything
+task finite, mark private
+  take v, like span-value
+  like boolean
+
+  sift v
+    case within
+      take lo
+      take hi
+      back and(is-finite(lo), is-finite(hi))
+    miss back false
+
+task is-no-value, mark private
+  take v, like span-value
+  like boolean
+
+  sift v
+    case no-value
+      back true
+    miss back false
+
+task join-values, mark private
+  take a, like span-value
+  take b, like span-value
+  like span-value
+
+  sift a
+    case no-value
+      back b
+    case any-value
+      sift b
+        case no-value
+          back a
+        miss back make any-value
+
+    case within
+      take lo, name a-lo
+      take hi, name a-hi
+
+      sift b
+        case no-value
+          back a
+        case any-value
+          back make any-value
+
+        case within
+          take lo, name b-lo
+          take hi, name b-hi
+          back
+            make within
+              bind lo, lesser(a-lo, b-lo)
+              bind hi, greater(a-hi, b-hi)
+
+task same-values, mark private
+  take a, like span-value
+  take b, like span-value
+  like boolean
+
+  sift a
+    case no-value
+      back is-no-value(b)
+    case any-value
+      sift b
+        case any-value
+          back true
+        miss back false
+
+    case within
+      take lo, name a-lo
+      take hi, name a-hi
+
+      sift b
+        case within
+          take lo, name b-lo
+          take hi, name b-hi
+          back and(is-equal(a-lo, b-lo), is-equal(a-hi, b-hi))
+        miss back false
+
+# the side of `after` that grew past `before`, widened to
+# unknown
+task widen, mark private
+  take before, like span-value
+  take after, like span-value
+  like span-value
+
+  sift before
+    case within
+      take lo, name before-lo
+      take hi, name before-hi
+
+      sift after
+        case within
+          take lo, name after-lo
+          take hi, name after-hi
+          flex lo, after-lo
+
+          case is-below(after-lo, before-lo)
+            save lo, minus-infinity()
+
+          flex hi, after-hi
+
+          case is-above(after-hi, before-hi)
+            save hi, infinity()
+
+          back make-span(lo, hi)
+
+        miss back after
+
+    miss back after
+
+# a product's corner. An unknown side times 0 is 0, since what
+# it stands for is a number
+task times, mark private
+  take x, like float
+  take y, like float
+  like float
+
+  case or(is-equal(x, 0.0), is-equal(y, 0.0))
+    back 0.0
+
+  back multiply(x, y)
+
+# the arithmetic of two intervals, by operator, and any value
+# for an operator this does not track
+task arith, mark private
+  take op, like text
+  take a, like span-value
+  take b, like span-value
+  like span-value
+
+  # a remainder by a divisor that excludes zero is smaller than
+  # the divisor, whatever the dividend
+  case is-equal(op, '%')
+    sift b
+      case within
+        take lo, name d-lo
+        take hi, name d-hi
+
+        case or(is-above(d-lo, 0.0), is-below(d-hi, 0.0))
+          firm m, subtract(greater(absolute-of(d-lo), absolute-of(d-hi)), 1.0)
+
+          sift a
+            case no-value
+              back make no-value
+
+            case within
+              take lo, name n-lo
+              take hi, name n-hi
+
+              case is-minimum(n-lo, 0.0)
+                back make-span(0.0, lesser(n-hi, m))
+              case is-maximum(n-hi, 0.0)
+                back make-span(greater(n-lo, subtract(0.0, m)), 0.0)
+
+              back make-span(subtract(0.0, m), m)
+
+            case any-value
+              back make-span(subtract(0.0, m), m)
+
+      miss firm idle, 0
+
+  sift a
+    case no-value
+      back make no-value
+    case any-value
+      sift b
+        case no-value
+          back make no-value
+        miss back make any-value
+
+    case within
+      take lo, name a-lo
+      take hi, name a-hi
+
+      sift b
+        case no-value
+          back make no-value
+        case any-value
+          back make any-value
+
+        case within
+          take lo, name b-lo
+          take hi, name b-hi
+
+          case is-equal(op, '+')
+            back make-span(add(a-lo, b-lo), add(a-hi, b-hi))
+          case is-equal(op, '-')
+            back make-span(subtract(a-lo, b-hi), subtract(a-hi, b-lo))
+
+          case is-equal(op, '*')
+            firm c1, times(a-lo, b-lo)
+            firm c2, times(a-lo, b-hi)
+            firm c3, times(a-hi, b-lo)
+            firm c4, times(a-hi, b-hi)
+
+            back
+              make-span lesser(lesser(c1, c2), lesser(c3, c4))
+                greater(greater(c1, c2), greater(c3, c4))
+
+          # an integer quotient is no larger than its dividend,
+          # and not negative when both sides are not; a zero
+          # divisor stops the program
+          case is-equal(op, '/')
+            case
+              and
+                is-maximum(b-lo, 0.0)
+                is-minimum(b-hi, 0.0)
+
+              back make any-value
+            case and(is-minimum(a-lo, 0.0), is-above(b-lo, 0.0))
+              back make-span(0.0, a-hi)
+
+            firm m, greater(absolute-of(a-lo), absolute-of(a-hi))
+            back make-span(subtract(0.0, m), m)
+
+          back make any-value
+
+# a value narrowed by one fact against its bound's interval, no
+# value where nothing is left
+task narrow-by, mark private
+  take v, like span-value
+  take op, like text
+  take bound, like span-value
+  like span-value
+
+  sift v
+    case no-value
+      back v
+    miss firm idle, 0
+
+  flex b-lo, 0.0
+  flex b-hi, 0.0
+
+  sift bound
+    case within
+      take lo, name given-lo
+      take hi, name given-hi
+      save b-lo, given-lo
+      save b-hi, given-hi
+    miss back v
+
+  flex lo, minus-infinity()
+  flex hi, infinity()
+
+  sift v
+    case within
+      take lo, name v-lo
+      take hi, name v-hi
+      save lo, v-lo
+      save hi, v-hi
+    miss firm idle, 0
+
+  case is-equal(op, '\<')
+    save hi, lesser(hi, subtract(b-hi, 1.0))
+
+  case is-equal(op, '\<=')
+    save hi, lesser(hi, b-hi)
+
+  case is-equal(op, '\>')
+    save lo, greater(lo, add(b-lo, 1.0))
+
+  case is-equal(op, '\>=')
+    save lo, greater(lo, b-lo)
+
+  case is-equal(op, '==')
+    save lo, greater(lo, b-lo)
+    save hi, lesser(hi, b-hi)
+
+  # only a single excluded value at an end moves it
+  case is-equal(op, '!=')
+    fork
+      case and(is-equal(b-lo, b-hi), is-equal(lo, b-lo))
+        save lo, add(lo, 1.0)
+      miss
+        case and(is-equal(b-lo, b-hi), is-equal(hi, b-hi))
+          save hi, subtract(hi, 1.0)
+
+  case is-above(lo, hi)
+    back make no-value
+
+  back make-span(lo, hi)
+
+# ---- the nodes, by their place ----
+# one place in node-reach's order: an expression or a statement
+form numbered-node
+  case expression-at
+    link node, like expression
+  case statement-at
+    link node, like statement
+
+# a body's nodes by place, and the size of each subtree asked
+# for so far
+form numbered, mark shared
+  link nodes, like list, like numbered-node
+  link sizes
+    like hash
+      like number
+      like number
+
+task skipped, mark private
+  like list, like text
+
+  flex out, make list
+
+  out.push('type')
+  out.push('span')
+
+  back out
+
+task numbered-of, mark private
+  take statements, like list, like statement
+  like numbered
+
+  firm seen, reach-statements(statements, skipped())
+
+  flex nodes, make list
+  flex e, 0
+  flex s, 0
+
+  walk seen.order
+    take is-expression
+
+    fork
+      case is-expression
+        firm one, make expression-at, bind node, get(seen.expressions, e)
+
+        nodes.push(one)
+
+        save e, add(e, 1)
+      miss
+        firm one, make statement-at, bind node, get(seen.statements, s)
+
+        nodes.push(one)
+
+        save s, add(s, 1)
+
+  back
+    make numbered
+      bind nodes, nodes
+      bind sizes, make hash
+
+# how many places the subtree at `at` holds, itself included:
+# node-reach's own count of it
+task extent, mark private
+  take nb, like numbered
+  take at, like number
+  like number
+
+  case nb.sizes.has(at)
+    back nb.sizes.get(at)
+
+  flex size, 0
+
+  sift get(nb.nodes, at)
+    case expression-at
+      take node
+      save size, reach-expression(node, skipped()).order.length
+    case statement-at
+      take node
+      flex one, make list
+
+      one.push(node)
+
+      save size, reach-statements(one, skipped()).order.length
+
+  save nb.sizes.{at}, size
+  back size
+
+# the places a block's statements take, from `start`
+task block-size, mark private
+  take nb, like numbered
+  take body, like list, like statement
+  take start, like number
+  like number
+
+  flex at, start
+
+  walk body
+    take one
+    save at, add(at, extent(nb, at))
+
+  back subtract(at, start)
+
+# ---- reading nodes ----
+task kind-of, mark private
+  take given, like maybe, like type
+  like text
+
+  sift given
+    case some
+      take known
+      back known.kind
+    case none
+      back ''
+
+task is-number, mark private
+  take e, like expression
+  like boolean
+
+  back is-equal(kind-of(expression-type(e)), 'number')
+
+task binding-kind, mark private
+  take given, like maybe, like binding
+  like text
+
+  sift given
+    case some
+      take bound
+      back bound.kind
+    case none
+      back ''
+
+task variable-name, mark private
+  take e, like expression
+  like text
+
+  sift e
+    case variable
+      take name
+      back name
+    miss back ''
+
+task is-variable, mark private
+  take e, like expression
+  like boolean
+
+  sift e
+    case variable
+      back true
+    miss back false
+
+# the original's `/^\d+$/`: one or more ASCII digits and nothing
+# else
+task is-digits, mark private
+  take value, like text
+  like boolean
+
+  case is-absent(value)
+    back false
+
+  walk split(value, '')
+    take char
+
+    case not(contains(split('0123456789', ''), char))
+      back false
+
+  back true
+
+# a slot read or written by index: `xs/{i}` or a literal `xs/0`
+task is-slot, mark private
+  take e, like expression
+  like boolean
+
+  sift e
+    case member
+      take target
+      take name, name field-name
+      take index, name slot-index
+
+      sift slot-index
+        case some
+          back true
+        case none
+          back is-digits(field-name)
+
+    miss back false
+
+# the named type an expression has, or empty
+task named-type, mark private
+  take e, like expression
+  like text
+
+  sift expression-type(e)
+    case some
+      take known
+
+      sift known
+        case named
+          take name, name type-name
+          back type-name
+        miss back ''
+
+    case none
+      back ''
+
+task is-none-method, mark private
+  take given, like maybe, like method-of
+  like boolean
+
+  sift given
+    case some
+      back false
+    case none
+      back true
+
+task slot-target, mark private
+  take e, like expression
+  like expression
+
+  sift e
+    case member
+      take target
+      back target
+    miss back e
+
+# ---- the program, and the context of one walk ----
+# what stops a loop, collected while its body runs
+form loop-exits, mark shared
+  link breaks
+    like list
+      like maybe
+        like hash
+          like text
+          like span-value
+  link continues
+    like list
+      like maybe
+        like hash
+          like text
+          like span-value
+
+form loop-result
+  link head
+    like maybe
+      like hash
+        like text
+        like span-value
+  link breaks
+    like list
+      like maybe
+        like hash
+          like text
+          like span-value
+
+# one task: what the static scan found, by place, and each
+# place's identity: the node object it holds, numbered by the
+# face across every task, so a node the program shares between
+# places is one node here as it was there
+form walked-task, mark shared
+  link name, like text
+  link params, like list, like text
+  link body, like list, like statement
+  link nb, like numbered
+  link ids, like list, like number
+  link excluded
+    like hash
+      like text
+      like boolean
+  link stable
+    like hash
+      like text
+      like boolean
+  link reads
+    like hash
+      like text
+      like boolean
+  link spent, like boolean
+
+form walk-context, mark shared
+  link owned
+    like hash
+      like text
+      like boolean
+  link lend
+    like hash
+      like text
+      like hash
+        like number
+        like text
+  link plain
+    like hash
+      like text
+      like boolean
+  link number-fields
+    like hash
+      like text
+      like list, like text
+  link closed
+    like hash
+      like text
+      like boolean
+  link answers
+    like hash
+      like text
+      like boolean
+  link closure-writes
+    like hash
+      like text
+      like boolean
+  link unknown-keys
+    like hash
+      like text
+      like boolean
+  link arities
+    like hash
+      like text
+      like list, like number
+  link walkers, like boolean
+  # what each node gives a global when it is evaluated, and what
+  # it evaluated to, joined over every walk: by identity
+  link contrib
+    like hash
+      like number
+      like list, like text
+  link recorded
+    like hash
+      like number
+      like span-value
+  link globals
+    like hash
+      like text
+      like span-value
+  link found
+    like hash
+      like text
+      like span-value
+  link reading
+    like hash
+      like text
+      like boolean
+  link steps, like number
+  link spent, like boolean
+  link in-closure, like boolean
+  link loops, like list, like loop-exits
+
+# the owned key a path `r/field` names
+task path-key, mark private
+  take ctx, like walk-context
+  take e, like expression
+  like maybe, like text
+
+  sift e
+    case member
+      take target
+      take name, name field-name
+      take index, name slot-index
+
+      sift slot-index
+        case some
+          back make none
+
+        case none
+          firm type-name, named-type(target)
+
+          case
+            and
+              is-present(type-name)
+              ctx.plain.has(type-name)
+
+            firm key, '{type-name}/{field-name}'
+
+            case ctx.owned.has(key)
+              back make some, key
+
+          back make none
+
+    miss back make none
+
+# the field key a path `r.field` names, when it reads a plain
+# record's number field
+task field-key, mark private
+  take ctx, like walk-context
+  take e, like expression
+  like maybe, like text
+
+  sift e
+    case member
+      take target
+      take name, name field-name
+      take index, name slot-index
+
+      sift slot-index
+        case some
+          back make none
+
+        case none
+          case is-digits(field-name)
+            back make none
+
+          firm type-name, named-type(target)
+
+          case
+            and
+              is-present(type-name)
+              ctx.number-fields.has(type-name)
+
+            case contains(ctx.number-fields.get(type-name), field-name)
+              firm key, '{type-name}.{field-name}'
+              back make some, key
+
+          back make none
+
+    miss back make none
+
+# the key a written or read path names: an owned slot, or a
+# number field
+task path-or-field, mark private
+  take ctx, like walk-context
+  take e, like expression
+  like maybe, like text
+
+  case is-slot(e)
+    back path-key(ctx, slot-target(e))
+
+  back field-key(ctx, e)
+
+task give, mark private
+  take ctx, like walk-context
+  take one, like walked-task
+  take at, like number
+  take key, like text
+  like void
+
+  firm id, get(one.ids, at)
+
+  fork
+    case ctx.contrib.has(id)
+      push(ctx.contrib.get(id), key)
+    miss
+      flex fresh, make list
+      fresh.push(key)
+
+      save ctx.contrib.{id}, fresh
+
+task read-global, mark private
+  take ctx, like walk-context
+  take key, like text
+  like span-value
+
+  save ctx.reading.{key}, true
+  back ctx.globals.get(key)
+
+task put, mark private
+  take ctx, like walk-context
+  take key, like text
+  take v, like span-value
+  like void
+
+  case and(ctx.globals.has(key), not(is-no-value(v)))
+    firm before, ctx.found.get-or(key, nothing())
+    save ctx.found.{key}, join-values(before, v)
+
+# ---- the static scan ----
+task function-name, mark private
+  take one, like statement
+  like text
+
+  sift one
+    case function
+      take name
+      back name
+    miss back ''
+
+task function-params, mark private
+  take one, like statement
+  like list, like text
+
+  flex out, make list
+
+  sift one
+    case function
+      take params
+
+      walk params
+        take param
+        out.push(param.name)
+    miss firm idle, 0
+
+  back out
+
+task function-body, mark private
+  take one, like statement
+  like list, like statement
+
+  sift one
+    case function
+      take body
+      back body
+    miss back make list
+
+# the places of a list of expressions held one after another
+# from `start`
+task places-of, mark private
+  take nb, like numbered
+  take values, like list, like expression
+  take start, like number
+  like list, like number
+
+  flex out, make list
+  flex at, start
+
+  walk values
+    take value
+    take i
+    out.push(at)
+
+    case is-below(add(i, 1), values.length)
+      save at, add(at, extent(nb, at))
+
+  back out
+
+task scan-statement, mark private
+  take ctx, like walk-context
+  take one, like walked-task
+  take s, like statement
+  take at, like number
+  take declared
+    like hash
+      like text
+      like number
+  take assigned
+    like hash
+      like text
+      like boolean
+  like void
+
+  sift s
+    case let
+      take name
+      save declared.{name}, add(declared.get-or(name, 0), 1)
+
+    case assign
+      take target
+      take op, name assign-op
+      take value, name given
+      take span, name assign-span
+
+      sift target
+        case variable
+          take name, name target-name
+          save assigned.{target-name}, true
+        miss firm idle, 0
+
+      # a slot written through an owned path, and a number field
+      # written through a path
+      sift path-or-field(ctx, target)
+        case some
+          take key
+
+          fork
+            case is-equal(to-text(assign-op), '=')
+              give(ctx, one, add(add(at, 1), extent(one.nb, add(at, 1))), key)
+            miss
+              save ctx.unknown-keys.{key}, true
+
+        case none
+          firm idle, 0
+
+    case for-each
+      take item
+      take index
+      save one.excluded.{item}, true
+
+      case is-present(index)
+        save one.excluded.{index}, true
+
+    case match
+      take cases
+
+      walk cases
+        take arm
+
+        walk arm.binds
+          take bound
+          save one.excluded.{bound}, true
+
+    case guard
+      take body
+      take catches
+
+      walk catches
+        take clause
+
+        case is-present(clause.name)
+          save one.excluded.{clause.name}, true
+
+    miss firm idle, 0
+
+task scan-expression, mark private
+  take ctx, like walk-context
+  take one, like walked-task
+  take e, like expression
+  take at, like number
+  take stored
+    like hash
+      like text
+      like text
+  like void
+
+  sift e
+    case variable
+      take name
+      take binding
+
+      # a name the task reads as something other than a local or
+      # a parameter
+      firm kind, binding-kind(binding)
+
+      case
+        and
+          is-present(kind)
+          is-unequal(kind, 'local')
+          is-unequal(kind, 'parameter')
+
+        save one.excluded.{name}, true
+
+    case call
+      take callee
+      take args
+      firm callee-name, variable-name(callee)
+
+      case ctx.closed.has(callee-name)
+        fork
+          case ctx.arities.has(callee-name)
+            push(ctx.arities.get(callee-name), args.length)
+          miss
+            flex counts, make list
+            counts.push(args.length)
+
+            save ctx.arities.{callee-name}, counts
+
+        flex places
+          places-of(one.nb, args, add(add(at, 1), extent(one.nb, add(at, 1))))
+
+        walk places
+          take place
+          take i
+          give(ctx, one, place, 'param:{callee-name}:{i}')
+
+      # the form walkers build any record, with any field
+      case
+        or
+          is-equal(callee-name, 'fill-form')
+          is-equal(callee-name, 'melt-form')
+
+        save ctx.walkers, true
+
+    case closure
+      take params
+
+      walk params
+        take param
+        save one.excluded.{param.name}, true
+
+    case record
+      take name
+      take fields
+      take positional
+      firm record-name, name
+      flex places, make list
+
+      case is-above(fields.length, 0)
+        flex values, make list
+        walk fields
+          take field
+          values.push(field.value)
+
+        save places, places-of(one.nb, values, add(at, 1))
+
+      # a construction: an owned field given an empty list adds
+      # nothing, a local adds what that local was given,
+      # anything else is unknown
+      case ctx.plain.has(record-name)
+        walk fields
+          take field
+          firm key, '{record-name}/{field.name}'
+          flex skip, not(ctx.owned.has(key))
+
+          sift field.value
+            case array
+              take items
+
+              case is-equal(items.length, 0)
+                save skip, true
+            miss firm idle, 0
+
+          case not(skip)
+            sift field.value
+              case variable
+                take name, name local
+                save stored.{local}, key
+              miss save ctx.unknown-keys.{key}, true
+
+      # each number field given its value, or unknown when the
+      # construction leaves it out or fills by position
+      case ctx.number-fields.has(record-name)
+        walk ctx.number-fields.get(record-name)
+          take number-field
+          firm key, '{record-name}.{number-field}'
+          flex given-at, -1
+
+          walk fields
+            take field
+            take i
+
+            case is-equal(field.name, number-field)
+              save given-at, get(places, i)
+
+              halt
+
+          fork
+            case
+              and
+                is-minimum(given-at, 0)
+                is-equal(positional.length, 0)
+
+              give(ctx, one, given-at, key)
+            miss
+              save ctx.unknown-keys.{key}, true
+
+    miss firm idle, 0
+
+# What a local list is given in a body: each literal item of its
+# `let`, each value pushed onto it, each value written into one
+# of its slots. Unknown when anything else could put a value in:
+# a `let` from anything but a list literal or an empty list, a
+# compound write into a slot, the local passed to a task that
+# writes it, or the local written whole
+task elements-of, mark private
+  take ctx, like walk-context
+  take one, like walked-task
+  take local, like text
+  take key, like text
+  like void
+
+  firm nb, one.nb
+
+  walk nb.nodes
+    take node
+    take at
+
+    sift node
+      case statement-at
+        take s
+
+        sift s
+          case let
+            take name
+            take init
+
+            case is-equal(name, local)
+              sift init
+                case array
+                  take items
+                  take spreads
+                  flex has-spread, false
+
+                  walk spreads
+                    take flag
+
+                    case flag
+                      save has-spread, true
+
+                  fork
+                    case has-spread
+                      save ctx.unknown-keys.{key}, true
+                    miss
+                      walk places-of(nb, items, add(at, 2))
+                        take place
+                        give(ctx, one, place, key)
+
+                case record
+                  take name, name record-name
+                  take fields
+
+                  case
+                    not
+                      and(is-equal(record-name, 'list'), is-equal(fields.length, 0))
+
+                    save ctx.unknown-keys.{key}, true
+
+                miss save ctx.unknown-keys.{key}, true
+
+          case assign
+            take target
+            take op, name assign-op
+            take value, name given
+
+            case is-equal(variable-name(target), local)
+              save ctx.unknown-keys.{key}, true
+
+            case
+              and
+                is-slot(target)
+                is-equal(variable-name(slot-target(target)), local)
+
+              fork
+                case is-equal(to-text(assign-op), '=')
+                  give(ctx, one, add(add(at, 1), extent(nb, add(at, 1))), key)
+                miss
+                  save ctx.unknown-keys.{key}, true
+
+          miss firm idle, 0
+
+      case expression-at
+        take e
+
+        sift e
+          case call
+            take callee
+            take args
+            firm callee-name, variable-name(callee)
+            flex places, places-of(nb, args, add(add(at, 1), extent(nb, add(at, 1))))
+
+            walk args
+              take arg
+              take i
+
+              case is-equal(variable-name(arg), local)
+                fork
+                  case
+                    and
+                      is-equal(callee-name, 'list_push')
+                      is-equal(i, 0)
+
+                    case is-above(args.length, 1)
+                      give(ctx, one, get(places, 1), key)
+                  miss
+                    fork
+                      case
+                        and
+                          contains(list-length-tasks(), callee-name)
+                          is-equal(i, 0)
+
+                        # its size, read
+                        firm idle, 0
+                      miss
+                        case not(lent-read(ctx, callee-name, i))
+                          save ctx.unknown-keys.{key}, true
+
+            # a push through the collection operation,
+            # `xs.push(v)`
+            sift callee
+              case member
+                take target
+                take name, name field-name
+
+                case
+                  and
+                    is-equal(field-name, 'push')
+                    is-equal(variable-name(target), local)
+
+                  walk places
+                    take place
+                    give(ctx, one, place, key)
+
+              miss firm idle, 0
+
+          miss firm idle, 0
+
+# whether a task takes its list parameter `at` lent for reading
+task lent-read, mark private
+  take ctx, like walk-context
+  take name, like text
+  take at, like number
+  like boolean
+
+  case or(is-absent(name), not(ctx.lend.has(name)))
+    back false
+
+  firm by-place, ctx.lend.get(name)
+
+  case by-place.has(at)
+    back is-equal(by-place.get(at), 'read')
+
+  back false
+
+task scan-task, mark private
+  take ctx, like walk-context
+  take fn, like statement
+  take ids, like list, like number
+  like walked-task
+
+  firm params, function-params(fn)
+  firm body, function-body(fn)
+  firm one
+    make walked-task
+      bind name, function-name(fn)
+      bind params, params
+      bind body, body
+      bind nb, numbered-of(body)
+      bind ids, ids
+      bind excluded, make hash
+      bind stable, make hash
+      bind reads, make hash
+      bind spent, false
+  flex declared, make hash
+
+  walk params
+    take param
+    save declared.{param}, 1
+
+  flex assigned, make hash
+
+  # the stored locals of this task: a construction handing one
+  # into an owned field
+  flex stored, make hash
+
+  walk one.nb.nodes
+    take node
+    take at
+
+    sift node
+      case statement-at
+        take s
+        scan-statement(ctx, one, s, at, declared, assigned)
+      case expression-at
+        take e
+        scan-expression(ctx, one, e, at, stored)
+
+  walk ctx.closure-writes.keys()
+    take written
+    save one.excluded.{written}, true
+
+  walk stored.keys()
+    take local
+    elements-of(ctx, one, local, stored.get(local))
+
+  walk declared.keys()
+    take name
+
+    case
+      and
+        is-equal(declared.get(name), 1)
+        not(assigned.has(name))
+        not(one.excluded.has(name))
+
+      save one.stable.{name}, true
+
+  back one
+
+# Zero-clone whole-program AST scan replacing `numbered-of(program)` +
+# `names-written-in-closures` + `names-referenced`, avoiding flattening
+# millions of nested subtrees into a gigabyte-scale `ReachNode` list.
+form program-global-scan, mark shared
+  link named, like hash text boolean
+  link closure-writes, like hash text boolean
+
+task scan-global-maybe-expr
+  mark private
+  mark roam
+  take value, like maybe expression
+  take scan, like program-global-scan
+  take in-closure, like boolean
+
+  sift value
+    case some
+      take inner
+      scan-global-expr
+        bind value, inner
+        bind scan
+        bind in-closure
+        bind is-callee, false
+    case none
+      back
+
+task scan-global-expr-list
+  mark private
+  mark roam
+  take values, like list expression
+  take scan, like program-global-scan
+  take in-closure, like boolean
+
+  walk values
+    take one
+    scan-global-expr
+      bind value, one
+      bind scan
+      bind in-closure
+      bind is-callee, false
+
+task scan-global-expr
+  mark private
+  mark roam
+  take value, like expression
+  take scan, like program-global-scan
+  take in-closure, like boolean
+  take is-callee, like boolean
+
+  sift value
+    case variable
+      take name
+      take binding
+      firm kind, binding-kind(binding)
+
+      case
+        and
+          not(is-callee)
+          is-unequal(kind, 'local')
+          is-unequal(kind, 'parameter')
+
+        save scan.named.{name}, true
+
+    case template
+      take parts
+      walk parts
+        take part
+        sift part
+          case value
+            take inner
+            scan-global-expr
+              bind value, inner
+              bind scan
+              bind in-closure
+              bind is-callee, false
+          case chunk
+            turn next
+
+    case binary
+      take left
+      take right
+      scan-global-expr
+        bind value, left
+        bind scan
+        bind in-closure
+        bind is-callee, false
+      scan-global-expr
+        bind value, right
+        bind scan
+        bind in-closure
+        bind is-callee, false
+
+    case unary
+      take operand
+      scan-global-expr
+        bind value, operand
+        bind scan
+        bind in-closure
+        bind is-callee, false
+
+    case call
+      take callee
+      take args
+      take lace-into
+      scan-global-expr
+        bind value, callee
+        bind scan
+        bind in-closure
+        bind is-callee, true
+      scan-global-expr-list
+        bind values, args
+        bind scan
+        bind in-closure
+      scan-global-maybe-expr
+        bind value, lace-into
+        bind scan
+        bind in-closure
+
+    case array
+      take items
+      scan-global-expr-list
+        bind values, items
+        bind scan
+        bind in-closure
+
+    case map
+      take entries
+      walk entries
+        take entry
+        scan-global-expr
+          bind value, entry.key
+          bind scan
+          bind in-closure
+          bind is-callee, false
+        scan-global-expr
+          bind value, entry.value
+          bind scan
+          bind in-closure
+          bind is-callee, false
+
+    case record
+      take fields
+      take positional
+      walk fields
+        take field
+        scan-global-expr
+          bind value, field.value
+          bind scan
+          bind in-closure
+          bind is-callee, false
+      walk positional
+        take one
+        scan-global-expr
+          bind value, one
+          bind scan
+          bind in-closure
+          bind is-callee, false
+
+    case member
+      take target
+      take index
+      scan-global-expr
+        bind value, target
+        bind scan
+        bind in-closure
+        bind is-callee, false
+      scan-global-maybe-expr
+        bind value, index
+        bind scan
+        bind in-closure
+
+    case await
+      take expr
+      scan-global-expr
+        bind value, expr
+        bind scan
+        bind in-closure
+        bind is-callee, false
+
+    case closure
+      take body
+      scan-global-block
+        bind statements, body
+        bind scan
+        bind in-closure, true
+
+    case conditional
+      take branches
+      take otherwise
+      walk branches
+        take branch
+        scan-global-expr
+          bind value, branch.cond
+          bind scan
+          bind in-closure
+          bind is-callee, false
+        scan-global-expr
+          bind value, branch.value
+          bind scan
+          bind in-closure
+          bind is-callee, false
+      scan-global-maybe-expr
+        bind value, otherwise
+        bind scan
+        bind in-closure
+
+    miss
+      back
+
+task scan-global-block
+  mark private
+  mark roam
+  take statements, like list statement
+  take scan, like program-global-scan
+  take in-closure, like boolean
+
+  walk statements
+    take one
+    scan-global-statement
+      bind value, one
+      bind scan
+      bind in-closure
+
+task scan-global-maybe-block
+  mark private
+  mark roam
+  take block, like maybe list statement
+  take scan, like program-global-scan
+  take in-closure, like boolean
+
+  sift block
+    case some
+      take body
+      scan-global-block
+        bind statements, body
+        bind scan
+        bind in-closure
+    case none
+      back
+
+task scan-global-proofs
+  mark private
+  mark roam
+  take steps, like list proof
+  take scan, like program-global-scan
+  take in-closure, like boolean
+
+  walk steps
+    take one
+    scan-global-proofs
+      bind steps, one.children
+      bind scan
+      bind in-closure
+    scan-global-maybe-expr
+      bind value, one.expr
+      bind scan
+      bind in-closure
+    scan-global-expr-list
+      bind values, one.args
+      bind scan
+      bind in-closure
+
+task scan-global-extend
+  mark private
+  mark roam
+  take extend, like maybe form-extend
+  take scan, like program-global-scan
+  take in-closure, like boolean
+
+  sift extend
+    case some
+      take extended
+      walk extended.links
+        take one
+        scan-global-maybe-expr
+          bind value, one.fallback
+          bind scan
+          bind in-closure
+      walk extended.pins
+        take pin
+        scan-global-expr
+          bind value, pin.value
+          bind scan
+          bind in-closure
+          bind is-callee, false
+    case none
+      back
+
+task scan-global-views
+  mark private
+  mark roam
+  take nodes, like list view-node
+  take scan, like program-global-scan
+  take in-closure, like boolean
+
+  walk nodes
+    take one
+    scan-global-view
+      bind one
+      bind scan
+      bind in-closure
+
+task scan-global-view
+  mark private
+  mark roam
+  take one, like view-node
+  take scan, like program-global-scan
+  take in-closure, like boolean
+
+  sift one
+    case element
+      take attributes
+      take props
+      take children
+      walk attributes
+        take attribute
+        scan-global-expr
+          bind value, attribute.value
+          bind scan
+          bind in-closure
+          bind is-callee, false
+      walk props
+        take prop
+        scan-global-expr
+          bind value, prop.value
+          bind scan
+          bind in-closure
+          bind is-callee, false
+      scan-global-views
+        bind nodes, children
+        bind scan
+        bind in-closure
+    case read
+      take value
+      scan-global-expr
+        bind value
+        bind scan
+        bind in-closure
+        bind is-callee, false
+    case fork
+      take branches
+      take otherwise
+      walk branches
+        take branch
+        scan-global-expr
+          bind value, branch.cond
+          bind scan
+          bind in-closure
+          bind is-callee, false
+        scan-global-views
+          bind nodes, branch.body
+          bind scan
+          bind in-closure
+      walk otherwise
+        take inner
+        scan-global-view
+          bind one, inner
+          bind scan
+          bind in-closure
+    case walk
+      take iterable
+      take body
+      scan-global-expr
+        bind value, iterable
+        bind scan
+        bind in-closure
+        bind is-callee, false
+      scan-global-views
+        bind nodes, body
+        bind scan
+        bind in-closure
+    case save
+      take value
+      scan-global-expr
+        bind value
+        bind scan
+        bind in-closure
+        bind is-callee, false
+    case call
+      take value
+      scan-global-expr
+        bind value
+        bind scan
+        bind in-closure
+        bind is-callee, false
+    miss
+      back
+
+task scan-global-calls
+  mark private
+  mark roam
+  take calls, like list dock-call
+  take scan, like program-global-scan
+  take in-closure, like boolean
+
+  walk calls
+    take one-call
+    walk one-call.args
+      take argument
+      scan-global-expr
+        bind value, argument.value
+        bind scan
+        bind in-closure
+        bind is-callee, false
+
+task scan-global-component
+  mark private
+  mark roam
+  take component, like maybe dock-component
+  take scan, like program-global-scan
+  take in-closure, like boolean
+
+  sift component
+    case some
+      take given
+      walk given.props
+        take prop
+        scan-global-expr
+          bind value, prop.value
+          bind scan
+          bind in-closure
+          bind is-callee, false
+    case none
+      back
+
+task scan-global-route
+  mark private
+  mark roam
+  take route, like dock-route
+  take scan, like program-global-scan
+  take in-closure, like boolean
+
+  walk route.methods
+    take method
+    scan-global-calls
+      bind calls, method.calls
+      bind scan
+      bind in-closure
+    walk method.sends
+      take send
+      scan-global-maybe-expr
+        bind value, send.value
+        bind scan
+        bind in-closure
+
+  scan-global-calls
+    bind calls, route.calls
+    bind scan
+    bind in-closure
+  scan-global-component
+    bind component, route.component
+    bind scan
+    bind in-closure
+
+  walk route.directives
+    take send
+    scan-global-maybe-expr
+      bind value, send.value
+      bind scan
+      bind in-closure
+
+  walk route.sends
+    take send
+    scan-global-maybe-expr
+      bind value, send.value
+      bind scan
+      bind in-closure
+
+  walk route.hooks
+    take hook
+    scan-global-calls
+      bind calls, hook.calls
+      bind scan
+      bind in-closure
+
+  walk route.children
+    take child
+    scan-global-route
+      bind route, child
+      bind scan
+      bind in-closure
+
+task scan-global-statement
+  mark private
+  mark roam
+  take value, like statement
+  take scan, like program-global-scan
+  take in-closure, like boolean
+
+  sift value
+    case let
+      take init
+      scan-global-expr
+        bind value, init
+        bind scan
+        bind in-closure
+        bind is-callee, false
+
+    case assign
+      take target
+      take value, name assigned-value
+
+      case in-closure
+        firm written, variable-name(target)
+
+        case is-present(written)
+          save scan.closure-writes.{written}, true
+
+      scan-global-expr
+        bind value, target
+        bind scan
+        bind in-closure
+        bind is-callee, false
+      scan-global-expr
+        bind value, assigned-value
+        bind scan
+        bind in-closure
+        bind is-callee, false
+
+    case expression
+      take expr
+      scan-global-expr
+        bind value, expr
+        bind scan
+        bind in-closure
+        bind is-callee, false
+
+    case if
+      take branches
+      take otherwise
+      walk branches
+        take branch
+        scan-global-expr
+          bind value, branch.cond
+          bind scan
+          bind in-closure
+          bind is-callee, false
+        scan-global-block
+          bind statements, branch.body
+          bind scan
+          bind in-closure
+      scan-global-maybe-block
+        bind block, otherwise
+        bind scan
+        bind in-closure
+
+    case while
+      take cond
+      take body
+      take must, name must-list
+      take down
+      scan-global-expr
+        bind value, cond
+        bind scan
+        bind in-closure
+        bind is-callee, false
+      scan-global-block
+        bind statements, body
+        bind scan
+        bind in-closure
+      scan-global-expr-list
+        bind values, must-list
+        bind scan
+        bind in-closure
+      scan-global-maybe-expr
+        bind value, down
+        bind scan
+        bind in-closure
+
+    case match
+      take subject
+      take cases
+      take otherwise
+      scan-global-expr
+        bind value, subject
+        bind scan
+        bind in-closure
+        bind is-callee, false
+      walk cases
+        take arm
+        scan-global-block
+          bind statements, arm.body
+          bind scan
+          bind in-closure
+      scan-global-maybe-block
+        bind block, otherwise
+        bind scan
+        bind in-closure
+
+    case for-each
+      take iterable
+      take body
+      take must, name must-list
+      scan-global-expr
+        bind value, iterable
+        bind scan
+        bind in-closure
+        bind is-callee, false
+      scan-global-block
+        bind statements, body
+        bind scan
+        bind in-closure
+      scan-global-expr-list
+        bind values, must-list
+        bind scan
+        bind in-closure
+
+    case return
+      take value, name return-value
+      scan-global-maybe-expr
+        bind value, return-value
+        bind scan
+        bind in-closure
+
+    case throw
+      take value, name thrown-value
+      scan-global-expr
+        bind value, thrown-value
+        bind scan
+        bind in-closure
+        bind is-callee, false
+
+    case guard
+      take body
+      take catches
+      take finally
+      scan-global-block
+        bind statements, body
+        bind scan
+        bind in-closure
+      walk catches
+        take clause
+        scan-global-block
+          bind statements, clause.body
+          bind scan
+          bind in-closure
+      scan-global-maybe-block
+        bind block, finally
+        bind scan
+        bind in-closure
+
+    case hold
+      take expr
+      take proof, name proof-steps
+      scan-global-expr
+        bind value, expr
+        bind scan
+        bind in-closure
+        bind is-callee, false
+      scan-global-proofs
+        bind steps, proof-steps
+        bind scan
+        bind in-closure
+
+    case function
+      take params
+      take body
+      take universals
+      take have, name have-list
+      take must, name must-list
+      take down
+      take stub-shape
+      take stub-body
+      walk params
+        take param
+        scan-global-maybe-expr
+          bind value, param.fallback
+          bind scan
+          bind in-closure
+      scan-global-block
+        bind statements, body
+        bind scan
+        bind in-closure
+      walk universals
+        take one
+        scan-global-expr
+          bind value, one.expr
+          bind scan
+          bind in-closure
+          bind is-callee, false
+      scan-global-expr-list
+        bind values, have-list
+        bind scan
+        bind in-closure
+      scan-global-expr-list
+        bind values, must-list
+        bind scan
+        bind in-closure
+      scan-global-maybe-expr
+        bind value, down
+        bind scan
+        bind in-closure
+      sift stub-shape
+        case some
+          take shape
+          scan-global-statement
+            bind value, shape
+            bind scan
+            bind in-closure
+        case none
+          void
+      scan-global-block
+        bind statements, stub-body
+        bind scan
+        bind in-closure
+
+    case record-type
+      take fields
+      take variants
+      take extend
+      take pins
+      walk fields
+        take field
+        scan-global-maybe-expr
+          bind value, field.fallback
+          bind scan
+          bind in-closure
+      walk variants
+        take variant
+        scan-global-expr-list
+          bind values, variant.index-values
+          bind scan
+          bind in-closure
+      scan-global-extend
+        bind extend
+        bind scan
+        bind in-closure
+      walk pins
+        take pin
+        scan-global-expr
+          bind value, pin.value
+          bind scan
+          bind in-closure
+          bind is-callee, false
+
+    case mask
+      take fields
+      walk fields
+        take field
+        scan-global-maybe-expr
+          bind value, field.fallback
+          bind scan
+          bind in-closure
+
+    case view
+      take body
+      scan-global-views
+        bind nodes, body
+        bind scan
+        bind in-closure
+
+    case dock
+      take route
+      scan-global-route
+        bind route
+        bind scan
+        bind in-closure
+
+    miss
+      back
+
+task scan-program-globals, mark private
+  take statements, like list statement
+  like program-global-scan
+
+  firm scan
+    make program-global-scan
+      bind named, make hash
+      bind closure-writes, make hash
+
+  scan-global-block
+    bind statements
+    bind scan
+    bind in-closure, false
+
+  back scan
+
+# ---- the walk of one task ----
+task count-step, mark private
+  take ctx, like walk-context
+  like void
+
+  save ctx.steps, add(ctx.steps, 1)
+
+  case is-above(ctx.steps, step-budget())
+    save ctx.spent, true
+
+task copy-names, mark private
+  take vars
+    like hash
+      like text
+      like span-value
+  like hash
+    like text
+    like span-value
+
+  flex out, make hash
+
+  walk vars.keys()
+    take name
+    save out.{name}, vars.get(name)
+
+  back out
+
+task copy-state, mark private
+  take state
+    like maybe
+      like hash
+        like text
+        like span-value
+  like maybe
+    like hash
+      like text
+      like span-value
+
+  sift state
+    case some
+      take vars
+      firm copied, copy-names(vars)
+
+      back make some, copied
+    case none
+      back make none
+
+# a name written into a state, unless the task never tracks it
+task set-name, mark private
+  take one, like walked-task
+  take vars
+    like hash
+      like text
+      like span-value
+  take name, like text
+  take v, like span-value
+  like void
+
+  case not(one.excluded.has(name))
+    save vars.{name}, v
+
+task join-states, mark private
+  take states
+    like list
+      like maybe
+        like hash
+          like text
+          like span-value
+  like maybe
+    like hash
+      like text
+      like span-value
+
+  flex live, make list
+
+  walk states
+    take state
+
+    sift state
+      case some
+        take vars
+        live.push(vars)
+      case none
+        firm idle, 0
+
+  case is-equal(live.length, 0)
+    back make none
+
+  case is-equal(live.length, 1)
+    firm only, get(live, 0)
+    back make some, only
+
+  flex out, make hash
+
+  walk live
+    take vars
+
+    walk vars.keys()
+      take name
+
+      fork
+        case out.has(name)
+          save out.{name}, join-values(out.get(name), vars.get(name))
+        miss
+          save out.{name}, vars.get(name)
+
+  back make some, out
+
+task same-states, mark private
+  take a
+    like maybe
+      like hash
+        like text
+        like span-value
+  take b
+    like maybe
+      like hash
+        like text
+        like span-value
+  like boolean
+
+  sift a
+    case none
+      sift b
+        case none
+          back true
+        case some
+          back false
+
+    case some
+      take a-vars
+
+      sift b
+        case none
+          back false
+
+        case some
+          take b-vars
+          firm a-names, a-vars.keys()
+
+          case is-unequal(a-names.length, b-vars.keys().length)
+            back false
+
+          walk a-names
+            take name
+
+            case not(b-vars.has(name))
+              back false
+            case not(same-values(a-vars.get(name), b-vars.get(name)))
+              back false
+
+          back true
+
+task widen-states, mark private
+  take before
+    like maybe
+      like hash
+        like text
+        like span-value
+  take after
+    like maybe
+      like hash
+        like text
+        like span-value
+  like maybe
+    like hash
+      like text
+      like span-value
+
+  sift before
+    case some
+      take before-vars
+
+      sift after
+        case some
+          take after-vars
+          flex out, make hash
+
+          walk after-vars.keys()
+            take name
+
+            fork
+              case before-vars.has(name)
+                save out.{name}, widen(before-vars.get(name), after-vars.get(name))
+              miss
+                save out.{name}, after-vars.get(name)
+
+          back make some, out
+
+        case none
+          back after
+
+    case none
+      back after
+
+# what a condition says when it is `truth`: `name op bound`,
+# from a comparison with a name on either side, both sides of an
+# `&&` that held or an `||` that failed, and a `!` turned over.
+# Anything else says nothing, which is only less precise
+form fact
+  link name, like text
+  link op, like text
+  link bound, like expression
+  link at, like number
+
+task is-comparison, mark private
+  take op, like text
+  like boolean
+
+  back
+    or
+      is-equal(op, '\<')
+      is-equal(op, '\<=')
+      is-equal(op, '\>')
+      is-equal(op, '\>=')
+      is-equal(op, '==')
+      is-equal(op, '!=')
+
+task negate-op, mark private
+  take op, like text
+  like text
+
+  case is-equal(op, '\<')
+    back '\>='
+  case is-equal(op, '\<=')
+    back '\>'
+  case is-equal(op, '\>')
+    back '\<='
+  case is-equal(op, '\>=')
+    back '\<'
+  case is-equal(op, '==')
+    back '!='
+
+  back '=='
+
+task flip-op, mark private
+  take op, like text
+  like text
+
+  case is-equal(op, '\<')
+    back '\>'
+  case is-equal(op, '\<=')
+    back '\>='
+  case is-equal(op, '\>')
+    back '\<'
+  case is-equal(op, '\>=')
+    back '\<='
+
+  back op
+
+task condition-facts, mark private
+  take one, like walked-task
+  take cond, like expression
+  take at, like number
+  take truth, like boolean
+  like list, like fact
+
+  sift cond
+    case unary
+      take op, name un-op
+      take operand
+
+      case is-equal(to-text(un-op), '!')
+        back condition-facts(one, operand, add(at, 1), not(truth))
+
+      back make list
+
+    case binary
+      take op, name bin-op
+      take left
+      take right
+      firm op, to-text(bin-op)
+      firm right-at, add(add(at, 1), extent(one.nb, add(at, 1)))
+
+      case
+        or
+          and is-equal(op, '&&'), truth
+          and is-equal(op, '||'), not(truth)
+
+        firm both, condition-facts(one, left, add(at, 1), truth)
+
+        walk condition-facts(one, right, right-at, truth)
+          take f
+          both.push(f)
+
+        back both
+
+      case
+        or
+          not(is-comparison(op))
+          not(is-number(left))
+          not(is-number(right))
+
+        back make list
+
+      flex held, op
+
+      case not(truth)
+        save held, negate-op(op)
+
+      flex facts, make list
+      firm left-name, variable-name(left)
+
+      case is-variable(left)
+        firm on-left
+          make fact
+            bind name, left-name
+            bind op, held
+            bind bound, right
+            bind at, right-at
+
+        facts.push(on-left)
+
+      firm right-name, variable-name(right)
+
+      case is-variable(right)
+        firm on-right
+          make fact
+            bind name, right-name
+            bind op, flip-op(held)
+            bind bound, left
+            bind at, add(at, 1)
+
+        facts.push(on-right)
+
+      back facts
+
+    miss back make list
+
+# a condition's facts applied to a state, no state where the
+# condition cannot be `truth` there
+task refine, mark private
+  take ctx, like walk-context
+  take one, like walked-task
+  take state
+    like maybe
+      like hash
+        like text
+        like span-value
+  take cond, like expression
+  take at, like number
+  take truth, like boolean
+  like maybe
+    like hash
+      like text
+      like span-value
+
+  sift state
+    case none
+      back make none
+
+    case some
+      take vars
+
+      # always a new state, so the caller may change it
+      firm out, copy-names(vars)
+
+      walk condition-facts(one, cond, at, truth)
+        take f
+
+        case out.has(f.name)
+          flex current, out.get(f.name)
+          firm narrowed
+            narrow-by(current, f.op, evaluate(ctx, one, f.bound, f.at, state, true))
+
+          case is-no-value(narrowed)
+            back make none
+
+          set-name(one, out, f.name, narrowed)
+
+      back make some, out
+
+# an expression's value in a state. `quiet` reads without
+# recording or giving, for a condition's bound
+task evaluate, mark private
+  take ctx, like walk-context
+  take one, like walked-task
+  take e, like expression
+  take at, like number
+  take state
+    like maybe
+      like hash
+        like text
+        like span-value
+  take quiet, like boolean
+  like span-value
+
+  case ctx.spent
+    back make any-value
+
+  sift state
+    case none
+      back make no-value
+    case some
+      take vars
+      back evaluate-live(ctx, one, e, at, vars, quiet)
+
+task evaluate-maybe, mark private
+  take ctx, like walk-context
+  take one, like walked-task
+  take given, like maybe, like expression
+  take at, like number
+  take state
+    like maybe
+      like hash
+        like text
+        like span-value
+  take quiet, like boolean
+  like span-value
+
+  sift given
+    case some
+      take e
+      back evaluate(ctx, one, e, at, state, quiet)
+    case none
+      back make no-value
+
+task evaluate-each, mark private
+  take ctx, like walk-context
+  take one, like walked-task
+  take values, like list, like expression
+  take start, like number
+  take state
+    like maybe
+      like hash
+        like text
+        like span-value
+  take quiet, like boolean
+  like void
+
+  flex at, start
+
+  walk values
+    take value
+    take i
+    evaluate(ctx, one, value, at, state, quiet)
+
+    case is-below(add(i, 1), values.length)
+      save at, add(at, extent(one.nb, at))
+
+task evaluate-live, mark private
+  take ctx, like walk-context
+  take one, like walked-task
+  take e, like expression
+  take at, like number
+  take vars
+    like hash
+      like text
+      like span-value
+  take quiet, like boolean
+  like span-value
+
+  count-step(ctx)
+
+  case ctx.spent
+    back make any-value
+
+  firm state, make some, vars
+  flex v, make any-value
+  firm first, add(at, 1)
+
+  sift e
+    case integer
+      take value, name given
+      firm n, to-decimal(given)
+      save v, make-span(n, n)
+    case variable
+      take name
+
+      case vars.has(name)
+        save v, vars.get(name)
+
+    case unary
+      take op, name un-op
+      take operand
+      firm inner, evaluate(ctx, one, operand, first, state, quiet)
+
+      case
+        and
+          is-equal(to-text(un-op), '-')
+          is-number(operand)
+
+        sift inner
+          case within
+            take lo, name in-lo
+            take hi, name in-hi
+            save v, make-span(subtract(0.0, in-hi), subtract(0.0, in-lo))
+          miss save v, inner
+
+    case binary
+      take op, name bin-op
+      take left
+      take right
+      firm op, to-text(bin-op)
+      firm a, evaluate(ctx, one, left, first, state, quiet)
+
+      # the right side of `&&` and `||` runs only where the left
+      # allowed it
+      flex right-state, state
+
+      case is-equal(op, '&&')
+        save right-state, refine(ctx, one, state, left, first, true)
+
+      case is-equal(op, '||')
+        save right-state, refine(ctx, one, state, left, first, false)
+
+      firm b
+        evaluate(ctx, one, right, add(first, extent(one.nb, first)), right-state, quiet)
+
+      case
+        and
+          or
+            is-equal(op, '+')
+            is-equal(op, '-')
+            is-equal(op, '*')
+            is-equal(op, '/')
+            is-equal(op, '%')
+          is-number(left)
+          is-number(right)
+
+        save v, arith(op, a, b)
+
+    case member
+      take target
+      take name, name field-name
+      take index, name slot-index
+      evaluate(ctx, one, target, first, state, quiet)
+      evaluate-maybe ctx
+        one
+        slot-index
+        add(first, extent(one.nb, first))
+        state
+        quiet
+
+      sift path-or-field(ctx, e)
+        case some
+          take key
+          save v, read-global(ctx, key)
+        case none
+          firm idle, 0
+
+    case call
+      take callee
+      take args
+
+      case not(is-variable(callee))
+        evaluate(ctx, one, callee, first, state, quiet)
+
+      evaluate-each(ctx, one, args, add(first, extent(one.nb, first)), state, quiet)
+
+      sift callee
+        case variable
+          take name
+          take binding
+
+          case
+            and
+              ctx.answers.has(name)
+              is-equal(binding-kind(binding), 'function')
+
+            save v, read-global(ctx, 'task:{name}')
+
+        miss firm idle, 0
+
+    case conditional
+      take branches
+      take otherwise
+      flex rest, state
+      save v, make no-value
+      flex q, first
+
+      walk branches
+        take branch
+        evaluate(ctx, one, branch.cond, q, rest, quiet)
+
+        firm value-at, add(q, extent(one.nb, q))
+        firm taken, refine(ctx, one, rest, branch.cond, q, true)
+        save v, join-values(v, evaluate(ctx, one, branch.value, value-at, taken, quiet))
+        save rest, refine(ctx, one, rest, branch.cond, q, false)
+        save q, add(value-at, extent(one.nb, value-at))
+
+      save v, join-values(v, evaluate-maybe(ctx, one, otherwise, q, rest, quiet))
+
+    case closure
+      take body
+
+      case not(quiet)
+        run-closure(ctx, one, body, first, vars)
+    case array
+      take items
+      evaluate-each(ctx, one, items, first, state, quiet)
+
+    case map
+      take entries
+      flex q, first
+
+      walk entries
+        take entry
+        evaluate(ctx, one, entry.key, q, state, quiet)
+
+        firm value-at, add(q, extent(one.nb, q))
+
+        evaluate(ctx, one, entry.value, value-at, state, quiet)
+
+        save q, add(value-at, extent(one.nb, value-at))
+
+    case record
+      take fields
+      take positional
+      flex values, make list
+      walk fields
+        take field
+        values.push(field.value)
+
+      evaluate-each(ctx, one, values, first, state, quiet)
+
+      # a `need false` list, walked where it is read so nothing
+      # is written into the program
+      case is-above(positional.length, 0)
+        flex q, add(first, block-places(one.nb, values, first))
+
+        walk positional
+          take one-positional
+          evaluate(ctx, one, one-positional, q, state, quiet)
+
+          save q, add(q, extent(one.nb, q))
+
+    case template
+      take parts
+      flex values, make list
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            take inner
+            values.push(inner)
+          case chunk
+            firm idle, 0
+
+      evaluate-each(ctx, one, values, first, state, quiet)
+
+    case await
+      take expr
+      evaluate(ctx, one, expr, first, state, quiet)
+    miss firm idle, 0
+
+  case
+    and
+      not(quiet)
+      not(is-no-value(v))
+      not(ctx.spent)
+
+    firm id, get(one.ids, at)
+    firm before, ctx.recorded.get-or(id, nothing())
+    save ctx.recorded.{id}, join-values(before, v)
+
+    case ctx.contrib.has(id)
+      walk ctx.contrib.get(id)
+        take key
+        put(ctx, key, v)
+
+  back v
+
+# the places a list of expressions takes, from `start`
+task block-places, mark private
+  take nb, like numbered
+  take values, like list, like expression
+  take start, like number
+  like number
+
+  flex at, start
+
+  walk values
+    take value
+    save at, add(at, extent(nb, at))
+
+  back subtract(at, start)
+
+# a closure's body, run where it is made: it may run then or at
+# any later time, so it sees only the names that never change
+task run-closure, mark private
+  take ctx, like walk-context
+  take one, like walked-task
+  take body, like list, like statement
+  take start, like number
+  take vars
+    like hash
+      like text
+      like span-value
+  like void
+
+  flex entry, make hash
+
+  walk vars.keys()
+    take name
+
+    case one.stable.has(name)
+      save entry.{name}, vars.get(name)
+
+  firm outer-loops, ctx.loops
+  save ctx.loops, make list
+  firm outer, ctx.in-closure
+  save ctx.in-closure, true
+
+  run ctx, one, body, start, make some, entry
+
+  save ctx.in-closure, outer
+  save ctx.loops, outer-loops
+
+task run, mark private
+  take ctx, like walk-context
+  take one, like walked-task
+  take body, like list, like statement
+  take start, like number
+  take state
+    like maybe
+      like hash
+        like text
+        like span-value
+  like maybe
+    like hash
+      like text
+      like span-value
+
+  flex s, state
+  flex at, start
+
+  walk body
+    take statement
+    take i
+
+    sift s
+      case none
+        back make none
+      case some
+        take vars
+        save s, run-statement(ctx, one, statement, at, vars)
+
+    case is-below(add(i, 1), body.length)
+      save at, add(at, extent(one.nb, at))
+
+  back s
+
+task new-exits, mark private
+  like loop-exits
+
+  back
+    make loop-exits
+      bind breaks, make list
+      bind continues, make list
+
+task drop-last-loop, mark private
+  take ctx, like walk-context
+  like void
+
+  flex kept, make list
+
+  walk ctx.loops
+    take loop
+    take i
+
+    case is-below(add(i, 1), ctx.loops.length)
+      kept.push(loop)
+
+  save ctx.loops, kept
+
+# a turn's way in: the condition evaluated and taken true, for a
+# `while`, or the head as it is
+task enter, mark private
+  take ctx, like walk-context
+  take one, like walked-task
+  take head
+    like maybe
+      like hash
+        like text
+        like span-value
+  take cond, like maybe, like expression
+  take at, like number
+  like maybe
+    like hash
+      like text
+      like span-value
+
+  sift cond
+    case some
+      take test-expr
+      evaluate(ctx, one, test-expr, at, head, false)
+
+      back refine(ctx, one, head, test-expr, at, true)
+    case none
+      back head
+
+# a loop body iterated to a fixpoint from `entry`, each turn
+# entered through `enter`, widened after a few turns, then
+# narrowed once: the state at the loop's head and the breaks
+task iterate, mark private
+  take ctx, like walk-context
+  take one, like walked-task
+  take entry
+    like hash
+      like text
+      like span-value
+  take cond, like maybe, like expression
+  take cond-at, like number
+  take body, like list, like statement
+  take body-at, like number
+  like loop-result
+
+  flex head, make some, entry
+  flex breaks, make list
+  flex turn, 0
+
+  walk case, true
+    firm exits, new-exits()
+
+    ctx.loops.push(exits)
+
+    firm out
+      run(ctx, one, body, body-at, copy-state(enter(ctx, one, head, cond, cond-at)))
+
+    drop-last-loop(ctx)
+
+    save breaks, exits.breaks
+    flex joined, make list
+
+    joined.push(head)
+    joined.push(out)
+
+    walk exits.continues
+      take c
+      joined.push(c)
+
+    flex next, join-states(joined)
+
+    case same-states(next, head)
+      halt
+
+    fork
+      case is-minimum(turn, widen-turns())
+        save head, widen-states(head, next)
+      miss
+        save head, next
+
+    save turn, add(turn, 1)
+
+    case ctx.spent
+      halt
+
+  # one narrowing turn from the fixpoint: the entry joined with
+  # what a turn gives back
+  firm exits, new-exits()
+
+  ctx.loops.push(exits)
+
+  firm out
+    run(ctx, one, body, body-at, copy-state(enter(ctx, one, head, cond, cond-at)))
+
+  drop-last-loop(ctx)
+
+  flex joined, make list
+
+  joined.push
+    make some, entry
+  joined.push(out)
+
+  walk exits.continues
+    take c
+    joined.push(c)
+
+  flex all-breaks, make list
+  walk breaks
+    take b
+    all-breaks.push(b)
+
+  walk exits.breaks
+    take b
+    all-breaks.push(b)
+
+  back
+    make loop-result
+      bind head, join-states(joined)
+      bind breaks, all-breaks
+
+# every name an assignment or a `let` writes among the places
+# from `start` up to `stop`
+task assigned-names, mark private
+  take nb, like numbered
+  take start, like number
+  take stop, like number
+  like list, like text
+
+  flex out, make list
+  flex at, start
+
+  walk case, is-below(at, stop)
+    sift get(nb.nodes, at)
+      case statement-at
+        take s
+
+        sift s
+          case assign
+            take target
+
+            sift target
+              case variable
+                take name
+                out.push(name)
+              miss firm idle, 0
+
+          case let
+            take name
+            out.push(name)
+          miss firm idle, 0
+
+      case expression-at
+        firm idle, 0
+
+    save at, add(at, 1)
+
+  back out
+
+task last-loop-push, mark private
+  take ctx, like walk-context
+  take state
+    like maybe
+      like hash
+        like text
+        like span-value
+  take breaking, like boolean
+  like void
+
+  case is-above(ctx.loops.length, 0)
+    firm loop, get(ctx.loops, subtract(ctx.loops.length, 1))
+
+    fork
+      case breaking
+        loop.breaks.push(state)
+      miss
+        loop.continues.push(state)
+
+task run-statement, mark private
+  take ctx, like walk-context
+  take one, like walked-task
+  take s, like statement
+  take at, like number
+  take vars
+    like hash
+      like text
+      like span-value
+  like maybe
+    like hash
+      like text
+      like span-value
+
+  count-step(ctx)
+
+  case ctx.spent
+    back make none
+
+  firm state, make some, vars
+  firm first, add(at, 1)
+
+  sift s
+    case let
+      take name
+      take init
+      flex v, evaluate(ctx, one, init, first, state, false)
+
+      set-name(one, vars, name, v)
+      back state
+
+    case assign
+      take target
+      take op, name assign-op
+      take value, name given
+      take span, name assign-span
+      flex v, evaluate(ctx, one, given, add(first, extent(one.nb, first)), state, false)
+
+      sift target
+        case variable
+          take name, name target-name
+          firm op, to-text(assign-op)
+
+          case is-equal(op, '=')
+            set-name(one, vars, target-name, v)
+            back state
+
+          # a compound write is the operation on the name's
+          # value
+          flex current, make any-value
+
+          case vars.has(target-name)
+            save current, vars.get(target-name)
+
+          flex next, make any-value
+
+          case
+            and
+              is-number(target)
+              or
+                is-equal(op, '+=')
+                is-equal(op, '-=')
+                is-equal(op, '*=')
+
+            save next, arith(substring(op, 0, 1), current, v)
+
+          set-name(one, vars, target-name, next)
+          back state
+
+        miss evaluate(ctx, one, target, first, state, false), back state
+
+    case expression
+      take expr
+      evaluate(ctx, one, expr, first, state, false)
+
+      back state
+
+    case return
+      take value, name given
+      flex v, evaluate-maybe(ctx, one, given, first, state, false)
+
+      sift given
+        case some
+          case
+            and
+              not(ctx.in-closure)
+              ctx.answers.has(one.name)
+
+            put(ctx, 'task:{one.name}', v)
+
+        case none
+          firm idle, 0
+
+      back make none
+
+    case throw
+      take value, name given
+      evaluate(ctx, one, given, first, state, false)
+
+      back make none
+    case exit
+      back make none
+    case break
+      last-loop-push(ctx, state, true)
+      back make none
+    case continue
+      last-loop-push(ctx, state, false)
+      back make none
+
+    case if
+      take branches
+      take otherwise
+      flex rest, state
+      flex outs, make list
+      flex q, first
+
+      walk branches
+        take branch
+        evaluate(ctx, one, branch.cond, q, rest, false)
+
+        firm body-at, add(q, extent(one.nb, q))
+
+        outs.push
+          run(ctx, one, branch.body, body-at, refine(ctx, one, rest, branch.cond, q, true))
+
+        save rest, refine(ctx, one, rest, branch.cond, q, false)
+        save q, add(body-at, block-size(one.nb, branch.body, body-at))
+
+      sift otherwise
+        case some
+          take other
+          outs.push(run(ctx, one, other, q, rest))
+        case none
+          outs.push(rest)
+
+      back join-states(outs)
+
+    case while
+      take cond
+      take body
+      firm body-at, add(first, extent(one.nb, first))
+      firm looped
+        iterate ctx
+          one
+          vars
+          make some, cond
+          first
+          body
+          body-at
+      flex outs, make list
+
+      outs.push(refine(ctx, one, looped.head, cond, first, false))
+
+      walk looped.breaks
+        take b
+        outs.push(b)
+
+      back join-states(outs)
+
+    case for-each
+      take iterable
+      take body
+      evaluate(ctx, one, iterable, first, state, false)
+
+      firm body-at, add(first, extent(one.nb, first))
+      firm no-cond, make none
+      firm looped, iterate(ctx, one, vars, no-cond, first, body, body-at)
+      flex outs, make list
+
+      outs.push(looped.head)
+
+      walk looped.breaks
+        take b
+        outs.push(b)
+
+      back join-states(outs)
+
+    case match
+      take subject
+      take cases
+      take otherwise
+      take closed
+      evaluate(ctx, one, subject, first, state, false)
+
+      flex q, add(first, extent(one.nb, first))
+      flex outs, make list
+
+      walk cases
+        take arm
+        outs.push(run(ctx, one, arm.body, q, copy-state(state)))
+
+        save q, add(q, block-size(one.nb, arm.body, q))
+
+      sift otherwise
+        case some
+          take other
+          outs.push(run(ctx, one, other, q, copy-state(state)))
+        case none
+          case not(closed)
+            outs.push(state)
+
+      back join-states(outs)
+
+    case guard
+      take body
+      take catches
+      take finally
+      firm done, run(ctx, one, body, first, copy-state(state))
+
+      # the handler may follow any prefix of the body, so
+      # whatever the body assigns is unknown there
+      firm caught, copy-names(vars)
+      firm body-end, add(first, block-size(one.nb, body, first))
+
+      walk assigned-names(one.nb, first, body-end)
+        take written
+        set-name(one, caught, written, make any-value)
+
+      flex outs, make list
+      outs.push(done)
+      flex q, body-end
+
+      walk catches
+        take clause
+        firm catch-state
+          run
+            bind ctx
+            bind one
+            bind body, clause.body
+            bind start, q
+            bind state
+              make some, copy-names(caught)
+        outs.push(catch-state)
+
+        firm clause-size
+          block-size
+            bind nb, one.nb
+            bind body, clause.body
+            bind start, q
+        save q, add(q, clause-size)
+
+      case is-equal(catches.length, 0)
+        outs.push
+          make some, copy-names(caught)
+
+      firm before-finally, join-states(outs)
+
+      sift finally
+        case some
+          take final-body
+          firm final-thrown, copy-names(vars)
+          firm written-names
+            assigned-names
+              bind nb, one.nb
+              bind start, first
+              bind stop, q
+
+          walk written-names
+            take written
+            set-name
+              bind one
+              bind vars, final-thrown
+              bind name, written
+              bind v, make any-value
+
+          flex final-inputs, make list
+          final-inputs.push(before-finally)
+          final-inputs.push
+            make some, final-thrown
+
+          firm after-finally
+            run
+              bind ctx
+              bind one
+              bind body, final-body
+              bind start, q
+              bind state, join-states(final-inputs)
+
+          sift before-finally
+            case some
+              back after-finally
+            case none
+              back make none
+        case none
+          back before-finally
+
+    miss back state
+
+# one task's walk
+task walk-task, mark private
+  take ctx, like walk-context
+  take one, like walked-task
+  like void
+
+  save ctx.steps, 0
+  save ctx.spent, false
+  save ctx.loops, make list
+  save ctx.in-closure, false
+  save ctx.reading, make hash
+  flex entry, make hash
+
+  walk one.params
+    take param
+    take i
+
+    case not(one.excluded.has(param))
+      fork
+        case ctx.closed.has(one.name)
+          save entry.{param}, read-global(ctx, 'param:{one.name}:{i}')
+        miss
+          save entry.{param}, make any-value
+
+  run ctx, one, one.body, 0, make some, entry
+
+  # a task that ran out of steps gives unknown to everything it
+  # reaches, and is not walked again
+  case ctx.spent
+    save one.spent, true
+
+    walk one.ids
+      take id
+
+      case ctx.contrib.has(id)
+        walk ctx.contrib.get(id)
+          take key
+          put(ctx, key, make any-value)
+
+    case ctx.answers.has(one.name)
+      put(ctx, 'task:{one.name}', make any-value)
+
+  save one.reads, ctx.reading
+
+# ---- the program ----
+task recorded-at, mark private
+  take ctx, like walk-context
+  take one, like walked-task
+  take at, like number
+  like span-value
+
+  back ctx.recorded.get-or(get(one.ids, at), nothing())
+
+# every integer `+`, `-` and `*` of a task whose value at its
+# own place is inside the bound, and every `/` and `%` whose
+# divisor excludes zero (and -1, for a quotient of an unknown)
+task proven-in, mark private
+  take ctx, like walk-context
+  take one, like walked-task
+  take proven, like list, like expression
+  like void
+
+  walk one.nb.nodes
+    take node
+    take at
+
+    sift node
+      case expression-at
+        take e
+
+        sift e
+          case binary
+            take op, name bin-op
+            take left
+            take right
+
+            case and(is-number(left), is-number(right))
+              firm op, to-text(bin-op)
+
+              case
+                and
+                  or
+                    is-equal(op, '+')
+                    is-equal(op, '-')
+                    is-equal(op, '*')
+                  finite(recorded-at(ctx, one, at))
+
+                proven.push(e)
+
+              case or(is-equal(op, '%'), is-equal(op, '/'))
+                firm left-at, add(at, 1)
+                firm divisor
+                  recorded-at(ctx, one, add(left-at, extent(one.nb, left-at)))
+                flex nonzero, false
+                flex not-minus-one, false
+
+                sift divisor
+                  case within
+                    take lo, name d-lo
+                    take hi, name d-hi
+                    save nonzero, or(is-above(d-lo, 0.0), is-below(d-hi, 0.0))
+                    save not-minus-one
+                      and
+                        nonzero
+                        or(is-above(d-lo, 0.0), is-below(d-hi, -1.0))
+
+                  miss firm idle, 0
+
+                case
+                  and
+                    nonzero
+                    or
+                      is-equal(op, '%')
+                      not-minus-one
+                      finite(recorded-at(ctx, one, left-at))
+
+                  proven.push(e)
+
+          miss firm idle, 0
+
+      case statement-at
+        firm idle, 0
+
+task bounded-arithmetic
+  take program, like list, like statement
+  # the record list fields the record owns, keyed `form/field`
+  # (backend-lending `owned-fields`)
+  take owned
+    like hash
+      like text
+      like boolean
+  # the list parameters each task takes lent, and whether it
+  # writes them (`read` or `write`)
+  take lend
+    like hash
+      like text
+      like hash
+        like number
+        like text
+  # the forms whose values cross into native code: a shim may
+  # build one with any field
+  take native
+    like hash
+      like text
+      like boolean
+  # per task, in the program's order, each place's identity: the
+  # first place across every task that holds the same node
+  # object (the face numbers them, see the header)
+  take ids, like list, like list, like number
+  like list, like expression
+
+  flex fns, make list
+  flex plain, make hash
+  flex number-fields, make hash
+
+  walk program
+    take statement
+
+    sift statement
+      case function
+        fns.push(statement)
+
+      case record-type
+        take name
+        take fields
+        take variants
+
+        case is-equal(variants.length, 0)
+          save plain.{name}, true
+          flex names, make list
+
+          walk fields
+            take field
+            firm field-type, field.type
+            firm wrapped, make some, field-type
+
+            case is-equal(kind-of(wrapped), 'number')
+              names.push(field.name)
+
+          save number-fields.{name}, names
+
+      miss firm idle, 0
+
+  firm program-scan, scan-program-globals(program)
+
+  # the tasks whose every call is in the program and seen here,
+  # and the tasks whose answer is the hull of their returns
+  flex defined, make hash
+
+  walk fns
+    take fn
+    firm name, function-name(fn)
+    save defined.{name}, add(defined.get-or(name, 0), 1)
+
+  firm named, program-scan.named
+
+  flex closed, make hash
+  flex answers, make hash
+
+  walk fns
+    take fn
+
+    sift fn
+      case function
+        take name
+        take params
+        take result
+        take internal
+        take async
+        take method
+        firm once, is-equal(defined.get(name), 1)
+        firm simple, and(not(async), is-none-method(method))
+
+        case
+          and
+            internal
+            simple
+            once
+            not(named.has(name))
+            is-above(params.length, 0)
+
+          save closed.{name}, true
+
+        case
+          and
+            once
+            simple
+            is-equal(kind-of(result), 'number')
+
+          save answers.{name}, true
+
+      miss firm idle, 0
+
+  firm ctx
+    make walk-context
+      bind owned, owned
+      bind lend, lend
+      bind plain, plain
+      bind number-fields, number-fields
+      bind closed, closed
+      bind answers, answers
+      bind closure-writes, program-scan.closure-writes
+      bind unknown-keys, make hash
+      bind arities, make hash
+      bind walkers, false
+      bind contrib, make hash
+      bind recorded, make hash
+      bind globals, make hash
+      bind found, make hash
+      bind reading, make hash
+      bind steps, 0
+      bind spent, false
+      bind in-closure, false
+      bind loops, make list
+  flex tasks, make list
+  walk fns
+    take fn
+    take t
+    tasks.push(scan-task(ctx, fn, get(ids, t)))
+
+  # the globals: owned list elements, number fields, closed
+  # tasks' parameters, answers
+  walk owned.keys()
+    take key
+
+    fork
+      case ctx.unknown-keys.has(key)
+        save ctx.globals.{key}, make any-value
+      miss
+        save ctx.globals.{key}, make no-value
+
+  walk number-fields.keys()
+    take form-name
+
+    walk number-fields.get(form-name)
+      take field-name
+      firm key, '{form-name}.{field-name}'
+      fork
+        case
+          or
+            ctx.walkers
+            native.has(form-name)
+            ctx.unknown-keys.has(key)
+
+          save ctx.globals.{key}, make any-value
+        miss
+          save ctx.globals.{key}, make no-value
+
+  walk tasks
+    take one
+
+    case closed.has(one.name)
+      # a call with another number of arguments leaves the
+      # parameters unknown, and a task never called keeps them
+      # bottom: its body is never reached
+      flex bad, false
+
+      walk ctx.arities.get-or(one.name, make list)
+        take count
+
+        case is-unequal(count, one.params.length)
+          save bad, true
+
+      walk one.params
+        take param
+        take i
+        firm key, 'param:{one.name}:{i}'
+
+        fork
+          case bad
+            save ctx.globals.{key}, make any-value
+          miss
+            save ctx.globals.{key}, make no-value
+
+    case answers.has(one.name)
+      firm answer-key, 'task:{one.name}'
+      save ctx.globals.{answer-key}, make no-value
+
+  flex grown, make hash
+  flex settled, false
+
+  # the tasks a round walks: every one at first, then only those
+  # that read a global the last round changed
+  flex due, tasks
+  flex round, 0
+
+  walk case, is-below(round, 100)
+    save ctx.found, make hash
+
+    walk due
+      take one
+
+      case not(one.spent)
+        walk-task(ctx, one)
+
+    flex changed, make hash
+
+    walk ctx.globals.keys()
+      take key
+      firm before, ctx.globals.get(key)
+      firm after, join-values(before, ctx.found.get-or(key, nothing()))
+
+      case not(same-values(before, after))
+        firm times, add(grown.get-or(key, 0), 1)
+        save grown.{key}, times
+
+        fork
+          case is-above(times, widen-rounds())
+            save ctx.globals.{key}, widen(before, after)
+          miss
+            save ctx.globals.{key}, after
+
+        save changed.{key}, true
+
+    case is-equal(changed.keys().length, 0)
+      save settled, true
+
+      halt
+
+    flex next-due, make list
+
+    walk tasks
+      take one
+      flex hit, false
+
+      walk one.reads.keys()
+        take key
+
+        case changed.has(key)
+          save hit, true
+
+          halt
+
+      case hit
+        next-due.push(one)
+
+    save due, next-due
+    save round, add(round, 1)
+
+  flex proven, make list
+
+  # a fixpoint that does not settle proves nothing
+  case not(settled)
+    back proven
+
+  walk tasks
+    take one
+
+    case not(one.spent)
+      proven-in(ctx, one, proven)
+
+  back proven

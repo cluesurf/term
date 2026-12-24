@@ -1,0 +1,592 @@
+# THE CALL HIERARCHY: the task under the cursor as an item, the
+# tasks that call it (each with where), and the tasks it calls.
+# Incoming calls are its references across the packages grouped
+# by the task that holds each; outgoing calls are the calls in
+# its own body to a name defined somewhere this server can see.
+#
+# Ported from server.ts: handle's cases
+# `textDocument/prepareCallHierarchy`,
+# `callHierarchy/incomingCalls` and `callHierarchy/outgoingCalls`,
+# with incomingCalls and outgoingCalls. The decisions:
+#
+# - every task takes language-server.term's record first; an item and a call are
+# records with the original's keys
+#
+# - the item the client hands back is the host's JSON value, read as the original
+# read it (`item.data?.name ??
+#     item.name`)
+# - the calls are kept in a hash by the original's key, so they come out in the
+# order each was first seen
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/hash
+  find keys
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/boolean
+  find not
+
+load @fate/base/json
+  find get-field
+  find is-null
+  find is-object
+  find is-text
+  find as-text
+
+load @fate/compiler/parser/diagnostic
+  find span
+
+load @fate/compiler/compile/node
+  find statement
+  find expression
+
+load @fate/command/context-slice
+  find written-name
+
+load ./geometry
+  find lsp-range
+  find mapping
+  find inner-position
+  find outer-range
+
+load ./analysis
+  find to-range
+
+load ./symbol/index
+  find symbol-index
+  find named-symbol
+  find symbol-at
+  find calls-of
+
+load ./package-index
+  find read-text
+  find index-file
+  find outer-span
+  find canonical
+
+load ./language-server
+  find language-server
+  find document
+  find path-for
+
+load ./document/analysis
+  find settled
+
+load ./navigation
+  find location
+  find locate
+  find occurrences
+
+load ./server/reply
+  find respond
+  find position-of
+  find null-value
+  find require-param
+
+form item-data
+  link name, like text
+  link uri, like text
+
+form hierarchy-item
+  link name, like text
+  link kind, like number
+  link uri, like text
+  link range, like lsp-range
+  link selection-range, like lsp-range
+  link data, like item-data
+
+form incoming-call
+  link from, like hierarchy-item
+  link from-ranges, like list, like lsp-range
+
+form outgoing-call
+  link to, like hierarchy-item
+  link from-ranges, like list, like lsp-range
+
+# an index to read spans from: an open document's view, or a
+# file indexed from the workspace
+form span-source
+  link index, like symbol-index
+  link map, like mapping
+
+# ---- portable JSON helpers ----
+task item-of, mark private
+  take params, like dynamic
+  like dynamic
+
+  back get-field(params, 'item')
+
+task item-data-uri, mark private
+  take item, like dynamic
+  like text
+
+  case not(is-object(item))
+    back ''
+
+  firm data, get-field(item, 'data')
+
+  case is-object(data)
+    firm uri, get-field(data, 'uri')
+
+    case is-text(uri)
+      back as-text(uri)
+
+  back ''
+
+# `item.data?.name ?? item.name`
+task item-name, mark private
+  take item, like dynamic
+  like text
+
+  case not(is-object(item))
+    back ''
+
+  firm data, get-field(item, 'data')
+
+  case is-object(data)
+    firm nested, get-field(data, 'name')
+
+    case is-text(nested)
+      back as-text(nested)
+
+  firm top, get-field(item, 'name')
+
+  case is-text(top)
+    back as-text(top)
+
+  back ''
+
+task is-non-empty-text, mark private
+  take value, like text
+  like boolean
+
+  back is-present(value)
+
+# ---- prepare ----
+task prepare-call-hierarchy
+  take server, like language-server
+  take message, like dynamic
+  take params, like dynamic
+  take outbox, like list, like dynamic
+  like dynamic
+
+  firm found, settled(server, params, outbox)
+  firm position, position-of(params)
+
+  sift found
+    case some
+      take doc
+
+      sift doc.view
+        case some
+          take view
+
+          sift symbol-at(view.index, inner-position(view.map, position))
+            case some
+              take named
+
+              sift named.scope
+                case some
+                  back respond(message, null-value())
+                case none
+                  firm skipped, true
+
+              sift locate(server, doc, view, named)
+                case some
+                  take place
+                  flex items, make list
+
+                  items.push
+                    make hierarchy-item
+                      bind name, written-name(named.name)
+                      bind kind, 12
+                      bind uri, place.uri
+                      bind range, place.range
+                      bind selection-range, place.range
+                      bind data
+                        make item-data
+                          bind name, named.name
+                          bind uri, doc.uri
+
+                  back respond(message, items)
+
+                case none
+                  back respond(message, null-value())
+
+            case none
+              back respond(message, null-value())
+
+        case none
+          back respond(message, null-value())
+
+    case none
+      back respond(message, null-value())
+
+# ---- incoming ----
+# the index of a document or file a reference was found in
+task source-at, mark private
+  take server, like language-server
+  take where, like text
+  like maybe, like span-source
+
+  case server.documents.has(where)
+    sift server.documents.get(where).view
+      case some
+        take view
+        back
+          make some
+            make span-source
+              bind index, view.index
+              bind map, view.map
+
+      case none
+        firm skipped, true
+
+  firm file, path-for(where)
+
+  case is-absent(file)
+    back make none
+
+  firm real, canonical(file)
+
+  sift read-text(server.workspace, real)
+    case some
+      take body
+
+      sift index-file(server.workspace, real, body)
+        case some
+          take indexed
+          back
+            make some
+              make span-source
+                bind index, indexed.index
+                bind map, indexed.map
+
+        case none
+          back make none
+
+    case none
+      back make none
+
+# whether a scope's span, placed in the author's text, holds a
+# position (both ends inclusive)
+task scope-holds, mark private
+  take where, like span
+  take line, like number
+  take column, like number
+  like boolean
+
+  firm after
+    or
+      is-below(where.start.line, line)
+      and is-equal(where.start.line, line), is-maximum(where.start.column, column)
+
+  case not(after)
+    back false
+
+  back
+    or
+      is-above(where.end.line, line)
+      and is-equal(where.end.line, line), is-minimum(where.end.column, column)
+
+task incoming-calls
+  take server, like language-server
+  take params, like dynamic
+  like list, like incoming-call
+
+  firm item, require-param(item-of(params), 'item')
+  firm uri, item-data-uri(item)
+  firm name, item-name(item)
+  flex out, make list
+
+  case not(is-non-empty-text(uri))
+    back out
+
+  case not(server.documents.has(uri))
+    back out
+
+  firm doc, server.documents.get(uri)
+
+  case not(is-non-empty-text(name))
+    back out
+
+  sift doc.view
+    case some
+      take view
+      flex calls, make hash
+      flex order, make list
+      firm named, make named-symbol, bind name, name
+
+      # each place the name is written, grouped by the task that
+      # holds it
+      firm found, occurrences(server, doc, view, named, false)
+
+      walk keys(found)
+        take where
+
+        sift source-at(server, where)
+          case some
+            take source
+
+            walk found.get(where)
+              take one
+              flex holder, make none
+
+              walk source.index.scopes
+                take scope
+                firm placed, outer-span(source.map, scope.span)
+                case scope-holds(placed, one.start.line, one.start.column)
+                  save holder, make some, scope
+
+                  halt
+
+              flex own, false
+
+              sift holder
+                case some
+                  take caller
+                  save own
+                    and
+                      is-equal(caller.name, name)
+                      is-equal(where, uri)
+
+                case none
+                  save own, true
+
+              # the definition itself is not a call of it
+              case own
+                case source.index.definitions.has(name)
+                  sift source.index.definitions.get(name).at
+                    case some
+                      take written
+
+                      case
+                        is-equal outer-span(source.map, written).start.line
+                          one.start.line
+
+                        turn next
+
+                    case none
+                      firm skipped, true
+
+              sift holder
+                case some
+                  take caller
+                  flex where-at, caller.span
+
+                  case source.index.definitions.has(caller.name)
+                    sift source.index.definitions.get(caller.name).at
+                      case some
+                        take written
+                        save where-at, written
+                      case none
+                        firm skipped, true
+
+                  firm range, to-range(outer-span(source.map, where-at))
+                  firm key, '{where}#{caller.name}'
+
+                  case not(calls.has(key))
+                    firm entry
+                      make incoming-call
+                        bind from
+                          make hierarchy-item
+                            bind name, written-name(caller.name)
+                            bind kind, 12
+                            bind uri, where
+                            bind range, to-range(outer-span(source.map, caller.span))
+                            bind selection-range, range
+                            bind data
+                              make item-data
+                                bind name, caller.name
+                                bind uri, where
+                        bind from-ranges, make list
+
+                    calls.set(key, entry)
+                    order.push(key)
+
+                  firm entry, calls.get(key)
+
+                  entry.from-ranges.push(to-range(one))
+                  calls.set(key, entry)
+
+                case none
+                  turn next
+
+          case none
+            firm skipped, true
+
+      walk order
+        take key
+        out.push(calls.get(key))
+
+      back out
+
+    case none
+      back out
+
+# ---- outgoing ----
+task outgoing-calls
+  take server, like language-server
+  take params, like dynamic
+  like list, like outgoing-call
+
+  firm item, require-param(item-of(params), 'item')
+  firm uri, item-data-uri(item)
+
+  # not `name`: an arm over a statement or an expression binds
+  # its own `name` field (arm shadows)
+  firm asked-name, item-name(item)
+  flex out, make list
+
+  case not(is-non-empty-text(uri))
+    back out
+
+  case not(server.documents.has(uri))
+    back out
+
+  firm doc, server.documents.get(uri)
+
+  sift doc.view
+    case some
+      take view
+
+      case not(is-non-empty-text(asked-name))
+        back out
+
+      flex chosen, make list
+
+      walk view.program
+        take statement
+
+        sift statement
+          case function
+            case
+              and
+                is-equal(chosen.length, 0)
+                is-equal(statement.name, asked-name)
+
+              chosen.push(statement)
+
+          miss firm skipped, true
+
+      case is-equal(chosen.length, 0)
+        back out
+
+      flex calls, make hash
+      flex order, make list
+      firm index, view.index
+
+      walk calls-of(chosen)
+        take call
+
+        sift call
+          case call
+            sift callee
+              case variable
+                take name, name callee-name
+                take span, name callee-span
+
+                # a call of a parameter (a task passed in) is
+                # not a call of a definition
+                flex own-param, false
+
+                walk index.scopes
+                  take scope
+
+                  case is-equal(scope.name, asked-name)
+                    walk scope.locals
+                      take local
+
+                      case is-equal(local.name, callee-name)
+                        save own-param, true
+
+                    halt
+
+                case own-param
+                  turn next
+
+                flex from, callee-span
+
+                walk index.references
+                  take ref
+
+                  case
+                    and
+                      is-equal(ref.name, callee-name)
+                      is-equal(ref.span.start.line, callee-span.start.line)
+                      is-equal(ref.span.start.column, callee-span.start.column)
+
+                    sift ref.at
+                      case some
+                        take written
+                        save from, written
+                      case none
+                        firm skipped, true
+
+                    halt
+
+                sift
+                  locate server, doc, view, make named-symbol, bind name, callee-name
+
+                  case some
+                    take place
+
+                    case not(calls.has(callee-name))
+                      firm entry
+                        make outgoing-call
+                          bind to
+                            make hierarchy-item
+                              bind name, written-name(callee-name)
+                              bind kind, 12
+                              bind uri, place.uri
+                              bind range, place.range
+                              bind selection-range, place.range
+                              bind data
+                                make item-data
+                                  bind name, callee-name
+                                  bind uri, place.uri
+                          bind from-ranges, make list
+
+                      calls.set(callee-name, entry)
+                      order.push(callee-name)
+
+                    firm entry, calls.get(callee-name)
+
+                    entry.from-ranges.push(outer-range(view.map, to-range(from)))
+                    calls.set(callee-name, entry)
+
+                  case none
+                    turn next
+
+              miss turn next
+
+          miss firm skipped, true
+
+      walk order
+        take key
+        out.push(calls.get(key))
+
+      back out
+
+    case none
+      back out
+
+task incoming-calls-request
+  take server, like language-server
+  take message, like dynamic
+  take params, like dynamic
+  like dynamic
+
+  back respond(message, incoming-calls(server, params))
+
+task outgoing-calls-request
+  take server, like language-server
+  take message, like dynamic
+  take params, like dynamic
+  like dynamic
+
+  back respond(message, outgoing-calls(server, params))

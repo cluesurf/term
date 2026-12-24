@@ -1,0 +1,1015 @@
+# The Kotlin emitter's helpers that read no emitter state: a
+# Term name to its Kotlin spellings (camelCase with the hard
+# keywords backticked, PascalCase with the java.lang classes
+# kept apart), the inference variables a type holds, whether a
+# type mentions a generic, a type with the receiver widened to
+# its mask, a float literal, and the walkers a `fill` or `melt`
+# with a form needs.
+#
+# Ported from compile/kotlin.ts (self-hosting, 2026-10-06),
+# which stays as the face and keeps the runtime texts
+# (`KOTLIN_TEXT`, `KOTLIN_LONGS`, `KOTLIN_HELPERS`, the form
+# walkers' shared helpers) and `hoistKotlinImports`.
+#
+# A text counts code points here, and JavaScript counts UTF-16
+# units. They agree on every name the emitter meets, which hold
+# nothing past U+FFFF, except where a name STARTS with such a
+# character: JavaScript upper-cased half a pair (a no-op), and
+# so does this, by leaving such a character as it is.
+load @fate/base/list
+  find list
+  find get
+  find join
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find rune-count
+  find rune-at
+  find rune-code-at
+  find substring
+  find to-upper-case
+
+load @fate/base/text/casing
+  find camelize-hyphenated
+
+load @fate/compiler/compile/node
+  find type
+  find expression
+
+load @fate/compiler/compile/backend/shapes
+  find form-spec
+  find form-kind
+  find inspect-kind
+  find inspect-field
+
+load @fate/compiler/term/quote
+  find json-quote
+
+load @fate/compiler/base/collection-helpers
+  find join-texts
+  find word-set
+
+# ---- small helpers ----
+form kotlin-name-cache, mark shared
+  link entries
+    like hash
+      like text
+      like text
+  link count, like number
+
+firm kotlin-name-cache-limit, 16384
+
+task create-kotlin-name-cache, mark private
+  like kotlin-name-cache
+
+  back
+    make kotlin-name-cache
+      bind entries, make hash
+      bind count, 0
+
+task store-cached-name, mark private
+  take cache, like kotlin-name-cache
+  take key, like text
+  take value, like text
+
+  case is-minimum(cache.count, kotlin-name-cache-limit)
+    save cache.entries, make hash
+    save cache.count, 0
+
+  save cache.entries.{key}, value
+  save cache.count, add(cache.count, 1)
+
+# ---- names ----
+# Kotlin's hard keywords: one used as an identifier is
+# backticked, in the declaration and every reference alike.
+# Hoisted once at module load into an O(1) hash table.
+firm kotlin-keyword-set
+  word-set
+    'as'
+    'break'
+    'class'
+    'continue'
+    'do'
+    'else'
+    'false'
+    'for'
+    'fun'
+    'if'
+    'in'
+    'interface'
+    'is'
+    'null'
+    'object'
+    'package'
+    'return'
+    'super'
+    'this'
+    'throw'
+    'true'
+    'try'
+    'typealias'
+    'typeof'
+    'val'
+    'var'
+    'when'
+    'while'
+
+# the default-imported classes (java.lang, kotlin,
+# kotlin.collections, kotlin.text) the emitted program and the
+# runtime shims name bare: a Term name that would spell one
+# takes a `Term` prefix, since a class declared in the file wins
+# over the import. `form result` took kotlin.Result from
+# job.kt's continuations and `form
+# throwable` every emitted catch (item term-self-host-001-0752).
+# The list is every such name the Kotlin emitter, its prelude
+# and the runtimes write bare (tmp/self-host/0752/scan-emit.ts),
+# less the Term primitives' own spellings (Boolean, Number,
+# Integer, List, Unit, Any, Map, Array), which a `like` reaches
+# through kotlin-primitive and the checker's seeding. Hoisted
+# once at module load into an O(1) hash table.
+firm jvm-shadowed-set
+  word-set
+    'System'
+    'Math'
+    'Thread'
+    'Runtime'
+    'Process'
+    'ProcessBuilder'
+    'Character'
+    'StringBuilder'
+    'Result'
+    'Throwable'
+    'Error'
+    'Exception'
+    'Set'
+    'Sequence'
+    'Comparable'
+    'Iterator'
+    'Iterable'
+    'Triple'
+    'Byte'
+    'Short'
+    'Float'
+    'Char'
+    'Enum'
+    'Class'
+    'Pair'
+    'Regex'
+    'Nothing'
+    'MutableList'
+    'MutableMap'
+    'ArrayList'
+    'HashMap'
+    'LinkedHashMap'
+    'Collection'
+    'CharSequence'
+    'Object'
+    'Function'
+    'String'
+    'Long'
+    'Int'
+    'Double'
+    'ByteArray'
+    'LongArray'
+    'CharArray'
+    'IntArray'
+    'DoubleArray'
+    'RuntimeException'
+    'IllegalStateException'
+    'IllegalArgumentException'
+    'ArithmeticException'
+    'IndexOutOfBoundsException'
+    'NumberFormatException'
+    'TermException'
+    'TermText'
+    'TermLongs'
+    'TermStop'
+    'TermValued'
+
+firm kotlin-raw-camel-cache, create-kotlin-name-cache()
+
+firm kotlin-camel-cache, create-kotlin-name-cache()
+
+firm kotlin-pascal-cache, create-kotlin-name-cache()
+
+# every `-` before a lowercase letter or a digit dropped and
+# that character upper-cased (`sha-256` to `sha256`), as
+# `/-([a-z0-9])/g` did. Any other `-` stays
+task kotlin-raw-camel
+  take name, like text
+  like text
+
+  case kotlin-raw-camel-cache.entries.has(name)
+    back kotlin-raw-camel-cache.entries.get(name)
+
+  firm out, camelize-hyphenated(name)
+
+  store-cached-name(kotlin-raw-camel-cache, name, out)
+  back out
+
+# a Term name as a Kotlin identifier: `main` is `main_` (the
+# program's start is `main`), a keyword is backticked
+task kotlin-camel
+  take name, like text
+  like text
+
+  case kotlin-camel-cache.entries.has(name)
+    back kotlin-camel-cache.entries.get(name)
+
+  flex spelled, kotlin-raw-camel(name)
+  flex result, spelled
+
+  fork
+    case is-equal(spelled, 'main')
+      save result, 'main_'
+    miss
+      # every qualified host call starts from the package
+      # `kotlin` (`kotlin.run`) or `java` (`java.util.*`), and a
+      # local value of either name would shadow it
+      fork
+        case is-equal(spelled, 'kotlin')
+          save result, 'kotlin_'
+        miss
+          fork
+            case is-equal(spelled, 'java')
+              save result, 'java_'
+            miss
+              case kotlin-keyword-set.has(spelled)
+                save result, '`{spelled}`'
+
+  store-cached-name(kotlin-camel-cache, name, result)
+  back result
+
+# a Term name as a Kotlin class name
+task kotlin-pascal
+  take name, like text
+  like text
+
+  case kotlin-pascal-cache.entries.has(name)
+    back kotlin-pascal-cache.entries.get(name)
+
+  firm c, kotlin-raw-camel(name)
+  flex spelled, c
+
+  case is-above(rune-count(c), 0)
+    case is-below(rune-code-at(c, 0), 65536)
+      save spelled, '{to-upper-case(rune-at(c, 0))}{substring(c, 1)}'
+
+  flex result, spelled
+
+  case jvm-shadowed-set.has(spelled)
+    save result, 'Term{spelled}'
+
+  store-cached-name(kotlin-pascal-cache, name, result)
+  back result
+
+# the seed primitive forms by name, for a `named` reference the
+# checker did not seed, `''` for any other
+task kotlin-primitive
+  take name, like text
+  like text
+
+  case is-equal(name, 'text')
+    back 'String'
+  case is-equal(name, 'boolean')
+    back 'Boolean'
+  case
+    or
+      is-equal(name, 'number')
+      is-equal(name, 'integer')
+
+    back 'Long'
+  case is-equal(name, 'float')
+    back 'Double'
+
+  back ''
+
+# ---- types ----
+task add-number, mark private
+  take values, like list, like number
+  take value, like number
+
+  walk values
+    take one
+
+    case is-equal(one, value)
+      back
+
+  values.push(value)
+
+# the inference-variable ids a type holds, each once, in the
+# order met: each an implicit generic of its task
+task collect-vars
+  take given, like maybe, like type
+  take into, like list, like number
+
+  sift given
+    case some
+      take known
+
+      sift known
+        case variable
+          take var-id
+          add-number(into, var-id)
+        case array
+          take element
+          collect-vars
+            make some, element
+            into
+
+        case map
+          take key, name key-type
+          take value, name value-type
+          collect-vars
+            make some, key-type
+            into
+          collect-vars
+            make some, value-type
+            into
+
+        case function
+          take params, name fn-params
+          take result, name fn-result
+
+          walk fn-params
+            take one
+            collect-vars
+              make some, one
+              into
+
+          collect-vars
+            make some, fn-result
+            into
+
+        case named
+          take name, name named-name
+
+          # the props argument of `exception` lives in the
+          # carrier, never a generic of the task (decision 085)
+          case is-unequal(named-name, 'exception')
+            walk args
+              take one
+              collect-vars
+                make some, one
+                into
+
+        miss firm nothing, 0
+
+    case none
+      firm nothing, 0
+
+# whether a type mentions the generic `name`
+task type-mentions
+  take given, like maybe, like type
+  take name, like text
+  like boolean
+
+  sift given
+    case some
+      take known
+
+      sift known
+        case named
+          take name, name named-name
+
+          case is-equal(named-name, name)
+            back true
+
+          walk args
+            take one
+
+            case
+              type-mentions
+                make some, one
+                name
+
+              back true
+
+          back false
+
+        case array
+          take element
+          back
+            type-mentions
+              make some, element
+              name
+
+        case map
+          take key, name key-type
+          take value, name value-type
+          back
+            or
+              type-mentions
+                make some, key-type
+                name
+              type-mentions
+                make some, value-type
+                name
+
+        case function
+          take params, name fn-params
+          take result, name fn-result
+
+          walk fn-params
+            take one
+
+            case
+              type-mentions
+                make some, one
+                name
+
+              back true
+
+          back
+            type-mentions
+              make some, fn-result
+              name
+
+        miss back false
+
+    case none
+      back false
+
+task subbed-self, mark private
+  take one, like type
+  take target, like text
+  take mask, like text
+  like type
+
+  sift
+    sub-self
+      make some, one
+      target
+      mask
+    case some
+      take found
+      back found
+    case none
+      back one
+
+# the receiver type widened to the mask's interface: Kotlin has
+# no `Self`. Always widens explicit `self`; widens `target` only
+# for non-primitive forms so concrete primitive parameter/result
+# types are never rewritten to the mask.
+task sub-self
+  take given, like maybe, like type
+  take target, like text
+  take mask, like text
+  like maybe, like type
+
+  sift given
+    case some
+      take known
+
+      sift known
+        case named
+          take name, name named-name
+
+          case
+            or
+              is-equal(named-name, 'self')
+              and is-equal(named-name, target), is-equal(kotlin-primitive(target), '')
+
+            firm widened, make type.named, bind name, mask
+            back make some, widened
+
+          # a type with no arguments is left as it is: its
+          # spelling is the same either way
+          flex widened-args, make list
+          walk args
+            take one
+            widened-args.push(subbed-self(one, target, mask))
+
+          case is-equal(widened-args.length, 0)
+            back given
+
+          firm widened
+            make type.named
+              bind name, named-name
+              bind args, widened-args
+
+          back make some, widened
+
+        case array
+          take element
+          firm widened
+            make type.array, bind element, subbed-self(element, target, mask)
+
+          back make some, widened
+
+        case map
+          take key, name key-type
+          take value, name value-type
+          firm widened
+            make type.map
+              bind key, subbed-self(key-type, target, mask)
+              bind value, subbed-self(value-type, target, mask)
+
+          back make some, widened
+
+        case function
+          take params, name fn-params
+          take result, name fn-result
+          flex widened-params, make list
+          walk fn-params
+            take one
+            widened-params.push(subbed-self(one, target, mask))
+
+          flex kept-effects, make list
+          walk effects
+            take one
+            kept-effects.push(one)
+
+          firm widened
+            make type.function
+              bind params, widened-params
+              bind result, subbed-self(fn-result, target, mask)
+              bind effects, kept-effects
+
+          back make some, widened
+
+        miss back given
+
+    case none
+      back given
+
+task subbed-self-only, mark private
+  take one, like type
+  take mask, like text
+  like type
+
+  sift
+    sub-self-only
+      make some, one
+      mask
+    case some
+      take found
+      back found
+    case none
+      back one
+
+# replace only explicit `like self` references with the mask
+# interface type
+task sub-self-only
+  take given, like maybe, like type
+  take mask, like text
+  like maybe, like type
+
+  sift given
+    case some
+      take known
+
+      sift known
+        case named
+          take name, name named-name
+
+          case is-equal(named-name, 'self')
+            firm widened, make type.named, bind name, mask
+            back make some, widened
+
+          flex widened-args, make list
+          walk args
+            take one
+            widened-args.push(subbed-self-only(one, mask))
+
+          case is-equal(widened-args.length, 0)
+            back given
+
+          firm widened
+            make type.named
+              bind name, named-name
+              bind args, widened-args
+
+          back make some, widened
+
+        case array
+          take element
+          firm widened, make type.array, bind element, subbed-self-only(element, mask)
+
+          back make some, widened
+
+        case map
+          take key, name key-type
+          take value, name value-type
+          firm widened
+            make type.map
+              bind key, subbed-self-only(key-type, mask)
+              bind value, subbed-self-only(value-type, mask)
+
+          back make some, widened
+
+        case function
+          take params, name fn-params
+          take result, name fn-result
+          flex widened-params, make list
+          walk fn-params
+            take one
+            widened-params.push(subbed-self-only(one, mask))
+
+          flex kept-effects, make list
+          walk effects
+            take one
+            kept-effects.push(one)
+
+          firm widened
+            make type.function
+              bind params, widened-params
+              bind result, subbed-self-only(fn-result, mask)
+              bind effects, kept-effects
+
+          back make some, widened
+
+        miss back given
+
+    case none
+      back given
+
+# a float literal: a whole number takes a `.0`, so it is a
+# Double and not a Long (an exponent is already a float)
+task float-literal
+  take value, like float
+  like text
+
+  firm text, '{value}'
+
+  case or(is-equal(text, 'Infinity'), is-equal(text, 'inf'))
+    back 'Double.POSITIVE_INFINITY'
+
+  case or(is-equal(text, '-Infinity'), is-equal(text, '-inf'))
+    back 'Double.NEGATIVE_INFINITY'
+
+  case or(is-equal(text, 'NaN'), is-equal(text, '-NaN'))
+    back 'Double.NaN'
+
+  firm size, rune-count(text)
+  flex at, 0
+
+  walk case, is-below(at, size)
+    firm code, rune-code-at(text, at)
+
+    case
+      or
+        is-equal(code, 46)
+        is-equal(code, 101)
+        is-equal(code, 69)
+
+      back text
+
+    save at, add(at, 1)
+
+  back '{text}.0'
+
+# a type a Double carries: the checker's float, or the `float`
+# it was declared as
+task is-decimal
+  take given, like maybe, like type
+  like boolean
+
+  sift given
+    case some
+      take known
+
+      sift known
+        case float
+          back true
+        case named
+          take name, name named-name
+          back is-equal(named-name, 'float')
+        miss back false
+
+    case none
+      back false
+
+# ---- filling a form from data ----
+task fill-of, mark private
+  take kind, like form-kind
+  take value, like text
+  take path, like text
+  take optional, like boolean
+  like text
+
+  sift kind
+    case text
+      back '__termText({value}, {path}, {optional})'
+    case number
+      back '__termNumber({value}, {path}, {optional})'
+    case decimal
+      back '__termDecimal({value}, {path}, {optional})'
+    case flag
+      back '__termFlag({value}, {path}, {optional})'
+    case data
+      back '__termData({value}, {path}, {optional})'
+    case list
+      take item
+      back '__termList({value}, {path}, {optional}) \{ d, p -> {fill-of(item, 'd', 'p', false)} \}'
+    case form
+      take spec
+      back '__fill{kotlin-pascal(spec.form)}(__termData({value}, {path}, {optional}), {path})'
+
+    # absent or void is none, anything else some of the value
+    # filled as the item (term/stdlib-parity decision 001)
+    case optional
+      take item
+      back '(({value}).let \{ d -> if (d == null || d is DataBlank) MaybeNone else MaybeSome(value = {fill-of(item, 'd', path, false)}) \})'
+    miss back '0L'
+
+task melt-of, mark private
+  take kind, like form-kind
+  take value, like text
+  like text
+
+  sift kind
+    case text
+      back 'DataText(value = {value})'
+    case number
+      back 'DataNumber(value = {value})'
+    case decimal
+      back 'DataDecimal(value = {value})'
+    case flag
+      back 'DataFlag(value = {value})'
+    case data
+      back value
+    case list
+      take item
+      back 'DataArray(list = ({value}).mapTo(ArrayList()) \{ x -> {melt-of(item, 'x')} \})'
+    case form
+      take spec
+      back '__melt{kotlin-pascal(spec.form)}({value})'
+
+    # a maybe held anywhere but a field is none as void (a
+    # field's own is left out when none, in the walker)
+    case optional
+      take item
+      back '(({value}).let \{ m -> if (m is MaybeSome) {melt-of(item, 'm.value')} else DataBlank \})'
+    miss back 'DataBlank'
+
+# the test that a value is empty, for an optional field a melt
+# leaves out, `''` for a kind that has none
+task empty-test, mark private
+  take kind, like form-kind
+  take value, like text
+  like text
+
+  sift kind
+    case text
+      back '({value}).isEmpty()'
+    case number
+      back '(({value}) == 0L)'
+    case decimal
+      back '(({value}) == 0.0)'
+    case flag
+      back '(({value}) == false)'
+    case list
+      back '({value}).isEmpty()'
+    case data
+      back '({value} is DataBlank)'
+    miss back ''
+
+# The walkers a module's `fill` / `melt` with a form need, a
+# function per form, fills first: a value that does not fit
+# throws `data-mismatch`. The helpers they share are the face's
+# text, written before them
+task kotlin-form-walkers
+  take fills, like list, like form-spec
+  take melts, like list, like form-spec
+  like list, like text
+
+  flex out, make list
+
+  walk fills
+    take spec
+    flex known, make list
+    flex fields, make list
+
+    walk spec.fields
+      take field
+      known.push(json-quote(field.name))
+      fields.push
+        '{kotlin-camel(field.name)} = {fill-of(field.kind, 'find({json-quote(field.name)})', '__termPath(path, {json-quote(field.name)})', field.optional)}'
+
+    firm form-name, kotlin-pascal(spec.form)
+    flex fill-lines, make list
+
+    fill-lines.push('fun __fill{form-name}(value: Data, path: String): {form-name} \{')
+    fill-lines.push('    val entries = __termEntries(value, path)')
+    fill-lines.push
+      '    val known = kotlin.collections.setOf({join-texts(known, ', ')})'
+    fill-lines.push
+      '    for (e in entries) \{ if (!known.contains(e.name)) __termMismatch(__termPath(path, e.name), "is not in the form") \}'
+    fill-lines.push
+      '    fun find(name: String): Data? = entries.firstOrNull \{ it.name == name \}?.base'
+    fill-lines.push('    return {form-name}({join-texts(fields, ', ')})')
+    fill-lines.push('\}')
+    out.push(join-texts(fill-lines, '\n'))
+
+  walk melts
+    take spec
+    flex lines, make list
+
+    walk spec.fields
+      take field
+      firm value, 'value.{kotlin-camel(field.name)}'
+      firm entry
+        'list.add(DataEntry(name = {json-quote(field.name)}, base = {melt-of(field.kind, value)}))'
+      flex empty, ''
+
+      case field.optional
+        save empty, empty-test(field.kind, value)
+
+      flex present, make none
+
+      sift field.kind
+        case optional
+          take item
+          save present, make some, item
+        miss firm nothing, 0
+
+      sift present
+        case some
+          take item
+          lines.push
+            '    ({value}).let \{ m -> if (m is MaybeSome) \{ list.add(DataEntry(name = {json-quote(field.name)}, base = {melt-of(item, 'm.value')})) \} \}'
+
+        case none
+          fork
+            case is-present(empty)
+              lines.push('    if (!{empty}) \{ {entry} \}')
+            miss
+              lines.push('    {entry}')
+
+    firm form-name, kotlin-pascal(spec.form)
+    flex melt-out, make list
+
+    melt-out.push('fun __melt{form-name}(value: {form-name}): Data \{')
+    melt-out.push('    val list = kotlin.collections.mutableListOf<DataEntry>()')
+    melt-out.push(join-texts(lines, '\n'))
+    melt-out.push('    return DataHash(list = list)')
+    melt-out.push('\}')
+    out.push(join-texts(melt-out, '\n'))
+
+  back out
+
+# ---- inspect: a value as one line of Term construction (term/base-v1 decision 001)
+# ----
+# the text `inspect` writes for a value of the kind
+# (backend-shapes.tree `inspect-kind`). A record or a union is a
+# call of its walker, written into `walkers` once by its key;
+# every scalar is debug.tree's own task, so its bytes are every
+# backend's. `spell` is the emitter's Kotlin type for a Term
+# type, `class-of` a case's class by its form and case
+task kotlin-inspect-of
+  take kind, like inspect-kind
+  take value, like text
+  take walkers
+    like hash
+      like text
+      like text
+  take spell
+    like task
+      take given, like type
+      like text
+  take class-of
+    like task
+      take form-name, like text
+      take case-name, like text
+      like text
+  like text
+
+  sift kind
+    case text
+      back 'showText({value})'
+    case number
+      back 'showInteger({value})'
+    case decimal
+      back 'showDecimal({value})'
+    case flag
+      back 'showFlag({value})'
+    case blank
+      back '"void"'
+    case list
+      take item
+      back '("list(" + ({value}).joinToString(", ") \{ x -> {kotlin-inspect-of(item, 'x', walkers, spell, class-of)} \} + ")")'
+    case map
+      take keys
+      take values
+      back '("hash(" + ({value}).entries.joinToString(", ") \{ e -> {kotlin-inspect-of(keys, 'e.key', walkers, spell, class-of)} + " " + {kotlin-inspect-of(values, 'e.value', walkers, spell, class-of)} \} + ")")'
+    case record
+      kotlin-inspect-walker(kind, walkers, spell, class-of)
+      back '__inspect{kotlin-pascal(kind.key)}({value})'
+    case union
+      kotlin-inspect-walker(kind, walkers, spell, class-of)
+      back '__inspect{kotlin-pascal(kind.key)}({value})'
+    case again
+      back '__inspect{kotlin-pascal(kind.key)}({value})'
+
+    # a caught exception: its form and its note, and its flow
+    case raised
+      back '(({value}).form + "(note " + showText(({value}).note) + ", flow list(" + ({value}).flow.joinToString(", ") \{ showText(it) \} + "))")'
+    case opaque
+      back '"opaque({kind.name})"'
+
+# `name(field value, ...)` from the texts of the fields, or the
+# name alone for none
+task kotlin-inspect-named, mark private
+  take name, like text
+  take parts, like list, like text
+  like text
+
+  case is-equal(parts.length, 0)
+    back '"{name}"'
+
+  back '("{name}(" + kotlin.collections.listOf({join-texts(parts, ', ')}).joinToString(", ") + ")")'
+
+# a record's or a union's walker, written once by its key: a
+# `when` over a union's case classes. A case class carries only
+# the type arguments its own fields mention (`heads`), so it is
+# tested with that many stars and read through a cast
+task kotlin-inspect-walker, mark private
+  take kind, like inspect-kind
+  take walkers
+    like hash
+      like text
+      like text
+  take spell
+    like task
+      take given, like type
+      like text
+  take class-of
+    like task
+      take form-name, like text
+      take case-name, like text
+      like text
+
+  sift kind
+    case record
+      case walkers.has(key)
+        back
+
+      walkers.set(key, '')
+
+      flex parts, make list
+      walk fields
+        take field
+        parts.push
+          '("{field.name} " + {kotlin-inspect-of(field.kind, 'value.{kotlin-camel(field.name)}', walkers, spell, class-of)})'
+
+      walkers.set key
+        'fun __inspect{kotlin-pascal(key)}(value: {spell(kind.type)}): String = {kotlin-inspect-named(name, parts)}'
+
+    case union
+      case walkers.has(key)
+        back
+
+      walkers.set(key, '')
+
+      flex arms, make list
+
+      walk cases
+        take one
+        firm cls, class-of(name, one.name)
+        flex parts, make list
+        walk one.fields
+          take field
+          parts.push
+            '("{field.name} " + {kotlin-inspect-of(field.kind, 'c.{kotlin-camel(field.name)}', walkers, spell, class-of)})'
+
+        firm shown, kotlin-inspect-named(one.name, parts)
+
+        fork
+          case is-equal(one.fields.length, 0)
+            arms.push('  is {cls} -> {shown}')
+          miss
+            flex stars, make list
+            flex args, make list
+
+            walk one.heads
+              take head
+              stars.push('*')
+              args.push(spell(head))
+
+            flex tested, cls
+            flex cast, cls
+
+            case is-above(stars.length, 0)
+              save tested, '{cls}\<{join-texts(stars, ', ')}\>'
+              save cast, '{cls}\<{join-texts(args, ', ')}\>'
+
+            arms.push
+              '  is {tested} -> kotlin.run \{ val c = value as {cast}; {shown} \}'
+
+      flex union-lines, make list
+
+      union-lines.push('@Suppress("UNCHECKED_CAST", "USELESS_CAST")')
+      union-lines.push
+        'fun __inspect{kotlin-pascal(key)}(value: {spell(kind.type)}): String = when (value) \{'
+      union-lines.push(join-texts(arms, '\n'))
+      union-lines.push('  else -> "opaque({name})"')
+      union-lines.push('\}')
+      walkers.set(key, join-texts(union-lines, '\n'))
+
+    miss firm nothing, 0

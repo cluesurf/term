@@ -5,7 +5,7 @@
 // `{ kind, size, changed, inode }` matching `StatRaw`.
 //
 // The import is named `blockingFs` so prelude concatenation never collides
-// with `node:fs/promises`. Reached only through `@term/base/file/blocking`.
+// with `node:fs/promises`. Reached only through `@fate/base/file/blocking`.
 import * as blockingFs from 'node:fs'
 
 type BlockingBytesRaw = {

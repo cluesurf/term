@@ -1,0 +1,3536 @@
+# Elaboration, part two: rewriting kernel terms. A first-order
+# match of a lemma's side against a term, its other side
+# instantiated, one rewrite leftmost-outermost, rewriting to a
+# fixed point under fuel, the shapes of a commutativity and an
+# associativity law, and normalizing and rewriting modulo
+# associativity and commutativity. Every task reads terms only,
+# never the kernel's state.
+#
+# Ported from check/elaborate.ts (self-hosting, 2026-10-06),
+# which stays as the face and says where each is used. The
+# decisions:
+#
+# - a rule's `holes` was a set or absent. It is a hash of its members to `true`,
+# empty where the original had none,
+#     which reads the same: an absent set and an empty one hold no hole
+# - a lambda rebuilt keeps the source's name for its binder, there or absent, as the
+# original's spread kept it
+#
+# - the operands of an AC chain are sorted by their printed form, stably, as
+# JavaScript's `sort` did. The texts are compared by code point
+# (`ordering/from-texts`), where its comparator's `<` compared
+# UTF-16 units: the two differ only between a character past the
+# Basic Multilingual Plane and one in its top range, in a
+# constant's name
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/ordering
+  find ordering
+  find from-texts
+
+load @fate/compiler/check/judging
+  find kernel-term
+  find eq-level
+  find show-term
+
+# a lemma directed left to right: `binder-count` leading
+# universal binders, whose variables are its holes, and any more
+# holes by their base index (a generalized induction hypothesis)
+form rewrite-rule
+  link binder-count, like number
+  link lhs, like kernel-term
+  link rhs, like kernel-term
+  link holes
+    like hash
+      like number
+      like boolean
+
+# an equation an AC rewrite fires, its sides at the goal's own
+# depth
+form equation
+  link lhs, like kernel-term
+  link rhs, like kernel-term
+
+# one preorder token in the rewrite discrimination tree
+form rewrite-discr-key
+  link label, like text
+  link arity, like number
+
+# one node in the multi-level rewrite discrimination tree
+form rewrite-discr-node, mark shared
+  link edge-arity, like number
+  link children
+    like hash
+      like text
+      like rewrite-discr-node
+  link wildcard, like maybe, like rewrite-discr-node
+  link entries, like list, like number
+
+# multi-level DiscrTree + head partition of rewrite lemmas
+# preserving exact declaration-order priority
+form rewrite-rule-index
+  link rules, like list, like rewrite-rule
+  link rule-heads, like list, like text
+  link by-head
+    like hash
+      like text
+      like list, like number
+  link wildcard, like list, like number
+  link discr-top, like rewrite-discr-node
+
+# a chain of one AC operator, flattened to its operands
+form ac-chain
+  link op, like text
+  link operands, like list, like kernel-term
+
+# exact structural equality of two kernel terms (never lossy
+# `show-term`)
+task terms-equal
+  take left, like kernel-term
+  take right, like kernel-term
+  like boolean
+
+  sift left
+    case var
+      take left-index
+
+      sift right
+        case var
+          take right-index
+          back is-equal(left-index, right-index)
+        miss back false
+
+    case meta
+      take left-id
+
+      sift right
+        case meta
+          take right-id
+          back is-equal(left-id, right-id)
+        miss back false
+
+    case const
+      take left-name
+
+      sift right
+        case const
+          take right-name
+          back is-equal(left-name, right-name)
+        miss back false
+
+    case type
+      take left-level
+
+      sift right
+        case type
+          take right-level
+          back eq-level(left-level, right-level)
+        miss back false
+
+    case prop
+      sift right
+        case prop
+          back true
+        miss back false
+
+    case sort
+      take left-level
+
+      sift right
+        case sort
+          take right-level
+          back eq-level(left-level, right-level)
+        miss back false
+
+    case pi
+      take mult, name left-mult
+      take domain, name left-domain
+      take codomain, name left-codomain
+
+      sift right
+        case pi
+          take mult, name right-mult
+          take domain, name right-domain
+          take codomain, name right-codomain
+          back
+            and
+              is-equal('{left-mult}', '{right-mult}')
+              and terms-equal(left-domain, right-domain), terms-equal(left-codomain, right-codomain)
+
+        miss back false
+
+    case lam
+      take body, name left-body
+
+      sift right
+        case lam
+          take body, name right-body
+          back terms-equal(left-body, right-body)
+        miss back false
+
+    case app
+      take fun, name left-fun
+      take arg, name left-arg
+
+      sift right
+        case app
+          take fun, name right-fun
+          take arg, name right-arg
+          back
+            and
+              terms-equal(left-fun, right-fun)
+              terms-equal(left-arg, right-arg)
+
+        miss back false
+
+    case ann
+      take term, name left-term
+      take type, name left-type
+
+      sift right
+        case ann
+          take term, name right-term
+          take type, name right-type
+          back
+            and
+              terms-equal(left-term, right-term)
+              terms-equal(left-type, right-type)
+
+        miss back false
+
+    case id
+      take type, name left-type
+      take left, name left-lhs
+      take right, name left-rhs
+
+      sift right
+        case id
+          take type, name right-type
+          take left, name right-lhs
+          take right, name right-rhs
+          back
+            and
+              terms-equal(left-type, right-type)
+              and terms-equal(left-lhs, right-lhs), terms-equal(left-rhs, right-rhs)
+
+        miss back false
+
+    case refl
+      take type, name left-type
+      take value, name left-value
+
+      sift right
+        case refl
+          take type, name right-type
+          take value, name right-value
+          back
+            and
+              terms-equal(left-type, right-type)
+              terms-equal(left-value, right-value)
+
+        miss back false
+
+    case j
+      take proof, name left-proof
+      take motive, name left-motive
+      take base, name left-base
+      take level, name left-level
+
+      sift right
+        case j
+          take proof, name right-proof
+          take motive, name right-motive
+          take base, name right-base
+          take level, name right-level
+          back
+            and
+              and terms-equal(left-proof, right-proof), terms-equal(left-motive, right-motive)
+              and terms-equal(left-base, right-base), eq-level(left-level, right-level)
+
+        miss back false
+
+    case sigma
+      take mult, name left-mult
+      take domain, name left-domain
+      take codomain, name left-codomain
+
+      sift right
+        case sigma
+          take mult, name right-mult
+          take domain, name right-domain
+          take codomain, name right-codomain
+          back
+            and
+              is-equal('{left-mult}', '{right-mult}')
+              and terms-equal(left-domain, right-domain), terms-equal(left-codomain, right-codomain)
+
+        miss back false
+
+    case pair
+      take first, name left-first
+      take second, name left-second
+
+      sift right
+        case pair
+          take first, name right-first
+          take second, name right-second
+          back
+            and
+              terms-equal(left-first, right-first)
+              terms-equal(left-second, right-second)
+
+        miss back false
+
+    case fst
+      take left-pair
+
+      sift right
+        case fst
+          take right-pair
+          back terms-equal(left-pair, right-pair)
+        miss back false
+
+    case snd
+      take left-pair
+
+      sift right
+        case snd
+          take right-pair
+          back terms-equal(left-pair, right-pair)
+        miss back false
+
+    case self
+      take left-body
+
+      sift right
+        case self
+          take right-body
+          back terms-equal(left-body, right-body)
+        miss back false
+
+# shift free de Bruijn indices >= `cutoff` by `delta`,
+# respecting all binders
+task shift-rewrite-term
+  take term, like kernel-term
+  take delta, like number
+  take cutoff, like number
+  like kernel-term
+
+  case is-equal(delta, 0)
+    back term
+
+  sift term
+    case var
+      take index
+
+      case is-minimum(index, cutoff)
+        back make var, bind index, add(index, delta)
+
+      back term
+
+    case app
+      take fun
+      take arg
+      back
+        app-term shift-rewrite-term(fun, delta, cutoff)
+          shift-rewrite-term(arg, delta, cutoff)
+
+    case lam
+      take body
+      back lam-like(term, shift-rewrite-term(body, delta, add(cutoff, 1)))
+
+    case pi
+      take mult
+      take domain
+      take codomain
+      back
+        make pi
+          bind mult, mult
+          bind domain, shift-rewrite-term(domain, delta, cutoff)
+          bind codomain, shift-rewrite-term(codomain, delta, add(cutoff, 1))
+
+    case sigma
+      take mult
+      take domain
+      take codomain
+      back
+        make sigma
+          bind mult, mult
+          bind domain, shift-rewrite-term(domain, delta, cutoff)
+          bind codomain, shift-rewrite-term(codomain, delta, add(cutoff, 1))
+
+    case pair
+      take first
+      take second
+      back
+        make pair
+          bind first, shift-rewrite-term(first, delta, cutoff)
+          bind second, shift-rewrite-term(second, delta, cutoff)
+
+    case fst
+      take pair
+      back make fst, bind pair, shift-rewrite-term(pair, delta, cutoff)
+    case snd
+      take pair
+      back make snd, bind pair, shift-rewrite-term(pair, delta, cutoff)
+
+    case id
+      take type
+      take left
+      take right
+      back
+        make id
+          bind type, shift-rewrite-term(type, delta, cutoff)
+          bind left, shift-rewrite-term(left, delta, cutoff)
+          bind right, shift-rewrite-term(right, delta, cutoff)
+
+    case refl
+      take type
+      take value
+      back
+        make refl
+          bind type, shift-rewrite-term(type, delta, cutoff)
+          bind value, shift-rewrite-term(value, delta, cutoff)
+
+    case j
+      take proof
+      take motive
+      take base
+      take level
+      back
+        make j
+          bind proof, shift-rewrite-term(proof, delta, cutoff)
+          bind motive, shift-rewrite-term(motive, delta, cutoff)
+          bind base, shift-rewrite-term(base, delta, cutoff)
+          bind level, level
+
+    case self
+      take body
+      back make self, bind body, shift-rewrite-term(body, delta, add(cutoff, 1))
+
+    case ann
+      take term, name inner
+      take type
+      back
+        make ann
+          bind term, shift-rewrite-term(inner, delta, cutoff)
+          bind type, shift-rewrite-term(type, delta, cutoff)
+
+    miss back term
+
+# whether `term` mentions any variable bound by the innermost
+# `bound-depth` binders
+task mentions-bound-below
+  take term, like kernel-term
+  take bound-depth, like number
+  take inner-depth, like number
+  like boolean
+  mark private
+
+  case is-maximum(bound-depth, 0)
+    back false
+
+  sift term
+    case var
+      take index
+      back
+        and
+          is-minimum(index, inner-depth)
+          is-below(index, add(inner-depth, bound-depth))
+
+    case app
+      take fun
+      take arg
+      back
+        or
+          mentions-bound-below(fun, bound-depth, inner-depth)
+          mentions-bound-below(arg, bound-depth, inner-depth)
+
+    case lam
+      take body
+      back mentions-bound-below(body, bound-depth, add(inner-depth, 1))
+
+    case pi
+      take domain
+      take codomain
+      back
+        or
+          mentions-bound-below(domain, bound-depth, inner-depth)
+          mentions-bound-below(codomain, bound-depth, add(inner-depth, 1))
+
+    case sigma
+      take domain
+      take codomain
+      back
+        or
+          mentions-bound-below(domain, bound-depth, inner-depth)
+          mentions-bound-below(codomain, bound-depth, add(inner-depth, 1))
+
+    case pair
+      take first
+      take second
+      back
+        or
+          mentions-bound-below(first, bound-depth, inner-depth)
+          mentions-bound-below(second, bound-depth, inner-depth)
+
+    case fst
+      take pair
+      back mentions-bound-below(pair, bound-depth, inner-depth)
+    case snd
+      take pair
+      back mentions-bound-below(pair, bound-depth, inner-depth)
+
+    case id
+      take type
+      take left
+      take right
+      back
+        or
+          mentions-bound-below(type, bound-depth, inner-depth)
+          or(mentions-bound-below(left, bound-depth, inner-depth), mentions-bound-below(right, bound-depth, inner-depth))
+
+    case refl
+      take type
+      take value
+      back
+        or
+          mentions-bound-below(type, bound-depth, inner-depth)
+          mentions-bound-below(value, bound-depth, inner-depth)
+
+    case j
+      take proof
+      take motive
+      take base
+      back
+        or
+          mentions-bound-below(proof, bound-depth, inner-depth)
+          or(mentions-bound-below(motive, bound-depth, inner-depth), mentions-bound-below(base, bound-depth, inner-depth))
+
+    case self
+      take body
+      back mentions-bound-below(body, bound-depth, add(inner-depth, 1))
+
+    case ann
+      take term, name inner
+      take type
+      back
+        or
+          mentions-bound-below(inner, bound-depth, inner-depth)
+          mentions-bound-below(type, bound-depth, inner-depth)
+
+    miss back false
+
+# shift a rewrite rule's non-binder free de Bruijn indices by
+# `delta` when entering binders
+task shift-rewrite-rule
+  take rule, like rewrite-rule
+  take delta, like number
+  like rewrite-rule
+
+  case is-equal(delta, 0)
+    back rule
+
+  flex cutoff, rule.binder-count
+  flex shifted-holes, make hash
+
+  walk rule.holes.keys()
+    take hole-index
+
+    fork
+      case is-minimum(hole-index, cutoff)
+        shifted-holes.set(add(hole-index, delta), true)
+      miss
+        shifted-holes.set(hole-index, true)
+
+  back
+    make rewrite-rule
+      bind binder-count, rule.binder-count
+      bind lhs, shift-rewrite-term(rule.lhs, delta, cutoff)
+      bind rhs, shift-rewrite-term(rule.rhs, delta, cutoff)
+      bind holes, shifted-holes
+
+# the lambda `like` was, around a new body: the source's name
+# for its binder kept, there or absent
+task lam-like
+  take like-term, like kernel-term
+  take body, like kernel-term
+  like kernel-term
+  mark private
+
+  sift like-term
+    case lam
+      take name
+
+      sift name
+        case some
+          back
+            make lam
+              bind body, body
+              bind name, name
+        case none
+          back make lam, bind body, body
+
+    miss back make lam, bind body, body
+
+task app-term
+  take fun, like kernel-term
+  take arg, like kernel-term
+  like kernel-term
+  mark private
+
+  back
+    make app
+      bind fun, fun
+      bind arg, arg
+
+# free de Bruijn variables replaced per `map` (keys and values
+# indices in the depth-0 frame), respecting binders
+task substitute-vars
+  take term, like kernel-term
+  take map
+    like hash
+      like number
+      like number
+  take depth, like number
+  like kernel-term
+
+  sift term
+    case var
+      take index
+      flex base, subtract(index, depth)
+
+      case and(is-minimum(base, 0), map.has(base))
+        back make var, bind index, add(map.get(base), depth)
+
+      back term
+
+    case app
+      take fun
+      take arg
+      back app-term(substitute-vars(fun, map, depth), substitute-vars(arg, map, depth))
+    case lam
+      take body
+      back lam-like(term, substitute-vars(body, map, add(depth, 1)))
+
+    case pi
+      take mult
+      take domain
+      take codomain
+      back
+        make pi
+          bind mult, mult
+          bind domain, substitute-vars(domain, map, depth)
+          bind codomain, substitute-vars(codomain, map, add(depth, 1))
+
+    case sigma
+      take mult
+      take domain
+      take codomain
+      back
+        make sigma
+          bind mult, mult
+          bind domain, substitute-vars(domain, map, depth)
+          bind codomain, substitute-vars(codomain, map, add(depth, 1))
+
+    case pair
+      take first
+      take second
+      back
+        make pair
+          bind first, substitute-vars(first, map, depth)
+          bind second, substitute-vars(second, map, depth)
+
+    case fst
+      take pair
+      back make fst, bind pair, substitute-vars(pair, map, depth)
+    case snd
+      take pair
+      back make snd, bind pair, substitute-vars(pair, map, depth)
+
+    case id
+      take type
+      take left
+      take right
+      back
+        make id
+          bind type, substitute-vars(type, map, depth)
+          bind left, substitute-vars(left, map, depth)
+          bind right, substitute-vars(right, map, depth)
+
+    case refl
+      take type
+      take value
+      back
+        make refl
+          bind type, substitute-vars(type, map, depth)
+          bind value, substitute-vars(value, map, depth)
+
+    case j
+      take proof
+      take motive
+      take base
+      take level
+      back
+        make j
+          bind proof, substitute-vars(proof, map, depth)
+          bind motive, substitute-vars(motive, map, depth)
+          bind base, substitute-vars(base, map, depth)
+          bind level, level
+
+    case self
+      take body
+      back make self, bind body, substitute-vars(body, map, add(depth, 1))
+
+    case ann
+      take term, name inner
+      take type
+      back
+        make ann
+          bind term, substitute-vars(inner, map, depth)
+          bind type, substitute-vars(type, map, depth)
+
+    miss back term
+
+# the free de Bruijn variable indices of a term, added to
+# `found` in the order they are met
+task free-var-indices
+  take term, like kernel-term
+  take depth, like number
+  take found
+    like hash
+      like number
+      like boolean
+
+  sift term
+    case var
+      take index
+
+      case is-minimum(subtract(index, depth), 0)
+        found.set(subtract(index, depth), true)
+    case app
+      take fun
+      take arg
+      free-var-indices(fun, depth, found)
+      free-var-indices(arg, depth, found)
+    case lam
+      take body
+      free-var-indices(body, add(depth, 1), found)
+    case pi
+      take domain
+      take codomain
+      free-var-indices(domain, depth, found)
+      free-var-indices(codomain, add(depth, 1), found)
+    case sigma
+      take domain
+      take codomain
+      free-var-indices(domain, depth, found)
+      free-var-indices(codomain, add(depth, 1), found)
+    case pair
+      take first
+      take second
+      free-var-indices(first, depth, found)
+      free-var-indices(second, depth, found)
+    case fst
+      take pair
+      free-var-indices(pair, depth, found)
+    case snd
+      take pair
+      free-var-indices(pair, depth, found)
+
+    case id
+      take type
+      take left
+      take right
+      free-var-indices(type, depth, found)
+      free-var-indices(left, depth, found)
+      free-var-indices(right, depth, found)
+
+    case refl
+      take type
+      take value
+      free-var-indices(type, depth, found)
+      free-var-indices(value, depth, found)
+
+    case j
+      take proof
+      take motive
+      take base
+      free-var-indices(proof, depth, found)
+      free-var-indices(motive, depth, found)
+      free-var-indices(base, depth, found)
+
+    case self
+      take body
+      free-var-indices(body, add(depth, 1), found)
+    case ann
+      take term, name inner
+      take type
+      free-var-indices(inner, depth, found)
+      free-var-indices(type, depth, found)
+    miss back
+
+# is the variable `index` at `depth` one of the pattern's holes:
+# a leading binder, or a hole of the set at any binder depth >=
+# 0
+task is-hole
+  take index, like number
+  take binders, like number
+  take depth, like number
+  take holes
+    like hash
+      like number
+      like boolean
+  like boolean
+  mark private
+
+  flex base, subtract(index, depth)
+
+  case and(is-minimum(base, 0), is-below(base, binders))
+    back true
+
+  back and(is-minimum(base, 0), holes.has(base))
+
+# a first-order match: bind the pattern's holes to subterms of
+# the subject so the instantiated pattern is the subject, false
+# on any clash
+task match-pattern
+  take pattern, like kernel-term
+  take subject, like kernel-term
+  take binders, like number
+  take depth, like number
+  take subst
+    like hash
+      like number
+      like kernel-term
+  take holes
+    like hash
+      like number
+      like boolean
+  like boolean
+
+  sift pattern
+    case var
+      take index
+
+      case is-hole(index, binders, depth, holes)
+        case mentions-bound-below(subject, depth, 0)
+          back false
+
+        flex base, subtract(index, depth)
+        flex unshifted, shift-rewrite-term(subject, subtract(0, depth), 0)
+
+        case subst.has(base)
+          back terms-equal(subst.get(base), unshifted)
+
+        subst.set(base, unshifted)
+        back true
+
+      sift subject
+        case var
+          take subject-index
+          back is-equal(index, subject-index)
+        miss back false
+
+    case const
+      take name
+
+      sift subject
+        case const
+          take subject-name
+          back is-equal(name, subject-name)
+        miss back false
+
+    case app
+      take fun
+      take arg
+
+      sift subject
+        case app
+          take fun, name subject-fun
+          take arg, name subject-arg
+          back
+            and
+              match-pattern(fun, subject-fun, binders, depth, subst, holes)
+              match-pattern(arg, subject-arg, binders, depth, subst, holes)
+
+        miss back false
+
+    case lam
+      take body
+
+      sift subject
+        case lam
+          take body, name subject-body
+          back match-pattern(body, subject-body, binders, add(depth, 1), subst, holes)
+        miss back false
+
+    case pi
+      take mult
+      take domain
+      take codomain
+
+      sift subject
+        case pi
+          take mult, name subject-mult
+          take domain, name subject-domain
+          take codomain, name subject-codomain
+          back
+            and
+              is-equal('{mult}', '{subject-mult}')
+              and
+                match-pattern(domain, subject-domain, binders, depth, subst, holes)
+                match-pattern(codomain, subject-codomain, binders, add(depth, 1), subst, holes)
+
+        miss back false
+
+    case sigma
+      take mult
+      take domain
+      take codomain
+
+      sift subject
+        case sigma
+          take mult, name subject-mult
+          take domain, name subject-domain
+          take codomain, name subject-codomain
+          back
+            and
+              is-equal('{mult}', '{subject-mult}')
+              and
+                match-pattern(domain, subject-domain, binders, depth, subst, holes)
+                match-pattern(codomain, subject-codomain, binders, add(depth, 1), subst, holes)
+
+        miss back false
+
+    case pair
+      take first
+      take second
+
+      sift subject
+        case pair
+          take first, name subject-first
+          take second, name subject-second
+          back
+            and
+              match-pattern(first, subject-first, binders, depth, subst, holes)
+              match-pattern(second, subject-second, binders, depth, subst, holes)
+
+        miss back false
+
+    case fst
+      take pair
+
+      sift subject
+        case fst
+          take subject-pair
+          back match-pattern(pair, subject-pair, binders, depth, subst, holes)
+        miss back false
+
+    case snd
+      take pair
+
+      sift subject
+        case snd
+          take subject-pair
+          back match-pattern(pair, subject-pair, binders, depth, subst, holes)
+        miss back false
+
+    case id
+      take type
+      take left
+      take right
+
+      sift subject
+        case id
+          take type, name subject-type
+          take left, name subject-left
+          take right, name subject-right
+          back
+            and
+              match-pattern(type, subject-type, binders, depth, subst, holes)
+              and
+                match-pattern(left, subject-left, binders, depth, subst, holes)
+                match-pattern(right, subject-right, binders, depth, subst, holes)
+
+        miss back false
+
+    case refl
+      take type
+      take value
+
+      sift subject
+        case refl
+          take type, name subject-type
+          take value, name subject-value
+          back
+            and
+              match-pattern(type, subject-type, binders, depth, subst, holes)
+              match-pattern(value, subject-value, binders, depth, subst, holes)
+
+        miss back false
+
+    case j
+      take proof
+      take motive
+      take base
+      take level
+
+      sift subject
+        case j
+          take proof, name subject-proof
+          take motive, name subject-motive
+          take base, name subject-base
+          take level, name subject-level
+          back
+            and
+              eq-level(level, subject-level)
+              and
+                match-pattern(proof, subject-proof, binders, depth, subst, holes)
+                and
+                  match-pattern(motive, subject-motive, binders, depth, subst, holes)
+                  match-pattern(base, subject-base, binders, depth, subst, holes)
+
+        miss back false
+
+    case self
+      take body
+
+      sift subject
+        case self
+          take subject-body
+          back match-pattern(body, subject-body, binders, add(depth, 1), subst, holes)
+        miss back false
+
+    case ann
+      take term, name inner
+      take type
+
+      sift subject
+        case ann
+          take term, name subject-inner
+          take type, name subject-type
+          back
+            and
+              match-pattern(inner, subject-inner, binders, depth, subst, holes)
+              match-pattern(type, subject-type, binders, depth, subst, holes)
+
+        miss back false
+
+    miss
+      case is-unequal(pattern.tag, subject.tag)
+        back false
+
+      back terms-equal(pattern, subject)
+
+# a lemma's holes substituted into its other side, none where a
+# hole is unbound
+task instantiate
+  take rhs, like kernel-term
+  take binders, like number
+  take depth, like number
+  take subst
+    like hash
+      like number
+      like kernel-term
+  take holes
+    like hash
+      like number
+      like boolean
+  like maybe, like kernel-term
+
+  sift rhs
+    case var
+      take index
+
+      case is-hole(index, binders, depth, holes)
+        flex base, subtract(index, depth)
+
+        case subst.has(base)
+          flex value, shift-rewrite-term(subst.get(base), depth, 0)
+          back make some, value
+
+        back make none
+
+      back make some, rhs
+
+    case app
+      take fun
+      take arg
+      flex fun-made, instantiate(fun, binders, depth, subst, holes)
+      flex arg-made, instantiate(arg, binders, depth, subst, holes)
+
+      sift fun-made
+        case some
+          take fun-term
+
+          sift arg-made
+            case some
+              take arg-term
+              flex made, app-term(fun-term, arg-term)
+
+              back make some, made
+            case none
+              back make none
+
+        case none
+          back make none
+
+    case lam
+      take body
+
+      sift instantiate(body, binders, add(depth, 1), subst, holes)
+        case some
+          take body-term
+          flex made, lam-like(rhs, body-term)
+
+          back make some, made
+        case none
+          back make none
+
+    case pi
+      take mult
+      take domain
+      take codomain
+
+      sift instantiate(domain, binders, depth, subst, holes)
+        case some
+          take domain-term
+
+          sift instantiate(codomain, binders, add(depth, 1), subst, holes)
+            case some
+              take codomain-term
+              flex made
+                make kernel-term.pi
+                  bind mult, mult
+                  bind domain, domain-term
+                  bind codomain, codomain-term
+
+              back make some, made
+
+            case none
+              back make none
+
+        case none
+          back make none
+
+    case sigma
+      take mult
+      take domain
+      take codomain
+
+      sift instantiate(domain, binders, depth, subst, holes)
+        case some
+          take domain-term
+
+          sift instantiate(codomain, binders, add(depth, 1), subst, holes)
+            case some
+              take codomain-term
+              flex made
+                make kernel-term.sigma
+                  bind mult, mult
+                  bind domain, domain-term
+                  bind codomain, codomain-term
+
+              back make some, made
+
+            case none
+              back make none
+
+        case none
+          back make none
+
+    case pair
+      take first
+      take second
+
+      sift instantiate(first, binders, depth, subst, holes)
+        case some
+          take first-term
+
+          sift instantiate(second, binders, depth, subst, holes)
+            case some
+              take second-term
+              flex made
+                make kernel-term.pair
+                  bind first, first-term
+                  bind second, second-term
+
+              back make some, made
+
+            case none
+              back make none
+
+        case none
+          back make none
+
+    case fst
+      take pair
+
+      sift instantiate(pair, binders, depth, subst, holes)
+        case some
+          take pair-term
+          flex made, make kernel-term.fst, bind pair, pair-term
+
+          back make some, made
+        case none
+          back make none
+
+    case snd
+      take pair
+
+      sift instantiate(pair, binders, depth, subst, holes)
+        case some
+          take pair-term
+          flex made, make kernel-term.snd, bind pair, pair-term
+
+          back make some, made
+        case none
+          back make none
+
+    case id
+      take type
+      take left
+      take right
+
+      sift instantiate(type, binders, depth, subst, holes)
+        case some
+          take type-term
+
+          sift instantiate(left, binders, depth, subst, holes)
+            case some
+              take left-term
+
+              sift instantiate(right, binders, depth, subst, holes)
+                case some
+                  take right-term
+                  flex made
+                    make kernel-term.id
+                      bind type, type-term
+                      bind left, left-term
+                      bind right, right-term
+
+                  back make some, made
+
+                case none
+                  back make none
+
+            case none
+              back make none
+
+        case none
+          back make none
+
+    case refl
+      take type
+      take value
+
+      sift instantiate(type, binders, depth, subst, holes)
+        case some
+          take type-term
+
+          sift instantiate(value, binders, depth, subst, holes)
+            case some
+              take value-term
+              flex made
+                make kernel-term.refl
+                  bind type, type-term
+                  bind value, value-term
+
+              back make some, made
+
+            case none
+              back make none
+
+        case none
+          back make none
+
+    case j
+      take proof
+      take motive
+      take base
+      take level
+
+      sift instantiate(proof, binders, depth, subst, holes)
+        case some
+          take proof-term
+
+          sift instantiate(motive, binders, depth, subst, holes)
+            case some
+              take motive-term
+
+              sift instantiate(base, binders, depth, subst, holes)
+                case some
+                  take base-term
+                  flex made
+                    make kernel-term.j
+                      bind proof, proof-term
+                      bind motive, motive-term
+                      bind base, base-term
+                      bind level, level
+
+                  back make some, made
+
+                case none
+                  back make none
+
+            case none
+              back make none
+
+        case none
+          back make none
+
+    case self
+      take body
+
+      sift instantiate(body, binders, add(depth, 1), subst, holes)
+        case some
+          take body-term
+          flex made, make kernel-term.self, bind body, body-term
+
+          back make some, made
+        case none
+          back make none
+
+    case ann
+      take term, name inner
+      take type
+
+      sift instantiate(inner, binders, depth, subst, holes)
+        case some
+          take inner-term
+
+          sift instantiate(type, binders, depth, subst, holes)
+            case some
+              take type-term
+              flex made
+                make kernel-term.ann
+                  bind term, inner-term
+                  bind type, type-term
+
+              back make some, made
+
+            case none
+              back make none
+
+        case none
+          back make none
+
+    miss back make some, rhs
+
+# a term rewritten ONCE by a lemma, left to right, at the
+# leftmost-outermost subterm its left side matches. None when it
+# fires nowhere
+task rewrite-once
+  take target, like kernel-term
+  take rule, like rewrite-rule
+  like maybe, like kernel-term
+
+  flex subst, make hash
+
+  case match-pattern(rule.lhs, target, rule.binder-count, 0, subst, rule.holes)
+    flex made, instantiate(rule.rhs, rule.binder-count, 0, subst, rule.holes)
+
+    sift made
+      case some
+        back made
+      case none
+        save made, made
+
+  sift target
+    case app
+      take fun
+      take arg
+
+      sift rewrite-once(fun, rule)
+        case some
+          take fun-term
+          flex rebuilt, app-term(fun-term, arg)
+
+          back make some, rebuilt
+        case none
+          flex fun, fun
+
+      sift rewrite-once(arg, rule)
+        case some
+          take arg-term
+          flex rebuilt, app-term(fun, arg-term)
+
+          back make some, rebuilt
+        case none
+          back make none
+
+    case lam
+      take body
+      flex shifted-rule, shift-rewrite-rule(rule, 1)
+
+      sift rewrite-once(body, shifted-rule)
+        case some
+          take body-term
+          flex rebuilt, lam-like(target, body-term)
+
+          back make some, rebuilt
+        case none
+          back make none
+
+    case pi
+      take mult
+      take domain
+      take codomain
+
+      sift rewrite-once(domain, rule)
+        case some
+          take domain-term
+          flex rebuilt
+            make pi
+              bind mult, mult
+              bind domain, domain-term
+              bind codomain, codomain
+
+          back make some, rebuilt
+
+        case none
+          flex domain, domain
+
+      flex shifted-rule, shift-rewrite-rule(rule, 1)
+
+      sift rewrite-once(codomain, shifted-rule)
+        case some
+          take codomain-term
+          flex rebuilt
+            make pi
+              bind mult, mult
+              bind domain, domain
+              bind codomain, codomain-term
+
+          back make some, rebuilt
+
+        case none
+          back make none
+
+    case sigma
+      take mult
+      take domain
+      take codomain
+
+      sift rewrite-once(domain, rule)
+        case some
+          take domain-term
+          flex rebuilt
+            make sigma
+              bind mult, mult
+              bind domain, domain-term
+              bind codomain, codomain
+
+          back make some, rebuilt
+
+        case none
+          flex domain, domain
+
+      flex shifted-rule, shift-rewrite-rule(rule, 1)
+
+      sift rewrite-once(codomain, shifted-rule)
+        case some
+          take codomain-term
+          flex rebuilt
+            make sigma
+              bind mult, mult
+              bind domain, domain
+              bind codomain, codomain-term
+
+          back make some, rebuilt
+
+        case none
+          back make none
+
+    case pair
+      take first
+      take second
+
+      sift rewrite-once(first, rule)
+        case some
+          take first-term
+          flex rebuilt
+            make pair
+              bind first, first-term
+              bind second, second
+
+          back make some, rebuilt
+
+        case none
+          flex first, first
+
+      sift rewrite-once(second, rule)
+        case some
+          take second-term
+          flex rebuilt
+            make pair
+              bind first, first
+              bind second, second-term
+
+          back make some, rebuilt
+
+        case none
+          back make none
+
+    case fst
+      take pair
+
+      sift rewrite-once(pair, rule)
+        case some
+          take pair-term
+          flex rebuilt, make fst, bind pair, pair-term
+
+          back make some, rebuilt
+        case none
+          back make none
+
+    case snd
+      take pair
+
+      sift rewrite-once(pair, rule)
+        case some
+          take pair-term
+          flex rebuilt, make snd, bind pair, pair-term
+
+          back make some, rebuilt
+        case none
+          back make none
+
+    case id
+      take type
+      take left
+      take right
+
+      sift rewrite-once(type, rule)
+        case some
+          take type-term
+          flex rebuilt
+            make id
+              bind type, type-term
+              bind left, left
+              bind right, right
+
+          back make some, rebuilt
+
+        case none
+          flex type, type
+
+      sift rewrite-once(left, rule)
+        case some
+          take left-term
+          flex rebuilt
+            make id
+              bind type, type
+              bind left, left-term
+              bind right, right
+
+          back make some, rebuilt
+
+        case none
+          flex left, left
+
+      sift rewrite-once(right, rule)
+        case some
+          take right-term
+          flex rebuilt
+            make id
+              bind type, type
+              bind left, left
+              bind right, right-term
+
+          back make some, rebuilt
+
+        case none
+          back make none
+
+    case refl
+      take type
+      take value
+
+      sift rewrite-once(type, rule)
+        case some
+          take type-term
+          flex rebuilt
+            make refl
+              bind type, type-term
+              bind value, value
+
+          back make some, rebuilt
+
+        case none
+          flex type, type
+
+      sift rewrite-once(value, rule)
+        case some
+          take value-term
+          flex rebuilt
+            make refl
+              bind type, type
+              bind value, value-term
+
+          back make some, rebuilt
+
+        case none
+          back make none
+
+    case j
+      take proof
+      take motive
+      take base
+      take level
+
+      sift rewrite-once(proof, rule)
+        case some
+          take proof-term
+          flex rebuilt
+            make j
+              bind proof, proof-term
+              bind motive, motive
+              bind base, base
+              bind level, level
+
+          back make some, rebuilt
+
+        case none
+          flex proof, proof
+
+      sift rewrite-once(motive, rule)
+        case some
+          take motive-term
+          flex rebuilt
+            make j
+              bind proof, proof
+              bind motive, motive-term
+              bind base, base
+              bind level, level
+
+          back make some, rebuilt
+
+        case none
+          flex motive, motive
+
+      sift rewrite-once(base, rule)
+        case some
+          take base-term
+          flex rebuilt
+            make j
+              bind proof, proof
+              bind motive, motive
+              bind base, base-term
+              bind level, level
+
+          back make some, rebuilt
+
+        case none
+          back make none
+
+    case self
+      take body
+      flex shifted-rule, shift-rewrite-rule(rule, 1)
+
+      sift rewrite-once(body, shifted-rule)
+        case some
+          take body-term
+          flex rebuilt, make self, bind body, body-term
+
+          back make some, rebuilt
+        case none
+          back make none
+
+    case ann
+      take term, name inner
+      take type
+
+      sift rewrite-once(inner, rule)
+        case some
+          take inner-term
+          flex rebuilt
+            make ann
+              bind term, inner-term
+              bind type, type
+
+          back make some, rebuilt
+
+        case none
+          flex inner, inner
+
+      sift rewrite-once(type, rule)
+        case some
+          take type-term
+          flex rebuilt
+            make ann
+              bind term, inner
+              bind type, type-term
+
+          back make some, rebuilt
+
+        case none
+          back make none
+
+    miss back make none
+
+# is the rule's left side one of its own holes? Such a rule
+# matches every term
+task left-is-hole
+  take rule, like rewrite-rule
+  like boolean
+  mark private
+
+  flex lhs, rule.lhs
+
+  sift lhs
+    case var
+      take lhs-index
+      back is-hole(lhs-index, rule.binder-count, 0, rule.holes)
+    miss back false
+
+task term-head-symbol
+  take term, like kernel-term
+  like text
+  mark private
+
+  flex cursor, term
+
+  walk case, true
+    sift cursor
+      case app
+        take fun
+        save cursor, fun
+      case const
+        take name
+        back 'const:{name}'
+      case var
+        back 'var'
+      case meta
+        back 'meta'
+      case type
+        back 'type'
+      case prop
+        back 'prop'
+      case sort
+        back 'sort'
+      case pi
+        back 'pi'
+      case lam
+        back 'lam'
+      case sigma
+        back 'sigma'
+      case pair
+        back 'pair'
+      case fst
+        back 'fst'
+      case snd
+        back 'snd'
+      case id
+        back 'id'
+      case refl
+        back 'refl'
+      case j
+        back 'j'
+      case self
+        back 'self'
+      case ann
+        back 'ann'
+
+  back '*'
+
+task rule-head-symbol
+  take rule, like rewrite-rule
+  like text
+  mark private
+
+  flex head, term-head-symbol(rule.lhs)
+
+  case is-equal(head, 'var')
+    back '*'
+
+  back head
+
+task make-rewrite-discr-key
+  take label, like text
+  take arity, like number
+  like rewrite-discr-key
+  mark private
+
+  back
+    make rewrite-discr-key
+      bind label, label
+      bind arity, arity
+
+task make-rewrite-discr-node
+  take edge-arity, like number
+  like rewrite-discr-node
+  mark private
+
+  firm no-wildcard, like maybe, like rewrite-discr-node
+    make none
+
+  back
+    make rewrite-discr-node
+      bind edge-arity, edge-arity
+      bind children, make hash
+      bind wildcard, no-wildcard
+      bind entries, make list
+
+# flatten left-nested `app` spines `(const f) a_0 .. a_{k-1}`
+# into `const:f#k` followed by each argument's preorder path;
+# non-const application heads fall back to wildcard `*` in
+# patterns for 100% recall
+task append-kernel-discr-keys
+  take term, like kernel-term
+  take is-pattern, like boolean
+  take binders, like number
+  take depth, like number
+  take holes
+    like hash
+      like number
+      like boolean
+  take out, like list, like rewrite-discr-key
+  mark private
+
+  sift term
+    case var
+      take index
+
+      fork
+        case
+          and
+            is-pattern
+            is-hole(index, binders, depth, holes)
+
+          out.push(make-rewrite-discr-key('*', 0))
+        miss
+          out.push(make-rewrite-discr-key('var#0', 0))
+
+    case meta
+      out.push(make-rewrite-discr-key('*', 0))
+    case const
+      take name
+      out.push(make-rewrite-discr-key('const:{name}#0', 0))
+    case type
+      out.push(make-rewrite-discr-key('type#0', 0))
+    case prop
+      out.push(make-rewrite-discr-key('prop#0', 0))
+    case sort
+      out.push(make-rewrite-discr-key('sort#0', 0))
+
+    case app
+      flex reversed-args, make list
+      flex cursor, term
+
+      walk case, true
+        sift cursor
+          case app
+            take fun
+            take arg
+            reversed-args.push(arg)
+
+            save cursor, fun
+          miss halt
+
+      sift cursor
+        case const
+          take head-name
+          firm arity, reversed-args.length
+
+          out.push(make-rewrite-discr-key('const:{head-name}#{arity}', arity))
+
+          flex index, subtract(arity, 1)
+
+          walk case, is-minimum(index, 0)
+            append-kernel-discr-keys get(reversed-args, index)
+              is-pattern
+              binders
+              depth
+              holes
+              out
+
+            save index, subtract(index, 1)
+
+        miss
+          fork
+            case is-pattern
+              out.push(make-rewrite-discr-key('*', 0))
+            miss
+              firm arity, reversed-args.length
+
+              out.push(make-rewrite-discr-key('app#{add(arity, 1)}', add(arity, 1)))
+              append-kernel-discr-keys(cursor, false, binders, depth, holes, out)
+
+              flex index, subtract(arity, 1)
+
+              walk case, is-minimum(index, 0)
+                append-kernel-discr-keys get(reversed-args, index)
+                  false
+                  binders
+                  depth
+                  holes
+                  out
+
+                save index, subtract(index, 1)
+
+    case lam
+      take body
+      out.push(make-rewrite-discr-key('lam#1', 1))
+      append-kernel-discr-keys(body, is-pattern, binders, add(depth, 1), holes, out)
+
+    case pi
+      take domain
+      take codomain
+      out.push(make-rewrite-discr-key('pi#2', 2))
+      append-kernel-discr-keys(domain, is-pattern, binders, depth, holes, out)
+      append-kernel-discr-keys(codomain, is-pattern, binders, add(depth, 1), holes, out)
+
+    case sigma
+      take domain
+      take codomain
+      out.push(make-rewrite-discr-key('sigma#2', 2))
+      append-kernel-discr-keys(domain, is-pattern, binders, depth, holes, out)
+      append-kernel-discr-keys(codomain, is-pattern, binders, add(depth, 1), holes, out)
+
+    case pair
+      take first
+      take second
+      out.push(make-rewrite-discr-key('pair#2', 2))
+      append-kernel-discr-keys(first, is-pattern, binders, depth, holes, out)
+      append-kernel-discr-keys(second, is-pattern, binders, depth, holes, out)
+
+    case fst
+      take pair
+      out.push(make-rewrite-discr-key('fst#1', 1))
+      append-kernel-discr-keys(pair, is-pattern, binders, depth, holes, out)
+    case snd
+      take pair
+      out.push(make-rewrite-discr-key('snd#1', 1))
+      append-kernel-discr-keys(pair, is-pattern, binders, depth, holes, out)
+
+    case id
+      take type
+      take left
+      take right
+      out.push(make-rewrite-discr-key('id#3', 3))
+      append-kernel-discr-keys(type, is-pattern, binders, depth, holes, out)
+      append-kernel-discr-keys(left, is-pattern, binders, depth, holes, out)
+      append-kernel-discr-keys(right, is-pattern, binders, depth, holes, out)
+
+    case refl
+      take type
+      take value
+      out.push(make-rewrite-discr-key('refl#2', 2))
+      append-kernel-discr-keys(type, is-pattern, binders, depth, holes, out)
+      append-kernel-discr-keys(value, is-pattern, binders, depth, holes, out)
+
+    case j
+      take proof
+      take motive
+      take base
+      out.push(make-rewrite-discr-key('j#3', 3))
+      append-kernel-discr-keys(proof, is-pattern, binders, depth, holes, out)
+      append-kernel-discr-keys(motive, is-pattern, binders, depth, holes, out)
+      append-kernel-discr-keys(base, is-pattern, binders, depth, holes, out)
+
+    case self
+      take body
+      out.push(make-rewrite-discr-key('self#1', 1))
+      append-kernel-discr-keys(body, is-pattern, binders, add(depth, 1), holes, out)
+
+    case ann
+      take term, name inner
+      take type
+      out.push(make-rewrite-discr-key('ann#2', 2))
+      append-kernel-discr-keys(inner, is-pattern, binders, depth, holes, out)
+      append-kernel-discr-keys(type, is-pattern, binders, depth, holes, out)
+
+task insert-rewrite-discr-path
+  take top, like rewrite-discr-node
+  take path, like list, like rewrite-discr-key
+  take rule-index, like number
+  mark private
+
+  flex cursor, top
+
+  walk path
+    take token
+
+    fork
+      case is-equal(token.label, '*')
+        sift cursor.wildcard
+          case some
+            take existing-wild
+            save cursor, existing-wild
+          case none
+            firm fresh-wild, make-rewrite-discr-node(0)
+            save cursor.wildcard, make some, fresh-wild
+            save cursor, fresh-wild
+      miss
+        case not(cursor.children.has(token.label))
+          cursor.children.set(token.label, make-rewrite-discr-node(token.arity))
+
+        save cursor, cursor.children.get(token.label)
+
+  cursor.entries.push(rule-index)
+
+task skip-rewrite-discr-subterm
+  take path, like list, like rewrite-discr-key
+  take start, like number
+  like number
+  mark private
+
+  flex remaining, 1
+  flex cursor, start
+
+  walk case
+    and
+      is-above(remaining, 0)
+      is-below(cursor, path.length)
+
+    firm token, get(path, cursor)
+    save remaining, add(subtract(remaining, 1), token.arity)
+    save cursor, add(cursor, 1)
+
+  back cursor
+
+task query-rewrite-discr-skip-trie
+  take node, like rewrite-discr-node
+  take remaining-slots, like number
+  take path, like list, like rewrite-discr-key
+  take next-position, like number
+  take seen
+    like hash
+      like number
+      like boolean
+  take out, like list, like number
+  mark private
+
+  case is-equal(remaining-slots, 0)
+    query-rewrite-discr(node, path, next-position, seen, out)
+    back
+
+  sift node.wildcard
+    case some
+      take wild-child
+      query-rewrite-discr-skip-trie wild-child
+        subtract(remaining-slots, 1)
+        path
+        next-position
+        seen
+        out
+
+    case none
+      flex skip-wild, 0
+
+  walk node.children.keys()
+    take child-label
+    firm child, node.children.get(child-label)
+    firm next-slots, add(subtract(remaining-slots, 1), child.edge-arity)
+
+    query-rewrite-discr-skip-trie(child, next-slots, path, next-position, seen, out)
+
+task query-rewrite-discr
+  take node, like rewrite-discr-node
+  take path, like list, like rewrite-discr-key
+  take position, like number
+  take seen
+    like hash
+      like number
+      like boolean
+  take out, like list, like number
+  mark private
+
+  case is-minimum(position, path.length)
+    walk node.entries
+      take rule-index
+
+      case not(seen.has(rule-index))
+        seen.set(rule-index, true)
+        out.push(rule-index)
+
+    back
+
+  firm token, get(path, position)
+
+  sift node.wildcard
+    case some
+      take wild-child
+      firm skipped, skip-rewrite-discr-subterm(path, position)
+
+      query-rewrite-discr(wild-child, path, skipped, seen, out)
+    case none
+      flex no-wild, 0
+
+  case is-equal(token.label, '*')
+    walk node.children.keys()
+      take child-label
+      firm child, node.children.get(child-label)
+
+      query-rewrite-discr-skip-trie child
+        child.edge-arity
+        path
+        add(position, 1)
+        seen
+        out
+
+    back
+
+  case node.children.has(token.label)
+    query-rewrite-discr node.children.get(token.label)
+      path
+      add(position, 1)
+      seen
+      out
+
+task sort-ascending-rule-indices
+  take values, like list, like number
+  like list, like number
+  mark private
+
+  flex sorted, make list
+
+  walk values
+    take item
+    flex inserted, false
+    flex next-list, make list
+
+    walk sorted
+      take existing
+
+      case and(not(inserted), is-below(item, existing))
+        next-list.push(item)
+
+        save inserted, true
+
+      next-list.push(existing)
+
+    case not(inserted)
+      next-list.push(item)
+
+    save sorted, next-list
+
+  back sorted
+
+# public multi-level DiscrTree lookup for rules matching
+# `target` at its top node (pruning deep argument mismatches
+# while falling back to wildcard branches)
+task rewrite-discr-candidates
+  take index, like rewrite-rule-index
+  take target, like kernel-term
+  like list, like number
+
+  firm empty-holes, make hash
+  flex path, make list
+
+  append-kernel-discr-keys(target, false, 0, 0, empty-holes, path)
+
+  flex seen, make hash
+  flex collected, make list
+
+  query-rewrite-discr(index.discr-top, path, 0, seen, collected)
+  back sort-ascending-rule-indices(collected)
+
+task collect-subterm-discr-candidates
+  take index, like rewrite-rule-index
+  take term, like kernel-term
+  take seen
+    like hash
+      like number
+      like boolean
+  take out, like list, like number
+  mark private
+
+  firm empty-holes, make hash
+  flex path, make list
+
+  append-kernel-discr-keys(term, false, 0, 0, empty-holes, path)
+  query-rewrite-discr(index.discr-top, path, 0, seen, out)
+
+  sift term
+    case app
+      take fun
+      take arg
+      collect-subterm-discr-candidates(index, fun, seen, out)
+      collect-subterm-discr-candidates(index, arg, seen, out)
+    case lam
+      take body
+      collect-subterm-discr-candidates(index, body, seen, out)
+    case pi
+      take domain
+      take codomain
+      collect-subterm-discr-candidates(index, domain, seen, out)
+      collect-subterm-discr-candidates(index, codomain, seen, out)
+    case sigma
+      take domain
+      take codomain
+      collect-subterm-discr-candidates(index, domain, seen, out)
+      collect-subterm-discr-candidates(index, codomain, seen, out)
+    case pair
+      take first
+      take second
+      collect-subterm-discr-candidates(index, first, seen, out)
+      collect-subterm-discr-candidates(index, second, seen, out)
+    case fst
+      take pair
+      collect-subterm-discr-candidates(index, pair, seen, out)
+    case snd
+      take pair
+      collect-subterm-discr-candidates(index, pair, seen, out)
+
+    case id
+      take type
+      take left
+      take right
+      collect-subterm-discr-candidates(index, type, seen, out)
+      collect-subterm-discr-candidates(index, left, seen, out)
+      collect-subterm-discr-candidates(index, right, seen, out)
+
+    case refl
+      take type
+      take value
+      collect-subterm-discr-candidates(index, type, seen, out)
+      collect-subterm-discr-candidates(index, value, seen, out)
+
+    case j
+      take proof
+      take motive
+      take base
+      collect-subterm-discr-candidates(index, proof, seen, out)
+      collect-subterm-discr-candidates(index, motive, seen, out)
+      collect-subterm-discr-candidates(index, base, seen, out)
+
+    case self
+      take body
+      collect-subterm-discr-candidates(index, body, seen, out)
+    case ann
+      take term, name inner
+      take type
+      collect-subterm-discr-candidates(index, inner, seen, out)
+      collect-subterm-discr-candidates(index, type, seen, out)
+    miss back
+
+task build-rewrite-rule-index
+  take rules, like list, like rewrite-rule
+  like rewrite-rule-index
+
+  flex rule-heads, make list
+  flex by-head, make hash
+  flex wildcard, make list
+  firm discr-top, make-rewrite-discr-node(0)
+
+  walk rules
+    take rule
+    take index
+    flex head, rule-head-symbol(rule)
+
+    rule-heads.push(head)
+
+    case left-is-hole(rule)
+      turn next
+
+    flex path, make list
+
+    append-kernel-discr-keys(rule.lhs, true, rule.binder-count, 0, rule.holes, path)
+    insert-rewrite-discr-path(discr-top, path, index)
+
+    fork
+      case is-equal(head, '*')
+        wildcard.push(index)
+      miss
+        case not(by-head.has(head))
+          flex bucket, make list
+
+          by-head.set(head, bucket)
+
+        push(by-head.get(head), index)
+
+  back
+    make rewrite-rule-index
+      bind rules, rules
+      bind rule-heads, rule-heads
+      bind by-head, by-head
+      bind wildcard, wildcard
+      bind discr-top, discr-top
+
+task collect-term-heads
+  take term, like kernel-term
+  take seen
+    like hash
+      like text
+      like boolean
+  like hash
+    like text
+    like boolean
+  mark private
+
+  flex updated, seen
+  flex head, term-head-symbol(term)
+
+  updated.set(head, true)
+
+  sift term
+    case app
+      take fun
+      take arg
+      save updated, collect-term-heads(fun, updated)
+
+      back collect-term-heads(arg, updated)
+    case lam
+      take body
+      back collect-term-heads(body, updated)
+    case pi
+      take domain
+      take codomain
+      save updated, collect-term-heads(domain, updated)
+
+      back collect-term-heads(codomain, updated)
+    case sigma
+      take domain
+      take codomain
+      save updated, collect-term-heads(domain, updated)
+
+      back collect-term-heads(codomain, updated)
+    case pair
+      take first
+      take second
+      save updated, collect-term-heads(first, updated)
+
+      back collect-term-heads(second, updated)
+    case fst
+      take pair
+      back collect-term-heads(pair, updated)
+    case snd
+      take pair
+      back collect-term-heads(pair, updated)
+
+    case id
+      take type
+      take left
+      take right
+      save updated, collect-term-heads(type, updated)
+      save updated, collect-term-heads(left, updated)
+
+      back collect-term-heads(right, updated)
+
+    case refl
+      take type
+      take value
+      save updated, collect-term-heads(type, updated)
+
+      back collect-term-heads(value, updated)
+
+    case j
+      take proof
+      take motive
+      take base
+      save updated, collect-term-heads(proof, updated)
+      save updated, collect-term-heads(motive, updated)
+
+      back collect-term-heads(base, updated)
+
+    case self
+      take body
+      back collect-term-heads(body, updated)
+    case ann
+      take term, name inner
+      take type
+      save updated, collect-term-heads(inner, updated)
+
+      back collect-term-heads(type, updated)
+    miss back updated
+
+task merge-ascending-rule-indices
+  take left, like list, like number
+  take right, like list, like number
+  like list, like number
+  mark private
+
+  case is-equal(left.length, 0)
+    back right
+  case is-equal(right.length, 0)
+    back left
+
+  flex merged, make list
+  flex left-index, 0
+  flex right-index, 0
+
+  walk case
+    and
+      is-below(left-index, left.length)
+      is-below(right-index, right.length)
+
+    flex left-value, get(left, left-index)
+    flex right-value, get(right, right-index)
+
+    fork
+      case is-below(left-value, right-value)
+        merged.push(left-value)
+
+        save left-index, add(left-index, 1)
+      miss
+        fork
+          case is-below(right-value, left-value)
+            merged.push(right-value)
+
+            save right-index, add(right-index, 1)
+          miss
+            merged.push(left-value)
+
+            save left-index, add(left-index, 1)
+            save right-index, add(right-index, 1)
+
+  walk case, is-below(left-index, left.length)
+    merged.push(get(left, left-index))
+
+    save left-index, add(left-index, 1)
+
+  walk case, is-below(right-index, right.length)
+    merged.push(get(right, right-index))
+
+    save right-index, add(right-index, 1)
+
+  back merged
+
+task candidate-rewrite-indices
+  take index, like rewrite-rule-index
+  take target, like kernel-term
+  like list, like number
+  mark private
+
+  flex seen, make hash
+  flex collected, make list
+
+  collect-subterm-discr-candidates(index, target, seen, collected)
+  back sort-ascending-rule-indices(collected)
+
+task rewrite-once-headed
+  take target, like kernel-term
+  take rule, like rewrite-rule
+  take wanted-head, like text
+  like maybe, like kernel-term
+  mark private
+
+  case
+    or
+      is-equal(wanted-head, '*')
+      is-equal(term-head-symbol(target), wanted-head)
+
+    flex subst, make hash
+
+    case match-pattern(rule.lhs, target, rule.binder-count, 0, subst, rule.holes)
+      flex made, instantiate(rule.rhs, rule.binder-count, 0, subst, rule.holes)
+
+      sift made
+        case some
+          back made
+        case none
+          flex no-instance, true
+
+  sift target
+    case app
+      take fun
+      take arg
+
+      sift rewrite-once-headed(fun, rule, wanted-head)
+        case some
+          take fun-term
+          flex rebuilt, app-term(fun-term, arg)
+
+          back make some, rebuilt
+        case none
+          flex keep-fun, fun
+
+      sift rewrite-once-headed(arg, rule, wanted-head)
+        case some
+          take arg-term
+          flex rebuilt, app-term(fun, arg-term)
+
+          back make some, rebuilt
+        case none
+          back make none
+
+    case lam
+      take body
+      flex shifted-rule, shift-rewrite-rule(rule, 1)
+
+      sift rewrite-once-headed(body, shifted-rule, wanted-head)
+        case some
+          take body-term
+          flex rebuilt, lam-like(target, body-term)
+
+          back make some, rebuilt
+        case none
+          back make none
+
+    case pi
+      take mult
+      take domain
+      take codomain
+
+      sift rewrite-once-headed(domain, rule, wanted-head)
+        case some
+          take domain-term
+          flex rebuilt
+            make pi
+              bind mult, mult
+              bind domain, domain-term
+              bind codomain, codomain
+
+          back make some, rebuilt
+
+        case none
+          flex keep-domain, domain
+
+      flex shifted-rule, shift-rewrite-rule(rule, 1)
+
+      sift rewrite-once-headed(codomain, shifted-rule, wanted-head)
+        case some
+          take codomain-term
+          flex rebuilt
+            make pi
+              bind mult, mult
+              bind domain, domain
+              bind codomain, codomain-term
+
+          back make some, rebuilt
+
+        case none
+          back make none
+
+    case sigma
+      take mult
+      take domain
+      take codomain
+
+      sift rewrite-once-headed(domain, rule, wanted-head)
+        case some
+          take domain-term
+          flex rebuilt
+            make sigma
+              bind mult, mult
+              bind domain, domain-term
+              bind codomain, codomain
+
+          back make some, rebuilt
+
+        case none
+          flex keep-domain, domain
+
+      flex shifted-rule, shift-rewrite-rule(rule, 1)
+
+      sift rewrite-once-headed(codomain, shifted-rule, wanted-head)
+        case some
+          take codomain-term
+          flex rebuilt
+            make sigma
+              bind mult, mult
+              bind domain, domain
+              bind codomain, codomain-term
+
+          back make some, rebuilt
+
+        case none
+          back make none
+
+    case pair
+      take first
+      take second
+
+      sift rewrite-once-headed(first, rule, wanted-head)
+        case some
+          take first-term
+          flex rebuilt
+            make pair
+              bind first, first-term
+              bind second, second
+
+          back make some, rebuilt
+
+        case none
+          flex keep-first, first
+
+      sift rewrite-once-headed(second, rule, wanted-head)
+        case some
+          take second-term
+          flex rebuilt
+            make pair
+              bind first, first
+              bind second, second-term
+
+          back make some, rebuilt
+
+        case none
+          back make none
+
+    case fst
+      take pair
+
+      sift rewrite-once-headed(pair, rule, wanted-head)
+        case some
+          take pair-term
+          flex rebuilt, make fst, bind pair, pair-term
+
+          back make some, rebuilt
+        case none
+          back make none
+
+    case snd
+      take pair
+
+      sift rewrite-once-headed(pair, rule, wanted-head)
+        case some
+          take pair-term
+          flex rebuilt, make snd, bind pair, pair-term
+
+          back make some, rebuilt
+        case none
+          back make none
+
+    case id
+      take type
+      take left
+      take right
+
+      sift rewrite-once-headed(type, rule, wanted-head)
+        case some
+          take type-term
+          flex rebuilt
+            make id
+              bind type, type-term
+              bind left, left
+              bind right, right
+
+          back make some, rebuilt
+
+        case none
+          flex keep-type, type
+
+      sift rewrite-once-headed(left, rule, wanted-head)
+        case some
+          take left-term
+          flex rebuilt
+            make id
+              bind type, type
+              bind left, left-term
+              bind right, right
+
+          back make some, rebuilt
+
+        case none
+          flex keep-left, left
+
+      sift rewrite-once-headed(right, rule, wanted-head)
+        case some
+          take right-term
+          flex rebuilt
+            make id
+              bind type, type
+              bind left, left
+              bind right, right-term
+
+          back make some, rebuilt
+
+        case none
+          back make none
+
+    case refl
+      take type
+      take value
+
+      sift rewrite-once-headed(type, rule, wanted-head)
+        case some
+          take type-term
+          flex rebuilt
+            make refl
+              bind type, type-term
+              bind value, value
+
+          back make some, rebuilt
+
+        case none
+          flex keep-type, type
+
+      sift rewrite-once-headed(value, rule, wanted-head)
+        case some
+          take value-term
+          flex rebuilt
+            make refl
+              bind type, type
+              bind value, value-term
+
+          back make some, rebuilt
+
+        case none
+          back make none
+
+    case j
+      take proof
+      take motive
+      take base
+      take level
+
+      sift rewrite-once-headed(proof, rule, wanted-head)
+        case some
+          take proof-term
+          flex rebuilt
+            make j
+              bind proof, proof-term
+              bind motive, motive
+              bind base, base
+              bind level, level
+
+          back make some, rebuilt
+
+        case none
+          flex keep-proof, proof
+
+      sift rewrite-once-headed(motive, rule, wanted-head)
+        case some
+          take motive-term
+          flex rebuilt
+            make j
+              bind proof, proof
+              bind motive, motive-term
+              bind base, base
+              bind level, level
+
+          back make some, rebuilt
+
+        case none
+          flex keep-motive, motive
+
+      sift rewrite-once-headed(base, rule, wanted-head)
+        case some
+          take base-term
+          flex rebuilt
+            make j
+              bind proof, proof
+              bind motive, motive
+              bind base, base-term
+              bind level, level
+
+          back make some, rebuilt
+
+        case none
+          back make none
+
+    case self
+      take body
+      flex shifted-rule, shift-rewrite-rule(rule, 1)
+
+      sift rewrite-once-headed(body, shifted-rule, wanted-head)
+        case some
+          take body-term
+          flex rebuilt, make self, bind body, body-term
+
+          back make some, rebuilt
+        case none
+          back make none
+
+    case ann
+      take term, name inner
+      take type
+
+      sift rewrite-once-headed(inner, rule, wanted-head)
+        case some
+          take inner-term
+          flex rebuilt
+            make ann
+              bind term, inner-term
+              bind type, type
+
+          back make some, rebuilt
+
+        case none
+          flex keep-inner, inner
+
+      sift rewrite-once-headed(type, rule, wanted-head)
+        case some
+          take type-term
+          flex rebuilt
+            make ann
+              bind term, inner
+              bind type, type-term
+
+          back make some, rebuilt
+
+        case none
+          back make none
+
+    miss back make none
+
+task rewrite-with-index
+  take target, like kernel-term
+  take index, like rewrite-rule-index
+  take fuel, like number
+  like kernel-term
+
+  case
+    or
+      is-maximum(fuel, 0)
+      is-equal(index.rules.length, 0)
+
+    back target
+
+  flex current, target
+  flex budget, fuel
+
+  walk case, is-above(budget, 0)
+    flex progressed, false
+    flex candidates, candidate-rewrite-indices(index, current)
+
+    walk candidates
+      take rule-index
+      flex rule, get(index.rules, rule-index)
+      flex wanted-head, get(index.rule-heads, rule-index)
+
+      sift rewrite-once-headed(current, rule, wanted-head)
+        case some
+          take next
+          save current, next
+          save progressed, true
+          save budget, subtract(budget, 1)
+
+          halt
+
+        case none
+          save progressed, progressed
+
+    case is-equal(progressed, false)
+      halt
+
+  back current
+
+# A term rewritten to a fixed point by the rules, the first that
+# fires each round, at most `fuel` rewrites.
+#
+# A rule whose left side is one of its own holes is skipped. It
+# matches every term, so no fixed point by it exists, and one
+# whose right side holds that hole twice doubles the term at
+# each rewrite: `ac-rewrite-fix` rewrites 200 times between its
+# steps, so one such rule took the whole heap. The original did
+# the same; this is a fix, not a port (pair-elaborating
+# `diverged hole-rule`, test/check/rewrite-hole-rule.ts,
+# 2026-10-07). One rewrite by such a rule, `rewrite-once`, still
+# fires, which is what `cite` uses to see a goal as an instance
+# of it
+task rewrite-with-lemmas
+  take target, like kernel-term
+  take rules, like list, like rewrite-rule
+  take fuel, like number
+  like kernel-term
+
+  case
+    or
+      is-maximum(fuel, 0)
+      is-equal(rules.length, 0)
+
+    back target
+
+  back rewrite-with-index(target, build-rewrite-rule-index(rules), fuel)
+
+# the head constant of `f a b`, none for any other shape
+task binary-head
+  take term, like kernel-term
+  like maybe, like text
+  mark private
+
+  sift term
+    case app
+      take fun
+
+      sift fun
+        case app
+          take fun, name inner
+
+          sift inner
+            case const
+              take name
+              back make some, name
+            miss back make none
+
+        miss back make none
+
+    miss back make none
+
+# the left operand of `f a b`, none for any other shape
+task binary-left
+  take term, like kernel-term
+  like maybe, like kernel-term
+  mark private
+
+  sift term
+    case app
+      take fun
+
+      sift fun
+        case app
+          take fun, name inner
+          take arg, name left
+          back make some, left
+        miss back make none
+
+    miss back make none
+
+task var-index
+  take term, like kernel-term
+  like number
+  mark private
+
+  sift term
+    case var
+      take index
+      back index
+    miss back -1
+
+task is-var
+  take term, like kernel-term
+  like boolean
+  mark private
+
+  sift term
+    case var
+      back true
+    miss back false
+
+# is the rule a commutativity law `f a b == f b a` over two
+# distinct universal holes?
+task commutativity-operator
+  take rule, like rewrite-rule
+  like maybe, like text
+
+  case is-below(rule.binder-count, 2)
+    back make none
+
+  flex lhs, rule.lhs
+  flex rhs, rule.rhs
+
+  sift binary-head(lhs)
+    case some
+      take op
+
+      sift binary-head(rhs)
+        case some
+          take other
+
+          case is-unequal(op, other)
+            back make none
+
+          sift binary-left(lhs)
+            case some
+              take la
+
+              sift binary-left(rhs)
+                case some
+                  take ra
+
+                  sift lhs
+                    case app
+                      take fun, name lhs-fun
+                      take arg, name lb
+
+                      sift rhs
+                        case app
+                          take fun, name rhs-fun
+                          take arg, name rb
+
+                          case
+                            and
+                              and is-var(la), is-var(lb)
+                              and is-var(ra), is-var(rb)
+
+                            flex ia, var-index(la)
+                            flex ib, var-index(lb)
+
+                            case
+                              and
+                                is-hole(ia, rule.binder-count, 0, rule.holes)
+                                and
+                                  is-hole(ib, rule.binder-count, 0, rule.holes)
+                                  and
+                                    is-unequal(ia, ib)
+                                    and is-equal(var-index(ra), ib), is-equal(var-index(rb), ia)
+
+                              back make some, op
+
+                          back make none
+
+                        miss back make none
+
+                    miss back make none
+
+                case none
+                  back make none
+
+            case none
+              back make none
+
+        case none
+          back make none
+
+    case none
+      back make none
+
+# is the rule an associativity law `f (f a b) c == f a (f b c)`
+# over three distinct universal holes in matching `(a, b, c)`
+# order?
+task associativity-operator
+  take rule, like rewrite-rule
+  like maybe, like text
+
+  case is-below(rule.binder-count, 3)
+    back make none
+
+  flex lhs, rule.lhs
+  flex rhs, rule.rhs
+
+  sift binary-head(lhs)
+    case some
+      take op
+
+      sift binary-head(rhs)
+        case some
+          take other
+
+          case is-unequal(op, other)
+            back make none
+
+          sift binary-left(lhs)
+            case some
+              take ll
+
+              sift binary-head(ll)
+                case some
+                  take inner-left
+
+                  case is-unequal(inner-left, op)
+                    back make none
+
+                  sift binary-left(ll)
+                    case some
+                      take a1
+
+                      sift ll
+                        case app
+                          take fun, name ll-fun
+                          take arg, name b1
+
+                          sift lhs
+                            case app
+                              take fun, name lhs-fun
+                              take arg, name c1
+
+                              sift binary-left(rhs)
+                                case some
+                                  take a2
+
+                                  sift rhs
+                                    case app
+                                      take fun, name rhs-fun
+                                      take arg, name rr
+
+                                      sift binary-head(rr)
+                                        case some
+                                          take inner-right
+
+                                          case is-unequal(inner-right, op)
+                                            back make none
+
+                                          sift binary-left(rr)
+                                            case some
+                                              take b2
+
+                                              sift rr
+                                                case app
+                                                  take fun, name rr-fun
+                                                  take arg, name c2
+
+                                                  case
+                                                    and
+                                                      and and(is-var(a1), is-var(b1)), is-var(c1)
+                                                      and and(is-var(a2), is-var(b2)), is-var(c2)
+
+                                                    flex ia, var-index(a1)
+                                                    flex ib, var-index(b1)
+                                                    flex ic, var-index(c1)
+
+                                                    case
+                                                      and
+                                                        and is-hole(ia, rule.binder-count, 0, rule.holes), and(is-hole(ib, rule.binder-count, 0, rule.holes), is-hole(ic, rule.binder-count, 0, rule.holes))
+                                                        and
+                                                          and is-unequal(ia, ib), and(is-unequal(ib, ic), is-unequal(ia, ic))
+                                                          and is-equal(var-index(a2), ia), and(is-equal(var-index(b2), ib), is-equal(var-index(c2), ic))
+
+                                                      back make some, op
+
+                                                  back make none
+
+                                                miss back make none
+
+                                            case none
+                                              back make none
+
+                                        case none
+                                          back make none
+
+                                    miss back make none
+
+                                case none
+                                  back make none
+
+                            miss back make none
+
+                        miss back make none
+
+                    case none
+                      back make none
+
+                case none
+                  back make none
+
+            case none
+              back make none
+
+        case none
+          back make none
+
+    case none
+      back make none
+
+# a nested chain of one AC operator flattened to its operands,
+# none when the term is not headed by one of them
+task flatten-ac
+  take term, like kernel-term
+  take operators
+    like hash
+      like text
+      like boolean
+  like maybe, like ac-chain
+
+  sift binary-head(term)
+    case some
+      take op
+
+      case is-equal(operators.has(op), false)
+        back make none
+
+      flex operands, make list
+      flex sides, make list
+
+      sift binary-left(term)
+        case some
+          take left
+          sides.push(left)
+        case none
+          back make none
+
+      sift term
+        case app
+          take fun
+          take arg, name right
+          sides.push(right)
+        miss back make none
+
+      walk sides
+        take side
+
+        sift flatten-ac(side, operators)
+          case some
+            take inner
+
+            fork
+              case is-equal(inner.op, op)
+                walk inner.operands
+                  take operand
+                  operands.push(operand)
+              miss
+                operands.push(side)
+
+          case none
+            operands.push(side)
+
+      flex chain
+        make ac-chain
+          bind op, op
+          bind operands, operands
+
+      back make some, chain
+
+    case none
+      back make none
+
+# `op` applied to its operands, nested to the right:
+# `op a (op b c)`
+task right-nested
+  take op, like text
+  take parts, like list, like kernel-term
+  like kernel-term
+  mark private
+
+  flex out, get(parts, subtract(parts.length, 1))
+  flex i, subtract(parts.length, 2)
+
+  walk case, is-minimum(i, 0)
+    flex head, make const, bind name, op
+    save out, app-term(app-term(head, get(parts, i)), out)
+    save i, subtract(i, 1)
+
+  back out
+
+# the terms in the order of their printed forms, stably
+task sorted-by-text
+  take parts, like list, like kernel-term
+  like list, like kernel-term
+  mark private
+
+  flex keys, no-texts()
+  flex out, no-terms()
+
+  walk parts
+    take part
+    flex key, show-term(part)
+
+    # the first place whose key is above this one: everything at
+    # or below it stays before, as a stable sort keeps it
+    flex at, out.length
+    flex i, 0
+
+    walk case, is-below(i, out.length)
+      flex placed, get(keys, i)
+
+      sift from-texts(placed, key)
+        case greater
+          save at, i
+
+          halt
+        miss save at, at
+
+      save i, add(i, 1)
+
+    save keys, inserted-text(keys, at, key)
+    save out, inserted-term(out, at, part)
+
+  back out
+
+task no-texts
+  like list, like text
+  mark private
+
+  back make list
+
+task no-terms
+  like list, like kernel-term
+  mark private
+
+  back make list
+
+task inserted-text
+  take items, like list, like text
+  take at, like number
+  take item, like text
+  like list, like text
+  mark private
+
+  flex out, make list
+
+  walk items
+    take one
+    take i
+
+    case is-equal(i, at)
+      out.push(item)
+
+    out.push(one)
+
+  case is-equal(at, items.length)
+    out.push(item)
+
+  back out
+
+task inserted-term
+  take items, like list, like kernel-term
+  take at, like number
+  take item, like kernel-term
+  like list, like kernel-term
+  mark private
+
+  flex out, make list
+
+  walk items
+    take one
+    take i
+
+    case is-equal(i, at)
+      out.push(item)
+
+    out.push(one)
+
+  case is-equal(at, items.length)
+    out.push(item)
+
+  back out
+
+# a term normalized modulo associativity and commutativity of
+# the operators: each chain flattened, its operands normalized
+# and sorted by their printed form, and rebuilt nested to the
+# right
+task ac-normalize
+  take term, like kernel-term
+  take operators
+    like hash
+      like text
+      like boolean
+  like kernel-term
+
+  sift flatten-ac(term, operators)
+    case some
+      take flat
+      flex parts, make list
+      walk flat.operands
+        take part
+        parts.push(ac-normalize(part, operators))
+
+      back right-nested(flat.op, sorted-by-text(parts))
+
+    case none
+      sift term
+        case app
+          take fun
+          take arg
+          back app-term(ac-normalize(fun, operators), ac-normalize(arg, operators))
+        case lam
+          take body
+          back lam-like(term, ac-normalize(body, operators))
+        miss back term
+
+# partition AC rewrite equations by their flattened head
+# operator so each AC step inspects only equations for the
+# current operator
+task index-ac-rules
+  take rules, like list, like equation
+  take operators
+    like hash
+      like text
+      like boolean
+  like hash
+    like text
+    like list, like equation
+  mark private
+
+  flex by-operator, make hash
+
+  walk rules
+    take rule
+
+    sift flatten-ac(rule.lhs, operators)
+      case some
+        take lhs-flat
+
+        case not(by-operator.has(lhs-flat.op))
+          flex bucket, make list
+
+          by-operator.set(lhs-flat.op, bucket)
+
+        push(by-operator.get(lhs-flat.op), rule)
+
+      case none
+        flex skip-rule, true
+
+  back by-operator
+
+task ac-rewrite-at-indexed
+  take term, like kernel-term
+  take operators
+    like hash
+      like text
+      like boolean
+  take rules, like list, like equation
+  take by-operator
+    like hash
+      like text
+      like list, like equation
+  like maybe, like kernel-term
+  mark private
+
+  sift flatten-ac(term, operators)
+    case some
+      take flat
+
+      case by-operator.has(flat.op)
+        walk by-operator.get(flat.op)
+          take rule
+
+          sift flatten-ac(rule.lhs, operators)
+            case some
+              take lhs-flat
+
+              # the operands of the chain already matched, by
+              # position
+              flex used, make hash
+              flex matched, true
+
+              walk lhs-flat.operands
+                take wanted
+                flex at, -1
+                flex k, 0
+
+                walk case, is-below(k, flat.operands.length)
+                  case
+                    and
+                      is-equal(used.has(k), false)
+                      terms-equal(get(flat.operands, k), wanted)
+
+                    save at, k
+
+                    halt
+
+                  save k, add(k, 1)
+
+                case is-below(at, 0)
+                  save matched, false
+
+                  halt
+
+                used.set(at, true)
+
+              case is-equal(matched, false)
+                turn next
+
+              flex next, make list
+
+              walk flat.operands
+                take operand
+                take i
+
+                case is-equal(used.has(i), false)
+                  next.push(operand)
+
+              flex rhs-added, false
+
+              sift flatten-ac(rule.rhs, operators)
+                case some
+                  take rhs-flat
+
+                  case is-equal(rhs-flat.op, flat.op)
+                    walk rhs-flat.operands
+                      take operand
+                      next.push(operand)
+
+                    save rhs-added, true
+
+                case none
+                  save rhs-added, false
+
+              case is-equal(rhs-added, false)
+                next.push(rule.rhs)
+
+              case is-equal(next.length, 0)
+                flex whole, rule.rhs
+                back make some, whole
+
+              flex rebuilt, right-nested(flat.op, next)
+              back make some, rebuilt
+
+            case none
+              turn next
+
+    case none
+      save term, term
+
+  sift term
+    case app
+      take fun
+      take arg
+
+      sift ac-rewrite-at-indexed(fun, operators, rules, by-operator)
+        case some
+          take fun-term
+          flex rebuilt, app-term(fun-term, arg)
+
+          back make some, rebuilt
+        case none
+          flex keep-fun, fun
+
+      sift ac-rewrite-at-indexed(arg, operators, rules, by-operator)
+        case some
+          take arg-term
+          flex rebuilt, app-term(fun, arg-term)
+
+          back make some, rebuilt
+        case none
+          back make none
+
+    case lam
+      take body
+      flex shifted-rules, make list
+
+      walk rules
+        take rule
+        flex shifted-eq
+          make equation
+            bind lhs, shift-rewrite-term(rule.lhs, 1, 0)
+            bind rhs, shift-rewrite-term(rule.rhs, 1, 0)
+
+        shifted-rules.push(shifted-eq)
+
+      flex shifted-index, index-ac-rules(shifted-rules, operators)
+
+      sift ac-rewrite-at-indexed(body, operators, shifted-rules, shifted-index)
+        case some
+          take body-term
+          flex rebuilt, lam-like(term, body-term)
+
+          back make some, rebuilt
+        case none
+          back make none
+
+    miss back make none
+
+# a term rewritten once modulo AC: a rule whose left side is a
+# chain of one operator fires where its operands are a
+# sub-multiset of a chain of that operator, the matched operands
+# replaced by its right side. None where none fires
+task ac-rewrite-at
+  take term, like kernel-term
+  take operators
+    like hash
+      like text
+      like boolean
+  take rules, like list, like equation
+  like maybe, like kernel-term
+
+  back ac-rewrite-at-indexed(term, operators, rules, index-ac-rules(rules, operators))
+
+# AC rewriting to a fixed point, the directed rewrites
+# interleaved and the term renormalized between steps
+task ac-rewrite-fix
+  take term, like kernel-term
+  take operators
+    like hash
+      like text
+      like boolean
+  take ac-rules, like list, like equation
+  take syntactic-rules, like list, like rewrite-rule
+  take fuel, like number
+  like kernel-term
+
+  flex syntactic-index, build-rewrite-rule-index(syntactic-rules)
+  flex ac-index, index-ac-rules(ac-rules, operators)
+  flex current, ac-normalize(rewrite-with-index(term, syntactic-index, 200), operators)
+  flex i, 0
+
+  walk case, is-below(i, fuel)
+    sift ac-rewrite-at-indexed(current, operators, ac-rules, ac-index)
+      case some
+        take next
+        save current
+          ac-normalize(rewrite-with-index(next, syntactic-index, 200), operators)
+      case none
+        halt
+
+    save i, add(i, 1)
+
+  back current

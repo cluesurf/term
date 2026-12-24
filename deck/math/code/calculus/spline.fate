@@ -1,0 +1,565 @@
+# Piecewise cubic splines (natural, clamped, not-a-knot, and
+# cubic Hermite) with O(log n) knot lookup, exact evaluation,
+# first derivative, and analytic definite integration.
+mark unstable
+
+load @fate/base/list
+  find get, name list-get
+  find list
+  find set, name list-set
+
+load @fate/base/stop
+  find abandon
+
+form spline-boundary
+  case natural
+  case clamped
+    link start-slope, like float
+    link end-slope, like float
+  case not-a-knot
+
+task make-zero-floats, mark private
+  take count, like number
+  like list, like float
+
+  flex output, make list
+  flex index, 0
+
+  walk case, is-below(index, count)
+    output.push(0.0)
+
+    save index, add(index, 1)
+
+  back output
+
+task validate-knots, mark private
+  take knots, like list, like float
+  take values, like list, like float
+  like void
+
+  firm count, knots.length
+
+  case is-below(count, 2)
+    abandon('spline: at least 2 knots are required')
+
+  case is-unequal(count, values.length)
+    abandon('spline: knots and values must have the same length')
+
+  flex index, 1
+
+  walk case, is-below(index, count)
+    case is-maximum(list-get(knots, index), list-get(knots, subtract(index, 1)))
+      abandon('spline: knots must be strictly increasing')
+
+    save index, add(index, 1)
+
+task solve-tridiagonal, mark private
+  take lower, like list, like float
+  take diagonal, like list, like float
+  take upper, like list, like float
+  take right, like list, like float
+  like list, like float
+
+  firm count, diagonal.length
+
+  case is-equal(count, 0)
+    back make list
+
+  flex c-prime, make-zero-floats(count)
+  flex d-prime, make-zero-floats(count)
+  firm diag-0, list-get(diagonal, 0)
+
+  list-set(c-prime, 0, divide(list-get(upper, 0), diag-0))
+  list-set(d-prime, 0, divide(list-get(right, 0), diag-0))
+
+  flex index, 1
+
+  walk case, is-below(index, count)
+    firm prev, subtract(index, 1)
+    firm low-i, list-get(lower, index)
+    firm denom
+      subtract(list-get(diagonal, index), multiply(low-i, list-get(c-prime, prev)))
+
+    list-set(c-prime, index, divide(list-get(upper, index), denom))
+    list-set d-prime
+      index
+      divide(subtract(list-get(right, index), multiply(low-i, list-get(d-prime, prev))), denom)
+
+    save index, add(index, 1)
+
+  flex solution, make-zero-floats(count)
+  firm last, subtract(count, 1)
+
+  list-set(solution, last, list-get(d-prime, last))
+
+  flex back-index, subtract(last, 1)
+
+  walk case, is-minimum(back-index, 0)
+    firm next-val, list-get(solution, add(back-index, 1))
+    firm val
+      subtract list-get(d-prime, back-index)
+        multiply(list-get(c-prime, back-index), next-val)
+
+    list-set(solution, back-index, val)
+
+    save back-index, subtract(back-index, 1)
+
+  back solution
+
+task find-interval, mark private
+  take knots, like list, like float
+  take x, like float
+  like number
+
+  firm segments, subtract(knots.length, 1)
+
+  case is-maximum(x, list-get(knots, 0))
+    back 0
+  case is-minimum(x, list-get(knots, segments))
+    back subtract(segments, 1)
+
+  flex low, 0
+  flex high, subtract(segments, 1)
+  flex step, 0
+
+  walk case, is-below(step, 64)
+    case is-minimum(low, high)
+      back low
+
+    firm mid, add(low, divide(subtract(high, low), 2))
+    firm mid-right, list-get(knots, add(mid, 1))
+
+    fork
+      case is-below(x, mid-right)
+        save high, mid
+      miss
+        save low, add(mid, 1)
+
+    save step, add(step, 1)
+
+  back low
+
+task antiderivative-at, mark private
+  take spline, like cubic-spline
+  take segment, like number
+  take dx, like float
+  like float
+
+  firm a, list-get(spline.values, segment)
+  firm b, list-get(spline.linear, segment)
+  firm c, list-get(spline.quadratic, segment)
+  firm d, list-get(spline.cubic, segment)
+
+  back
+    multiply dx
+      add a
+        multiply dx
+          add multiply(0.5, b)
+            multiply(dx, add(divide(c, 3.0), multiply(0.25, multiply(d, dx))))
+
+task integrate-ordered, mark private
+  take spline, like cubic-spline
+  take left, like float
+  take right, like float
+  like float
+
+  firm start-seg, find-interval(spline.knots, left)
+  firm end-seg, find-interval(spline.knots, right)
+
+  case is-equal(start-seg, end-seg)
+    firm x0, list-get(spline.knots, start-seg)
+
+    back
+      subtract antiderivative-at(spline, start-seg, subtract(right, x0))
+        antiderivative-at(spline, start-seg, subtract(left, x0))
+
+  firm start-x0, list-get(spline.knots, start-seg)
+  firm start-x1, list-get(spline.knots, add(start-seg, 1))
+
+  flex total
+    subtract antiderivative-at(spline, start-seg, subtract(start-x1, start-x0))
+      antiderivative-at(spline, start-seg, subtract(left, start-x0))
+  flex seg, add(start-seg, 1)
+
+  walk case, is-below(seg, end-seg)
+    firm span
+      subtract(list-get(spline.knots, add(seg, 1)), list-get(spline.knots, seg))
+    save total, add(total, antiderivative-at(spline, seg, span))
+    save seg, add(seg, 1)
+
+  firm end-x0, list-get(spline.knots, end-seg)
+  save total, add(total, antiderivative-at(spline, end-seg, subtract(right, end-x0)))
+
+  back total
+
+form cubic-spline
+  link knots, like list, like float
+  link values, like list, like float
+  link linear, like list, like float
+  link quadratic, like list, like float
+  link cubic, like list, like float
+
+  task evaluate
+    take self
+    take x, like float
+    like float
+
+    firm seg, find-interval(self.knots, x)
+    firm dx, subtract(x, list-get(self.knots, seg))
+    firm a, list-get(self.values, seg)
+    firm b, list-get(self.linear, seg)
+    firm c, list-get(self.quadratic, seg)
+    firm d, list-get(self.cubic, seg)
+
+    back add(a, multiply(dx, add(b, multiply(dx, add(c, multiply(d, dx))))))
+
+  task derivative
+    take self
+    take x, like float
+    like float
+
+    firm seg, find-interval(self.knots, x)
+    firm dx, subtract(x, list-get(self.knots, seg))
+    firm b, list-get(self.linear, seg)
+    firm c, list-get(self.quadratic, seg)
+    firm d, list-get(self.cubic, seg)
+
+    back add(b, multiply(dx, add(multiply(2.0, c), multiply(3.0, multiply(d, dx)))))
+
+  task integrate
+    take self
+    take start, like float
+    take end, like float
+    like float
+
+    case is-equal(start, end)
+      back 0.0
+    case is-above(start, end)
+      back subtract(0.0, integrate-ordered(self, end, start))
+
+    back integrate-ordered(self, start, end)
+
+task build-from-second-moments, mark private
+  take knots, like list, like float
+  take values, like list, like float
+  take spans, like list, like float
+  take slopes, like list, like float
+  take c-values, like list, like float
+  like cubic-spline
+
+  firm segments, spans.length
+
+  flex out-knots, make list
+  flex out-values, make list
+  flex linear, make list
+  flex quadratic, make list
+  flex cubic, make list
+  flex index, 0
+  firm knot-count, knots.length
+
+  walk case, is-below(index, knot-count)
+    out-knots.push(list-get(knots, index))
+
+    save index, add(index, 1)
+
+  save index, 0
+
+  walk case, is-below(index, segments)
+    firm h, list-get(spans, index)
+    firm ci, list-get(c-values, index)
+    firm c-next, list-get(c-values, add(index, 1))
+    firm di, divide(subtract(c-next, ci), multiply(3.0, h))
+    firm bi
+      subtract list-get(slopes, index)
+        divide(multiply(h, add(multiply(2.0, ci), c-next)), 3.0)
+
+    out-values.push(list-get(values, index))
+    linear.push(bi)
+    quadratic.push(ci)
+    cubic.push(di)
+
+    save index, add(index, 1)
+
+  back
+    make cubic-spline
+      bind knots, out-knots
+      bind values, out-values
+      bind linear, linear
+      bind quadratic, quadratic
+      bind cubic, cubic
+
+task fit
+  take knots, like list, like float
+  take values, like list, like float
+  take boundary, like spline-boundary, fall make natural
+  like cubic-spline
+
+  validate-knots(knots, values)
+
+  firm count, knots.length
+  firm segments, subtract(count, 1)
+
+  flex spans, make list
+  flex slopes, make list
+  flex index, 0
+
+  walk case, is-below(index, segments)
+    firm h, subtract(list-get(knots, add(index, 1)), list-get(knots, index))
+    firm delta
+      divide(subtract(list-get(values, add(index, 1)), list-get(values, index)), h)
+
+    spans.push(h)
+    slopes.push(delta)
+
+    save index, add(index, 1)
+
+  sift boundary
+    case natural
+      flex lower, make-zero-floats(count)
+      flex diag, make-zero-floats(count)
+      flex upper, make-zero-floats(count)
+      flex right, make-zero-floats(count)
+
+      list-set(diag, 0, 1.0)
+      list-set(diag, segments, 1.0)
+
+      flex row, 1
+
+      walk case, is-below(row, segments)
+        firm h-prev, list-get(spans, subtract(row, 1))
+        firm h-curr, list-get(spans, row)
+
+        list-set(lower, row, h-prev)
+        list-set(diag, row, multiply(2.0, add(h-prev, h-curr)))
+        list-set(upper, row, h-curr)
+        list-set right
+          row
+          multiply(3.0, subtract(list-get(slopes, row), list-get(slopes, subtract(row, 1))))
+
+        save row, add(row, 1)
+
+      firm c-values
+        solve-tridiagonal
+          bind lower, lower
+          bind diagonal, diag
+          bind upper, upper
+          bind right, right
+
+      back
+        build-from-second-moments
+          bind knots, knots
+          bind values, values
+          bind spans, spans
+          bind slopes, slopes
+          bind c-values, c-values
+
+    case clamped
+      take start-slope
+      take end-slope
+      flex lower, make-zero-floats(count)
+      flex diag, make-zero-floats(count)
+      flex upper, make-zero-floats(count)
+      flex right, make-zero-floats(count)
+      firm h0, list-get(spans, 0)
+
+      list-set(diag, 0, multiply(2.0, h0))
+      list-set(upper, 0, h0)
+      list-set(right, 0, multiply(3.0, subtract(list-get(slopes, 0), start-slope)))
+
+      firm h-last, list-get(spans, subtract(segments, 1))
+
+      list-set(lower, segments, h-last)
+      list-set(diag, segments, multiply(2.0, h-last))
+      list-set right
+        segments
+        multiply(3.0, subtract(end-slope, list-get(slopes, subtract(segments, 1))))
+
+      flex row, 1
+
+      walk case, is-below(row, segments)
+        firm h-prev, list-get(spans, subtract(row, 1))
+        firm h-curr, list-get(spans, row)
+
+        list-set(lower, row, h-prev)
+        list-set(diag, row, multiply(2.0, add(h-prev, h-curr)))
+        list-set(upper, row, h-curr)
+        list-set right
+          row
+          multiply(3.0, subtract(list-get(slopes, row), list-get(slopes, subtract(row, 1))))
+
+        save row, add(row, 1)
+
+      firm c-values
+        solve-tridiagonal
+          bind lower, lower
+          bind diagonal, diag
+          bind upper, upper
+          bind right, right
+
+      back
+        build-from-second-moments
+          bind knots, knots
+          bind values, values
+          bind spans, spans
+          bind slopes, slopes
+          bind c-values, c-values
+
+    case not-a-knot
+      case is-equal(count, 2)
+        firm zero-c, make-zero-floats(2)
+
+        back
+          build-from-second-moments
+            bind knots, knots
+            bind values, values
+            bind spans, spans
+            bind slopes, slopes
+            bind c-values, zero-c
+
+      case is-equal(count, 3)
+        firm c-parabola
+          divide subtract(list-get(slopes, 1), list-get(slopes, 0))
+            add(list-get(spans, 0), list-get(spans, 1))
+        flex c-three, make list
+
+        c-three.push(c-parabola)
+        c-three.push(c-parabola)
+        c-three.push(c-parabola)
+
+        back
+          build-from-second-moments
+            bind knots, knots
+            bind values, values
+            bind spans, spans
+            bind slopes, slopes
+            bind c-values, c-three
+
+      firm inner-size, subtract(count, 2)
+      flex lower, make-zero-floats(inner-size)
+      flex diag, make-zero-floats(inner-size)
+      flex upper, make-zero-floats(inner-size)
+      flex right, make-zero-floats(inner-size)
+      firm h0, list-get(spans, 0)
+      firm h1, list-get(spans, 1)
+
+      list-set(diag, 0, multiply(add(h0, h1), add(h0, multiply(2.0, h1))))
+      list-set(upper, 0, subtract(multiply(h1, h1), multiply(h0, h0)))
+      list-set right
+        0
+        multiply(multiply(3.0, h1), subtract(list-get(slopes, 1), list-get(slopes, 0)))
+
+      flex inner-row, 1
+      firm last-inner, subtract(inner-size, 1)
+
+      walk case, is-below(inner-row, last-inner)
+        firm knot-row, add(inner-row, 1)
+        firm h-prev, list-get(spans, subtract(knot-row, 1))
+        firm h-curr, list-get(spans, knot-row)
+
+        list-set(lower, inner-row, h-prev)
+        list-set(diag, inner-row, multiply(2.0, add(h-prev, h-curr)))
+        list-set(upper, inner-row, h-curr)
+        list-set right
+          inner-row
+          multiply(3.0, subtract(list-get(slopes, knot-row), list-get(slopes, subtract(knot-row, 1))))
+
+        save inner-row, add(inner-row, 1)
+
+      firm hm2, list-get(spans, subtract(segments, 2))
+      firm hm1, list-get(spans, subtract(segments, 1))
+
+      list-set(lower, last-inner, subtract(multiply(hm2, hm2), multiply(hm1, hm1)))
+      list-set(diag, last-inner, multiply(add(hm2, hm1), add(multiply(2.0, hm2), hm1)))
+      list-set right
+        last-inner
+        multiply multiply(3.0, hm2)
+          subtract(list-get(slopes, subtract(segments, 1)), list-get(slopes, subtract(segments, 2)))
+
+      firm inner-c
+        solve-tridiagonal
+          bind lower, lower
+          bind diagonal, diag
+          bind upper, upper
+          bind right, right
+      flex c-values, make-zero-floats(count)
+      flex cursor, 0
+
+      walk case, is-below(cursor, inner-size)
+        list-set(c-values, add(cursor, 1), list-get(inner-c, cursor))
+
+        save cursor, add(cursor, 1)
+
+      firm c0
+        divide
+          subtract(multiply(add(h0, h1), list-get(c-values, 1)), multiply(h0, list-get(c-values, 2)))
+          h1
+      firm cm
+        divide
+          subtract multiply(add(hm2, hm1), list-get(c-values, subtract(segments, 1)))
+            multiply(hm1, list-get(c-values, subtract(segments, 2)))
+          hm2
+
+      list-set(c-values, 0, c0)
+      list-set(c-values, segments, cm)
+
+      back
+        build-from-second-moments
+          bind knots, knots
+          bind values, values
+          bind spans, spans
+          bind slopes, slopes
+          bind c-values, c-values
+
+task hermite
+  take knots, like list, like float
+  take values, like list, like float
+  take slopes, like list, like float
+  like cubic-spline
+
+  validate-knots(knots, values)
+
+  firm count, knots.length
+
+  case is-unequal(slopes.length, count)
+    abandon('spline: slopes must have the same length as knots')
+
+  firm segments, subtract(count, 1)
+
+  flex out-knots, make list
+  flex out-values, make list
+  flex linear, make list
+  flex quadratic, make list
+  flex cubic, make list
+  flex index, 0
+
+  walk case, is-below(index, count)
+    out-knots.push(list-get(knots, index))
+
+    save index, add(index, 1)
+
+  save index, 0
+
+  walk case, is-below(index, segments)
+    firm h, subtract(list-get(knots, add(index, 1)), list-get(knots, index))
+    firm y0, list-get(values, index)
+    firm y1, list-get(values, add(index, 1))
+    firm m0, list-get(slopes, index)
+    firm m1, list-get(slopes, add(index, 1))
+    firm secant, divide(subtract(y1, y0), h)
+    firm c-val, divide(subtract(multiply(3.0, secant), add(multiply(2.0, m0), m1)), h)
+    firm d-val, divide(subtract(add(m0, m1), multiply(2.0, secant)), multiply(h, h))
+
+    out-values.push(y0)
+    linear.push(m0)
+    quadratic.push(c-val)
+    cubic.push(d-val)
+
+    save index, add(index, 1)
+
+  back
+    make cubic-spline
+      bind knots, out-knots
+      bind values, out-values
+      bind linear, linear
+      bind quadratic, quadratic
+      bind cubic, cubic

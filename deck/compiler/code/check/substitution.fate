@@ -1,0 +1,1396 @@
+# The unification substitution: the mutable base of type
+# inference, extracted as an atomic, testable component with a
+# mutation-trail transaction log for O(changed) snapshot and
+# rollback, mutable-container invariance, and sound value-index
+# checks.
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/compiler/parser/diagnostic
+  find span
+  find position
+
+load @fate/compiler/compile/node
+  find expression
+  find type
+
+load ./type/relations
+  find type-comparison
+  find effect-mode
+  find comparison-is-equal
+  find is-poisoned-error
+  find is-gradual-type
+  find is-primitive-width-clash
+  find effects-compatible
+  find value-args-compare
+
+# where a variable was solved: the span and the type it unified
+# to
+form solved
+  link span, like span
+  link type, like type
+
+# one reversible mutation recorded during a speculative
+# unification snapshot
+form trail-entry
+  case binding-written
+    link id, like number
+    link previous, like maybe, like type
+  case origin-written
+    link id, like number
+    link previous, like maybe, like solved
+  case met-dynamic-written
+    link id, like number
+    link previous, like maybe, like type
+  case level-written
+    link id, like number
+    link previous, like maybe, like number
+  case rigid-written
+    link id, like number
+    link existed, like boolean
+
+# a checkpoint capturing the trail depth, fresh-variable
+# counter, and obligation count
+form substitution-snapshot
+  link trail-index, like number
+  link saved-next, like number
+  link saved-obligations, like number
+
+form substitution, mark shared
+  link bindings
+    like hash
+      like number
+      like type
+  link next, like number
+  # where a variable was solved, for hover and "expected/found"
+  # diagnostics
+  link origin
+    like hash
+      like number
+      like solved
+  # whether a list's element width is invariant: the `widths`
+  # field of the checker's switches
+  # (check/checker-switches.term, TERM_WIDTH_RANGES)
+  link widths, like boolean
+  # the variables that stand for a signature's own `head`
+  # generics, which are settled types inside its body: a list of
+  # t is not a list of unknown
+  link rigid
+    like hash
+      like number
+      like boolean
+  # the variables a unify met against `dynamic` while they were
+  # unbound, each with that `dynamic`
+  link met-dynamic
+    like hash
+      like number
+      like type
+  # transactional undo trail active whenever
+  # `snapshot-depth > 0`
+  link trail, like list, like trail-entry
+  link snapshot-depth, like number
+  # lexical binding depth for level-based generalization
+  link level, like number
+  link levels
+    like hash
+      like number
+      like number
+  link level-used, like boolean
+  # `mark shared` form names whose generic type parameters must
+  # be invariant
+  link shared-forms
+    like hash
+      like text
+      like boolean
+  # true only inside kernel-verified `rule`/`theorem`/`axiom`
+  # bodies where symbolic dependent value-index obligations are
+  # discharged by the dependent proof kernel
+  link defer-symbolic-indices, like boolean
+  link pending-index-obligations, like list, like text
+  # declared form non-universe value-index counts and
+  # type-parameter counts, so parenthesized type applications
+  # like `type-equal(a, b)` on type-only forms unify strictly
+  # through `args` while genuine value indices unify through
+  # `value-args`
+  link form-value-indices
+    like hash
+      like text
+      like number
+  link form-type-params
+    like hash
+      like text
+      like number
+  # each `mold` form's ancestor chain (from `record-type.chain`),
+  # enabling covariant nominal subtyping (`child <: ancestor`)
+  # while keeping mutable containers strictly invariant
+  link form-ancestors
+    like hash
+      like text
+      like list, like text
+
+# a fresh substitution, its width switch off. The checker sets
+# it from the switch record it is handed
+task new-substitution
+  like substitution
+
+  back
+    make substitution
+      bind bindings, make hash
+      bind next, 0
+      bind origin, make hash
+      bind widths, false
+      bind rigid, make hash
+      bind met-dynamic, make hash
+      bind trail, make list
+      bind snapshot-depth, 0
+      bind level, 0
+      bind levels, make hash
+      bind level-used, false
+      bind shared-forms, make hash
+      bind defer-symbolic-indices, false
+      bind pending-index-obligations, make list
+      bind form-value-indices, make hash
+      bind form-type-params, make hash
+      bind form-ancestors, make hash
+
+# whether `child-name` declares `parent-name` anywhere in its
+# `mold` ancestor chain (direct or transitive)
+task is-form-subtype, mark roam
+  take sub, like substitution
+  take child-name, like text
+  take parent-name, like text
+  like boolean
+
+  case not(sub.form-ancestors.has(child-name))
+    back false
+
+  walk sub.form-ancestors.get(child-name)
+    take ancestor-name
+
+    case is-equal(ancestor-name, parent-name)
+      back true
+
+  back false
+
+# Extracts the genuine dependent value-index arguments for
+# `form-name`, filtering out syntactic parenthesized type
+# arguments (`type-equal(a, b)`) that were already seeded into
+# `type.named.args`. Undeclared forms keep all raw `value-args`
+# intact.
+task effective-value-args
+  take sub, like substitution
+  take form-name, like text
+  take raw-values, like list, like expression
+  like list, like expression
+
+  flex out, make list
+
+  case not(sub.form-value-indices.has(form-name))
+    walk raw-values
+      take value-expression
+      out.push(value-expression)
+
+    back out
+
+  firm value-count, sub.form-value-indices.get(form-name)
+
+  case is-equal(value-count, 0)
+    back out
+
+  flex param-count, 0
+
+  case sub.form-type-params.has(form-name)
+    save param-count, sub.form-type-params.get(form-name)
+
+  flex start-index, 0
+
+  case
+    and
+      is-above(param-count, 0)
+      is-equal(raw-values.length, add(param-count, value-count))
+
+    save start-index, param-count
+
+  flex index, start-index
+
+  walk case, is-below(index, raw-values.length)
+    out.push(get(raw-values, index))
+
+    save index, add(index, 1)
+
+  back out
+
+# ---- trail-recorded mutation helpers ----
+task write-binding, mark private
+  take sub, like substitution
+  take id, like number
+  take value, like type
+
+  case is-above(sub.snapshot-depth, 0)
+    flex previous, make none
+
+    case sub.bindings.has(id)
+      save previous, make some, sub.bindings.get(id)
+
+    sub.trail.push
+      make trail-entry.binding-written
+        bind id, id
+        bind previous, previous
+
+  save sub.bindings.{id}, value
+
+task write-origin, mark private
+  take sub, like substitution
+  take id, like number
+  take value, like solved
+
+  case is-above(sub.snapshot-depth, 0)
+    flex previous, make none
+
+    case sub.origin.has(id)
+      save previous, make some, sub.origin.get(id)
+
+    sub.trail.push
+      make trail-entry.origin-written
+        bind id, id
+        bind previous, previous
+
+  save sub.origin.{id}, value
+
+task write-met-dynamic, mark private
+  take sub, like substitution
+  take id, like number
+  take value, like type
+
+  case is-above(sub.snapshot-depth, 0)
+    flex previous, make none
+
+    case sub.met-dynamic.has(id)
+      save previous, make some, sub.met-dynamic.get(id)
+
+    sub.trail.push
+      make trail-entry.met-dynamic-written
+        bind id, id
+        bind previous, previous
+
+  save sub.met-dynamic.{id}, value
+
+task write-level, mark private
+  take sub, like substitution
+  take id, like number
+  take value, like number
+
+  case is-above(sub.snapshot-depth, 0)
+    flex previous, make none
+
+    case sub.levels.has(id)
+      save previous, make some, sub.levels.get(id)
+
+    sub.trail.push
+      make trail-entry.level-written
+        bind id, id
+        bind previous, previous
+
+  save sub.levels.{id}, value
+
+task mark-rigid
+  take sub, like substitution
+  take id, like number
+
+  case is-above(sub.snapshot-depth, 0)
+    sub.trail.push
+      make trail-entry.rigid-written
+        bind id, id
+        bind existed, sub.rigid.has(id)
+
+  save sub.rigid.{id}, true
+
+task enter-level
+  take sub, like substitution
+
+  save sub.level, add(sub.level, 1)
+  save sub.level-used, true
+
+task leave-level
+  take sub, like substitution
+
+  case is-above(sub.level, 0)
+    save sub.level, subtract(sub.level, 1)
+
+task level-of
+  take sub, like substitution
+  take id, like number
+  like number
+
+  case sub.levels.has(id)
+    back sub.levels.get(id)
+
+  back 0
+
+# lower every unbound variable reachable in `given` whose level
+# exceeds `target-level`, recording each change on the undo trail
+# so speculative unification rollbacks restore `sub.levels` cleanly
+task adjust-levels, mark roam
+  take sub, like substitution
+  take target-level, like number
+  take given, like type
+  like void
+
+  flex stack, like list, like type
+    make list
+  flex visited
+    like hash
+      like number
+      like boolean
+    make hash
+
+  stack.push(given)
+
+  walk case, is-above(stack.length, 0)
+    firm current, resolve-type(sub, stack.pop())
+
+    sift current
+      case variable
+        take other
+
+        case visited.has(other)
+          turn next
+
+        save visited.{other}, true
+        firm existing, level-of(sub, other)
+
+        case is-above(existing, target-level)
+          write-level(sub, other, target-level)
+
+      case array
+        stack.push(element)
+      case map
+        stack.push(key)
+        stack.push(value)
+      case function
+        walk params
+          take param
+          stack.push(param)
+
+        stack.push(result)
+      case named
+        walk args
+          take arg
+          stack.push(arg)
+      miss firm ignored-type, 0
+
+# ---- transactional snapshot / commit / rollback (A4) ----
+task snapshot-substitution
+  take sub, like substitution
+  like substitution-snapshot
+
+  save sub.snapshot-depth, add(sub.snapshot-depth, 1)
+
+  back
+    make substitution-snapshot
+      bind trail-index, sub.trail.length
+      bind saved-next, sub.next
+      bind saved-obligations, sub.pending-index-obligations.length
+
+task commit-substitution
+  take sub, like substitution
+  take snapshot, like substitution-snapshot
+
+  case is-above(sub.snapshot-depth, 0)
+    save sub.snapshot-depth, subtract(sub.snapshot-depth, 1)
+
+  case is-equal(sub.snapshot-depth, 0)
+    save sub.trail, make list
+
+  flex kept-index, snapshot.trail-index
+
+task rollback-substitution, mark roam
+  take sub, like substitution
+  take snapshot, like substitution-snapshot
+
+  walk case, is-above(sub.trail.length, snapshot.trail-index)
+    firm entry, sub.trail.pop()
+
+    sift entry
+      case binding-written
+        take id
+        take previous
+
+        sift previous
+          case some
+            take old-type
+            save sub.bindings.{id}, old-type
+          case none
+            sub.bindings.remove(id)
+
+      case origin-written
+        take id
+        take previous
+
+        sift previous
+          case some
+            take old-solved
+            save sub.origin.{id}, old-solved
+          case none
+            sub.origin.remove(id)
+
+      case met-dynamic-written
+        take id
+        take previous
+
+        sift previous
+          case some
+            take old-dynamic
+            save sub.met-dynamic.{id}, old-dynamic
+          case none
+            sub.met-dynamic.remove(id)
+
+      case level-written
+        take id
+        take previous
+
+        sift previous
+          case some
+            take old-level
+            save sub.levels.{id}, old-level
+          case none
+            sub.levels.remove(id)
+
+      case rigid-written
+        take id
+        take existed
+
+        fork
+          case existed
+            save sub.rigid.{id}, true
+          miss
+            sub.rigid.remove(id)
+
+  save sub.next, snapshot.saved-next
+
+  walk case
+    is-above(sub.pending-index-obligations.length, snapshot.saved-obligations)
+
+    sub.pending-index-obligations.pop()
+
+  case is-above(sub.snapshot-depth, 0)
+    save sub.snapshot-depth, subtract(sub.snapshot-depth, 1)
+
+  case is-equal(sub.snapshot-depth, 0)
+    save sub.trail, make list
+
+# a brand-new, unbound type variable
+task fresh-type
+  take sub, like substitution
+  like type
+
+  firm id, sub.next
+  save sub.next, add(id, 1)
+
+  write-level(sub, id, sub.level)
+  back make type.variable, bind id, id
+
+# a variable's id, or -1 for any other type
+task variable-id, mark private
+  take given, like type
+  like number
+
+  sift given
+    case variable
+      back id
+    miss back -1
+
+# follow variable bindings to the current best type, compressing
+# the path so later lookups are O(1). Peels concrete, 0-hop
+# unbound, and 1-hop bound fast paths before allocating any
+# scratch list, and skips mutating path compression while inside
+# a speculative snapshot so rollback leaves `sub.bindings`
+# byte-for-byte identical.
+task resolve-type, mark roam
+  take sub, like substitution
+  take given, like type
+  like type
+
+  firm first-id, variable-id(given)
+
+  case is-below(first-id, 0)
+    back given
+  case not(sub.bindings.has(first-id))
+    back given
+
+  firm next-type, sub.bindings.get(first-id)
+  firm second-id, variable-id(next-type)
+
+  case
+    or
+      is-below(second-id, 0)
+      not(sub.bindings.has(second-id))
+
+    back next-type
+
+  flex current, sub.bindings.get(second-id)
+
+  case is-equal(sub.snapshot-depth, 0)
+    flex chain, make list
+    chain.push(first-id)
+
+    flex previous-id, second-id
+    flex going, true
+
+    walk case, going
+      save going, false
+      firm bound, variable-id(current)
+
+      case is-minimum(bound, 0)
+        case sub.bindings.has(bound)
+          chain.push(previous-id)
+
+          save previous-id, bound
+          save current, sub.bindings.get(bound)
+          save going, true
+
+    walk chain
+      take link-id
+      save sub.bindings.{link-id}, current
+
+    back current
+
+  flex going, true
+
+  walk case, going
+    save going, false
+    firm bound, variable-id(current)
+
+    case is-minimum(bound, 0)
+      case sub.bindings.has(bound)
+        save current, sub.bindings.get(bound)
+        save going, true
+
+  back current
+
+# does variable `id` appear within `type`? (prevents building an
+# infinite type)
+task occurs-in, mark roam
+  take sub, like substitution
+  take id, like number
+  take given, like type
+  like boolean
+
+  firm first, resolve-type(sub, given)
+
+  sift first
+    case variable
+      take other
+      back is-equal(other, id)
+
+    case function
+      flex stack, make list
+      walk params
+        take param
+        stack.push(param)
+
+      stack.push(result)
+      back occurs-in-stack(sub, id, stack)
+
+    case array
+      flex stack, make list
+      stack.push(element)
+
+      back occurs-in-stack(sub, id, stack)
+    case map
+      flex stack, make list
+
+      stack.push(key)
+      stack.push(value)
+
+      back occurs-in-stack(sub, id, stack)
+
+    case named
+      flex stack, make list
+      walk args
+        take arg
+        stack.push(arg)
+
+      back occurs-in-stack(sub, id, stack)
+
+    miss back false
+
+task occurs-in-stack
+  mark private
+  mark roam
+  take sub, like substitution
+  take id, like number
+  take stack, like list, like type
+  like boolean
+
+  flex steps, 0
+  firm budget, 10000
+
+  walk case, is-above(stack.length, 0)
+    # fail closed if budget exceeded so cyclic bindings are
+    # never accepted
+    case is-above(steps, budget)
+      back true
+
+    save steps, add(steps, 1)
+    flex current, resolve-type(sub, stack.pop())
+
+    sift current
+      case variable
+        take other
+
+        case is-equal(other, id)
+          back true
+      case function
+        walk params
+          take param
+          stack.push(param)
+
+        stack.push(result)
+      case array
+        stack.push(element)
+      case map
+        stack.push(key)
+        stack.push(value)
+      case named
+        walk args
+          take arg
+          stack.push(arg)
+      miss save steps, steps
+
+  back false
+
+# unify two types atomically, rolling back every mutation if
+# unification fails
+task unify-types, mark roam
+  take sub, like substitution
+  take a, like type
+  take b, like type
+  like boolean
+
+  firm snap, snapshot-substitution(sub)
+  firm ok, unify-with(sub, a, b, false, nowhere(), false, false)
+
+  case ok
+    commit-substitution(sub, snap)
+    back true
+
+  rollback-substitution(sub, snap)
+  back false
+
+# atomic unification recording `at` as where a variable this
+# solves was solved
+task unify-types-at, mark roam
+  take sub, like substitution
+  take a, like type
+  take b, like type
+  take at, like span
+  like boolean
+
+  firm snap, snapshot-substitution(sub)
+  firm ok, unify-with(sub, a, b, true, at, false, false)
+
+  case ok
+    commit-substitution(sub, snap)
+    back true
+
+  rollback-substitution(sub, snap)
+  back false
+
+# atomic deep structural unification (never coerces `number` <->
+# `float`)
+task unify-types-deep, mark roam
+  take sub, like substitution
+  take a, like type
+  take b, like type
+  like boolean
+
+  firm snap, snapshot-substitution(sub)
+  firm ok, unify-with(sub, a, b, false, nowhere(), true, false)
+
+  case ok
+    commit-substitution(sub, snap)
+    back true
+
+  rollback-substitution(sub, snap)
+  back false
+
+# atomic invariant structural unification (exact effects, exact
+# widths, no widening)
+task unify-types-invariant, mark roam
+  take sub, like substitution
+  take a, like type
+  take b, like type
+  like boolean
+
+  firm snap, snapshot-substitution(sub)
+  firm ok, unify-with(sub, a, b, false, nowhere(), true, true)
+
+  case ok
+    commit-substitution(sub, snap)
+    back true
+
+  rollback-substitution(sub, snap)
+  back false
+
+# nested structural unification (inside containers, function
+# types, and generic forms): never coerces `number` <-> `float`
+task unify-deep
+  mark private
+  mark roam
+  take sub, like substitution
+  take a, like type
+  take b, like type
+  like boolean
+
+  back unify-with(sub, a, b, false, nowhere(), true, false)
+
+# invariant structural unification (inside mutable `list`,
+# `hash`, `mark shared`, and reference containers): requires
+# identical function effects and widths
+task unify-invariant
+  mark private
+  mark roam
+  take sub, like substitution
+  take a, like type
+  take b, like type
+  like boolean
+
+  back unify-with(sub, a, b, false, nowhere(), true, true)
+
+task nowhere, mark private
+  like span
+
+  firm start
+    make position
+      bind line, 0
+      bind column, 0
+
+  back
+    make span
+      bind start, start
+      bind end, start
+
+task is-loose, mark private
+  take given, like type
+  like boolean
+
+  back is-gradual-type(given)
+
+task is-numeric, mark private
+  take given, like type
+  like boolean
+
+  back
+    or
+      is-equal(given.kind, 'number')
+      is-equal(given.kind, 'float')
+
+# Only verified read-only immutable standard-library sum types
+# (`maybe`, `result`) may vary covariantly in their type
+# parameters. Every other generic `form` (including `mark shared`,
+# mutable containers, and callback-bearing records) is strictly
+# invariant by default to prevent heap pollution and
+# contravariant callback unsoundness.
+task is-covariant-immutable-form
+  mark private
+  take sub, like substitution
+  take form-name, like text
+  like boolean
+
+  case sub.shared-forms.has(form-name)
+    back false
+
+  back
+    or
+      is-same(form-name, 'maybe')
+      is-same(form-name, 'result')
+
+task unify-with
+  mark private
+  mark roam
+  take sub, like substitution
+  take a, like type
+  take b, like type
+  take recorded, like boolean
+  take at, like span
+  take deep, like boolean
+  take invariant, like boolean
+  like boolean
+
+  firm x, resolve-type(sub, a)
+  firm y, resolve-type(sub, b)
+
+  # poisoned error types suppress cascade diagnostics without
+  # binding flexible inference variables or polluting
+  # `met-dynamic`
+  case or(is-poisoned-error(x), is-poisoned-error(y))
+    back true
+
+  case or(is-loose(x), is-loose(y))
+    note-met-dynamic(sub, x, y)
+    note-met-dynamic(sub, y, x)
+
+    back true
+
+  # `number` and `float` unify ONLY at top-level numeric
+  # expressions (not nested inside containers, functions, or
+  # generic forms)
+  case
+    and
+      not(deep)
+      is-numeric(x)
+      is-numeric(y)
+
+    back true
+
+  firm x-id, variable-id(x)
+  firm y-id, variable-id(y)
+
+  case is-minimum(x-id, 0)
+    case is-minimum(y-id, 0)
+      case is-equal(y-id, x-id)
+        back true
+
+      # rigid generic variables (a signature's own `head t`)
+      # never unify with each other and are never bound; a
+      # flexible inference variable may unify to a rigid
+      # generic, never the reverse
+      firm x-rigid, sub.rigid.has(x-id)
+      firm y-rigid, sub.rigid.has(y-id)
+
+      case and(x-rigid, y-rigid)
+        back false
+
+      case x-rigid
+        write-binding(sub, y-id, x)
+        back true
+
+      case y-rigid
+        write-binding(sub, x-id, y)
+        back true
+
+      # bind the younger variable to the older one so a
+      # callee's fresh metavariable never solves an
+      # enclosing signature's generic, preserving the minimum
+      # lexical scope level on the surviving variable
+      firm x-level, level-of(sub, x-id)
+      firm y-level, level-of(sub, y-id)
+      flex merged-level, x-level
+
+      case is-below(y-level, merged-level)
+        save merged-level, y-level
+
+      fork
+        case is-above(y-id, x-id)
+          case is-above(x-level, merged-level)
+            write-level(sub, x-id, merged-level)
+
+          write-binding(sub, y-id, x)
+        miss
+          case is-above(y-level, merged-level)
+            write-level(sub, y-id, merged-level)
+
+          write-binding(sub, x-id, y)
+
+      back true
+
+    back bind-variable(sub, x-id, y, recorded, at)
+
+  case is-minimum(y-id, 0)
+    back bind-variable(sub, y-id, x, recorded, at)
+
+  back unify-shapes(sub, x, y, recorded, deep, invariant)
+
+# an unbound variable `given` met `other`, a `dynamic`: noted,
+# the first `dynamic` kept
+task note-met-dynamic, mark private
+  take sub, like substitution
+  take given, like type
+  take other, like type
+
+  case is-unequal(other.kind, 'dynamic')
+    back
+
+  firm id, variable-id(given)
+
+  case or(is-below(id, 0), sub.met-dynamic.has(id))
+    back
+
+  write-met-dynamic(sub, id, other)
+
+# A variable whose only constraint was `dynamic` settles to
+# `dynamic` once all bodies finish checking
+task settle-dynamic, mark roam
+  take sub, like substitution
+  take kept
+    like hash
+      like number
+      like boolean
+
+  walk sub.met-dynamic.keys()
+    take id
+    firm noted, make type.variable, bind id, id
+    firm root, variable-id(resolve-type(sub, noted))
+
+    case
+      and
+        is-minimum(root, 0)
+        not(kept.has(root))
+        not(sub.rigid.has(root))
+
+      write-binding(sub, root, sub.met-dynamic.get(id))
+
+# two list elements that are both numbers and carry different
+# widths
+task is-width-clash, mark roam
+  take sub, like substitution
+  take a, like type
+  take b, like type
+  like boolean
+
+  firm x, resolve-type(sub, a)
+  firm y, resolve-type(sub, b)
+
+  back is-primitive-width-clash(x, y)
+
+# one side `unknown` or `dynamic`, the other settled, as
+# elements of a container
+task is-loose-clash
+  mark private
+  mark roam
+  take sub, like substitution
+  take a, like type
+  take b, like type
+  like boolean
+
+  firm x, resolve-type(sub, a)
+  firm y, resolve-type(sub, b)
+
+  case is-loose(x)
+    back is-settled(sub, y)
+  case is-loose(y)
+    back is-settled(sub, x)
+
+  back false
+
+# neither loose nor a variable that can still bind
+task is-settled, mark private
+  take sub, like substitution
+  take given, like type
+  like boolean
+
+  case or(is-loose(given), is-poisoned-error(given))
+    back false
+
+  firm id, variable-id(given)
+
+  case is-below(id, 0)
+    back true
+
+  back sub.rigid.has(id)
+
+task refuses-loose-element
+  mark private
+  mark roam
+  take sub, like substitution
+  take a, like type
+  take b, like type
+  like boolean
+
+  firm x, resolve-type(sub, a)
+  firm y, resolve-type(sub, b)
+
+  case is-loose-clash(sub, x, y)
+    back true
+
+  firm x-id, variable-id(x)
+  firm y-id, variable-id(y)
+
+  case and(is-loose(x), is-minimum(y-id, 0))
+    write-binding(sub, y-id, x)
+
+  case and(is-loose(y), is-minimum(x-id, 0))
+    write-binding(sub, x-id, y)
+
+  back false
+
+# whether a list, a hash or a form's type arguments, at any
+# depth, hold such a pair
+task holds-loose-clash, mark roam
+  take sub, like substitution
+  take a, like type
+  take b, like type
+  like boolean
+
+  firm x, resolve-type(sub, a)
+  firm y, resolve-type(sub, b)
+
+  sift x
+    case array
+      take x-element
+
+      sift y
+        case array
+          take y-element
+
+          case is-loose-clash(sub, x-element, y-element)
+            back true
+
+          back holds-loose-clash(sub, x-element, y-element)
+        miss back false
+
+    case map
+      take key, name x-key
+      take value, name x-value
+
+      sift y
+        case map
+          take key, name y-key
+          take value, name y-value
+
+          case
+            or
+              is-loose-clash(sub, x-key, y-key)
+              is-loose-clash(sub, x-value, y-value)
+
+            back true
+
+          back
+            or
+              holds-loose-clash(sub, x-key, y-key)
+              holds-loose-clash(sub, x-value, y-value)
+
+        miss back false
+
+    case named
+      take name, name x-name
+      take args, name x-args
+      take value-args, name x-values
+      take alias, name x-alias
+
+      sift y
+        case named
+          take name, name y-name
+          take args, name y-args
+          take value-args, name y-values
+          take alias, name y-alias
+
+          case
+            or
+              and is-different(x-name, y-name), not(is-form-subtype(sub, x-name, y-name))
+              is-different(x-args.length, y-args.length)
+
+            back false
+
+          walk x-args
+            take arg
+            take index
+            firm other, get(y-args, index)
+
+            case
+              or
+                is-loose-clash(sub, arg, other)
+                holds-loose-clash(sub, arg, other)
+
+              back true
+
+          back false
+
+        miss back false
+
+    miss back false
+
+task bind-variable
+  mark private
+  mark roam
+  take sub, like substitution
+  take id, like number
+  take to, like type
+  take recorded, like boolean
+  take at, like span
+  like boolean
+
+  # a signature's own `head` generic is rigid inside its body
+  # and cannot unify with a concrete type
+  case sub.rigid.has(id)
+    back false
+  case occurs-in(sub, id, to)
+    back false
+
+  adjust-levels(sub, level-of(sub, id), to)
+  write-binding(sub, id, to)
+
+  case recorded
+    write-origin sub
+      id
+      make solved
+        bind span, at
+        bind type, to
+
+  back true
+
+# two resolved types, neither a variable nor gradual
+task unify-shapes
+  mark private
+  mark roam
+  take sub, like substitution
+  take x, like type
+  take y, like type
+  take recorded, like boolean
+  take deep, like boolean
+  take invariant, like boolean
+  like boolean
+
+  sift x
+    case function
+      take params, name x-params
+      take result, name x-result
+      take effects, name x-effects
+      take param-names, name x-param-names
+
+      sift y
+        case function
+          take params, name y-params
+          take result, name y-result
+          take effects, name y-effects
+          take param-names, name y-param-names
+
+          case is-unequal(x-params.length, y-params.length)
+            back false
+
+          flex actual-effects, make list
+          walk x-effects
+            take effect-name
+            actual-effects.push(effect-name)
+
+          flex wanted-effects, make list
+          walk y-effects
+            take effect-name
+            wanted-effects.push(effect-name)
+
+          flex effect-relation, make effect-mode.sub-effect
+
+          fork
+            case invariant
+              save effect-relation, make effect-mode.invariant
+            miss
+              case and(recorded, not(deep))
+                save effect-relation, make effect-mode.sub-effect-defer-async
+
+          case
+            not
+              comparison-is-equal(effects-compatible(actual-effects, wanted-effects, effect-relation))
+
+            back false
+
+          walk x-params
+            take param
+            take index
+            firm y-param, get(y-params, index)
+
+            case sub.widths
+              case is-width-clash(sub, param, y-param)
+                back false
+
+            fork
+              case invariant
+                case not(unify-invariant(sub, param, y-param))
+                  back false
+              miss
+                # contravariant parameter unification so a
+                # callback slot expecting sync cannot be
+                # satisfied by one that requires async
+                case not(unify-deep(sub, y-param, param))
+                  back false
+
+          case sub.widths
+            case is-width-clash(sub, x-result, y-result)
+              back false
+
+          case invariant
+            back unify-invariant(sub, x-result, y-result)
+
+          back unify-deep(sub, x-result, y-result)
+
+        miss back false
+
+    case array
+      take x-element
+
+      sift y
+        case array
+          take y-element
+
+          # a mutable list is strictly invariant in width,
+          # looseness, and nested function effects (A5)
+          case sub.widths
+            case is-width-clash(sub, x-element, y-element)
+              back false
+
+          case refuses-loose-element(sub, x-element, y-element)
+            back false
+
+          back unify-invariant(sub, x-element, y-element)
+
+        miss back false
+
+    case map
+      take key, name x-key
+      take value, name x-value
+
+      sift y
+        case map
+          take key, name y-key
+          take value, name y-value
+
+          # a mutable hash is strictly invariant in key and
+          # value widths, looseness, and nested function effects
+          # (A5)
+          case sub.widths
+            case
+              or
+                is-width-clash(sub, x-key, y-key)
+                is-width-clash(sub, x-value, y-value)
+
+              back false
+
+          case refuses-loose-element(sub, x-key, y-key)
+            back false
+          case refuses-loose-element(sub, x-value, y-value)
+            back false
+
+          back
+            and
+              unify-invariant(sub, x-key, y-key)
+              unify-invariant(sub, x-value, y-value)
+
+        miss back false
+
+    case named
+      take name, name x-name
+      take args, name x-args
+      take value-args, name x-value-args
+      take alias, name x-alias
+
+      sift y
+        case named
+          take name, name y-name
+          take args, name y-args
+          take value-args, name y-value-args
+          take alias, name y-alias
+
+          case is-unequal(x-name, y-name)
+            case or(invariant, not(is-form-subtype(sub, x-name, y-name)))
+              back false
+
+          # A10: sound value-index comparison (refuses mixed
+          # presence, distinct concrete indices, and unproven
+          # symbolic mismatches outside kernel proofs). Universe
+          # sort names (`type`, `sort`, `hold`, `rank`) carry
+          # universe levels verified soundly by the kernel
+          # Bellman-Ford solver in `judging.term`.
+          firm is-universe-sort
+            or
+              is-equal(x-name, 'type')
+              is-equal(x-name, 'sort')
+              is-equal(x-name, 'hold')
+              is-equal(x-name, 'rank')
+
+          case not(is-universe-sort)
+            flex raw-left-values, make list
+            walk x-value-args
+              take value-expression
+              raw-left-values.push(value-expression)
+
+            flex raw-right-values, make list
+            walk y-value-args
+              take value-expression
+              raw-right-values.push(value-expression)
+
+            firm left-values, effective-value-args(sub, x-name, raw-left-values)
+            firm right-values, effective-value-args(sub, y-name, raw-right-values)
+            flex index-verdict, value-args-compare(left-values, right-values)
+
+            sift index-verdict
+              case equal
+                save index-verdict, index-verdict
+
+              case pending
+                take obligations
+
+                case not(sub.defer-symbolic-indices)
+                  back false
+
+                walk obligations
+                  take obligation-text
+                  sub.pending-index-obligations.push(obligation-text)
+
+              miss
+                # inside kernel-verified proofs only, allow
+                # 0-vs-non-0 constructor index deferral to the
+                # dependent proof kernel; otherwise fail
+                # closed
+                case
+                  not
+                    and
+                      sub.defer-symbolic-indices
+                      or(is-equal(left-values.length, 0), is-equal(right-values.length, 0))
+
+                  back false
+
+          # A10: strict type-argument arity (0-arg bypass
+          # closed; bare declared forms are seeded with fresh
+          # variables by `type-seed.term`)
+          case is-unequal(x-args.length, y-args.length)
+            back false
+
+          flex ys, make list
+          walk y-args
+            take y-arg
+            ys.push(y-arg)
+
+          firm require-invariant
+            or
+              invariant
+              not(is-covariant-immutable-form(sub, x-name))
+              not(is-covariant-immutable-form(sub, y-name))
+
+          walk x-args
+            take arg
+            take index
+            firm y-arg, get(ys, index)
+
+            case sub.widths
+              case is-width-clash(sub, arg, y-arg)
+                back false
+
+            case refuses-loose-element(sub, arg, y-arg)
+              back false
+
+            fork
+              case require-invariant
+                case not(unify-invariant(sub, arg, y-arg))
+                  back false
+              miss
+                case not(unify-deep(sub, arg, y-arg))
+                  back false
+
+          back true
+
+        miss back false
+
+    miss
+      case
+        and
+          sub.widths
+          invariant
+          is-primitive-width-clash(x, y)
+
+        back false
+
+      back is-equal(x.kind, y.kind)

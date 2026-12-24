@@ -1,0 +1,287 @@
+# End-to-end verification suite for single-source contract extraction and
+# multi-target generation:
+#   1. Baked Term compiler AST extraction of `form`, `link`, `mark text` enum,
+#      foreign keys, `hold` invariants, and `hook` routes
+#   2. Streaming `lace` PostgreSQL and SQLite DDL with `CHECK` constraints
+#   3. Additive vs breaking migration diffs (`ALTER TABLE ...`)
+#   4. OpenAPI 3.1 JSON/YAML bridge (`compile/openapi-emit.term`)
+#   5. Draft 2020-12 JSON Schema with `hold` bounds and `$defs`
+#   6. TypeScript, Rust, Swift, and Kotlin model + `hold`-invariant validator SDKs
+#   7. CLI `run-contract-check` and `run-contract-generate`
+
+load @fate/base/environment/path
+  find known-directory
+
+load @fate/base/file/blocking
+  find read, name read-text
+  find write-path
+
+load @fate/base/list
+  find join
+  find list
+
+load @fate/base/path
+  find join, name contract-test-path-join
+
+load @fate/base/text
+  find contains
+
+load @fate/base/uuid
+  find version4
+
+load @fate/compiler/compile/contract/extract
+  find extract-contract-from-source
+
+load @fate/compiler/compile/contract/sdk-lace
+  find emit-contract-openapi-json
+  find emit-contract-openapi-yaml
+  find emit-json-schema
+  find emit-kotlin-contract
+  find emit-rust-contract
+  find emit-swift-contract
+  find emit-typescript-contract
+
+load @fate/compiler/compile/contract/sql-lace
+  find diff-contract-graphs
+  find emit-migration-sql
+  find emit-postgres-ddl
+  find emit-sqlite-ddl
+
+load @fate/command/work/contract/command
+  find run-contract-check
+  find run-contract-generate
+
+task billing-contract-v1-source
+  like text
+
+  back
+    role fate
+      form invoice-status, mark text
+        case draft
+        case open
+        case paid
+
+      form account
+        link id, like text
+        link email, like text
+        hold not(is-equal(email, ''))
+
+      form invoice
+        link id, like text
+        link account-id, like text
+        link status, like invoice-status
+        link amount-cents, like number
+          fall 100
+        link memo, like text
+          need false
+        hold and(is-minimum(amount-cents, 1), is-maximum(amount-cents, 1000000))
+        hold is-above(rune-count(id), 0)
+
+      task get-invoice
+        take id, like text
+        like invoice
+        back
+          make invoice
+            bind id, id
+            bind account-id, 'acct-1'
+            bind status, make invoice-status.open
+            bind amount-cents, 500
+            bind memo, ''
+
+      hook /api/invoices/:id
+        seed api, read get-invoice
+
+task billing-contract-v2-additive-source
+  like text
+
+  back
+    role fate
+      form invoice-status, mark text
+        case draft
+        case open
+        case paid
+        case voided
+
+      form account
+        link id, like text
+        link email, like text
+        hold not(is-equal(email, ''))
+
+      form invoice
+        link id, like text
+        link account-id, like text
+        link status, like invoice-status
+        link amount-cents, like number
+          fall 100
+        link memo, like text
+          need false
+        link external-reference, like text
+          need false
+        hold and(is-minimum(amount-cents, 1), is-maximum(amount-cents, 1000000))
+        hold is-above(rune-count(id), 0)
+
+      task get-invoice
+        take id, like text
+        like invoice
+        back
+          make invoice
+            bind id, id
+            bind account-id, 'acct-1'
+            bind status, make invoice-status.open
+            bind amount-cents, 500
+            bind memo, ''
+            bind external-reference, ''
+
+      hook /api/invoices/:id
+        seed api, read get-invoice
+
+task billing-contract-v3-breaking-source
+  like text
+
+  back
+    role fate
+      form invoice-status, mark text
+        case draft
+        case paid
+
+      form account
+        link id, like text
+        link email, like text
+        hold not(is-equal(email, ''))
+
+      form invoice
+        link id, like text
+        link account-id, like text
+        link status, like invoice-status
+        link amount-cents, like float
+        link currency, like text
+        hold is-above(amount-cents, 0)
+
+test 'baked AST extraction produces enums, tables, foreign keys, indexes, and hold invariants'
+  firm graph, extract-contract-from-source(billing-contract-v1-source(), 'billing.term', 'billing')
+
+  want is-equal(graph.enums.length, 1)
+  want is-equal(graph.enums.get(0).sql-name, 'invoice_status')
+  want is-equal(graph.enums.get(0).values.length, 3)
+
+  want is-equal(graph.tables.length, 2)
+  want is-equal(graph.tables.get(0).sql-name, 'account')
+  want is-equal(graph.tables.get(1).sql-name, 'invoice')
+
+  firm invoice-table, graph.tables.get(1)
+  want is-equal(invoice-table.constraints.length, 3)
+  want is-equal(invoice-table.columns.get(0).primary-key, true)
+  want is-equal(invoice-table.columns.get(1).references-table, 'account')
+  want is-equal(invoice-table.columns.get(1).references-column, 'id')
+  want is-equal(invoice-table.columns.get(3).default-sql, '100')
+  want is-equal(invoice-table.columns.get(4).nullable, true)
+
+test 'streaming lace Postgres and SQLite DDL emitters preserve enums, FKs, defaults, and CHECK constraints'
+  firm graph, extract-contract-from-source(billing-contract-v1-source(), 'billing.term', 'billing')
+
+  firm postgres-sql, emit-postgres-ddl(graph)
+  want contains(postgres-sql, 'CREATE TYPE invoice_status AS ENUM (\'draft\', \'open\', \'paid\');')
+  want contains(postgres-sql, 'CREATE TABLE invoice (')
+  want contains(postgres-sql, 'id TEXT PRIMARY KEY')
+  want contains(postgres-sql, 'account_id TEXT NOT NULL REFERENCES account(id)')
+  want contains(postgres-sql, 'status invoice_status NOT NULL')
+  want contains(postgres-sql, 'amount_cents BIGINT NOT NULL DEFAULT 100')
+  want contains(postgres-sql, 'CHECK ((amount_cents >= 1))')
+  want contains(postgres-sql, 'CHECK ((amount_cents <= 1000000))')
+  want contains(postgres-sql, 'CHECK ((char_length(id) > 0))')
+  want contains(postgres-sql, 'CREATE INDEX idx_invoice_account_id ON invoice (account_id);')
+
+  firm sqlite-sql, emit-sqlite-ddl(graph)
+  want contains(sqlite-sql, 'PRAGMA foreign_keys = ON;')
+  want contains(sqlite-sql, 'status TEXT NOT NULL CHECK (status IN (\'draft\', \'open\', \'paid\'))')
+  want contains(sqlite-sql, 'amount_cents INTEGER NOT NULL DEFAULT 100')
+  want contains(sqlite-sql, 'CHECK ((length(id) > 0))')
+
+test 'migration diff classifies additive vs breaking changes and emits ALTER TABLE SQL'
+  firm v1, extract-contract-from-source(billing-contract-v1-source(), 'v1.term', 'billing')
+  firm v2, extract-contract-from-source(billing-contract-v2-additive-source(), 'v2.term', 'billing')
+  firm v3, extract-contract-from-source(billing-contract-v3-breaking-source(), 'v3.term', 'billing')
+
+  firm additive-diff, diff-contract-graphs(v1, v2)
+  want additive-diff.compatible
+  want is-equal(additive-diff.breaking-count, 0)
+  want is-above(additive-diff.additive-count, 0)
+
+  firm additive-pg-sql, emit-migration-sql(additive-diff, 'postgres')
+  want contains(additive-pg-sql, 'ALTER TYPE invoice_status ADD VALUE IF NOT EXISTS \'voided\';')
+  want contains(additive-pg-sql, 'ALTER TABLE invoice ADD COLUMN external_reference TEXT;')
+
+  firm breaking-diff, diff-contract-graphs(v1, v3)
+  want not(breaking-diff.compatible)
+  want is-above(breaking-diff.breaking-count, 0)
+
+  firm breaking-pg-sql, emit-migration-sql(breaking-diff, 'postgres')
+  want contains(breaking-pg-sql, 'WARNING (BREAKING)')
+  want contains(breaking-pg-sql, 'ALTER TABLE invoice DROP COLUMN memo;')
+  want contains(breaking-pg-sql, 'ALTER TABLE invoice ALTER COLUMN amount_cents TYPE DOUBLE PRECISION;')
+
+test 'OpenAPI 3.1, Draft 2020-12 JSON Schema, and TS/Rust/Swift/Kotlin validator SDKs emit cleanly'
+  firm graph, extract-contract-from-source(billing-contract-v1-source(), 'billing.term', 'billing')
+
+  firm openapi-json, emit-contract-openapi-json(graph, 'Billing API', '1.0.0')
+  want contains(openapi-json, '"openapi":"3.1.0"')
+  want contains(openapi-json, '"/api/invoices/\{id\}"')
+
+  firm openapi-yaml, emit-contract-openapi-yaml(graph, 'Billing API', '1.0.0')
+  want contains(openapi-yaml, 'openapi: "3.1.0"')
+
+  firm json-schema, emit-json-schema(graph)
+  want contains(json-schema, '"$schema":"https://json-schema.org/draft/2020-12/schema"')
+  want contains(json-schema, '"enum":["draft","open","paid"]')
+  want contains(json-schema, '"minimum":1')
+  want contains(json-schema, '"maximum":1000000')
+  want contains(json-schema, '"minLength":1')
+
+  firm ts-sdk, emit-typescript-contract(graph)
+  want contains(ts-sdk, 'export type InvoiceStatus = "draft" | "open" | "paid";')
+  want contains(ts-sdk, 'export function validateInvoice(')
+  want contains(ts-sdk, 'value.amountCents >= 1')
+  want contains(ts-sdk, 'export class ApplicationClient')
+
+  firm rust-sdk, emit-rust-contract(graph)
+  want contains(rust-sdk, 'pub enum InvoiceStatus')
+  want contains(rust-sdk, 'pub struct InvoiceRecord')
+  want contains(rust-sdk, 'pub fn validate(&self) -> Result<(), Vec<String>>')
+  want contains(rust-sdk, 'self.amount_cents >= 1')
+
+  firm swift-sdk, emit-swift-contract(graph)
+  want contains(swift-sdk, 'public enum InvoiceStatus: String, Codable, Sendable')
+  want contains(swift-sdk, 'public struct InvoiceRecord: Codable, Sendable')
+  want contains(swift-sdk, 'public func validate() -> [String]')
+  want contains(swift-sdk, 'self.amountCents >= 1')
+
+  firm kotlin-sdk, emit-kotlin-contract(graph)
+  want contains(kotlin-sdk, 'enum class InvoiceStatus(val wire: String)')
+  want contains(kotlin-sdk, 'data class InvoiceRecord(')
+  want contains(kotlin-sdk, 'fun validate(): List<String>')
+  want contains(kotlin-sdk, 'amountCents >= 1')
+
+test 'CLI run-contract-check and run-contract-generate enforce compatibility and write outputs'
+  firm temp-root, known-directory('temporary')
+  firm run-id, version4()
+  firm v1-path, contract-test-path-join(temp-root, 'term-contract-v1-{run-id}.term')
+  firm v2-path, contract-test-path-join(temp-root, 'term-contract-v2-{run-id}.term')
+  firm v3-path, contract-test-path-join(temp-root, 'term-contract-v3-{run-id}.term')
+  firm out-sql, contract-test-path-join(temp-root, 'term-contract-out-{run-id}.sql')
+
+  write-path(v1-path, billing-contract-v1-source())
+  write-path(v2-path, billing-contract-v2-additive-source())
+  write-path(v3-path, billing-contract-v3-breaking-source())
+
+  firm ok-check, run-contract-check(v2-path, v1-path, 'billing')
+  want is-equal(ok-check.exit-code, 0)
+  want contains(ok-check.output, 'breaking=0')
+
+  firm broken-check, run-contract-check(v3-path, v1-path, 'billing')
+  want is-equal(broken-check.exit-code, 1)
+  want is-above(broken-check.errors.length, 0)
+
+  firm generated, run-contract-generate(v1-path, 'postgres', out-sql, '', 'billing')
+  want is-equal(generated.exit-code, 0)
+  firm disk-sql, read-text(out-sql)
+  want contains(disk-sql, 'CREATE TABLE invoice (')

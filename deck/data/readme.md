@@ -1,4 +1,4 @@
-<h3 align='center'>@term/data</h3>
+<h3 align='center'>@fate/data</h3>
 <p align='center'>
   Term data: a tree-syntax data format
 </p>
@@ -29,8 +29,8 @@ The design and the implementation plan live in the repository notes,
 `note/term/host/`, starting at `readme.md` there. This package is the
 Term-side reader, writer, anchor expander, JSON bridge and stream
 reader described in `06-package-and-cli.md`. The compiler's own path
-for data files and the `term mold` verb are in `@term/compiler` and
-`@term/command`.
+for data files and the `term mold` verb are in `@fate/compiler` and
+`@fate/command`.
 
 ## Status
 

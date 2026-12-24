@@ -1,0 +1,2717 @@
+# Transactional Compiler Pass Guard, Untrusted Uniqueness
+# Stripping, Structural IR Invariant Checking, and Guarded IR
+# Optimization Pipeline.
+#
+# Provides a fail-closed, composable wrapper around IR passes
+# over `ir-module` (carrying both program AST statements and
+# lowered Perceus/memory-planning MIR functions):
+#
+# - `strip-untrusted-unique(module)` clears all incoming uniqueness
+#   and exclusive-ownership flags (`unique`, `reuse-eligible`,
+#   `alias-unique`) plus any pre-populated `make.reuse` cell
+#   annotations and stale attached memory plans before running
+#   uniqueness-sensitive passes (`perceus`, `rc-verify`, `memory-plan`).
+# - `validate-ir-invariants(module)` performs a fast O(V + E)
+#   structural check over program statements, lowered MIR functions,
+#   SSA register/variable scoping, entry blocks, balanced region
+#   markers, and ownership/RC markers.
+# - `certify-and-rollback-pass(pass-name, module, runner)` snapshots
+#   the pre-pass IR, validates pre-IR, optionally strips untrusted
+#   uniqueness, runs the pass, validates post-IR, rolls back
+#   atomically on any defect or invariant violation, and records a
+#   deterministic SHA-256 `pass-certificate` via
+#   `@fate/base/cryptography/digest`.
+# - `run-guarded-ir-pipeline` and `optimize-program-ir` wire
+#   `fusion`, `cross-fusion`, `hoist-lengths`, and `memory-plan`
+#   (paired with `rc-verify`) into the shared compiler IR pipeline.
+
+load @fate/base/cryptography/digest
+  find digest-sha256-text
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find join
+  find list
+  find sort
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/ordering
+  find from-texts
+
+load @fate/compiler/compile/node
+  find catch-clause
+  find expression
+  find field-value
+  find function-param
+  find map-entry
+  find match-case
+  find statement
+  find statement-branch
+  find template-part
+  find value-branch
+
+load @fate/compiler/compile/node/rewrite
+  find copy-program
+
+load ./cross-fusion
+  find cross-fusion-result
+  find fuse-cross-function-collections
+
+load ./fusion
+  find fuse-collections
+
+load ./hoist-lengths
+  find hoist-lengths
+
+load ./hoist-constants
+  find hoist-constants
+
+load ./memory-plan
+  find binding-memory-decision
+  find build-static-memory-plan
+  find memory-ir-function
+  find memory-plan-certificate
+  find memory-strategy
+  find region-scope-event
+  find region-scope-event-kind
+  find static-memory-plan
+  find verify-memory-plan
+
+load ./mir-lower
+  find analyze-mir-liveness
+  find mir-param
+
+load ./perceus
+  find inst
+  find show-inst
+  find strip-untrusted-reuse-from-instructions
+  find value
+  find verify-rc-balance-heap
+
+load ./rc-verify
+  find rc-verification-result
+
+# ---- Public data forms ----
+
+form binding-uniqueness-flag
+  link unique, like boolean
+  link reuse-eligible, like boolean
+  link alias-unique, like boolean
+  link source-pass, like text
+  link trusted, like boolean
+
+form ir-invariant-violation-kind
+  mark tag, name kind
+  case empty-function-name
+  case duplicate-function-name
+  case empty-entry-block
+  case empty-parameter-name
+  case duplicate-parameter-name
+  case empty-binding-name
+  case dangling-variable-reference
+  case empty-constructor-name
+  case empty-callee-name
+  case empty-match-arms
+  case empty-if-branches
+  case unbalanced-region-marker
+  case invalid-ownership-marker
+  case memory-plan-mismatch
+  case rc-balance-failure
+
+form ir-invariant-violation
+  link kind, like ir-invariant-violation-kind
+  link function-name, like text
+  link symbol-name, like text
+  link instruction-index, like number
+  link message, like text
+
+form ir-invariant-report
+  link ok, like boolean
+  link checked-statements, like number
+  link checked-functions, like number
+  link checked-instructions, like number
+  link violations, like list, like ir-invariant-violation
+
+form pass-certificate
+  link pass-name, like text
+  link before-digest, like text
+  link after-digest, like text
+  link certificate-digest, like text
+  link invariants-ok, like boolean
+  link rolled-back, like boolean
+  link uniqueness-stripped, like boolean
+  link diagnostic-reason, like text
+  link violations, like list, like ir-invariant-violation
+
+form ir-module
+  link module-name, like text
+  link statements, like list, like statement
+  link functions, like list, like memory-ir-function
+
+  link uniqueness-flags
+    like hash
+      like text
+      like binding-uniqueness-flag
+
+  link memory-plans, like list, like static-memory-plan
+  link certificates, like list, like pass-certificate
+  link ambient-bindings, like list, like text
+  link verify-rc-balance, like boolean
+
+form pass-execution-outcome
+  link module, like ir-module
+  link defect-reported, like boolean
+  link defect-reason, like text
+
+form guarded-pass-result
+  link module, like ir-module
+  link certificate, like pass-certificate
+  link pre-validation, like ir-invariant-report
+  link post-validation, like ir-invariant-report
+
+form pipeline-optimization-report
+  link module, like ir-module
+  link program, like list, like statement
+  link cross-fusion, like cross-fusion-result
+  link memory-plans, like list, like static-memory-plan
+  link memory-certificates, like list, like memory-plan-certificate
+  link certificates, like list, like pass-certificate
+  link rolled-back-passes, like list, like text
+
+# ---- Internal mutable check accumulator ----
+
+form invariant-check-state, mark shared
+  link checked-statements, like number
+  link checked-functions, like number
+  link checked-instructions, like number
+  link violations, like list, like ir-invariant-violation
+
+# ---- Constructors and deep copy helpers ----
+
+task make-uniqueness-flag
+  take unique, like boolean
+  take reuse-eligible, like boolean
+  take alias-unique, like boolean
+  take source-pass, like text
+  take trusted, like boolean
+  like binding-uniqueness-flag
+
+  back
+    make binding-uniqueness-flag
+      bind unique, unique
+      bind reuse-eligible, reuse-eligible
+      bind alias-unique, alias-unique
+      bind source-pass, source-pass
+      bind trusted, trusted
+
+task make-ir-module
+  take module-name, like text
+  take statements, like list, like statement
+  take functions, like list, like memory-ir-function
+  like ir-module
+
+  flex empty-flags
+    like hash
+      like text
+      like binding-uniqueness-flag
+    make hash
+
+  flex empty-plans, like list, like static-memory-plan
+    make list
+
+  flex empty-certificates, like list, like pass-certificate
+    make list
+
+  flex empty-ambient, like list, like text
+    make list
+
+  back
+    make ir-module
+      bind module-name, module-name
+      bind statements, statements
+      bind functions, functions
+      bind uniqueness-flags, empty-flags
+      bind memory-plans, empty-plans
+      bind certificates, empty-certificates
+      bind ambient-bindings, empty-ambient
+      bind verify-rc-balance, false
+
+task copy-text-list, mark private
+  take source, like list, like text
+  like list, like text
+
+  flex copied, like list, like text
+    make list
+
+  walk source
+    take item
+
+    copied.push(item)
+
+  back copied
+
+task copy-number-hash, mark private
+  take source
+    like hash
+      like text
+      like number
+  like hash
+    like text
+    like number
+
+  flex copied
+    like hash
+      like text
+      like number
+    make hash
+
+  walk source.keys()
+    take key
+
+    copied.set(key, source.get(key))
+
+  back copied
+
+task copy-boolean-hash, mark private
+  take source
+    like hash
+      like text
+      like boolean
+  like hash
+    like text
+    like boolean
+
+  flex copied
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk source.keys()
+    take key
+
+    copied.set(key, source.get(key))
+
+  back copied
+
+task copy-value, mark private
+  take source, like value
+  like value
+
+  sift source
+    case make
+      take ctor, name constructor-name
+      take args, name constructor-arguments
+      take reuse, name reuse-source
+
+      back
+        make value.make
+          bind ctor, constructor-name
+          bind args, copy-text-list(constructor-arguments)
+          bind reuse, reuse-source
+
+    case call
+      take fn, name callee-name
+      take args, name call-arguments
+
+      back
+        make value.call
+          bind fn, callee-name
+          bind args, copy-text-list(call-arguments)
+
+    case var
+      take name, name variable-name
+      back make value.var, bind name, variable-name
+    case lit
+      back make value.lit
+
+task copy-instructions
+  mark private
+  mark roam
+  take source, like list, like inst
+  like list, like inst
+
+  flex copied, like list, like inst
+    make list
+
+  walk source
+    take current
+
+    sift current
+      case let
+        take name, name binding-name
+        take value, name assigned-value
+
+        copied.push
+          make inst.let
+            bind name, binding-name
+            bind value, copy-value(assigned-value)
+
+      case return
+        take name, name returned-name
+        copied.push make inst.return, bind name, returned-name
+      case dup
+        take name, name duplicated-name
+        copied.push make inst.dup, bind name, duplicated-name
+      case drop
+        take name, name dropped-name
+        copied.push make inst.drop, bind name, dropped-name
+
+      case if
+        take cond, name condition-name
+        take then, name then-branch
+        take else, name else-branch
+
+        copied.push
+          make inst.if
+            bind cond, condition-name
+            bind then, copy-instructions(then-branch)
+            bind else, copy-instructions(else-branch)
+
+      case while
+        take cond, name condition-name
+        take body, name loop-body
+
+        copied.push
+          make inst.while
+            bind cond, condition-name
+            bind body, copy-instructions(loop-body)
+
+      case for-each
+        take item, name item-name
+        take iterable, name iterable-name
+        take body, name loop-body
+
+        copied.push
+          make inst.for-each
+            bind item, item-name
+            bind iterable, iterable-name
+            bind body, copy-instructions(loop-body)
+
+      case match
+        take subject, name subject-name
+        take arms, name match-arms
+
+        flex copied-arms, like list, like list, like inst
+          make list
+
+        walk match-arms
+          take arm
+
+          copied-arms.push(copy-instructions(arm))
+
+        copied.push
+          make inst.match
+            bind subject, subject-name
+            bind arms, copied-arms
+
+  back copied
+
+task copy-memory-function
+  mark private
+  mark roam
+  take source, like memory-ir-function
+  like memory-ir-function
+
+  back
+    make memory-ir-function
+      bind function-name, source.function-name
+      bind parameters, copy-text-list(source.parameters)
+      bind instructions, copy-instructions(source.instructions)
+      bind heap-bindings, copy-text-list(source.heap-bindings)
+      bind binding-size-classes, copy-number-hash(source.binding-size-classes)
+      bind closure-captures, copy-text-list(source.closure-captures)
+      bind global-stores, copy-text-list(source.global-stores)
+      bind outer-container-stores
+        copy-text-list(source.outer-container-stores)
+      bind non-escaping-call-functions
+        copy-text-list(source.non-escaping-call-functions)
+      bind debug-assertions-enabled, source.debug-assertions-enabled
+
+task copy-uniqueness-flags, mark private
+  take source
+    like hash
+      like text
+      like binding-uniqueness-flag
+  like hash
+    like text
+    like binding-uniqueness-flag
+
+  flex copied
+    like hash
+      like text
+      like binding-uniqueness-flag
+    make hash
+
+  walk source.keys()
+    take key
+
+    firm flag, source.get(key)
+
+    copied.set key
+      make binding-uniqueness-flag
+        bind unique, flag.unique
+        bind reuse-eligible, flag.reuse-eligible
+        bind alias-unique, flag.alias-unique
+        bind source-pass, flag.source-pass
+        bind trusted, flag.trusted
+
+  back copied
+
+task copy-ir-module, mark roam
+  take module, like ir-module
+  like ir-module
+
+  flex copied-functions, like list, like memory-ir-function
+    make list
+
+  walk module.functions
+    take function-unit
+
+    copied-functions.push(copy-memory-function(function-unit))
+
+  flex copied-plans, like list, like static-memory-plan
+    make list
+
+  walk module.memory-plans
+    take plan
+
+    copied-plans.push(plan)
+
+  flex copied-certificates, like list, like pass-certificate
+    make list
+
+  walk module.certificates
+    take certificate
+
+    copied-certificates.push(certificate)
+
+  back
+    make ir-module
+      bind module-name, module.module-name
+      bind statements, copy-program(module.statements)
+      bind functions, copied-functions
+      bind uniqueness-flags, copy-uniqueness-flags(module.uniqueness-flags)
+      bind memory-plans, copied-plans
+      bind certificates, copied-certificates
+      bind ambient-bindings, copy-text-list(module.ambient-bindings)
+      bind verify-rc-balance, module.verify-rc-balance
+
+# ---- 1. Untrusted uniqueness stripping ----
+
+# Strip any incoming untrusted `make.reuse` cell annotations
+# from one lowered MIR function before uniqueness-sensitive
+# passes run.
+task strip-untrusted-unique-function, mark roam
+  take function-unit, like memory-ir-function
+  like memory-ir-function
+
+  back
+    make memory-ir-function
+      bind function-name, function-unit.function-name
+      bind parameters, copy-text-list(function-unit.parameters)
+      bind instructions
+        strip-untrusted-reuse-from-instructions(function-unit.instructions)
+      bind heap-bindings, copy-text-list(function-unit.heap-bindings)
+      bind binding-size-classes
+        copy-number-hash(function-unit.binding-size-classes)
+      bind closure-captures, copy-text-list(function-unit.closure-captures)
+      bind global-stores, copy-text-list(function-unit.global-stores)
+      bind outer-container-stores
+        copy-text-list(function-unit.outer-container-stores)
+      bind non-escaping-call-functions
+        copy-text-list(function-unit.non-escaping-call-functions)
+      bind debug-assertions-enabled, function-unit.debug-assertions-enabled
+
+# Strip all incoming uniqueness and exclusive-ownership
+# annotations (`unique`, `reuse-eligible`, `alias-unique`),
+# pre-populated `make.reuse` fields, and stale attached memory
+# plans so an earlier pass can never spoof uniqueness for
+# `perceus`, `rc-verify`, or `memory-plan`.
+task strip-untrusted-unique, mark roam
+  take module, like ir-module
+  like ir-module
+
+  flex sanitized-functions, like list, like memory-ir-function
+    make list
+
+  walk module.functions
+    take function-unit
+
+    sanitized-functions.push(strip-untrusted-unique-function(function-unit))
+
+  flex cleared-flags
+    like hash
+      like text
+      like binding-uniqueness-flag
+    make hash
+
+  walk module.uniqueness-flags.keys()
+    take key
+
+    cleared-flags.set key
+      make binding-uniqueness-flag
+        bind unique, false
+        bind reuse-eligible, false
+        bind alias-unique, false
+        bind source-pass, 'stripped-untrusted'
+        bind trusted, false
+
+  flex cleared-plans, like list, like static-memory-plan
+    make list
+
+  flex copied-certificates, like list, like pass-certificate
+    make list
+
+  walk module.certificates
+    take certificate
+
+    copied-certificates.push(certificate)
+
+  back
+    make ir-module
+      bind module-name, module.module-name
+      bind statements, copy-program(module.statements)
+      bind functions, sanitized-functions
+      bind uniqueness-flags, cleared-flags
+      bind memory-plans, cleared-plans
+      bind certificates, copied-certificates
+      bind ambient-bindings, copy-text-list(module.ambient-bindings)
+      bind verify-rc-balance, false
+
+# ---- 2. O(V + E) Structural IR Invariant Checker ----
+
+task record-invariant-violation, mark private
+  take state, like invariant-check-state
+  take kind, like ir-invariant-violation-kind
+  take function-name, like text
+  take symbol-name, like text
+  take instruction-index, like number
+  take message, like text
+  like void
+
+  state.violations.push
+    make ir-invariant-violation
+      bind kind, kind
+      bind function-name, function-name
+      bind symbol-name, symbol-name
+      bind instruction-index, instruction-index
+      bind message, message
+
+task validate-expression-structure
+  mark private
+  mark roam
+  take node, like expression
+  take function-name, like text
+  take statement-index, like number
+  take state, like invariant-check-state
+  like void
+
+  sift node
+    case variable
+      take name, name variable-name
+
+      case is-absent(variable-name)
+        record-invariant-violation
+          bind state, state
+          bind kind, make ir-invariant-violation-kind.empty-binding-name
+          bind function-name, function-name
+          bind symbol-name, ''
+          bind instruction-index, statement-index
+          bind message, 'variable expression has empty identifier'
+
+    case unary
+      take operand
+
+      validate-expression-structure
+        bind node, operand
+        bind function-name, function-name
+        bind statement-index, statement-index
+        bind state, state
+
+    case binary
+      take left
+      take right
+
+      validate-expression-structure
+        bind node, left
+        bind function-name, function-name
+        bind statement-index, statement-index
+        bind state, state
+
+      validate-expression-structure
+        bind node, right
+        bind function-name, function-name
+        bind statement-index, statement-index
+        bind state, state
+
+    case call
+      take callee
+      take args, name call-arguments
+
+      validate-expression-structure
+        bind node, callee
+        bind function-name, function-name
+        bind statement-index, statement-index
+        bind state, state
+
+      walk call-arguments
+        take argument
+
+        validate-expression-structure
+          bind node, argument
+          bind function-name, function-name
+          bind statement-index, statement-index
+          bind state, state
+
+    case member
+      take target
+      take index, name dynamic-index
+
+      validate-expression-structure
+        bind node, target
+        bind function-name, function-name
+        bind statement-index, statement-index
+        bind state, state
+
+      sift dynamic-index
+        case some
+          take value, name index-expression
+
+          validate-expression-structure
+            bind node, index-expression
+            bind function-name, function-name
+            bind statement-index, statement-index
+            bind state, state
+
+        case none
+          back
+
+    case array
+      take items
+
+      walk items
+        take item
+
+        validate-expression-structure
+          bind node, item
+          bind function-name, function-name
+          bind statement-index, statement-index
+          bind state, state
+
+    case map
+      take entries
+
+      walk entries
+        take entry
+
+        validate-expression-structure
+          bind node, entry.key
+          bind function-name, function-name
+          bind statement-index, statement-index
+          bind state, state
+
+        validate-expression-structure
+          bind node, entry.value
+          bind function-name, function-name
+          bind statement-index, statement-index
+          bind state, state
+
+    case record
+      take fields
+      take positional
+
+      walk fields
+        take field
+
+        validate-expression-structure
+          bind node, field.value
+          bind function-name, function-name
+          bind statement-index, statement-index
+          bind state, state
+
+      walk positional
+        take item
+
+        validate-expression-structure
+          bind node, item
+          bind function-name, function-name
+          bind statement-index, statement-index
+          bind state, state
+
+    case template
+      take parts
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            take inner
+
+            validate-expression-structure
+              bind node, inner
+              bind function-name, function-name
+              bind statement-index, statement-index
+              bind state, state
+
+          case chunk
+            turn next
+
+    case conditional
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+
+        validate-expression-structure
+          bind node, branch.cond
+          bind function-name, function-name
+          bind statement-index, statement-index
+          bind state, state
+
+        validate-expression-structure
+          bind node, branch.value
+          bind function-name, function-name
+          bind statement-index, statement-index
+          bind state, state
+
+      sift otherwise
+        case some
+          take value, name fallback-expression
+
+          validate-expression-structure
+            bind node, fallback-expression
+            bind function-name, function-name
+            bind statement-index, statement-index
+            bind state, state
+
+        case none
+          back
+
+    case closure
+      take body
+
+      validate-statement-list
+        bind statements, body
+        bind function-name, function-name
+        bind state, state
+
+    case await
+      take expr, name awaited-expression
+
+      validate-expression-structure
+        bind node, awaited-expression
+        bind function-name, function-name
+        bind statement-index, statement-index
+        bind state, state
+
+    miss back
+
+task validate-statement-list
+  mark private
+  mark roam
+  take statements, like list, like statement
+  take function-name, like text
+  take state, like invariant-check-state
+  like void
+
+  flex statement-index, 0
+
+  walk statements
+    take current
+
+    save state.checked-statements, add(state.checked-statements, 1)
+
+    sift current
+      case function
+        take name, name declared-name
+        take params, name parameters
+        take body
+
+        case is-absent(declared-name)
+          record-invariant-violation
+            bind state, state
+            bind kind, make ir-invariant-violation-kind.empty-function-name
+            bind function-name, ''
+            bind symbol-name, ''
+            bind instruction-index, statement-index
+            bind message, 'function statement has empty name'
+
+        flex seen-parameters
+          like hash
+            like text
+            like boolean
+          make hash
+
+        walk parameters
+          take parameter
+
+          fork
+            case is-absent(parameter.name)
+              record-invariant-violation
+                bind state, state
+                bind kind, make ir-invariant-violation-kind.empty-parameter-name
+                bind function-name, declared-name
+                bind symbol-name, ''
+                bind instruction-index, statement-index
+                bind message, 'function "{declared-name}" has empty parameter name'
+            case seen-parameters.has(parameter.name)
+              record-invariant-violation
+                bind state, state
+                bind kind, make ir-invariant-violation-kind.duplicate-parameter-name
+                bind function-name, declared-name
+                bind symbol-name, parameter.name
+                bind instruction-index, statement-index
+                bind message
+                  'function "{declared-name}" has duplicate parameter "{parameter.name}"'
+            miss
+              seen-parameters.set(parameter.name, true)
+
+        validate-statement-list
+          bind statements, body
+          bind function-name, declared-name
+          bind state, state
+
+      case let
+        take name, name binding-name
+        take init, name initializer
+
+        case is-absent(binding-name)
+          record-invariant-violation
+            bind state, state
+            bind kind, make ir-invariant-violation-kind.empty-binding-name
+            bind function-name, function-name
+            bind symbol-name, ''
+            bind instruction-index, statement-index
+            bind message, 'let statement has empty binding name'
+
+        validate-expression-structure
+          bind node, initializer
+          bind function-name, function-name
+          bind statement-index, statement-index
+          bind state, state
+
+      case assign
+        take target
+        take value, name assigned-expression
+
+        validate-expression-structure
+          bind node, target
+          bind function-name, function-name
+          bind statement-index, statement-index
+          bind state, state
+
+        validate-expression-structure
+          bind node, assigned-expression
+          bind function-name, function-name
+          bind statement-index, statement-index
+          bind state, state
+
+      case expression
+        take expr, name inner-expression
+
+        validate-expression-structure
+          bind node, inner-expression
+          bind function-name, function-name
+          bind statement-index, statement-index
+          bind state, state
+
+      case if
+        take branches
+        take otherwise
+
+        case is-equal(branches.length, 0)
+          record-invariant-violation
+            bind state, state
+            bind kind, make ir-invariant-violation-kind.empty-if-branches
+            bind function-name, function-name
+            bind symbol-name, ''
+            bind instruction-index, statement-index
+            bind message, 'if statement has zero branches'
+
+        walk branches
+          take branch
+
+          validate-expression-structure
+            bind node, branch.cond
+            bind function-name, function-name
+            bind statement-index, statement-index
+            bind state, state
+
+          validate-statement-list
+            bind statements, branch.body
+            bind function-name, function-name
+            bind state, state
+
+        sift otherwise
+          case some
+            take value, name fallback-body
+
+            validate-statement-list
+              bind statements, fallback-body
+              bind function-name, function-name
+              bind state, state
+
+          case none
+            save statement-index, statement-index
+
+      case while
+        take cond, name condition-expression
+        take body
+
+        validate-expression-structure
+          bind node, condition-expression
+          bind function-name, function-name
+          bind statement-index, statement-index
+          bind state, state
+
+        validate-statement-list
+          bind statements, body
+          bind function-name, function-name
+          bind state, state
+
+      case for-each
+        take item, name item-name
+        take iterable
+        take body
+
+        case is-absent(item-name)
+          record-invariant-violation
+            bind state, state
+            bind kind, make ir-invariant-violation-kind.empty-binding-name
+            bind function-name, function-name
+            bind symbol-name, ''
+            bind instruction-index, statement-index
+            bind message, 'for-each loop has empty item binding name'
+
+        validate-expression-structure
+          bind node, iterable
+          bind function-name, function-name
+          bind statement-index, statement-index
+          bind state, state
+
+        validate-statement-list
+          bind statements, body
+          bind function-name, function-name
+          bind state, state
+
+      case match
+        take subject
+        take cases, name match-cases
+        take otherwise
+
+        validate-expression-structure
+          bind node, subject
+          bind function-name, function-name
+          bind statement-index, statement-index
+          bind state, state
+
+        walk match-cases
+          take arm
+
+          validate-statement-list
+            bind statements, arm.body
+            bind function-name, function-name
+            bind state, state
+
+        sift otherwise
+          case some
+            take value, name fallback-body
+
+            validate-statement-list
+              bind statements, fallback-body
+              bind function-name, function-name
+              bind state, state
+
+          case none
+            save statement-index, statement-index
+
+      case return
+        take value, name returned-expression
+
+        sift returned-expression
+          case some
+            take value, name inner-expression
+
+            validate-expression-structure
+              bind node, inner-expression
+              bind function-name, function-name
+              bind statement-index, statement-index
+              bind state, state
+
+          case none
+            save statement-index, statement-index
+
+      case guard
+        take body
+        take catches
+        take finally
+
+        validate-statement-list
+          bind statements, body
+          bind function-name, function-name
+          bind state, state
+
+        walk catches
+          take clause
+
+          validate-statement-list
+            bind statements, clause.body
+            bind function-name, function-name
+            bind state, state
+
+        sift finally
+          case some
+            take value, name final-body
+
+            validate-statement-list
+              bind statements, final-body
+              bind function-name, function-name
+              bind state, state
+
+          case none
+            save statement-index, statement-index
+
+      case throw
+        take value, name thrown-expression
+
+        validate-expression-structure
+          bind node, thrown-expression
+          bind function-name, function-name
+          bind statement-index, statement-index
+          bind state, state
+
+      miss save statement-index, statement-index
+
+    save statement-index, add(statement-index, 1)
+
+task check-reference-defined, mark private
+  take defined
+    like hash
+      like text
+      like boolean
+  take function-name, like text
+  take symbol-name, like text
+  take instruction-index, like number
+  take context, like text
+  take state, like invariant-check-state
+  like void
+
+  fork
+    case is-absent(symbol-name)
+      record-invariant-violation
+        bind state, state
+        bind kind, make ir-invariant-violation-kind.dangling-variable-reference
+        bind function-name, function-name
+        bind symbol-name, ''
+        bind instruction-index, instruction-index
+        bind message, 'empty register reference in {context}'
+    case not(defined.has(symbol-name))
+      record-invariant-violation
+        bind state, state
+        bind kind, make ir-invariant-violation-kind.dangling-variable-reference
+        bind function-name, function-name
+        bind symbol-name, symbol-name
+        bind instruction-index, instruction-index
+        bind message
+          'dangling variable or register "{symbol-name}" in {context}'
+    miss back
+
+task validate-instruction-block
+  mark private
+  mark roam
+  take instructions, like list, like inst
+  take defined
+    like hash
+      like text
+      like boolean
+  take function-name, like text
+  take state, like invariant-check-state
+  like void
+
+  flex index, 0
+
+  walk instructions
+    take current
+
+    save state.checked-instructions, add(state.checked-instructions, 1)
+
+    sift current
+      case let
+        take name, name binding-name
+        take value, name assigned-value
+
+        sift assigned-value
+          case make
+            take ctor, name constructor-name
+            take args, name constructor-arguments
+            take reuse, name reuse-source
+
+            case is-absent(constructor-name)
+              record-invariant-violation
+                bind state, state
+                bind kind, make ir-invariant-violation-kind.empty-constructor-name
+                bind function-name, function-name
+                bind symbol-name, binding-name
+                bind instruction-index, index
+                bind message
+                  'make instruction for "{binding-name}" has empty constructor'
+
+            walk constructor-arguments
+              take argument-name
+
+              check-reference-defined
+                bind defined, defined
+                bind function-name, function-name
+                bind symbol-name, argument-name
+                bind instruction-index, index
+                bind context, 'make argument'
+                bind state, state
+
+            case is-present(reuse-source)
+              check-reference-defined
+                bind defined, defined
+                bind function-name, function-name
+                bind symbol-name, reuse-source
+                bind instruction-index, index
+                bind context, 'make reuse target'
+                bind state, state
+
+          case call
+            take fn, name callee-name
+            take args, name call-arguments
+
+            case is-absent(callee-name)
+              record-invariant-violation
+                bind state, state
+                bind kind, make ir-invariant-violation-kind.empty-callee-name
+                bind function-name, function-name
+                bind symbol-name, binding-name
+                bind instruction-index, index
+                bind message, 'call instruction for "{binding-name}" has empty callee'
+
+            walk call-arguments
+              take argument-name
+
+              check-reference-defined
+                bind defined, defined
+                bind function-name, function-name
+                bind symbol-name, argument-name
+                bind instruction-index, index
+                bind context, 'call argument'
+                bind state, state
+
+          case var
+            take name, name source-name
+
+            check-reference-defined
+              bind defined, defined
+              bind function-name, function-name
+              bind symbol-name, source-name
+              bind instruction-index, index
+              bind context, 'var read'
+              bind state, state
+
+          case lit
+            save index, index
+
+        fork
+          case is-absent(binding-name)
+            record-invariant-violation
+              bind state, state
+              bind kind, make ir-invariant-violation-kind.empty-binding-name
+              bind function-name, function-name
+              bind symbol-name, ''
+              bind instruction-index, index
+              bind message, 'let instruction has empty binding name'
+          miss
+            defined.set(binding-name, true)
+
+      case return
+        take name, name returned-name
+
+        check-reference-defined
+          bind defined, defined
+          bind function-name, function-name
+          bind symbol-name, returned-name
+          bind instruction-index, index
+          bind context, 'return'
+          bind state, state
+
+      case dup
+        take name, name duplicated-name
+
+        check-reference-defined
+          bind defined, defined
+          bind function-name, function-name
+          bind symbol-name, duplicated-name
+          bind instruction-index, index
+          bind context, 'dup'
+          bind state, state
+
+      case drop
+        take name, name dropped-name
+
+        check-reference-defined
+          bind defined, defined
+          bind function-name, function-name
+          bind symbol-name, dropped-name
+          bind instruction-index, index
+          bind context, 'drop'
+          bind state, state
+
+      case if
+        take cond, name condition-name
+        take then, name then-branch
+        take else, name else-branch
+
+        check-reference-defined
+          bind defined, defined
+          bind function-name, function-name
+          bind symbol-name, condition-name
+          bind instruction-index, index
+          bind context, 'if condition'
+          bind state, state
+
+        validate-instruction-block
+          bind instructions, then-branch
+          bind defined, copy-boolean-hash(defined)
+          bind function-name, function-name
+          bind state, state
+
+        validate-instruction-block
+          bind instructions, else-branch
+          bind defined, copy-boolean-hash(defined)
+          bind function-name, function-name
+          bind state, state
+
+      case while
+        take cond, name condition-name
+        take body, name loop-body
+
+        check-reference-defined
+          bind defined, defined
+          bind function-name, function-name
+          bind symbol-name, condition-name
+          bind instruction-index, index
+          bind context, 'while condition'
+          bind state, state
+
+        validate-instruction-block
+          bind instructions, loop-body
+          bind defined, copy-boolean-hash(defined)
+          bind function-name, function-name
+          bind state, state
+
+      case for-each
+        take item, name item-name
+        take iterable, name iterable-name
+        take body, name loop-body
+
+        check-reference-defined
+          bind defined, defined
+          bind function-name, function-name
+          bind symbol-name, iterable-name
+          bind instruction-index, index
+          bind context, 'for-each iterable'
+          bind state, state
+
+        firm loop-defined, copy-boolean-hash(defined)
+
+        fork
+          case is-absent(item-name)
+            record-invariant-violation
+              bind state, state
+              bind kind, make ir-invariant-violation-kind.empty-binding-name
+              bind function-name, function-name
+              bind symbol-name, ''
+              bind instruction-index, index
+              bind message, 'for-each instruction has empty item binding'
+          miss
+            loop-defined.set(item-name, true)
+
+        validate-instruction-block
+          bind instructions, loop-body
+          bind defined, loop-defined
+          bind function-name, function-name
+          bind state, state
+
+      case match
+        take subject, name subject-name
+        take arms, name match-arms
+
+        check-reference-defined
+          bind defined, defined
+          bind function-name, function-name
+          bind symbol-name, subject-name
+          bind instruction-index, index
+          bind context, 'match subject'
+          bind state, state
+
+        case is-equal(match-arms.length, 0)
+          record-invariant-violation
+            bind state, state
+            bind kind, make ir-invariant-violation-kind.empty-match-arms
+            bind function-name, function-name
+            bind symbol-name, subject-name
+            bind instruction-index, index
+            bind message, 'match instruction has zero arms'
+
+        walk match-arms
+          take arm
+
+          validate-instruction-block
+            bind instructions, arm
+            bind defined, copy-boolean-hash(defined)
+            bind function-name, function-name
+            bind state, state
+
+    save index, add(index, 1)
+
+task validate-plan-region-and-ownership
+  mark private
+  mark roam
+  take plan, like static-memory-plan
+  take functions-by-name
+    like hash
+      like text
+      like memory-ir-function
+  take state, like invariant-check-state
+  like void
+
+  flex region-stack, like list, like number
+    make list
+
+  walk plan.scope-events
+    take event
+
+    sift event.kind
+      case enter
+        region-stack.push(event.region-id)
+
+      case exit
+        fork
+          case is-equal(region-stack.length, 0)
+            record-invariant-violation
+              bind state, state
+              bind kind, make ir-invariant-violation-kind.unbalanced-region-marker
+              bind function-name, plan.function-name
+              bind symbol-name, 'region-{event.region-id}'
+              bind instruction-index, event.instruction-index
+              bind message, 'unmatched region exit for region {event.region-id}'
+          miss
+            firm top-index, subtract(region-stack.length, 1)
+            firm opened-region, region-stack.get(top-index)
+
+            region-stack.pop()
+
+            case is-unequal(opened-region, event.region-id)
+              record-invariant-violation
+                bind state, state
+                bind kind, make ir-invariant-violation-kind.unbalanced-region-marker
+                bind function-name, plan.function-name
+                bind symbol-name, 'region-{event.region-id}'
+                bind instruction-index, event.instruction-index
+                bind message
+                  'region exit {event.region-id} does not match open region {opened-region}'
+
+  case is-above(region-stack.length, 0)
+    record-invariant-violation
+      bind state, state
+      bind kind, make ir-invariant-violation-kind.unbalanced-region-marker
+      bind function-name, plan.function-name
+      bind symbol-name, plan.function-name
+      bind instruction-index, -1
+      bind message
+        '{region-stack.length} region scopes left unclosed in "{plan.function-name}"'
+
+  walk plan.decisions
+    take decision
+
+    sift decision.strategy
+      case in-place-reuse
+        case
+          or
+            is-absent(decision.reuse-source)
+            is-absent(decision.reuse-token)
+
+          record-invariant-violation
+            bind state, state
+            bind kind, make ir-invariant-violation-kind.invalid-ownership-marker
+            bind function-name, plan.function-name
+            bind symbol-name, decision.binding-name
+            bind instruction-index, -1
+            bind message
+              'in-place-reuse decision for "{decision.binding-name}" missing source or token'
+
+      case scoped-arena
+        case is-below(decision.region-id, 0)
+          record-invariant-violation
+            bind state, state
+            bind kind, make ir-invariant-violation-kind.invalid-ownership-marker
+            bind function-name, plan.function-name
+            bind symbol-name, decision.binding-name
+            bind instruction-index, -1
+            bind message
+              'scoped-arena decision for "{decision.binding-name}" has negative region id'
+
+      miss turn next
+
+  case functions-by-name.has(plan.function-name)
+    firm matched-function, functions-by-name.get(plan.function-name)
+    firm certificate, verify-memory-plan(matched-function, plan)
+
+    case not(certificate.valid)
+      walk certificate.violations
+        take violation
+
+        record-invariant-violation
+          bind state, state
+          bind kind, make ir-invariant-violation-kind.memory-plan-mismatch
+          bind function-name, plan.function-name
+          bind symbol-name, violation.binding-name
+          bind instruction-index, violation.instruction-index
+          bind message, violation.message
+
+# Fast O(V + E) structural sanity check over `ir-module`:
+# validates well-formed AST statements, non-empty MIR entry
+# blocks, zero duplicate function or parameter names, SSA
+# use-before-def with zero dangling variable/register
+# references, balanced region markers, and ownership/RC
+# invariants.
+task validate-ir-invariants, mark roam
+  take module, like ir-module
+  like ir-invariant-report
+
+  firm state
+    make invariant-check-state
+      bind checked-statements, 0
+      bind checked-functions, 0
+      bind checked-instructions, 0
+      bind violations, make list
+
+  validate-statement-list
+    bind statements, module.statements
+    bind function-name, module.module-name
+    bind state, state
+
+  flex seen-functions
+    like hash
+      like text
+      like memory-ir-function
+    make hash
+
+  flex function-index, 0
+
+  walk module.functions
+    take function-unit
+
+    save state.checked-functions, add(state.checked-functions, 1)
+
+    fork
+      case is-absent(function-unit.function-name)
+        record-invariant-violation
+          bind state, state
+          bind kind, make ir-invariant-violation-kind.empty-function-name
+          bind function-name, ''
+          bind symbol-name, ''
+          bind instruction-index, function-index
+          bind message, 'MIR function has empty function-name'
+      case seen-functions.has(function-unit.function-name)
+        record-invariant-violation
+          bind state, state
+          bind kind, make ir-invariant-violation-kind.duplicate-function-name
+          bind function-name, function-unit.function-name
+          bind symbol-name, function-unit.function-name
+          bind instruction-index, function-index
+          bind message, 'duplicate MIR function "{function-unit.function-name}"'
+      miss
+        seen-functions.set(function-unit.function-name, function-unit)
+
+    case is-equal(function-unit.instructions.length, 0)
+      record-invariant-violation
+        bind state, state
+        bind kind, make ir-invariant-violation-kind.empty-entry-block
+        bind function-name, function-unit.function-name
+        bind symbol-name, function-unit.function-name
+        bind instruction-index, 0
+        bind message
+          'MIR function "{function-unit.function-name}" has empty entry block'
+
+    flex defined
+      like hash
+        like text
+        like boolean
+      make hash
+
+    walk module.ambient-bindings
+      take ambient-name
+
+      case is-present(ambient-name)
+        defined.set(ambient-name, true)
+
+    flex parameter-index, 0
+
+    walk function-unit.parameters
+      take parameter-name
+
+      fork
+        case is-absent(parameter-name)
+          record-invariant-violation
+            bind state, state
+            bind kind, make ir-invariant-violation-kind.empty-parameter-name
+            bind function-name, function-unit.function-name
+            bind symbol-name, ''
+            bind instruction-index, parameter-index
+            bind message
+              'MIR function "{function-unit.function-name}" has empty parameter name'
+        case defined.has(parameter-name)
+          record-invariant-violation
+            bind state, state
+            bind kind, make ir-invariant-violation-kind.duplicate-parameter-name
+            bind function-name, function-unit.function-name
+            bind symbol-name, parameter-name
+            bind instruction-index, parameter-index
+            bind message
+              'MIR function "{function-unit.function-name}" has duplicate parameter "{parameter-name}"'
+        miss
+          defined.set(parameter-name, true)
+
+      save parameter-index, add(parameter-index, 1)
+
+    validate-instruction-block
+      bind instructions, function-unit.instructions
+      bind defined, defined
+      bind function-name, function-unit.function-name
+      bind state, state
+
+    case module.verify-rc-balance
+      firm rc-result
+        verify-rc-balance-heap
+          bind parameters, function-unit.parameters
+          bind instructions, function-unit.instructions
+          bind heap-names, function-unit.heap-bindings
+
+      case not(rc-result.ok)
+        walk rc-result.violations
+          take violation
+
+          record-invariant-violation
+            bind state, state
+            bind kind, make ir-invariant-violation-kind.rc-balance-failure
+            bind function-name, function-unit.function-name
+            bind symbol-name, violation.variable
+            bind instruction-index, violation.instruction-index
+            bind message, violation.message
+
+    save function-index, add(function-index, 1)
+
+  walk module.memory-plans
+    take plan
+
+    validate-plan-region-and-ownership
+      bind plan, plan
+      bind functions-by-name, seen-functions
+      bind state, state
+
+  back
+    make ir-invariant-report
+      bind ok, is-equal(state.violations.length, 0)
+      bind checked-statements, state.checked-statements
+      bind checked-functions, state.checked-functions
+      bind checked-instructions, state.checked-instructions
+      bind violations, state.violations
+
+# ---- 3. Canonical SHA-256 IR and Certificate Digests ----
+
+task boolean-token, mark private
+  take flag, like boolean
+  like text
+
+  case flag
+    back 'true'
+
+  back 'false'
+
+task strategy-token, mark private
+  take strategy, like memory-strategy
+  like text
+
+  sift strategy
+    case stack-scalar
+      back 'stack-scalar'
+    case scoped-arena
+      back 'scoped-arena'
+    case rc-elided-unique
+      back 'rc-elided-unique'
+    case in-place-reuse
+      back 'in-place-reuse'
+    case rc-dynamic
+      back 'rc-dynamic'
+
+task serialize-expression
+  mark private
+  mark roam
+  take node, like expression
+  like text
+
+  sift node
+    case integer
+      take value, name integer-value
+      back 'int({integer-value})'
+    case float
+      take value, name float-value
+      back 'flt({float-value})'
+    case boolean
+      take value, name boolean-value
+      back 'bool({boolean-token(boolean-value)})'
+    case string
+      take value, name text-value
+      back 'str({text-value})'
+    case unit
+      back 'unit'
+    case null
+      back 'null'
+    case variable
+      take name, name variable-name
+      back 'var({variable-name})'
+    case unary
+      take operand
+      back 'un({serialize-expression(operand)})'
+
+    case binary
+      take left
+      take right
+      back 'bin({serialize-expression(left)},{serialize-expression(right)})'
+
+    case call
+      take callee
+      take args, name call-arguments
+
+      flex argument-parts, like list, like text
+        make list
+
+      walk call-arguments
+        take argument
+
+        argument-parts.push(serialize-expression(argument))
+
+      firm rendered-arguments, join(argument-parts, ',')
+      back 'call({serialize-expression(callee)}|{rendered-arguments})'
+
+    case member
+      take target
+      take name, name member-name
+      back 'mem({serialize-expression(target)}.{member-name})'
+
+    case array
+      take items
+
+      flex item-parts, like list, like text
+        make list
+
+      walk items
+        take item
+
+        item-parts.push(serialize-expression(item))
+
+      back 'arr({join(item-parts, ',')})'
+
+    case record
+      take name, name record-name
+      take fields
+
+      flex field-parts, like list, like text
+        make list
+
+      walk fields
+        take field
+
+        field-parts.push('{field.name}={serialize-expression(field.value)}')
+
+      back 'rec({record-name}|{join(field-parts, ',')})'
+
+    case closure
+      take body
+      back 'clo({serialize-statements(body)})'
+    case conditional
+      take branches
+      back 'cond({branches.length})'
+    miss back 'expr'
+
+task serialize-statements
+  mark private
+  mark roam
+  take statements, like list, like statement
+  like text
+
+  flex parts, like list, like text
+    make list
+
+  walk statements
+    take current
+
+    sift current
+      case function
+        take name, name declared-name
+        take params, name parameters
+        take body
+
+        flex parameter-names, like list, like text
+          make list
+
+        walk parameters
+          take parameter
+
+          parameter-names.push(parameter.name)
+
+        firm rendered-parameters, join(parameter-names, ',')
+        firm rendered-body, serialize-statements(body)
+
+        parts.push('fn({declared-name}|{rendered-parameters}|{rendered-body})')
+
+      case let
+        take name, name binding-name
+        take init, name initializer
+        parts.push('let({binding-name}={serialize-expression(initializer)})')
+
+      case assign
+        take target
+        take value, name assigned-expression
+        parts.push 'set({serialize-expression(target)}={serialize-expression(assigned-expression)})'
+
+      case expression
+        take expr, name inner-expression
+        parts.push('expr({serialize-expression(inner-expression)})')
+
+      case if
+        take branches
+        take otherwise
+
+        flex branch-parts, like list, like text
+          make list
+
+        walk branches
+          take branch
+
+          branch-parts.push '{serialize-expression(branch.cond)}=>{serialize-statements(branch.body)}'
+
+        flex fallback-text, ''
+
+        sift otherwise
+          case some
+            take value, name fallback-body
+            save fallback-text, serialize-statements(fallback-body)
+          case none
+            save fallback-text, ''
+
+        parts.push('if({join(branch-parts, '|')}|{fallback-text})')
+
+      case while
+        take cond, name condition-expression
+        take body
+        parts.push 'while({serialize-expression(condition-expression)}|{serialize-statements(body)})'
+
+      case for-each
+        take item, name item-name
+        take iterable
+        take body
+        parts.push 'for({item-name}:{serialize-expression(iterable)}|{serialize-statements(body)})'
+
+      case return
+        take value, name returned-expression
+
+        sift returned-expression
+          case some
+            take value, name inner-expression
+            parts.push('ret({serialize-expression(inner-expression)})')
+          case none
+            parts.push('ret()')
+
+      case record-type
+        take name, name record-name
+        parts.push('type({record-name})')
+      miss parts.push('stmt')
+
+  back join(parts, ';')
+
+task serialize-ir-module
+  mark private
+  mark roam
+  take module, like ir-module
+  like text
+
+  flex sections, like list, like text
+    make list
+
+  sections.push('module:{module.module-name}')
+  sections.push('rc-check:{boolean-token(module.verify-rc-balance)}')
+  sections.push('stmts:{serialize-statements(module.statements)}')
+
+  flex function-parts, like list, like text
+    make list
+
+  walk module.functions
+    take function-unit
+
+    flex instruction-parts, like list, like text
+      make list
+
+    walk function-unit.instructions
+      take instruction
+
+      instruction-parts.push(show-inst(instruction))
+
+    firm rendered-parameters, join(function-unit.parameters, ',')
+    firm rendered-heap, join(function-unit.heap-bindings, ',')
+    firm rendered-instructions, join(instruction-parts, '|')
+
+    function-parts.push 'mir({function-unit.function-name}|{rendered-parameters}|{rendered-heap}|{rendered-instructions})'
+
+  sections.push('funcs:{join(function-parts, ';')}')
+
+  firm sorted-flag-keys, sort(module.uniqueness-flags.keys(), from-texts)
+
+  flex flag-parts, like list, like text
+    make list
+
+  walk sorted-flag-keys
+    take key
+
+    firm flag, module.uniqueness-flags.get(key)
+    firm u-token, boolean-token(flag.unique)
+    firm r-token, boolean-token(flag.reuse-eligible)
+    firm a-token, boolean-token(flag.alias-unique)
+    firm t-token, boolean-token(flag.trusted)
+
+    flag-parts.push '{key}:{u-token}:{r-token}:{a-token}:{t-token}:{flag.source-pass}'
+
+  sections.push('flags:{join(flag-parts, ';')}')
+
+  flex plan-parts, like list, like text
+    make list
+
+  walk module.memory-plans
+    take plan
+
+    flex decision-parts, like list, like text
+      make list
+
+    walk plan.decisions
+      take decision
+
+      firm strat, strategy-token(decision.strategy)
+
+      decision-parts.push '{decision.binding-name}={strat}:{decision.region-id}:{decision.reuse-source}'
+
+    plan-parts.push 'plan({plan.function-name}|{plan.elided-rc-ops}|{join(decision-parts, ',')})'
+
+  sections.push('plans:{join(plan-parts, ';')}')
+  back join(sections, '\n')
+
+# Deterministic SHA-256 digest of an `ir-module` (64 lowercase
+# hex digits).
+task ir-module-digest, mark roam
+  take module, like ir-module
+  like text
+
+  back digest-sha256-text(serialize-ir-module(module))
+
+# Deterministic SHA-256 certificate digest cryptographically
+# binding
+# `(pass-name, before-digest, after-digest, invariants-ok)`.
+task compute-pass-certificate-digest, mark roam
+  take pass-name, like text
+  take before-digest, like text
+  take after-digest, like text
+  take invariants-ok, like boolean
+  like text
+
+  firm payload
+    'term-pass-certificate-v1|{pass-name}|{before-digest}|{after-digest}|{boolean-token(invariants-ok)}'
+
+  back digest-sha256-text(payload)
+
+task summarize-violations, mark private
+  take violations, like list, like ir-invariant-violation
+  like text
+
+  case is-equal(violations.length, 0)
+    back ''
+
+  firm first, violations.get(0)
+
+  case is-equal(violations.length, 1)
+    back first.message
+
+  firm extra, subtract(violations.length, 1)
+  back '{first.message} (+{extra} more)'
+
+task append-certificate-to-module, mark private
+  take module, like ir-module
+  take certificate, like pass-certificate
+  like ir-module
+
+  flex next-certificates, like list, like pass-certificate
+    make list
+
+  walk module.certificates
+    take existing
+
+    next-certificates.push(existing)
+
+  next-certificates.push(certificate)
+
+  back
+    make ir-module
+      bind module-name, module.module-name
+      bind statements, module.statements
+      bind functions, module.functions
+      bind uniqueness-flags, module.uniqueness-flags
+      bind memory-plans, module.memory-plans
+      bind certificates, next-certificates
+      bind ambient-bindings, module.ambient-bindings
+      bind verify-rc-balance, module.verify-rc-balance
+
+# ---- 4. Transactional Pass Certification and Atomic Rollback ----
+
+# Snapshot and validate `module`, optionally strip untrusted
+# uniqueness annotations (`strip-uniqueness = true`), execute
+# `runner`, validate post-IR invariants, and either commit with
+# a deterministic SHA-256 `pass-certificate` or roll back
+# atomically to the unmodified pre-pass IR snapshot.
+task certify-and-rollback-pass, mark roam
+  take pass-name, like text
+  take module, like ir-module
+  take runner
+    like task
+      take input, like ir-module
+      like pass-execution-outcome
+  take strip-uniqueness, like boolean, fall false
+  like guarded-pass-result
+
+  firm pre-snapshot, copy-ir-module(module)
+  firm before-digest, ir-module-digest(pre-snapshot)
+  firm pre-validation, validate-ir-invariants(pre-snapshot)
+
+  case not(pre-validation.ok)
+    firm pre-reason
+      'pre-pass invariant failure: {summarize-violations(pre-validation.violations)}'
+
+    firm pre-certificate
+      make pass-certificate
+        bind pass-name, pass-name
+        bind before-digest, before-digest
+        bind after-digest, before-digest
+        bind certificate-digest
+          compute-pass-certificate-digest
+            bind pass-name, pass-name
+            bind before-digest, before-digest
+            bind after-digest, before-digest
+            bind invariants-ok, false
+        bind invariants-ok, false
+        bind rolled-back, true
+        bind uniqueness-stripped, false
+        bind diagnostic-reason, pre-reason
+        bind violations, pre-validation.violations
+
+    firm rolled-module
+      append-certificate-to-module(pre-snapshot, pre-certificate)
+
+    back
+      make guarded-pass-result
+        bind module, rolled-module
+        bind certificate, pre-certificate
+        bind pre-validation, pre-validation
+        bind post-validation, pre-validation
+
+  flex pass-input, copy-ir-module(pre-snapshot)
+
+  case strip-uniqueness
+    save pass-input, strip-untrusted-unique(pass-input)
+
+  firm outcome, runner(pass-input)
+  firm post-validation, validate-ir-invariants(outcome.module)
+
+  case
+    or
+      outcome.defect-reported
+      not(post-validation.ok)
+
+    flex reason, outcome.defect-reason
+
+    case is-absent(reason)
+      save reason
+        'post-pass invariant failure: {summarize-violations(post-validation.violations)}'
+
+    firm rollback-certificate
+      make pass-certificate
+        bind pass-name, pass-name
+        bind before-digest, before-digest
+        bind after-digest, before-digest
+        bind certificate-digest
+          compute-pass-certificate-digest
+            bind pass-name, pass-name
+            bind before-digest, before-digest
+            bind after-digest, before-digest
+            bind invariants-ok, false
+        bind invariants-ok, false
+        bind rolled-back, true
+        bind uniqueness-stripped, strip-uniqueness
+        bind diagnostic-reason, reason
+        bind violations, post-validation.violations
+
+    firm restored-module
+      append-certificate-to-module(pre-snapshot, rollback-certificate)
+
+    back
+      make guarded-pass-result
+        bind module, restored-module
+        bind certificate, rollback-certificate
+        bind pre-validation, pre-validation
+        bind post-validation, post-validation
+
+  firm after-digest, ir-module-digest(outcome.module)
+
+  firm accepted-certificate
+    make pass-certificate
+      bind pass-name, pass-name
+      bind before-digest, before-digest
+      bind after-digest, after-digest
+      bind certificate-digest
+        compute-pass-certificate-digest
+          bind pass-name, pass-name
+          bind before-digest, before-digest
+          bind after-digest, after-digest
+          bind invariants-ok, true
+      bind invariants-ok, true
+      bind rolled-back, false
+      bind uniqueness-stripped, strip-uniqueness
+      bind diagnostic-reason, ''
+      bind violations, post-validation.violations
+
+  firm certified-module
+    append-certificate-to-module(outcome.module, accepted-certificate)
+
+  back
+    make guarded-pass-result
+      bind module, certified-module
+      bind certificate, accepted-certificate
+      bind pre-validation, pre-validation
+      bind post-validation, post-validation
+
+# ---- 5. Wired Live IR Optimization Passes and Pipeline ----
+
+task collect-ambient-bindings, mark private
+  take program, like list, like statement
+  like list, like text
+
+  flex names, like list, like text
+    make list
+
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk program
+    take top
+
+    sift top
+      case function
+        take name, name declared-name
+
+        case
+          and
+            is-present(declared-name)
+            not(seen.has(declared-name))
+
+          seen.set(declared-name, true)
+          names.push(declared-name)
+
+      case let
+        take name, name binding-name
+
+        case
+          and
+            is-present(binding-name)
+            not(seen.has(binding-name))
+
+          seen.set(binding-name, true)
+          names.push(binding-name)
+
+      case record-type
+        take name, name record-name
+
+        case
+          and
+            is-present(record-name)
+            not(seen.has(record-name))
+
+          seen.set(record-name, true)
+          names.push(record-name)
+
+      miss turn next
+
+  back names
+
+form size-class-table, mark shared
+  link entries
+    like hash
+      like text
+      like number
+
+task collect-make-size-classes
+  mark private
+  mark roam
+  take instructions, like list, like inst
+  take table, like size-class-table
+  like void
+
+  walk instructions
+    take current
+
+    sift current
+      case let
+        take name, name binding-name
+        take value, name assigned-value
+
+        sift assigned-value
+          case make
+            take args, name constructor-arguments
+
+            flex class-size, constructor-arguments.length
+
+            case is-maximum(class-size, 0)
+              save class-size, 1
+
+            table.entries.set(binding-name, class-size)
+
+          miss turn next
+
+      case if
+        take then, name then-branch
+        take else, name else-branch
+
+        collect-make-size-classes(then-branch, table)
+        collect-make-size-classes(else-branch, table)
+
+      case while
+        take body, name loop-body
+        collect-make-size-classes(loop-body, table)
+      case for-each
+        take body, name loop-body
+        collect-make-size-classes(loop-body, table)
+
+      case match
+        take arms, name match-arms
+
+        walk match-arms
+          take arm
+
+          collect-make-size-classes(arm, table)
+
+      miss turn next
+
+# Lower non-stub, non-empty top-level functions in `program`
+# into `memory-ir-function` units ready for `memory-plan.term`.
+task lower-program-functions-to-memory-ir, mark roam
+  take program, like list, like statement
+  take debug-assertions-enabled, like boolean
+  like list, like memory-ir-function
+
+  flex lowered-functions, like list, like memory-ir-function
+    make list
+
+  flex seen-names
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk program
+    take top
+
+    sift top
+      case function
+        take name, name declared-name
+        take params, name parameters
+        take body
+        take stub
+
+        case
+          or
+            stub
+            is-absent(declared-name)
+            is-equal(body.length, 0)
+            seen-names.has(declared-name)
+
+          turn next
+
+        seen-names.set(declared-name, true)
+
+        flex mir-parameters, like list, like mir-param
+          make list
+
+        flex parameter-names, like list, like text
+          make list
+
+        walk parameters
+          take parameter
+
+          parameter-names.push(parameter.name)
+
+          mir-parameters.push
+            make mir-param
+              bind name, parameter.name
+              bind type, parameter.type
+
+        firm liveness, analyze-mir-liveness(body, mir-parameters)
+        firm lowered-instructions, liveness.lowered.insts
+
+        case is-equal(lowered-instructions.length, 0)
+          turn next
+
+        firm size-table, make size-class-table, bind entries, make hash
+
+        collect-make-size-classes(lowered-instructions, size-table)
+
+        firm size-classes, size-table.entries
+
+        flex empty-globals, like list, like text
+          make list
+
+        flex empty-containers, like list, like text
+          make list
+
+        flex empty-non-escaping, like list, like text
+          make list
+
+        lowered-functions.push
+          make memory-ir-function
+            bind function-name, declared-name
+            bind parameters, parameter-names
+            bind instructions, lowered-instructions
+            bind heap-bindings, liveness.lowered.heap
+            bind binding-size-classes, size-classes
+            bind closure-captures, liveness.captured-variables
+            bind global-stores, empty-globals
+            bind outer-container-stores, empty-containers
+            bind non-escaping-call-functions, empty-non-escaping
+            bind debug-assertions-enabled, debug-assertions-enabled
+
+      miss turn next
+
+  back lowered-functions
+
+task execute-collection-fusion-pass
+  mark private
+  mark roam
+  take input, like ir-module
+  like pass-execution-outcome
+
+  firm fused-statements, fuse-collections(input.statements)
+
+  firm next-module
+    make ir-module
+      bind module-name, input.module-name
+      bind statements, fused-statements
+      bind functions, input.functions
+      bind uniqueness-flags, input.uniqueness-flags
+      bind memory-plans, input.memory-plans
+      bind certificates, input.certificates
+      bind ambient-bindings, input.ambient-bindings
+      bind verify-rc-balance, input.verify-rc-balance
+
+  back
+    make pass-execution-outcome
+      bind module, next-module
+      bind defect-reported, false
+      bind defect-reason, ''
+
+task execute-cross-fusion-pass
+  mark private
+  mark roam
+  take input, like ir-module
+  like pass-execution-outcome
+
+  firm cross-result, fuse-cross-function-collections(input.statements)
+
+  firm next-module
+    make ir-module
+      bind module-name, input.module-name
+      bind statements, cross-result.program
+      bind functions, input.functions
+      bind uniqueness-flags, input.uniqueness-flags
+      bind memory-plans, input.memory-plans
+      bind certificates, input.certificates
+      bind ambient-bindings, input.ambient-bindings
+      bind verify-rc-balance, input.verify-rc-balance
+
+  back
+    make pass-execution-outcome
+      bind module, next-module
+      bind defect-reported, false
+      bind defect-reason, ''
+
+task execute-hoist-lengths-pass
+  mark private
+  mark roam
+  take input, like ir-module
+  like pass-execution-outcome
+
+  firm hoisted-statements, hoist-lengths(input.statements)
+
+  firm next-module
+    make ir-module
+      bind module-name, input.module-name
+      bind statements, hoisted-statements
+      bind functions, input.functions
+      bind uniqueness-flags, input.uniqueness-flags
+      bind memory-plans, input.memory-plans
+      bind certificates, input.certificates
+      bind ambient-bindings, input.ambient-bindings
+      bind verify-rc-balance, input.verify-rc-balance
+
+  back
+    make pass-execution-outcome
+      bind module, next-module
+      bind defect-reported, false
+      bind defect-reason, ''
+
+task execute-hoist-constants-pass
+  mark private
+  # roam-reason: delegates to hoist-constants which performs structural AST traversal over finite programs
+  mark roam
+  take input, like ir-module
+  like pass-execution-outcome
+
+  firm hoisted-statements, hoist-constants(input.statements)
+
+  firm next-module
+    make ir-module
+      bind module-name, input.module-name
+      bind statements, hoisted-statements
+      bind functions, input.functions
+      bind uniqueness-flags, input.uniqueness-flags
+      bind memory-plans, input.memory-plans
+      bind certificates, input.certificates
+      bind ambient-bindings, input.ambient-bindings
+      bind verify-rc-balance, input.verify-rc-balance
+
+  back
+    make pass-execution-outcome
+      bind module, next-module
+      bind defect-reported, false
+      bind defect-reason, ''
+
+task execute-memory-plan-pass
+  mark private
+  mark roam
+  take input, like ir-module
+  like pass-execution-outcome
+
+  flex next-plans, like list, like static-memory-plan
+    make list
+
+  flex verified-flags
+    like hash
+      like text
+      like binding-uniqueness-flag
+    make hash
+
+  walk input.uniqueness-flags.keys()
+    take key
+
+    verified-flags.set(key, input.uniqueness-flags.get(key))
+
+  flex defect-found, false
+  flex defect-text, ''
+
+  walk input.functions
+    take function-unit
+
+    firm plan, build-static-memory-plan(function-unit)
+    firm plan-certificate, verify-memory-plan(function-unit, plan)
+
+    firm rc-certificate
+      verify-rc-balance-heap
+        bind parameters, function-unit.parameters
+        bind instructions, plan.planned-instructions
+        bind heap-names, function-unit.heap-bindings
+
+    case not(plan-certificate.valid)
+      save defect-found, true
+
+      case is-absent(defect-text)
+        save defect-text
+          'memory-plan verification failed for "{function-unit.function-name}"'
+
+      turn next
+
+    case not(rc-certificate.ok)
+      save defect-found, true
+
+      case is-absent(defect-text)
+        save defect-text
+          'RC balance verification failed for "{function-unit.function-name}"'
+
+      turn next
+
+    next-plans.push(plan)
+
+    walk plan.decisions
+      take decision
+
+      firm flag-key, '{function-unit.function-name}:{decision.binding-name}'
+
+      sift decision.strategy
+        case rc-elided-unique
+          verified-flags.set flag-key
+            make-uniqueness-flag
+              bind unique, true
+              bind reuse-eligible, false
+              bind alias-unique, true
+              bind source-pass, 'memory-plan'
+              bind trusted, true
+
+        case in-place-reuse
+          verified-flags.set flag-key
+            make-uniqueness-flag
+              bind unique, true
+              bind reuse-eligible, true
+              bind alias-unique, true
+              bind source-pass, 'memory-plan'
+              bind trusted, true
+
+        miss
+          verified-flags.set flag-key
+            make-uniqueness-flag
+              bind unique, false
+              bind reuse-eligible, false
+              bind alias-unique, false
+              bind source-pass, 'memory-plan'
+              bind trusted, true
+
+  firm next-module
+    make ir-module
+      bind module-name, input.module-name
+      bind statements, input.statements
+      bind functions, input.functions
+      bind uniqueness-flags, verified-flags
+      bind memory-plans, next-plans
+      bind certificates, input.certificates
+      bind ambient-bindings, input.ambient-bindings
+      bind verify-rc-balance, false
+
+  back
+    make pass-execution-outcome
+      bind module, next-module
+      bind defect-reported, defect-found
+      bind defect-reason, defect-text
+
+# Run intra-procedural collection fusion behind
+# `certify-and-rollback-pass`.
+task run-guarded-collection-fusion, mark roam
+  take module, like ir-module
+  like guarded-pass-result
+
+  back
+    certify-and-rollback-pass
+      bind pass-name, 'collection-fusion'
+      bind module, module
+      bind runner, execute-collection-fusion-pass
+      bind strip-uniqueness, false
+
+# Run inter-procedural producer-consumer deforestation
+# (`cross-fusion.term`) behind `certify-and-rollback-pass`.
+task run-guarded-cross-fusion, mark roam
+  take module, like ir-module
+  like guarded-pass-result
+
+  back
+    certify-and-rollback-pass
+      bind pass-name, 'cross-fusion'
+      bind module, module
+      bind runner, execute-cross-fusion-pass
+      bind strip-uniqueness, false
+
+# Run loop text-length hoisting behind
+# `certify-and-rollback-pass`.
+task run-guarded-hoist-lengths, mark roam
+  take module, like ir-module
+  like guarded-pass-result
+
+  back
+    certify-and-rollback-pass
+      bind pass-name, 'hoist-lengths'
+      bind module, module
+      bind runner, execute-hoist-lengths-pass
+      bind strip-uniqueness, false
+
+# Run static string and constant table hoisting behind
+# `certify-and-rollback-pass`.
+task run-guarded-hoist-constants, mark roam
+  take module, like ir-module
+  like guarded-pass-result
+
+  back
+    certify-and-rollback-pass
+      bind pass-name, 'hoist-constants'
+      bind module, module
+      bind runner, execute-hoist-constants-pass
+      bind strip-uniqueness, false
+
+# Run certified static memory planning (`memory-plan.term`) and
+# independent RC balance verification (`rc-verify.term`) behind
+# `certify-and-rollback-pass` with `strip-untrusted-unique`
+# enforced unconditionally prior to execution.
+task run-guarded-memory-plan, mark roam
+  take module, like ir-module
+  like guarded-pass-result
+
+  back
+    certify-and-rollback-pass
+      bind pass-name, 'memory-plan'
+      bind module, module
+      bind runner, execute-memory-plan-pass
+      bind strip-uniqueness, true
+
+# Run the complete shared guarded IR optimization pipeline over
+# `program`:
+#
+# 1. `cross-fusion` (`cross-fusion.term`) — inter-procedural
+#    producer-consumer deforestation before intra-procedural lowering
+# 2. `collection-fusion` (`fusion.term`) — intra-procedural fusion
+# 3. `hoist-lengths` (`hoist-lengths.term`) — loop length hoisting
+# 4. MIR lowering (`mir-lower.term`) + `strip-untrusted-unique` +
+#    `memory-plan` (`memory-plan.term`) + `rc-verify`
+task run-guarded-ir-pipeline, mark roam
+  take program, like list, like statement
+  take module-name, like text, fall 'program'
+  take debug-assertions-enabled, like boolean, fall false
+  like pipeline-optimization-report
+
+  flex empty-functions, like list, like memory-ir-function
+    make list
+
+  firm initial-module
+    make-ir-module(module-name, program, empty-functions)
+
+  # Capture detailed cross-fusion telemetry while still guarding
+  # the program commit transactionally through
+  # `certify-and-rollback-pass`.
+  firm cross-stats
+    fuse-cross-function-collections(initial-module.statements)
+
+  firm stage-cross, run-guarded-cross-fusion(initial-module)
+  firm stage-fusion, run-guarded-collection-fusion(stage-cross.module)
+  firm stage-lengths, run-guarded-hoist-lengths(stage-fusion.module)
+  firm stage-hoist, run-guarded-hoist-constants(stage-lengths.module)
+
+  firm lowered-functions
+    lower-program-functions-to-memory-ir
+      bind program, stage-hoist.module.statements
+      bind debug-assertions-enabled, debug-assertions-enabled
+
+  firm ambient, collect-ambient-bindings(stage-hoist.module.statements)
+
+  firm memory-input
+    make ir-module
+      bind module-name, stage-hoist.module.module-name
+      bind statements, stage-hoist.module.statements
+      bind functions, lowered-functions
+      bind uniqueness-flags, stage-hoist.module.uniqueness-flags
+      bind memory-plans, stage-hoist.module.memory-plans
+      bind certificates, stage-hoist.module.certificates
+      bind ambient-bindings, ambient
+      bind verify-rc-balance, false
+
+  firm stage-memory, run-guarded-memory-plan(memory-input)
+
+  flex memory-certificates, like list, like memory-plan-certificate
+    make list
+
+  flex function-table
+    like hash
+      like text
+      like memory-ir-function
+    make hash
+
+  walk stage-memory.module.functions
+    take function-unit
+
+    function-table.set(function-unit.function-name, function-unit)
+
+  walk stage-memory.module.memory-plans
+    take plan
+
+    case function-table.has(plan.function-name)
+      firm matched, function-table.get(plan.function-name)
+
+      memory-certificates.push(verify-memory-plan(matched, plan))
+
+  flex rolled-back, like list, like text
+    make list
+
+  walk stage-memory.module.certificates
+    take certificate
+
+    case certificate.rolled-back
+      rolled-back.push(certificate.pass-name)
+
+  back
+    make pipeline-optimization-report
+      bind module, stage-memory.module
+      bind program, stage-memory.module.statements
+      bind cross-fusion, cross-stats
+      bind memory-plans, stage-memory.module.memory-plans
+      bind memory-certificates, memory-certificates
+      bind certificates, stage-memory.module.certificates
+      bind rolled-back-passes, rolled-back
+
+# Shared live compiler IR optimization entrypoint invoked by
+# `compile/program/emit.term` for every backend (Rust, Swift,
+# Kotlin, TypeScript, and `@fate/machine`). Executes each pass
+# once behind `certify-and-rollback-pass` (rolling back
+# atomically on any defect or invariant failure).
+task optimize-program-ir, mark roam
+  take program, like list, like statement
+  like list, like statement
+
+  flex empty-functions, like list, like memory-ir-function
+    make list
+
+  firm initial-module, make-ir-module('program', program, empty-functions)
+  firm stage-cross, run-guarded-cross-fusion(initial-module)
+  firm stage-fusion, run-guarded-collection-fusion(stage-cross.module)
+  firm stage-lengths, run-guarded-hoist-lengths(stage-fusion.module)
+  firm stage-hoist, run-guarded-hoist-constants(stage-lengths.module)
+
+  firm lowered-functions
+    lower-program-functions-to-memory-ir
+      bind program, stage-hoist.module.statements
+      bind debug-assertions-enabled, false
+
+  firm ambient, collect-ambient-bindings(stage-hoist.module.statements)
+
+  firm memory-input
+    make ir-module
+      bind module-name, stage-hoist.module.module-name
+      bind statements, stage-hoist.module.statements
+      bind functions, lowered-functions
+      bind uniqueness-flags, stage-hoist.module.uniqueness-flags
+      bind memory-plans, stage-hoist.module.memory-plans
+      bind certificates, stage-hoist.module.certificates
+      bind ambient-bindings, ambient
+      bind verify-rc-balance, false
+
+  firm stage-memory, run-guarded-memory-plan(memory-input)
+  back stage-memory.module.statements

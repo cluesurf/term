@@ -1,0 +1,555 @@
+# Stage 3 Generators 4 & 5: Algorithmic and
+# parametricity-licensed data layout discovery (AoS-to-SoA,
+# hot/cold struct splitting), proof-gated CEGIS proposal
+# refinement with shrunk counterexamples, and counterfactual
+# compiler pass ablation regression detection.
+mark stable
+
+load @fate/base/list
+  find get
+  find list
+
+# Observed field access profile inside a record `form`.
+form field-access-profile
+  link field-name, like text
+  link byte-size, like number
+  link alignment, like number
+  link hot-read-count, like number
+  link cold-read-count, like number
+  link is-numeric, like boolean
+  link is-private, like boolean
+
+# Encapsulation and access profile for a `form` considered for
+# parametricity-licensed internal representation synthesis.
+form record-layout-profile
+  link form-name, like text
+  link is-encapsulated, like boolean
+  link crosses-foreign-boundary, like boolean
+  link element-count-estimate, like number
+  link fields, like list, like field-access-profile
+  link llc-miss-rate-percent, like number
+
+# Concrete plan for transforming `list<record>` from
+# Array-of-Structures into Structure-of-Arrays (SoA) or
+# cache-blocked AoSoA.
+form aos-to-soa-plan
+  link form-name, like text
+  link eligible, like boolean
+  link refusal-reason, like text
+  link hot-numeric-fields, like list, like text
+  link cold-fields, like list, like text
+  link stride-before-bytes, like number
+  link stride-after-bytes, like number
+  link cache-line-density-gain-percent, like number
+  link vectorization-width, like number
+  link twin-name, like text
+
+# Concrete plan for splitting a bloated record into a compact
+# hot struct and an indirect cold metadata struct.
+form hot-cold-split-plan
+  link form-name, like text
+  link eligible, like boolean
+  link refusal-reason, like text
+  link hot-fields, like list, like text
+  link cold-fields, like list, like text
+  link hot-struct-bytes, like number
+  link cold-struct-bytes, like number
+  link original-struct-bytes, like number
+  link cache-lines-saved-percent, like number
+  link twin-name, like text
+
+# Shrunk counterexample produced when an admission verifier
+# rejects a CEGIS proposal, fed back to tighten the next
+# iteration.
+form cegis-counterexample
+  link iteration, like number
+  link input-description, like text
+  link expected-output, like text
+  link observed-output, like text
+  link shrunk-size, like number
+  link violated-invariant, like text
+
+# Structured `twin` or `mark bend` layout proposal produced by
+# the proof-gated CEGIS proposer.
+form cegis-proposal
+  link proposal-identifier, like text
+  link target-symbol, like text
+  link strategy, like text
+  link proposed-twin-name, like text
+  link precondition, like text
+  link tuning-knobs, like list, like text
+  link iteration, like number
+  link verified, like boolean
+  link counterexamples, like list, like cegis-counterexample
+  link status, like text
+
+# One nightly counterfactual pass ablation measurement comparing
+# full `-O` against `-O -fno-<pass>`.
+form ablation-trial
+  link pass-name, like text
+  link workload-name, like text
+  link baseline-nanoseconds, like number
+  link ablated-nanoseconds, like number
+  link baseline-bailout-count, like number
+  link current-bailout-count, like number
+
+# Diagnostic finding emitted when pass ablation uncovers a pass
+# regression, zero-benefit no-op, or bailout spike.
+form ablation-finding
+  link pass-name, like text
+  link workload-name, like text
+  link speedup-percent, like number
+  link bailout-delta, like number
+  link is-regression, like boolean
+  link is-no-op, like boolean
+  link is-bailout-spike, like boolean
+  link summary, like text
+
+# Round `offset` up to the next multiple of `alignment`.
+task align-up, mark private
+  take offset, like number
+  take alignment, like number
+  like number
+
+  case is-maximum(alignment, 1)
+    back offset
+
+  firm remainder, modulo(offset, alignment)
+
+  case is-equal(remainder, 0)
+    back offset
+
+  back add(offset, subtract(alignment, remainder))
+
+# Compute packed natural-aligned size in bytes for `fields`.
+task compute-aligned-record-size
+  take fields, like list, like field-access-profile
+  like number
+
+  flex offset, 0
+  flex maximum-alignment, 1
+
+  walk fields
+    take field
+    flex field-alignment, field.alignment
+    case is-below(field-alignment, 1)
+      save field-alignment, 1
+
+    case is-above(field-alignment, maximum-alignment)
+      save maximum-alignment, field-alignment
+
+    save offset, add(align-up(offset, field-alignment), field.byte-size)
+
+  back align-up(offset, maximum-alignment)
+
+# Check whether every field in `profile` is private so
+# parametricity licenses internal representation rewriting
+# without breaking callers.
+task all-fields-private, mark private
+  take fields, like list, like field-access-profile
+  like boolean
+
+  walk fields
+    take field
+
+    case not(field.is-private)
+      back false
+
+  back true
+
+# Plan parametricity-licensed Array-of-Structures to
+# Structure-of-Arrays (AoS -> SoA) transformation for a private
+# record collection.
+task plan-aos-to-soa
+  take profile, like record-layout-profile
+  like aos-to-soa-plan
+
+  firm original-stride, compute-aligned-record-size(profile.fields)
+
+  flex hot-numeric-fields, like list, like text
+    make list
+  flex cold-fields, like list, like text
+    make list
+  flex hot-bytes, 0
+
+  walk profile.fields
+    take field
+
+    fork
+      case
+        and
+          field.is-numeric
+          is-above(field.hot-read-count, multiply(field.cold-read-count, 2))
+
+        hot-numeric-fields.push(field.field-name)
+
+        save hot-bytes, add(hot-bytes, field.byte-size)
+      miss
+        cold-fields.push(field.field-name)
+
+  case not(profile.is-encapsulated)
+    back
+      make aos-to-soa-plan
+        bind form-name, profile.form-name
+        bind eligible, false
+        bind refusal-reason
+          'form is not encapsulated; parametricity cannot license layout change'
+        bind hot-numeric-fields, hot-numeric-fields
+        bind cold-fields, cold-fields
+        bind stride-before-bytes, original-stride
+        bind stride-after-bytes, original-stride
+        bind cache-line-density-gain-percent, 0
+        bind vectorization-width, 1
+        bind twin-name, ''
+  case profile.crosses-foreign-boundary
+    back
+      make aos-to-soa-plan
+        bind form-name, profile.form-name
+        bind eligible, false
+        bind refusal-reason
+          'form crosses foreign ABI boundary; layout must remain fixed'
+        bind hot-numeric-fields, hot-numeric-fields
+        bind cold-fields, cold-fields
+        bind stride-before-bytes, original-stride
+        bind stride-after-bytes, original-stride
+        bind cache-line-density-gain-percent, 0
+        bind vectorization-width, 1
+        bind twin-name, ''
+  case not(all-fields-private(profile.fields))
+    back
+      make aos-to-soa-plan
+        bind form-name, profile.form-name
+        bind eligible, false
+        bind refusal-reason, 'non-private field exposes internal layout directly'
+        bind hot-numeric-fields, hot-numeric-fields
+        bind cold-fields, cold-fields
+        bind stride-before-bytes, original-stride
+        bind stride-after-bytes, original-stride
+        bind cache-line-density-gain-percent, 0
+        bind vectorization-width, 1
+        bind twin-name, ''
+  case
+    or
+      is-equal(hot-numeric-fields.length, 0)
+      is-below(profile.element-count-estimate, 64)
+
+    back
+      make aos-to-soa-plan
+        bind form-name, profile.form-name
+        bind eligible, false
+        bind refusal-reason
+          'insufficient hot numeric fields or element count below SoA crossover'
+        bind hot-numeric-fields, hot-numeric-fields
+        bind cold-fields, cold-fields
+        bind stride-before-bytes, original-stride
+        bind stride-after-bytes, original-stride
+        bind cache-line-density-gain-percent, 0
+        bind vectorization-width, 1
+        bind twin-name, ''
+
+  flex gain-percent, 0
+
+  case
+    and
+      is-above(hot-bytes, 0)
+      is-above(original-stride, hot-bytes)
+
+    save gain-percent
+      divide(multiply(subtract(original-stride, hot-bytes), 100), hot-bytes)
+
+  flex vector-width, 4
+
+  case is-minimum(hot-bytes, 16)
+    save vector-width, 2
+
+  back
+    make aos-to-soa-plan
+      bind form-name, profile.form-name
+      bind eligible, true
+      bind refusal-reason, ''
+      bind hot-numeric-fields, hot-numeric-fields
+      bind cold-fields, cold-fields
+      bind stride-before-bytes, original-stride
+      bind stride-after-bytes, hot-bytes
+      bind cache-line-density-gain-percent, gain-percent
+      bind vectorization-width, vector-width
+      bind twin-name, '{profile.form-name}-soa-twin'
+
+# Plan hot/cold struct field splitting to pack hot fields into
+# compact 64-byte L1 cache lines while outlining cold metadata
+# behind one pointer.
+task plan-hot-cold-split
+  take profile, like record-layout-profile
+  like hot-cold-split-plan
+
+  firm original-bytes, compute-aligned-record-size(profile.fields)
+
+  flex hot-fields, like list, like text
+    make list
+  flex cold-fields, like list, like text
+    make list
+  flex hot-profiles, like list, like field-access-profile
+    make list
+  flex cold-profiles, like list, like field-access-profile
+    make list
+
+  walk profile.fields
+    take field
+
+    fork
+      case is-above(field.hot-read-count, multiply(field.cold-read-count, 3))
+        hot-fields.push(field.field-name)
+        hot-profiles.push(field)
+      miss
+        cold-fields.push(field.field-name)
+        cold-profiles.push(field)
+
+  case
+    or
+      not(profile.is-encapsulated)
+      profile.crosses-foreign-boundary
+      not(all-fields-private(profile.fields))
+
+    back
+      make hot-cold-split-plan
+        bind form-name, profile.form-name
+        bind eligible, false
+        bind refusal-reason
+          'record must be encapsulated with private fields and zero FFI exposure'
+        bind hot-fields, hot-fields
+        bind cold-fields, cold-fields
+        bind hot-struct-bytes, original-bytes
+        bind cold-struct-bytes, 0
+        bind original-struct-bytes, original-bytes
+        bind cache-lines-saved-percent, 0
+        bind twin-name, ''
+  case
+    or
+      is-equal(hot-fields.length, 0)
+      is-below(cold-fields.length, 2)
+
+    back
+      make hot-cold-split-plan
+        bind form-name, profile.form-name
+        bind eligible, false
+        bind refusal-reason, 'record lacks a clear hot/cold access skew'
+        bind hot-fields, hot-fields
+        bind cold-fields, cold-fields
+        bind hot-struct-bytes, original-bytes
+        bind cold-struct-bytes, 0
+        bind original-struct-bytes, original-bytes
+        bind cache-lines-saved-percent, 0
+        bind twin-name, ''
+
+  # Add 8-byte pointer in the hot struct pointing to the cold
+  # block.
+  firm pointer-field
+    make field-access-profile
+      bind field-name, 'cold-block-pointer'
+      bind byte-size, 8
+      bind alignment, 8
+      bind hot-read-count, 0
+      bind cold-read-count, 1
+      bind is-numeric, false
+      bind is-private, true
+
+  hot-profiles.push(pointer-field)
+
+  firm hot-bytes, compute-aligned-record-size(hot-profiles)
+  firm cold-bytes, compute-aligned-record-size(cold-profiles)
+
+  case is-minimum(hot-bytes, original-bytes)
+    back
+      make hot-cold-split-plan
+        bind form-name, profile.form-name
+        bind eligible, false
+        bind refusal-reason, 'cold pointer overhead negates hot struct size reduction'
+        bind hot-fields, hot-fields
+        bind cold-fields, cold-fields
+        bind hot-struct-bytes, hot-bytes
+        bind cold-struct-bytes, cold-bytes
+        bind original-struct-bytes, original-bytes
+        bind cache-lines-saved-percent, 0
+        bind twin-name, ''
+
+  firm saved-percent
+    divide(multiply(subtract(original-bytes, hot-bytes), 100), original-bytes)
+
+  back
+    make hot-cold-split-plan
+      bind form-name, profile.form-name
+      bind eligible, true
+      bind refusal-reason, ''
+      bind hot-fields, hot-fields
+      bind cold-fields, cold-fields
+      bind hot-struct-bytes, hot-bytes
+      bind cold-struct-bytes, cold-bytes
+      bind original-struct-bytes, original-bytes
+      bind cache-lines-saved-percent, saved-percent
+      bind twin-name, '{profile.form-name}-hot-cold-twin'
+
+# Check whether any prior counterexample invalidated a given
+# invariant.
+task counterexamples-mention, mark private
+  take counterexamples, like list, like cegis-counterexample
+  take invariant-name, like text
+  like boolean
+
+  walk counterexamples
+    take example
+
+    case is-equal(example.violated-invariant, invariant-name)
+      back true
+
+  back false
+
+# Proof-gated CEGIS proposer: synthesizes the next structured
+# layout `twin` proposal, incorporating every shrunk
+# counterexample from prior rejected iterations to tighten
+# `have` preconditions or pivot strategy.
+task propose-layout-refinement
+  take profile, like record-layout-profile
+  take target-symbol, like text
+  take prior-counterexamples, like list, like cegis-counterexample
+  take maximum-iterations, like number
+  like cegis-proposal
+
+  firm next-iteration, add(prior-counterexamples.length, 1)
+  flex knobs, like list, like text
+    make list
+
+  case is-above(next-iteration, maximum-iterations)
+    back
+      make cegis-proposal
+        bind proposal-identifier, '{target-symbol}-cegis-{next-iteration}'
+        bind target-symbol, target-symbol
+        bind strategy, 'exhausted'
+        bind proposed-twin-name, ''
+        bind precondition, ''
+        bind tuning-knobs, knobs
+        bind iteration, next-iteration
+        bind verified, false
+        bind counterexamples, prior-counterexamples
+        bind status, 'exhausted-budget'
+
+  firm soa-blocked, counterexamples-mention(prior-counterexamples, 'aliasing-or-order')
+  firm soa-plan, plan-aos-to-soa(profile)
+
+  case and(soa-plan.eligible, not(soa-blocked))
+    knobs.push('block-size:64')
+    knobs.push('simd-lanes:{soa-plan.vectorization-width}')
+
+    flex precondition, 'have is-encapsulated({profile.form-name})'
+
+    case counterexamples-mention(prior-counterexamples, 'empty-collection')
+      save precondition
+        'have and(is-encapsulated({profile.form-name}), is-above(items.length, 0))'
+
+    back
+      make cegis-proposal
+        bind proposal-identifier, '{target-symbol}-cegis-{next-iteration}'
+        bind target-symbol, target-symbol
+        bind strategy, 'aos-to-soa'
+        bind proposed-twin-name, soa-plan.twin-name
+        bind precondition, precondition
+        bind tuning-knobs, knobs
+        bind iteration, next-iteration
+        bind verified, false
+        bind counterexamples, prior-counterexamples
+        bind status, 'proposed'
+
+  firm split-plan, plan-hot-cold-split(profile)
+
+  case split-plan.eligible
+    knobs.push('cache-line-bytes:64')
+
+    flex precondition, 'have is-encapsulated({profile.form-name})'
+
+    case counterexamples-mention(prior-counterexamples, 'null-cold-block')
+      save precondition
+        'have and(is-encapsulated({profile.form-name}), is-initialized(cold-block))'
+
+    back
+      make cegis-proposal
+        bind proposal-identifier, '{target-symbol}-cegis-{next-iteration}'
+        bind target-symbol, target-symbol
+        bind strategy, 'hot-cold-split'
+        bind proposed-twin-name, split-plan.twin-name
+        bind precondition, precondition
+        bind tuning-knobs, knobs
+        bind iteration, next-iteration
+        bind verified, false
+        bind counterexamples, prior-counterexamples
+        bind status, 'proposed'
+
+  knobs.push('alignment-descending:true')
+
+  back
+    make cegis-proposal
+      bind proposal-identifier, '{target-symbol}-cegis-{next-iteration}'
+      bind target-symbol, target-symbol
+      bind strategy, 'alignment-pack'
+      bind proposed-twin-name, '{profile.form-name}-packed-twin'
+      bind precondition, 'have is-encapsulated({profile.form-name})'
+      bind tuning-knobs, knobs
+      bind iteration, next-iteration
+      bind verified, false
+      bind counterexamples, prior-counterexamples
+      bind status, 'proposed'
+
+# Evaluate nightly counterfactual pass ablation trials (`-O` vs
+# `-O -fno-<pass>`), flagging every pass that regresses latency,
+# provides zero benefit (`<= 0%`), or suffers a bailout spike.
+task detect-pass-regression
+  take trials, like list, like ablation-trial
+  like list, like ablation-finding
+
+  flex findings, like list, like ablation-finding
+    make list
+
+  walk trials
+    take trial
+    flex speedup-percent, 0
+    case is-above(trial.ablated-nanoseconds, 0)
+      firm saved-nanoseconds
+        subtract(trial.ablated-nanoseconds, trial.baseline-nanoseconds)
+      save speedup-percent
+        divide(multiply(saved-nanoseconds, 100), trial.ablated-nanoseconds)
+
+    firm bailout-delta
+      subtract(trial.current-bailout-count, trial.baseline-bailout-count)
+    firm is-regression, is-below(speedup-percent, 0)
+    firm is-no-op, is-equal(speedup-percent, 0)
+    firm is-bailout-spike, is-above(bailout-delta, 0)
+
+    case
+      or
+        is-regression
+        is-no-op
+        is-bailout-spike
+
+      flex summary, 'pass {trial.pass-name} on {trial.workload-name}: '
+
+      fork
+        case is-regression
+          save summary
+            '{summary}regression ({speedup-percent}% speedup when enabled)'
+        miss
+          fork
+            case is-no-op
+              save summary, '{summary}zero speedup when enabled'
+            miss
+              save summary, '{summary}bailout spike (+{bailout-delta})'
+
+      findings.push
+        make ablation-finding
+          bind pass-name, trial.pass-name
+          bind workload-name, trial.workload-name
+          bind speedup-percent, speedup-percent
+          bind bailout-delta, bailout-delta
+          bind is-regression, is-regression
+          bind is-no-op, is-no-op
+          bind is-bailout-spike, is-bailout-spike
+          bind summary, summary
+
+  back findings

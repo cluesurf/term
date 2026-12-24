@@ -1,0 +1,395 @@
+# Golden snapshot testing with verify/update modes, LCS unified
+# line diffs, and clean serialized snapshot blocks in pure Term.
+mark stable
+
+load @fate/base/list
+  find list
+  find get, name list-get
+  find join, name list-join
+  find length, name list-length
+  find set, name list-set
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find ends-with
+  find lines, name split-lines
+  find replace-all
+  find rune-count
+  find starts-with
+  find substring
+
+load @fate/base/text-builder
+  find make-text-builder
+
+load @fate/grammar/engine
+  find grammar-pattern
+  find grammar-rule
+  find grammar-engine
+  find make-grammar-engine
+  find run-grammar-engine
+
+# Snapshot comparison mode (`verify` fails on mismatch, `update`
+# accepts new output).
+form snapshot-mode
+  case verify
+  case update
+
+# Outcome classification of a snapshot comparison.
+form snapshot-status
+  case matched
+  case mismatched
+  case updated
+
+# Result of comparing an actual value against a golden snapshot.
+form snapshot-result
+  link name, like text
+  link status, like snapshot-status
+  link passed, like boolean
+  link diff, like text
+  link serialized, like text
+
+# Deserialized golden snapshot block.
+form snapshot-entry
+  link name, like text
+  link content, like text
+
+# Normalize CRLF and CR line endings to LF.
+task normalize-endings, mark private
+  take source, like text
+  like text
+
+  firm no-crlf, replace-all(source, '\r\n', '\n')
+  back replace-all(no-crlf, '\r', '\n')
+
+# Escape any line beginning with `=== ` inside a snapshot block.
+task escape-fence-line, mark private
+  take source-line, like text
+  like text
+
+  case starts-with(source-line, '\\=== ')
+    back '\\{source-line}'
+  case starts-with(source-line, '=== ')
+    back '\\{source-line}'
+
+  back source-line
+
+# Unescape a fence-escaped line when reading a snapshot block.
+task unescape-fence-line, mark private
+  take source-line, like text
+  like text
+
+  case starts-with(source-line, '\\=== ')
+    back substring(source-line, 1, rune-count(source-line))
+
+  back source-line
+
+# Serialize a named golden snapshot into a clean fenced block.
+task format-block
+  take name, like text
+  take content, like text
+  like text
+
+  firm normalized, normalize-endings(content)
+  firm builder, make-text-builder()
+
+  builder.append('=== snapshot: ')
+  builder.append(name)
+  builder.append(' ===\n')
+
+  case is-present(normalized)
+    walk split-lines(normalized)
+      take body-line
+      builder.append(escape-fence-line(body-line))
+      builder.append('\n')
+
+  builder.append('=== end ===\n')
+  back builder.finish()
+
+task snapshot-range-pattern, mark private
+  take minimum-code, like number
+  take maximum-code, like number
+  like grammar-pattern
+
+  back
+    make match-range
+      bind minimum-code, minimum-code
+      bind maximum-code, maximum-code
+
+task snapshot-repeat-pattern, mark private
+  take inner, like grammar-pattern
+  take minimum-count, like number
+  like grammar-pattern
+
+  back
+    make match-repeat
+      bind inner, inner
+      bind minimum-count, minimum-count
+
+task snapshot-rule, mark private
+  take name, like text
+  take pattern, like grammar-pattern
+  like grammar-rule
+
+  back
+    make grammar-rule
+      bind name, name
+      bind pattern, pattern
+
+task snapshot-grammar-engine, mark private
+  like grammar-engine
+
+  flex non-newline-branches, like list, like grammar-pattern
+    make list
+
+  non-newline-branches.push(snapshot-range-pattern(0, 9))
+  non-newline-branches.push(snapshot-range-pattern(11, 1114111))
+
+  firm non-newline, make match-choice, bind branches, non-newline-branches
+  flex header-items, like list, like grammar-pattern
+    make list
+
+  header-items.push make match-literal, bind value, '=== snapshot: '
+  header-items.push make match-reference, bind rule-name, 'header-rest'
+
+  flex next-line-items, like list, like grammar-pattern
+    make list
+
+  next-line-items.push make match-literal, bind value, '\n'
+  next-line-items.push make match-reference, bind rule-name, 'line-text'
+
+  firm next-line-reference, make match-reference, bind rule-name, 'next-line'
+  flex document-items, like list, like grammar-pattern
+    make list
+
+  document-items.push make match-reference, bind rule-name, 'header-line'
+  document-items.push(snapshot-repeat-pattern(next-line-reference, 1))
+
+  firm header-sequence, make match-sequence, bind items, header-items
+  firm next-line-sequence, make match-sequence, bind items, next-line-items
+  firm document-sequence, make match-sequence, bind items, document-items
+  flex rules, like list, like grammar-rule
+    make list
+
+  rules.push(snapshot-rule('header-rest', snapshot-repeat-pattern(non-newline, 0)))
+  rules.push(snapshot-rule('header-line', header-sequence))
+  rules.push(snapshot-rule('line-text', snapshot-repeat-pattern(non-newline, 0)))
+  rules.push(snapshot-rule('next-line', next-line-sequence))
+  rules.push(snapshot-rule('document', document-sequence))
+
+  back make-grammar-engine('document', rules)
+
+# Parse a serialized golden snapshot block back into a
+# `snapshot-entry`.
+task parse-block
+  take serialized, like text
+  like maybe, like snapshot-entry
+
+  firm normalized, normalize-endings(serialized)
+  firm outcome, run-grammar-engine(snapshot-grammar-engine(), normalized)
+
+  sift outcome.value
+    case none
+      back make none
+
+    case some
+      take value, name root-match
+
+      case is-below(root-match.children.length, 2)
+        back make none
+
+      firm header-node, list-get(root-match.children, 0)
+      firm header-rest, list-get(header-node.children, 1).matched-text
+      firm header-suffix, ' ==='
+
+      case not(ends-with(header-rest, header-suffix))
+        back make none
+
+      firm name-end, subtract(rune-count(header-rest), rune-count(header-suffix))
+      firm snapshot-name, substring(header-rest, 0, name-end)
+      firm trailing-node, list-get(root-match.children, 1)
+      flex body-lines, make list
+      flex found-end, false
+
+      walk trailing-node.children
+        take next-line-node
+
+        case found-end
+          turn next
+
+        firm current-line, list-get(next-line-node.children, 1).matched-text
+
+        fork
+          case is-equal(current-line, '=== end ===')
+            save found-end, true
+          miss
+            body-lines.push(unescape-fence-line(current-line))
+
+      case not(found-end)
+        back make none
+
+      back
+        make some
+          bind value
+            make snapshot-entry
+              bind name, snapshot-name
+              bind content, list-join(body-lines, '\n')
+
+# Compute a unified line diff between `expected` and `actual`
+# using LCS DP.
+task diff-lines
+  take expected, like text
+  take actual, like text
+  like text
+
+  firm left-lines, split-lines(normalize-endings(expected))
+  firm right-lines, split-lines(normalize-endings(actual))
+  firm left-count, left-lines.length
+  firm right-count, right-lines.length
+  firm stride, add(right-count, 1)
+  firm table-size, multiply(add(left-count, 1), stride)
+
+  flex table, make list
+  flex fill-index, 0
+
+  walk case, is-below(fill-index, table-size)
+    table.push(0)
+
+    save fill-index, add(fill-index, 1)
+
+  # Fill LCS table bottom-up from
+  # `(left-count - 1, right-count - 1)` to `(0, 0)`.
+  flex row, subtract(left-count, 1)
+
+  walk case, is-minimum(row, 0)
+    flex column, subtract(right-count, 1)
+
+    walk case, is-minimum(column, 0)
+      firm slot, add(multiply(row, stride), column)
+
+      fork
+        case is-equal(list-get(left-lines, row), list-get(right-lines, column))
+          firm diagonal
+            list-get(table, add(multiply(add(row, 1), stride), add(column, 1)))
+
+          list-set(table, slot, add(1, diagonal))
+        miss
+          firm down, list-get(table, add(multiply(add(row, 1), stride), column))
+          firm right, list-get(table, add(multiply(row, stride), add(column, 1)))
+
+          fork
+            case is-minimum(down, right)
+              list-set(table, slot, down)
+            miss
+              list-set(table, slot, right)
+
+      save column, subtract(column, 1)
+
+    save row, subtract(row, 1)
+
+  firm builder, make-text-builder()
+
+  builder.append('--- expected\n')
+  builder.append('+++ actual\n')
+  builder.append('@@ -1,')
+  builder.append-number(left-count)
+  builder.append(' +1,')
+  builder.append-number(right-count)
+  builder.append(' @@\n')
+
+  flex left-at, 0
+  flex right-at, 0
+
+  walk case
+    or
+      is-below(left-at, left-count)
+      is-below(right-at, right-count)
+
+    fork
+      case
+        and
+          is-below(left-at, left-count)
+          is-below(right-at, right-count)
+          is-equal(list-get(left-lines, left-at), list-get(right-lines, right-at))
+
+        builder.append(' ')
+        builder.append(list-get(left-lines, left-at))
+        builder.append('\n')
+
+        save left-at, add(left-at, 1)
+        save right-at, add(right-at, 1)
+      case is-equal(left-at, left-count)
+        builder.append('+')
+        builder.append(list-get(right-lines, right-at))
+        builder.append('\n')
+
+        save right-at, add(right-at, 1)
+      case is-equal(right-at, right-count)
+        builder.append('-')
+        builder.append(list-get(left-lines, left-at))
+        builder.append('\n')
+
+        save left-at, add(left-at, 1)
+      miss
+        firm down, list-get(table, add(multiply(add(left-at, 1), stride), right-at))
+        firm right, list-get(table, add(multiply(left-at, stride), add(right-at, 1)))
+
+        fork
+          case is-minimum(down, right)
+            builder.append('-')
+            builder.append(list-get(left-lines, left-at))
+            builder.append('\n')
+
+            save left-at, add(left-at, 1)
+          miss
+            builder.append('+')
+            builder.append(list-get(right-lines, right-at))
+            builder.append('\n')
+
+            save right-at, add(right-at, 1)
+
+  back builder.finish()
+
+# Compare `actual` against `expected` in `verify` or `update`
+# mode.
+task compare
+  take name, like text
+  take expected, like text
+  take actual, like text
+  take mode, like snapshot-mode
+    fall make verify
+  like snapshot-result
+
+  firm clean-expected, normalize-endings(expected)
+  firm clean-actual, normalize-endings(actual)
+
+  case is-equal(clean-expected, clean-actual)
+    back
+      make snapshot-result
+        bind name, name
+        bind status, make matched
+        bind passed, true
+        bind diff, ''
+        bind serialized, format-block(name, clean-actual)
+
+  firm unified-diff, diff-lines(clean-expected, clean-actual)
+
+  sift mode
+    case verify
+      back
+        make snapshot-result
+          bind name, name
+          bind status, make mismatched
+          bind passed, false
+          bind diff, unified-diff
+          bind serialized, format-block(name, clean-expected)
+
+    case update
+      back
+        make snapshot-result
+          bind name, name
+          bind status, make updated
+          bind passed, true
+          bind diff, unified-diff
+          bind serialized, format-block(name, clean-actual)

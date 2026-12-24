@@ -1,4 +1,4 @@
-// A fake find driver for the tests of @term/base/find (spec section 9): an in-memory tree read from a JSON file,
+// A fake find driver for the tests of @fate/base/find (spec section 9): an in-memory tree read from a JSON file,
 // spoken to in JSON lines on standard input and output. Usage: node fake-driver.js <tree.json> <log-path>
 //
 // The tree file holds `{ "backend": "memory", "part": [...], "node": [{ "id", "kind", "parent", "prop": {...} }] }`.

@@ -1,7 +1,7 @@
 // Swift QUIC and HTTP/3 transport runtime. Uses Apple `Network.framework`
 // (`NWProtocolQUIC` / `NWConnection`) for QUIC transport and `URLSession` with
 // real `URLSessionTaskMetrics` negotiated protocol reporting. Reached only
-// through `@term/base/network/quic`.
+// through `@fate/base/network/quic`.
 import Foundation
 #if canImport(Network)
 import Network

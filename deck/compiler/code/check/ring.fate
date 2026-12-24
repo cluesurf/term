@@ -1,0 +1,2151 @@
+# A commutative-ring equality decision procedure. It normalizes
+# a polynomial expression (integer literals, variables, and +,
+# -, *) into a canonical sum of monomials, and decides L == R by
+# checking that L - R is the zero polynomial. A zero polynomial
+# is identically zero over any commutative ring, so this proves
+# a NONLINEAR algebraic identity for ALL values of its variables
+# -- the multiplicative norm (the Brahmagupta-Fibonacci
+# identity), the four-square identity, the doubling identities
+# -- which the linear prover (degree one only) and the kernel's
+# postulated arithmetic cannot. It is sound and decidable. It
+# handles only +, -, * over the integers; anything else
+# (division, a function call, a non-integer literal) makes it
+# decline (answer false), leaving the goal to the other provers.
+#
+# Ported from check/ring.ts (self-hosting, 2026-10-05). The
+# parsed monomials the original cached in module state are a
+# `mark shared` record each procedure makes and hands down. A
+# coefficient that leaves the safe integers raises `excess`, as
+# Term's own checked arithmetic does, and each exported
+# procedure turns it into "declined".
+load @fate/base/list
+  find list
+  find get
+  find join
+
+load @fate/base/hash
+  find hash
+  find get-or
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find split
+
+load @fate/base/text/number
+  find parse-integer
+  find number-mismatch
+
+load @fate/base/integer/big
+  find big-integer
+  find big-from-number
+  find big-add
+  find big-subtract
+  find big-multiply
+  find big-compare
+
+load @fate/base/exception
+  find excess
+  find failure
+
+load @fate/compiler/compile/node
+  find expression
+  find expression-type
+  find field-value
+  find type
+  find with-type
+
+load ./certificate
+  find mono-factor
+  find ring-monomial
+  find ring-hypothesis
+  find ring-ideal-step
+  find ring-certificate
+  find verify-ring-certificate-against
+  find gram
+  find gram-key
+  find check-gram
+
+load ./cert-tcb
+  find ring-factor
+  find ring-term
+  find ring-hypothesis-pair
+  find ring-ideal-witness
+  find ring-replay-certificate
+  find verify-ring-replay-exact
+  find verify-ring-identity-exact
+
+load @fate/compiler/base/collection-helpers
+  find has-text
+
+load @fate/compiler/compile/node/query
+  find variable-name-of
+
+# a variable and its power in a monomial
+form power-of
+  link variable, like text
+  link power, like number
+
+# parsed monomial keys: a polynomial multiply re-touches the
+# same keys O(n^2) times, and parsing a key (`a^2*b`) into its
+# (variable, power) pairs is pure text work, so memoizing it
+# removes the dominant cost of the big norm identities (the
+# octonion eight-square has thousands of monomial products)
+form ring-cache, mark shared
+  link entries
+    like hash
+      like text
+      like list, like power-of
+
+# a polynomial: each monomial (a canonical key over its
+# variables, `<>` for the constant) to a nonzero integer
+# coefficient, or none where the expression falls outside the
+# +/-/* integer fragment
+form poly-found
+  link found, like boolean
+
+  link terms
+    like hash
+      like text
+      like number
+
+firm safe-limit, 9007199254740991
+
+task new-cache, mark private
+  like ring-cache
+
+  back make ring-cache, bind entries, make hash
+
+# EXACTNESS. Coefficients are integers exact only within the
+# safe range. Past it a sum or a product rounds, and two
+# different polynomials could compare equal:
+# `x * 9007199254740993 == x *
+# 9007199254740992` was proven. So every literal and every
+# coefficient a step produces must be a safe integer, and one
+# that is not raises `excess`, which each exported procedure
+# turns into "declined" (false). Declining is always sound.
+task exact, mark private
+  take n, like number
+  like number
+
+  case
+    or
+      is-above(n, safe-limit)
+      is-below(n, subtract(0, safe-limit))
+
+    halt excess, bind thing, 'a coefficient left the safe integer range'
+
+  back n
+
+# a sum of two safe coefficients, raising `excess` before it
+# could leave the safe range, so no step overflows first
+task safe-add, mark private
+  take a, like number
+  take b, like number
+  like number
+
+  case
+    or
+      and
+        is-above(b, 0)
+        is-above(a, subtract(safe-limit, b))
+      and
+        is-below(b, 0)
+        is-below(a, subtract(subtract(0, safe-limit), b))
+
+    halt excess, bind thing, 'a coefficient left the safe integer range'
+
+  back add(a, b)
+
+# a product of two safe coefficients, likewise: |a * b| leaves
+# the range exactly when |b| exceeds the whole part of the limit
+# over |a|
+task safe-multiply, mark private
+  take a, like number
+  take b, like number
+  like number
+
+  case is-equal(a, 0)
+    back 0
+
+  flex size-a, a
+
+  case is-below(a, 0)
+    save size-a, subtract(0, a)
+
+  flex size-b, b
+
+  case is-below(b, 0)
+    save size-b, subtract(0, b)
+
+  case is-above(size-b, divide(safe-limit, size-a))
+    halt excess, bind thing, 'a coefficient left the safe integer range'
+
+  back multiply(a, b)
+
+# the canonical key for a monomial given its variable powers
+# (sorted, so a*b and b*a agree)
+task mono-key, mark private
+  take powers
+    like hash
+      like text
+      like number
+  like text
+
+  firm names, sorted-texts(powers.keys())
+  flex parts, make list
+
+  walk names
+    take v
+
+    flex p, powers.get(v)
+
+    case is-equal(p, 1)
+      parts.push(v)
+
+    case is-above(p, 1)
+      parts.push('{v}^{p}')
+
+  back join(parts, '*')
+
+# texts in ascending order via bottom-up O(k log k) merge sort
+task sorted-texts, mark private
+  take given, like list, like text
+  like list, like text
+
+  firm total, given.length
+
+  case is-maximum(total, 1)
+    flex copied, like list, like text
+      make list
+
+    walk given
+      take item
+      copied.push(item)
+
+    back copied
+
+  flex current, like list, like text
+    make list
+
+  walk given
+    take item
+    current.push(item)
+
+  flex width, 1
+
+  walk case, is-below(width, total)
+    flex next, like list, like text
+      make list
+    flex start, 0
+
+    walk case, is-below(start, total)
+      flex middle, add(start, width)
+
+      case is-above(middle, total)
+        save middle, total
+
+      flex end, add(middle, width)
+
+      case is-above(end, total)
+        save end, total
+
+      flex left-index, start
+      flex right-index, middle
+
+      walk case, and(is-below(left-index, middle), is-below(right-index, end))
+        firm left-item, current.get(left-index)
+        firm right-item, current.get(right-index)
+
+        fork
+          case is-below-text(right-item, left-item)
+            next.push(right-item)
+            save right-index, add(right-index, 1)
+          miss
+            next.push(left-item)
+            save left-index, add(left-index, 1)
+
+      walk case, is-below(left-index, middle)
+        next.push(current.get(left-index))
+        save left-index, add(left-index, 1)
+
+      walk case, is-below(right-index, end)
+        next.push(current.get(right-index))
+        save right-index, add(right-index, 1)
+
+      save start, end
+
+    save current, next
+    save width, multiply(width, 2)
+
+  back current
+
+task is-below-text, mark private
+  take a, like text
+  take b, like text
+  like boolean
+
+  back is-below(a.compare(b), 0)
+
+task mono-entries, mark private
+  take cache, like ring-cache
+  take key, like text
+  like list, like power-of
+
+  case cache.entries.has(key)
+    back cache.entries.get(key)
+
+  flex out, make list
+
+  case is-present(key)
+    walk split(key, '*')
+      take factor
+
+      firm pieces, split(factor, '^')
+      flex power, 1
+
+      case is-above(pieces.length, 1)
+        save power, parse-integer(get(pieces, 1))
+
+      firm entry
+        make power-of
+          bind variable, get(pieces, 0)
+          bind power, power
+
+      out.push(entry)
+
+  save cache.entries.{key}, out
+  back out
+
+# the variable powers of a monomial key, a fresh hash each call
+task mono-powers, mark private
+  take cache, like ring-cache
+  take key, like text
+  like hash
+    like text
+    like number
+
+  flex powers, make hash
+
+  walk mono-entries(cache, key)
+    take entry
+
+    firm v, entry.variable
+    save powers.{v}, add(get-or(powers, v, 0), entry.power)
+
+  back powers
+
+task add-into, mark private
+  take poly
+    like hash
+      like text
+      like number
+  take key, like text
+  take coeff, like number
+  like hash
+    like text
+    like number
+
+  firm next, safe-add(get-or(poly, key, 0), coeff, halt kink)
+
+  fork
+    case is-equal(next, 0)
+      poly.remove(key)
+    miss
+      save poly.{key}, next
+
+  back poly
+
+# whether a polynomial has no terms: zero
+task is-zero-poly, mark private
+  take poly
+    like hash
+      like text
+      like number
+  like boolean
+
+  walk poly.keys()
+    take one
+
+    back false
+
+  back true
+
+task copy-poly, mark private
+  take a
+    like hash
+      like text
+      like number
+  like hash
+    like text
+    like number
+
+  flex out, make hash
+
+  walk a.keys()
+    take k
+
+    save out.{k}, a.get(k)
+
+  back out
+
+task add-poly, mark private
+  take a
+    like hash
+      like text
+      like number
+  take b
+    like hash
+      like text
+      like number
+  like hash
+    like text
+    like number
+
+  flex out, copy-poly(a)
+
+  walk b.keys()
+    take k
+
+    save out, add-into(out, k, b.get(k), halt kink)
+
+  back out
+
+task scale-poly, mark private
+  take a
+    like hash
+      like text
+      like number
+  take k, like number
+  like hash
+    like text
+    like number
+
+  flex out, make hash
+
+  walk a.keys()
+    take m
+
+    save out.{m}, safe-multiply(a.get(m), k, halt kink)
+
+  back out
+
+task mul-poly, mark private
+  take cache, like ring-cache
+  take a
+    like hash
+      like text
+      like number
+  take b
+    like hash
+      like text
+      like number
+  like hash
+    like text
+    like number
+
+  flex out, make hash
+
+  walk a.keys()
+    take ma
+
+    firm ca, a.get(ma)
+
+    walk b.keys()
+      take mb
+
+      firm cb, b.get(mb)
+      firm powers, mono-powers(cache, ma)
+
+      walk mono-entries(cache, mb)
+        take entry
+
+        firm v, entry.variable
+        save powers.{v}, add(get-or(powers, v, 0), entry.power)
+
+      save out
+        add-into(out, mono-key(powers), safe-multiply(ca, cb), halt kink)
+
+  back out
+
+task no-poly, mark private
+  like poly-found
+
+  back
+    make poly-found
+      bind found, false
+      bind terms, make hash
+
+task poly-of, mark private
+  take terms
+    like hash
+      like text
+      like number
+  like poly-found
+
+  back
+    make poly-found
+      bind found, true
+      bind terms, terms
+
+task is-float-expression, mark private
+  take candidate, like expression
+  like boolean
+
+  sift expression-type(candidate)
+    case some
+      take known
+
+      sift known
+        case float
+          back true
+        case named
+          take name, name type-name
+          back is-equal(type-name, 'float')
+        miss firm nothing, 0
+
+    case none
+      firm nothing, 0
+
+  sift candidate
+    case float
+      back true
+    miss back false
+
+task to-poly, mark private
+  take cache, like ring-cache
+  take e, like expression
+  like poly-found
+
+  case is-float-expression(e)
+    back no-poly()
+
+  sift e
+    case integer
+      # a literal beyond the safe range carries its digits, and
+      # its `value` is rounded: decline it rather than read a
+      # different number
+      case
+        or
+          is-present(digits)
+          is-above(value, safe-limit)
+          is-below(value, subtract(0, safe-limit))
+
+        back no-poly()
+
+      # keep the invariant that a polynomial never stores a zero
+      # coefficient: the literal 0 is the empty polynomial, the
+      # same normal form a multiply or an add produces.
+      # Otherwise `0` would normalize to {'': 0} (size 1) while
+      # `0 * 0` normalizes to {} (size 0), and ring-equal(0, 0 *
+      # 0) would wrongly fail (it compares by size)
+      flex terms, make hash
+      firm constant-key, ''
+
+      case is-unequal(value, 0)
+        save terms.{constant-key}, value
+
+      back poly-of(terms)
+
+    case variable
+      flex terms, make hash
+      save terms.{name}, 1
+
+      back poly-of(terms)
+
+    case binary
+      flex l, to-poly(cache, left, halt kink)
+      flex r, to-poly(cache, right, halt kink)
+
+      case or(not(l.found), not(r.found))
+        back no-poly()
+
+      sift op
+        case plus
+          back poly-of(add-poly(l.terms, r.terms))
+        case minus
+          firm negated, scale-poly(r.terms, -1, halt kink)
+          back poly-of(add-poly(l.terms, negated))
+        case times
+          back poly-of(mul-poly(cache, l.terms, r.terms))
+        miss back no-poly()
+
+    miss back no-poly()
+
+# decide L == R as a commutative-ring identity: true iff L - R
+# normalizes to the zero polynomial. False means either they are
+# not an identity or they fall outside the +/-/* integer
+# fragment, in which case the goal is left to the other provers.
+task ring-equal
+  take left, like expression
+  take right, like expression
+  like boolean
+
+  fork
+    mark unsafe
+    firm cache, new-cache()
+
+    back ring-equal-exact(cache, left, right)
+
+  halt take
+    take error
+
+    sift error
+      case excess
+        back false
+      case number-mismatch
+        back false
+      miss back false
+
+  back false
+
+task poly-to-ring-monomials, mark private
+  take cache, like ring-cache
+  take terms
+    like hash
+      like text
+      like number
+  like list, like ring-monomial
+
+  flex out, make list
+  firm keys, sorted-texts(terms.keys())
+
+  walk keys
+    take k
+
+    firm c, terms.get(k)
+
+    case is-equal(c, 0)
+      turn next
+
+    firm entries, mono-entries(cache, k)
+    flex factors, make list
+
+    walk entries
+      take e
+
+      flex f
+        make mono-factor
+          bind name, e.variable
+          bind power, e.power
+
+      factors.push(f)
+
+    firm m
+      make ring-monomial
+        bind factors, factors
+        bind coeff, big-from-number(c)
+
+    out.push(m)
+
+  back out
+
+task big-poly-to-ring-monomials, mark private
+  take cache, like ring-cache
+  take terms
+    like hash
+      like text
+      like big-integer
+  like list, like ring-monomial
+
+  flex out, make list
+  firm keys, sorted-texts(terms.keys())
+
+  walk keys
+    take k
+
+    firm c, terms.get(k)
+
+    case is-equal(big-compare(c, big-zero()), 0)
+      turn next
+
+    firm entries, mono-entries(cache, k)
+    flex factors, make list
+
+    walk entries
+      take e
+
+      flex f
+        make mono-factor
+          bind name, e.variable
+          bind power, e.power
+
+      factors.push(f)
+
+    firm m
+      make ring-monomial
+        bind factors, factors
+        bind coeff, c
+
+    out.push(m)
+
+  back out
+
+# emit a replayable exact BigInt monomial-cancellation
+# certificate for `left == right`
+task ring-certificate-of
+  take left, like expression
+  take right, like expression
+  like maybe, like ring-certificate
+
+  fork
+    mark unsafe
+    firm cache, new-cache()
+    flex l, to-poly(cache, left, halt kink)
+    flex r, to-poly(cache, right, halt kink)
+
+    case or(not(l.found), not(r.found))
+      back make none
+
+    firm negated, scale-poly(r.terms, -1, halt kink)
+
+    case not(is-zero-poly(add-poly(l.terms, negated)))
+      back make none
+
+    flex steps, make list
+
+    firm cert
+      make ring-certificate
+        bind lhs, left
+        bind rhs, right
+        bind lhs-expanded, poly-to-ring-monomials(cache, l.terms)
+        bind rhs-expanded, poly-to-ring-monomials(cache, r.terms)
+        bind scale, big-from-number(1)
+        bind ideal-steps, steps
+
+    back make some, cert
+
+  halt take
+    take error
+
+    sift error
+      case excess
+        back make none
+      case number-mismatch
+        back make none
+      case failure
+        back make none
+
+  back make none
+
+task ring-equal-exact, mark private
+  take cache, like ring-cache
+  take left, like expression
+  take right, like expression
+  like boolean
+
+  # TWO CONSTRUCTIONS OF ONE FORM are equal exactly when their
+  # fields are, so a law about a matrix (`times(times(m, n), p)
+  # == times(m, times(n,
+  # p))`) is the ring identities of its entries, once the tasks
+  # are unfolded to constructions
+  case and(is-record(left), is-record(right))
+    back records-equal(cache, left, right, halt kink)
+
+  flex l, to-poly(cache, left, halt kink)
+  flex r, to-poly(cache, right, halt kink)
+
+  case or(not(l.found), not(r.found))
+    back false
+
+  firm negated, scale-poly(r.terms, -1, halt kink)
+
+  case not(is-zero-poly(add-poly(l.terms, negated)))
+    back false
+
+  flex steps, make list
+
+  firm cert
+    make ring-certificate
+      bind lhs, left
+      bind rhs, right
+      bind lhs-expanded, poly-to-ring-monomials(cache, l.terms)
+      bind rhs-expanded, poly-to-ring-monomials(cache, r.terms)
+      bind scale, big-from-number(1)
+      bind ideal-steps, steps
+
+  flex no-hypotheses, make list
+
+  case not(verify-ring-certificate-against(cert, left, right, no-hypotheses))
+    back false
+
+  firm replay-cert
+    make ring-replay-certificate
+      bind left-terms, ring-monomials-to-tcb-terms(cert.lhs-expanded)
+      bind right-terms, ring-monomials-to-tcb-terms(cert.rhs-expanded)
+      bind scale, cert.scale
+      bind ideal-witnesses, make list
+
+  back verify-ring-identity-exact(replay-cert)
+
+task ring-monomials-to-tcb-terms
+  take monomials, like list, like ring-monomial
+  like list, like ring-term
+
+  flex terms, make list
+
+  walk monomials
+    take item
+
+    flex factors, make list
+
+    walk item.factors
+      take factor
+
+      factors.push
+        make ring-factor
+          bind variable, factor.name
+          bind power, factor.power
+
+    terms.push
+      make ring-term
+        bind coefficient, item.coeff
+        bind factors, factors
+
+  back terms
+
+# build an isolated tiny-TCB ring replay certificate for
+# `left == right` modulo `hypotheses`
+task ring-replay-certificate-of
+  take left, like expression
+  take right, like expression
+  take hypotheses, like list, like equation
+  like maybe, like ring-replay-certificate
+
+  fork
+    mark unsafe
+    firm cache, new-cache()
+
+    sift
+      ring-modulo-certificate-exact(cache, left, right, hypotheses, halt kink)
+      case none
+        back make none
+
+      case some
+        take cert
+
+        flex witnesses, make list
+
+        walk cert.ideal-steps
+          take step-item
+
+          firm hl, to-poly(cache, step-item.lhs, halt kink)
+          firm hr, to-poly(cache, step-item.rhs, halt kink)
+
+          case or(not(hl.found), not(hr.found))
+            back make none
+
+          witnesses.push
+            make ring-ideal-witness
+              bind left-terms
+                ring-monomials-to-tcb-terms(poly-to-ring-monomials(cache, hl.terms))
+              bind right-terms
+                ring-monomials-to-tcb-terms(poly-to-ring-monomials(cache, hr.terms))
+              bind cofactor, ring-monomials-to-tcb-terms(step-item.cofactor)
+
+        firm replay-cert
+          make ring-replay-certificate
+            bind left-terms, ring-monomials-to-tcb-terms(cert.lhs-expanded)
+            bind right-terms, ring-monomials-to-tcb-terms(cert.rhs-expanded)
+            bind scale, cert.scale
+            bind ideal-witnesses, witnesses
+
+        back make some, replay-cert
+
+  halt take
+    take error
+
+    sift error
+      case excess
+        back make none
+      case number-mismatch
+        back make none
+      case failure
+        back make none
+
+  back make none
+
+task is-record, mark private
+  take e, like expression
+  like boolean
+
+  sift e
+    case record
+      back true
+    miss back false
+
+task record-name, mark private
+  take e, like expression
+  like text
+
+  sift e
+    case record
+      back name
+    miss back ''
+
+task positional-count, mark private
+  take e, like expression
+  like number
+
+  sift e
+    case record
+      back positional.length
+    miss back 0
+
+task record-fields, mark private
+  take e, like expression
+  like list, like field-value
+
+  flex out, make list
+
+  sift e
+    case record
+      walk fields
+        take field
+
+        out.push(field)
+
+    miss back out
+
+  back out
+
+task records-equal, mark private
+  take cache, like ring-cache
+  take left, like expression
+  take right, like expression
+  like boolean
+
+  case is-unequal(record-name(left), record-name(right))
+    back false
+
+  case
+    or
+      is-above(positional-count(left), 0)
+      is-above(positional-count(right), 0)
+
+    back false
+
+  firm left-fields, record-fields(left)
+  firm right-fields, record-fields(right)
+
+  case is-unequal(left-fields.length, right-fields.length)
+    back false
+
+  walk left-fields
+    take f
+
+    flex matched, false
+
+    walk right-fields
+      take g
+
+      case and(not(matched), is-equal(g.name, f.name))
+        save matched, true
+        firm same-value, ring-equal-exact(cache, f.value, g.value, halt kink)
+
+        case not(same-value)
+          back false
+
+    case not(matched)
+      back false
+
+  back true
+
+# ---- an equation from equations: substitution, then ideal membership ----
+# an equation between two expressions
+form equation
+  link left, like expression
+  link right, like expression
+
+task mentions, mark private
+  take e, like expression
+  take name, like text
+  like boolean
+
+  sift e
+    case variable
+      take name, name variable-name
+      back is-equal(variable-name, name)
+    case binary
+      back or(mentions(left, name), mentions(right, name))
+    case unary
+      back mentions(operand, name)
+    miss back false
+
+task replaced, mark private
+  take e, like expression
+  take name, like text
+  take value, like expression
+  like expression
+
+  sift e
+    case variable
+      take name, name variable-name
+
+      case is-equal(variable-name, name)
+        back value
+
+      back e
+
+    # built anew, so the expressions handed in are left as they
+    # were
+    case binary
+      firm left-out, replaced(left, name, value)
+      firm right-out, replaced(right, name, value)
+
+      firm made
+        make expression.binary
+          bind op, op
+          bind left, left-out
+          bind right, right-out
+          bind span, span
+
+      back typed-like(made, type)
+
+    case unary
+      firm operand-out, replaced(operand, name, value)
+
+      firm made
+        make expression.unary
+          bind op, op
+          bind operand, operand-out
+          bind span, span
+
+      back typed-like(made, type)
+
+    miss back e
+
+# an expression given the type of the one it replaces, where
+# that one had one
+task typed-like, mark private
+  take made, like expression
+  take known, like maybe, like type
+  like expression
+
+  sift known
+    case some
+      take given
+      back with-type(made, given)
+    miss back made
+
+task defines, mark private
+  take side, like expression
+  take other, like expression
+  take atoms, like list, like text
+  like boolean
+
+  sift side
+    case variable
+      back
+        and
+          has-text(atoms, name)
+          not(mentions(other, name))
+
+    miss back false
+
+# L == R from EQUATIONS, by algebra rather than search. An
+# equation with one side a lone ATOM (a variable in `atoms`)
+# that the other side does not mention, `t1 == t0 + 3`, is
+# substituted away everywhere first, and whatever is left is
+# reduced modulo the remaining equations (`ring-equal-modulo`).
+# Two callers share it: the hold checker, whose atoms are calls
+# (check/holds.ts `ringFromEquations`), and the kernel closing
+# an induction case, whose atoms are terms it cannot compute
+# (check/elaborate.ts `ringCase`). Sound: each substitution
+# replaces an atom by what an equation says it is
+task ring-equal-by-equations
+  take left, like expression
+  take right, like expression
+  take equations, like list, like equation
+  take atoms, like list, like text
+  like boolean
+
+  flex rest, make list
+  walk equations
+    take one
+
+    rest.push(one)
+
+  flex l, left
+  flex r, right
+  flex round, 0
+
+  walk case, is-below(round, equations.length)
+    flex at, -1
+
+    walk rest
+      take one
+      take index
+
+      case
+        and
+          is-below(at, 0)
+          or
+            defines(one.left, one.right, atoms)
+            defines(one.right, one.left, atoms)
+
+        save at, index
+
+    case is-below(at, 0)
+      halt
+
+    firm chosen, get(rest, at)
+    flex name, variable-name-of(chosen.right)
+    flex value, chosen.left
+
+    case defines(chosen.left, chosen.right, atoms)
+      save name, variable-name-of(chosen.left)
+      save value, chosen.right
+
+    flex next, make list
+
+    walk rest
+      take one
+      take index
+
+      case is-unequal(index, at)
+        firm moved
+          make equation
+            bind left, replaced(one.left, name, value)
+            bind right, replaced(one.right, name, value)
+
+        next.push(moved)
+
+    save rest, next
+    save l, replaced(l, name, value)
+    save r, replaced(r, name, value)
+    save round, add(round, 1)
+
+  case ring-equal(l, r)
+    back true
+
+  back
+    and
+      is-above(rest.length, 0)
+      ring-equal-modulo(l, r, rest)
+
+# ---- ideal membership: prove L == R MODULO polynomial hypotheses (congruence over
+# the ring) ---- total degree of a monomial key
+task total-degree, mark private
+  take cache, like ring-cache
+  take key, like text
+  like number
+
+  flex degree, 0
+
+  walk mono-entries(cache, key)
+    take entry
+
+    save degree, add(degree, entry.power)
+
+  back degree
+
+# a degree-lexicographic order on monomials: higher total degree
+# is "larger" (comes first); ties broken lexically. A negative
+# result means `a` is larger than `b`. Fixed and total, so
+# reduction always picks a well-defined leading term.
+task mono-compare, mark private
+  take cache, like ring-cache
+  take a, like text
+  take b, like text
+  like number
+
+  firm da, total-degree(cache, a)
+  firm db, total-degree(cache, b)
+
+  case is-unequal(da, db)
+    back subtract(db, da)
+
+  back a.compare(b)
+
+# the leading monomial of a polynomial under the degree-lex
+# order, `none` if the polynomial is zero
+form lead-found
+  link found, like boolean
+  link monomial, like text
+
+task lead-monomial, mark private
+  take cache, like ring-cache
+  take poly
+    like hash
+      like text
+      like number
+  like lead-found
+
+  flex found, false
+  flex lead, ''
+
+  walk poly.keys()
+    take m
+
+    case
+      or
+        not(found)
+        is-below(mono-compare(cache, m, lead), 0)
+
+      save found, true
+      save lead, m
+
+  back
+    make lead-found
+      bind found, found
+      bind monomial, lead
+
+form quotient-found
+  link found, like boolean
+  link key, like text
+
+# divide monomial `dividend` by monomial `divisor`: the quotient
+# key, or not found if the divisor's powers do not all fit
+# inside the dividend (so the division is not exact within the
+# monomial monoid)
+task mono-divide, mark private
+  take cache, like ring-cache
+  take dividend, like text
+  take divisor, like text
+  like quotient-found
+
+  flex out, mono-powers(cache, dividend)
+
+  firm missing
+    make quotient-found
+      bind found, false
+      bind key, ''
+
+  walk mono-entries(cache, divisor)
+    take entry
+
+    firm v, entry.variable
+    firm have, get-or(out, v, 0)
+
+    case is-below(have, entry.power)
+      back missing
+
+    fork
+      case is-equal(have, entry.power)
+        out.remove(v)
+      miss
+        save out.{v}, subtract(have, entry.power)
+
+  back
+    make quotient-found
+      bind found, true
+      bind key, mono-key(out)
+
+form generator
+  link lead, like text
+  link lead-coeff, like number
+
+  link poly
+    like hash
+      like text
+      like number
+
+  link lhs, like expression
+  link rhs, like expression
+
+# emit a replayable exact BigInt ideal-membership certificate
+# for `left == right` modulo equational hypotheses:
+# `scale * (left - right) == Σ cofactor_i * (hl_i - hr_i)`
+task ring-modulo-certificate-of
+  take left, like expression
+  take right, like expression
+  take hypotheses, like list, like equation
+  like maybe, like ring-certificate
+
+  fork
+    mark unsafe
+    firm cache, new-cache()
+
+    back ring-modulo-certificate-exact(cache, left, right, hypotheses)
+
+  halt take
+    take error
+
+    sift error
+      case excess
+        back make none
+      case number-mismatch
+        back make none
+      case failure
+        back make none
+
+  back make none
+
+task ring-modulo-certificate-exact, mark private
+  take cache, like ring-cache
+  take left, like expression
+  take right, like expression
+  take hypotheses, like list, like equation
+  like maybe, like ring-certificate
+
+  flex l, to-poly(cache, left, halt kink)
+  flex r, to-poly(cache, right, halt kink)
+
+  case or(not(l.found), not(r.found))
+    back make none
+
+  flex difference, add-poly(l.terms, scale-poly(r.terms, -1), halt kink)
+
+  case is-zero-poly(difference)
+    flex empty-steps, make list
+
+    firm direct-cert
+      make ring-certificate
+        bind lhs, left
+        bind rhs, right
+        bind lhs-expanded, poly-to-ring-monomials(cache, l.terms)
+        bind rhs-expanded, poly-to-ring-monomials(cache, r.terms)
+        bind scale, big-from-number(1)
+        bind ideal-steps, empty-steps
+
+    back make some, direct-cert
+
+  flex generators, make list
+
+  walk hypotheses
+    take hypothesis
+
+    flex a, to-poly(cache, hypothesis.left, halt kink)
+    flex b, to-poly(cache, hypothesis.right, halt kink)
+
+    case or(not(a.found), not(b.found))
+      turn next
+
+    flex g, add-poly(a.terms, scale-poly(b.terms, -1), halt kink)
+    flex lead, lead-monomial(cache, g)
+
+    case lead.found
+      firm made
+        make generator
+          bind lead, lead.monomial
+          bind lead-coeff, g.get(lead.monomial)
+          bind poly, g
+          bind lhs, hypothesis.left
+          bind rhs, hypothesis.right
+
+      generators.push(made)
+
+  case is-equal(generators.length, 0)
+    back make none
+
+  flex scale, big-from-number(1)
+  flex cofactors, make list
+  flex gi, 0
+
+  walk case, is-below(gi, generators.length)
+    flex empty-cof, make hash
+
+    cofactors.push(empty-cof)
+
+    save gi, add(gi, 1)
+
+  flex steps, 0
+
+  walk case
+    and
+      not(is-zero-poly(difference))
+      is-below(steps, 10000)
+
+    # the largest monomial of `difference` that some
+    # generator's lead divides, with that generator and the
+    # quotient
+    flex target-found, false
+    flex target-m, ''
+    flex target-g, 0
+    flex target-q, ''
+
+    walk difference.keys()
+      take m
+
+      flex matched, false
+
+      walk generators
+        take g
+        take index
+
+        case not(matched)
+          firm q, mono-divide(cache, m, g.lead)
+
+          case q.found
+            save matched, true
+
+            case
+              or
+                not(target-found)
+                is-below(mono-compare(cache, m, target-m), 0)
+
+              save target-found, true
+              save target-m, m
+              save target-g, index
+              save target-q, q.key
+
+    case not(target-found)
+      # normal form reached, and it is not zero
+      back make none
+
+    firm c, difference.get(target-m)
+    firm chosen, get(generators, target-g)
+    firm lead-num, chosen.lead-coeff
+
+    # keep the certificate scale strictly positive: if
+    # lead-coeff < 0, multiply by -lead-coeff and flip the
+    # sign of c
+    flex abs-lead, lead-num
+    flex signed-c, c
+
+    case is-below(lead-num, 0)
+      save abs-lead, subtract(0, lead-num)
+      save signed-c, subtract(0, c)
+
+    flex quotient, make hash
+    save quotient.{target-q}, 1
+    firm product, mul-poly(cache, quotient, chosen.poly, halt kink)
+
+    save difference
+      add-poly scale-poly(difference, abs-lead)
+        scale-poly(product, subtract(0, signed-c))
+        halt kink
+
+    firm abs-lead-big, big-from-number(abs-lead)
+    save scale, big-multiply(scale, abs-lead-big)
+
+    # update exact BigInt cofactors: cof_j = abs-lead * cof_j;
+    # cof[target-g] += signed-c * target-q
+    flex ci, 0
+
+    walk case, is-below(ci, cofactors.length)
+      firm cof, get(cofactors, ci)
+      flex scaled-cof, make hash
+
+      walk cof.keys()
+        take mk
+
+        firm nv, big-multiply(cof.get(mk), abs-lead-big)
+
+        case is-unequal(big-compare(nv, big-zero()), 0)
+          save scaled-cof.{mk}, nv
+
+      save cofactors.{ci}, scaled-cof
+      save ci, add(ci, 1)
+
+    firm chosen-cof, get(cofactors, target-g)
+    flex prev-c, big-zero()
+
+    case chosen-cof.has(target-q)
+      save prev-c, chosen-cof.get(target-q)
+
+    firm next-c, big-add(prev-c, big-from-number(signed-c))
+
+    fork
+      case is-equal(big-compare(next-c, big-zero()), 0)
+        chosen-cof.remove(target-q)
+      miss
+        save chosen-cof.{target-q}, next-c
+
+    save cofactors.{target-g}, chosen-cof
+    save steps, add(steps, 1)
+
+  case not(is-zero-poly(difference))
+    back make none
+
+  flex ideal-steps, make list
+  save gi, 0
+
+  walk case, is-below(gi, generators.length)
+    firm cof, get(cofactors, gi)
+
+    case is-above(cof.keys().length, 0)
+      firm gen, get(generators, gi)
+
+      firm step-item
+        make ring-ideal-step
+          bind lhs, gen.lhs
+          bind rhs, gen.rhs
+          bind cofactor, big-poly-to-ring-monomials(cache, cof)
+
+      ideal-steps.push(step-item)
+
+    save gi, add(gi, 1)
+
+  firm cert
+    make ring-certificate
+      bind lhs, left
+      bind rhs, right
+      bind lhs-expanded, poly-to-ring-monomials(cache, l.terms)
+      bind rhs-expanded, poly-to-ring-monomials(cache, r.terms)
+      bind scale, scale
+      bind ideal-steps, ideal-steps
+
+  back make some, cert
+
+# decide L == R MODULO a set of equational hypotheses, each a
+# polynomial identity `hl_i == hr_i`, verified through
+# `certificate.term`'s independent BigInt ring checker.
+task ring-equal-modulo
+  take left, like expression
+  take right, like expression
+  take hypotheses, like list, like equation
+  like boolean
+
+  fork
+    mark unsafe
+    firm cache, new-cache()
+
+    sift
+      ring-modulo-certificate-exact(cache, left, right, hypotheses, halt kink)
+      case none
+        back false
+
+      case some
+        take cert
+
+        flex trusted-hypotheses, make list
+
+        walk hypotheses
+          take hypothesis
+
+          firm trusted
+            make ring-hypothesis
+              bind lhs, hypothesis.left
+              bind rhs, hypothesis.right
+
+          trusted-hypotheses.push(trusted)
+
+        case
+          not
+            verify-ring-certificate-against(cert, left, right, trusted-hypotheses)
+
+          back false
+
+        flex tcb-hypotheses, make list
+
+        walk hypotheses
+          take hypothesis
+
+          firm hl, to-poly(cache, hypothesis.left, halt kink)
+          firm hr, to-poly(cache, hypothesis.right, halt kink)
+
+          case and(hl.found, hr.found)
+            tcb-hypotheses.push
+              make ring-hypothesis-pair
+                bind left-terms
+                  ring-monomials-to-tcb-terms(poly-to-ring-monomials(cache, hl.terms))
+                bind right-terms
+                  ring-monomials-to-tcb-terms(poly-to-ring-monomials(cache, hr.terms))
+
+        flex tcb-witnesses, make list
+
+        walk cert.ideal-steps
+          take step-item
+
+          firm sl, to-poly(cache, step-item.lhs, halt kink)
+          firm sr, to-poly(cache, step-item.rhs, halt kink)
+
+          case or(not(sl.found), not(sr.found))
+            back false
+
+          tcb-witnesses.push
+            make ring-ideal-witness
+              bind left-terms
+                ring-monomials-to-tcb-terms(poly-to-ring-monomials(cache, sl.terms))
+              bind right-terms
+                ring-monomials-to-tcb-terms(poly-to-ring-monomials(cache, sr.terms))
+              bind cofactor, ring-monomials-to-tcb-terms(step-item.cofactor)
+
+        firm replay-cert
+          make ring-replay-certificate
+            bind left-terms, ring-monomials-to-tcb-terms(cert.lhs-expanded)
+            bind right-terms, ring-monomials-to-tcb-terms(cert.rhs-expanded)
+            bind scale, cert.scale
+            bind ideal-witnesses, tcb-witnesses
+
+        back verify-ring-replay-exact(replay-cert, tcb-hypotheses)
+
+  halt take
+    take error
+
+    sift error
+      case excess
+        back false
+      case number-mismatch
+        back false
+      miss back false
+
+  back false
+
+# is a polynomial MANIFESTLY non-negative: a non-negative
+# constant plus a sum of square monomials (every variable power
+# even, with a non-negative coefficient)? Sound: such a
+# polynomial is at least zero for all integer values, since each
+# term is a non-negative coefficient times a perfect square.
+# Incomplete (it does not search for a general sum-of-squares
+# decomposition, so it misses e.g. a*a - 2*a*b + b*b = (a-b)^2),
+# but it is decidable and covers "every square is non-negative"
+# and sums of squares.
+task poly-non-negative, mark private
+  take cache, like ring-cache
+  take d
+    like hash
+      like text
+      like number
+  like boolean
+
+  walk d.keys()
+    take mono
+
+    case is-below(d.get(mono), 0)
+      back false
+
+    walk mono-entries(cache, mono)
+      take entry
+
+      case is-unequal(modulo(entry.power, 2), 0)
+        back false
+
+  back true
+
+# ---- exact rationals (big integers), so the sum-of-squares test below is sound,
+# never a floating-point guess ----
+form rat
+  link n, like big-integer
+  link d, like big-integer
+
+task big-zero, mark private
+  like big-integer
+
+  back big-from-number(0)
+
+task big-abs, mark private
+  take a, like big-integer
+  like big-integer
+
+  case is-below(big-compare(a, big-zero()), 0)
+    back a.negate()
+
+  back a
+
+task bgcd, mark private
+  take x, like big-integer
+  take y, like big-integer
+  like big-integer
+
+  flex a, big-abs(x)
+  flex b, big-abs(y)
+
+  walk case, is-unequal(big-compare(b, big-zero()), 0)
+    firm next, a.remainder(b)
+    save a, b
+    save b, next
+
+  back a
+
+task rat-of, mark private
+  take n, like big-integer
+  take d, like big-integer
+  like rat
+
+  flex top, n
+  flex bottom, d
+
+  case is-below(big-compare(bottom, big-zero()), 0)
+    save top, top.negate()
+    save bottom, bottom.negate()
+
+  flex g, bgcd(top, bottom)
+
+  case is-equal(big-compare(g, big-zero()), 0)
+    save g, big-from-number(1)
+
+  back
+    make rat
+      bind n, top.divide(g)
+      bind d, bottom.divide(g)
+
+task rat-whole, mark private
+  take n, like number
+  like rat
+
+  back rat-of(big-from-number(n), big-from-number(1))
+
+task rat-add, mark private
+  take a, like rat
+  take b, like rat
+  like rat
+
+  back
+    rat-of big-add(big-multiply(a.n, b.d), big-multiply(b.n, a.d))
+      big-multiply(a.d, b.d)
+
+task rat-sub, mark private
+  take a, like rat
+  take b, like rat
+  like rat
+
+  back
+    rat-of big-subtract(big-multiply(a.n, b.d), big-multiply(b.n, a.d))
+      big-multiply(a.d, b.d)
+
+task rat-mul, mark private
+  take a, like rat
+  take b, like rat
+  like rat
+
+  back rat-of(big-multiply(a.n, b.n), big-multiply(a.d, b.d))
+
+task rat-div, mark private
+  take a, like rat
+  take b, like rat
+  like rat
+
+  back rat-of(big-multiply(a.n, b.d), big-multiply(a.d, b.n))
+
+task rat-negative, mark private
+  take r, like rat
+  like boolean
+
+  back is-below(big-compare(r.n, big-zero()), 0)
+
+task rat-zero, mark private
+  take r, like rat
+  like boolean
+
+  back is-equal(big-compare(r.n, big-zero()), 0)
+
+# decide whether a symmetric rational matrix (flat, `size` by
+# `size`) is positive semidefinite, by LDL congruence (symmetric
+# Gaussian elimination). Sound: a negative pivot exposes a 1-D
+# direction of negative value; a zero pivot with any nonzero in
+# its remaining row exposes a 2x2 indefinite minor. All pivots
+# non-negative (zero pivots having zero rows) means the matrix
+# is congruent to a non-negative diagonal, hence PSD.
+task symmetric-positive-semidefinite, mark private
+  take m, like list, like rat
+  take size, like number
+  like boolean
+
+  flex i, 0
+
+  walk case, is-below(i, size)
+    firm pivot, get(m, add(multiply(i, size), i))
+
+    case rat-negative(pivot)
+      back false
+
+    fork
+      case rat-zero(pivot)
+        flex j, add(i, 1)
+
+        walk case, is-below(j, size)
+          case not(rat-zero(get(m, add(multiply(i, size), j))))
+            back false
+
+          save j, add(j, 1)
+      miss
+        flex j, add(i, 1)
+
+        walk case, is-below(j, size)
+          firm factor, rat-div(get(m, add(multiply(i, size), j)), pivot)
+          flex k, j
+
+          walk case, is-below(k, size)
+            flex value
+              rat-sub get(m, add(multiply(j, size), k))
+                rat-mul(factor, get(m, add(multiply(i, size), k)))
+
+            set(m, add(multiply(j, size), k), value)
+            set(m, add(multiply(k, size), j), value)
+
+            save k, add(k, 1)
+
+          save j, add(j, 1)
+
+    save i, add(i, 1)
+
+  back true
+
+# decide whether a polynomial of total degree at most two is
+# non-negative for ALL real (hence integer) values, by testing
+# that its Gram matrix over the variables {1, x1, .., xk} is
+# positive semidefinite. A PSD Gram matrix means the polynomial
+# is a sum of squares of linear forms, which is non-negative
+# everywhere. This proves a*a - 2*a*b + b*b >= 0 (the (a - b)^2
+# the manifest test misses), n*n - 2*n + 1 >= 0, and every other
+# quadratic inequality. Declines (answers false) on any monomial
+# of total degree above two, leaving such goals to the manifest
+# test.
+task quadratic-form-non-negative, mark private
+  take cache, like ring-cache
+  take d
+    like hash
+      like text
+      like number
+  like boolean
+
+  flex vars, make list
+
+  # first pass: register variables and reject any total degree
+  # above two
+  walk d.keys()
+    take mono
+
+    flex degree, 0
+
+    walk mono-entries(cache, mono)
+      take entry
+
+      save degree, add(degree, entry.power)
+      save vars, registered(vars, entry.variable)
+
+    case is-above(degree, 2)
+      back false
+
+  # slot 0 is the constant 1
+  firm size, add(vars.length, 1)
+  flex m, make list
+  firm cell-count, multiply(size, size)
+  flex filled, 0
+
+  walk case, is-below(filled, cell-count)
+    m.push(rat-whole(0))
+
+    save filled, add(filled, 1)
+
+  walk d.keys()
+    take mono
+
+    firm coeff, d.get(mono)
+    firm powers, mono-entries(cache, mono)
+
+    case is-equal(powers.length, 0)
+      # constant term
+      put(m, size, 0, 0, rat-whole(coeff))
+      turn next
+
+    case is-equal(powers.length, 1)
+      firm only, get(powers, 0)
+      flex at, add(index-in(vars, only.variable), 1)
+
+      fork
+        case is-equal(only.power, 1)
+          # linear term: coeff/2 off the constant row
+          put(m, size, 0, at, half(coeff))
+        miss
+          # square term x_i^2: the i-th diagonal
+          put(m, size, at, at, rat-whole(coeff))
+
+      turn next
+
+    # a cross term x_i x_j (both powers 1): coeff/2 in the
+    # symmetric off-diagonal
+    flex i, add(index-in(vars, get(powers, 0).variable), 1)
+    flex j, add(index-in(vars, get(powers, 1).variable), 1)
+
+    put(m, size, i, j, half(coeff))
+
+  back symmetric-positive-semidefinite(m, size)
+
+task registered, mark private
+  take vars, like list, like text
+  take v, like text
+  like list, like text
+
+  case not(has-text(vars, v))
+    vars.push(v)
+
+  back vars
+
+task index-in, mark private
+  take vars, like list, like text
+  take v, like text
+  like number
+
+  walk vars
+    take one
+    take at
+
+    case is-equal(one, v)
+      back at
+
+  back -1
+
+task half, mark private
+  take c, like number
+  like rat
+
+  back rat-of(big-from-number(c), big-from-number(2))
+
+task put, mark private
+  take m, like list, like rat
+  take size, like number
+  take a, like number
+  take b, like number
+  take value, like rat
+
+  firm ab, add(multiply(a, size), b)
+
+  set(m, ab, rat-add(get(m, ab), value))
+
+  case is-unequal(a, b)
+    firm ba, add(multiply(b, size), a)
+
+    set(m, ba, rat-add(get(m, ba), value))
+
+# build a Gram certificate for a manifestly non-negative
+# polynomial (sum of even-power square monomials with
+# non-negative coefficients) and verify via `check-gram`
+task certified-manifest-non-negative, mark private
+  take cache, like ring-cache
+  take d
+    like hash
+      like text
+      like number
+  like boolean
+
+  case not(poly-non-negative(cache, d))
+    back false
+
+  flex basis, make list
+  flex coeffs, make list
+  flex target, make hash
+
+  walk sorted-texts(d.keys())
+    take mono
+
+    firm c, d.get(mono)
+    firm two-c, safe-multiply(c, 2, halt kink)
+    flex half-vars, make list
+    flex full-vars, make list
+
+    walk mono-entries(cache, mono)
+      take entry
+
+      firm half-p, divide(entry.power, 2)
+      flex h, 0
+
+      walk case, is-below(h, half-p)
+        half-vars.push(entry.variable)
+
+        save h, add(h, 1)
+
+      flex f, 0
+
+      walk case, is-below(f, entry.power)
+        full-vars.push(entry.variable)
+
+        save f, add(f, 1)
+
+    basis.push(half-vars)
+    coeffs.push(two-c)
+
+    firm tk, gram-key(full-vars)
+    flex prev, 0
+
+    case target.has(tk)
+      save prev, target.get(tk)
+
+    save target.{tk}, safe-add(prev, two-c, halt kink)
+
+  firm n, basis.length
+
+  flex matrix, make list
+  flex i, 0
+
+  walk case, is-below(i, n)
+    flex row-vals, make list
+    flex j, 0
+
+    walk case, is-below(j, n)
+      fork
+        case is-equal(i, j)
+          row-vals.push(get(coeffs, i))
+        miss
+          row-vals.push(0)
+
+      save j, add(j, 1)
+
+    matrix.push(row-vals)
+
+    save i, add(i, 1)
+
+  firm cert
+    make gram
+      bind basis, basis
+      bind matrix, matrix
+      bind target, target
+      bind strict, false
+
+  back check-gram(cert)
+
+# build an integer Gram certificate M = 2Q for a quadratic form
+# and verify via `check-gram`
+task certified-quadratic-non-negative, mark private
+  take cache, like ring-cache
+  take d
+    like hash
+      like text
+      like number
+  like boolean
+
+  flex vars, make list
+
+  walk d.keys()
+    take mono
+
+    flex degree, 0
+
+    walk mono-entries(cache, mono)
+      take entry
+
+      save degree, add(degree, entry.power)
+      save vars, registered(vars, entry.variable)
+
+    case is-above(degree, 2)
+      back false
+
+  firm size, add(vars.length, 1)
+
+  flex basis, make list
+  flex const-mono, make list
+
+  basis.push(const-mono)
+
+  walk vars
+    take v
+
+    flex single, make list
+
+    single.push(v)
+    basis.push(single)
+
+  flex matrix, make list
+  flex i, 0
+
+  walk case, is-below(i, size)
+    flex row-vals, make list
+    flex j, 0
+
+    walk case, is-below(j, size)
+      row-vals.push(0)
+
+      save j, add(j, 1)
+
+    matrix.push(row-vals)
+
+    save i, add(i, 1)
+
+  flex target, make hash
+
+  walk d.keys()
+    take mono
+
+    firm coeff, d.get(mono)
+    firm two-c, safe-multiply(coeff, 2, halt kink)
+    firm powers, mono-entries(cache, mono)
+    flex full-vars, make list
+
+    walk powers
+      take entry
+
+      flex p, 0
+
+      walk case, is-below(p, entry.power)
+        full-vars.push(entry.variable)
+
+        save p, add(p, 1)
+
+    firm tk, gram-key(full-vars)
+    flex prev, 0
+
+    case target.has(tk)
+      save prev, target.get(tk)
+
+    save target.{tk}, safe-add(prev, two-c, halt kink)
+
+    case is-equal(powers.length, 0)
+      firm row0, get(matrix, 0)
+      save row0.0, safe-add(get(row0, 0), two-c, halt kink)
+      save matrix.0, row0
+
+      turn next
+
+    case is-equal(powers.length, 1)
+      firm only, get(powers, 0)
+      flex at, add(index-in(vars, only.variable), 1)
+
+      fork
+        case is-equal(only.power, 1)
+          firm r0, get(matrix, 0)
+          save r0.{at}, safe-add(get(r0, at), coeff, halt kink)
+          save matrix.0, r0
+          firm ra, get(matrix, at)
+          save ra.0, safe-add(get(ra, 0), coeff, halt kink)
+          save matrix.{at}, ra
+        miss
+          firm ra, get(matrix, at)
+          save ra.{at}, safe-add(get(ra, at), two-c, halt kink)
+          save matrix.{at}, ra
+
+      turn next
+
+    firm ai, add(index-in(vars, get(powers, 0).variable), 1)
+    firm aj, add(index-in(vars, get(powers, 1).variable), 1)
+    firm rai, get(matrix, ai)
+    save rai.{aj}, safe-add(get(rai, aj), coeff, halt kink)
+    save matrix.{ai}, rai
+    firm raj, get(matrix, aj)
+    save raj.{ai}, safe-add(get(raj, ai), coeff, halt kink)
+    save matrix.{aj}, raj
+
+  firm cert
+    make gram
+      bind basis, basis
+      bind matrix, matrix
+      bind target, target
+      bind strict, false
+
+  back check-gram(cert)
+
+# decide `left >= right` for ALL values by showing left - right
+# is non-negative everywhere, certified via `certificate.term`'s
+# independent Gram / SOS checker.
+task non-negative-difference
+  take left, like expression
+  take right, like expression
+  like boolean
+
+  fork
+    mark unsafe
+    case
+      or
+        is-float-expression(left)
+        is-float-expression(right)
+
+      back false
+
+    firm cache, new-cache()
+    flex l, to-poly(cache, left)
+    flex r, to-poly(cache, right)
+
+    case or(not(l.found), not(r.found))
+      back false
+
+    firm diff, add-poly(l.terms, scale-poly(r.terms, -1))
+
+    back
+      or
+        certified-manifest-non-negative(cache, diff)
+        certified-quadratic-non-negative(cache, diff)
+
+  halt take
+    take error
+
+    sift error
+      case excess
+        back false
+      case number-mismatch
+        back false
+      miss back false
+
+  back false

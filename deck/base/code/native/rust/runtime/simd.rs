@@ -1,6 +1,6 @@
 // Hardware 128-bit SIMD runtime over Rust (`std::arch::aarch64` NEON on Apple Silicon / ARM64,
 // `std::arch::x86_64` SSE2/FMA on x86_64, with portable scalar fallback on other targets).
-// Reached only through the public `@term/base/simd` API.
+// Reached only through the public `@fate/base/simd` API.
 #[allow(dead_code)]
 mod simd {
     #[repr(C, align(16))]

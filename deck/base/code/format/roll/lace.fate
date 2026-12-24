@@ -1,0 +1,326 @@
+# Declarative `lace, mark bytes` streaming binary emitters for
+# the `term/roll` v1 append-only journal, WAL, and delta log format.
+mark stable
+
+load @fate/base/bit
+  find bitwise-or
+
+load @fate/base/bytes
+  find allocate
+  find bytes
+  find length, name bytes-length
+
+load @fate/base/lace/bytes
+  find finish-bytes
+  find make-byte-sink
+  find write-bytes
+
+load @fate/base/list
+  find list
+
+load @fate/base/format/common
+  find compute-xxh64
+  find word-64
+
+load ./form
+  find roll-frame-flags
+  find roll-frame-header
+  find roll-frame-summary
+  find roll-record
+  find roll-segment-index-entry
+  find roll-stream-flags
+  find roll-stream-header
+
+# ---- Declarative Binary `lace` Primitives ----
+
+lace roll-word-64-le-bytes, mark bytes
+  take value, like word-64
+
+  u32-le value.low
+  u32-le value.high
+
+lace roll-pair-bytes, mark bytes
+  take first, like bytes
+  take second, like bytes
+
+  bytes first
+  bytes second
+
+lace roll-stream-header-prefix-bytes, mark bytes
+  take header, like roll-stream-header
+  take flags-bits, like number
+
+  bytes 'ROLL'
+  u16-le header.format-version
+  u16-le flags-bits
+  u8 header.key-kind
+  u8 header.key-bytes
+  u16-le 0
+  u32-le header.segment-index
+  lace roll-word-64-le-bytes(header.lineage-root-xxh64)
+  lace roll-word-64-le-bytes(header.start-sequence)
+  lace roll-word-64-le-bytes(header.schema-hash)
+  lace roll-word-64-le-bytes(header.created-epoch-nanoseconds)
+  lace roll-word-64-le-bytes(header.previous-segment-tail-xxh64)
+
+lace roll-stream-header-bytes, mark bytes
+  take header-prefix, like bytes
+  take header-xxh64, like word-64
+
+  bytes header-prefix
+  lace roll-word-64-le-bytes(header-xxh64)
+
+lace roll-frame-header-prefix-bytes, mark bytes
+  take header, like roll-frame-header
+  take frame-flags-bits, like number
+
+  bytes 'RFRM'
+  u32-le header.record-count
+  lace roll-word-64-le-bytes(header.sequence-number)
+  lace roll-word-64-le-bytes(header.previous-frame-xxh64)
+  u8 header.outer-codec
+  u8 frame-flags-bits
+  u16-le header.summary-length
+  u32-le header.body-compressed-length
+  u32-le header.body-uncompressed-length
+  u32-le 0
+
+lace roll-frame-header-bytes, mark bytes
+  take header-prefix, like bytes
+  take frame-header-xxh64, like word-64
+
+  bytes header-prefix
+  lace roll-word-64-le-bytes(frame-header-xxh64)
+
+lace roll-summary-key-range-bytes, mark bytes
+  take minimum-key, like bytes
+  take maximum-key, like bytes
+
+  bytes minimum-key
+  bytes maximum-key
+
+lace roll-summary-bloom-bytes, mark bytes
+  take bloom-hash-count, like number
+  take bloom-byte-length, like number
+  take bloom-bytes, like bytes
+
+  u8 bloom-hash-count
+  u8 0
+  u16-le bloom-byte-length
+  bytes bloom-bytes
+
+lace roll-frame-summary-combined-bytes, mark bytes
+  take key-range-bytes, like bytes
+  take bloom-section-bytes, like bytes
+
+  bytes key-range-bytes
+  bytes bloom-section-bytes
+
+lace roll-record-bytes, mark bytes
+  take record, like roll-record
+  take payload-length, like number
+
+  u8 record.operation-kind
+  u8 record.level
+  u8 record.payload-kind
+  u8 record.record-flags
+  bytes record.key
+  lace roll-word-64-le-bytes(record.secondary-key)
+  u32-le record.error-or-metadata
+  u32-le payload-length
+  bytes record.payload
+
+lace roll-frame-trailer-bytes, mark bytes
+  take frame-total-length, like number
+  take frame-xxh64, like word-64
+
+  u32-le frame-total-length
+  lace roll-word-64-le-bytes(frame-xxh64)
+  bytes 'MRFR'
+
+lace roll-frame-checksum-input-bytes, mark bytes
+  take frame-header-bytes, like bytes
+  take summary-bytes, like bytes
+  take body-bytes, like bytes
+  take frame-total-length, like number
+
+  bytes frame-header-bytes
+  bytes summary-bytes
+  bytes body-bytes
+  u32-le frame-total-length
+
+lace roll-frame-envelope-bytes, mark bytes
+  take checksum-input-bytes, like bytes
+  take frame-xxh64, like word-64
+
+  bytes checksum-input-bytes
+  lace roll-word-64-le-bytes(frame-xxh64)
+  bytes 'MRFR'
+
+lace roll-segment-index-count-bytes, mark bytes
+  take frame-count, like number
+
+  u32-le frame-count
+
+lace roll-segment-index-entry-bytes, mark bytes
+  take entry, like roll-segment-index-entry
+
+  lace roll-word-64-le-bytes(entry.sequence-number)
+  lace roll-word-64-le-bytes(entry.frame-offset)
+  u32-le entry.frame-total-length
+  u32-le 0
+
+lace roll-segment-index-checksum-input-bytes, mark bytes
+  take index-body-bytes, like bytes
+  take index-total-length, like number
+
+  bytes index-body-bytes
+  u32-le index-total-length
+
+lace roll-segment-index-footer-bytes, mark bytes
+  take checksum-input-bytes, like bytes
+  take index-xxh64, like word-64
+
+  bytes checksum-input-bytes
+  lace roll-word-64-le-bytes(index-xxh64)
+  bytes 'SIDX'
+
+# ---- Bitfield & Streaming Assembly Helpers ----
+
+task encode-roll-stream-flags
+  take flags, like roll-stream-flags
+  like number
+
+  flex bits, 0
+
+  case flags.hash-chained
+    save bits, bitwise-or(bits, 1)
+
+  case flags.has-lineage-root
+    save bits, bitwise-or(bits, 2)
+
+  case flags.canonical
+    save bits, bitwise-or(bits, 4)
+
+  case flags.has-segment-index
+    save bits, bitwise-or(bits, 8)
+
+  back bits
+
+task encode-roll-frame-flags
+  take flags, like roll-frame-flags
+  like number
+
+  flex bits, 0
+
+  case flags.has-key-range
+    save bits, bitwise-or(bits, 1)
+
+  case flags.has-bloom
+    save bits, bitwise-or(bits, 2)
+
+  case flags.is-checkpoint
+    save bits, bitwise-or(bits, 4)
+
+  back bits
+
+# Serialize a 64-byte `ROLL` stream header with fresh `header-xxh64`.
+task serialize-roll-stream-header
+  take header, like roll-stream-header
+  like bytes
+
+  firm flags-bits, encode-roll-stream-flags(header.flags)
+  firm prefix, lace roll-stream-header-prefix-bytes(header, flags-bits)
+  firm digest, compute-xxh64(prefix)
+
+  back lace roll-stream-header-bytes(prefix, digest)
+
+# Serialize a 48-byte `RFRM` frame header with fresh `frame-header-xxh64`.
+task serialize-roll-frame-header
+  take header, like roll-frame-header
+  like bytes
+
+  firm flags-bits, encode-roll-frame-flags(header.frame-flags)
+  firm prefix, lace roll-frame-header-prefix-bytes(header, flags-bits)
+  firm digest, compute-xxh64(prefix)
+
+  back lace roll-frame-header-bytes(prefix, digest)
+
+# Serialize optional uncompressed Roll frame summary bytes.
+task serialize-roll-frame-summary
+  take summary, like roll-frame-summary
+  like bytes
+
+  flex key-range-part, allocate(0)
+
+  case summary.has-key-range
+    save key-range-part, lace roll-summary-key-range-bytes(summary.minimum-key, summary.maximum-key)
+
+  flex bloom-part, allocate(0)
+
+  case summary.has-bloom
+    firm bloom-length, bytes-length(summary.bloom-bytes)
+    save bloom-part, lace roll-summary-bloom-bytes(summary.bloom-hash-count, bloom-length, summary.bloom-bytes)
+
+  back lace roll-frame-summary-combined-bytes(key-range-part, bloom-part)
+
+# Serialize an ordered list of byte-packed Roll records into uncompressed body bytes.
+task serialize-roll-records
+  take records, like list, like roll-record
+  like bytes
+
+  firm sink, make-byte-sink()
+
+  walk records
+    take record
+    firm payload-length, bytes-length(record.payload)
+    write-bytes(sink, lace roll-record-bytes(record, payload-length))
+
+  back finish-bytes(sink)
+
+# Serialize a complete `SIDX` closed-segment footer index.
+task serialize-roll-segment-index
+  take entries, like list, like roll-segment-index-entry
+  like bytes
+
+  firm frame-count, entries.length
+  firm sink, make-byte-sink()
+
+  write-bytes(sink, lace roll-segment-index-count-bytes(frame-count))
+
+  walk entries
+    take entry
+    write-bytes(sink, lace roll-segment-index-entry-bytes(entry))
+
+  firm body-bytes, finish-bytes(sink)
+  firm index-total-length, add(20, multiply(24, frame-count))
+  firm checksum-input, lace roll-segment-index-checksum-input-bytes(body-bytes, index-total-length)
+  firm index-xxh64, compute-xxh64(checksum-input)
+
+  back lace roll-segment-index-footer-bytes(checksum-input, index-xxh64)
+
+task serialize-roll-frame-checksum-input
+  take frame-header-bytes, like bytes
+  take summary-bytes, like bytes
+  take body-bytes, like bytes
+  take frame-total-length, like number
+  like bytes
+
+  firm encoded, lace roll-frame-checksum-input-bytes(frame-header-bytes, summary-bytes, body-bytes, frame-total-length)
+  back encoded
+
+task serialize-roll-frame-envelope
+  take checksum-input-bytes, like bytes
+  take frame-xxh64, like word-64
+  like bytes
+
+  firm encoded, lace roll-frame-envelope-bytes(checksum-input-bytes, frame-xxh64)
+  back encoded
+
+task serialize-roll-pair
+  take first, like bytes
+  take second, like bytes
+  like bytes
+
+  firm encoded, lace roll-pair-bytes(first, second)
+  back encoded

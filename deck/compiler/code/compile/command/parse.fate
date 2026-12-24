@@ -1,0 +1,528 @@
+# Declarative parser for Term's `send tool` / `tool` and
+# `command` invocation DSL. Delegates ALL block directive/option/
+# hook/indent parsing, argv tokenization, quoting, `{expr}` /
+# `raw({expr})` interpolation, `pipe` stage splitting, and unit
+# literals (`120s`, `30s`, `5s`, `16mb`) to the declarative
+# `@fate/grammar/fate/command` mill with zero hand-rolled
+# character-loop or string-slicing parsers.
+mark stable
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find split
+
+load @fate/grammar/fate/command/form
+  find command-block-line
+  find command-block-line-kind
+  find command-dialect-document
+  find command-dialect-stage
+  find command-header-kind
+  find command-parsed-option
+  find command-token
+  find command-token-part
+
+load @fate/grammar/fate/command/mint
+  find parse-command-block-line
+  find parse-command-dialect
+
+load ./form
+  find command-argument
+  find command-argument-part
+  find command-diagnostic
+  find command-diagnostic-severity
+  find command-environment-entry
+  find command-hook-entry
+  find command-invocation-style
+  find command-option-entry
+  find command-option-value
+  find command-parse-result
+  find send-command-node
+  find send-pipeline-node
+
+# ---- Token & Option Conversion from `@fate/grammar/fate/command` ----
+
+task convert-token-part, mark private
+  take part, like command-token-part
+  like command-argument-part
+
+  sift part
+    case token-literal
+      take text, name piece
+      back make literal-part, bind text, piece
+    case token-interpolation
+      take expression
+      back make interpolation-part, bind expression, expression
+    case token-raw-interpolation
+      take expression
+      back make raw-interpolation-part, bind expression, expression
+
+task convert-token, mark private
+  take token, like command-token
+  like command-argument
+
+  flex parts, like list, like command-argument-part
+    make list
+
+  walk token.parts
+    take part
+    parts.push(convert-token-part(part))
+
+  back
+    make command-argument
+      bind parts, parts
+      bind quoted, token.quoted
+      bind quote-style, token.quote-style
+
+task convert-parsed-option, mark private
+  take parsed, like command-parsed-option
+  like command-option-value
+
+  sift parsed
+    case parsed-option-boolean
+      take value
+      back make option-boolean, bind value, value
+    case parsed-option-number-list
+      take values
+      back make option-number-list, bind values, values
+    case parsed-option-text
+      take value
+      back make option-text, bind value, value
+    case parsed-option-number
+      take value
+      back make option-number, bind value, value
+    case parsed-option-identifier
+      take value
+      back make option-identifier, bind value, value
+
+task convert-header-style, mark private
+  take style, like command-header-kind
+  like command-invocation-style
+
+  sift style
+    case header-send-tool
+      back make style-send-tool
+    case header-tool
+      back make style-tool
+
+task option-value-as-text, mark private
+  take option-value, like command-option-value
+  like text
+
+  sift option-value
+    case option-text
+      take value
+      back value
+    case option-identifier
+      take value
+      back value
+    case option-number
+      take value
+      back '{value}'
+    case option-boolean
+      take value
+
+      fork
+        case value
+          back 'true'
+        miss
+          back 'false'
+    miss back ''
+
+task argument-has-interpolation
+  take argument, like command-argument
+  like boolean
+
+  walk argument.parts
+    take part
+
+    sift part
+      case interpolation-part
+        back true
+      miss void
+
+  back false
+
+task argument-has-raw-interpolation
+  take argument, like command-argument
+  like boolean
+
+  walk argument.parts
+    take part
+
+    sift part
+      case raw-interpolation-part
+        back true
+      miss void
+
+  back false
+
+task argument-static-text
+  take argument, like command-argument
+  like text
+
+  flex pieces, make list
+
+  walk argument.parts
+    take part
+
+    sift part
+      case literal-part
+        take text, name piece
+        pieces.push(piece)
+      case interpolation-part
+        take expression
+        pieces.push('\{{expression}\}')
+      case raw-interpolation-part
+        take expression
+        pieces.push('raw(\{{expression}\})')
+
+  back pieces.join('')
+
+# ---- Parsing Full `send tool` / `tool` / `command` Source ----
+
+task parse-send-command, mark roam
+  take source, like text
+  like command-parse-result
+
+  firm normalized, source.replace-all('\r\n', '\n')
+  firm raw-lines, split(normalized, '\n')
+
+  flex invocation-style, make style-command
+  flex command-lines, like list, like text
+    make list
+  flex options, like list, like command-option-entry
+    make list
+  flex hooks, like list, like command-hook-entry
+    make list
+  flex diagnostics, like list, like command-diagnostic
+    make list
+  flex shell-enabled, false
+  flex wait-for-exit, true
+  flex in-command-block, false
+  flex command-block-indent, -1
+  flex in-environment-block, false
+  flex environment-indent, -1
+  flex environment-entries, like list, like command-environment-entry
+    make list
+  flex in-hook-block, false
+  flex hook-indent, -1
+  flex active-hook-name, ''
+  flex active-hook-param, ''
+  flex active-hook-body, like list, like text
+    make list
+  flex saw-header, false
+
+  walk raw-lines
+    take line
+
+    firm parsed-line, parse-command-block-line(line)
+    firm indent, parsed-line.indent
+    firm trimmed, parsed-line.trimmed
+
+    sift parsed-line.kind
+      case block-blank
+        case in-command-block
+          command-lines.push('')
+
+        turn next
+      case block-comment
+        turn next
+      miss void
+
+    # Close nested `bind environment` block when dedented.
+    case
+      and
+        in-environment-block
+        not(is-above(indent, environment-indent))
+
+      options.push
+        make command-option-entry
+          bind key, 'environment'
+          bind value
+            make option-environment
+              bind entries, environment-entries
+
+      save environment-entries, make list
+      save in-environment-block, false
+
+    # Close nested `hook <name>` block when dedented.
+    case
+      and
+        in-hook-block
+        not(is-above(indent, hook-indent))
+
+      hooks.push
+        make command-hook-entry
+          bind hook-name, active-hook-name
+          bind parameter-name, active-hook-param
+          bind body-lines, active-hook-body
+
+      save active-hook-name, ''
+      save active-hook-param, ''
+      save active-hook-body, make list
+      save in-hook-block, false
+
+    # Close indented `command` block when dedented to or past
+    # its header.
+    case
+      and
+        in-command-block
+        not(is-above(indent, command-block-indent))
+
+      save in-command-block, false
+
+    # Collect entries inside `bind environment`.
+    case in-environment-block
+      sift parsed-line.kind
+        case block-bind
+          take key
+          take value
+
+          flex env-value, ''
+
+          sift value
+            case some
+              take parsed-opt
+              save env-value, option-value-as-text(convert-parsed-option(parsed-opt))
+            case none
+              void
+
+          environment-entries.push
+            make command-environment-entry
+              bind name, key
+              bind value, env-value
+        miss void
+
+      turn next
+
+    # Collect parameter and body lines inside `hook <name>`.
+    case in-hook-block
+      sift parsed-line.kind
+        case block-take
+          take parameter
+
+          fork
+            case is-absent(active-hook-param)
+              save active-hook-param, parameter
+            miss
+              active-hook-body.push(trimmed)
+        miss
+          active-hook-body.push(trimmed)
+
+      turn next
+
+    # Collect indented lines belonging to a `command` or
+    # `pipe command` block.
+    case in-command-block
+      command-lines.push(trimmed)
+      turn next
+
+    # Recognize leading `send tool` / `tool` / `send command`
+    # header on the first non-blank line.
+    case not(saw-header)
+      save saw-header, true
+
+      sift parsed-line.kind
+        case block-header
+          take style
+          take inline-command
+
+          save invocation-style, convert-header-style(style)
+
+          case is-present(inline-command)
+            command-lines.push(inline-command)
+
+          turn next
+        miss void
+
+    # Dispatch minted directives and standalone raw command lines.
+    sift parsed-line.kind
+      case block-command-head
+        take is-pipe
+        take inline-body
+
+        case is-present(inline-body)
+          command-lines.push(inline-body)
+
+        save in-command-block, true
+        save command-block-indent, indent
+
+      case block-wait
+        take wait-for-exit, name wait-flag
+
+        save wait-for-exit, wait-flag
+
+        options.push
+          make command-option-entry
+            bind key, 'wait-for-exit'
+            bind value, make option-boolean, wait-flag
+
+      case block-bind
+        take key
+        take value
+
+        fork
+          case is-same(key, 'environment')
+            save in-environment-block, true
+            save environment-indent, indent
+            save environment-entries, make list
+          miss
+            flex option-val, like command-option-value
+              make option-environment, make list
+
+            sift value
+              case some
+                take parsed-opt
+                save option-val, convert-parsed-option(parsed-opt)
+              case none
+                void
+
+            case is-same(key, 'shell')
+              sift option-val
+                case option-boolean
+                  take flag
+                  save shell-enabled, flag
+                miss void
+
+            case is-same(key, 'background')
+              sift option-val
+                case option-boolean
+                  take flag
+
+                  case flag
+                    save wait-for-exit, false
+                miss void
+
+            options.push
+              make command-option-entry
+                bind key, key
+                bind value, option-val
+
+      case block-hook
+        take name
+
+        save in-hook-block, true
+        save hook-indent, indent
+        save active-hook-name, name
+        save active-hook-param, ''
+        save active-hook-body, make list
+
+      case block-raw
+        take content
+        command-lines.push(content)
+
+      case block-header
+        take style
+        take inline-command
+
+        command-lines.push(trimmed)
+
+      case block-take
+        take parameter
+        command-lines.push(trimmed)
+
+      case block-blank
+        void
+      case block-comment
+        void
+
+  # Flush any open trailing `bind environment` or `hook` block.
+  case in-environment-block
+    options.push
+      make command-option-entry
+        bind key, 'environment'
+        bind value
+          make option-environment
+            bind entries, environment-entries
+
+  case in-hook-block
+    hooks.push
+      make command-hook-entry
+        bind hook-name, active-hook-name
+        bind parameter-name, active-hook-param
+        bind body-lines, active-hook-body
+
+  # Parse all command stages via the declarative
+  # `@fate/grammar/fate/command` mill!
+  firm dialect-source, command-lines.join('\n')
+  firm dialect-doc, parse-command-dialect(dialect-source)
+
+  walk dialect-doc.diagnostics
+    take item
+    diagnostics.push
+      make command-diagnostic
+        bind code, item.code
+        bind severity, make diagnostic-error
+        bind message, item.message
+        bind hint, item.hint
+        bind offset, item.offset
+
+  flex stages, like list, like send-command-node
+    make list
+
+  walk dialect-doc.stages
+    take stage
+    firm program-arg, convert-token(stage.program)
+    flex stage-args, like list, like command-argument
+      make list
+
+    walk stage.arguments
+      take raw-arg
+      stage-args.push(convert-token(raw-arg))
+
+    # Emit CMD001 warning whenever `{expr}` enters a
+    # `bind shell, true` command.
+    case shell-enabled
+      flex interpolated-found, argument-has-interpolation(program-arg)
+
+      walk stage-args
+        take checked-arg
+
+        case argument-has-interpolation(checked-arg)
+          save interpolated-found, true
+
+      case interpolated-found
+        diagnostics.push
+          make command-diagnostic
+            bind code, 'CMD001'
+            bind severity, make diagnostic-warning
+            bind message
+              'interpolated expression enters command with shell: true; automatic shell escaping will be applied'
+            bind hint
+              'prefer default shell: false (direct argv) or wrap intentional shell syntax in raw(\{expr\})'
+            bind offset, stage.start-offset
+
+    stages.push
+      make send-command-node
+        bind program, program-arg
+        bind arguments, stage-args
+        bind options, options
+        bind hooks, hooks
+        bind shell-enabled, shell-enabled
+        bind wait-for-exit, wait-for-exit
+        bind invocation-style, invocation-style
+
+  flex has-errors, false
+
+  walk diagnostics
+    take found
+
+    sift found.severity
+      case diagnostic-error
+        save has-errors, true
+      case diagnostic-warning
+        void
+
+  back
+    make command-parse-result
+      bind ok, not(has-errors)
+      bind pipeline
+        make send-pipeline-node
+          bind stages, stages
+          bind pipefail, true
+      bind diagnostics, diagnostics

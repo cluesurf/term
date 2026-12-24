@@ -1,0 +1,1791 @@
+# Pure-Term Khronos SPIR-V 1.6 binary compute shader emitter.
+#
+# Lowers the shared `gpu-kernel` IR directly into valid little-endian
+# SPIR-V 1.6 binary words (`0x07230203` magic, version `0x00010600`)
+# using `@fate/base/lace/bytes`, with exact section ordering,
+# deduplicated types and IEEE-754 f32 constants, structured CFG merges
+# (`OpSelectionMerge` / `OpLoopMerge`), GLSL.std.450 extended math,
+# and a built-in binary decoder and structural validator.
+
+mark stable
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+  find unsigned-shift-right
+
+load @fate/base/bytes
+  find byte-at-or
+  find bytes
+  find from-text
+  find length, name bytes-length
+  find to-byte-list
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/lace/bytes
+  find byte-sink
+  find finish-bytes
+  find make-byte-sink
+  find write-u32-le
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/machine/isa/gpu/kernel
+  find find-gpu-buffer
+  find float-to-f32-bits
+  find gpu-access
+  find gpu-binary-op
+  find gpu-buffer
+  find gpu-builtin
+  find gpu-compile-error
+  find gpu-expr
+  find gpu-expr-type
+  find gpu-kernel
+  find gpu-stmt
+  find gpu-ternary-op
+  find gpu-type
+  find gpu-type-byte-stride
+  find gpu-type-is-float
+  find gpu-type-is-signed
+  find gpu-type-key
+  find gpu-unary-op
+  find kernel-uses-global-id
+  find kernel-uses-local-id
+  find kernel-uses-workgroup-id
+  find validate-gpu-kernel
+
+# ---- SPIR-V 1.6 Header & Opcode Constants ----
+
+firm spirv-magic-number, 119734787
+firm spirv-version-1-6, 67072
+firm spirv-generator-cluesurf, 0
+firm spirv-schema-zero, 0
+
+# Core opcodes
+firm op-name, 5
+firm op-ext-inst-import, 11
+firm op-ext-inst, 12
+firm op-memory-model, 14
+firm op-entry-point, 15
+firm op-execution-mode, 16
+firm op-capability, 17
+firm op-type-void, 19
+firm op-type-bool, 20
+firm op-type-int, 21
+firm op-type-float, 22
+firm op-type-vector, 23
+firm op-type-runtime-array, 29
+firm op-type-struct, 30
+firm op-type-pointer, 32
+firm op-type-function, 33
+firm op-constant-true, 41
+firm op-constant-false, 42
+firm op-constant, 43
+firm op-function, 54
+firm op-function-end, 56
+firm op-variable, 59
+firm op-load, 61
+firm op-store, 62
+firm op-access-chain, 65
+firm op-decorate, 71
+firm op-member-decorate, 72
+firm op-composite-construct, 80
+firm op-composite-extract, 81
+firm op-convert-f-to-u, 109
+firm op-convert-f-to-s, 110
+firm op-convert-s-to-f, 111
+firm op-convert-u-to-f, 112
+firm op-bitcast, 124
+firm op-s-negate, 126
+firm op-f-negate, 127
+firm op-i-add, 128
+firm op-f-add, 129
+firm op-i-sub, 130
+firm op-f-sub, 131
+firm op-i-mul, 132
+firm op-f-mul, 133
+firm op-u-div, 134
+firm op-s-div, 135
+firm op-f-div, 136
+firm op-u-mod, 137
+firm op-s-rem, 138
+firm op-logical-or, 166
+firm op-logical-and, 167
+firm op-logical-not, 168
+firm op-select, 169
+firm op-i-equal, 170
+firm op-i-not-equal, 171
+firm op-u-greater-than, 172
+firm op-s-greater-than, 173
+firm op-u-greater-than-equal, 174
+firm op-s-greater-than-equal, 175
+firm op-u-less-than, 176
+firm op-s-less-than, 177
+firm op-u-less-than-equal, 178
+firm op-s-less-than-equal, 179
+firm op-f-ord-equal, 180
+firm op-f-unord-not-equal, 183
+firm op-f-ord-less-than, 184
+firm op-f-ord-greater-than, 186
+firm op-f-ord-less-than-equal, 188
+firm op-f-ord-greater-than-equal, 190
+firm op-shift-right-logical, 194
+firm op-shift-right-arithmetic, 195
+firm op-shift-left-logical, 196
+firm op-bitwise-or, 197
+firm op-bitwise-and, 199
+firm op-control-barrier, 224
+firm op-loop-merge, 246
+firm op-selection-merge, 247
+firm op-label, 248
+firm op-branch, 249
+firm op-branch-conditional, 250
+firm op-return, 253
+
+# Enumerations
+firm cap-shader, 1
+firm addr-model-logical, 0
+firm mem-model-glsl450, 1
+firm exec-model-gl-compute, 5
+firm exec-mode-local-size, 17
+firm storage-class-input, 1
+firm storage-class-function, 7
+firm storage-class-storage-buffer, 12
+firm deco-block, 2
+firm deco-buffer-block, 3
+firm deco-array-stride, 6
+firm deco-built-in, 11
+firm deco-non-writable, 24
+firm deco-binding, 33
+firm deco-descriptor-set, 34
+firm deco-offset, 35
+firm builtin-workgroup-id, 26
+firm builtin-local-invocation-id, 27
+firm builtin-global-invocation-id, 28
+firm scope-workgroup, 2
+firm mem-sem-acq-rel-workgroup, 264
+
+# GLSL.std.450 extended math instruction numbers
+firm glsl-f-abs, 4
+firm glsl-s-abs, 5
+firm glsl-floor, 8
+firm glsl-sin, 13
+firm glsl-cos, 14
+firm glsl-exp, 27
+firm glsl-sqrt, 31
+firm glsl-f-min, 37
+firm glsl-u-min, 38
+firm glsl-s-min, 39
+firm glsl-f-max, 40
+firm glsl-u-max, 41
+firm glsl-s-max, 42
+firm glsl-f-clamp, 43
+firm glsl-u-clamp, 44
+firm glsl-s-clamp, 45
+firm glsl-fma, 50
+
+# ---- Public SPIR-V Binary & Inspection Types ----
+
+# Decoded 5-word SPIR-V binary header.
+form spirv-header
+  link magic, like number
+  link version, like number
+  link generator, like number
+  link bound, like number
+  link schema, like number
+
+# One decoded SPIR-V instruction word record.
+form spirv-instruction
+  link word-offset, like number
+  link word-count, like number
+  link opcode, like number
+  link operands, like list, like number
+
+# Complete encoded SPIR-V module artifact with metadata.
+form spirv-module
+  link data, like bytes
+  link word-count, like number
+  link id-bound, like number
+  link entry-point-id, like number
+
+# Result of validating a binary SPIR-V 1.6 module.
+form spirv-validation
+  link ok, like boolean
+  link reason, like text
+  link instruction-count, like number
+  link max-id-seen, like number
+
+# ---- Internal Mutable Emitter State ----
+
+form spirv-local-slot, mark hide
+  link id, like number
+  link is-mutable, like boolean
+  link value-type, like gpu-type
+
+form spirv-buffer-binding, mark hide
+  link var-id, like number
+  link elem-ptr-type-id, like number
+  link element-type, like gpu-type
+
+form spirv-state, mark shared
+  mark hide
+  link next-id, like number
+  link glsl-ext-id, like number
+  link entry-fn-id, like number
+  link ty-void, like number
+  link ty-bool, like number
+  link ty-u32, like number
+  link ty-i32, like number
+  link ty-f32, like number
+  link ty-v3u32, like number
+  link ty-v4f32, like number
+  link ty-fn-void, like number
+  link ty-ptr-in-v3u32, like number
+  link ty-ptr-in-u32, like number
+  link var-global-id, like number
+  link var-local-id, like number
+  link var-workgroup-id, like number
+  link sec-capabilities, like list, like number
+  link sec-ext-imports, like list, like number
+  link sec-memory-model, like list, like number
+  link sec-entry-points, like list, like number
+  link sec-execution-modes, like list, like number
+  link sec-debug, like list, like number
+  link sec-annotations, like list, like number
+  link sec-types, like list, like number
+  link sec-constants, like list, like number
+  link sec-globals, like list, like number
+  link sec-fn-vars, like list, like number
+  link sec-fn-body, like list, like number
+  link rarray-types
+    like hash
+      like text
+      like number
+  link sb-elem-ptr-types
+    like hash
+      like text
+      like number
+  link fn-ptr-types
+    like hash
+      like text
+      like number
+  link const-ids
+    like hash
+      like text
+      like number
+  link buffers
+    like hash
+      like text
+      like spirv-buffer-binding
+  link locals
+    like hash
+      like text
+      like spirv-local-slot
+  link block-terminated, like boolean
+
+# ---- Low-level SPIR-V Word Packing ----
+
+# Allocate the next strictly increasing SPIR-V SSA `<id>` (`>= 1`).
+task fresh-id, mark private
+  take state, like spirv-state
+  like number
+
+  firm id, state.next-id
+  save state.next-id, add(id, 1)
+
+  back id
+
+# Pack `(word-count << 16) | opcode` as an unsigned 32-bit word.
+task pack-op-header, mark private
+  take opcode, like number
+  take word-count, like number
+  like number
+
+  back bitwise-or(shift-left(word-count, 16), bitwise-and(opcode, 65535))
+
+# Append an instruction `(opcode, operands...)` into `target`.
+task push-inst, mark private
+  take target, like list, like number
+  take opcode, like number
+  take operands, like list, like number
+  like number
+
+  firm word-count, add(1, operands.length)
+  target.push(pack-op-header(opcode, word-count))
+
+  walk operands
+    take word
+
+    target.push(bitwise-and(word, 4294967295))
+
+  back word-count
+
+# Convenience builders for 0..5 operand instructions.
+task push-op0, mark private
+  take target, like list, like number
+  take opcode, like number
+  like number
+
+  target.push(pack-op-header(opcode, 1))
+  back 1
+
+task push-op1, mark private
+  take target, like list, like number
+  take opcode, like number
+  take a, like number
+  like number
+
+  target.push(pack-op-header(opcode, 2))
+  target.push(bitwise-and(a, 4294967295))
+  back 2
+
+task push-op2, mark private
+  take target, like list, like number
+  take opcode, like number
+  take a, like number
+  take b, like number
+  like number
+
+  target.push(pack-op-header(opcode, 3))
+  target.push(bitwise-and(a, 4294967295))
+  target.push(bitwise-and(b, 4294967295))
+  back 3
+
+task push-op3, mark private
+  take target, like list, like number
+  take opcode, like number
+  take a, like number
+  take b, like number
+  take c, like number
+  like number
+
+  target.push(pack-op-header(opcode, 4))
+  target.push(bitwise-and(a, 4294967295))
+  target.push(bitwise-and(b, 4294967295))
+  target.push(bitwise-and(c, 4294967295))
+  back 4
+
+task push-op4, mark private
+  take target, like list, like number
+  take opcode, like number
+  take a, like number
+  take b, like number
+  take c, like number
+  take d, like number
+  like number
+
+  target.push(pack-op-header(opcode, 5))
+  target.push(bitwise-and(a, 4294967295))
+  target.push(bitwise-and(b, 4294967295))
+  target.push(bitwise-and(c, 4294967295))
+  target.push(bitwise-and(d, 4294967295))
+  back 5
+
+task push-op5, mark private
+  take target, like list, like number
+  take opcode, like number
+  take a, like number
+  take b, like number
+  take c, like number
+  take d, like number
+  take e, like number
+  like number
+
+  target.push(pack-op-header(opcode, 6))
+  target.push(bitwise-and(a, 4294967295))
+  target.push(bitwise-and(b, 4294967295))
+  target.push(bitwise-and(c, 4294967295))
+  target.push(bitwise-and(d, 4294967295))
+  target.push(bitwise-and(e, 4294967295))
+  back 6
+
+# Encode a UTF-8 string into NUL-terminated, 4-byte-padded little-endian words.
+task encode-spirv-string-words, mark private
+  take value, like text
+  like list, like number
+
+  firm octets, to-byte-list(from-text(value))
+  flex padded, make list
+
+  walk octets
+    take octet
+
+    padded.push(octet)
+
+  padded.push(0)
+
+  firm remainder, modulo(padded.length, 4)
+  firm pad-count
+    fork
+      case is-equal(remainder, 0)
+        0
+      miss
+        subtract(4, remainder)
+
+  flex pad-index, 0
+
+  walk case, is-below(pad-index, pad-count)
+    padded.push(0)
+    save pad-index, add(pad-index, 1)
+
+  flex words, make list
+  flex index, 0
+
+  walk case, is-below(index, padded.length)
+    firm b0, padded.get(index)
+    firm b1, shift-left(padded.get(add(index, 1)), 8)
+    firm b2, shift-left(padded.get(add(index, 2)), 16)
+    firm b3, shift-left(padded.get(add(index, 3)), 24)
+    words.push(bitwise-or(bitwise-or(b0, b1), bitwise-or(b2, b3)))
+    save index, add(index, 4)
+
+  back words
+
+# Emit `OpName <target-id> "<label>"`.
+task emit-op-name, mark private
+  take state, like spirv-state
+  take target-id, like number
+  take label, like text
+  like number
+
+  firm name-words, encode-spirv-string-words(label)
+  flex operands, make list
+  operands.push(target-id)
+
+  walk name-words
+    take word
+
+    operands.push(word)
+
+  back push-inst(state.sec-debug, op-name, operands)
+
+# ---- Type & Constant Interning ----
+
+# Resolve the SPIR-V type `<id>` for `value-type`.
+task spirv-type-id, mark private
+  take state, like spirv-state
+  take value-type, like gpu-type
+  like number
+
+  sift value-type
+    case f32
+      back state.ty-f32
+    case i32
+      back state.ty-i32
+    case u32
+      back state.ty-u32
+    case vec4f
+      back state.ty-v4f32
+    case bool
+      back state.ty-bool
+
+# Intern `OpTypeRuntimeArray <elem-type>` with its `ArrayStride` decoration.
+task intern-rarray-type, mark private
+  take state, like spirv-state
+  take elem-type, like gpu-type
+  like number
+
+  firm key, gpu-type-key(elem-type)
+
+  case state.rarray-types.has(key)
+    back state.rarray-types.get-or(key, 0)
+
+  firm id, fresh-id(state)
+  firm elem-id, spirv-type-id(state, elem-type)
+  firm stride, gpu-type-byte-stride(elem-type)
+
+  push-op2(state.sec-types, op-type-runtime-array, id, elem-id)
+  push-op3(state.sec-annotations, op-decorate, id, deco-array-stride, stride)
+  state.rarray-types.set(key, id)
+
+  back id
+
+# Intern `OpTypePointer StorageBuffer <elem-type>`.
+task intern-sb-elem-ptr-type, mark private
+  take state, like spirv-state
+  take elem-type, like gpu-type
+  like number
+
+  firm key, gpu-type-key(elem-type)
+
+  case state.sb-elem-ptr-types.has(key)
+    back state.sb-elem-ptr-types.get-or(key, 0)
+
+  firm id, fresh-id(state)
+  firm elem-id, spirv-type-id(state, elem-type)
+
+  push-op3(state.sec-types, op-type-pointer, id, storage-class-storage-buffer, elem-id)
+  state.sb-elem-ptr-types.set(key, id)
+
+  back id
+
+# Intern `OpTypePointer Function <value-type>` for mutable locals.
+task intern-fn-ptr-type, mark private
+  take state, like spirv-state
+  take value-type, like gpu-type
+  like number
+
+  firm key, gpu-type-key(value-type)
+
+  case state.fn-ptr-types.has(key)
+    back state.fn-ptr-types.get-or(key, 0)
+
+  firm id, fresh-id(state)
+  firm ty-id, spirv-type-id(state, value-type)
+
+  push-op3(state.sec-types, op-type-pointer, id, storage-class-function, ty-id)
+  state.fn-ptr-types.set(key, id)
+
+  back id
+
+# Intern an unsigned 32-bit `OpConstant`.
+task intern-u32-const, mark private
+  take state, like spirv-state
+  take value, like number
+  like number
+
+  firm masked, bitwise-and(value, 4294967295)
+  firm key, 'u32:{masked}'
+
+  case state.const-ids.has(key)
+    back state.const-ids.get-or(key, 0)
+
+  firm id, fresh-id(state)
+  push-op3(state.sec-constants, op-constant, state.ty-u32, id, masked)
+  state.const-ids.set(key, id)
+
+  back id
+
+# Intern a signed 32-bit `OpConstant` (32-bit two's complement word).
+task intern-i32-const, mark private
+  take state, like spirv-state
+  take value, like number
+  like number
+
+  firm masked, bitwise-and(value, 4294967295)
+  firm key, 'i32:{masked}'
+
+  case state.const-ids.has(key)
+    back state.const-ids.get-or(key, 0)
+
+  firm id, fresh-id(state)
+  push-op3(state.sec-constants, op-constant, state.ty-i32, id, masked)
+  state.const-ids.set(key, id)
+
+  back id
+
+# Intern an IEEE-754 binary32 `OpConstant`.
+task intern-f32-const, mark private
+  take state, like spirv-state
+  take value, like float
+  like number
+
+  firm bits, float-to-f32-bits(value)
+  firm key, 'f32:{bits}'
+
+  case state.const-ids.has(key)
+    back state.const-ids.get-or(key, 0)
+
+  firm id, fresh-id(state)
+  push-op3(state.sec-constants, op-constant, state.ty-f32, id, bits)
+  state.const-ids.set(key, id)
+
+  back id
+
+# Intern a boolean `OpConstantTrue` or `OpConstantFalse`.
+task intern-bool-const, mark private
+  take state, like spirv-state
+  take value, like boolean
+  like number
+
+  firm key
+    fork
+      case value
+        'bool:1'
+      miss
+        'bool:0'
+
+  case state.const-ids.has(key)
+    back state.const-ids.get-or(key, 0)
+
+  firm id, fresh-id(state)
+
+  fork
+    case value
+      push-op2(state.sec-constants, op-constant-true, state.ty-bool, id)
+    miss
+      push-op2(state.sec-constants, op-constant-false, state.ty-bool, id)
+
+  state.const-ids.set(key, id)
+
+  back id
+
+# ---- Function-Local Variable Hoisting ----
+
+# SPIR-V requires every `Function`-storage-class `OpVariable` to appear
+# at the top of the function's entry block before any executable opcode.
+task hoist-mutable-locals, mark private
+  take state, like spirv-state
+  take statements, like list, like gpu-stmt
+  like number
+
+  walk statements
+    take statement
+
+    sift statement
+      case var-local
+        firm ptr-ty, intern-fn-ptr-type(state, value-type)
+        firm var-id, fresh-id(state)
+        push-op3(state.sec-fn-vars, op-variable, ptr-ty, var-id, storage-class-function)
+        emit-op-name(state, var-id, name)
+
+        state.locals.set
+          name
+          make spirv-local-slot
+            bind id, var-id
+            bind is-mutable, true
+            bind value-type, value-type
+      case for-range
+        firm u32-ty, make gpu-type.u32
+        firm ptr-ty, intern-fn-ptr-type(state, u32-ty)
+        firm var-id, fresh-id(state)
+        push-op3(state.sec-fn-vars, op-variable, ptr-ty, var-id, storage-class-function)
+        emit-op-name(state, var-id, index-name)
+
+        state.locals.set
+          index-name
+          make spirv-local-slot
+            bind id, var-id
+            bind is-mutable, true
+            bind value-type, u32-ty
+
+        hoist-mutable-locals(state, body)
+      case if-stmt
+        hoist-mutable-locals(state, then-body)
+        hoist-mutable-locals(state, else-body)
+      miss
+        turn next
+
+  back 0
+
+# ---- Expression Emission ----
+
+# Emit a `GLSL.std.450` extended math call (`OpExtInst`).
+task emit-glsl-ext1, mark private
+  take state, like spirv-state
+  take result-ty, like number
+  take glsl-op, like number
+  take arg0, like number
+  like number
+
+  firm res, fresh-id(state)
+  push-op5(state.sec-fn-body, op-ext-inst, result-ty, res, state.glsl-ext-id, glsl-op, arg0)
+
+  back res
+
+task emit-glsl-ext2, mark private
+  take state, like spirv-state
+  take result-ty, like number
+  take glsl-op, like number
+  take arg0, like number
+  take arg1, like number
+  like number
+
+  firm res, fresh-id(state)
+  flex operands, make list
+  operands.push(result-ty)
+  operands.push(res)
+  operands.push(state.glsl-ext-id)
+  operands.push(glsl-op)
+  operands.push(arg0)
+  operands.push(arg1)
+  push-inst(state.sec-fn-body, op-ext-inst, operands)
+
+  back res
+
+task emit-glsl-ext3, mark private
+  take state, like spirv-state
+  take result-ty, like number
+  take glsl-op, like number
+  take arg0, like number
+  take arg1, like number
+  take arg2, like number
+  like number
+
+  firm res, fresh-id(state)
+  flex operands, make list
+  operands.push(result-ty)
+  operands.push(res)
+  operands.push(state.glsl-ext-id)
+  operands.push(glsl-op)
+  operands.push(arg0)
+  operands.push(arg1)
+  operands.push(arg2)
+  push-inst(state.sec-fn-body, op-ext-inst, operands)
+
+  back res
+
+# Load a component (`0` = x, `1` = y, `2` = z) of a `v3u32` Input builtin.
+task emit-builtin-component, mark private
+  take state, like spirv-state
+  take var-id, like number
+  take axis, like number
+  like number
+
+  firm axis-const, intern-u32-const(state, axis)
+  firm ptr-id, fresh-id(state)
+  push-op4(state.sec-fn-body, op-access-chain, state.ty-ptr-in-u32, ptr-id, var-id, axis-const)
+
+  firm loaded-id, fresh-id(state)
+  push-op3(state.sec-fn-body, op-load, state.ty-u32, loaded-id, ptr-id)
+
+  back loaded-id
+
+# Emit SSA instructions for a `gpu-expr` and return its result `<id>`.
+task emit-expr, mark private
+  take state, like spirv-state
+  take expression, like gpu-expr
+  like number
+
+  sift expression
+    case f32-lit
+      back intern-f32-const(state, value)
+    case i32-lit
+      back intern-i32-const(state, value)
+    case u32-lit
+      back intern-u32-const(state, value)
+    case bool-lit
+      back intern-bool-const(state, value)
+    case vec4f-lit
+      firm vx, emit-expr(state, x)
+      firm vy, emit-expr(state, y)
+      firm vz, emit-expr(state, z)
+      firm vw, emit-expr(state, w)
+      firm res, fresh-id(state)
+      flex operands, make list
+      operands.push(state.ty-v4f32)
+      operands.push(res)
+      operands.push(vx)
+      operands.push(vy)
+      operands.push(vz)
+      operands.push(vw)
+      push-inst(state.sec-fn-body, op-composite-construct, operands)
+
+      back res
+    case vec-lane
+      firm vec-id, emit-expr(state, vector)
+      firm res, fresh-id(state)
+      push-op4(state.sec-fn-body, op-composite-extract, state.ty-f32, res, vec-id, lane)
+
+      back res
+    case local-ref
+      case not(state.locals.has(name))
+        halt gpu-compile-error
+          bind detail, 'undefined local variable in SPIR-V backend: {name}'
+
+      firm fallback
+        make spirv-local-slot
+          bind id, 0
+          bind is-mutable, false
+          bind value-type, value-type
+
+      firm slot, state.locals.get-or(name, fallback)
+
+      case slot.is-mutable
+        firm ty-id, spirv-type-id(state, slot.value-type)
+        firm loaded, fresh-id(state)
+        push-op3(state.sec-fn-body, op-load, ty-id, loaded, slot.id)
+        back loaded
+
+      back slot.id
+    case builtin
+      sift kind
+        case global-id-x
+          back emit-builtin-component(state, state.var-global-id, 0)
+        case global-id-y
+          back emit-builtin-component(state, state.var-global-id, 1)
+        case global-id-z
+          back emit-builtin-component(state, state.var-global-id, 2)
+        case local-id-x
+          back emit-builtin-component(state, state.var-local-id, 0)
+        case local-id-y
+          back emit-builtin-component(state, state.var-local-id, 1)
+        case local-id-z
+          back emit-builtin-component(state, state.var-local-id, 2)
+        case workgroup-id-x
+          back emit-builtin-component(state, state.var-workgroup-id, 0)
+        case workgroup-id-y
+          back emit-builtin-component(state, state.var-workgroup-id, 1)
+        case workgroup-id-z
+          back emit-builtin-component(state, state.var-workgroup-id, 2)
+    case buffer-load
+      case not(state.buffers.has(buffer))
+        halt gpu-compile-error
+          bind detail, 'unknown storage buffer in SPIR-V load: {buffer}'
+
+      firm fallback-buf
+        make spirv-buffer-binding
+          bind var-id, 0
+          bind elem-ptr-type-id, 0
+          bind element-type, element-type
+
+      firm binding, state.buffers.get-or(buffer, fallback-buf)
+      firm idx-id, emit-expr(state, index)
+      firm zero-id, intern-u32-const(state, 0)
+      firm ptr-id, fresh-id(state)
+      push-op5(state.sec-fn-body, op-access-chain, binding.elem-ptr-type-id, ptr-id, binding.var-id, zero-id, idx-id)
+
+      firm ty-id, spirv-type-id(state, element-type)
+      firm res, fresh-id(state)
+      push-op3(state.sec-fn-body, op-load, ty-id, res, ptr-id)
+
+      back res
+    case unary
+      firm src-id, emit-expr(state, operand)
+      firm res-ty, spirv-type-id(state, value-type)
+
+      sift op
+        case neg
+          firm res, fresh-id(state)
+          fork
+            case gpu-type-is-float(value-type)
+              push-op3(state.sec-fn-body, op-f-negate, res-ty, res, src-id)
+            miss
+              push-op3(state.sec-fn-body, op-s-negate, res-ty, res, src-id)
+
+          back res
+        case sin
+          back emit-glsl-ext1(state, res-ty, glsl-sin, src-id)
+        case cos
+          back emit-glsl-ext1(state, res-ty, glsl-cos, src-id)
+        case sqrt
+          back emit-glsl-ext1(state, res-ty, glsl-sqrt, src-id)
+        case exp
+          back emit-glsl-ext1(state, res-ty, glsl-exp, src-id)
+        case floor
+          back emit-glsl-ext1(state, res-ty, glsl-floor, src-id)
+        case abs
+          fork
+            case gpu-type-is-float(value-type)
+              back emit-glsl-ext1(state, res-ty, glsl-f-abs, src-id)
+            miss
+              back emit-glsl-ext1(state, res-ty, glsl-s-abs, src-id)
+        case u32-to-f32
+          firm res, fresh-id(state)
+          push-op3(state.sec-fn-body, op-convert-u-to-f, res-ty, res, src-id)
+          back res
+        case i32-to-f32
+          firm res, fresh-id(state)
+          push-op3(state.sec-fn-body, op-convert-s-to-f, res-ty, res, src-id)
+          back res
+        case f32-to-u32
+          firm res, fresh-id(state)
+          push-op3(state.sec-fn-body, op-convert-f-to-u, res-ty, res, src-id)
+          back res
+        case f32-to-i32
+          firm res, fresh-id(state)
+          push-op3(state.sec-fn-body, op-convert-f-to-s, res-ty, res, src-id)
+          back res
+        case u32-to-i32
+          firm res, fresh-id(state)
+          push-op3(state.sec-fn-body, op-bitcast, res-ty, res, src-id)
+          back res
+        case i32-to-u32
+          firm res, fresh-id(state)
+          push-op3(state.sec-fn-body, op-bitcast, res-ty, res, src-id)
+          back res
+        case not-bool
+          firm res, fresh-id(state)
+          push-op3(state.sec-fn-body, op-logical-not, res-ty, res, src-id)
+          back res
+    case binary
+      firm lhs, emit-expr(state, left)
+      firm rhs, emit-expr(state, right)
+      firm res-ty, spirv-type-id(state, value-type)
+      firm operand-ty, gpu-expr-type(left)
+      firm is-flt, gpu-type-is-float(operand-ty)
+      firm is-sgn, gpu-type-is-signed(operand-ty)
+
+      sift op
+        case add
+          firm res, fresh-id(state)
+          fork
+            case is-flt
+              push-op4(state.sec-fn-body, op-f-add, res-ty, res, lhs, rhs)
+            miss
+              push-op4(state.sec-fn-body, op-i-add, res-ty, res, lhs, rhs)
+
+          back res
+        case sub
+          firm res, fresh-id(state)
+          fork
+            case is-flt
+              push-op4(state.sec-fn-body, op-f-sub, res-ty, res, lhs, rhs)
+            miss
+              push-op4(state.sec-fn-body, op-i-sub, res-ty, res, lhs, rhs)
+
+          back res
+        case mul
+          firm res, fresh-id(state)
+          fork
+            case is-flt
+              push-op4(state.sec-fn-body, op-f-mul, res-ty, res, lhs, rhs)
+            miss
+              push-op4(state.sec-fn-body, op-i-mul, res-ty, res, lhs, rhs)
+
+          back res
+        case div
+          firm res, fresh-id(state)
+          fork
+            case is-flt
+              push-op4(state.sec-fn-body, op-f-div, res-ty, res, lhs, rhs)
+            miss
+              fork
+                case is-sgn
+                  push-op4(state.sec-fn-body, op-s-div, res-ty, res, lhs, rhs)
+                miss
+                  push-op4(state.sec-fn-body, op-u-div, res-ty, res, lhs, rhs)
+
+          back res
+        case rem
+          firm res, fresh-id(state)
+          fork
+            case is-sgn
+              push-op4(state.sec-fn-body, op-s-rem, res-ty, res, lhs, rhs)
+            miss
+              push-op4(state.sec-fn-body, op-u-mod, res-ty, res, lhs, rhs)
+
+          back res
+        case min
+          case is-flt
+            back emit-glsl-ext2(state, res-ty, glsl-f-min, lhs, rhs)
+          case is-sgn
+            back emit-glsl-ext2(state, res-ty, glsl-s-min, lhs, rhs)
+          back emit-glsl-ext2(state, res-ty, glsl-u-min, lhs, rhs)
+        case max
+          case is-flt
+            back emit-glsl-ext2(state, res-ty, glsl-f-max, lhs, rhs)
+          case is-sgn
+            back emit-glsl-ext2(state, res-ty, glsl-s-max, lhs, rhs)
+          back emit-glsl-ext2(state, res-ty, glsl-u-max, lhs, rhs)
+        case eq
+          firm res, fresh-id(state)
+          fork
+            case is-flt
+              push-op4(state.sec-fn-body, op-f-ord-equal, res-ty, res, lhs, rhs)
+            miss
+              push-op4(state.sec-fn-body, op-i-equal, res-ty, res, lhs, rhs)
+
+          back res
+        case ne
+          firm res, fresh-id(state)
+          fork
+            case is-flt
+              push-op4(state.sec-fn-body, op-f-unord-not-equal, res-ty, res, lhs, rhs)
+            miss
+              push-op4(state.sec-fn-body, op-i-not-equal, res-ty, res, lhs, rhs)
+
+          back res
+        case lt
+          firm res, fresh-id(state)
+          fork
+            case is-flt
+              push-op4(state.sec-fn-body, op-f-ord-less-than, res-ty, res, lhs, rhs)
+            miss
+              fork
+                case is-sgn
+                  push-op4(state.sec-fn-body, op-s-less-than, res-ty, res, lhs, rhs)
+                miss
+                  push-op4(state.sec-fn-body, op-u-less-than, res-ty, res, lhs, rhs)
+
+          back res
+        case le
+          firm res, fresh-id(state)
+          fork
+            case is-flt
+              push-op4(state.sec-fn-body, op-f-ord-less-than-equal, res-ty, res, lhs, rhs)
+            miss
+              fork
+                case is-sgn
+                  push-op4(state.sec-fn-body, op-s-less-than-equal, res-ty, res, lhs, rhs)
+                miss
+                  push-op4(state.sec-fn-body, op-u-less-than-equal, res-ty, res, lhs, rhs)
+
+          back res
+        case gt
+          firm res, fresh-id(state)
+          fork
+            case is-flt
+              push-op4(state.sec-fn-body, op-f-ord-greater-than, res-ty, res, lhs, rhs)
+            miss
+              fork
+                case is-sgn
+                  push-op4(state.sec-fn-body, op-s-greater-than, res-ty, res, lhs, rhs)
+                miss
+                  push-op4(state.sec-fn-body, op-u-greater-than, res-ty, res, lhs, rhs)
+
+          back res
+        case ge
+          firm res, fresh-id(state)
+          fork
+            case is-flt
+              push-op4(state.sec-fn-body, op-f-ord-greater-than-equal, res-ty, res, lhs, rhs)
+            miss
+              fork
+                case is-sgn
+                  push-op4(state.sec-fn-body, op-s-greater-than-equal, res-ty, res, lhs, rhs)
+                miss
+                  push-op4(state.sec-fn-body, op-u-greater-than-equal, res-ty, res, lhs, rhs)
+
+          back res
+        case bit-and
+          firm res, fresh-id(state)
+          push-op4(state.sec-fn-body, op-bitwise-and, res-ty, res, lhs, rhs)
+          back res
+        case bit-or
+          firm res, fresh-id(state)
+          push-op4(state.sec-fn-body, op-bitwise-or, res-ty, res, lhs, rhs)
+          back res
+        case shl
+          firm res, fresh-id(state)
+          push-op4(state.sec-fn-body, op-shift-left-logical, res-ty, res, lhs, rhs)
+          back res
+        case shr
+          firm res, fresh-id(state)
+          fork
+            case is-sgn
+              push-op4(state.sec-fn-body, op-shift-right-arithmetic, res-ty, res, lhs, rhs)
+            miss
+              push-op4(state.sec-fn-body, op-shift-right-logical, res-ty, res, lhs, rhs)
+
+          back res
+        case logic-and
+          firm res, fresh-id(state)
+          push-op4(state.sec-fn-body, op-logical-and, res-ty, res, lhs, rhs)
+          back res
+        case logic-or
+          firm res, fresh-id(state)
+          push-op4(state.sec-fn-body, op-logical-or, res-ty, res, lhs, rhs)
+          back res
+    case ternary
+      firm a, emit-expr(state, first)
+      firm b, emit-expr(state, second)
+      firm c, emit-expr(state, third)
+      firm res-ty, spirv-type-id(state, value-type)
+
+      sift op
+        case fma
+          back emit-glsl-ext3(state, res-ty, glsl-fma, a, b, c)
+        case clamp
+          case gpu-type-is-float(value-type)
+            back emit-glsl-ext3(state, res-ty, glsl-f-clamp, a, b, c)
+          case gpu-type-is-signed(value-type)
+            back emit-glsl-ext3(state, res-ty, glsl-s-clamp, a, b, c)
+          back emit-glsl-ext3(state, res-ty, glsl-u-clamp, a, b, c)
+        case select
+          firm res, fresh-id(state)
+          push-op5(state.sec-fn-body, op-select, res-ty, res, a, b, c)
+          back res
+
+# ---- Statement Emission (Structured SPIR-V CFG) ----
+
+task emit-stmts, mark private
+  take state, like spirv-state
+  take statements, like list, like gpu-stmt
+  like number
+
+  walk statements
+    take statement
+
+    case state.block-terminated
+      turn next
+
+    sift statement
+      case let-local
+        firm val-id, emit-expr(state, value)
+
+        state.locals.set
+          name
+          make spirv-local-slot
+            bind id, val-id
+            bind is-mutable, false
+            bind value-type, value-type
+      case var-local
+        firm val-id, emit-expr(state, value)
+
+        firm fallback
+          make spirv-local-slot
+            bind id, 0
+            bind is-mutable, true
+            bind value-type, value-type
+
+        firm slot, state.locals.get-or(name, fallback)
+        push-op2(state.sec-fn-body, op-store, slot.id, val-id)
+      case assign-local
+        case not(state.locals.has(name))
+          halt gpu-compile-error
+            bind detail, 'assign to undefined local in SPIR-V: {name}'
+
+        firm fallback
+          make spirv-local-slot
+            bind id, 0
+            bind is-mutable, true
+            bind value-type, make gpu-type.f32
+
+        firm slot, state.locals.get-or(name, fallback)
+        firm val-id, emit-expr(state, value)
+        push-op2(state.sec-fn-body, op-store, slot.id, val-id)
+      case buffer-store
+        case not(state.buffers.has(buffer))
+          halt gpu-compile-error
+            bind detail, 'unknown storage buffer in SPIR-V store: {buffer}'
+
+        firm fallback-buf
+          make spirv-buffer-binding
+            bind var-id, 0
+            bind elem-ptr-type-id, 0
+            bind element-type, element-type
+
+        firm binding, state.buffers.get-or(buffer, fallback-buf)
+        firm idx-id, emit-expr(state, index)
+        firm val-id, emit-expr(state, value)
+        firm zero-id, intern-u32-const(state, 0)
+        firm ptr-id, fresh-id(state)
+        push-op5(state.sec-fn-body, op-access-chain, binding.elem-ptr-type-id, ptr-id, binding.var-id, zero-id, idx-id)
+        push-op2(state.sec-fn-body, op-store, ptr-id, val-id)
+      case if-stmt
+        firm cond-id, emit-expr(state, condition)
+        firm then-label, fresh-id(state)
+        firm merge-label, fresh-id(state)
+        firm has-else, is-above(else-body.length, 0)
+
+        firm else-label
+          fork
+            case has-else
+              fresh-id(state)
+            miss
+              merge-label
+
+        push-op2(state.sec-fn-body, op-selection-merge, merge-label, 0)
+        push-op3(state.sec-fn-body, op-branch-conditional, cond-id, then-label, else-label)
+
+        push-op1(state.sec-fn-body, op-label, then-label)
+        save state.block-terminated, false
+        emit-stmts(state, then-body)
+
+        case not(state.block-terminated)
+          push-op1(state.sec-fn-body, op-branch, merge-label)
+
+        case has-else
+          push-op1(state.sec-fn-body, op-label, else-label)
+          save state.block-terminated, false
+          emit-stmts(state, else-body)
+
+          case not(state.block-terminated)
+            push-op1(state.sec-fn-body, op-branch, merge-label)
+
+        push-op1(state.sec-fn-body, op-label, merge-label)
+        save state.block-terminated, false
+      case for-range
+        firm fallback
+          make spirv-local-slot
+            bind id, 0
+            bind is-mutable, true
+            bind value-type, make gpu-type.u32
+
+        firm idx-slot, state.locals.get-or(index-name, fallback)
+        firm start-id, emit-expr(state, start)
+        firm end-id, emit-expr(state, end)
+        firm one-id, intern-u32-const(state, 1)
+
+        push-op2(state.sec-fn-body, op-store, idx-slot.id, start-id)
+
+        firm header-label, fresh-id(state)
+        firm body-label, fresh-id(state)
+        firm continue-label, fresh-id(state)
+        firm merge-label, fresh-id(state)
+
+        push-op1(state.sec-fn-body, op-branch, header-label)
+        push-op1(state.sec-fn-body, op-label, header-label)
+
+        firm cur-idx, fresh-id(state)
+        push-op3(state.sec-fn-body, op-load, state.ty-u32, cur-idx, idx-slot.id)
+
+        firm cmp-id, fresh-id(state)
+        push-op4(state.sec-fn-body, op-u-less-than, state.ty-bool, cmp-id, cur-idx, end-id)
+
+        push-op3(state.sec-fn-body, op-loop-merge, merge-label, continue-label, 0)
+        push-op3(state.sec-fn-body, op-branch-conditional, cmp-id, body-label, merge-label)
+
+        push-op1(state.sec-fn-body, op-label, body-label)
+        save state.block-terminated, false
+        emit-stmts(state, body)
+
+        case not(state.block-terminated)
+          push-op1(state.sec-fn-body, op-branch, continue-label)
+
+        push-op1(state.sec-fn-body, op-label, continue-label)
+
+        firm step-cur, fresh-id(state)
+        push-op3(state.sec-fn-body, op-load, state.ty-u32, step-cur, idx-slot.id)
+
+        firm step-next, fresh-id(state)
+        push-op4(state.sec-fn-body, op-i-add, state.ty-u32, step-next, step-cur, one-id)
+        push-op2(state.sec-fn-body, op-store, idx-slot.id, step-next)
+        push-op1(state.sec-fn-body, op-branch, header-label)
+
+        push-op1(state.sec-fn-body, op-label, merge-label)
+        save state.block-terminated, false
+      case barrier
+        firm scope-id, intern-u32-const(state, scope-workgroup)
+        firm sem-id, intern-u32-const(state, mem-sem-acq-rel-workgroup)
+        push-op3(state.sec-fn-body, op-control-barrier, scope-id, scope-id, sem-id)
+      case return-stmt
+        push-op0(state.sec-fn-body, op-return)
+        save state.block-terminated, true
+
+  back 0
+
+# ---- Public SPIR-V 1.6 Module Entry Points ----
+
+# Return true when storage buffer `access` is read-only.
+task is-read-only-access, mark private
+  take access, like gpu-access
+  like boolean
+
+  sift access
+    case read-only
+      back true
+    case read-write
+      back false
+
+# Write all words from `words` into `sink` as little-endian u32s.
+task write-word-list, mark private
+  take sink, like byte-sink
+  take words, like list, like number
+  like byte-sink
+
+  walk words
+    take word
+
+    write-u32-le(sink, word)
+
+  back sink
+
+# Compile `kernel` into a complete SPIR-V 1.6 binary module with metadata.
+task emit-spirv-module
+  take kernel, like gpu-kernel
+  like spirv-module
+
+  validate-gpu-kernel(kernel)
+
+  flex state
+    make spirv-state
+      bind next-id, 1
+      bind glsl-ext-id, 0
+      bind entry-fn-id, 0
+      bind ty-void, 0
+      bind ty-bool, 0
+      bind ty-u32, 0
+      bind ty-i32, 0
+      bind ty-f32, 0
+      bind ty-v3u32, 0
+      bind ty-v4f32, 0
+      bind ty-fn-void, 0
+      bind ty-ptr-in-v3u32, 0
+      bind ty-ptr-in-u32, 0
+      bind var-global-id, 0
+      bind var-local-id, 0
+      bind var-workgroup-id, 0
+      bind sec-capabilities, make list
+      bind sec-ext-imports, make list
+      bind sec-memory-model, make list
+      bind sec-entry-points, make list
+      bind sec-execution-modes, make list
+      bind sec-debug, make list
+      bind sec-annotations, make list
+      bind sec-types, make list
+      bind sec-constants, make list
+      bind sec-globals, make list
+      bind sec-fn-vars, make list
+      bind sec-fn-body, make list
+      bind rarray-types, make hash
+      bind sb-elem-ptr-types, make hash
+      bind fn-ptr-types, make hash
+      bind const-ids, make hash
+      bind buffers, make hash
+      bind locals, make hash
+      bind block-terminated, false
+
+  # 1. Capability & GLSL.std.450 Extended Instruction Set Import
+  push-op1(state.sec-capabilities, op-capability, cap-shader)
+
+  firm glsl-id, fresh-id(state)
+  save state.glsl-ext-id, glsl-id
+
+  firm glsl-name-words, encode-spirv-string-words('GLSL.std.450')
+  flex ext-operands, make list
+  ext-operands.push(glsl-id)
+
+  walk glsl-name-words
+    take word
+
+    ext-operands.push(word)
+
+  push-inst(state.sec-ext-imports, op-ext-inst-import, ext-operands)
+
+  # 2. Memory Model: Logical GLSL450
+  push-op2(state.sec-memory-model, op-memory-model, addr-model-logical, mem-model-glsl450)
+
+  # 3. Core scalar, vector, and void function types
+  save state.ty-void, fresh-id(state)
+  push-op1(state.sec-types, op-type-void, state.ty-void)
+
+  save state.ty-bool, fresh-id(state)
+  push-op1(state.sec-types, op-type-bool, state.ty-bool)
+
+  save state.ty-u32, fresh-id(state)
+  push-op3(state.sec-types, op-type-int, state.ty-u32, 32, 0)
+
+  save state.ty-i32, fresh-id(state)
+  push-op3(state.sec-types, op-type-int, state.ty-i32, 32, 1)
+
+  save state.ty-f32, fresh-id(state)
+  push-op2(state.sec-types, op-type-float, state.ty-f32, 32)
+
+  save state.ty-v3u32, fresh-id(state)
+  push-op3(state.sec-types, op-type-vector, state.ty-v3u32, state.ty-u32, 3)
+
+  save state.ty-v4f32, fresh-id(state)
+  push-op3(state.sec-types, op-type-vector, state.ty-v4f32, state.ty-f32, 4)
+
+  save state.ty-fn-void, fresh-id(state)
+  push-op2(state.sec-types, op-type-function, state.ty-fn-void, state.ty-void)
+
+  # 4. Input Builtin Variables (only emit referenced builtins)
+  firm uses-gid, kernel-uses-global-id(kernel)
+  firm uses-lid, kernel-uses-local-id(kernel)
+  firm uses-wid, kernel-uses-workgroup-id(kernel)
+  flex interface-ids, make list
+
+  case or(uses-gid, uses-lid, uses-wid)
+    save state.ty-ptr-in-v3u32, fresh-id(state)
+    push-op3(state.sec-types, op-type-pointer, state.ty-ptr-in-v3u32, storage-class-input, state.ty-v3u32)
+
+    save state.ty-ptr-in-u32, fresh-id(state)
+    push-op3(state.sec-types, op-type-pointer, state.ty-ptr-in-u32, storage-class-input, state.ty-u32)
+
+  case uses-gid
+    firm gid-var, fresh-id(state)
+    save state.var-global-id, gid-var
+    push-op3(state.sec-globals, op-variable, state.ty-ptr-in-v3u32, gid-var, storage-class-input)
+    push-op3(state.sec-annotations, op-decorate, gid-var, deco-built-in, builtin-global-invocation-id)
+    emit-op-name(state, gid-var, 'gl_GlobalInvocationID')
+    interface-ids.push(gid-var)
+
+  case uses-lid
+    firm lid-var, fresh-id(state)
+    save state.var-local-id, lid-var
+    push-op3(state.sec-globals, op-variable, state.ty-ptr-in-v3u32, lid-var, storage-class-input)
+    push-op3(state.sec-annotations, op-decorate, lid-var, deco-built-in, builtin-local-invocation-id)
+    emit-op-name(state, lid-var, 'gl_LocalInvocationID')
+    interface-ids.push(lid-var)
+
+  case uses-wid
+    firm wid-var, fresh-id(state)
+    save state.var-workgroup-id, wid-var
+    push-op3(state.sec-globals, op-variable, state.ty-ptr-in-v3u32, wid-var, storage-class-input)
+    push-op3(state.sec-annotations, op-decorate, wid-var, deco-built-in, builtin-workgroup-id)
+    emit-op-name(state, wid-var, 'gl_WorkGroupID')
+    interface-ids.push(wid-var)
+
+  # 5. Storage Buffer Structs, Pointers, Variables, and Decorations
+  walk kernel.buffers
+    take buf
+
+    firm rarray-ty, intern-rarray-type(state, buf.element-type)
+    firm elem-ptr-ty, intern-sb-elem-ptr-type(state, buf.element-type)
+
+    firm struct-ty, fresh-id(state)
+    push-op2(state.sec-types, op-type-struct, struct-ty, rarray-ty)
+    push-op2(state.sec-annotations, op-decorate, struct-ty, deco-block)
+    push-op4(state.sec-annotations, op-member-decorate, struct-ty, 0, deco-offset, 0)
+
+    case is-read-only-access(buf.access)
+      push-op3(state.sec-annotations, op-member-decorate, struct-ty, 0, deco-non-writable)
+
+    firm ptr-struct-ty, fresh-id(state)
+    push-op3(state.sec-types, op-type-pointer, ptr-struct-ty, storage-class-storage-buffer, struct-ty)
+
+    firm buf-var, fresh-id(state)
+    push-op3(state.sec-globals, op-variable, ptr-struct-ty, buf-var, storage-class-storage-buffer)
+    push-op3(state.sec-annotations, op-decorate, buf-var, deco-descriptor-set, 0)
+    push-op3(state.sec-annotations, op-decorate, buf-var, deco-binding, buf.binding)
+    emit-op-name(state, buf-var, buf.name)
+    interface-ids.push(buf-var)
+
+    state.buffers.set
+      buf.name
+      make spirv-buffer-binding
+        bind var-id, buf-var
+        bind elem-ptr-type-id, elem-ptr-ty
+        bind element-type, buf.element-type
+
+  # 6. Entry Point & Execution Mode (LocalSize)
+  firm entry-id, fresh-id(state)
+  save state.entry-fn-id, entry-id
+  emit-op-name(state, entry-id, kernel.name)
+
+  firm entry-name-words, encode-spirv-string-words(kernel.name)
+  flex entry-operands, make list
+  entry-operands.push(exec-model-gl-compute)
+  entry-operands.push(entry-id)
+
+  walk entry-name-words
+    take word
+
+    entry-operands.push(word)
+
+  walk interface-ids
+    take var-id
+
+    entry-operands.push(var-id)
+
+  push-inst(state.sec-entry-points, op-entry-point, entry-operands)
+  push-op5(state.sec-execution-modes, op-execution-mode, entry-id, exec-mode-local-size, kernel.workgroup-x, kernel.workgroup-y, kernel.workgroup-z)
+
+  # 7. Entry Function Header, Hoisted Locals, Body, Return, FunctionEnd
+  firm entry-label, fresh-id(state)
+  push-op4(state.sec-fn-vars, op-function, state.ty-void, entry-id, 0, state.ty-fn-void)
+  push-op1(state.sec-fn-vars, op-label, entry-label)
+
+  hoist-mutable-locals(state, kernel.body)
+  emit-stmts(state, kernel.body)
+
+  case not(state.block-terminated)
+    push-op0(state.sec-fn-body, op-return)
+
+  push-op0(state.sec-fn-body, op-function-end)
+
+  # 8. Serialize 5-word SPIR-V 1.6 Header + All Ordered Sections via lace/bytes
+  firm bound, state.next-id
+  firm sink, make-byte-sink()
+  write-u32-le(sink, spirv-magic-number)
+  write-u32-le(sink, spirv-version-1-6)
+  write-u32-le(sink, spirv-generator-cluesurf)
+  write-u32-le(sink, bound)
+  write-u32-le(sink, spirv-schema-zero)
+
+  write-word-list(sink, state.sec-capabilities)
+  write-word-list(sink, state.sec-ext-imports)
+  write-word-list(sink, state.sec-memory-model)
+  write-word-list(sink, state.sec-entry-points)
+  write-word-list(sink, state.sec-execution-modes)
+  write-word-list(sink, state.sec-debug)
+  write-word-list(sink, state.sec-annotations)
+  write-word-list(sink, state.sec-types)
+  write-word-list(sink, state.sec-constants)
+  write-word-list(sink, state.sec-globals)
+  write-word-list(sink, state.sec-fn-vars)
+  write-word-list(sink, state.sec-fn-body)
+
+  firm binary, finish-bytes(sink)
+  firm total-words, divide(bytes-length(binary), 4)
+
+  back
+    make spirv-module
+      bind data, binary
+      bind word-count, total-words
+      bind id-bound, bound
+      bind entry-point-id, entry-id
+
+# Convenience wrapper returning raw SPIR-V 1.6 bytes.
+task emit-spirv-bytes
+  take kernel, like gpu-kernel
+  like bytes
+
+  firm built, emit-spirv-module(kernel)
+
+  back built.data
+
+# ---- Binary SPIR-V 1.6 Reader & Structural Validator ----
+
+# Read one little-endian 32-bit unsigned word from `data` at word index `word-index`.
+task read-spirv-word
+  take data, like bytes
+  take word-index, like number
+  like number
+
+  firm base-offset, multiply(word-index, 4)
+  firm b0, byte-at-or(data, base-offset, 0)
+  firm b1, shift-left(byte-at-or(data, add(base-offset, 1), 0), 8)
+  firm b2, shift-left(byte-at-or(data, add(base-offset, 2), 0), 16)
+  firm b3, shift-left(byte-at-or(data, add(base-offset, 3), 0), 24)
+
+  back bitwise-or(bitwise-or(b0, b1), bitwise-or(b2, b3))
+
+# Decode the 5-word header of a SPIR-V binary.
+task spirv-decode-header
+  take data, like bytes
+  like spirv-header
+
+  back
+    make spirv-header
+      bind magic, read-spirv-word(data, 0)
+      bind version, read-spirv-word(data, 1)
+      bind generator, read-spirv-word(data, 2)
+      bind bound, read-spirv-word(data, 3)
+      bind schema, read-spirv-word(data, 4)
+
+# Decode the instruction stream following the 5-word SPIR-V header.
+task spirv-decode-instructions
+  take data, like bytes
+  like list, like spirv-instruction
+
+  firm total-words, divide(bytes-length(data), 4)
+  flex instructions, make list
+  flex cursor, 5
+  flex step-guard, 0
+
+  walk case, and(is-below(cursor, total-words), is-below(step-guard, total-words))
+    save step-guard, add(step-guard, 1)
+    firm head-word, read-spirv-word(data, cursor)
+    firm count, unsigned-shift-right(head-word, 16)
+    firm opcode, bitwise-and(head-word, 65535)
+
+    case or(is-below(count, 1), is-above(add(cursor, count), total-words))
+      halt
+
+    flex operands, make list
+    flex op-index, 1
+
+    walk case, is-below(op-index, count)
+      operands.push(read-spirv-word(data, add(cursor, op-index)))
+      save op-index, add(op-index, 1)
+
+    instructions.push
+      make spirv-instruction
+        bind word-offset, cursor
+        bind word-count, count
+        bind opcode, opcode
+        bind operands, operands
+
+    save cursor, add(cursor, count)
+
+  back instructions
+
+# Map a SPIR-V opcode to its Khronos logical layout section rank (`0..9`).
+task spirv-section-rank, mark private
+  take opcode, like number
+  like number
+
+  case is-equal(opcode, op-capability)
+    back 0
+  case is-equal(opcode, op-ext-inst-import)
+    back 1
+  case is-equal(opcode, op-memory-model)
+    back 2
+  case is-equal(opcode, op-entry-point)
+    back 3
+  case is-equal(opcode, op-execution-mode)
+    back 4
+  case is-equal(opcode, op-name)
+    back 5
+  case or(is-equal(opcode, op-decorate), is-equal(opcode, op-member-decorate))
+    back 6
+  case
+    or
+      is-equal(opcode, op-type-void)
+      is-equal(opcode, op-type-bool)
+      is-equal(opcode, op-type-int)
+      is-equal(opcode, op-type-float)
+      is-equal(opcode, op-type-vector)
+      is-equal(opcode, op-type-runtime-array)
+      is-equal(opcode, op-type-struct)
+      is-equal(opcode, op-type-pointer)
+      is-equal(opcode, op-type-function)
+      is-equal(opcode, op-constant-true)
+      is-equal(opcode, op-constant-false)
+      is-equal(opcode, op-constant)
+      is-equal(opcode, op-variable)
+
+    back 7
+
+  back 8
+
+# Validate a binary SPIR-V 1.6 module for header integrity, exact word
+# boundaries, section ordering, ID bound compliance, and balanced function framing.
+task spirv-validate-binary
+  take data, like bytes
+  like spirv-validation
+
+  firm byte-count, bytes-length(data)
+
+  case or(is-below(byte-count, 20), is-unequal(modulo(byte-count, 4), 0))
+    back
+      make spirv-validation
+        bind ok, false
+        bind reason, 'SPIR-V binary must be at least 20 bytes and 4-byte aligned'
+        bind instruction-count, 0
+        bind max-id-seen, 0
+
+  firm header, spirv-decode-header(data)
+
+  case is-unequal(header.magic, spirv-magic-number)
+    back
+      make spirv-validation
+        bind ok, false
+        bind reason, 'invalid SPIR-V magic word'
+        bind instruction-count, 0
+        bind max-id-seen, 0
+
+  case is-unequal(header.version, spirv-version-1-6)
+    back
+      make spirv-validation
+        bind ok, false
+        bind reason, 'unexpected SPIR-V version word'
+        bind instruction-count, 0
+        bind max-id-seen, 0
+
+  case is-unequal(header.schema, 0)
+    back
+      make spirv-validation
+        bind ok, false
+        bind reason, 'non-zero SPIR-V schema field'
+        bind instruction-count, 0
+        bind max-id-seen, 0
+
+  firm total-words, divide(byte-count, 4)
+  flex cursor, 5
+  flex step-guard, 0
+  flex inst-count, 0
+  flex max-id, 0
+  flex last-rank, 0
+  flex in-function, false
+  flex saw-function-end, false
+
+  walk case, and(is-below(cursor, total-words), is-below(step-guard, total-words))
+    save step-guard, add(step-guard, 1)
+    firm head-word, read-spirv-word(data, cursor)
+    firm count, unsigned-shift-right(head-word, 16)
+    firm opcode, bitwise-and(head-word, 65535)
+
+    case or(is-below(count, 1), is-above(add(cursor, count), total-words))
+      back
+        make spirv-validation
+          bind ok, false
+          bind reason, 'truncated SPIR-V instruction word count'
+          bind instruction-count, inst-count
+          bind max-id-seen, max-id
+
+    case is-equal(opcode, op-function)
+      save in-function, true
+
+    case is-equal(opcode, op-function-end)
+      save in-function, false
+      save saw-function-end, true
+
+    case not(in-function)
+      firm rank, spirv-section-rank(opcode)
+
+      case is-below(rank, last-rank)
+        back
+          make spirv-validation
+            bind ok, false
+            bind reason, 'SPIR-V section ordering violation'
+            bind instruction-count, inst-count
+            bind max-id-seen, max-id
+
+      save last-rank, rank
+
+    # Track result IDs for instructions that define an SSA result at operand 0 or 1.
+    case
+      or
+        is-equal(opcode, op-ext-inst-import)
+        is-equal(opcode, op-type-void)
+        is-equal(opcode, op-type-bool)
+        is-equal(opcode, op-type-int)
+        is-equal(opcode, op-type-float)
+        is-equal(opcode, op-type-vector)
+        is-equal(opcode, op-type-runtime-array)
+        is-equal(opcode, op-type-struct)
+        is-equal(opcode, op-type-pointer)
+        is-equal(opcode, op-type-function)
+        is-equal(opcode, op-label)
+
+      firm def-id, read-spirv-word(data, add(cursor, 1))
+
+      case is-above(def-id, max-id)
+        save max-id, def-id
+
+    case
+      or
+        is-equal(opcode, op-constant-true)
+        is-equal(opcode, op-constant-false)
+        is-equal(opcode, op-constant)
+        is-equal(opcode, op-function)
+        is-equal(opcode, op-variable)
+        is-equal(opcode, op-load)
+        is-equal(opcode, op-access-chain)
+        is-equal(opcode, op-ext-inst)
+        is-equal(opcode, op-composite-construct)
+        is-equal(opcode, op-composite-extract)
+        is-equal(opcode, op-f-add)
+        is-equal(opcode, op-f-sub)
+        is-equal(opcode, op-f-mul)
+        is-equal(opcode, op-f-div)
+        is-equal(opcode, op-i-add)
+        is-equal(opcode, op-i-sub)
+        is-equal(opcode, op-i-mul)
+
+      firm def-id, read-spirv-word(data, add(cursor, 2))
+
+      case is-above(def-id, max-id)
+        save max-id, def-id
+
+    save cursor, add(cursor, count)
+    save inst-count, add(inst-count, 1)
+
+  case is-minimum(max-id, header.bound)
+    back
+      make spirv-validation
+        bind ok, false
+        bind reason, 'SPIR-V result ID reached or exceeded header bound'
+        bind instruction-count, inst-count
+        bind max-id-seen, max-id
+
+  case or(in-function, not(saw-function-end))
+    back
+      make spirv-validation
+        bind ok, false
+        bind reason, 'unbalanced or missing OpFunctionEnd'
+        bind instruction-count, inst-count
+        bind max-id-seen, max-id
+
+  back
+    make spirv-validation
+      bind ok, true
+      bind reason, ''
+      bind instruction-count, inst-count
+      bind max-id-seen, max-id
+
+# Return true when `instructions` contains at least one instruction with `opcode`.
+task spirv-has-opcode
+  take instructions, like list, like spirv-instruction
+  take opcode, like number
+  like boolean
+
+  walk instructions
+    take item
+
+    case is-equal(item.opcode, opcode)
+      back true
+
+  back false

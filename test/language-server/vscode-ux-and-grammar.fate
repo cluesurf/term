@@ -1,0 +1,414 @@
+# Pure-Term end-to-end verification for the VS Code extension upgrade:
+# 1. Inline guided `term fix` quickfixes and `source.fixAll` (`code-actions.term`)
+# 2. `term/workspaceStatus` health counts (`request-loop.term`)
+# 3. `term/draftHoles` ranges, tier metadata, and inline hints (`document/analysis.term`)
+# 4. `proof/auditOracle` spec-quality & witness checks + graceful oracle degradation (`proof-state.term`)
+# 5. TextMate grammar (`text/tree.json`), manifest (`package.json`), and snippets (`text/snippet/term.json`)
+#    for `lace`, `book`, `plot`, and `algebra`.
+
+load @fate/base/file/blocking
+  find read, name read-file-text
+
+load @fate/base/float
+  find to-decimal
+  find to-number
+
+load @fate/base/json
+  find array-item
+  find array-size
+  find as-boolean
+  find as-number
+  find as-text
+  find format, name format-json
+  find from-boolean
+  find from-number
+  find from-text
+  find get-field
+  find is-array
+  find is-boolean
+  find is-object
+  find is-text
+  find json-kind
+  find make-array
+  find make-object
+  find parse, name parse-json
+  find push-item
+  find set-field
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/path
+  find join, name path-join
+
+load @fate/base/text
+  find contains
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse, name parse-tree
+
+load @fate/compiler/compile/minting
+  find mill, name mint-mill
+
+load ../support/cli
+  find term-root
+
+load @fate/language-server/language-server
+  find make-language-server
+
+load @fate/language-server/request-loop
+  find dispatch
+  find format-workspace-status-summary
+
+load @fate/language-server/code-actions
+  find guided-code-actions-for-text
+  find guided-repair-edits
+
+load @fate/language-server/document/analysis
+  find classify-placed-diagnostic-tier
+
+load @fate/language-server/proof-state
+  find build-audit-oracle-answer
+
+load @fate/language-server/geometry
+  find identity-mapping
+
+task make-lsp-request
+  mark private
+  take request-id, like number
+  take method-name, like text
+  take params, like dynamic
+  like dynamic
+
+  flex message, set-field(make-object(), 'jsonrpc', from-text('2.0'))
+  save message, set-field(message, 'id', from-number(to-decimal(request-id)))
+  save message, set-field(message, 'method', from-text(method-name))
+
+  back set-field(message, 'params', params)
+
+task make-lsp-notification
+  mark private
+  take method-name, like text
+  take params, like dynamic
+  like dynamic
+
+  flex message, set-field(make-object(), 'jsonrpc', from-text('2.0'))
+  save message, set-field(message, 'method', from-text(method-name))
+
+  back set-field(message, 'params', params)
+
+task open-document-params
+  mark private
+  take uri-text, like text
+  take body-text, like text
+  like dynamic
+
+  flex document-object, set-field(make-object(), 'uri', from-text(uri-text))
+  save document-object, set-field(document-object, 'languageId', from-text('term'))
+  save document-object, set-field(document-object, 'version', from-number(to-decimal(1)))
+  save document-object, set-field(document-object, 'text', from-text(body-text))
+
+  back set-field(make-object(), 'textDocument', document-object)
+
+task make-position-json
+  mark private
+  take line-number, like number
+  take character-number, like number
+  like dynamic
+
+  flex value, set-field(make-object(), 'line', from-number(to-decimal(line-number)))
+
+  back set-field(value, 'character', from-number(to-decimal(character-number)))
+
+task make-range-json
+  mark private
+  take start-line, like number
+  take start-character, like number
+  take end-line, like number
+  take end-character, like number
+  like dynamic
+
+  flex value, set-field(make-object(), 'start', make-position-json(start-line, start-character))
+
+  back set-field(value, 'end', make-position-json(end-line, end-character))
+
+task find-reply-by-id
+  mark private
+  take replies, like list, like dynamic
+  take target-id, like number
+  like dynamic
+
+  walk replies
+    take reply
+    firm reply-id, get-field(reply, 'id')
+
+    case is-equal(json-kind(reply-id), 'number')
+      case is-equal(to-number(as-number(reply-id)), target-id)
+        back get-field(reply, 'result')
+
+  back make-object()
+
+task read-number-field
+  mark private
+  take payload, like dynamic
+  take field-name, like text
+  like number
+
+  firm raw-value, get-field(payload, field-name)
+
+  case is-equal(json-kind(raw-value), 'number')
+    back to-number(as-number(raw-value))
+
+  back -1
+
+test 'guided code actions emit quickfix and source.fixAll for repairable syntax'
+  firm legacy-source
+    'task legacy-check, mark private\n  take flag, like boolean\n  like number\n\n  fork test, flag\n    hold\n      back 1\n    miss\n      back 0\n'
+  firm edits, guided-repair-edits(legacy-source)
+
+  want is-equal(edits.length, 1)
+
+  firm range-all, make-range-json(0, 0, 8, 12)
+  firm empty-only, make-array()
+  firm empty-diagnostics, like list, like dynamic
+    make list
+  firm actions
+    guided-code-actions-for-text 'file:///virtual/legacy-repair.term'
+      legacy-source
+      range-all
+      empty-only
+      empty-diagnostics
+
+  want is-minimum(actions.length, 2)
+
+  flex saw-quickfix, false
+  flex saw-fix-all, false
+
+  walk actions
+    take action
+    firm kind-value, get-field(action, 'kind')
+    firm title-value, get-field(action, 'title')
+
+    case is-text(kind-value)
+      firm kind-text, as-text(kind-value)
+
+      case is-equal(kind-text, 'quickfix')
+        save saw-quickfix, true
+        want is-text(title-value)
+        want contains(as-text(title-value), 'term fix')
+
+      case is-equal(kind-text, 'source.fixAll')
+        save saw-fix-all, true
+        want is-text(title-value)
+        want contains(as-text(title-value), 'term fix')
+
+  want saw-quickfix
+  want saw-fix-all
+
+  firm fix-all-only, push-item(make-array(), from-text('source.fixAll'))
+  firm filtered-actions
+    guided-code-actions-for-text 'file:///virtual/legacy-repair.term'
+      legacy-source
+      range-all
+      fix-all-only
+      empty-diagnostics
+
+  want is-equal(filtered-actions.length, 1)
+  want is-equal(as-text(get-field(filtered-actions.get(0), 'kind')), 'source.fixAll')
+
+test 'term/workspaceStatus returns structured workspace health payload'
+  firm options, set-field(make-object(), 'debounce', from-number(to-decimal(0)))
+  firm server, make-language-server(options)
+  firm init-replies, dispatch(server, make-lsp-request(1, 'initialize', make-object()))
+
+  want is-above(init-replies.length, 0)
+
+  firm clean-uri, 'file:///virtual/clean-status.term'
+  firm clean-source-source
+    role fate
+      task double-value
+        take value, like number
+        like number
+
+        back add(value, value)
+  firm clean-source, '{clean-source-source}\n'
+
+  dispatch(server, make-lsp-notification('textDocument/didOpen', open-document-params(clean-uri, clean-source)))
+
+  firm status-params, set-field(make-object(), 'includeDisk', from-boolean(false))
+  firm status-replies, dispatch(server, make-lsp-request(2, 'term/workspaceStatus', status-params))
+  firm status-result, find-reply-by-id(status-replies, 2)
+
+  want is-object(status-result)
+  want is-boolean(get-field(status-result, 'clean'))
+  want is-equal(as-boolean(get-field(status-result, 'clean')), true)
+  want is-equal(read-number-field(status-result, 'files'), 1)
+  want is-equal(read-number-field(status-result, 'autoFixable'), 0)
+  want is-equal(read-number-field(status-result, 'draftHoles'), 0)
+  want is-equal(read-number-field(status-result, 'defects'), 0)
+  want is-equal(read-number-field(status-result, 'safety'), 0)
+  want is-equal(as-text(get-field(status-result, 'summary')), 'Term: clean')
+  want is-array(get-field(status-result, 'decks'))
+
+  firm formatted-issues, format-workspace-status-summary(false, 2, 1, 0, 0)
+
+  want is-equal(formatted-issues, 'Term: 2 fixable · 1 draft hole')
+
+test 'term/draftHoles extracts active draft-hole ranges and inline hints'
+  firm options, set-field(make-object(), 'debounce', from-number(to-decimal(0)))
+  firm server, make-language-server(options)
+
+  dispatch(server, make-lsp-request(1, 'initialize', make-object()))
+
+  firm hole-uri, 'file:///virtual/draft-holes-sample.term'
+  firm hole-source-source
+    role fate
+      task pending-answer
+        take input, like number
+        like number
+
+        back hole
+  firm hole-source, '{hole-source-source}\n'
+
+  dispatch(server, make-lsp-notification('textDocument/didOpen', open-document-params(hole-uri, hole-source)))
+
+  firm document-ref, set-field(make-object(), 'uri', from-text(hole-uri))
+  firm hole-params, set-field(make-object(), 'textDocument', document-ref)
+  firm hole-replies, dispatch(server, make-lsp-request(3, 'term/draftHoles', hole-params))
+  firm hole-result, find-reply-by-id(hole-replies, 3)
+
+  want is-object(hole-result)
+  want is-equal(as-text(get-field(hole-result, 'uri')), hole-uri)
+  want is-minimum(read-number-field(hole-result, 'count'), 1)
+
+  firm holes-array, get-field(hole-result, 'holes')
+
+  want is-array(holes-array)
+  want is-minimum(array-size(holes-array), 1)
+
+  firm first-hole, array-item(holes-array, 0)
+
+  want is-equal(read-number-field(first-hole, 'line'), 4)
+  want is-equal(as-text(get-field(first-hole, 'tier')), 'draft-hole')
+  want contains(as-text(get-field(first-hole, 'hintText')), 'draft hole')
+
+  flex synthetic-data, set-field(make-object(), 'name', from-text('typed-hole'))
+  flex synthetic-diag, set-field(make-object(), 'message', from-text('this hole needs a value of type number'))
+  save synthetic-diag, set-field(synthetic-diag, 'range', make-range-json(4, 7, 4, 8))
+  save synthetic-diag, set-field(synthetic-diag, 'data', synthetic-data)
+
+  want is-equal(classify-placed-diagnostic-tier(synthetic-diag, 'draft.term'), 'draft-hole')
+
+test 'proof/auditOracle computes audit metrics, non-vacuity findings, and degrades oracle cleanly'
+  firm rule-source
+    'rule positive-keeps-sign\n  take x, like number\n  have positive, is-above(x, 0)\n  hold is-above(x, 0)\n\nrule vacuous-premise\n  take y, like number\n  have above-ten, is-above(y, 10)\n  have below-five, is-below(y, 5)\n  hold is-equal(y, y)\n'
+  firm parsed
+    parse-tree
+      make token-source
+        bind file, 'audit-sample.term'
+        bind text, rule-source
+
+  want parsed.ok
+
+  firm no-role, like maybe, like text
+    make none
+  firm milled, mint-mill(parsed.tree, 'audit-sample.term', no-role, true)
+
+  want milled.ok
+
+  firm empty-diagnostics, like list, like dynamic
+    make list
+  firm answer
+    build-audit-oracle-answer 'file:///virtual/audit-sample.term'
+      milled.program
+      rule-source
+      identity-mapping()
+      empty-diagnostics
+
+  want is-equal(answer.tasks-checked, 2)
+  want is-equal(answer.witnesses-verified, 1)
+  want is-equal(answer.mutants-killed, 0)
+  want is-equal(answer.mutants-survived, 0)
+  want is-equal(answer.degraded, true)
+  want is-equal(answer.audit.available, true)
+  want is-equal(answer.oracle.available, false)
+  want is-minimum(answer.spec-findings.length, 1)
+  want contains(answer.html, 'Proof Audit &amp; Oracle')
+  want contains(answer.html, 'Tasks checked')
+  want contains(answer.html, 'Witnesses verified')
+  want contains(answer.html, 'Mutants killed')
+  want contains(answer.html, 'Mutants survived')
+  want contains(answer.html, 'Spec findings')
+
+  firm options, set-field(make-object(), 'debounce', from-number(to-decimal(0)))
+  firm server, make-language-server(options)
+
+  dispatch(server, make-lsp-request(1, 'initialize', make-object()))
+  dispatch(server, make-lsp-notification('textDocument/didOpen', open-document-params('file:///virtual/audit-lsp.term', rule-source)))
+
+  firm document-ref, set-field(make-object(), 'uri', from-text('file:///virtual/audit-lsp.term'))
+  firm audit-params, set-field(make-object(), 'textDocument', document-ref)
+  firm audit-replies, dispatch(server, make-lsp-request(4, 'proof/auditOracle', audit-params))
+  firm audit-result, find-reply-by-id(audit-replies, 4)
+
+  want is-object(audit-result)
+  want is-equal(read-number-field(audit-result, 'tasksChecked'), 2)
+  want is-equal(read-number-field(audit-result, 'witnessesVerified'), 1)
+  want is-equal(read-number-field(audit-result, 'mutantsKilled'), 0)
+  want is-equal(read-number-field(audit-result, 'mutantsSurvived'), 0)
+  want contains(as-text(get-field(audit-result, 'html')), 'Proof Audit &amp; Oracle')
+
+test 'TextMate grammar, package manifest, and snippets cover lace, book, plot, algebra and new commands'
+  firm root-directory, term-root()
+  firm grammar-path, path-join(root-directory, 'deck/language-server/text/tree.json')
+  firm manifest-path, path-join(root-directory, 'deck/language-server/package.json')
+  firm snippets-path, path-join(root-directory, 'deck/language-server/text/snippet/term.json')
+
+  firm grammar-raw, read-file-text(grammar-path)
+  firm manifest-raw, read-file-text(manifest-path)
+  firm snippets-raw, read-file-text(snippets-path)
+
+  firm grammar-json, parse-json(grammar-raw)
+  firm manifest-json, parse-json(manifest-raw)
+  firm snippets-json, parse-json(snippets-raw)
+
+  want is-object(grammar-json)
+  want is-object(manifest-json)
+  want is-object(snippets-json)
+
+  firm repository, get-field(grammar-json, 'repository')
+
+  want is-object(get-field(repository, 'dsl-blocks'))
+  want is-object(get-field(repository, 'dsl-lace-clauses'))
+  want is-object(get-field(repository, 'dsl-book-clauses'))
+  want is-object(get-field(repository, 'dsl-plot-clauses'))
+  want is-object(get-field(repository, 'dsl-algebra-clauses'))
+
+  firm lace-clauses-text, format-json(get-field(repository, 'dsl-lace-clauses'))
+  firm book-clauses-text, format-json(get-field(repository, 'dsl-book-clauses'))
+  firm plot-clauses-text, format-json(get-field(repository, 'dsl-plot-clauses'))
+  firm algebra-clauses-text, format-json(get-field(repository, 'dsl-algebra-clauses'))
+  firm nested-text, format-json(get-field(repository, 'nestedtermsexternal'))
+
+  want contains(nested-text, 'book|plot|algebra')
+  want contains(lace-clauses-text, 'emit|line|each|join|when|indent|bytes')
+  want contains(book-clauses-text, 'chapter|section|page|figure|caption|table|theorem|lemma|proof|margin|bibliography')
+  want contains(plot-clauses-text, 'figure|axis|series|legend|grid|annotation|color')
+  want contains(algebra-clauses-text, 'ring|field|poly|cyclotomic|matrix|exact|verify')
+
+  want contains(manifest-raw, 'term.fixFile')
+  want contains(manifest-raw, 'term.fixWorkspace')
+  want contains(manifest-raw, 'term.showStatus')
+  want contains(manifest-raw, 'term.proveAuditOracle')
+
+  want is-object(get-field(snippets-json, 'Lace'))
+  want is-object(get-field(snippets-json, 'Lace Block'))
+  want is-object(get-field(snippets-json, 'Book'))
+  want is-object(get-field(snippets-json, 'Plot'))
+  want is-object(get-field(snippets-json, 'Algebra'))

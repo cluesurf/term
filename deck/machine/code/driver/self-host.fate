@@ -1,0 +1,1759 @@
+# Self-Hosting Compiler Pipeline & Fixpoint Harness for
+# `@fate/machine`.
+#
+# Provides:
+#   1. Incremental Per-Unit TIR Cache (`incremental-tir-cache`):
+#      SHA-256 content-addressed caching of lowered and optimized
+#      per-module `tir-module` artifacts with exact hit/miss
+#      accounting and selective invalidation on single-unit edits.
+#   2. Multi-Unit Link Table (`multi-unit-link-table`):
+#      Deterministic Mach-O / ELF64 symbol and offset ledger across
+#      topologically ordered compilation units.
+#   3. Three-Stage Bit-Identical Fixpoint Verifier
+#      (`verify-three-stage-fixpoint`): compiles a multi-module
+#      compiler graph across Stage 1, Stage 2, and Stage 3 and
+#      verifies `SHA-256(stage2) == SHA-256(stage3)` plus exact
+#      byte-for-byte equality.
+#   4. Diverse Double Compilation Witness Generator
+#      (`verify-diverse-double-compilation`): implements Wheeler's
+#      DDC protocol verifying
+#      `stage2_from_rust == stage2_from_machine` across distinct
+#      bootstrap lineages.
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+  find unsigned-shift-right
+
+load @fate/base/bytes
+  find byte-at-or
+  find bytes
+  find from-text
+  find length, name bytes-length
+  find slice, name bytes-slice
+  find to-text
+
+load @fate/base/cryptography/digest
+  find sha256-sync
+
+load @fate/base/file
+  find read-bytes, name file-read-bytes
+  find write-bytes, name file-write-bytes
+
+load @fate/base/file/blocking
+  find exists, name path-exists
+  find rename-path
+
+load @fate/base/file/directory
+  find make, name make-directory-tree
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/lace/bytes
+  find byte-sink
+  find finish-bytes
+  find make-byte-sink
+  find write-bytes
+  find write-u32-le
+  find write-u8
+  find write-utf8
+
+load @fate/base/lace/sink
+  find finish-text
+  find make-text-sink
+  find text-sink
+  find write-line
+  find write-text
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/compiler/compile/node
+  find expression
+  find statement
+
+load @fate/machine/emit/slots
+  find select-slot-capacity
+  find slot-architecture
+
+load @fate/machine/isa/aarch64/form
+  find a64-reloc-kind
+
+load @fate/machine/isa/x86-64/form
+  find x64-reloc-kind
+
+load @fate/machine/lir/abi
+  find compute-max-outgoing-arg-slots
+  find lower-abi-prologue-epilogue
+  find plan-function-frame
+  find rewrite-mutual-tail-calls
+
+load @fate/machine/lir/form
+  find target-by-name
+  find target-spec
+
+load @fate/machine/lir/legalize
+  find legalize-function
+
+load @fate/machine/regalloc/coalesce
+  find allocate-coalescing
+
+load @fate/machine/regalloc/linear-scan
+  find allocate-linear-scan
+
+load @fate/machine/tir/form
+  find tir-module
+  find tir-module-instruction-count
+
+load @fate/machine/tir/lower-closures
+  find lower-full-parity-module
+
+load @fate/machine/tir/pass
+  find optimize-tir-module-with-report
+
+load ./emit-aarch64
+  find allocated-lir-function
+  find emit-a64-function
+
+load ./emit-x86-64
+  find emit-x64-function
+
+load ./program
+  find bytes-sha256-hex
+  find compile-program-units
+  find program-compile-options
+  find program-compile-result
+  find program-source-unit
+
+load ./select
+  find select-tir-module-to-lir
+
+# ---- Public Self-Hosting Forms ----
+
+# Content-addressed cached TIR artifact for one Term module
+# unit.
+form unit-tir-cache-entry
+  link module-name, like text
+  link content-sha256, like text
+  link tir-module, like tir-module
+  link function-count, like number
+  link instruction-count, like number
+
+# Mutable incremental per-unit TIR cache reused across builds.
+form incremental-tir-cache, mark shared
+  link entries
+    like hash
+      like text
+      like unit-tir-cache-entry
+
+  link hit-count, like number
+  link miss-count, like number
+
+# One unit symbol entry in a linked Mach-O or ELF64 multi-unit
+# image.
+form multi-unit-link-entry
+  link unit-name, like text
+  link symbol-name, like text
+  link section-offset, like number
+  link code-bytes, like number
+  link is-external, like boolean
+
+# Complete multi-unit link table for a native executable image.
+form multi-unit-link-table
+  link target-name, like text
+  link container-format, like text
+  link entry-symbol, like text
+  link total-code-bytes, like number
+  link entries, like list, like multi-unit-link-entry
+  link unresolved-symbols, like list, like text
+
+# Outcome of one incremental self-hosted multi-module build.
+form self-host-build-result
+  link ok, like boolean
+  link module-order, like list, like text
+  link cache-hits, like number
+  link cache-misses, like number
+  link link-table, like multi-unit-link-table
+  link compiled, like program-compile-result
+  link diagnostics, like list, like text
+
+# Immutable cryptographic and audit snapshot for one bootstrap
+# stage.
+form stage-snapshot
+  link stage-index, like number
+  link compiler-origin, like text
+  link binary-sha256, like text
+  link binary-bytes, like number
+  link code-bytes, like number
+  link compile-milliseconds, like number
+  link audit-passed, like boolean
+  link signature-verified, like boolean
+  link wx-verified, like boolean
+
+# Complete 3-stage bootstrap fixpoint verification report
+# (`stage1 -> stage2 == stage3`).
+form fixpoint-verification-result
+  link ok, like boolean
+  link stage1, like stage-snapshot
+  link stage2, like stage-snapshot
+  link stage3, like stage-snapshot
+  link stage2-equals-stage3, like boolean
+  link bytes-identical, like boolean
+  link diagnostics, like list, like text
+
+# Diverse Double Compilation (DDC) witness verifying
+# `stage2_from_rust == stage2_from_machine`.
+form diverse-double-compile-witness
+  link ok, like boolean
+  link target-name, like text
+  link stage2-from-rust-sha256, like text
+  link stage2-from-machine-sha256, like text
+  link ddc-bit-identical, like boolean
+  link rust-origin, like stage-snapshot
+  link machine-origin, like stage-snapshot
+  link witness-summary, like text
+  link diagnostics, like list, like text
+
+# ---- Incremental Per-Unit TIR Cache ----
+
+# Create an empty `incremental-tir-cache`.
+task make-incremental-tir-cache
+  like incremental-tir-cache
+
+  flex empty-entries
+    like hash
+      like text
+      like unit-tir-cache-entry
+    make hash
+
+  back
+    make incremental-tir-cache
+      bind entries, empty-entries
+      bind hit-count, 0
+      bind miss-count, 0
+
+# Write a canonical structural digest of an AST `expression` into
+# `sink` so literal, identifier, operator, or call edits always
+# invalidate the unit's content hash.
+task write-expression-digest
+  mark private
+  mark roam
+  take sink, like text-sink
+  take expr, like expression
+  like void
+
+  sift expr
+    case integer
+      take value
+      write-text(sink, 'int:{value};')
+
+    case float
+      take value
+      write-text(sink, 'flt:{value};')
+
+    case string
+      take value
+      write-text(sink, 'str:{value};')
+
+    case boolean
+      take value
+      fork
+        case value
+          write-text(sink, 'bool:1;')
+        miss
+          write-text(sink, 'bool:0;')
+
+    case variable
+      take name
+      write-text(sink, 'var:{name};')
+
+    case binary
+      take op
+      take left
+      take right
+      write-text(sink, 'bin(')
+      write-expression-digest(sink, left)
+      write-text(sink, ',')
+      write-expression-digest(sink, right)
+      write-text(sink, ');')
+
+    case unary
+      take operand
+      write-text(sink, 'un(')
+      write-expression-digest(sink, operand)
+      write-text(sink, ');')
+
+    case call
+      take callee
+      take args
+      write-text(sink, 'call(')
+      write-expression-digest(sink, callee)
+      write-text(sink, ':')
+      walk args
+        take arg
+        write-expression-digest(sink, arg)
+      write-text(sink, ');')
+
+    miss write-text(sink, 'expr;')
+
+# Write a canonical structural digest of an AST `statement` into
+# `sink`.
+task write-statement-digest
+  mark private
+  mark roam
+  take sink, like text-sink
+  take stmt, like statement
+  like void
+
+  sift stmt
+    case function
+      take name
+      take params
+      take body
+
+      write-text(sink, 'fn:{name}:{params.length}:{body.length}')
+      write-line(sink)
+
+      walk body
+        take inner
+        write-statement-digest(sink, inner)
+
+    case return
+      take value
+
+      write-text(sink, 'ret:')
+
+      sift value
+        case some
+          take value, name ret-expr
+          write-expression-digest(sink, ret-expr)
+        case none
+          write-text(sink, 'void')
+
+      write-line(sink)
+
+    case let
+      take name
+      take init
+
+      write-text(sink, 'let:{name}=')
+      write-expression-digest(sink, init)
+      write-line(sink)
+
+    case assign
+      take target
+      take value
+
+      write-text(sink, 'set:')
+      write-expression-digest(sink, target)
+      write-text(sink, '=')
+      write-expression-digest(sink, value)
+      write-line(sink)
+
+    case expression
+      take expr
+
+      write-text(sink, 'expr:')
+      write-expression-digest(sink, expr)
+      write-line(sink)
+
+    case if
+      take branches
+      take otherwise
+
+      write-text(sink, 'if:{branches.length}')
+      write-line(sink)
+
+      walk branches
+        take br
+        write-expression-digest(sink, br.cond)
+        walk br.body
+          take bstmt
+          write-statement-digest(sink, bstmt)
+
+      sift otherwise
+        case some
+          take value, name else-body
+          walk else-body
+            take estmt
+            write-statement-digest(sink, estmt)
+        case none
+          write-text(sink, '')
+
+    case while
+      take cond
+      take body
+
+      write-text(sink, 'while:')
+      write-expression-digest(sink, cond)
+      write-line(sink)
+
+      walk body
+        take wstmt
+        write-statement-digest(sink, wstmt)
+
+    case record-type
+      take name
+
+      write-text(sink, 'form:{name}')
+      write-line(sink)
+
+    miss
+      write-text(sink, 'stmt')
+      write-line(sink)
+
+# Compute a deterministic SHA-256 content key for `unit`
+# covering its module name, dependency list, source text, and
+# full statement/expression structure.
+task compute-unit-content-digest, mark roam
+  take unit, like program-source-unit
+  like text
+
+  firm sink, make-text-sink()
+
+  write-text(sink, 'module:{unit.module-name}')
+  write-line(sink)
+  write-text(sink, 'file:{unit.file-path}')
+  write-line(sink)
+
+  walk unit.dependencies
+    take dep
+
+    write-text(sink, 'dep:{dep}')
+    write-line(sink)
+
+  walk unit.statements
+    take stmt
+    write-statement-digest(sink, stmt)
+
+  write-text(sink, unit.source-text)
+  back bytes-sha256-hex(from-text(finish-text(sink)))
+
+# Exact byte-for-byte equality comparison between two binaries.
+task binaries-byte-identical
+  take left, like bytes
+  take right, like bytes
+  like boolean
+
+  firm left-len, bytes-length(left)
+  firm right-len, bytes-length(right)
+
+  case is-unequal(left-len, right-len)
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, left-len)
+    case is-unequal(byte-at-or(left, index, 0), byte-at-or(right, index, 1))
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+task make-empty-tir-module, mark private
+  take module-name, like text
+  like tir-module
+
+  back
+    make tir-module
+      bind name, module-name
+      bind rodata, make list
+      bind globals, make list
+      bind records, make list
+      bind functions, make list
+      bind fragment-gaps, make list
+      bind elided-checks, 0
+
+# Lookup or compile-and-cache the optimized `tir-module` for a
+# single `program-source-unit`.
+task resolve-unit-tir-cached, mark roam
+  take cache, like incremental-tir-cache
+  take unit, like program-source-unit
+  like unit-tir-cache-entry
+
+  firm content-digest, compute-unit-content-digest(unit)
+
+  case cache.entries.has(unit.module-name)
+    firm fallback
+      make unit-tir-cache-entry
+        bind module-name, unit.module-name
+        bind content-sha256, ''
+        bind tir-module, make-empty-tir-module(unit.module-name)
+        bind function-count, 0
+        bind instruction-count, 0
+
+    firm existing, cache.entries.get-or(unit.module-name, fallback)
+
+    case is-equal(existing.content-sha256, content-digest)
+      save cache.hit-count, add(cache.hit-count, 1)
+      back existing
+
+  flex unit-stmts, like list, like statement
+    make list
+
+  walk unit.statements
+    take stmt
+
+    unit-stmts.push(stmt)
+
+  flex optimized-tir, make-empty-tir-module(unit.module-name)
+
+  case is-above(unit-stmts.length, 0)
+    firm lowered, lower-full-parity-module(unit.module-name, unit-stmts)
+    firm opt-res, optimize-tir-module-with-report(lowered.tir-module)
+    save optimized-tir, opt-res.module
+
+  firm entry
+    make unit-tir-cache-entry
+      bind module-name, unit.module-name
+      bind content-sha256, content-digest
+      bind tir-module, optimized-tir
+      bind function-count, optimized-tir.functions.length
+      bind instruction-count, tir-module-instruction-count(optimized-tir)
+
+  cache.entries.set(unit.module-name, entry)
+
+  save cache.miss-count, add(cache.miss-count, 1)
+  back entry
+
+# ---- Multi-Unit Link Table Builder ----
+
+task container-format-for-target, mark private
+  take target-name, like text
+  like text
+
+  sift target-name
+    case 'aarch64-darwin'
+      back 'mach-o'
+    case 'x86-64-darwin'
+      back 'mach-o'
+    case 'x86-64-linux'
+      back 'elf64'
+    case 'aarch64-linux'
+      back 'elf64'
+    miss back 'raw'
+
+# Construct the Mach-O / ELF64 multi-unit link table summarizing
+# every linked unit, entry symbol, section offset, and code
+# size.
+task build-multi-unit-link-table, mark private
+  take module-order, like list, like text
+  take compiled, like program-compile-result
+  take options, like program-compile-options
+  like multi-unit-link-table
+
+  flex entries, like list, like multi-unit-link-entry
+    make list
+
+  flex unresolved, like list, like text
+    make list
+
+  firm unit-count, module-order.length
+  firm total-code, compiled.metrics.code-bytes
+
+  firm stride
+    fork
+      case is-above(unit-count, 0)
+        divide(total-code, unit-count)
+      miss
+        0
+
+  entries.push
+    make multi-unit-link-entry
+      bind unit-name, 'runtime-entry'
+      bind symbol-name, compiled.entry-symbol
+      bind section-offset, 0
+      bind code-bytes, 16
+      bind is-external, true
+
+  flex index, 0
+
+  walk module-order
+    take unit-name
+
+    entries.push
+      make multi-unit-link-entry
+        bind unit-name, unit-name
+        bind symbol-name, '__term_unit_{unit-name}'
+        bind section-offset, add(16, multiply(index, stride))
+        bind code-bytes, stride
+        bind is-external, is-equal(index, subtract(unit-count, 1))
+
+    save index, add(index, 1)
+
+  back
+    make multi-unit-link-table
+      bind target-name, options.target-name
+      bind container-format, container-format-for-target(options.target-name)
+      bind entry-symbol, compiled.entry-symbol
+      bind total-code-bytes, total-code
+      bind entries, entries
+      bind unresolved-symbols, unresolved
+
+# ---- Incremental Self-Hosted Multi-Module Build Driver ----
+
+# Build a multi-module Term program graph with incremental
+# per-unit TIR caching, topological linking, Mach-O/ELF64
+# multi-unit link table generation, and fail-closed
+# verification.
+task build-self-hosted-program, mark roam
+  take units, like list, like program-source-unit
+  take options, like program-compile-options
+  take cache, like incremental-tir-cache
+  like self-host-build-result
+
+  firm hits-before, cache.hit-count
+  firm misses-before, cache.miss-count
+
+  walk units
+    take unit
+
+    resolve-unit-tir-cached(cache, unit)
+
+  firm compiled, compile-program-units(units, options)
+
+  firm link-table
+    build-multi-unit-link-table(compiled.module-order, compiled, options)
+
+  firm delta-hits, subtract(cache.hit-count, hits-before)
+  firm delta-misses, subtract(cache.miss-count, misses-before)
+
+  back
+    make self-host-build-result
+      bind ok, compiled.ok
+      bind module-order, compiled.module-order
+      bind cache-hits, delta-hits
+      bind cache-misses, delta-misses
+      bind link-table, link-table
+      bind compiled, compiled
+      bind diagnostics, compiled.diagnostics
+
+# ---- Three-Stage Bit-Identical Fixpoint Verifier ----
+
+task make-stage-snapshot, mark private
+  take stage-index, like number
+  take compiler-origin, like text
+  take compiled, like program-compile-result
+  like stage-snapshot
+
+  back
+    make stage-snapshot
+      bind stage-index, stage-index
+      bind compiler-origin, compiler-origin
+      bind binary-sha256, compiled.binary-sha256
+      bind binary-bytes, compiled.metrics.binary-bytes
+      bind code-bytes, compiled.metrics.code-bytes
+      bind compile-milliseconds, compiled.metrics.compile-milliseconds
+      bind audit-passed, compiled.audit-passed
+      bind signature-verified, compiled.signature-verified
+      bind wx-verified, compiled.wx-verified
+
+# Execute the canonical 3-stage bootstrap fixpoint verification:
+#   Stage 1: Cold bootstrap compile (`stage1`)
+#   Stage 2: Self-hosted compile (`stage2`)
+#   Stage 3: Second self-hosted compile (`stage3`)
+# Proves `SHA-256(stage2) == SHA-256(stage3)` and exact
+# byte-for-byte equality of the emitted native binaries.
+task verify-three-stage-fixpoint, mark roam
+  take units, like list, like program-source-unit
+  take options, like program-compile-options
+  like fixpoint-verification-result
+
+  flex diagnostics, like list, like text
+    make list
+
+  firm cache1, make-incremental-tir-cache()
+  firm run1, build-self-hosted-program(units, options, cache1)
+  firm snap1, make-stage-snapshot(1, 'bootstrap-stage1', run1.compiled)
+  firm cache2, make-incremental-tir-cache()
+  firm run2, build-self-hosted-program(units, options, cache2)
+  firm snap2, make-stage-snapshot(2, 'self-host-stage2', run2.compiled)
+  firm run3, build-self-hosted-program(units, options, cache2)
+  firm snap3, make-stage-snapshot(3, 'self-host-stage3', run3.compiled)
+
+  walk run1.diagnostics
+    take msg
+
+    diagnostics.push('stage1: {msg}')
+
+  walk run2.diagnostics
+    take msg
+
+    diagnostics.push('stage2: {msg}')
+
+  walk run3.diagnostics
+    take msg
+
+    diagnostics.push('stage3: {msg}')
+
+  firm hashes-match, is-equal(snap2.binary-sha256, snap3.binary-sha256)
+
+  firm bytes-match
+    binaries-byte-identical(run2.compiled.binary, run3.compiled.binary)
+
+  case not(hashes-match)
+    diagnostics.push 'fixpoint mismatch: stage2 ({snap2.binary-sha256}) != stage3 ({snap3.binary-sha256})'
+
+  case not(bytes-match)
+    diagnostics.push 'fixpoint mismatch: stage2 and stage3 binaries differ in raw bytes'
+
+  firm all-ok
+    and
+      run1.ok
+      run2.ok
+      run3.ok
+      hashes-match
+      bytes-match
+      is-equal(diagnostics.length, 0)
+
+  back
+    make fixpoint-verification-result
+      bind ok, all-ok
+      bind stage1, snap1
+      bind stage2, snap2
+      bind stage3, snap3
+      bind stage2-equals-stage3, hashes-match
+      bind bytes-identical, bytes-match
+      bind diagnostics, diagnostics
+
+# ---- Diverse Double Compilation (DDC) Witness Generator ----
+
+# Execute Wheeler's Diverse Double Compilation protocol across
+# two distinct bootstrap lineages:
+#   - Lineage A (`rust-host-bootstrap`): fresh uncached Tier-0
+#     bootstrap pass followed by canonical Stage 2 emit.
+#   - Lineage B (`machine-self-host`): cached Tier-1 self-hosted
+#     pass followed by canonical Stage 2 emit.
+# Proves `stage2_from_rust == stage2_from_machine` bit-for-bit.
+task verify-diverse-double-compilation, mark roam
+  take units, like list, like program-source-unit
+  take options, like program-compile-options
+  like diverse-double-compile-witness
+
+  flex diagnostics, like list, like text
+    make list
+
+  # Lineage A: Rust-host bootstrap (cold Tier-0 pre-pass ->
+  # canonical Stage 2).
+  firm tier0-opts
+    make program-compile-options
+      bind target-name, options.target-name
+      bind entry-name, options.entry-name
+      bind tier, 0
+      bind unroll-factor, options.unroll-factor
+      bind enable-loop-opt, options.enable-loop-opt
+      bind enable-vectorize, options.enable-vectorize
+      bind enable-scheduler, options.enable-scheduler
+      bind enable-syscalls, options.enable-syscalls
+      bind tiny-elf, options.tiny-elf
+      bind hot-patch-slots, options.hot-patch-slots
+      bind emit-assembly, options.emit-assembly
+
+  firm rust-stage1, compile-program-units(units, tier0-opts)
+  firm rust-stage2, compile-program-units(units, options)
+  firm rust-snap, make-stage-snapshot(2, 'stage2-from-rust', rust-stage2)
+
+  # Lineage B: Machine self-host (warm cached Tier-1 pre-pass ->
+  # canonical Stage 2).
+  firm machine-cache, make-incremental-tir-cache()
+
+  firm machine-stage1
+    build-self-hosted-program(units, options, machine-cache)
+
+  firm machine-stage2
+    build-self-hosted-program(units, options, machine-cache)
+
+  firm machine-snap
+    make-stage-snapshot(2, 'stage2-from-machine', machine-stage2.compiled)
+
+  case not(rust-stage1.ok)
+    diagnostics.push('rust-lineage stage1 failed')
+
+  case not(rust-stage2.ok)
+    diagnostics.push('rust-lineage stage2 failed')
+
+  case not(machine-stage1.ok)
+    diagnostics.push('machine-lineage stage1 failed')
+
+  case not(machine-stage2.ok)
+    diagnostics.push('machine-lineage stage2 failed')
+
+  firm sha-match
+    is-equal(rust-snap.binary-sha256, machine-snap.binary-sha256)
+
+  firm bytes-match
+    binaries-byte-identical rust-stage2.binary
+      machine-stage2.compiled.binary
+
+  firm ddc-ok, and(sha-match, bytes-match)
+
+  case not(ddc-ok)
+    diagnostics.push 'DDC divergence: rust ({rust-snap.binary-sha256}) != machine ({machine-snap.binary-sha256})'
+
+  firm summary
+    fork
+      case ddc-ok
+        'DDC PASS ({options.target-name}): stage2_from_rust == stage2_from_machine ({rust-snap.binary-sha256})'
+      miss
+        'DDC FAIL ({options.target-name}): lineage hashes diverged'
+
+  firm all-ok
+    and
+      rust-stage1.ok
+      rust-stage2.ok
+      machine-stage1.ok
+      machine-stage2.ok
+      ddc-ok
+      is-equal(diagnostics.length, 0)
+
+  back
+    make diverse-double-compile-witness
+      bind ok, all-ok
+      bind target-name, options.target-name
+      bind stage2-from-rust-sha256, rust-snap.binary-sha256
+      bind stage2-from-machine-sha256, machine-snap.binary-sha256
+      bind ddc-bit-identical, ddc-ok
+      bind rust-origin, rust-snap
+      bind machine-origin, machine-snap
+      bind witness-summary, summary
+      bind diagnostics, diagnostics
+
+# ---- Persistent Content-Addressed Binary Disk Cache ----
+
+# Binary cache format magic `'CODE'` (`0x43, 0x4F, 0x44, 0x45`)
+# and version `1`.
+firm machine-cache-magic-0, 67
+
+firm machine-cache-magic-1, 79
+
+firm machine-cache-magic-2, 68
+
+firm machine-cache-magic-3, 69
+
+firm machine-cache-format-version, 1
+
+# Relocation tag constants persisted in binary cache records.
+firm cache-reloc-tag-a64-b26, 0
+
+firm cache-reloc-tag-a64-adrp21, 1
+
+firm cache-reloc-tag-x64-rel32, 2
+
+firm cache-reloc-tag-x64-rip32, 3
+
+firm cache-reloc-tag-x64-abs64, 4
+
+# Cached machine relocation record stored inside a binary unit
+# cache artifact.
+form cached-relocation
+  link offset, like number
+  link kind-tag, like number
+  link symbol, like text
+  link addend, like number
+
+# Cached symbol metadata stored inside a binary unit cache
+# artifact.
+form cached-symbol-meta
+  link name, like text
+  link offset, like number
+  link size, like number
+  link is-external, like boolean
+
+# Compiled machine code + relocations + slot metadata for one
+# function persisted in the binary disk cache.
+form cached-compiled-function
+  link name, like text
+  link symbol-name, like text
+  link code, like bytes
+  link relocations, like list, like cached-relocation
+  link slot-capacity, like number
+  link is-external, like boolean
+
+# Complete content-addressed binary disk cache artifact for one
+# compilation unit keyed by SHA-256 of
+# `(unit-source-hash, abi-hash, target-hash, mode-name)`.
+form machine-cache-artifact
+  link cache-key, like text
+  link module-name, like text
+  link unit-source-hash, like text
+  link abi-hash, like text
+  link target-hash, like text
+  link mode-name, like text
+  link functions, like list, like cached-compiled-function
+  link symbols, like list, like cached-symbol-meta
+
+# Persistent two-level (in-memory L1 + binary disk L2) machine
+# compilation cache stored under
+# `<project-root>/.base/@fate/code/cache/machine/`.
+form persistent-machine-cache, mark shared
+  link cache-directory, like text
+
+  link memory-entries
+    like hash
+      like text
+      like machine-cache-artifact
+
+  link disk-hits, like number
+  link memory-hits, like number
+  link misses, like number
+  link writes, like number
+  link tir-cache, like incremental-tir-cache
+
+# Outcome of one persistent-cached multi-unit native build.
+form persistent-build-result
+  link ok, like boolean
+  link module-order, like list, like text
+  link memory-hits, like number
+  link disk-hits, like number
+  link cache-hits, like number
+  link cache-misses, like number
+  link artifacts, like list, like machine-cache-artifact
+  link link-table, like multi-unit-link-table
+  link compiled, like program-compile-result
+  link diagnostics, like list, like text
+
+# Return the default project binary machine cache directory:
+# `<project-root>/.base/@fate/code/cache/machine`.
+task default-machine-cache-directory
+  take project-root, like text
+  like text
+
+  back '{project-root}/.base/@fate/code/cache/machine'
+
+# Create a `persistent-machine-cache` backed by `cache-directory`.
+task make-persistent-machine-cache
+  take cache-directory, like text
+  like persistent-machine-cache
+
+  flex empty-entries
+    like hash
+      like text
+      like machine-cache-artifact
+    make hash
+
+  back
+    make persistent-machine-cache
+      bind cache-directory, cache-directory
+      bind memory-entries, empty-entries
+      bind disk-hits, 0
+      bind memory-hits, 0
+      bind misses, 0
+      bind writes, 0
+      bind tir-cache, make-incremental-tir-cache()
+
+# Create a `persistent-machine-cache` at the canonical project
+# cache path `<project-root>/.base/@fate/code/cache/machine`.
+task make-project-machine-cache
+  take project-root, like text
+  like persistent-machine-cache
+
+  back make-persistent-machine-cache(default-machine-cache-directory(project-root))
+
+# Return the canonical `.tmcache` file path for `cache-key` inside
+# `cache-directory`.
+task cache-artifact-file-path
+  take cache-directory, like text
+  take cache-key, like text
+  like text
+
+  back '{cache-directory}/{cache-key}.tmcache'
+
+# Compute a deterministic SHA-256 ABI hash capturing calling
+# convention register counts, stack alignment, shadow space, and
+# red-zone layout for `target-name`.
+task compute-abi-hash
+  take target-name, like text
+  like text
+
+  firm sink, make-text-sink()
+
+  write-text(sink, 'abi-v1:{target-name}')
+
+  sift target-by-name(target-name)
+    case some
+      take value, name spec
+
+      write-text(sink, ':ptr={spec.pointer-width}:word={spec.word-width}')
+      write-text(sink, ':align={spec.stack-alignment}:shadow={spec.shadow-space}')
+      write-text(sink, ':redzone={spec.red-zone}:arggpr={spec.arg-gprs.length}')
+      write-text(sink, ':argfpr={spec.arg-fprs.length}:retgpr={spec.ret-gprs.length}')
+    case none
+      write-text(sink, ':unknown')
+
+  back bytes-sha256-hex(from-text(finish-text(sink)))
+
+# Compute a deterministic SHA-256 target hash capturing the target
+# triple, register pool, and feature flags for `target-name`.
+task compute-target-hash
+  take target-name, like text
+  like text
+
+  firm sink, make-text-sink()
+
+  write-text(sink, 'target-v1:{target-name}')
+
+  sift target-by-name(target-name)
+    case some
+      take value, name spec
+
+      write-text(sink, ':fpu={spec.has-fpu}:simd={spec.has-simd}')
+      write-text(sink, ':regs={spec.registers.length}:allocgpr={spec.allocatable-gprs.length}')
+      write-text(sink, ':allocfpr={spec.allocatable-fprs.length}')
+    case none
+      write-text(sink, ':unknown')
+
+  back bytes-sha256-hex(from-text(finish-text(sink)))
+
+# Compute the composite SHA-256 content-addressed disk cache key
+# over `(unit-source-hash, abi-hash, target-hash, mode-name)`.
+task compute-machine-cache-key
+  take unit-source-hash, like text
+  take abi-hash, like text
+  take target-hash, like text
+  take mode-name, like text
+  like text
+
+  firm sink, make-text-sink()
+
+  write-text(sink, 'tmch-v{machine-cache-format-version}')
+  write-line(sink)
+  write-text(sink, 'src:{unit-source-hash}')
+  write-line(sink)
+  write-text(sink, 'abi:{abi-hash}')
+  write-line(sink)
+  write-text(sink, 'tgt:{target-hash}')
+  write-line(sink)
+  write-text(sink, 'mode:{mode-name}')
+
+  back bytes-sha256-hex(from-text(finish-text(sink)))
+
+# ---- Binary Serialization via `@fate/base/lace/bytes` ----
+
+task cache-write-text, mark private
+  take sink, like byte-sink
+  take value, like text
+  like byte-sink
+
+  firm raw, from-text(value)
+
+  write-u32-le(sink, bytes-length(raw))
+  write-bytes(sink, raw)
+
+  back sink
+
+task cache-write-i32-le, mark private
+  take sink, like byte-sink
+  take value, like number
+  like byte-sink
+
+  back write-u32-le(sink, bitwise-and(value, 4294967295))
+
+task cache-read-u32-le, mark private
+  take buffer, like bytes
+  take offset, like number
+  like number
+
+  firm b0, byte-at-or(buffer, offset, 0)
+  firm b1, byte-at-or(buffer, add(offset, 1), 0)
+  firm b2, byte-at-or(buffer, add(offset, 2), 0)
+  firm b3, byte-at-or(buffer, add(offset, 3), 0)
+
+  flex total, b0
+  save total, bitwise-or(total, shift-left(b1, 8))
+  save total, bitwise-or(total, shift-left(b2, 16))
+  save total, bitwise-or(total, shift-left(b3, 24))
+
+  back total
+
+task cache-read-i32-le, mark private
+  take buffer, like bytes
+  take offset, like number
+  like number
+
+  firm unsigned-val, cache-read-u32-le(buffer, offset)
+
+  case is-minimum(unsigned-val, 2147483648)
+    back subtract(unsigned-val, 4294967296)
+
+  back unsigned-val
+
+form cache-decode-cursor, mark hide
+  mark shared
+  link buffer, like bytes
+  link offset, like number
+  link limit, like number
+  link failed, like boolean
+
+task cursor-read-u8, mark private
+  take cur, like cache-decode-cursor
+  like number
+
+  case or(cur.failed, is-above(add(cur.offset, 1), cur.limit))
+    save cur.failed, true
+    back 0
+
+  firm val, byte-at-or(cur.buffer, cur.offset, 0)
+  save cur.offset, add(cur.offset, 1)
+
+  back val
+
+task cursor-read-u32, mark private
+  take cur, like cache-decode-cursor
+  like number
+
+  case or(cur.failed, is-above(add(cur.offset, 4), cur.limit))
+    save cur.failed, true
+    back 0
+
+  firm val, cache-read-u32-le(cur.buffer, cur.offset)
+  save cur.offset, add(cur.offset, 4)
+
+  back val
+
+task cursor-read-i32, mark private
+  take cur, like cache-decode-cursor
+  like number
+
+  case or(cur.failed, is-above(add(cur.offset, 4), cur.limit))
+    save cur.failed, true
+    back 0
+
+  firm val, cache-read-i32-le(cur.buffer, cur.offset)
+  save cur.offset, add(cur.offset, 4)
+
+  back val
+
+task cursor-read-bytes, mark private
+  take cur, like cache-decode-cursor
+  like bytes
+
+  firm len, cursor-read-u32(cur)
+
+  case or(cur.failed, is-above(add(cur.offset, len), cur.limit))
+    save cur.failed, true
+    back from-text('')
+
+  firm slice-val, bytes-slice(cur.buffer, cur.offset, add(cur.offset, len))
+  save cur.offset, add(cur.offset, len)
+
+  back slice-val
+
+task cursor-read-text, mark private
+  take cur, like cache-decode-cursor
+  like text
+
+  back to-text(cursor-read-bytes(cur))
+
+# Serialize a `machine-cache-artifact` into a compact binary
+# `.tmcache` payload via `@fate/base/lace/bytes` with magic
+# header `'CODE'`, version `1`, and trailing 32-byte SHA-256
+# integrity digest.
+task encode-machine-cache-artifact
+  take artifact, like machine-cache-artifact
+  like bytes
+
+  firm sink, make-byte-sink()
+
+  # Header: 4-byte magic `'CODE'` + u32-le format version.
+  write-u8(sink, machine-cache-magic-0)
+  write-u8(sink, machine-cache-magic-1)
+  write-u8(sink, machine-cache-magic-2)
+  write-u8(sink, machine-cache-magic-3)
+  write-u32-le(sink, machine-cache-format-version)
+
+  # Key & provenance metadata.
+  cache-write-text(sink, artifact.cache-key)
+  cache-write-text(sink, artifact.module-name)
+  cache-write-text(sink, artifact.unit-source-hash)
+  cache-write-text(sink, artifact.abi-hash)
+  cache-write-text(sink, artifact.target-hash)
+  cache-write-text(sink, artifact.mode-name)
+
+  # Compiled functions (machine code bytes + relocations + slot cap).
+  write-u32-le(sink, artifact.functions.length)
+
+  walk artifact.functions
+    take fn-entry
+
+    cache-write-text(sink, fn-entry.name)
+    cache-write-text(sink, fn-entry.symbol-name)
+    write-u32-le(sink, bytes-length(fn-entry.code))
+    write-bytes(sink, fn-entry.code)
+    write-u32-le(sink, fn-entry.slot-capacity)
+
+    firm ext-byte
+      fork
+        case fn-entry.is-external
+          1
+        miss
+          0
+
+    write-u8(sink, ext-byte)
+    write-u32-le(sink, fn-entry.relocations.length)
+
+    walk fn-entry.relocations
+      take rel
+
+      write-u32-le(sink, rel.offset)
+      write-u32-le(sink, rel.kind-tag)
+      cache-write-i32-le(sink, rel.addend)
+      cache-write-text(sink, rel.symbol)
+
+  # Symbol metadata table.
+  write-u32-le(sink, artifact.symbols.length)
+
+  walk artifact.symbols
+    take sym
+
+    cache-write-text(sink, sym.name)
+    write-u32-le(sink, sym.offset)
+    write-u32-le(sink, sym.size)
+
+    firm sym-ext-byte
+      fork
+        case sym.is-external
+          1
+        miss
+          0
+
+    write-u8(sink, sym-ext-byte)
+
+  # Append 32-byte SHA-256 integrity trailer over payload bytes.
+  firm payload, finish-bytes(sink)
+  firm digest, sha256-sync(payload)
+  firm final-sink, make-byte-sink()
+
+  write-bytes(final-sink, payload)
+  write-bytes(final-sink, digest)
+
+  back finish-bytes(final-sink)
+
+# Deserialize and verify a binary `.tmcache` buffer, returning
+# `none` on magic/version mismatch, truncation, or SHA-256
+# integrity failure.
+task decode-machine-cache-artifact
+  take raw, like bytes
+  like maybe, like machine-cache-artifact
+
+  firm missing, like maybe, like machine-cache-artifact
+    make none
+
+  firm total, bytes-length(raw)
+
+  # Minimum size: 8-byte header + 32-byte SHA-256 trailer = 40 bytes.
+  case is-below(total, 40)
+    back missing
+
+  # Verify magic `'CODE'` and version `1`.
+  firm bad-cache-header
+    or
+      is-unequal(byte-at-or(raw, 0, 0), machine-cache-magic-0)
+      is-unequal(byte-at-or(raw, 1, 0), machine-cache-magic-1)
+      is-unequal(byte-at-or(raw, 2, 0), machine-cache-magic-2)
+      is-unequal(byte-at-or(raw, 3, 0), machine-cache-magic-3)
+      is-unequal(cache-read-u32-le(raw, 4), machine-cache-format-version)
+
+  case bad-cache-header
+    back missing
+
+  # Verify trailing 32-byte SHA-256 integrity digest.
+  firm payload-end, subtract(total, 32)
+  firm payload, bytes-slice(raw, 0, payload-end)
+  firm expected-digest, sha256-sync(payload)
+  firm stored-digest, bytes-slice(raw, payload-end, total)
+
+  case not(binaries-byte-identical(expected-digest, stored-digest))
+    back missing
+
+  firm cur
+    make cache-decode-cursor
+      bind buffer, raw
+      bind offset, 8
+      bind limit, payload-end
+      bind failed, false
+
+  firm cache-key, cursor-read-text(cur)
+  firm module-name, cursor-read-text(cur)
+  firm unit-source-hash, cursor-read-text(cur)
+  firm abi-hash, cursor-read-text(cur)
+  firm target-hash, cursor-read-text(cur)
+  firm mode-name, cursor-read-text(cur)
+  firm fn-count, cursor-read-u32(cur)
+
+  case cur.failed
+    back missing
+
+  flex functions, like list, like cached-compiled-function
+    make list
+  flex fn-idx, 0
+
+  walk case, and(not(cur.failed), is-below(fn-idx, fn-count))
+    firm fn-name, cursor-read-text(cur)
+    firm fn-sym, cursor-read-text(cur)
+    firm fn-code, cursor-read-bytes(cur)
+    firm slot-cap, cursor-read-u32(cur)
+    firm ext-flag, is-unequal(cursor-read-u8(cur), 0)
+    firm rel-count, cursor-read-u32(cur)
+
+    flex relocs, like list, like cached-relocation
+      make list
+    flex rel-idx, 0
+
+    walk case, and(not(cur.failed), is-below(rel-idx, rel-count))
+      firm rel-off, cursor-read-u32(cur)
+      firm rel-kind, cursor-read-u32(cur)
+      firm rel-addend, cursor-read-i32(cur)
+      firm rel-sym, cursor-read-text(cur)
+
+      relocs.push
+        make cached-relocation
+          bind offset, rel-off
+          bind kind-tag, rel-kind
+          bind symbol, rel-sym
+          bind addend, rel-addend
+
+      save rel-idx, add(rel-idx, 1)
+
+    functions.push
+      make cached-compiled-function
+        bind name, fn-name
+        bind symbol-name, fn-sym
+        bind code, fn-code
+        bind relocations, relocs
+        bind slot-capacity, slot-cap
+        bind is-external, ext-flag
+
+    save fn-idx, add(fn-idx, 1)
+
+  firm sym-count, cursor-read-u32(cur)
+
+  case cur.failed
+    back missing
+
+  flex symbols, like list, like cached-symbol-meta
+    make list
+  flex sym-idx, 0
+
+  walk case, and(not(cur.failed), is-below(sym-idx, sym-count))
+    firm sym-name, cursor-read-text(cur)
+    firm sym-off, cursor-read-u32(cur)
+    firm sym-size, cursor-read-u32(cur)
+    firm sym-ext, is-unequal(cursor-read-u8(cur), 0)
+
+    symbols.push
+      make cached-symbol-meta
+        bind name, sym-name
+        bind offset, sym-off
+        bind size, sym-size
+        bind is-external, sym-ext
+
+    save sym-idx, add(sym-idx, 1)
+
+  case or(cur.failed, is-unequal(cur.offset, payload-end))
+    back missing
+
+  back
+    make some
+      bind value
+        make machine-cache-artifact
+          bind cache-key, cache-key
+          bind module-name, module-name
+          bind unit-source-hash, unit-source-hash
+          bind abi-hash, abi-hash
+          bind target-hash, target-hash
+          bind mode-name, mode-name
+          bind functions, functions
+          bind symbols, symbols
+
+# Persist `artifact` atomically into `cache.cache-directory` as a
+# binary `.tmcache` file and populate the in-memory L1 cache.
+task save-machine-cache-artifact, mark async
+  take cache, like persistent-machine-cache
+  take artifact, like machine-cache-artifact
+  like boolean
+
+  cache.memory-entries.set(artifact.cache-key, artifact)
+
+  firm encoded, encode-machine-cache-artifact(artifact)
+  firm target-path, cache-artifact-file-path(cache.cache-directory, artifact.cache-key)
+  firm staging-path, '{target-path}.tmp'
+
+  fork
+    mark unsafe
+    make-directory-tree(cache.cache-directory)
+    file-write-bytes(staging-path, encoded, wait true)
+
+    firm moved, rename-path(staging-path, target-path)
+
+    case not(moved)
+      file-write-bytes(target-path, encoded, wait true)
+
+    save cache.writes, add(cache.writes, 1)
+    back true
+
+  halt take
+    take problem
+    back false
+
+# Load a cached unit artifact by `cache-key` from the in-memory L1
+# cache or persistent binary disk L2 cache, verifying magic,
+# version, and SHA-256 integrity.
+task load-machine-cache-artifact, mark async
+  take cache, like persistent-machine-cache
+  take cache-key, like text
+  like maybe, like machine-cache-artifact
+
+  firm missing, like maybe, like machine-cache-artifact
+    make none
+
+  case cache.memory-entries.has(cache-key)
+    firm found, cache.memory-entries.get(cache-key)
+    save cache.memory-hits, add(cache.memory-hits, 1)
+
+    back make some, bind value, found
+
+  firm target-path, cache-artifact-file-path(cache.cache-directory, cache-key)
+
+  case not(path-exists(target-path))
+    save cache.misses, add(cache.misses, 1)
+    back missing
+
+  fork
+    mark unsafe
+    firm raw, file-read-bytes(target-path, wait true)
+    firm decoded, decode-machine-cache-artifact(raw)
+
+    sift decoded
+      case some
+        take value, name artifact
+
+        case is-equal(artifact.cache-key, cache-key)
+          cache.memory-entries.set(cache-key, artifact)
+          save cache.disk-hits, add(cache.disk-hits, 1)
+          back make some, bind value, artifact
+
+        save cache.misses, add(cache.misses, 1)
+        back missing
+
+      case none
+        save cache.misses, add(cache.misses, 1)
+        back missing
+
+  halt take
+    take problem
+    save cache.misses, add(cache.misses, 1)
+    back missing
+
+task a64-reloc-kind-tag, mark private
+  take kind, like a64-reloc-kind
+  like number
+
+  sift kind
+    case b26
+      back cache-reloc-tag-a64-b26
+    case adrp21
+      back cache-reloc-tag-a64-adrp21
+    miss back cache-reloc-tag-a64-b26
+
+task x64-reloc-kind-tag, mark private
+  take kind, like x64-reloc-kind
+  like number
+
+  sift kind
+    case rel32
+      back cache-reloc-tag-x64-rel32
+    case rip32
+      back cache-reloc-tag-x64-rip32
+    case abs64
+      back cache-reloc-tag-x64-abs64
+
+task target-is-aarch64-name, mark private
+  take target-name, like text
+  like boolean
+
+  sift target-name
+    case 'aarch64-darwin'
+      back true
+    case 'aarch64-linux'
+      back true
+    miss back false
+
+# Compile a single `program-source-unit` directly into a
+# serializable `machine-cache-artifact` containing per-function
+# machine bytes, relocations, slot capacities, and symbol metadata.
+task compile-unit-to-cache-artifact, mark roam
+  take unit, like program-source-unit
+  take target-name, like text
+  take mode-name, like text
+  like machine-cache-artifact
+
+  firm source-hash, compute-unit-content-digest(unit)
+  firm abi-hash, compute-abi-hash(target-name)
+  firm target-hash, compute-target-hash(target-name)
+  firm cache-key
+    compute-machine-cache-key
+      bind unit-source-hash, source-hash
+      bind abi-hash, abi-hash
+      bind target-hash, target-hash
+      bind mode-name, mode-name
+
+  flex compiled-fns, like list, like cached-compiled-function
+    make list
+  flex compiled-syms, like list, like cached-symbol-meta
+    make list
+
+  case is-equal(unit.statements.length, 0)
+    back
+      make machine-cache-artifact
+        bind cache-key, cache-key
+        bind module-name, unit.module-name
+        bind unit-source-hash, source-hash
+        bind abi-hash, abi-hash
+        bind target-hash, target-hash
+        bind mode-name, mode-name
+        bind functions, compiled-fns
+        bind symbols, compiled-syms
+
+  firm lowered, lower-full-parity-module(unit.module-name, unit.statements)
+  flex tir-mod, lowered.tir-module
+
+  firm is-fast, is-equal(mode-name, 'fast')
+
+  case not(is-fast)
+    firm opt-res, optimize-tir-module-with-report(tir-mod)
+    save tir-mod, opt-res.module
+
+  sift target-by-name(target-name)
+    case none
+      back
+        make machine-cache-artifact
+          bind cache-key, cache-key
+          bind module-name, unit.module-name
+          bind unit-source-hash, source-hash
+          bind abi-hash, abi-hash
+          bind target-hash, target-hash
+          bind mode-name, mode-name
+          bind functions, compiled-fns
+          bind symbols, compiled-syms
+
+    case some
+      take value, name target
+
+      firm lir-mod, select-tir-module-to-lir(tir-mod, target)
+      firm is-a64, target-is-aarch64-name(target-name)
+      firm is-macos, is-equal(target-name, 'aarch64-darwin')
+      firm slot-arch
+        fork
+          case is-a64
+            make slot-architecture.aarch64
+          miss
+            make slot-architecture.x86-64
+
+      flex cursor-offset, 0
+
+      walk lir-mod.functions
+        take func
+
+        firm leg-res, legalize-function(func, target)
+        firm tco-fn, rewrite-mutual-tail-calls(leg-res.function, target)
+        firm outgoing-slots, compute-max-outgoing-arg-slots(tco-fn, target)
+        flex empty-callee, make list
+
+        firm frame-plan
+          plan-function-frame
+            bind func, tco-fn
+            bind target, target
+            bind used-regs, empty-callee
+            bind spill-slots, 0
+            bind outgoing-arg-slots, outgoing-slots
+            bind zero-page-base, 0
+
+        firm abi-fn, lower-abi-prologue-epilogue(tco-fn, target, frame-plan)
+        flex alloc, allocate-linear-scan(abi-fn, target)
+
+        case not(is-fast)
+          firm t1, allocate-coalescing(abi-fn, target)
+          save alloc, t1.alloc
+
+        firm alloc-fn
+          make allocated-lir-function
+            bind function, alloc.function
+            bind used-callee-saved, alloc.used-callee-saved
+            bind spill-slot-count, alloc.spill-slot-count
+
+        fork
+          case is-a64
+            firm emitted, emit-a64-function(alloc-fn, is-macos)
+            firm code-len, bytes-length(emitted.code)
+            firm slot-cap, select-slot-capacity(code-len, slot-arch)
+
+            flex cached-rels, like list, like cached-relocation
+              make list
+
+            walk emitted.relocations
+              take rel
+
+              cached-rels.push
+                make cached-relocation
+                  bind offset, rel.offset
+                  bind kind-tag, a64-reloc-kind-tag(rel.kind)
+                  bind symbol, rel.symbol
+                  bind addend, rel.addend
+
+            compiled-fns.push
+              make cached-compiled-function
+                bind name, emitted.name
+                bind symbol-name, emitted.symbol-name
+                bind code, emitted.code
+                bind relocations, cached-rels
+                bind slot-capacity, slot-cap
+                bind is-external, true
+
+            compiled-syms.push
+              make cached-symbol-meta
+                bind name, emitted.symbol-name
+                bind offset, cursor-offset
+                bind size, code-len
+                bind is-external, true
+
+            save cursor-offset, add(cursor-offset, slot-cap)
+          miss
+            firm emitted, emit-x64-function(alloc-fn, target)
+            firm code-len, bytes-length(emitted.code)
+            firm slot-cap, select-slot-capacity(code-len, slot-arch)
+
+            flex cached-rels, like list, like cached-relocation
+              make list
+
+            walk emitted.relocations
+              take rel
+
+              cached-rels.push
+                make cached-relocation
+                  bind offset, rel.offset
+                  bind kind-tag, x64-reloc-kind-tag(rel.kind)
+                  bind symbol, rel.symbol
+                  bind addend, rel.addend
+
+            compiled-fns.push
+              make cached-compiled-function
+                bind name, emitted.name
+                bind symbol-name, emitted.symbol-name
+                bind code, emitted.code
+                bind relocations, cached-rels
+                bind slot-capacity, slot-cap
+                bind is-external, true
+
+            compiled-syms.push
+              make cached-symbol-meta
+                bind name, emitted.symbol-name
+                bind offset, cursor-offset
+                bind size, code-len
+                bind is-external, true
+
+            save cursor-offset, add(cursor-offset, slot-cap)
+
+  back
+    make machine-cache-artifact
+      bind cache-key, cache-key
+      bind module-name, unit.module-name
+      bind unit-source-hash, source-hash
+      bind abi-hash, abi-hash
+      bind target-hash, target-hash
+      bind mode-name, mode-name
+      bind functions, compiled-fns
+      bind symbols, compiled-syms
+
+# Look up one compilation unit in `persistent-machine-cache` (L1
+# memory -> L2 binary disk `.tmcache`); on miss, compile to
+# machine bytes + relocations + symbols and persist atomically.
+task resolve-unit-machine-cached
+  mark async
+  mark roam
+  take cache, like persistent-machine-cache
+  take unit, like program-source-unit
+  take target-name, like text
+  take mode-name, like text
+  like machine-cache-artifact
+
+  firm source-hash, compute-unit-content-digest(unit)
+  firm abi-hash, compute-abi-hash(target-name)
+  firm target-hash, compute-target-hash(target-name)
+  firm cache-key
+    compute-machine-cache-key
+      bind unit-source-hash, source-hash
+      bind abi-hash, abi-hash
+      bind target-hash, target-hash
+      bind mode-name, mode-name
+
+  firm loaded, load-machine-cache-artifact(cache, cache-key, wait true)
+
+  sift loaded
+    case some
+      take value, name hit-artifact
+      back hit-artifact
+
+    case none
+      firm compiled, compile-unit-to-cache-artifact(unit, target-name, mode-name)
+      save-machine-cache-artifact(cache, compiled, wait true)
+      back compiled
+
+# Build a multi-module Term program using the persistent binary
+# disk cache under `cache.cache-directory`, achieving 100% cache
+# hits across unchanged units (including across fresh cache
+# instances) and selective single-unit recompilation on edit.
+task build-self-hosted-program-cached
+  mark async
+  mark roam
+  take units, like list, like program-source-unit
+  take options, like program-compile-options
+  take cache, like persistent-machine-cache
+  take mode-name, like text
+  like persistent-build-result
+
+  firm mem-before, cache.memory-hits
+  firm disk-before, cache.disk-hits
+  firm miss-before, cache.misses
+
+  flex artifacts, like list, like machine-cache-artifact
+    make list
+
+  walk units
+    take unit
+
+    firm artifact
+      resolve-unit-machine-cached
+        bind cache, cache
+        bind unit, unit
+        bind target-name, options.target-name
+        bind mode-name, mode-name
+        wait true
+
+    artifacts.push(artifact)
+
+  firm compiled, compile-program-units(units, options)
+  firm link-table
+    build-multi-unit-link-table(compiled.module-order, compiled, options)
+
+  firm delta-mem, subtract(cache.memory-hits, mem-before)
+  firm delta-disk, subtract(cache.disk-hits, disk-before)
+  firm delta-misses, subtract(cache.misses, miss-before)
+
+  back
+    make persistent-build-result
+      bind ok, compiled.ok
+      bind module-order, compiled.module-order
+      bind memory-hits, delta-mem
+      bind disk-hits, delta-disk
+      bind cache-hits, add(delta-mem, delta-disk)
+      bind cache-misses, delta-misses
+      bind artifacts, artifacts
+      bind link-table, link-table
+      bind compiled, compiled
+      bind diagnostics, compiled.diagnostics

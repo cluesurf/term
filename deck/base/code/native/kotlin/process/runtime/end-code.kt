@@ -1,4 +1,4 @@
-// The code a program ends with once it ends by itself (@term/base process/ending, item 1779): node's process.exitCode.
+// The code a program ends with once it ends by itself (@fate/base process/ending, item 1779): node's process.exitCode.
 // The JVM ends with 0 once its main thread has returned and no other thread that is not a daemon is left, so the first
 // code kept starts one such thread. It waits for the main thread, and when the main returned without a raise (the main
 // has printed the entry's answer), it ends the JVM with the code kept then. An exit the program calls, and the exit 1

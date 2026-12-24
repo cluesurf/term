@@ -513,7 +513,7 @@ function evaluateSingleTermSource(options: {
 
   writeFileSync(
     path.join(workDir, 'deck.term'),
-    "deck agent-bench-eval\n  mark '0.0.1'\n  link @term/code, mark '3.8.x'\n",
+    "deck agent-bench-eval\n  mark '0.0.1'\n  link @fate/code, mark '3.8.x'\n",
   )
 
   if (ownerLock && task.files.specTerm) {

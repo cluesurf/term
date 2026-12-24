@@ -1,0 +1,767 @@
+# Refinement-type verification: layer 2 of the type system (see
+# note/project/term/archive/computation/plans/04-typecheck.md).
+# Refinements are linear constraints over integers (n >= 0, i <
+# len, ...). A `hold` clause becomes a verification condition:
+# do the assumptions imply the goal? It is discharged with a
+# sound, self-contained linear-arithmetic decision procedure
+# (Fourier-Motzkin elimination), so no external SMT solver and
+# it runs in the browser.
+#
+# Ported from check/refine.ts (self-hosting, 2026-10-06), which
+# stays as the face: it holds the one `refine-state` (the
+# satisfiability memo and the count of answers whose certificate
+# did not replay, module state until item 0355) and asks this
+# for everything else. A constraint is check/certificate.tree's
+# `inequality`, the same shape the original's was, every
+# coefficient a double as the original's numbers were, so the
+# elimination grows and rounds them as it did. Every order the
+# original's maps and sorts gave is kept: a hash keeps the order
+# its keys were first set in, and a constraint deduplicated
+# keeps the place of the first and the value of the last, which
+# decide the elimination order. Names sort as JavaScript's `<`
+# sorts them, by UTF-16 unit (`utf16-order`), where Term text is
+# read by code point.
+load @fate/base/list
+  find list
+  find get
+  find join
+  find sort
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/ordering
+  find ordering
+
+load @fate/base/float
+  find round
+  find round-down
+  find absolute
+
+load ./certificate
+  find linear
+  find inequality
+  find refutation
+  find check-refutation
+  find omega-budget
+  find omega-status
+  find default-omega-budget
+  find omega-decide
+
+# ---- linear expression builders ----
+task scale, mark private
+  take a, like linear
+  take k, like float
+  like linear
+
+  flex terms, make hash
+
+  walk a.terms.keys()
+    take v
+    save terms.{v}, multiply(a.terms.get(v), k)
+
+  back
+    make linear
+      bind terms, terms
+      bind constant, multiply(a.constant, k)
+
+task plus, mark private
+  take a, like linear
+  take b, like linear
+  like linear
+
+  flex terms, make hash
+
+  walk a.terms.keys()
+    take v
+    save terms.{v}, a.terms.get(v)
+
+  walk b.terms.keys()
+    take v
+    flex before, 0.0
+    case terms.has(v)
+      save before, terms.get(v)
+
+    save terms.{v}, add(before, b.terms.get(v))
+
+  back
+    make linear
+      bind terms, terms
+      bind constant, add(a.constant, b.constant)
+
+# ---- public comparison builders (each an inequality in `<= 0` / `< 0` form) ----
+# a <= b -> a - b <= 0
+task at-most
+  take a, like linear
+  take b, like linear
+  like inequality
+
+  back
+    make inequality
+      bind linear, plus(a, scale(b, -1.0))
+      bind strict, false
+
+# a < b -> a - b < 0
+task below
+  take a, like linear
+  take b, like linear
+  like inequality
+
+  back
+    make inequality
+      bind linear, plus(a, scale(b, -1.0))
+      bind strict, true
+
+# a >= b -> b - a <= 0
+task at-least
+  take a, like linear
+  take b, like linear
+  like inequality
+
+  back at-most(b, a)
+
+# a > b -> b - a < 0
+task above
+  take a, like linear
+  take b, like linear
+  like inequality
+
+  back below(b, a)
+
+# negate a constraint (for refutation): not(l <= 0) is l > 0
+# i.e. -l < 0; not(l < 0) is l >= 0 i.e. -l <= 0
+task negate, mark private
+  take given, like inequality
+  like inequality
+
+  back
+    make inequality
+      bind linear, scale(given.linear, -1.0)
+      bind strict, not(given.strict)
+
+# the variables a system still holds, in the order first seen
+task variables, mark private
+  take system, like list, like inequality
+  like list, like text
+
+  flex seen, make hash
+  flex out, make list
+
+  walk system
+    take one
+
+    walk one.linear.terms.keys()
+      take v
+
+      case
+        and
+          is-above(absolute(one.linear.terms.get(v)), 0.000000000001)
+          not(seen.has(v))
+
+        save seen.{v}, true
+
+        out.push(v)
+
+  back out
+
+task coefficient, mark private
+  take one, like inequality
+  take v, like text
+  like float
+
+  case one.linear.terms.has(v)
+    back one.linear.terms.get(v)
+
+  back 0.0
+
+# the gcd of two numbers' roundings, as the original's
+# `while (b)` read it: NaN stops it as 0 does
+task whole-gcd, mark private
+  take first, like float
+  take second, like float
+  like float
+
+  flex a, absolute(round(first))
+  flex b, absolute(round(second))
+
+  walk case, and(is-unequal(b, 0.0), is-equal(b, b))
+    firm next, modulo(a, b)
+    save a, b
+    save b, next
+
+  back a
+
+# Zero-allocation UTF-16 code-unit order matching JavaScript's
+# `<` on texts identically across every backend (ASCII, BMP,
+# private-use U+E000..U+FFFF, and astral surrogate pairs above
+# U+FFFF).
+bind utf16-less
+  take left, like text
+  take right, like text
+  like boolean
+
+  case node
+    role typescript
+      ({left} < {right})
+  case browser
+    role typescript
+      ({left} < {right})
+  case rust
+    role rust
+      (({left}).encode_utf16().cmp(({right}).encode_utf16()) == std::cmp::Ordering::Less)
+  case swift
+    role swift
+      ({left}).utf16.lexicographicallyPrecedes(({right}).utf16)
+  case kotlin
+    role kotlin
+      (({left}) < ({right}))
+
+task utf16-before, mark private
+  take left, like text
+  take right, like text
+  like boolean
+
+  back utf16-less(left, right)
+
+# the original's comparator `(a, b) => (a < b ? -1 : 1)`, which
+# never answers equal: JavaScript's order of texts
+task utf16-order
+  take left, like text
+  take right, like text
+  like ordering
+
+  case utf16-before(left, right)
+    back make less
+
+  back make greater
+
+# a hash's keys sorted as the original sorted its entries
+task sorted-names, mark private
+  take terms
+    like hash
+      like text
+      like float
+  like list, like text
+
+  back sort(terms.keys(), utf16-order)
+
+# what a constraint normalizes to: a tautology to drop, a
+# contradiction, or the constraint and its key
+form norm
+  case tautology
+  case contradiction
+  case kept
+    link ineq, like inequality
+    link key, like text
+
+# Canonicalize a constraint for deduplication: drop ~zero terms,
+# and gcd-reduce the integer coefficients together with the
+# constant. Constraints are integer-valued here because
+# Fourier-Motzkin combines them with integer multipliers, so
+# rounding is exact.
+#
+# OMEGA-style INTEGER TIGHTENING (Presburger completeness). The
+# constraint is `Sigma
+#
+# + k (op) 0`, i.e. `Sigma <= b`
+# with `b = -k` (non-strict) or `b = -k - 1` (strict, since the
+# variables are integers). Every coefficient is an integer, so
+# `Sigma` is always a multiple of `g = gcd(coefficients)`;
+# therefore `Sigma <= b` is EXACTLY `Sigma <= g * floor(b / g)`.
+# Tightening the bound this way and dividing through by `g`
+# turns the constraint into the strongest integer-equivalent
+# form, which is what lets the prover decide divisibility
+# (`2x = 3` becomes `x <= 1 AND x >=
+# 2`, a contradiction, where Fourier-Motzkin over the rationals would accept `x
+# = 1.5`). All constraints become non-strict.
+task normalize, mark private
+  take given, like inequality
+  like norm
+
+  flex rounded, make hash
+  flex names, make list
+
+  walk given.linear.terms.keys()
+    take v
+    firm r, round(given.linear.terms.get(v))
+    case is-unequal(r, 0.0)
+      save rounded.{v}, r
+
+      names.push(v)
+
+  firm k, round(given.linear.constant)
+
+  case is-equal(names.length, 0)
+    # a pure constant constraint: `k <= 0` (or `k < 0` if
+    # strict) is decidable immediately
+    flex holds, is-maximum(k, 0.0)
+
+    case given.strict
+      save holds, is-below(k, 0.0)
+
+    case holds
+      back make tautology
+
+    back make contradiction
+
+  flex g, 0.0
+
+  walk names
+    take v
+    save g, whole-gcd(g, rounded.get(v))
+
+  flex bound, subtract(0.0, k)
+
+  case given.strict
+    save bound, subtract(subtract(0.0, k), 1.0)
+
+  firm tightened, round-down(divide(bound, g))
+  flex terms, make hash
+
+  walk names
+    take v
+    save terms.{v}, divide(rounded.get(v), g)
+
+  firm constant, subtract(0.0, tightened)
+  flex parts, make list
+
+  walk sorted-names(terms)
+    take v
+    firm c, terms.get(v)
+
+    parts.push('{v}:{c}')
+
+  firm joined, join(parts, ',')
+  firm made
+    make inequality
+      bind linear
+        make linear
+          bind terms, terms
+          bind constant, constant
+      bind strict, false
+  firm found
+    make kept
+      bind ineq, made
+      bind key, '{joined}|{constant}|<='
+
+  back found
+
+# normalize, dedup, and detect a contradiction in a constraint
+# set: the canonical constraints, or none if the set is already
+# unsatisfiable (a pure-constant `false`). Tautologies are
+# dropped. A key seen twice keeps its first place and its last
+# constraint, as a JavaScript map does. This curbs the
+# Fourier-Motzkin blowup: each elimination step otherwise
+# multiplies the row count, and duplicate rows pile up fast.
+task reduce-system
+  take ineqs, like list, like inequality
+  like maybe, like list, like inequality
+
+  flex seen, make hash
+  flex order, make list
+
+  walk ineqs
+    take one
+
+    sift normalize(one)
+      case contradiction
+        back make none
+      case tautology
+        turn next
+      case kept
+        case not(seen.has(key))
+          order.push(key)
+
+        save seen.{key}, ineq
+
+  flex out, make list
+  walk order
+    take key
+    out.push(seen.get(key))
+
+  back make some, out
+
+# eliminate one variable by Fourier-Motzkin: combine each
+# positive-coefficient row with each negative one. The result is
+# reduced (normalized and deduped) by the caller.
+task eliminate, mark private
+  take ineqs, like list, like inequality
+  take v, like text
+  like list, like inequality
+
+  flex positive, make list
+  flex negative, make list
+  flex out, make list
+
+  walk ineqs
+    take one
+    firm c, coefficient(one, v)
+    fork
+      case is-above(c, 0.000000000001)
+        positive.push(one)
+      miss
+        fork
+          case is-below(c, -0.000000000001)
+            negative.push(one)
+          miss
+            out.push(one)
+
+  walk positive
+    take p
+    firm cp, coefficient(p, v)
+
+    walk negative
+      take n
+      firm cn, coefficient(n, v)
+
+      # (-cn) * p + (cp) * n cancels v (both multipliers
+      # positive)
+      firm combined
+        make inequality
+          bind linear, plus(scale(p.linear, subtract(0.0, cn)), scale(n.linear, cp))
+          bind strict, or(p.strict, n.strict)
+
+      out.push(combined)
+
+  back out
+
+# integer tightening: the program variables are integers, so a
+# strict `l < 0` is exactly `l + 1 <= 0`. Tightening up front
+# makes the procedure integer-sound (it proves n > 0 => n >= 1,
+# which is false over the rationals)
+task tighten-strict
+  take ineqs, like list, like inequality
+  like list, like inequality
+
+  flex out, make list
+
+  walk ineqs
+    take one
+
+    fork
+      case one.strict
+        firm moved
+          make inequality
+            bind linear
+              make linear
+                bind terms, one.linear.terms
+                bind constant, add(one.linear.constant, 1.0)
+            bind strict, false
+
+        out.push(moved)
+      miss
+        out.push(one)
+
+  back out
+
+# a canonical key for a reduced constraint
+task canon-key, mark private
+  take one, like inequality
+  like text
+
+  flex parts, make list
+
+  walk sorted-names(one.linear.terms)
+    take v
+    firm c, one.linear.terms.get(v)
+    case is-above(absolute(c), 0.000000001)
+      firm whole, round(c)
+
+      parts.push('{v}:{whole}')
+
+  firm joined, join(parts, ',')
+  firm constant, round(one.linear.constant)
+  flex op, '\<='
+
+  case one.strict
+    save op, '\<'
+
+  back '{joined}|{constant}|{op}'
+
+# the satisfiability memo's key for a reduced system: two
+# systems that normalize to the same constraints share it
+task system-key
+  take system, like list, like inequality
+  like text
+
+  flex keys, make list
+  walk system
+    take one
+    keys.push(canon-key(one))
+
+  back join(sort(keys, utf16-order), ';')
+
+# deterministic caps on Fourier-Motzkin elimination so
+# adversarial systems fail closed instead of blowing up
+# exponentially
+task decide-row-most, mark private
+  like number
+
+  back 4000
+
+task decide-step-most, mark private
+  like number
+
+  back 100000
+
+# Is a REDUCED system unsatisfiable? Eliminate one variable per
+# round, always the cheapest, until none remain (every
+# constraint is pure-constant). Each round removes exactly one
+# variable, so this ends in (number of variables) rounds.
+#
+# Elimination order: prefer a variable whose coefficient is +/-1
+# in EVERY constraint, since eliminating one is integer-EXACT
+# (the combination introduces no scaling, so no divisibility is
+# lost). Eliminating a variable with a coefficient above 1 takes
+# the rational "real shadow", which drops the integer
+# information (`2x = y` would lose `2 | y`). So unit variables
+# go first; among ties, and among non-unit variables, the
+# cheapest (its positive count times its negative count) keeps
+# the row count down, the first of equals winning.
+task decide
+  take reduced, like list, like inequality
+  like boolean
+
+  flex system, reduced
+  flex vars, variables(system)
+  flex steps, 0
+
+  walk case, is-above(vars.length, 0)
+    case is-above(system.length, decide-row-most())
+      back false
+
+    flex best, ''
+    flex best-unit, 0
+    flex best-cost, 0
+    flex first, true
+
+    walk vars
+      take v
+      flex pos, 0
+      flex neg, 0
+      flex unit, true
+
+      walk system
+        take one
+        firm c, coefficient(one, v)
+        fork
+          case is-above(c, 0.000000000001)
+            save pos, add(pos, 1)
+          miss
+            case is-below(c, -0.000000000001)
+              save neg, add(neg, 1)
+
+        case
+          and
+            is-above(absolute(c), 0.000000000001)
+            is-above(absolute(subtract(absolute(c), 1.0)), 0.000000001)
+
+          save unit, false
+
+      flex key-unit, 1
+
+      case unit
+        save key-unit, 0
+
+      firm cost, multiply(pos, neg)
+
+      case
+        or
+          first
+          is-below(key-unit, best-unit)
+          and is-equal(key-unit, best-unit), is-below(cost, best-cost)
+
+        save best, v
+        save best-unit, key-unit
+        save best-cost, cost
+        save first, false
+
+    save steps, add(steps, add(best-cost, 1))
+
+    case is-above(steps, decide-step-most())
+      back false
+
+    sift reduce-system(eliminate(system, best))
+      # elimination exposed a contradiction
+      case none
+        back true
+      case some
+        take next
+        save system, next
+
+    save vars, variables(system)
+
+  # every remaining constraint is pure-constant; a positive
+  # constant is a contradiction
+  walk system
+    take one
+
+    case is-above(one.linear.constant, 0.000000001)
+      back true
+
+  # complete certified exact-BigInt Omega LIA fallback when
+  # Fourier-Motzkin real shadow leaves a satisfiable rational
+  # projection that may still have no integer solution. Every
+  # `unsat` answer is independently verified through
+  # `cert-tcb.term`; `sat` and budget-exhausted `unknown` fail
+  # closed to `false`.
+  sift omega-decide(reduced, default-omega-budget())
+    case unsat
+      back true
+    miss back false
+
+# the system whose unsatisfiability proves the goal: the
+# assumptions and the goal's negation
+task refutable
+  take assumptions, like list, like inequality
+  take goal, like inequality
+  like list, like inequality
+
+  flex out, make list
+  walk assumptions
+    take one
+    out.push(one)
+
+  out.push(negate(goal))
+  back out
+
+# decide `system` with an explicit Omega budget, exposing exact
+# `unsat` certificates, verified integer `sat` witnesses, or
+# structured `unknown` on budget exhaustion
+task certified-with-budget
+  take system, like list, like inequality
+  take budget, like omega-budget
+  like omega-status
+
+  back omega-decide(system, budget)
+
+# the refutation the search stands for, REBUILT as a derivation
+# (check/certificate.tree) and replayed by a checker that shares
+# nothing with the search. Only a refutation that replays
+# counts, so the trusted part of the linear prover is the
+# checker, not the search. proof-by-default-0022
+task certified
+  take system, like list, like inequality
+  like boolean
+
+  firm derivation, refutation(system)
+
+  case derivation.found
+    case check-refutation(system, derivation.step)
+      back true
+
+  sift omega-decide(system, default-omega-budget())
+    case unsat
+      back true
+    miss back false
+
+# ---- the prover's state (item term-self-host-001-0355, decision 057 rule 3) ----
+# THE LINEAR PROVER'S STATE, one per process, which
+# check/refine.ts makes and exports and holds.ts, twin.ts and
+# totality.ts share, as they shared its module state:
+#
+# - `sat-cache`: THE SATISFIABILITY MEMO. The same canonical constraint system
+# recurs often across a compile (many holds share one shape,
+# `n >= 0 |- n*n >= 0`), so the verdict is kept by the REDUCED
+# system's key, and two systems that normalize to the same
+# constraints share it. A long-running language server would
+# keep every system it ever saw, so at 50,000 entries
+# (`sat-cache-most`) it starts over: a verdict is a function of
+# its key, and forgetting one costs only the time to decide it
+# again (term-compiler-0028, decision 005). `sat-entries` counts
+# its keys
+#
+# - `uncertified`: how often the search said "proven" and its refutation then failed
+# to replay through the certificate checker, and how often a
+# polynomial prover's Gram certificate did not confirm its
+# answer. Each is a goal reported unproven rather than trusted,
+# and a nonzero count is a bug in the search worth chasing
+form refine-state, mark shared
+  link sat-cache
+    like hash
+      like text
+      like boolean
+  link sat-entries, like number
+  link uncertified, like number
+
+task verdict-table, mark private
+  like hash
+    like text
+    like boolean
+
+  back make hash
+
+task fresh-refine-state
+  like refine-state
+
+  back
+    make refine-state
+      bind sat-cache, verdict-table()
+      bind sat-entries, 0
+      bind uncertified, 0
+
+task sat-cache-most, mark private
+  like number
+
+  back 50000
+
+# is the system of constraints unsatisfiable? A contradiction
+# already manifest is; otherwise the reduced system is decided
+# once per key
+task unsatisfiable, mark private
+  take state, like refine-state
+  take ineqs, like list, like inequality
+  like boolean
+
+  sift reduce-system(tighten-strict(ineqs))
+    case none
+      back true
+
+    case some
+      take reduced
+      firm cache-key, system-key(reduced)
+
+      case state.sat-cache.has(cache-key)
+        back state.sat-cache.get(cache-key)
+
+      firm verdict, decide(reduced)
+
+      case is-minimum(state.sat-entries, sat-cache-most())
+        save state.sat-cache, verdict-table()
+        save state.sat-entries, 0
+
+      save state.sat-cache.{cache-key}, verdict
+      save state.sat-entries, add(state.sat-entries, 1)
+
+      back verdict
+
+# DOES THE CONJUNCTION OF ASSUMPTIONS IMPLY THE GOAL? Valid iff
+# the assumptions and the goal's negation are unsatisfiable, and
+# only a refutation that replays through the certificate checker
+# counts (proof-by-default-0022)
+task proves-in
+  take state, like refine-state
+  take assumptions, like list, like inequality
+  take goal, like inequality
+  like boolean
+
+  fork
+    mark unsafe
+    flex system, refutable(assumptions, goal)
+    case not(unsatisfiable(state, system))
+      back false
+    case certified(system)
+      back true
+    save state.uncertified, add(state.uncertified, 1)
+    back false
+
+  halt take
+    take problem
+    back false
+
+# a polynomial prover's answer that its Gram certificate did not
+# confirm (check/nonlinear.tree), counted the same way
+task note-uncertified
+  take state, like refine-state
+
+  save state.uncertified, add(state.uncertified, 1)

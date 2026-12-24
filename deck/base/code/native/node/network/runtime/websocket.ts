@@ -1,6 +1,6 @@
 // WebSocket client runtime over node's global WebSocket (the browser-style API, stable since node 22).
 // Uses O(1) head-index ring queues with slot clearing for both incoming frames and waiting receivers
-// so send-then-receive is race-free with zero O(n) shift(). Reached only through @term/base/network/websocket.
+// so send-then-receive is race-free with zero O(n) shift(). Reached only through @fate/base/network/websocket.
 type WebSocketFrame = { kind: string; data: string }
 type WebSocketWaiter = (frame: WebSocketFrame) => void
 type WebSocketHandle = {

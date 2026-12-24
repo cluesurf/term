@@ -1,6 +1,6 @@
 # Term Parsers, Dialects, Serializers, and Cursors
 
-Choose between compiler dialects (`role.term` and built-in mills over `.term` ASTs), single-grammar multi-mode `mine`/`mint` parsers (`full`, `stream`, `select`), declarative `lace` text and binary serializers, `@term/grammar` runtime parsers, hand-written `@term/grammar/feed` cursors, and structured data serialization (`tree/code` and `term convert`).
+Choose between compiler dialects (`role.term` and built-in mills over `.term` ASTs), single-grammar multi-mode `mine`/`mint` parsers (`full`, `stream`, `select`), declarative `lace` text and binary serializers, `@fate/grammar` runtime parsers, hand-written `@fate/grammar/feed` cursors, and structured data serialization (`tree/code` and `term convert`).
 
 ## Dialect Routing (`role.term`)
 
@@ -33,7 +33,7 @@ Each rule accepts `take <glob>` (`@` means package root), `miss <glob>` under `t
 Inline math/unit scopes work inside ordinary `code` via `role note, <expr>`, balanced `role note(...)`, an indented `role note` block, or by importing `note` directly:
 
 ```term
-load @term/grammar/text/note
+load @fate/grammar/text/note
   find note
 
 task check-rate
@@ -76,7 +76,7 @@ mine log-header-only
 
 ## Declarative Serializers (`lace`)
 
-Use the `lace` DSL (`lace <name>` backed by `@term/base/lace/sink`, `@term/base/lace/layout`, and `@term/base/lace/bytes`) for all code emitters, document formatters, SQL/GLSL/HTML/PDF renderers, and binary container writers instead of hand-rolled string concatenation loops or ad-hoc byte builders:
+Use the `lace` DSL (`lace <name>` backed by `@fate/base/lace/sink`, `@fate/base/lace/layout`, and `@fate/base/lace/bytes`) for all code emitters, document formatters, SQL/GLSL/HTML/PDF renderers, and binary container writers instead of hand-rolled string concatenation loops or ad-hoc byte builders:
 
 ```term
 lace render-pair
@@ -93,8 +93,8 @@ lace write-header
   emit u16-big, version
 ```
 
-- `lace <name>` with `mark layout`: compiles into Wadler-Lindig pretty-printing over `@term/base/lace/layout` (`group`, `nest`, `line`, `soft-line`) streaming directly to a `@term/base/lace/sink` buffer.
-- `lace <name>` with `mark bytes`: compiles into big/little-endian binary emission over `@term/base/lace/bytes` with automatic length patching and zero intermediate string allocations.
+- `lace <name>` with `mark layout`: compiles into Wadler-Lindig pretty-printing over `@fate/base/lace/layout` (`group`, `nest`, `line`, `soft-line`) streaming directly to a `@fate/base/lace/sink` buffer.
+- `lace <name>` with `mark bytes`: compiles into big/little-endian binary emission over `@fate/base/lace/bytes` with automatic length patching and zero intermediate string allocations.
 
 ## Build-Time Mills (`mine.term`, `mint.term`, `base.term` under `role mill`)
 
@@ -132,25 +132,25 @@ Mill syntax reminders:
 - `mine` keywords are `mine term, term <w>`, `mine term`, `mine text`, `mine code`, `mine path`, `mine list`, `mine any`, `mine maybe`, `mine form, like <rule>`, `mine node`, and `site <var>`.
 - `mint` keywords are `mint <rule>, like <form>`, `case <site>`, `case <site>, mint <subrule>`, and `hook make / make <form> / bind ...`. Duplicate rule names within one role are rejected.
 
-## `@term/grammar` Shipped Readers and Compiled `mine.term` Grammars
+## `@fate/grammar` Shipped Readers and Compiled `mine.term` Grammars
 
-Link `@term/grammar` in `deck.term` to use shipped pure-Term readers or compile feed grammars.
+Link `@fate/grammar` in `deck.term` to use shipped pure-Term readers or compile feed grammars.
 
 | format | import path | capabilities |
 | --- | --- | --- |
-| Cursor and writer | `@term/grammar/feed` | `feed-cursor`, `text-cursor`, streaming cursors, `make-writer` |
-| JSON | `@term/grammar/text/json/code` | `read-json`, `read-json-stream`, `write-json` |
-| Hex | `@term/grammar/text/hex/code` | Read and write |
-| Math and units | `@term/grammar/text/note/read` | Interpreted packrat PEG `make-mine-engine` reader |
-| LaTeX math | `@term/grammar/text/latex/read` | Precompiled rule reader |
-| ANSI escapes | `@term/grammar/text/ansi/code` | Write only |
-| Gzip framing | `@term/grammar/blob/gzip/code` | Header/trailer read and write (no DEFLATE yet) |
-| PDF 1.7 | `@term/grammar/blob/pdf/1.7/object/code`, `.../code` | Objects read/write, content operators write |
-| OpenType tables | `@term/grammar/blob/font/otf/table/<t>/code` | `read-otf-<t>-table` / `write-otf-<t>-table` for `head`, `hhea`, `maxp`, `os2`, `cmap`, `loca`, `glyf` + `shared/code` (`read-u16`, `read-u32`, `write-u16`, `write-u32`) |
+| Cursor and writer | `@fate/grammar/feed` | `feed-cursor`, `text-cursor`, streaming cursors, `make-writer` |
+| JSON | `@fate/grammar/text/json/code` | `read-json`, `read-json-stream`, `write-json` |
+| Hex | `@fate/grammar/text/hex/code` | Read and write |
+| Math and units | `@fate/grammar/text/note/read` | Interpreted packrat PEG `make-mine-engine` reader |
+| LaTeX math | `@fate/grammar/text/latex/read` | Precompiled rule reader |
+| ANSI escapes | `@fate/grammar/text/ansi/code` | Write only |
+| Gzip framing | `@fate/grammar/blob/gzip/code` | Header/trailer read and write (no DEFLATE yet) |
+| PDF 1.7 | `@fate/grammar/blob/pdf/1.7/object/code`, `.../code` | Objects read/write, content operators write |
+| OpenType tables | `@fate/grammar/blob/font/otf/table/<t>/code` | `read-otf-<t>-table` / `write-otf-<t>-table` for `head`, `hhea`, `maxp`, `os2`, `cmap`, `loca`, `glyf` + `shared/code` (`read-u16`, `read-u32`, `write-u16`, `write-u32`) |
 
 ### Compiling a Feed Grammar (`mine.term` outside `role mill`)
 
-Any file named `mine.term` outside `role mill` containing `feed-rule` declarations compiles into `@term/grammar/feed` `.term` tasks (`mine version` compiles to `read-version`). The compiler infers the substrate automatically from rule words (`byte`, `int`, `bytes` -> `feed-cursor`, whereas `char`, `text`, `range` -> `text-cursor`). Grammar rules using neither fail the build.
+Any file named `mine.term` outside `role mill` containing `feed-rule` declarations compiles into `@fate/grammar/feed` `.term` tasks (`mine version` compiles to `read-version`). The compiler infers the substrate automatically from rule words (`byte`, `int`, `bytes` -> `feed-cursor`, whereas `char`, `text`, `range` -> `text-cursor`). Grammar rules using neither fail the build.
 
 ```term
 load ./code
@@ -175,16 +175,16 @@ mine digits
       bind head, '9'
 ```
 
-Critical execution rules for `@term/grammar` grammars:
-- Compiled `mine.term` parsers dispatch `mine any` deterministically on **1-character `first-of` lookahead without backtracking**. By contrast, the interpreted packrat PEG engine (`mine-text.term`, used by `@term/grammar/text/note/read`) tries ordered choices with memoization.
+Critical execution rules for `@fate/grammar` grammars:
+- Compiled `mine.term` parsers dispatch `mine any` deterministically on **1-character `first-of` lookahead without backtracking**. By contrast, the interpreted packrat PEG engine (`mine-text.term`, used by `@fate/grammar/text/note/read`) tries ordered choices with memoization.
 - Compiled `mine.term` grammars accept **only `mine byte`** inside `mine until`.
 - Runtime feed grammars invoke other rules with `mine form, form <rule>` (not `like`) and bind captures with `send <name>` (not `site`).
 - Additional feed-grammar constructs include `mine value` (Term expression, defaulting to the last `send`), `mine list` (optional `bind count, read <n>`), `mine mark` (`bind width`), `mine maybe` (optional `test` guard), `mine not` (zero-width negative lookahead), `mine char` / `mine text` / `mine range` (`bind base`, `bind head`), `bind <name>` over bare `mine text` (span capture), `check <op>` (`bind start`, `bind front` -> `maybe`), `mine let, name <v>`, `start <param>`, `mark stream`, `mark emit`, `mark seek`, and `want`.
 - Compiled `mine.term` outputs directly into `host/<path>.ts`, and Term modules cannot import `read-*` from a `mine.term` directly yet (call from host code or write cursor tasks directly). No `mine case`, `mine skip`, `mine bits`, or `mint` writer codegen exists yet, and `mine at` is dropped.
 
-## Hand-Written Text and Binary Cursors (`@term/grammar/feed`)
+## Hand-Written Text and Binary Cursors (`@fate/grammar/feed`)
 
-All `@term/grammar` readers share mutable cursor structs storing their position in a one-element `list` (so mutations survive across value-copy backends like Rust and Swift without violating Term's `lost-writes` check).
+All `@fate/grammar` readers share mutable cursor structs storing their position in a one-element `list` (so mutations survive across value-copy backends like Rust and Swift without violating Term's `lost-writes` check).
 
 ### Text Cursors
 
@@ -221,7 +221,7 @@ firm subtable, read-otf-cmap-subtable(cursor)
 seek(cursor, prior)
 ```
 
-`@term/grammar/feed` exposes sub-byte bitfields (`read-bits`), UTF-8 rune decoding (`read-rune`), byte alignment (`align-byte`), and IEEE-754 floats (`read-float`) over streaming cursors.
+`@fate/grammar/feed` exposes sub-byte bitfields (`read-bits`), UTF-8 rune decoding (`read-rune`), byte alignment (`align-byte`), and IEEE-754 floats (`read-float`) over streaming cursors.
 
 ## Structured Data, `tree/code`, and `term convert`
 
@@ -236,4 +236,4 @@ Data files permit five heads (`host`, `list`, `mesh`, `tree`, `fuse`) and six li
 | `--code`, `--canonical` | Encodes `tree/code` deduplicating key tables and interned strings (`--canonical` skips Zstandard for deterministic hashing) |
 | `--check` | Validates data syntax without printing output (exits `1` on duplicate keys or syntax defects) |
 
-`@term/application/http/code` provides `code-response(data)` and `code-of-request(request)` over `application/tree+code` with transparent Zstandard negotiation (`code-defect` on malformed payloads, `413` past 64 MiB unpacked).
+`@fate/application/http/code` provides `code-response(data)` and `code-of-request(request)` over `application/tree+code` with transparent Zstandard negotiation (`code-defect` on malformed payloads, `413` past 64 MiB unpacked).

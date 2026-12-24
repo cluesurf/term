@@ -30,9 +30,9 @@ Under concise default syntax, `list T` shortens `like list, like T` and `hash K,
 
 - **`number` (and aliases `integer`, `size`)**: whole numbers with truncating integer division toward zero. Overflow never wraps: it halts uncatchably (`__TermStop` on TS past `±(2^53 - 1)`, `checked_*` panic on Rust, `termStop` + `exit(1)` on Swift, `TermStop` on Kotlin past signed 64-bit `-2^63..2^63 - 1`). Division/remainder by zero raises a catchable `defect` exception on TS/Kotlin and traps on Rust/Swift.
 - **`natural-number`**: compiles as `number` at runtime, carries `n >= 0` in the proof layer, and uses saturating/truncating natural subtraction (`max(0, a - b)`) so numeric ring unfolding skips tasks taking `natural-number`.
-- **`float` (`f32`, `f64`)**: 64-bit IEEE-754 floating point, unchecked for overflow. Exact nearest-even rounding is guaranteed across all four backends for `add`, `subtract`, `multiply`, `divide`, and `square-root`. `number` widens directionally to `float`, while passing `float` where `number` is expected is refused (convert via `to-number` in `@term/base/float`).
-- **`decimal`**: `like decimal` is refused by the compiler (`decimal` is not a built-in scalar type). Load `big-decimal` from `@term/base/decimal` for exact base-10 arithmetic backed by `@term/base/integer/big`.
-- **Fixed-width integers (`u8`, `u16`, `u32`, `u64`, `u128`, `i8`, `i16`, `i32`, `i64`, `i128`)**: compile to `number` at runtime (`i64`/`Int`/`Long` on native targets, 53-bit safe integer on JavaScript targets). Compile-time literal checking enforces both the mathematical width bounds AND the honest runtime-representable bounds of the target (`runtime-width-limit-of` in `checker-switches.term`) so checked programs never silently truncate or wrap `u64`, `u128`, or `i128` at runtime. `TERM_WIDTH_RANGES` defaults **ON** (`TERM_WIDTH_RANGES=0` opts out), keeping container element widths invariant (`list<u8>` is incompatible with `list<number>`) and generating tier-0 proof obligations for computed values. Runtime checked/wrapping/saturating conversions live in `@term/base/integer/unsigned` and `@term/base/integer/signed`, and full arbitrary-precision or 128-bit values live in `@term/base/integer/big` and `@term/base/integer/128`.
+- **`float` (`f32`, `f64`)**: 64-bit IEEE-754 floating point, unchecked for overflow. Exact nearest-even rounding is guaranteed across all four backends for `add`, `subtract`, `multiply`, `divide`, and `square-root`. `number` widens directionally to `float`, while passing `float` where `number` is expected is refused (convert via `to-number` in `@fate/base/float`).
+- **`decimal`**: `like decimal` is refused by the compiler (`decimal` is not a built-in scalar type). Load `big-decimal` from `@fate/base/decimal` for exact base-10 arithmetic backed by `@fate/base/integer/big`.
+- **Fixed-width integers (`u8`, `u16`, `u32`, `u64`, `u128`, `i8`, `i16`, `i32`, `i64`, `i128`)**: compile to `number` at runtime (`i64`/`Int`/`Long` on native targets, 53-bit safe integer on JavaScript targets). Compile-time literal checking enforces both the mathematical width bounds AND the honest runtime-representable bounds of the target (`runtime-width-limit-of` in `checker-switches.term`) so checked programs never silently truncate or wrap `u64`, `u128`, or `i128` at runtime. `TERM_WIDTH_RANGES` defaults **ON** (`TERM_WIDTH_RANGES=0` opts out), keeping container element widths invariant (`list<u8>` is incompatible with `list<number>`) and generating tier-0 proof obligations for computed values. Runtime checked/wrapping/saturating conversions live in `@fate/base/integer/unsigned` and `@fate/base/integer/signed`, and full arbitrary-precision or 128-bit values live in `@fate/base/integer/big` and `@fate/base/integer/128`.
 
 | Type | Mathematical range | Native runtime `number` cap | JS/TS runtime `number` cap | Literal validation | Overflow behavior |
 | --- | --- | --- | --- | --- | --- |
@@ -40,7 +40,7 @@ Under concise default syntax, `list T` shortens `like list, like T` and `hash K,
 | `i8` / `i16` / `i32` | `-128..127` / `-32768..32767` / `-2^31..2^31-1` | Exact | Exact | Compile-time error outside range | Checked halt |
 | `i64` | `-2^63..2^63-1` | Exact (`i64`/`Int`/`Long`) | `±(2^53 - 1)` | Compile-time error past target cap | Checked halt |
 | `u64` | `0..2^64-1` (`18446744073709551615`) | Capped at `0..2^63-1` (`i64::MAX`) | Capped at `0..2^53-1` | Compile-time error `< 0` or past runtime cap (use `big-integer` above cap) | Checked halt |
-| `u128` / `i128` | `0..2^128-1` / `-2^127..2^127-1` | Capped at signed `i64` when written as `number` | Capped at `±(2^53 - 1)` | Compile-time error outside runtime cap (use `@term/base/integer/128` / `big-integer`) | Checked halt |
+| `u128` / `i128` | `0..2^128-1` / `-2^127..2^127-1` | Capped at signed `i64` when written as `number` | Capped at `±(2^53 - 1)` | Compile-time error outside runtime cap (use `@fate/base/integer/128` / `big-integer`) | Checked halt |
 | `big-integer` | Unbounded | Exact arbitrary precision | Exact arbitrary precision | Exact decimal strings (`make-big-integer`) | Unbounded |
 
 ## Inference and generics
@@ -153,18 +153,18 @@ task double-score
 
 - **`wear` vs `suit`**: `wear` implements a mask inside a `form`. `suit` implements a mask externally (including conditional instances with `need` bounds and tie-breaking via `mark priority`). Term enforces no global orphan-coherence restriction across unmerged packages, so keep `suit` beside either the `form` or the `mask` to prevent split-package instance conflicts.
 - **Multi-parameter masks and defaults**: `mask` supports multiple `head` parameters (`mark out` and `mark semi-out` guide output inference), mask inheritance, default task bodies, and `like self` return/parameter types.
-- **Operator masks (`@term/base/arithmetic`)**: wearing `addition`, `subtraction`, `multiplication`, `division`, or `negation` dispatches `add`, `subtract`, `multiply`, `divide`, and `negate` directly to the worn tasks.
+- **Operator masks (`@fate/base/arithmetic`)**: wearing `addition`, `subtraction`, `multiplication`, `division`, or `negation` dispatches `add`, `subtract`, `multiply`, `divide`, and `negate` directly to the worn tasks.
 - **Target lowering**: dictionary passing on TS, `trait`/`impl` on Rust, `protocol`/`extension` on Swift, `interface` + class conformance on Kotlin.
 
 ## Optionality and explicit results (`maybe`, `result`)
 
-Term has no `null`. Use `need false` on a form field when omitted fields default to empty values, or use `@term/base/maybe` and `@term/base/result`:
+Term has no `null`. Use `need false` on a form field when omitted fields default to empty values, or use `@fate/base/maybe` and `@fate/base/result`:
 
 ```term
-load @term/base/maybe
+load @fate/base/maybe
   find maybe
 
-load @term/base/result
+load @fate/base/result
   find result
 
 form maybe-example
@@ -174,8 +174,8 @@ form maybe-example
   link fallback-age, like number, need false
 ```
 
-- **`maybe` (`@term/base/maybe`)**: `head t`, `case some` (`link value, like t`), `case none`. Methods: `is-some`, `is-none`, `unwrap-or`, `map`, `and-then`.
-- **`result` (`@term/base/result`)**: `head t`, `head e`, `case okay` (`link value, like t`), `case error` (`link value, like e`). Methods: `to-maybe`, `is-okay`, `is-error`, `unwrap-or`, `map`, `map-error`.
+- **`maybe` (`@fate/base/maybe`)**: `head t`, `case some` (`link value, like t`), `case none`. Methods: `is-some`, `is-none`, `unwrap-or`, `map`, `and-then`.
+- **`result` (`@fate/base/result`)**: `head t`, `head e`, `case okay` (`link value, like t`), `case error` (`link value, like e`). Methods: `to-maybe`, `is-okay`, `is-error`, `unwrap-or`, `map`, `map-error`.
 - **When to use `result` vs `halt`**: use `halt` + `halt take` for typed control-flow exceptions tracked in raise sets. Use `result` when storing or passing success/failure values inside data structures or collections.
 
 ## Gradual boundary (`unknown`, `dynamic`, `dock type`)

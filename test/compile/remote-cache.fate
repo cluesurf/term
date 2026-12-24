@@ -1,0 +1,295 @@
+# A remote cache warms a second project from the first one's
+# push
+
+# Ported from remote-cache.ts by statement (item
+# term-self-host-001-0623), one test per `ok` in its order. An
+# in-test HTTP cache server stands up on
+# @fate/base/network/server, one project's local cache is pushed
+# to it through call/work/cache/remote-store.tree, a second
+# empty cache pulls, and a cold compile in the second project
+# then reads the pulled entries. The story runs once, and each
+# test reads one of its facts.
+load @fate/base/test/temp
+  find temp-folder
+
+load @fate/base/bytes
+  find from-byte-list
+
+load @fate/base/file
+  find read-bytes
+  find write, name write-file
+
+load @fate/base/file/blocking
+  find exists, name path-exists
+
+load @fate/base/file/create
+  find make-folder
+
+load @fate/base/file/directory
+  find list, name folder-list
+
+load @fate/base/json
+  find make-array
+  find make-object
+  find set-field
+  find push-item
+  find from-text
+  find format
+
+load @fate/base/network/http
+  find open-exchange
+  find cancel-exchange
+
+load @fate/base/network/server
+  find start, name start-server
+  find stop, name stop-server
+
+load @fate/base/network/server/request
+  find request
+
+load @fate/base/network/server/response
+  find response
+  find make-ok
+  find make-bytes
+  find make, name make-response
+  find with-content-type
+
+load @fate/base/path
+  find join, name path-join
+  find directory, name path-directory
+
+load @fate/base/text
+  find split
+
+load ../support/compiling
+  find compile-text
+  find compile-choice
+
+load ../support/separate-compiling
+  find make-cache-with
+  find disk-cache-store
+
+load @fate/command/work/cache/entry-layout
+  find entry-path-by-slug
+
+load @fate/command/work/cache/remote-store
+  find is-kind
+  find local-entries
+  find push-remote-cache
+  find pull-remote-cache
+
+firm source
+  role fate
+    task triple
+      take n, like number
+      like number
+      send back
+        call multiply
+          read n
+          code 3
+
+firm token, 'secret'
+
+# the status of a GET of `url` sent with a bearer `auth-token`
+task status-with, mark async
+  take url, like text
+  take auth-token, like text
+  like number
+
+  flex headers, make hash
+
+  headers.set('authorization', 'Bearer {auth-token}')
+
+  firm answer, open-exchange('GET', url, from-byte-list(make list), headers)
+  firm code, answer.status
+
+  cancel-exchange(answer)
+  back code
+
+# minimal in-test remote cache server speaking the GET-index /
+# GET / PUT protocol over `store`
+task handle-remote
+  take store, like text
+  take req, like request
+  like response
+
+  case
+    not
+      and(req.headers.has('authorization'), is-equal(req.headers.get('authorization'), 'Bearer {token}'))
+
+    back make-response(401, 'unauthorized')
+
+  case and(is-equal(req.method, 'GET'), is-equal(req.path, '/index'))
+    firm arr, make-array()
+
+    walk local-entries(store)
+      take entry
+      firm obj, make-object()
+
+      set-field(obj, 'kind', from-text(entry.kind))
+      set-field(obj, 'version', from-text(entry.version))
+      set-field(obj, 'key', from-text(entry.key))
+      push-item(arr, obj)
+
+    back with-content-type(make-ok(format(arr)), 'application/json')
+
+  firm parts, split(req.path, '/')
+
+  fork test, is-equal(parts.length, 4)
+    hold
+      firm kind, parts.1
+      firm version, parts.2
+      firm key, parts.3
+
+      case not(is-kind(kind))
+        back make-response(400, 'bad kind')
+
+      firm file, entry-path-by-slug(store, kind, version, key)
+
+      case is-equal(req.method, 'GET')
+        case not(path-exists(file))
+          back make-response(404, 'miss')
+
+        back
+          with-content-type(make-bytes(read-bytes(file)), 'application/octet-stream')
+
+      case is-equal(req.method, 'PUT')
+        make-folder(path-directory(file))
+        write-file(file, req.body)
+
+        back with-content-type(make-ok('\{"ok":true\}'), 'application/json')
+
+  back make-response(404, 'not found')
+
+form remote-story
+  link built-ok, like boolean
+  link a-mills, like number
+  link pushed, like number
+  link pushed-again, like number
+  link pulled, like number
+  link misses, like number
+  link disk-hits, like number
+  link cold-ok, like boolean
+  link same-output, like boolean
+  link unauthorized, like number
+
+form remote-told, mark shared
+  link held, like list, like remote-story
+
+firm told, make remote-told, bind held, make list
+
+task story, mark async
+  like remote-story
+
+  case is-above(told.held.length, 0)
+    back told.held.0
+
+  firm made, run-story()
+
+  told.held.push(made)
+  back made
+
+task run-story, mark async
+  like remote-story
+
+  firm root, temp-folder('seed-remote-')
+  firm store, path-join(root, 'store')
+  firm project-a, path-join(path-join(path-join(root, 'a'), '.seed'), 'cache')
+  firm project-b, path-join(path-join(path-join(root, 'b'), '.seed'), 'cache')
+
+  make-folder(project-a)
+  make-folder(project-b)
+
+  firm handler
+    task
+      take req, like request
+      like response
+
+      back handle-remote(store, req)
+  firm server, start-server(0, '127.0.0.1', handler)
+  firm endpoint, 'http://127.0.0.1:{server.port}'
+
+  # project A: compile, which fills A's local disk cache, then
+  # push to the remote
+  firm cache-a, make-cache-with(disk-cache-store(project-a, 'v1'), 'v1')
+  firm built
+    compile-text source
+      make compile-choice
+        bind file, 'a.tree'
+        bind cache, cache-a.state
+  firm a-mills, folder-list(path-join(project-a, 'mill')).length
+  firm pushed, push-remote-cache(project-a, endpoint, token)
+  firm pushed-again, push-remote-cache(project-a, endpoint, token)
+
+  # project B: an empty cache, pulled from the remote to warm it
+  firm pulled, pull-remote-cache(project-b, endpoint, token)
+
+  # a cold compile in B, a fresh cache in memory over the same
+  # folder, reads the pulled entries and rebuilds nothing
+  firm cache-b, make-cache-with(disk-cache-store(project-b, 'v1'), 'v1')
+  firm cold
+    compile-text source
+      make compile-choice
+        bind file, 'a.tree'
+        bind cache, cache-b.state
+  firm same
+    and
+      cold.ok
+      built.ok
+      is-equal(cold.emitted, built.emitted)
+
+  # a wrong token is refused
+  firm unauthorized, status-with('{endpoint}/index', 'wrong')
+
+  stop-server(server)
+
+  back
+    make remote-story
+      bind built-ok, built.ok
+      bind a-mills, a-mills
+      bind pushed, pushed
+      bind pushed-again, pushed-again
+      bind pulled, pulled
+      bind misses, cache-b.misses
+      bind disk-hits, cache-b.disk-hits
+      bind cold-ok, cold.ok
+      bind same-output, same
+      bind unauthorized, unauthorized
+
+test 'project A compiles + writes its local cache'
+  firm seen, story()
+
+  want seen.built-ok
+  want is-above(seen.a-mills, 0)
+
+test 'push uploads A local artifacts to the remote'
+  firm seen, story()
+
+  want is-above(seen.pushed, 0)
+
+test 'a second push is a no-op (remote already has them)'
+  firm seen, story()
+
+  want is-equal(seen.pushed-again, 0)
+
+test 'pull downloads the artifacts into B'
+  firm seen, story()
+
+  want is-above(seen.pulled, 0)
+  want is-equal(seen.pulled, seen.pushed)
+
+test 'B cold compile hits the warmed remote cache'
+  firm seen, story()
+
+  want is-equal(seen.misses, 0)
+  want is-above(seen.disk-hits, 0)
+
+test 'B output equals A output'
+  firm seen, story()
+
+  want seen.same-output
+
+test 'the remote rejects a bad token'
+  firm seen, story()
+
+  want is-equal(seen.unauthorized, 401)

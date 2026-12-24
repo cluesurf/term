@@ -1,0 +1,414 @@
+# A COMPONENT'S LOWERED CODE IS TYPE-CHECKED.
+#
+# Views are lowered to plain functions over the render runtime
+# AFTER the checker (compile/view-lower.tree runs last, after
+# simplify), so the code a component actually runs was never
+# checked: `read read-signal(count)` handed a `number` to
+# `make-dynamic-text`, which takes a task to `text`, and the
+# build went on (guides: applications/web/components,
+# 2026-10-03). The checker reads a `view` as markup and cannot
+# see that call.
+#
+# So a program with a component of this file is checked a second
+# time with its views lowered: a copy taken before the main
+# check (which annotates the program it reads), lowered, and put
+# through the surface pass and the kernel, as the main program
+# is. The kernel is needed: the surface pass is gradual about a
+# closure's result and lets that call through, and the kernel
+# refuses it in ordinary code as well. An error the copy raises
+# inside a component of this file refuses the build. The main
+# check has already passed by then, so anything else the copy
+# says is about the lowering itself and is left to the
+# lowering's own tests.
+#
+# Ported from check/views.ts (item term-self-host-001-0103),
+# which stays as the face. Both passes are Term and loaded by
+# their `.tree` names, with no dock (item
+# term-self-host-001-2083): the surface pass is
+# check/inferring-main.tree's `infer-program` (the whole lowered
+# program, no profile, the checked program written back to
+# `lowered` so the kernel reads it), and the kernel is
+# compile/program-proofs.tree's shared `kernel-elaboration` over
+# the run's records (ruling 1262 (a) and Decide 1997 (b) of
+# term/self-host/change/001-finish-self-host: checker switches,
+# overload groups, refine, hold state, product work and profile,
+# and judge state), handed down by compile/program-types.tree.
+# The runtime names the lowering writes are the gate's
+# overload-bound `runtime`, handed in as its hash and listed in
+# its order.
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/compiler/parser/diagnostic
+  find diagnostic
+  find span
+
+load @fate/compiler/compile/node
+  find statement
+  find type
+  find view-node
+  find expression-type
+
+load ./inequality
+  find hold-calls-over
+
+load ./inferring/state
+  find infer-profile
+
+load ./inferring/main
+  find infer-program
+
+load @fate/compiler/compile/program/proofs
+  find proofs-given
+  find kernel-elaboration
+  find kernel-diagnostic-of
+
+load @fate/compiler/compile/view/lower
+  find lower-views-typed
+  find runtime-bound
+  find view-walk-key
+
+# a whole program, deep-copied as the original's
+# `structuredClone`. Natively a value is already a copy
+bind views-clone
+  take value, like list, like statement
+  like list, like statement
+
+  case node
+    role typescript
+      structuredClone({value})
+  case browser
+    role typescript
+      structuredClone({value})
+  case rust
+    role rust
+      {value}
+  case swift
+    role swift
+      {value}
+  case kotlin
+    role kotlin
+      {value}
+
+# the copy to check later, or none when the file defines no
+# component
+task copy-for-views
+  take program, like list, like statement
+  take file, like text
+  like maybe, like list, like statement
+
+  walk program
+    take one
+
+    sift one
+      case view
+        sift span.file
+          case some
+            take view-file
+
+            case is-equal(view-file, file)
+              firm copied, views-clone(program)
+              back make some, copied
+
+          case none
+            turn next
+
+      miss turn next
+
+  back make none
+
+# the diagnostics the host hands back, decoded element by
+# element from `unknown`
+task as-diagnostics, mark private
+  take value, like list, like unknown
+  like list, like diagnostic
+
+  flex out, make list
+  walk value
+    take item
+    out.push(kernel-diagnostic-of(item))
+
+  back out
+
+# whether a position is at or after a span's start and at or
+# before its end
+task within-span, mark private
+  take line, like number
+  take column, like number
+  take view-span, like span
+  like boolean
+
+  firm start, view-span.start
+  firm end, view-span.end
+  firm after
+    or
+      is-above(line, start.line)
+      and is-equal(line, start.line), is-minimum(column, start.column)
+  firm before
+    or
+      is-below(line, end.line)
+      and is-equal(line, end.line), is-maximum(column, end.column)
+
+  back and(after, before)
+
+# inside a component of this file, by the source position the
+# lowering kept: the user's own expressions keep theirs, and
+# what the lowering built carries the component's
+task inside-views, mark private
+  take one, like diagnostic
+  take file, like text
+  take views, like list, like span
+  like boolean
+
+  sift one.span.file
+    case some
+      take at-file
+
+      case is-unequal(at-file, file)
+        back false
+    case none
+      back false
+
+  firm line, one.span.start.line
+  firm column, one.span.start.column
+
+  walk views
+    take view-span
+
+    case within-span(line, column, view-span)
+      back true
+
+  back false
+
+# each walk's item type as the main check found it, by
+# view-walk-key, from this file's views in the checked program:
+# the element of the walk's iterable as that check wrote it on
+# the iterable. A type holding a variable, a task, `unknown` or
+# `dynamic` is left out, and its walk's item stays as the
+# lowering gave it before (term-self-host-001-1095, ruled in
+# 1108)
+task walk-item-types
+  take checked, like list, like statement
+  take file, like text
+  like hash
+    like text
+    like type
+
+  flex out, make hash
+
+  walk checked
+    take one
+
+    sift one
+      case view
+        sift span.file
+          case some
+            take view-file
+
+            case is-equal(view-file, file)
+              save out, gather-item-types(body, span, name, out)
+          case none
+            turn next
+
+      miss turn next
+
+  back out
+
+# the walks under these nodes of the view `view-name`, in an
+# element's children, a fork's branches and otherwise, and a
+# walk's own body
+task gather-item-types, mark private
+  take nodes, like list, like view-node
+  take view-span, like span
+  take view-name, like text
+  take found
+    like hash
+      like text
+      like type
+  like hash
+    like text
+    like type
+
+  flex out, found
+
+  walk nodes
+    take member
+
+    sift member
+      case element
+        save out, gather-item-types(children, view-span, view-name, out)
+
+      case fork
+        walk branches
+          take branch
+          save out, gather-item-types(branch.body, view-span, view-name, out)
+
+        # walked where it is, never handed to a call, which
+        # would write an empty list into the program (traps
+        # T003)
+        flex others, make list
+        walk otherwise
+          take other
+          others.push(other)
+
+        save out, gather-item-types(others, view-span, view-name, out)
+
+      case walk
+        sift expression-type(iterable)
+          case some
+            take walked-type
+
+            sift walked-type
+              case array
+                case is-plain-type(element)
+                  firm key, view-walk-key(view-span, view-name, span)
+                  save out.{key}, element
+              miss firm nothing, 0
+
+          case none
+            firm nothing, 0
+
+        save out, gather-item-types(body, view-span, view-name, out)
+
+      miss firm nothing, 0
+
+  back out
+
+# a type the lowering may write on a parameter as it stands: no
+# variable, task, `unknown` or `dynamic` anywhere in it
+task is-plain-type, mark private
+  take given, like type
+  like boolean
+
+  sift given
+    case array
+      back is-plain-type(element)
+    case map
+      back and(is-plain-type(key), is-plain-type(value))
+
+    case named
+      # `need false` lists, copied where they are read
+      flex type-args, make list
+      walk args
+        take type-arg
+        type-args.push(type-arg)
+
+      walk type-args
+        take one-arg
+
+        case not(is-plain-type(one-arg))
+          back false
+
+      flex index-args, make list
+      walk value-args
+        take index-arg
+        index-args.push(index-arg)
+
+      back is-equal(index-args.length, 0)
+
+    case number
+      back true
+    case float
+      back true
+    case boolean
+      back true
+    case string
+      back true
+    case unit
+      back true
+    case bytes
+      back true
+    miss back false
+
+# the copy's views lowered and checked, the errors inside a
+# component of this file. The surface pass's first, and when it
+# has none, the kernel's. A walk's item in the copy takes the
+# type the main check found for it (`checked`, the program that
+# check annotated), so the lowered code is checked with the
+# types the component was checked with. The surface pass reads
+# the run's checker switches and overload groups, and the kernel
+# the run's proof records (refine, holds, product work and
+# profile, and judge), handed in (items 1649 and 2083)
+task check-lowered-views
+  take copy, like list, like statement
+  take checked, like list, like statement
+  take file, like text
+  take merged, like boolean
+  take runtime
+    like hash
+      like text
+      like text
+  take groups
+    like hash
+      like text
+      like list, like text
+  take proofs, like proofs-given
+  like list, like diagnostic
+
+  flex views, make list
+
+  walk copy
+    take one
+
+    sift one
+      case view
+        sift span.file
+          case some
+            take view-file
+
+            case is-equal(view-file, file)
+              views.push(span)
+          case none
+            turn next
+
+      miss turn next
+
+  flex bound, make list
+
+  walk runtime.entries()
+    take entry
+    firm made
+      make runtime-bound
+        bind name, entry.first
+        bind bound, entry.second
+
+    bound.push(made)
+
+  flex lowered, lower-views-typed(copy, bound, walk-item-types(checked, file))
+  firm every-body, like maybe, like text
+    make none
+  firm no-profile, like maybe, like infer-profile
+    make none
+  firm inferred
+    infer-program lowered, file, merged, every-body, proofs.switches, no-profile, groups
+
+  save lowered, inferred.program
+  flex surface, make list
+
+  walk inferred.diagnostics
+    take found
+
+    case
+      and
+        is-unequal(found.severity, make warning)
+        inside-views(found, file, views)
+
+      surface.push(found)
+
+  case is-above(surface.length, 0)
+    back surface
+
+  firm calls, hold-calls-over(proofs.refine, proofs.work, proofs.profile)
+  firm report, kernel-elaboration(proofs, calls, lowered, file)
+  flex kernel, make list
+
+  walk as-diagnostics(report.diagnostics)
+    take found
+
+    case inside-views(found, file, views)
+      kernel.push(found)
+
+  back kernel

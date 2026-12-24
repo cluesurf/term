@@ -1,6 +1,6 @@
 // Rust Multicast DNS (RFC 6762) transport runtime using `std::net::UdpSocket`
 // multicast on 224.0.0.251:5353. Reached only through
-// `@term/base/network/mdns`.
+// `@fate/base/network/mdns`.
 mod network_mdns {
     pub async fn query(packet: Vec<u8>, timeout_milliseconds: i64) -> Vec<Vec<u8>> {
         let timeout_ms = if timeout_milliseconds < 50 {

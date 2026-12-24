@@ -1,6 +1,6 @@
 // X.509 certificate inspection and chain verification over java.security.cert.
 // Fully qualified (no top-level imports) so the file can be prepended as a runtime prelude.
-// Reached only through @term/base/cryptography/certificate.
+// Reached only through @fate/base/cryptography/certificate.
 object certificate {
     private fun parseCert(pemText: String): java.security.cert.X509Certificate {
         val factory = java.security.cert.CertificateFactory.getInstance("X.509")

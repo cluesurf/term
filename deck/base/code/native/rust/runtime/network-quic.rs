@@ -1,7 +1,7 @@
 // Rust QUIC and HTTP/3 transport runtime. Uses real `quinn` and `h3` when
 // compiled with `--features quic`, and returns explicit
 // `quic-feature-not-enabled` errors when the optional `quic` crate feature is
-// disabled. Reached only through `@term/base/network/quic`.
+// disabled. Reached only through `@fate/base/network/quic`.
 mod network_quic {
     use std::any::Any;
     use std::cell::RefCell;

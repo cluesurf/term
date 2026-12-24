@@ -1,0 +1,715 @@
+# Pure streaming `lace` (`@fate/base/lace/sink`) GitHub Actions YAML and JSON
+# emitters for `work-flow-spec` task runner and CI pipelines.
+#
+# Protects against YAML 1.1 footguns (`"on":`, `yes`/`no`/`on`/`off`/`true`/
+# `false`, numeric strings, colon/brace/hash/leading-dash values), emits
+# `jobs.<id>.needs`, `runs-on`, `strategy.matrix`, `${{ secrets.* }}` for
+# `like zone` secrets, `if:` conditions, cron schedules, and an automatic
+# `term host check` step whenever `wear` host configurations are declared.
+
+load @fate/base/bytes
+  find byte-at-or, name work-gh-byte-at-or
+  find from-text, name work-gh-bytes-from-text
+  find length, name work-gh-bytes-length
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/json
+  find format, name work-gh-json-format
+  find from-text, name work-gh-json-from-text
+
+load @fate/base/lace/sink
+  find finish-text
+  find make-text-sink
+  find pop-indent
+  find push-indent
+  find text-sink
+  find write-line
+  find write-text
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find replace-all
+  find rune-count
+  find starts-with
+  find substring
+  find to-lower-case
+  find to-upper-case
+
+load ./work-flow
+  find validate-work-flow
+  find work-bind-spec
+  find work-flow-spec
+  find work-need-spec
+  find work-slot-spec
+  find work-stage-spec
+  find work-task-spec
+
+# ---- YAML 1.1 footgun-safe scalar quoting ----
+
+task is-yaml-11-reserved, mark private
+  take raw, like text
+  like boolean
+
+  firm lowered, to-lower-case(raw)
+  sift lowered
+    case 'y'
+      back true
+    case 'n'
+      back true
+    case 'yes'
+      back true
+    case 'no'
+      back true
+    case 'true'
+      back true
+    case 'false'
+      back true
+    case 'on'
+      back true
+    case 'off'
+      back true
+    case 'null'
+      back true
+    case '~'
+      back true
+    miss
+      back false
+
+task is-yaml-numeric-like, mark private
+  take raw, like text
+  like boolean
+
+  firm octets, work-gh-bytes-from-text(raw)
+  firm total, work-gh-bytes-length(octets)
+  case is-equal(total, 0)
+    back false
+
+  flex index, 0
+  flex saw-digit, false
+  walk case, is-below(index, total)
+    firm octet, work-gh-byte-at-or(octets, index, -1)
+    firm is-digit
+      and
+        is-minimum(octet, 48)
+        is-maximum(octet, 57)
+    firm is-numeric-punctuation
+      or
+        is-equal(octet, 46)
+        is-equal(octet, 45)
+        is-equal(octet, 43)
+        is-equal(octet, 95)
+    case is-digit
+      save saw-digit, true
+    case not(or(is-digit, is-numeric-punctuation))
+      back false
+    save index, add(index, 1)
+
+  back saw-digit
+
+task yaml-needs-quoting, mark private
+  take raw, like text
+  like boolean
+
+  firm octets, work-gh-bytes-from-text(raw)
+  firm total, work-gh-bytes-length(octets)
+  case is-equal(total, 0)
+    back true
+
+  case is-yaml-11-reserved(raw)
+    back true
+
+  case is-yaml-numeric-like(raw)
+    back true
+
+  firm first-octet, work-gh-byte-at-or(octets, 0, -1)
+  firm last-octet, work-gh-byte-at-or(octets, subtract(total, 1), -1)
+  firm has-edge-space
+    or
+      is-equal(first-octet, 32)
+      is-equal(first-octet, 9)
+      is-equal(last-octet, 32)
+      is-equal(last-octet, 9)
+  case has-edge-space
+    back true
+
+  flex index, 0
+  walk case, is-below(index, total)
+    firm octet, work-gh-byte-at-or(octets, index, -1)
+    firm is-special
+      or
+        is-equal(octet, 58)
+        is-equal(octet, 35)
+        is-equal(octet, 123)
+        is-equal(octet, 125)
+        is-equal(octet, 91)
+        is-equal(octet, 93)
+        is-equal(octet, 44)
+        is-equal(octet, 38)
+        is-equal(octet, 42)
+        is-equal(octet, 63)
+        is-equal(octet, 124)
+        is-equal(octet, 60)
+        is-equal(octet, 62)
+        is-equal(octet, 61)
+        is-equal(octet, 33)
+        is-equal(octet, 37)
+        is-equal(octet, 64)
+        is-equal(octet, 96)
+        is-equal(octet, 39)
+        is-equal(octet, 34)
+        is-equal(octet, 92)
+        is-equal(octet, 10)
+        is-equal(octet, 13)
+        is-equal(octet, 9)
+    case is-special
+      back true
+    save index, add(index, 1)
+
+  case is-equal(first-octet, 45)
+    back true
+
+  back false
+
+# Quote a YAML scalar safely (double-quoted JSON escape whenever needed).
+task yaml-safe-scalar
+  take raw, like text
+  like text
+
+  case yaml-needs-quoting(raw)
+    back work-gh-json-format(work-gh-json-from-text(raw))
+
+  back raw
+
+# Always double-quote a YAML string explicitly (used for cron and `"on":`).
+task yaml-quoted, mark private
+  take raw, like text
+  like text
+
+  back work-gh-json-format(work-gh-json-from-text(raw))
+
+task yaml-key-name, mark private
+  take raw, like text
+  like text
+
+  case or(is-yaml-11-reserved(raw), yaml-needs-quoting(raw))
+    back yaml-quoted(raw)
+
+  back raw
+
+task env-key-name, mark private
+  take raw, like text
+  like text
+
+  back to-upper-case(replace-all(raw, '-', '_'))
+
+task shell-quote-argument, mark private
+  take raw, like text
+  like text
+
+  firm octets, work-gh-bytes-from-text(raw)
+  firm total, work-gh-bytes-length(octets)
+  case is-equal(total, 0)
+    back '\'\''
+
+  flex needs-quotes, false
+  flex index, 0
+  walk case, is-below(index, total)
+    firm octet, work-gh-byte-at-or(octets, index, -1)
+    firm is-whitespace-or-meta
+      or
+        is-equal(octet, 32)
+        is-equal(octet, 9)
+        is-equal(octet, 39)
+        is-equal(octet, 34)
+        is-equal(octet, 36)
+        is-equal(octet, 59)
+        is-equal(octet, 38)
+        is-equal(octet, 124)
+        is-equal(octet, 40)
+        is-equal(octet, 41)
+    case is-whitespace-or-meta
+      save needs-quotes, true
+    save index, add(index, 1)
+
+  case not(needs-quotes)
+    back raw
+
+  firm escaped, replace-all(raw, '\'', '\'\\\'\'')
+  back '\'{escaped}\''
+
+# Convert a Term `case` condition into a GitHub Actions `if:` expression.
+task format-github-condition, mark private
+  take raw-condition, like text
+  like text
+
+  firm trimmed, raw-condition.trim()
+  case is-absent(trimmed)
+    back ''
+
+  case starts-with(trimmed, 'is-equal(')
+    firm inner, substring(trimmed, 9, subtract(rune-count(trimmed), 1))
+    firm parts, inner.split(',')
+    case is-equal(parts.length, 2)
+      firm left-side, parts.get(0).trim()
+      firm right-side, parts.get(1).trim()
+      case is-equal(left-side, 'branch')
+        back 'github.ref == \'refs/heads/{right-side}\''
+      case is-equal(left-side, 'event')
+        back 'github.event_name == \'{right-side}\''
+      back '{left-side} == \'{right-side}\''
+
+  case starts-with(trimmed, 'is-unequal(')
+    firm inner, substring(trimmed, 11, subtract(rune-count(trimmed), 1))
+    firm parts, inner.split(',')
+    case is-equal(parts.length, 2)
+      firm left-side, parts.get(0).trim()
+      firm right-side, parts.get(1).trim()
+      case is-equal(left-side, 'branch')
+        back 'github.ref != \'refs/heads/{right-side}\''
+      case is-equal(left-side, 'event')
+        back 'github.event_name != \'{right-side}\''
+      back '{left-side} != \'{right-side}\''
+
+  back trimmed
+
+# ---- Streaming `lace` YAML helpers ----
+
+task emit-env-block, mark private
+  take sink, like text-sink
+  take binds, like list, like work-bind-spec
+  take needs, like list, like work-need-spec
+  take slots, like list, like work-slot-spec
+  like void
+
+  flex scalar-binds, like list, like work-bind-spec
+    make list
+  walk binds
+    take bound
+    case and(not(bound.is-list), not(starts-with(bound.key, 'matrix-')))
+      scalar-binds.push(bound)
+
+  flex secret-names, like list, like text
+    make list
+  flex secret-seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk needs
+    take requirement
+    case is-equal(requirement.kind, 'zone')
+      firm secret-key, env-key-name(requirement.target)
+      case and(is-present(secret-key), not(secret-seen.has(secret-key)))
+        secret-seen.set(secret-key, true)
+        secret-names.push(secret-key)
+
+  walk slots
+    take slot-entry
+    case is-equal(slot-entry.value-type, 'zone')
+      firm secret-key, env-key-name(slot-entry.key)
+      case and(is-present(secret-key), not(secret-seen.has(secret-key)))
+        secret-seen.set(secret-key, true)
+        secret-names.push(secret-key)
+
+  case and(is-equal(scalar-binds.length, 0), is-equal(secret-names.length, 0))
+    back
+
+  write-text(sink, 'env:')
+  push-indent(sink)
+  write-line(sink)
+
+  walk scalar-binds
+    take bound
+    write-text(sink, '{yaml-key-name(env-key-name(bound.key))}: {yaml-safe-scalar(bound.value)}')
+    write-line(sink)
+
+  walk secret-names
+    take secret-key
+    write-text(sink, '{yaml-key-name(secret-key)}: $\{\{ secrets.{secret-key} \}\}')
+    write-line(sink)
+
+  pop-indent(sink)
+
+task collect-matrix-binds, mark private
+  take binds, like list, like work-bind-spec
+  like list, like work-bind-spec
+
+  flex matrix-binds, like list, like work-bind-spec
+    make list
+
+  walk binds
+    take bound
+    case or(bound.is-list, starts-with(bound.key, 'matrix-'))
+      matrix-binds.push(bound)
+
+  back matrix-binds
+
+task matrix-dimension-name, mark private
+  take raw-key, like text
+  like text
+
+  case starts-with(raw-key, 'matrix-')
+    back substring(raw-key, 7)
+
+  back raw-key
+
+task emit-matrix-block, mark private
+  take sink, like text-sink
+  take matrix-binds, like list, like work-bind-spec
+  like void
+
+  case is-equal(matrix-binds.length, 0)
+    back
+
+  write-text(sink, 'strategy:')
+  push-indent(sink)
+  write-line(sink)
+  write-text(sink, 'fail-fast: false')
+  write-line(sink)
+  write-text(sink, 'matrix:')
+  push-indent(sink)
+  write-line(sink)
+
+  walk matrix-binds
+    take bound
+    firm dimension, matrix-dimension-name(bound.key)
+    write-text(sink, '{yaml-key-name(dimension)}:')
+    push-indent(sink)
+    write-line(sink)
+    fork
+      case is-above(bound.values.length, 0)
+        walk bound.values
+          take item-value
+          write-text(sink, '- {yaml-safe-scalar(item-value)}')
+          write-line(sink)
+      miss
+        walk bound.value.split(',')
+          take piece
+          firm trimmed-piece, piece.trim()
+          case is-present(trimmed-piece)
+            write-text(sink, '- {yaml-safe-scalar(trimmed-piece)}')
+            write-line(sink)
+    pop-indent(sink)
+
+  pop-indent(sink)
+  pop-indent(sink)
+
+task format-task-run-command, mark private
+  take task-entry, like work-task-spec
+  like text
+
+  firm sink, make-text-sink()
+  flex wrote-any, false
+
+  case is-present(task-entry.command)
+    write-text(sink, task-entry.command)
+    walk task-entry.arguments
+      take argument-text
+      write-text(sink, ' ')
+      write-text(sink, shell-quote-argument(argument-text))
+    save wrote-any, true
+
+  walk task-entry.calls
+    take call-target
+    case wrote-any
+      write-text(sink, ' && ')
+    write-text(sink, 'term run ')
+    write-text(sink, shell-quote-argument(call-target))
+    save wrote-any, true
+
+  case not(wrote-any)
+    write-text(sink, 'echo ')
+    write-text(sink, shell-quote-argument(task-entry.title))
+
+  back finish-text(sink)
+
+task emit-stage-job, mark private
+  take sink, like text-sink
+  take stage, like work-stage-spec
+  take workflow-wears, like list, like text
+  like void
+
+  write-text(sink, '{yaml-key-name(stage.title)}:')
+  push-indent(sink)
+  write-line(sink)
+
+  case is-present(stage.summary)
+    write-text(sink, 'name: {yaml-safe-scalar(stage.summary)}')
+    write-line(sink)
+
+  flex runner-value, stage.runner
+  case is-absent(runner-value)
+    save runner-value, 'ubuntu-latest'
+  write-text(sink, 'runs-on: {yaml-safe-scalar(runner-value)}')
+  write-line(sink)
+
+  case is-equal(stage.dependencies.length, 1)
+    write-text(sink, 'needs: {yaml-safe-scalar(stage.dependencies.get(0))}')
+    write-line(sink)
+
+  case is-above(stage.dependencies.length, 1)
+    write-text(sink, 'needs:')
+    push-indent(sink)
+    write-line(sink)
+    walk stage.dependencies
+      take dependency-name
+      write-text(sink, '- {yaml-safe-scalar(dependency-name)}')
+      write-line(sink)
+    pop-indent(sink)
+
+  firm stage-condition, format-github-condition(stage.condition)
+  case is-present(stage-condition)
+    write-text(sink, 'if: {yaml-safe-scalar(stage-condition)}')
+    write-line(sink)
+
+  firm matrix-binds, collect-matrix-binds(stage.binds)
+  emit-matrix-block(sink, matrix-binds)
+
+  emit-env-block(sink, stage.binds, stage.needs, stage.slots)
+
+  write-text(sink, 'steps:')
+  push-indent(sink)
+  write-line(sink)
+
+  # Standard checkout step.
+  write-text(sink, '- name: Checkout repository')
+  write-line(sink)
+  write-text(sink, '  uses: actions/checkout@v4')
+  write-line(sink)
+
+  # Automatic `term host check` step whenever workflow or stage declares `wear`.
+  flex active-wears, like list, like text
+    make list
+  flex wear-seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk workflow-wears
+    take worn-name
+    case not(wear-seen.has(worn-name))
+      wear-seen.set(worn-name, true)
+      active-wears.push(worn-name)
+
+  walk stage.wears
+    take worn-name
+    case not(wear-seen.has(worn-name))
+      wear-seen.set(worn-name, true)
+      active-wears.push(worn-name)
+
+  walk active-wears
+    take worn-name
+    write-text(sink, '- name: Verify host configuration ({worn-name})')
+    write-line(sink)
+    write-text(sink, '  run: term host check {shell-quote-argument(worn-name)}')
+    write-line(sink)
+
+  # Task steps.
+  walk stage.tasks
+    take task-entry
+    flex step-label, task-entry.summary
+    case is-absent(step-label)
+      save step-label, task-entry.title
+
+    write-text(sink, '- name: {yaml-safe-scalar(step-label)}')
+    write-line(sink)
+
+    firm task-condition, format-github-condition(task-entry.condition)
+    case is-present(task-condition)
+      write-text(sink, '  if: {yaml-safe-scalar(task-condition)}')
+      write-line(sink)
+
+    case task-entry.continue-on-error
+      write-text(sink, '  continue-on-error: true')
+      write-line(sink)
+
+    flex empty-slots, like list, like work-slot-spec
+      make list
+    push-indent(sink)
+    emit-env-block(sink, task-entry.binds, task-entry.needs, empty-slots)
+    pop-indent(sink)
+
+    firm run-command, format-task-run-command(task-entry)
+    write-text(sink, '  run: {yaml-safe-scalar(run-command)}')
+    write-line(sink)
+
+  pop-indent(sink)
+  pop-indent(sink)
+
+# Emit a complete GitHub Actions `.github/workflows/<name>.yml` document via
+# `@fate/base/lace/sink` streaming writer.
+task emit-github-actions-workflow
+  mark roam
+  take workflow, like work-flow-spec
+  like text
+
+  firm validation, validate-work-flow(workflow)
+  firm sink, make-text-sink()
+
+  write-text(sink, '# Generated from Term work `{workflow.title}`')
+  write-line(sink)
+
+  flex workflow-display, workflow.summary
+  case is-absent(workflow-display)
+    save workflow-display, workflow.title
+
+  write-text(sink, 'name: {yaml-safe-scalar(workflow-display)}')
+  write-line(sink)
+
+  # YAML 1.1 safety: ALWAYS double-quote `"on":` so YAML 1.1 parsers never
+  # coerce the top-level key `on` into boolean `true`.
+  write-text(sink, '"on":')
+  push-indent(sink)
+  write-line(sink)
+
+  flex has-any-trigger, false
+  walk workflow.triggers
+    take trigger-name
+    save has-any-trigger, true
+    write-text(sink, '{yaml-key-name(trigger-name)}: \{\}')
+    write-line(sink)
+
+  flex all-schedules, like list, like text
+    make list
+  walk workflow.schedules
+    take cron-text
+    all-schedules.push(cron-text)
+  walk workflow.stages
+    take stage
+    walk stage.schedules
+      take cron-text
+      all-schedules.push(cron-text)
+
+  case is-above(all-schedules.length, 0)
+    save has-any-trigger, true
+    write-text(sink, 'schedule:')
+    push-indent(sink)
+    write-line(sink)
+    walk all-schedules
+      take cron-text
+      write-text(sink, '- cron: {yaml-quoted(cron-text)}')
+      write-line(sink)
+    pop-indent(sink)
+
+  case not(has-any-trigger)
+    write-text(sink, 'workflow_dispatch: \{\}')
+    write-line(sink)
+
+  pop-indent(sink)
+
+  # Workflow-level env and zone secrets.
+  emit-env-block(sink, workflow.binds, workflow.needs, workflow.slots)
+
+  # Jobs in validated topological order (fallback to declaration order if invalid).
+  flex stage-map
+    like hash
+      like text
+      like work-stage-spec
+    make hash
+  walk workflow.stages
+    take stage
+    stage-map.set(stage.title, stage)
+
+  write-text(sink, 'jobs:')
+  push-indent(sink)
+  write-line(sink)
+
+  fork
+    case is-above(validation.ordered-stages.length, 0)
+      walk validation.ordered-stages
+        take stage-title
+        case stage-map.has(stage-title)
+          emit-stage-job(sink, stage-map.get(stage-title), workflow.wears)
+    miss
+      walk workflow.stages
+        take stage
+        emit-stage-job(sink, stage, workflow.wears)
+
+  pop-indent(sink)
+  back finish-text(sink)
+
+# ---- Streaming `lace` JSON emitter ----
+
+task write-json-string-list, mark private
+  take sink, like text-sink
+  take items, like list, like text
+  like void
+
+  write-text(sink, '[')
+  flex first-item, true
+  walk items
+    take item-value
+    case not(first-item)
+      write-text(sink, ',')
+    write-text(sink, yaml-quoted(item-value))
+    save first-item, false
+  write-text(sink, ']')
+
+# Emit a canonical JSON representation of `work-flow-spec` through `text-sink`.
+task emit-work-flow-json
+  mark roam
+  take workflow, like work-flow-spec
+  like text
+
+  firm validation, validate-work-flow(workflow)
+  firm sink, make-text-sink()
+
+  write-text(sink, '\{')
+  write-text(sink, '"name":')
+  write-text(sink, yaml-quoted(workflow.title))
+  write-text(sink, ',"summary":')
+  write-text(sink, yaml-quoted(workflow.summary))
+  write-text(sink, ',"valid":')
+  fork
+    case validation.ok
+      write-text(sink, 'true')
+    miss
+      write-text(sink, 'false')
+  write-text(sink, ',"ordered_flows":')
+  write-json-string-list(sink, validation.ordered-stages)
+  write-text(sink, ',"wears":')
+  write-json-string-list(sink, validation.worn-hosts)
+  write-text(sink, ',"secrets":')
+  write-json-string-list(sink, validation.secrets)
+  write-text(sink, ',"schedules":')
+  write-json-string-list(sink, workflow.schedules)
+  write-text(sink, ',"triggers":')
+  write-json-string-list(sink, workflow.triggers)
+  write-text(sink, ',"flows":[')
+
+  flex stage-index, 0
+  walk workflow.stages
+    take stage
+    case is-above(stage-index, 0)
+      write-text(sink, ',')
+    write-text(sink, '\{"name":')
+    write-text(sink, yaml-quoted(stage.title))
+    write-text(sink, ',"summary":')
+    write-text(sink, yaml-quoted(stage.summary))
+    write-text(sink, ',"runner":')
+    write-text(sink, yaml-quoted(stage.runner))
+    write-text(sink, ',"needs":')
+    write-json-string-list(sink, stage.dependencies)
+    write-text(sink, ',"tasks":[')
+    flex task-index, 0
+    walk stage.tasks
+      take task-entry
+      case is-above(task-index, 0)
+        write-text(sink, ',')
+      write-text(sink, '\{"name":')
+      write-text(sink, yaml-quoted(task-entry.title))
+      write-text(sink, ',"run":')
+      write-text(sink, yaml-quoted(format-task-run-command(task-entry)))
+      write-text(sink, '\}')
+      save task-index, add(task-index, 1)
+    write-text(sink, ']\}')
+    save stage-index, add(stage-index, 1)
+
+  write-text(sink, ']\}')
+  back finish-text(sink)

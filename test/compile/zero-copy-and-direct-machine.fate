@@ -1,0 +1,226 @@
+# Regression tests for zero-copy Rust codegen (`&str`, `&R`,
+# `&[T]`, `for-each` by-ref) and direct `@fate/machine`
+# closure/template lowering + `.rodata` linking.
+
+load ../support/compiling
+  find compile-choice
+  find compile-text
+  find emit-text
+
+load @fate/base/text
+  find contains, name text-contains
+
+load @fate/machine/driver/compile
+  find compile-statements-to-machine
+  find default-machine-compile-options
+
+load @fate/machine/tir/lower-closures
+  find lower-closures-in-module
+  find lower-templates-and-collections
+
+firm text-borrow-source
+  role fate
+    task is-greeting
+      take word, like text
+      like boolean
+
+      case word.starts-with('h')
+        sift word
+          case 'hello'
+            back true
+          miss
+            back is-unequal(word, 'z')
+
+      back is-equal(word, 'hi')
+
+    task check-word
+      take word, like text
+      take table
+        like hash
+          like text
+          like number
+      like boolean
+
+      case table.has(word)
+        back is-greeting(word)
+
+      back false
+
+    task run-check
+      like boolean
+
+      flex table
+        like hash
+          like text
+          like number
+        make hash
+
+      table.set('hello', 1)
+      back check-word('hello', table)
+
+firm record-borrow-source
+  role fate
+    form inner-tag
+      link label, like text
+      link code, like number
+
+    form outer-item
+      link title, like text
+      link nested, like inner-tag
+
+    task inspect-inner
+      take item, like inner-tag
+      like boolean
+
+      case is-equal(item.label, 'ok')
+        back is-above(item.code, 0)
+
+      back false
+
+    task inspect-outer
+      take rec, like outer-item
+      like boolean
+
+      case
+        and
+          rec.title.starts-with('a')
+          is-equal(rec.title, 'alpha')
+        back inspect-inner(rec.nested)
+
+      back false
+
+    task run-record-check
+      like boolean
+
+      firm nested
+        make inner-tag
+          bind label, 'ok'
+          bind code, 7
+
+      firm outer
+        make outer-item
+          bind title, 'alpha'
+          bind nested, nested
+
+      back inspect-outer(outer)
+
+firm list-and-loop-borrow-source
+  role fate
+    form match-rule
+      link prefix, like text
+
+    task count-hits
+      take words, like list, like text
+      take rule, like match-rule
+      like number
+
+      flex hits, 0
+
+      walk words
+        take word
+
+        case
+          or
+            word.starts-with(rule.prefix)
+            is-equal(word, 'alpha')
+          save hits, add(hits, 1)
+
+      back hits
+
+    task run-list-check
+      like number
+
+      flex words, like list, like text
+        make list
+
+      words.push('alpha')
+      words.push('beta')
+
+      firm rule
+        make match-rule
+          bind prefix, 'al'
+
+      back count-hits(words, rule)
+
+firm direct-machine-source
+  role fate
+    task main
+      like number
+
+      firm base, 10
+      firm adder
+        task
+          take x, like number
+          like number
+
+          back add(x, base)
+
+      firm greeting, 'value=\{base\}'
+      firm label, 'machine-rodata-check'
+      firm total, adder(32)
+      back total
+
+test 'borrowed-texts fixpoint emits &str params and zero-alloc string comparisons'
+  firm outcome, compile-text(text-borrow-source, make compile-choice)
+  want outcome.ok
+
+  firm rust, emit-text(outcome, 'rust')
+  want text-contains(rust, 'fn is_greeting(word: &str)')
+  want text-contains(rust, 'word: &str,')
+  want text-contains(rust, 'is_greeting(word)')
+  want not(text-contains(rust, 'is_greeting(word.clone())'))
+  want not(text-contains(rust, '"hello".to_string()'))
+  want not(text-contains(rust, '== "hi".to_string()'))
+  want not(text-contains(rust, '!= "z".to_string()'))
+
+test 'borrowed-records allows read-only text fields and nested records without cloning'
+  firm outcome, compile-text(record-borrow-source, make compile-choice)
+  want outcome.ok
+
+  firm rust, emit-text(outcome, 'rust')
+  want text-contains(rust, 'fn inspect_inner(item: &InnerTag)')
+  want text-contains(rust, 'fn inspect_outer(rec: &OuterItem)')
+  want text-contains(rust, '&rec.title')
+  want text-contains(rust, '&rec.nested')
+
+test 'read-only list lending works alongside a non-mutating form and borrows loop items'
+  firm outcome, compile-text(list-and-loop-borrow-source, make compile-choice)
+  want outcome.ok
+
+  firm rust, emit-text(outcome, 'rust')
+  want text-contains(rust, 'words: &[String]')
+  want text-contains(rust, 'rule: &MatchRule')
+  want text-contains(rust, 'words.iter()')
+
+test 'direct @fate/machine lowers closures/templates and links non-empty .rodata'
+  firm outcome, compile-text(direct-machine-source, make compile-choice)
+  want outcome.ok
+
+  firm closure-res, lower-closures-in-module(outcome.program)
+  want is-above(closure-res.lifted-closures.length, 0)
+
+  firm lowered
+    lower-templates-and-collections('main', closure-res.statements)
+
+  want is-equal(lowered.tir-module.fragment-gaps.length, 0)
+  want is-above(lowered.template-builder-tir.rodata.length, 0)
+
+  firm macho-res
+    compile-statements-to-machine
+      bind stmts, outcome.program
+      bind opts, default-machine-compile-options('aarch64-darwin')
+
+  want macho-res.ok
+  want macho-res.audit-passed
+  want is-above(macho-res.code-size, 0)
+  want is-above(macho-res.binary-size, macho-res.code-size)
+
+  firm elf-res
+    compile-statements-to-machine
+      bind stmts, outcome.program
+      bind opts, default-machine-compile-options('x86-64-linux')
+
+  want elf-res.ok
+  want elf-res.audit-passed
+  want is-above(elf-res.code-size, 0)
+  want is-above(elf-res.binary-size, elf-res.code-size)

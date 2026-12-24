@@ -1,0 +1,887 @@
+# Toolchain probes and native linker-flag extraction for the
+# `host <name>` Universal Configuration DSL.
+#
+# Executes declared `find` probes (`pkg-config`, `path`,
+# `dlopen`, `dbus`, `sdk`), compares semantic version
+# constraints in pure Term without regular expressions, and
+# produces deduplicated linker arguments plus a Rust `build.rs`
+# script for active required libraries and Apple frameworks.
+load @fate/base/list
+  find list
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/bytes
+  find from-text, name probe-bytes-from-text
+  find length, name probe-bytes-length
+  find byte-at-or, name probe-byte-at-or
+
+load @fate/base/text
+  find rune-count
+  find substring
+  find index-of
+  find last-index-of
+
+load @fate/base/path
+  find join, name probe-path-join
+
+load @fate/base/environment
+  find variable, name probe-environment-variable
+  find has-variable, name probe-has-environment-variable
+
+load @fate/base/file/blocking
+  find exists, name probe-path-exists
+
+load @fate/command/work/small/tool-asking
+  find ask-tool-said
+  find find-on-path
+
+# A single active `need` or `want` requirement extracted from a
+# `host <name>` declaration for probing or linking.
+form host-probe-entry
+  link host-name, like text
+  link target-name, like text
+  link kind, like text
+  link required, like boolean
+  link version, like text
+  link probe-method, like text
+  link probe-target, like text
+  link fallback, like text
+  link remediation-note, like text
+
+# Result of running a single `find` probe against the active
+# machine.
+form host-probe-outcome
+  link ok, like boolean
+  link detail, like text
+  link probe-used, like text
+
+# Deduplicated native library and framework linker metadata
+# derived from active required `host` entries.
+form host-link-flags
+  link libraries, like list, like text
+  link frameworks, like list, like text
+  link pkg-config-packages, like list, like text
+  link rustc-args, like list, like text
+  link swiftc-args, like list, like text
+  link cargo-build-script, like text
+
+# Normalize platform name (`darwin` -> `macos`, `win32` ->
+# `windows`), matching `@fate/base/host`.
+task normalize-probe-operating-system, mark private
+  take raw-platform, like text
+  like text
+
+  firm lowered, raw-platform.trim().to-lower-case()
+
+  sift lowered
+    case 'darwin'
+      back 'macos'
+    case 'win32'
+      back 'windows'
+    miss back lowered
+
+# Construct a passing `host-probe-outcome`.
+task probe-passed, mark private
+  take detail, like text
+  take probe-used, like text
+  like host-probe-outcome
+
+  back
+    make host-probe-outcome
+      bind ok, true
+      bind detail, detail
+      bind probe-used, probe-used
+
+# Construct a failing `host-probe-outcome`.
+task probe-failed, mark private
+  take detail, like text
+  take probe-used, like text
+  like host-probe-outcome
+
+  back
+    make host-probe-outcome
+      bind ok, false
+      bind detail, detail
+      bind probe-used, probe-used
+
+# Return the first non-empty trimmed line from command output.
+task first-non-empty-line, mark private
+  take raw-text, like text
+  like text
+
+  walk raw-text.split('\n')
+    take raw-line
+
+    firm cleaned, raw-line.trim()
+
+    case is-present(cleaned)
+      back cleaned
+
+  back ''
+
+# Parse the leading unsigned integer prefix of a version segment
+# using O(N) byte inspection (`'12-rc1'` -> `12`). Returns `-1`
+# when the segment does not begin with an ASCII digit.
+task parse-leading-digits, mark private
+  take segment, like text
+  like number
+
+  firm octets, probe-bytes-from-text(segment)
+  firm total, probe-bytes-length(octets)
+
+  case is-equal(total, 0)
+    back -1
+
+  flex index, 0
+  flex accumulator, 0
+  flex saw-digit, false
+
+  walk case, is-below(index, total)
+    firm octet, probe-byte-at-or(octets, index, -1)
+    firm is-digit, and(is-minimum(octet, 48), is-maximum(octet, 57))
+
+    case not(is-digit)
+      case saw-digit
+        back accumulator
+
+      back -1
+
+    save saw-digit, true
+    save accumulator, add(multiply(accumulator, 10), subtract(octet, 48))
+    save index, add(index, 1)
+
+  case saw-digit
+    back accumulator
+
+  back -1
+
+# Strip an optional leading `'v'` or `'V'` prefix from a version
+# string.
+task strip-version-prefix, mark private
+  take version-text, like text
+  like text
+
+  firm trimmed, version-text.trim()
+
+  firm has-prefix
+    or
+      trimmed.starts-with('v')
+      trimmed.starts-with('V')
+
+  case has-prefix
+    back substring(trimmed, 1)
+
+  back trimmed
+
+# Parse a dotted version string into numeric components. Returns
+# an empty list when the first segment has no leading digits.
+task parse-version-segments, mark private
+  take version-text, like text
+  like list, like number
+
+  flex segments, like list, like number
+    make list
+
+  firm cleaned, strip-version-prefix(version-text)
+
+  case is-absent(cleaned)
+    back segments
+
+  firm raw-parts, cleaned.split('.')
+  flex is-first, true
+
+  walk raw-parts
+    take part
+
+    firm parsed, parse-leading-digits(part)
+
+    fork
+      case is-below(parsed, 0)
+        case is-first
+          back segments
+
+        segments.push(0)
+      miss
+        segments.push(parsed)
+
+    save is-first, false
+
+  back segments
+
+# Compare two parsed numeric version lists. Returns `-1` when
+# `left < right`, `0` when equal, and `1` when `left > right`.
+task compare-version-segments, mark private
+  take left, like list, like number
+  take right, like list, like number
+  like number
+
+  flex limit, left.length
+
+  case is-above(right.length, limit)
+    save limit, right.length
+
+  flex index, 0
+
+  walk case, is-below(index, limit)
+    flex left-part, 0
+
+    case is-below(index, left.length)
+      save left-part, left.get(index)
+
+    flex right-part, 0
+
+    case is-below(index, right.length)
+      save right-part, right.get(index)
+
+    case is-below(left-part, right-part)
+      back -1
+    case is-above(left-part, right-part)
+      back 1
+
+    save index, add(index, 1)
+
+  back 0
+
+# Pure-Term version constraint check with zero regular
+# expressions. Supports empty constraints (always satisfied) and
+# `>=`, `<=`, `==`, `>`, `<`, `=`, or bare `X.Y[.Z]` minimum
+# constraints.
+task version-satisfies
+  take actual, like text
+  take constraint, like text
+  like boolean
+
+  firm trimmed-constraint, constraint.trim()
+
+  case is-absent(trimmed-constraint)
+    back true
+
+  firm actual-segments, parse-version-segments(actual)
+
+  case is-equal(actual-segments.length, 0)
+    back false
+
+  flex operator, '>='
+  flex expected-text, trimmed-constraint
+
+  fork
+    case trimmed-constraint.starts-with('>=')
+      save operator, '>='
+      save expected-text, substring(trimmed-constraint, 2).trim()
+    case trimmed-constraint.starts-with('<=')
+      save operator, '<='
+      save expected-text, substring(trimmed-constraint, 2).trim()
+    case trimmed-constraint.starts-with('==')
+      save operator, '=='
+      save expected-text, substring(trimmed-constraint, 2).trim()
+    case trimmed-constraint.starts-with('>')
+      save operator, '>'
+      save expected-text, substring(trimmed-constraint, 1).trim()
+    case trimmed-constraint.starts-with('<')
+      save operator, '<'
+      save expected-text, substring(trimmed-constraint, 1).trim()
+    case trimmed-constraint.starts-with('=')
+      save operator, '=='
+      save expected-text, substring(trimmed-constraint, 1).trim()
+    miss
+      save operator, '>='
+      save expected-text, trimmed-constraint
+
+  firm expected-segments, parse-version-segments(expected-text)
+
+  case is-equal(expected-segments.length, 0)
+    back false
+
+  firm comparison
+    compare-version-segments(actual-segments, expected-segments)
+
+  sift operator
+    case '>='
+      back is-minimum(comparison, 0)
+    case '<='
+      back is-maximum(comparison, 0)
+    case '=='
+      back is-equal(comparison, 0)
+    case '>'
+      back is-above(comparison, 0)
+    case '<'
+      back is-below(comparison, 0)
+    miss back is-minimum(comparison, 0)
+
+# Strip shared or static library file extensions (`.so.X`,
+# `.so`, `.dylib`, `.dll`, `.lib`, `.a`) from a base name.
+task strip-library-extension, mark private
+  take base-name, like text
+  like text
+
+  firm so-version-index, index-of(base-name, '.so.')
+
+  case is-minimum(so-version-index, 0)
+    back
+      substring
+        bind value, base-name
+        bind start-index, 0
+        bind end-index, so-version-index
+
+  firm lowered, base-name.to-lower-case()
+  firm total-runes, rune-count(base-name)
+
+  case lowered.ends-with('.so')
+    back
+      substring
+        bind value, base-name
+        bind start-index, 0
+        bind end-index, subtract(total-runes, 3)
+
+  case lowered.ends-with('.dylib')
+    back
+      substring
+        bind value, base-name
+        bind start-index, 0
+        bind end-index, subtract(total-runes, 6)
+
+  case
+    or
+      lowered.ends-with('.dll')
+      lowered.ends-with('.lib')
+
+    back
+      substring
+        bind value, base-name
+        bind start-index, 0
+        bind end-index, subtract(total-runes, 4)
+
+  case lowered.ends-with('.a')
+    back
+      substring
+        bind value, base-name
+        bind start-index, 0
+        bind end-index, subtract(total-runes, 2)
+
+  back base-name
+
+# Normalize a shared or static library soname into its linker
+# `-l` name (`libgtk-4.so.1` -> `gtk-4`, `libX11.so.6` -> `X11`,
+# `libfoo.dylib` -> `foo`, `user32.dll` -> `user32`).
+task normalize-library-link-name
+  take soname, like text
+  like text
+
+  flex current, soname.trim()
+
+  case is-absent(current)
+    back ''
+
+  firm slash-index, last-index-of(current, '/')
+
+  case is-minimum(slash-index, 0)
+    save current, substring(current, add(slash-index, 1))
+
+  firm backslash-index, last-index-of(current, '\\')
+
+  case is-minimum(backslash-index, 0)
+    save current, substring(current, add(backslash-index, 1))
+
+  save current, strip-library-extension(current)
+
+  firm has-lib-prefix
+    and
+      current.starts-with('lib')
+      is-above(rune-count(current), 3)
+
+  case has-lib-prefix
+    save current, substring(current, 3)
+
+  back current
+
+# Probe a library via `pkg-config --modversion <target>` and
+# verify any declared version constraint.
+task probe-pkg-config, mark private
+  take target, like text
+  take version-constraint, like text
+  like host-probe-outcome
+
+  flex arguments, like list, like text
+    make list
+
+  arguments.push('--modversion')
+  arguments.push(target)
+
+  firm said, ask-tool-said('pkg-config', arguments)
+
+  case not(said.started)
+    back probe-failed('pkg-config not found on PATH', 'pkg-config')
+
+  case is-unequal(said.code, 0)
+    flex failure-detail, first-non-empty-line(said.error)
+
+    case is-absent(failure-detail)
+      save failure-detail, first-non-empty-line(said.output)
+
+    case is-absent(failure-detail)
+      save failure-detail, 'pkg-config package {target} not found'
+
+    back probe-failed(failure-detail, 'pkg-config')
+
+  firm detected-version, first-non-empty-line(said.output)
+
+  case is-absent(detected-version)
+    firm empty-message, 'pkg-config returned empty version for {target}'
+    back probe-failed(empty-message, 'pkg-config')
+
+  case not(version-satisfies(detected-version, version-constraint))
+    firm mismatch, 'found {detected-version}, requires {version-constraint}'
+    back probe-failed(mismatch, 'pkg-config')
+
+  back probe-passed(detected-version, 'pkg-config')
+
+# Probe an external CLI executable on `PATH`.
+task probe-path, mark private
+  take target, like text
+  like host-probe-outcome
+
+  firm found-path, find-on-path(target)
+
+  case is-present(found-path)
+    back probe-passed(found-path, 'path')
+
+  back probe-failed('{target} not found on PATH', 'path')
+
+# Standard search directories inspected by `probe-dlopen`.
+task standard-library-directories, mark private
+  like list, like text
+
+  flex directories, like list, like text
+    make list
+
+  directories.push('/usr/lib')
+  directories.push('/usr/local/lib')
+  directories.push('/usr/lib/x86_64-linux-gnu')
+  directories.push('/usr/lib/aarch64-linux-gnu')
+  directories.push('/opt/homebrew/lib')
+  directories.push('/System/Library/Frameworks')
+
+  back directories
+
+# Build candidate filenames for a `dlopen` target inside a
+# search directory.
+task dlopen-candidate-names, mark private
+  take target, like text
+  take operating-system, like text
+  like list, like text
+
+  flex names, like list, like text
+    make list
+
+  names.push(target)
+
+  firm has-extension
+    or
+      target.includes('.so')
+      target.ends-with('.dylib')
+      target.ends-with('.dll')
+      target.ends-with('.framework')
+
+  case not(has-extension)
+    sift operating-system
+      case 'macos'
+        names.push('lib{target}.dylib')
+        names.push('{target}.framework')
+      case 'linux'
+        names.push('lib{target}.so')
+      case 'windows'
+        names.push('{target}.dll')
+      miss names.push('lib{target}.so')
+
+  back names
+
+# Search `ldconfig -p` output on Linux for a shared library.
+task probe-ldconfig-linux, mark private
+  take target, like text
+  like text
+
+  flex arguments, like list, like text
+    make list
+
+  arguments.push('-p')
+
+  flex said, ask-tool-said('ldconfig', arguments)
+
+  case not(said.started)
+    save said, ask-tool-said('/sbin/ldconfig', arguments)
+
+  case or(not(said.started), is-unequal(said.code, 0))
+    back ''
+
+  walk said.output.split('\n')
+    take raw-line
+
+    firm cleaned, raw-line.trim()
+
+    case cleaned.includes(target)
+      back cleaned
+
+  back ''
+
+# Probe for a native shared library in standard search
+# directories or via `ldconfig -p` on Linux.
+task probe-dlopen, mark private
+  take target, like text
+  take operating-system, like text
+  like host-probe-outcome
+
+  case probe-path-exists(target)
+    back probe-passed(target, 'dlopen')
+
+  firm candidates, dlopen-candidate-names(target, operating-system)
+  firm directories, standard-library-directories()
+
+  walk directories
+    take directory
+
+    walk candidates
+      take candidate-name
+
+      firm full-path, probe-path-join(directory, candidate-name)
+
+      case probe-path-exists(full-path)
+        back probe-passed(full-path, 'dlopen')
+
+  case is-equal(operating-system, 'linux')
+    firm cached-line, probe-ldconfig-linux(target)
+
+    case is-present(cached-line)
+      back probe-passed(cached-line, 'dlopen')
+
+  firm missing-message
+    'library {target} not found in standard search directories'
+
+  back probe-failed(missing-message, 'dlopen')
+
+# Probe a D-Bus session service on Linux via `busctl` or
+# `dbus-send`, degrading cleanly on non-Linux or headless
+# machines.
+task probe-dbus, mark private
+  take target, like text
+  take operating-system, like text
+  like host-probe-outcome
+
+  case is-unequal(operating-system, 'linux')
+    firm skipped-message, 'dbus probe not applicable on {operating-system}'
+    back probe-failed(skipped-message, 'dbus')
+
+  flex bus-address, ''
+
+  case probe-has-environment-variable('DBUS_SESSION_BUS_ADDRESS')
+    save bus-address
+      probe-environment-variable('DBUS_SESSION_BUS_ADDRESS').trim()
+
+  case is-absent(bus-address)
+    firm headless-message
+      'dbus session bus unavailable (DBUS_SESSION_BUS_ADDRESS unset)'
+
+    back probe-failed(headless-message, 'dbus')
+
+  flex busctl-arguments, like list, like text
+    make list
+
+  busctl-arguments.push('--user')
+  busctl-arguments.push('list')
+  busctl-arguments.push('--no-legend')
+
+  firm busctl-said, ask-tool-said('busctl', busctl-arguments)
+
+  firm busctl-succeeded
+    and
+      busctl-said.started
+      is-equal(busctl-said.code, 0)
+
+  case busctl-succeeded
+    walk busctl-said.output.split('\n')
+      take raw-line
+
+      case raw-line.includes(target)
+        back probe-passed('dbus service {target} active', 'dbus')
+
+    firm inactive-message, 'dbus service {target} not active on session bus'
+    back probe-failed(inactive-message, 'dbus')
+
+  flex dbus-send-arguments, like list, like text
+    make list
+
+  dbus-send-arguments.push('--session')
+  dbus-send-arguments.push('--dest=org.freedesktop.DBus')
+  dbus-send-arguments.push('--type=method_call')
+  dbus-send-arguments.push('--print-reply')
+  dbus-send-arguments.push('/org/freedesktop/DBus')
+  dbus-send-arguments.push('org.freedesktop.DBus.NameHasOwner')
+  dbus-send-arguments.push('string:{target}')
+
+  firm send-said, ask-tool-said('dbus-send', dbus-send-arguments)
+
+  firm send-succeeded
+    and
+      send-said.started
+      is-equal(send-said.code, 0)
+
+  case send-succeeded
+    case send-said.output.includes('boolean true')
+      back probe-passed('dbus service {target} active', 'dbus')
+
+    firm unowned-message, 'dbus service {target} not active on session bus'
+    back probe-failed(unowned-message, 'dbus')
+
+  firm tools-missing, 'dbus tools (busctl, dbus-send) not found on PATH'
+  back probe-failed(tools-missing, 'dbus')
+
+# Probe an Apple system framework or Xcode SDK on macOS/iOS.
+task probe-sdk, mark private
+  take target, like text
+  take operating-system, like text
+  like host-probe-outcome
+
+  firm is-apple
+    or
+      is-equal(operating-system, 'macos')
+      is-equal(operating-system, 'ios')
+
+  case not(is-apple)
+    firm skipped-message, 'sdk probe not applicable on {operating-system}'
+    back probe-failed(skipped-message, 'sdk')
+
+  firm system-framework, '/System/Library/Frameworks/{target}.framework'
+
+  case probe-path-exists(system-framework)
+    back probe-passed(system-framework, 'sdk')
+
+  flex xcrun-arguments, like list, like text
+    make list
+
+  xcrun-arguments.push('--show-sdk-path')
+
+  firm said, ask-tool-said('xcrun', xcrun-arguments)
+  firm xcrun-succeeded, and(said.started, is-equal(said.code, 0))
+
+  case xcrun-succeeded
+    firm sdk-path, first-non-empty-line(said.output)
+
+    case is-present(sdk-path)
+      firm system-directory, probe-path-join(sdk-path, 'System')
+      firm library-directory, probe-path-join(system-directory, 'Library')
+
+      firm frameworks-directory
+        probe-path-join(library-directory, 'Frameworks')
+
+      firm sdk-framework
+        probe-path-join(frameworks-directory, '{target}.framework')
+
+      case probe-path-exists(sdk-framework)
+        back probe-passed(sdk-framework, 'sdk')
+
+      firm missing-sdk-framework
+        'framework {target} not found in SDK {sdk-path}'
+
+      back probe-failed(missing-sdk-framework, 'sdk')
+
+  firm missing-sdk, 'Apple SDK or framework {target} not found'
+  back probe-failed(missing-sdk, 'sdk')
+
+# Execute the configured (or kind-inferred) discovery probe for
+# a single `host-probe-entry`.
+task run-host-probe
+  take entry, like host-probe-entry
+  take platform, like text
+  like host-probe-outcome
+
+  firm operating-system, normalize-probe-operating-system(platform)
+  flex method, entry.probe-method.trim().to-lower-case()
+
+  case is-absent(method)
+    firm kind, entry.kind.trim().to-lower-case()
+
+    sift kind
+      case 'tool'
+        save method, 'path'
+      case 'framework'
+        save method, 'sdk'
+      case 'library'
+        save method, 'dlopen'
+      miss back probe-passed('declared', 'declared')
+
+  flex target, entry.probe-target.trim()
+
+  case is-absent(target)
+    save target, entry.target-name.trim()
+
+  case is-absent(target)
+    firm empty-target, 'empty probe target for {entry.host-name}'
+    back probe-failed(empty-target, method)
+
+  sift method
+    case 'pkg-config'
+      back probe-pkg-config(target, entry.version)
+    case 'path'
+      back probe-path(target)
+    case 'dlopen'
+      back probe-dlopen(target, operating-system)
+    case 'dbus'
+      back probe-dbus(target, operating-system)
+    case 'sdk'
+      back probe-sdk(target, operating-system)
+    miss back probe-passed('declared ({method})', method)
+
+# Render a Rust `build.rs` script emitting
+# `cargo:rustc-link-lib` directives for required libraries and
+# Apple frameworks, or `''` when no native links are required.
+task render-cargo-build-script, mark private
+  take libraries, like list, like text
+  take frameworks, like list, like text
+  like text
+
+  firm is-empty
+    and
+      is-equal(libraries.length, 0)
+      is-equal(frameworks.length, 0)
+
+  case is-empty
+    back ''
+
+  flex lines, like list, like text
+    make list
+
+  lines.push('fn main() {')
+
+  walk libraries
+    take library-name
+
+    lines.push('    println!("cargo:rustc-link-lib={library-name}");')
+
+  walk frameworks
+    take framework-name
+
+    firm directive
+      '    println!("cargo:rustc-link-lib=framework={framework-name}");'
+
+    lines.push(directive)
+
+  lines.push('}')
+  lines.push('')
+
+  back lines.join('\n')
+
+# Extract deduplicated native linker flags, `pkg-config` package
+# names, `rustc` / `swiftc` arguments, and a generated
+# `build.rs` script from active required `host-probe-entry`
+# records.
+task collect-host-link-flags
+  take entries, like list, like host-probe-entry
+  take operating-system, like text
+  like host-link-flags
+
+  firm normalized-operating-system
+    normalize-probe-operating-system(operating-system)
+
+  firm is-apple
+    or
+      is-equal(normalized-operating-system, 'macos')
+      is-equal(normalized-operating-system, 'ios')
+
+  flex libraries, like list, like text
+    make list
+
+  flex frameworks, like list, like text
+    make list
+
+  flex pkg-config-packages, like list, like text
+    make list
+
+  flex rustc-args, like list, like text
+    make list
+
+  flex swiftc-args, like list, like text
+    make list
+
+  flex seen-libraries
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex seen-frameworks
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex seen-packages
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk entries
+    take entry
+
+    case not(entry.required)
+      turn next
+
+    firm entry-kind, entry.kind.trim().to-lower-case()
+
+    case is-equal(entry-kind, 'library')
+      firm link-name, normalize-library-link-name(entry.target-name)
+
+      firm should-add-library
+        and
+          is-present(link-name)
+          not(seen-libraries.has(link-name))
+
+      case should-add-library
+        seen-libraries.set(link-name, true)
+        libraries.push(link-name)
+        rustc-args.push('-l')
+        rustc-args.push(link-name)
+
+      firm method, entry.probe-method.trim().to-lower-case()
+      firm package-name, entry.probe-target.trim()
+
+      firm should-add-package
+        and
+          is-equal(method, 'pkg-config')
+          is-present(package-name)
+          not(seen-packages.has(package-name))
+
+      case should-add-package
+        seen-packages.set(package-name, true)
+        pkg-config-packages.push(package-name)
+
+    firm is-apple-framework
+      and(is-equal(entry-kind, 'framework'), is-apple)
+
+    case is-apple-framework
+      firm framework-name, entry.target-name.trim()
+
+      firm should-add-framework
+        and
+          is-present(framework-name)
+          not(seen-frameworks.has(framework-name))
+
+      case should-add-framework
+        seen-frameworks.set(framework-name, true)
+        frameworks.push(framework-name)
+        rustc-args.push('-l')
+        rustc-args.push('framework={framework-name}')
+        swiftc-args.push('-framework')
+        swiftc-args.push(framework-name)
+
+  firm cargo-script, render-cargo-build-script(libraries, frameworks)
+
+  back
+    make host-link-flags
+      bind libraries, libraries
+      bind frameworks, frameworks
+      bind pkg-config-packages, pkg-config-packages
+      bind rustc-args, rustc-args
+      bind swiftc-args, swiftc-args
+      bind cargo-build-script, cargo-script

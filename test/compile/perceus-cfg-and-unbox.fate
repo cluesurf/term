@@ -1,0 +1,528 @@
+# Perceus structured CFG lowering & FBIP reuse, Kotlin/Swift
+# primitive numeric unboxing, and separate-units wave scheduling
+
+load ../support/compiling
+  find compile-text
+  find compile-choice
+  find emit-text
+
+load @fate/base/list
+  find list
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/text
+  find contains, name text-contains
+  find index-of, name text-index-of
+  find substring, name text-substring
+
+load @fate/base/text/util
+  find join
+
+load @fate/compiler/ir/perceus
+  find value
+  find inst
+  find perceus
+  find perceus-control
+  find perceus-control-heap
+  find show-inst
+
+load @fate/compiler/compile/separate-units
+  find unit-wave
+  find schedule-unit-waves
+  find wave-digest
+
+load @fate/compiler/compile/unit/graph
+  find deck-root
+
+# ---- helpers ----
+task shown-insts
+  take insts, like list, like inst
+  like text
+
+  flex parts, make list
+  walk insts
+    take one
+    parts.push(show-inst(one))
+
+  back join(parts, ' | ')
+
+task let-make-inst
+  take name, like text
+  take ctor, like text
+  take args, like list, like text
+  like inst
+
+  back
+    make let
+      bind name, name
+      bind value
+        make make
+          bind ctor, ctor
+          bind args, args
+          bind reuse, ''
+
+task let-call-inst
+  take name, like text
+  take fn, like text
+  take args, like list, like text
+  like inst
+
+  back
+    make let
+      bind name, name
+      bind value
+        make call
+          bind fn, fn
+          bind args, args
+
+task let-lit-inst
+  take name, like text
+  like inst
+
+  back
+    make let
+      bind name, name
+      bind value, make lit
+
+task return-inst
+  take name, like text
+  like inst
+
+  back make return, bind name, name
+
+task if-inst
+  take cond, like text
+  take then, like list, like inst
+  take otherwise, like list, like inst
+  like inst
+
+  back
+    make if
+      bind cond, cond
+      bind then, then
+      bind else, otherwise
+
+task while-inst
+  take cond, like text
+  take body, like list, like inst
+  like inst
+
+  back
+    make while
+      bind cond, cond
+      bind body, body
+
+task for-each-inst
+  take item, like text
+  take iterable, like text
+  take body, like list, like inst
+  like inst
+
+  back
+    make for-each
+      bind item, item
+      bind iterable, iterable
+      bind body, body
+
+task match-inst
+  take subject, like text
+  take arms, like list, like list, like inst
+  like inst
+
+  back
+    make match
+      bind subject, subject
+      bind arms, arms
+
+task emit-for
+  take source, like text
+  take target, like text
+  like text
+
+  firm out
+    compile-text source
+      make compile-choice
+        bind file, 'gate/code/perceus-cfg-and-unbox.tree'
+        bind lean, true
+
+  case not(out.ok)
+    back 'DIAGNOSTICS: {join(out.messages, ' | ')}'
+
+  back emit-text(out, target)
+
+task kt-fn-body
+  take code, like text
+  take name, like text
+  like text
+
+  firm at, text-index-of(code, 'fun {name}(')
+
+  case is-below(at, 0)
+    back '(no kotlin fun {name})'
+
+  firm end, text-index-of(code, '\n\}\n', at)
+
+  case is-below(end, 0)
+    back text-substring(code, at)
+
+  back text-substring(code, at, add(end, 2))
+
+task sw-fn-body
+  take code, like text
+  take name, like text
+  like text
+
+  firm at, text-index-of(code, 'func {name}(')
+
+  case is-below(at, 0)
+    back '(no swift func {name})'
+
+  firm end, text-index-of(code, '\n\}\n', at)
+
+  case is-below(end, 0)
+    back text-substring(code, at)
+
+  back text-substring(code, at, add(end, 2))
+
+# ---- 1. Perceus CFG lowering & FBIP reuse ----
+test 'if/else asymmetric consumption drops dead arm and avoids redundant dup'
+  flex params, make list, 'x', 'y'
+  flex then-arm
+    make list
+      let-call-inst 'a', 'use', make list, 'x'
+      return-inst('a')
+  flex else-arm
+    make list
+      let-call-inst 'b', 'use', make list, 'y'
+      return-inst('b')
+  flex body, make list, if-inst('c', then-arm, else-arm)
+  flex out, shown-insts(perceus-control(params, body))
+
+  want
+    is-equal out
+      'if c \{ drop y; let a = use(x); return a \} else \{ drop x; let b = use(y); return b \}'
+  want is-equal(text-contains(out, 'dup'), false)
+
+test 'if/else early return drops fallthrough-live values without duping return value'
+  flex params, make list, 'x', 'y'
+  flex then-arm, make list, return-inst('x')
+  flex else-arm
+    make list
+      let-call-inst 't', 'use', make list, 'x'
+  flex body, make list, if-inst('c', then-arm, else-arm), return-inst('y')
+  flex out, shown-insts(perceus-control(params, body))
+
+  want
+    is-equal out
+      'if c \{ drop y; return x \} else \{ let t = use(x); drop t \} | return y'
+  want is-equal(text-contains(out, 'dup'), false)
+
+test 'multi-arm match balances drops across 3 sibling arms'
+  flex params, make list, 'x', 'y'
+  flex arm-0, make list, return-inst('x')
+  flex arm-1, make list, return-inst('y')
+  flex arm-2, make list, let-lit-inst('z'), return-inst('z')
+  flex arms, make list, arm-0, arm-1, arm-2
+  flex body, make list, match-inst('s', arms)
+  flex out, shown-insts(perceus-control(params, body))
+
+  want
+    is-equal out
+      'match s \{ drop y; return x | drop x; return y | drop x; drop y; let z = lit; return z \}'
+  want is-equal(text-contains(out, 'dup'), false)
+
+test 'nested while preserves loop-carried heap values across back-edges and drops on exit'
+  flex params, make list, 'x', 'y', 'z'
+  flex inner-body
+    make list
+      let-call-inst 't', 'use', make list, 'x'
+  flex outer-body
+    make
+      list while-inst('c2', inner-body)
+        let-call-inst('u', 'use', make list, 'y')
+  flex body, make list, while-inst('c1', outer-body), return-inst('z')
+  flex out, shown-insts(perceus-control(params, body))
+
+  want
+    is-equal out
+      'while c1 \{ while c2 \{ dup x; let t = use(x); drop t \}; dup y; let u = use(y); drop u \} | drop y | drop x | return z'
+
+test 'while loop accumulator redefinition consumes old value without leaking dup'
+  flex params, make list, 'acc'
+  flex loop-body
+    make list
+      let-call-inst 'acc', 'step', make list, 'acc'
+  flex body, make list, while-inst('c', loop-body), return-inst('acc')
+  flex out, shown-insts(perceus-control(params, body))
+
+  want is-equal(out, 'while c \{ let acc = step(acc) \} | return acc')
+  want is-equal(text-contains(out, 'dup acc'), false)
+
+test 'for-each preserves heap iterable across loop, drops dead iterable on exit, and skips scalar item'
+  flex params, make list, 'xs', 'ctx'
+  flex heap, make list, 'xs', 'ctx', 't'
+  flex loop-body
+    make list
+      let-call-inst 't', 'use', make list, 'item', 'ctx'
+  flex body, make list, for-each-inst('item', 'xs', loop-body), return-inst('ctx')
+  flex out, shown-insts(perceus-control-heap(params, body, heap))
+
+  want
+    is-equal out
+      'for-each item in xs \{ dup ctx; let t = use(item, ctx); drop t \} | drop xs | return ctx'
+  want is-equal(text-contains(out, 'dup item'), false)
+  want is-equal(text-contains(out, 'drop item'), false)
+
+test 'for-each drops unused heap item at body entry'
+  flex params, make list, 'xs', 'ctx'
+  flex heap, make list, 'xs', 'ctx', 'item', 't'
+  flex loop-body
+    make list
+      let-call-inst 't', 'use', make list, 'ctx'
+  flex body, make list, for-each-inst('item', 'xs', loop-body), return-inst('xs')
+  flex out, shown-insts(perceus-control-heap(params, body, heap))
+
+  want
+    is-equal out
+      'for-each item in xs \{ drop item; dup ctx; let t = use(ctx); drop t \} | drop ctx | return xs'
+
+test 'FBIP cell reuse fires inside control-flow branches across branch-entry drops'
+  flex params, make list, 'x', 'y'
+  flex then-arm, make list, return-inst('a')
+  flex else-arm
+    make list
+      let-make-inst 'b', 'box', make list, 'y'
+      return-inst('b')
+  flex body
+    make
+      list
+        let-make-inst('a', 'box', make list, 'x')
+        if-inst('c', then-arm, else-arm)
+  flex out, shown-insts(perceus(params, body))
+
+  want
+    is-equal out
+      'let a = make box(x) | if c \{ drop y; return a \} else \{ let b = make box(y) reuse a; return b \}'
+
+# ---- 2. Kotlin & Swift safe primitive-array unboxing + boundary parity ----
+firm unbox-program
+  role fate
+    task sum-local-ints
+      like number
+      flex xs, make list(10, 20, 30)
+      save xs.0, 15
+      flex total, 0
+      walk xs
+        take v
+        save total, add(total, v)
+      back add(total, xs.length)
+
+    task sum-local-floats
+      like float
+      flex ys, make list(1.5, 2.5, 3.5)
+      save ys.1, 4.5
+      flex total, 0.0
+      walk ys
+        take v
+        save total, add(total, v)
+      back total
+
+    task grow-local-ints
+      take n, like number
+      like number
+      flex acc
+        like list, like number
+        make list
+      flex i, 0
+      walk test
+        hook test, is-below(i, n)
+        hook hold
+          acc.push(i)
+          save i, add(i, 1)
+      flex total, 0
+      walk acc
+        take v
+        save total, add(total, v)
+      back add(total, acc.length)
+
+    task filter-local-ints
+      take n, like number
+      like number
+      flex kept
+        like list, like number
+        make list
+      flex i, 0
+      walk test
+        hook test, is-below(i, n)
+        hook hold
+          fork test, is-above(i, 1)
+            hold
+              kept.push(i)
+          save i, add(i, 1)
+      fork test, is-above(kept.length, 0)
+        hold
+          save kept.0, add(kept.0, 1)
+      flex total, 0
+      walk kept
+        take v
+        save total, add(total, v)
+      back add(total, kept.length)
+
+    task return-ints
+      like list, like number
+      flex out, make list(1, 2, 3)
+      back out
+
+firm kt-unbox-out, emit-for(unbox-program, 'kotlin')
+
+firm sw-unbox-out, emit-for(unbox-program, 'swift')
+
+test 'kotlin unboxes non-escaping local integer literal list to LongArray'
+  flex fn, kt-fn-body(kt-unbox-out, 'sumLocalInts')
+
+  want text-contains(fn, 'longArrayOf(10L, 20L, 30L)')
+  want is-equal(text-contains(fn, 'mutableListOf'), false)
+
+test 'kotlin unboxes non-escaping local float literal list to DoubleArray'
+  flex fn, kt-fn-body(kt-unbox-out, 'sumLocalFloats')
+
+  want text-contains(fn, 'doubleArrayOf(1.5, 2.5, 3.5)')
+  want is-equal(text-contains(fn, 'mutableListOf'), false)
+
+test 'kotlin unboxes non-escaping counted-loop integer list generator to LongArray'
+  flex fn, kt-fn-body(kt-unbox-out, 'growLocalInts')
+
+  want text-contains(fn, 'LongArray(')
+  want is-equal(text-contains(fn, 'MutableList'), false)
+
+test 'kotlin keeps non-escaping dynamic-push integer list statically typed as TermLongs with unboxed push/get/set/walk'
+  flex fn, kt-fn-body(kt-unbox-out, 'filterLocalInts')
+
+  want text-contains(fn, 'TermLongs(')
+  want text-contains(fn, '.addLong(')
+  want text-contains(fn, '.getLong(')
+  want text-contains(fn, '.setLong(')
+  want text-contains(fn, '.data[')
+  want text-contains(fn, '.count')
+  want is-equal(text-contains(fn, 'as? TermLongs'), false)
+
+test 'kotlin preserves MutableList boundary for escaping integer list while backing with mutableLongListOf'
+  flex fn, kt-fn-body(kt-unbox-out, 'returnInts')
+
+  want text-contains(fn, ': MutableList<Long>')
+  want text-contains(fn, 'mutableLongListOf(1L, 2L, 3L)')
+
+test 'swift unboxes non-escaping local integer literal list to ContiguousArray<Int>'
+  flex fn, sw-fn-body(sw-unbox-out, 'sumLocalInts')
+
+  want text-contains(fn, 'ContiguousArray<Int> = [10, 20, 30]')
+  want is-equal(text-contains(fn, 'SeedList'), false)
+
+test 'swift unboxes non-escaping local float literal list to ContiguousArray<Double>'
+  flex fn, sw-fn-body(sw-unbox-out, 'sumLocalFloats')
+
+  want text-contains(fn, 'ContiguousArray<Double> = [1.5, 2.5, 3.5]')
+  want is-equal(text-contains(fn, 'SeedList'), false)
+
+test 'swift unboxes non-escaping growable integer list to ContiguousArray<Int> with reserveCapacity and append'
+  flex fn, sw-fn-body(sw-unbox-out, 'growLocalInts')
+
+  want text-contains(fn, 'ContiguousArray<Int> = []')
+  want text-contains(fn, '.reserveCapacity(')
+  want text-contains(fn, '.append(')
+  want is-equal(text-contains(fn, 'SeedList'), false)
+
+test 'swift unboxes non-escaping conditional-push integer list to ContiguousArray<Int>'
+  flex fn, sw-fn-body(sw-unbox-out, 'filterLocalInts')
+
+  want text-contains(fn, 'ContiguousArray<Int> = []')
+  want text-contains(fn, '.append(')
+  want is-equal(text-contains(fn, 'SeedList'), false)
+
+test 'swift preserves SeedList boundary for escaping integer list'
+  flex fn, sw-fn-body(sw-unbox-out, 'returnInts')
+
+  want text-contains(fn, 'SeedList')
+
+# ---- 3. Separate-units deterministic wave scheduling & cache key stability ----
+task show-waves
+  take waves, like list, like unit-wave
+  like text
+
+  flex parts, make list
+  walk waves
+    take w
+    push(parts, 'L{w.level}:{join(w.labels, ',')}')
+
+  back join(parts, ' | ')
+
+test 'separate-units partitions diamond and cycle graph into deterministic topological waves independent of input order'
+  flex decks, make list
+  flex files-a
+    make
+      list 'app.tree'
+        'mid-y.tree'
+        'leaf-b.tree'
+        'cyc-2.tree'
+        'mid-x.tree'
+        'leaf-a.tree'
+        'cyc-1.tree'
+  flex edges-a, make hash
+
+  edges-a.set 'app.tree', make list, 'mid-y.tree', 'mid-x.tree'
+  edges-a.set 'mid-x.tree', make list, 'leaf-a.tree'
+  edges-a.set 'mid-y.tree', make list, 'leaf-b.tree', 'cyc-1.tree'
+  edges-a.set 'cyc-1.tree', make list, 'cyc-2.tree', 'leaf-a.tree'
+  edges-a.set 'cyc-2.tree', make list, 'cyc-1.tree'
+  edges-a.set('leaf-a.tree', make list)
+  edges-a.set('leaf-b.tree', make list)
+
+  flex files-b
+    make
+      list 'leaf-a.tree'
+        'cyc-1.tree'
+        'mid-x.tree'
+        'leaf-b.tree'
+        'cyc-2.tree'
+        'mid-y.tree'
+        'app.tree'
+  flex edges-b, make hash
+
+  edges-b.set('leaf-a.tree', make list)
+  edges-b.set('leaf-b.tree', make list)
+  edges-b.set 'cyc-2.tree', make list, 'cyc-1.tree'
+  edges-b.set 'cyc-1.tree', make list, 'leaf-a.tree', 'cyc-2.tree'
+  edges-b.set 'mid-x.tree', make list, 'leaf-a.tree'
+  edges-b.set 'mid-y.tree', make list, 'cyc-1.tree', 'leaf-b.tree'
+  edges-b.set 'app.tree', make list, 'mid-x.tree', 'mid-y.tree'
+
+  flex waves-a, show-waves(schedule-unit-waves(files-a, edges-a, decks))
+  flex waves-b, show-waves(schedule-unit-waves(files-b, edges-b, decks))
+
+  want
+    is-equal waves-a
+      'L0:leaf-a.tree,leaf-b.tree | L1:cyc-1.tree+cyc-2.tree,mid-x.tree | L2:mid-y.tree | L3:app.tree'
+  want is-equal(waves-a, waves-b)
+
+test 'wave-digest is order-independent across concurrent completion orders'
+  flex labels-1
+    make list
+      'leaf-b.tree'
+      'leaf-a.tree'
+      'mid-x.tree'
+  flex hashes-1, make list, 'hb', 'ha', 'hx'
+  flex labels-2
+    make list
+      'mid-x.tree'
+      'leaf-a.tree'
+      'leaf-b.tree'
+  flex hashes-2, make list, 'hx', 'ha', 'hb'
+
+  want is-equal(wave-digest(labels-1, hashes-1), wave-digest(labels-2, hashes-2))
+
+  flex hashes-changed, make list, 'hx', 'ha-changed', 'hb'
+
+  want
+    is-unequal wave-digest(labels-1, hashes-1), wave-digest(labels-2, hashes-changed)

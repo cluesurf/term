@@ -1,0 +1,1867 @@
+# THE INFER STATE, part 1 of 8 of the check/infer.ts port (item
+# 0250 of term/self-host/change/001, decision 032). The original
+# is one function, `checkProgram`, whose closures share about
+# sixty locals. Here they are the fields of one `mark shared`
+# record, `infer-state`, made once per check and handed first to
+# every task of every part, so a write in one part is seen by
+# every other on every backend (spec 4.8). This field list is
+# the contract parts 2 to 8 read: a part that needs a field this
+# file lacks adds it only through a `Decide:` item (decision 032
+# section 2).
+#
+# Every closure-local `let` and `const` of `checkProgram`, and
+# where it went (59 in all, in the original's order):
+#   diagnostics          field `diagnostics`
+# leftOut data: an `arrangement` carries the positions a call
+# left out (decision 032 section 4.1)
+#   currentFile          field `current-file`
+#   wantedElement        field `wanted-element`
+#   sub                  field `sub`
+#   fresh                task `fresh-variable`
+#   resolve              task `resolve-held`
+#   occurs               task `occurs-held`
+#   records              field `records`
+#   declaredTwice        field `declared-twice`
+#   exceptionProps       field `exception-props`, `''` for a form that adds no props
+#   EXCEPTION_SHARED     task `exception-shared`
+#   loopDepth            field `loop-depth`
+#   loopLabels           field `loop-labels`
+# inLoop tasks `enter-loop` and `leave-loop`, around the body
+# its callback checked
+#   caughtRaises         field `caught-raises`
+#   programRaises        field `program-raises`
+#   fieldNick            field `field-nick`
+#   enums                field `enums`
+# familyVariantIndexHead field `family-variant-index-head`, `''`
+# for a position with no constructor head
+#   variantEnum          field `variant-enum`
+#   variantOwners        field `variant-owners`
+#   variantFields        field `variant-fields`
+#   variantFieldsByOwner field `variant-fields-by-owner`
+#   caseFields           field `case-fields`
+#   caseRequired         field `case-required`
+#   formGenerics         field `form-generics`
+#   unionTags            field `union-tags`
+#   narrowing            field `narrowing`
+#   origin               read as `sub/origin`, the one table it names
+#   transparentAlias     field `transparent-alias`
+#   unfoldAlias          task `unfold-held`
+#   unify                tasks `unify` and `unify-at`
+#   expect               task `expect`
+#   asyncIntoSync        task `async-into-sync`
+#   opaqueTypes          field `opaque-types`
+#   docksByFile          field `docks-by-file`
+# seeder field `seeder`, made again once the tables are filled
+# (part 2)
+#   seedType             tasks `seed-maybe-type` and `seed-given-type`
+#   PRIMITIVE_TYPE_NAMES task `primitive-type-names`
+#   maskNames            field `mask-names`
+#   namedIn              part 2, a task of the type-name check, which alone reads it
+#   namesAType           part 2, the same
+#   knownType            part 2, the same
+#   instances            field `instances`
+#   maskMethods          field `mask-methods`
+#   maskTasks            field `mask-tasks`
+#   maskClash            part 2, a local of the mask pass, read only there
+#   functions            field `functions`
+#   debugIntrinsics      field `debug-intrinsics`
+#   methodTable          field `method-table`
+#   methodNames          field `method-names`
+#   methodFiles          field `method-files`
+#   ownTaskFiles         field `own-task-files`
+#   nativeWrappers       field `native-wrappers`
+#   instantiateScheme    task `instantiate-held`
+#   generalize           task `generalize-held`
+#   currentBounds        field `current-bounds`
+#   currentGenericNames  field `current-generic-names`
+#   holes                field `holes`, each hole as data (decision 032 section 4.2)
+#   moduleEnv            field `module-env`
+#   topLevelSkip         task `top-level-skip`
+#   zonkGeneric          part 3
+#   zonkWritten          part 3
+# and `checkProgram`'s own parameters, fields `program`, `file`,
+# `merged` and `only`. The module-level `profile` is the field
+# `profile` (spec 4.8: the face holds the one instance and hands
+# it in), and check/strict.ts's three switches are read off
+# `switches`, the checker-switches record of item 0261 (decision
+# 032 section 4.6: a part written after the docked module's port
+# loads the port).
+#
+# The module-level helpers of infer.ts are tasks here:
+# `instantiate`, `ordinal`, `assigns-name` (a walk by
+# node-children, skipping `span` and `type` as the original did,
+# decision 032 section 4.8), `body-raises`, and the constant
+# tables as tasks (traps T022). A table the original kept as a
+# JavaScript Set of texts is a hash of booleans when it is only
+# asked for membership, and a list in the original's insertion
+# order when it is walked.
+load @fate/base/list
+  find list
+  find get
+  find contains
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/compiler/parser/diagnostic
+  find diagnose
+  find diagnostic
+  find diagnostic-input
+  find diagnostic-name
+  find span
+
+load @fate/compiler/compile/node
+  find type
+  find expression
+  find statement
+  find binary-op
+  find declared-signature
+  find string-type
+  find number-type
+  find boolean-type
+
+load @fate/compiler/compile/import-scope
+  find file-scope
+
+load @fate/compiler/compile/node/children
+  find node-handle
+  find node-children
+  find block-handles
+
+load @fate/compiler/compile/lowered-members
+  find lowered-list-members
+  find lowered-map-members
+  find lowered-list-read
+  find lowered-map-read
+
+load @fate/compiler/check/substitution
+  find substitution
+  find new-substitution
+  find fresh-type
+  find resolve-type
+  find occurs-in
+  find unify-types
+  find unify-types-at
+
+load @fate/compiler/check/scheme
+  find scheme
+  find instantiate-scheme
+  find generalize
+
+load @fate/compiler/check/signature
+  find instantiate-types
+
+load @fate/compiler/check/type/transform
+  find map-type-children
+
+load @fate/compiler/check/type/seed
+  find seeder
+  find seed-type
+
+load @fate/compiler/check/alias
+  find type-alias
+  find transparent-aliases
+  find unfold-alias
+
+load @fate/compiler/check/expect
+  find expect-type
+
+load @fate/compiler/check/seam
+  find unknown-seam-with-aliases
+
+load @fate/compiler/check/checker-switches
+  find checker-switches
+  find refuses-unknown-seam
+
+load @fate/compiler/check/type/relations
+  find is-never-type
+  find is-text-index-mismatch
+  find text-index-name-of
+
+load @fate/compiler/check/traits
+  find associated-type-table
+  find collect-mask-associated-types
+
+load @fate/compiler/check/instance-search
+  find search-table
+  find build-search-table
+
+# milliseconds on a clock that only moves forward, for the
+# profile's spans (the original's `performance.now()`); only the
+# difference of two readings means anything
+bind inferring-clock-ms
+  like float
+
+  case node
+    text 'performance.now()'
+  case browser
+    text 'performance.now()'
+  case rust
+    text '(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0))'
+  case swift
+    text '(ProcessInfo.processInfo.systemUptime * 1000.0)'
+  case kotlin
+    text '(System.nanoTime().toDouble() / 1000000.0)'
+
+# ---- the records ----
+# what inference spends, for `pnpm term:generalize-bench`
+# (decisions-2026-10.md, D10): every check and every generalize
+# inside one, with the size of the environment it walked. The
+# face holds the one instance (spec 4.8) and times `check`
+# itself (decision 032 section 4.9)
+form infer-profile, mark shared
+  link checks, like number
+  link check-ms, like float
+  link generalizes, like number
+  link generalize-ms, like float
+  # the environment entries walked, summed over every generalize
+  link walked, like number
+
+# a generic of a signature and the mask it is bounded by
+# (`need`), in the order the generics were declared
+form generic-bound
+  link id, like number
+  link mask, like text
+  link args, like list, like type
+
+# a generic of an instantiated signature, or of the task being
+# checked, and the mask it is bounded by
+form type-bound
+  link variable, like type
+  link mask, like text
+  link args, like list, like type
+
+# a deferred trait bound from a first-class bounded task value,
+# checked after body inference pins its type variables
+form pending-bound
+  link bounds, like list, like type-bound
+  link enclosing, like list, like type-bound
+  link span, like span
+  link file, like text
+
+# A task's signature in the checker: the firewall boundary,
+# since a caller depends on a callee's signature and never its
+# body. `generics` are the ids of its generic variables, in
+# declaration order, `holes` the variables a generic signature's
+# bare forms were seeded with (`like maybe`), which are not
+# among them (native-dom-0046). `min-args` is the fewest
+# arguments a call may give, and `names`, `fallbacks`,
+# `positional` and `optional` are aligned with `params`
+form task-signature
+  link generics, like list, like number
+  link generic-names
+    like hash
+      like number
+      like text
+  link bounds, like list, like generic-bound
+  link params, like list, like type
+  link result, like type
+  link min-args, like number
+  link names, like list, like text
+  link fallbacks, like list, like maybe, like expression
+  link positional, like list, like boolean
+  link optional, like list, like boolean
+  link holes, like list, like number
+  link effects, like list, like text
+    need false
+  link rest, like boolean
+    need false
+
+# a signature with its generics freshened for one use
+form instantiated-signature
+  link params, like list, like type
+  link result, like type
+  link bounds, like list, like type-bound
+  link min-args, like number
+  link names, like list, like text
+  link fallbacks, like list, like maybe, like expression
+  link positional, like list, like boolean
+  link optional, like list, like boolean
+  link effects, like list, like text
+    need false
+  link rest, like boolean
+    need false
+
+# A TYPED HOLE MET, with the scope it stood in, reported once
+# every body is checked. It is data: the report reads only the
+# hole's span, its type, the environment, the file and the
+# generic names in scope, never its node (decision 032 section
+# 4.2)
+form hole
+  link span, like span
+  link type, like type
+  link env
+    like hash
+      like text
+      like scheme
+  link file, like text
+  link names
+    like hash
+      like number
+      like text
+  link local-only, like boolean
+    need false
+
+# A CALL'S ARGUMENTS ARRANGED, and the positions among them that
+# stand in for a required argument the call left out. The
+# refusal is already said, so the placeholder there is not
+# checked against its parameter. The original marked the
+# placeholder in a WeakSet; the call case reads these positions
+# instead (decision 032 section 4.1)
+form arrangement
+  link args, like list, like expression
+  link left-out, like list, like number
+
+# canonical symbol identity across checker, diagnostics, IR, and
+# LSP: `(module, owner, name, arity)` where `owner` is the
+# owning form or mask name (empty for top-level tasks and
+# bindings)
+form symbol-id
+  link module, like text
+  link owner, like text
+  link name, like text
+  link arity, like number
+
+# render a canonical symbol identity for diagnostics and tooling
+task format-symbol-id
+  take id, like symbol-id
+  like text
+
+  flex qualified, '{id.name}/{id.arity}'
+
+  case is-above(id.owner.length, 0)
+    save qualified, '{id.owner}.{id.name}/{id.arity}'
+
+  case is-above(id.module.length, 0)
+    back '{id.module}:{qualified}'
+
+  back qualified
+
+# the mask an arithmetic operator may stand behind, and the task
+# the mask declares (decisions-2026-10.md, D5)
+form arithmetic-mask
+  link mask, like text
+  link task, like text
+
+# EVERYTHING ONE CHECK HOLDS. `mark shared`: one reference every
+# task of every part writes through
+form infer-state, mark shared
+  # checkProgram's parameters
+  link program, like list, like statement
+  link file, like text
+  link merged, like boolean
+  link only, like maybe, like text
+  # the diagnostics said so far, in order
+  link diagnostics, like list, like diagnostic
+  # the file of the statement being checked: a merged program's
+  # top-level statement names its own module
+  link current-file, like text
+  # the element type the next list literal takes, or the whole
+  # map type the next hash literal takes, set by infer-wanted
+  # and taken by the `array` and `map` cases
+  link wanted-element, like maybe, like type
+  # the unification substitution (check/substitution.tree); its
+  # `origin` is the original's `origin`
+  link sub, like substitution
+  # a form's field types, by form name then field name
+  link records
+    like hash
+      like text
+      like hash
+        like text
+        like type
+  # how many times each form name was declared: a name declared
+  # twice has no one answer about its fields
+  link declared-twice
+    like hash
+      like text
+      like number
+  # an exception form to the name of its props record, `''` when
+  # it adds none
+  link exception-props
+    like hash
+      like text
+      like text
+  # an exception form to its identity (check/scope
+  # `form-identity`), `''` when the form has none: what an arm
+  # over a caught exception compares with the raise's (rulings
+  # 1950 and 1956)
+  link exception-identity
+    like hash
+      like text
+      like text
+  # how many loops enclose the statement being checked, and
+  # their names, innermost last, `''` for an unnamed one
+  link loop-depth, like number
+  link loop-labels, like list, like text
+  # a caught exception's raise set (the guarded body's), by the
+  # name it is caught as
+  link caught-raises
+    like hash
+      like text
+      like list, like text
+  # every task's raise set, gathered at the first guard met
+  # (check/effects.tree), none until then
+  link program-raises
+    like maybe
+      like hash
+        like text
+        like list, like text
+  # a field's foreign `name <...>`, by form name then field name
+  link field-nick
+    like hash
+      like text
+      like hash
+        like text
+        like text
+  # each enum's variants, in declaration order
+  link enums
+    like hash
+      like text
+      like list, like text
+  # an indexed family's variants, each to the head name of its
+  # output index at every position, `''` where none
+  link family-variant-index-head
+    like hash
+      like text
+      like hash
+        like text
+        like list, like text
+  # indexed family variant output value-index expressions, keyed
+  # `<form>/<variant>`
+  link variant-index-values
+    like hash
+      like text
+      like list, like expression
+  # a variant to the enum declared last with it, and to every
+  # enum that declares it, in order
+  link variant-enum
+    like hash
+      like text
+      like text
+  link variant-owners
+    like hash
+      like text
+      like list, like text
+  # a variant's fields, by its surface name (the last
+  # declaration wins), and one entry per declaring enum
+  link variant-fields
+    like hash
+      like text
+      like hash
+        like text
+        like type
+  link variant-fields-by-owner
+    like hash
+      like text
+      like list
+        like hash
+          like text
+          like type
+  # a case's fields and the ones a construction must give, keyed
+  # `<form>/<case>`
+  link case-fields
+    like hash
+      like text
+      like hash
+        like text
+        like type
+  link case-required
+    like hash
+      like text
+      like list, like text
+  # a form's generic parameter names
+  link form-generics
+    like hash
+      like text
+      like list, like text
+  # a form with cases to the field its tag is read as
+  link union-tags
+    like hash
+      like text
+      like text
+  # a subject variable narrowed to a variant inside a `case` arm
+  link narrowing
+    like hash
+      like text
+      like text
+  # a subject member path narrowed to a type inside a `sift` type-arm
+  link type-narrowing
+    like hash
+      like text
+      like type
+  # the transparent form aliases of the program
+  # (check/alias.tree)
+  link transparent-alias
+    like hash
+      like text
+      like type-alias
+  # the opaque handle types `dock type` declares, and the
+  # modules each file docks, by file
+  link opaque-types
+    like hash
+      like text
+      like boolean
+  link docks-by-file
+    like hash
+      like text
+      like hash
+        like text
+        like boolean
+  # what seeding a declared type reads, made once the tables are
+  # complete (part 2)
+  link seeder, like seeder
+  # every mask's name
+  link mask-names
+    like hash
+      like text
+      like boolean
+  # the trait instances, `<mask>:<type>`
+  link instances
+    like hash
+      like text
+      like boolean
+  # tabled typeclass instance synthesis table (multi-parent
+  # masks, priorities, conditional suits, out/semi-out params)
+  link search-table, like search-table
+  # every method a mask declares, and each mask task's declared
+  # signature, a name two masks declare apart left out
+  link mask-methods
+    like hash
+      like text
+      like boolean
+  link mask-tasks
+    like hash
+      like text
+      like declared-signature
+  # per-mask declared method signatures (preserving methods
+  # declared by more than one mask so bounded generics and worn
+  # instances resolve against their own masks)
+  link mask-declared-methods
+    like hash
+      like text
+      like hash
+        like text
+        like declared-signature
+  # declaring file of each mask, for canonical symbol identity
+  # in diagnostics
+  link mask-files
+    like hash
+      like text
+      like text
+  # every task's signature, by name, in the order first defined
+  link functions
+    like hash
+      like text
+      like task-signature
+  # source span of every function definition for candidate
+  # markers in ambiguity diagnostics
+  link function-spans
+    like hash
+      like text
+      like span
+  # associated type declarations and resolved `wear` bindings
+  # across masks
+  link associated-types, like associated-type-table
+  # canonical `(module, owner, name, arity)` identity of every
+  # registered function and native binding, keyed by mangled
+  # symbol name
+  link symbol-ids
+    like hash
+      like text
+      like symbol-id
+  # per-file import scopes threaded from the build driver (empty
+  # for single-file callers)
+  link scopes, like list, like file-scope
+  # `inspect` and `print` of @fate/base/debug, when the build
+  # defines them
+  link debug-intrinsics
+    like hash
+      like text
+      like boolean
+  # a form's methods by form name then bare method name, every
+  # bare method name, each method's file, and all candidate
+  # implementations (direct + worn masks) so ties are diagnosed
+  # instead of silently overwritten
+  link method-table
+    like hash
+      like text
+      like hash
+        like text
+        like text
+  link method-candidates
+    like hash
+      like text
+      like hash
+        like text
+        like list, like text
+  link method-names
+    like hash
+      like text
+      like boolean
+  link method-files
+    like hash
+      like text
+      like text
+  link private-methods
+    like hash
+      like text
+      like boolean
+  # the files that define a top-level task of each name, in
+  # order
+  link own-task-files
+    like hash
+      like text
+      like list, like text
+  # the methods that are thin native wrappers (a body calling
+  # `self/<its own name>`)
+  link native-wrappers
+    like hash
+      like text
+      like boolean
+  # the bounded generics of the task being checked, and its
+  # generic names
+  link current-bounds, like list, like type-bound
+  link current-generic-names
+    like hash
+      like number
+      like text
+  # deferred bounds from first-class bounded task values,
+  # verified once bodies finish unifying
+  link pending-bounds, like list, like pending-bound
+  # every typed hole met, in order
+  link holes, like list, like hole
+  # the module-level bindings, typed once and seen by every body
+  link module-env
+    like hash
+      like text
+      like scheme
+  # active local-binding keys pushed onto `env` inside bodies so
+  # typed holes snapshot only O(|locals|) entries instead of
+  # cloning the full `module-env`
+  link in-body, like boolean
+  link local-keys, like list, like text
+  # how many environment entries were made so far: each made
+  # scheme takes the next number as its `binding`, the
+  # original's object identity as data (decision 052)
+  link bindings, like number
+  # what inference spends, when a profile is handed in
+  link profile, like maybe, like infer-profile
+  # the checker's switches (check/checker-switches.tree):
+  # `seam`, `strict` and the ambiguous refusal
+  link switches, like checker-switches
+  # same-name, same-arity overloads as the binding left them: a
+  # group's key (the first candidate's mangled name or a typed
+  # choice's own) to every candidate's name
+  # (check/disambiguate.tree's overload-bound `groups`, decision
+  # 069)
+  link overload-groups
+    like hash
+      like text
+      like list, like text
+  # stored field names of each plain record form in exact
+  # declaration order (excluding lazy mold pins), used when
+  # synthesizing cross-backend mold upcast helpers
+  link form-field-order
+    like hash
+      like text
+      like list, like text
+  # synthesized private mold-to-ancestor upcast helpers
+  link mold-upcasts
+    like hash
+      like text
+      like statement
+  link mold-upcast-order, like list, like text
+
+# ---- the state, made ----
+# the state one check starts with: every table empty, the
+# transparent aliases read off the program, and a seeder over
+# empty tables, which part 2 makes again once the tables are
+# filled
+task make-infer-state
+  take program, like list, like statement
+  take file, like text
+  take merged, like boolean
+  take only, like maybe, like text
+  take switches, like checker-switches
+  take profile, like maybe, like infer-profile
+  take overload-groups
+    like hash
+      like text
+      like list, like text
+  take scopes, like list, like file-scope
+    fall make list
+  like infer-state
+
+  firm sub, new-substitution()
+
+  # the width switch is the record's, read once here (spec.md
+  # 4.8)
+  save sub.widths, switches.widths
+  firm aliases, transparent-aliases(program)
+  firm seeding
+    make seeder
+      bind sub, sub
+      bind records, make hash
+      bind form-generics, make hash
+      bind opaque, make hash
+      bind type-functions, make hash
+      bind hold-forms, make hash
+      bind type-results, make hash
+      bind bare-forms, make hash
+  flex collected-function-spans
+    like hash
+      like text
+      like span
+    make hash
+
+  walk program
+    take statement-item
+
+    sift statement-item
+      case function
+        take name, name function-name
+        take span, name function-span
+
+        case not(collected-function-spans.has(function-name))
+          save collected-function-spans.{function-name}, function-span
+
+      miss firm not-function, 0
+
+  firm made
+    make infer-state
+      bind program, program
+      bind file, file
+      bind merged, merged
+      bind only, only
+      bind diagnostics, make list
+      bind current-file, file
+      bind wanted-element, make none
+      bind sub, sub
+      bind records, make hash
+      bind declared-twice, make hash
+      bind exception-props, make hash
+      bind exception-identity, make hash
+      bind loop-depth, 0
+      bind loop-labels, make list
+      bind caught-raises, make hash
+      bind program-raises, make none
+      bind field-nick, make hash
+      bind enums, make hash
+      bind family-variant-index-head, make hash
+      bind variant-index-values, make hash
+      bind variant-enum, make hash
+      bind variant-owners, make hash
+      bind variant-fields, make hash
+      bind variant-fields-by-owner, make hash
+      bind case-fields, make hash
+      bind case-required, make hash
+      bind form-generics, make hash
+      bind union-tags, make hash
+      bind narrowing, make hash
+      bind type-narrowing, make hash
+      bind transparent-alias, aliases
+      bind opaque-types, make hash
+      bind docks-by-file, make hash
+      bind seeder, seeding
+      bind mask-names, make hash
+      bind instances, make hash
+      bind search-table, build-search-table(program)
+      bind mask-methods, make hash
+      bind mask-tasks, make hash
+      bind mask-declared-methods, make hash
+      bind mask-files, make hash
+      bind functions, make hash
+      bind function-spans, collected-function-spans
+      bind associated-types, collect-mask-associated-types(program)
+      bind symbol-ids, make hash
+      bind scopes, scopes
+      bind debug-intrinsics, make hash
+      bind method-table, make hash
+      bind method-candidates, make hash
+      bind method-names, make hash
+      bind method-files, make hash
+      bind private-methods, make hash
+      bind own-task-files, make hash
+      bind native-wrappers, make hash
+      bind current-bounds, make list
+      bind current-generic-names, make hash
+      bind pending-bounds, make list
+      bind holes, make list
+      bind module-env, make hash
+      bind in-body, false
+      bind local-keys, make list
+      bind bindings, 0
+      bind profile, profile
+      bind switches, switches
+      bind overload-groups, overload-groups
+      bind form-field-order, make hash
+      bind mold-upcasts, make hash
+      bind mold-upcast-order, make list
+
+  back made
+
+task push-local-key
+  take st, like infer-state
+  take key, like text
+
+  case st.in-body
+    st.local-keys.push(key)
+
+task restore-local-keys
+  take st, like infer-state
+  take mark, like number
+
+  walk case, is-above(st.local-keys.length, mark)
+    st.local-keys.pop()
+
+# a statement's file: its span's, else the entry's
+# (`statement.span.file ?? file`)
+task file-or
+  take at, like span
+  take fallback, like text
+  like text
+
+  sift at.file
+    case some
+      take written
+      back written
+    case none
+      back fallback
+
+# ---- the module-level helpers ----
+# freshen one extra type argument of a multi-parameter `need`
+# bound using the instantiated generic map, preserving width,
+# value-args, effects, param-names, and alias via canonical
+# `map-type-children`
+task freshen-bound-arg
+  mark private
+  mark roam
+  take ty, like type
+  take fresh
+    like hash
+      like number
+      like type
+  take sub, like substitution
+  like type
+
+  firm r, resolve-type(sub, ty)
+
+  sift r
+    case variable
+      take id
+
+      case fresh.has(id)
+        back fresh.get(id)
+
+      back r
+
+    miss
+      back
+        map-type-children r
+          task
+            take child, like type
+            like type
+
+            back freshen-bound-arg(child, fresh, sub)
+
+# copy a signature's optional effect list into a fresh list
+task copy-signature-effects, mark private
+  take signature, like task-signature
+  like list, like text
+
+  flex copied, make list
+  walk signature.effects
+    take effect-name
+    copied.push(effect-name)
+
+  back copied
+
+# instantiate a signature, freshening its generics through
+# `sub`. A signature with no generics comes back as it is
+task instantiate
+  take signature, like task-signature
+  take sub, like substitution
+  like instantiated-signature
+
+  firm copied-effects, copy-signature-effects(signature)
+
+  case is-equal(signature.generics.length, 0)
+    firm plain
+      make instantiated-signature
+        bind params, signature.params
+        bind result, signature.result
+        bind bounds, make list
+        bind min-args, signature.min-args
+        bind names, signature.names
+        bind fallbacks, signature.fallbacks
+        bind positional, signature.positional
+        bind optional, signature.optional
+        bind rest, signature.rest
+
+    case is-above(copied-effects.length, 0)
+      save plain.effects, copied-effects
+
+    back plain
+
+  firm types
+    instantiate-types signature.generics
+      signature.holes
+      signature.params
+      signature.result
+      sub
+  flex bounds, make list
+
+  walk signature.bounds
+    take bound
+    firm fresh-variable-of, types.fresh.get(bound.id)
+    flex fresh-args, make list
+    walk bound.args
+      take a
+      fresh-args.push(freshen-bound-arg(a, types.fresh, sub))
+
+    firm made-bound
+      make type-bound
+        bind variable, fresh-variable-of
+        bind mask, bound.mask
+        bind args, fresh-args
+
+    bounds.push(made-bound)
+
+  firm freshened
+    make instantiated-signature
+      bind params, types.params
+      bind result, types.result
+      bind bounds, bounds
+      bind min-args, signature.min-args
+      bind names, signature.names
+      bind fallbacks, signature.fallbacks
+      bind positional, signature.positional
+      bind optional, signature.optional
+      bind rest, signature.rest
+
+  case is-above(copied-effects.length, 0)
+    save freshened.effects, copied-effects
+
+  back freshened
+
+# `1st`, `2nd`, `3rd`, `4th`: a position named for a message
+task ordinal
+  take n, like number
+  like text
+
+  firm tens, modulo(n, 100)
+
+  case and(is-minimum(tens, 11), is-maximum(tens, 13))
+    back '{n}th'
+
+  firm units, modulo(n, 10)
+
+  case is-equal(units, 1)
+    back '{n}st'
+  case is-equal(units, 2)
+    back '{n}nd'
+  case is-equal(units, 3)
+    back '{n}rd'
+
+  back '{n}th'
+
+# the members a native map answers itself on every backend
+# (camelCase, as a member call emits): what the emitters lower
+# (compile/lowered-members.tree). A member call of any other
+# `hash` method dispatches to the Term method
+task native-map-members
+  like list, like text
+
+  flex out, make list
+  walk lowered-map-members()
+    take member
+    out.push(member)
+
+  out.push(lowered-map-read())
+  back out
+
+# the same for a native list
+task native-list-members
+  like list, like text
+
+  flex out, make list
+  walk lowered-list-members()
+    take member
+    out.push(member)
+
+  out.push(lowered-list-read())
+  back out
+
+# the mask an arithmetic operator may stand behind, and the task
+# it declares (decisions-2026-10.md, D5)
+task arithmetic-mask-of
+  take op, like binary-op
+  like maybe, like arithmetic-mask
+
+  flex mask-name, ''
+  flex task-name, ''
+
+  sift op
+    case plus
+      save mask-name, 'addition'
+      save task-name, 'add'
+    case minus
+      save mask-name, 'subtraction'
+      save task-name, 'subtract'
+    case times
+      save mask-name, 'multiplication'
+      save task-name, 'multiply'
+    case divide
+      save mask-name, 'division'
+      save task-name, 'divide'
+    miss back make none
+
+  firm found
+    make arithmetic-mask
+      bind mask, mask-name
+      bind task, task-name
+
+  back make some, found
+
+# the result of each member a text answers itself, camelCase as
+# a member call is written by now, typed as
+# @fate/base/text declares the task over it (`char-code-at` an integer, `split` a
+# list of texts)
+task text-member-result
+  take op, like text
+  like maybe, like type
+
+  flex texts, make list
+
+  texts.push('charAt')
+  texts.push('runeAt')
+  texts.push('concat')
+  texts.push('padEnd')
+  texts.push('padStart')
+  texts.push('repeat')
+  texts.push('replace')
+  texts.push('replaceAll')
+  texts.push('slice')
+  texts.push('substring')
+  texts.push('toLowerCase')
+  texts.push('toString')
+  texts.push('toUpperCase')
+  texts.push('trim')
+  texts.push('trimEnd')
+  texts.push('trimStart')
+
+  case contains(texts, op)
+    back make some, string-type()
+
+  flex numbers, make list
+
+  numbers.push('byteCount')
+  numbers.push('runeCount')
+  numbers.push('runeCodeAt')
+  numbers.push('graphemeCount')
+  numbers.push('charCodeAt')
+  numbers.push('compare')
+  numbers.push('indexOf')
+  numbers.push('lastIndexOf')
+
+  case contains(numbers, op)
+    back make some, number-type()
+
+  flex booleans, make list
+
+  booleans.push('endsWith')
+  booleans.push('includes')
+  booleans.push('startsWith')
+
+  case contains(booleans, op)
+    back make some, boolean-type()
+
+  case or(is-same(op, 'split'), is-same(op, 'graphemes'))
+    firm element-type, string-type()
+    firm listed, make type.array, bind element, element-type
+
+    back make some, listed
+
+  back make none
+
+# the fields every exception carries, bound in a `case <form>`
+# arm beside the form's own props
+task exception-shared
+  like list, like text
+
+  flex out, make list
+
+  out.push('host')
+  out.push('form')
+  out.push('note')
+  out.push('code')
+  out.push('time')
+
+  back out
+
+# the type words every build knows, for the type-name check
+# (part 2)
+task primitive-type-names
+  like list, like text
+
+  flex out, make list
+
+  out.push('u8')
+  out.push('u16')
+  out.push('u32')
+  out.push('u64')
+  out.push('u128')
+  out.push('i8')
+  out.push('i16')
+  out.push('i32')
+  out.push('i64')
+  out.push('i128')
+  out.push('integer')
+  out.push('number')
+  out.push('decimal')
+  out.push('float')
+  out.push('f32')
+  out.push('f64')
+  out.push('dynamic')
+  out.push('json')
+  out.push('bytes')
+  out.push('buffer')
+  out.push('text')
+  out.push('boolean')
+  out.push('void')
+  out.push('unknown')
+  out.push('any')
+  out.push('unit')
+  out.push('never')
+  out.push('byte-index')
+  out.push('rune-index')
+  out.push('grapheme-index')
+  out.push('utf16-index')
+  out.push('list')
+  out.push('hash')
+  out.push('task')
+  out.push('string')
+  out.push('natural')
+  out.push('self')
+  out.push('type')
+  out.push('hold')
+  out.push('rank')
+  out.push('sort')
+  out.push('size')
+
+  back out
+
+# the top-level statements the module pass skips: they declare,
+# and bind nothing a body reads (part 8)
+task top-level-skip
+  like list, like text
+
+  flex out, make list
+
+  out.push('record-type')
+  out.push('mask')
+  out.push('instance')
+  out.push('native')
+
+  back out
+
+# whether a handle is `save <name>, ...` of the plain variable
+# `name`
+task is-assign-of, mark private
+  take handle, like node-handle
+  take name, like text
+  like boolean
+
+  sift handle
+    case statement-handle
+      take held
+
+      sift held
+        case assign
+          take target
+
+          sift target
+            case variable
+              take name, name assigned
+              back is-equal(assigned, name)
+            miss back false
+
+        miss back false
+
+    miss back false
+
+# DOES A BODY ASSIGN THE PLAIN VARIABLE `name` ANYWHERE IN IT
+# (`save name, ...` once it is bound). A walk by node-children,
+# skipping `span` and `type` as the original's reflective walk
+# did (decision 032 section 4.8). The answer is a yes or no, so
+# the order of the walk does not matter
+task assigns-name
+  take body, like list, like statement
+  take name, like text
+  like boolean
+
+  flex skip, make list
+
+  skip.push('span')
+  skip.push('type')
+
+  firm stack, block-handles(body)
+
+  walk case, is-above(stack.length, 0)
+    firm one, stack.pop()
+
+    case is-assign-of(one, name)
+      back true
+
+    walk node-children(one, skip)
+      take child
+      stack.push(child)
+
+  back false
+
+# add an exception to a raise set, once, in the order first met
+task add-raise, mark private
+  take out, like list, like text
+  take raised, like text
+
+  case not(contains(out, raised))
+    out.push(raised)
+
+# the raises an expression's calls can make, by the raise sets
+# of the tasks it calls
+task expression-raises, mark private
+  take node, like expression
+  take sets
+    like hash
+      like text
+      like list, like text
+  take out, like list, like text
+
+  sift node
+    case call
+      take callee
+      take args
+
+      sift callee
+        case variable
+          take name, name called
+
+          case sets.has(called)
+            walk sets.get(called)
+              take raised
+              add-raise(out, raised)
+
+        miss firm nothing, 0
+
+      expression-raises(callee, sets, out)
+
+      walk args
+        take arg
+        expression-raises(arg, sets, out)
+
+    case binary
+      take left
+      take right
+      expression-raises(left, sets, out)
+      expression-raises(right, sets, out)
+    case unary
+      take operand
+      expression-raises(operand, sets, out)
+    case member
+      take target
+      expression-raises(target, sets, out)
+    case await
+      take expr
+      expression-raises(expr, sets, out)
+    case array
+      take items
+
+      walk items
+        take item
+        expression-raises(item, sets, out)
+    case record
+      take fields
+
+      walk fields
+        take field
+        expression-raises(field.value, sets, out)
+
+    case template
+      take parts
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            take part-value
+            expression-raises(part-value, sets, out)
+          miss firm nothing, 0
+
+    miss back
+
+# the raises of a run of statements, nested guards with handlers
+# left out
+task statements-raises, mark private
+  take statements, like list, like statement
+  take sets
+    like hash
+      like text
+      like list, like text
+  take out, like list, like text
+
+  walk statements
+    take one
+
+    sift one
+      case throw
+        take value
+        take raise
+
+        fork
+          case is-above(raise.length, 0)
+            add-raise(out, raise)
+          miss
+            sift value
+              case string
+                add-raise(out, 'failure')
+              miss add-raise(out, 'exception')
+
+      case let
+        take init
+        expression-raises(init, sets, out)
+      case assign
+        take value
+        expression-raises(value, sets, out)
+      case expression
+        take expr
+        expression-raises(expr, sets, out)
+
+      case return
+        take value
+
+        sift value
+          case some
+            take returned
+            expression-raises(returned, sets, out)
+          case none
+            firm nothing, 0
+
+      case if
+        take branches
+        take otherwise
+
+        walk branches
+          take branch
+          expression-raises(branch.cond, sets, out)
+          statements-raises(branch.body, sets, out)
+
+        sift otherwise
+          case some
+            take rest
+            statements-raises(rest, sets, out)
+          case none
+            firm nothing, 0
+
+      case while
+        take cond
+        take body
+        expression-raises(cond, sets, out)
+        statements-raises(body, sets, out)
+      case for-each
+        take iterable
+        take body
+        expression-raises(iterable, sets, out)
+        statements-raises(body, sets, out)
+
+      case match
+        take subject
+        take cases
+        take otherwise
+        expression-raises(subject, sets, out)
+
+        walk cases
+          take arm
+          statements-raises(arm.body, sets, out)
+
+        sift otherwise
+          case some
+            take rest
+            statements-raises(rest, sets, out)
+          case none
+            firm nothing, 0
+
+      case guard
+        take body
+        take catches
+        take finally
+
+        flex has-catch-all, false
+        flex caught-labels, make hash
+
+        walk catches
+          take handler
+
+          sift handler.type
+            case none
+              save has-catch-all, true
+            case some
+              take handler-type
+
+              sift handler-type
+                case named
+                  take name, name handler-type-name
+
+                  fork
+                    case is-equal(handler-type-name, 'exception')
+                      save has-catch-all, true
+                    miss
+                      save caught-labels.{handler-type-name}, true
+                miss firm nothing, 0
+
+        flex has-finally, false
+
+        sift finally
+          case some
+            save has-finally, true
+          case none
+            firm nothing, 0
+
+        firm legacy-bare-guard, and(is-equal(catches.length, 0), not(has-finally))
+
+        case and(not(has-catch-all), not(legacy-bare-guard))
+          flex body-out, make list
+          statements-raises
+            bind statements, body
+            bind sets, sets
+            bind out, body-out
+
+          walk body-out
+            take raised
+
+            case not(caught-labels.has(raised))
+              add-raise(out, raised)
+
+        walk catches
+          take handler
+          statements-raises
+            bind statements, handler.body
+            bind sets, sets
+            bind out, out
+
+        sift finally
+          case some
+            take finally-body
+            statements-raises
+              bind statements, finally-body
+              bind sets, sets
+              bind out, out
+          case none
+            firm nothing, 0
+
+      miss firm nothing, 0
+
+# THE EXCEPTIONS A GUARDED BODY CAN RAISE: its own
+# `halt <form>`s (outside nested guards with handlers) and the
+# raise sets of the tasks it calls, so a `fork case` over the
+# caught value can be held exhaustive. Each once, in the order
+# first met, which is the order the original's set was filled in
+task body-raises
+  take body, like list, like statement
+  take sets
+    like hash
+      like text
+      like list, like text
+  like list, like text
+
+  flex out, make list
+
+  statements-raises(body, sets, out)
+  back out
+
+# ---- the closure helpers, over the state ----
+# a brand-new type variable
+task fresh-variable
+  take st, like infer-state
+  like type
+
+  back fresh-type(st.sub)
+
+# a type with its variable bindings followed
+task resolve-held
+  take st, like infer-state
+  take given, like type
+  like type
+
+  back resolve-type(st.sub, given)
+
+# whether variable `id` appears in a type
+task occurs-held
+  take st, like infer-state
+  take id, like number
+  take given, like type
+  like boolean
+
+  back occurs-in(st.sub, id, given)
+
+# a transparent alias unfolded to its base, through a chain
+task unfold-held
+  take st, like infer-state
+  take given, like type
+  like type
+
+  back unfold-alias(given, st.transparent-alias)
+
+# unify two types, each side's aliases unfolded first. Answers
+# whether they are compatible
+task unify
+  take st, like infer-state
+  take a, like type
+  take b, like type
+  like boolean
+
+  firm left-side, unfold-held(st, a)
+  firm right-side, unfold-held(st, b)
+
+  back unify-types(st.sub, left-side, right-side)
+
+# the same, recording `at` as where a variable this solves was
+# solved
+task unify-at
+  take st, like infer-state
+  take a, like type
+  take b, like type
+  take at, like span
+  like boolean
+
+  firm left-side, unfold-held(st, a)
+  firm right-side, unfold-held(st, b)
+
+  back unify-types-at(st.sub, left-side, right-side, at)
+
+# ASYNC IS PART OF A TASK TYPE, in one direction (term/compiler
+# decision 006): a task that is not async may stand where an
+# async one is wanted, and an async task may not stand where one
+# that is not async is wanted
+task async-into-sync
+  take st, like infer-state
+  take actual, like type
+  take wanted, like type
+  take at, like span
+  take what, like text
+  like list, like diagnostic
+
+  flex out, make list
+  firm given-now, resolve-held(st, actual)
+  firm slot-now, resolve-held(st, wanted)
+  flex given-async, false
+
+  sift given-now
+    case function
+      take effects
+
+      # walked where it is, never handed to a call, which would
+      # write an empty list into the type (traps T003)
+      walk effects
+        take effect
+
+        case is-equal(effect, 'async')
+          save given-async, true
+
+    miss back out
+
+  flex slot-async, false
+
+  sift slot-now
+    case function
+      take effects
+
+      walk effects
+        take effect
+
+        case is-equal(effect, 'async')
+          save slot-async, true
+
+    miss back out
+
+  case or(not(given-async), slot-async)
+    back out
+
+  firm input
+    make diagnostic-input
+      bind file, st.current-file
+      bind span, at
+      bind message
+        make some, '{what}: an async task where a task that is not async is wanted'
+      bind hint
+        make some
+          'write `mark async` under that `like task`, so the slot takes an async task'
+  firm kind, make type-mismatch
+
+  out.push(diagnose(kind, input))
+  back out
+
+# UNIFY OR DIAGNOSE, in the current file (check/expect.tree).
+# When the two unify, an `unknown` handed on to a typed place is
+# the seam's to refuse (check/seam.tree), and an async task
+# where one that is not async is wanted is refused
+task expect
+  take st, like infer-state
+  take actual, like type
+  take wanted, like type
+  take at, like span
+  take what, like text
+
+  firm actual-resolved, resolve-type(st.sub, actual)
+  firm wanted-resolved, resolve-type(st.sub, wanted)
+
+  # Bottom type `never` is a subtype of every type
+  # (`never <: T`) without pinning `T`.
+  case is-never-type(actual-resolved)
+    back
+
+  # Prevent silent mixing across nominal text index kinds or raw
+  # `number`.
+  case is-text-index-mismatch(actual-resolved, wanted-resolved)
+    firm actual-index, text-index-name-of(actual-resolved)
+    firm wanted-index, text-index-name-of(wanted-resolved)
+    flex actual-label, actual-index
+
+    case is-absent(actual-label)
+      save actual-label, 'number'
+
+    flex wanted-label, wanted-index
+
+    case is-absent(wanted-label)
+      save wanted-label, 'number'
+
+    firm input
+      make diagnostic-input
+        bind file, st.current-file
+        bind span, at
+        bind message
+          make some
+            '{what}: cannot mix text index "{actual-label}" with "{wanted-label}"'
+        bind hint
+          make some
+            'convert explicitly between `byte-index`, `rune-index`, `grapheme-index`, `utf16-index`, and `number`'
+    firm kind, make type-mismatch
+
+    st.diagnostics.push(diagnose(kind, input))
+    back
+
+  firm found
+    expect-type(st.sub, st.transparent-alias, actual, wanted, at, what, st.current-file)
+
+  case is-above(found.length, 0)
+    walk found
+      take one
+      st.diagnostics.push(one)
+
+    back
+
+  firm seamed
+    unknown-seam-with-aliases
+      bind on, refuses-unknown-seam(st.switches)
+      bind sub, st.sub
+      bind aliases, st.transparent-alias
+      bind actual, actual
+      bind wanted, wanted
+      bind at, at
+      bind what, what
+      bind file, st.current-file
+
+  walk seamed
+    take one
+    st.diagnostics.push(one)
+
+  firm crossed, async-into-sync(st, actual, wanted, at, what)
+
+  walk crossed
+    take one
+    st.diagnostics.push(one)
+
+# a declared type seeded for inference, its generic names mapped
+# to their variables; none is a fresh variable
+task seed-maybe-type
+  take st, like infer-state
+  take given, like maybe, like type
+  take generics
+    like hash
+      like text
+      like type
+  like type
+
+  sift given
+    case some
+      take written
+      back seed-type(st.seeder, written, generics)
+    case none
+      back fresh-type(st.sub)
+
+# the active generic parameters of the task being checked, keyed
+# by name to their rigid inference variables
+task active-generics
+  take st, like infer-state
+  like hash
+    like text
+    like type
+
+  flex out, make hash
+
+  walk st.current-generic-names.keys()
+    take var-id
+    firm name, st.current-generic-names.get(var-id)
+    firm variable, make type.variable, bind id, var-id
+    save out.{name}, variable
+
+  back out
+
+# the same, for a type that is there
+task seed-given-type
+  take st, like infer-state
+  take given, like type
+  take generics
+    like hash
+      like text
+      like type
+  like type
+
+  back seed-type(st.seeder, given, generics)
+
+# freshen a scheme at a use
+task instantiate-held
+  take st, like infer-state
+  take given, like scheme
+  like type
+
+  back instantiate-scheme(given, st.sub)
+
+# a scheme for one environment entry, numbered with the next
+# binding: the original wrote a fresh object literal at every
+# `env.set`, so each made scheme is its own binding (decision
+# 052)
+task bound-scheme
+  take st, like infer-state
+  take vars, like list, like number
+  take given, like type
+  like scheme
+
+  save st.bindings, add(st.bindings, 1)
+  firm made
+    make scheme
+      bind vars, vars
+      bind type, given
+      bind binding, st.bindings
+
+  back made
+
+# the variables free in a type and in no binding of the
+# environment, timed into the profile when one is handed in
+task generalize-held
+  take st, like infer-state
+  take given, like type
+  take env
+    like hash
+      like text
+      like scheme
+  like list, like number
+
+  sift st.profile
+    case some
+      take counted
+      firm start, inferring-clock-ms()
+      firm out, generalize(given, env, st.sub)
+      firm spent, subtract(inferring-clock-ms(), start)
+      save counted.generalizes, add(counted.generalizes, 1)
+      save counted.generalize-ms, add(counted.generalize-ms, spent)
+      flex size, 0
+
+      walk env.keys()
+        take key
+        save size, add(size, 1)
+
+      save counted.walked, add(counted.walked, size)
+      back out
+
+    case none
+      back generalize(given, env, st.sub)
+
+# whether a value is of a form that wears `mask`, or of a
+# generic of the task being checked that is bounded by it
+task wears-arithmetic
+  take st, like infer-state
+  take given, like type
+  take mask, like text
+  like boolean
+
+  firm held, resolve-held(st, given)
+
+  sift held
+    case named
+      take name, name held-name
+      back st.instances.has('{mask}:{held-name}')
+
+    case variable
+      take held-id
+
+      walk st.current-bounds
+        take bound
+
+        case is-equal(bound.mask, mask)
+          firm bound-now, resolve-held(st, bound.variable)
+
+          sift bound-now
+            case variable
+              take bound-id
+
+              case is-equal(bound-id, held-id)
+                back true
+            miss firm nothing, 0
+
+      back false
+
+    miss back false
+
+# a loop entered: a loop named like one around it is refused,
+# since `halt, name <it>` could mean either, and the depth and
+# the names go one deeper. The original's `inLoop` ran its
+# callback between this and `leave-loop`
+task enter-loop
+  take st, like infer-state
+  take label, like maybe, like text
+  take at, like span
+
+  sift label
+    case some
+      take named
+
+      case contains(st.loop-labels, named)
+        firm input
+          make diagnostic-input
+            bind file, st.current-file
+            bind span, at
+            bind message
+              make some
+                'a loop inside the loop named "{named}" is named "{named}" too, so `halt, name {named}` could mean either. Name it something else'
+        firm kind, make duplicate-definition
+
+        st.diagnostics.push(diagnose(kind, input))
+
+      save st.loop-depth, add(st.loop-depth, 1)
+
+      st.loop-labels.push(named)
+
+    case none
+      save st.loop-depth, add(st.loop-depth, 1)
+
+      st.loop-labels.push('')
+
+# a loop left
+task leave-loop
+  take st, like infer-state
+
+  st.loop-labels.pop()
+
+  save st.loop-depth, subtract(st.loop-depth, 1)

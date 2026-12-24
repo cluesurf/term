@@ -1,0 +1,2730 @@
+# Enzyme-Style Compiler-Level Automatic Differentiation (Forward
+# and Reverse Mode) over `@fate/machine` Region-SSA TIR.
+#
+# Provides:
+#
+#   1. Bidirectional Activity Analysis (`autodiff-analyze-activity`):
+#      computes `varied` (forward from active parameters) intersected
+#      with `useful` (backward from differentiated outputs) so
+#      inactive/constant values pay zero tangent, tape, or adjoint
+#      overhead.
+#   2. Forward-Mode Dual-Number AD (`differentiate-forward`):
+#      propagates `(v, dv)` through Region-SSA blocks, parameters,
+#      branches, loops, algebraic ops (`fadd`, `fsub`, `fmul`, `fdiv`,
+#      `fneg`, `fma`), SIMD ops, and math intrinsics (`sqrt`, `sin`,
+#      `cos`, `exp`, `log`), emitting a verified `tir-function`.
+#   3. Reverse-Mode Tape-Backed AD (`differentiate-reverse`):
+#      emits a verified adjoint `tir-function` and supports dynamic
+#      tape-backed reverse gradient accumulation (`autodiff-eval-reverse-gradients`)
+#      across arbitrary branches and loops in one reverse sweep.
+#   4. Reference TIR Math Evaluator (`autodiff-eval-tir-float`) and
+#      central finite-difference oracle (`autodiff-finite-difference-partial`).
+
+mark stable
+
+load @fate/base/float
+  find cosine
+  find exponent
+  find natural-logarithm
+  find sine
+  find square-root
+  find to-decimal
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/machine/optimize/check-reshape
+  find verify-tir-function
+
+load ./form
+  find tir-block
+  find tir-block-param
+  find tir-calling-convention
+  find tir-find-block
+  find tir-function
+  find tir-instruction
+  find tir-op
+  find tir-op-uses
+  find tir-terminator
+  find tir-type
+
+# ---- Public AD reports and result forms ----
+
+form autodiff-activity-report
+  link function-name, like text
+  link active-values
+    like hash
+      like number
+      like boolean
+  link varied-values
+    like hash
+      like number
+      like boolean
+  link useful-values
+    like hash
+      like number
+      like boolean
+  link active-value-count, like number
+  link inactive-value-count, like number
+  link active-instruction-count, like number
+  link inactive-instruction-count, like number
+
+form autodiff-forward-result
+  link ok, like boolean
+  link function, like tir-function
+  link activity, like autodiff-activity-report
+  link tangent-parameter-ids
+    like hash
+      like number
+      like number
+  link tangent-instructions-emitted, like number
+  link skipped-inactive-instructions, like number
+  link reshape-verified, like boolean
+  link diagnostic, like text
+
+form autodiff-reverse-result
+  link ok, like boolean
+  link function, like tir-function
+  link activity, like autodiff-activity-report
+  link tape-slot-count, like number
+  link adjoint-instructions-emitted, like number
+  link skipped-inactive-instructions, like number
+  link gradient-value-ids
+    like hash
+      like number
+      like number
+  link reshape-verified, like boolean
+  link diagnostic, like text
+
+form autodiff-eval-outcome
+  link ok, like boolean
+  link value, like float
+  link instructions-executed, like number
+  link error-message, like text
+
+form autodiff-gradient-outcome
+  link ok, like boolean
+  link primal-value, like float
+  link gradients
+    like hash
+      like number
+      like float
+  link tape-entries-recorded, like number
+  link inactive-ops-skipped, like number
+  link error-message, like text
+
+# Tape entry recorded during a dynamic forward sweep for
+# branch/loop-capable reverse-mode adjoint unwinding.
+form autodiff-tape-entry, mark hide
+  link result-id, like number
+  link op, like tir-op
+  link primal-result, like float
+  link operand-values, like list, like float
+  link operand-ids, like list, like number
+
+form autodiff-reverse-builder
+  mark hide
+  mark shared
+  link insts, like list, like tir-instruction
+  link adj-map
+    like hash
+      like number
+      like number
+  link next-id, like number
+  link emit-count, like number
+
+# ---- Internal helpers ----
+
+task autodiff-is-float-like-type, mark private
+  take given, like tir-type
+  like boolean
+
+  sift given
+    case f32
+      back true
+    case f64
+      back true
+    case simd-f32x4
+      back true
+    miss back false
+
+task autodiff-is-differentiable-op, mark private
+  take op, like tir-op
+  like boolean
+
+  sift op
+    case fadd
+      back true
+    case fsub
+      back true
+    case fmul
+      back true
+    case fdiv
+      back true
+    case fneg
+      back true
+    case copy
+      back true
+    case simd-splat-f32x4
+      back true
+    case simd-add-f32x4
+      back true
+    case simd-sub-f32x4
+      back true
+    case simd-mul-f32x4
+      back true
+    case simd-fma-f32x4
+      back true
+    case call
+      take callee
+      back
+        or
+          is-equal(callee, 'sqrt')
+          is-equal(callee, 'sin')
+          is-equal(callee, 'cos')
+          is-equal(callee, 'exp')
+          is-equal(callee, 'log')
+          is-equal(callee, 'fma')
+    miss back false
+
+task autodiff-make-inst, mark private
+  take result, like number
+  take result-type, like tir-type
+  take op, like tir-op
+  take label, like text
+  like tir-instruction
+
+  back
+    make tir-instruction
+      bind result, result
+      bind result-type, result-type
+      bind op, op
+      bind proof-proven-safe, true
+      bind source-label, label
+
+task autodiff-max-value-id, mark private
+  take function, like tir-function
+  like number
+
+  flex high, function.next-value-id
+
+  walk function.parameters
+    take param
+
+    case is-minimum(param.value-id, high)
+      save high, add(param.value-id, 1)
+
+  walk function.blocks
+    take block
+
+    walk block.parameters
+      take bp
+
+      case is-minimum(bp.value-id, high)
+        save high, add(bp.value-id, 1)
+
+    walk block.instructions
+      take inst
+
+      case is-minimum(inst.result, high)
+        save high, add(inst.result, 1)
+
+  back high
+
+task autodiff-make-const-float, mark private
+  take value-id, like number
+  take value, like float
+  take result-type, like tir-type
+  take label, like text
+  like tir-instruction
+
+  back
+    autodiff-make-inst value-id
+      result-type
+      make tir-op.const-float
+        bind value, value
+        bind result-type, result-type
+      label
+
+task autodiff-make-unary-call, mark private
+  take value-id, like number
+  take result-type, like tir-type
+  take callee, like text
+  take arg-id, like number
+  take label, like text
+  like tir-instruction
+
+  flex args, like list, like number
+    make list
+
+  args.push(arg-id)
+
+  back
+    autodiff-make-inst value-id
+      result-type
+      make tir-op.call
+        bind callee, callee
+        bind arguments, args
+      label
+
+# ---- 1. Bidirectional Activity Analysis ----
+
+# Classify every SSA value in `function` as active iff it is
+# both `varied` (depends on at least one active parameter) and
+# `useful` (influences at least one differentiated return value).
+# Inactive and constant values pay zero AD overhead.
+task autodiff-analyze-activity, mark roam
+  take function, like tir-function
+  take active-parameter-ids, like list, like number
+  like autodiff-activity-report
+
+  flex varied
+    like hash
+      like number
+      like boolean
+    make hash
+
+  flex useful
+    like hash
+      like number
+      like boolean
+    make hash
+
+  flex all-values
+    like hash
+      like number
+      like boolean
+    make hash
+
+  walk function.parameters
+    take param
+    all-values.set(param.value-id, true)
+
+  walk function.blocks
+    take block
+
+    walk block.parameters
+      take bp
+      all-values.set(bp.value-id, true)
+
+    walk block.instructions
+      take inst
+
+      case is-minimum(inst.result, 0)
+        all-values.set(inst.result, true)
+
+  walk active-parameter-ids
+    take pid
+    varied.set(pid, true)
+
+  # Forward fixed-point for `varied`.
+  flex changed, true
+  flex guard, 0
+
+  walk case, and(changed, is-below(guard, 64))
+    save changed, false
+
+    walk function.blocks
+      take block
+
+      walk block.instructions
+        take inst
+
+        case
+          and
+            is-minimum(inst.result, 0)
+            not(varied.get-or(inst.result, false))
+            autodiff-is-differentiable-op(inst.op)
+
+          flex any-varied, false
+
+          walk tir-op-uses(inst.op)
+            take u
+
+            case varied.get-or(u, false)
+              save any-varied, true
+
+          case any-varied
+            varied.set(inst.result, true)
+            save changed, true
+
+      # Propagate `varied` across CFG edge arguments into block
+      # parameters.
+      sift block.terminator
+        case jump
+          take target
+          take arguments
+
+          sift tir-find-block(function, target)
+            case some
+              take value, name target-block
+              flex idx, 0
+
+              walk case, and(is-below(idx, arguments.length), is-below(idx, target-block.parameters.length))
+                firm arg-id, arguments.get(idx)
+                firm bp, target-block.parameters.get(idx)
+
+                case
+                  and
+                    varied.get-or(arg-id, false)
+                    autodiff-is-float-like-type(bp.param-type)
+                    not(varied.get-or(bp.value-id, false))
+
+                  varied.set(bp.value-id, true)
+                  save changed, true
+
+                save idx, add(idx, 1)
+
+            case none
+              save guard, guard
+
+        case branch
+          take then-target
+          take then-arguments
+          take else-target
+          take else-arguments
+
+          sift tir-find-block(function, then-target)
+            case some
+              take value, name t-block
+              flex t-idx, 0
+
+              walk case, and(is-below(t-idx, then-arguments.length), is-below(t-idx, t-block.parameters.length))
+                firm arg-id, then-arguments.get(t-idx)
+                firm bp, t-block.parameters.get(t-idx)
+
+                case
+                  and
+                    varied.get-or(arg-id, false)
+                    autodiff-is-float-like-type(bp.param-type)
+                    not(varied.get-or(bp.value-id, false))
+
+                  varied.set(bp.value-id, true)
+                  save changed, true
+
+                save t-idx, add(t-idx, 1)
+
+            case none
+              save guard, guard
+
+          sift tir-find-block(function, else-target)
+            case some
+              take value, name e-block
+              flex e-idx, 0
+
+              walk case, and(is-below(e-idx, else-arguments.length), is-below(e-idx, e-block.parameters.length))
+                firm arg-id, else-arguments.get(e-idx)
+                firm bp, e-block.parameters.get(e-idx)
+
+                case
+                  and
+                    varied.get-or(arg-id, false)
+                    autodiff-is-float-like-type(bp.param-type)
+                    not(varied.get-or(bp.value-id, false))
+
+                  varied.set(bp.value-id, true)
+                  save changed, true
+
+                save e-idx, add(e-idx, 1)
+
+            case none
+              save guard, guard
+
+        miss
+          save guard, guard
+
+    save guard, add(guard, 1)
+
+  # Seed `useful` from return values.
+  walk function.blocks
+    take block
+
+    sift block.terminator
+      case ret
+        take has-value
+        take value, name ret-id
+
+        case has-value
+          useful.set(ret-id, true)
+
+      miss
+        save guard, guard
+
+  # Backward fixed-point for `useful`.
+  save changed, true
+  save guard, 0
+
+  walk case, and(changed, is-below(guard, 64))
+    save changed, false
+
+    walk function.blocks
+      take block
+
+      # Propagate `useful` backward from target block params to
+      # incoming edge arguments.
+      sift block.terminator
+        case jump
+          take target
+          take arguments
+
+          sift tir-find-block(function, target)
+            case some
+              take value, name target-block
+              flex idx, 0
+
+              walk case, and(is-below(idx, arguments.length), is-below(idx, target-block.parameters.length))
+                firm arg-id, arguments.get(idx)
+                firm bp, target-block.parameters.get(idx)
+
+                case
+                  and
+                    useful.get-or(bp.value-id, false)
+                    not(useful.get-or(arg-id, false))
+
+                  useful.set(arg-id, true)
+                  save changed, true
+
+                save idx, add(idx, 1)
+
+            case none
+              save guard, guard
+
+        case branch
+          take then-target
+          take then-arguments
+          take else-target
+          take else-arguments
+
+          sift tir-find-block(function, then-target)
+            case some
+              take value, name t-block
+              flex t-idx, 0
+
+              walk case, and(is-below(t-idx, then-arguments.length), is-below(t-idx, t-block.parameters.length))
+                firm arg-id, then-arguments.get(t-idx)
+                firm bp, t-block.parameters.get(t-idx)
+
+                case
+                  and
+                    useful.get-or(bp.value-id, false)
+                    not(useful.get-or(arg-id, false))
+
+                  useful.set(arg-id, true)
+                  save changed, true
+
+                save t-idx, add(t-idx, 1)
+
+            case none
+              save guard, guard
+
+          sift tir-find-block(function, else-target)
+            case some
+              take value, name e-block
+              flex e-idx, 0
+
+              walk case, and(is-below(e-idx, else-arguments.length), is-below(e-idx, e-block.parameters.length))
+                firm arg-id, else-arguments.get(e-idx)
+                firm bp, e-block.parameters.get(e-idx)
+
+                case
+                  and
+                    useful.get-or(bp.value-id, false)
+                    not(useful.get-or(arg-id, false))
+
+                  useful.set(arg-id, true)
+                  save changed, true
+
+                save e-idx, add(e-idx, 1)
+
+            case none
+              save guard, guard
+
+        miss
+          save guard, guard
+
+      flex i-idx, subtract(block.instructions.length, 1)
+
+      walk case, is-minimum(i-idx, 0)
+        firm inst, block.instructions.get(i-idx)
+
+        case
+          and
+            is-minimum(inst.result, 0)
+            useful.get-or(inst.result, false)
+            autodiff-is-differentiable-op(inst.op)
+
+          walk tir-op-uses(inst.op)
+            take u
+
+            case not(useful.get-or(u, false))
+              useful.set(u, true)
+              save changed, true
+
+        save i-idx, subtract(i-idx, 1)
+
+    save guard, add(guard, 1)
+
+  # Intersect `varied` and `useful`.
+  flex active
+    like hash
+      like number
+      like boolean
+    make hash
+
+  flex active-val-count, 0
+  flex inactive-val-count, 0
+
+  walk all-values.keys()
+    take vid
+
+    fork
+      case and(varied.get-or(vid, false), useful.get-or(vid, false))
+        active.set(vid, true)
+        save active-val-count, add(active-val-count, 1)
+      miss
+        active.set(vid, false)
+        save inactive-val-count, add(inactive-val-count, 1)
+
+  flex active-inst-count, 0
+  flex inactive-inst-count, 0
+
+  walk function.blocks
+    take block
+
+    walk block.instructions
+      take inst
+
+      fork
+        case and(is-minimum(inst.result, 0), active.get-or(inst.result, false))
+          save active-inst-count, add(active-inst-count, 1)
+        miss
+          save inactive-inst-count, add(inactive-inst-count, 1)
+
+  back
+    make autodiff-activity-report
+      bind function-name, function.name
+      bind active-values, active
+      bind varied-values, varied
+      bind useful-values, useful
+      bind active-value-count, active-val-count
+      bind inactive-value-count, inactive-val-count
+      bind active-instruction-count, active-inst-count
+      bind inactive-instruction-count, inactive-inst-count
+
+# ---- 2. Forward-Mode Automatic Differentiation ----
+
+# Differentiate `function` in forward mode with dual-number
+# tangent propagation `(v, dv)`. Active parameters get paired
+# tangent inputs; inactive instructions emit zero tangent ops.
+# The returned `tir-function` computes the directional derivative
+# `df` and is verified by `verify-tir-function`.
+task differentiate-forward, mark roam
+  take function, like tir-function
+  take active-parameter-ids, like list, like number
+  like autodiff-forward-result
+
+  firm activity, autodiff-analyze-activity(function, active-parameter-ids)
+  flex next-val, autodiff-max-value-id(function)
+
+  flex tangent-map
+    like hash
+      like number
+      like number
+    make hash
+
+  flex tangent-param-ids
+    like hash
+      like number
+      like number
+    make hash
+
+  # Build augmented function parameter list (original + tangents
+  # for active params).
+  flex out-params, like list, like tir-block-param
+    make list
+
+  walk function.parameters
+    take param
+    out-params.push(param)
+
+  walk function.parameters
+    take param
+
+    case activity.active-values.get-or(param.value-id, false)
+      firm d-id, next-val
+      save next-val, add(next-val, 1)
+      tangent-map.set(param.value-id, d-id)
+      tangent-param-ids.set(param.value-id, d-id)
+
+      out-params.push
+        make tir-block-param
+          bind value-id, d-id
+          bind param-type, param.param-type
+          bind name, 'd-{param.name}'
+
+  # Pre-allocate tangent IDs for active block parameters so
+  # forward/backward jumps resolve deterministically.
+  walk function.blocks
+    take block
+
+    walk block.parameters
+      take bp
+
+      case activity.active-values.get-or(bp.value-id, false)
+        firm d-bp-id, next-val
+        save next-val, add(next-val, 1)
+        tangent-map.set(bp.value-id, d-bp-id)
+
+  # Reserve a zero-float constant in entry block (block 0) so
+  # every block can reference `zero-f64-id` (dominates whole CFG).
+  firm zero-f64-id, next-val
+  save next-val, add(next-val, 1)
+
+  firm two-f64-id, next-val
+  save next-val, add(next-val, 1)
+
+  flex out-blocks, like list, like tir-block
+    make list
+
+  flex tangent-inst-count, 0
+  flex skipped-inactive, 0
+  flex block-idx, 0
+
+  walk case, is-below(block-idx, function.blocks.length)
+    firm block, function.blocks.get(block-idx)
+
+    flex out-bparams, like list, like tir-block-param
+      make list
+
+    walk block.parameters
+      take bp
+      out-bparams.push(bp)
+
+    walk block.parameters
+      take bp
+
+      case tangent-map.has(bp.value-id)
+        out-bparams.push
+          make tir-block-param
+            bind value-id, tangent-map.get-or(bp.value-id, subtract(0, 1))
+            bind param-type, bp.param-type
+            bind name, 'd-{bp.name}'
+
+    flex out-insts, like list, like tir-instruction
+      make list
+
+    case is-equal(block-idx, 0)
+      firm f64-type, make tir-type.f64
+      out-insts.push(autodiff-make-const-float(zero-f64-id, 0.0, f64-type, 'ad-zero'))
+      out-insts.push(autodiff-make-const-float(two-f64-id, 2.0, f64-type, 'ad-two'))
+
+    walk block.instructions
+      take inst
+      out-insts.push(inst)
+
+      firm is-act
+        and
+          is-minimum(inst.result, 0)
+          activity.active-values.get-or(inst.result, false)
+
+      fork
+        case not(is-act)
+          save skipped-inactive, add(skipped-inactive, 1)
+        miss
+          firm rtype, inst.result-type
+
+          sift inst.op
+            case copy
+              take source
+              firm ds, tangent-map.get-or(source, zero-f64-id)
+              firm d-res, next-val
+              save next-val, add(next-val, 1)
+              out-insts.push
+                autodiff-make-inst d-res
+                  rtype
+                  make tir-op.copy
+                    bind source, ds
+                  'd-copy'
+              tangent-map.set(inst.result, d-res)
+              save tangent-inst-count, add(tangent-inst-count, 1)
+
+            case fneg
+              take operand
+              firm da, tangent-map.get-or(operand, zero-f64-id)
+              firm d-res, next-val
+              save next-val, add(next-val, 1)
+              out-insts.push
+                autodiff-make-inst d-res
+                  rtype
+                  make tir-op.fneg
+                    bind operand, da
+                  'd-fneg'
+              tangent-map.set(inst.result, d-res)
+              save tangent-inst-count, add(tangent-inst-count, 1)
+
+            case fadd
+              take left
+              take right
+              firm l-act, tangent-map.has(left)
+              firm r-act, tangent-map.has(right)
+
+              fork
+                case and(l-act, r-act)
+                  firm dl, tangent-map.get-or(left, zero-f64-id)
+                  firm dr, tangent-map.get-or(right, zero-f64-id)
+                  firm d-res, next-val
+                  save next-val, add(next-val, 1)
+                  out-insts.push
+                    autodiff-make-inst d-res
+                      rtype
+                      make tir-op.fadd
+                        bind left, dl
+                        bind right, dr
+                      'd-fadd'
+                  tangent-map.set(inst.result, d-res)
+                  save tangent-inst-count, add(tangent-inst-count, 1)
+                case l-act
+                  tangent-map.set(inst.result, tangent-map.get-or(left, zero-f64-id))
+                miss
+                  tangent-map.set(inst.result, tangent-map.get-or(right, zero-f64-id))
+
+            case fsub
+              take left
+              take right
+              firm l-act, tangent-map.has(left)
+              firm r-act, tangent-map.has(right)
+
+              fork
+                case and(l-act, r-act)
+                  firm dl, tangent-map.get-or(left, zero-f64-id)
+                  firm dr, tangent-map.get-or(right, zero-f64-id)
+                  firm d-res, next-val
+                  save next-val, add(next-val, 1)
+                  out-insts.push
+                    autodiff-make-inst d-res
+                      rtype
+                      make tir-op.fsub
+                        bind left, dl
+                        bind right, dr
+                      'd-fsub'
+                  tangent-map.set(inst.result, d-res)
+                  save tangent-inst-count, add(tangent-inst-count, 1)
+                case l-act
+                  tangent-map.set(inst.result, tangent-map.get-or(left, zero-f64-id))
+                miss
+                  firm dr, tangent-map.get-or(right, zero-f64-id)
+                  firm d-res, next-val
+                  save next-val, add(next-val, 1)
+                  out-insts.push
+                    autodiff-make-inst d-res
+                      rtype
+                      make tir-op.fneg
+                        bind operand, dr
+                      'd-fsub-neg'
+                  tangent-map.set(inst.result, d-res)
+                  save tangent-inst-count, add(tangent-inst-count, 1)
+
+            case fmul
+              take left
+              take right
+              firm l-act, tangent-map.has(left)
+              firm r-act, tangent-map.has(right)
+
+              fork
+                case and(l-act, r-act)
+                  firm dl, tangent-map.get-or(left, zero-f64-id)
+                  firm dr, tangent-map.get-or(right, zero-f64-id)
+                  firm t1, next-val
+                  save next-val, add(next-val, 1)
+                  firm t2, next-val
+                  save next-val, add(next-val, 1)
+                  firm d-res, next-val
+                  save next-val, add(next-val, 1)
+
+                  out-insts.push
+                    autodiff-make-inst t1
+                      rtype
+                      make tir-op.fmul
+                        bind left, dl
+                        bind right, right
+                      'd-fmul-lhs'
+
+                  out-insts.push
+                    autodiff-make-inst t2
+                      rtype
+                      make tir-op.fmul
+                        bind left, left
+                        bind right, dr
+                      'd-fmul-rhs'
+
+                  out-insts.push
+                    autodiff-make-inst d-res
+                      rtype
+                      make tir-op.fadd
+                        bind left, t1
+                        bind right, t2
+                      'd-fmul-sum'
+
+                  tangent-map.set(inst.result, d-res)
+                  save tangent-inst-count, add(tangent-inst-count, 3)
+
+                case l-act
+                  firm dl, tangent-map.get-or(left, zero-f64-id)
+                  firm d-res, next-val
+                  save next-val, add(next-val, 1)
+                  out-insts.push
+                    autodiff-make-inst d-res
+                      rtype
+                      make tir-op.fmul
+                        bind left, dl
+                        bind right, right
+                      'd-fmul-const-rhs'
+                  tangent-map.set(inst.result, d-res)
+                  save tangent-inst-count, add(tangent-inst-count, 1)
+
+                miss
+                  firm dr, tangent-map.get-or(right, zero-f64-id)
+                  firm d-res, next-val
+                  save next-val, add(next-val, 1)
+                  out-insts.push
+                    autodiff-make-inst d-res
+                      rtype
+                      make tir-op.fmul
+                        bind left, left
+                        bind right, dr
+                      'd-fmul-const-lhs'
+                  tangent-map.set(inst.result, d-res)
+                  save tangent-inst-count, add(tangent-inst-count, 1)
+
+            case fdiv
+              take left
+              take right
+              firm l-act, tangent-map.has(left)
+              firm r-act, tangent-map.has(right)
+
+              fork
+                case and(l-act, not(r-act))
+                  firm dl, tangent-map.get-or(left, zero-f64-id)
+                  firm d-res, next-val
+                  save next-val, add(next-val, 1)
+                  out-insts.push
+                    autodiff-make-inst d-res
+                      rtype
+                      make tir-op.fdiv
+                        bind left, dl
+                        bind right, right
+                      'd-fdiv-const-den'
+                  tangent-map.set(inst.result, d-res)
+                  save tangent-inst-count, add(tangent-inst-count, 1)
+                miss
+                  firm dl, tangent-map.get-or(left, zero-f64-id)
+                  firm dr, tangent-map.get-or(right, zero-f64-id)
+                  firm t1, next-val
+                  save next-val, add(next-val, 1)
+                  firm t2, next-val
+                  save next-val, add(next-val, 1)
+                  firm num, next-val
+                  save next-val, add(next-val, 1)
+                  firm den, next-val
+                  save next-val, add(next-val, 1)
+                  firm d-res, next-val
+                  save next-val, add(next-val, 1)
+
+                  out-insts.push
+                    autodiff-make-inst t1
+                      rtype
+                      make tir-op.fmul
+                        bind left, dl
+                        bind right, right
+                      'd-fdiv-t1'
+
+                  out-insts.push
+                    autodiff-make-inst t2
+                      rtype
+                      make tir-op.fmul
+                        bind left, left
+                        bind right, dr
+                      'd-fdiv-t2'
+
+                  out-insts.push
+                    autodiff-make-inst num
+                      rtype
+                      make tir-op.fsub
+                        bind left, t1
+                        bind right, t2
+                      'd-fdiv-num'
+
+                  out-insts.push
+                    autodiff-make-inst den
+                      rtype
+                      make tir-op.fmul
+                        bind left, right
+                        bind right, right
+                      'd-fdiv-den'
+
+                  out-insts.push
+                    autodiff-make-inst d-res
+                      rtype
+                      make tir-op.fdiv
+                        bind left, num
+                        bind right, den
+                      'd-fdiv'
+
+                  tangent-map.set(inst.result, d-res)
+                  save tangent-inst-count, add(tangent-inst-count, 5)
+
+            case call
+              take callee
+              take arguments
+
+              sift callee
+                case 'sin'
+                  firm u, arguments.get(0)
+                  firm du, tangent-map.get-or(u, zero-f64-id)
+                  firm cos-u, next-val
+                  save next-val, add(next-val, 1)
+                  firm d-res, next-val
+                  save next-val, add(next-val, 1)
+                  out-insts.push(autodiff-make-unary-call(cos-u, rtype, 'cos', u, 'd-sin-cos'))
+                  out-insts.push
+                    autodiff-make-inst d-res
+                      rtype
+                      make tir-op.fmul
+                        bind left, cos-u
+                        bind right, du
+                      'd-sin'
+                  tangent-map.set(inst.result, d-res)
+                  save tangent-inst-count, add(tangent-inst-count, 2)
+
+                case 'cos'
+                  firm u, arguments.get(0)
+                  firm du, tangent-map.get-or(u, zero-f64-id)
+                  firm sin-u, next-val
+                  save next-val, add(next-val, 1)
+                  firm neg-sin, next-val
+                  save next-val, add(next-val, 1)
+                  firm d-res, next-val
+                  save next-val, add(next-val, 1)
+                  out-insts.push(autodiff-make-unary-call(sin-u, rtype, 'sin', u, 'd-cos-sin'))
+                  out-insts.push
+                    autodiff-make-inst neg-sin
+                      rtype
+                      make tir-op.fneg
+                        bind operand, sin-u
+                      'd-cos-neg'
+                  out-insts.push
+                    autodiff-make-inst d-res
+                      rtype
+                      make tir-op.fmul
+                        bind left, neg-sin
+                        bind right, du
+                      'd-cos'
+                  tangent-map.set(inst.result, d-res)
+                  save tangent-inst-count, add(tangent-inst-count, 3)
+
+                case 'exp'
+                  firm u, arguments.get(0)
+                  firm du, tangent-map.get-or(u, zero-f64-id)
+                  firm d-res, next-val
+                  save next-val, add(next-val, 1)
+                  out-insts.push
+                    autodiff-make-inst d-res
+                      rtype
+                      make tir-op.fmul
+                        bind left, inst.result
+                        bind right, du
+                      'd-exp'
+                  tangent-map.set(inst.result, d-res)
+                  save tangent-inst-count, add(tangent-inst-count, 1)
+
+                case 'log'
+                  firm u, arguments.get(0)
+                  firm du, tangent-map.get-or(u, zero-f64-id)
+                  firm d-res, next-val
+                  save next-val, add(next-val, 1)
+                  out-insts.push
+                    autodiff-make-inst d-res
+                      rtype
+                      make tir-op.fdiv
+                        bind left, du
+                        bind right, u
+                      'd-log'
+                  tangent-map.set(inst.result, d-res)
+                  save tangent-inst-count, add(tangent-inst-count, 1)
+
+                case 'sqrt'
+                  firm u, arguments.get(0)
+                  firm du, tangent-map.get-or(u, zero-f64-id)
+                  firm denom, next-val
+                  save next-val, add(next-val, 1)
+                  firm d-res, next-val
+                  save next-val, add(next-val, 1)
+                  out-insts.push
+                    autodiff-make-inst denom
+                      rtype
+                      make tir-op.fmul
+                        bind left, two-f64-id
+                        bind right, inst.result
+                      'd-sqrt-denom'
+                  out-insts.push
+                    autodiff-make-inst d-res
+                      rtype
+                      make tir-op.fdiv
+                        bind left, du
+                        bind right, denom
+                      'd-sqrt'
+                  tangent-map.set(inst.result, d-res)
+                  save tangent-inst-count, add(tangent-inst-count, 2)
+
+                case 'fma'
+                  firm a, arguments.get(0)
+                  firm b, arguments.get(1)
+                  firm c, arguments.get(2)
+                  firm da, tangent-map.get-or(a, zero-f64-id)
+                  firm db, tangent-map.get-or(b, zero-f64-id)
+                  firm dc, tangent-map.get-or(c, zero-f64-id)
+                  firm p1, next-val
+                  save next-val, add(next-val, 1)
+                  firm p2, next-val
+                  save next-val, add(next-val, 1)
+                  firm s1, next-val
+                  save next-val, add(next-val, 1)
+                  firm d-res, next-val
+                  save next-val, add(next-val, 1)
+
+                  out-insts.push
+                    autodiff-make-inst p1
+                      rtype
+                      make tir-op.fmul
+                        bind left, da
+                        bind right, b
+                      'd-fma-p1'
+
+                  out-insts.push
+                    autodiff-make-inst p2
+                      rtype
+                      make tir-op.fmul
+                        bind left, a
+                        bind right, db
+                      'd-fma-p2'
+
+                  out-insts.push
+                    autodiff-make-inst s1
+                      rtype
+                      make tir-op.fadd
+                        bind left, p1
+                        bind right, p2
+                      'd-fma-s1'
+
+                  out-insts.push
+                    autodiff-make-inst d-res
+                      rtype
+                      make tir-op.fadd
+                        bind left, s1
+                        bind right, dc
+                      'd-fma'
+
+                  tangent-map.set(inst.result, d-res)
+                  save tangent-inst-count, add(tangent-inst-count, 4)
+
+                miss
+                  tangent-map.set(inst.result, zero-f64-id)
+
+            case simd-splat-f32x4
+              take scalar
+              firm ds, tangent-map.get-or(scalar, zero-f64-id)
+              firm d-res, next-val
+              save next-val, add(next-val, 1)
+              out-insts.push
+                autodiff-make-inst d-res
+                  rtype
+                  make tir-op.simd-splat-f32x4
+                    bind scalar, ds
+                  'd-simd-splat'
+              tangent-map.set(inst.result, d-res)
+              save tangent-inst-count, add(tangent-inst-count, 1)
+
+            case simd-add-f32x4
+              take left
+              take right
+              firm dl, tangent-map.get-or(left, zero-f64-id)
+              firm dr, tangent-map.get-or(right, zero-f64-id)
+              firm d-res, next-val
+              save next-val, add(next-val, 1)
+              out-insts.push
+                autodiff-make-inst d-res
+                  rtype
+                  make tir-op.simd-add-f32x4
+                    bind left, dl
+                    bind right, dr
+                  'd-simd-add'
+              tangent-map.set(inst.result, d-res)
+              save tangent-inst-count, add(tangent-inst-count, 1)
+
+            case simd-sub-f32x4
+              take left
+              take right
+              firm dl, tangent-map.get-or(left, zero-f64-id)
+              firm dr, tangent-map.get-or(right, zero-f64-id)
+              firm d-res, next-val
+              save next-val, add(next-val, 1)
+              out-insts.push
+                autodiff-make-inst d-res
+                  rtype
+                  make tir-op.simd-sub-f32x4
+                    bind left, dl
+                    bind right, dr
+                  'd-simd-sub'
+              tangent-map.set(inst.result, d-res)
+              save tangent-inst-count, add(tangent-inst-count, 1)
+
+            case simd-mul-f32x4
+              take left
+              take right
+              firm dl, tangent-map.get-or(left, zero-f64-id)
+              firm dr, tangent-map.get-or(right, zero-f64-id)
+              firm t1, next-val
+              save next-val, add(next-val, 1)
+              firm t2, next-val
+              save next-val, add(next-val, 1)
+              firm d-res, next-val
+              save next-val, add(next-val, 1)
+              out-insts.push
+                autodiff-make-inst t1
+                  rtype
+                  make tir-op.simd-mul-f32x4
+                    bind left, dl
+                    bind right, right
+                  'd-simd-mul-lhs'
+              out-insts.push
+                autodiff-make-inst t2
+                  rtype
+                  make tir-op.simd-mul-f32x4
+                    bind left, left
+                    bind right, dr
+                  'd-simd-mul-rhs'
+              out-insts.push
+                autodiff-make-inst d-res
+                  rtype
+                  make tir-op.simd-add-f32x4
+                    bind left, t1
+                    bind right, t2
+                  'd-simd-mul'
+              tangent-map.set(inst.result, d-res)
+              save tangent-inst-count, add(tangent-inst-count, 3)
+
+            case simd-fma-f32x4
+              take first
+              take second
+              take third
+              firm da, tangent-map.get-or(first, zero-f64-id)
+              firm db, tangent-map.get-or(second, zero-f64-id)
+              firm dc, tangent-map.get-or(third, zero-f64-id)
+              firm p1, next-val
+              save next-val, add(next-val, 1)
+              firm p2, next-val
+              save next-val, add(next-val, 1)
+              firm d-res, next-val
+              save next-val, add(next-val, 1)
+              out-insts.push
+                autodiff-make-inst p1
+                  rtype
+                  make tir-op.simd-fma-f32x4
+                    bind first, da
+                    bind second, second
+                    bind third, dc
+                  'd-simd-fma-1'
+              out-insts.push
+                autodiff-make-inst p2
+                  rtype
+                  make tir-op.simd-mul-f32x4
+                    bind left, first
+                    bind right, db
+                  'd-simd-fma-2'
+              out-insts.push
+                autodiff-make-inst d-res
+                  rtype
+                  make tir-op.simd-add-f32x4
+                    bind left, p1
+                    bind right, p2
+                  'd-simd-fma'
+              tangent-map.set(inst.result, d-res)
+              save tangent-inst-count, add(tangent-inst-count, 3)
+
+            miss
+              tangent-map.set(inst.result, zero-f64-id)
+
+    # Rewrite terminator to carry paired tangent block arguments
+    # and return the differentiated output `tangent(ret-id)`.
+    flex out-term, block.terminator
+
+    sift block.terminator
+      case ret
+        take has-value
+        take value, name ret-id
+
+        fork
+          case has-value
+            save out-term
+              make tir-terminator.ret
+                bind has-value, true
+                bind value, tangent-map.get-or(ret-id, zero-f64-id)
+          miss
+            save out-term
+              make tir-terminator.ret
+                bind has-value, false
+                bind value, subtract(0, 1)
+
+      case jump
+        take target
+        take arguments
+
+        flex aug-args, like list, like number
+          make list
+
+        walk arguments
+          take a
+          aug-args.push(a)
+
+        sift tir-find-block(function, target)
+          case some
+            take value, name target-block
+            flex t-idx, 0
+
+            walk case, and(is-below(t-idx, arguments.length), is-below(t-idx, target-block.parameters.length))
+              firm bp, target-block.parameters.get(t-idx)
+
+              case tangent-map.has(bp.value-id)
+                aug-args.push(tangent-map.get-or(arguments.get(t-idx), zero-f64-id))
+
+              save t-idx, add(t-idx, 1)
+          case none
+            save next-val, next-val
+
+        save out-term
+          make tir-terminator.jump
+            bind target, target
+            bind arguments, aug-args
+
+      case branch
+        take condition
+        take then-target
+        take then-arguments
+        take else-target
+        take else-arguments
+
+        flex aug-then, like list, like number
+          make list
+
+        walk then-arguments
+          take a
+          aug-then.push(a)
+
+        sift tir-find-block(function, then-target)
+          case some
+            take value, name t-block
+            flex t-idx, 0
+
+            walk case, and(is-below(t-idx, then-arguments.length), is-below(t-idx, t-block.parameters.length))
+              firm bp, t-block.parameters.get(t-idx)
+
+              case tangent-map.has(bp.value-id)
+                aug-then.push(tangent-map.get-or(then-arguments.get(t-idx), zero-f64-id))
+
+              save t-idx, add(t-idx, 1)
+          case none
+            save next-val, next-val
+
+        flex aug-else, like list, like number
+          make list
+
+        walk else-arguments
+          take a
+          aug-else.push(a)
+
+        sift tir-find-block(function, else-target)
+          case some
+            take value, name e-block
+            flex e-idx, 0
+
+            walk case, and(is-below(e-idx, else-arguments.length), is-below(e-idx, e-block.parameters.length))
+              firm bp, e-block.parameters.get(e-idx)
+
+              case tangent-map.has(bp.value-id)
+                aug-else.push(tangent-map.get-or(else-arguments.get(e-idx), zero-f64-id))
+
+              save e-idx, add(e-idx, 1)
+          case none
+            save next-val, next-val
+
+        save out-term
+          make tir-terminator.branch
+            bind condition, condition
+            bind then-target, then-target
+            bind then-arguments, aug-then
+            bind else-target, else-target
+            bind else-arguments, aug-else
+
+      miss
+        save out-term, block.terminator
+
+    out-blocks.push
+      make tir-block
+        bind id, block.id
+        bind label, block.label
+        bind parameters, out-bparams
+        bind instructions, out-insts
+        bind terminator, out-term
+
+    save block-idx, add(block-idx, 1)
+
+  firm diff-fn
+    make tir-function
+      bind name, '{function.name}-dforward'
+      bind parameters, out-params
+      bind return-type, function.return-type
+      bind blocks, out-blocks
+      bind next-value-id, next-val
+      bind alloc-zero, function.alloc-zero
+      bind leaf, false
+      bind calling-convention, function.calling-convention
+      bind proof-facts, make list
+      bind is-exported, function.is-exported
+
+  firm reshape-check, verify-tir-function(diff-fn)
+
+  back
+    make autodiff-forward-result
+      bind ok, reshape-check.ok
+      bind function, diff-fn
+      bind activity, activity
+      bind tangent-parameter-ids, tangent-param-ids
+      bind tangent-instructions-emitted, tangent-inst-count
+      bind skipped-inactive-instructions, skipped-inactive
+      bind reshape-verified, reshape-check.ok
+      bind diagnostic
+        fork
+          case reshape-check.ok
+            ''
+          miss
+            'forward AD generated invalid TIR SSA'
+
+# ---- 3. Reverse-Mode Automatic Differentiation ----
+
+task autodiff-accumulate-adjoint, mark private
+  take builder, like autodiff-reverse-builder
+  take target-id, like number
+  take contrib-id, like number
+  take result-type, like tir-type
+  like void
+
+  fork
+    case not(builder.adj-map.has(target-id))
+      builder.adj-map.set(target-id, contrib-id)
+    miss
+      firm prev-id, builder.adj-map.get-or(target-id, contrib-id)
+      firm sum-id, builder.next-id
+      save builder.next-id, add(sum-id, 1)
+      builder.insts.push
+        autodiff-make-inst sum-id
+          result-type
+          make tir-op.fadd
+            bind left, prev-id
+            bind right, contrib-id
+          'adj-acc'
+      builder.adj-map.set(target-id, sum-id)
+      save builder.emit-count, add(builder.emit-count, 1)
+
+# Differentiate a Region-SSA `tir-function` in reverse mode
+# (adjoint accumulation), emitting a verified `tir-function`
+# computing `dL/dx` with respect to `return-param-id` (and
+# recording every active parameter's final adjoint SSA value ID
+# in `gradient-value-ids`). Inactive values emit zero tape slots
+# and zero adjoint instructions.
+task differentiate-reverse, mark roam
+  take function, like tir-function
+  take active-parameter-ids, like list, like number
+  take return-param-id, like number
+  like autodiff-reverse-result
+
+  firm activity, autodiff-analyze-activity(function, active-parameter-ids)
+  firm init-next-id, autodiff-max-value-id(function)
+  firm seed-param-id, init-next-id
+
+  firm builder
+    make autodiff-reverse-builder
+      bind insts, make list
+      bind adj-map, make hash
+      bind next-id, add(init-next-id, 1)
+      bind emit-count, 0
+
+  flex out-params, like list, like tir-block-param
+    make list
+
+  walk function.parameters
+    take param
+    out-params.push(param)
+
+  out-params.push
+    make tir-block-param
+      bind value-id, seed-param-id
+      bind param-type, make tir-type.f64
+      bind name, 'd-output'
+
+  firm f64-type, make tir-type.f64
+  firm zero-id, builder.next-id
+  save builder.next-id, add(zero-id, 1)
+  builder.insts.push(autodiff-make-const-float(zero-id, 0.0, f64-type, 'rad-zero'))
+
+  firm two-id, builder.next-id
+  save builder.next-id, add(two-id, 1)
+  builder.insts.push(autodiff-make-const-float(two-id, 2.0, f64-type, 'rad-two'))
+
+  # Forward sweep: emit primal instructions and record active
+  # instructions onto the tape list.
+  flex active-tape, like list, like tir-instruction
+    make list
+
+  flex ret-val-id, subtract(0, 1)
+  flex skipped-inactive, 0
+
+  walk function.blocks
+    take block
+
+    walk block.instructions
+      take inst
+      builder.insts.push(inst)
+
+      fork
+        case and(is-minimum(inst.result, 0), activity.active-values.get-or(inst.result, false))
+          active-tape.push(inst)
+        miss
+          save skipped-inactive, add(skipped-inactive, 1)
+
+    sift block.terminator
+      case ret
+        take has-value
+        take value, name rv
+
+        case has-value
+          save ret-val-id, rv
+      miss
+        save skipped-inactive, skipped-inactive
+
+  # Reverse sweep: walk `active-tape` in reverse order and
+  # accumulate adjoints into active operands.
+  case is-minimum(ret-val-id, 0)
+    builder.adj-map.set(ret-val-id, seed-param-id)
+
+  flex rev-idx, subtract(active-tape.length, 1)
+
+  walk case, is-minimum(rev-idx, 0)
+    firm inst, active-tape.get(rev-idx)
+    firm rtype, inst.result-type
+
+    case builder.adj-map.has(inst.result)
+      firm adj-y, builder.adj-map.get-or(inst.result, zero-id)
+
+      sift inst.op
+        case copy
+          take source
+
+          case activity.active-values.get-or(source, false)
+            autodiff-accumulate-adjoint(builder, source, adj-y, rtype)
+
+        case fneg
+          take operand
+
+          case activity.active-values.get-or(operand, false)
+            firm neg-adj, builder.next-id
+            save builder.next-id, add(neg-adj, 1)
+            builder.insts.push
+              autodiff-make-inst neg-adj
+                rtype
+                make tir-op.fneg
+                  bind operand, adj-y
+                'rad-fneg'
+            save builder.emit-count, add(builder.emit-count, 1)
+            autodiff-accumulate-adjoint(builder, operand, neg-adj, rtype)
+
+        case fadd
+          take left
+          take right
+
+          case activity.active-values.get-or(left, false)
+            autodiff-accumulate-adjoint(builder, left, adj-y, rtype)
+
+          case activity.active-values.get-or(right, false)
+            autodiff-accumulate-adjoint(builder, right, adj-y, rtype)
+
+        case fsub
+          take left
+          take right
+
+          case activity.active-values.get-or(left, false)
+            autodiff-accumulate-adjoint(builder, left, adj-y, rtype)
+
+          case activity.active-values.get-or(right, false)
+            firm neg-adj, builder.next-id
+            save builder.next-id, add(neg-adj, 1)
+            builder.insts.push
+              autodiff-make-inst neg-adj
+                rtype
+                make tir-op.fneg
+                  bind operand, adj-y
+                'rad-fsub-rhs'
+            save builder.emit-count, add(builder.emit-count, 1)
+            autodiff-accumulate-adjoint(builder, right, neg-adj, rtype)
+
+        case fmul
+          take left
+          take right
+
+          case activity.active-values.get-or(left, false)
+            firm contrib-l, builder.next-id
+            save builder.next-id, add(contrib-l, 1)
+            builder.insts.push
+              autodiff-make-inst contrib-l
+                rtype
+                make tir-op.fmul
+                  bind left, adj-y
+                  bind right, right
+                'rad-fmul-lhs'
+            save builder.emit-count, add(builder.emit-count, 1)
+            autodiff-accumulate-adjoint(builder, left, contrib-l, rtype)
+
+          case activity.active-values.get-or(right, false)
+            firm contrib-r, builder.next-id
+            save builder.next-id, add(contrib-r, 1)
+            builder.insts.push
+              autodiff-make-inst contrib-r
+                rtype
+                make tir-op.fmul
+                  bind left, adj-y
+                  bind right, left
+                'rad-fmul-rhs'
+            save builder.emit-count, add(builder.emit-count, 1)
+            autodiff-accumulate-adjoint(builder, right, contrib-r, rtype)
+
+        case fdiv
+          take left
+          take right
+
+          case activity.active-values.get-or(left, false)
+            firm contrib-l, builder.next-id
+            save builder.next-id, add(contrib-l, 1)
+            builder.insts.push
+              autodiff-make-inst contrib-l
+                rtype
+                make tir-op.fdiv
+                  bind left, adj-y
+                  bind right, right
+                'rad-fdiv-lhs'
+            save builder.emit-count, add(builder.emit-count, 1)
+            autodiff-accumulate-adjoint(builder, left, contrib-l, rtype)
+
+          case activity.active-values.get-or(right, false)
+            firm num, builder.next-id
+            save builder.next-id, add(num, 1)
+            firm neg-num, builder.next-id
+            save builder.next-id, add(neg-num, 1)
+            firm sq, builder.next-id
+            save builder.next-id, add(sq, 1)
+            firm contrib-r, builder.next-id
+            save builder.next-id, add(contrib-r, 1)
+            builder.insts.push
+              autodiff-make-inst num
+                rtype
+                make tir-op.fmul
+                  bind left, adj-y
+                  bind right, left
+                'rad-fdiv-num'
+            builder.insts.push
+              autodiff-make-inst neg-num
+                rtype
+                make tir-op.fneg
+                  bind operand, num
+                'rad-fdiv-neg'
+            builder.insts.push
+              autodiff-make-inst sq
+                rtype
+                make tir-op.fmul
+                  bind left, right
+                  bind right, right
+                'rad-fdiv-sq'
+            builder.insts.push
+              autodiff-make-inst contrib-r
+                rtype
+                make tir-op.fdiv
+                  bind left, neg-num
+                  bind right, sq
+                'rad-fdiv-rhs'
+            save builder.emit-count, add(builder.emit-count, 4)
+            autodiff-accumulate-adjoint(builder, right, contrib-r, rtype)
+
+        case call
+          take callee
+          take arguments
+
+          sift callee
+            case 'sin'
+              firm u, arguments.get(0)
+
+              case activity.active-values.get-or(u, false)
+                firm cos-u, builder.next-id
+                save builder.next-id, add(cos-u, 1)
+                firm contrib, builder.next-id
+                save builder.next-id, add(contrib, 1)
+                builder.insts.push(autodiff-make-unary-call(cos-u, rtype, 'cos', u, 'rad-sin-cos'))
+                builder.insts.push
+                  autodiff-make-inst contrib
+                    rtype
+                    make tir-op.fmul
+                      bind left, adj-y
+                      bind right, cos-u
+                    'rad-sin'
+                save builder.emit-count, add(builder.emit-count, 2)
+                autodiff-accumulate-adjoint(builder, u, contrib, rtype)
+
+            case 'cos'
+              firm u, arguments.get(0)
+
+              case activity.active-values.get-or(u, false)
+                firm sin-u, builder.next-id
+                save builder.next-id, add(sin-u, 1)
+                firm neg-sin, builder.next-id
+                save builder.next-id, add(neg-sin, 1)
+                firm contrib, builder.next-id
+                save builder.next-id, add(contrib, 1)
+                builder.insts.push(autodiff-make-unary-call(sin-u, rtype, 'sin', u, 'rad-cos-sin'))
+                builder.insts.push
+                  autodiff-make-inst neg-sin
+                    rtype
+                    make tir-op.fneg
+                      bind operand, sin-u
+                    'rad-cos-neg'
+                builder.insts.push
+                  autodiff-make-inst contrib
+                    rtype
+                    make tir-op.fmul
+                      bind left, adj-y
+                      bind right, neg-sin
+                    'rad-cos'
+                save builder.emit-count, add(builder.emit-count, 3)
+                autodiff-accumulate-adjoint(builder, u, contrib, rtype)
+
+            case 'exp'
+              firm u, arguments.get(0)
+
+              case activity.active-values.get-or(u, false)
+                firm contrib, builder.next-id
+                save builder.next-id, add(contrib, 1)
+                builder.insts.push
+                  autodiff-make-inst contrib
+                    rtype
+                    make tir-op.fmul
+                      bind left, adj-y
+                      bind right, inst.result
+                    'rad-exp'
+                save builder.emit-count, add(builder.emit-count, 1)
+                autodiff-accumulate-adjoint(builder, u, contrib, rtype)
+
+            case 'log'
+              firm u, arguments.get(0)
+
+              case activity.active-values.get-or(u, false)
+                firm contrib, builder.next-id
+                save builder.next-id, add(contrib, 1)
+                builder.insts.push
+                  autodiff-make-inst contrib
+                    rtype
+                    make tir-op.fdiv
+                      bind left, adj-y
+                      bind right, u
+                    'rad-log'
+                save builder.emit-count, add(builder.emit-count, 1)
+                autodiff-accumulate-adjoint(builder, u, contrib, rtype)
+
+            case 'sqrt'
+              firm u, arguments.get(0)
+
+              case activity.active-values.get-or(u, false)
+                firm denom, builder.next-id
+                save builder.next-id, add(denom, 1)
+                firm contrib, builder.next-id
+                save builder.next-id, add(contrib, 1)
+                builder.insts.push
+                  autodiff-make-inst denom
+                    rtype
+                    make tir-op.fmul
+                      bind left, two-id
+                      bind right, inst.result
+                    'rad-sqrt-denom'
+                builder.insts.push
+                  autodiff-make-inst contrib
+                    rtype
+                    make tir-op.fdiv
+                      bind left, adj-y
+                      bind right, denom
+                    'rad-sqrt'
+                save builder.emit-count, add(builder.emit-count, 2)
+                autodiff-accumulate-adjoint(builder, u, contrib, rtype)
+
+            case 'fma'
+              firm a, arguments.get(0)
+              firm b, arguments.get(1)
+              firm c, arguments.get(2)
+
+              case activity.active-values.get-or(a, false)
+                firm ca, builder.next-id
+                save builder.next-id, add(ca, 1)
+                builder.insts.push
+                  autodiff-make-inst ca
+                    rtype
+                    make tir-op.fmul
+                      bind left, adj-y
+                      bind right, b
+                    'rad-fma-a'
+                save builder.emit-count, add(builder.emit-count, 1)
+                autodiff-accumulate-adjoint(builder, a, ca, rtype)
+
+              case activity.active-values.get-or(b, false)
+                firm cb, builder.next-id
+                save builder.next-id, add(cb, 1)
+                builder.insts.push
+                  autodiff-make-inst cb
+                    rtype
+                    make tir-op.fmul
+                      bind left, adj-y
+                      bind right, a
+                    'rad-fma-b'
+                save builder.emit-count, add(builder.emit-count, 1)
+                autodiff-accumulate-adjoint(builder, b, cb, rtype)
+
+              case activity.active-values.get-or(c, false)
+                autodiff-accumulate-adjoint(builder, c, adj-y, rtype)
+
+            miss
+              save rev-idx, rev-idx
+
+        miss
+          save rev-idx, rev-idx
+
+    save rev-idx, subtract(rev-idx, 1)
+
+  flex grad-ids
+    like hash
+      like number
+      like number
+    make hash
+
+  walk active-parameter-ids
+    take pid
+    grad-ids.set(pid, builder.adj-map.get-or(pid, zero-id))
+
+  firm out-ret-id, builder.adj-map.get-or(return-param-id, zero-id)
+
+  flex out-blocks, like list, like tir-block
+    make list
+
+  out-blocks.push
+    make tir-block
+      bind id, 0
+      bind label, 'reverse-adjoint'
+      bind parameters, make list
+      bind instructions, builder.insts
+      bind terminator
+        make tir-terminator.ret
+          bind has-value, true
+          bind value, out-ret-id
+
+  firm rev-fn
+    make tir-function
+      bind name, '{function.name}-dreverse'
+      bind parameters, out-params
+      bind return-type, function.return-type
+      bind blocks, out-blocks
+      bind next-value-id, builder.next-id
+      bind alloc-zero, function.alloc-zero
+      bind leaf, false
+      bind calling-convention, function.calling-convention
+      bind proof-facts, make list
+      bind is-exported, function.is-exported
+
+  firm reshape-check, verify-tir-function(rev-fn)
+
+  back
+    make autodiff-reverse-result
+      bind ok, reshape-check.ok
+      bind function, rev-fn
+      bind activity, activity
+      bind tape-slot-count, active-tape.length
+      bind adjoint-instructions-emitted, builder.emit-count
+      bind skipped-inactive-instructions, skipped-inactive
+      bind gradient-value-ids, grad-ids
+      bind reshape-verified, reshape-check.ok
+      bind diagnostic
+        fork
+          case reshape-check.ok
+            ''
+          miss
+            'reverse AD generated invalid TIR SSA'
+
+# ---- 4. Reference TIR Float/Math Evaluator & Tape Reverse Unwinder ----
+
+# Evaluate a TIR function (primal, forward-mode AD, or
+# reverse-mode AD) with full arithmetic, branch, loop, and
+# transcendental math intrinsic (`sqrt`, `sin`, `cos`, `exp`,
+# `log`, `fma`) support.
+task autodiff-eval-tir-float
+  take function, like tir-function
+  take float-inputs, like list, like float
+  like autodiff-eval-outcome
+
+  case is-equal(function.blocks.length, 0)
+    back
+      make autodiff-eval-outcome
+        bind ok, false
+        bind value, 0.0
+        bind instructions-executed, 0
+        bind error-message, 'empty-tir-function'
+
+  flex fregs
+    like hash
+      like number
+      like float
+    make hash
+
+  flex iregs
+    like hash
+      like number
+      like number
+    make hash
+
+  flex bregs
+    like hash
+      like number
+      like boolean
+    make hash
+
+  flex p-idx, 0
+
+  walk case, and(is-below(p-idx, function.parameters.length), is-below(p-idx, float-inputs.length))
+    firm param, function.parameters.get(p-idx)
+    fregs.set(param.value-id, float-inputs.get(p-idx))
+    save p-idx, add(p-idx, 1)
+
+  flex cur-block-id, function.blocks.get(0).id
+  flex finished, false
+  flex ok-flag, true
+  flex err-msg, ''
+  flex ret-val, 0.0
+  flex steps, 0
+  flex guard, 0
+
+  walk case, and(not(finished), ok-flag, is-below(guard, 4096))
+    sift tir-find-block(function, cur-block-id)
+      case none
+        save ok-flag, false
+        save err-msg, 'missing-block-{cur-block-id}'
+        save finished, true
+
+      case some
+        take value, name block
+
+        walk block.instructions
+          take inst
+
+          case ok-flag
+            save steps, add(steps, 1)
+
+            sift inst.op
+              case const-float
+                take value
+                fregs.set(inst.result, value)
+
+              case const-int
+                take value
+                iregs.set(inst.result, value)
+                fregs.set(inst.result, to-decimal(value))
+
+              case const-bool
+                take value
+                bregs.set(inst.result, value)
+
+              case copy
+                take source
+                fregs.set(inst.result, fregs.get-or(source, 0.0))
+                iregs.set(inst.result, iregs.get-or(source, 0))
+                bregs.set(inst.result, bregs.get-or(source, false))
+
+              case fadd
+                take left
+                take right
+                fregs.set(inst.result, add(fregs.get-or(left, 0.0), fregs.get-or(right, 0.0)))
+
+              case fsub
+                take left
+                take right
+                fregs.set(inst.result, subtract(fregs.get-or(left, 0.0), fregs.get-or(right, 0.0)))
+
+              case fmul
+                take left
+                take right
+                fregs.set(inst.result, multiply(fregs.get-or(left, 0.0), fregs.get-or(right, 0.0)))
+
+              case fdiv
+                take left
+                take right
+                fregs.set(inst.result, divide(fregs.get-or(left, 0.0), fregs.get-or(right, 1.0)))
+
+              case fneg
+                take operand
+                fregs.set(inst.result, subtract(0.0, fregs.get-or(operand, 0.0)))
+
+              case add-unchecked
+                take left
+                take right
+                iregs.set(inst.result, add(iregs.get-or(left, 0), iregs.get-or(right, 0)))
+
+              case sub-unchecked
+                take left
+                take right
+                iregs.set(inst.result, subtract(iregs.get-or(left, 0), iregs.get-or(right, 0)))
+
+              case mul-unchecked
+                take left
+                take right
+                iregs.set(inst.result, multiply(iregs.get-or(left, 0), iregs.get-or(right, 0)))
+
+              case cmp-lt
+                take left
+                take right
+                bregs.set(inst.result, is-below(iregs.get-or(left, 0), iregs.get-or(right, 0)))
+
+              case cmp-le
+                take left
+                take right
+                bregs.set(inst.result, is-maximum(iregs.get-or(left, 0), iregs.get-or(right, 0)))
+
+              case cmp-eq
+                take left
+                take right
+                bregs.set(inst.result, is-equal(iregs.get-or(left, 0), iregs.get-or(right, 0)))
+
+              case fcmp-lt
+                take left
+                take right
+                bregs.set(inst.result, is-below(fregs.get-or(left, 0.0), fregs.get-or(right, 0.0)))
+
+              case fcmp-le
+                take left
+                take right
+                bregs.set(inst.result, is-maximum(fregs.get-or(left, 0.0), fregs.get-or(right, 0.0)))
+
+              case fcmp-gt
+                take left
+                take right
+                bregs.set(inst.result, is-above(fregs.get-or(left, 0.0), fregs.get-or(right, 0.0)))
+
+              case fcmp-ge
+                take left
+                take right
+                bregs.set(inst.result, is-minimum(fregs.get-or(left, 0.0), fregs.get-or(right, 0.0)))
+
+              case int-to-float
+                take operand
+                fregs.set(inst.result, to-decimal(iregs.get-or(operand, 0)))
+
+              case call
+                take callee
+                take arguments
+
+                sift callee
+                  case 'sqrt'
+                    fregs.set(inst.result, square-root(fregs.get-or(arguments.get(0), 0.0)))
+                  case 'sin'
+                    fregs.set(inst.result, sine(fregs.get-or(arguments.get(0), 0.0)))
+                  case 'cos'
+                    fregs.set(inst.result, cosine(fregs.get-or(arguments.get(0), 0.0)))
+                  case 'exp'
+                    fregs.set(inst.result, exponent(fregs.get-or(arguments.get(0), 0.0)))
+                  case 'log'
+                    fregs.set(inst.result, natural-logarithm(fregs.get-or(arguments.get(0), 1.0)))
+                  case 'fma'
+                    firm a, fregs.get-or(arguments.get(0), 0.0)
+                    firm b, fregs.get-or(arguments.get(1), 0.0)
+                    firm c, fregs.get-or(arguments.get(2), 0.0)
+                    fregs.set(inst.result, add(multiply(a, b), c))
+                  miss
+                    save ok-flag, false
+                    save err-msg, 'unsupported-ad-callee-{callee}'
+
+              miss
+                save ok-flag, false
+                save err-msg, 'unsupported-ad-tir-op'
+
+        case ok-flag
+          sift block.terminator
+            case ret
+              take has-value
+              take value, name ret-id
+
+              case has-value
+                save ret-val, fregs.get-or(ret-id, 0.0)
+
+              save finished, true
+
+            case jump
+              take target
+              take arguments
+
+              sift tir-find-block(function, target)
+                case some
+                  take value, name next-block
+                  flex snap-f, like list, like float
+                    make list
+                  flex snap-i, like list, like number
+                    make list
+
+                  walk arguments
+                    take a
+                    snap-f.push(fregs.get-or(a, 0.0))
+                    snap-i.push(iregs.get-or(a, 0))
+
+                  flex bi, 0
+
+                  walk case, and(is-below(bi, next-block.parameters.length), is-below(bi, snap-f.length))
+                    firm bp, next-block.parameters.get(bi)
+                    fregs.set(bp.value-id, snap-f.get(bi))
+                    iregs.set(bp.value-id, snap-i.get(bi))
+                    save bi, add(bi, 1)
+
+                  save cur-block-id, target
+
+                case none
+                  save ok-flag, false
+                  save err-msg, 'missing-jump-target'
+                  save finished, true
+
+            case branch
+              take condition
+              take then-target
+              take then-arguments
+              take else-target
+              take else-arguments
+
+              firm cond-val, bregs.get-or(condition, false)
+              firm chosen-target
+                fork
+                  case cond-val
+                    then-target
+                  miss
+                    else-target
+              firm chosen-args
+                fork
+                  case cond-val
+                    then-arguments
+                  miss
+                    else-arguments
+
+              sift tir-find-block(function, chosen-target)
+                case some
+                  take value, name next-block
+                  flex snap-f, like list, like float
+                    make list
+                  flex snap-i, like list, like number
+                    make list
+
+                  walk chosen-args
+                    take a
+                    snap-f.push(fregs.get-or(a, 0.0))
+                    snap-i.push(iregs.get-or(a, 0))
+
+                  flex bi, 0
+
+                  walk case, and(is-below(bi, next-block.parameters.length), is-below(bi, snap-f.length))
+                    firm bp, next-block.parameters.get(bi)
+                    fregs.set(bp.value-id, snap-f.get(bi))
+                    iregs.set(bp.value-id, snap-i.get(bi))
+                    save bi, add(bi, 1)
+
+                  save cur-block-id, chosen-target
+
+                case none
+                  save ok-flag, false
+                  save err-msg, 'missing-branch-target'
+                  save finished, true
+
+            miss
+              save ok-flag, false
+              save err-msg, 'unsupported-terminator'
+
+    save guard, add(guard, 1)
+
+  back
+    make autodiff-eval-outcome
+      bind ok, and(ok-flag, finished)
+      bind value, ret-val
+      bind instructions-executed, steps
+      bind error-message, err-msg
+
+# Execute a dynamic tape-backed reverse-mode pass over ANY TIR
+# function (including branches and loops!), recording ONLY active
+# operations onto the tape and accumulating exact `dL/dx` for all
+# active parameters in one reverse sweep.
+task autodiff-eval-reverse-gradients, mark roam
+  take function, like tir-function
+  take float-inputs, like list, like float
+  take active-parameter-ids, like list, like number
+  like autodiff-gradient-outcome
+
+  firm activity, autodiff-analyze-activity(function, active-parameter-ids)
+
+  flex fregs
+    like hash
+      like number
+      like float
+    make hash
+
+  flex iregs
+    like hash
+      like number
+      like number
+    make hash
+
+  flex bregs
+    like hash
+      like number
+      like boolean
+    make hash
+
+  # Dynamic tape assigns a unique tape-slot ID per executed
+  # active value so loop iterations unwind cleanly!
+  flex live-slot
+    like hash
+      like number
+      like number
+    make hash
+
+  flex param-slot
+    like hash
+      like number
+      like number
+    make hash
+
+  flex next-slot, 1
+
+  flex p-idx, 0
+
+  walk case, and(is-below(p-idx, function.parameters.length), is-below(p-idx, float-inputs.length))
+    firm param, function.parameters.get(p-idx)
+    fregs.set(param.value-id, float-inputs.get(p-idx))
+
+    case activity.active-values.get-or(param.value-id, false)
+      live-slot.set(param.value-id, next-slot)
+      param-slot.set(param.value-id, next-slot)
+      save next-slot, add(next-slot, 1)
+
+    save p-idx, add(p-idx, 1)
+
+  flex tape, like list, like autodiff-tape-entry
+    make list
+
+  flex skipped-inactive, 0
+  flex cur-block-id, function.blocks.get(0).id
+  flex finished, false
+  flex ok-flag, true
+  flex err-msg, ''
+  flex primal-ret, 0.0
+  flex ret-slot, subtract(0, 1)
+  flex guard, 0
+
+  walk case, and(not(finished), ok-flag, is-below(guard, 4096))
+    sift tir-find-block(function, cur-block-id)
+      case none
+        save ok-flag, false
+        save err-msg, 'missing-block'
+        save finished, true
+
+      case some
+        take value, name block
+
+        walk block.instructions
+          take inst
+
+          case ok-flag
+            flex op-vals, like list, like float
+              make list
+            flex op-slots, like list, like number
+              make list
+
+            sift inst.op
+              case const-float
+                take value
+                fregs.set(inst.result, value)
+
+              case const-int
+                take value
+                iregs.set(inst.result, value)
+                fregs.set(inst.result, to-decimal(value))
+
+              case const-bool
+                take value
+                bregs.set(inst.result, value)
+
+              case copy
+                take source
+                fregs.set(inst.result, fregs.get-or(source, 0.0))
+                iregs.set(inst.result, iregs.get-or(source, 0))
+                op-vals.push(fregs.get-or(source, 0.0))
+                op-slots.push(live-slot.get-or(source, subtract(0, 1)))
+
+              case fadd
+                take left
+                take right
+                firm lv, fregs.get-or(left, 0.0)
+                firm rv, fregs.get-or(right, 0.0)
+                fregs.set(inst.result, add(lv, rv))
+                op-vals.push(lv)
+                op-vals.push(rv)
+                op-slots.push(live-slot.get-or(left, subtract(0, 1)))
+                op-slots.push(live-slot.get-or(right, subtract(0, 1)))
+
+              case fsub
+                take left
+                take right
+                firm lv, fregs.get-or(left, 0.0)
+                firm rv, fregs.get-or(right, 0.0)
+                fregs.set(inst.result, subtract(lv, rv))
+                op-vals.push(lv)
+                op-vals.push(rv)
+                op-slots.push(live-slot.get-or(left, subtract(0, 1)))
+                op-slots.push(live-slot.get-or(right, subtract(0, 1)))
+
+              case fmul
+                take left
+                take right
+                firm lv, fregs.get-or(left, 0.0)
+                firm rv, fregs.get-or(right, 0.0)
+                fregs.set(inst.result, multiply(lv, rv))
+                op-vals.push(lv)
+                op-vals.push(rv)
+                op-slots.push(live-slot.get-or(left, subtract(0, 1)))
+                op-slots.push(live-slot.get-or(right, subtract(0, 1)))
+
+              case fdiv
+                take left
+                take right
+                firm lv, fregs.get-or(left, 0.0)
+                firm rv, fregs.get-or(right, 1.0)
+                fregs.set(inst.result, divide(lv, rv))
+                op-vals.push(lv)
+                op-vals.push(rv)
+                op-slots.push(live-slot.get-or(left, subtract(0, 1)))
+                op-slots.push(live-slot.get-or(right, subtract(0, 1)))
+
+              case fneg
+                take operand
+                firm av, fregs.get-or(operand, 0.0)
+                fregs.set(inst.result, subtract(0.0, av))
+                op-vals.push(av)
+                op-slots.push(live-slot.get-or(operand, subtract(0, 1)))
+
+              case add-unchecked
+                take left
+                take right
+                iregs.set(inst.result, add(iregs.get-or(left, 0), iregs.get-or(right, 0)))
+
+              case cmp-lt
+                take left
+                take right
+                bregs.set(inst.result, is-below(iregs.get-or(left, 0), iregs.get-or(right, 0)))
+
+              case fcmp-lt
+                take left
+                take right
+                bregs.set(inst.result, is-below(fregs.get-or(left, 0.0), fregs.get-or(right, 0.0)))
+
+              case fcmp-gt
+                take left
+                take right
+                bregs.set(inst.result, is-above(fregs.get-or(left, 0.0), fregs.get-or(right, 0.0)))
+
+              case call
+                take callee
+                take arguments
+
+                sift callee
+                  case 'sqrt'
+                    firm u, arguments.get(0)
+                    firm uv, fregs.get-or(u, 0.0)
+                    fregs.set(inst.result, square-root(uv))
+                    op-vals.push(uv)
+                    op-slots.push(live-slot.get-or(u, subtract(0, 1)))
+                  case 'sin'
+                    firm u, arguments.get(0)
+                    firm uv, fregs.get-or(u, 0.0)
+                    fregs.set(inst.result, sine(uv))
+                    op-vals.push(uv)
+                    op-slots.push(live-slot.get-or(u, subtract(0, 1)))
+                  case 'cos'
+                    firm u, arguments.get(0)
+                    firm uv, fregs.get-or(u, 0.0)
+                    fregs.set(inst.result, cosine(uv))
+                    op-vals.push(uv)
+                    op-slots.push(live-slot.get-or(u, subtract(0, 1)))
+                  case 'exp'
+                    firm u, arguments.get(0)
+                    firm uv, fregs.get-or(u, 0.0)
+                    fregs.set(inst.result, exponent(uv))
+                    op-vals.push(uv)
+                    op-slots.push(live-slot.get-or(u, subtract(0, 1)))
+                  case 'log'
+                    firm u, arguments.get(0)
+                    firm uv, fregs.get-or(u, 1.0)
+                    fregs.set(inst.result, natural-logarithm(uv))
+                    op-vals.push(uv)
+                    op-slots.push(live-slot.get-or(u, subtract(0, 1)))
+                  case 'fma'
+                    firm a, arguments.get(0)
+                    firm b, arguments.get(1)
+                    firm c, arguments.get(2)
+                    firm av, fregs.get-or(a, 0.0)
+                    firm bv, fregs.get-or(b, 0.0)
+                    firm cv, fregs.get-or(c, 0.0)
+                    fregs.set(inst.result, add(multiply(av, bv), cv))
+                    op-vals.push(av)
+                    op-vals.push(bv)
+                    op-vals.push(cv)
+                    op-slots.push(live-slot.get-or(a, subtract(0, 1)))
+                    op-slots.push(live-slot.get-or(b, subtract(0, 1)))
+                    op-slots.push(live-slot.get-or(c, subtract(0, 1)))
+                  miss
+                    save ok-flag, false
+                    save err-msg, 'unsupported-callee'
+
+              miss
+                save ok-flag, false
+                save err-msg, 'unsupported-op'
+
+            fork
+              case and(is-minimum(inst.result, 0), activity.active-values.get-or(inst.result, false))
+                firm res-slot, next-slot
+                save next-slot, add(next-slot, 1)
+                live-slot.set(inst.result, res-slot)
+
+                tape.push
+                  make autodiff-tape-entry
+                    bind result-id, res-slot
+                    bind op, inst.op
+                    bind primal-result, fregs.get-or(inst.result, 0.0)
+                    bind operand-values, op-vals
+                    bind operand-ids, op-slots
+              miss
+                save skipped-inactive, add(skipped-inactive, 1)
+
+        case ok-flag
+          sift block.terminator
+            case ret
+              take has-value
+              take value, name rv
+
+              case has-value
+                save primal-ret, fregs.get-or(rv, 0.0)
+                save ret-slot, live-slot.get-or(rv, subtract(0, 1))
+
+              save finished, true
+
+            case jump
+              take target
+              take arguments
+
+              sift tir-find-block(function, target)
+                case some
+                  take value, name nb
+                  flex sf, like list, like float
+                    make list
+                  flex si, like list, like number
+                    make list
+                  flex ss, like list, like number
+                    make list
+
+                  walk arguments
+                    take a
+                    sf.push(fregs.get-or(a, 0.0))
+                    si.push(iregs.get-or(a, 0))
+                    ss.push(live-slot.get-or(a, subtract(0, 1)))
+
+                  flex bi, 0
+
+                  walk case, and(is-below(bi, nb.parameters.length), is-below(bi, sf.length))
+                    firm bp, nb.parameters.get(bi)
+                    fregs.set(bp.value-id, sf.get(bi))
+                    iregs.set(bp.value-id, si.get(bi))
+                    live-slot.set(bp.value-id, ss.get(bi))
+                    save bi, add(bi, 1)
+
+                  save cur-block-id, target
+                case none
+                  save ok-flag, false
+                  save finished, true
+
+            case branch
+              take condition
+              take then-target
+              take then-arguments
+              take else-target
+              take else-arguments
+
+              firm cond-val, bregs.get-or(condition, false)
+              firm chosen-target
+                fork
+                  case cond-val
+                    then-target
+                  miss
+                    else-target
+              firm chosen-args
+                fork
+                  case cond-val
+                    then-arguments
+                  miss
+                    else-arguments
+
+              sift tir-find-block(function, chosen-target)
+                case some
+                  take value, name nb
+                  flex sf, like list, like float
+                    make list
+                  flex si, like list, like number
+                    make list
+                  flex ss, like list, like number
+                    make list
+
+                  walk chosen-args
+                    take a
+                    sf.push(fregs.get-or(a, 0.0))
+                    si.push(iregs.get-or(a, 0))
+                    ss.push(live-slot.get-or(a, subtract(0, 1)))
+
+                  flex bi, 0
+
+                  walk case, and(is-below(bi, nb.parameters.length), is-below(bi, sf.length))
+                    firm bp, nb.parameters.get(bi)
+                    fregs.set(bp.value-id, sf.get(bi))
+                    iregs.set(bp.value-id, si.get(bi))
+                    live-slot.set(bp.value-id, ss.get(bi))
+                    save bi, add(bi, 1)
+
+                  save cur-block-id, chosen-target
+                case none
+                  save ok-flag, false
+                  save finished, true
+
+            miss
+              save ok-flag, false
+              save finished, true
+
+    save guard, add(guard, 1)
+
+  # Unwind tape in reverse to accumulate exact adjoints.
+  flex adj
+    like hash
+      like number
+      like float
+    make hash
+
+  case is-minimum(ret-slot, 0)
+    adj.set(ret-slot, 1.0)
+
+  flex t-idx, subtract(tape.length, 1)
+
+  walk case, is-minimum(t-idx, 0)
+    firm entry, tape.get(t-idx)
+    firm adj-y, adj.get-or(entry.result-id, 0.0)
+
+    case is-unequal(adj-y, 0.0)
+      sift entry.op
+        case copy
+          firm s0, entry.operand-ids.get(0)
+
+          case is-minimum(s0, 0)
+            adj.set(s0, add(adj.get-or(s0, 0.0), adj-y))
+
+        case fneg
+          firm s0, entry.operand-ids.get(0)
+
+          case is-minimum(s0, 0)
+            adj.set(s0, subtract(adj.get-or(s0, 0.0), adj-y))
+
+        case fadd
+          firm s0, entry.operand-ids.get(0)
+          firm s1, entry.operand-ids.get(1)
+
+          case is-minimum(s0, 0)
+            adj.set(s0, add(adj.get-or(s0, 0.0), adj-y))
+
+          case is-minimum(s1, 0)
+            adj.set(s1, add(adj.get-or(s1, 0.0), adj-y))
+
+        case fsub
+          firm s0, entry.operand-ids.get(0)
+          firm s1, entry.operand-ids.get(1)
+
+          case is-minimum(s0, 0)
+            adj.set(s0, add(adj.get-or(s0, 0.0), adj-y))
+
+          case is-minimum(s1, 0)
+            adj.set(s1, subtract(adj.get-or(s1, 0.0), adj-y))
+
+        case fmul
+          firm s0, entry.operand-ids.get(0)
+          firm s1, entry.operand-ids.get(1)
+          firm v0, entry.operand-values.get(0)
+          firm v1, entry.operand-values.get(1)
+
+          case is-minimum(s0, 0)
+            adj.set(s0, add(adj.get-or(s0, 0.0), multiply(adj-y, v1)))
+
+          case is-minimum(s1, 0)
+            adj.set(s1, add(adj.get-or(s1, 0.0), multiply(adj-y, v0)))
+
+        case fdiv
+          firm s0, entry.operand-ids.get(0)
+          firm s1, entry.operand-ids.get(1)
+          firm v0, entry.operand-values.get(0)
+          firm v1, entry.operand-values.get(1)
+
+          case is-minimum(s0, 0)
+            adj.set(s0, add(adj.get-or(s0, 0.0), divide(adj-y, v1)))
+
+          case is-minimum(s1, 0)
+            firm d-rhs, divide(subtract(0.0, multiply(adj-y, v0)), multiply(v1, v1))
+            adj.set(s1, add(adj.get-or(s1, 0.0), d-rhs))
+
+        case call
+          take callee
+
+          sift callee
+            case 'sin'
+              firm s0, entry.operand-ids.get(0)
+              firm v0, entry.operand-values.get(0)
+
+              case is-minimum(s0, 0)
+                adj.set(s0, add(adj.get-or(s0, 0.0), multiply(adj-y, cosine(v0))))
+
+            case 'cos'
+              firm s0, entry.operand-ids.get(0)
+              firm v0, entry.operand-values.get(0)
+
+              case is-minimum(s0, 0)
+                adj.set(s0, subtract(adj.get-or(s0, 0.0), multiply(adj-y, sine(v0))))
+
+            case 'exp'
+              firm s0, entry.operand-ids.get(0)
+
+              case is-minimum(s0, 0)
+                adj.set(s0, add(adj.get-or(s0, 0.0), multiply(adj-y, entry.primal-result)))
+
+            case 'log'
+              firm s0, entry.operand-ids.get(0)
+              firm v0, entry.operand-values.get(0)
+
+              case is-minimum(s0, 0)
+                adj.set(s0, add(adj.get-or(s0, 0.0), divide(adj-y, v0)))
+
+            case 'sqrt'
+              firm s0, entry.operand-ids.get(0)
+
+              case is-minimum(s0, 0)
+                adj.set(s0, add(adj.get-or(s0, 0.0), divide(adj-y, multiply(2.0, entry.primal-result))))
+
+            case 'fma'
+              firm s0, entry.operand-ids.get(0)
+              firm s1, entry.operand-ids.get(1)
+              firm s2, entry.operand-ids.get(2)
+              firm v0, entry.operand-values.get(0)
+              firm v1, entry.operand-values.get(1)
+
+              case is-minimum(s0, 0)
+                adj.set(s0, add(adj.get-or(s0, 0.0), multiply(adj-y, v1)))
+
+              case is-minimum(s1, 0)
+                adj.set(s1, add(adj.get-or(s1, 0.0), multiply(adj-y, v0)))
+
+              case is-minimum(s2, 0)
+                adj.set(s2, add(adj.get-or(s2, 0.0), adj-y))
+
+            miss
+              save t-idx, t-idx
+
+        miss
+          save t-idx, t-idx
+
+    save t-idx, subtract(t-idx, 1)
+
+  flex out-grads
+    like hash
+      like number
+      like float
+    make hash
+
+  walk active-parameter-ids
+    take pid
+    firm slot, param-slot.get-or(pid, subtract(0, 1))
+
+    fork
+      case is-minimum(slot, 0)
+        out-grads.set(pid, adj.get-or(slot, 0.0))
+      miss
+        out-grads.set(pid, 0.0)
+
+  back
+    make autodiff-gradient-outcome
+      bind ok, and(ok-flag, finished)
+      bind primal-value, primal-ret
+      bind gradients, out-grads
+      bind tape-entries-recorded, tape.length
+      bind inactive-ops-skipped, skipped-inactive
+      bind error-message, err-msg
+
+# Central finite-difference oracle `(f(x + h) - f(x - h)) / (2h)`
+# for independent numerical verification of AD outputs.
+task autodiff-finite-difference-partial
+  take function, like tir-function
+  take float-inputs, like list, like float
+  take parameter-index, like number
+  take epsilon, like float
+  like float
+
+  flex plus-inputs, like list, like float
+    make list
+
+  flex minus-inputs, like list, like float
+    make list
+
+  flex idx, 0
+
+  walk case, is-below(idx, float-inputs.length)
+    firm val, float-inputs.get(idx)
+
+    fork
+      case is-equal(idx, parameter-index)
+        plus-inputs.push(add(val, epsilon))
+        minus-inputs.push(subtract(val, epsilon))
+      miss
+        plus-inputs.push(val)
+        minus-inputs.push(val)
+
+    save idx, add(idx, 1)
+
+  firm f-plus, autodiff-eval-tir-float(function, plus-inputs)
+  firm f-minus, autodiff-eval-tir-float(function, minus-inputs)
+
+  back divide(subtract(f-plus.value, f-minus.value), multiply(2.0, epsilon))

@@ -30,7 +30,7 @@ Backend lowering of `dock load` specifiers across the four stable targets:
 
 To resolve a `'global:name'` runtime shim, the compiler walks up to four directories from the docking file for `runtime/<env>/<name>.<ext>` then `runtime/<name>.<ext>`, then walks `<package>/code/native/<rung>/runtime/<name>.<ext>` along `{platform}` fallback chains, then standard library shims. File extensions follow the backend (`ts`, `rs`, `swift`, `kt`). Shims compose fragments via `// runtime-include: <path>` and are tree-shaken transitively to a fixpoint so only actually referenced shims enter emitted code. Notice generated `.ts` shims receive statement separators before concatenation to prevent ASI hazards.
 
-A portable shim pattern mirrors `@term/base/path`, where `code/native/{platform}/path.term` binds `load 'global:path', name path` against sibling `runtime/path.ts`, `runtime/path.rs`, `runtime/path.swift`, and `runtime/path.kt` files (`mod path` in Rust, `enum path` in Swift, `object path` in Kotlin):
+A portable shim pattern mirrors `@fate/base/path`, where `code/native/{platform}/path.term` binds `load 'global:path', name path` against sibling `runtime/path.ts`, `runtime/path.rs`, `runtime/path.swift`, and `runtime/path.kt` files (`mod path` in Rust, `enum path` in Swift, `object path` in Kotlin):
 
 ```rust
 mod path {
@@ -58,7 +58,7 @@ Unannotated host calls return synchronously unless the host module path ends in 
 
 ### Gradual Typing and Boundary Validation (`like <T>`)
 
-Unannotated host call results carry type `like dynamic` (unchecked property access). Writing a `like <T>` annotation on a `save` binding emits a runtime boundary guard on every backend that raises `@term/data`'s `data-mismatch` on mismatch:
+Unannotated host call results carry type `like dynamic` (unchecked property access). Writing a `like <T>` annotation on a `save` binding emits a runtime boundary guard on every backend that raises `@fate/data`'s `data-mismatch` on mismatch:
 
 ```term
 dock load
@@ -127,15 +127,15 @@ For multi-statement platform implementations, import `load @pkg/native/{platform
 
 ## Exceptions, `.term` Call Frames, and `sift problem`
 
-Every `.term` raise and cross-task call site is stamped at compile time with `<task> <file>:<line>` (1-based line, `<deck>/<path>` inside a deck, up to 64 frames, joining inlined callee and caller frames across newlines). Native host call stacks are captured separately with `capture-trace()` and `format-trace(frames)` from `@term/base/error/trace`, and source maps are emitted on demand when `--source-map` is passed to `term build`, `term run`, or `term debug`.
+Every `.term` raise and cross-task call site is stamped at compile time with `<task> <file>:<line>` (1-based line, `<deck>/<path>` inside a deck, up to 64 frames, joining inlined callee and caller frames across newlines). Native host call stacks are captured separately with `capture-trace()` and `format-trace(frames)` from `@fate/base/error/trace`, and source maps are emitted on demand when `--source-map` is passed to `term build`, `term run`, or `term debug`.
 
 Guard fallible calls with `mark unsafe` and `halt take`, then destructure caught exceptions by exact form identity (`problem.form` plus non-enumerable `problem.kind`) inside `sift`:
 
 ```term
-load @term/base/exception
+load @fate/base/exception
   find excess
   find absence
-load @term/base/error/trace
+load @fate/base/error/trace
   find capture-trace
   find format-trace
 

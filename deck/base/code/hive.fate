@@ -1,0 +1,315 @@
+# The hive: the runtime every deck reports to. The roll (what a
+# build knows about every deck) wakes into it at boot, and a deck
+# tells it anything that only exists once the program runs.
+# `hive-roll` reads the roster, `hive-hear` subscribes. One per
+# Term context. The compiler emits `wake-hive`, which calls
+# `hive-wake` once per deck with the deck's static entries, and
+# `boot` calls that first.
+#
+# The roster keeps every entry of every kind as
+# `hive-entry unknown`, because its kinds carry different
+# payloads and a form arm over an `unknown` is refused. The
+# three kinds the language itself writes (`exception`, `tell`,
+# `dock`) are also kept in a typed list each, filled by
+# `hive-wake-typed`, and read back through `hive-exceptions`,
+# `hive-tells` and `hive-docks`, so a reader gets the payload as
+# a record without a cast.
+mark unstable
+
+load @fate/base/list
+  find push
+  find length
+
+load @fate/base/pair
+  find pair
+
+# one entry on one kind. `base` holds the entry's own record (an
+# exception's declaration, a tell, a route).
+form hive-entry
+  suit t
+  link host, like text
+  link kind, like text
+  link name, like text
+  link site, like text
+  link base, like t
+
+# the payload of a static `exception` entry, filled from the
+# roll's exception declaration
+form exception-roll
+  # the exception this one is like (the roll's `like`)
+  link like, like text
+  # the chain of exceptions it is like, nearest first (the
+  # roll's `chain`)
+  link chain, like list, like text
+  # the declared `note`, empty when the roll has none
+  link note, like text
+  # the extra fields it declares, each a field name and its type
+  # text (the roll's `link`)
+  link link
+    like list
+      like pair
+        like text
+        like text
+
+# the payload of a static `tell` entry, filled from the roll's
+# tell
+form tell-roll
+  # what a customer sees (the tell's `note`)
+  link note, like text
+  # the tell's `hint`, empty when unset
+  link hint, like text
+  # the exception fields the tell shows (the tell's `link`)
+  link link, like list, like text
+  # the tell's `alias`, empty when unset
+  link alias, like text
+
+# the payload of a static `dock` entry, a route
+form dock-roll
+  # the forms the route halts on (the dock's `halt`)
+  link halt, like list, like text
+
+# a deck that has arrived
+form hive-deck
+  link name, like text
+  link wake, like boolean
+
+# a listener on one kind
+form hive-ear
+  link kind, like text
+  link work, like task
+    take entry, like hive-entry unknown
+
+form hive
+  link deck, like list, like hive-deck
+  link roll, like list, like hive-entry unknown
+  link exceptions, like list, like hive-entry exception-roll
+  link tells, like list, like hive-entry tell-roll
+  link docks, like list, like hive-entry dock-roll
+  # the decks whose typed entries have arrived, so
+  # `hive-wake-typed` is idempotent on the deck name as
+  # `hive-wake` is
+  link typed, like list, like text
+  link ear, like list, like hive-ear
+
+firm hive
+  make hive
+    bind deck, make list
+    bind roll, make list
+    bind exceptions, make list
+    bind tells, make list
+    bind docks, make list
+    bind typed, make list
+    bind ear, make list
+
+# a deck arrives with its static entries. Idempotent on the deck
+# name: a deck that arrives twice is one deck.
+task hive-wake
+  take name, like text
+  take roll, like list, like hive-entry unknown
+
+  walk hive.deck
+    take site, name deck
+
+    case is-equal(read(deck.name), read name)
+      back
+
+  hive.deck.push
+    make hive-deck
+      bind name, read name
+      bind wake, true
+
+  walk
+    read roll
+    take site, name entry
+    hive-tell(entry)
+
+  hive-tell(make-entry(read(name), 'deck', read(name), '', read name))
+
+# one entry with its payload boxed as `unknown`. The payload is
+# a parameter declared `unknown`, so every backend boxes it at
+# the call and the entry is a `hive-entry unknown` on every
+# backend, never an entry of the payload's own type.
+task make-entry, mark private
+  take host, like text
+  take kind, like text
+  take name, like text
+  take site, like text
+  take base, like unknown
+  like hive-entry unknown
+
+  firm made
+    make hive-entry
+      bind host, read host
+      bind kind, kind
+      bind name, read name
+      bind site, read site
+      bind base, read base
+
+  back made
+
+# a deck's static exception, tell and dock entries, with their
+# payloads typed. Called right after `hive-wake` for the same
+# deck. Each entry is kept in its typed list and also told as a
+# `hive-entry unknown` of the same fields, so `hive-roll`,
+# `hive-hear` and `hive-clear` see it as they see every other
+# kind.
+task hive-wake-typed
+  take name, like text
+  take exceptions, like list, like hive-entry exception-roll
+  take tells, like list, like hive-entry tell-roll
+  take docks, like list, like hive-entry dock-roll
+
+  # idempotent on the deck name, as `hive-wake` is: a second wake
+  # adds no entry
+  walk hive.typed
+    take site, name woken
+
+    case is-equal(woken, read name)
+      back
+
+  hive.typed.push(read name)
+
+  walk exceptions
+    take site, name entry
+    hive.exceptions.push(entry)
+    hive-tell make-entry(entry.host, entry.kind, entry.name, entry.site, entry.base)
+
+  walk tells
+    take site, name entry
+    hive.tells.push(entry)
+    hive-tell make-entry(entry.host, entry.kind, entry.name, entry.site, entry.base)
+
+  walk docks
+    take site, name entry
+    hive.docks.push(entry)
+    hive-tell make-entry(entry.host, entry.kind, entry.name, entry.site, entry.base)
+
+# a deck reports one entry now. Every ear on its kind, and every
+# ear on `tell`, hears it.
+task hive-tell
+  take entry, like hive-entry unknown
+
+  hive.roll.push(entry)
+
+  walk hive.ear
+    take site, name ear
+
+    case or(is-equal(ear.kind, entry.kind), is-equal(ear.kind, 'tell'))
+      ear.work(entry)
+
+# forget every entry of one kind: a registry a process fills
+# again (the test kind, before a second run). A typed list of
+# that kind is emptied too.
+task hive-clear
+  take kind, like text
+
+  flex kept, make list
+
+  walk hive.roll
+    take site, name entry
+
+    case not(is-equal(entry.kind, kind))
+      kept.push(entry)
+
+  save hive.roll, kept
+
+  case is-equal(kind, 'exception')
+    save hive.exceptions, make list
+
+  case is-equal(kind, 'tell')
+    save hive.tells, make list
+
+  case is-equal(kind, 'dock')
+    save hive.docks, make list
+
+# read the roster: every entry of one kind, from one deck when
+# `host` is given
+task hive-roll
+  take kind, like text
+  take host, like text
+    fall text ''
+  like list, like hive-entry unknown
+
+  flex out, make list
+
+  walk hive.roll
+    take site, name entry
+
+    case
+      and
+        is-equal(entry.kind, kind)
+        or(is-equal(read(host), ''), is-equal(entry.host, read host))
+
+      out.push(entry)
+
+  back out
+
+# the static exception declarations, in the order they were
+# woken, from one deck when `host` is given
+task hive-exceptions
+  take host, like text
+    fall text ''
+  like list, like hive-entry exception-roll
+
+  flex out, make list
+
+  walk hive.exceptions
+    take site, name entry
+
+    case or(is-equal(read(host), ''), is-equal(entry.host, read host))
+      out.push(entry)
+
+  back out
+
+# the static tells, in the order they were woken, from one deck
+# when `host` is given
+task hive-tells
+  take host, like text
+    fall text ''
+  like list, like hive-entry tell-roll
+
+  flex out, make list
+
+  walk hive.tells
+    take site, name entry
+
+    case or(is-equal(read(host), ''), is-equal(entry.host, read host))
+      out.push(entry)
+
+  back out
+
+# the routes, in the order they were woken, from one deck when
+# `host` is given
+task hive-docks
+  take host, like text
+    fall text ''
+  like list, like hive-entry dock-roll
+
+  flex out, make list
+
+  walk hive.docks
+    take site, name entry
+
+    case or(is-equal(read(host), ''), is-equal(entry.host, read host))
+      out.push(entry)
+
+  back out
+
+# subscribe to one kind. `deck` fires when a deck wakes,
+# `exception` when one is raised anywhere, `tell` on every entry
+# of any kind.
+task hive-hear
+  take kind, like text
+  take work, like task
+    take entry, like hive-entry unknown
+
+  hive.ear.push
+    make hive-ear
+      bind kind, kind
+      bind work, work
+
+# how many decks have woken
+task hive-size
+  like number
+
+  back length(hive.deck)

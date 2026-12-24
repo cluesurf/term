@@ -1,0 +1,797 @@
+# Post-Pass Register Allocation Invariant Verifier for
+# `@fate/machine`.
+#
+# Independently validates the output of register allocation
+# (`allocate-linear-scan` or `allocate-coalescing`) against the
+# pre-allocation `lir-function` and `target-spec`. For Tier 1
+# `allocate-coalescing`, pass the post-split input function when
+# `splits-inserted > 0`:
+#
+#   1. Zero virtual registers left unassigned (every interval has
+#      an explicit assignment, every rewritten instruction def,
+#      use, and register/memory operand is bound to a valid
+#      physical register of the matching GPR/FPR register class,
+#      and every non-scratch rewritten vreg agrees with
+#      `alloc.assignments`).
+#   2. Zero overlapping live intervals assigned to the same
+#      physical register (honoring exact lifetime holes via
+#      liveness intervals).
+#   3. Every fixed physical-register ABI/ISA pin is honored,
+#      unpinned vregs only receive allocatable target registers
+#      (never reserved registers such as `sp`/`fp`/`lr`/`x18`),
+#      and no interval crosses a call/instruction clobbering its
+#      assigned physical register.
+#   4. Frame size is non-negative, aligned to target stack
+#      alignment (16 bytes on AArch64 and x86-64), and large
+#      enough for all spill slots (`frame-size >= spill-slots * 8`),
+#      every spill slot satisfies `0 <= slot < spill-slot-count`,
+#      and zero interfering spilled intervals share a spill slot.
+
+load @fate/base/hash
+  find get-or
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/machine/lir/form
+  find lir-block
+  find lir-function
+  find lir-inst
+  find operand
+  find preg
+  find reg-class
+  find reg-class-equal
+  find target-spec
+  find vreg
+
+load @fate/machine/regalloc/linear-scan
+  find alloc-result
+  find register-assignment
+  find reg-pool-for
+  find scratch-pool-for
+
+load @fate/machine/regalloc/liveness
+  find compute-liveness
+  find intervals-overlap
+  find live-interval
+  find ranges-overlap
+
+# Single invariant failure discovered during allocation
+# validation.
+form alloc-violation
+  link kind, like text
+  link vreg-id, like number
+  link other-vreg-id, like number
+  link message, like text
+
+# Complete structured verdict returned by
+# `verify-allocation-result`.
+form alloc-check-result
+  link ok, like boolean
+  link violations, like list, like alloc-violation
+  link checked-vregs, like number
+  link checked-interferences, like number
+
+# Shared mutable violation collector (shared handle for mutable
+# collection).
+form alloc-collector
+  mark hide
+  mark shared
+  link violations, like list, like alloc-violation
+
+task list-contains-number, mark private
+  take items, like list, like number
+  take needle, like number
+  like boolean
+
+  walk items
+    take item
+
+    case is-equal(item, needle)
+      back true
+
+  back false
+
+task reg-class-label, mark private
+  take bank, like reg-class
+  like text
+
+  sift bank
+    case gpr
+      back 'gpr'
+    case fpr
+      back 'fpr'
+    case vec
+      back 'vec'
+    case flags
+      back 'flags'
+    case zp
+      back 'zp'
+
+task push-violation, mark private
+  take collector, like alloc-collector
+  take kind, like text
+  take vreg-id, like number
+  take other-vreg-id, like number
+  take message, like text
+  like void
+
+  collector.violations.push
+    make alloc-violation
+      bind kind, kind
+      bind vreg-id, vreg-id
+      bind other-vreg-id, other-vreg-id
+      bind message, message
+
+task assignment-preg-of, mark private
+  take assignments
+    like hash
+      like number
+      like register-assignment
+  take vreg-id, like number
+  like number
+
+  case not(assignments.has(vreg-id))
+    back subtract(0, 1)
+
+  firm fallback
+    make register-assignment.assigned-slot
+      bind slot, subtract(0, 1)
+
+  firm entry, get-or(assignments, vreg-id, fallback)
+
+  sift entry
+    case assigned-register
+      take register
+      back register
+    miss back subtract(0, 1)
+
+task assignment-slot-of, mark private
+  take assignments
+    like hash
+      like number
+      like register-assignment
+  take vreg-id, like number
+  like number
+
+  case not(assignments.has(vreg-id))
+    back subtract(0, 1)
+
+  firm fallback
+    make register-assignment.assigned-register
+      bind register, subtract(0, 1)
+
+  firm entry, get-or(assignments, vreg-id, fallback)
+
+  sift entry
+    case assigned-slot
+      take slot
+      back slot
+    miss back subtract(0, 1)
+
+task build-preg-class-table, mark private
+  take target, like target-spec
+  like hash
+    like number
+    like reg-class
+
+  flex table, make hash
+
+  walk target.registers
+    take entry
+
+    table.set(entry.id, entry.reg-class)
+
+  back table
+
+task verify-rewritten-vreg, mark private
+  take reg, like vreg
+  take role-name, like text
+  take inst-id, like number
+  take preg-classes
+    like hash
+      like number
+      like reg-class
+  take collector, like alloc-collector
+  like void
+
+  sift reg.fixed-preg
+    case none
+      push-violation
+        bind collector, collector
+        bind kind, 'unassigned-rewritten-vreg'
+        bind vreg-id, reg.id
+        bind other-vreg-id, subtract(0, 1)
+        bind message
+          'inst {inst-id} {role-name} vreg {reg.id} has no physical register'
+
+    case some
+      take value, name preg-id
+
+      fork
+        case
+          or
+            is-below(preg-id, 0)
+            not(preg-classes.has(preg-id))
+
+          push-violation
+            bind collector, collector
+            bind kind, 'invalid-preg'
+            bind vreg-id, reg.id
+            bind other-vreg-id, subtract(0, 1)
+            bind message
+              'inst {inst-id} {role-name} vreg {reg.id} has unknown preg {preg-id}'
+        miss
+          firm actual-class, get-or(preg-classes, preg-id, make reg-class.gpr)
+
+          case not(reg-class-equal(actual-class, reg.reg-class))
+            firm want-name, reg-class-label(reg.reg-class)
+            firm got-name, reg-class-label(actual-class)
+
+            push-violation
+              bind collector, collector
+              bind kind, 'wrong-reg-class'
+              bind vreg-id, reg.id
+              bind other-vreg-id, subtract(0, 1)
+              bind message
+                'vreg {reg.id} ({role-name}) wants {want-name}, got {got-name}'
+
+task verify-rewritten-matches-assignment, mark private
+  take reg, like vreg
+  take role-name, like text
+  take inst-id, like number
+  take assignments
+    like hash
+      like number
+      like register-assignment
+  take target, like target-spec
+  take collector, like alloc-collector
+  like void
+
+  case not(assignments.has(reg.id))
+    back
+
+  sift reg.fixed-preg
+    case none
+      back
+
+    case some
+      take value, name actual-preg
+
+      firm fallback
+        make register-assignment.assigned-slot
+          bind slot, subtract(0, 1)
+
+      firm entry, get-or(assignments, reg.id, fallback)
+
+      sift entry
+        case assigned-register
+          take register, name expected-preg
+
+          case is-unequal(actual-preg, expected-preg)
+            push-violation
+              bind collector, collector
+              bind kind, 'rewritten-preg-mismatch'
+              bind vreg-id, reg.id
+              bind other-vreg-id, subtract(0, 1)
+              bind message
+                'inst {inst-id} vreg {reg.id} got {actual-preg}, want {expected-preg}'
+
+        case assigned-slot
+          take slot
+
+          push-violation
+            bind collector, collector
+            bind kind, 'rewritten-preg-mismatch'
+            bind vreg-id, reg.id
+            bind other-vreg-id, subtract(0, 1)
+            bind message
+              'vreg {reg.id} ({role-name}) spilled (slot {slot}), not scratch'
+
+        case assigned-rematerialized
+          firm scratch-pool, scratch-pool-for(reg.reg-class, target)
+
+          case
+            and
+              is-above(scratch-pool.length, 0)
+              not(list-contains-number(scratch-pool, actual-preg))
+
+            push-violation
+              bind collector, collector
+              bind kind, 'rewritten-preg-mismatch'
+              bind vreg-id, reg.id
+              bind other-vreg-id, subtract(0, 1)
+              bind message
+                'remat vreg {reg.id} ({role-name}) uses non-scratch {actual-preg}'
+
+# Verify a standalone rewritten post-allocation `lir-function`
+# for complete physical register binding, class compatibility,
+# non-negative spill offsets, and target stack alignment.
+task verify-allocated-function
+  take allocated-func, like lir-function
+  take target, like target-spec
+  like alloc-check-result
+
+  firm preg-classes, build-preg-class-table(target)
+  firm collector, make alloc-collector, bind violations, make list
+
+  flex seen-vregs, make hash
+  flex checked-vregs, 0
+
+  case is-below(allocated-func.frame-size, 0)
+    push-violation
+      bind collector, collector
+      bind kind, 'frame-alignment'
+      bind vreg-id, subtract(0, 1)
+      bind other-vreg-id, subtract(0, 1)
+      bind message
+        'negative frame size {allocated-func.frame-size} in {allocated-func.name}'
+
+  case
+    and
+      is-above(target.stack-alignment, 0)
+      is-unequal(modulo(allocated-func.frame-size, target.stack-alignment), 0)
+
+    push-violation
+      bind collector, collector
+      bind kind, 'frame-alignment'
+      bind vreg-id, subtract(0, 1)
+      bind other-vreg-id, subtract(0, 1)
+      bind message
+        'frame {allocated-func.frame-size} unaligned ({target.stack-alignment})'
+
+  case is-below(allocated-func.stack-slots, 0)
+    push-violation
+      bind collector, collector
+      bind kind, 'negative-spill-slot'
+      bind vreg-id, subtract(0, 1)
+      bind other-vreg-id, subtract(0, 1)
+      bind message
+        'negative stack slots {allocated-func.stack-slots} in {allocated-func.name}'
+
+  walk allocated-func.blocks
+    take blk
+
+    walk blk.insts
+      take inst
+
+      walk inst.defs
+        take def-reg
+
+        case not(seen-vregs.has(def-reg.id))
+          seen-vregs.set(def-reg.id, true)
+
+          save checked-vregs, add(checked-vregs, 1)
+
+        verify-rewritten-vreg
+          bind reg, def-reg
+          bind role-name, 'def'
+          bind inst-id, inst.id
+          bind preg-classes, preg-classes
+          bind collector, collector
+
+      walk inst.uses
+        take use-reg
+
+        case not(seen-vregs.has(use-reg.id))
+          seen-vregs.set(use-reg.id, true)
+
+          save checked-vregs, add(checked-vregs, 1)
+
+        verify-rewritten-vreg
+          bind reg, use-reg
+          bind role-name, 'use'
+          bind inst-id, inst.id
+          bind preg-classes, preg-classes
+          bind collector, collector
+
+      walk inst.operands
+        take item
+
+        sift item
+          case reg
+            take value, name op-reg
+
+            case not(seen-vregs.has(op-reg.id))
+              seen-vregs.set(op-reg.id, true)
+
+              save checked-vregs, add(checked-vregs, 1)
+
+            verify-rewritten-vreg
+              bind reg, op-reg
+              bind role-name, 'operand-reg'
+              bind inst-id, inst.id
+              bind preg-classes, preg-classes
+              bind collector, collector
+
+          case mem
+            take base-reg
+            take index-reg
+
+            case not(seen-vregs.has(base-reg.id))
+              seen-vregs.set(base-reg.id, true)
+
+              save checked-vregs, add(checked-vregs, 1)
+
+            verify-rewritten-vreg
+              bind reg, base-reg
+              bind role-name, 'operand-mem-base'
+              bind inst-id, inst.id
+              bind preg-classes, preg-classes
+              bind collector, collector
+
+            sift index-reg
+              case some
+                take value, name idx-reg
+
+                case not(seen-vregs.has(idx-reg.id))
+                  seen-vregs.set(idx-reg.id, true)
+
+                  save checked-vregs, add(checked-vregs, 1)
+
+                verify-rewritten-vreg
+                  bind reg, idx-reg
+                  bind role-name, 'operand-mem-index'
+                  bind inst-id, inst.id
+                  bind preg-classes, preg-classes
+                  bind collector, collector
+
+              case none
+                turn next
+
+          case stack-slot
+            take index
+            take offset
+
+            case is-below(offset, 0)
+              push-violation
+                bind collector, collector
+                bind kind, 'invalid-spill-offset'
+                bind vreg-id, subtract(0, 1)
+                bind other-vreg-id, subtract(0, 1)
+                bind message
+                  'inst {inst.id} negative stack-slot offset {offset} (slot {index})'
+
+          miss turn next
+
+  back
+    make alloc-check-result
+      bind ok, is-equal(collector.violations.length, 0)
+      bind violations, collector.violations
+      bind checked-vregs, checked-vregs
+      bind checked-interferences, 0
+
+# Independently validate an `alloc-result` produced from
+# `original-func` for `target`, checking every assignment,
+# register class, allocatable register pool, fixed pin, call
+# clobber, pairwise register and spill-slot interference,
+# rewritten instruction register binding agreement, spill slot
+# bounds, and frame size/alignment.
+task verify-allocation-result
+  take original-func, like lir-function
+  take alloc, like alloc-result
+  take target, like target-spec
+  like alloc-check-result
+
+  firm live, compute-liveness(original-func, target)
+  firm intervals, live.intervals
+  firm assignments, alloc.assignments
+  firm preg-classes, build-preg-class-table(target)
+  firm collector, make alloc-collector, bind violations, make list
+
+  flex checked-vregs, 0
+  flex checked-interferences, 0
+
+  # 1. Validate frame alignment, minimum spill frame size, and
+  #    spill-slot counts.
+  fork
+    case is-below(alloc.spill-slot-count, 0)
+      push-violation
+        bind collector, collector
+        bind kind, 'negative-spill-slot'
+        bind vreg-id, subtract(0, 1)
+        bind other-vreg-id, subtract(0, 1)
+        bind message, 'negative spill-slot-count {alloc.spill-slot-count}'
+    miss
+      firm required-spill-bytes, multiply(alloc.spill-slot-count, 8)
+
+      case is-below(alloc.function.frame-size, required-spill-bytes)
+        push-violation
+          bind collector, collector
+          bind kind, 'frame-too-small'
+          bind vreg-id, subtract(0, 1)
+          bind other-vreg-id, subtract(0, 1)
+          bind message
+            'frame {alloc.function.frame-size} < {required-spill-bytes} for spills'
+
+  firm rewritten-check, verify-allocated-function(alloc.function, target)
+
+  walk rewritten-check.violations
+    take rv
+
+    collector.violations.push(rv)
+
+  # 1b. Cross-check every rewritten def, use, operand.reg, and
+  #     operand.mem vreg against `alloc.assignments` (excluding
+  #     fresh scratch/spill-rewrite temps), and verify spill slot
+  #     operand indices stay within `[0, alloc.spill-slot-count)`.
+  walk alloc.function.blocks
+    take blk
+
+    walk blk.insts
+      take inst
+
+      walk inst.defs
+        take def-reg
+
+        verify-rewritten-matches-assignment
+          bind reg, def-reg
+          bind role-name, 'def'
+          bind inst-id, inst.id
+          bind assignments, assignments
+          bind target, target
+          bind collector, collector
+
+      walk inst.uses
+        take use-reg
+
+        verify-rewritten-matches-assignment
+          bind reg, use-reg
+          bind role-name, 'use'
+          bind inst-id, inst.id
+          bind assignments, assignments
+          bind target, target
+          bind collector, collector
+
+      walk inst.operands
+        take item
+
+        sift item
+          case reg
+            take value, name op-reg
+
+            verify-rewritten-matches-assignment
+              bind reg, op-reg
+              bind role-name, 'operand-reg'
+              bind inst-id, inst.id
+              bind assignments, assignments
+              bind target, target
+              bind collector, collector
+
+          case mem
+            take base-reg
+            take index-reg
+
+            verify-rewritten-matches-assignment
+              bind reg, base-reg
+              bind role-name, 'operand-mem-base'
+              bind inst-id, inst.id
+              bind assignments, assignments
+              bind target, target
+              bind collector, collector
+
+            sift index-reg
+              case some
+                take value, name idx-reg
+
+                verify-rewritten-matches-assignment
+                  bind reg, idx-reg
+                  bind role-name, 'operand-mem-index'
+                  bind inst-id, inst.id
+                  bind assignments, assignments
+                  bind target, target
+                  bind collector, collector
+
+              case none
+                turn next
+
+          case stack-slot
+            take index
+
+            case
+              and
+                is-minimum(index, 0)
+                is-minimum(index, alloc.spill-slot-count)
+
+              push-violation
+                bind collector, collector
+                bind kind, 'spill-slot-out-of-bounds'
+                bind vreg-id, subtract(0, 1)
+                bind other-vreg-id, subtract(0, 1)
+                bind message, 'inst {inst.id} spill {index} >= {alloc.spill-slot-count}'
+
+          miss turn next
+
+  # 2. Validate every interval's assignment, register class,
+  #    allocatable pool membership, fixed physical-register pin,
+  #    spill slot bounds, and call/instruction clobber safety.
+  firm count, intervals.length
+  flex i, 0
+
+  walk case, is-below(i, count)
+    firm iv-a, intervals.get(i)
+    save checked-vregs, add(checked-vregs, 1)
+    flex has-pin, false
+    flex pinned-preg, subtract(0, 1)
+
+    sift iv-a.fixed-preg
+      case some
+        take value, name fixed-id
+
+        save has-pin, true
+        save pinned-preg, fixed-id
+
+      case none
+        save has-pin, false
+
+    fork
+      case assignments.has(iv-a.vreg-id)
+        firm fallback
+          make register-assignment.assigned-slot
+            bind slot, subtract(0, 1)
+
+        firm entry, get-or(assignments, iv-a.vreg-id, fallback)
+
+        sift entry
+          case assigned-register
+            take register, name preg
+
+            fork
+              case
+                or
+                  is-below(preg, 0)
+                  not(preg-classes.has(preg))
+
+                push-violation
+                  bind collector, collector
+                  bind kind, 'invalid-preg'
+                  bind vreg-id, iv-a.vreg-id
+                  bind other-vreg-id, subtract(0, 1)
+                  bind message, 'vreg {iv-a.vreg-id} assigned unknown preg {preg}'
+              miss
+                firm preg-bank, get-or(preg-classes, preg, make reg-class.gpr)
+
+                case not(reg-class-equal(preg-bank, iv-a.reg-class))
+                  firm want-bank, reg-class-label(iv-a.reg-class)
+                  firm got-bank, reg-class-label(preg-bank)
+
+                  push-violation
+                    bind collector, collector
+                    bind kind, 'wrong-reg-class'
+                    bind vreg-id, iv-a.vreg-id
+                    bind other-vreg-id, subtract(0, 1)
+                    bind message
+                      'vreg {iv-a.vreg-id} wants {want-bank}, got {got-bank} {preg}'
+
+                firm alloc-pool, reg-pool-for(iv-a.reg-class, target)
+
+                case
+                  and
+                    not(has-pin)
+                    not(list-contains-number(alloc-pool, preg))
+
+                  push-violation
+                    bind collector, collector
+                    bind kind, 'non-allocatable-preg'
+                    bind vreg-id, iv-a.vreg-id
+                    bind other-vreg-id, subtract(0, 1)
+                    bind message
+                      'unpinned vreg {iv-a.vreg-id} got non-allocatable preg {preg}'
+
+                case list-contains-number(iv-a.clobbered-pregs, preg)
+                  push-violation
+                    bind collector, collector
+                    bind kind, 'clobber-violation'
+                    bind vreg-id, iv-a.vreg-id
+                    bind other-vreg-id, subtract(0, 1)
+                    bind message
+                      'vreg {iv-a.vreg-id} preg {preg} clobbered across live range'
+
+          case assigned-slot
+            take slot
+
+            fork
+              case is-below(slot, 0)
+                push-violation
+                  bind collector, collector
+                  bind kind, 'negative-spill-slot'
+                  bind vreg-id, iv-a.vreg-id
+                  bind other-vreg-id, subtract(0, 1)
+                  bind message
+                    'vreg {iv-a.vreg-id} assigned negative spill slot {slot}'
+              case is-minimum(slot, alloc.spill-slot-count)
+                push-violation
+                  bind collector, collector
+                  bind kind, 'spill-slot-out-of-bounds'
+                  bind vreg-id, iv-a.vreg-id
+                  bind other-vreg-id, subtract(0, 1)
+                  bind message
+                    'vreg {iv-a.vreg-id} slot {slot} >= {alloc.spill-slot-count}'
+
+          case assigned-rematerialized
+            flex has-remat-imm, false
+
+            sift iv-a.remat-imm
+              case some
+                save has-remat-imm, true
+              case none
+                save has-remat-imm, false
+
+            case not(has-remat-imm)
+              push-violation
+                bind collector, collector
+                bind kind, 'invalid-remat'
+                bind vreg-id, iv-a.vreg-id
+                bind other-vreg-id, subtract(0, 1)
+                bind message
+                  'vreg {iv-a.vreg-id} marked remat without immediate constant'
+      miss
+        push-violation
+          bind collector, collector
+          bind kind, 'unassigned-vreg'
+          bind vreg-id, iv-a.vreg-id
+          bind other-vreg-id, subtract(0, 1)
+          bind message, 'vreg {iv-a.vreg-id} has no allocation assignment'
+
+    # Check fixed physical-register pin.
+    firm pa, assignment-preg-of(assignments, iv-a.vreg-id)
+    firm sa, assignment-slot-of(assignments, iv-a.vreg-id)
+
+    case and(has-pin, is-unequal(pa, pinned-preg))
+      push-violation
+        bind collector, collector
+        bind kind, 'fixed-pin-mismatch'
+        bind vreg-id, iv-a.vreg-id
+        bind other-vreg-id, subtract(0, 1)
+        bind message
+          'vreg {iv-a.vreg-id} pinned to preg {pinned-preg} but assigned {pa}'
+
+    # 3. Pairwise register and spill-slot interference check.
+    flex j, add(i, 1)
+
+    walk case, is-below(j, count)
+      firm iv-b, intervals.get(j)
+      firm spans-collide, ranges-overlap(iv-a.ranges, iv-b.ranges)
+
+      case spans-collide
+        save checked-interferences, add(checked-interferences, 1)
+        firm pb, assignment-preg-of(assignments, iv-b.vreg-id)
+        firm sb, assignment-slot-of(assignments, iv-b.vreg-id)
+
+        case
+          and
+            is-minimum(pa, 0)
+            is-equal(pa, pb)
+            intervals-overlap(iv-a, iv-b)
+
+          push-violation
+            bind collector, collector
+            bind kind, 'register-interference'
+            bind vreg-id, iv-a.vreg-id
+            bind other-vreg-id, iv-b.vreg-id
+            bind message
+              'overlapping vregs {iv-a.vreg-id} and {iv-b.vreg-id} share preg {pa}'
+
+        case and(is-minimum(sa, 0), is-equal(sa, sb))
+          push-violation
+            bind collector, collector
+            bind kind, 'spill-slot-interference'
+            bind vreg-id, iv-a.vreg-id
+            bind other-vreg-id, iv-b.vreg-id
+            bind message
+              'overlapping vregs {iv-a.vreg-id} and {iv-b.vreg-id} share slot {sa}'
+
+      save j, add(j, 1)
+
+    save i, add(i, 1)
+
+  back
+    make alloc-check-result
+      bind ok, is-equal(collector.violations.length, 0)
+      bind violations, collector.violations
+      bind checked-vregs, checked-vregs
+      bind checked-interferences, checked-interferences

@@ -1,5 +1,5 @@
 // `crypto` for the browser compile: the bundle aliases `crypto` and `node:crypto` here. The compiler's ports are
-// emitted for node, and their digest (@term/base/cryptography/digest, the hash keys of cache-store, unit-mill,
+// emitted for node, and their digest (@fate/base/cryptography/digest, the hash keys of cache-store, unit-mill,
 // program-driver and hold-walk) calls `createHash(algorithm).update(input).digest(encoding)`. Nothing else of Node's
 // `crypto` is on the compile path.
 //
@@ -8,7 +8,7 @@
 // answers hex for `'hex'` and bytes with no encoding. An algorithm with no Term definition (sha512) throws when
 // called, as absent.ts does.
 
-import * as port from '@term/command/code/browser/digest'
+import * as port from '@fate/command/code/browser/digest'
 
 const HEX: Record<string, (input: number[]) => string> = {
   sha256: port.sha256Hex,

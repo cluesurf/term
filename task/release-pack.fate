@@ -1,0 +1,942 @@
+# How a staged platform payload becomes its tarball, one way for
+# every platform: `pnpm fate:release` packs the others with it,
+# and the Windows step (task/release-windows.fate) packs
+# windows-x64 with it once the machine has built the payload's
+# native part. The file list goes in first, the secrets check
+# runs over everything, then the tar.
+load @fate/command/work/need/version/install
+  find write-file-list
+
+load @fate/base/bit
+  find bitwise-and
+
+load @fate/base/byte-builder
+  find byte-builder
+  find make-byte-builder
+
+load @fate/base/bytes
+  find bytes
+  find allocate
+  find from-text
+  find to-text
+  find length, name bytes-length
+  find slice, name bytes-slice
+  find byte-at-or
+
+load @fate/base/cryptography/digest
+  find digest-sha256-bytes-text
+
+load @fate/base/environment
+  find variable
+  find has-variable
+  find directory
+
+load @fate/base/file/blocking
+  find exists, name path-exists
+  find read-bytes
+
+load @fate/base/file/create
+  find make-folder
+
+load @fate/base/math
+  find round-down
+
+load @fate/base/path
+  find join, name path-join
+  find directory, name path-directory
+  find resolve-path
+
+load @fate/base/process/current
+  find read, name read-process
+
+load @fate/base/process/run-wait
+  find run-wait
+
+load @fate/base/text
+  find trim
+  find rune-count
+  find rune-code-at
+  find substring
+
+bind node-fs, name 'node:fs'
+
+bind node-path, name 'node:path'
+
+bind node-os, name 'node:os'
+
+bind node-child, name 'node:child_process'
+
+bind node-zlib, name 'node:zlib'
+
+form packed-payload
+  link digest, like text
+  link bytes, like number
+
+# whether a file name holds a secret or a key, refused in a
+# payload whatever folder it is in
+bind is-secret-file
+  take name, like text
+  like boolean
+
+  case node
+    role typescript
+      /^(\.env.*|\.npmrc|\.netrc|id_(rsa|ed25519|ecdsa).*|zone\.code\.(?:fate|term|tree)|auth)$|\.(pem|key|p12|pfx|gpg|asc)$/.test({name})
+
+# a folder's entries in sorted deterministic codepoint order,
+# each with its name and whether it is a folder or a file
+bind folder-entries
+  take directory, like text
+  like dynamic
+
+  case node
+    role typescript
+      (() => {
+        const fs = require("node:fs")
+        return fs
+          .readdirSync({directory}, { withFileTypes: true })
+          .sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0))
+          .map((entry) => ({
+            name: entry.name,
+            directory: entry.isDirectory(),
+            file: entry.isFile(),
+          }))
+      })()
+
+bind entry-name
+  take entry, like dynamic
+  like text
+
+  case node
+    role typescript
+      String({entry}.name)
+
+bind entry-is-directory
+  take entry, like dynamic
+  like boolean
+
+  case node
+    role typescript
+      ({entry}.directory === true)
+
+bind entry-is-file
+  take entry, like dynamic
+  like boolean
+
+  case node
+    role typescript
+      ({entry}.file === true)
+
+# whether a file holds the home folder's path, its bytes
+# compared as bytes
+bind holds-home
+  take file, like text
+  take home, like text
+  like boolean
+
+  case node
+    role typescript
+      require("node:fs").readFileSync({file}).includes(Buffer.from({home}))
+
+bind list-size
+  take items, like dynamic
+  like number
+
+  case node
+    role typescript
+      {items}.length
+
+bind raise-error
+  take message, like text
+  like void
+
+  case node
+    role typescript
+      (() => {
+        throw new Error({message})
+      })()
+
+task has-payload-leak-gate, mark private
+  take root-path, like text
+  like boolean
+
+  back path-exists(path-join(root-path, 'task/self-contained.fate'))
+
+task find-payload-gate-root, mark private
+  take start-path, like text
+  like text
+
+  flex cursor, resolve-path(directory(), start-path)
+
+  walk case, true
+    case has-payload-leak-gate(cursor)
+      back cursor
+
+    firm parent, path-directory(cursor)
+
+    case is-equal(parent, cursor)
+      back ''
+
+    save cursor, parent
+
+  back ''
+
+# Post-binary payload leak gate: locates
+# task/self-contained.fate via task/run.sh relative to
+# FATE_ROOT (or TERM_ROOT) or process.cwd() and runs it AFTER
+# binary insertion and BEFORE tarring. Skips cleanly only when
+# FATE_SKIP_PAYLOAD_GATE=1 (or TERM_SKIP_PAYLOAD_GATE=1) or
+# outside a Fate checkout.
+task check-payload-leaks
+  take stage, like text
+  like void
+
+  case
+    or
+      and(has-variable('FATE_SKIP_PAYLOAD_GATE'), is-equal(variable('FATE_SKIP_PAYLOAD_GATE'), '1'))
+      and(has-variable('TERM_SKIP_PAYLOAD_GATE'), is-equal(variable('TERM_SKIP_PAYLOAD_GATE'), '1'))
+    back
+
+  flex candidate-root, ''
+
+  case has-variable('FATE_ROOT')
+    firm raw-root, trim(variable('FATE_ROOT'))
+
+    case is-unequal(raw-root, '')
+      save candidate-root, resolve-path(directory(), raw-root)
+
+  case and(is-equal(candidate-root, ''), has-variable('TERM_ROOT'))
+    firm raw-root, trim(variable('TERM_ROOT'))
+
+    case is-unequal(raw-root, '')
+      save candidate-root, resolve-path(directory(), raw-root)
+
+  case or(is-equal(candidate-root, ''), not(has-payload-leak-gate(candidate-root)))
+    save candidate-root, find-payload-gate-root(directory())
+
+    case is-equal(candidate-root, '')
+      save candidate-root, find-payload-gate-root(stage)
+
+  case is-equal(candidate-root, '')
+    back
+
+  firm fate-gate, path-join(candidate-root, 'task/self-contained.fate')
+  firm runner-script, path-join(candidate-root, 'task/run.sh')
+  firm command, 'sh'
+  flex arguments, like list, like text
+    make list
+
+  arguments.push(runner-script)
+  arguments.push(fate-gate)
+  arguments.push('--')
+  arguments.push('self-contained')
+  arguments.push('--payload')
+  arguments.push(stage)
+  arguments.push('--name')
+  arguments.push('oci')
+
+  flex run-code, 0
+  flex run-detail, ''
+
+  fork
+    mark unsafe
+    firm result, run-wait(command, arguments, '', candidate-root)
+
+    save run-code, result.code
+    save run-detail, trim('{to-text(result.output)}{to-text(result.error)}')
+
+  halt take
+    take problem
+    save run-code, 1
+    save run-detail, '{problem}'
+
+  case is-unequal(run-code, 0)
+    raise-error('post-binary payload leak scan failed for {stage}:\n{run-detail}')
+
+form ustar-path-split
+  link matched, like boolean
+  link prefix, like text
+  link name, like text
+
+form pigz-spawn-options
+  link input, like bytes
+  link max-buffer, like number
+
+form gzip-compress-options
+  link level, like number
+
+task parse-source-date-epoch, mark private
+  like number
+
+  case not(has-variable('SOURCE_DATE_EPOCH'))
+    back 315532800
+
+  firm raw, trim(variable('SOURCE_DATE_EPOCH'))
+  firm length, rune-count(raw)
+
+  case is-equal(length, 0)
+    back 315532800
+
+  flex total, 0
+  flex index, 0
+
+  walk case, is-below(index, length)
+    firm code, rune-code-at(raw, index)
+
+    case or(is-below(code, 48), is-above(code, 57))
+      back 315532800
+
+    save total, add(multiply(total, 10), subtract(code, 48))
+    save index, add(index, 1)
+
+  back total
+
+task is-ascii-text, mark private
+  take value, like text
+  like boolean
+
+  firm length, rune-count(value)
+  flex index, 0
+
+  walk case, is-below(index, length)
+    case is-above(rune-code-at(value, index), 127)
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+task sanitize-ascii-printable, mark private
+  take value, like text
+  like text
+
+  firm length, rune-count(value)
+  flex result, ''
+  flex index, 0
+
+  walk case, is-below(index, length)
+    firm code, rune-code-at(value, index)
+
+    fork
+      case and(is-minimum(code, 32), is-maximum(code, 126))
+        save result, '{result}{substring(value, index, add(index, 1))}'
+      miss
+        save result, '{result}_'
+
+    save index, add(index, 1)
+
+  back result
+
+task octal-padded-text, mark private
+  take value, like number
+  take width, like number
+  like text
+
+  flex remaining, round-down(value)
+
+  case is-below(remaining, 0)
+    save remaining, 0
+
+  flex digits, ''
+
+  fork
+    case is-equal(remaining, 0)
+      save digits, '0'
+    miss
+      walk case, is-above(remaining, 0)
+        firm digit, modulo(remaining, 8)
+
+        save digits, '{digit}{digits}'
+        save remaining, round-down(divide(remaining, 8))
+
+  firm count, rune-count(digits)
+
+  case is-minimum(count, width)
+    back substring(digits, subtract(count, width), count)
+
+  flex padded, digits
+
+  walk case, is-below(rune-count(padded), width)
+    save padded, '0{padded}'
+
+  back padded
+
+task make-pax-record, mark private
+  take key, like text
+  take value, like text
+  like bytes
+
+  firm payload, ' {key}={value}\n'
+  firm payload-bytes, bytes-length(from-text(payload))
+  flex total-length, add(payload-bytes, rune-count('{payload-bytes}'))
+
+  walk case, is-unequal(add(rune-count('{total-length}'), payload-bytes), total-length)
+    save total-length, add(rune-count('{total-length}'), payload-bytes)
+
+  back from-text('{total-length}{payload}')
+
+task last-slash-before, mark private
+  take value, like text
+  take before, like number
+  like number
+
+  flex index, before
+
+  walk case, is-minimum(index, 0)
+    case is-equal(rune-code-at(value, index), 47)
+      back index
+
+    save index, subtract(index, 1)
+
+  back -1
+
+task split-ustar-path, mark private
+  take archive-path, like text
+  like ustar-path-split
+
+  case not(is-ascii-text(archive-path))
+    back
+      make ustar-path-split
+        bind matched, false
+        bind prefix, ''
+        bind name, ''
+
+  firm total-bytes, bytes-length(from-text(archive-path))
+
+  case is-maximum(total-bytes, 100)
+    back
+      make ustar-path-split
+        bind matched, true
+        bind prefix, ''
+        bind name, archive-path
+
+  firm length, rune-count(archive-path)
+  flex slash-index, last-slash-before(archive-path, subtract(length, 1))
+
+  walk case, is-above(slash-index, 0)
+    firm prefix, substring(archive-path, 0, slash-index)
+    firm name, substring(archive-path, add(slash-index, 1), length)
+
+    case and(is-maximum(rune-count(prefix), 155), is-above(rune-count(name), 0), is-maximum(rune-count(name), 100))
+      back
+        make ustar-path-split
+          bind matched, true
+          bind prefix, prefix
+          bind name, name
+
+    save slash-index, last-slash-before(archive-path, subtract(slash-index, 1))
+
+  back
+    make ustar-path-split
+      bind matched, false
+      bind prefix, ''
+      bind name, ''
+
+task write-bytes-bounded, mark private
+  take builder, like byte-builder
+  take offset, like number
+  take data, like bytes
+  take limit, like number
+  like void
+
+  flex count, bytes-length(data)
+
+  case is-above(count, limit)
+    save count, limit
+
+  flex index, 0
+
+  walk case, is-below(index, count)
+    builder.set-byte(add(offset, index), byte-at-or(data, index, 0))
+    save index, add(index, 1)
+
+task write-octal-field, mark private
+  take builder, like byte-builder
+  take offset, like number
+  take length, like number
+  take value, like number
+  like void
+
+  firm width, subtract(length, 1)
+  firm padded, octal-padded-text(value, width)
+
+  write-bytes-bounded(builder, offset, from-text(padded), width)
+  builder.set-byte(add(offset, width), 0)
+
+task make-ustar-header, mark private
+  take name-text, like text
+  take prefix-text, like text
+  take mode, like number
+  take size, like number
+  take type-flag, like text
+  take link-target, like text
+  take fixed-mtime, like number
+  like bytes
+
+  firm header, make-byte-builder()
+
+  header.append(allocate(512))
+  write-bytes-bounded(header, 0, from-text(name-text), 100)
+  write-octal-field(header, 100, 8, mode)
+  write-octal-field(header, 108, 8, 0)
+  write-octal-field(header, 116, 8, 0)
+
+  flex header-size, size
+
+  case is-above(header-size, 8589934591)
+    save header-size, 0
+
+  write-octal-field(header, 124, 12, header-size)
+  write-octal-field(header, 136, 12, fixed-mtime)
+
+  flex space-index, 148
+
+  walk case, is-below(space-index, 156)
+    header.set-byte(space-index, 32)
+    save space-index, add(space-index, 1)
+
+  write-bytes-bounded(header, 156, from-text(type-flag), 1)
+
+  case is-unequal(link-target, '')
+    write-bytes-bounded(header, 157, from-text(link-target), 100)
+
+  write-bytes-bounded(header, 257, from-text('ustar'), 5)
+  header.set-byte(262, 0)
+  write-bytes-bounded(header, 263, from-text('00'), 2)
+  write-octal-field(header, 329, 8, 0)
+  write-octal-field(header, 337, 8, 0)
+
+  case is-unequal(prefix-text, '')
+    write-bytes-bounded(header, 345, from-text(prefix-text), 155)
+
+  firm draft, header.finish()
+  flex checksum, 0
+  flex index, 0
+
+  walk case, is-below(index, 512)
+    save checksum, add(checksum, byte-at-or(draft, index, 0))
+    save index, add(index, 1)
+
+  firm sum-text, octal-padded-text(checksum, 6)
+
+  write-bytes-bounded(header, 148, from-text(sum-text), 6)
+  header.set-byte(154, 0)
+  header.set-byte(155, 32)
+  back header.finish()
+
+task append-block-padding, mark private
+  take builder, like byte-builder
+  take byte-length, like number
+  like void
+
+  firm remainder, modulo(byte-length, 512)
+
+  case is-unequal(remainder, 0)
+    builder.append(allocate(subtract(512, remainder)))
+
+task posix-basename, mark private
+  take archive-path, like text
+  like text
+
+  flex trimmed-path, archive-path
+
+  walk case, and(is-above(rune-count(trimmed-path), 1), is-equal(rune-code-at(trimmed-path, subtract(rune-count(trimmed-path), 1)), 47))
+    save trimmed-path, substring(trimmed-path, 0, subtract(rune-count(trimmed-path), 1))
+
+  firm slash, last-slash-before(trimmed-path, subtract(rune-count(trimmed-path), 1))
+
+  case is-below(slash, 0)
+    back trimmed-path
+
+  back substring(trimmed-path, add(slash, 1), rune-count(trimmed-path))
+
+task append-tar-entry, mark private
+  take builder, like byte-builder
+  take archive-path, like text
+  take mode, like number
+  take type-flag, like text
+  take content, like bytes
+  take link-target, like text
+  take fixed-mtime, like number
+  like void
+
+  firm size, bytes-length(content)
+  firm split, split-ustar-path(archive-path)
+  firm needs-pax-link
+    and
+      is-unequal(link-target, '')
+      or(not(is-ascii-text(link-target)), is-above(bytes-length(from-text(link-target)), 100))
+  firm needs-pax-size, is-above(size, 8589934591)
+
+  case or(not(split.matched), needs-pax-link, needs-pax-size)
+    firm pax-builder, make-byte-builder()
+
+    case not(split.matched)
+      pax-builder.append(make-pax-record('path', archive-path))
+
+    case needs-pax-link
+      pax-builder.append(make-pax-record('linkpath', link-target))
+
+    case needs-pax-size
+      pax-builder.append(make-pax-record('size', '{size}'))
+
+    firm pax-data, pax-builder.finish()
+    firm clean-base, sanitize-ascii-printable(posix-basename(archive-path))
+    flex short-base, clean-base
+
+    case is-above(rune-count(short-base), 80)
+      save short-base, substring(short-base, 0, 80)
+
+    firm pax-name, 'PaxHeaders/{short-base}'
+
+    builder.append
+      make-ustar-header pax-name
+        ''
+        420
+        bytes-length(pax-data)
+        'x'
+        ''
+        fixed-mtime
+
+    builder.append(pax-data)
+    append-block-padding(builder, bytes-length(pax-data))
+
+  flex fallback-name, split.name
+  flex fallback-prefix, split.prefix
+
+  case not(split.matched)
+    firm clean-path, sanitize-ascii-printable(archive-path)
+    firm clean-length, rune-count(clean-path)
+
+    fork
+      case is-above(clean-length, 100)
+        save fallback-name, substring(clean-path, subtract(clean-length, 100), clean-length)
+      miss
+        save fallback-name, clean-path
+
+    save fallback-prefix, ''
+
+  flex fallback-link, ''
+
+  case is-unequal(link-target, '')
+    firm clean-link, sanitize-ascii-printable(link-target)
+
+    fork
+      case is-above(rune-count(clean-link), 100)
+        save fallback-link, substring(clean-link, 0, 100)
+      miss
+        save fallback-link, clean-link
+
+  builder.append
+    make-ustar-header fallback-name
+      fallback-prefix
+      mode
+      size
+      type-flag
+      fallback-link
+      fixed-mtime
+
+  case is-above(size, 0)
+    builder.append(content)
+    append-block-padding(builder, size)
+
+task walk-tar-directory, mark private
+  take builder, like byte-builder
+  take absolute-directory, like text
+  take relative-posix, like text
+  take fixed-mtime, like number
+  like void
+
+  append-tar-entry builder
+    '{relative-posix}/'
+    493
+    '5'
+    allocate(0)
+    ''
+    fixed-mtime
+
+  walk folder-entries(absolute-directory)
+    take entry
+
+    firm name, entry-name(entry)
+    firm full-path, path-join(absolute-directory, name)
+    firm child-posix, '{relative-posix}/{name}'
+    firm stat, node-fs.lstat-sync(full-path)
+
+    fork
+      case stat.is-directory()
+        walk-tar-directory(builder, full-path, child-posix, fixed-mtime)
+      case stat.is-symbolic-link()
+        firm target, node-fs.readlink-sync(full-path)
+
+        append-tar-entry builder
+          child-posix
+          511
+          '2'
+          allocate(0)
+          target
+          fixed-mtime
+      case stat.is-file()
+        flex normalized-mode, 420
+
+        case is-unequal(bitwise-and(stat.mode, 73), 0)
+          save normalized-mode, 493
+
+        firm content, read-bytes(full-path)
+
+        append-tar-entry builder
+          child-posix
+          normalized-mode
+          '0'
+          content
+          ''
+          fixed-mtime
+
+task compress-deterministic-gzip, mark private
+  take tar-bytes, like bytes
+  like bytes
+
+  flex raw-gzip, allocate(0)
+  flex compressed, false
+
+  case
+    or
+      and(has-variable('FATE_RELEASE_USE_PIGZ'), is-equal(variable('FATE_RELEASE_USE_PIGZ'), '1'))
+      and(has-variable('TERM_RELEASE_USE_PIGZ'), is-equal(variable('TERM_RELEASE_USE_PIGZ'), '1'))
+    flex pigz-arguments, like list, like text
+      make list
+
+    pigz-arguments.push('-n')
+    pigz-arguments.push('-6')
+    pigz-arguments.push('-c')
+
+    fork
+      mark unsafe
+      firm pigz-result
+        node-child.spawn-sync 'pigz'
+          pigz-arguments
+          make pigz-spawn-options
+            bind input, tar-bytes
+            bind max-buffer, 536870912
+
+      case is-equal(pigz-result.status, 0)
+        firm stdout-bytes, pigz-result.stdout
+
+        case is-minimum(bytes-length(stdout-bytes), 10)
+          save raw-gzip, stdout-bytes
+          save compressed, true
+
+    halt take
+      take _error
+      save compressed, false
+
+  case not(compressed)
+    save raw-gzip
+      node-zlib.gzip-sync tar-bytes
+        make gzip-compress-options
+          bind level, 6
+
+  # RFC 1952 gzip -n normalization: zero MTIME (bytes 4..7) and
+  # fix OS = Unix (byte 9 = 3)
+  firm normalized, make-byte-builder()
+  firm total-length, bytes-length(raw-gzip)
+
+  normalized.append(bytes-slice(raw-gzip, 0, 4))
+  normalized.append(allocate(4))
+  normalized.append-byte(byte-at-or(raw-gzip, 8, 0))
+  normalized.append-byte(3)
+  normalized.append(bytes-slice(raw-gzip, 10, total-length))
+  back normalized.finish()
+
+# Deterministic POSIX USTAR + PAX tar + RFC 1952 gzip (-n
+# equivalent) writer. Guarantees identical SHA-256 across runs
+# and OSes:
+#
+# - lexicographical UTF-8 codepoint sorted entries
+# - fixed mtime from SOURCE_DATE_EPOCH (default 315532800 = 1980-01-01T00:00:00Z)
+# - fixed uid=0, gid=0, uname="", gname=""
+# - normalized modes (0o755 dirs & executable files, 0o644 regular files, 0o777 symlinks)
+# - zero macOS resource-fork entries (._*)
+# - zeroed gzip mtime (0) and fixed Unix OS byte (3)
+# - atomic write via temp file + rename and single-pass SHA-256 + byte count
+task write-deterministic-tar-gz
+  take stage, like text
+  take root-name, like text
+  take out-file, like text
+  like packed-payload
+
+  firm fixed-mtime, parse-source-date-epoch()
+  firm source-root, path-join(stage, root-name)
+
+  case not(path-exists(source-root))
+    raise-error('release-pack: missing staged directory {source-root}')
+
+  firm tar-builder, make-byte-builder()
+
+  walk-tar-directory(tar-builder, source-root, root-name, fixed-mtime)
+  tar-builder.append(allocate(1024))
+
+  firm tar-bytes, tar-builder.finish()
+  firm gzip-bytes, compress-deterministic-gzip(tar-bytes)
+
+  make-folder(path-directory(out-file))
+
+  firm temporary-archive, '{out-file}.{read-process().id}.part'
+
+  node-fs.write-file-sync(temporary-archive, gzip-bytes)
+  node-fs.rename-sync(temporary-archive, out-file)
+
+  firm digest, 'sha256:{digest-sha256-bytes-text(gzip-bytes)}'
+
+  back
+    make packed-payload
+      bind digest, digest
+      bind bytes, bytes-length(gzip-bytes)
+
+# every finding under `dir`, depth first in sorted deterministic
+# order
+task find-secrets
+  take dir, like text
+  take home, like text
+  take found, like list, like text
+  like void
+
+  walk folder-entries(dir)
+    take site, name entry
+    firm name, entry-name(entry)
+    firm at, node-path.join(dir, read name)
+
+    fork test
+      hook test, entry-is-directory(entry)
+      hold
+        fork test
+          hook test, or(is-equal(read(name), '.base'), is-equal(read(name), '.git'))
+          hold
+            found.push(at)
+          miss
+            find-secrets(at, home, found)
+      miss
+        fork test
+          hook test, is-secret-file(read name)
+          hold
+            found.push(at)
+          miss
+            fork test
+              hook test, and(entry-is-file(entry), holds-home(at, home))
+              hold
+                found.push('{at} (holds {home})')
+
+# The last check before a payload is packed: nothing under the
+# staged `fate/` (its `node_modules` fetched from npm included)
+# is a `.base` cache, a `.env`, or a key file, and no file names
+# the machine it was built on: the home folder's absolute path,
+# which shows the builder's user name and folder layout. A hit
+# stops the release, naming the file
+task refuse-secrets
+  take root, like text
+  like void
+
+  firm home, node-os.homedir()
+  flex found, make list
+
+  find-secrets(root, home, found)
+
+  fork test
+    hook test, is-above(list-size(found), 0)
+    hold
+      flex listed, ''
+      flex first, true
+
+      walk found
+        take site, name at
+        firm shown, node-path.relative(root, at)
+        fork test
+          hook test, first
+          hold
+            save listed, '  {shown}'
+            save first, false
+          miss
+            save listed, '{listed}\n  {shown}'
+
+      raise-error('the payload holds what is never published:\n{listed}')
+
+# Pack `<stage>/<root-name>` deterministically into `file`,
+# returning its single-pass SHA-256 digest and byte count.
+task pack-directory-deterministic
+  take stage, like text
+  take root-name, like text
+  take file, like text
+  like packed-payload
+
+  back write-deterministic-tar-gz(stage, root-name, file)
+
+# Refuse to pack a release payload missing the bundled standard
+# library (`deck/base/code`) or bundled grammars
+# (`deck/grammar/code`), so no release tarball can ever ship
+# `bin/` alone.
+task require-shipped-decks
+  take root, like text
+  like void
+
+  flex required, make list
+
+  required.push('deck/base/code')
+  required.push('deck/grammar/code')
+
+  flex missing, make list
+
+  walk required
+    take relative-path
+    firm full-path, node-path.join(root, relative-path)
+
+    fork test
+      hook test, not(node-fs.exists-sync(full-path))
+      hold
+        missing.push(relative-path)
+
+  fork test
+    hook test, is-above(list-size(missing), 0)
+    hold
+      flex listed, ''
+      flex first, true
+
+      walk missing
+        take site, name item
+        fork test
+          hook test, first
+          hold
+            save listed, '  {item}'
+            save first, false
+          miss
+            save listed, '{listed}\n  {item}'
+
+      raise-error('release payload is missing required bundled decks:\n{listed}')
+
+# Pack `<stage>/fate` into `file`: verify bundled stdlib and
+# grammars, write its file list (`hash.fate`, every file with
+# its sha256 and mode, inside the signed layer, so an install
+# shares what an installed version holds alike), run the secrets
+# check AND post-binary payload leak scan, then deterministic
+# tar+gzip. Answers the tarball's single-pass digest and size.
+task pack-payload
+  take stage, like text
+  take file, like text
+  take skip-leak-scan, like boolean
+    fall false
+  like packed-payload
+
+  firm root, node-path.join(stage, 'fate')
+
+  require-shipped-decks(root)
+  write-file-list(root)
+  refuse-secrets(root)
+
+  fork test
+    hook test, not(skip-leak-scan)
+    hold
+      check-payload-leaks(stage)
+
+  back
+    pack-directory-deterministic
+      bind stage, stage
+      bind root-name, 'fate'
+      bind file, file

@@ -1,0 +1,1314 @@
+# The HVM backend: emit the pure numeric / boolean / recursive /
+# immutable-ADT fragment as HVM2 (the interaction-combinator
+# runtime, so the same program reduces in parallel and
+# beta-optimally).
+#
+# Supported fragment:
+# - Pure functions `@name = λ&p. body` with multi-statement `firm`
+#   local bindings (`let * = ...` for 0-use erasure, `let x = ...`
+#   for 1-use, and explicit `dup` chains for 2+-use)
+# - Signed 24-bit integer arithmetic (`[-8388608, 8388607]`) with
+#   explicit out-of-range diagnostics (never silent truncation)
+# - Comparison operators including `===` and `!=`
+# - Value conditionals and `if` branches as numeric matches
+#   `(λ{0: else; _: λ&c. then})(cond)`
+# - Immutable records and tagged ADTs (`data Type = (Ctor ...)`)
+#   with field access and `sift` pattern matching (`match`)
+# - Direct recursion and pure function calls `@callee(args)`
+#
+# Any construct outside this pure fragment (`native`, `bind`,
+# `view`, `await`, `async`, `flex` mutable bindings, `save`
+# mutation, `throw`/`guard`, loops, capabilities/side effects,
+# or integers outside `[-8388608, 8388607]`) records an explicit
+# `fragment-gap` diagnostic and never silently drops code.
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+  find get
+  find join
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find replace-all
+  find rune-count
+  find substring
+  find to-upper-case
+
+load @fate/compiler/parser/diagnostic
+  find span
+  find position
+
+load ./node
+  find binary-op
+  find expression
+  find expression-span
+  find expression-type
+  find field-value
+  find form-field
+  find form-variant
+  find match-case
+  find statement
+  find statement-branch
+  find statement-span
+  find to-text, name op-text
+  find type
+  find unary-op
+  find value-branch
+
+load @fate/compiler/ir/monomorphize
+  find monomorphize
+
+load ./backend/registry
+  find experimental-banner
+
+load ./type-text
+  find integer-text
+
+# Construct the target cannot lower, paired with its source span.
+form fragment-gap
+  link form, like text
+  link span, like maybe, like span
+    need false
+
+form hvm-record-schema, mark hide
+  link name, like text
+  link constructor-name, like text
+  link is-tagged, like boolean
+  link fields, like list, like text
+
+  link field-set
+    like hash
+      like text
+      like boolean
+
+  link variants, like list, like text
+
+form hvm-variant-schema, mark hide
+  link name, like text
+  link owner-name, like text
+  link constructor-name, like text
+  link fields, like list, like text
+
+  link field-set
+    like hash
+      like text
+      like boolean
+
+form hvm-rename-queue
+  mark hide
+  mark shared
+  link names, like list, like text
+  link cursor, like number
+
+form hvm-state, mark shared
+  link gaps, like list, like fragment-gap
+  link unsupported, like list, like text
+  link fresh, like number
+
+  link records
+    like hash
+      like text
+      like hvm-record-schema
+
+  link record-order, like list, like text
+
+  link variants
+    like hash
+      like text
+      like hvm-variant-schema
+
+  link renames
+    like hash
+      like text
+      like hvm-rename-queue
+
+# HVM signed 24-bit integer bounds: `[-2^23, 2^23 - 1]`.
+firm hvm-int24-minimum, -8388608
+
+firm hvm-int24-maximum, 8388607
+
+# HVM identifiers are alphanumeric + underscore; kebab-case
+# names map by replacing hyphens.
+task hvm-name, mark private
+  take source-text, like text
+  like text
+
+  back replace-all(source-text, '-', '_')
+
+# HVM2 `data` type and constructor names begin with an uppercase
+# ASCII letter.
+task hvm-constructor-name, mark private
+  take source-text, like text
+  like text
+
+  firm normalized, hvm-name(source-text)
+
+  case is-equal(rune-count(normalized), 0)
+    back 'Unit'
+
+  firm head, to-upper-case(substring(normalized, 0, 1))
+  firm tail, substring(normalized, 1, rune-count(normalized))
+
+  back '{head}{tail}'
+
+task fresh-hvm-id, mark private
+  take state, like hvm-state
+  take prefix, like text
+  like text
+
+  firm index, state.fresh
+  save state.fresh, add(index, 1)
+
+  back '{prefix}{index}'
+
+# Record a `fragment-gap` and return a parseable placeholder so
+# the rest of the module still reports all remaining gaps.
+task mark-unsupported, mark private
+  take state, like hvm-state
+  take construct, like text
+  take at, like maybe, like span
+  like text
+
+  firm gap
+    make fragment-gap
+      bind form, construct
+      bind span, at
+
+  state.gaps.push(gap)
+
+  flex seen, false
+
+  walk state.unsupported
+    take existing
+
+    case is-equal(existing, construct)
+      save seen, true
+
+  case not(seen)
+    state.unsupported.push(construct)
+
+  back '0'
+
+# Binary operator as HVM2 writes it.
+task hvm-op, mark private
+  take operator, like binary-op
+  like text
+
+  sift operator
+    case equal
+      back '==='
+    case unequal
+      back '!='
+    miss back op-text(operator)
+
+# ---- Exact Variable Use-Count Analysis ----
+
+task count-uses-in-expression
+  mark private
+  mark roam
+  take target-name, like text
+  take node, like expression
+  like number
+
+  sift node
+    case variable
+      case is-equal(name, target-name)
+        back 1
+      back 0
+
+    case binary
+      back
+        add
+          count-uses-in-expression(target-name, left)
+          count-uses-in-expression(target-name, right)
+
+    case unary
+      back count-uses-in-expression(target-name, operand)
+
+    case call
+      flex total, count-uses-in-expression(target-name, callee)
+
+      walk args
+        take argument
+
+        save total
+          add(total, count-uses-in-expression(target-name, argument))
+
+      back total
+
+    case conditional
+      flex total, 0
+
+      walk branches
+        take branch
+
+        save total
+          add(total, count-uses-in-expression(target-name, branch.cond))
+        save total
+          add(total, count-uses-in-expression(target-name, branch.value))
+
+      sift otherwise
+        case some
+          take fallback
+          save total, add(total, count-uses-in-expression(target-name, fallback))
+        case none
+          save total, total
+
+      back total
+
+    case record
+      flex total, 0
+
+      walk fields
+        take entry
+
+        save total
+          add(total, count-uses-in-expression(target-name, entry.value))
+
+      walk positional
+        take item
+
+        save total
+          add(total, count-uses-in-expression(target-name, item))
+
+      back total
+
+    case member
+      flex total, count-uses-in-expression(target-name, target)
+
+      sift index
+        case some
+          take index-expression
+          save total
+            add(total, count-uses-in-expression(target-name, index-expression))
+        case none
+          save total, total
+
+      back total
+
+    case await
+      back count-uses-in-expression(target-name, expr)
+
+    miss back 0
+
+task list-contains-text, mark private
+  take items, like list, like text
+  take needle, like text
+  like boolean
+
+  walk items
+    take item
+
+    case is-equal(item, needle)
+      back true
+
+  back false
+
+task count-uses-in-statements
+  mark private
+  mark roam
+  take target-name, like text
+  take statements, like list, like statement
+  take start-index, like number
+  like number
+
+  flex total, 0
+  flex index, start-index
+
+  walk case, is-below(index, statements.length)
+    firm current, statements.get(index)
+
+    sift current
+      case let
+        save total, add(total, count-uses-in-expression(target-name, init))
+
+        case is-equal(name, target-name)
+          back total
+
+      case return
+        sift value
+          case some
+            take returned
+            save total
+              add(total, count-uses-in-expression(target-name, returned))
+          case none
+            save total, total
+
+      case expression
+        save total, add(total, count-uses-in-expression(target-name, expr))
+
+      case if
+        walk branches
+          take branch
+
+          save total
+            add(total, count-uses-in-expression(target-name, branch.cond))
+          save total
+            add(total, count-uses-in-statements(target-name, branch.body, 0))
+
+        sift otherwise
+          case some
+            take fallback-body
+            save total
+              add(total, count-uses-in-statements(target-name, fallback-body, 0))
+          case none
+            save total, total
+
+      case match
+        save total, add(total, count-uses-in-expression(target-name, subject))
+
+        walk cases
+          take arm
+
+          flex bound-set
+            like hash
+              like text
+              like boolean
+            make hash
+
+          walk arm.binds
+            take bound-name
+
+            bound-set.set(bound-name, true)
+
+          case not(bound-set.has(target-name))
+            save total
+              add(total, count-uses-in-statements(target-name, arm.body, 0))
+
+        sift otherwise
+          case some
+            take fallback-body
+            save total
+              add(total, count-uses-in-statements(target-name, fallback-body, 0))
+          case none
+            save total, total
+
+      case assign
+        save total, add(total, count-uses-in-expression(target-name, target))
+        save total, add(total, count-uses-in-expression(target-name, value))
+
+      miss save total, total
+
+    save index, add(index, 1)
+
+  back total
+
+# ---- Rename Queue Helpers for Explicit `dup` Chains ----
+
+task consume-renamed-variable, mark private
+  take state, like hvm-state
+  take name, like text
+  like text
+
+  case state.renames.has(name)
+    firm queue, state.renames.get(name)
+
+    case is-below(queue.cursor, queue.names.length)
+      firm chosen, queue.names.get(queue.cursor)
+      save queue.cursor, add(queue.cursor, 1)
+      back chosen
+
+  back hvm-name(name)
+
+task build-dup-prefix, mark private
+  take state, like hvm-state
+  take source-text, like text
+  take targets, like list, like text
+  like text
+
+  firm count, targets.length
+
+  case is-below(count, 2)
+    back ''
+
+  case is-equal(count, 2)
+    firm first, targets.get(0)
+    firm second, targets.get(1)
+    back 'dup {first} {second} = {source-text}; '
+
+  flex parts, like list, like text
+    make list
+
+  flex current-source, source-text
+  flex index, 0
+  firm last-pair, subtract(count, 2)
+
+  walk case, is-below(index, last-pair)
+    firm left-name, targets.get(index)
+    firm rest-name, fresh-hvm-id(state, 'd')
+
+    parts.push('dup {left-name} {rest-name} = {current-source}; ')
+    save current-source, rest-name
+    save index, add(index, 1)
+
+  firm penult, targets.get(last-pair)
+  firm final, targets.get(add(last-pair, 1))
+
+  parts.push('dup {penult} {final} = {current-source}; ')
+  back join(parts, '')
+
+# ---- Record / ADT Registration ----
+
+task register-hvm-records, mark private
+  take state, like hvm-state
+  take program, like list, like statement
+  like list, like text
+
+  flex data-declarations, like list, like text
+    make list
+
+  walk program
+    take current
+
+    sift current
+      case record-type
+        firm type-ctor, hvm-constructor-name(name)
+
+        fork
+          case is-equal(variants.length, 0)
+            flex field-names, like list, like text
+              make list
+
+            flex field-set
+              like hash
+                like text
+                like boolean
+              make hash
+
+            flex has-mutable-field, false
+
+            walk fields
+              take field
+
+              case field.mutable
+                save has-mutable-field, true
+                mark-unsupported
+                  bind state, state
+                  bind construct, 'mutable record field "{field.name}" in "{name}"'
+                  bind at, make some, span
+
+              field-names.push(field.name)
+              field-set.set(field.name, true)
+
+            case not(has-mutable-field)
+              firm schema
+                make hvm-record-schema
+                  bind name, name
+                  bind constructor-name, type-ctor
+                  bind is-tagged, false
+                  bind fields, field-names
+                  bind field-set, field-set
+                  bind variants, make list
+
+              state.records.set(name, schema)
+              state.record-order.push(name)
+
+              flex emitted-fields, like list, like text
+                make list
+
+              walk field-names
+                take field-name
+
+                emitted-fields.push(hvm-name(field-name))
+
+              fork
+                case is-equal(emitted-fields.length, 0)
+                  data-declarations.push('data {type-ctor} = ({type-ctor})')
+                miss
+                  firm joined-fields, join(emitted-fields, ' ')
+                  data-declarations.push('data {type-ctor} = ({type-ctor} {joined-fields})')
+
+          miss
+            flex variant-names, like list, like text
+              make list
+            flex variant-decls, like list, like text
+              make list
+
+            walk variants
+              take variant
+
+              firm variant-ctor, hvm-constructor-name(variant.name)
+              flex field-names, like list, like text
+                make list
+
+              flex field-set
+                like hash
+                  like text
+                  like boolean
+                make hash
+
+              flex emitted-fields, like list, like text
+                make list
+
+              walk variant.fields
+                take field
+
+                field-names.push(field.name)
+                field-set.set(field.name, true)
+                emitted-fields.push(hvm-name(field.name))
+
+              firm v-schema
+                make hvm-variant-schema
+                  bind name, variant.name
+                  bind owner-name, name
+                  bind constructor-name, variant-ctor
+                  bind fields, field-names
+                  bind field-set, field-set
+
+              state.variants.set(variant.name, v-schema)
+              variant-names.push(variant.name)
+
+              fork
+                case is-equal(emitted-fields.length, 0)
+                  variant-decls.push('({variant-ctor})')
+                miss
+                  firm joined-fields, join(emitted-fields, ' ')
+                  variant-decls.push('({variant-ctor} {joined-fields})')
+
+            firm schema
+              make hvm-record-schema
+                bind name, name
+                bind constructor-name, type-ctor
+                bind is-tagged, true
+                bind fields, make list
+                bind field-set, make hash
+                bind variants, variant-names
+
+            state.records.set(name, schema)
+            state.record-order.push(name)
+
+            firm joined-variants, join(variant-decls, ' | ')
+            data-declarations.push('data {type-ctor} = {joined-variants}')
+
+      miss turn next
+
+  back data-declarations
+
+task lookup-record-field-value, mark private
+  take fields, like list, like field-value
+  take positional, like list, like expression
+  take field-name, like text
+  take index, like number
+  like maybe, like expression
+
+  walk fields
+    take entry
+
+    case is-equal(entry.name, field-name)
+      back make some, entry.value
+
+  case is-below(index, positional.length)
+    back make some, positional.get(index)
+
+  back make none
+
+task resolve-flat-record-for-member, mark private
+  take state, like hvm-state
+  take target, like expression
+  take field-name, like text
+  like maybe, like hvm-record-schema
+
+  sift expression-type(target)
+    case some
+      take target-type
+
+      sift target-type
+        case named
+          case state.records.has(name)
+            firm candidate, state.records.get(name)
+
+            case and(not(candidate.is-tagged), candidate.field-set.has(field-name))
+              back make some, candidate
+        miss flex non-named-target, 0
+    case none
+      flex skip-none, 0
+
+  walk state.record-order
+    take record-name
+
+    firm candidate, state.records.get(record-name)
+
+    case and(not(candidate.is-tagged), candidate.field-set.has(field-name))
+      back make some, candidate
+
+  back make none
+
+# ---- Expression & Statement Emission ----
+
+task hvm-expression
+  mark private
+  mark roam
+  take state, like hvm-state
+  take node, like expression
+  like text
+
+  sift node
+    case integer
+      case
+        or
+          is-present(digits)
+          is-below(value, hvm-int24-minimum)
+          is-above(value, hvm-int24-maximum)
+
+        back
+          mark-unsupported
+            bind state, state
+            bind construct
+              'integer literal {integer-text(node)} outside HVM 24-bit signed range [-8388608, 8388607]'
+            bind at, make some, span
+
+      back integer-text(node)
+
+    case float
+      back '{value}'
+
+    case boolean
+      case value
+        back '1'
+      back '0'
+
+    case unit
+      back '0'
+
+    case null
+      back '0'
+
+    case variable
+      back consume-renamed-variable(state, name)
+
+    case binary
+      firm written, hvm-op(op)
+
+      case is-absent(written)
+        firm shown, op-text(op)
+        back mark-unsupported(state, 'binary "{shown}"', make some, span)
+
+      firm left-text, hvm-expression(state, left)
+      firm right-text, hvm-expression(state, right)
+
+      back '({left-text} {written} {right-text})'
+
+    case unary
+      sift op
+        case negate
+          # Handle `-8388608` (exact signed 24-bit minimum) cleanly
+          # without triggering positive `8388608` overflow.
+          sift operand
+            case integer
+              case
+                and
+                  is-absent(digits)
+                  is-equal(value, 8388608)
+
+                back '-8388608'
+            miss flex not-min-int, 0
+
+          firm operand-text, hvm-expression(state, operand)
+          back '(0 - {operand-text})'
+
+        case not
+          firm operand-text, hvm-expression(state, operand)
+          back '(λ\{0: 1; _: λ_. 0\})({operand-text})'
+
+    case call
+      case background
+        back mark-unsupported(state, 'background call', make some, span)
+
+      sift callee
+        case variable
+          flex parts, like list, like text
+            make list
+
+          walk args
+            take argument
+
+            parts.push(hvm-expression(state, argument))
+
+          firm joined, join(parts, ', ')
+          firm callee-name, hvm-name(name)
+
+          back '@{callee-name}({joined})'
+
+        miss
+          back mark-unsupported(state, 'call (computed callee)', make some, span)
+
+    case record
+      flex ctor-name, ''
+      flex expected-fields, like list, like text
+        make list
+      flex found-schema, false
+
+      fork
+        case state.variants.has(name)
+          firm v-schema, state.variants.get(name)
+          save ctor-name, v-schema.constructor-name
+          save expected-fields, v-schema.fields
+          save found-schema, true
+        case state.records.has(name)
+          firm r-schema, state.records.get(name)
+
+          case not(r-schema.is-tagged)
+            save ctor-name, r-schema.constructor-name
+            save expected-fields, r-schema.fields
+            save found-schema, true
+        miss save found-schema, false
+
+      case not(found-schema)
+        back mark-unsupported(state, 'record "{name}"', make some, span)
+
+      case is-equal(expected-fields.length, 0)
+        back '({ctor-name})'
+
+      flex arg-texts, like list, like text
+        make list
+      flex field-index, 0
+
+      walk expected-fields
+        take field-name
+
+        firm found-expr
+          lookup-record-field-value(fields, positional, field-name, field-index)
+
+        sift found-expr
+          case some
+            take value-expr
+            arg-texts.push(hvm-expression(state, value-expr))
+          case none
+            arg-texts.push
+              mark-unsupported
+                bind state, state
+                bind construct, 'missing field "{field-name}" in record "{name}"'
+                bind at, make some, span
+
+        save field-index, add(field-index, 1)
+
+      firm joined-args, join(arg-texts, ' ')
+      back '({ctor-name} {joined-args})'
+
+    case member
+      sift index
+        case some
+          back mark-unsupported(state, 'dynamic index member', make some, span)
+        case none
+          flex static-member, 0
+
+      firm resolved, resolve-flat-record-for-member(state, target, name)
+
+      sift resolved
+        case some
+          take schema
+
+          firm target-text, hvm-expression(state, target)
+          firm bound-name, fresh-hvm-id(state, 'f')
+          flex pattern-fields, like list, like text
+            make list
+
+          walk schema.fields
+            take field-name
+
+            fork
+              case is-equal(field-name, name)
+                pattern-fields.push(bound-name)
+              miss
+                pattern-fields.push('*')
+
+          firm joined-pattern, join(pattern-fields, ' ')
+          back 'match {target-text} \{ ({schema.constructor-name} {joined-pattern}): {bound-name} \}'
+
+        case none
+          back mark-unsupported(state, 'member "{name}"', make some, span)
+
+    case conditional
+      back hvm-conditional(state, branches, otherwise)
+
+    case await
+      back mark-unsupported(state, 'await', make some, span)
+
+    miss
+      firm at, expression-span(node)
+      back mark-unsupported(state, node.form, make some, at)
+
+# Chain of `cond ? value` branches with a final else, as nested
+# numeric matches: `(λ{0: else; _: λ&c. then})(cond)`.
+task hvm-conditional-from
+  mark private
+  mark roam
+  take state, like hvm-state
+  take branches, like list, like value-branch
+  take index, like number
+  take otherwise, like maybe, like expression
+  like text
+
+  case is-minimum(index, branches.length)
+    sift otherwise
+      case some
+        take fallback
+        back hvm-expression(state, fallback)
+      case none
+        back '0'
+
+  firm branch, branches.get(index)
+  firm slot, fresh-hvm-id(state, 'c')
+  firm cond-text, hvm-expression(state, branch.cond)
+  firm value-text, hvm-expression(state, branch.value)
+  firm else-text, hvm-conditional-from(state, branches, add(index, 1), otherwise)
+
+  back '(λ\{0: {else-text}; _: λ&{slot}. {value-text}\})({cond-text})'
+
+task hvm-conditional
+  mark private
+  mark roam
+  take state, like hvm-state
+  take branches, like list, like value-branch
+  take otherwise, like maybe, like expression
+  like text
+
+  back hvm-conditional-from(state, branches, 0, otherwise)
+
+# Emit a `sift` match statement over an immutable tagged ADT or
+# flat record in pinned HVM2 `match` syntax.
+task hvm-match-statement
+  mark private
+  mark roam
+  take state, like hvm-state
+  take subject, like expression
+  take cases, like list, like match-case
+  take otherwise, like maybe, like list, like statement
+  take at, like span
+  like text
+
+  firm subject-text, hvm-expression(state, subject)
+  flex arms-text, like list, like text
+    make list
+
+  walk cases
+    take arm
+
+    case not(state.variants.has(arm.label))
+      mark-unsupported
+        bind state, state
+        bind construct, 'match case "{arm.label}" (unknown ADT variant)'
+        bind at, make some, at
+      turn next
+
+    firm v-schema, state.variants.get(arm.label)
+
+    # Map each schema field to the arm's bound local name (if any).
+    flex field-to-local
+      like hash
+        like text
+        like text
+      make hash
+
+    flex bind-idx, 0
+
+    walk case, is-below(bind-idx, arm.binds.length)
+      firm local-name, arm.binds.get(bind-idx)
+      flex field-name, local-name
+
+      case is-below(bind-idx, arm.bind-fields.length)
+        firm declared-field, arm.bind-fields.get(bind-idx)
+
+        case is-present(declared-field)
+          save field-name, declared-field
+
+      fork
+        case v-schema.field-set.has(field-name)
+          field-to-local.set(field-name, local-name)
+        case is-below(bind-idx, v-schema.fields.length)
+          field-to-local.set(v-schema.fields.get(bind-idx), local-name)
+        miss flex non-named-target, 0
+
+      save bind-idx, add(bind-idx, 1)
+
+    flex pattern-parts, like list, like text
+      make list
+    flex dup-prefixes, like list, like text
+      make list
+    flex saved-keys, like list, like text
+      make list
+    flex had-previous
+      like hash
+        like text
+        like boolean
+      make hash
+    flex previous-queues
+      like hash
+        like text
+        like hvm-rename-queue
+      make hash
+
+    walk v-schema.fields
+      take schema-field
+
+      fork
+        case field-to-local.has(schema-field)
+          firm local-name, field-to-local.get(schema-field)
+          firm uses, count-uses-in-statements(local-name, arm.body, 0)
+
+          fork
+            case is-equal(uses, 0)
+              pattern-parts.push('*')
+            case is-equal(uses, 1)
+              pattern-parts.push(hvm-name(local-name))
+            miss
+              firm bound-hvm, hvm-name(local-name)
+              pattern-parts.push(bound-hvm)
+
+              flex copies, like list, like text
+                make list
+              flex copy-idx, 0
+
+              walk case, is-below(copy-idx, uses)
+                copies.push(fresh-hvm-id(state, '{bound-hvm}_'))
+                save copy-idx, add(copy-idx, 1)
+
+              dup-prefixes.push(build-dup-prefix(state, bound-hvm, copies))
+
+              saved-keys.push(local-name)
+
+              case state.renames.has(local-name)
+                had-previous.set(local-name, true)
+                previous-queues.set(local-name, state.renames.get(local-name))
+
+              state.renames.set local-name
+                make hvm-rename-queue
+                  bind names, copies
+                  bind cursor, 0
+        miss
+          pattern-parts.push('*')
+
+    firm body-text, hvm-body-from(state, arm.body, 0)
+
+    # Restore rename entries after emitting arm body.
+    walk saved-keys
+      take key
+
+      fork
+        case had-previous.has(key)
+          state.renames.set(key, previous-queues.get(key))
+        miss
+          state.renames.remove(key)
+
+    firm joined-dups, join(dup-prefixes, '')
+    firm full-body, '{joined-dups}{body-text}'
+
+    fork
+      case is-equal(pattern-parts.length, 0)
+        arms-text.push('({v-schema.constructor-name}): {full-body}')
+      miss
+        firm joined-pat, join(pattern-parts, ' ')
+        arms-text.push('({v-schema.constructor-name} {joined-pat}): {full-body}')
+
+  sift otherwise
+    case some
+      take fallback-body
+      firm fallback-text, hvm-body-from(state, fallback-body, 0)
+      arms-text.push('_: {fallback-text}')
+    case none
+      flex no-fallback, 0
+
+  firm joined-arms, join(arms-text, '; ')
+  back 'match {subject-text} \{ {joined-arms} \}'
+
+# Emit a pure multi-statement sequence starting at `start-index`.
+# Supports `firm` local bindings with exact use analysis (`*` for
+# 0-use, `let x = ...` for 1-use, `dup` chains for 2+-use), `if`,
+# `match` (`sift`), `return`, and pure expression tails.
+task hvm-body-from
+  mark private
+  mark roam
+  take state, like hvm-state
+  take statements, like list, like statement
+  take start-index, like number
+  like text
+
+  case is-minimum(start-index, statements.length)
+    back mark-unsupported(state, 'empty body', first-span(statements))
+
+  firm current, statements.get(start-index)
+  firm is-last, is-equal(add(start-index, 1), statements.length)
+
+  sift current
+    case hold
+      case not(is-last)
+        back hvm-body-from(state, statements, add(start-index, 1))
+      back '0'
+
+    case let
+      case mutable
+        back
+          mark-unsupported
+            bind state, state
+            bind construct, 'mutable binding (flex "{name}")'
+            bind at, make some, span
+
+      case is-last
+        back
+          mark-unsupported
+            bind state, state
+            bind construct, 'trailing let without result ("{name}")'
+            bind at, make some, span
+
+      firm init-text, hvm-expression(state, init)
+      firm uses, count-uses-in-statements(name, statements, add(start-index, 1))
+      firm bound-hvm, hvm-name(name)
+
+      case is-equal(uses, 0)
+        firm rest-text, hvm-body-from(state, statements, add(start-index, 1))
+        back 'let * = {init-text}; {rest-text}'
+
+      case is-equal(uses, 1)
+        firm rest-text, hvm-body-from(state, statements, add(start-index, 1))
+        back 'let {bound-hvm} = {init-text}; {rest-text}'
+
+      # 2+ uses: emit explicit HVM2 `dup` chain and rename each
+      # downstream read sequentially.
+      flex copies, like list, like text
+        make list
+      flex copy-idx, 0
+
+      walk case, is-below(copy-idx, uses)
+        copies.push(fresh-hvm-id(state, '{bound-hvm}_'))
+        save copy-idx, add(copy-idx, 1)
+
+      firm prefix, build-dup-prefix(state, init-text, copies)
+      firm had-prev, state.renames.has(name)
+      flex prev-queue
+        make hvm-rename-queue
+          bind names, make list
+          bind cursor, 0
+
+      case had-prev
+        save prev-queue, state.renames.get(name)
+
+      state.renames.set name
+        make hvm-rename-queue
+          bind names, copies
+          bind cursor, 0
+
+      firm rest-text, hvm-body-from(state, statements, add(start-index, 1))
+
+      fork
+        case had-prev
+          state.renames.set(name, prev-queue)
+        miss
+          state.renames.remove(name)
+
+      back '{prefix}{rest-text}'
+
+    case assign
+      back mark-unsupported(state, 'mutation (save)', make some, span)
+
+    case return
+      case not(is-last)
+        back mark-unsupported(state, 'non-tail return', make some, span)
+
+      sift value
+        case some
+          take returned
+          back hvm-expression(state, returned)
+        case none
+          back '0'
+
+    case expression
+      case not(is-last)
+        back
+          mark-unsupported
+            bind state, state
+            bind construct, 'non-tail expression statement'
+            bind at, make some, span
+
+      back hvm-expression(state, expr)
+
+    case if
+      case not(is-last)
+        back mark-unsupported(state, 'non-tail if statement', make some, span)
+
+      back hvm-if-branches-from(state, branches, 0, otherwise)
+
+    case match
+      case not(is-last)
+        back mark-unsupported(state, 'non-tail match statement', make some, span)
+
+      back hvm-match-statement(state, subject, cases, otherwise, span)
+
+    miss
+      firm at, statement-span(current)
+      back mark-unsupported(state, current.form, make some, at)
+
+task hvm-if-branches-from
+  mark private
+  mark roam
+  take state, like hvm-state
+  take branches, like list, like statement-branch
+  take index, like number
+  take otherwise, like maybe, like list, like statement
+  like text
+
+  case is-minimum(index, branches.length)
+    sift otherwise
+      case some
+        take fallback-body
+        back hvm-body-from(state, fallback-body, 0)
+      case none
+        back '0'
+
+  firm branch, branches.get(index)
+  firm slot, fresh-hvm-id(state, 'c')
+  firm cond-text, hvm-expression(state, branch.cond)
+  firm branch-text, hvm-body-from(state, branch.body, 0)
+  firm else-text, hvm-if-branches-from(state, branches, add(index, 1), otherwise)
+
+  back '(λ\{0: {else-text}; _: λ&{slot}. {branch-text}\})({cond-text})'
+
+task hvm-body
+  mark private
+  mark roam
+  take state, like hvm-state
+  take statements, like list, like statement
+  like text
+
+  back hvm-body-from(state, statements, 0)
+
+# The first statement's span, none for an empty block.
+task first-span, mark private
+  take statements, like list, like statement
+  like maybe, like span
+
+  walk statements
+    take first
+    firm at, statement-span(first)
+    back make some, at
+
+  back make none
+
+task hvm-definition
+  mark private
+  mark roam
+  take state, like hvm-state
+  take fn, like statement
+  like text
+
+  sift fn
+    case function
+      case async
+        mark-unsupported(state, 'async function "{name}"', make some, span)
+        back ''
+
+      case is-above(declared-capabilities.length, 0)
+        mark-unsupported(state, 'effectful function "{name}"', make some, span)
+        back ''
+
+      case is-above(raises.length, 0)
+        mark-unsupported(state, 'throwing function "{name}"', make some, span)
+        back ''
+
+      case declared-unsafe
+        mark-unsupported(state, 'unsafe function "{name}"', make some, span)
+        back ''
+
+      case worker
+        mark-unsupported(state, 'worker function "{name}"', make some, span)
+        back ''
+
+      # Each parameter is an auto-dup lambda so the body may use
+      # it any number of times on the linear substrate.
+      flex parts, like list, like text
+        make list
+
+      walk params
+        take param
+        firm param-name, hvm-name(param.name)
+
+        parts.push('λ&{param-name}.')
+
+      firm lambdas, join(parts, ' ')
+      firm value, hvm-body(state, body)
+      firm fn-name, hvm-name(name)
+
+      case is-absent(lambdas)
+        back '@{fn-name} = {value}'
+
+      back '@{fn-name} = {lambdas} {value}'
+
+    miss back ''
+
+# Emit pinned HVM2 code for `input`. Every construct outside the
+# pure fragment records a `fragment-gap` in `gaps` and is listed
+# in the emitted header.
+task emit-hvm, mark roam
+  take input, like list, like statement
+  take gaps, like list, like fragment-gap
+    fall make list
+  like text
+
+  firm program, monomorphize(input)
+  firm state
+    make hvm-state
+      bind gaps, gaps
+      bind unsupported, make list
+      bind fresh, 0
+      bind records, make hash
+      bind record-order, make list
+      bind variants, make hash
+      bind renames, make hash
+
+  flex definitions, like list, like text
+    make list
+
+  firm data-declarations, register-hvm-records(state, program)
+
+  walk data-declarations
+    take decl
+
+    definitions.push(decl)
+
+  walk program
+    take one
+
+    sift one
+      case function
+        firm emitted, hvm-definition(state, one)
+
+        case is-present(emitted)
+          definitions.push(emitted)
+
+      case record-type
+        turn next
+
+      case mask
+        turn next
+
+      case instance
+        turn next
+
+      case native
+        mark-unsupported(state, 'native', make some, span)
+
+      case bind
+        mark-unsupported(state, 'bind', make some, span)
+
+      case view
+        mark-unsupported(state, 'view', make some, span)
+
+      miss
+        firm at, statement-span(one)
+        mark-unsupported(state, one.form, make some, at)
+
+  flex header, ''
+
+  case is-above(state.unsupported.length, 0)
+    firm listed, join(state.unsupported, ', ')
+    save header
+      '// SEED-UNSUPPORTED on HVM (outside the numeric/recursive fragment): {listed}\n'
+
+  firm banner, experimental-banner('hvm', '//')
+  firm body, join(definitions, '\n\n')
+
+  back '{banner}{header}{body}\n'

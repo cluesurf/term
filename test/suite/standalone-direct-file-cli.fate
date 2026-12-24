@@ -1,0 +1,207 @@
+# End-to-end CLI verification for direct standalone file execution
+# (`term some/path.term [args...]`) without typing `run` and with
+# zero `deck.term` or `deck.tree` manifest.
+
+load @fate/base/bytes
+  find to-text
+
+load @fate/base/environment
+  find variable, name environment-variable
+
+load @fate/base/list
+  find list
+
+load @fate/base/path
+  find join, name path-join
+
+load @fate/base/process/run-wait
+  find run-wait
+
+load @fate/base/text
+  find contains, name text-contains
+  find to-lower-case
+
+load ../e2e/cli-helper
+  find cli-run-result
+  find fixture-exists
+  find make-isolated-directory
+  find run-cli
+  find write-fixture-file
+
+firm standalone-configuration-source
+  role fate
+    load @fate/base/console
+      find log
+
+    task run
+      log('standalone-config-ready')
+
+firm nested-helper-source
+  role fate
+    load @fate/base/text
+      find to-upper-case
+
+    task format-banner
+      take label, like text
+      like text
+
+      back 'NESTED:\{to-upper-case(label)\}'
+
+firm nested-task-source
+  role fate
+    load @fate/base/console
+      find log
+
+    load @fate/base/process/current
+      find read, name read-current-process
+
+    load ./helper
+      find format-banner
+
+    task run
+      firm current, read-current-process()
+      log(format-banner(current.arguments.join('|')))
+
+# Spawn the exact `term` binary under test (`TERM_TEST_SELF` when
+# running inside `term test`, else `cli-helper`'s resolved target)
+# inside `working-directory`.
+task invoke-term-cli, mark private
+  take arguments, like list text
+  take working-directory, like text
+  like cli-run-result
+
+  firm self-program, environment-variable('TERM_TEST_SELF')
+
+  case is-present(self-program)
+    flex full-arguments, like list text
+      make list
+
+    firm self-entry, environment-variable('TERM_TEST_SELF_ENTRY')
+
+    case is-present(self-entry)
+      full-arguments.push(self-entry)
+
+    walk arguments
+      take item
+      full-arguments.push(item)
+
+    firm outcome
+      run-wait
+        bind command, self-program
+        bind argument-list, full-arguments
+        bind input, ''
+        bind directory, working-directory
+
+    firm stdout-text, to-text(outcome.output)
+    firm stderr-text, to-text(outcome.error)
+    flex combined-text, stdout-text
+
+    case is-present(stderr-text)
+      fork
+        case is-absent(combined-text)
+          save combined-text, stderr-text
+        miss
+          save combined-text, '{combined-text}\n{stderr-text}'
+
+    back
+      make cli-run-result
+        bind code, outcome.code
+        bind stdout, stdout-text
+        bind stderr, stderr-text
+        bind combined, combined-text
+        bind elapsed-milliseconds, 0
+
+  back run-cli(arguments, working-directory)
+
+test 'direct term ./config.term runs standalone without deck.term and creates no .base folder'
+  firm workspace, make-isolated-directory('standalone-direct-config-')
+  firm configuration-path, path-join(workspace, 'config.term')
+
+  write-fixture-file(configuration-path, standalone-configuration-source)
+
+  want not(fixture-exists(path-join(workspace, 'deck.term')))
+  want not(fixture-exists(path-join(workspace, 'deck.tree')))
+
+  flex arguments, like list text
+    make list
+
+  arguments.push('./config.term')
+
+  firm result, invoke-term-cli(arguments, workspace)
+
+  want is-same(result.code, 0)
+  want text-contains(result.stdout, 'standalone-config-ready')
+  want not(fixture-exists(path-join(workspace, '.base')))
+
+test 'direct term ./sub/task.term forwards positional arguments and resolves @fate/base and sibling imports'
+  firm workspace, make-isolated-directory('standalone-direct-nested-')
+  firm helper-path, path-join(workspace, 'sub/helper.term')
+  firm task-path, path-join(workspace, 'sub/task.term')
+
+  write-fixture-file(helper-path, nested-helper-source)
+  write-fixture-file(task-path, nested-task-source)
+
+  flex direct-arguments, like list text
+    make list
+
+  direct-arguments.push('./sub/task.term')
+  direct-arguments.push('hello')
+  direct-arguments.push('world')
+
+  firm direct-result, invoke-term-cli(direct-arguments, workspace)
+
+  want is-same(direct-result.code, 0)
+  want text-contains(direct-result.stdout, 'NESTED:HELLO|WORLD')
+  want not(fixture-exists(path-join(workspace, '.base')))
+  want not(fixture-exists(path-join(workspace, 'sub/.base')))
+
+  flex flag-arguments, like list text
+    make list
+
+  flag-arguments.push('--environment')
+  flag-arguments.push('node')
+  flag-arguments.push('./sub/task.term')
+  flag-arguments.push('--')
+  flag-arguments.push('alpha')
+  flag-arguments.push('beta')
+
+  firm flag-result, invoke-term-cli(flag-arguments, workspace)
+
+  want is-same(flag-result.code, 0)
+  want text-contains(flag-result.stdout, 'NESTED:ALPHA|BETA')
+  want not(fixture-exists(path-join(workspace, '.base')))
+
+test 'explicit term run ./config.term runs standalone without deck.term and creates no .base folder'
+  firm workspace, make-isolated-directory('standalone-explicit-run-')
+  firm configuration-path, path-join(workspace, 'config.term')
+
+  write-fixture-file(configuration-path, standalone-configuration-source)
+
+  flex arguments, like list text
+    make list
+
+  arguments.push('run')
+  arguments.push('./config.term')
+
+  firm result, invoke-term-cli(arguments, workspace)
+
+  want is-same(result.code, 0)
+  want text-contains(result.stdout, 'standalone-config-ready')
+  want not(fixture-exists(path-join(workspace, '.base')))
+
+test 'direct term ./missing.term fails cleanly without reporting an unknown command'
+  firm workspace, make-isolated-directory('standalone-direct-missing-')
+
+  flex arguments, like list text
+    make list
+
+  arguments.push('./missing.term')
+
+  firm result, invoke-term-cli(arguments, workspace)
+  firm lowered-output, to-lower-case(result.combined)
+
+  want is-different(result.code, 0)
+  want is-present(result.combined)
+  want not(text-contains(lowered-output, 'unknown command'))
+  want not(text-contains(lowered-output, 'no command named'))
+  want not(fixture-exists(path-join(workspace, '.base')))

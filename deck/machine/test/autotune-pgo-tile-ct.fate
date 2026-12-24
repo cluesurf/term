@@ -1,0 +1,853 @@
+# End-to-End Verification Suite for:
+#   1. Empirical `term bake` Schedule Autotuner (`optimize/autotune.term`)
+#   2. PGO & BOLT Post-Link Code Layout Engine (`optimize/pgo-bolt.term`)
+#   3. Triton/cuTile GPU Tile Staging & WGSL/MSL Emission (`gpu/tile-stage.term`)
+#   4. Constant-Time SIMD Taint Verifier & Entry-Bound Callee Summaries
+#      (`isa/verify-machine.term`)
+
+load @fate/base/bytes
+  find byte-at-or
+  find bytes
+  find from-byte-list
+  find length, name bytes-length
+  find to-byte-list
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find contains, name text-contains
+
+load @fate/machine/gpu/tile-stage
+  find emit-tile-gpu-msl
+  find emit-tile-gpu-wgsl
+  find plan-gpu-tile-kernel
+  find tile-gpu-auto-program
+  find tile-gpu-hardware-apple-silicon
+  find tile-gpu-hardware-nvidia
+  find tile-gpu-hardware-spec
+  find tile-gpu-hardware-webgpu
+  find tile-gpu-kernel-kind
+  find tile-gpu-program
+
+load @fate/machine/isa/gpu/kernel
+  find gpu-type
+
+load @fate/machine/isa/verify-machine
+  find bind-callee-summary
+  find callee-verification-summary
+  find constant-time-simd-architecture
+  find constant-time-simd-function
+  find constant-time-simd-instruction
+  find constant-time-simd-op
+  find default-verify-policy
+  find entry-bound-callee-summary
+  find verify-aarch64
+  find verify-constant-time-simd
+  find verify-entry-bound-callee-summary
+
+load @fate/machine/optimize/autotune
+  find autotune-cache-entry
+  find autotune-compute-cache-key
+  find autotune-decode-cache
+  find autotune-default-schedule
+  find autotune-empirical-sample
+  find autotune-encode-cache
+  find autotune-hardware-profile
+  find autotune-is-valid-schedule
+  find autotune-kernel-profile
+  find autotune-lookup-cache
+  find autotune-make-cache-entry
+  find autotune-schedule
+  find autotune-schedule-key
+  find autotune-search-request
+  find autotune-search-schedule
+
+load @fate/machine/optimize/pgo-bolt
+  find pgo-bolt-block-input
+  find pgo-bolt-branch-edge
+  find pgo-bolt-call-edge
+  find pgo-bolt-cluster-functions
+  find pgo-bolt-function-input
+  find pgo-bolt-order-function-blocks
+  find pgo-bolt-profile
+
+# ---- Helper Builders ----
+
+task make-sample-hardware, mark private
+  like autotune-hardware-profile
+
+  back
+    make autotune-hardware-profile
+      bind microarchitecture, 'apple-m3-arm64'
+      bind compiler-version, '0.4.2'
+      bind native-vector-width, 8
+      bind l1-cache-bytes, 65536
+      bind l2-cache-bytes, 4194304
+      bind core-count, 8
+      bind peak-gflops, 320.0
+      bind memory-bandwidth-gbps, 100.0
+
+task make-sample-kernel, mark private
+  like autotune-kernel-profile
+
+  back
+    make autotune-kernel-profile
+      bind kernel-name, 'particle-force-kernel'
+      bind semantic-hash, 'f81a2c9044d7e11b8902a5c3d7f1002398ab45c678de90123456789abcdef012'
+      bind element-count, 65536
+      bind element-bytes, 32
+      bind flops-per-element, 16
+      bind memory-streams, 3
+      bind stride-sensitive, true
+      bind parallelizable, true
+      bind reference-checksum, 9021077
+
+task make-constant-time-instruction, mark private
+  take offset, like number
+  take operation, like constant-time-simd-op
+  take destination, like text
+  take source-a, like text
+  take source-b, like text
+  take source-c, like text
+  take marks-secret, like boolean
+  like constant-time-simd-instruction
+
+  back
+    make constant-time-simd-instruction
+      bind offset, offset
+      bind operation, operation
+      bind destination, destination
+      bind source-a, source-a
+      bind source-b, source-b
+      bind source-c, source-c
+      bind lane-mask, 65535
+      bind marks-secret, marks-secret
+
+# ---- 1. Empirical `term bake` Schedule Autotuner Tests ----
+
+test '1. Autotuner converges to a faster schedule and is 100% deterministic'
+  firm hardware, make-sample-hardware()
+  firm kernel, make-sample-kernel()
+
+  flex empty-samples, like list, like autotune-empirical-sample
+    make list
+
+  firm request
+    make autotune-search-request
+      bind hardware, hardware
+      bind kernel, kernel
+      bind evaluation-budget, 32
+      bind exploration-weight, 1.414
+      bind empirical-samples, empty-samples
+
+  firm run-one, autotune-search-schedule(request)
+  firm run-two, autotune-search-schedule(request)
+
+  want is-above(run-one.speedup-ratio, 1.5)
+  want is-below(run-one.best-measurement.latency-nanoseconds, run-one.baseline-measurement.latency-nanoseconds)
+  want run-one.best-measurement.equivalence-passed
+  want autotune-is-valid-schedule(run-one.best-schedule)
+
+  # Determinism across repeated runs: identical seed, key, winner, and stats.
+  want is-equal(run-one.deterministic-seed, run-two.deterministic-seed)
+  want is-equal(run-one.cache-key, run-two.cache-key)
+  want is-equal(autotune-schedule-key(run-one.best-schedule), autotune-schedule-key(run-two.best-schedule))
+  want is-equal(run-one.evaluated-count, run-two.evaluated-count)
+  want is-equal(run-one.arm-summaries.length, 6)
+
+test '2. Autotuner rejects fast empirical candidates failing equivalence validation'
+  firm hardware, make-sample-hardware()
+  firm kernel, make-sample-kernel()
+
+  # Seed an empirical sample that claims ultra-low latency (0.5 ns)
+  # for a common arm-seed schedule, but returns a WRONG checksum.
+  firm bad-schedule
+    make autotune-schedule
+      bind vector-width, 4
+      bind unroll-factor, 2
+      bind tile-size, 64
+      bind memory-layout, 'aosoa'
+      bind parallelism, 'multithreaded'
+      bind prefetch-distance, 4
+
+  flex samples, like list, like autotune-empirical-sample
+    make list
+
+  samples.push
+    make autotune-empirical-sample
+      bind schedule-key, autotune-schedule-key(bad-schedule)
+      bind latency-nanoseconds, 0.5
+      bind retired-instructions, 100
+      bind output-checksum, 123456
+
+  firm request
+    make autotune-search-request
+      bind hardware, hardware
+      bind kernel, kernel
+      bind evaluation-budget, 24
+      bind exploration-weight, 1.414
+      bind empirical-samples, samples
+
+  firm result, autotune-search-schedule(request)
+
+  want is-minimum(result.rejected-count, 1)
+  want result.best-measurement.equivalence-passed
+  want is-unequal(autotune-schedule-key(result.best-schedule), autotune-schedule-key(bad-schedule))
+
+test '3. Binary BAKE autotune cache round-trips via lace/bytes and detects corruption'
+  firm hardware, make-sample-hardware()
+  firm kernel, make-sample-kernel()
+
+  flex empty-samples, like list, like autotune-empirical-sample
+    make list
+
+  firm request
+    make autotune-search-request
+      bind hardware, hardware
+      bind kernel, kernel
+      bind evaluation-budget, 20
+      bind exploration-weight, 1.414
+      bind empirical-samples, empty-samples
+
+  firm search-result, autotune-search-schedule(request)
+  firm entry, autotune-make-cache-entry(request, search-result)
+
+  flex entries, like list, like autotune-cache-entry
+    make list
+
+  entries.push(entry)
+
+  firm encoded, autotune-encode-cache(entries)
+
+  # Verify exact `'BAKE'` 4-byte binary magic header.
+  want is-equal(byte-at-or(encoded, 0, 0), 66)
+  want is-equal(byte-at-or(encoded, 1, 0), 65)
+  want is-equal(byte-at-or(encoded, 2, 0), 75)
+  want is-equal(byte-at-or(encoded, 3, 0), 69)
+
+  firm decoded, autotune-decode-cache(encoded)
+
+  want decoded.passed
+  want is-equal(decoded.format-version, 1)
+  want is-equal(decoded.entries.length, 1)
+
+  firm hit
+    autotune-lookup-cache
+      bind entries, decoded.entries
+      bind semantic-hash, kernel.semantic-hash
+      bind microarchitecture, hardware.microarchitecture
+      bind compiler-version, hardware.compiler-version
+
+  flex found-match, false
+
+  sift hit
+    case some
+      take value, name cached-entry
+      save found-match
+        and
+          is-equal(cached-entry.cache-key, search-result.cache-key)
+          is-equal(autotune-schedule-key(cached-entry.schedule), autotune-schedule-key(search-result.best-schedule))
+          cached-entry.equivalence-passed
+    case none
+      save found-match, false
+
+  want found-match
+
+  # Flip one byte inside the payload and verify fail-closed SHA-256 rejection.
+  flex corrupted-octets, to-byte-list(encoded)
+  firm original-byte, corrupted-octets.get(12)
+  flex flipped-octets, like list, like number
+    make list
+
+  flex octet-index, 0
+
+  walk case, is-below(octet-index, corrupted-octets.length)
+    fork
+      case is-equal(octet-index, 12)
+        flipped-octets.push(modulo(add(original-byte, 1), 256))
+      miss
+        flipped-octets.push(corrupted-octets.get(octet-index))
+
+    save octet-index, add(octet-index, 1)
+
+  firm corrupted-decode, autotune-decode-cache(from-byte-list(flipped-octets))
+  want is-equal(corrupted-decode.passed, false)
+
+# ---- 2. PGO & BOLT-Style Post-Link Layout Engine Tests ----
+
+test '4. PGO/BOLT splits cold panic blocks to tail and raises fall-through rate'
+  # Layout before optimization:
+  #   block 0 (entry, hot) -> mostly jumps to block 2 (9800), rarely traps to block 1 (20)
+  #   block 1 (cold panic/error handler, sits right after entry!)
+  #   block 2 (hot loop body) -> mostly falls to block 3 (9750)
+  #   block 3 (hot return)
+  flex edges-0, like list, like pgo-bolt-branch-edge
+    make list
+
+  edges-0.push
+    make pgo-bolt-branch-edge
+      bind target-block-id, 1
+      bind taken-count, 20
+
+  edges-0.push
+    make pgo-bolt-branch-edge
+      bind target-block-id, 2
+      bind taken-count, 9800
+
+  flex edges-1, like list, like pgo-bolt-branch-edge
+    make list
+
+  flex edges-2, like list, like pgo-bolt-branch-edge
+    make list
+
+  edges-2.push
+    make pgo-bolt-branch-edge
+      bind target-block-id, 3
+      bind taken-count, 9750
+
+  flex edges-3, like list, like pgo-bolt-branch-edge
+    make list
+
+  flex blocks, like list, like pgo-bolt-block-input
+    make list
+
+  blocks.push
+    make pgo-bolt-block-input
+      bind block-id, 0
+      bind label, 'entry'
+      bind byte-size, 64
+      bind execution-count, 9820
+      bind is-cold-or-trap, false
+      bind outgoing-edges, edges-0
+
+  blocks.push
+    make pgo-bolt-block-input
+      bind block-id, 1
+      bind label, 'panic_bounds_trap'
+      bind byte-size, 192
+      bind execution-count, 20
+      bind is-cold-or-trap, true
+      bind outgoing-edges, edges-1
+
+  blocks.push
+    make pgo-bolt-block-input
+      bind block-id, 2
+      bind label, 'hot_compute'
+      bind byte-size, 128
+      bind execution-count, 9800
+      bind is-cold-or-trap, false
+      bind outgoing-edges, edges-2
+
+  blocks.push
+    make pgo-bolt-block-input
+      bind block-id, 3
+      bind label, 'hot_return'
+      bind byte-size, 48
+      bind execution-count, 9750
+      bind is-cold-or-trap, false
+      bind outgoing-edges, edges-3
+
+  firm function-input
+    make pgo-bolt-function-input
+      bind symbol-name, 'hot_parse_record'
+      bind byte-size, 432
+      bind call-count, 9820
+      bind entry-block-id, 0
+      bind blocks, blocks
+
+  firm layout, pgo-bolt-order-function-blocks(function-input)
+
+  # Entry block 0 stays first, hot blocks 2 -> 3 follow immediately,
+  # and cold panic block 1 is split into cold-block-order at the tail.
+  want is-equal(layout.hot-block-order.length, 3)
+  want is-equal(layout.hot-block-order.get(0), 0)
+  want is-equal(layout.hot-block-order.get(1), 2)
+  want is-equal(layout.hot-block-order.get(2), 3)
+  want is-equal(layout.cold-block-order.length, 1)
+  want is-equal(layout.cold-block-order.get(0), 1)
+  want is-above(layout.fallthrough-rate-after, layout.fallthrough-rate-before)
+  want is-above(layout.ext-tsp-score-after, layout.ext-tsp-score-before)
+
+test '5. HFSort clusters hot caller-callee pair onto shared 4 KiB page'
+  flex empty-edges, like list, like pgo-bolt-branch-edge
+    make list
+
+  flex hot-caller-blocks, like list, like pgo-bolt-block-input
+    make list
+
+  hot-caller-blocks.push
+    make pgo-bolt-block-input
+      bind block-id, 0
+      bind label, 'entry'
+      bind byte-size, 512
+      bind execution-count, 50000
+      bind is-cold-or-trap, false
+      bind outgoing-edges, empty-edges
+
+  flex cold-mid-blocks, like list, like pgo-bolt-block-input
+    make list
+
+  cold-mid-blocks.push
+    make pgo-bolt-block-input
+      bind block-id, 0
+      bind label, 'entry'
+      bind byte-size, 6144
+      bind execution-count, 0
+      bind is-cold-or-trap, false
+      bind outgoing-edges, empty-edges
+
+  flex hot-callee-blocks, like list, like pgo-bolt-block-input
+    make list
+
+  hot-callee-blocks.push
+    make pgo-bolt-block-input
+      bind block-id, 0
+      bind label, 'entry'
+      bind byte-size, 512
+      bind execution-count, 50000
+      bind is-cold-or-trap, false
+      bind outgoing-edges, empty-edges
+
+  flex functions, like list, like pgo-bolt-function-input
+    make list
+
+  # Original link order puts a 6 KiB cold function between the hot
+  # caller and hot callee, forcing every call across a 4 KiB page!
+  functions.push
+    make pgo-bolt-function-input
+      bind symbol-name, 'hot_dispatcher'
+      bind byte-size, 512
+      bind call-count, 50000
+      bind entry-block-id, 0
+      bind blocks, hot-caller-blocks
+
+  functions.push
+    make pgo-bolt-function-input
+      bind symbol-name, 'cold_error_formatter'
+      bind byte-size, 6144
+      bind call-count, 0
+      bind entry-block-id, 0
+      bind blocks, cold-mid-blocks
+
+  functions.push
+    make pgo-bolt-function-input
+      bind symbol-name, 'hot_inner_kernel'
+      bind byte-size, 512
+      bind call-count, 50000
+      bind entry-block-id, 0
+      bind blocks, hot-callee-blocks
+
+  flex call-edges, like list, like pgo-bolt-call-edge
+    make list
+
+  call-edges.push
+    make pgo-bolt-call-edge
+      bind caller-symbol, 'hot_dispatcher'
+      bind callee-symbol, 'hot_inner_kernel'
+      bind call-count, 50000
+
+  firm profile
+    make pgo-bolt-profile
+      bind functions, functions
+      bind call-edges, call-edges
+      bind page-size-bytes, 4096
+      bind icache-line-bytes, 64
+
+  firm binary-layout, pgo-bolt-cluster-functions(profile)
+
+  want is-equal(binary-layout.ordered-symbols.length, 3)
+  want is-equal(binary-layout.ordered-symbols.get(0).symbol-name, 'hot_dispatcher')
+  want is-equal(binary-layout.ordered-symbols.get(1).symbol-name, 'hot_inner_kernel')
+  want is-equal(binary-layout.ordered-symbols.get(2).symbol-name, 'cold_error_formatter')
+  want is-equal(binary-layout.ordered-symbols.get(0).page-index, binary-layout.ordered-symbols.get(1).page-index)
+  want is-equal(binary-layout.ordered-symbols.get(2).section-name, '.text.cold')
+  want is-equal(binary-layout.cross-page-calls-before, 50000)
+  want is-equal(binary-layout.cross-page-calls-after, 0)
+  want is-above(binary-layout.estimated-icache-miss-reduction-percent, 50.0)
+
+# ---- 3. Triton / cuTile GPU Staging & WGSL/MSL Emission Tests ----
+
+test '6. GPU tile planner emits bank-padded WGSL and MSL matmul and stencil kernels'
+  firm apple-gpu, tile-gpu-hardware-apple-silicon()
+  firm webgpu, tile-gpu-hardware-webgpu()
+
+  firm matmul-program
+    tile-gpu-auto-program
+      bind kernel-name, 'tiled_gemm_f32'
+      bind kernel-kind, make tile-gpu-kernel-kind.matmul-tiled
+      bind element-type, make gpu-type.f32
+      bind hardware, apple-gpu
+
+  firm matmul-plan, plan-gpu-tile-kernel(matmul-program, apple-gpu)
+
+  want matmul-plan.passed
+  want is-equal(matmul-plan.stage-buffers.length, 2)
+  want is-equal(matmul-plan.stage-buffers.get(0).bank-pad, 1)
+  want is-equal(matmul-plan.stage-buffers.get(1).bank-pad, 1)
+  want is-maximum(matmul-plan.total-shared-memory-bytes, 32768)
+  want is-equal(matmul-plan.barrier-count, 2)
+
+  firm wgsl-matmul, emit-tile-gpu-wgsl(matmul-plan)
+  firm msl-matmul, emit-tile-gpu-msl(matmul-plan)
+
+  want text-contains(wgsl-matmul, 'var<workgroup> tile_a')
+  want text-contains(wgsl-matmul, 'var<workgroup> tile_b')
+  want text-contains(wgsl-matmul, 'workgroupBarrier();')
+  want text-contains(wgsl-matmul, 'fma(')
+  want text-contains(msl-matmul, 'threadgroup float tile_a[')
+  want text-contains(msl-matmul, 'threadgroup float tile_b[')
+  want text-contains(msl-matmul, 'threadgroup_barrier(mem_flags::mem_threadgroup);')
+  want text-contains(msl-matmul, 'fma(')
+
+  firm stencil-kind
+    make tile-gpu-kernel-kind.stencil-2d-tiled
+      bind halo-radius, 1
+
+  firm stencil-program
+    tile-gpu-auto-program
+      bind kernel-name, 'tiled_heat_stencil'
+      bind kernel-kind, stencil-kind
+      bind element-type, make gpu-type.f32
+      bind hardware, webgpu
+
+  firm stencil-plan, plan-gpu-tile-kernel(stencil-program, webgpu)
+
+  want stencil-plan.passed
+  want is-equal(stencil-plan.stage-buffers.length, 1)
+
+  firm wgsl-stencil, emit-tile-gpu-wgsl(stencil-plan)
+  firm msl-stencil, emit-tile-gpu-msl(stencil-plan)
+
+  want text-contains(wgsl-stencil, 'var<workgroup> tile_halo')
+  want text-contains(msl-stencil, 'threadgroup float tile_halo[')
+
+test '7. GPU tile planner rejects schedules exceeding 32 KiB shared memory budget'
+  firm apple-gpu, tile-gpu-hardware-apple-silicon()
+
+  # 64x64 f32 tile_a + 64x64 f32 tile_b with +1 bank padding:
+  # 2 * 64 * 65 * 4 = 33,280 bytes > 32,768 bytes (32 KiB)!
+  firm oversized-program
+    make tile-gpu-program
+      bind kernel-name, 'oversized_gemm'
+      bind kernel-kind, make tile-gpu-kernel-kind.matmul-tiled
+      bind element-type, make gpu-type.f32
+      bind tile-m, 64
+      bind tile-n, 64
+      bind tile-k, 64
+      bind use-subgroup-reduction, false
+      bind bank-conflict-padding, true
+
+  firm rejected-plan, plan-gpu-tile-kernel(oversized-program, apple-gpu)
+
+  want is-equal(rejected-plan.passed, false)
+  want is-above(rejected-plan.total-shared-memory-bytes, 32768)
+  want text-contains(rejected-plan.error-message, 'exceeds hardware budget')
+
+# ---- 4. Constant-Time SIMD Taint Verifier & Entry-Bound Callee Summary Tests ----
+
+test '8. Constant-time SIMD verifier passes clean NEON and AVX2 XOR/permute/select kernels'
+  flex secret-inputs, like list, like text
+    make list
+
+  secret-inputs.push('v0')
+
+  flex neon-instructions, like list, like constant-time-simd-instruction
+    make list
+
+  neon-instructions.push
+    make-constant-time-instruction
+      bind offset, 0
+      bind operation, make constant-time-simd-op.simd-xor
+      bind destination, 'v2'
+      bind source-a, 'v0'
+      bind source-b, 'v1'
+      bind source-c, ''
+      bind marks-secret, false
+
+  neon-instructions.push
+    make-constant-time-instruction
+      bind offset, 4
+      bind operation, make constant-time-simd-op.simd-permute
+      bind destination, 'v3'
+      bind source-a, 'v2'
+      bind source-b, ''
+      bind source-c, ''
+      bind marks-secret, false
+
+  neon-instructions.push
+    make-constant-time-instruction
+      bind offset, 8
+      bind operation, make constant-time-simd-op.simd-compare-mask
+      bind destination, 'v4'
+      bind source-a, 'v3'
+      bind source-b, 'v1'
+      bind source-c, ''
+      bind marks-secret, false
+
+  neon-instructions.push
+    make-constant-time-instruction
+      bind offset, 12
+      bind operation, make constant-time-simd-op.simd-masked-select
+      bind destination, 'v5'
+      bind source-a, 'v4'
+      bind source-b, 'v3'
+      bind source-c, 'v1'
+      bind marks-secret, false
+
+  neon-instructions.push
+    make-constant-time-instruction
+      bind offset, 16
+      bind operation, make constant-time-simd-op.memory-store
+      bind destination, ''
+      bind source-a, 'x0'
+      bind source-b, 'x1'
+      bind source-c, 'v5'
+      bind marks-secret, false
+
+  firm neon-function
+    make constant-time-simd-function
+      bind name, 'chacha20_quarter_round_neon'
+      bind architecture, make constant-time-simd-architecture.aarch64-neon
+      bind cryptosafe, true
+      bind secret-input-registers, secret-inputs
+      bind instructions, neon-instructions
+
+  firm neon-report, verify-constant-time-simd(neon-function)
+
+  want neon-report.passed
+  want neon-report.checked-cryptosafe
+  want is-equal(neon-report.findings.length, 0)
+  want is-minimum(neon-report.tainted-register-count, 5)
+
+  flex avx-secrets, like list, like text
+    make list
+
+  avx-secrets.push('ymm0')
+
+  flex avx-instructions, like list, like constant-time-simd-instruction
+    make list
+
+  avx-instructions.push
+    make-constant-time-instruction
+      bind offset, 0
+      bind operation, make constant-time-simd-op.simd-xor
+      bind destination, 'ymm2'
+      bind source-a, 'ymm0'
+      bind source-b, 'ymm1'
+      bind source-c, ''
+      bind marks-secret, false
+
+  avx-instructions.push
+    make-constant-time-instruction
+      bind offset, 4
+      bind operation, make constant-time-simd-op.simd-permute
+      bind destination, 'ymm3'
+      bind source-a, 'ymm2'
+      bind source-b, ''
+      bind source-c, ''
+      bind marks-secret, false
+
+  avx-instructions.push
+    make-constant-time-instruction
+      bind offset, 8
+      bind operation, make constant-time-simd-op.simd-masked-select
+      bind destination, 'ymm4'
+      bind source-a, 'ymm3'
+      bind source-b, 'ymm2'
+      bind source-c, 'ymm1'
+      bind marks-secret, false
+
+  firm avx-function
+    make constant-time-simd-function
+      bind name, 'aes_sbox_bitslice_avx2'
+      bind architecture, make constant-time-simd-architecture.x86-64-avx
+      bind cryptosafe, true
+      bind secret-input-registers, avx-secrets
+      bind instructions, avx-instructions
+
+  firm avx-report, verify-constant-time-simd(avx-function)
+
+  want avx-report.passed
+  want is-equal(avx-report.findings.length, 0)
+
+test '9. Constant-time SIMD verifier hard-fails secret branch, secret load, and variable-time ops'
+  flex secrets, like list, like text
+    make list
+
+  secrets.push('x0')
+  secrets.push('v0')
+
+  # Case A: Secret-dependent conditional branch via compare-set-flags.
+  flex branch-instructions, like list, like constant-time-simd-instruction
+    make list
+
+  branch-instructions.push
+    make-constant-time-instruction
+      bind offset, 0
+      bind operation, make constant-time-simd-op.compare-set-flags
+      bind destination, ''
+      bind source-a, 'x0'
+      bind source-b, 'x1'
+      bind source-c, ''
+      bind marks-secret, false
+
+  branch-instructions.push
+    make-constant-time-instruction
+      bind offset, 4
+      bind operation, make constant-time-simd-op.conditional-branch
+      bind destination, ''
+      bind source-a, ''
+      bind source-b, ''
+      bind source-c, ''
+      bind marks-secret, false
+
+  firm branch-function
+    make constant-time-simd-function
+      bind name, 'leaky_compare_branch'
+      bind architecture, make constant-time-simd-architecture.aarch64-neon
+      bind cryptosafe, true
+      bind secret-input-registers, secrets
+      bind instructions, branch-instructions
+
+  firm branch-report, verify-constant-time-simd(branch-function)
+
+  want is-equal(branch-report.passed, false)
+  want is-equal(branch-report.findings.length, 1)
+  want is-equal(branch-report.findings.get(0).kind, 'secret-dependent-branch')
+
+  # Case B: Secret-indexed memory load + secret-indexed SIMD table gather + sdiv + secret shift.
+  flex leaky-instructions, like list, like constant-time-simd-instruction
+    make list
+
+  leaky-instructions.push
+    make-constant-time-instruction
+      bind offset, 0
+      bind operation, make constant-time-simd-op.memory-load
+      bind destination, 'x2'
+      bind source-a, 'x3'
+      bind source-b, 'x0'
+      bind source-c, ''
+      bind marks-secret, false
+
+  leaky-instructions.push
+    make-constant-time-instruction
+      bind offset, 4
+      bind operation, make constant-time-simd-op.simd-table-gather
+      bind destination, 'v2'
+      bind source-a, 'x3'
+      bind source-b, 'v0'
+      bind source-c, ''
+      bind marks-secret, false
+
+  leaky-instructions.push
+    make-constant-time-instruction
+      bind offset, 8
+      bind operation, make constant-time-simd-op.integer-divide
+      bind destination, 'x4'
+      bind source-a, 'x0'
+      bind source-b, 'x5'
+      bind source-c, ''
+      bind marks-secret, false
+
+  leaky-instructions.push
+    make-constant-time-instruction
+      bind offset, 12
+      bind operation, make constant-time-simd-op.variable-shift
+      bind destination, 'x6'
+      bind source-a, 'x5'
+      bind source-b, 'x0'
+      bind source-c, ''
+      bind marks-secret, false
+
+  firm leaky-function
+    make constant-time-simd-function
+      bind name, 'leaky_sbox_lookup'
+      bind architecture, make constant-time-simd-architecture.x86-64-avx
+      bind cryptosafe, true
+      bind secret-input-registers, secrets
+      bind instructions, leaky-instructions
+
+  firm leaky-report, verify-constant-time-simd(leaky-function)
+
+  want is-equal(leaky-report.passed, false)
+  want is-equal(leaky-report.findings.length, 4)
+  want is-equal(leaky-report.findings.get(0).kind, 'secret-dependent-memory-address')
+  want is-equal(leaky-report.findings.get(1).kind, 'secret-dependent-table-gather')
+  want is-equal(leaky-report.findings.get(2).kind, 'variable-latency-instruction')
+  want is-equal(leaky-report.findings.get(3).kind, 'secret-dependent-shift')
+
+test '10. Entry-bound callee summary passes exact match and hard-fails entry-offset replay'
+  # Valid minimal AArch64 function: `ret` (`0xD65F03C0` LE = [0xC0, 0x03, 0x5F, 0xD6]).
+  flex ret-octets, like list, like number
+    make list
+
+  ret-octets.push(192)
+  ret-octets.push(3)
+  ret-octets.push(95)
+  ret-octets.push(214)
+
+  firm callee-code, from-byte-list(ret-octets)
+  firm machine-report, verify-aarch64(callee-code, default-verify-policy())
+
+  want machine-report.passed
+
+  flex clobbers, like list, like text
+    make list
+
+  clobbers.push('x9')
+  clobbers.push('x10')
+
+  firm bound
+    bind-callee-summary
+      bind symbol-name, 'crypto_poly1305_block'
+      bind entry-offset, 4096
+      bind code, callee-code
+      bind report, machine-report
+      bind is-constant-time, true
+      bind clobbered-registers, clobbers
+
+  # Exact matching symbol, entry offset, and code passes.
+  firm ok-check
+    verify-entry-bound-callee-summary(bound, 'crypto_poly1305_block', 4096, callee-code)
+
+  want ok-check.passed
+
+  # Mid-function replay at a shifted entry offset (+4) MUST hard-fail!
+  firm replay-offset-check
+    verify-entry-bound-callee-summary(bound, 'crypto_poly1305_block', 4100, callee-code)
+
+  want is-equal(replay-offset-check.passed, false)
+  want text-contains(replay-offset-check.reason, 'entry-offset mismatch')
+
+  # Symbol substitution MUST hard-fail!
+  firm wrong-symbol-check
+    verify-entry-bound-callee-summary(bound, 'other_callee_symbol', 4096, callee-code)
+
+  want is-equal(wrong-symbol-check.passed, false)
+  want text-contains(wrong-symbol-check.reason, 'symbol mismatch')
+
+  # Forging a summary field without recomputing the cryptographic
+  # binding digest MUST hard-fail!
+  firm forged-summary
+    make callee-verification-summary
+      bind symbol-name, bound.summary.symbol-name
+      bind entry-offset, bound.summary.entry-offset
+      bind code-size, bound.summary.code-size
+      bind architecture, bound.summary.architecture
+      bind stack-balanced, true
+      bind max-stack-depth, 0
+      bind is-constant-time, false
+      bind clobbered-registers, clobbers
+      bind code-sha256, bound.summary.code-sha256
+
+  firm forged-bound
+    make entry-bound-callee-summary
+      bind summary, forged-summary
+      bind binding-digest, bound.binding-digest
+
+  firm forged-check
+    verify-entry-bound-callee-summary(forged-bound, 'crypto_poly1305_block', 4096, callee-code)
+
+  want is-equal(forged-check.passed, false)
+  want text-contains(forged-check.reason, 'digest mismatch')

@@ -1,7 +1,7 @@
 // Filesystem watching for Node over `fs.watch`, which is libuv's FSEvents /
 // inotify binding rather than a polling loop. Pull shape matching Rust, Swift,
 // and Kotlin: `watchOpen`, `watchRefusal`, `watchNext`, `watchClose`.
-// Reached only through `@term/base/file/watch`.
+// Reached only through `@fate/base/file/watch`.
 import * as watchFileFs from 'node:fs'
 import * as watchFilePath from 'node:path'
 

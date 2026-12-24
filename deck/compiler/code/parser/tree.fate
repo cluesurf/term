@@ -1,0 +1,2159 @@
+# The tree builder. The event stream to the syntax tree, using a
+# stack of nesting frames. Each node attaches under the head of
+# its line. Also the public parse entry and a printer for the
+# canonical form. Browser-safe.
+#
+# Ported from parser/tree.ts (self-hosting, 2026-10-05). The
+# decisions:
+#
+# - the tree is one tagged form, `node`, and a root is a form of its own,
+# `root-node`, since it is no other node's child. A Term form
+# cannot hold a list of some of its cases, so a group's `nodes`,
+# a name's `parts` and an interpolation's `group` are `node`,
+# and a TypeScript reader narrows through parser/narrow.ts
+#
+# - the original built the tree by placing a node in its parent and writing to it
+# afterwards (a name's parts, a group's `optional`, an
+# interpolation's `group`), through whichever of its references
+# it held. Here a node is built as a `draft`, a `mark shared`
+# record with an id, the frames and the parents hold drafts, and
+# the tree is read out of them once the events are done. The id
+# stands for the identity `levels.indexOf` compared
+#
+# - an optional field is present exactly when the original set it: `optional` and
+# `call` only when true, `comments` only when there were some,
+# `raw`, `follows` and an interpolation's `group` only when
+# there is one
+#
+# - a level past the end of a frame's levels, or before its start, is the void
+# draft, where the original read a
+#     hole or `undefined` and its `base()` answered the void node for either
+# - the parse result always carries a tree, empty when the text failed: a Term
+# record holds every field
+load @fate/base/list
+  find list
+  find get
+  find join
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains
+  find replace-all
+  find starts-with
+  find substring
+
+load @fate/base/text/string
+  find repeat
+
+load @fate/base/text/unicode
+  find to-runes
+  find from-runes
+
+load ./diagnostic
+  find span
+  find position
+  find diagnostic
+  find diagnostic-input
+  find diagnose
+
+load ./token
+  find token
+  find token-source
+  find tokenize
+  find raw-content
+
+load ./event
+  find event
+  find follows
+  find comma-after-leaf
+  find build-events
+
+load ./member-path
+  find starts-with-member-separator
+  find suggest-dot-member-path
+
+load @fate/compiler/term/hash
+  find hash-key
+
+# CST trivia: a comment written on a line above a node
+form comment
+  link text, like text
+  link span, like span
+
+# A node of the concrete syntax tree. It holds no link to its
+# parent and no token: what a reader wants of the token is
+# carried on the node (its `span`, its `text` as written, and
+# for a name's chunk what `follows` it)
+form node
+  mark tag, name kind
+  case group
+    link nodes, like list, like node
+    link optional, like maybe, like boolean
+      need false
+    # CST trivia: comments written on the lines above this
+    # group. The formatter re-emits them; lint reads
+    # suppressions. This is what makes the tree a concrete
+    # syntax tree rather than a bare AST.
+    link comments, like maybe, like list, like comment
+      need false
+    # CST trivia: trailing comments after the last child of a
+    # block or at EOF after the last top-level group.
+    link trailing-comments, like maybe, like list, like comment
+      need false
+  case name
+    link parts, like list, like node
+  case text
+    link parts, like list, like node
+    # a grammar scope's verbatim text as written: its parts are
+    # the one chunk an ordinary literal would carry for the same
+    # text, so every reader sees an ordinary literal
+    link raw, like maybe, like text
+      need false
+    # a GRAMMAR SCOPE (token.term, `role note, x + y`): how it
+    # was written, `line`, `paren` or `block`. `raw` holds its
+    # text as written, and a printer writes it back the same way
+    # rather than as a literal
+    link scope, like maybe, like text
+      need false
+    link comments, like maybe, like list, like comment
+      need false
+    # full span from opening delimiter to closing delimiter, so
+    # empty or interpolation-only text literals keep their true
+    # source bounds
+    link span, like maybe, like span
+      need false
+  case interpolation
+    link depth, like number
+    link group, like maybe, like node
+      need false
+    # the root of a path written after a call,
+    # `greeting().text`, with no braces
+    link call, like maybe, like boolean
+      need false
+  case chunk
+    # the chunk's text: in a name, without the optional mark `?`
+    link text, like text
+    link span, like span
+    # in a name, what its token is followed by: `(` (`f(a)`) or
+    # `()` (`f()`)
+    link follows, like maybe, like follows
+      need false
+  case integer
+    link value, like number
+    # the literal as written (`2,440,588`)
+    link text, like text
+    link span, like span
+    link comments, like maybe, like list, like comment
+      need false
+  case decimal
+    link value, like float
+    # the literal as written: `1.0` is not `String(1)`
+    link text, like text
+    link span, like span
+    link comments, like maybe, like list, like comment
+      need false
+  case radix
+    link value, like number
+    link text, like text
+    link span, like span
+    link comments, like maybe, like list, like comment
+      need false
+    link radix, like number
+
+# the top of a parsed file, which is no other node's child, so
+# it is a form of its own rather than a case of `node`: its one
+# case keeps the `kind` a reader tests
+form root-node
+  mark tag, name kind
+  case root
+    link nodes, like list, like node
+
+# `ok` when the text parsed with no diagnostic. Every field is
+# there either way: a failed parse carries an empty tree, and a
+# good one no diagnostics
+form parse-result
+  link ok, like boolean
+  link tree, like root-node
+  link diagnostics, like list, like diagnostic
+  link comments, like list, like comment
+    fall make list
+
+# what the tolerant entry gives: whatever tree it built, and
+# every diagnostic
+form tolerant-parse
+  link tree, like root-node
+  link diagnostics, like list, like diagnostic
+  link comments, like list, like comment
+    fall make list
+  link tokens, like list, like token
+    fall make list
+
+# ---- the builder ----
+# what a draft is, the kinds a node has and the root, and
+# `void`, what an empty line or a missing level reads as
+form draft-kind, mark text
+  case void-draft
+  case root-draft
+  case group-draft
+  case name-draft
+  case text-draft
+  case hole-draft
+  case chunk-draft
+  case integer-draft
+  case decimal-draft
+  case radix-draft
+
+# a node while the tree is built, shared so a write after it is
+# placed reaches the parent that holds it. Each kind uses the
+# fields its node has: `children` are a root's or a group's
+# nodes and a name's or a text's parts
+form draft, mark shared
+  link id, like number
+  link kind, like draft-kind
+  link children, like list, like draft
+  link optional, like boolean
+  link comments, like list, like comment
+  link trailing-comments, like list, like comment
+  link raw, like maybe, like text
+  link scope, like maybe, like text
+  link depth, like number
+  link group, like maybe, like draft
+  link call, like boolean
+  link text, like text
+  link span, like span
+  link follows, like maybe, like follows
+  link whole, like number
+  link fraction, like float
+  link radix, like number
+
+# a nesting frame: the nodes open on the current line, and the
+# node each level of indentation stands under
+form frame, mark shared
+  link line, like list, like draft
+  link levels, like list, like draft
+  link level, like number
+
+form tree-builder, mark shared
+  link file, like text
+  link next-id, like number
+  link stack, like list, like frame
+  # a sentinel frame for the same reason the void draft exists:
+  # malformed input can close more frames than it opened. Every
+  # read through it yields the void draft, which matches no real
+  # node kind, so the event is unexpected
+  link void-frame, like frame
+  # what an empty line, or a level past the ones a frame has,
+  # reads as. Its kind matches none of the real node kinds, so
+  # every check falls through to `unexpected` and emits a
+  # diagnostic instead of failing
+  link void, like draft
+  # comments seen since the last group, attached as leading
+  # trivia to the next group opened (CST)
+  link pending, like list, like comment
+  link diagnostics, like list, like diagnostic
+
+task build-tree
+  take events, like list, like event
+  take file, like text
+  like tolerant-parse
+
+  flex void-one, blank-draft(-1, make void-draft)
+  flex root, blank-draft(0, make root-draft)
+  flex void-frame
+    make frame
+      bind line, make list
+      bind levels, make list
+      bind level, 0
+  flex first-frame
+    make frame
+      bind line, make list
+      bind levels, make list
+      bind level, 0
+
+  first-frame.line.push(root)
+  first-frame.levels.push(root)
+
+  flex b
+    make tree-builder
+      bind file, file
+      bind next-id, 1
+      bind stack, make list
+      bind void-frame, void-frame
+      bind void, void-one
+      bind pending, make list
+      bind diagnostics, make list
+
+  b.stack.push(first-frame)
+
+  flex at, 0
+
+  walk case, is-below(at, events.length)
+    flex one, get(events, at)
+    flex before-kind, ''
+
+    case is-above(at, 0)
+      save before-kind, get(events, subtract(at, 1)).kind
+
+    read-event(b, one, before-kind, next-event-raw(events, add(at, 1)))
+
+    save at, add(at, 1)
+
+  # Preserve any trailing EOF comments on the last top-level group,
+  # or on root itself for comment-only files, so the CST and
+  # formatter never drop comments at the end of a file.
+  case is-above(b.pending.length, 0)
+    fork
+      case is-above(root.children.length, 0)
+        flex tail, get(root.children, subtract(root.children.length, 1))
+
+        walk b.pending
+          take trailing
+          tail.trailing-comments.push(trailing)
+      miss
+        walk b.pending
+          take trailing
+          root.comments.push(trailing)
+
+    save b.pending, make list
+
+  back
+    make tolerant-parse
+      bind tree, realize-root(root)
+      bind diagnostics, b.diagnostics
+      bind comments, root.comments
+
+# a raw literal opens with `<<`, and its content is the one
+# chunk after it, or nothing: that chunk's raw content
+task next-event-raw
+  take events, like list, like event
+  take at, like number
+  like text
+  mark private
+
+  case is-minimum(at, events.length)
+    back ''
+
+  sift get(events, at)
+    case read-chunk
+      back raw-content(read(text))
+    miss back ''
+
+task read-event
+  take b, like tree-builder
+  take one, like event
+  take before-kind, like text
+  take raw-after, like text
+  mark private
+
+  sift one
+    case read-comment
+      b.pending.push(comment-of(read(text), span))
+
+    case open-group
+      flex here, base(b)
+
+      sift here.kind
+        case root-draft
+          open-group-under(b, here)
+        case group-draft
+          open-group-under(b, here)
+        case hole-draft
+          flex group, blank-draft(fresh-id(b), make group-draft)
+          save here.group, make some, group
+
+          push(top(b).line, group)
+          lift(top(b), group)
+        miss unexpected(b, one)
+
+    case chain-call
+      flex here, base(b)
+
+      sift here.kind
+        case group-draft
+          fork
+            case last-is-group(here)
+              flex call, here.children.pop()
+              flex outer, call-after-call(b, call, span, empty)
+
+              here.children.push(outer)
+              push(top(b).line, outer)
+
+              flex levels, top(b).levels
+              flex found, index-of-draft(levels, call.id)
+
+              fork
+                case is-minimum(found, 0)
+                  save levels.{found}, outer
+                miss
+                  lift(top(b), outer)
+            miss
+              unexpected(b, one)
+
+        case hole-draft
+          sift here.group
+            case some
+              flex outer, call-after-call(b, value, span, empty)
+              save here.group, make some, outer
+
+              push(top(b).line, outer)
+              lift(top(b), outer)
+            miss unexpected(b, one)
+
+        miss unexpected(b, one)
+
+    case chain-member-call
+      flex here, base(b)
+
+      sift here.kind
+        case root-draft
+          fork
+            case last-is-group(here)
+              flex call, here.children.pop()
+              flex outer, path-after-call(b, call, read(text), span, follows)
+
+              attach-chain-group(b, here, call, outer)
+            miss
+              unexpected(b, one)
+
+        case group-draft
+          fork
+            case last-is-group(here)
+              flex call, here.children.pop()
+              flex outer, path-after-call(b, call, read(text), span, follows)
+
+              attach-chain-group(b, here, call, outer)
+            miss
+              unexpected(b, one)
+
+        case hole-draft
+          sift here.group
+            case some
+              flex outer, path-after-call(b, value, read(text), span, follows)
+              save here.group, make some, outer
+
+              push(top(b).line, outer)
+              lift(top(b), outer)
+            miss unexpected(b, one)
+
+        miss unexpected(b, one)
+
+    case close-group
+      close-on-line(b, one)
+    case close-name
+      close-on-line(b, one)
+
+    case close-text
+      flex here, base(b)
+
+      sift here.kind
+        case text-draft
+          case is-non-zero-span(span)
+            fork
+              case is-non-zero-span(here.span)
+                save here.span
+                  make span
+                    bind start, here.span.start
+                    bind end, span.end
+              miss
+                save here.span, span
+
+        miss flex nothing, 0
+
+      close-on-line(b, one)
+
+    case open-name
+      flex here, base(b)
+
+      sift here.kind
+        case group-draft
+          flex name, blank-draft(fresh-id(b), make name-draft)
+
+          here.children.push(name)
+          push(top(b).line, name)
+        miss unexpected(b, one)
+
+    case open-text
+      flex here, base(b)
+
+      sift here.kind
+        case group-draft
+          flex literal, blank-draft(fresh-id(b), make text-draft)
+          save literal.span, span
+
+          case is-scope-open(read(text))
+            save literal.raw, make some, raw-after
+            save literal.scope, make some, read text
+
+          case is-interpolated-scope-open(read(text))
+            flex spelling, interpolated-scope-spelling(read(text))
+            save literal.scope, make some, spelling
+
+          take-pending(b, literal)
+          here.children.push(literal)
+          push(top(b).line, literal)
+
+        miss unexpected(b, one)
+
+    case open-interpolation
+      flex here, base(b)
+
+      sift here.kind
+        case name-draft
+          flex hole, hole-draft-of(b, depth)
+
+          here.children.push(hole)
+          b.stack.push(frame-on(hole))
+        case text-draft
+          flex hole, hole-draft-of(b, depth)
+
+          here.children.push(hole)
+          b.stack.push(frame-on(hole))
+
+        # a BARE `{x}` where a value goes,
+        # `is-equal(value, {tag})`: after a comma or an opening
+        # parenthesis the events carry no name around the
+        # braces, which `log {tag}` gets. It is that same name,
+        # so a template hole stands for a value anywhere.
+        # Without this the close below popped a frame it never
+        # pushed, and one brace became dozens of errors at line
+        # 1.
+        case group-draft
+          flex hole, hole-draft-of(b, depth)
+          flex name, blank-draft(fresh-id(b), make name-draft)
+
+          name.children.push(hole)
+
+          flex group, blank-draft(fresh-id(b), make group-draft)
+
+          group.children.push(name)
+          here.children.push(group)
+          b.stack.push(frame-on(hole))
+
+        miss unexpected(b, one)
+
+    case close-interpolation
+      fork
+        case is-above(b.stack.length, 1)
+          b.stack.pop()
+        miss
+          unexpected(b, one)
+
+    case read-chunk
+      read-chunk-into(b, one, read(text), span, follows, before-kind)
+    case read-integer
+      flex number-draft, blank-draft(fresh-id(b), make integer-draft)
+      save number-draft.whole, value
+
+      place-number(b, one, number-draft, read(text), span)
+    case read-decimal
+      flex number-draft, blank-draft(fresh-id(b), make decimal-draft)
+      save number-draft.fraction, value
+
+      place-number(b, one, number-draft, read(text), span)
+    case read-radix
+      flex number-draft, blank-draft(fresh-id(b), make radix-draft)
+      save number-draft.whole, value
+      save number-draft.radix, radix
+
+      place-number(b, one, number-draft, read(text), span)
+    case open-indent
+      flex frame, top(b)
+      save frame.level, add(frame.level, 1)
+      save frame.line, line-of(level-at(b, frame.levels, frame.level))
+
+    case close-indent
+      flex frame, top(b)
+
+      fork
+        case is-above(frame.level, 0)
+          save frame.level, subtract(frame.level, 1)
+        miss
+          save frame.level, 0
+
+      save frame.line, line-of(level-at(b, frame.levels, frame.level))
+
+# the open token of a grammar scope names how it was written
+# (token.tree `scope-at`)
+task is-scope-open
+  take text, like text
+  like boolean
+  mark private
+
+  back
+    or
+      is-equal(text, 'line')
+      or(is-equal(text, 'paren'), is-equal(text, 'block'))
+
+# the open token of an interpolated grammar scope (`text` with
+# `{...}`, or `math`/`pattern`/`query`/`schedule` with
+# `{{...}}`): preserves `scope` without collapsing `parts` into
+# a single `raw` string
+task is-interpolated-scope-open
+  take text, like text
+  like boolean
+  mark private
+
+  case
+    or
+      is-equal(text, 'text-line')
+      or(is-equal(text, 'text-paren'), is-equal(text, 'text-block'))
+
+    back true
+
+  back
+    or
+      is-equal(text, 'double-line')
+      or(is-equal(text, 'double-paren'), is-equal(text, 'double-block'))
+
+task interpolated-scope-spelling
+  take text, like text
+  like text
+  mark private
+
+  case
+    or
+      is-equal(text, 'text-line')
+      is-equal(text, 'double-line')
+
+    back 'line'
+  case
+    or
+      is-equal(text, 'text-paren')
+      is-equal(text, 'double-paren')
+
+    back 'paren'
+
+  back 'block'
+
+task is-glob-name
+  take value, like text
+  like boolean
+  mark private
+
+  back
+    or
+      contains(value, '*')
+      or(contains(value, '('), or(contains(value, '['), contains(value, '\\')))
+
+task open-group-under
+  take b, like tree-builder
+  take here, like draft
+  mark private
+
+  flex group, blank-draft(fresh-id(b), make group-draft)
+
+  take-pending(b, group)
+  here.children.push(group)
+  push(top(b).line, group)
+  lift(top(b), group)
+
+# more closes than opens: the event stream underflowed on
+# malformed input. Report it rather than failing; a parser must
+# produce a diagnostic. An empty frame stack is the only case:
+# the line of the top frame pops what it holds
+task close-on-line
+  take b, like tree-builder
+  take one, like event
+  mark private
+
+  case is-equal(b.stack.length, 0)
+    unexpected(b, one)
+    back
+
+  flex frame, get(b.stack, subtract(b.stack.length, 1))
+
+  case is-above(frame.line.length, 0)
+    frame.line.pop()
+
+task read-chunk-into
+  take b, like tree-builder
+  take one, like event
+  take text, like text
+  take span, like span
+  take follows, like maybe, like follows
+  take before-kind, like text
+  mark private
+
+  flex here, base(b)
+
+  sift here.kind
+    case name-draft
+      flex text-val, read text
+      flex glob, is-glob-name(text-val)
+      flex optional, and(not(glob), contains(text-val, '?'))
+      flex written, text-val
+
+      case optional
+        save written, replace-all(text-val, '?', '')
+
+      here.children.push(chunk-draft-of(b, written, span, follows))
+
+      # the group the name opened in stands just under it on the
+      # line
+      flex line, top(b).line
+
+      case and(optional, is-minimum(line.length, 2))
+        flex owner, get(line, subtract(line.length, 2))
+
+        sift owner.kind
+          case group-draft
+            save owner.optional, true
+          miss back
+
+      back
+
+    case text-draft
+      here.children.push(chunk-draft-of(b, read(text), span, follows))
+      back
+
+    case root-draft
+      case
+        and
+          is-equal(before-kind, 'close-group')
+          and starts-with-member-separator(read(text)), last-is-group(here)
+
+        flex call, here.children.pop()
+        flex head, path-after-call(b, call, read(text), span, follows)
+
+        here.children.push(head)
+
+        flex levels, top(b).levels
+        flex found, index-of-draft(levels, call.id)
+
+        case is-minimum(found, 0)
+          save levels.{found}, head
+
+        back
+
+      case
+        and
+          is-equal(before-kind, 'close-group')
+          and starts-with(read(text), '/'), last-is-group(here)
+
+        fail-slash-member(b, span, read(text))
+        back
+
+      unexpected(b, one)
+
+    case group-draft
+      # a PATH AFTER A CALL, `greeting().text`: the call just
+      # closed, and the chunk touching its parenthesis reads a
+      # field of what it returns. It is the same name
+      # `{greeting()}.text` builds, an interpolated segment
+      # rooted at the call, so every reader after this one sees
+      # a path it already reads. `call` makes the printer write
+      # it back the way it was written.
+      case
+        and
+          is-equal(before-kind, 'close-group')
+          and starts-with-member-separator(read(text)), last-is-group(here)
+
+        flex call, here.children.pop()
+        flex head, path-after-call(b, call, read(text), span, follows)
+
+        here.children.push(head)
+
+        # a comma later on the line pops back to a level, and
+        # the call may be one: the path stands there now
+        flex levels, top(b).levels
+        flex found, index-of-draft(levels, call.id)
+
+        case is-minimum(found, 0)
+          save levels.{found}, head
+
+        back
+
+      # a path after bare braces, `f(a, {k}.x)`: the rest of the
+      # name the braces opened
+      case
+        and
+          is-equal(before-kind, 'close-interpolation')
+          and starts-with-member-separator(read(text)), last-is-bare-braces(here)
+
+        flex braces, get(here.children, subtract(here.children.length, 1))
+        flex name, get(braces.children, 0)
+
+        name.children.push(chunk-draft-of(b, read(text), span, follows))
+        back
+
+      case
+        and
+          is-equal(before-kind, 'close-group')
+          and starts-with(read(text), '/'), last-is-group(here)
+
+        fail-slash-member(b, span, read(text))
+        back
+
+      case
+        and
+          is-equal(before-kind, 'close-interpolation')
+          and starts-with(read(text), '/'), last-is-bare-braces(here)
+
+        fail-slash-member(b, span, read(text))
+        back
+
+      unexpected(b, one)
+
+    case hole-draft
+      # the same path inside a text's braces,
+      # `<{greeting().text}>`, where the call is the braces' one
+      # group
+      sift here.group
+        case some
+          case
+            and
+              is-equal(before-kind, 'close-group')
+              starts-with-member-separator(read(text))
+
+            flex head, path-after-call(b, value, read(text), span, follows)
+            save here.group, make some, head
+
+            back
+
+          case
+            and
+              is-equal(before-kind, 'close-group')
+              starts-with(read(text), '/')
+
+            fail-slash-member(b, span, read(text))
+            back
+
+        miss flex nothing, 0
+
+      unexpected(b, one)
+
+    miss unexpected(b, one)
+
+# a number goes under a group. As the head of a line it is the
+# one mistake that deserves its own sentence: a bare number is a
+# value, not a name
+task place-number
+  take b, like tree-builder
+  take one, like event
+  take number-draft, like draft
+  take text, like text
+  take span, like span
+  mark private
+
+  save number-draft.text, read text
+  save number-draft.span, span
+  flex here, base(b)
+
+  sift here.kind
+    case group-draft
+      take-pending(b, number-draft)
+      here.children.push(number-draft)
+
+    case hole-draft
+      # `<{123}>`: a whole number alone in braces in a text
+      # literal is its value, a group holding the number
+      sift here.group
+        case some
+          unexpected(b, one)
+        miss
+          flex group, blank-draft(fresh-id(b), make group-draft)
+
+          group.children.push(number-draft)
+
+          save here.group, make some, group
+
+          push(top(b).line, group)
+
+    case root-draft
+      flex input
+        make diagnostic-input
+          bind file, b.file
+          bind span, span
+          bind hint
+            make some
+              'a bare number is a value, not a name, so it cannot be the head of a line'
+
+      b.diagnostics.push
+        diagnose
+          make invalid-nesting
+          input
+
+    miss unexpected(b, one)
+
+# `greeting().text` or `a.b(x).c(y)`: a group holding one name,
+# whose parts are the call in braces and the member chunk (with
+# optional `?` lifted onto the group when not a glob)
+task path-after-call
+  take b, like tree-builder
+  take call, like draft
+  take text, like text
+  take span, like span
+  take follows, like maybe, like follows
+  like draft
+  mark private
+
+  flex text-value, read text
+  flex glob, is-glob-name(text-value)
+  flex optional, and(not(glob), contains(text-value, '?'))
+  flex written, text-value
+
+  case optional
+    save written, replace-all(text-value, '?', '')
+
+  flex hole, hole-draft-of(b, 1)
+  save hole.group, make some, call
+  save hole.call, true
+  flex name, blank-draft(fresh-id(b), make name-draft)
+
+  name.children.push(hole)
+  name.children.push(chunk-draft-of(b, written, span, follows))
+
+  flex head, blank-draft(fresh-id(b), make group-draft)
+
+  case optional
+    save head.optional, true
+
+  head.children.push(name)
+  back head
+
+# Attach a chained outer group in place of its inner call under
+# `here` and keep the open line and indent levels pointing at
+# `outer`
+task attach-chain-group
+  take b, like tree-builder
+  take here, like draft
+  take call, like draft
+  take outer, like draft
+  mark private
+
+  here.children.push(outer)
+  push(top(b).line, outer)
+
+  flex levels, top(b).levels
+  flex found, index-of-draft(levels, call.id)
+
+  fork
+    case is-minimum(found, 0)
+      save levels.{found}, outer
+    miss
+      lift(top(b), outer)
+
+# `f(a)(b)` (lean-0046) or `f(a)()`: the call just closed, and
+# an opening parenthesis immediately calls its result. The inner
+# call becomes an interpolated head of a new outer group using
+# the same `call`-marked hole `path-after-call` builds, so the
+# printer, formatter and minter read it without extra braces.
+# When the outer call has empty parentheses (`f(a)()`), a
+# zero-width chunk carries `empty-parens` so `has-empty-parens`
+# and the formatter see the call.
+task call-after-call
+  take b, like tree-builder
+  take call, like draft
+  take span, like span
+  take empty, like boolean
+  like draft
+  mark private
+
+  flex hole, hole-draft-of(b, 1)
+  save hole.group, make some, call
+  save hole.call, true
+  flex name, blank-draft(fresh-id(b), make name-draft)
+
+  name.children.push(hole)
+
+  case empty
+    flex mark-empty, make follows.empty-parens
+
+    name.children.push
+      chunk-draft-of(b, '', span, make some, mark-empty)
+
+  flex outer, blank-draft(fresh-id(b), make group-draft)
+
+  outer.children.push(name)
+  back outer
+
+task last-is-group
+  take here, like draft
+  like boolean
+  mark private
+
+  case is-equal(here.children.length, 0)
+    back false
+
+  sift get(here.children, subtract(here.children.length, 1)).kind
+    case group-draft
+      back true
+    miss back false
+
+# a group holding one name that is a run of braces, the shape a
+# bare `{x}` builds where a value goes
+task last-is-bare-braces
+  take here, like draft
+  like boolean
+  mark private
+
+  case is-equal(here.children.length, 0)
+    back false
+
+  flex last, get(here.children, subtract(here.children.length, 1))
+
+  sift last.kind
+    case group-draft
+      case is-unequal(last.children.length, 1)
+        back false
+
+      flex name, get(last.children, 0)
+
+      sift name.kind
+        case name-draft
+          case is-equal(name.children.length, 0)
+            back false
+
+          sift get(name.children, subtract(name.children.length, 1)).kind
+            case hole-draft
+              back true
+            miss back false
+
+        miss back false
+
+    miss back false
+
+task index-of-draft
+  take drafts, like list, like draft
+  take id, like number
+  like number
+  mark private
+
+  flex at, 0
+
+  walk case, is-below(at, drafts.length)
+    case is-equal(get(drafts, at).id, id)
+      back at
+
+    save at, add(at, 1)
+
+  back -1
+
+# the pending comments, as leading trivia of the node a line
+# opens with
+task take-pending
+  take b, like tree-builder
+  take one, like draft
+  mark private
+
+  case is-above(b.pending.length, 0)
+    save one.comments, b.pending
+    save b.pending, make list
+
+task unexpected
+  take b, like tree-builder
+  take one, like event
+  mark private
+
+  # a content event is named for what it read (`read-chunk`),
+  # and the message names the thing (`chunk`)
+  flex name, one.kind
+
+  case starts-with(name, 'read-')
+    save name, substring(name, 5)
+
+  flex input
+    make diagnostic-input
+      bind file, b.file
+      bind span, span-of-event(one)
+      bind message, make some, 'unexpected {name} here'
+
+  b.diagnostics.push
+    diagnose
+      make unexpected-node
+      input
+
+task fail-slash-member
+  take b, like tree-builder
+  take at, like span
+  take path, like text
+  mark private
+
+  flex suggested, suggest-dot-member-path(path)
+  flex input
+    make diagnostic-input
+      bind file, b.file
+      bind span, at
+      bind message
+        make some, 'use \'.\' for member access: \'{suggested}\', not \'{path}\''
+      bind hint
+        make some
+          'member, method, index, and qualified variant access use ".", while "/" is reserved for paths, imports, routes, globs, and division'
+
+  b.diagnostics.push
+    diagnose
+      make syntax-error
+      input
+
+task span-of-event
+  take one, like event
+  like span
+  mark private
+
+  sift one
+    case chain-call
+      back span
+    case chain-member-call
+      back span
+    case open-text
+      back span
+    case close-text
+      back span
+    case open-interpolation
+      back span
+    case close-interpolation
+      back span
+    case read-chunk
+      back span
+    case read-integer
+      back span
+    case read-decimal
+      back span
+    case read-radix
+      back span
+    case read-comment
+      back span
+    miss back zero-span()
+
+# ---- frames ----
+task top
+  take b, like tree-builder
+  like frame
+  mark private
+
+  case is-equal(b.stack.length, 0)
+    back b.void-frame
+
+  back get(b.stack, subtract(b.stack.length, 1))
+
+# the node the current line is under: the last one open on it,
+# or the void draft
+task base
+  take b, like tree-builder
+  like draft
+  mark private
+
+  flex line, top(b).line
+
+  case is-equal(line.length, 0)
+    back b.void
+
+  back get(line, subtract(line.length, 1))
+
+# the node a level of indentation stands under, or the void
+# draft for a level the frame does not have
+task level-at
+  take b, like tree-builder
+  take levels, like list, like draft
+  take level, like number
+  like draft
+  mark private
+
+  case
+    or
+      is-below(level, 0)
+      is-minimum(level, levels.length)
+
+    back b.void
+
+  back get(levels, level)
+
+# a group opened as the second node of its line becomes a level
+# of its own: the levels past this frame's are dropped, and the
+# ones it skipped stand empty
+task lift
+  take frame, like frame
+  take one, like draft
+  mark private
+
+  case is-unequal(frame.line.length, 2)
+    back
+
+  flex keep, add(frame.level, 1)
+  flex levels, make list
+  flex at, 0
+
+  walk case, is-below(at, keep)
+    fork
+      case is-below(at, frame.levels.length)
+        levels.push(get(frame.levels, at))
+      miss
+        levels.push(blank-draft(-1, make void-draft))
+
+    save at, add(at, 1)
+
+  levels.push(one)
+
+  save frame.levels, levels
+
+task line-of
+  take one, like draft
+  like list, like draft
+  mark private
+
+  flex line, make list
+  line.push(one)
+
+  back line
+
+task frame-on
+  take one, like draft
+  like frame
+  mark private
+
+  back
+    make frame
+      bind line, line-of(one)
+      bind levels, line-of(one)
+      bind level, 0
+
+# ---- drafts ----
+task fresh-id
+  take b, like tree-builder
+  like number
+  mark private
+
+  flex id, b.next-id
+  save b.next-id, add(id, 1)
+
+  back id
+
+task blank-draft
+  take id, like number
+  take kind, like draft-kind
+  like draft
+  mark private
+
+  back
+    make draft
+      bind id, id
+      bind kind, kind
+      bind children, make list
+      bind optional, false
+      bind comments, make list
+      bind trailing-comments, make list
+      bind raw, make none
+      bind scope, make none
+      bind depth, 0
+      bind group, make none
+      bind call, false
+      bind text, ''
+      bind span, zero-span()
+      bind follows, make none
+      bind whole, 0
+      bind fraction, 0.0
+      bind radix, 0
+
+task hole-draft-of
+  take b, like tree-builder
+  take depth, like number
+  like draft
+  mark private
+
+  flex hole, blank-draft(fresh-id(b), make hole-draft)
+  save hole.depth, depth
+
+  back hole
+
+task chunk-draft-of
+  take b, like tree-builder
+  take text, like text
+  take span, like span
+  take follows, like maybe, like follows
+  like draft
+  mark private
+
+  flex chunk, blank-draft(fresh-id(b), make chunk-draft)
+  save chunk.text, read text
+  save chunk.span, span
+  save chunk.follows, follows
+
+  back chunk
+
+task comment-of
+  take text, like text
+  take span, like span
+  like comment
+  mark private
+
+  back
+    make comment
+      bind text, read text
+      bind span, span
+
+task zero-span
+  like span
+  mark private
+
+  flex zero
+    make position
+      bind line, 0
+      bind column, 0
+
+  back
+    make span
+      bind start, zero
+      bind end, zero
+
+task is-non-zero-span
+  take location, like span
+  like boolean
+  mark private
+
+  back
+    or
+      is-above(location.start.line, 0)
+      or
+        is-above(location.start.column, 0)
+        or
+          is-above(location.end.line, 0)
+          is-above(location.end.column, 0)
+
+task span-or-none
+  take location, like span
+  like maybe, like span
+  mark private
+
+  case is-non-zero-span(location)
+    back make some, location
+
+  back make none
+
+# ---- reading the tree out of the drafts ----
+task realize-root
+  take root, like draft
+  like root-node
+  mark private
+
+  back make root, bind nodes, realize-all(root.children)
+
+task realize-all
+  take drafts, like list, like draft
+  like list, like node
+  mark private
+
+  flex out, make list
+  walk drafts
+    take one
+    out.push(realize(one))
+
+  back out
+
+task realize
+  take one, like draft
+  like node
+  mark private
+
+  sift one.kind
+    case group-draft
+      back
+        make group
+          bind nodes, realize-all(one.children)
+          bind optional, true-or-none(one.optional)
+          bind comments, comments-or-none(one.comments)
+          bind trailing-comments, comments-or-none(one.trailing-comments)
+
+    case name-draft
+      back make name, bind parts, realize-all(one.children)
+
+    case text-draft
+      back
+        make text
+          bind parts, realize-all(one.children)
+          bind raw, one.raw
+          bind scope, one.scope
+          bind comments, comments-or-none(one.comments)
+          bind span, span-or-none(one.span)
+
+    case hole-draft
+      back
+        make interpolation
+          bind depth, one.depth
+          bind group, realize-group(one.group)
+          bind call, true-or-none(one.call)
+
+    case chunk-draft
+      back
+        make chunk
+          bind text, one.text
+          bind span, one.span
+          bind follows, one.follows
+
+    case integer-draft
+      back
+        make integer
+          bind value, one.whole
+          bind text, one.text
+          bind span, one.span
+          bind comments, comments-or-none(one.comments)
+
+    case decimal-draft
+      back
+        make decimal
+          bind value, one.fraction
+          bind text, one.text
+          bind span, one.span
+          bind comments, comments-or-none(one.comments)
+
+    case radix-draft
+      back
+        make radix
+          bind value, one.whole
+          bind text, one.text
+          bind span, one.span
+          bind comments, comments-or-none(one.comments)
+          bind radix, one.radix
+
+    # a root or the void draft never stands inside the tree
+    miss back make name, bind parts, make list
+
+task realize-group
+  take group, like maybe, like draft
+  like maybe, like node
+  mark private
+
+  sift group
+    case some
+      flex realized, realize(value)
+      back make some, realized
+    miss back make none
+
+task true-or-none
+  take flag, like boolean
+  like maybe, like boolean
+  mark private
+
+  case flag
+    back make some, true
+
+  back make none
+
+task comments-or-none
+  take comments, like list, like comment
+  like maybe, like list, like comment
+  mark private
+
+  case is-above(comments.length, 0)
+    back make some, comments
+
+  back make none
+
+# ---- the entries ----
+# The strict entry. Parse text to a tree, or say why not: a
+# failed parse's tree is empty. `after-leaf` is the comma rule
+# (event.tree), the grammar's unless a migration asks for
+# another.
+task parse
+  take source, like token-source
+  take after-leaf, like comma-after-leaf, fall make stays
+  like parse-result
+
+  flex tolerant, parse-tolerant(source, after-leaf)
+
+  case is-above(tolerant.diagnostics.length, 0)
+    back
+      make parse-result
+        bind ok, false
+        bind tree, empty-root()
+        bind diagnostics, tolerant.diagnostics
+
+  back
+    make parse-result
+      bind ok, true
+      bind tree, tolerant.tree
+      bind diagnostics, make list
+      bind comments, tolerant.comments
+
+# The tolerant entry. Never fails. Feeds partial tokens and
+# events through the tree builder even when lex or indent
+# diagnostics occur, returning the partial CST plus every
+# diagnostic collected across all three stages. For the language
+# server.
+task parse-tolerant
+  take source, like token-source
+  take after-leaf, like comma-after-leaf, fall make stays
+  like tolerant-parse
+
+  flex tokens, tokenize(source)
+  flex events, build-events(tokens.tokens, after-leaf)
+  flex built, build-tree(events.events, source.file)
+  flex diagnostics, make list
+  walk tokens.diagnostics
+    take one
+    diagnostics.push(one)
+
+  walk events.diagnostics
+    take one
+    diagnostics.push(one)
+
+  walk built.diagnostics
+    take one
+    diagnostics.push(one)
+
+  back
+    make tolerant-parse
+      bind tree, built.tree
+      bind diagnostics, diagnostics
+      bind comments, built.comments
+      bind tokens, tokens.tokens.list
+
+# The draft-recovery entry. Runs the tolerant parser and keeps
+# the partial CST alongside collected diagnostics so draft builds
+# and the language server can mill and type-check past syntax
+# errors while `ok` still reflects whether any diagnostics arose.
+task parse-recovering
+  take source, like token-source
+  take after-leaf, like comma-after-leaf
+    fall make stays
+  like parse-result
+
+  firm tolerant, parse-tolerant(source, after-leaf)
+
+  back
+    make parse-result
+      bind ok, is-equal(tolerant.diagnostics.length, 0)
+      bind tree, tolerant.tree
+      bind diagnostics, tolerant.diagnostics
+      bind comments, tolerant.comments
+
+task empty-root
+  like root-node
+  mark private
+
+  back make root, bind nodes, make list
+
+# ---- printing ----
+# A text literal's chunks, re-escaped for printing inside single
+# quotes `'...'`.
+#
+# A chunk from `'...'` already carries its escape sequences
+# (`\'`, `\\`, `\n`, `\{`, `\}`), while a chunk from a `text` /
+# `role` block or `text(...)` scope may carry bare single quotes
+# (`'`), literal line breaks/tabs, or a trailing backslash.
+# Existing `\` + char pairs pass through intact (turning a raw
+# newline/tab after `\` into `\\\n` / `\\\r` / `\\\t`), bare `'`
+# becomes `\'`, literal control breaks (`\n`, `\r`, `\t`) become
+# `\n`, `\r`, `\t`, and a trailing lone `\` becomes `\\` so it
+# cannot escape the closing `'`.
+task escape-text-chunks
+  take chunks, like list, like text
+  like list, like text
+
+  flex out, make list
+  walk chunks
+    take chunk
+    out.push(escape-single-quoted-chunk(chunk))
+
+  back out
+
+task escape-single-quoted-chunk
+  take chunk, like text
+  like text
+  mark private
+
+  flex codes, to-runes(chunk)
+  flex out, make list
+  flex i, 0
+
+  walk case, is-below(i, codes.length)
+    flex code, get(codes, i)
+
+    case is-equal(code, 92)
+      case is-below(add(i, 1), codes.length)
+        flex next, get(codes, add(i, 1))
+
+        case is-equal(next, 10)
+          out.push(92)
+          out.push(92)
+          out.push(92)
+          out.push(110)
+
+          save i, add(i, 2)
+          turn next
+
+        case is-equal(next, 13)
+          out.push(92)
+          out.push(92)
+          out.push(92)
+          out.push(114)
+
+          save i, add(i, 2)
+          turn next
+
+        case is-equal(next, 9)
+          out.push(92)
+          out.push(92)
+          out.push(92)
+          out.push(116)
+
+          save i, add(i, 2)
+          turn next
+
+        out.push(92)
+        out.push(next)
+
+        save i, add(i, 2)
+        turn next
+
+      out.push(92)
+      out.push(92)
+
+      save i, add(i, 1)
+      turn next
+
+    case is-equal(code, 39)
+      out.push(92)
+      out.push(39)
+
+      save i, add(i, 1)
+      turn next
+
+    case is-equal(code, 10)
+      out.push(92)
+      out.push(110)
+
+      save i, add(i, 1)
+      turn next
+
+    case is-equal(code, 13)
+      out.push(92)
+      out.push(114)
+
+      save i, add(i, 1)
+      turn next
+
+    case is-equal(code, 9)
+      out.push(92)
+      out.push(116)
+
+      save i, add(i, 1)
+      turn next
+
+    out.push(code)
+
+    save i, add(i, 1)
+
+  back from-runes(out)
+
+# a name's or a text's parts as source text, a text's chunks
+# re-escaped
+# Render a text node's raw contents without interpolating `{...}` segments
+# (used by `fill '...'` uninterpolated template literals).
+task render-raw-text
+  take target, like node
+  like text
+
+  sift target
+    case text
+      back render-parts(parts, false)
+    miss back ''
+
+task render-parts
+  take parts, like list, like node
+  take escape, like boolean
+  like text
+  mark private
+
+  flex texts, make list
+
+  walk parts
+    take part
+
+    sift part
+      case chunk
+        texts.push(read(text))
+      miss flex nothing, 0
+
+  flex escaped, texts
+
+  case escape
+    save escaped, escape-text-chunks(texts)
+
+  flex out, ''
+  flex chunk-at, 0
+
+  walk parts
+    take part
+
+    sift part
+      case chunk
+        save out, '{out}{get(escaped, chunk-at)}'
+        save chunk-at, add(chunk-at, 1)
+
+      case interpolation
+        sift group
+          case some
+            case is-call(call)
+              save out, '{out}{called(value)}'
+              turn next
+
+            flex braces, repeat('\{', depth)
+            flex closes, repeat('\}', depth)
+            save out, '{out}{braces}{render-inline(value)}{closes}'
+
+          miss
+            flex braces, repeat('\{', depth)
+            flex closes, repeat('\}', depth)
+            save out, '{out}{braces}{closes}'
+
+      miss flex nothing, 0
+
+  back out
+
+task is-call
+  take call, like maybe, like boolean
+  like boolean
+  mark private
+
+  sift call
+    case some
+      back value
+    miss back false
+
+# a call written as the root of a path, `greeting()/text`: its
+# group as written, with `()` when it holds no arguments
+task called
+  take group, like node
+  like text
+  mark private
+
+  sift group
+    case group
+      case is-above(nodes.length, 1)
+        back render-inline(group)
+    miss flex nothing, 0
+
+  back '{render-inline(group)}()'
+
+# Render a group in inline parenthesized form: a(b, c). Used
+# inside interpolation. Any other node is its head.
+task render-inline
+  take group, like node
+  like text
+  mark private
+
+  sift group
+    case group
+      case is-equal(nodes.length, 0)
+        back ''
+
+      flex head-text, render-head(get(nodes, 0))
+
+      case is-equal(nodes.length, 1)
+        back head-text
+
+      flex rest, make list
+      flex at, 1
+
+      walk case, is-below(at, nodes.length)
+        rest.push(render-inline(get(nodes, at)))
+
+        save at, add(at, 1)
+
+      back '{head-text}({join(rest, ', ')})'
+
+    miss back render-head(group)
+
+# one node as source text. Exported so a migration can re-emit a
+# parsed line without reimplementing how a name, text literal,
+# number or inline group is spelled.
+task render-head
+  take one, like node
+  like text
+
+  sift one
+    case name
+      back render-parts(parts, false)
+
+    # every text literal (including grammar scopes flattened to
+    # a head) prints as canonical single-quoted `'...'`; the
+    # formatter writes a scope back in its own spelling where it
+    # can see the line around it
+    case text
+      back '\'{render-parts(parts, true)}\''
+    case integer
+      back '{value}'
+
+    # the text AS WRITTEN, not the value: `1.0` printed as a
+    # number is `1`, which re-reads as an INTEGER and silently
+    # changes the type (`like float` becomes `like number`, and
+    # Rust then refuses to multiply a float by an integer).
+    # `radix` prints its text for the same reason.
+    case decimal
+      back read text
+    case radix
+      back read text
+    case group
+      back render-inline(one)
+    miss back ''
+
+# Print the canonical expanded form: one node per line, children
+# indented two spaces.
+task print-tree
+  take tree, like root-node
+  like text
+
+  flex lines, make list
+
+  sift tree
+    case root
+      walk nodes
+        take group
+        save lines, print-group(group, 0, lines)
+
+  back join(lines, '\n')
+
+# the lines given, with a group and everything under it
+# appended, one node per line
+task print-group
+  take group, like node
+  take depth, like number
+  take lines, like list, like text
+  like list, like text
+  mark private
+
+  sift group
+    case group
+      flex indent, repeat('  ', depth)
+      flex head, ''
+
+      case is-above(nodes.length, 0)
+        save head, render-head(get(nodes, 0))
+
+      flex mark, ''
+
+      sift optional
+        case some
+          case value
+            save mark, '?'
+        miss flex nothing, 0
+
+      lines.push('{indent}{head}{mark}')
+
+      flex at, 1
+
+      walk case, is-below(at, nodes.length)
+        flex child, get(nodes, at)
+
+        sift child
+          case group
+            save lines, print-group(child, add(depth, 1), lines)
+          miss lines.push('{repeat('  ', add(depth, 1))}{render-head(child)}')
+
+        save at, add(at, 1)
+
+    miss flex nothing, 0
+
+  back lines
+
+# ---- trivia-free CST hashing (Red-Green Salsa incremental layer) ----
+# Per-declaration structural CST digest ignoring spans and
+# leading comments so comment edits, blank lines, and line
+# shifts produce identical hashes.
+form declaration-cst-hash
+  link index, like number
+  link head, like text
+  link name, like text
+  link hash, like text
+
+task maybe-text-canonical
+  take value, like maybe, like text
+  like text
+  mark private
+
+  sift value
+    case some
+      take inner
+      back 'S({inner.length}:{inner})'
+    case none
+      back 'N'
+
+task maybe-boolean-canonical
+  take value, like maybe, like boolean
+  like text
+  mark private
+
+  sift value
+    case some
+      take flag
+
+      case flag
+        back 'T'
+
+      back 'F'
+    case none
+      back 'N'
+
+task follows-canonical
+  take value, like maybe, like follows
+  like text
+  mark private
+
+  sift value
+    case some
+      take kind
+
+      sift kind
+        case paren
+          back 'P'
+        case empty-parens
+          back 'E'
+
+    case none
+      back 'N'
+
+# Combined root and per-declaration trivia-free CST digests
+# computed in a single walk.
+form canonical-facts
+  link root-hash, like text
+  link declarations, like list, like declaration-cst-hash
+
+task write-cst-canonical-list
+  take items, like list, like node
+  take chunks, like list, like text
+  like void
+  mark private
+  mark roam
+
+  chunks.push('[{items.length}:')
+
+  flex at, 0
+
+  walk items
+    take item
+
+    case is-above(at, 0)
+      chunks.push(',')
+
+    write-cst-canonical-node(item, chunks)
+
+    save at, add(at, 1)
+
+  chunks.push(']')
+
+# Append deterministic structural serialization of one CST node
+# into `chunks`, ignoring `span` and `comments`.
+task write-cst-canonical-node
+  take given, like node
+  take chunks, like list, like text
+  like void
+  mark private
+  mark roam
+
+  sift given
+    case group
+      chunks.push('G(')
+      chunks.push(maybe-boolean-canonical(optional))
+      chunks.push(';')
+      write-cst-canonical-list(nodes, chunks)
+      chunks.push(')')
+
+    case name
+      chunks.push('N(')
+      write-cst-canonical-list(parts, chunks)
+      chunks.push(')')
+
+    case text
+      chunks.push('T(')
+      chunks.push(maybe-text-canonical(scope))
+      chunks.push(';')
+      chunks.push(maybe-text-canonical(raw))
+      chunks.push(';')
+      write-cst-canonical-list(parts, chunks)
+      chunks.push(')')
+
+    case interpolation
+      chunks.push('I({depth};')
+      chunks.push(maybe-boolean-canonical(call))
+      chunks.push(';')
+
+      sift group
+        case some
+          take inner
+          chunks.push('S(')
+          write-cst-canonical-node(inner, chunks)
+          chunks.push(')')
+        case none
+          chunks.push('N')
+
+      chunks.push(')')
+
+    case chunk
+      take text, name chunk-text
+      take span, name chunk-span
+      take follows, name chunk-follows
+      chunks.push
+        'C({chunk-text.length}:{chunk-text};{follows-canonical(chunk-follows)})'
+
+    case integer
+      take value, name whole
+      take text, name written
+      chunks.push('Z({whole};{written.length}:{written})')
+    case decimal
+      take value, name fraction
+      take text, name written
+      chunks.push('D({written.length}:{written})')
+
+    case radix
+      take value, name whole
+      take text, name written
+      take span, name radix-span
+      take comments, name radix-comments
+      take radix, name radix-base
+      chunks.push('R({radix-base};{whole};{written.length}:{written})')
+
+task cst-canonical-list
+  take items, like list, like node
+  like text
+  mark private
+  mark roam
+
+  flex chunks, make list
+
+  write-cst-canonical-list(items, chunks)
+  back join(chunks, '')
+
+# Deterministic structural serialization of one CST node,
+# ignoring `span` and `comments`.
+task cst-canonical-node
+  take given, like node
+  like text
+  mark private
+  mark roam
+
+  flex chunks, make list
+
+  write-cst-canonical-node(given, chunks)
+  back join(chunks, '')
+
+# Deterministic structural hash of a single CST node, invariant
+# under spans and comments.
+task cst-hash-trivia-free
+  take given, like node
+  like text
+  mark roam
+
+  back hash-key(cst-canonical-node(given))
+
+# Deterministic structural hash of a list of CST nodes,
+# invariant under spans and comments.
+task cst-canonical-list-hash
+  take items, like list, like node
+  like text
+  mark roam
+
+  back hash-key(cst-canonical-list(items))
+
+# Deterministic structural hash of a full parsed `root-node`,
+# invariant under spans and comments.
+task root-cst-hash-trivia-free
+  take tree, like root-node
+  like text
+  mark roam
+
+  sift tree
+    case root
+      back hash-key(cst-canonical-list(nodes))
+
+task declaration-head-and-name
+  take given, like node
+  like list, like text
+  mark private
+  mark roam
+
+  flex out, make list
+
+  sift given
+    case group
+      flex head-word, ''
+      flex declared-name, ''
+
+      case is-above(nodes.length, 0)
+        save head-word, render-head(get(nodes, 0))
+
+      case is-above(nodes.length, 1)
+        flex second, get(nodes, 1)
+
+        sift second
+          case group
+            case is-above(second.nodes.length, 0)
+              save declared-name, render-head(get(second.nodes, 0))
+          miss save declared-name, render-head(second)
+
+      out.push(head-word)
+      out.push(declared-name)
+
+      back out
+
+    miss out.push(''), out.push(''), back out
+
+# Compute both the root trivia-free CST hash and all
+# per-declaration trivia-free CST hashes in a single pass over
+# `tree`.
+task canonical-file-facts
+  take tree, like root-node
+  like canonical-facts
+  mark roam
+
+  flex declarations, make list
+  flex encoded-items, make list
+
+  sift tree
+    case root
+      flex index, 0
+
+      walk nodes
+        take item
+        flex label, declaration-head-and-name(item)
+        flex encoded, cst-canonical-node(item)
+
+        encoded-items.push(encoded)
+
+        flex entry
+          make declaration-cst-hash
+            bind index, index
+            bind head, get(label, 0)
+            bind name, get(label, 1)
+            bind hash, hash-key(encoded)
+
+        declarations.push(entry)
+
+        save index, add(index, 1)
+
+  flex root-text, '[{encoded-items.length}:{join(encoded-items, ',')}]'
+
+  back
+    make canonical-facts
+      bind root-hash, hash-key(root-text)
+      bind declarations, declarations
+
+# Compute per-declaration trivia-free CST hashes for every
+# top-level declaration in `root`.
+task declaration-cst-hashes
+  take tree, like root-node
+  like list, like declaration-cst-hash
+  mark roam
+
+  flex out, make list
+
+  sift tree
+    case root
+      flex index, 0
+
+      walk nodes
+        take item
+        flex label, declaration-head-and-name(item)
+        flex entry
+          make declaration-cst-hash
+            bind index, index
+            bind head, get(label, 0)
+            bind name, get(label, 1)
+            bind hash, cst-hash-trivia-free(item)
+
+        out.push(entry)
+
+        save index, add(index, 1)
+
+  back out

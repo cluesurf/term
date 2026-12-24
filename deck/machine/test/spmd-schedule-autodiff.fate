@@ -1,0 +1,1459 @@
+# Verification Suite for ISPC SPMD `uniform`/`varying` SIMD,
+# Halide/Exo Verified Loop Schedules, Enzyme-Style Forward and
+# Reverse Automatic Differentiation, Padding-Optimal Field
+# Reordering, AoSoA Tile Layouts, and Taichi Sparse SNode
+# Spatial Layouts.
+
+load @fate/base/float
+  find absolute
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/machine/memory/layout
+  find aosoa-element-byte-offset
+  find machine-abi-model
+  find machine-field-spec
+  find machine-layout-type
+  find machine-struct-spec
+  find plan-aosoa-layout
+  find plan-sparse-snode-layout
+  find reorder-fields-minimal-padding
+  find snode-level-kind
+  find snode-level-spec
+  find snode-local-cell-index
+  find snode-morton-decode-2d
+  find snode-morton-decode-3d
+  find snode-morton-decode-4d
+  find snode-morton-encode-2d
+  find snode-morton-encode-3d
+  find snode-morton-encode-4d
+
+load @fate/machine/tir/autodiff
+  find autodiff-analyze-activity
+  find autodiff-eval-reverse-gradients
+  find autodiff-eval-tir-float
+  find autodiff-finite-difference-partial
+  find differentiate-forward
+  find differentiate-reverse
+
+load @fate/machine/tir/form
+  find tir-block
+  find tir-block-param
+  find tir-calling-convention
+  find tir-function
+  find tir-instruction
+  find tir-op
+  find tir-terminator
+  find tir-type
+
+load @fate/machine/tir/schedule
+  find make-schedule-axis
+  find make-schedule-program
+  find make-schedule-stage
+  find schedule-compute-at
+  find schedule-dependence-kind
+  find schedule-dependence-vector
+  find schedule-loop-axis
+  find schedule-memory-tier
+  find schedule-parallel
+  find schedule-reorder
+  find schedule-split
+  find schedule-stage
+  find schedule-stage-buffer
+  find schedule-tile
+  find schedule-unroll
+  find schedule-vectorize
+  find verify-schedule-transform
+
+load @fate/machine/tir/vectorize
+  find analyze-lane-uniformity
+  find count-vector-ops
+  find eval-vector-tir-function
+  find lift-tir-to-vector-function
+  find pass-vectorize-function
+  find prove-trip-count-congruent-zero
+  find spmd-blend-instruction-kind
+  find spmd-blend-kind-for-config
+  find spmd-default-options
+  find spmd-lower-function
+  find spmd-uniformity
+  find vector-config-aarch64-neon
+  find vector-config-strict-f64x4
+  find vector-config-strict-ieee
+  find vector-config-x86-64-avx2
+  find vector-isa-kind
+  find vector-runtime-value
+  find vector-target-config
+
+# ---- Local TIR builder helpers ----
+
+task mk-tir-inst, mark private
+  take result, like number
+  take result-type, like tir-type
+  take op, like tir-op
+  take label, like text
+  like tir-instruction
+
+  back
+    make tir-instruction
+      bind result, result
+      bind result-type, result-type
+      bind op, op
+      bind proof-proven-safe, true
+      bind source-label, label
+
+task mk-tir-unary-call, mark private
+  take result, like number
+  take result-type, like tir-type
+  take callee, like text
+  take arg-id, like number
+  take label, like text
+  like tir-instruction
+
+  flex args, like list, like number
+    make list
+
+  args.push(arg-id)
+
+  back
+    mk-tir-inst result
+      result-type
+      make tir-op.call
+        bind callee, callee
+        bind arguments, args
+      label
+
+task mk-tir-fma-call, mark private
+  take result, like number
+  take result-type, like tir-type
+  take a, like number
+  take b, like number
+  take c, like number
+  take label, like text
+  like tir-instruction
+
+  flex args, like list, like number
+    make list
+
+  args.push(a)
+  args.push(b)
+  args.push(c)
+
+  back
+    mk-tir-inst result
+      result-type
+      make tir-op.call
+        bind callee, 'fma'
+        bind arguments, args
+      label
+
+# Build an ISPC test function with:
+#   - Uniform parameters: `mode` (id 1), `scale` (id 2), `bias` (id 3)
+#   - Varying parameter: `x` (id 4)
+#   - Block 0: uniform branch `mode > 0` -> Block 1 (active) else Block 5 (returns 0.0)
+#   - Block 1: varying branch `x > 0.0` -> Block 2 (`x * scale + bias`) else Block 3 (`x * bias - scale`)
+#   - Block 4 (merge): receives blended result `r` (id 20), returns `r`
+task build-spmd-mixed-branch-function, mark private
+  like tir-function
+
+  flex params, like list, like tir-block-param
+    make list
+
+  params.push
+    make tir-block-param
+      bind value-id, 1
+      bind param-type, make tir-type.i32
+      bind name, 'mode'
+
+  params.push
+    make tir-block-param
+      bind value-id, 2
+      bind param-type, make tir-type.f64
+      bind name, 'scale'
+
+  params.push
+    make tir-block-param
+      bind value-id, 3
+      bind param-type, make tir-type.f64
+      bind name, 'bias'
+
+  params.push
+    make tir-block-param
+      bind value-id, 4
+      bind param-type, make tir-type.f64
+      bind name, 'x'
+
+  # Block 0: uniform check `mode > 0`.
+  flex b0-insts, like list, like tir-instruction
+    make list
+
+  b0-insts.push
+    mk-tir-inst 10
+      make tir-type.i32
+      make tir-op.const-int
+        bind value, 0
+        bind result-type, make tir-type.i32
+      'zero-int'
+
+  b0-insts.push
+    mk-tir-inst 11
+      make tir-type.bool
+      make tir-op.cmp-gt
+        bind left, 1
+        bind right, 10
+      'uniform-cond'
+
+  # Block 1: varying check `x > 0.0`.
+  flex b1-insts, like list, like tir-instruction
+    make list
+
+  b1-insts.push
+    mk-tir-inst 12
+      make tir-type.f64
+      make tir-op.const-float
+        bind value, 0.0
+        bind result-type, make tir-type.f64
+      'zero-float'
+
+  b1-insts.push
+    mk-tir-inst 13
+      make tir-type.bool
+      make tir-op.fcmp-gt
+        bind left, 4
+        bind right, 12
+      'varying-cond'
+
+  # Block 2 (then): `x * scale + bias`.
+  flex b2-insts, like list, like tir-instruction
+    make list
+
+  b2-insts.push
+    mk-tir-inst 14
+      make tir-type.f64
+      make tir-op.fmul
+        bind left, 4
+        bind right, 2
+      'then-mul'
+
+  b2-insts.push
+    mk-tir-inst 15
+      make tir-type.f64
+      make tir-op.fadd
+        bind left, 14
+        bind right, 3
+      'then-add'
+
+  flex b2-args, like list, like number
+    make list
+
+  b2-args.push(15)
+
+  # Block 3 (else): `x * bias - scale`.
+  flex b3-insts, like list, like tir-instruction
+    make list
+
+  b3-insts.push
+    mk-tir-inst 16
+      make tir-type.f64
+      make tir-op.fmul
+        bind left, 4
+        bind right, 3
+      'else-mul'
+
+  b3-insts.push
+    mk-tir-inst 17
+      make tir-type.f64
+      make tir-op.fsub
+        bind left, 16
+        bind right, 2
+      'else-sub'
+
+  flex b3-args, like list, like number
+    make list
+
+  b3-args.push(17)
+
+  # Block 4 (merge): receives phi parameter `20`, returns `20`.
+  flex b4-params, like list, like tir-block-param
+    make list
+
+  b4-params.push
+    make tir-block-param
+      bind value-id, 20
+      bind param-type, make tir-type.f64
+      bind name, 'merged-result'
+
+  # Block 5 (uniform else): returns `0.0`.
+  flex b5-insts, like list, like tir-instruction
+    make list
+
+  b5-insts.push
+    mk-tir-inst 21
+      make tir-type.f64
+      make tir-op.const-float
+        bind value, 0.0
+        bind result-type, make tir-type.f64
+      'fallback-zero'
+
+  flex blocks, like list, like tir-block
+    make list
+
+  blocks.push
+    make tir-block
+      bind id, 0
+      bind label, 'entry'
+      bind parameters, make list
+      bind instructions, b0-insts
+      bind terminator
+        make tir-terminator.branch
+          bind condition, 11
+          bind then-target, 1
+          bind then-arguments, make list
+          bind else-target, 5
+          bind else-arguments, make list
+
+  blocks.push
+    make tir-block
+      bind id, 1
+      bind label, 'active-entry'
+      bind parameters, make list
+      bind instructions, b1-insts
+      bind terminator
+        make tir-terminator.branch
+          bind condition, 13
+          bind then-target, 2
+          bind then-arguments, make list
+          bind else-target, 3
+          bind else-arguments, make list
+
+  blocks.push
+    make tir-block
+      bind id, 2
+      bind label, 'then-arm'
+      bind parameters, make list
+      bind instructions, b2-insts
+      bind terminator
+        make tir-terminator.jump
+          bind target, 4
+          bind arguments, b2-args
+
+  blocks.push
+    make tir-block
+      bind id, 3
+      bind label, 'else-arm'
+      bind parameters, make list
+      bind instructions, b3-insts
+      bind terminator
+        make tir-terminator.jump
+          bind target, 4
+          bind arguments, b3-args
+
+  blocks.push
+    make tir-block
+      bind id, 4
+      bind label, 'merge'
+      bind parameters, b4-params
+      bind instructions, make list
+      bind terminator
+        make tir-terminator.ret
+          bind has-value, true
+          bind value, 20
+
+  blocks.push
+    make tir-block
+      bind id, 5
+      bind label, 'uniform-else'
+      bind parameters, make list
+      bind instructions, b5-insts
+      bind terminator
+        make tir-terminator.ret
+          bind has-value, true
+          bind value, 21
+
+  back
+    make tir-function
+      bind name, 'spmd-mixed-kernel'
+      bind parameters, params
+      bind return-type, make tir-type.f64
+      bind blocks, blocks
+      bind next-value-id, 25
+      bind alloc-zero, true
+      bind leaf, true
+      bind calling-convention, make tir-calling-convention.term-fast
+      bind proof-facts, make list
+      bind is-exported, true
+
+# Build multi-variable AD kernel:
+#   f(x, y, c) = x*x*y + sin(x*y) + exp(x - y) + sqrt(y + 1.0)
+#                + log(x + 2.0) + (c * 3.0 + 7.0)
+# Parameter `c` (id 3) is INACTIVE (activity analysis must skip
+# `c * 3.0` and `+ 7.0`!).
+task build-autodiff-kernel, mark private
+  like tir-function
+
+  flex params, like list, like tir-block-param
+    make list
+
+  params.push
+    make tir-block-param
+      bind value-id, 1
+      bind param-type, make tir-type.f64
+      bind name, 'x'
+
+  params.push
+    make tir-block-param
+      bind value-id, 2
+      bind param-type, make tir-type.f64
+      bind name, 'y'
+
+  params.push
+    make tir-block-param
+      bind value-id, 3
+      bind param-type, make tir-type.f64
+      bind name, 'c-inactive'
+
+  firm f64-t, make tir-type.f64
+  flex insts, like list, like tir-instruction
+    make list
+
+  # Inactive constants and sub-expression: `c * 3.0 + 7.0`
+  insts.push
+    mk-tir-inst 10
+      f64-t
+      make tir-op.const-float
+        bind value, 3.0
+        bind result-type, f64-t
+      'c-three'
+
+  insts.push
+    mk-tir-inst 11
+      f64-t
+      make tir-op.const-float
+        bind value, 7.0
+        bind result-type, f64-t
+      'c-seven'
+
+  insts.push
+    mk-tir-inst 12
+      f64-t
+      make tir-op.fmul
+        bind left, 3
+        bind right, 10
+      'inactive-mul'
+
+  insts.push
+    mk-tir-inst 13
+      f64-t
+      make tir-op.fadd
+        bind left, 12
+        bind right, 11
+      'inactive-bias'
+
+  # Active terms:
+  # 14: x * x
+  insts.push
+    mk-tir-inst 14
+      f64-t
+      make tir-op.fmul
+        bind left, 1
+        bind right, 1
+      'x-sq'
+
+  # 15: (x * x) * y
+  insts.push
+    mk-tir-inst 15
+      f64-t
+      make tir-op.fmul
+        bind left, 14
+        bind right, 2
+      'x2-y'
+
+  # 16: x * y
+  insts.push
+    mk-tir-inst 16
+      f64-t
+      make tir-op.fmul
+        bind left, 1
+        bind right, 2
+      'xy'
+
+  # 17: sin(x * y)
+  insts.push(mk-tir-unary-call(17, f64-t, 'sin', 16, 'sin-xy'))
+
+  # 18: x - y
+  insts.push
+    mk-tir-inst 18
+      f64-t
+      make tir-op.fsub
+        bind left, 1
+        bind right, 2
+      'x-minus-y'
+
+  # 19: exp(x - y)
+  insts.push(mk-tir-unary-call(19, f64-t, 'exp', 18, 'exp-diff'))
+
+  # 20: 1.0, 21: y + 1.0, 22: sqrt(y + 1.0)
+  insts.push
+    mk-tir-inst 20
+      f64-t
+      make tir-op.const-float
+        bind value, 1.0
+        bind result-type, f64-t
+      'c-one'
+
+  insts.push
+    mk-tir-inst 21
+      f64-t
+      make tir-op.fadd
+        bind left, 2
+        bind right, 20
+      'y-plus-1'
+
+  insts.push(mk-tir-unary-call(22, f64-t, 'sqrt', 21, 'sqrt-y1'))
+
+  # 23: 2.0, 24: x + 2.0, 25: log(x + 2.0)
+  insts.push
+    mk-tir-inst 23
+      f64-t
+      make tir-op.const-float
+        bind value, 2.0
+        bind result-type, f64-t
+      'c-two'
+
+  insts.push
+    mk-tir-inst 24
+      f64-t
+      make tir-op.fadd
+        bind left, 1
+        bind right, 23
+      'x-plus-2'
+
+  insts.push(mk-tir-unary-call(25, f64-t, 'log', 24, 'log-x2'))
+
+  # Sum all terms + inactive bias `13`:
+  insts.push
+    mk-tir-inst 26
+      f64-t
+      make tir-op.fadd
+        bind left, 15
+        bind right, 17
+      's1'
+
+  insts.push
+    mk-tir-inst 27
+      f64-t
+      make tir-op.fadd
+        bind left, 26
+        bind right, 19
+      's2'
+
+  insts.push
+    mk-tir-inst 28
+      f64-t
+      make tir-op.fadd
+        bind left, 27
+        bind right, 22
+      's3'
+
+  insts.push
+    mk-tir-inst 29
+      f64-t
+      make tir-op.fadd
+        bind left, 28
+        bind right, 25
+      's4'
+
+  insts.push
+    mk-tir-inst 30
+      f64-t
+      make tir-op.fadd
+        bind left, 29
+        bind right, 13
+      'total'
+
+  flex blocks, like list, like tir-block
+    make list
+
+  blocks.push
+    make tir-block
+      bind id, 0
+      bind label, 'entry'
+      bind parameters, make list
+      bind instructions, insts
+      bind terminator
+        make tir-terminator.ret
+          bind has-value, true
+          bind value, 30
+
+  back
+    make tir-function
+      bind name, 'poly-trig-exp-kernel'
+      bind parameters, params
+      bind return-type, f64-t
+      bind blocks, blocks
+      bind next-value-id, 35
+      bind alloc-zero, true
+      bind leaf, false
+      bind calling-convention, make tir-calling-convention.term-fast
+      bind proof-facts, make list
+      bind is-exported, true
+
+# Build a looped AD kernel:
+#   acc_0 = x; for k in 0..3: acc_{k+1} = fma(acc_k, y, x)
+#   returns acc_3 = x * y^3 + x * y^2 + x * y + x
+task build-autodiff-loop-kernel, mark private
+  like tir-function
+
+  firm f64-t, make tir-type.f64
+  firm i64-t, make tir-type.i64
+
+  flex params, like list, like tir-block-param
+    make list
+
+  params.push
+    make tir-block-param
+      bind value-id, 1
+      bind param-type, f64-t
+      bind name, 'x'
+
+  params.push
+    make tir-block-param
+      bind value-id, 2
+      bind param-type, f64-t
+      bind name, 'y'
+
+  # Block 0: k0 = 0, limit = 3, step = 1; jump to header(0, x)
+  flex b0-insts, like list, like tir-instruction
+    make list
+
+  b0-insts.push
+    mk-tir-inst 10
+      i64-t
+      make tir-op.const-int
+        bind value, 0
+        bind result-type, i64-t
+      'k0'
+
+  b0-insts.push
+    mk-tir-inst 11
+      i64-t
+      make tir-op.const-int
+        bind value, 3
+        bind result-type, i64-t
+      'k-limit'
+
+  b0-insts.push
+    mk-tir-inst 12
+      i64-t
+      make tir-op.const-int
+        bind value, 1
+        bind result-type, i64-t
+      'k-step'
+
+  flex init-args, like list, like number
+    make list
+
+  init-args.push(10)
+  init-args.push(1)
+
+  # Block 1 (header): params (k=20, acc=21), cond k < 3
+  flex h-params, like list, like tir-block-param
+    make list
+
+  h-params.push
+    make tir-block-param
+      bind value-id, 20
+      bind param-type, i64-t
+      bind name, 'k'
+
+  h-params.push
+    make tir-block-param
+      bind value-id, 21
+      bind param-type, f64-t
+      bind name, 'acc'
+
+  flex h-insts, like list, like tir-instruction
+    make list
+
+  h-insts.push
+    mk-tir-inst 22
+      make tir-type.bool
+      make tir-op.cmp-lt
+        bind left, 20
+        bind right, 11
+      'loop-cond'
+
+  # Block 2 (body): next-acc = fma(acc, y, x), next-k = k + 1
+  flex body-insts, like list, like tir-instruction
+    make list
+
+  body-insts.push(mk-tir-fma-call(23, f64-t, 21, 2, 1, 'loop-fma'))
+  body-insts.push
+    mk-tir-inst 24
+      i64-t
+      make tir-op.add-unchecked
+        bind left, 20
+        bind right, 12
+      'next-k'
+
+  flex back-args, like list, like number
+    make list
+
+  back-args.push(24)
+  back-args.push(23)
+
+  flex blocks, like list, like tir-block
+    make list
+
+  blocks.push
+    make tir-block
+      bind id, 0
+      bind label, 'entry'
+      bind parameters, make list
+      bind instructions, b0-insts
+      bind terminator
+        make tir-terminator.jump
+          bind target, 1
+          bind arguments, init-args
+
+  blocks.push
+    make tir-block
+      bind id, 1
+      bind label, 'header'
+      bind parameters, h-params
+      bind instructions, h-insts
+      bind terminator
+        make tir-terminator.branch
+          bind condition, 22
+          bind then-target, 2
+          bind then-arguments, make list
+          bind else-target, 3
+          bind else-arguments, make list
+
+  blocks.push
+    make tir-block
+      bind id, 2
+      bind label, 'body'
+      bind parameters, make list
+      bind instructions, body-insts
+      bind terminator
+        make tir-terminator.jump
+          bind target, 1
+          bind arguments, back-args
+
+  blocks.push
+    make tir-block
+      bind id, 3
+      bind label, 'exit'
+      bind parameters, make list
+      bind instructions, make list
+      bind terminator
+        make tir-terminator.ret
+          bind has-value, true
+          bind value, 21
+
+  back
+    make tir-function
+      bind name, 'horner-loop-kernel'
+      bind parameters, params
+      bind return-type, f64-t
+      bind blocks, blocks
+      bind next-value-id, 30
+      bind alloc-zero, true
+      bind leaf, false
+      bind calling-convention, make tir-calling-convention.term-fast
+      bind proof-facts, make list
+      bind is-exported, true
+
+# ---- TEST 1: ISPC uniform/varying lane-divergence & masked SIMD ----
+
+test 'ISPC lane-uniformity keeps uniform branches scalar and lowers varying branches to masked SIMD blend'
+  firm kernel, build-spmd-mixed-branch-function()
+
+  flex varying-ids, like list, like number
+    make list
+
+  varying-ids.push(4)
+
+  firm report, analyze-lane-uniformity(kernel, varying-ids)
+
+  want is-equal(report.uniform-branch-count, 1)
+  want is-equal(report.varying-branch-count, 1)
+  want is-above(report.uniform-value-count, 0)
+  want is-above(report.varying-value-count, 0)
+
+  # Lower for NEON 4-wide with default strict-IEEE non-contracting mode.
+  firm neon-cfg, vector-config-strict-ieee(vector-config-aarch64-neon())
+  firm opts, spmd-default-options(neon-cfg, varying-ids)
+  firm lowered, spmd-lower-function(kernel, opts)
+
+  want lowered.strict-ieee-enforced
+  want is-equal(lowered.uniform-branches-kept-scalar, 1)
+  want is-equal(lowered.varying-branches-predicated, 1)
+  want is-equal(lowered.blends-emitted, 1)
+  want is-above(lowered.broadcasts-emitted, 0)
+
+  sift lowered.blend-kind
+    case neon-bsl
+      want true
+    miss
+      want false
+
+  # Check AVX2 -> sse-avx-blendv and 16-wide AVX-512 -> avx512-opmask.
+  sift spmd-blend-kind-for-config(vector-config-x86-64-avx2())
+    case sse-avx-blendv
+      want true
+    miss
+      want false
+
+  firm avx512-cfg
+    make vector-target-config
+      bind target-name, 'x86-64-avx512'
+      bind isa-kind, make vector-isa-kind.avx2-f32x8
+      bind lane-width, 16
+      bind has-simd, true
+      bind has-fma, true
+      bind allow-approximate, false
+      bind vector-load-cost, 4
+      bind vector-op-cost, 2
+      bind scalar-op-cost, 2
+      bind loop-overhead-cost, 4
+
+  sift spmd-blend-kind-for-config(avx512-cfg)
+    case avx512-opmask
+      want true
+    miss
+      want false
+
+  firm counts, count-vector-ops(lowered.function)
+  want is-equal(counts.simd-blend-count, 1)
+  want is-equal(counts.simd-mask-cmp-count, 1)
+
+  # Verify bit-exact lane-by-lane equivalence between scalar TIR
+  # and predicated 4-lane SPMD TIR on mixed positive/negative lanes.
+  firm scalar-vfn, lift-tir-to-vector-function(kernel)
+  flex lane-xs, like list, like float
+    make list
+
+  lane-xs.push(subtract(0.0, 2.0))
+  lane-xs.push(subtract(0.0, 0.5))
+  lane-xs.push(0.5)
+  lane-xs.push(3.0)
+
+  flex empty-fmem
+    like hash
+      like number
+      like float
+    make hash
+
+  flex empty-imem
+    like hash
+      like number
+      like number
+    make hash
+
+  flex spmd-args, like list, like vector-runtime-value
+    make list
+
+  spmd-args.push(make vector-runtime-value.r-int, bind value, 1)
+  spmd-args.push(make vector-runtime-value.r-float, bind value, 2.5)
+  spmd-args.push(make vector-runtime-value.r-float, bind value, 1.25)
+  spmd-args.push(make vector-runtime-value.r-vec-float, bind lanes, lane-xs)
+
+  firm vec-eval, eval-vector-tir-function(lowered.function, spmd-args, empty-fmem, empty-imem, 500)
+  want vec-eval.ok
+  want is-above(vec-eval.simd-instructions-executed, 0)
+
+  sift vec-eval.value
+    case r-vec-float
+      take lanes, name actual-lanes
+      want is-equal(actual-lanes.length, 4)
+
+      flex lane-idx, 0
+
+      walk case, is-below(lane-idx, 4)
+        flex s-args, like list, like vector-runtime-value
+          make list
+
+        s-args.push(make vector-runtime-value.r-int, bind value, 1)
+        s-args.push(make vector-runtime-value.r-float, bind value, 2.5)
+        s-args.push(make vector-runtime-value.r-float, bind value, 1.25)
+        s-args.push(make vector-runtime-value.r-float, bind value, lane-xs.get(lane-idx))
+
+        firm sc-eval, eval-vector-tir-function(scalar-vfn, s-args, empty-fmem, empty-imem, 500)
+        want sc-eval.ok
+
+        sift sc-eval.value
+          case r-float
+            take value, name expected
+            want is-equal(actual-lanes.get(lane-idx), expected)
+          miss
+            want false
+
+        save lane-idx, add(lane-idx, 1)
+    miss
+      want false
+
+# ---- TEST 2: Halide/Exo composable schedules + negative controls ----
+
+test 'Halide/Exo schedule transforms tile, parallel, vectorize, unroll, stage-buffer, and compute-at with verification'
+  flex axes, like list, like schedule-loop-axis
+    make list
+
+  axes.push(make-schedule-axis('y', 0, 64, 1))
+  axes.push(make-schedule-axis('x', 0, 64, 1))
+
+  firm base-stage, make-schedule-stage('blur-y', axes, make list)
+  firm tiled, schedule-tile(base-stage, 'y', 'x', 8, 8)
+
+  want tiled.ok
+  want tiled.validation-accepted
+  want is-equal(tiled.stage.axes.length, 4)
+  want is-equal(tiled.stage.axes.get(0).id, 'y-outer')
+  want is-equal(tiled.stage.axes.get(1).id, 'x-outer')
+  want is-equal(tiled.stage.axes.get(2).id, 'y-inner')
+  want is-equal(tiled.stage.axes.get(3).id, 'x-inner')
+
+  firm par, schedule-parallel(tiled.stage, 'y-outer')
+  want par.ok
+  want par.stage.axes.get(0).is-parallel
+
+  firm vec, schedule-vectorize(par.stage, 'x-inner', 8)
+  want vec.ok
+  want is-equal(vec.stage.axes.get(3).vector-width, 8)
+
+  firm unr, schedule-unroll(vec.stage, 'y-inner', 4)
+  want unr.ok
+  want is-equal(unr.stage.axes.get(2).unroll-factor, 4)
+
+  # Stage 8x8 tile of 4-byte f32 (256 B) into L1 cache -> succeeds.
+  firm staged-ok
+    schedule-stage-buffer unr.stage
+      'x-outer'
+      'tile-a'
+      make schedule-memory-tier.l1-cache
+      4
+
+  want staged-ok.ok
+  want is-equal(staged-ok.stage.staged-buffers.length, 1)
+  want is-equal(staged-ok.stage.staged-buffers.get(0).tile-elements, 64)
+  want is-equal(staged-ok.stage.staged-buffers.get(0).byte-size, 256)
+
+  # Negative control: staging 64 * 8 = 512 bytes into 256-byte register-file fails.
+  firm staged-overflow
+    schedule-stage-buffer unr.stage
+      'x-outer'
+      'tile-big'
+      make schedule-memory-tier.register-file
+      8
+
+  want not(staged-overflow.ok)
+
+  # Verify full schedule equivalence (dependence + bounds + translation-validate + TIR reshape).
+  firm verify-res, verify-schedule-transform(base-stage, staged-ok.stage)
+  want verify-res.ok
+  want verify-res.dependence-legal
+  want verify-res.bounds-equivalent
+  want verify-res.translation-valid
+  want verify-res.reshape-valid
+
+  # Producer-consumer `compute-at` fusion.
+  firm prod-stage, make-schedule-stage('blur-x', axes, make list)
+  flex prog-stages, like list, like schedule-stage
+    make list
+
+  prog-stages.push(prod-stage)
+  prog-stages.push(staged-ok.stage)
+
+  firm prog, make-schedule-program('blur-pipeline', prog-stages)
+  firm fused, schedule-compute-at(prog, 'blur-x', 'blur-y', 'x-outer')
+
+  want fused.ok
+  want fused.validation-accepted
+  want is-equal(fused.program.stages.get(1).fusion-bindings.length, 1)
+  want is-equal(fused.program.stages.get(1).fusion-bindings.get(0).cache-footprint-elements, 64)
+
+test 'Halide/Exo schedule verifier rejects illegal loop-carried dependence interchange, tiling, and parallelization'
+  # Wavefront loop `(i, j)` with RAW dependence distance `[1, -1]`.
+  flex axes, like list, like schedule-loop-axis
+    make list
+
+  axes.push(make-schedule-axis('i', 0, 32, 1))
+  axes.push(make-schedule-axis('j', 0, 32, 1))
+
+  flex dists, like list, like number
+    make list
+
+  dists.push(1)
+  dists.push(subtract(0, 1))
+
+  flex deps, like list, like schedule-dependence-vector
+    make list
+
+  deps.push
+    make schedule-dependence-vector
+      bind kind, make schedule-dependence-kind.flow-raw
+      bind tensor-name, 'grid'
+      bind distances, dists
+      bind has-unknown-distance, false
+
+  firm dep-stage, make-schedule-stage('wavefront', axes, deps)
+
+  # Interchanging `(i, j) -> (j, i)` flips `[1, -1]` to `[-1, 1]` -> MUST BE REJECTED!
+  flex bad-perm, like list, like number
+    make list
+
+  bad-perm.push(1)
+  bad-perm.push(0)
+
+  firm bad-reorder, schedule-reorder(dep-stage, bad-perm)
+  want not(bad-reorder.ok)
+  want not(bad-reorder.validation-accepted)
+  want is-present(bad-reorder.diagnostic)
+
+  # Tiling `(i, j)` with `[1, -1]` also violates dependence -> MUST BE REJECTED!
+  firm bad-tile, schedule-tile(dep-stage, 'i', 'j', 4, 4)
+  want not(bad-tile.ok)
+
+  # Parallelizing `i` with carried distance `1` -> MUST BE REJECTED!
+  firm bad-par, schedule-parallel(dep-stage, 'i')
+  want not(bad-par.ok)
+
+  # 1D recurrence with carried distance `[1]` -> vectorization MUST BE REJECTED!
+  flex axes-1d, like list, like schedule-loop-axis
+    make list
+
+  axes-1d.push(make-schedule-axis('k', 0, 64, 1))
+
+  flex dist-1d, like list, like number
+    make list
+
+  dist-1d.push(1)
+
+  flex deps-1d, like list, like schedule-dependence-vector
+    make list
+
+  deps-1d.push
+    make schedule-dependence-vector
+      bind kind, make schedule-dependence-kind.flow-raw
+      bind tensor-name, 'recurrence'
+      bind distances, dist-1d
+      bind has-unknown-distance, false
+
+  firm rec-stage, make-schedule-stage('prefix-sum', axes-1d, deps-1d)
+  firm bad-vec, schedule-vectorize(rec-stage, 'k', 4)
+  want not(bad-vec.ok)
+
+# ---- TEST 3: Enzyme-style Forward-Mode & Reverse-Mode AD ----
+
+test 'Enzyme forward-mode and reverse-mode AD match finite differences to < 1e-6 and skip inactive values'
+  firm kernel, build-autodiff-kernel()
+
+  flex active-ids, like list, like number
+    make list
+
+  active-ids.push(1)
+  active-ids.push(2)
+
+  # 1. Activity analysis must mark `c-inactive` (3) and its ops (12, 13) inactive!
+  firm act, autodiff-analyze-activity(kernel, active-ids)
+  want act.active-values.get-or(1, false)
+  want act.active-values.get-or(2, false)
+  want not(act.active-values.get-or(3, false))
+  want not(act.active-values.get-or(12, false))
+  want not(act.active-values.get-or(13, false))
+  want act.active-values.get-or(30, false)
+  want is-above(act.inactive-instruction-count, 0)
+
+  # 2. Forward-mode AD emits verified Region-SSA TIR and skips inactive ops.
+  firm fwd, differentiate-forward(kernel, active-ids)
+  want fwd.ok
+  want fwd.reshape-verified
+  want is-above(fwd.tangent-instructions-emitted, 0)
+  want is-above(fwd.skipped-inactive-instructions, 0)
+
+  flex point, like list, like float
+    make list
+
+  point.push(1.2)
+  point.push(0.7)
+  point.push(5.0)
+
+  firm fd-dx, autodiff-finite-difference-partial(kernel, point, 0, 0.000001)
+  firm fd-dy, autodiff-finite-difference-partial(kernel, point, 1, 0.000001)
+
+  # Evaluate forward-mode df/dx (dx=1, dy=0) and df/dy (dx=0, dy=1).
+  flex fwd-args-x, like list, like float
+    make list
+
+  fwd-args-x.push(1.2)
+  fwd-args-x.push(0.7)
+  fwd-args-x.push(5.0)
+  fwd-args-x.push(1.0)
+  fwd-args-x.push(0.0)
+
+  flex fwd-args-y, like list, like float
+    make list
+
+  fwd-args-y.push(1.2)
+  fwd-args-y.push(0.7)
+  fwd-args-y.push(5.0)
+  fwd-args-y.push(0.0)
+  fwd-args-y.push(1.0)
+
+  firm fwd-eval-x, autodiff-eval-tir-float(fwd.function, fwd-args-x)
+  firm fwd-eval-y, autodiff-eval-tir-float(fwd.function, fwd-args-y)
+
+  want fwd-eval-x.ok
+  want fwd-eval-y.ok
+  want is-below(absolute(subtract(fwd-eval-x.value, fd-dx)), 0.000001)
+  want is-below(absolute(subtract(fwd-eval-y.value, fd-dy)), 0.000001)
+
+  # 3. Reverse-mode AD TIR compilation for both `df/dx` and `df/dy`.
+  firm rev-x, differentiate-reverse(kernel, active-ids, 1)
+  firm rev-y, differentiate-reverse(kernel, active-ids, 2)
+
+  want rev-x.ok
+  want rev-x.reshape-verified
+  want rev-y.ok
+  want rev-y.reshape-verified
+  want is-above(rev-x.skipped-inactive-instructions, 0)
+
+  flex rev-inputs, like list, like float
+    make list
+
+  rev-inputs.push(1.2)
+  rev-inputs.push(0.7)
+  rev-inputs.push(5.0)
+  rev-inputs.push(1.0)
+
+  firm rev-eval-x, autodiff-eval-tir-float(rev-x.function, rev-inputs)
+  firm rev-eval-y, autodiff-eval-tir-float(rev-y.function, rev-inputs)
+
+  want rev-eval-x.ok
+  want rev-eval-y.ok
+  want is-below(absolute(subtract(rev-eval-x.value, fd-dx)), 0.000001)
+  want is-below(absolute(subtract(rev-eval-y.value, fd-dy)), 0.000001)
+  want is-below(absolute(subtract(rev-eval-x.value, fwd-eval-x.value)), 0.000000001)
+  want is-below(absolute(subtract(rev-eval-y.value, fwd-eval-y.value)), 0.000000001)
+
+  # 4. Dynamic tape-backed reverse pass computes all gradients in one sweep.
+  firm tape-res, autodiff-eval-reverse-gradients(kernel, point, active-ids)
+  want tape-res.ok
+  want is-above(tape-res.inactive-ops-skipped, 0)
+  want is-below(absolute(subtract(tape-res.gradients.get-or(1, 0.0), fd-dx)), 0.000001)
+  want is-below(absolute(subtract(tape-res.gradients.get-or(2, 0.0), fd-dy)), 0.000001)
+
+test 'Enzyme forward-mode and tape-backed reverse-mode AD differentiate loops accurately'
+  firm loop-fn, build-autodiff-loop-kernel()
+
+  flex active-ids, like list, like number
+    make list
+
+  active-ids.push(1)
+  active-ids.push(2)
+
+  flex pt, like list, like float
+    make list
+
+  pt.push(1.5)
+  pt.push(0.8)
+
+  # Analytical: f(x, y) = x * (1 + y + y^2 + y^3)
+  #   df/dx = 1 + y + y^2 + y^3 = 1 + 0.8 + 0.64 + 0.512 = 2.952
+  #   df/dy = x * (1 + 2y + 3y^2) = 1.5 * (1 + 1.6 + 1.92) = 6.78
+  firm fwd-loop, differentiate-forward(loop-fn, active-ids)
+  want fwd-loop.ok
+  want fwd-loop.reshape-verified
+
+  flex fwd-dx-in, like list, like float
+    make list
+
+  fwd-dx-in.push(1.5)
+  fwd-dx-in.push(0.8)
+  fwd-dx-in.push(1.0)
+  fwd-dx-in.push(0.0)
+
+  flex fwd-dy-in, like list, like float
+    make list
+
+  fwd-dy-in.push(1.5)
+  fwd-dy-in.push(0.8)
+  fwd-dy-in.push(0.0)
+  fwd-dy-in.push(1.0)
+
+  firm fwd-dx, autodiff-eval-tir-float(fwd-loop.function, fwd-dx-in)
+  firm fwd-dy, autodiff-eval-tir-float(fwd-loop.function, fwd-dy-in)
+  want fwd-dx.ok
+  want fwd-dy.ok
+  want is-below(absolute(subtract(fwd-dx.value, 2.952)), 0.000001)
+  want is-below(absolute(subtract(fwd-dy.value, 6.78)), 0.000001)
+
+  firm rev-loop, autodiff-eval-reverse-gradients(loop-fn, pt, active-ids)
+  want rev-loop.ok
+  want is-below(absolute(subtract(rev-loop.gradients.get-or(1, 0.0), 2.952)), 0.000001)
+  want is-below(absolute(subtract(rev-loop.gradients.get-or(2, 0.0), 6.78)), 0.000001)
+
+# ---- TEST 4: Field Reordering, AoSoA Tile Layouts & Taichi Sparse SNode ----
+
+test 'Automatic field reordering eliminates interior padding and respects repr-c'
+  firm lp64, make machine-abi-model.lp64
+
+  # `(u8, i64, u8, i32, u8)` -> 32 B declared, 16 B reordered (16 B saved!).
+  flex fields-32, like list, like machine-field-spec
+    make list
+
+  fields-32.push
+    make machine-field-spec
+      bind name, 'a-u8'
+      bind field-type, make machine-layout-type.u8
+  fields-32.push
+    make machine-field-spec
+      bind name, 'b-i64'
+      bind field-type, make machine-layout-type.i64
+  fields-32.push
+    make machine-field-spec
+      bind name, 'c-u8'
+      bind field-type, make machine-layout-type.u8
+  fields-32.push
+    make machine-field-spec
+      bind name, 'd-i32'
+      bind field-type, make machine-layout-type.i32
+  fields-32.push
+    make machine-field-spec
+      bind name, 'e-u8'
+      bind field-type, make machine-layout-type.u8
+
+  firm spec-auto
+    make machine-struct-spec
+      bind name, 'padded-record'
+      bind fields, fields-32
+      bind packed, false
+      bind repr-c, false
+      bind minimum-alignment, 1
+
+  firm report, reorder-fields-minimal-padding(spec-auto, lp64)
+  want report.reordered
+  want not(report.respected-repr-c)
+  want is-equal(report.original-size-bytes, 32)
+  want is-equal(report.optimized-size-bytes, 16)
+  want is-equal(report.bytes-saved, 16)
+  want is-equal(report.padding-eliminated-bytes, 16)
+  want is-equal(report.field-order-after.get(0), 'b-i64')
+  want is-equal(report.field-order-after.get(1), 'd-i32')
+
+  # Negative control: `repr-c: true` preserves declared order with 0 reordering.
+  firm spec-c
+    make machine-struct-spec
+      bind name, 'c-abi-record'
+      bind fields, fields-32
+      bind packed, false
+      bind repr-c, true
+      bind minimum-alignment, 1
+
+  firm c-report, reorder-fields-minimal-padding(spec-c, lp64)
+  want c-report.respected-repr-c
+  want not(c-report.reordered)
+  want is-equal(c-report.original-size-bytes, 32)
+  want is-equal(c-report.optimized-size-bytes, 32)
+  want is-equal(c-report.bytes-saved, 0)
+
+test 'AoSoA planner packs cache-line-aligned SIMD tiles with contiguous lane offsets'
+  firm lp64, make machine-abi-model.lp64
+
+  flex fields, like list, like machine-field-spec
+    make list
+
+  fields.push
+    make machine-field-spec
+      bind name, 'x'
+      bind field-type, make machine-layout-type.f32
+  fields.push
+    make machine-field-spec
+      bind name, 'y'
+      bind field-type, make machine-layout-type.f32
+  fields.push
+    make machine-field-spec
+      bind name, 'z'
+      bind field-type, make machine-layout-type.f32
+  fields.push
+    make machine-field-spec
+      bind name, 'mass'
+      bind field-type, make machine-layout-type.f32
+
+  firm particle-spec
+    make machine-struct-spec
+      bind name, 'particle'
+      bind fields, fields
+      bind packed, false
+      bind repr-c, false
+      bind minimum-alignment, 1
+
+  firm plan, plan-aosoa-layout(particle-spec, lp64, 8, 100, 64)
+  want plan.valid
+  want plan.contiguous-simd-loads
+  want is-equal(plan.lane-width, 8)
+  want is-equal(plan.tile-count, 13)
+  want is-equal(plan.tile-raw-bytes, 128)
+  want is-equal(plan.tile-stride-bytes, 128)
+  want is-equal(plan.total-buffer-bytes, 1664)
+  want is-equal(plan.field-slices.length, 4)
+
+  # Verify contiguous 4-byte SIMD lane stride within tile 0 and
+  # 128-byte tile jump from index 0 -> index 8.
+  firm x0, aosoa-element-byte-offset(plan, 'x', 0)
+  firm x1, aosoa-element-byte-offset(plan, 'x', 1)
+  firm x7, aosoa-element-byte-offset(plan, 'x', 7)
+  firm x8, aosoa-element-byte-offset(plan, 'x', 8)
+  firm y0, aosoa-element-byte-offset(plan, 'y', 0)
+
+  want is-equal(subtract(x1, x0), 4)
+  want is-equal(subtract(x7, x0), 28)
+  want is-equal(subtract(x8, x0), 128)
+  want is-equal(subtract(y0, x0), 32)
+
+  # Invalid lane width rejected cleanly.
+  firm bad-plan, plan-aosoa-layout(particle-spec, lp64, 3, 100, 64)
+  want not(bad-plan.valid)
+
+test 'Taichi sparse SNode plans dense -> bitmasked -> pointer hierarchy and O(1) 2D/3D/4D Morton encoding'
+  firm lp64, make machine-abi-model.lp64
+
+  flex levels, like list, like snode-level-spec
+    make list
+
+  levels.push
+    make snode-level-spec
+      bind name, 'root-dense'
+      bind kind, make snode-level-kind.snode-dense
+      bind branching-extent, 4
+
+  levels.push
+    make snode-level-spec
+      bind name, 'mid-bitmasked'
+      bind kind, make snode-level-kind.snode-bitmasked
+      bind branching-extent, 4
+
+  levels.push
+    make snode-level-spec
+      bind name, 'leaf-pointer'
+      bind kind, make snode-level-kind.snode-pointer
+      bind branching-extent, 2
+
+  firm splan, plan-sparse-snode-layout('voxel-grid', 3, 16, levels, lp64)
+  want splan.valid
+  want is-equal(splan.dimensions, 3)
+  want is-equal(splan.total-virtual-extent-per-axis, 32)
+  want is-equal(splan.total-virtual-cells, 32768)
+  want is-equal(splan.levels.length, 3)
+
+  # Level 0 (dense 4^3 = 64): no bitmask.
+  want is-equal(splan.levels.get(0).cells-per-block, 64)
+  want is-equal(splan.levels.get(0).bitmask-words, 0)
+  want is-equal(splan.levels.get(0).payload-offset-bytes, 0)
+
+  # Level 1 (bitmasked 4^3 = 64): 1 bitmask word (64 bits), payload aligned to 64 B.
+  want is-equal(splan.levels.get(1).cells-per-block, 64)
+  want is-equal(splan.levels.get(1).bitmask-words, 1)
+  want is-equal(splan.levels.get(1).payload-offset-bytes, 64)
+
+  # Level 2 (pointer 2^3 = 8): 1 bitmask word, 8 * 8-byte pointers = 64 B -> 128 B total.
+  want is-equal(splan.levels.get(2).cells-per-block, 8)
+  want is-equal(splan.levels.get(2).bitmask-words, 1)
+  want is-equal(splan.levels.get(2).child-stride-bytes, 8)
+  want is-equal(splan.levels.get(2).block-total-bytes, 128)
+
+  # O(1) Morton / Z-order exact round-trip for 2D, 3D, and 4D coordinates.
+  firm m2, snode-morton-encode-2d(13, 27)
+  firm d2, snode-morton-decode-2d(m2)
+  want is-equal(d2.x, 13)
+  want is-equal(d2.y, 27)
+
+  firm m3, snode-morton-encode-3d(11, 29, 7)
+  firm d3, snode-morton-decode-3d(m3)
+  want is-equal(d3.x, 11)
+  want is-equal(d3.y, 29)
+  want is-equal(d3.z, 7)
+
+  firm m4, snode-morton-encode-4d(5, 19, 3, 14)
+  firm d4, snode-morton-decode-4d(m4)
+  want is-equal(d4.x, 5)
+  want is-equal(d4.y, 19)
+  want is-equal(d4.z, 3)
+  want is-equal(d4.w, 14)
+
+  # Local cell index inside 4^3 block: `(1, 1, 1) -> 0b111 == 7`.
+  want is-equal(snode-local-cell-index(5, 9, 13, 0, 3, 4), 7)
+
+test 'Strict-IEEE non-FMA-contraction and N mod k == 0 zero-epilogue proof elision'
+  firm strict-cfg, vector-config-strict-ieee(vector-config-aarch64-neon())
+  want not(strict-cfg.allow-approximate)
+
+  # Build a counted loop `0..16` (divisible by 4 -> epilogue elided)
+  # and `0..13` (not divisible by 4 -> epilogue retained).
+  firm i64-t, make tir-type.i64
+  flex insts-16, like list, like tir-instruction
+    make list
+
+  insts-16.push
+    mk-tir-inst 10
+      i64-t
+      make tir-op.const-int
+        bind value, 0
+        bind result-type, i64-t
+      'init-0'
+
+  insts-16.push
+    mk-tir-inst 11
+      i64-t
+      make tir-op.const-int
+        bind value, 16
+        bind result-type, i64-t
+      'limit-16'
+
+  insts-16.push
+    mk-tir-inst 12
+      i64-t
+      make tir-op.const-int
+        bind value, 13
+        bind result-type, i64-t
+      'limit-13'
+
+  flex blocks, like list, like tir-block
+    make list
+
+  blocks.push
+    make tir-block
+      bind id, 0
+      bind label, 'entry'
+      bind parameters, make list
+      bind instructions, insts-16
+      bind terminator
+        make tir-terminator.ret
+          bind has-value, true
+          bind value, 10
+
+  firm dummy-fn
+    make tir-function
+      bind name, 'congruence-check'
+      bind parameters, make list
+      bind return-type, i64-t
+      bind blocks, blocks
+      bind next-value-id, 20
+      bind alloc-zero, true
+      bind leaf, true
+      bind calling-convention, make tir-calling-convention.term-fast
+      bind proof-facts, make list
+      bind is-exported, true
+
+  want prove-trip-count-congruent-zero(dummy-fn, 10, 11, 4)
+  want prove-trip-count-congruent-zero(dummy-fn, 10, 11, 8)
+  want not(prove-trip-count-congruent-zero(dummy-fn, 10, 12, 4))
+  want not(prove-trip-count-congruent-zero(dummy-fn, 10, 12, 8))

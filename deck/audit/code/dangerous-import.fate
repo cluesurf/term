@@ -1,0 +1,186 @@
+# Rule scan/native-danger: a `dock load` of a host module that
+# gives arbitrary command or code execution. Importing one is
+# not always a bug, but every use is worth a security review, so
+# the rule names the import site. This is the structural,
+# always-correct half of the code scan (taint-tracking.term adds
+# data-flow reasoning on top).
+#
+# Ported from deck/audit/code/rule/native-danger.ts. The rule is a
+# task answering the code-rule record, native-danger-rule(), where
+# the original was the constant nativeDangerRule; the face holds
+# one. Typed over @fate/compiler/compile/node and @fate/base/text,
+# with no host binds.
+load ./rule-running
+  find code-rule
+  find point-of
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find ends-with
+  find starts-with
+  find to-lower-case
+
+load @fate/compiler/compile/node
+  find statement
+  find native-kind
+
+load ./scan/shapes
+  find scan-finding
+  find scan-point
+  find trace-step
+  find code-finding
+
+# which dangerous module the name is, the first that matches: 0
+# child_process, 1 vm, 2 eval or Function, -1 none
+task danger-kind, mark private
+  take module, like text
+  like number
+
+  case
+    or
+      is-equal(module, 'child_process')
+      ends-with(module, ':child_process')
+      ends-with(module, '/child_process')
+
+    back 0
+  case
+    or
+      is-equal(module, 'vm')
+      ends-with(module, ':vm')
+      ends-with(module, '/vm')
+
+    back 1
+
+  firm lower, to-lower-case(module)
+
+  case
+    or
+      is-equal(lower, 'eval')
+      ends-with(lower, ':eval')
+      ends-with(lower, '.eval')
+
+    back 2
+  case
+    or
+      is-equal(module, 'Function')
+      ends-with(module, ':Function')
+      ends-with(module, '.Function')
+
+    back 2
+
+  back -1
+
+# the finding, scan-shapes.term's: the original's `{ kind: "code",
+# ruleId, severity, message, at }`, no trace
+task danger-finding, mark private
+  take id, like text
+  take severity, like text
+  take module, like text
+  take what, like text
+  take at, like scan-point
+  like scan-finding
+
+  flex trace, like list, like trace-step
+    make list
+
+  back
+    code-finding id
+      severity
+      'imports "{module}", which {what}. Review every use for untrusted input'
+      at
+      trace
+
+task native-danger-id
+  like text
+
+  back 'scan/native-danger'
+
+# the findings of one program: every dangerous module it docks,
+# in program order
+task check-dangerous-imports, mark private
+  take program, like list, like statement
+  take file, like text
+  like list, like scan-finding
+
+  flex findings, like list, like scan-finding
+    make list
+
+  walk program
+    take statement
+
+    sift statement
+      case native
+        flex is-module, false
+
+        sift kind
+          case some
+            take native-type
+
+            sift native-type
+              case module
+                save is-module, true
+              case type
+                firm nothing, 0
+
+          case none
+            firm nothing, 0
+
+        case not(is-module)
+          turn next
+
+        firm matched-kind, danger-kind(module)
+
+        case is-equal(matched-kind, -1)
+          turn next
+
+        flex severity, 'high'
+        flex what, 'runs host commands (child_process)'
+
+        case is-equal(matched-kind, 1)
+          save what, 'evaluates code in a VM context'
+
+        case is-equal(matched-kind, 2)
+          save severity, 'critical'
+          save what, 'evaluates arbitrary code (eval / Function)'
+
+        firm at, point-of(file, span)
+
+        findings.push danger-finding(native-danger-id(), severity, module, what, at)
+
+      # Raw foreign-code `bind` with `role <lang>` blocks grant arbitrary host execution
+      case
+        bind
+        firm at, point-of(file, span)
+        flex trace, like list, like trace-step
+          make list
+
+        findings.push
+          code-finding 'scan/raw-bind'
+            'high'
+            'declares raw host bind "{name}" with target code ({targets.length} target(s)). Review for unsanitized interpolation or host execution'
+            at
+            trace
+
+      miss firm nothing, 0
+
+  back findings
+
+task native-danger-rule
+  like code-rule
+
+  firm check
+    task
+      take program, like list, like statement
+      take file, like text
+      like list, like scan-finding
+
+      back check-dangerous-imports(program, file)
+
+  back
+    make code-rule
+      bind id, native-danger-id()
+      bind description
+        'A dock-loaded host module grants command or code execution and warrants review.'
+      bind check, check

@@ -1,0 +1,1878 @@
+# Zero-panic, zero-silent-fallback, and Perceus RC==2 COW-trap
+# static gate for Term source files.
+#
+# Scans `.term` modules (with optional `--strict-directories`
+# ratcheting) for three concrete failure classes:
+#   1. `silent-fallback`: `halt take`, `case none`, or `case error`
+#      returning sentinel literals (`0`, `''`, `false`, empty list,
+#      empty hash, or `none`) without logging, reporting, or
+#      propagating, unless annotated `# allow-fallback: <reason>`.
+#   2. `panic-stub`: `todo`, `unreachable`, `unimplemented`, or
+#      `panic` calls in production source code outside comments and
+#      string literals.
+#   3. `cow-trap`: inside `walk` loops, collection mutations
+#      (`items.set`, `table.set`, `items.push`, `list.set`,
+#      `hash.set`, `set-at`, indexed `save`) where the mutated
+#      collection variable is also captured in a sibling local
+#      alias or referenced in a `halt` / `halt take` / `miss` /
+#      fallback branch (bumping Perceus refcount 1 -> 2 and forcing
+#      O(N) full-collection copies per iteration).
+mark stable
+
+load @fate/base/boolean
+  find not
+
+load @fate/base/file/blocking
+  find exists, name path-exists
+  find read, name read-file-text
+
+load @fate/base/file/directory
+  find walk, name walk-directory
+
+load @fate/base/float
+  find to-decimal
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/json
+  find format, name json-stringify
+  find from-boolean, name json-boolean
+  find from-number, name json-number
+  find from-text, name json-text
+  find make-array, name json-array
+  find make-object, name json-object
+  find push-item, name json-push
+  find set-field, name json-set
+
+load @fate/base/list
+  find join
+  find list
+
+load @fate/base/text
+  find contains
+  find ends-with
+  find index-of
+  find replace-all
+  find rune-code-at
+  find rune-count
+  find split
+  find starts-with
+  find substring
+  find to-lower-case
+  find trim
+
+load @fate/base/text/unicode
+  find rune-to-text
+
+# ---- public forms ----
+
+form zero-panic-finding
+  link file, like text
+  link line, like number
+  link column, like number
+  link kind, like text
+  link severity, like text
+  link symbol, like text
+  link detail, like text
+  link strict, like boolean
+
+form zero-panic-report
+  link passed, like boolean
+  link scanned-files, like number
+  link strict-findings, like number
+  link advisory-findings, like number
+  link silent-fallback-count, like number
+  link panic-stub-count, like number
+  link cow-trap-count, like number
+  link findings, like list, like zero-panic-finding
+
+# ---- private structural representation ----
+
+form source-statement, mark hide
+  link line, like number
+  link indent, like number
+  link raw, like text
+  link trimmed, like text
+  link comment, like text
+  link is-blank, like boolean
+  link tokens, like list, like text
+  link token-columns, like list, like number
+
+form tokenized-line, mark hide
+  link tokens, like list, like text
+  link columns, like list, like number
+  link comment, like text
+  link stripped-code, like text
+
+form collection-mutation, mark hide
+  link variable, like text
+  link line, like number
+  link column, like number
+  link operation, like text
+  link statement-index, like number
+
+form loop-alias-binding, mark hide
+  link alias, like text
+  link source-variable, like text
+  link line, like number
+  link statement-index, like number
+
+# ---- private lexical helpers ----
+
+task is-ascii-letter, mark private
+  take rune-code, like number
+  like boolean
+
+  firm upper
+    and
+      is-minimum(rune-code, 65)
+      is-maximum(rune-code, 90)
+
+  firm lower
+    and
+      is-minimum(rune-code, 97)
+      is-maximum(rune-code, 122)
+
+  back or(upper, lower)
+
+task is-ascii-digit, mark private
+  take rune-code, like number
+  like boolean
+
+  back
+    and
+      is-minimum(rune-code, 48)
+      is-maximum(rune-code, 57)
+
+task is-identifier-start, mark private
+  take rune-code, like number
+  like boolean
+
+  back
+    or
+      is-ascii-letter(rune-code)
+      is-equal(rune-code, 95)
+
+task is-identifier-part, mark private
+  take rune-code, like number
+  like boolean
+
+  back
+    or
+      is-ascii-letter(rune-code)
+      is-ascii-digit(rune-code)
+      is-equal(rune-code, 45)
+      is-equal(rune-code, 95)
+
+task is-whitespace-rune, mark private
+  take rune-code, like number
+  like boolean
+
+  back
+    or
+      is-equal(rune-code, 32)
+      is-equal(rune-code, 9)
+      is-equal(rune-code, 13)
+
+task measure-indentation, mark private
+  take line, like text
+  like number
+
+  firm total, rune-count(line)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm rune-code, rune-code-at(line, index)
+
+    case
+      and
+        is-unequal(rune-code, 32)
+        is-unequal(rune-code, 9)
+
+      back index
+
+    save index, add(index, 1)
+
+  back total
+
+task is-text-block-header, mark private
+  take stripped-line, like text
+  like boolean
+
+  firm trimmed-line, trim(stripped-line)
+
+  back
+    or
+      is-equal(trimmed-line, 'text')
+      ends-with(trimmed-line, ', text')
+
+task tokenize-term-line, mark private
+  take line, like text
+  take inside-text-block, like boolean
+  like tokenized-line
+
+  flex tokens, like list, like text
+    make list
+
+  flex columns, like list, like number
+    make list
+
+  flex comment, ''
+
+  case inside-text-block
+    back
+      make tokenized-line
+        bind tokens, tokens
+        bind columns, columns
+        bind comment, comment
+        bind stripped-code, ''
+
+  firm total, rune-count(line)
+
+  flex code-parts, like list, like text
+    make list
+
+  flex index, 0
+  flex in-comment, false
+  flex in-string, false
+  flex string-escaped, false
+  flex string-start-column, 1
+  flex string-length, 0
+  flex in-identifier, false
+  flex identifier-start, 0
+  flex identifier-column, 1
+  flex in-number, false
+  flex number-start, 0
+  flex number-column, 1
+
+  walk case, is-below(index, total)
+    firm rune-code, rune-code-at(line, index)
+
+    # Flush identifier when current rune cannot continue it.
+    case
+      and
+        in-identifier
+        not(is-identifier-part(rune-code))
+
+      firm word, substring(line, identifier-start, index)
+
+      tokens.push(word)
+      columns.push(identifier-column)
+      code-parts.push(word)
+
+      save in-identifier, false
+
+    # Flush numeric literal when current rune is not a digit.
+    case and(in-number, not(is-ascii-digit(rune-code)))
+      firm number-word, substring(line, number-start, index)
+
+      tokens.push(number-word)
+      columns.push(number-column)
+      code-parts.push(number-word)
+
+      save in-number, false
+
+    fork
+      case in-comment
+        void
+      case in-string
+        fork
+          case string-escaped
+            save string-escaped, false
+            save string-length, add(string-length, 1)
+          case is-equal(rune-code, 92)
+            save string-escaped, true
+            save string-length, add(string-length, 1)
+          case is-equal(rune-code, 39)
+            save in-string, false
+
+            fork
+              case is-equal(string-length, 0)
+                tokens.push('\'\'')
+                columns.push(string-start-column)
+                code-parts.push('\'\'')
+              miss
+                tokens.push('<string>')
+                columns.push(string-start-column)
+                code-parts.push(' ')
+          miss
+            save string-length, add(string-length, 1)
+      case in-identifier
+        void
+      case in-number
+        void
+      case is-equal(rune-code, 35)
+        save in-comment, true
+        save comment, trim(substring(line, add(index, 1), total))
+      case is-equal(rune-code, 39)
+        save in-string, true
+        save string-escaped, false
+        save string-start-column, add(index, 1)
+        save string-length, 0
+      case is-whitespace-rune(rune-code)
+        code-parts.push(' ')
+      case is-identifier-start(rune-code)
+        save in-identifier, true
+        save identifier-start, index
+        save identifier-column, add(index, 1)
+      case
+        or
+          is-ascii-digit(rune-code)
+          and
+            is-equal(rune-code, 45)
+            is-below(add(index, 1), total)
+            is-ascii-digit(rune-code-at(line, add(index, 1)))
+
+        save in-number, true
+        save number-start, index
+        save number-column, add(index, 1)
+      miss
+        firm glyph, rune-to-text(rune-code)
+
+        tokens.push(glyph)
+        columns.push(add(index, 1))
+        code-parts.push(glyph)
+
+    save index, add(index, 1)
+
+  case in-identifier
+    firm tail-word, substring(line, identifier-start, total)
+
+    tokens.push(tail-word)
+    columns.push(identifier-column)
+    code-parts.push(tail-word)
+
+  case in-number
+    firm tail-number, substring(line, number-start, total)
+
+    tokens.push(tail-number)
+    columns.push(number-column)
+    code-parts.push(tail-number)
+
+  back
+    make tokenized-line
+      bind tokens, tokens
+      bind columns, columns
+      bind comment, comment
+      bind stripped-code, join(code-parts, '')
+
+task parse-source-statements, mark private
+  take source-text, like text
+  like list, like source-statement
+
+  firm newline, rune-to-text(10)
+  firm carriage, rune-to-text(13)
+  firm raw-lines, split(source-text, newline)
+
+  flex statements, like list, like source-statement
+    make list
+
+  flex in-text-block, false
+  flex text-block-indent, 0
+  flex line-number, 1
+
+  walk raw-lines
+    take raw-line, like text
+
+    flex cleaned-line, raw-line
+
+    case ends-with(cleaned-line, carriage)
+      save cleaned-line
+        substring(cleaned-line, 0, subtract(rune-count(cleaned-line), 1))
+
+    firm indent, measure-indentation(cleaned-line)
+    firm trimmed-raw, trim(cleaned-line)
+
+    case
+      and
+        in-text-block
+        is-present(trimmed-raw)
+        is-maximum(indent, text-block-indent)
+
+      save in-text-block, false
+
+    firm tokenized, tokenize-term-line(cleaned-line, in-text-block)
+    firm stripped-trimmed, trim(tokenized.stripped-code)
+
+    statements.push
+      make source-statement
+        bind line, line-number
+        bind indent, indent
+        bind raw, cleaned-line
+        bind trimmed, stripped-trimmed
+        bind comment, tokenized.comment
+        bind is-blank, is-equal(tokenized.tokens.length, 0)
+        bind tokens, tokenized.tokens
+        bind token-columns, tokenized.columns
+
+    case
+      and
+        not(in-text-block)
+        is-text-block-header(tokenized.stripped-code)
+
+      save in-text-block, true
+      save text-block-indent, indent
+
+    save line-number, add(line-number, 1)
+
+  back statements
+
+task comment-has-directive-reason, mark private
+  take comment-text, like text
+  take directive-prefix, like text
+  like boolean
+
+  firm lower-comment, to-lower-case(comment-text)
+  firm lower-prefix, to-lower-case(directive-prefix)
+  firm found-at, index-of(lower-comment, lower-prefix)
+
+  case is-below(found-at, 0)
+    back false
+
+  firm after-prefix
+    trim
+      substring comment-text
+        add(found-at, rune-count(directive-prefix))
+        rune-count(comment-text)
+
+  back is-above(rune-count(after-prefix), 0)
+
+task find-block-end-index, mark private
+  take statements, like list, like source-statement
+  take header-index, like number
+  like number
+
+  firm header, statements.get(header-index)
+  firm header-indent, header.indent
+
+  flex cursor, add(header-index, 1)
+  flex last-inside, header-index
+
+  walk case, is-below(cursor, statements.length)
+    firm entry, statements.get(cursor)
+
+    fork
+      case and(entry.is-blank, is-absent(entry.comment))
+        void
+      case entry.is-blank
+        fork
+          case is-above(entry.indent, header-indent)
+            save last-inside, cursor
+          miss back last-inside
+      case is-maximum(entry.indent, header-indent)
+        back last-inside
+      miss
+        save last-inside, cursor
+
+    save cursor, add(cursor, 1)
+
+  back last-inside
+
+task has-directive-for-block, mark private
+  take statements, like list, like source-statement
+  take header-index, like number
+  take block-end-index, like number
+  take directive-prefix, like text
+  like boolean
+
+  # Check inline comment on the header line.
+  firm header, statements.get(header-index)
+
+  case comment-has-directive-reason(header.comment, directive-prefix)
+    back true
+
+  # Check contiguous comment lines directly above the header.
+  firm above-limit, add(header-index, 1)
+
+  flex offset, 1
+  flex scanning-above, true
+
+  walk case, is-below(offset, above-limit)
+    case scanning-above
+      firm above, statements.get(subtract(header-index, offset))
+
+      fork
+        case
+          and
+            above.is-blank
+            is-present(above.comment)
+
+          case comment-has-directive-reason(above.comment, directive-prefix)
+            back true
+        miss
+          save scanning-above, false
+
+    save offset, add(offset, 1)
+
+  # Check any comment inside the block body.
+  flex scan-cursor, add(header-index, 1)
+
+  walk case, is-maximum(scan-cursor, block-end-index)
+    firm inside, statements.get(scan-cursor)
+
+    case comment-has-directive-reason(inside.comment, directive-prefix)
+      back true
+
+    save scan-cursor, add(scan-cursor, 1)
+
+  back false
+
+task make-finding, mark private
+  take file, like text
+  take line, like number
+  take column, like number
+  take kind, like text
+  take symbol, like text
+  take detail, like text
+  take strict, like boolean
+  like zero-panic-finding
+
+  flex severity, 'warning'
+
+  case strict
+    save severity, 'error'
+
+  back
+    make zero-panic-finding
+      bind file, file
+      bind line, line
+      bind column, column
+      bind kind, kind
+      bind severity, severity
+      bind symbol, symbol
+      bind detail, detail
+      bind strict, strict
+
+# ---- Detector 1: Silent fallback swallowers ----
+
+task is-fallback-header, mark private
+  take entry, like source-statement
+  like text
+
+  case is-below(entry.tokens.length, 2)
+    back ''
+
+  firm first, entry.tokens.get(0)
+  firm second, entry.tokens.get(1)
+
+  case
+    and
+      is-equal(first, 'halt')
+      is-equal(second, 'take')
+
+    back 'halt take'
+
+  case
+    and
+      is-equal(first, 'case')
+      is-equal(second, 'none')
+
+    back 'case none'
+
+  case
+    and
+      is-equal(first, 'case')
+      is-equal(second, 'error')
+
+    back 'case error'
+
+  back ''
+
+task is-logging-or-propagating-token, mark private
+  take word, like text
+  like boolean
+
+  back
+    or
+      is-equal(word, 'halt')
+      is-equal(word, 'log')
+      starts-with(word, 'log-')
+      starts-with(word, 'write-stderr')
+      starts-with(word, 'report-')
+      starts-with(word, 'fail-')
+      starts-with(word, 'warn')
+      starts-with(word, 'emit-')
+      starts-with(word, 'record-')
+      is-equal(word, 'push')
+      is-equal(word, 'diagnostics')
+      is-equal(word, 'violations')
+      is-equal(word, 'findings')
+
+task statement-logs-or-propagates, mark private
+  take entry, like source-statement
+  like boolean
+
+  case entry.is-blank
+    back false
+
+  firm head, entry.tokens.get(0)
+
+  # `take error` binds the caught value without handling it.
+  case is-equal(head, 'take')
+    back false
+
+  # `save parse-failed, true` explicitly propagates an error
+  # flag.
+  case
+    and
+      is-equal(head, 'save')
+      is-minimum(entry.tokens.length, 4)
+      is-equal(entry.tokens.get(subtract(entry.tokens.length, 1)), 'true')
+
+    back true
+
+  firm token-count, entry.tokens.length
+  flex index, 0
+
+  walk case, is-below(index, token-count)
+    case is-logging-or-propagating-token(entry.tokens.get(index))
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+task tokens-represent-sentinel-value, mark private
+  take tokens, like list, like text
+  take start-index, like number
+  like text
+
+  firm remaining, subtract(tokens.length, start-index)
+
+  case is-maximum(remaining, 0)
+    back ''
+
+  firm first, tokens.get(start-index)
+
+  case and(is-equal(remaining, 1), is-equal(first, '0'))
+    back '0'
+
+  case
+    and
+      is-equal(remaining, 1)
+      is-equal(first, '-1')
+
+    back '-1'
+
+  case
+    and
+      is-equal(remaining, 1)
+      is-equal(first, '\'\'')
+
+    back '\'\''
+
+  case
+    and
+      is-equal(remaining, 1)
+      is-equal(first, 'false')
+
+    back 'false'
+
+  case
+    and
+      is-equal(remaining, 2)
+      is-equal(first, 'make')
+
+    firm second, tokens.get(add(start-index, 1))
+
+    case is-equal(second, 'list')
+      back 'make list'
+    case is-equal(second, 'hash')
+      back 'make hash'
+    case is-equal(second, 'none')
+      back 'make none'
+
+  back ''
+
+task detect-sentinel-in-statement, mark private
+  take statements, like list, like source-statement
+  take statement-index, like number
+  take block-end-index, like number
+  like text
+
+  firm entry, statements.get(statement-index)
+
+  case entry.is-blank
+    back ''
+
+  firm head, entry.tokens.get(0)
+
+  # `back <sentinel>` on one line.
+  case is-equal(head, 'back')
+    case is-above(entry.tokens.length, 1)
+      back tokens-represent-sentinel-value(entry.tokens, 1)
+
+    # Multi-line `back` followed by indented sentinel
+    # expression.
+    flex next-cursor, add(statement-index, 1)
+
+    walk case, is-maximum(next-cursor, block-end-index)
+      firm candidate, statements.get(next-cursor)
+
+      case not(candidate.is-blank)
+        back tokens-represent-sentinel-value(candidate.tokens, 0)
+
+      save next-cursor, add(next-cursor, 1)
+
+    back ''
+
+  # `save <target>, <sentinel>` inside a fallback block.
+  case
+    and
+      is-equal(head, 'save')
+      is-minimum(entry.tokens.length, 4)
+
+    flex comma-index, subtract(0, 1)
+    flex scan, 1
+
+    walk case, is-below(scan, entry.tokens.length)
+      case
+        and
+          is-below(comma-index, 0)
+          is-equal(entry.tokens.get(scan), ',')
+
+        save comma-index, scan
+
+      save scan, add(scan, 1)
+
+    case is-minimum(comma-index, 0)
+      back tokens-represent-sentinel-value(entry.tokens, add(comma-index, 1))
+
+  # Bare expression sentinel (`0`, `''`, `false`, `make list`).
+  back tokens-represent-sentinel-value(entry.tokens, 0)
+
+task scan-silent-fallbacks, mark private
+  take file, like text
+  take statements, like list, like source-statement
+  take strict, like boolean
+  like list, like zero-panic-finding
+
+  flex findings, like list, like zero-panic-finding
+    make list
+
+  firm statement-count, statements.length
+  flex index, 0
+
+  walk case, is-below(index, statement-count)
+    firm entry, statements.get(index)
+    firm header-label, is-fallback-header(entry)
+
+    case is-present(header-label)
+      firm block-end, find-block-end-index(statements, index)
+
+      firm allowed
+        has-directive-for-block
+          bind statements, statements
+          bind header-index, index
+          bind block-end-index, block-end
+          bind directive-prefix, 'allow-fallback:'
+
+      case not(allowed)
+        flex handled-inline, false
+
+        # Inline single-line form such as `case none, back ''`
+        # or `case none ''`.
+        case is-above(entry.tokens.length, 2)
+          flex inline-start, 2
+
+          case is-equal(entry.tokens.get(inline-start), ',')
+            save inline-start, 3
+
+          case
+            and
+              is-below(inline-start, entry.tokens.length)
+              is-equal(entry.tokens.get(inline-start), 'back')
+
+            save inline-start, add(inline-start, 1)
+
+          firm inline-sentinel
+            tokens-represent-sentinel-value(entry.tokens, inline-start)
+
+          case is-present(inline-sentinel)
+            save handled-inline, true
+
+            findings.push
+              make-finding
+                bind file, file
+                bind line, entry.line
+                bind column, entry.token-columns.get(0)
+                bind kind, 'silent-fallback'
+                bind symbol, header-label
+                bind detail
+                  'Silent fallback swallower in `{header-label}` returning sentinel `{inline-sentinel}` without logging or propagation (annotate `# allow-fallback: <reason>` if intentional)'
+                bind strict, strict
+
+        case not(handled-inline)
+          flex has-propagation, false
+          flex sentinel-found, ''
+          flex sentinel-line, entry.line
+          flex sentinel-column, entry.token-columns.get(0)
+          flex non-take-statements, 0
+          flex has-void-only, false
+          flex cursor, add(index, 1)
+
+          walk case, is-maximum(cursor, block-end)
+            firm body-entry, statements.get(cursor)
+
+            case not(body-entry.is-blank)
+              firm body-head, body-entry.tokens.get(0)
+
+              case is-unequal(body-head, 'take')
+                save non-take-statements, add(non-take-statements, 1)
+
+                case statement-logs-or-propagates(body-entry)
+                  save has-propagation, true
+
+                case
+                  and
+                    is-equal(body-head, 'void')
+                    is-equal(body-entry.tokens.length, 1)
+
+                  save has-void-only, true
+
+                case is-absent(sentinel-found)
+                  firm maybe-sentinel
+                    detect-sentinel-in-statement
+                      bind statements, statements
+                      bind statement-index, cursor
+                      bind block-end-index, block-end
+
+                  case is-present(maybe-sentinel)
+                    save sentinel-found, maybe-sentinel
+                    save sentinel-line, body-entry.line
+                    save sentinel-column, body-entry.token-columns.get(0)
+
+            save cursor, add(cursor, 1)
+
+          case
+            and
+              not(has-propagation)
+              is-present(sentinel-found)
+
+            findings.push
+              make-finding
+                bind file, file
+                bind line, sentinel-line
+                bind column, sentinel-column
+                bind kind, 'silent-fallback'
+                bind symbol, header-label
+                bind detail
+                  'Silent fallback swallower in `{header-label}` returning sentinel `{sentinel-found}` without logging or propagation (annotate `# allow-fallback: <reason>` if intentional)'
+                bind strict, strict
+
+          case
+            and
+              is-equal(header-label, 'halt take')
+              not(has-propagation)
+              is-absent(sentinel-found)
+              or
+                is-equal(non-take-statements, 0)
+                has-void-only
+
+            findings.push
+              make-finding
+                bind file, file
+                bind line, entry.line
+                bind column, entry.token-columns.get(0)
+                bind kind, 'silent-fallback'
+                bind symbol, header-label
+                bind detail
+                  'Silent exception swallower in `halt take` discards error without logging or propagation (annotate `# allow-fallback: <reason>` if intentional)'
+                bind strict, strict
+
+    save index, add(index, 1)
+
+  back findings
+
+# ---- Detector 2: Panic and unfinished stubs ----
+
+task is-panic-stub-keyword, mark private
+  take word, like text
+  like boolean
+
+  back
+    or
+      is-equal(word, 'todo')
+      is-equal(word, 'unreachable')
+      is-equal(word, 'unimplemented')
+      is-equal(word, 'panic')
+
+task is-declaration-context-head, mark private
+  take head, like text
+  like boolean
+
+  back
+    or
+      is-equal(head, 'form')
+      is-equal(head, 'task')
+      is-equal(head, 'link')
+      is-equal(head, 'take')
+      is-equal(head, 'bind')
+      is-equal(head, 'find')
+      is-equal(head, 'load')
+      is-equal(head, 'mold')
+      is-equal(head, 'mask')
+      is-equal(head, 'rule')
+
+task scan-panic-stubs, mark private
+  take file, like text
+  take statements, like list, like source-statement
+  take strict, like boolean
+  like list, like zero-panic-finding
+
+  flex findings, like list, like zero-panic-finding
+    make list
+
+  firm statement-count, statements.length
+  flex index, 0
+
+  walk case, is-below(index, statement-count)
+    firm entry, statements.get(index)
+
+    case not(entry.is-blank)
+      firm allowed
+        has-directive-for-block
+          bind statements, statements
+          bind header-index, index
+          bind block-end-index, index
+          bind directive-prefix, 'allow-panic-stub:'
+
+      case not(allowed)
+        firm head, entry.tokens.get(0)
+        firm skip-declaration-names, is-declaration-context-head(head)
+        flex token-index, 0
+
+        walk case, is-below(token-index, entry.tokens.length)
+          firm word, entry.tokens.get(token-index)
+
+          case is-panic-stub-keyword(word)
+            flex is-call-site, false
+
+            firm has-call-paren
+              and
+                is-below(add(token-index, 1), entry.tokens.length)
+                is-equal(entry.tokens.get(add(token-index, 1)), '(')
+
+            fork
+              case is-equal(token-index, 0)
+                save is-call-site, true
+              case skip-declaration-names
+                case has-call-paren
+                  save is-call-site, true
+              miss
+                firm previous, entry.tokens.get(subtract(token-index, 1))
+
+                case
+                  or
+                    has-call-paren
+                    is-equal(previous, 'back')
+                    is-equal(previous, 'hold')
+                    is-equal(previous, 'miss')
+                    is-equal(previous, 'halt')
+                    is-equal(previous, ',')
+                    is-equal(previous, '(')
+
+                  save is-call-site, true
+
+            case is-call-site
+              findings.push
+                make-finding
+                  bind file, file
+                  bind line, entry.line
+                  bind column, entry.token-columns.get(token-index)
+                  bind kind, 'panic-stub'
+                  bind symbol, word
+                  bind detail
+                    'Unfinished panic stub `{word}` in production source (replace with typed error handling or explicit implementation)'
+                  bind strict, strict
+
+          save token-index, add(token-index, 1)
+
+    save index, add(index, 1)
+
+  back findings
+
+# ---- Detector 3: Perceus RC == 2 COW-trap detector ----
+
+task is-collection-mutator-method, mark private
+  take method-name, like text
+  like boolean
+
+  back
+    or
+      is-equal(method-name, 'set')
+      is-equal(method-name, 'push')
+      is-equal(method-name, 'pop')
+      is-equal(method-name, 'remove')
+      is-equal(method-name, 'clear')
+      is-equal(method-name, 'insert')
+      is-equal(method-name, 'sort')
+
+task is-free-collection-mutator, mark private
+  take function-name, like text
+  like boolean
+
+  back
+    or
+      is-equal(function-name, 'set-at')
+      is-equal(function-name, 'list-set')
+      is-equal(function-name, 'hash-set')
+      is-equal(function-name, 'push')
+
+task is-reserved-non-variable, mark private
+  take word, like text
+  like boolean
+
+  back
+    or
+      is-equal(word, 'list')
+      is-equal(word, 'hash')
+      is-equal(word, 'make')
+      is-equal(word, 'true')
+      is-equal(word, 'false')
+      is-equal(word, 'none')
+      is-equal(word, 'some')
+      is-equal(word, 'back')
+      is-equal(word, 'save')
+      is-equal(word, 'firm')
+      is-equal(word, 'flex')
+      is-equal(word, 'walk')
+      is-equal(word, 'fork')
+      is-equal(word, 'case')
+      is-equal(word, 'miss')
+      is-equal(word, 'halt')
+      is-equal(word, 'take')
+      is-equal(word, 'bind')
+
+task extract-first-argument-identifier, mark private
+  take tokens, like list, like text
+  take start-index, like number
+  like text
+
+  firm token-count, tokens.length
+  flex cursor, start-index
+
+  walk case, is-below(cursor, token-count)
+    firm token, tokens.get(cursor)
+
+    fork
+      case or(is-equal(token, '('), is-equal(token, ','))
+        void
+      case
+        and
+          is-identifier-start(rune-code-at(token, 0))
+          not(is-reserved-non-variable(token))
+
+        back token
+      miss back ''
+
+    save cursor, add(cursor, 1)
+
+  back ''
+
+task collect-statement-mutations, mark private
+  take entry, like source-statement
+  take statement-index, like number
+  like list, like collection-mutation
+
+  flex mutations, like list, like collection-mutation
+    make list
+
+  case entry.is-blank
+    back mutations
+
+  firm tokens, entry.tokens
+  firm count, tokens.length
+
+  # Pattern 1: indexed `save <var>.<key>, ...` or
+  # `save <var>/{<index>}, ...`
+  case
+    and
+      is-equal(tokens.get(0), 'save')
+      is-minimum(count, 4)
+
+    firm target, tokens.get(1)
+    firm separator, tokens.get(2)
+
+    case
+      and
+        is-identifier-start(rune-code-at(target, 0))
+        not(is-reserved-non-variable(target))
+        or
+          is-equal(separator, '.')
+          is-equal(separator, '/')
+
+      mutations.push
+        make collection-mutation
+          bind variable, target
+          bind line, entry.line
+          bind column, entry.token-columns.get(1)
+          bind operation, 'save {target}{separator}...'
+          bind statement-index, statement-index
+
+  # Pattern 2: receiver method `<var>.set(...)` /
+  # `<var>.push(...)` and module-prefixed `list.set(<var>, ...)`
+  # / `hash.set(<var>, ...)`
+  flex index, 0
+
+  walk case, is-below(index, count)
+    firm word, tokens.get(index)
+
+    case
+      and
+        is-below(add(index, 2), count)
+        is-equal(tokens.get(add(index, 1)), '.')
+        is-collection-mutator-method(tokens.get(add(index, 2)))
+
+      firm method-name, tokens.get(add(index, 2))
+
+      fork
+        case
+          or
+            is-equal(word, 'list')
+            is-equal(word, 'hash')
+
+          firm target-argument
+            extract-first-argument-identifier(tokens, add(index, 3))
+
+          case is-present(target-argument)
+            mutations.push
+              make collection-mutation
+                bind variable, target-argument
+                bind line, entry.line
+                bind column, entry.token-columns.get(index)
+                bind operation, '{word}.{method-name}'
+                bind statement-index, statement-index
+        case
+          and
+            is-identifier-start(rune-code-at(word, 0))
+            not(is-reserved-non-variable(word))
+
+          mutations.push
+            make collection-mutation
+              bind variable, word
+              bind line, entry.line
+              bind column, entry.token-columns.get(index)
+              bind operation, '{word}.{method-name}'
+              bind statement-index, statement-index
+
+    # Pattern 3: free collection mutator `set-at(<var>, ...)` /
+    # `list-set` / `hash-set`
+    case is-free-collection-mutator(word)
+      firm free-target
+        extract-first-argument-identifier(tokens, add(index, 1))
+
+      case is-present(free-target)
+        mutations.push
+          make collection-mutation
+            bind variable, free-target
+            bind line, entry.line
+            bind column, entry.token-columns.get(index)
+            bind operation, word
+            bind statement-index, statement-index
+
+    save index, add(index, 1)
+
+  back mutations
+
+task extract-sibling-alias-binding, mark private
+  take entry, like source-statement
+  take statement-index, like number
+  like list, like loop-alias-binding
+
+  flex bindings, like list, like loop-alias-binding
+    make list
+
+  case entry.is-blank
+    back bindings
+
+  firm tokens, entry.tokens
+  firm head, tokens.get(0)
+
+  case
+    not
+      or
+        is-equal(head, 'firm')
+        is-equal(head, 'flex')
+        is-equal(head, 'save')
+
+    back bindings
+
+  # Match exact value-capture alias:
+  # `firm <alias>, <source-var>` (4 tokens: keyword, alias, ',',
+  # source-var). Exclude scalar member reads like `items.length`
+  # or `items.get(0)`.
+  case
+    and
+      is-equal(tokens.length, 4)
+      is-equal(tokens.get(2), ',')
+
+    firm alias-name, tokens.get(1)
+    firm source-name, tokens.get(3)
+
+    case
+      and
+        is-identifier-start(rune-code-at(alias-name, 0))
+        is-identifier-start(rune-code-at(source-name, 0))
+        not(is-reserved-non-variable(alias-name))
+        not(is-reserved-non-variable(source-name))
+        is-unequal(alias-name, source-name)
+
+      bindings.push
+        make loop-alias-binding
+          bind alias, alias-name
+          bind source-variable, source-name
+          bind line, entry.line
+          bind statement-index, statement-index
+
+  back bindings
+
+task statement-reads-identifier, mark private
+  take entry, like source-statement
+  take identifier, like text
+  like boolean
+
+  case entry.is-blank
+    back false
+
+  firm tokens, entry.tokens
+  flex index, 0
+
+  walk case, is-below(index, tokens.length)
+    case is-equal(tokens.get(index), identifier)
+      firm is-member-property
+        and
+          is-above(index, 0)
+          is-equal(tokens.get(subtract(index, 1)), '.')
+
+      firm is-binding-target
+        and
+          is-equal(index, 1)
+          or
+            is-equal(tokens.get(0), 'firm')
+            is-equal(tokens.get(0), 'flex')
+            is-equal(tokens.get(0), 'take')
+
+      case
+        and
+          not(is-member-property)
+          not(is-binding-target)
+
+        back true
+
+    save index, add(index, 1)
+
+  back false
+
+task has-post-mutation-live-use, mark private
+  take statements, like list, like source-statement
+  take identifier, like text
+  take from-index, like number
+  take to-index, like number
+  like boolean
+
+  flex cursor, from-index
+
+  walk case, is-maximum(cursor, to-index)
+    case statement-reads-identifier(statements.get(cursor), identifier)
+      back true
+
+    save cursor, add(cursor, 1)
+
+  back false
+
+task is-fallback-branch-head, mark private
+  take entry, like source-statement
+  like boolean
+
+  case entry.is-blank
+    back false
+
+  firm head, entry.tokens.get(0)
+
+  case
+    or
+      is-equal(head, 'miss')
+      is-equal(head, 'halt')
+
+    back true
+
+  back
+    and
+      is-equal(head, 'case')
+      is-minimum(entry.tokens.length, 2)
+      or
+        is-equal(entry.tokens.get(1), 'none')
+        is-equal(entry.tokens.get(1), 'error')
+
+task find-enclosing-fork-halt-end, mark private
+  take statements, like list, like source-statement
+  take walk-index, like number
+  take walk-end, like number
+  like list, like number
+
+  # Returns [halt-start-index, halt-end-index] if an enclosing
+  # `fork` has an attached `halt take` sibling after this
+  # `walk`.
+  flex range, like list, like number
+    make list
+
+  firm walk-indent, statements.get(walk-index).indent
+  firm search-limit, add(walk-index, 1)
+
+  flex fork-indent, subtract(0, 1)
+  flex offset, 1
+  flex searching-up, true
+
+  walk case, is-below(offset, search-limit)
+    case searching-up
+      firm candidate, statements.get(subtract(walk-index, offset))
+
+      case
+        and
+          not(candidate.is-blank)
+          is-below(candidate.indent, walk-indent)
+
+        fork
+          case is-equal(candidate.tokens.get(0), 'fork')
+            save fork-indent, candidate.indent
+            save searching-up, false
+          case is-equal(candidate.tokens.get(0), 'task')
+            save searching-up, false
+          miss
+            void
+
+    save offset, add(offset, 1)
+
+  case is-below(fork-indent, 0)
+    back range
+
+  # Scan forward past `walk-end` for a `halt take` at
+  # `fork-indent`.
+  flex forward, add(walk-end, 1)
+
+  walk case, is-below(forward, statements.length)
+    firm candidate, statements.get(forward)
+
+    case not(candidate.is-blank)
+      fork
+        case is-below(candidate.indent, fork-indent)
+          back range
+        case
+          and
+            is-equal(candidate.indent, fork-indent)
+            is-minimum(candidate.tokens.length, 2)
+            is-equal(candidate.tokens.get(0), 'halt')
+            is-equal(candidate.tokens.get(1), 'take')
+
+          firm halt-end, find-block-end-index(statements, forward)
+
+          range.push(forward)
+          range.push(halt-end)
+
+          back range
+        case is-equal(candidate.indent, fork-indent)
+          back range
+        miss
+          void
+
+    save forward, add(forward, 1)
+
+  back range
+
+task find-fallback-reference-line, mark private
+  take statements, like list, like source-statement
+  take walk-index, like number
+  take walk-end, like number
+  take variable-name, like text
+  like number
+
+  # 1. Check `miss`, `halt`, `halt take`, `case none`, `case error`
+  #    branches inside the `walk` loop.
+  flex cursor, add(walk-index, 1)
+
+  walk case, is-maximum(cursor, walk-end)
+    firm entry, statements.get(cursor)
+
+    case is-fallback-branch-head(entry)
+      firm branch-end, find-block-end-index(statements, cursor)
+
+      case statement-reads-identifier(entry, variable-name)
+        back entry.line
+
+      flex inner, add(cursor, 1)
+
+      walk case, is-maximum(inner, branch-end)
+        case statement-reads-identifier(statements.get(inner), variable-name)
+          back statements.get(inner).line
+
+        save inner, add(inner, 1)
+
+    save cursor, add(cursor, 1)
+
+  # 2. Check an enclosing `fork`'s `halt take` handler.
+  firm enclosing-halt
+    find-enclosing-fork-halt-end
+      bind statements, statements
+      bind walk-index, walk-index
+      bind walk-end, walk-end
+
+  case is-equal(enclosing-halt.length, 2)
+    flex halt-cursor, enclosing-halt.get(0)
+    firm halt-end, enclosing-halt.get(1)
+
+    walk case, is-maximum(halt-cursor, halt-end)
+      case
+        statement-reads-identifier(statements.get(halt-cursor), variable-name)
+        back statements.get(halt-cursor).line
+
+      save halt-cursor, add(halt-cursor, 1)
+
+  back 0
+
+task scan-cow-traps, mark private
+  take file, like text
+  take statements, like list, like source-statement
+  take strict, like boolean
+  like list, like zero-panic-finding
+
+  flex findings, like list, like zero-panic-finding
+    make list
+
+  flex reported
+    like hash
+      like text
+      like boolean
+    make hash
+
+  firm statement-count, statements.length
+  flex index, 0
+
+  walk case, is-below(index, statement-count)
+    firm entry, statements.get(index)
+
+    case
+      and
+        not(entry.is-blank)
+        is-equal(entry.tokens.get(0), 'walk')
+
+      firm walk-end, find-block-end-index(statements, index)
+
+      firm allowed
+        has-directive-for-block
+          bind statements, statements
+          bind header-index, index
+          bind block-end-index, walk-end
+          bind directive-prefix, 'allow-cow-trap:'
+
+      case not(allowed)
+        flex mutations, like list, like collection-mutation
+          make list
+
+        flex aliases, like list, like loop-alias-binding
+          make list
+
+        flex scan, add(index, 1)
+
+        walk case, is-maximum(scan, walk-end)
+          firm body-entry, statements.get(scan)
+
+          walk collect-statement-mutations(body-entry, scan)
+            take mutation, like collection-mutation
+
+            mutations.push(mutation)
+
+          walk extract-sibling-alias-binding(body-entry, scan)
+            take binding, like loop-alias-binding
+
+            aliases.push(binding)
+
+          save scan, add(scan, 1)
+
+        walk mutations
+          take mutation, like collection-mutation
+
+          # Check A: sibling local alias captured inside the
+          # same walk iteration with live reference after
+          # definition/mutation.
+          walk aliases
+            take binding, like loop-alias-binding
+
+            case is-equal(binding.source-variable, mutation.variable)
+              firm alias-live-after-mutation
+                has-post-mutation-live-use
+                  bind statements, statements
+                  bind identifier, binding.alias
+                  bind from-index, add(mutation.statement-index, 1)
+                  bind to-index, walk-end
+
+              firm alias-live-in-loop
+                has-post-mutation-live-use
+                  bind statements, statements
+                  bind identifier, binding.alias
+                  bind from-index, add(binding.statement-index, 1)
+                  bind to-index, walk-end
+
+              firm alias-fallback-line
+                find-fallback-reference-line
+                  bind statements, statements
+                  bind walk-index, index
+                  bind walk-end, walk-end
+                  bind variable-name, binding.alias
+
+              case
+                or
+                  alias-live-after-mutation
+                  alias-live-in-loop
+                  is-above(alias-fallback-line, 0)
+                  is-below(binding.statement-index, mutation.statement-index)
+
+                firm key, '{entry.line}:{mutation.variable}:alias:{binding.alias}'
+
+                case not(reported.has(key))
+                  reported.set(key, true)
+
+                  findings.push
+                    make-finding
+                      bind file, file
+                      bind line, mutation.line
+                      bind column, mutation.column
+                      bind kind, 'cow-trap'
+                      bind symbol, mutation.variable
+                      bind detail
+                        'Perceus RC==2 COW-trap: `{mutation.operation}` mutates `{mutation.variable}` inside `walk` (line {entry.line}) while sibling local `{binding.alias}` (line {binding.line}) aliases it, forcing O(N) collection copy'
+                      bind strict, strict
+
+          # Check B: mutated collection variable is live in a
+          # `halt` / `halt take` / `miss` / fallback branch.
+          firm fallback-line
+            find-fallback-reference-line
+              bind statements, statements
+              bind walk-index, index
+              bind walk-end, walk-end
+              bind variable-name, mutation.variable
+
+          case is-above(fallback-line, 0)
+            firm fallback-key, '{entry.line}:{mutation.variable}:fallback'
+
+            case not(reported.has(fallback-key))
+              reported.set(fallback-key, true)
+
+              findings.push
+                make-finding
+                  bind file, file
+                  bind line, mutation.line
+                  bind column, mutation.column
+                  bind kind, 'cow-trap'
+                  bind symbol, mutation.variable
+                  bind detail
+                    'Perceus RC==2 COW-trap: `{mutation.operation}` mutates `{mutation.variable}` inside `walk` (line {entry.line}) while fallback/halt branch (line {fallback-line}) holds a live reference, forcing O(N) collection copy'
+                  bind strict, strict
+
+    save index, add(index, 1)
+
+  back findings
+
+# ---- directory filtering & report assembly ----
+
+task normalize-slash-path, mark private
+  take raw-path, like text
+  like text
+
+  firm unified, replace-all(trim(raw-path), '\\', '/')
+  firm parts, split(unified, '/')
+
+  flex kept, like list, like text
+    make list
+
+  walk parts
+    take segment, like text
+
+    case
+      and
+        is-present(segment)
+        is-unequal(segment, '.')
+
+      kept.push(segment)
+
+  back join(kept, '/')
+
+task is-excluded-scan-path, mark private
+  take relative-file, like text
+  like boolean
+
+  firm wrapped, '/{relative-file}/'
+
+  back
+    or
+      contains(wrapped, '/test/')
+      contains(wrapped, '/tmp/')
+      contains(wrapped, '/host/')
+      contains(wrapped, '/.git/')
+      contains(wrapped, '/node_modules/')
+      contains(wrapped, '/.base/')
+      contains(wrapped, '/fixture/')
+      contains(wrapped, '/fixtures/')
+
+task matches-strict-directories, mark private
+  take relative-file, like text
+  take strict-directories, like list, like text
+  like boolean
+
+  case is-equal(strict-directories.length, 0)
+    back true
+
+  firm normalized-file, normalize-slash-path(relative-file)
+
+  walk strict-directories
+    take strict-entry, like text
+
+    firm normalized-prefix, normalize-slash-path(strict-entry)
+
+    case
+      and
+        is-present(normalized-prefix)
+        or
+          is-equal(normalized-file, normalized-prefix)
+          starts-with(normalized-file, '{normalized-prefix}/')
+
+      back true
+
+  back false
+
+task assemble-report, mark private
+  take scanned-files, like number
+  take findings, like list, like zero-panic-finding
+  like zero-panic-report
+
+  flex strict-count, 0
+  flex advisory-count, 0
+  flex silent-count, 0
+  flex panic-count, 0
+  flex cow-count, 0
+
+  walk findings
+    take finding, like zero-panic-finding
+
+    fork
+      case finding.strict
+        save strict-count, add(strict-count, 1)
+      miss
+        save advisory-count, add(advisory-count, 1)
+
+    sift finding.kind
+      case 'silent-fallback'
+        save silent-count, add(silent-count, 1)
+      case 'panic-stub'
+        save panic-count, add(panic-count, 1)
+      case 'cow-trap'
+        save cow-count, add(cow-count, 1)
+      miss void
+
+  back
+    make zero-panic-report
+      bind passed, is-equal(strict-count, 0)
+      bind scanned-files, scanned-files
+      bind strict-findings, strict-count
+      bind advisory-findings, advisory-count
+      bind silent-fallback-count, silent-count
+      bind panic-stub-count, panic-count
+      bind cow-trap-count, cow-count
+      bind findings, findings
+
+# ---- public scanning and formatting API ----
+
+# Scan one `.term` source file in memory for silent fallbacks,
+# panic stubs, and Perceus RC==2 COW-traps inside `walk` loops.
+task scan-zero-panic-source
+  take file-path, like text
+  take source-text, like text
+  like zero-panic-report
+
+  firm statements, parse-source-statements(source-text)
+
+  flex findings, like list, like zero-panic-finding
+    make list
+
+  walk scan-silent-fallbacks(file-path, statements, true)
+    take finding, like zero-panic-finding
+
+    findings.push(finding)
+
+  walk scan-panic-stubs(file-path, statements, true)
+    take finding, like zero-panic-finding
+
+    findings.push(finding)
+
+  walk scan-cow-traps(file-path, statements, true)
+    take finding, like zero-panic-finding
+
+    findings.push(finding)
+
+  back assemble-report(1, findings)
+
+# Recursively scan all production `.term` files under
+# `root-directory`. When `strict-directories` is non-empty, only
+# findings inside those relative directory prefixes fail the
+# gate while findings elsewhere are reported as advisory
+# warnings.
+task scan-zero-panic-directory
+  take root-directory, like text
+  take strict-directories, like list, like text
+  like zero-panic-report
+
+  flex findings, like list, like zero-panic-finding
+    make list
+
+  case not(path-exists(root-directory))
+    back assemble-report(0, findings)
+
+  flex prefix, '{root-directory}/'
+
+  case ends-with(root-directory, '/')
+    save prefix, root-directory
+
+  firm discovered, walk-directory(root-directory)
+  flex scanned-files, 0
+
+  walk discovered
+    take full-path, like text
+
+    case not(ends-with(full-path, '.term'))
+      turn next
+
+    flex relative-file, full-path
+
+    case starts-with(full-path, prefix)
+      save relative-file
+        substring(full-path, rune-count(prefix), rune-count(full-path))
+
+    case is-excluded-scan-path(relative-file)
+      turn next
+
+    firm is-strict
+      matches-strict-directories(relative-file, strict-directories)
+
+    flex source-text, ''
+    flex read-ok, false
+
+    fork
+      mark unsafe
+      save source-text, read-file-text(full-path)
+      save read-ok, true
+
+    halt take
+      # allow-fallback: unreadable file is skipped without
+      # silent sentinel return
+      take problem
+
+      save read-ok, false
+
+    case not(read-ok)
+      turn next
+
+    save scanned-files, add(scanned-files, 1)
+    firm statements, parse-source-statements(source-text)
+
+    walk scan-silent-fallbacks(relative-file, statements, is-strict)
+      take finding, like zero-panic-finding
+
+      findings.push(finding)
+
+    walk scan-panic-stubs(relative-file, statements, is-strict)
+      take finding, like zero-panic-finding
+
+      findings.push(finding)
+
+    walk scan-cow-traps(relative-file, statements, is-strict)
+      take finding, like zero-panic-finding
+
+      findings.push(finding)
+
+  back assemble-report(scanned-files, findings)
+
+# Format a `zero-panic-report` as readable multi-line text.
+task format-zero-panic-report
+  take report, like zero-panic-report
+  like text
+
+  flex lines, like list, like text
+    make list
+
+  flex status-label, 'FAIL'
+
+  case report.passed
+    save status-label, 'PASS'
+
+  lines.push 'zero-panic gate: {status-label} ({report.scanned-files} files, {report.strict-findings} strict, {report.advisory-findings} advisory)'
+  lines.push '  breakdown: silent-fallback={report.silent-fallback-count}, panic-stub={report.panic-stub-count}, cow-trap={report.cow-trap-count}'
+
+  walk report.findings
+    take finding, like zero-panic-finding
+
+    lines.push '  [{finding.severity}] {finding.kind} {finding.file}:{finding.line}:{finding.column} ({finding.symbol}) - {finding.detail}'
+
+  back join(lines, '\n')
+
+# Serialize a `zero-panic-report` to canonical JSON.
+task zero-panic-report-to-json
+  take report, like zero-panic-report
+  like text
+
+  flex items, json-array()
+
+  walk report.findings
+    take finding, like zero-panic-finding
+
+    flex entry, json-object()
+    save entry, json-set(entry, 'file', json-text(finding.file))
+
+    save entry
+      json-set(entry, 'line', json-number(to-decimal(finding.line)))
+
+    save entry
+      json-set(entry, 'column', json-number(to-decimal(finding.column)))
+
+    save entry, json-set(entry, 'kind', json-text(finding.kind))
+    save entry, json-set(entry, 'severity', json-text(finding.severity))
+    save entry, json-set(entry, 'symbol', json-text(finding.symbol))
+    save entry, json-set(entry, 'detail', json-text(finding.detail))
+    save entry, json-set(entry, 'strict', json-boolean(finding.strict))
+    save items, json-push(items, entry)
+
+  flex payload, json-object()
+  save payload, json-set(payload, 'passed', json-boolean(report.passed))
+
+  save payload
+    json-set payload
+      'scannedFiles'
+      json-number(to-decimal(report.scanned-files))
+
+  save payload
+    json-set payload
+      'strictFindings'
+      json-number(to-decimal(report.strict-findings))
+
+  save payload
+    json-set payload
+      'advisoryFindings'
+      json-number(to-decimal(report.advisory-findings))
+
+  save payload
+    json-set payload
+      'silentFallbackCount'
+      json-number(to-decimal(report.silent-fallback-count))
+
+  save payload
+    json-set payload
+      'panicStubCount'
+      json-number(to-decimal(report.panic-stub-count))
+
+  save payload
+    json-set payload
+      'cowTrapCount'
+      json-number(to-decimal(report.cow-trap-count))
+
+  save payload, json-set(payload, 'findings', items)
+  back json-stringify(payload)

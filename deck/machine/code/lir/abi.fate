@@ -1,0 +1,1397 @@
+# Stage 3 Multi-ABI Parameter/Return Mapping and Stack/Zero-Page
+# Frame Layout Planner for `@fate/machine`.
+#
+# Supports:
+#
+# - Apple ARM64 & AAPCS64 (`aarch64-darwin`, `aarch64-linux`):
+#   8 GPR + 8 FPR args, 16-byte SP alignment, `x29`/`x30`
+#   prologue pair, leaf frame-pointer omission & Darwin red-zone.
+# - SysV AMD64 (`x86-64-linux`, `x86-64-darwin`): independent
+#   6 GPR + 8 XMM arg counters, 16-byte SP alignment accounting
+#   for call-pushed 8-byte return address, 128-byte leaf red-zone.
+# - Win64 (`x86-64-windows`): positional 4-slot GPR/XMM sharing
+#   (`rcx`/`rdx`/`r8`/`r9` paired with `xmm0`..`xmm3`), mandatory
+#   32-byte home/shadow space on non-leaf callers, 16-byte SP
+#   alignment, 0 red-zone.
+# - RISC-V LP64D (`riscv64`): 8 GPR (`a0`..`a7`) + 8 FPR
+#   (`fa0`..`fa7`) args, 16-byte SP alignment, `ra` save.
+# - Legacy 32-bit (`x86-32`, `armv7`, `riscv32`, `m68k`) and
+#   WebAssembly (`wasm32`).
+# - Retro static zero-page frame layout (`6502`, `z80`, `avr`)
+#   with zero hardware stack push/pop overhead for leaf and
+#   non-recursive functions.
+
+load @fate/base/list
+  find list
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find starts-with
+
+load ./form
+  find reg-class
+  find abi-kind
+  find cond-code
+  find trap-kind
+  find vreg
+  find operand
+  find lir-op
+  find target-spec
+  find lir-inst
+  find lir-block
+  find lir-param
+  find lir-function
+  find make-vreg-fixed
+  find make-inst
+  find is-call-op
+
+# Reserved `operand.stack-slot.index` markers distinguishing
+# caller/callee ABI stack traffic from regalloc spill slots
+# (`index >= 0`):
+#   -2 : incoming stack parameter at `[x29 + 16 + offset]` / `[rbp + 16 + offset]`
+#   -3 : outgoing call stack argument at `[sp + offset]` / `[rsp + offset]`
+#   -4 : tail-call stack argument written to `[x29 + 16 + offset]` / `[rbp + 16 + offset]`
+firm stack-slot-kind-incoming-param, -2
+
+firm stack-slot-kind-outgoing-argument, -3
+
+firm stack-slot-kind-tail-argument, -4
+
+# Calling-convention location assigned to one formal parameter.
+form param-location
+  case in-reg
+    link preg, like number
+    link reg-class, like reg-class
+  case on-stack
+    link offset, like number
+    link width, like number
+  case in-zero-page
+    link address, like number
+    link byte-size, like number
+
+# Calling-convention location assigned to the function return.
+form return-location
+  case ret-none
+  case ret-reg
+    link preg, like number
+    link reg-class, like reg-class
+  case ret-reg-pair
+    link lo-preg, like number
+    link hi-preg, like number
+    link reg-class, like reg-class
+  case ret-zero-page
+    link address, like number
+    link byte-size, like number
+
+# Complete ABI and frame layout plan for one LIR function.
+form frame-plan
+  link function-name, like text
+  link abi, like abi-kind
+  link is-leaf, like boolean
+  link param-locations, like list, like param-location
+  link return-location, like return-location
+  link callee-saved-used, like list, like number
+  link callee-saved-bytes, like number
+  link local-spill-bytes, like number
+  link outgoing-arg-bytes, like number
+  link shadow-space-bytes, like number
+  link frame-size, like number
+  link sp-adjust, like number
+  link uses-frame-pointer, like boolean
+  link uses-red-zone, like boolean
+  link prologue-saves, like list, like number
+  link epilogue-restores, like list, like number
+  link zero-page-base, like number
+  link zero-page-bytes, like number
+
+# Round `value` upward to the next multiple of `alignment`.
+task align-up
+  take value, like number
+  take alignment, like number
+  like number
+
+  case
+    or
+      is-maximum(alignment, 1)
+      is-maximum(value, 0)
+
+    back value
+
+  firm rem, modulo(value, alignment)
+
+  case is-equal(rem, 0)
+    back value
+
+  back add(value, subtract(alignment, rem))
+
+# Check whether `needle` is present in `items`.
+task contains-number, mark private
+  take items, like list, like number
+  take needle, like number
+  like boolean
+
+  walk items
+    take item
+
+    case is-equal(item, needle)
+      back true
+
+  back false
+
+# Byte width of one native slot for `width` bits (at least 1).
+task bytes-for-bits, mark private
+  take width, like number
+  like number
+
+  case is-maximum(width, 0)
+    back 0
+
+  back divide(add(width, 7), 8)
+
+# Return true if `reg` belongs to the floating-point register bank.
+task vreg-is-float-bank, mark private
+  take reg, like vreg
+  like boolean
+
+  sift reg.reg-class
+    case fpr
+      back true
+    miss back false
+
+# Return true if any instruction in `func` performs a call.
+task function-is-leaf
+  take func, like lir-function
+  like boolean
+
+  walk func.blocks
+    take blk
+
+    walk blk.insts
+      take inst
+
+      case is-call-op(inst.op)
+        back false
+
+  back true
+
+# Count how many arguments of one `call-direct` or `call-indirect`
+# instruction overflow ABI registers and must be passed on the stack.
+task count-call-stack-arguments
+  take inst, like lir-inst
+  take target, like target-spec
+  like number
+
+  case target.uses-zero-page
+    back 0
+
+  flex start-index, 0
+
+  sift inst.op
+    case call-indirect
+      save start-index, 1
+    case call-direct
+      save start-index, 0
+    miss back 0
+
+  firm total-uses, inst.uses.length
+
+  case is-maximum(total-uses, start-index)
+    back 0
+
+  flex is-win64, false
+
+  sift target.abi
+    case win64
+      save is-win64, true
+    miss save is-win64, false
+
+  flex stack-slots, 0
+  flex gpr-index, 0
+  flex fpr-index, 0
+  flex positional-index, 0
+  flex idx, start-index
+
+  walk case, is-below(idx, total-uses)
+    firm arg-vreg, inst.uses.get(idx)
+
+    fork
+      case is-win64
+        case is-minimum(positional-index, target.arg-gprs.length)
+          save stack-slots, add(stack-slots, 1)
+
+        save positional-index, add(positional-index, 1)
+      miss
+        fork
+          case and(vreg-is-float-bank(arg-vreg), target.has-fpu)
+            case is-minimum(fpr-index, target.arg-fprs.length)
+              save stack-slots, add(stack-slots, 1)
+
+            save fpr-index, add(fpr-index, 1)
+          miss
+            case is-minimum(gpr-index, target.arg-gprs.length)
+              save stack-slots, add(stack-slots, 1)
+
+            save gpr-index, add(gpr-index, 1)
+
+    save idx, add(idx, 1)
+
+  back stack-slots
+
+# Compute the maximum number of outgoing stack-passed argument
+# slots required across every `call-direct` and `call-indirect`
+# instruction in `func`.
+task compute-max-outgoing-arg-slots
+  take func, like lir-function
+  take target, like target-spec
+  like number
+
+  flex max-slots, 0
+
+  walk func.blocks
+    take blk
+
+    walk blk.insts
+      take inst
+
+      case is-call-op(inst.op)
+        firm call-slots, count-call-stack-arguments(inst, target)
+
+        case is-above(call-slots, max-slots)
+          save max-slots, call-slots
+
+  back max-slots
+
+# Count how many formal parameters of a function arrive on the stack
+# under `target.abi`.
+task count-incoming-stack-params
+  take params, like list, like lir-param
+  take target, like target-spec
+  like number
+
+  firm locs
+    map-abi-params
+      bind params, params
+      bind target, target
+      bind zero-page-base, 0
+
+  flex count, 0
+
+  walk locs
+    take loc
+
+    sift loc
+      case on-stack
+        save count, add(count, 1)
+      miss save count, count
+
+  back count
+
+# Return true if `func` contains any stack `alloca` (`lea` targeting
+# a negative local stack-slot index).
+task function-has-local-alloca, mark private
+  take func, like lir-function
+  like boolean
+
+  walk func.blocks
+    take blk
+
+    walk blk.insts
+      take inst
+
+      sift inst.op
+        case lea
+          walk inst.operands
+            take op
+
+            sift op
+              case stack-slot
+                take index
+
+                case is-below(index, 0)
+                  back true
+
+              miss turn next
+
+        miss turn next
+
+  back false
+
+# Split a call instruction's argument uses into register-passed uses
+# and outgoing stack-argument stores (`spill-store` with
+# `stack-slot-kind` equal to `-3` for normal calls or `-4` for tail
+# calls).
+form lowered-call-arguments, mark hide
+  link store-insts, like list, like lir-inst
+  link kept-uses, like list, like vreg
+  link kept-operands, like list, like operand
+  link next-inst-id, like number
+
+task split-call-stack-arguments, mark private
+  take inst, like lir-inst
+  take target, like target-spec
+  take slot-kind, like number
+  take next-inst-start, like number
+  like lowered-call-arguments
+
+  flex store-insts, make list
+  flex kept-uses, make list
+  flex kept-operands, make list
+  flex next-inst, next-inst-start
+  flex start-index, 0
+
+  sift inst.op
+    case call-indirect
+      save start-index, 1
+
+      case is-above(inst.uses.length, 0)
+        firm ptr-vreg, inst.uses.get(0)
+        kept-uses.push(ptr-vreg)
+        kept-operands.push make operand.reg, bind value, ptr-vreg
+    miss save start-index, 0
+
+  flex is-win64, false
+
+  sift target.abi
+    case win64
+      save is-win64, true
+    miss save is-win64, false
+
+  firm slot-bytes, divide(target.pointer-width, 8)
+  flex gpr-index, 0
+  flex fpr-index, 0
+  flex positional-index, 0
+  flex stack-offset
+    fork
+      case is-win64
+        target.shadow-space
+      miss
+        0
+
+  flex idx, start-index
+  firm total-uses, inst.uses.length
+
+  walk case, is-below(idx, total-uses)
+    firm arg-vreg, inst.uses.get(idx)
+    flex goes-on-stack, false
+
+    fork
+      case is-win64
+        case is-minimum(positional-index, target.arg-gprs.length)
+          save goes-on-stack, true
+
+        save positional-index, add(positional-index, 1)
+      miss
+        fork
+          case and(vreg-is-float-bank(arg-vreg), target.has-fpu)
+            case is-minimum(fpr-index, target.arg-fprs.length)
+              save goes-on-stack, true
+
+            save fpr-index, add(fpr-index, 1)
+          miss
+            case is-minimum(gpr-index, target.arg-gprs.length)
+              save goes-on-stack, true
+
+            save gpr-index, add(gpr-index, 1)
+
+    fork
+      case goes-on-stack
+        flex s-uses, make list
+        s-uses.push(arg-vreg)
+
+        flex s-ops, make list
+        s-ops.push make operand.reg, bind value, arg-vreg
+        s-ops.push
+          make operand.stack-slot
+            bind index, slot-kind
+            bind offset, stack-offset
+            bind width, arg-vreg.width
+
+        store-insts.push
+          make-inst
+            bind id, next-inst
+            bind op, make lir-op.spill-store
+            bind defs, make list
+            bind uses, s-uses
+            bind operands, s-ops
+            bind width, arg-vreg.width
+
+        save next-inst, add(next-inst, 1)
+        save stack-offset, add(stack-offset, slot-bytes)
+      miss
+        kept-uses.push(arg-vreg)
+        kept-operands.push make operand.reg, bind value, arg-vreg
+
+    save idx, add(idx, 1)
+
+  back
+    make lowered-call-arguments
+      bind store-insts, store-insts
+      bind kept-uses, kept-uses
+      bind kept-operands, kept-operands
+      bind next-inst-id, next-inst
+
+# Rewrite eligible direct tail calls (including mutually recursive
+# calls `f -> g -> f`) into frame-reusing tail jumps (`lir-op.jmp`
+# with `target-block = none` and `callee = some(target)`), enabling
+# O(1)-stack mutual recursion when callee stack args fit within the
+# caller's incoming stack parameter area.
+task rewrite-mutual-tail-calls
+  mark roam
+  take func, like lir-function
+  take target, like target-spec
+  like lir-function
+
+  case or(target.uses-zero-page, function-has-local-alloca(func))
+    back func
+
+  firm caller-incoming-stack, count-incoming-stack-params(func.params, target)
+  flex next-inst, func.next-inst-id
+  flex rewritten-blocks, make list
+  flex any-rewritten, false
+
+  walk func.blocks
+    take blk
+    firm inst-count, blk.insts.length
+    flex did-tail-rewrite, false
+
+    case is-minimum(inst-count, 2)
+      firm last-inst, blk.insts.get(subtract(inst-count, 1))
+
+      sift last-inst.op
+        case ret
+          firm has-ret-val, is-above(last-inst.uses.length, 0)
+          flex tracked-vreg-id
+            fork
+              case has-ret-val
+                last-inst.uses.get(0).id
+              miss
+                -1
+
+          flex scan, subtract(inst-count, 2)
+          flex candidate-index, -1
+          flex keep-scanning, true
+
+          walk case, and(keep-scanning, is-minimum(scan, 0))
+            firm cur, blk.insts.get(scan)
+
+            sift cur.op
+              case nop
+                save scan, subtract(scan, 1)
+
+              case mov
+                firm mov-matches
+                  and
+                    has-ret-val
+                    is-equal(cur.defs.length, 1)
+                    is-equal(cur.uses.length, 1)
+                    is-equal(cur.defs.get(0).id, tracked-vreg-id)
+
+                fork
+                  case mov-matches
+                    save tracked-vreg-id, cur.uses.get(0).id
+                    save scan, subtract(scan, 1)
+                  miss
+                    save keep-scanning, false
+
+              case copy-fixed
+                firm copy-matches
+                  and
+                    has-ret-val
+                    is-equal(cur.defs.length, 1)
+                    is-equal(cur.uses.length, 1)
+                    is-equal(cur.defs.get(0).id, tracked-vreg-id)
+
+                fork
+                  case copy-matches
+                    save tracked-vreg-id, cur.uses.get(0).id
+                    save scan, subtract(scan, 1)
+                  miss
+                    save keep-scanning, false
+
+              case call-direct
+                save candidate-index, scan
+                save keep-scanning, false
+
+              miss
+                save keep-scanning, false
+
+          case is-minimum(candidate-index, 0)
+            firm call-inst, blk.insts.get(candidate-index)
+
+            sift call-inst.callee
+              case some
+                take value, name callee-name
+
+                firm is-syscall, starts-with(callee-name, '__term_syscall_')
+                firm callee-stack-slots, count-call-stack-arguments(call-inst, target)
+                firm stack-fits, is-maximum(callee-stack-slots, caller-incoming-stack)
+
+                flex return-matches, true
+
+                case has-ret-val
+                  firm ret-ok
+                    and
+                      is-equal(call-inst.defs.length, 1)
+                      is-equal(call-inst.defs.get(0).id, tracked-vreg-id)
+                      is-equal(vreg-is-float-bank(call-inst.defs.get(0)), func.return-is-float)
+
+                  fork
+                    case ret-ok
+                      save return-matches, true
+                    miss
+                      save return-matches, false
+
+                firm can-tail-rewrite
+                  and
+                    not(is-syscall)
+                    stack-fits
+                    return-matches
+
+                case can-tail-rewrite
+                  flex out-insts, make list
+                  flex copy-idx, 0
+
+                  walk case, is-below(copy-idx, candidate-index)
+                    out-insts.push(blk.insts.get(copy-idx))
+                    save copy-idx, add(copy-idx, 1)
+
+                  firm split-args
+                    split-call-stack-arguments
+                      bind inst, call-inst
+                      bind target, target
+                      bind slot-kind, stack-slot-kind-tail-argument
+                      bind next-inst-start, next-inst
+
+                  save next-inst, split-args.next-inst-id
+
+                  walk split-args.store-insts
+                    take store-inst
+                    out-insts.push(store-inst)
+
+                  firm no-cond, like maybe, like cond-code
+                    make none
+                  firm no-block, like maybe, like number
+                    make none
+                  firm no-trap, like maybe, like trap-kind
+                    make none
+
+                  out-insts.push
+                    make lir-inst
+                      bind id, call-inst.id
+                      bind op, make lir-op.jmp
+                      bind defs, make list
+                      bind uses, split-args.kept-uses
+                      bind operands, split-args.kept-operands
+                      bind width, target.pointer-width
+                      bind cond, no-cond
+                      bind target-block, no-block
+                      bind fallthrough-block, no-block
+                      bind callee
+                        make some
+                          bind value, callee-name
+                      bind trap, no-trap
+                      bind clobbers, make list
+                      bind is-copy, false
+
+                  rewritten-blocks.push
+                    make lir-block
+                      bind id, blk.id
+                      bind label, blk.label
+                      bind insts, out-insts
+                      bind predecessors, blk.predecessors
+                      bind successors, blk.successors
+                      bind loop-depth, blk.loop-depth
+                      bind is-cold, blk.is-cold
+
+                  save did-tail-rewrite, true
+                  save any-rewritten, true
+
+              case none
+                save did-tail-rewrite, false
+
+        miss save did-tail-rewrite, false
+
+    case not(did-tail-rewrite)
+      rewritten-blocks.push(blk)
+
+  case not(any-rewritten)
+    back func
+
+  firm updated-func
+    make lir-function
+      bind name, func.name
+      bind params, func.params
+      bind return-width, func.return-width
+      bind return-is-float, func.return-is-float
+      bind blocks, rewritten-blocks
+      bind next-vreg-id, func.next-vreg-id
+      bind next-inst-id, next-inst
+      bind is-leaf, true
+      bind stack-slots, func.stack-slots
+      bind frame-size, func.frame-size
+      bind zero-page-bytes, func.zero-page-bytes
+
+  firm now-leaf, function-is-leaf(updated-func)
+
+  back
+    make lir-function
+      bind name, updated-func.name
+      bind params, updated-func.params
+      bind return-width, updated-func.return-width
+      bind return-is-float, updated-func.return-is-float
+      bind blocks, updated-func.blocks
+      bind next-vreg-id, updated-func.next-vreg-id
+      bind next-inst-id, updated-func.next-inst-id
+      bind is-leaf, now-leaf
+      bind stack-slots, updated-func.stack-slots
+      bind frame-size, updated-func.frame-size
+      bind zero-page-bytes, updated-func.zero-page-bytes
+
+# Filter and deduplicate `used-regs` to only the callee-saved
+# registers declared by `target`.
+task filter-callee-saved, mark private
+  take used-regs, like list, like number
+  take target, like target-spec
+  like list, like number
+
+  flex seen, make hash
+  flex out, make list
+
+  walk used-regs
+    take reg-id
+    firm is-gpr, contains-number(target.callee-saved-gprs, reg-id)
+    firm is-fpr, contains-number(target.callee-saved-fprs, reg-id)
+
+    case and(or(is-gpr, is-fpr), not(seen.has(reg-id)))
+      seen.set(reg-id, true)
+      out.push(reg-id)
+
+  back out
+
+# Reverse a list of physical register ids for symmetric epilogue
+# restore ordering.
+task reverse-numbers, mark private
+  take items, like list, like number
+  like list, like number
+
+  flex out, make list
+  flex idx, items.length
+
+  walk case, is-above(idx, 0)
+    save idx, subtract(idx, 1)
+
+    out.push(items.get(idx))
+
+  back out
+
+# Map formal parameters to registers, stack offsets, or static
+# zero-page addresses according to `target.abi`.
+task map-abi-params
+  take params, like list, like lir-param
+  take target, like target-spec
+  take zero-page-base, like number
+  like list, like param-location
+
+  flex locations, make list
+
+  sift target.abi
+    case retro-zero-page
+      flex cursor, zero-page-base
+
+      walk params
+        take param
+        firm size, bytes-for-bits(param.width)
+        flex byte-count, size
+
+        case is-below(byte-count, 1)
+          save byte-count, 1
+
+        locations.push
+          make param-location.in-zero-page
+            bind address, cursor
+            bind byte-size, byte-count
+
+        save cursor, add(cursor, byte-count)
+
+      back locations
+
+    case win64
+      # Win64 uses ONE shared positional index 0..3 across GPRs
+      # (rcx, rdx, r8, r9) and FPRs (xmm0..xmm3).
+      flex pos, 0
+      flex stack-offset, target.shadow-space
+
+      walk params
+        take param
+
+        fork
+          case is-below(pos, target.arg-gprs.length)
+            fork
+              case param.is-float
+                locations.push
+                  make param-location.in-reg
+                    bind preg, target.arg-fprs.get(pos)
+                    bind reg-class, make reg-class.fpr
+              miss
+                locations.push
+                  make param-location.in-reg
+                    bind preg, target.arg-gprs.get(pos)
+                    bind reg-class, make reg-class.gpr
+          miss
+            locations.push
+              make param-location.on-stack
+                bind offset, stack-offset
+                bind width, 64
+
+            save stack-offset, add(stack-offset, 8)
+
+        save pos, add(pos, 1)
+
+      back locations
+
+    miss
+      # SysV AMD64, Apple ARM64, AAPCS64, RISC-V LP64D/ILP32,
+      # AAPCS32, Wasm, CDECL-32, and m68k assign GPR and FPR
+      # register queues independently, spilling overflow to
+      # stack.
+      firm slot-bytes, divide(target.pointer-width, 8)
+      flex gpr-idx, 0
+      flex fpr-idx, 0
+      flex stack-offset, 0
+
+      walk params
+        take param
+
+        fork
+          case and(param.is-float, target.has-fpu)
+            fork
+              case is-below(fpr-idx, target.arg-fprs.length)
+                locations.push
+                  make param-location.in-reg
+                    bind preg, target.arg-fprs.get(fpr-idx)
+                    bind reg-class, make reg-class.fpr
+
+                save fpr-idx, add(fpr-idx, 1)
+              miss
+                firm size-bytes, align-up(bytes-for-bits(param.width), slot-bytes)
+
+                locations.push
+                  make param-location.on-stack
+                    bind offset, stack-offset
+                    bind width, param.width
+
+                save stack-offset, add(stack-offset, size-bytes)
+          miss
+            fork
+              case is-below(gpr-idx, target.arg-gprs.length)
+                locations.push
+                  make param-location.in-reg
+                    bind preg, target.arg-gprs.get(gpr-idx)
+                    bind reg-class, make reg-class.gpr
+
+                save gpr-idx, add(gpr-idx, 1)
+              miss
+                firm size-bytes, align-up(bytes-for-bits(param.width), slot-bytes)
+
+                locations.push
+                  make param-location.on-stack
+                    bind offset, stack-offset
+                    bind width, param.width
+
+                save stack-offset, add(stack-offset, size-bytes)
+
+      back locations
+
+# Map function return value to register, register pair, or
+# static zero-page address according to `target.abi`.
+task map-abi-return
+  take return-width, like number
+  take return-is-float, like boolean
+  take target, like target-spec
+  take zero-page-addr, like number
+  like return-location
+
+  case is-maximum(return-width, 0)
+    back make return-location.ret-none
+
+  case target.uses-zero-page
+    firm size, bytes-for-bits(return-width)
+
+    back
+      make return-location.ret-zero-page
+        bind address, zero-page-addr
+        bind byte-size, size
+
+  case
+    and
+      return-is-float
+      and target.has-fpu, is-above(target.ret-fprs.length, 0)
+
+    back
+      make return-location.ret-reg
+        bind preg, target.ret-fprs.get(0)
+        bind reg-class, make reg-class.fpr
+  case
+    and
+      is-above(return-width, target.word-width)
+      is-minimum(target.ret-gprs.length, 2)
+
+    back
+      make return-location.ret-reg-pair
+        bind lo-preg, target.ret-gprs.get(0)
+        bind hi-preg, target.ret-gprs.get(1)
+        bind reg-class, make reg-class.gpr
+  case is-above(target.ret-gprs.length, 0)
+    back
+      make return-location.ret-reg
+        bind preg, target.ret-gprs.get(0)
+        bind reg-class, make reg-class.gpr
+
+  back make return-location.ret-none
+
+# Plan complete ABI parameter/return locations, callee-saved
+# prologue/epilogue saves, red-zone / frame-pointer omission,
+# Win64 shadow space, and aligned stack or zero-page frame size.
+task plan-function-frame
+  take func, like lir-function
+  take target, like target-spec
+  take used-regs, like list, like number
+  take spill-slots, like number
+  take outgoing-arg-slots, like number
+  take zero-page-base, like number
+  like frame-plan
+
+  firm leaf, function-is-leaf(func)
+  firm param-locs
+    map-abi-params
+      bind params, func.params
+      bind target, target
+      bind zero-page-base, zero-page-base
+
+  # Retro zero-page path (`6502`, `z80`, `avr`): static
+  # zero-page frame with ZERO hardware stack push/pop overhead.
+  case target.uses-zero-page
+    flex zp-cursor, zero-page-base
+
+    walk param-locs
+      take loc
+
+      sift loc
+        case in-zero-page
+          save zp-cursor, add(address, byte-size)
+        miss save zp-cursor, zp-cursor
+
+    firm ret-loc
+      map-abi-return
+        bind return-width, func.return-width
+        bind return-is-float, func.return-is-float
+        bind target, target
+        bind zero-page-addr, zp-cursor
+
+    sift ret-loc
+      case ret-zero-page
+        save zp-cursor, add(address, byte-size)
+      miss save zp-cursor, zp-cursor
+
+    firm word-bytes, divide(target.word-width, 8)
+    firm spill-bytes, multiply(spill-slots, word-bytes)
+    firm total-zp-bytes, add(subtract(zp-cursor, zero-page-base), spill-bytes)
+
+    back
+      make frame-plan
+        bind function-name, func.name
+        bind abi, target.abi
+        bind is-leaf, leaf
+        bind param-locations, param-locs
+        bind return-location, ret-loc
+        bind callee-saved-used, make list
+        bind callee-saved-bytes, 0
+        bind local-spill-bytes, spill-bytes
+        bind outgoing-arg-bytes, 0
+        bind shadow-space-bytes, 0
+        bind frame-size, 0
+        bind sp-adjust, 0
+        bind uses-frame-pointer, false
+        bind uses-red-zone, false
+        bind prologue-saves, make list
+        bind epilogue-restores, make list
+        bind zero-page-base, zero-page-base
+        bind zero-page-bytes, total-zp-bytes
+
+  # Modern / 32-bit stack frame path.
+  firm slot-bytes, divide(target.pointer-width, 8)
+  firm ret-loc
+    map-abi-return
+      bind return-width, func.return-width
+      bind return-is-float, func.return-is-float
+      bind target, target
+      bind zero-page-addr, 0
+  firm callee-used, filter-callee-saved(used-regs, target)
+  firm local-bytes, multiply(spill-slots, slot-bytes)
+  firm scanned-outgoing-slots, compute-max-outgoing-arg-slots(func, target)
+  firm effective-outgoing-slots
+    fork
+      case is-above(scanned-outgoing-slots, outgoing-arg-slots)
+        scanned-outgoing-slots
+      miss
+        outgoing-arg-slots
+  firm outgoing-bytes, multiply(effective-outgoing-slots, slot-bytes)
+  firm incoming-stack-count, count-incoming-stack-params(func.params, target)
+  firm has-incoming-stack, is-above(incoming-stack-count, 0)
+  flex shadow-bytes, 0
+
+  case not(leaf)
+    save shadow-bytes, target.shadow-space
+
+  # Leaf red-zone check (SysV AMD64 & Apple ARM64: 128 bytes
+  # below SP usable without adjusting SP when no calls, no
+  # incoming stack parameters, and no callee-saved pushes are
+  # required).
+  firm can-red-zone
+    and
+      leaf
+      not(has-incoming-stack)
+      is-equal(effective-outgoing-slots, 0)
+      is-above(target.red-zone, 0)
+      is-equal(callee-used.length, 0)
+      is-maximum(local-bytes, target.red-zone)
+
+  case can-red-zone
+    back
+      make frame-plan
+        bind function-name, func.name
+        bind abi, target.abi
+        bind is-leaf, true
+        bind param-locations, param-locs
+        bind return-location, ret-loc
+        bind callee-saved-used, make list
+        bind callee-saved-bytes, 0
+        bind local-spill-bytes, local-bytes
+        bind outgoing-arg-bytes, 0
+        bind shadow-space-bytes, 0
+        bind frame-size, 0
+        bind sp-adjust, 0
+        bind uses-frame-pointer, false
+        bind uses-red-zone, true
+        bind prologue-saves, make list
+        bind epilogue-restores, make list
+        bind zero-page-base, 0
+        bind zero-page-bytes, 0
+
+  # Determine prologue saved registers:
+  #
+  # - Non-leaf functions and functions with incoming stack
+  #   parameters save frame-reg (when present) + link-reg (when
+  #   present) + callee-saved regs.
+  # - Pure leaf functions without incoming stack parameters omit
+  #   frame-pointer & link-reg saves.
+  flex saves, make list
+  flex use-fp, false
+
+  case or(not(leaf), has-incoming-stack)
+    case is-minimum(target.frame-reg, 0)
+      saves.push(target.frame-reg)
+
+      save use-fp, true
+
+    case is-minimum(target.link-reg, 0)
+      saves.push(target.link-reg)
+
+  walk callee-used
+    take reg-id
+    saves.push(reg-id)
+
+  firm restores, reverse-numbers(saves)
+  firm saved-bytes, multiply(saves.length, slot-bytes)
+  firm raw-frame, add(saved-bytes, add(local-bytes, add(shadow-bytes, outgoing-bytes)))
+  firm aligned-frame, align-up(raw-frame, target.stack-alignment)
+
+  # On call-pushes-return-address architectures
+  # (`link-reg == -1`, i.e. x86-64/x86-32/m68k), the caller's
+  # `call` already pushed `slot-bytes` onto SP. Adjust
+  # `sp-adjust` so total SP delta
+  # `(call-ret-bytes + saved-bytes + sp-adjust)` is an exact
+  # multiple of `target.stack-alignment`.
+  flex call-ret-bytes, 0
+
+  case is-below(target.link-reg, 0)
+    save call-ret-bytes, slot-bytes
+
+  firm body-bytes, add(local-bytes, add(shadow-bytes, outgoing-bytes))
+  firm entry-misalign, modulo(add(call-ret-bytes, saved-bytes), target.stack-alignment)
+  flex sp-delta, align-up(body-bytes, target.stack-alignment)
+
+  case is-above(entry-misalign, 0)
+    firm pad, subtract(target.stack-alignment, entry-misalign)
+    firm needed, add(body-bytes, entry-misalign)
+    firm aligned-total, align-up(needed, target.stack-alignment)
+    save sp-delta, subtract(aligned-total, entry-misalign)
+
+    case is-below(sp-delta, body-bytes)
+      save sp-delta, add(body-bytes, pad)
+
+  back
+    make frame-plan
+      bind function-name, func.name
+      bind abi, target.abi
+      bind is-leaf, leaf
+      bind param-locations, param-locs
+      bind return-location, ret-loc
+      bind callee-saved-used, callee-used
+      bind callee-saved-bytes, saved-bytes
+      bind local-spill-bytes, local-bytes
+      bind outgoing-arg-bytes, outgoing-bytes
+      bind shadow-space-bytes, shadow-bytes
+      bind frame-size, aligned-frame
+      bind sp-adjust, sp-delta
+      bind uses-frame-pointer, use-fp
+      bind uses-red-zone, false
+      bind prologue-saves, saves
+      bind epilogue-restores, restores
+      bind zero-page-base, 0
+      bind zero-page-bytes, 0
+
+# Lower entry parameter copies and prologue/epilogue frame
+# markers onto `func` according to `plan` so downstream regalloc
+# observes every fixed ABI register constraint.
+task lower-abi-prologue-epilogue
+  take func, like lir-function
+  take target, like target-spec
+  take plan, like frame-plan
+  like lir-function
+
+  case is-equal(func.blocks.length, 0)
+    back func
+
+  flex next-vreg, func.next-vreg-id
+  flex next-inst, func.next-inst-id
+  flex new-blocks, make list
+  flex block-idx, 0
+
+  walk func.blocks
+    take blk
+    flex out-insts, make list
+
+    # Entry block: emit `frame-setup` and ABI parameter
+    # bindings.
+    case is-equal(block-idx, 0)
+      firm setup-inst
+        make-inst
+          bind id, next-inst
+          bind op, make lir-op.frame-setup
+          bind defs, make list
+          bind uses, make list
+          bind operands, make list
+          bind width, plan.frame-size
+      save next-inst, add(next-inst, 1)
+
+      out-insts.push(setup-inst)
+
+      flex param-idx, 0
+      firm param-count, func.params.length
+
+      walk case, is-below(param-idx, param-count)
+        firm param, func.params.get(param-idx)
+        firm loc, plan.param-locations.get(param-idx)
+
+        sift loc
+          case in-reg
+            firm fixed-src
+              make-vreg-fixed
+                bind id, next-vreg
+                bind reg-class, reg-class
+                bind width, param.width
+                bind preg-id, preg
+            save next-vreg, add(next-vreg, 1)
+            flex defs, make list
+
+            defs.push(param.vreg)
+
+            flex uses, make list
+            uses.push(fixed-src)
+
+            flex operands, make list
+
+            operands.push make operand.reg, bind value, param.vreg
+            operands.push make operand.reg, bind value, fixed-src
+            out-insts.push
+              make-inst
+                bind id, next-inst
+                bind op, make lir-op.copy-fixed
+                bind defs, defs
+                bind uses, uses
+                bind operands, operands
+                bind width, param.width
+
+            save next-inst, add(next-inst, 1)
+
+          case on-stack
+            flex defs, make list
+            defs.push(param.vreg)
+
+            flex operands, make list
+
+            operands.push make operand.reg, bind value, param.vreg
+            operands.push
+              make operand.stack-slot
+                bind index, stack-slot-kind-incoming-param
+                bind offset, offset
+                bind width, width
+            out-insts.push
+              make-inst
+                bind id, next-inst
+                bind op, make lir-op.spill-load
+                bind defs, defs
+                bind uses, make list
+                bind operands, operands
+                bind width, param.width
+
+            save next-inst, add(next-inst, 1)
+
+          case in-zero-page
+            flex defs, make list
+            defs.push(param.vreg)
+
+            flex operands, make list
+
+            operands.push make operand.reg, bind value, param.vreg
+            operands.push
+              make operand.stack-slot
+                bind index, param-idx
+                bind offset, address
+                bind width, multiply(byte-size, 8)
+            out-insts.push
+              make-inst
+                bind id, next-inst
+                bind op, make lir-op.spill-load
+                bind defs, defs
+                bind uses, make list
+                bind operands, operands
+                bind width, param.width
+
+            save next-inst, add(next-inst, 1)
+
+        save param-idx, add(param-idx, 1)
+
+    # Rewrite returns to copy into fixed ABI return register and
+    # emit `frame-teardown`.
+    walk blk.insts
+      take inst
+
+      sift inst.op
+        case ret
+          fork
+            case is-above(inst.uses.length, 0)
+              firm ret-val, inst.uses.get(0)
+
+              sift plan.return-location
+                case ret-reg
+                  firm fixed-ret
+                    make-vreg-fixed
+                      bind id, next-vreg
+                      bind reg-class, reg-class
+                      bind width, ret-val.width
+                      bind preg-id, preg
+                  save next-vreg, add(next-vreg, 1)
+                  flex defs, make list
+
+                  defs.push(fixed-ret)
+
+                  flex uses, make list
+                  uses.push(ret-val)
+
+                  flex operands, make list
+
+                  operands.push make operand.reg, bind value, fixed-ret
+                  operands.push make operand.reg, bind value, ret-val
+                  out-insts.push
+                    make-inst
+                      bind id, next-inst
+                      bind op, make lir-op.copy-fixed
+                      bind defs, defs
+                      bind uses, uses
+                      bind operands, operands
+                      bind width, ret-val.width
+
+                  save next-inst, add(next-inst, 1)
+
+                  out-insts.push
+                    make-inst
+                      bind id, next-inst
+                      bind op, make lir-op.frame-teardown
+                      bind defs, make list
+                      bind uses, make list
+                      bind operands, make list
+                      bind width, plan.frame-size
+
+                  save next-inst, add(next-inst, 1)
+                  flex ret-uses, make list
+
+                  ret-uses.push(fixed-ret)
+
+                  flex ret-ops, make list
+
+                  ret-ops.push make operand.reg, bind value, fixed-ret
+                  out-insts.push
+                    make-inst
+                      bind id, inst.id
+                      bind op, make lir-op.ret
+                      bind defs, make list
+                      bind uses, ret-uses
+                      bind operands, ret-ops
+                      bind width, ret-val.width
+
+                miss
+                  out-insts.push
+                    make-inst
+                      bind id, next-inst
+                      bind op, make lir-op.frame-teardown
+                      bind defs, make list
+                      bind uses, make list
+                      bind operands, make list
+                      bind width, plan.frame-size
+
+                  save next-inst, add(next-inst, 1)
+
+                  out-insts.push(inst)
+            miss
+              out-insts.push
+                make-inst
+                  bind id, next-inst
+                  bind op, make lir-op.frame-teardown
+                  bind defs, make list
+                  bind uses, make list
+                  bind operands, make list
+                  bind width, plan.frame-size
+
+              save next-inst, add(next-inst, 1)
+
+              out-insts.push(inst)
+
+        case call-direct
+          firm split-call
+            split-call-stack-arguments
+              bind inst, inst
+              bind target, target
+              bind slot-kind, stack-slot-kind-outgoing-argument
+              bind next-inst-start, next-inst
+
+          save next-inst, split-call.next-inst-id
+
+          walk split-call.store-insts
+            take store-inst
+            out-insts.push(store-inst)
+
+          fork
+            case is-above(split-call.store-insts.length, 0)
+              out-insts.push
+                make lir-inst
+                  bind id, inst.id
+                  bind op, inst.op
+                  bind defs, inst.defs
+                  bind uses, split-call.kept-uses
+                  bind operands, split-call.kept-operands
+                  bind width, inst.width
+                  bind cond, inst.cond
+                  bind target-block, inst.target-block
+                  bind fallthrough-block, inst.fallthrough-block
+                  bind callee, inst.callee
+                  bind trap, inst.trap
+                  bind clobbers, inst.clobbers
+                  bind is-copy, inst.is-copy
+            miss
+              out-insts.push(inst)
+
+        case call-indirect
+          firm split-ind
+            split-call-stack-arguments
+              bind inst, inst
+              bind target, target
+              bind slot-kind, stack-slot-kind-outgoing-argument
+              bind next-inst-start, next-inst
+
+          save next-inst, split-ind.next-inst-id
+
+          walk split-ind.store-insts
+            take store-inst
+            out-insts.push(store-inst)
+
+          fork
+            case is-above(split-ind.store-insts.length, 0)
+              out-insts.push
+                make lir-inst
+                  bind id, inst.id
+                  bind op, inst.op
+                  bind defs, inst.defs
+                  bind uses, split-ind.kept-uses
+                  bind operands, split-ind.kept-operands
+                  bind width, inst.width
+                  bind cond, inst.cond
+                  bind target-block, inst.target-block
+                  bind fallthrough-block, inst.fallthrough-block
+                  bind callee, inst.callee
+                  bind trap, inst.trap
+                  bind clobbers, inst.clobbers
+                  bind is-copy, inst.is-copy
+            miss
+              out-insts.push(inst)
+
+        case jmp
+          flex is-tail-jump, false
+
+          sift inst.target-block
+            case none
+              sift inst.callee
+                case some
+                  save is-tail-jump, true
+                case none
+                  save is-tail-jump, false
+            case some
+              save is-tail-jump, false
+
+          case is-tail-jump
+            out-insts.push
+              make-inst
+                bind id, next-inst
+                bind op, make lir-op.frame-teardown
+                bind defs, make list
+                bind uses, make list
+                bind operands, make list
+                bind width, plan.frame-size
+
+            save next-inst, add(next-inst, 1)
+
+          out-insts.push(inst)
+
+        miss out-insts.push(inst)
+
+    new-blocks.push
+      make lir-block
+        bind id, blk.id
+        bind label, blk.label
+        bind insts, out-insts
+        bind predecessors, blk.predecessors
+        bind successors, blk.successors
+        bind loop-depth, blk.loop-depth
+        bind is-cold, blk.is-cold
+
+    save block-idx, add(block-idx, 1)
+
+  back
+    make lir-function
+      bind name, func.name
+      bind params, func.params
+      bind return-width, func.return-width
+      bind return-is-float, func.return-is-float
+      bind blocks, new-blocks
+      bind next-vreg-id, next-vreg
+      bind next-inst-id, next-inst
+      bind is-leaf, plan.is-leaf
+      bind stack-slots, func.stack-slots
+      bind frame-size, plan.frame-size
+      bind zero-page-bytes, plan.zero-page-bytes

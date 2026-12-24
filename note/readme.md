@@ -6,7 +6,7 @@
 or custom rendering engine.
 
 Canonical URL:
-`https://github.com/cluesurf/term/blob/make/note/readme.md`
+`https://github.com/cluesurf/fate/blob/make/note/readme.md`
 
 ## 30-second mental model
 
@@ -58,7 +58,7 @@ Term ships built-in declarative DSLs for CLIs, web/native UI, CSS styling, macro
 | Task | Always use in Term | Never write |
 | --- | --- | --- |
 | CLI commands, flags, and `--help` | Declarative `hook` / `slot` / `take` with `#` doc comments ([applications.md](./applications.md)) | Hand-rolled `argv` loops or manual `print-usage` functions |
-| Web pages, REST routes, and native UI | Declarative `view` and `@term/application` `hook /path` routes (`task get`/`post`/`patch`/`delete`) ([applications.md](./applications.md)) | Manual `if path == ...` dispatch or raw HTML string concatenation |
+| Web pages, REST routes, and native UI | Declarative `view` and `@fate/application` `hook /path` routes (`task get`/`post`/`patch`/`delete`) ([applications.md](./applications.md)) | Manual `if path == ...` dispatch or raw HTML string concatenation |
 | CSS and component styling | Term's declarative `style` DSL ([applications.md](./applications.md)) | Raw `<style>` CSS strings |
 | Repeated declarations or helpers | Compile-time `tree` and `fuse` templates ([syntax.md](./syntax.md)) | Copy-pasted boilerplate blocks |
 | Structured text or binary formats | Declarative `mine` / `mint` grammars ([parsers.md](./parsers.md)) | Ad-hoc regex splitting over nested formats |
@@ -73,7 +73,7 @@ Read only the spec needed for the task at hand:
 | [syntax.md](./syntax.md)             | `.term` layout rules, concise default vs `mark base`, all constructs, `tree`/`fuse` templates, top 15 gotchas             |
 | [types.md](./types.md)               | Inference, generics, `form`, `mask`/`suit`, `maybe`/`result`, `unknown`, `mark sole`/`hide`, numeric bounds, kernel       |
 | [proofs.md](./proofs.md)             | `term prove`, tier-0 obligations, accessor lifting, contracts, `rule`, `hold.json`, `mark roam`, `--lean`, trust boundary |
-| [stdlib.md](./stdlib.md)             | Standard library (`@term/base`) modules, collections, math, text, files, time, concurrency                                |
+| [stdlib.md](./stdlib.md)             | Standard library (`@fate/base`) modules, collections, math, text, files, time, concurrency                                |
 | [applications.md](./applications.md) | Declarative `hook` CLIs, HTTP/REST servers, SSR web `view` + `style` DSL, reactive UI, native desktop/mobile targets      |
 | [parsers.md](./parsers.md)           | Custom dialects, `mine.term` and `mint.term` mills, text and binary format grammars                                       |
 | [interop.md](./interop.md)           | Host platform FFI (`dock load`, `dock type`, `bind` native blocks)                                                        |
@@ -110,7 +110,7 @@ role code
 `code/boot.term`
 
 ```term
-load @term/base/console
+load @fate/base/console
   find log
 
 task greet
@@ -219,7 +219,7 @@ gained new native capability.
   (`./code` default) first (`code/sub.term`, `code/sub/base.term`,
   `code/sub/note.term`), then the package root. Add `base <dir>` under
   `load` to start from the package root.
-- **Standard library (`@term/base`)**: bundled with the compiler, needs
+- **Standard library (`@fate/base`)**: bundled with the compiler, needs
   no `link` entry in `deck.term`.
 - **Skipped by `term build`**: `host/`, `link/`, `tmp/`,
   `node_modules/`, dot folders (`.git/`, `.base/`), manifests
@@ -262,7 +262,7 @@ gained new native capability.
   closures or stored in generic collections like `list`.
 - **No `decimal` or `null` literals**: use `like maybe` or `need false`
   for optionality, `like float` for IEEE-754 floats, and
-  `@term/base/decimal` (`big-decimal`) for exact base-10 arithmetic.
+  `@fate/base/decimal` (`big-decimal`) for exact base-10 arithmetic.
 
 | Environment variable    | Effect                                                               |
 | ----------------------- | -------------------------------------------------------------------- |

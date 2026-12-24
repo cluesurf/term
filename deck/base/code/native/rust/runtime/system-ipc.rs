@@ -1,6 +1,6 @@
 // Rust local IPC Unix domain socket runtime shim over `std::os::unix::net`
 // and `libc::poll`/`send`/`recv`. Uses `fd + 1` as opaque handle ids so `0`
-// means failure or timeout. Reached only through `@term/base/system/ipc`.
+// means failure or timeout. Reached only through `@fate/base/system/ipc`.
 mod system_ipc {
     #[cfg(unix)]
     use std::os::unix::io::IntoRawFd;

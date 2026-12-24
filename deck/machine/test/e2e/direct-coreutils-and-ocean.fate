@@ -1,0 +1,1148 @@
+# End-to-End Verification Suite for Direct Coreutils, `.rodata`
+# Packing, Freestanding Machine-Code Leaves, and Math Accuracy
+# (`driver/program` + `runtime/freestanding-leaves`).
+#
+# Verifies direct compilation and signing without external
+# `rustc`, `clang`, `ld`, `libc`, `libm`, or `codesign`
+# (checking signed Mach-O outputs with
+# `/usr/bin/codesign --verify --strict`):
+#   1. `hello` (`.rodata` string -> `__term_sys_write` -> stdout
+#      `"hello from term\n"`, exit `0`): LIVE macOS ARM64 execution
+#      (`~16.8 KB` signed Mach-O OS floor) + Linux x86-64 Tiny
+#      Static PIE ELF64 `< 1,024 B`.
+#   2. `direct-array-sum` (loop summing `[1, 2, 3, 4]` -> exit
+#      `10`): LIVE macOS ARM64 execution (`exit 10`, `~16.8 KB`
+#      signed Mach-O) + Linux x86-64 Tiny Static PIE ELF64
+#      `< 1,024 B`.
+#   3. Buffered POSIX I/O coreutils (`cat` with `mmap` buffer +
+#      `yes` bounded burst): LIVE macOS ARM64 execution matching
+#      exact stdout + Linux x86-64 Tiny Static PIE ELF64
+#      (`< 2,500 B` for `cat`, `< 1,024 B` for `yes`).
+#   4. Freestanding `argv`, `text-length`, string-label `sift`
+#      (`__term_text_equals`), `mmap` bump heap, dynamic `list`
+#      helpers, `geteuid`, and `__term_parallel_for` OS thread
+#      hook descriptors: LIVE macOS ARM64 execution.
+#   5. Freestanding Cody-Waite / minimax IEEE-754 `f64` math
+#      leaves (`__term_sin`, `__term_cos`, `__term_exp`,
+#      `__term_log`, `__term_pow`, zero `libm`): LIVE macOS ARM64
+#      execution verifying high-precision numerical accuracy +
+#      Linux x86-64 ELF64 emission.
+
+load @fate/base/bytes
+  find bytes
+  find length, name bytes-length
+  find to-text
+
+load @fate/base/file
+  find write-bytes
+
+load @fate/base/file/permission
+  find write, name write-permission
+
+load @fate/base/list
+  find join
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/process/run-wait
+  find run-wait
+  find wait-result
+
+load @fate/base/terminal
+  find write-output
+
+load @fate/base/test/temp
+  find temp-folder
+
+load @fate/base/text
+  find contains, name text-contains
+
+load @fate/base/text/unicode
+  find from-runes
+
+load @fate/compiler/compile/minting/base
+  find mill
+  find mill-result
+
+load @fate/compiler/compile/node
+  find assign-op
+  find expression
+  find function-param
+  find number-type
+  find statement
+  find type
+
+load @fate/compiler/parser/diagnostic
+  find position
+  find span
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse
+
+load @fate/machine/driver/program
+  find compile-program-units
+  find make-statement-unit
+  find program-compile-options
+  find program-compile-result
+  find program-source-unit
+
+load @fate/machine/emit/elf
+  find verify-elf-wx-invariants
+
+load @fate/machine/emit/macho
+  find verify-macho-code-signature
+
+load @fate/machine/emit/pe
+  find verify-pe-headers
+
+load @fate/machine/runtime/freestanding-leaves
+  find describe-parallel-for-leaf
+  find list-freestanding-leaf-specs
+
+# ---- Helpers ----
+
+task newline-text, mark private
+  like text
+
+  flex codes, like list, like number
+    make list
+
+  codes.push(10)
+  back from-runes(codes)
+
+task parse-source-lines, mark private
+  take file-name, like text
+  take source-lines, like list, like text
+  like mill-result
+
+  firm source-text, join(source-lines, newline-text())
+
+  firm parsed
+    parse
+      make token-source
+        bind file, file-name
+        bind text, source-text
+
+  case not(parsed.ok)
+    flex empty-program, like list, like statement
+      make list
+
+    back
+      make mill-result
+        bind ok, false
+        bind program, empty-program
+        bind twins, make list
+        bind diagnostics, parsed.diagnostics
+
+  back
+    mill parsed.tree
+      file-name
+      make none
+      false
+
+task compile-parsed-for-target
+  mark private
+  mark roam
+  take module-name, like text
+  take statements, like list, like statement
+  take target-name, like text
+  take tiny-elf, like boolean
+  like program-compile-result
+
+  flex no-deps, like list, like text
+    make list
+
+  flex units, like list, like program-source-unit
+    make list
+
+  units.push
+    make-statement-unit(module-name, '{module-name}.term', no-deps, statements)
+
+  firm options
+    make program-compile-options
+      bind target-name, target-name
+      bind entry-name, 'main'
+      bind tier, 1
+      bind unroll-factor, 2
+      bind enable-loop-opt, true
+      bind enable-vectorize, true
+      bind enable-scheduler, true
+      bind enable-syscalls, true
+      bind tiny-elf, tiny-elf
+      bind hot-patch-slots, false
+      bind emit-assembly, true
+
+  back compile-program-units(units, options)
+
+task write-executable
+  mark private
+  mark unsafe
+  take directory, like text
+  take file-name, like text
+  take binary, like bytes
+  like text
+
+  firm path, '{directory}/{file-name}'
+
+  write-bytes(path, binary)
+  write-permission(path, 493)
+
+  back path
+
+task run-binary
+  mark private
+  mark unsafe
+  take executable-path, like text
+  take arguments, like list, like text
+  take stdin-text, like text
+  like wait-result
+
+  back run-wait(executable-path, arguments, stdin-text)
+
+task verify-codesign
+  mark private
+  mark unsafe
+  take executable-path, like text
+  like boolean
+
+  flex arguments, like list, like text
+    make list
+
+  arguments.push('--verify')
+  arguments.push('--strict')
+  arguments.push(executable-path)
+
+  firm result, run-wait('/usr/bin/codesign', arguments, '')
+  back is-equal(result.code, 0)
+
+task absolute-difference, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  fork
+    case is-minimum(left, right)
+      back subtract(left, right)
+    miss back subtract(right, left)
+
+task synthetic-span, mark private
+  like span
+
+  firm origin
+    make position
+      bind line, 1
+      bind column, 1
+
+  back
+    make span
+      bind file, make some, 'direct-array-sum.term'
+      bind start, origin
+      bind end, origin
+
+# ---- Test 1: hello (.rodata -> __term_sys_write) ----
+
+test '1. hello (.rodata -> __term_sys_write) runs live on ARM64 (~16.8 KB) and builds Tiny ELF64 (<1024 B)'
+  flex lines, like list, like text
+    make list
+
+  lines.push('task main')
+  lines.push('  like number')
+  lines.push('')
+  lines.push('  __term_sys_write(1, \'hello from term\\n\', 16)')
+  lines.push('  back 0')
+
+  firm milled, parse-source-lines('hello.term', lines)
+
+  want milled.ok
+  want is-equal(milled.diagnostics.length, 0)
+
+  firm a64
+    compile-parsed-for-target 'hello'
+      milled.program
+      'aarch64-darwin'
+      false
+
+  want a64.ok
+  want a64.signature-verified
+  want a64.audit-passed
+  want verify-macho-code-signature(a64.binary)
+
+  firm a64-size, bytes-length(a64.binary)
+
+  want is-above(a64-size, 16000)
+  want is-below(a64-size, 20000)
+
+  firm folder, temp-folder('term-m3-hello')
+  firm bin-path, write-executable(folder, 'hello', a64.binary)
+
+  want verify-codesign(bin-path)
+
+  flex empty-args, like list, like text
+    make list
+
+  firm exec-res, run-binary(bin-path, empty-args, '')
+  firm expected-out, 'hello from term{newline-text()}'
+
+  want is-equal(exec-res.code, 0)
+  want is-equal(to-text(exec-res.output), expected-out)
+
+  firm x64-tiny
+    compile-parsed-for-target('hello', milled.program, 'x86-64-linux', true)
+
+  want x64-tiny.ok
+  want x64-tiny.wx-verified
+  want verify-elf-wx-invariants(x64-tiny.binary)
+
+  firm x64-tiny-size, bytes-length(x64-tiny.binary)
+
+  want is-above(x64-tiny-size, 200)
+  want is-below(x64-tiny-size, 1024)
+
+  write-output 'hello: aarch64-darwin={a64-size}B (text={a64.metrics.code-bytes}B) x86-64-tiny-elf={x64-tiny-size}B (text={x64-tiny.metrics.code-bytes}B){newline-text()}'
+
+# ---- Test 2: direct-array-sum ([1, 2, 3, 4] -> exit 10) ----
+
+test '2. direct-array-sum sums [1,2,3,4] -> exit 10 live on ARM64 (~16.8 KB) and Tiny ELF64 (<1024 B)'
+  flex items, like list, like expression
+    make list
+
+  items.push
+    make expression.integer
+      bind value, 1
+      bind span, synthetic-span()
+
+  items.push
+    make expression.integer
+      bind value, 2
+      bind span, synthetic-span()
+
+  items.push
+    make expression.integer
+      bind value, 3
+      bind span, synthetic-span()
+
+  items.push
+    make expression.integer
+      bind value, 4
+      bind span, synthetic-span()
+
+  flex body, like list, like statement
+    make list
+
+  body.push
+    make statement.let
+      bind name, 'values'
+      bind mutable, false
+      bind type, make some, make type.array, bind element, number-type()
+      bind init
+        make expression.array
+          bind items, items
+          bind span, synthetic-span()
+      bind span, synthetic-span()
+
+  body.push
+    make statement.let
+      bind name, 'total'
+      bind mutable, true
+      bind type, make some, number-type()
+      bind init
+        make expression.integer
+          bind value, 0
+          bind span, synthetic-span()
+      bind span, synthetic-span()
+
+  body.push
+    make statement.let
+      bind name, 'index'
+      bind mutable, true
+      bind type, make some, number-type()
+      bind init
+        make expression.integer
+          bind value, 0
+          bind span, synthetic-span()
+      bind span, synthetic-span()
+
+  flex loop-body, like list, like statement
+    make list
+
+  flex add-args, like list, like expression
+    make list
+
+  add-args.push
+    make expression.variable
+      bind name, 'total'
+      bind span, synthetic-span()
+
+  add-args.push
+    make expression.member
+      bind target
+        make expression.variable
+          bind name, 'values'
+          bind span, synthetic-span()
+      bind name, ''
+      bind index
+        make some
+          make expression.variable
+            bind name, 'index'
+            bind span, synthetic-span()
+      bind span, synthetic-span()
+
+  loop-body.push
+    make statement.assign
+      bind target
+        make expression.variable
+          bind name, 'total'
+          bind span, synthetic-span()
+      bind op, make assign-op.set
+      bind value
+        make expression.call
+          bind callee
+            make expression.variable
+              bind name, 'add'
+              bind span, synthetic-span()
+          bind args, add-args
+          bind span, synthetic-span()
+      bind span, synthetic-span()
+
+  flex step-args, like list, like expression
+    make list
+
+  step-args.push
+    make expression.variable
+      bind name, 'index'
+      bind span, synthetic-span()
+
+  step-args.push
+    make expression.integer
+      bind value, 1
+      bind span, synthetic-span()
+
+  loop-body.push
+    make statement.assign
+      bind target
+        make expression.variable
+          bind name, 'index'
+          bind span, synthetic-span()
+      bind op, make assign-op.set
+      bind value
+        make expression.call
+          bind callee
+            make expression.variable
+              bind name, 'add'
+              bind span, synthetic-span()
+          bind args, step-args
+          bind span, synthetic-span()
+      bind span, synthetic-span()
+
+  flex cond-args, like list, like expression
+    make list
+
+  cond-args.push
+    make expression.variable
+      bind name, 'index'
+      bind span, synthetic-span()
+
+  cond-args.push
+    make expression.integer
+      bind value, 4
+      bind span, synthetic-span()
+
+  body.push
+    make statement.while
+      bind cond
+        make expression.call
+          bind callee
+            make expression.variable
+              bind name, 'is-below'
+              bind span, synthetic-span()
+          bind args, cond-args
+          bind span, synthetic-span()
+      bind body, loop-body
+      bind span, synthetic-span()
+
+  body.push
+    make statement.return
+      bind value
+        make some
+          make expression.variable
+            bind name, 'total'
+            bind span, synthetic-span()
+      bind span, synthetic-span()
+
+  flex program-stmts, like list, like statement
+    make list
+
+  program-stmts.push
+    make statement.function
+      bind name, 'main'
+      bind params, make list
+      bind body, body
+      bind result, make some, number-type()
+      bind result-width, ''
+      bind generics, make list
+      bind private, false
+      bind span, synthetic-span()
+
+  firm a64
+    compile-parsed-for-target 'direct-array-sum'
+      program-stmts
+      'aarch64-darwin'
+      false
+
+  want a64.ok
+  want a64.signature-verified
+  want a64.audit-passed
+  want is-below(bytes-length(a64.binary), 20000)
+
+  firm folder, temp-folder('term-m3-array-sum')
+  firm bin-path, write-executable(folder, 'direct-array-sum', a64.binary)
+
+  want verify-codesign(bin-path)
+
+  flex empty-args, like list, like text
+    make list
+
+  firm exec-res, run-binary(bin-path, empty-args, '')
+
+  want is-equal(exec-res.code, 10)
+
+  firm x64-tiny
+    compile-parsed-for-target 'direct-array-sum'
+      program-stmts
+      'x86-64-linux'
+      true
+
+  want x64-tiny.ok
+  want x64-tiny.wx-verified
+  want is-below(bytes-length(x64-tiny.binary), 1024)
+
+  write-output 'direct-array-sum: aarch64-darwin={bytes-length(a64.binary)}B (text={a64.metrics.code-bytes}B) x86-64-tiny-elf={bytes-length(x64-tiny.binary)}B (text={x64-tiny.metrics.code-bytes}B){newline-text()}'
+
+# ---- Test 3: cat & yes buffered POSIX I/O coreutils ----
+
+test '3. buffered cat and yes coreutils run live on ARM64 and emit tiny x86-64 ELF64'
+  flex cat-lines, like list, like text
+    make list
+
+  cat-lines.push('task main')
+  cat-lines.push('  like number')
+  cat-lines.push('')
+  cat-lines.push('  firm buffer, __term_bytes_alloc(4096)')
+  cat-lines.push('  flex running, 1')
+  cat-lines.push('')
+  cat-lines.push('  walk case, is-equal(running, 1)')
+  cat-lines.push('    firm count, __term_sys_read(0, buffer, 4096)')
+  cat-lines.push('')
+  cat-lines.push('    fork test, is-above(count, 0)')
+  cat-lines.push('      hold')
+  cat-lines.push('        __term_sys_write(1, buffer, count)')
+  cat-lines.push('      miss')
+  cat-lines.push('        save running, 0')
+  cat-lines.push('')
+  cat-lines.push('  back 0')
+
+  firm cat-milled, parse-source-lines('cat.term', cat-lines)
+
+  want cat-milled.ok
+  want is-equal(cat-milled.diagnostics.length, 0)
+
+  firm cat-a64
+    compile-parsed-for-target 'cat'
+      cat-milled.program
+      'aarch64-darwin'
+      false
+
+  want cat-a64.ok
+  want cat-a64.signature-verified
+  want cat-a64.audit-passed
+
+  firm folder, temp-folder('term-m3-coreutils')
+  firm cat-bin, write-executable(folder, 'cat', cat-a64.binary)
+
+  want verify-codesign(cat-bin)
+
+  firm nl, newline-text()
+  firm sample-input, 'alpha{nl}beta{nl}gamma{nl}'
+
+  flex empty-args, like list, like text
+    make list
+
+  firm cat-run, run-binary(cat-bin, empty-args, sample-input)
+
+  want is-equal(cat-run.code, 0)
+  want is-equal(to-text(cat-run.output), sample-input)
+
+  firm cat-x64-tiny
+    compile-parsed-for-target 'cat'
+      cat-milled.program
+      'x86-64-linux'
+      true
+
+  want cat-x64-tiny.ok
+  want cat-x64-tiny.wx-verified
+  want is-below(bytes-length(cat-x64-tiny.binary), 2500)
+
+  write-output 'cat: aarch64-darwin={bytes-length(cat-a64.binary)}B (text={cat-a64.metrics.code-bytes}B) x86-64-tiny-elf={bytes-length(cat-x64-tiny.binary)}B (text={cat-x64-tiny.metrics.code-bytes}B){nl}'
+
+  # Bounded `yes` burst (`y\n` x 5) with zero `.data` -> ~16.8
+  # KB ARM64 & < 1024 B Tiny ELF64
+  flex yes-lines, like list, like text
+    make list
+
+  yes-lines.push('task main')
+  yes-lines.push('  like number')
+  yes-lines.push('')
+  yes-lines.push('  flex count, 0')
+  yes-lines.push('')
+  yes-lines.push('  walk case, is-below(count, 5)')
+  yes-lines.push('    __term_sys_write(1, \'y\\n\', 2)')
+  yes-lines.push('    save count, add(count, 1)')
+  yes-lines.push('')
+  yes-lines.push('  back 0')
+
+  firm yes-milled, parse-source-lines('yes.term', yes-lines)
+
+  want yes-milled.ok
+
+  firm yes-a64
+    compile-parsed-for-target 'yes'
+      yes-milled.program
+      'aarch64-darwin'
+      false
+
+  want yes-a64.ok
+  want yes-a64.signature-verified
+  want yes-a64.audit-passed
+  want is-below(bytes-length(yes-a64.binary), 20000)
+
+  firm yes-bin, write-executable(folder, 'yes', yes-a64.binary)
+
+  want verify-codesign(yes-bin)
+
+  firm yes-run, run-binary(yes-bin, empty-args, '')
+
+  want is-equal(yes-run.code, 0)
+  want is-equal(to-text(yes-run.output), 'y{nl}y{nl}y{nl}y{nl}y{nl}')
+
+  firm yes-x64-tiny
+    compile-parsed-for-target 'yes'
+      yes-milled.program
+      'x86-64-linux'
+      true
+
+  want yes-x64-tiny.ok
+  want yes-x64-tiny.wx-verified
+  want is-below(bytes-length(yes-x64-tiny.binary), 1024)
+
+  write-output 'yes: aarch64-darwin={bytes-length(yes-a64.binary)}B (text={yes-a64.metrics.code-bytes}B) x86-64-tiny-elf={bytes-length(yes-x64-tiny.binary)}B (text={yes-x64-tiny.metrics.code-bytes}B){nl}'
+
+# ---- Test 4: argv, heap/list, text-equals, geteuid & parallel descriptor ----
+
+test '4. freestanding argv, heap/list, string-label sift, geteuid, and parallel-for descriptor'
+  want is-minimum(list-freestanding-leaf-specs().length, 38)
+
+  firm darwin-par, describe-parallel-for-leaf('aarch64-darwin')
+  firm linux-par, describe-parallel-for-leaf('x86-64-linux')
+
+  want is-equal(darwin-par.symbol-name, '__term_parallel_for')
+  want darwin-par.single-thread-fallback
+  want is-equal(darwin-par.thread-runtime.spawn-symbol, '_pthread_create')
+  want is-equal(linux-par.thread-runtime.spawn-symbol, 'sys_clone')
+  want is-equal(linux-par.thread-runtime.join-symbol, 'sys_futex')
+
+  flex lines, like list, like text
+    make list
+
+  lines.push('task route-verb')
+  lines.push('  take method, like text')
+  lines.push('  like number')
+  lines.push('')
+  lines.push('  sift method')
+  lines.push('    case \'GET\'')
+  lines.push('      back 10')
+  lines.push('    case \'POST\'')
+  lines.push('      back 20')
+  lines.push('    miss back 0')
+  lines.push('')
+  lines.push('task main')
+  lines.push('  like number')
+  lines.push('')
+  lines.push('  firm argc, __term_sys_argv_count()')
+  lines.push('  firm arg1, __term_sys_argv_at(1)')
+  lines.push('  firm arg1-len, __term_text_length(arg1)')
+  lines.push('  firm route-val, route-verb(\'POST\')')
+  lines.push('  firm items, __term_list_new(2)')
+  lines.push('  __term_list_push(items, 10)')
+  lines.push('  __term_list_push(items, 20)')
+  lines.push('  __term_list_push(items, 30)')
+  lines.push('  firm list-len, __term_list_length(items)')
+  lines.push '  firm list-sum, add(add(__term_list_get(items, 0), __term_list_get(items, 1)), __term_list_get(items, 2))'
+  lines.push('  firm uid, __term_sys_geteuid()')
+  lines.push('  flex uid-ok, 0')
+  lines.push('  fork test, is-minimum(uid, 0)')
+  lines.push('    hold')
+  lines.push('      save uid-ok, 1')
+  lines.push '  back add(add(add(argc, arg1-len), add(route-val, list-len)), add(list-sum, uid-ok))'
+
+  firm milled, parse-source-lines('runtime-leaves.term', lines)
+
+  want milled.ok
+  want is-equal(milled.diagnostics.length, 0)
+
+  firm a64
+    compile-parsed-for-target 'runtime-leaves'
+      milled.program
+      'aarch64-darwin'
+      false
+
+  want a64.ok
+  want a64.signature-verified
+  want a64.audit-passed
+
+  firm folder, temp-folder('term-m3-runtime')
+  firm bin-path, write-executable(folder, 'runtime-leaves', a64.binary)
+
+  want verify-codesign(bin-path)
+
+  flex cli-args, like list, like text
+    make list
+
+  cli-args.push('hello')
+  cli-args.push('world')
+
+  firm exec-res, run-binary(bin-path, cli-args, '')
+
+  # argc(3) + strlen('hello')(5) + route('POST')(20) +
+  # list-len(3) + list-sum(60) + uid-ok(1) = 92
+  want is-equal(exec-res.code, 92)
+
+  firm x64-elf
+    compile-parsed-for-target 'runtime-leaves'
+      milled.program
+      'x86-64-linux'
+      false
+
+  want x64-elf.ok
+  want x64-elf.wx-verified
+  want x64-elf.audit-passed
+
+  write-output 'runtime-leaves: aarch64-darwin={bytes-length(a64.binary)}B (text={a64.metrics.code-bytes}B) x86-64-wx-elf={bytes-length(x64-elf.binary)}B (text={x64-elf.metrics.code-bytes}B){newline-text()}'
+
+# ---- Test 5: Freestanding FP math leaves (sin, cos, exp, log, pow) ----
+
+test '5. freestanding Cody-Waite / minimax FP math leaves (sin, cos, exp, log, pow) run accurately live on ARM64'
+  flex lines, like list, like text
+    make list
+
+  lines.push('task main')
+  lines.push('  like number')
+  lines.push('')
+  lines.push('  firm scale, 1000000.0')
+  lines.push('  firm s1, to-number(multiply(__term_sin(1.0), scale))')
+  lines.push('  firm c1, to-number(multiply(__term_cos(1.0), scale))')
+  lines.push('  firm e1, to-number(multiply(__term_exp(1.0), scale))')
+  lines.push('  firm l2, to-number(multiply(__term_log(2.0), scale))')
+  lines.push('  firm p2, to-number(__term_pow(2.0, 10.0))')
+  lines.push('  sys-write-i64-line(s1)')
+  lines.push('  sys-write-i64-line(c1)')
+  lines.push('  sys-write-i64-line(e1)')
+  lines.push('  sys-write-i64-line(l2)')
+  lines.push('  sys-write-i64-line(p2)')
+  lines.push('  back 0')
+
+  firm milled, parse-source-lines('math-leaves.term', lines)
+
+  want milled.ok
+  want is-equal(milled.diagnostics.length, 0)
+
+  firm a64
+    compile-parsed-for-target 'math-leaves'
+      milled.program
+      'aarch64-darwin'
+      false
+
+  want a64.ok
+  want a64.signature-verified
+  want a64.audit-passed
+  want is-below(bytes-length(a64.binary), 20000)
+
+  firm folder, temp-folder('term-m3-math')
+  firm bin-path, write-executable(folder, 'math-leaves', a64.binary)
+
+  want verify-codesign(bin-path)
+
+  flex empty-args, like list, like text
+    make list
+
+  firm exec-res, run-binary(bin-path, empty-args, '')
+  firm nl, newline-text()
+
+  # sin(1.0)=0.84147098 -> 841470 cos(1.0)=0.54030230 -> 540302
+  # exp(1.0)=2.71828182 -> 2718281 log(2.0)=0.69314718 -> 693147
+  # pow(2.0, 10.0)=1024.0 -> 1024
+  want is-equal(exec-res.code, 0)
+  want
+    is-equal to-text(exec-res.output)
+      '841470{nl}540302{nl}2718281{nl}693147{nl}1024{nl}'
+
+  firm x64-elf
+    compile-parsed-for-target 'math-leaves'
+      milled.program
+      'x86-64-linux'
+      false
+
+  want x64-elf.ok
+  want x64-elf.wx-verified
+  want x64-elf.audit-passed
+
+  firm x64-tiny
+    compile-parsed-for-target 'math-leaves'
+      milled.program
+      'x86-64-linux'
+      true
+
+  want x64-tiny.ok
+  want x64-tiny.wx-verified
+  want is-below(bytes-length(x64-tiny.binary), 4096)
+
+  write-output 'math-leaves: aarch64-darwin={bytes-length(a64.binary)}B (text={a64.metrics.code-bytes}B) x86-64-tiny-elf={bytes-length(x64-tiny.binary)}B x86-64-wx-elf={bytes-length(x64-elf.binary)}B{nl}'
+
+# ---- Test 6: IEEE-754 f64 math edge cases & NaN comparisons live ----
+
+test '6. freestanding f64 math edge cases (exp 709.5, pow neg-int, pow zero-neg, log +Inf/subnormal, sin NaN) and NaN comparisons run live on ARM64'
+  flex lines, like list, like text
+    make list
+
+  lines.push('task main')
+  lines.push('  like number')
+  lines.push('')
+  lines.push('  firm zero, 0.0')
+  lines.push('  firm one, 1.0')
+  lines.push('  firm neg-one, subtract(0.0, 1.0)')
+  lines.push('  firm neg-two, subtract(0.0, 2.0)')
+  lines.push('  firm nan-val, divide(zero, zero)')
+  lines.push('  firm pos-inf, divide(one, zero)')
+  lines.push('  firm neg-inf, divide(neg-one, zero)')
+  lines.push('')
+  lines.push('  firm e709, __term_exp(709.5)')
+  lines.push('  firm e709-lo, __term_exp(709.0)')
+  lines.push '  fork test, not(and(is-above(e709, e709-lo), is-below(e709, pos-inf)))'
+  lines.push('    hold back 11')
+  lines.push('')
+  lines.push('  firm enan, __term_exp(nan-val)')
+  lines.push('  fork test, is-equal(enan, enan)')
+  lines.push('    hold back 12')
+  lines.push('  fork test, is-unequal(__term_exp(pos-inf), pos-inf)')
+  lines.push('    hold back 13')
+  lines.push('  fork test, is-unequal(__term_exp(neg-inf), 0.0)')
+  lines.push('    hold back 14')
+  lines.push('')
+  lines.push('  firm p-neg-odd, __term_pow(neg-two, 3.0)')
+  lines.push('  fork test, is-above(p-neg-odd, subtract(0.0, 7.999))')
+  lines.push('    hold back 15')
+  lines.push('  fork test, is-below(p-neg-odd, subtract(0.0, 8.001))')
+  lines.push('    hold back 16')
+  lines.push('  firm p-neg-even, __term_pow(neg-two, 2.0)')
+  lines.push('  fork test, is-below(p-neg-even, 3.999)')
+  lines.push('    hold back 17')
+  lines.push('  fork test, is-above(p-neg-even, 4.001)')
+  lines.push('    hold back 18')
+  lines.push('  firm p-neg-frac, __term_pow(neg-two, 0.5)')
+  lines.push('  fork test, is-equal(p-neg-frac, p-neg-frac)')
+  lines.push('    hold back 19')
+  lines.push('')
+  lines.push('  fork test, is-unequal(__term_pow(0.0, neg-one), pos-inf)')
+  lines.push('    hold back 20')
+  lines.push('  fork test, is-unequal(__term_pow(0.0, 2.0), 0.0)')
+  lines.push('    hold back 21')
+  lines.push('  fork test, is-unequal(__term_pow(nan-val, 0.0), 1.0)')
+  lines.push('    hold back 22')
+  lines.push('')
+  lines.push('  fork test, is-unequal(__term_log(pos-inf), pos-inf)')
+  lines.push('    hold back 23')
+  lines.push('  firm tiny-norm, __term_exp(subtract(0.0, 700.0))')
+  lines.push('  firm subnorm-val, divide(tiny-norm, 1000000.0)')
+  lines.push('  firm lsub, __term_log(subnorm-val)')
+  lines.push '  fork test, or(is-above(lsub, subtract(0.0, 700.0)), is-below(lsub, subtract(0.0, 720.0)))'
+  lines.push('    hold back 24')
+  lines.push('  firm lnan, __term_log(nan-val)')
+  lines.push('  fork test, is-equal(lnan, lnan)')
+  lines.push('    hold back 25')
+  lines.push('')
+  lines.push('  firm snan, __term_sin(nan-val)')
+  lines.push('  fork test, is-equal(snan, snan)')
+  lines.push('    hold back 26')
+  lines.push('  firm sinf, __term_sin(pos-inf)')
+  lines.push('  fork test, is-equal(sinf, sinf)')
+  lines.push('    hold back 27')
+  lines.push('')
+  lines.push('  fork test, is-below(nan-val, 1.0)')
+  lines.push('    hold back 28')
+  lines.push('  fork test, is-maximum(nan-val, 1.0)')
+  lines.push('    hold back 29')
+  lines.push('  fork test, is-equal(nan-val, nan-val)')
+  lines.push('    hold back 30')
+  lines.push('  fork test, not(is-unequal(nan-val, nan-val))')
+  lines.push('    hold back 31')
+  lines.push('  fork test, is-above(nan-val, 1.0)')
+  lines.push('    hold back 32')
+  lines.push('  fork test, is-minimum(nan-val, 1.0)')
+  lines.push('    hold back 33')
+  lines.push('  back 0')
+
+  firm milled, parse-source-lines('math-edge-cases.term', lines)
+
+  want milled.ok
+  want is-equal(milled.diagnostics.length, 0)
+
+  firm a64
+    compile-parsed-for-target 'math-edge-cases'
+      milled.program
+      'aarch64-darwin'
+      false
+
+  want a64.ok
+  want a64.signature-verified
+  want a64.audit-passed
+
+  firm folder, temp-folder('term-m3-math-edges')
+  firm bin-path, write-executable(folder, 'math-edge-cases', a64.binary)
+
+  want verify-codesign(bin-path)
+
+  flex empty-args, like list, like text
+    make list
+
+  firm exec-res, run-binary(bin-path, empty-args, '')
+
+  want is-equal(exec-res.code, 0)
+
+  firm x64-elf
+    compile-parsed-for-target 'math-edge-cases'
+      milled.program
+      'x86-64-linux'
+      false
+
+  want x64-elf.ok
+  want x64-elf.wx-verified
+  want x64-elf.audit-passed
+
+  firm x64-darwin
+    compile-parsed-for-target 'math-edge-cases'
+      milled.program
+      'x86-64-darwin'
+      false
+
+  want x64-darwin.ok
+  want x64-darwin.signature-verified
+  want x64-darwin.audit-passed
+
+# ---- Test 7: __term_module_init + globals live, missing-symbol fail-closed, Windows PE32+ POSIX refusal ----
+
+test '7. __term_module_init and global slots run live on ARM64, missing symbols fail closed, and Windows PE32+ refuses POSIX syscalls'
+  # Part A: __term_module_init writes global slot 3 = 41 before
+  # main reads it -> exit 42
+  flex init-lines, like list, like text
+    make list
+
+  init-lines.push('task __term_module_init')
+  init-lines.push('  like number')
+  init-lines.push('')
+  init-lines.push('  __term_global_set(3, 41)')
+  init-lines.push('  back 0')
+  init-lines.push('')
+  init-lines.push('task main')
+  init-lines.push('  like number')
+  init-lines.push('')
+  init-lines.push('  back add(__term_global_get(3), 1)')
+
+  firm init-milled, parse-source-lines('module-init.term', init-lines)
+
+  want init-milled.ok
+  want is-equal(init-milled.diagnostics.length, 0)
+
+  firm init-a64
+    compile-parsed-for-target 'module-init'
+      init-milled.program
+      'aarch64-darwin'
+      false
+
+  want init-a64.ok
+  want init-a64.signature-verified
+  want init-a64.audit-passed
+
+  firm folder, temp-folder('term-m3-init')
+  firm init-bin, write-executable(folder, 'module-init', init-a64.binary)
+
+  want verify-codesign(init-bin)
+
+  flex empty-args, like list, like text
+    make list
+
+  firm init-run, run-binary(init-bin, empty-args, '')
+
+  want is-equal(init-run.code, 42)
+
+  # Verify --tiny-elf falls back cleanly to standard W^X ELF64
+  # when global slots require .bss
+  firm init-x64-elf
+    compile-parsed-for-target 'module-init'
+      init-milled.program
+      'x86-64-linux'
+      true
+
+  want init-x64-elf.ok
+  want init-x64-elf.wx-verified
+  want init-x64-elf.audit-passed
+
+  # Pure direct-compute + xmm math compiles cleanly to Windows
+  # PE32+ (Win64-volatile regs only)
+  flex win-math-lines, like list, like text
+    make list
+
+  win-math-lines.push('task main')
+  win-math-lines.push('  like number')
+  win-math-lines.push('')
+  win-math-lines.push('  firm a, __term_sin(1.0)')
+  win-math-lines.push('  firm b, __term_cos(1.0)')
+  win-math-lines.push('  firm c, __term_exp(0.0)')
+  win-math-lines.push('  firm d, __term_log(1.0)')
+  win-math-lines.push('  firm e, __term_pow(2.0, 3.0)')
+  win-math-lines.push '  back to-number(add(add(a, b), add(c, add(d, e))))'
+
+  firm win-math-milled
+    parse-source-lines('win-math.term', win-math-lines)
+
+  want win-math-milled.ok
+  want is-equal(win-math-milled.diagnostics.length, 0)
+
+  firm win-math-pe
+    compile-parsed-for-target 'win-math'
+      win-math-milled.program
+      'x86-64-windows'
+      false
+
+  want win-math-pe.ok
+  want win-math-pe.audit-passed
+  want verify-pe-headers(win-math-pe.binary)
+
+  # Windows PE32+ now supports Win64-ABI global slots
+  # (__term_global_set/__term_global_get) and kernel32.dll IAT
+  # freestanding leaves.
+  firm init-win-pe
+    compile-parsed-for-target 'module-init'
+      init-milled.program
+      'x86-64-windows'
+      false
+
+  want init-win-pe.ok
+  want init-win-pe.audit-passed
+  want verify-pe-headers(init-win-pe.binary)
+
+  # Part B: x86-64-darwin compiles coreutils/I/O prelude with
+  # BSD syscalls & 16B stack alignment
+  flex darwin-io-lines, like list, like text
+    make list
+
+  darwin-io-lines.push('task main')
+  darwin-io-lines.push('  like number')
+  darwin-io-lines.push('')
+  darwin-io-lines.push('  sys-write-i64-line(42)')
+  darwin-io-lines.push('  back 0')
+
+  firm darwin-io-milled
+    parse-source-lines('darwin-io.term', darwin-io-lines)
+
+  want darwin-io-milled.ok
+
+  firm darwin-io-x64
+    compile-parsed-for-target 'darwin-io'
+      darwin-io-milled.program
+      'x86-64-darwin'
+      false
+
+  want darwin-io-x64.ok
+  want darwin-io-x64.signature-verified
+  want darwin-io-x64.audit-passed
+
+  # Part C: Windows PE32+ compiles sys-write-i64-line via
+  # kernel32.dll IAT thunks (GetStdHandle + WriteFile), while
+  # POSIX-only syscalls (__term_sys_geteuid) still fail closed.
+  firm win-io-pe
+    compile-parsed-for-target 'darwin-io'
+      darwin-io-milled.program
+      'x86-64-windows'
+      false
+
+  want win-io-pe.ok
+  want win-io-pe.audit-passed
+  want verify-pe-headers(win-io-pe.binary)
+
+  flex posix-only-lines, like list, like text
+    make list
+
+  posix-only-lines.push('task main')
+  posix-only-lines.push('  like number')
+  posix-only-lines.push('')
+  posix-only-lines.push('  back __term_sys_geteuid()')
+
+  firm posix-only-milled
+    parse-source-lines('win-posix-only.term', posix-only-lines)
+
+  want posix-only-milled.ok
+
+  firm win-posix-refused
+    compile-parsed-for-target 'win-posix-only'
+      posix-only-milled.program
+      'x86-64-windows'
+      false
+
+  want not(win-posix-refused.ok)
+  want is-above(win-posix-refused.diagnostics.length, 0)
+  want
+    text-contains win-posix-refused.diagnostics.get(0)
+      'Win32 freestanding syscall leaf not yet implemented'
+
+  # Part D: Unresolved external symbol fails closed in linker
+  # instead of emitting broken binary
+  flex missing-lines, like list, like text
+    make list
+
+  missing-lines.push('task main')
+  missing-lines.push('  like number')
+  missing-lines.push('')
+  missing-lines.push('  back __undefined_external_leaf(7)')
+
+  firm missing-milled
+    parse-source-lines('missing-sym.term', missing-lines)
+
+  want missing-milled.ok
+
+  firm missing-a64
+    compile-parsed-for-target 'missing-sym'
+      missing-milled.program
+      'aarch64-darwin'
+      false
+
+  want not(missing-a64.ok)
+  want is-above(missing-a64.diagnostics.length, 0)
+  want
+    text-contains missing-a64.diagnostics.get(0)
+      '__undefined_external_leaf'
+
+  firm missing-x64
+    compile-parsed-for-target 'missing-sym'
+      missing-milled.program
+      'x86-64-linux'
+      false
+
+  want not(missing-x64.ok)
+  want is-above(missing-x64.diagnostics.length, 0)
+  want
+    text-contains missing-x64.diagnostics.get(0)
+      '__undefined_external_leaf'

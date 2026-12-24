@@ -1,5 +1,5 @@
 // Cloudflare Workers environment, virtual working directory, and ECMA-402 locale shim.
-// Reached only through `@term/base/native/cloudflare/environment*`.
+// Reached only through `@fate/base/native/cloudflare/environment*`.
 // Never touches browser `localStorage` or `location.pathname`.
 const cloudflareEnvironment = (() => {
   const isolateVariables = new Map<string, string>()

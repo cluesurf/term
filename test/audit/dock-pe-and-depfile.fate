@@ -1,0 +1,997 @@
+# End-to-end verification suite for PE32+/COFF static
+# constructor and export auditing plus GCC/Clang `-MMD` depfile
+# pin checks.
+
+load @fate/base/list
+  find list
+  find join
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/bytes
+  find bytes
+  find from-byte-list
+  find from-text, name bytes-from-text
+
+load @fate/base/text
+  find rune-count
+  find rune-code-at
+
+load @fate/base/text/unicode
+  find rune-to-text
+
+load @fate/base/cryptography/digest
+  find digest-sha256-bytes-text
+
+load @fate/audit/dock-audit
+  find dock-audit-finding
+  find shim-pin
+  find audit-native-binary
+  find parse-depfile-headers
+  find verify-depfile-pins
+
+# ---- binary synthesis helpers ----
+
+form octet-builder, mark shared
+  link octets, like list, like number
+
+task make-builder
+  like octet-builder
+
+  back make octet-builder, bind octets, make list
+
+task push-zeros
+  take builder, like octet-builder
+  take count, like number
+  like void
+
+  flex index, 0
+
+  walk case, is-below(index, count)
+    builder.octets.push(0)
+
+    save index, add(index, 1)
+
+task push-u16-le
+  take builder, like octet-builder
+  take value, like number
+  like void
+
+  builder.octets.push(modulo(value, 256))
+  builder.octets.push(modulo(divide(value, 256), 256))
+
+task push-u32-le
+  take builder, like octet-builder
+  take value, like number
+  like void
+
+  builder.octets.push(modulo(value, 256))
+  builder.octets.push(modulo(divide(value, 256), 256))
+  builder.octets.push(modulo(divide(value, 65536), 256))
+  builder.octets.push(modulo(divide(value, 16777216), 256))
+
+task push-ascii
+  take builder, like octet-builder
+  take content, like text
+  like void
+
+  firm count, rune-count(content)
+  flex index, 0
+
+  walk case, is-below(index, count)
+    builder.octets.push(rune-code-at(content, index))
+
+    save index, add(index, 1)
+
+task push-fixed-name
+  take builder, like octet-builder
+  take content, like text
+  like void
+
+  firm count, rune-count(content)
+  flex index, 0
+
+  walk case, is-below(index, 8)
+    fork
+      case is-below(index, count)
+        builder.octets.push(rune-code-at(content, index))
+      miss
+        builder.octets.push(0)
+
+    save index, add(index, 1)
+
+task has-finding-kind
+  take findings, like list, like dock-audit-finding
+  take expected-kind, like text
+  like boolean
+
+  walk findings
+    take finding, like dock-audit-finding
+
+    case is-equal(finding.kind, expected-kind)
+      back true
+
+  back false
+
+task has-text-item
+  take items, like list, like text
+  take expected, like text
+  like boolean
+
+  walk items
+    take item, like text
+
+    case is-equal(item, expected)
+      back true
+
+  back false
+
+# Build a minimal valid PE32+ binary with two sections:
+#   0: `first-section-name` (RVA 0x1000, raw offset 0x200, size 0x40)
+#   1: `.edata`             (RVA 0x2000, raw offset 0x240, export dir)
+# Exports `export-symbol` when non-empty via DataDirectory[0]
+# with the caller-supplied `export-size`.
+task build-synthetic-pe32-plus-sized
+  take first-section-name, like text
+  take export-symbol, like text
+  take export-size, like number
+  like list, like number
+
+  firm builder, make-builder()
+
+  # 64-byte DOS header: 'MZ' at 0..2, e_lfanew = 64 at 60..64
+  builder.octets.push(77)
+  builder.octets.push(90)
+  push-zeros(builder, 58)
+  push-u32-le(builder, 64)
+
+  # PE signature at offset 64: 'PE\0\0'
+  builder.octets.push(80)
+  builder.octets.push(69)
+  builder.octets.push(0)
+  builder.octets.push(0)
+
+  # COFF File Header (20 bytes at offset 68): Machine = 0x8664
+  # (AMD64), NumberOfSections = 2, SizeOfOptionalHeader = 240
+  # (PE32+ with 16 data directories)
+  push-u16-le(builder, 34404)
+  push-u16-le(builder, 2)
+  push-u32-le(builder, 0)
+  push-u32-le(builder, 0)
+  push-u32-le(builder, 0)
+  push-u16-le(builder, 240)
+  push-u16-le(builder, 8194)
+
+  # PE32+ Optional Header (240 bytes at offset 88): Magic =
+  # 0x20B (523), NumberOfRvaAndSizes = 16 at opt+108,
+  # DataDirectory[0] (Export) at opt+112
+  push-u16-le(builder, 523)
+  push-zeros(builder, 106)
+  push-u32-le(builder, 16)
+
+  firm has-export, is-present(export-symbol)
+
+  fork
+    case has-export
+      push-u32-le(builder, 8192)
+      push-u32-le(builder, export-size)
+    miss
+      push-u32-le(builder, 0)
+      push-u32-le(builder, 0)
+
+  # Remaining 15 DataDirectory entries (15 * 8 = 120 bytes)
+  push-zeros(builder, 120)
+
+  # Section Header 0 (40 bytes at offset 328):
+  # first-section-name
+  push-fixed-name(builder, first-section-name)
+  push-u32-le(builder, 64)
+  push-u32-le(builder, 4096)
+  push-u32-le(builder, 64)
+  push-u32-le(builder, 512)
+  push-zeros(builder, 16)
+
+  # Section Header 1 (40 bytes at offset 368): .edata
+  push-fixed-name(builder, '.edata')
+  push-u32-le(builder, 128)
+  push-u32-le(builder, 8192)
+  push-u32-le(builder, 128)
+  push-u32-le(builder, 576)
+  push-zeros(builder, 16)
+
+  # Pad from 408 to 512 (0x200)
+  push-zeros(builder, 104)
+
+  # Section 0 raw payload (64 bytes at 0x200..0x240)
+  push-zeros(builder, 64)
+
+  # Section 1 (.edata) raw payload (128 bytes at 0x240..0x2C0)
+  # IMAGE_EXPORT_DIRECTORY (40 bytes at RVA 0x2000):
+  #   +20 NumberOfFunctions = 1 (when has-export)
+  #   +24 NumberOfNames = 1 (when has-export)
+  #   +32 AddressOfNames = 0x2000 + 40 = 8232
+  #   +36 AddressOfNameOrdinals = 0x2000 + 44 = 8236
+  # Name pointer table (4 bytes at RVA 0x2028): [0x2000 + 46 =
+  # 8238] Name ordinal table (2 bytes at RVA 0x202C): [0] Export
+  # symbol ASCII + NUL at RVA 0x202E
+  fork
+    case has-export
+      push-zeros(builder, 20)
+      push-u32-le(builder, 1)
+      push-u32-le(builder, 1)
+      push-u32-le(builder, 0)
+      push-u32-le(builder, 8232)
+      push-u32-le(builder, 8236)
+      push-u32-le(builder, 8238)
+      push-u16-le(builder, 0)
+      push-ascii(builder, export-symbol)
+      builder.octets.push(0)
+
+      firm used, add(47, rune-count(export-symbol))
+
+      case is-below(used, 128)
+        push-zeros(builder, subtract(128, used))
+    miss
+      push-zeros(builder, 128)
+
+  back builder.octets
+
+task build-synthetic-pe32-plus
+  take first-section-name, like text
+  take export-symbol, like text
+  like list, like number
+
+  back
+    build-synthetic-pe32-plus-sized
+      bind first-section-name, first-section-name
+      bind export-symbol, export-symbol
+      bind export-size, 128
+
+# Build a minimal standalone AMD64 COFF object (.obj) with one
+# section and one external defined symbol.
+task build-synthetic-coff-object
+  take section-name, like text
+  take exported-symbol, like text
+  like list, like number
+
+  firm builder, make-builder()
+
+  # COFF File Header (20 bytes): Machine = 0x8664 (34404),
+  # NumberOfSections = 1, PointerToSymbolTable = 64,
+  # NumberOfSymbols = 1, SizeOfOptionalHeader = 0
+  push-u16-le(builder, 34404)
+  push-u16-le(builder, 1)
+  push-u32-le(builder, 0)
+  push-u32-le(builder, 64)
+  push-u32-le(builder, 1)
+  push-u16-le(builder, 0)
+  push-u16-le(builder, 0)
+
+  # Section Header 0 (40 bytes at offset 20..60)
+  push-fixed-name(builder, section-name)
+  push-u32-le(builder, 4)
+  push-u32-le(builder, 0)
+  push-u32-le(builder, 4)
+  push-u32-le(builder, 60)
+  push-zeros(builder, 16)
+
+  # Section 0 payload (4 bytes at 60..64)
+  push-zeros(builder, 4)
+
+  # COFF Symbol Entry (18 bytes at 64..82): Name = 0 + string
+  # table offset 4 (when > 8 chars) or inline
+  firm use-long-name, is-above(rune-count(exported-symbol), 8)
+
+  fork
+    case use-long-name
+      push-u32-le(builder, 0)
+      push-u32-le(builder, 4)
+    miss
+      push-fixed-name(builder, exported-symbol)
+
+  push-u32-le(builder, 0)
+  push-u16-le(builder, 1)
+  push-u16-le(builder, 32)
+  builder.octets.push(2)
+  builder.octets.push(0)
+
+  # COFF String Table at offset 82
+  fork
+    case use-long-name
+      firm table-size, add(5, rune-count(exported-symbol))
+
+      push-u32-le(builder, table-size)
+      push-ascii(builder, exported-symbol)
+      builder.octets.push(0)
+    miss
+      push-u32-le(builder, 4)
+
+  back builder.octets
+
+# ---- 1. PE32+ and COFF audit tests ----
+
+test 'dock-audit: valid PE32+ binary with allowed export passes'
+  firm pe-bytes, build-synthetic-pe32-plus('.text', 'term_safe_add')
+  firm allowed, make list, 'term_safe_add'
+  firm report, audit-native-binary(from-byte-list(pe-bytes), allowed)
+
+  want is-equal(report.passed, true)
+  want is-equal(report.format, 'pe')
+  want is-equal(report.findings.length, 0)
+  want has-text-item(report.sections, '.text')
+  want has-text-item(report.exports, 'term_safe_add')
+
+test 'dock-audit: PE32+ with .CRT$XCU static constructor fails'
+  firm pe-bytes, build-synthetic-pe32-plus('.CRT$XCU', 'term_safe_add')
+  firm allowed, make list, 'term_safe_add'
+  firm report, audit-native-binary(from-byte-list(pe-bytes), allowed)
+
+  want is-equal(report.passed, false)
+  want has-finding-kind(report.findings, 'static-constructor')
+  want has-text-item(report.constructors, '.CRT$XCU')
+
+test 'dock-audit: PE32+ with .CRT$XLB TLS callback fails'
+  firm pe-bytes, build-synthetic-pe32-plus('.CRT$XLB', 'term_safe_add')
+  firm allowed, make list, 'term_safe_add'
+  firm report, audit-native-binary(from-byte-list(pe-bytes), allowed)
+
+  want is-equal(report.passed, false)
+  want has-finding-kind(report.findings, 'static-constructor')
+  want has-text-item(report.constructors, '.CRT$XLB')
+
+test 'dock-audit: PE32+ with unlisted export fails allowlist check'
+  firm pe-bytes, build-synthetic-pe32-plus('.text', 'hidden_backdoor')
+  firm allowed, make list, 'term_safe_add'
+  firm report, audit-native-binary(from-byte-list(pe-bytes), allowed)
+
+  want is-equal(report.passed, false)
+  want has-text-item(report.exports, 'hidden_backdoor')
+  want has-finding-kind(report.findings, 'unlisted-export')
+
+test 'dock-audit: truncated PE32+ headers fail closed'
+  firm allowed, make list, 'term_safe_add'
+
+  # Truncated 16-byte MZ DOS stub
+  firm tiny-builder, make-builder()
+
+  tiny-builder.octets.push(77)
+  tiny-builder.octets.push(90)
+  push-zeros(tiny-builder, 14)
+
+  firm tiny-report
+    audit-native-binary(from-byte-list(tiny-builder.octets), allowed)
+
+  want is-equal(tiny-report.passed, false)
+  want has-finding-kind(tiny-report.findings, 'truncated-binary')
+
+  # DOS header whose e_lfanew points past EOF
+  firm bad-lfanew, make-builder()
+
+  bad-lfanew.octets.push(77)
+  bad-lfanew.octets.push(90)
+  push-zeros(bad-lfanew, 58)
+  push-u32-le(bad-lfanew, 4096)
+
+  firm lfanew-report
+    audit-native-binary(from-byte-list(bad-lfanew.octets), allowed)
+
+  want is-equal(lfanew-report.passed, false)
+  want has-finding-kind(lfanew-report.findings, 'truncated-binary')
+
+test 'dock-audit: standalone COFF object passes clean and rejects .CRT$XIA'
+  firm clean-coff, build-synthetic-coff-object('.text', 'term_safe_add')
+
+  firm dirty-coff
+    build-synthetic-coff-object('.CRT$XIA', 'term_safe_add')
+
+  firm allowed, make list, 'term_safe_add'
+
+  firm clean-report
+    audit-native-binary(from-byte-list(clean-coff), allowed)
+
+  firm dirty-report
+    audit-native-binary(from-byte-list(dirty-coff), allowed)
+
+  want is-equal(clean-report.passed, true)
+  want is-equal(clean-report.format, 'coff')
+  want has-text-item(clean-report.exports, 'term_safe_add')
+  want is-equal(dirty-report.passed, false)
+  want has-finding-kind(dirty-report.findings, 'static-constructor')
+
+# ---- 2. GCC/Clang -MMD depfile parser and pin integration tests ----
+
+test 'dock-audit: parses -MMD depfiles with continuations and escaped spaces'
+  firm slash, rune-to-text(92)
+  firm newline, rune-to-text(10)
+  firm lines, make list
+
+  lines.push('# generated by clang -MMD')
+  lines.push('build/shim.o: src/shim.c {slash}')
+  lines.push('  include/public.h {slash}')
+  lines.push('  include/my{slash} header.h {slash}')
+  lines.push('  include/public.h')
+  lines.push('include/public.h:')
+
+  firm depfile-text, join(lines, newline)
+  firm headers, parse-depfile-headers(depfile-text)
+
+  want is-equal(headers.length, 3)
+  want is-equal(headers.get(0), 'src/shim.c')
+  want is-equal(headers.get(1), 'include/public.h')
+  want is-equal(headers.get(2), 'include/my header.h')
+
+test 'dock-audit: verify-depfile-pins passes pinned headers and rejects unpinned'
+  firm slash, rune-to-text(92)
+  firm newline, rune-to-text(10)
+  firm shim-bytes, bytes-from-text('int term_safe_add(int a, int b);')
+  firm header-bytes, bytes-from-text('#define TERM_ABI_VERSION 1')
+  firm space-header-bytes, bytes-from-text('#define SPACE_HDR 1')
+
+  firm files
+    like hash
+      like text
+      like bytes
+    make hash
+
+  files.set('src/shim.c', shim-bytes)
+  files.set('include/public.h', header-bytes)
+  files.set('include/my header.h', space-header-bytes)
+
+  firm pins, like list, like shim-pin
+    make list
+
+  pins.push
+    make shim-pin
+      bind path, 'src/shim.c'
+      bind expected-sha256, digest-sha256-bytes-text(shim-bytes)
+
+  pins.push
+    make shim-pin
+      bind path, 'include/public.h'
+      bind expected-sha256, digest-sha256-bytes-text(header-bytes)
+
+  pins.push
+    make shim-pin
+      bind path, 'include/my header.h'
+      bind expected-sha256, digest-sha256-bytes-text(space-header-bytes)
+
+  firm ok-lines, make list
+
+  ok-lines.push('build/shim.o: src/shim.c {slash}')
+  ok-lines.push('  include/public.h {slash}')
+  ok-lines.push('  include/my{slash} header.h')
+
+  firm ok-report
+    verify-depfile-pins
+      bind pins, pins
+      bind depfile-text, join(ok-lines, newline)
+      bind file-contents, files
+
+  want is-equal(ok-report.passed, true)
+  want is-equal(ok-report.verified-count, 3)
+  want is-equal(ok-report.findings.length, 0)
+
+  # Discovering an unpinned local header in depfile MUST fail
+  firm rogue-lines, make list
+
+  rogue-lines.push('build/shim.o: src/shim.c {slash}')
+  rogue-lines.push('  include/public.h {slash}')
+  rogue-lines.push('  include/my{slash} header.h {slash}')
+  rogue-lines.push('  include/rogue.h')
+
+  firm rogue-report
+    verify-depfile-pins
+      bind pins, pins
+      bind depfile-text, join(rogue-lines, newline)
+      bind file-contents, files
+
+  want is-equal(rogue-report.passed, false)
+  want has-finding-kind(rogue-report.findings, 'unlisted-header')
+
+# ---- 3. PE export, TLS, and depfile edge-case tests ----
+
+task build-pe32-plus-custom
+  take optional-header-size, like number
+  take function-count, like number
+  take name-count, like number
+  take tls-rva, like number
+  take tls-size, like number
+  like list, like number
+
+  firm builder, make-builder()
+
+  # 64-byte DOS header: 'MZ' + e_lfanew = 64
+  builder.octets.push(77)
+  builder.octets.push(90)
+  push-zeros(builder, 58)
+  push-u32-le(builder, 64)
+
+  # PE signature at offset 64: 'PE\0\0'
+  builder.octets.push(80)
+  builder.octets.push(69)
+  builder.octets.push(0)
+  builder.octets.push(0)
+
+  # COFF File Header (20 bytes at offset 68): AMD64, 2 sections
+  push-u16-le(builder, 34404)
+  push-u16-le(builder, 2)
+  push-u32-le(builder, 0)
+  push-u32-le(builder, 0)
+  push-u32-le(builder, 0)
+  push-u16-le(builder, optional-header-size)
+  push-u16-le(builder, 8194)
+
+  # Optional header when present (PE32+ 240 bytes)
+  case is-equal(optional-header-size, 240)
+    push-u16-le(builder, 523)
+    push-zeros(builder, 106)
+    push-u32-le(builder, 16)
+
+    # DataDirectory[0]: Export Directory
+    fork
+      case
+        or
+          is-above(function-count, 0)
+          is-above(name-count, 0)
+
+        push-u32-le(builder, 8192)
+        push-u32-le(builder, 128)
+      miss
+        push-u32-le(builder, 0)
+        push-u32-le(builder, 0)
+
+    # DataDirectory[1..8] (8 * 8 = 64 bytes)
+    push-zeros(builder, 64)
+
+    # DataDirectory[9]: TLS Directory
+    push-u32-le(builder, tls-rva)
+    push-u32-le(builder, tls-size)
+
+    # DataDirectory[10..15] (6 * 8 = 48 bytes)
+    push-zeros(builder, 48)
+
+  # Section Header 0: .text
+  push-fixed-name(builder, '.text')
+  push-u32-le(builder, 64)
+  push-u32-le(builder, 4096)
+  push-u32-le(builder, 64)
+  push-u32-le(builder, 512)
+  push-zeros(builder, 16)
+
+  # Section Header 1: .edata
+  push-fixed-name(builder, '.edata')
+  push-u32-le(builder, 128)
+  push-u32-le(builder, 8192)
+  push-u32-le(builder, 128)
+  push-u32-le(builder, 576)
+  push-zeros(builder, 16)
+
+  # Pad up to offset 512
+  case is-below(builder.octets.length, 512)
+    push-zeros(builder, subtract(512, builder.octets.length))
+
+  # Section 0 payload (64 bytes at 0x200..0x240)
+  push-zeros(builder, 64)
+
+  # Section 1 (.edata) payload (128 bytes at 0x240..0x2C0)
+  push-zeros(builder, 20)
+  push-u32-le(builder, function-count)
+  push-u32-le(builder, name-count)
+  push-zeros(builder, 100)
+
+  back builder.octets
+
+test 'dock-audit: PE ordinal-only export fails allowlist check'
+  firm pe-bytes
+    build-pe32-plus-custom
+      bind optional-header-size, 240
+      bind function-count, 1
+      bind name-count, 0
+      bind tls-rva, 0
+      bind tls-size, 0
+
+  firm allowed, make list, 'term_safe_add'
+  firm report, audit-native-binary(from-byte-list(pe-bytes), allowed)
+
+  want is-equal(report.passed, false)
+  want has-finding-kind(report.findings, 'ordinal-only-export')
+
+test 'dock-audit: PE image with zero optional header fails closed'
+  firm pe-bytes
+    build-pe32-plus-custom
+      bind optional-header-size, 0
+      bind function-count, 0
+      bind name-count, 0
+      bind tls-rva, 0
+      bind tls-size, 0
+
+  firm allowed, make list, 'term_safe_add'
+  firm report, audit-native-binary(from-byte-list(pe-bytes), allowed)
+
+  want is-equal(report.passed, false)
+  want has-finding-kind(report.findings, 'truncated-binary')
+
+test 'dock-audit: PE TLS directory with tls-size 0 still fails'
+  firm pe-bytes
+    build-pe32-plus-custom
+      bind optional-header-size, 240
+      bind function-count, 0
+      bind name-count, 0
+      bind tls-rva, 4096
+      bind tls-size, 0
+
+  firm allowed, make list, 'term_safe_add'
+  firm report, audit-native-binary(from-byte-list(pe-bytes), allowed)
+
+  want is-equal(report.passed, false)
+  want has-finding-kind(report.findings, 'static-constructor')
+
+test 'dock-audit: depfile handles colon-adjacent rules and UNC paths'
+  firm slash, rune-to-text(92)
+  firm newline, rune-to-text(10)
+  firm lines, make list
+
+  lines.push('foo.o:foo.h')
+  lines.push 'C:{slash}build{slash}bar.o:{slash}{slash}server{slash}share{slash}a.h'
+
+  firm headers, parse-depfile-headers(join(lines, newline))
+
+  want is-equal(headers.length, 2)
+  want is-equal(headers.get(0), 'foo.h')
+  want
+    is-equal(headers.get(1), '{slash}{slash}server{slash}share{slash}a.h')
+
+task build-pe32-plus-truncated-directories
+  take optional-header-size, like number
+  take directory-count, like number
+  like list, like number
+
+  firm builder, make-builder()
+
+  # 64-byte DOS header: 'MZ' + e_lfanew = 64
+  builder.octets.push(77)
+  builder.octets.push(90)
+  push-zeros(builder, 58)
+  push-u32-le(builder, 64)
+
+  # PE signature at offset 64: 'PE\0\0'
+  builder.octets.push(80)
+  builder.octets.push(69)
+  builder.octets.push(0)
+  builder.octets.push(0)
+
+  # COFF File Header (20 bytes at offset 68): AMD64, 1 section
+  push-u16-le(builder, 34404)
+  push-u16-le(builder, 1)
+  push-u32-le(builder, 0)
+  push-u32-le(builder, 0)
+  push-u32-le(builder, 0)
+  push-u16-le(builder, optional-header-size)
+  push-u16-le(builder, 8194)
+
+  # PE32+ Optional Header with truncated DataDirectory slots
+  push-u16-le(builder, 523)
+  push-zeros(builder, 106)
+  push-u32-le(builder, directory-count)
+
+  case is-above(optional-header-size, 112)
+    push-zeros(builder, subtract(optional-header-size, 112))
+
+  # Section Header 0: .text
+  push-fixed-name(builder, '.text')
+  push-u32-le(builder, 64)
+  push-u32-le(builder, 4096)
+  push-u32-le(builder, 64)
+  push-u32-le(builder, 512)
+  push-zeros(builder, 16)
+
+  case is-below(builder.octets.length, 512)
+    push-zeros(builder, subtract(512, builder.octets.length))
+
+  push-zeros(builder, 64)
+  back builder.octets
+
+test 'dock-audit: PE32+ with truncated Export or TLS DataDirectory fails closed'
+  firm allowed, make list, 'term_safe_add'
+
+  # NumberOfRvaAndSizes = 1 but SizeOfOptionalHeader = 116 (<
+  # 120)
+  firm truncated-export-bytes
+    build-pe32-plus-truncated-directories
+      bind optional-header-size, 116
+      bind directory-count, 1
+
+  firm export-report
+    audit-native-binary(from-byte-list(truncated-export-bytes), allowed)
+
+  want is-equal(export-report.passed, false)
+  want has-finding-kind(export-report.findings, 'truncated-binary')
+
+  # NumberOfRvaAndSizes = 10 but SizeOfOptionalHeader = 184 (<
+  # 192)
+  firm truncated-tls-bytes
+    build-pe32-plus-truncated-directories
+      bind optional-header-size, 184
+      bind directory-count, 10
+
+  firm tls-report
+    audit-native-binary(from-byte-list(truncated-tls-bytes), allowed)
+
+  want is-equal(tls-report.passed, false)
+  want has-finding-kind(tls-report.findings, 'truncated-binary')
+
+test 'dock-audit: PE32+ export directory with export-size 0 fails closed'
+  firm allowed, make list, 'term_safe_add'
+
+  # export-rva > 0 with export-size = 0 and unlisted export must
+  # still audit the 40-byte header and fail closed
+  firm hidden-bytes
+    build-synthetic-pe32-plus-sized
+      bind first-section-name, '.text'
+      bind export-symbol, 'hidden_backdoor'
+      bind export-size, 0
+
+  firm hidden-report
+    audit-native-binary(from-byte-list(hidden-bytes), allowed)
+
+  want is-equal(hidden-report.passed, false)
+  want has-finding-kind(hidden-report.findings, 'truncated-binary')
+  want has-finding-kind(hidden-report.findings, 'unlisted-export')
+  want has-text-item(hidden-report.exports, 'hidden_backdoor')
+
+  # Even with an allowed export symbol, export-size = 0 (< 40)
+  # fails closed with truncated-binary
+  firm allowed-zero-size-bytes
+    build-synthetic-pe32-plus-sized
+      bind first-section-name, '.text'
+      bind export-symbol, 'term_safe_add'
+      bind export-size, 0
+
+  firm allowed-zero-size-report
+    audit-native-binary(from-byte-list(allowed-zero-size-bytes), allowed)
+
+  want is-equal(allowed-zero-size-report.passed, false)
+  want
+    has-finding-kind(allowed-zero-size-report.findings, 'truncated-binary')
+  want has-text-item(allowed-zero-size-report.exports, 'term_safe_add')
+
+task build-pe32-plus-two-exports
+  take export-symbol, like text
+  take first-ordinal, like number
+  take second-ordinal, like number
+  like list, like number
+
+  firm builder, make-builder()
+
+  # 64-byte DOS header: 'MZ' at 0..2, e_lfanew = 64 at 60..64
+  builder.octets.push(77)
+  builder.octets.push(90)
+  push-zeros(builder, 58)
+  push-u32-le(builder, 64)
+
+  # PE signature at offset 64: 'PE\0\0'
+  builder.octets.push(80)
+  builder.octets.push(69)
+  builder.octets.push(0)
+  builder.octets.push(0)
+
+  # COFF File Header (20 bytes at offset 68): AMD64, 2 sections
+  push-u16-le(builder, 34404)
+  push-u16-le(builder, 2)
+  push-u32-le(builder, 0)
+  push-u32-le(builder, 0)
+  push-u32-le(builder, 0)
+  push-u16-le(builder, 240)
+  push-u16-le(builder, 8194)
+
+  # PE32+ Optional Header (240 bytes): DataDirectory[0] ->
+  # .edata
+  push-u16-le(builder, 523)
+  push-zeros(builder, 106)
+  push-u32-le(builder, 16)
+  push-u32-le(builder, 8192)
+  push-u32-le(builder, 128)
+  push-zeros(builder, 120)
+
+  # Section Header 0: .text
+  push-fixed-name(builder, '.text')
+  push-u32-le(builder, 64)
+  push-u32-le(builder, 4096)
+  push-u32-le(builder, 64)
+  push-u32-le(builder, 512)
+  push-zeros(builder, 16)
+
+  # Section Header 1: .edata
+  push-fixed-name(builder, '.edata')
+  push-u32-le(builder, 128)
+  push-u32-le(builder, 8192)
+  push-u32-le(builder, 128)
+  push-u32-le(builder, 576)
+  push-zeros(builder, 16)
+
+  # Pad to 0x200 and write .text payload (64 bytes)
+  push-zeros(builder, 104)
+  push-zeros(builder, 64)
+
+  # Section 1 (.edata) raw payload (128 bytes at RVA 0x2000):
+  #   +20 NumberOfFunctions = 2
+  #   +24 NumberOfNames = 2
+  #   +32 AddressOfNames = 0x2000 + 40 = 8232 (2 * 4 = 8 bytes)
+  #   +36 AddressOfNameOrdinals = 0x2000 + 48 = 8240 (2 * 2 = 4 bytes)
+  #   +52 (RVA 8244): export-symbol ASCII + NUL
+  push-zeros(builder, 20)
+  push-u32-le(builder, 2)
+  push-u32-le(builder, 2)
+  push-u32-le(builder, 0)
+  push-u32-le(builder, 8232)
+  push-u32-le(builder, 8240)
+  push-u32-le(builder, 8244)
+  push-u32-le(builder, 8244)
+  push-u16-le(builder, first-ordinal)
+  push-u16-le(builder, second-ordinal)
+  push-ascii(builder, export-symbol)
+  builder.octets.push(0)
+
+  firm used, add(53, rune-count(export-symbol))
+
+  case is-below(used, 128)
+    push-zeros(builder, subtract(128, used))
+
+  back builder.octets
+
+test 'dock-audit: PE32+ duplicate name ordinals hiding ordinal-only slot fail'
+  firm allowed, make list, 'term_safe_add'
+
+  # NumberOfFunctions = 2, NumberOfNames = 2, both names
+  # allowlisted, AddressOfNameOrdinals = [0, 0] hides
+  # ordinal-only function slot 1
+  firm hidden-ordinal-bytes
+    build-pe32-plus-two-exports
+      bind export-symbol, 'term_safe_add'
+      bind first-ordinal, 0
+      bind second-ordinal, 0
+
+  firm hidden-report
+    audit-native-binary(from-byte-list(hidden-ordinal-bytes), allowed)
+
+  want is-equal(hidden-report.passed, false)
+  want has-finding-kind(hidden-report.findings, 'ordinal-only-export')
+
+  # Distinct ordinals [0, 1] cover both function slots and pass
+  firm valid-ordinal-bytes
+    build-pe32-plus-two-exports
+      bind export-symbol, 'term_safe_add'
+      bind first-ordinal, 0
+      bind second-ordinal, 1
+
+  firm valid-report
+    audit-native-binary(from-byte-list(valid-ordinal-bytes), allowed)
+
+  want is-equal(valid-report.passed, true)
+  want is-equal(valid-report.findings.length, 0)
+
+  # Out-of-range ordinal [0, 2] (>= NumberOfFunctions) fails
+  # closed
+  firm corrupt-ordinal-bytes
+    build-pe32-plus-two-exports
+      bind export-symbol, 'term_safe_add'
+      bind first-ordinal, 0
+      bind second-ordinal, 2
+
+  firm corrupt-report
+    audit-native-binary(from-byte-list(corrupt-ordinal-bytes), allowed)
+
+  want is-equal(corrupt-report.passed, false)
+  want has-finding-kind(corrupt-report.findings, 'truncated-binary')
+
+task build-pe32-plus-cross-section-ordinals
+  take export-symbol, like text
+  like list, like number
+
+  firm builder, make-builder()
+
+  # 64-byte DOS header: 'MZ' at 0..2, e_lfanew = 64 at 60..64
+  builder.octets.push(77)
+  builder.octets.push(90)
+  push-zeros(builder, 58)
+  push-u32-le(builder, 64)
+
+  # PE signature at offset 64: 'PE\0\0'
+  builder.octets.push(80)
+  builder.octets.push(69)
+  builder.octets.push(0)
+  builder.octets.push(0)
+
+  # COFF File Header (20 bytes at offset 68): AMD64, 3 sections
+  push-u16-le(builder, 34404)
+  push-u16-le(builder, 3)
+  push-u32-le(builder, 0)
+  push-u32-le(builder, 0)
+  push-u32-le(builder, 0)
+  push-u16-le(builder, 240)
+  push-u16-le(builder, 8194)
+
+  # PE32+ Optional Header (240 bytes): DataDirectory[0] ->
+  # .edata
+  push-u16-le(builder, 523)
+  push-zeros(builder, 106)
+  push-u32-le(builder, 16)
+  push-u32-le(builder, 8192)
+  push-u32-le(builder, 512)
+  push-zeros(builder, 120)
+
+  # Section Header 0: .text (RVA 0x1000, raw 0x200, size 64)
+  push-fixed-name(builder, '.text')
+  push-u32-le(builder, 64)
+  push-u32-le(builder, 4096)
+  push-u32-le(builder, 64)
+  push-u32-le(builder, 512)
+  push-zeros(builder, 16)
+
+  # Section Header 1: .edata (RVA 0x2000, raw 0x240, size 0x200)
+  push-fixed-name(builder, '.edata')
+  push-u32-le(builder, 512)
+  push-u32-le(builder, 8192)
+  push-u32-le(builder, 512)
+  push-u32-le(builder, 576)
+  push-zeros(builder, 16)
+
+  # Section Header 2: .data (RVA 0x3000, raw 0x440, size 64)
+  push-fixed-name(builder, '.data')
+  push-u32-le(builder, 64)
+  push-u32-le(builder, 12288)
+  push-u32-le(builder, 64)
+  push-u32-le(builder, 1088)
+  push-zeros(builder, 16)
+
+  # Pad from 448 to 512 (0x200) and write .text payload (64
+  # bytes)
+  push-zeros(builder, 64)
+  push-zeros(builder, 64)
+
+  # Section 1 (.edata) raw payload (512 bytes at 0x240..0x440):
+  #   +20 NumberOfFunctions = 2
+  #   +24 NumberOfNames = 2
+  #   +32 AddressOfNames = 0x2028 (8232)
+  #   +36 AddressOfNameOrdinals = 0x21FE (8702, 2 bytes before end)
+  #   +40 name RVAs = [0x2030, 0x2030]
+  #   +48 export-symbol ASCII + NUL
+  #   +510 first uint16 ordinal = 0
+  push-zeros(builder, 20)
+  push-u32-le(builder, 2)
+  push-u32-le(builder, 2)
+  push-u32-le(builder, 0)
+  push-u32-le(builder, 8232)
+  push-u32-le(builder, 8702)
+  push-u32-le(builder, 8240)
+  push-u32-le(builder, 8240)
+  push-ascii(builder, export-symbol)
+  builder.octets.push(0)
+
+  firm used, add(49, rune-count(export-symbol))
+
+  case is-below(used, 510)
+    push-zeros(builder, subtract(510, used))
+
+  push-u16-le(builder, 0)
+
+  # Section 2 (.data) raw payload (64 bytes at 0x440..0x480):
+  # Starts with uint16 ordinal 1 so cross-section bleed would
+  # read [0, 1]
+  push-u16-le(builder, 1)
+  push-zeros(builder, 62)
+
+  back builder.octets
+
+test 'dock-audit: PE32+ AddressOfNameOrdinals crossing .edata into .data fails'
+  firm allowed, make list, 'term_safe_add'
+
+  firm bleed-bytes
+    build-pe32-plus-cross-section-ordinals('term_safe_add')
+
+  firm bleed-report
+    audit-native-binary(from-byte-list(bleed-bytes), allowed)
+
+  want is-equal(bleed-report.passed, false)
+  want has-finding-kind(bleed-report.findings, 'truncated-binary')

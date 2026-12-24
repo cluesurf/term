@@ -1,0 +1,1409 @@
+# THE TEXT GRAMMAR ENGINE: any mill text grammar, run over a
+# text. A grammar is its `mine.tree`, read by the one reader of
+# the mine vocabulary (compile/feed-compile.tree
+# `read-feed-mine-grammar`) to `feed-rule` values, and this
+# engine is what RUNS them, so a grammar written in the mill is
+# the parser, with no reader written beside it by hand. The
+# `note` grammar is its first user (deck/grammar/code/text/note,
+# note/project/term/mill/03-note-grammar.md).
+#
+# What it reads to is generic: a tree of `mine-match`, one node
+# for each rule a `mine form` reaches (named by its `send` when
+# it has one) and for each span capture, with where in the text
+# it began and ended. A grammar's meaning is read off that tree
+# by the rule names, never by reading the text again.
+#
+# The semantics are the mine vocabulary's, as a PEG:
+#
+# a rule's body, a `mine` group's children a sequence: each in
+# turn, all or nothing
+#   any           ordered choice: the first alternative that matches, and no other
+#   list          as many times as it matches, none included, each turn moving on
+#   maybe         once or not at all
+#   mark          exactly `width` times
+#   not           the next character is none of these, and nothing is read
+#   char, text    the character, the text, exactly
+#   range         one character from `base` to `head`
+#   until         every character up to the terminator, which is left
+#   span          the text its children read, as a node named by its `send`
+#
+# THE ENGINE IS MADE ONCE PER GRAMMAR (`make-mine-engine`), and
+# a run is linear in the text:
+#
+# - every rule's FIRST CHARACTERS are worked out once and kept, so an alternative
+# that cannot begin with the next
+#     character is passed over without being tried
+# - a run MEMOIZES each rule at each position (packrat), so no rule is read twice at
+# one place, however often the
+#     ordered choices above it come back to it
+#
+# A construct that reads BYTES or computes (`byte`, `int`,
+# `bytes`, `value`, `let`, `start`, `check`, a counted `list`, a
+# `maybe` with a `test`) belongs to the format grammars the feed
+# compiler builds into readers, and is refused when the engine
+# is made, by name, rather than run wrongly.
+#
+# When a text does not match, the run says where it got furthest
+# and what would have let it go on: the place a person has to
+# look at, which is rarely where the first alternative gave up.
+# Browser-safe.
+load @fate/base/list
+  find list
+  find get
+  find join
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find substring
+  find rune-count
+
+load @fate/base/text/unicode
+  find to-runes
+  find from-runes
+
+load @fate/base/float
+  find to-number
+
+load ./feed/compile
+  find feed-rule
+
+load @fate/compiler/base/collection-helpers
+  find has-text
+
+# one rule the text matched, or one span a grammar captured
+form mine-match
+  link rule, like text
+  link start, like number
+  link end, like number
+  link children, like list, like mine-match
+
+# where reading ended, -1 when it did not match, and the matches
+# it made on the way
+form mine-step
+  link end, like number
+  link nodes, like list, like mine-match
+
+# the characters a rule can begin with, as intervals. `open`
+# when it can begin with anything, or with nothing at all
+form mine-first
+  link open, like boolean
+  link low, like list, like number
+  link high, like list, like number
+
+# a grammar made ready to run: its rules, every rule's first
+# characters, and what it holds that this engine refuses
+form mine-engine, mark shared
+  link rules
+    like hash
+      like text
+      like list, like feed-rule
+  link firsts
+    like hash
+      like text
+      like mine-first
+  link refused, like list, like text
+  # Optional selective packrat memo allowlist populated by
+  # `grammar-analyze.term` (when empty, all rules remain eligible
+  # subject to `memo-limit`).
+  link selective-memo
+    like hash
+      like text
+      like boolean
+    need false
+  link use-selective-memo, like boolean
+    need false
+
+# one run over one text
+form mine-run, mark shared
+  link engine, like mine-engine
+  link runes, like list, like number
+  link memo
+    like hash
+      like text
+      like mine-step
+  link active
+    like hash
+      like text
+      like boolean
+  link memo-entries, like number
+  link memo-limit, like number
+  link furthest, like number
+  # what was REQUIRED at the furthest place, and what was only
+  # HOPED for there: a try inside a `list` or a `maybe` is
+  # allowed to fail, so what it wanted is a continuation, not a
+  # mistake
+  link expected, like list, like text
+  link hoped, like list, like text
+  # how many `list` and `maybe` tries the run is inside
+  link quiet, like number
+
+# What a run gives: the match of the whole text, or where it got
+# furthest and what was wanted there, the required before the
+# hoped for. `matched` is how far the start rule read, -1 when
+# it read nothing, so a caller can tell a text that went wrong
+# inside from one that was whole and then went on
+form mine-outcome
+  link ok, like boolean
+  link match, like maybe, like mine-match
+  link at, like number
+  link expected, like list, like text
+  link matched, like number
+
+# ---- making an engine ----
+# The engine for a grammar, its rules as
+# `read-feed-mine-grammar` read them. `extra` are rules given at
+# run time, each replacing the grammar's own rule of its name: a
+# registry the grammar refers to by a rule (`registered-unit`)
+# rather than spelling out
+task make-mine-engine
+  take rules
+    like hash
+      like text
+      like list, like feed-rule
+  take extra
+    like hash
+      like text
+      like list, like feed-rule
+  like mine-engine
+
+  flex all, make hash
+
+  walk rules.keys()
+    take name
+    save all.{name}, rules.get(name)
+
+  walk extra.keys()
+    take name
+    save all.{name}, extra.get(name)
+
+  firm engine
+    make mine-engine
+      bind rules, all
+      bind firsts, make hash
+      bind refused, make list
+      bind selective-memo, make hash
+      bind use-selective-memo, false
+
+  walk all.keys()
+    take name
+
+    walk all.get(name)
+      take rule
+      refuse-unrun(engine, name, rule)
+      refuse-unknown(engine, name, rule)
+
+  # Reject direct and mutual unguarded left-recursion statically
+  # before computing first sets or running.
+  refuse-left-recursion(engine)
+
+  # every first set, once, while nothing is running
+  walk all.keys()
+    take name
+    first-of-rule(engine, name, make list)
+
+  back engine
+
+# Attach a selective memoization allowlist (from `grammar-analyze`)
+# to an existing `mine-engine` so LL(1)/regular rules run with zero
+# packrat memo overhead.
+task configure-selective-memo
+  take engine, like mine-engine
+  take memo-rules
+    like hash
+      like text
+      like boolean
+  like mine-engine
+
+  save engine.selective-memo, memo-rules
+  save engine.use-selective-memo, true
+  back engine
+
+task rule-can-match-empty, mark private
+  take engine, like mine-engine
+  take rule, like feed-rule
+  take visiting, like list, like text
+  like boolean
+  mark roam
+
+  sift rule
+    case maybe
+      back true
+    case list
+      back true
+    case not
+      back true
+    case send
+      back true
+    case text
+      back is-absent(literal)
+    case mark
+      case is-maximum(width, 0.0)
+        back true
+      back sequence-can-match-empty(engine, children, visiting)
+    case span
+      back sequence-can-match-empty(engine, children, visiting)
+    case any
+      walk children
+        take child
+        case rule-can-match-empty(engine, child, visiting)
+          back true
+      back false
+    case form
+      case or(not(engine.rules.has(name)), has-text(visiting, name))
+        back false
+      flex next-visit, copy-text-list(visiting)
+      next-visit.push(name)
+      back sequence-can-match-empty(engine, engine.rules.get(name), next-visit)
+    miss back false
+
+task sequence-can-match-empty, mark private
+  take engine, like mine-engine
+  take rules, like list, like feed-rule
+  take visiting, like list, like text
+  like boolean
+  mark roam
+
+  walk rules
+    take item
+    case not(rule-can-match-empty(engine, item, visiting))
+      back false
+  back true
+
+task leading-callees-of-rule, mark private
+  take engine, like mine-engine
+  take rule, like feed-rule
+  take out, like list, like text
+  like list, like text
+  mark roam
+
+  flex found, out
+
+  sift rule
+    case form
+      case not(has-text(found, name))
+        found.push(name)
+    case span
+      save found, leading-callees-of-sequence(engine, children, found)
+    case maybe
+      save found, leading-callees-of-sequence(engine, children, found)
+    case list
+      save found, leading-callees-of-sequence(engine, children, found)
+    case mark
+      case is-above(width, 0.0)
+        save found, leading-callees-of-sequence(engine, children, found)
+    case any
+      walk children
+        take child
+        save found, leading-callees-of-rule(engine, child, found)
+    miss save found, found
+
+  back found
+
+task leading-callees-of-sequence, mark private
+  take engine, like mine-engine
+  take rules, like list, like feed-rule
+  take out, like list, like text
+  like list, like text
+  mark roam
+
+  flex found, out
+
+  walk rules
+    take item
+    save found, leading-callees-of-rule(engine, item, found)
+    case not(rule-can-match-empty(engine, item, make list))
+      halt
+
+  back found
+
+task reaches-left-cycle, mark private
+  take engine, like mine-engine
+  take current, like text
+  take target, like text
+  take seen, like list, like text
+  like boolean
+  mark roam
+
+  case not(engine.rules.has(current))
+    back false
+
+  firm leads, leading-callees-of-sequence(engine, engine.rules.get(current), make list)
+
+  walk leads
+    take callee
+    case is-equal(callee, target)
+      back true
+    case not(has-text(seen, callee))
+      flex next-seen, copy-text-list(seen)
+      next-seen.push(callee)
+      case reaches-left-cycle(engine, callee, target, next-seen)
+        back true
+
+  back false
+
+task refuse-left-recursion, mark private
+  take engine, like mine-engine
+  mark roam
+
+  walk engine.rules.keys()
+    take name
+    flex seen, make list
+    seen.push(name)
+    case reaches-left-cycle(engine, name, name, seen)
+      engine.refused.push
+        '`{name}` has unguarded left recursion, which a PEG parser cannot run'
+
+task copy-text-list, mark private
+  take values, like list, like text
+  like list, like text
+
+  flex out, make list
+  walk values
+    take item
+    out.push(item)
+  back out
+
+# what this engine does not run, named with the rule it stands
+# in
+task refuse-unrun, mark private
+  take engine, like mine-engine
+  take owner, like text
+  take rule, like feed-rule
+
+  flex word, ''
+
+  sift rule
+    case byte
+      save word, 'byte'
+    case int
+      save word, 'int'
+    case bytes
+      save word, 'bytes'
+    case value
+      save word, 'value'
+    case let
+      save word, 'let'
+    case start
+      save word, 'start'
+    case check
+      save word, 'check'
+
+    case list
+      take children, name repeated
+      take count, name counted
+
+      sift counted
+        case some
+          save word, 'list with a count'
+        case none
+          firm nothing, 0
+
+      walk repeated
+        take one
+        refuse-unrun(engine, owner, one)
+
+    case maybe
+      take test, name gate
+      take children, name inner
+
+      sift gate
+        case some
+          save word, 'maybe with a test'
+        case none
+          firm nothing, 0
+
+      walk inner
+        take one
+        refuse-unrun(engine, owner, one)
+
+    case any
+      walk children
+        take one
+        refuse-unrun(engine, owner, one)
+    case mark
+      walk children
+        take one
+        refuse-unrun(engine, owner, one)
+    case span
+      walk children
+        take one
+        refuse-unrun(engine, owner, one)
+    miss firm nothing, 0
+
+  case is-present(word)
+    engine.refused.push
+      '`mine {word}` in `{owner}` reads bytes or computes, which the text engine does not run'
+
+# a reference to a rule the grammar does not have
+task refuse-unknown, mark private
+  take engine, like mine-engine
+  take owner, like text
+  take rule, like feed-rule
+
+  sift rule
+    case form
+      case not(engine.rules.has(name))
+        engine.refused.push
+          '`{owner}` names the rule `{name}`, which the grammar does not define'
+    miss
+      walk children-of(rule)
+        take one
+        refuse-unknown(engine, owner, one)
+
+task children-of, mark private
+  take rule, like feed-rule
+  like list, like feed-rule
+
+  sift rule
+    case list
+      back children
+    case any
+      back children
+    case mark
+      back children
+    case maybe
+      back children
+    case span
+      back children
+    miss back make list
+
+# ---- first characters ----
+task open-first, mark private
+  like mine-first
+
+  back
+    make mine-first
+      bind open, true
+      bind low, make list
+      bind high, make list
+
+task first-between, mark private
+  take low, like number
+  take high, like number
+  like mine-first
+
+  flex lows, make list
+  flex highs, make list
+
+  lows.push(low)
+  highs.push(high)
+
+  back
+    make mine-first
+      bind open, false
+      bind low, lows
+      bind high, highs
+
+# a rule's first characters, kept on the engine. `visiting` is
+# the rules being worked out, so a rule that begins with itself
+# (which no PEG can run) is open rather than endless
+task first-of-rule, mark private
+  take engine, like mine-engine
+  take name, like text
+  take visiting, like list, like text
+  like mine-first
+
+  case engine.firsts.has(name)
+    back engine.firsts.get(name)
+  case or(not(engine.rules.has(name)), has-text(visiting, name))
+    back open-first()
+
+  flex deeper, make list
+  walk visiting
+    take one
+    deeper.push(one)
+
+  deeper.push(name)
+
+  firm found, first-of-sequence(engine, engine.rules.get(name), deeper)
+  save engine.firsts.{name}, found
+
+  back found
+
+task first-of-sequence, mark private
+  take engine, like mine-engine
+  take rules, like list, like feed-rule
+  take visiting, like list, like text
+  like mine-first
+
+  case is-equal(rules.length, 0)
+    back open-first()
+
+  back first-of(engine, get(rules, 0), visiting)
+
+# Conservative: a rule that might read nothing is open, and so
+# is one whose start this cannot say. Only a set that is
+# certainly closed lets an alternative be passed over
+task first-of, mark private
+  take engine, like mine-engine
+  take rule, like feed-rule
+  take visiting, like list, like text
+  like mine-first
+
+  sift rule
+    case char
+      back first-between(to-whole(literal), to-whole(literal))
+    case text
+      firm runes, to-runes(literal)
+
+      case is-equal(runes.length, 0)
+        back open-first()
+
+      back first-between(get(runes, 0), get(runes, 0))
+    case range
+      back first-between(code-of(base), code-of(head))
+    case form
+      back first-of-rule(engine, name, visiting)
+    case span
+      back first-of-sequence(engine, children, visiting)
+    case mark
+      case is-above(width, 0.0)
+        back first-of-sequence(engine, children, visiting)
+
+      back open-first()
+
+    case any
+      flex lows, make list
+      flex highs, make list
+
+      walk children
+        take one
+        flex inner, first-of(engine, one, visiting)
+        case inner.open
+          back open-first()
+
+        walk inner.low
+          take low
+          lows.push(low)
+
+        walk inner.high
+          take high
+          highs.push(high)
+
+      back
+        make mine-first
+          bind open, false
+          bind low, lows
+          bind high, highs
+
+    miss back open-first()
+
+# whether a run of the rule with these first characters could
+# begin with `code` (-1 at the end of the text)
+task may-begin, mark private
+  take first, like mine-first
+  take code, like number
+  like boolean
+
+  case first.open
+    back true
+
+  flex k, 0
+
+  walk first.low
+    take low
+
+    case and(is-minimum(code, low), is-maximum(code, get(first.high, k)))
+      back true
+
+    save k, add(k, 1)
+
+  back false
+
+# ---- running ----
+# Run the grammar from the rule `start` over the whole of `text`
+task run-mine
+  take engine, like mine-engine
+  take start, like text
+  take input, like text
+  like mine-outcome
+
+  firm run
+    make mine-run
+      bind engine, engine
+      bind runes, to-runes(input)
+      bind memo, make hash
+      bind active, make hash
+      bind memo-entries, 0
+      bind memo-limit, 131072
+      bind furthest, 0
+      bind expected, make list
+      bind hoped, make list
+      bind quiet, 0
+  case is-above(engine.refused.length, 0)
+    back
+      make mine-outcome
+        bind ok, false
+        bind match, make none
+        bind at, 0
+        bind expected, engine.refused
+        bind matched, -1
+  firm step, match-form(run, start, '', 0)
+
+  case and(is-minimum(step.end, 0), is-equal(step.end, run.runes.length))
+    firm root, get(step.nodes, 0)
+
+    back
+      make mine-outcome
+        bind ok, true
+        bind match, make some, root
+        bind at, run.runes.length
+        bind expected, make list
+        bind matched, step.end
+
+  # it matched less than the whole text: what stands after the
+  # match was not wanted
+  case and(is-minimum(step.end, 0), is-above(step.end, run.furthest))
+    save run.furthest, step.end
+    save run.expected, make list
+    save run.hoped, make list
+
+  flex wanted, run.expected
+
+  case is-equal(wanted.length, 0)
+    save wanted, run.hoped
+
+  back
+    make mine-outcome
+      bind ok, false
+      bind match, make none
+      bind at, run.furthest
+      bind expected, wanted
+      bind matched, step.end
+
+task failed, mark private
+  like mine-step
+
+  back
+    make mine-step
+      bind end, -1
+      bind nodes, make list
+
+task step-to, mark private
+  take end, like number
+  take nodes, like list, like mine-match
+  like mine-step
+
+  back
+    make mine-step
+      bind end, end
+      bind nodes, nodes
+
+# a rule, once per position: what it read is kept, and named by
+# `send` when the reference gives one
+task match-form, mark private
+  take run, like mine-run
+  take name, like text
+  take send, like text
+  take at, like number
+  like mine-step
+
+  firm engine, run.engine
+
+  case not(engine.rules.has(name))
+    back failed()
+
+  case not(may-begin(engine.firsts.get(name), rune-at(run.runes, at)))
+    expect(run, at, name)
+    back failed()
+
+  firm key, '{name}@{at}'
+  # Fail closed on any runtime left-recursive re-entry at `(name, at)`.
+  case run.active.has(key)
+    back failed()
+
+  flex should-memo, true
+  case engine.use-selective-memo
+    save should-memo, engine.selective-memo.get-or(name, false)
+
+  flex inner, failed()
+
+  fork
+    case and(should-memo, run.memo.has(key))
+      save inner, run.memo.get(key)
+      case is-below(inner.end, 0)
+        expect(run, at, name)
+    miss
+      save run.active.{key}, true
+      save inner, match-sequence(run, engine.rules.get(name), at)
+      run.active.remove(key)
+      case and(should-memo, is-below(run.memo-entries, run.memo-limit))
+        save run.memo.{key}, inner
+        save run.memo-entries, add(run.memo-entries, 1)
+
+  case is-below(inner.end, 0)
+    back failed()
+
+  flex label, name
+
+  case is-present(send)
+    save label, send
+
+  flex nodes, make list
+  nodes.push(node-of(label, at, inner))
+
+  back step-to(inner.end, nodes)
+
+task node-of, mark private
+  take label, like text
+  take at, like number
+  take inner, like mine-step
+  like mine-match
+
+  back
+    make mine-match
+      bind rule, label
+      bind start, at
+      bind end, inner.end
+      bind children, inner.nodes
+
+task match-sequence, mark private
+  take run, like mine-run
+  take rules, like list, like feed-rule
+  take at, like number
+  like mine-step
+
+  flex nodes, make list
+  flex here, at
+
+  walk rules
+    take rule
+    firm one, match-rule(run, rule, here)
+    case is-below(one.end, 0)
+      back failed()
+
+    walk one.nodes
+      take node
+      nodes.push(node)
+
+    save here, one.end
+
+  back step-to(here, nodes)
+
+task match-rule, mark private
+  take run, like mine-run
+  take rule, like feed-rule
+  take at, like number
+  like mine-step
+
+  # Every arm names its fields with `link`: `send`, `text` and
+  # `form` are cases of `feed-rule` itself, so a bare `send` in
+  # an arm could name the case and not the field
+  firm runes, run.runes
+
+  sift rule
+    case form
+      take name, name form-name
+      take send, name form-send
+      back match-form(run, form-name, text-or-empty(form-send), at)
+
+    case span
+      take children, name inner-rules
+      take send, name span-send
+      flex inner, match-sequence(run, inner-rules, at)
+
+      case is-below(inner.end, 0)
+        back failed()
+
+      flex nodes, make list
+
+      nodes.push(node-of(span-send, at, inner))
+      back step-to(inner.end, nodes)
+
+    case any
+      take children, name alternatives
+      take send, name any-send
+      firm code, rune-at(runes, at)
+
+      walk alternatives
+        take one
+
+        case not(could-begin(run.engine, one, code))
+          record-skipped-expected(run, one, at)
+          turn next
+
+        firm tried, match-rule(run, one, at)
+
+        case is-minimum(tried.end, 0)
+          back captured(text-or-empty(any-send), at, tried)
+
+      back failed()
+
+    case list
+      take children, name repeated
+      flex nodes, make list
+      flex here, at
+      save run.quiet, add(run.quiet, 1)
+
+      walk case, true
+        firm turn-step, match-sequence(run, repeated, here)
+
+        case or(is-below(turn-step.end, 0), is-equal(turn-step.end, here))
+          halt
+
+        walk turn-step.nodes
+          take node
+          nodes.push(node)
+
+        save here, turn-step.end
+
+      save run.quiet, subtract(run.quiet, 1)
+      back step-to(here, nodes)
+
+    case maybe
+      take test, name gate
+      take children, name inner-rules
+      take send, name optional-send
+      save run.quiet, add(run.quiet, 1)
+      firm tried, match-sequence(run, inner-rules, at)
+      save run.quiet, subtract(run.quiet, 1)
+
+      case is-minimum(tried.end, 0)
+        back captured(text-or-empty(optional-send), at, tried)
+
+      back step-to(at, make list)
+
+    case mark
+      take width, name width-of
+      take children, name inner-rules
+      take send, name mark-send
+      flex nodes, make list
+      flex here, at
+      firm times, to-whole(width-of)
+      flex k, 0
+
+      walk case, is-below(k, times)
+        firm turn-step, match-sequence(run, inner-rules, here)
+
+        case is-below(turn-step.end, 0)
+          back failed()
+
+        walk turn-step.nodes
+          take node
+          nodes.push(node)
+
+        save here, turn-step.end
+        save k, add(k, 1)
+
+      back captured(text-or-empty(mark-send), at, step-to(here, nodes))
+
+    case char
+      take literal, name code-literal
+      take send, name char-send
+
+      case is-equal(rune-at(runes, at), to-whole(code-literal))
+        back captured(text-or-empty(char-send), at, step-to(add(at, 1), make list))
+
+      flex one, make list
+
+      one.push(to-whole(code-literal))
+      expect(run, at, '`{from-runes(one)}`')
+
+      back failed()
+
+    case text
+      take literal, name wanted-text
+      take send, name text-send
+      firm want, to-runes(wanted-text)
+      flex k, 0
+
+      walk want
+        take code
+
+        case is-unequal(rune-at(runes, add(at, k)), code)
+          expect(run, at, '`{wanted-text}`')
+          back failed()
+
+        save k, add(k, 1)
+
+      back
+        captured(text-or-empty(text-send), at, step-to(add(at, want.length), make list))
+
+    case range
+      firm code, rune-at(runes, at)
+
+      case and(is-minimum(code, code-of(base)), is-maximum(code, code-of(head)))
+        back step-to(add(at, 1), make list)
+
+      expect(run, at, '`{base}` to `{head}`')
+      back failed()
+
+    case not
+      firm code, rune-at(runes, at)
+
+      walk codes
+        take one
+
+        case is-equal(code, to-whole(one))
+          back failed()
+
+      back step-to(at, make list)
+
+    case until
+      take terminator, name stop-code
+      take send, name until-send
+      flex here, at
+
+      walk case
+        and
+          is-below(here, runes.length)
+          is-unequal(get(runes, here), to-whole(stop-code))
+
+        save here, add(here, 1)
+
+      back captured(text-or-empty(until-send), at, step-to(here, make list))
+
+    case send
+      back step-to(at, make list)
+
+    # a construct the engine refuses when it is made: never run
+    miss back failed()
+
+# whether an alternative could begin with `code`: a reference by
+# its rule's first characters, a character, a text or a range by
+# itself, and anything else is tried
+task could-begin, mark private
+  take engine, like mine-engine
+  take rule, like feed-rule
+  take code, like number
+  like boolean
+
+  sift rule
+    case form
+      case engine.firsts.has(name)
+        back may-begin(engine.firsts.get(name), code)
+
+      back true
+    case char
+      back is-equal(code, to-whole(literal))
+    case text
+      firm runes, to-runes(literal)
+
+      case is-equal(runes.length, 0)
+        back true
+
+      back is-equal(code, get(runes, 0))
+    case range
+      back and(is-minimum(code, code-of(base)), is-maximum(code, code-of(head)))
+    miss back true
+
+# a step wrapped as a node of its own when the rule carries a
+# `send`
+task captured, mark private
+  take send, like text
+  take at, like number
+  take inner, like mine-step
+  like mine-step
+
+  case or(is-absent(send), is-below(inner.end, 0))
+    back inner
+
+  flex nodes, make list
+  nodes.push(node-of(send, at, inner))
+
+  back step-to(inner.end, nodes)
+
+# what would have let the run go on at `at`: kept for the
+# furthest place reached only
+task expect, mark private
+  take run, like mine-run
+  take at, like number
+  take wanted, like text
+
+  case is-below(at, run.furthest)
+    back
+
+  case is-above(at, run.furthest)
+    save run.furthest, at
+    save run.expected, make list
+    save run.hoped, make list
+
+  case is-above(run.quiet, 0)
+    case not(has-text(run.hoped, wanted))
+      run.hoped.push(wanted)
+
+    back
+
+  case not(has-text(run.expected, wanted))
+    run.expected.push(wanted)
+
+task record-skipped-expected, mark private
+  take run, like mine-run
+  take rule, like feed-rule
+  take at, like number
+
+  sift rule
+    case form
+      expect(run, at, name)
+    case text
+      expect(run, at, '`{literal}`')
+    case range
+      expect(run, at, '`{base}` to `{head}`')
+    case char
+      flex one, make list
+      one.push(to-whole(literal))
+      expect(run, at, '`{from-runes(one)}`')
+    miss firm no-skip-label, 0
+
+# ---- reading a match ----
+# the text a match read: O(slice) fast path on ASCII text,
+# avoiding repeated O(N) `to-runes(source)` per extracted node
+task match-text
+  take match, like mine-match
+  take source, like text
+  like text
+
+  case is-equal(source.length, rune-count(source))
+    back substring(source, match.start, match.end)
+
+  firm runes, to-runes(source)
+  back from-runes(runes.slice(match.start, match.end))
+
+# O(slice) extraction when the caller already holds decoded runes
+task match-text-from-runes
+  take match, like mine-match
+  take runes, like list, like number
+  like text
+
+  back from-runes(runes.slice(match.start, match.end))
+
+# the matches directly under `match` named `rule`, in order
+task matches-named
+  take match, like mine-match
+  take rule, like text
+  like list, like mine-match
+
+  flex out, make list
+
+  walk match.children
+    take one
+
+    case is-equal(one.rule, rule)
+      out.push(one)
+
+  back out
+
+# the first match directly under `match` named `rule`
+task match-named
+  take match, like mine-match
+  take rule, like text
+  like maybe, like mine-match
+
+  walk match.children
+    take one
+
+    case is-equal(one.rule, rule)
+      back make some, one
+
+  back make none
+
+# ---- small readers ----
+task rune-at, mark private
+  take runes, like list, like number
+  take at, like number
+  like number
+
+  case and(is-minimum(at, 0), is-below(at, runes.length))
+    back get(runes, at)
+
+  back -1
+
+# a range bound is the character itself
+# (compile/feed-compile.tree `code-text`)
+task code-of, mark private
+  take bound, like text
+  like number
+
+  firm runes, to-runes(bound)
+
+  case is-equal(runes.length, 0)
+    back -1
+
+  back get(runes, 0)
+
+task to-whole, mark private
+  take value, like float
+  like number
+
+  back to-number(value)
+
+task text-or-empty, mark private
+  take given, like maybe, like text
+  like text
+
+  sift given
+    case some
+      back value
+    case none
+      back ''
+
+# ---- chunked streaming text parser ----
+# Incremental bounded-window streaming state for running any
+# `mine-engine` over arbitrarily chunked text input without
+# buffering the whole document in memory.
+form mine-stream, mark shared
+  link engine, like mine-engine
+  link rule, like text
+  link buffer, like list, like number
+  link base-offset, like number
+  link max-window, like number
+  link finished, like boolean
+  link matches-emitted, like number
+  link error, like text
+
+# Incremental result returned by `feed-mine-chunk` and
+# `finish-mine-stream`.
+form mine-stream-step
+  link ok, like boolean
+  link matches, like list, like mine-match
+  link consumed, like number
+  link pending, like number
+  link error, like text
+
+task shift-mine-match
+  mark private
+  mark roam
+  take node, like mine-match
+  take offset, like number
+  like mine-match
+
+  case is-equal(offset, 0)
+    back node
+
+  flex shifted-children, like list, like mine-match
+    make list
+
+  walk node.children
+    take child
+    shifted-children.push(shift-mine-match(child, offset))
+
+  back
+    make mine-match
+      bind rule, node.rule
+      bind start, add(node.start, offset)
+      bind end, add(node.end, offset)
+      bind children, shifted-children
+
+# Create a chunked streaming parser for `rule` on `engine` with a
+# bounded sliding window (`max-window` runes).
+task make-mine-stream
+  take engine, like mine-engine
+  take rule, like text
+  take max-window, like number
+    fall 65536
+  like mine-stream
+
+  flex empty-buffer, like list, like number
+    make list
+
+  back
+    make mine-stream
+      bind engine, engine
+      bind rule, rule
+      bind buffer, empty-buffer
+      bind base-offset, 0
+      bind max-window, max-window
+      bind finished, false
+      bind matches-emitted, 0
+      bind error, ''
+
+task drain-mine-stream, mark private
+  take stream, like mine-stream
+  take allow-boundary-end, like boolean
+  like mine-stream-step
+
+  flex emitted, like list, like mine-match
+    make list
+
+  case is-above(stream.engine.refused.length, 0)
+    firm refused-message, stream.engine.refused.join('; ')
+    save stream.error, refused-message
+
+    back
+      make mine-stream-step
+        bind ok, false
+        bind matches, emitted
+        bind consumed, 0
+        bind pending, stream.buffer.length
+        bind error, refused-message
+
+  case not(stream.engine.rules.has(stream.rule))
+    firm missing-message, 'unknown rule `{stream.rule}`'
+    save stream.error, missing-message
+
+    back
+      make mine-stream-step
+        bind ok, false
+        bind matches, emitted
+        bind consumed, 0
+        bind pending, stream.buffer.length
+        bind error, missing-message
+
+  firm total-runes, stream.buffer.length
+  firm run
+    make mine-run
+      bind engine, stream.engine
+      bind runes, stream.buffer
+      bind memo, make hash
+      bind active, make hash
+      bind memo-entries, 0
+      bind memo-limit, 131072
+      bind furthest, 0
+      bind expected, make list
+      bind hoped, make list
+      bind quiet, 0
+
+  flex cursor, 0
+
+  walk case, is-below(cursor, total-runes)
+    firm step, match-form(run, stream.rule, '', cursor)
+
+    case or(is-below(step.end, 0), is-maximum(step.end, cursor))
+      halt
+
+    case and(not(allow-boundary-end), is-minimum(step.end, total-runes))
+      halt
+
+    case is-above(step.nodes.length, 0)
+      firm shifted, shift-mine-match(step.nodes.get(0), stream.base-offset)
+      emitted.push(shifted)
+      save stream.matches-emitted, add(stream.matches-emitted, 1)
+
+    save cursor, step.end
+    save run.furthest, cursor
+    save run.expected, make list
+    save run.hoped, make list
+
+  case is-above(cursor, 0)
+    save stream.buffer, stream.buffer.slice(cursor, total-runes)
+    save stream.base-offset, add(stream.base-offset, cursor)
+
+  firm remaining, stream.buffer.length
+
+  case and(not(allow-boundary-end), is-above(remaining, stream.max-window))
+    firm overflow-message
+      'stream window exceeded {stream.max-window} runes at offset {stream.base-offset}'
+    save stream.error, overflow-message
+
+    back
+      make mine-stream-step
+        bind ok, false
+        bind matches, emitted
+        bind consumed, cursor
+        bind pending, remaining
+        bind error, overflow-message
+
+  case and(allow-boundary-end, is-above(remaining, 0))
+    flex wanted, run.expected
+
+    case is-equal(wanted.length, 0)
+      save wanted, run.hoped
+
+    flex tail-at, run.furthest
+
+    case is-below(tail-at, cursor)
+      save tail-at, cursor
+
+    firm global-at, add(stream.base-offset, subtract(tail-at, cursor))
+    firm wanted-text, wanted.join(', ')
+    firm tail-message
+      'unexpected trailing input at rune {global-at}; expected {wanted-text}'
+    save stream.error, tail-message
+
+    back
+      make mine-stream-step
+        bind ok, false
+        bind matches, emitted
+        bind consumed, cursor
+        bind pending, remaining
+        bind error, tail-message
+
+  back
+    make mine-stream-step
+      bind ok, true
+      bind matches, emitted
+      bind consumed, cursor
+      bind pending, remaining
+      bind error, ''
+
+# Feed the next text `chunk` into `stream`, emitting every complete
+# top-level `stream.rule` match and compacting the consumed prefix
+# so memory stays bounded.
+task feed-mine-chunk
+  take stream, like mine-stream
+  take chunk, like text
+  like mine-stream-step
+
+  case stream.finished
+    back
+      make mine-stream-step
+        bind ok, false
+        bind matches, make list
+        bind consumed, 0
+        bind pending, stream.buffer.length
+        bind error, 'cannot feed chunk after finish-mine-stream'
+
+  walk to-runes(chunk)
+    take code
+    stream.buffer.push(code)
+
+  back drain-mine-stream(stream, false)
+
+# Signal end-of-stream on `stream`, flushing any final boundary
+# production(s) and validating that no trailing unparsed input remains.
+task finish-mine-stream
+  take stream, like mine-stream
+  like mine-stream-step
+
+  save stream.finished, true
+  back drain-mine-stream(stream, true)
+
+# Convenience helper to stream a list of chunks through `engine`
+# and collect all emitted top-level `rule` matches.
+task mine-stream-chunks
+  take engine, like mine-engine
+  take rule, like text
+  take chunks, like list, like text
+  like mine-stream-step
+
+  firm stream, make-mine-stream(engine, rule)
+  flex all-matches, like list, like mine-match
+    make list
+  flex total-consumed, 0
+
+  walk chunks
+    take chunk
+    firm step, feed-mine-chunk(stream, chunk)
+
+    walk step.matches
+      take item
+      all-matches.push(item)
+
+    save total-consumed, add(total-consumed, step.consumed)
+
+    case not(step.ok)
+      back
+        make mine-stream-step
+          bind ok, false
+          bind matches, all-matches
+          bind consumed, total-consumed
+          bind pending, step.pending
+          bind error, step.error
+
+  firm final-step, finish-mine-stream(stream)
+
+  walk final-step.matches
+    take item
+    all-matches.push(item)
+
+  save total-consumed, add(total-consumed, final-step.consumed)
+
+  back
+    make mine-stream-step
+      bind ok, final-step.ok
+      bind matches, all-matches
+      bind consumed, total-consumed
+      bind pending, final-step.pending
+      bind error, final-step.error

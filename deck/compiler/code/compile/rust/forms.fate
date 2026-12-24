@@ -1,0 +1,2174 @@
+# The Rust declarations of a program's forms, masks and
+# instances: a form as a `struct` or an `enum` with what it
+# derives and the key rule it implements, a recursive case held
+# by its box or by a payload struct, a generic form's phantom
+# marker, the tag accessor; a mask as a `trait` whose methods
+# take one instance's signature with the receiver as `Self`; an
+# instance as an `impl` whose methods call the free
+# implementations.
+#
+# Ported from compile/rust.ts (self-hosting, 2026-10-06), which
+# stays as the face. Nothing here is keyed by a node: the
+# program's tables cross as one `rust-form-facts`, built once
+# per pass, and a type's spelling reads compile/rust-names'
+# `rust-type-context`.
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/compiler/compile/node
+  find type
+  find statement
+  find type-index
+  find function-param
+  find generic-param
+  find mask-task
+
+load ./names
+  find rust-type-context
+  find rust-type
+  find rust-type-of
+  find rust-element
+  find snake
+  find pascal
+  find json-text
+
+load ./tables
+  find key-params
+  find keyed-equality
+
+load @fate/compiler/compile/tag
+  find tag-text
+
+load @fate/compiler/compile/backend/shapes
+  find worn-part
+
+load @fate/compiler/base/collection-helpers
+  find join-texts
+
+# what the declarations read of the program and of the pass
+form rust-form-facts, mark shared
+  link payloads
+    like hash
+      like text
+      like text
+  link recursive-fields
+    like hash
+      like text
+      like boolean
+  link boxed-forms
+    like hash
+      like text
+      like boolean
+  link field-lists
+    like hash
+      like text
+      like boolean
+  link phantom
+    like hash
+      like text
+      like text
+  link tagged
+    like hash
+      like text
+      like boolean
+  link equatable
+    like hash
+      like text
+      like boolean
+  link hashable
+    like hash
+      like text
+      like boolean
+  link keyable
+    like hash
+      like text
+      like boolean
+  # the `mark sole` forms, which never derive `Clone`
+  # (term/affine-kinds decision 001)
+  link sole
+    like hash
+      like text
+      like boolean
+  link raising
+    like hash
+      like text
+      like boolean
+  # the exception forms (a chain through `exception`), whose
+  # values a record field holds as the carrier
+  link exceptions
+    like hash
+      like text
+      like boolean
+  link instance-targets
+    like hash
+      like text
+      like list, like text
+  link impl-fn
+    like hash
+      like text
+      like statement
+  link mask-of
+    like hash
+      like text
+      like text
+  # each instance's parts by `<mask>:<target>`: its own mask's
+  # tasks and each ancestor's it carries (backend-shapes.tree
+  # `worn-parts-of`)
+  link worn-parts
+    like hash
+      like text
+      like list, like worn-part
+  link context, like rust-type-context
+
+# ---- small helpers ----
+task pad, mark private
+  take depth, like number
+  like text
+
+  flex out, ''
+  flex k, 0
+
+  walk case, is-below(k, depth)
+    save out, '{out}    '
+    save k, add(k, 1)
+
+  back out
+
+# the struct a case's fields are held in, keyed `form/case`
+task payload-of, mark private
+  take facts, like rust-form-facts
+  take owner, like text
+  take label, like text
+  like maybe, like text
+
+  firm key, '{owner}/{label}'
+
+  case facts.payloads.has(key)
+    firm name, facts.payloads.get(key)
+    back make some, name
+
+  back make none
+
+# what holds a form's payload: a `Box` for a form nothing
+# clones, an `Rc` for one the program shares
+task payload-holder, mark private
+  take facts, like rust-form-facts
+  take owner, like text
+  like text
+
+  case facts.boxed-forms.has(owner)
+    back 'Box'
+
+  back 'std::rc::Rc'
+
+task upper-params, mark private
+  take params, like list, like text
+  like text
+
+  flex letters, make list
+  walk params
+    take param
+    letters.push(pascal(param))
+
+  back join-texts(letters, ', ')
+
+# does a record type's chain include `exception`
+task chains-exception, mark private
+  take one, like statement
+  like boolean
+
+  sift one
+    case record-type
+      take chain
+
+      walk chain
+        take link-name
+
+        case is-equal(link-name, 'exception')
+          back true
+
+    miss firm nothing, 0
+
+  back false
+
+# a record field held as the exception carrier: 1 for an
+# exception (an exception form, or `exception` itself), 2 for a
+# list of them, 0 for any other type
+task carrier-shape, mark private
+  take given, like type
+  take exceptions
+    like hash
+      like text
+      like boolean
+  like number
+
+  sift given
+    case named
+      take name, name named-name
+
+      case
+        or
+          exceptions.has(named-name)
+          is-equal(named-name, 'exception')
+
+        back 1
+
+      case is-equal(named-name, 'list')
+        walk args
+          take one
+
+          case is-equal(carrier-shape(one, exceptions), 1)
+            back 2
+
+          back 0
+
+    case array
+      case is-equal(carrier-shape(element, exceptions), 1)
+        back 2
+    miss firm nothing, 0
+
+  back 0
+
+# ---- forms ----
+# `impl TermHash` for a struct, or a payload struct: its fields
+# one by one
+task struct-key, mark private
+  take name, like text
+  take bounds, like text
+  take type-args, like text
+  take fields, like list, like text
+  take depth, like number
+  like text
+
+  flex hashes, make list
+  flex eqs, make list
+
+  walk fields
+    take field
+    hashes.push('self.{field}.term_hash(h);')
+    eqs.push('self.{field}.term_eq(&other.{field})')
+
+  flex eq, join-texts(eqs, ' && ')
+
+  case is-above(fields.length, 0)
+    flex out-lines, make list
+
+    out-lines.push('')
+    out-lines.push('{pad(depth)}impl{bounds} TermHash for {name}{type-args} \{')
+    out-lines.push
+      '{pad(add(depth, 1))}fn term_hash<H: std::hash::Hasher>(&self, h: &mut H) \{ {join-texts(hashes, ' ')} \}'
+    out-lines.push
+      '{pad(add(depth, 1))}fn term_eq(&self, other: &Self) -> bool \{ {eq} \}'
+    out-lines.push('{pad(depth)}\}')
+
+    back join-texts(out-lines, '\n')
+
+  flex empty-lines, make list
+
+  empty-lines.push('')
+  empty-lines.push('{pad(depth)}impl{bounds} TermHash for {name}{type-args} \{')
+  empty-lines.push
+    '{pad(add(depth, 1))}fn term_hash<H: std::hash::Hasher>(&self, _h: &mut H) \{\}'
+  empty-lines.push
+    '{pad(add(depth, 1))}fn term_eq(&self, _other: &Self) -> bool \{ true \}'
+  empty-lines.push('{pad(depth)}\}')
+
+  back join-texts(empty-lines, '\n')
+
+# ---- zero-cost proof / Prop / mult-0 erasure predicates ----
+task is-erased-record-type
+  take node, like statement
+  like boolean
+
+  sift node
+    case record-type
+      firm is-hold, read hold
+      firm is-prop, truncation
+
+      back or(is-hold, is-prop)
+    miss back false
+
+task is-rust-host-record-type, mark private
+  take form-name, like text
+  take inspect-forms
+    like hash
+      like text
+      like statement
+  like boolean
+
+  flex current, form-name
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+  flex step, 0
+
+  walk case, is-below(step, 64)
+    save step, add(step, 1)
+
+    firm stop-walk, or(seen.has(current), not(inspect-forms.has(current)))
+
+    case stop-walk
+      back false
+
+    save seen.{current}, true
+
+    sift inspect-forms.get(current)
+      case record-type
+        take host-name, name record-host-name
+        take alias, name record-alias
+
+        case is-present(record-host-name)
+          back true
+
+        sift record-alias
+          case some
+            take aliased-type
+
+            sift aliased-type
+              case named
+                take name, name next-name
+                save current, next-name
+              miss back false
+          case none
+            back false
+      miss back false
+
+  back false
+
+task is-erased-type-in
+  take given, like type
+  take inspect-forms
+    like hash
+      like text
+      like statement
+  take erased-vars
+    like hash
+      like text
+      like boolean
+  like boolean
+
+  sift given
+    case named
+      take name
+
+      case
+        or
+          is-equal(name, 'hold')
+          is-equal(name, 'Prop')
+          is-equal(name, 'prop')
+          is-equal(name, 'erased')
+          is-equal(name, 'ghost')
+          is-equal(name, 'mult-zero')
+
+        back true
+      case erased-vars.has(name)
+        back true
+      case inspect-forms.has(name)
+        back is-erased-record-type(inspect-forms.get(name))
+
+      back false
+
+    case function
+      take params, name fn-params
+      take result, name fn-result
+      back is-erased-type-in(fn-result, inspect-forms, erased-vars)
+    miss back false
+
+task is-erased-maybe-type
+  take given, like maybe, like type
+  take inspect-forms
+    like hash
+      like text
+      like statement
+  take erased-vars
+    like hash
+      like text
+      like boolean
+  like boolean
+
+  sift given
+    case some
+      take known
+      back is-erased-type-in(known, inspect-forms, erased-vars)
+    case none
+      back false
+
+task erased-vars-of-indices
+  take indices, like list, like type-index
+  take inspect-forms
+    like hash
+      like text
+      like statement
+  like hash
+    like text
+    like boolean
+
+  flex out, make hash
+
+  walk indices
+    take idx
+
+    case is-erased-type-in(idx.type, inspect-forms, out)
+      save out.{idx.name}, true
+
+  back out
+
+task is-erased-fn-param
+  take param, like function-param
+  take inspect-forms
+    like hash
+      like text
+      like statement
+  take erased-vars
+    like hash
+      like text
+      like boolean
+  like boolean
+
+  case
+    or
+      is-equal(param.width, '0')
+      is-equal(param.width, 'erased')
+      is-equal(param.width, 'ghost')
+      is-equal(param.width, 'hold')
+      is-equal(param.width, 'mult-zero')
+
+    back true
+
+  back is-erased-maybe-type(param.type, inspect-forms, erased-vars)
+
+task erased-vars-of-fn
+  take generics, like list, like generic-param
+  take params, like list, like function-param
+  take inspect-forms
+    like hash
+      like text
+      like statement
+  like hash
+    like text
+    like boolean
+
+  flex out, make hash
+
+  walk generics
+    take g
+
+    case
+      or
+        is-equal(g.mode, 'hold')
+        is-equal(g.mode, '0')
+        is-equal(g.mode, 'erased')
+        is-equal(g.index, 'hold')
+        is-equal(g.index, 'Prop')
+        is-equal(g.index, 'prop')
+
+      save out.{g.name}, true
+
+  walk params
+    take param
+
+    case is-erased-fn-param(param, inspect-forms, out)
+      save out.{param.name}, true
+
+  back out
+
+task is-erased-function
+  take task, like statement
+  take inspect-forms
+    like hash
+      like text
+      like statement
+  like boolean
+
+  sift task
+    case function
+      take name, name task-name
+      take params, name task-params
+      take body, name task-body
+      take result, name task-result
+      firm is-thm, theorem
+      firm is-ax, axiom
+      firm is-clm, claim
+
+      case
+        or
+          is-thm
+          is-ax
+          is-clm
+
+        back true
+
+      firm fn-gens, generics
+      firm ev, erased-vars-of-fn(fn-gens, task-params, inspect-forms)
+
+      back is-erased-maybe-type(task-result, inspect-forms, ev)
+
+    miss back false
+
+task copy-flag-map, mark private
+  take source
+    like hash
+      like text
+      like boolean
+  like hash
+    like text
+    like boolean
+
+  flex copied, make hash
+
+  walk source.keys()
+    take key
+    save copied.{key}, source.get(key)
+
+  back copied
+
+task copy-type-bytes, mark private
+  take given, like type
+  take facts, like rust-form-facts
+  take inspect-forms
+    like hash
+      like text
+      like statement
+  take visited
+    like hash
+      like text
+      like boolean
+  like number
+
+  sift given
+    case number
+      back 8
+    case float
+      back 8
+    case boolean
+      back 1
+    case unit
+      back 0
+
+    case named
+      take name, name type-name
+      take args, name type-args
+
+      case is-equal(type-name, 'exception')
+        back -1
+      case facts.context.opaque-types.has(type-name)
+        back -1
+      case facts.context.shared-forms.has(type-name)
+        back -1
+      case is-above(type-args.length, 0)
+        back -1
+
+      case facts.context.generic-arity.has(type-name)
+        case is-above(facts.context.generic-arity.get(type-name), 0)
+          back -1
+
+      case not(inspect-forms.has(type-name))
+        back -1
+
+      back copy-form-bytes(inspect-forms.get(type-name), facts, inspect-forms, visited)
+
+    miss back -1
+
+task copy-form-bytes, mark private
+  take node, like statement
+  take facts, like rust-form-facts
+  take inspect-forms
+    like hash
+      like text
+      like statement
+  take visited
+    like hash
+      like text
+      like boolean
+  like number
+
+  sift node
+    case record-type
+      take name, name form-name
+      take params, name form-params
+      take indices, name form-indices
+      take fields, name form-fields
+      take variants, name form-variants
+      take alias, name form-alias
+      take shared, name form-shared
+      take sole, name form-sole
+      firm is-hold, read hold
+      firm is-prop, truncation
+
+      case or(is-hold, is-prop)
+        back -1
+      case or(form-shared, form-sole)
+        back -1
+      case visited.has(form-name)
+        back -1
+      case is-above(form-params.length, 0)
+        back -1
+      case facts.sole.has(form-name)
+        back -1
+      case facts.context.shared-forms.has(form-name)
+        back -1
+      case
+        or
+          facts.exceptions.has(form-name)
+          chains-exception(node)
+
+        back -1
+      case
+        or
+          facts.boxed-forms.has(form-name)
+          facts.phantom.has(form-name)
+
+        back -1
+
+      firm next-visited, copy-flag-map(visited)
+      save next-visited.{form-name}, true
+      firm erased-vars, erased-vars-of-indices(form-indices, inspect-forms)
+
+      sift form-alias
+        case some
+          take base
+
+          case
+            and
+              is-equal(form-fields.length, 0)
+              is-equal(form-variants.length, 0)
+
+            back copy-type-bytes(base, facts, inspect-forms, next-visited)
+
+        case none
+          firm nothing, 0
+
+      case is-above(form-variants.length, 0)
+        flex widest-variant, 0
+        flex has-any-field, false
+
+        walk form-variants
+          take variant
+
+          sift payload-of(facts, form-name, variant.name)
+            case some
+              back -1
+            case none
+              firm nothing, 0
+
+          flex variant-bytes, 0
+
+          walk variant.fields
+            take field
+
+            case is-erased-type-in(field.type, inspect-forms, erased-vars)
+              turn next
+
+            save has-any-field, true
+
+            case facts.recursive-fields.has('{variant.name}/{field.name}')
+              back -1
+            case facts.field-lists.has('{variant.name}/{field.name}')
+              back -1
+
+            firm field-bytes
+              copy-type-bytes(field.type, facts, inspect-forms, next-visited)
+
+            case is-below(field-bytes, 0)
+              back -1
+
+            save variant-bytes, add(variant-bytes, field-bytes)
+
+          case is-above(variant-bytes, widest-variant)
+            save widest-variant, variant-bytes
+
+        flex total-enum-bytes, 1
+
+        case has-any-field
+          save total-enum-bytes, add(widest-variant, 8)
+
+        case is-above(total-enum-bytes, 64)
+          back -1
+
+        back total-enum-bytes
+
+      flex total-bytes, 0
+
+      walk form-fields
+        take field
+
+        case is-erased-type-in(field.type, inspect-forms, erased-vars)
+          turn next
+        case facts.field-lists.has('{form-name}/{field.name}')
+          back -1
+        case is-unequal(carrier-shape(field.type, facts.exceptions), 0)
+          back -1
+
+        firm field-bytes
+          copy-type-bytes(field.type, facts, inspect-forms, next-visited)
+
+        case is-below(field-bytes, 0)
+          back -1
+
+        save total-bytes, add(total-bytes, field-bytes)
+
+      case is-above(total-bytes, 64)
+        back -1
+
+      back total-bytes
+
+    miss back -1
+
+# Whether a non-shared, non-sole, non-generic form consists
+# solely of small Copy fields (<= 64 bytes).
+task is-copy-form
+  take node, like statement
+  take facts, like rust-form-facts
+  take inspect-forms
+    like hash
+      like text
+      like statement
+  like boolean
+
+  flex visited, make hash
+  back is-minimum(copy-form-bytes(node, facts, inspect-forms, visited), 0)
+
+# a form as a `struct` (fields) or an `enum` (cases), or a type
+# alias for a form that is its base and nothing of its own
+task emit-form
+  take node, like statement
+  take facts, like rust-form-facts
+  take depth, like number
+  like text
+
+  flex empty, make hash
+  back emit-form-with(node, facts, empty, depth)
+
+task emit-form-with
+  take node, like statement
+  take facts, like rust-form-facts
+  take inspect-forms
+    like hash
+      like text
+      like statement
+  take depth, like number
+  like text
+
+  sift node
+    case record-type
+      take name, name form-name
+      take params, name form-params
+      take indices, name form-indices
+      take fields, name form-fields
+      take variants, name form-variants
+      take alias, name form-alias
+      take tag, name form-tag
+      take text, name form-text
+      take pack-kind, name form-pack-kind
+      take lazy-pins, name form-lazy-pins
+
+      # zero-cost proof erasure: `mark hold` and `mark prop`
+      # forms emit no runtime declaration
+      firm is-hold, read hold
+      firm is-prop, truncation
+
+      case or(is-hold, is-prop)
+        back ''
+
+      firm erased-vars, erased-vars-of-indices(form-indices, inspect-forms)
+      firm context, facts.context
+      firm letters, upper-params(form-params)
+      flex generics, ''
+      flex bounds, ''
+
+      firm keyable, facts.keyable.has(form-name)
+
+      case is-above(form-params.length, 0)
+        save generics, '\<{letters}\>'
+
+        case keyable
+          flex bound-list, make list
+          walk form-params
+            take param
+            bound-list.push('{pascal(param)}: TermHash + Clone')
+
+          save bounds, '\<{join-texts(bound-list, ', ')}\>'
+
+      firm type-args, generics
+      firm equatable, facts.equatable.has(form-name)
+      flex keyed, make list
+
+      case equatable
+        save keyed, key-params(node)
+
+      firm write-it, and(equatable, is-above(keyed.length, 0))
+      flex derived, make list
+
+      # a sole form has one owner, so nothing may copy it: no
+      # `Clone`, and rustc refuses any clone of one
+      case not(facts.sole.has(form-name))
+        derived.push('Clone')
+
+        case is-copy-form(node, facts, inspect-forms)
+          derived.push('Copy')
+
+      case and(equatable, not(write-it))
+        derived.push('PartialEq')
+
+      case facts.hashable.has(form-name)
+        derived.push('Eq')
+        derived.push('Hash')
+
+      flex derive, ''
+
+      case is-above(derived.length, 0)
+        save derive, '#[derive({join-texts(derived, ', ')})]\n{pad(depth)}'
+
+      flex written, ''
+
+      case write-it
+        save written, '\n{pad(depth)}{keyed-equality(node, keyed)}'
+
+      # an ALIAS form (a base and nothing of its own) is its
+      # base
+      sift form-alias
+        case some
+          take base
+
+          case is-erased-type-in(base, inspect-forms, erased-vars)
+            back ''
+          case
+            and
+              is-equal(form-fields.length, 0)
+              is-equal(form-variants.length, 0)
+
+            back 'pub type {pascal(form-name)}{generics} = {rust-type-of(base, context)};'
+
+        case none
+          firm nothing, 0
+
+      case is-above(form-variants.length, 0)
+        flex structs, make list
+        flex cases, make list
+        flex kept-field-counts, make hash
+
+        walk form-variants
+          take variant
+          firm payload, payload-of(facts, form-name, variant.name)
+          flex has-payload, false
+
+          sift payload
+            case some
+              save has-payload, true
+            case none
+              firm nothing, 0
+
+          flex fields, make list
+          flex kept-names, make list
+
+          walk variant.fields
+            take field
+            firm field-type, field.type
+            case is-erased-type-in(field-type, inspect-forms, erased-vars)
+              turn next
+
+            flex spelled, rust-type-of(field-type, context)
+
+            fork
+              case
+                and
+                  facts.recursive-fields.has('{variant.name}/{field.name}')
+                  not(has-payload)
+
+                save spelled, 'std::rc::Rc<{rust-type-of(field-type, context)}\>'
+
+                case facts.boxed-forms.has(form-name)
+                  save spelled, 'Box<{rust-type-of(field-type, context)}\>'
+              miss
+                case facts.field-lists.has('{variant.name}/{field.name}')
+                  sift field-type
+                    case array
+                      take element
+                      save spelled, 'Vec<{rust-element(element, context)}\>'
+                    miss firm nothing, 0
+
+            fields.push('{snake(field.name)}: {spelled}')
+            kept-names.push(snake(field.name))
+
+          save kept-field-counts.{variant.name}, fields.length
+
+          sift payload
+            case some
+              take payload-name
+              structs.push
+                '\n{pad(depth)}{derive}struct {payload-name} \{ {join-texts(fields, ', ')} \}'
+
+              case and(keyable, is-equal(form-params.length, 0))
+                structs.push(struct-key(payload-name, '', '', kept-names, depth))
+
+              cases.push
+                '{pad(add(depth, 1))}{pascal(variant.name)}({payload-holder(facts, form-name)}\<{payload-name}\>)'
+
+            case none
+              flex case-fields, ''
+
+              case is-above(fields.length, 0)
+                save case-fields, ' \{ {join-texts(fields, ', ')} \}'
+
+              cases.push('{pad(add(depth, 1))}{pascal(variant.name)}{case-fields}')
+
+        flex enum-key, ''
+
+        case keyable
+          save enum-key
+            enum-key-of node
+              facts
+              inspect-forms
+              erased-vars
+              bounds
+              type-args
+              depth
+
+        flex tagged, ''
+
+        case facts.tagged.has(form-name)
+          flex tag-arms, make list
+
+          walk form-variants
+            take variant
+            flex shape, ''
+            flex is-payload, false
+
+            sift payload-of(facts, form-name, variant.name)
+              case some
+                save is-payload, true
+              case none
+                firm nothing, 0
+
+            fork
+              case is-payload
+                save shape, '(_)'
+              miss
+                case
+                  and
+                    kept-field-counts.has(variant.name)
+                    is-above(kept-field-counts.get(variant.name), 0)
+
+                  save shape, ' \{ .. \}'
+
+            tag-arms.push
+              'Self::{pascal(variant.name)}{shape} => {json-text(tag-text(variant.name))}'
+
+          flex tagged-lines, make list
+
+          tagged-lines.push('')
+          tagged-lines.push
+            '{pad(depth)}impl{generics} {pascal(form-name)}{type-args} \{'
+          tagged-lines.push('{pad(add(depth, 1))}#[allow(dead_code)]')
+          tagged-lines.push
+            '{pad(add(depth, 1))}pub fn term_tag(&self) -> String \{ match self \{ {join-texts(tag-arms, ', ')} \}.to_string() \}'
+          tagged-lines.push('{pad(depth)}\}')
+
+          save tagged, join-texts(tagged-lines, '\n')
+
+        # a `mark text` form is a closed set of texts, and a
+        # template writes the case's text, as TypeScript,
+        # which holds the text itself, does:
+        # `<the operator {op}>` failed rustc (E0277 `BinaryOp`
+        # doesn't implement `Display`, item
+        # term-self-host-001-1104). A case with no `text` is
+        # its own name (check/text-forms)
+        flex shown, ''
+
+        case form-text
+          flex text-arms, make list
+
+          walk form-variants
+            take variant
+            flex said, variant.name
+
+            sift variant.text
+              case some
+                take value
+                save said, value
+              case none
+                firm nothing, 0
+
+            flex shape, ''
+
+            case
+              and
+                kept-field-counts.has(variant.name)
+                is-above(kept-field-counts.get(variant.name), 0)
+
+              save shape, ' \{ .. \}'
+
+            text-arms.push
+              'Self::{pascal(variant.name)}{shape} => {json-text(said)}'
+
+          flex shown-lines, make list
+
+          shown-lines.push('')
+          shown-lines.push
+            '{pad(depth)}impl{generics} std::fmt::Display for {pascal(form-name)}{type-args} \{'
+          shown-lines.push
+            '{pad(add(depth, 1))}fn fmt(&self, f: &mut std::fmt::Formatter<\'_>) -> std::fmt::Result \{ f.write_str(match self \{ {join-texts(text-arms, ', ')} \}) \}'
+          shown-lines.push('{pad(depth)}\}')
+
+          save shown, join-texts(shown-lines, '\n')
+
+        flex enum-lines, make list
+
+        enum-lines.push('{derive}enum {pascal(form-name)}{generics} \{')
+        enum-lines.push(join-texts(cases, ',\n'))
+        enum-lines.push
+          '{pad(depth)}\}{join-texts(structs, '')}{written}{enum-key}{tagged}{shown}'
+
+        back join-texts(enum-lines, '\n')
+
+      case is-equal(form-pack-kind, 'tuple')
+        flex tuple-types, make list
+        walk form-fields
+          take field
+          case not(is-erased-type-in(field.type, inspect-forms, erased-vars))
+            tuple-types.push(rust-type-of(field.type, context))
+        back 'pub type {pascal(form-name)}{generics} = ({join-texts(tuple-types, ', ')});'
+
+      flex lazy-pin-names, make hash
+      walk form-lazy-pins
+        take lazy-pin
+        save lazy-pin-names.{lazy-pin.name}, true
+
+      # a list the record owns is the plain `Vec`
+      flex lines, make list
+      flex field-names, make list
+      firm raises, chains-exception(node)
+
+      walk form-fields
+        take field
+        case lazy-pin-names.has(field.name)
+          turn next
+        firm field-type, field.type
+        case is-erased-type-in(field-type, inspect-forms, erased-vars)
+          turn next
+
+        flex spelled, rust-type-of(field-type, context)
+
+        # an exception's cause is another exception, held as the
+        # carrier a caught one is (decision 078 section 3):
+        # `link base, like maybe` names no item, which spelled
+        # `Maybe<i64>` and refused every cause
+        case and(raises, is-equal(field.name, 'base'))
+          save spelled, 'Maybe<TermException>'
+
+        case facts.field-lists.has('{form-name}/{field.name}')
+          sift field-type
+            case array
+              take element
+              save spelled, 'Vec<{rust-element(element, context)}\>'
+            miss firm nothing, 0
+
+        # a field typed as an exception, or a list of them,
+        # holds what a caught raise is, the carrier, as `base`
+        # does (decision 078 section 2, item 0439): the form's
+        # own struct refused every caught raise bound to it
+        # (E0308)
+        firm carried, carrier-shape(field-type, facts.exceptions)
+
+        case is-equal(carried, 1)
+          save spelled, 'TermException'
+
+        case is-equal(carried, 2)
+          save spelled, 'std::rc::Rc<std::cell::RefCell<Vec<TermException>>>'
+
+          case facts.field-lists.has('{form-name}/{field.name}')
+            save spelled, 'Vec<TermException>'
+
+        lines.push('{pad(add(depth, 1))}{snake(field.name)}: {spelled}')
+        field-names.push(snake(field.name))
+
+      # a generic parameter no field mentions still has to be
+      # used, or rustc refuses the struct (E0392)
+      case facts.phantom.has(form-name)
+        lines.push
+          '{pad(add(depth, 1))}_marker: std::marker::PhantomData<{facts.phantom.get(form-name)}\>'
+
+      flex struct-key-text, ''
+
+      case keyable
+        save struct-key-text
+          struct-key(pascal(form-name), bounds, type-args, field-names, depth)
+
+      back '{derive}struct {pascal(form-name)}{generics} \{\n{join-texts(lines, ',\n')}\n{pad(depth)}\}{written}{struct-key-text}'
+
+    miss back ''
+
+# the key rule over the cases: the case's index, then its fields
+# (or its payload, which is keyed itself)
+task enum-key-of, mark private
+  take node, like statement
+  take facts, like rust-form-facts
+  take inspect-forms
+    like hash
+      like text
+      like statement
+  take erased-vars
+    like hash
+      like text
+      like boolean
+  take bounds, like text
+  take type-args, like text
+  take depth, like number
+  like text
+
+  sift node
+    case record-type
+      take name, name form-name
+      take params, name form-params
+      take indices, name form-indices
+      take fields, name form-fields
+      take variants, name form-variants
+      flex hashes, make list
+      flex eqs, make list
+      flex fieldless, true
+
+      walk form-variants
+        take variant
+        take at
+        firm case-name, pascal(variant.name)
+        flex names, make list
+
+        walk variant.fields
+          take field
+
+          case is-erased-type-in(field.type, inspect-forms, erased-vars)
+            turn next
+
+          names.push(snake(field.name))
+
+        flex is-payload, false
+
+        sift payload-of(facts, form-name, variant.name)
+          case some
+            save is-payload, true
+          case none
+            firm nothing, 0
+
+        case or(is-payload, is-above(names.length, 0))
+          save fieldless, false
+
+        case is-payload
+          hashes.push
+            'Self::{case-name}(p) => \{ std::hash::Hash::hash(&{at}u32, h); p.term_hash(h) \}'
+          eqs.push('(Self::{case-name}(a), Self::{case-name}(b)) => a.term_eq(b)')
+
+          turn next
+
+        case is-equal(names.length, 0)
+          hashes.push('Self::{case-name} => std::hash::Hash::hash(&{at}u32, h)')
+          eqs.push('(Self::{case-name}, Self::{case-name}) => true')
+
+          turn next
+
+        flex field-hashes, make list
+        flex left, make list
+        flex right, make list
+        flex compared, make list
+
+        walk names
+          take name
+          field-hashes.push('{name}.term_hash(h);')
+          left.push('{name}: a_{name}')
+          right.push('{name}: b_{name}')
+          compared.push('a_{name}.term_eq(b_{name})')
+
+        hashes.push
+          'Self::{case-name} \{ {join-texts(names, ', ')} \} => \{ std::hash::Hash::hash(&{at}u32, h); {join-texts(field-hashes, ' ')} \}'
+        eqs.push
+          '(Self::{case-name} \{ {join-texts(left, ', ')} \}, Self::{case-name} \{ {join-texts(right, ', ')} \}) => {join-texts(compared, ' && ')}'
+
+      # every case field-less: the equality is which case both
+      # are, `matches!` over the pairs
+      flex eq, 'match (self, other) \{ {join-texts(eqs, ', ')}, _ => false \}'
+
+      case fieldless
+        flex pairs, make list
+
+        walk form-variants
+          take variant
+          firm case-name, pascal(variant.name)
+
+          pairs.push('(Self::{case-name}, Self::{case-name})')
+
+        save eq, 'matches!((self, other), {join-texts(pairs, ' | ')})'
+
+      flex key-lines, make list
+
+      key-lines.push('')
+      key-lines.push
+        '{pad(depth)}impl{bounds} TermHash for {pascal(form-name)}{type-args} \{'
+      key-lines.push
+        '{pad(add(depth, 1))}fn term_hash<H: std::hash::Hasher>(&self, h: &mut H) \{ match self \{ {join-texts(hashes, ', ')} \} \}'
+      key-lines.push('{pad(add(depth, 1))}#[allow(unreachable_patterns)]')
+      key-lines.push
+        '{pad(add(depth, 1))}fn term_eq(&self, other: &Self) -> bool \{ {eq} \}'
+      key-lines.push('{pad(depth)}\}')
+
+      back join-texts(key-lines, '\n')
+
+    miss back ''
+
+# ---- masks and instances ----
+# a named type inside a trait declaration: the receiver type
+# becomes `Self`
+task sub-self, mark private
+  take given, like maybe, like type
+  take target, like text
+  like maybe, like type
+
+  sift given
+    case some
+      take known
+      firm made, sub-self-type(known, target)
+
+      back make some, made
+    case none
+      back make none
+
+task is-primitive-target, mark private
+  take target, like text
+  like boolean
+
+  back
+    or
+      is-equal(target, 'number')
+      is-equal(target, 'float')
+      is-equal(target, 'text')
+      is-equal(target, 'string')
+      is-equal(target, 'boolean')
+      is-equal(target, 'unit')
+      is-equal(target, 'void')
+
+task has-text-item, mark private
+  take values, like list, like text
+  take wanted, like text
+  like boolean
+
+  walk values
+    take one
+
+    case is-equal(one, wanted)
+      back true
+
+  back false
+
+task rust-target-name, mark private
+  take target, like text
+  like text
+
+  case is-equal(target, 'number')
+    back 'i64'
+  case is-equal(target, 'float')
+    back 'f64'
+  case
+    or
+      is-equal(target, 'text')
+      is-equal(target, 'string')
+
+    back 'String'
+  case is-equal(target, 'boolean')
+    back 'bool'
+  case
+    or
+      is-equal(target, 'unit')
+      is-equal(target, 'void')
+
+    back '()'
+
+  back pascal(target)
+
+# Substitute ONLY explicit receiver/self type positions (`self`,
+# `Self`, or the mask's implicit self parameter `w` when `w` is
+# not a mask head or declared form) with `Self`. Never rewrites
+# concrete types or arbitrary `i64` parameters.
+task sub-mask-self, mark private
+  take given, like maybe, like type
+  take head-names, like list, like text
+  take inspect-forms
+    like hash
+      like text
+      like statement
+  like maybe, like type
+
+  sift given
+    case some
+      take known
+      firm substituted, sub-mask-self-type(known, head-names, inspect-forms)
+      firm wrapped, make some, bind value, substituted
+
+      back wrapped
+    case none
+      back make none
+
+task sub-mask-self-type, mark private
+  take known, like type
+  take head-names, like list, like text
+  take inspect-forms
+    like hash
+      like text
+      like statement
+  like type
+
+  sift known
+    case named
+      take name, name type-name
+      take args, name type-args
+      firm is-mask-self
+        or
+          or(is-equal(type-name, 'self'), is-equal(type-name, 'Self'))
+          and
+            is-equal(type-name, 'w')
+            not(has-text-item(head-names, 'w'))
+            not(inspect-forms.has('w'))
+
+      case is-mask-self
+        back make type.named, bind name, 'Self'
+
+      flex args, make list
+      walk type-args
+        take arg
+        args.push(sub-mask-self-type(arg, head-names, inspect-forms))
+
+      back
+        make type.named
+          bind name, type-name
+          bind args, args
+
+    case array
+      take element
+      back
+        make type.array
+          bind element, sub-mask-self-type(element, head-names, inspect-forms)
+
+    case map
+      take key, name map-key
+      take value, name map-value
+      back
+        make type.map
+          bind key, sub-mask-self-type(map-key, head-names, inspect-forms)
+          bind value, sub-mask-self-type(map-value, head-names, inspect-forms)
+
+    case function
+      take params, name fn-params
+      take result, name fn-result
+      take effects, name fn-effects
+      flex params, make list
+      walk fn-params
+        take param
+        params.push(sub-mask-self-type(param, head-names, inspect-forms))
+
+      flex effects, make list
+      walk fn-effects
+        take effect
+        effects.push(effect)
+
+      back
+        make type.function
+          bind params, params
+          bind result, sub-mask-self-type(fn-result, head-names, inspect-forms)
+          bind effects, effects
+
+    miss back known
+
+task sub-self-type, mark private
+  take known, like type
+  take target, like text
+  like type
+
+  case is-primitive-target(target)
+    back known
+
+  sift known
+    case named
+      take name, name type-name
+      take args, name type-args
+
+      case is-equal(type-name, target)
+        back make type.named, bind name, 'Self'
+
+      flex args, make list
+      walk type-args
+        take arg
+        args.push(sub-self-type(arg, target))
+
+      back
+        make type.named
+          bind name, type-name
+          bind args, args
+
+    case array
+      take element
+      back make type.array, bind element, sub-self-type(element, target)
+
+    case map
+      take key, name map-key
+      take value, name map-value
+      back
+        make type.map
+          bind key, sub-self-type(map-key, target)
+          bind value, sub-self-type(map-value, target)
+
+    case function
+      take params, name fn-params
+      take result, name fn-result
+      take effects, name fn-effects
+      flex params, make list
+      walk fn-params
+        take param
+        params.push(sub-self-type(param, target))
+
+      flex effects, make list
+      walk fn-effects
+        take effect
+        effects.push(effect)
+
+      back
+        make type.function
+          bind params, params
+          bind result, sub-self-type(fn-result, target)
+          bind effects, effects
+
+    miss back known
+
+# A TRAIT METHOD RAISES WHEN ANY INSTANCE'S TASK DOES, so the
+# trait answers `Result<T, TermException>` and an impl whose
+# task does not raise wraps its answer in `Ok`
+task trait-raises, mark private
+  take facts, like rust-form-facts
+  take mask, like maybe, like text
+  take method-name, like text
+  like boolean
+
+  sift mask
+    case some
+      take known
+
+      case not(facts.instance-targets.has(known))
+        back false
+
+      walk facts.instance-targets.get(known)
+        take target
+        firm key, '{target}:{method-name}'
+        case facts.impl-fn.has(key)
+          firm task, facts.impl-fn.get(key)
+
+          sift task
+            case function
+              take name, name task-name
+
+              case facts.raising.has(task-name)
+                back true
+            miss firm nothing, 0
+
+      back false
+
+    case none
+      back false
+
+# what a trait method answers: the task's result, or that result
+# or the raise
+task trait-result, mark private
+  take facts, like rust-form-facts
+  take result, like maybe, like type
+  take target, like text
+  take raises, like boolean
+  like text
+
+  flex has-result, false
+
+  sift result
+    case some
+      save has-result, true
+    case none
+      firm nothing, 0
+
+  flex value, '()'
+
+  case has-result
+    save value, rust-type(sub-self(result, target), facts.context)
+
+  case raises
+    back ' -> std::result::Result<{value}, TermException>'
+  case has-result
+    back ' -> {value}'
+
+  back ''
+
+task mask-result-text, mark private
+  take facts, like rust-form-facts
+  take result, like maybe, like type
+  take head-names, like list, like text
+  take inspect-forms
+    like hash
+      like text
+      like statement
+  take raises, like boolean
+  like text
+
+  flex has-result, false
+
+  sift result
+    case some
+      save has-result, true
+    case none
+      firm nothing, 0
+
+  flex value, '()'
+
+  case has-result
+    save value
+      rust-type(sub-mask-self(result, head-names, inspect-forms), facts.context)
+
+  case raises
+    back ' -> std::result::Result<{value}, TermException>'
+  case has-result
+    back ' -> {value}'
+
+  back ''
+
+task impl-result-text, mark private
+  take facts, like rust-form-facts
+  take result, like maybe, like type
+  take raises, like boolean
+  like text
+
+  flex has-result, false
+
+  sift result
+    case some
+      save has-result, true
+    case none
+      firm nothing, 0
+
+  flex value, '()'
+
+  case has-result
+    save value, rust-type(result, facts.context)
+
+  case raises
+    back ' -> std::result::Result<{value}, TermException>'
+  case has-result
+    back ' -> {value}'
+
+  back ''
+
+task method-name-of, mark private
+  take task, like statement
+  like text
+
+  sift task
+    case function
+      take name, name task-name
+
+      sift method
+        case some
+          take known
+          back known.name
+        case none
+          back ''
+
+    miss back ''
+
+task rest-params, mark private
+  take task, like statement
+  take facts, like rust-form-facts
+  take inspect-forms
+    like hash
+      like text
+      like statement
+  take target, like text
+  like list, like text
+
+  flex out, make list
+
+  sift task
+    case function
+      take name, name task-name
+      take params, name task-params
+      firm fn-gens, generics
+      firm ev, erased-vars-of-fn(fn-gens, task-params, inspect-forms)
+
+      walk task-params
+        take param
+        take at
+
+        case is-above(at, 0)
+          case not(is-erased-fn-param(param, inspect-forms, ev))
+            out.push
+              '{snake(param.name)}: {rust-type(sub-self(param.type, target), facts.context)}'
+
+    miss firm nothing, 0
+
+  back out
+
+# Concrete parameter list for an `impl` method: keeps every
+# concrete type as-is (never rewrites arbitrary `i64` or
+# non-self params to `Self`; inside `impl Trait for T`, `T` and
+# `Self` are identical in Rust).
+task impl-rest-params, mark private
+  take task, like statement
+  take facts, like rust-form-facts
+  take inspect-forms
+    like hash
+      like text
+      like statement
+  like list, like text
+
+  flex out, make list
+
+  sift task
+    case function
+      take name, name task-name
+      take params, name task-params
+      firm fn-gens, generics
+      firm ev, erased-vars-of-fn(fn-gens, task-params, inspect-forms)
+
+      walk task-params
+        take param
+        take at
+
+        case is-above(at, 0)
+          case not(is-erased-fn-param(param, inspect-forms, ev))
+            out.push('{snake(param.name)}: {rust-type(param.type, facts.context)}')
+
+    miss firm nothing, 0
+
+  back out
+
+task rest-names, mark private
+  take task, like statement
+  take inspect-forms
+    like hash
+      like text
+      like statement
+  like list, like text
+
+  flex out, make list
+
+  sift task
+    case function
+      take name, name task-name
+      take params, name task-params
+      firm fn-gens, generics
+      firm ev, erased-vars-of-fn(fn-gens, task-params, inspect-forms)
+
+      walk task-params
+        take param
+        take at
+
+        case is-above(at, 0)
+          case not(is-erased-fn-param(param, inspect-forms, ev))
+            out.push(snake(param.name))
+
+    miss firm nothing, 0
+
+  back out
+
+task task-result, mark private
+  take task, like statement
+  like maybe, like type
+
+  sift task
+    case function
+      take name, name task-name
+      take params, name task-params
+      take body, name task-body
+      take result, name task-result
+      back task-result
+
+    miss back make none
+
+task task-name-of, mark private
+  take task, like statement
+  like text
+
+  sift task
+    case function
+      take name, name task-name
+      back task-name
+    miss back ''
+
+task with-self, mark private
+  take rest, like list, like text
+  like text
+
+  flex all, make list
+  all.push('self')
+
+  walk rest
+    take one
+    all.push(one)
+
+  back join-texts(all, ', ')
+
+# a trait method declaration derived directly from the mask's
+# own AST `mask-task`, so 0-instance masks emit complete trait
+# signatures and non-self concrete params are never rewritten to
+# `Self`
+task mask-task-method-decl, mark private
+  take facts, like rust-form-facts
+  take inspect-forms
+    like hash
+      like text
+      like statement
+  take entry, like mask-task
+  take head-names, like list, like text
+  take mask, like text
+  like text
+
+  flex empty-erased, make hash
+
+  sift entry.signature.result
+    case some
+      take res-type
+
+      case is-erased-type-in(res-type, inspect-forms, empty-erased)
+        back ''
+    case none
+      firm nothing, 0
+
+  firm method-name, entry.name
+  firm raises
+    trait-raises facts
+      make some, mask
+      method-name
+  flex sized, ''
+
+  case raises
+    save sized, ' where Self: Sized'
+
+  flex rest, make list
+
+  walk entry.signature.params
+    take param
+    take at
+
+    case is-above(at, 0)
+      flex skip, false
+
+      sift param.type
+        case some
+          take ptype
+
+          case is-erased-type-in(ptype, inspect-forms, empty-erased)
+            save skip, true
+        case none
+          firm nothing, 0
+
+      case not(skip)
+        firm param-type
+          rust-type sub-mask-self(param.type, head-names, inspect-forms)
+            facts.context
+
+        rest.push('arg{at}: {param-type}')
+
+  firm result-part
+    mask-result-text(facts, entry.signature.result, head-names, inspect-forms, raises)
+
+  back 'fn {snake(method-name)}({with-self(rest)}){result-part}{sized};'
+
+# fallback trait method declaration when a mask has no AST
+# `mask-tasks`
+task trait-method-decl, mark private
+  take facts, like rust-form-facts
+  take inspect-forms
+    like hash
+      like text
+      like statement
+  take task, like statement
+  take target, like text
+  take mask, like text
+  like text
+
+  case is-erased-function(task, inspect-forms)
+    back ''
+
+  firm method-name, method-name-of(task)
+  firm raises
+    trait-raises facts
+      make some, mask
+      method-name
+  flex sized, ''
+
+  case raises
+    save sized, ' where Self: Sized'
+
+  back 'fn {snake(method-name)}({with-self(rest-params(task, facts, inspect-forms, target))}){trait-result(facts, task-result(task), target, raises)}{sized};'
+
+# an `impl` method that delegates to the free implementation
+# function: `fn measure(self) -> i64 { box_measure(self) }`
+task impl-method, mark private
+  take facts, like rust-form-facts
+  take inspect-forms
+    like hash
+      like text
+      like statement
+  take task, like statement
+  take mask, like text
+  like text
+
+  case is-erased-function(task, inspect-forms)
+    back ''
+
+  firm method-name, method-name-of(task)
+  firm raises
+    trait-raises facts
+      make some, mask
+      method-name
+  firm call, '{snake(task-name-of(task))}({with-self(rest-names(task, inspect-forms))})'
+  flex body, call
+
+  case
+    and
+      raises
+      not(facts.raising.has(task-name-of(task)))
+
+    save body, 'std::result::Result::Ok({call})'
+
+  back 'fn {snake(method-name)}({with-self(impl-rest-params(task, facts, inspect-forms))}){impl-result-text(facts, task-result(task), raises)} \{ {body} \}'
+
+task format-generic-bounds, mark private
+  take generic, like generic-param
+  take context, like rust-type-context
+  take include-clone-static, like boolean
+  like text
+
+  flex traits, make list
+
+  case include-clone-static
+    traits.push('Clone')
+    traits.push('\'static')
+
+  walk generic.bounds
+    take bound
+    flex rendered, pascal(bound.mask)
+    case is-above(bound.args.length, 0)
+      flex spelled, make list
+      walk bound.args
+        take arg
+        spelled.push(rust-type-of(arg, context))
+
+      save rendered, '{rendered}\<{join-texts(spelled, ', ')}\>'
+
+    traits.push(rendered)
+
+  case
+    and
+      is-equal(generic.bounds.length, 0)
+      is-present(generic.need)
+
+    traits.push(pascal(generic.need))
+
+  firm name, pascal(generic.name)
+
+  case is-above(traits.length, 0)
+    back '{name}: {join-texts(traits, ' + ')}'
+
+  back name
+
+# a trait, with each method derived directly from the mask's AST
+# `mask-tasks` (never requiring an instance to exist), its
+# generic `<T, ...>` heads preserved in PascalCase, and its
+# parents as supertraits
+# (`trait FullAlg<T>: LeftAlg<T> + RightAlg<T>`)
+task emit-mask
+  take node, like statement
+  take facts, like rust-form-facts
+  take depth, like number
+  like text
+
+  flex empty, make hash
+  back emit-mask-with(node, facts, empty, depth)
+
+task emit-mask-with
+  take node, like statement
+  take facts, like rust-form-facts
+  take inspect-forms
+    like hash
+      like text
+      like statement
+  take depth, like number
+  like text
+
+  sift node
+    case mask
+      # renamed, so every field up to the parents in the case's
+      # order (traps T-1094, T-2146)
+      take name, name mask-name
+      take methods, name mask-methods
+      take tasks, name mask-tasks
+      take stub-export, name mask-stub
+      take span, name mask-span
+      take place-row, name mask-row
+      take heads, name mask-heads
+      take parents, name mask-parents
+
+      case read hold
+        back ''
+
+      flex head-names, make list
+      flex head-decls, make list
+
+      walk mask-heads
+        take head
+        head-names.push(head.name)
+        head-decls.push(format-generic-bounds(head, facts.context, false))
+
+      flex trait-generics, ''
+
+      case is-above(head-decls.length, 0)
+        save trait-generics, '\<{join-texts(head-decls, ', ')}\>'
+
+      flex supers, make list
+
+      walk mask-parents
+        take parent
+        flex super-name, pascal(parent.mask)
+        case is-above(parent.args.length, 0)
+          flex arg-texts, make list
+          walk parent.args
+            take arg
+            arg-texts.push(rust-type-of(arg, facts.context))
+
+          save super-name, '{super-name}\<{join-texts(arg-texts, ', ')}\>'
+
+        supers.push(super-name)
+
+      flex bound, ''
+
+      case is-above(supers.length, 0)
+        save bound, ': {join-texts(supers, ' + ')}'
+
+      flex decls, make list
+
+      fork
+        case is-above(mask-tasks.length, 0)
+          walk mask-tasks
+            take entry
+            firm line
+              mask-task-method-decl(facts, inspect-forms, entry, head-names, mask-name)
+
+            case is-present(line)
+              decls.push(line)
+        miss
+          case facts.instance-targets.has(mask-name)
+            firm targets, facts.instance-targets.get(mask-name)
+
+            case is-above(targets.length, 0)
+              firm target, get(targets, 0)
+
+              walk mask-methods
+                take method
+                firm key, '{target}:{method}'
+                case facts.impl-fn.has(key)
+                  firm line
+                    trait-method-decl facts
+                      inspect-forms
+                      facts.impl-fn.get(key)
+                      target
+                      mask-name
+
+                  case is-present(line)
+                    decls.push(line)
+
+      flex inner, ''
+
+      case is-above(decls.length, 0)
+        flex lines, make list
+        walk decls
+          take line
+          lines.push('{pad(add(depth, 1))}{line}')
+
+        save inner, '\n{join-texts(lines, '\n')}\n{pad(depth)}'
+
+      back 'trait {pascal(mask-name)}{trait-generics}{bound} \{{inner}\}'
+
+    miss back ''
+
+# an `impl` block of one mask for a target, preserving generic
+# parameters on both the `impl<...>` header, the mask
+# (`Mask<...>`), and the target (`Form<...>`)
+task impl-block, mark private
+  take facts, like rust-form-facts
+  take inspect-forms
+    like hash
+      like text
+      like statement
+  take mask, like text
+  take mask-type, like text
+  take target, like text
+  take target-type, like text
+  take impl-generics, like text
+  take methods, like list, like text
+  take depth, like number
+  like text
+
+  flex impls, make list
+
+  walk methods
+    take method
+    firm key, '{target}:{method}'
+    case facts.impl-fn.has(key)
+      firm line, impl-method(facts, inspect-forms, facts.impl-fn.get(key), mask)
+
+      case is-present(line)
+        impls.push(line)
+
+  flex inner, ''
+
+  case is-above(impls.length, 0)
+    flex lines, make list
+    walk impls
+      take line
+      lines.push('{pad(add(depth, 1))}{line}')
+
+    save inner, '\n{join-texts(lines, '\n')}\n{pad(depth)}'
+
+  back 'impl{impl-generics} {mask-type} for {target-type} \{{inner}\}'
+
+# an instance's `impl` blocks: one for its own mask, and one for
+# each ancestor it carries, with the tasks that ancestor
+# declares (backend-shapes.tree `worn-parts-of`), since a
+# supertrait is implemented apart
+task emit-instance
+  take node, like statement
+  take facts, like rust-form-facts
+  take depth, like number
+  like text
+
+  flex empty, make hash
+  back emit-instance-with(node, facts, empty, depth)
+
+task emit-instance-with
+  take node, like statement
+  take facts, like rust-form-facts
+  take inspect-forms
+    like hash
+      like text
+      like statement
+  take depth, like number
+  like text
+
+  sift node
+    case instance
+      take mask, name instance-mask
+      take target, name instance-target
+      take methods, name instance-methods
+      take span, name instance-span
+      take place-row, name instance-row
+      take generics, name instance-generics
+      take target-args, name instance-target-args
+      take mask-args, name instance-mask-args
+
+      case is-rust-host-record-type(instance-mask, inspect-forms)
+        back ''
+
+      case
+        and
+          inspect-forms.has(instance-target)
+          is-erased-record-type(inspect-forms.get(instance-target))
+
+        back ''
+
+      flex generic-decls, make list
+      walk instance-generics
+        take generic
+        generic-decls.push(format-generic-bounds(generic, facts.context, true))
+
+      flex target-type, rust-target-name(instance-target)
+
+      fork
+        case is-above(instance-target-args.length, 0)
+          flex arg-texts, make list
+          walk instance-target-args
+            take arg
+            arg-texts.push(rust-type-of(arg, facts.context))
+
+          save target-type, '{target-type}\<{join-texts(arg-texts, ', ')}\>'
+        miss
+          # If the target form itself is generic and the `suit`
+          # did not specialize its type arguments, emit a
+          # blanket `impl<T: Clone + 'static> Mask for Form<T>`.
+          case inspect-forms.has(instance-target)
+            sift inspect-forms.get(instance-target)
+              case record-type
+                take name, name form-name
+                take params, name form-params
+
+                case is-above(form-params.length, 0)
+                  flex param-names, make list
+
+                  walk form-params
+                    take param
+                    firm pname, pascal(param)
+
+                    param-names.push(pname)
+
+                    case is-equal(instance-generics.length, 0)
+                      generic-decls.push('{pname}: Clone + \'static')
+
+                  save target-type
+                    '{target-type}\<{join-texts(param-names, ', ')}\>'
+
+              miss firm nothing, 0
+
+      flex impl-generics, ''
+
+      case is-above(generic-decls.length, 0)
+        save impl-generics, '\<{join-texts(generic-decls, ', ')}\>'
+
+      flex own-mask-type, pascal(instance-mask)
+
+      case is-above(instance-mask-args.length, 0)
+        flex mask-arg-texts, make list
+        walk instance-mask-args
+          take arg
+          mask-arg-texts.push(rust-type-of(arg, facts.context))
+
+        save own-mask-type, '{own-mask-type}\<{join-texts(mask-arg-texts, ', ')}\>'
+
+      firm pair, '{instance-mask}:{instance-target}'
+      flex parts, make list
+
+      fork
+        case facts.worn-parts.has(pair)
+          save parts, facts.worn-parts.get(pair)
+        miss
+          parts.push
+            make worn-part
+              bind mask, instance-mask
+              bind methods, instance-methods
+
+      flex blocks, make list
+
+      walk parts
+        take part
+        flex part-mask-type, pascal(part.mask)
+        case is-equal(part.mask, instance-mask)
+          save part-mask-type, own-mask-type
+
+        blocks.push
+          impl-block facts
+            inspect-forms
+            part.mask
+            part-mask-type
+            instance-target
+            target-type
+            impl-generics
+            part.methods
+            depth
+
+      back join-texts(blocks, '\n{pad(depth)}')
+
+    miss back ''

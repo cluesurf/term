@@ -1,0 +1,2594 @@
+# Paranoid native binary and FFI shim audit for `dock`
+# boundaries.
+#
+# Parses ELF64 objects/shared libraries, Mach-O 64-bit binaries,
+# Mach-O Universal Fat containers, and POSIX `ar` static
+# archives directly in pure Term. Fails closed on any
+# unrecognized magic, truncated or corrupted headers, hidden
+# static constructor or destructor sections (`.init_array`,
+# `.preinit_array`, `.ctors`, `.fini_array`, `__mod_init_func`,
+# `__mod_term_func`), or exported symbols outside the declared
+# allowlist. Also enforces SHA-256 pinning across declared
+# native shims and discovered local headers.
+mark stable
+
+load @fate/base/list
+  find list
+  find get
+  find join
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/bytes
+  find bytes
+  find to-byte-list
+
+load @fate/base/text
+  find starts-with
+  find ends-with
+  find substring
+  find trim
+  find to-lower-case
+  find rune-count
+  find rune-code-at
+
+load @fate/base/text/unicode
+  find rune-to-text
+
+load @fate/base/cryptography/digest
+  find digest-sha256-bytes-text
+
+load @fate/base/file/blocking
+  find read-bytes
+
+# ---- public audit forms ----
+
+form dock-audit-finding
+  link kind, like text
+  link target, like text
+  link detail, like text
+
+form dock-binary-report
+  link passed, like boolean
+  link format, like text
+  link sections, like list, like text
+  link constructors, like list, like text
+  link exports, like list, like text
+  link findings, like list, like dock-audit-finding
+
+form shim-pin
+  link path, like text
+  link expected-sha256, like text
+
+form shim-pin-report
+  link passed, like boolean
+  link verified-count, like number
+  link findings, like list, like dock-audit-finding
+
+# ---- private binary reading helpers ----
+
+task make-finding, mark private
+  take kind, like text
+  take target, like text
+  take detail, like text
+  like dock-audit-finding
+
+  back
+    make dock-audit-finding
+      bind kind, kind
+      bind target, target
+      bind detail, detail
+
+task make-empty-report, mark private
+  take format, like text
+  like dock-binary-report
+
+  back
+    make dock-binary-report
+      bind passed, true
+      bind format, format
+      bind sections, make list
+      bind constructors, make list
+      bind exports, make list
+      bind findings, make list
+
+task contains-text-value, mark private
+  take items, like list, like text
+  take value, like text
+  like boolean
+
+  case is-absent(value)
+    back true
+
+  walk items
+    take existing, like text
+
+    case is-equal(existing, value)
+      back true
+
+  back false
+
+task octet-at, mark private
+  take octets, like list, like number
+  take offset, like number
+  like number
+
+  case
+    or
+      is-below(offset, 0)
+      is-minimum(offset, octets.length)
+
+    back -1
+
+  back get(octets, offset)
+
+task read-u16-le, mark private
+  take octets, like list, like number
+  take offset, like number
+  like number
+
+  firm byte-zero, octet-at(octets, offset)
+  firm byte-one, octet-at(octets, add(offset, 1))
+
+  case or(is-below(byte-zero, 0), is-below(byte-one, 0))
+    back -1
+
+  back add(byte-zero, multiply(byte-one, 256))
+
+task read-u16-be, mark private
+  take octets, like list, like number
+  take offset, like number
+  like number
+
+  firm byte-zero, octet-at(octets, offset)
+  firm byte-one, octet-at(octets, add(offset, 1))
+
+  case or(is-below(byte-zero, 0), is-below(byte-one, 0))
+    back -1
+
+  back add(multiply(byte-zero, 256), byte-one)
+
+task read-u16, mark private
+  take octets, like list, like number
+  take offset, like number
+  take little-endian, like boolean
+  like number
+
+  case little-endian
+    back read-u16-le(octets, offset)
+
+  back read-u16-be(octets, offset)
+
+task read-u32-le, mark private
+  take octets, like list, like number
+  take offset, like number
+  like number
+
+  firm byte-zero, octet-at(octets, offset)
+  firm byte-one, octet-at(octets, add(offset, 1))
+  firm byte-two, octet-at(octets, add(offset, 2))
+  firm byte-three, octet-at(octets, add(offset, 3))
+
+  case
+    or
+      is-below(byte-zero, 0)
+      is-below(byte-one, 0)
+      is-below(byte-two, 0)
+      is-below(byte-three, 0)
+
+    back -1
+
+  firm low, add(byte-zero, multiply(byte-one, 256))
+
+  firm high
+    add(multiply(byte-two, 65536), multiply(byte-three, 16777216))
+
+  back add(low, high)
+
+task read-u32-be, mark private
+  take octets, like list, like number
+  take offset, like number
+  like number
+
+  firm byte-zero, octet-at(octets, offset)
+  firm byte-one, octet-at(octets, add(offset, 1))
+  firm byte-two, octet-at(octets, add(offset, 2))
+  firm byte-three, octet-at(octets, add(offset, 3))
+
+  case
+    or
+      is-below(byte-zero, 0)
+      is-below(byte-one, 0)
+      is-below(byte-two, 0)
+      is-below(byte-three, 0)
+
+    back -1
+
+  firm high, add(multiply(byte-zero, 16777216), multiply(byte-one, 65536))
+  firm low, add(multiply(byte-two, 256), byte-three)
+
+  back add(high, low)
+
+task read-u32, mark private
+  take octets, like list, like number
+  take offset, like number
+  take little-endian, like boolean
+  like number
+
+  case little-endian
+    back read-u32-le(octets, offset)
+
+  back read-u32-be(octets, offset)
+
+task read-u64, mark private
+  take octets, like list, like number
+  take offset, like number
+  take little-endian, like boolean
+  like number
+
+  firm first, read-u32(octets, offset, little-endian)
+  firm second, read-u32(octets, add(offset, 4), little-endian)
+
+  case or(is-below(first, 0), is-below(second, 0))
+    back -1
+  case little-endian
+    back add(first, multiply(second, 4294967296))
+
+  back add(multiply(first, 4294967296), second)
+
+task read-cstring, mark private
+  take octets, like list, like number
+  take start-offset, like number
+  take limit-offset, like number
+  like text
+
+  case
+    or
+      is-below(start-offset, 0)
+      is-minimum(start-offset, limit-offset)
+
+    back ''
+
+  flex end-limit, limit-offset
+
+  case is-above(end-limit, octets.length)
+    save end-limit, octets.length
+
+  flex cursor, start-offset
+  flex output, ''
+  firm maximum-length, 4096
+  flex steps, 0
+
+  walk case
+    and
+      is-below(cursor, end-limit)
+      is-below(steps, maximum-length)
+
+    firm value, get(octets, cursor)
+
+    case is-equal(value, 0)
+      back output
+
+    save output, '{output}{rune-to-text(value)}'
+    save cursor, add(cursor, 1)
+    save steps, add(steps, 1)
+
+  back output
+
+task read-fixed-ascii, mark private
+  take octets, like list, like number
+  take start-offset, like number
+  take width, like number
+  like text
+
+  firm limit, add(start-offset, width)
+  back read-cstring(octets, start-offset, limit)
+
+task slice-octets, mark private
+  take octets, like list, like number
+  take start-offset, like number
+  take count, like number
+  like list, like number
+
+  flex result, like list, like number
+    make list
+
+  flex cursor, start-offset
+  firm limit, add(start-offset, count)
+
+  walk case
+    and
+      is-below(cursor, limit)
+      is-below(cursor, octets.length)
+
+    result.push(get(octets, cursor))
+
+    save cursor, add(cursor, 1)
+
+  back result
+
+task parse-decimal-number, mark private
+  take value, like text
+  like number
+
+  firm cleaned, trim(value)
+  firm count, rune-count(cleaned)
+
+  case is-equal(count, 0)
+    back -1
+
+  flex total, 0
+  flex index, 0
+
+  walk case, is-below(index, count)
+    firm code-point, rune-code-at(cleaned, index)
+
+    case
+      or
+        is-below(code-point, 48)
+        is-above(code-point, 57)
+
+      back -1
+
+    save total, add(multiply(total, 10), subtract(code-point, 48))
+    save index, add(index, 1)
+
+  back total
+
+task is-forbidden-constructor-section, mark private
+  take section-name, like text
+  like boolean
+
+  case
+    or
+      is-equal(section-name, '.init_array')
+      starts-with(section-name, '.init_array.')
+      is-equal(section-name, '.preinit_array')
+      starts-with(section-name, '.preinit_array.')
+
+    back true
+
+  case
+    or
+      is-equal(section-name, '.ctors')
+      starts-with(section-name, '.ctors.')
+      is-equal(section-name, '.fini_array')
+      starts-with(section-name, '.fini_array.')
+
+    back true
+
+  case
+    or
+      is-equal(section-name, '.dtors')
+      starts-with(section-name, '.dtors.')
+      is-equal(section-name, '__mod_init_func')
+      is-equal(section-name, '__mod_term_func')
+
+    back true
+
+  back is-equal(section-name, '__static_init')
+
+task is-allowed-symbol, mark private
+  take symbol-name, like text
+  take allowed-map
+    like hash
+      like text
+      like boolean
+  take strip-leading-underscore, like boolean
+  like boolean
+
+  case allowed-map.has(symbol-name)
+    back true
+
+  case
+    and
+      strip-leading-underscore
+      starts-with(symbol-name, '_')
+      is-above(rune-count(symbol-name), 1)
+
+    firm stripped, substring(symbol-name, 1, rune-count(symbol-name))
+    back allowed-map.has(stripped)
+
+  back false
+
+task check-export-allowlist, mark private
+  take report, like dock-binary-report
+  take allowed-exports, like list, like text
+  take target-label, like text
+  take strip-leading-underscore, like boolean
+  like void
+
+  flex allowed-map
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk allowed-exports
+    take allowed-name, like text
+
+    allowed-map.set(allowed-name, true)
+
+  walk report.exports
+    take symbol-name, like text
+
+    case
+      not
+        is-allowed-symbol(symbol-name, allowed-map, strip-leading-underscore)
+
+      report.findings.push
+        make-finding
+          bind kind, 'unlisted-export'
+          bind target, target-label
+          bind detail
+            'Exported symbol {symbol-name} is not in the declared allowlist'
+
+# ---- ELF64 binary parser ----
+
+task has-elf-magic, mark private
+  take octets, like list, like number
+  like boolean
+
+  case is-below(octets.length, 4)
+    back false
+
+  back
+    and
+      is-equal(get(octets, 0), 127)
+      is-equal(get(octets, 1), 69)
+      is-equal(get(octets, 2), 76)
+      is-equal(get(octets, 3), 70)
+
+task audit-elf64-octets, mark private
+  take octets, like list, like number
+  take allowed-exports, like list, like text
+  take target-label, like text
+  like dock-binary-report
+
+  flex report, make-empty-report('elf64')
+
+  case is-below(octets.length, 64)
+    report.findings.push
+      make-finding
+        bind kind, 'truncated-binary'
+        bind target, target-label
+        bind detail, 'ELF64 header shorter than 64 bytes'
+
+    save report.passed, false
+    back report
+
+  firm elf-class, get(octets, 4)
+
+  case is-unequal(elf-class, 2)
+    report.findings.push
+      make-finding
+        bind kind, 'invalid-magic'
+        bind target, target-label
+        bind detail
+          'Unsupported ELF class {elf-class}; only ELF64 (class 2) is accepted'
+
+    save report.passed, false
+    back report
+
+  firm elf-data, get(octets, 5)
+
+  case
+    and
+      is-unequal(elf-data, 1)
+      is-unequal(elf-data, 2)
+
+    report.findings.push
+      make-finding
+        bind kind, 'invalid-magic'
+        bind target, target-label
+        bind detail, 'Invalid ELF data encoding {elf-data}'
+
+    save report.passed, false
+    back report
+
+  firm little-endian, is-equal(elf-data, 1)
+  firm section-table-offset, read-u64(octets, 40, little-endian)
+  firm section-entry-size, read-u16(octets, 58, little-endian)
+  firm section-count, read-u16(octets, 60, little-endian)
+  firm shstrtab-index, read-u16(octets, 62, little-endian)
+
+  case is-equal(section-count, 0)
+    report.findings.push
+      make-finding
+        bind kind, 'stripped-sections'
+        bind target, target-label
+        bind detail
+          'ELF64 binary has zero section headers (stripped); constructor and symbol allowlist checks cannot be verified'
+
+    save report.passed, false
+    back report
+
+  case
+    or
+      is-below(section-entry-size, 64)
+      is-above(add(section-table-offset, multiply(section-count, section-entry-size)), octets.length)
+
+    report.findings.push
+      make-finding
+        bind kind, 'truncated-binary'
+        bind target, target-label
+        bind detail, 'ELF64 section header table exceeds binary bounds'
+
+    save report.passed, false
+    back report
+
+  flex shstrtab-offset, 0
+  flex shstrtab-size, 0
+
+  case is-below(shstrtab-index, section-count)
+    firm shstr-header
+      add(section-table-offset, multiply(shstrtab-index, section-entry-size))
+
+    save shstrtab-offset
+      read-u64(octets, add(shstr-header, 24), little-endian)
+
+    save shstrtab-size
+      read-u64(octets, add(shstr-header, 32), little-endian)
+
+    case
+      or
+        is-below(shstrtab-offset, 0)
+        is-above(add(shstrtab-offset, shstrtab-size), octets.length)
+
+      report.findings.push
+        make-finding
+          bind kind, 'truncated-binary'
+          bind target, target-label
+          bind detail, 'ELF64 .shstrtab section exceeds binary bounds'
+
+      save report.passed, false
+      back report
+
+  flex section-index, 0
+
+  walk case, is-below(section-index, section-count)
+    firm header-offset
+      add(section-table-offset, multiply(section-index, section-entry-size))
+
+    firm name-offset, read-u32(octets, header-offset, little-endian)
+
+    firm section-type
+      read-u32(octets, add(header-offset, 4), little-endian)
+
+    firm section-offset
+      read-u64(octets, add(header-offset, 24), little-endian)
+
+    firm section-size
+      read-u64(octets, add(header-offset, 32), little-endian)
+
+    firm section-link
+      read-u32(octets, add(header-offset, 40), little-endian)
+
+    firm entry-size, read-u64(octets, add(header-offset, 56), little-endian)
+    flex section-name, ''
+
+    case is-above(shstrtab-size, 0)
+      save section-name
+        read-cstring octets
+          add(shstrtab-offset, name-offset)
+          add(shstrtab-offset, shstrtab-size)
+
+    case not(contains-text-value(report.sections, section-name))
+      report.sections.push(section-name)
+
+    firm is-constructor-type
+      or
+        is-equal(section-type, 14)
+        is-equal(section-type, 15)
+        is-equal(section-type, 16)
+
+    case
+      or
+        is-forbidden-constructor-section(section-name)
+        is-constructor-type
+
+      flex label, section-name
+
+      case is-absent(label)
+        save label, 'section-type-{section-type}'
+
+      case not(contains-text-value(report.constructors, label))
+        report.constructors.push(label)
+
+      report.findings.push
+        make-finding
+          bind kind, 'static-constructor'
+          bind target, target-label
+          bind detail
+            'Forbidden ELF64 constructor/destructor section {label} (sh_type={section-type})'
+
+    # SHT_SYMTAB (2) or SHT_DYNSYM (11)
+    case
+      or
+        is-equal(section-type, 2)
+        is-equal(section-type, 11)
+
+      flex symbol-stride, entry-size
+
+      case is-equal(symbol-stride, 0)
+        save symbol-stride, 24
+
+      fork
+        case
+          or
+            is-below(symbol-stride, 24)
+            is-above(add(section-offset, section-size), octets.length)
+
+          report.findings.push
+            make-finding
+              bind kind, 'truncated-binary'
+              bind target, target-label
+              bind detail, 'ELF64 symbol table {section-name} exceeds binary bounds'
+        miss
+          case is-below(section-link, section-count)
+            firm strtab-header
+              add section-table-offset, multiply(section-link, section-entry-size)
+
+            firm strtab-offset
+              read-u64(octets, add(strtab-header, 24), little-endian)
+
+            firm strtab-size
+              read-u64(octets, add(strtab-header, 32), little-endian)
+
+            case is-maximum(add(strtab-offset, strtab-size), octets.length)
+              firm symbol-count, divide(section-size, symbol-stride)
+              flex symbol-index, 0
+
+              walk case, is-below(symbol-index, symbol-count)
+                firm symbol-cursor
+                  add(section-offset, multiply(symbol-index, symbol-stride))
+
+                firm symbol-name-offset
+                  read-u32(octets, symbol-cursor, little-endian)
+
+                firm symbol-info, get(octets, add(symbol-cursor, 4))
+
+                firm symbol-section-index
+                  read-u16(octets, add(symbol-cursor, 6), little-endian)
+
+                firm symbol-binding, divide(symbol-info, 16)
+
+                # STB_GLOBAL (1) or STB_WEAK (2) and
+                # defined (st_shndx != SHN_UNDEF)
+                case
+                  and
+                    or
+                      is-equal(symbol-binding, 1)
+                      is-equal(symbol-binding, 2)
+                    is-unequal(symbol-section-index, 0)
+
+                  firm symbol-name
+                    read-cstring octets
+                      add(strtab-offset, symbol-name-offset)
+                      add(strtab-offset, strtab-size)
+
+                  case not(contains-text-value(report.exports, symbol-name))
+                    report.exports.push(symbol-name)
+
+                save symbol-index, add(symbol-index, 1)
+
+    save section-index, add(section-index, 1)
+
+  check-export-allowlist(report, allowed-exports, target-label, false)
+
+  save report.passed, is-equal(report.findings.length, 0)
+  back report
+
+# ---- Mach-O 64-bit binary parser ----
+
+task macho64-endian-mode, mark private
+  take octets, like list, like number
+  like number
+
+  # returns 1 for little-endian (0xCFFAEDFE), 2 for big-endian
+  # (0xFEEDFACF), 0 otherwise
+  case is-below(octets.length, 4)
+    back 0
+
+  firm magic-be, read-u32-be(octets, 0)
+
+  case is-equal(magic-be, 3489328638)
+    back 1
+  case is-equal(magic-be, 4277009103)
+    back 2
+
+  back 0
+
+task audit-macho64-octets, mark private
+  take octets, like list, like number
+  take allowed-exports, like list, like text
+  take target-label, like text
+  like dock-binary-report
+
+  flex report, make-empty-report('macho64')
+  firm mode, macho64-endian-mode(octets)
+
+  case
+    or
+      is-equal(mode, 0)
+      is-below(octets.length, 32)
+
+    report.findings.push
+      make-finding
+        bind kind, 'truncated-binary'
+        bind target, target-label
+        bind detail, 'Mach-O 64-bit header invalid or shorter than 32 bytes'
+
+    save report.passed, false
+    back report
+
+  firm little-endian, is-equal(mode, 1)
+  firm command-count, read-u32(octets, 16, little-endian)
+  firm commands-size, read-u32(octets, 20, little-endian)
+  firm commands-limit, add(32, commands-size)
+
+  case is-above(commands-limit, octets.length)
+    report.findings.push
+      make-finding
+        bind kind, 'truncated-binary'
+        bind target, target-label
+        bind detail, 'Mach-O load command table exceeds binary bounds'
+
+    save report.passed, false
+    back report
+
+  flex command-offset, 32
+  flex command-index, 0
+
+  walk case, is-below(command-index, command-count)
+    case is-above(add(command-offset, 8), commands-limit)
+      report.findings.push
+        make-finding
+          bind kind, 'truncated-binary'
+          bind target, target-label
+          bind detail, 'Mach-O load command header truncated'
+
+      halt
+
+    firm command-id, read-u32(octets, command-offset, little-endian)
+
+    firm command-size
+      read-u32(octets, add(command-offset, 4), little-endian)
+
+    case
+      or
+        is-below(command-size, 8)
+        is-above(add(command-offset, command-size), commands-limit)
+
+      report.findings.push
+        make-finding
+          bind kind, 'truncated-binary'
+          bind target, target-label
+          bind detail, 'Mach-O load command size {command-size} out of bounds'
+
+      halt
+
+    # LC_SEGMENT_64 (0x19 = 25)
+    case is-equal(command-id, 25)
+      fork
+        case is-below(command-size, 72)
+          report.findings.push
+            make-finding
+              bind kind, 'truncated-binary'
+              bind target, target-label
+              bind detail, 'Mach-O LC_SEGMENT_64 command shorter than 72 bytes'
+        miss
+          firm section-count
+            read-u32(octets, add(command-offset, 64), little-endian)
+
+          firm needed-size, add(72, multiply(section-count, 80))
+
+          fork
+            case is-above(needed-size, command-size)
+              report.findings.push
+                make-finding
+                  bind kind, 'truncated-binary'
+                  bind target, target-label
+                  bind detail, 'Mach-O LC_SEGMENT_64 sections exceed command size'
+            miss
+              flex section-index, 0
+
+              walk case, is-below(section-index, section-count)
+                firm section-offset
+                  add(add(command-offset, 72), multiply(section-index, 80))
+
+                flex section-name, read-fixed-ascii(octets, section-offset, 16)
+
+                firm flags
+                  read-u32(octets, add(section-offset, 64), little-endian)
+
+                firm section-type, modulo(flags, 256)
+
+                case not(contains-text-value(report.sections, section-name))
+                  report.sections.push(section-name)
+
+                # S_MOD_INIT_FUNC_POINTERS (9),
+                # S_MOD_TERM_FUNC_POINTERS (10),
+                # S_INIT_FUNC_OFFSETS (22)
+                firm is-init-flag
+                  or
+                    is-equal(section-type, 9)
+                    is-equal(section-type, 10)
+                    is-equal(section-type, 22)
+
+                case
+                  or
+                    is-forbidden-constructor-section(section-name)
+                    is-init-flag
+
+                  flex label, section-name
+
+                  case is-absent(label)
+                    save label, 'macho-section-type-{section-type}'
+
+                  case not(contains-text-value(report.constructors, label))
+                    report.constructors.push(label)
+
+                  report.findings.push
+                    make-finding
+                      bind kind, 'static-constructor'
+                      bind target, target-label
+                      bind detail
+                        'Forbidden Mach-O constructor/destructor section {label} (type={section-type})'
+
+                save section-index, add(section-index, 1)
+
+    # LC_SYMTAB (0x02 = 2)
+    case is-equal(command-id, 2)
+      fork
+        case is-below(command-size, 24)
+          report.findings.push
+            make-finding
+              bind kind, 'truncated-binary'
+              bind target, target-label
+              bind detail, 'Mach-O LC_SYMTAB command shorter than 24 bytes'
+        miss
+          firm symbol-offset
+            read-u32(octets, add(command-offset, 8), little-endian)
+
+          firm symbol-count
+            read-u32(octets, add(command-offset, 12), little-endian)
+
+          firm string-offset
+            read-u32(octets, add(command-offset, 16), little-endian)
+
+          firm string-size
+            read-u32(octets, add(command-offset, 20), little-endian)
+
+          fork
+            case
+              or
+                is-above(add(symbol-offset, multiply(symbol-count, 16)), octets.length)
+                is-above(add(string-offset, string-size), octets.length)
+
+              report.findings.push
+                make-finding
+                  bind kind, 'truncated-binary'
+                  bind target, target-label
+                  bind detail
+                    'Mach-O LC_SYMTAB symbol or string table exceeds binary bounds'
+            miss
+              flex symbol-index, 0
+
+              walk case, is-below(symbol-index, symbol-count)
+                firm entry-offset, add(symbol-offset, multiply(symbol-index, 16))
+                firm name-index, read-u32(octets, entry-offset, little-endian)
+                firm symbol-type-byte, get(octets, add(entry-offset, 4))
+                firm is-debug-stab, is-minimum(symbol-type-byte, 32)
+                firm is-external, is-equal(modulo(symbol-type-byte, 2), 1)
+
+                firm type-field
+                  subtract modulo(symbol-type-byte, 16)
+                    modulo(symbol-type-byte, 2)
+
+                # N_SECT (0x0E = 14) or N_ABS (0x02 = 2)
+                # with N_EXT (0x01)
+                firm is-defined
+                  or
+                    is-equal(type-field, 14)
+                    is-equal(type-field, 2)
+
+                case
+                  and
+                    not(is-debug-stab)
+                    is-external
+                    is-defined
+
+                  firm symbol-name
+                    read-cstring octets
+                      add(string-offset, name-index)
+                      add(string-offset, string-size)
+
+                  case not(contains-text-value(report.exports, symbol-name))
+                    report.exports.push(symbol-name)
+
+                save symbol-index, add(symbol-index, 1)
+
+    save command-offset, add(command-offset, command-size)
+    save command-index, add(command-index, 1)
+
+  check-export-allowlist(report, allowed-exports, target-label, true)
+
+  save report.passed, is-equal(report.findings.length, 0)
+  back report
+
+# ---- Mach-O Universal Fat container parser ----
+
+task macho-fat-mode, mark private
+  take octets, like list, like number
+  like number
+
+  # returns 1 for FAT_MAGIC (0xCAFEBABE), 2 for FAT_MAGIC_64
+  # (0xCAFEBABF), 0 otherwise
+  case is-below(octets.length, 8)
+    back 0
+
+  firm magic-be, read-u32-be(octets, 0)
+
+  case is-equal(magic-be, 3405691582)
+    back 1
+  case is-equal(magic-be, 3405691583)
+    back 2
+
+  back 0
+
+task merge-child-report, mark private
+  take parent-report, like dock-binary-report
+  take child-report, like dock-binary-report
+  like dock-binary-report
+
+  walk child-report.sections
+    take section-name, like text
+
+    case not(contains-text-value(parent-report.sections, section-name))
+      parent-report.sections.push(section-name)
+
+  walk child-report.constructors
+    take constructor-name, like text
+
+    case not(contains-text-value(parent-report.constructors, constructor-name))
+      parent-report.constructors.push(constructor-name)
+
+  walk child-report.exports
+    take export-name, like text
+
+    case not(contains-text-value(parent-report.exports, export-name))
+      parent-report.exports.push(export-name)
+
+  walk child-report.findings
+    take finding, like dock-audit-finding
+
+    parent-report.findings.push(finding)
+
+  back parent-report
+
+task audit-macho-fat-octets
+  mark private
+  mark roam
+  take octets, like list, like number
+  take allowed-exports, like list, like text
+  take target-label, like text
+  take remaining-depth, like number
+  like dock-binary-report
+
+  flex report, make-empty-report('macho-fat')
+  firm mode, macho-fat-mode(octets)
+  firm arch-count, read-u32-be(octets, 4)
+
+  case
+    or
+      is-equal(arch-count, 0)
+      is-above(arch-count, 64)
+
+    report.findings.push
+      make-finding
+        bind kind, 'truncated-binary'
+        bind target, target-label
+        bind detail
+          'Mach-O universal fat binary has invalid architecture count {arch-count}'
+
+    save report.passed, false
+    back report
+
+  flex entry-width, 20
+
+  case is-equal(mode, 2)
+    save entry-width, 32
+
+  case is-above(add(8, multiply(arch-count, entry-width)), octets.length)
+    report.findings.push
+      make-finding
+        bind kind, 'truncated-binary'
+        bind target, target-label
+        bind detail
+          'Mach-O universal fat architecture table exceeds binary bounds'
+
+    save report.passed, false
+    back report
+
+  flex index, 0
+
+  walk case, is-below(index, arch-count)
+    firm entry-offset, add(8, multiply(index, entry-width))
+    flex slice-offset, 0
+    flex slice-size, 0
+
+    fork
+      case is-equal(mode, 2)
+        save slice-offset, read-u64(octets, add(entry-offset, 8), false)
+        save slice-size, read-u64(octets, add(entry-offset, 16), false)
+      miss
+        save slice-offset, read-u32-be(octets, add(entry-offset, 8))
+        save slice-size, read-u32-be(octets, add(entry-offset, 12))
+
+    fork
+      case
+        or
+          is-equal(slice-size, 0)
+          is-above(add(slice-offset, slice-size), octets.length)
+
+        report.findings.push
+          make-finding
+            bind kind, 'truncated-binary'
+            bind target, '{target-label}[slice-{index}]'
+            bind detail, 'Mach-O universal fat slice {index} exceeds binary bounds'
+      miss
+        firm slice-data, slice-octets(octets, slice-offset, slice-size)
+
+        firm child-report
+          audit-octets-dispatch slice-data
+            allowed-exports
+            '{target-label}[slice-{index}]'
+            subtract(remaining-depth, 1)
+
+        save report, merge-child-report(report, child-report)
+
+    save index, add(index, 1)
+
+  save report.passed, is-equal(report.findings.length, 0)
+  back report
+
+# ---- POSIX `ar` static archive parser ----
+
+task has-ar-magic, mark private
+  take octets, like list, like number
+  like boolean
+
+  case is-below(octets.length, 8)
+    back false
+
+  back
+    and
+      is-equal(get(octets, 0), 33)
+      is-equal(get(octets, 1), 60)
+      is-equal(get(octets, 2), 97)
+      is-equal(get(octets, 3), 114)
+      is-equal(get(octets, 4), 99)
+      is-equal(get(octets, 5), 104)
+      is-equal(get(octets, 6), 62)
+      is-equal(get(octets, 7), 10)
+
+task is-ar-index-member, mark private
+  take member-name, like text
+  like boolean
+
+  case
+    or
+      is-equal(member-name, '/')
+      is-equal(member-name, '//')
+
+    back true
+
+  case
+    or
+      is-equal(member-name, '/SYM64/')
+      starts-with(member-name, '__.SYMDEF')
+
+    back true
+
+  back false
+
+task audit-ar-archive-octets
+  mark private
+  mark roam
+  take octets, like list, like number
+  take allowed-exports, like list, like text
+  take target-label, like text
+  take remaining-depth, like number
+  like dock-binary-report
+
+  flex report, make-empty-report('ar-archive')
+  flex cursor, 8
+  flex member-count, 0
+  flex remaining-steps, octets.length
+
+  walk case
+    fall remaining-steps
+    and
+      is-below(cursor, octets.length)
+      is-above(remaining-steps, 0)
+
+    save remaining-steps, subtract(remaining-steps, 1)
+
+    case is-above(add(cursor, 60), octets.length)
+      report.findings.push
+        make-finding
+          bind kind, 'corrupt-archive'
+          bind target, target-label
+          bind detail, 'Truncated ar member header at offset {cursor}'
+
+      halt
+
+    firm end-byte-zero, get(octets, add(cursor, 58))
+    firm end-byte-one, get(octets, add(cursor, 59))
+
+    case
+      or
+        is-unequal(end-byte-zero, 96)
+        is-unequal(end-byte-one, 10)
+
+      report.findings.push
+        make-finding
+          bind kind, 'corrupt-archive'
+          bind target, target-label
+          bind detail, 'Invalid ar member header trailer at offset {cursor}'
+
+      halt
+
+    firm raw-name, trim(read-fixed-ascii(octets, cursor, 16))
+    firm size-text, read-fixed-ascii(octets, add(cursor, 48), 10)
+    firm member-size, parse-decimal-number(size-text)
+    firm payload-start, add(cursor, 60)
+
+    case
+      or
+        is-below(member-size, 0)
+        is-above(add(payload-start, member-size), octets.length)
+
+      report.findings.push
+        make-finding
+          bind kind, 'corrupt-archive'
+          bind target, target-label
+          bind detail
+            'Archive member {raw-name} size {size-text} exceeds archive bounds'
+
+      halt
+
+    flex member-name, raw-name
+    flex object-offset, payload-start
+    flex object-size, member-size
+
+    # BSD extended name: `#1/<length>` stores the name at the
+    # front of the payload
+    fork
+      case starts-with(raw-name, '#1/')
+        firm extended-length
+          parse-decimal-number(substring(raw-name, 3, rune-count(raw-name)))
+
+        case
+          or
+            is-below(extended-length, 0)
+            is-above(extended-length, member-size)
+
+          report.findings.push
+            make-finding
+              bind kind, 'corrupt-archive'
+              bind target, target-label
+              bind detail
+                'Invalid BSD extended name length in archive member {raw-name}'
+
+          halt
+
+        save member-name
+          read-fixed-ascii(octets, payload-start, extended-length)
+
+        save object-offset, add(payload-start, extended-length)
+        save object-size, subtract(member-size, extended-length)
+      miss
+        case
+          and
+            is-above(rune-count(raw-name), 1)
+            ends-with(raw-name, '/')
+
+          save member-name
+            substring(raw-name, 0, subtract(rune-count(raw-name), 1))
+
+    case not(is-ar-index-member(member-name))
+      save member-count, add(member-count, 1)
+      firm member-data, slice-octets(octets, object-offset, object-size)
+
+      firm child-report
+        audit-octets-dispatch member-data
+          allowed-exports
+          '{target-label}({member-name})'
+          subtract(remaining-depth, 1)
+
+      save report, merge-child-report(report, child-report)
+
+    flex next-cursor, add(payload-start, member-size)
+
+    case is-equal(modulo(next-cursor, 2), 1)
+      save next-cursor, add(next-cursor, 1)
+
+    save cursor, next-cursor
+
+  case
+    and
+      is-equal(member-count, 0)
+      is-equal(report.findings.length, 0)
+
+    report.findings.push
+      make-finding
+        bind kind, 'corrupt-archive'
+        bind target, target-label
+        bind detail, 'Archive contains zero auditable object members'
+
+  save report.passed, is-equal(report.findings.length, 0)
+  back report
+
+# ---- Windows PE (PE32 / PE32+) and COFF binary parser ----
+
+form pe-section-record, mark hide
+  link name, like text
+  link virtual-size, like number
+  link virtual-address, like number
+  link raw-size, like number
+  link raw-pointer, like number
+
+task has-pe-magic, mark private
+  take octets, like list, like number
+  like boolean
+
+  case is-below(octets.length, 2)
+    back false
+
+  # DOS MZ header magic: 'M' (0x4D = 77), 'Z' (0x5A = 90)
+  back
+    and
+      is-equal(octets.get(0), 77)
+      is-equal(octets.get(1), 90)
+
+task is-supported-coff-machine, mark private
+  take machine, like number
+  like boolean
+
+  # AMD64 (0x8664 = 34404), ARM64 (0xAA64 = 43620), x86 (0x014C
+  # = 332)
+  back
+    or
+      is-equal(machine, 34404)
+      is-equal(machine, 43620)
+      is-equal(machine, 332)
+
+task has-coff-magic, mark private
+  take octets, like list, like number
+  like boolean
+
+  case is-below(octets.length, 20)
+    back false
+
+  back is-supported-coff-machine(read-u16-le(octets, 0))
+
+task is-forbidden-pe-section, mark private
+  take section-name, like text
+  like boolean
+
+  case
+    or
+      is-equal(section-name, '.tls')
+      section-name.starts-with('.tls$')
+      is-equal(section-name, '.CRT')
+      section-name.starts-with('.CRT$')
+      is-equal(section-name, '.init')
+      is-equal(section-name, '.ctors')
+
+    back true
+
+  back is-forbidden-constructor-section(section-name)
+
+task resolve-coff-section-name, mark private
+  take octets, like list, like number
+  take entry-offset, like number
+  take string-table-offset, like number
+  take string-table-end, like number
+  like text
+
+  firm raw-name
+    read-cstring
+      bind octets, octets
+      bind start-offset, entry-offset
+      bind limit-offset, add(entry-offset, 8)
+
+  case
+    and
+      raw-name.starts-with('/')
+      is-above(rune-count(raw-name), 1)
+      is-above(string-table-offset, 0)
+      is-maximum(string-table-end, octets.length)
+
+    firm decimal-part, raw-name.substring(1, rune-count(raw-name))
+    firm name-offset, parse-decimal-number(decimal-part)
+
+    case
+      and
+        is-minimum(name-offset, 4)
+        is-below(add(string-table-offset, name-offset), string-table-end)
+
+      back
+        read-cstring
+          bind octets, octets
+          bind start-offset, add(string-table-offset, name-offset)
+          bind limit-offset, string-table-end
+
+  back raw-name
+
+task pe-rva-to-file-offset, mark private
+  take sections, like list, like pe-section-record
+  take rva, like number
+  take binary-length, like number
+  like number
+
+  walk sections
+    take section, like pe-section-record
+
+    case is-minimum(rva, section.virtual-address)
+      firm delta, subtract(rva, section.virtual-address)
+
+      case
+        and
+          is-below(delta, section.raw-size)
+          is-below(add(section.raw-pointer, delta), binary-length)
+
+        back add(section.raw-pointer, delta)
+
+  back -1
+
+task pe-rva-span-to-file-offset, mark private
+  take sections, like list, like pe-section-record
+  take rva, like number
+  take span-size, like number
+  take octets-length, like number
+  like number
+
+  case is-below(span-size, 0)
+    back -1
+
+  walk sections
+    take section, like pe-section-record
+
+    case is-minimum(rva, section.virtual-address)
+      firm delta, subtract(rva, section.virtual-address)
+      firm span-end, add(delta, span-size)
+      firm file-offset, add(section.raw-pointer, delta)
+      firm file-end, add(file-offset, span-size)
+
+      case
+        and
+          is-below(delta, section.raw-size)
+          is-maximum(span-end, section.raw-size)
+          is-maximum(file-end, octets-length)
+
+        back file-offset
+
+  back -1
+
+task pe-rva-section-limit, mark private
+  take sections, like list, like pe-section-record
+  take rva, like number
+  take octets-length, like number
+  like number
+
+  walk sections
+    take section, like pe-section-record
+
+    case is-minimum(rva, section.virtual-address)
+      firm delta, subtract(rva, section.virtual-address)
+
+      case
+        and
+          is-below(delta, section.raw-size)
+          is-below(add(section.raw-pointer, delta), octets-length)
+
+        firm section-end, add(section.raw-pointer, section.raw-size)
+
+        case is-above(section-end, octets-length)
+          back octets-length
+
+        back section-end
+
+  back -1
+
+task audit-pe-export-directory, mark private
+  take octets, like list, like number
+  take sections, like list, like pe-section-record
+  take export-rva, like number
+  take report, like dock-binary-report
+  take target-label, like text
+  like void
+
+  firm export-offset
+    pe-rva-span-to-file-offset
+      bind sections, sections
+      bind rva, export-rva
+      bind span-size, 40
+      bind octets-length, octets.length
+
+  case is-below(export-offset, 0)
+    report.findings.push
+      make-finding
+        bind kind, 'truncated-binary'
+        bind target, target-label
+        bind detail
+          'PE export directory table exceeds section or binary bounds'
+
+    back
+
+  firm function-count, read-u32-le(octets, add(export-offset, 20))
+  firm name-count, read-u32-le(octets, add(export-offset, 24))
+  firm names-rva, read-u32-le(octets, add(export-offset, 32))
+  firm name-ordinals-rva, read-u32-le(octets, add(export-offset, 36))
+  flex emitted-ordinal-only, false
+
+  case is-above(function-count, name-count)
+    firm ordinal-count, subtract(function-count, name-count)
+
+    report.findings.push
+      make-finding
+        bind kind, 'ordinal-only-export'
+        bind target, target-label
+        bind detail
+          'PE export directory exposes {ordinal-count} ordinal-only exports'
+
+    save emitted-ordinal-only, true
+    save report.passed, false
+
+  case is-equal(name-count, 0)
+    back
+
+  firm names-offset
+    pe-rva-span-to-file-offset
+      bind sections, sections
+      bind rva, names-rva
+      bind span-size, multiply(name-count, 4)
+      bind octets-length, octets.length
+
+  fork
+    case is-below(names-offset, 0)
+      report.findings.push
+        make-finding
+          bind kind, 'truncated-binary'
+          bind target, target-label
+          bind detail
+            'PE export name pointer table exceeds section or binary bounds'
+    miss
+      flex name-index, 0
+
+      walk case, is-below(name-index, name-count)
+        firm entry-rva
+          read-u32-le(octets, add(names-offset, multiply(name-index, 4)))
+
+        firm name-offset
+          pe-rva-to-file-offset
+            bind sections, sections
+            bind rva, entry-rva
+            bind binary-length, octets.length
+
+        firm name-limit
+          pe-rva-section-limit
+            bind sections, sections
+            bind rva, entry-rva
+            bind octets-length, octets.length
+
+        fork
+          case
+            and
+              is-minimum(name-offset, 0)
+              is-below(name-offset, name-limit)
+
+            firm symbol-name
+              read-cstring
+                bind octets, octets
+                bind start-offset, name-offset
+                bind limit-offset, name-limit
+
+            firm terminator-offset, add(name-offset, rune-count(symbol-name))
+
+            case
+              or
+                is-minimum(terminator-offset, name-limit)
+                is-unequal(octets.get(terminator-offset), 0)
+
+              report.findings.push
+                make-finding
+                  bind kind, 'truncated-binary'
+                  bind target, target-label
+                  bind detail, 'PE export name at RVA {entry-rva} lacks NUL in section'
+
+            case not(contains-text-value(report.exports, symbol-name))
+              report.exports.push(symbol-name)
+          miss
+            report.findings.push
+              make-finding
+                bind kind, 'truncated-binary'
+                bind target, target-label
+                bind detail, 'PE export name RVA {entry-rva} is out of bounds'
+
+        save name-index, add(name-index, 1)
+
+  firm ordinals-offset
+    pe-rva-span-to-file-offset
+      bind sections, sections
+      bind rva, name-ordinals-rva
+      bind span-size, multiply(name-count, 2)
+      bind octets-length, octets.length
+
+  fork
+    case is-below(ordinals-offset, 0)
+      report.findings.push
+        make-finding
+          bind kind, 'truncated-binary'
+          bind target, target-label
+          bind detail
+            'PE export name ordinal table exceeds section or binary bounds'
+    miss
+      firm covered-ordinals
+        like hash
+          like text
+          like boolean
+        make hash
+
+      flex distinct-covered, 0
+      flex ordinal-index, 0
+
+      walk case, is-below(ordinal-index, name-count)
+        firm ordinal
+          read-u16-le(octets, add(ordinals-offset, multiply(ordinal-index, 2)))
+
+        fork
+          case
+            or
+              is-below(ordinal, 0)
+              is-minimum(ordinal, function-count)
+
+            firm ordinal-detail
+              'PE export ordinal {ordinal} out of range ({function-count})'
+
+            report.findings.push
+              make-finding
+                bind kind, 'truncated-binary'
+                bind target, target-label
+                bind detail, ordinal-detail
+          miss
+            firm ordinal-key, '{ordinal}'
+
+            case not(covered-ordinals.has(ordinal-key))
+              covered-ordinals.set(ordinal-key, true)
+
+              save distinct-covered, add(distinct-covered, 1)
+
+        save ordinal-index, add(ordinal-index, 1)
+
+      case
+        and
+          not(emitted-ordinal-only)
+          is-below(distinct-covered, function-count)
+
+        firm summary-head, 'PE export table has {function-count} functions'
+        firm summary-tail, 'only {distinct-covered} distinct named ordinals'
+        firm summary-detail, '{summary-head} but {summary-tail}'
+
+        report.findings.push
+          make-finding
+            bind kind, 'ordinal-only-export'
+            bind target, target-label
+            bind detail, summary-detail
+
+        save report.passed, false
+
+task audit-pe-octets, mark private
+  take octets, like list, like number
+  take allowed-exports, like list, like text
+  take target-label, like text
+  like dock-binary-report
+
+  flex report, make-empty-report('pe')
+
+  case is-below(octets.length, 64)
+    report.findings.push
+      make-finding
+        bind kind, 'truncated-binary'
+        bind target, target-label
+        bind detail, 'PE binary shorter than 64-byte DOS header'
+
+    save report.passed, false
+    back report
+
+  firm pe-offset, read-u32-le(octets, 60)
+
+  case
+    or
+      is-below(pe-offset, 64)
+      is-above(add(pe-offset, 24), octets.length)
+
+    report.findings.push
+      make-finding
+        bind kind, 'truncated-binary'
+        bind target, target-label
+        bind detail, 'PE header offset e_lfanew exceeds binary bounds'
+
+    save report.passed, false
+    back report
+
+  # Verify 'PE\0\0' signature (80, 69, 0, 0)
+  firm has-pe-signature
+    and
+      is-equal(octets.get(pe-offset), 80)
+      is-equal(octets.get(add(pe-offset, 1)), 69)
+      is-equal(octets.get(add(pe-offset, 2)), 0)
+      is-equal(octets.get(add(pe-offset, 3)), 0)
+
+  case not(has-pe-signature)
+    report.findings.push
+      make-finding
+        bind kind, 'invalid-magic'
+        bind target, target-label
+        bind detail, 'Missing PE\\0\\0 signature at e_lfanew'
+
+    save report.passed, false
+    back report
+
+  firm coff-offset, add(pe-offset, 4)
+  firm section-count, read-u16-le(octets, add(coff-offset, 2))
+  firm symbol-table-offset, read-u32-le(octets, add(coff-offset, 8))
+  firm symbol-count, read-u32-le(octets, add(coff-offset, 12))
+  firm optional-header-size, read-u16-le(octets, add(coff-offset, 16))
+  firm optional-offset, add(coff-offset, 20)
+  firm section-table-offset, add(optional-offset, optional-header-size)
+
+  case is-equal(section-count, 0)
+    report.findings.push
+      make-finding
+        bind kind, 'stripped-sections'
+        bind target, target-label
+        bind detail, 'PE binary has zero section headers (stripped)'
+
+    save report.passed, false
+    back report
+
+  # PE images require an optional header (>= 96 bytes for PE32,
+  # >= 112 bytes for PE32+) so DataDirectory exports and TLS
+  # callbacks cannot be hidden by zeroing SizeOfOptionalHeader.
+  case is-below(optional-header-size, 96)
+    report.findings.push
+      make-finding
+        bind kind, 'truncated-binary'
+        bind target, target-label
+        bind detail
+          'PE optional header shorter than 96 bytes ({optional-header-size})'
+
+    save report.passed, false
+    back report
+
+  case is-above(add(optional-offset, optional-header-size), octets.length)
+    report.findings.push
+      make-finding
+        bind kind, 'truncated-binary'
+        bind target, target-label
+        bind detail, 'PE optional header exceeds binary bounds'
+
+    save report.passed, false
+    back report
+
+  firm optional-magic, read-u16-le(octets, optional-offset)
+
+  case
+    and
+      is-unequal(optional-magic, 267)
+      is-unequal(optional-magic, 523)
+
+    report.findings.push
+      make-finding
+        bind kind, 'invalid-magic'
+        bind target, target-label
+        bind detail, 'Unsupported PE optional header magic {optional-magic}'
+
+    save report.passed, false
+    back report
+
+  case
+    and
+      is-equal(optional-magic, 523)
+      is-below(optional-header-size, 112)
+
+    report.findings.push
+      make-finding
+        bind kind, 'truncated-binary'
+        bind target, target-label
+        bind detail
+          'PE32+ optional header shorter than 112 bytes ({optional-header-size})'
+
+    save report.passed, false
+    back report
+
+  firm section-table-end
+    add(section-table-offset, multiply(section-count, 40))
+
+  case is-above(section-table-end, octets.length)
+    report.findings.push
+      make-finding
+        bind kind, 'truncated-binary'
+        bind target, target-label
+        bind detail, 'PE section header table exceeds binary bounds'
+
+    save report.passed, false
+    back report
+
+  flex string-table-offset, 0
+  flex string-table-end, 0
+
+  case
+    and
+      is-above(symbol-table-offset, 0)
+      is-above(symbol-count, 0)
+
+    firm candidate-offset
+      add(symbol-table-offset, multiply(symbol-count, 18))
+
+    case is-maximum(add(candidate-offset, 4), octets.length)
+      firm table-size, read-u32-le(octets, candidate-offset)
+
+      case
+        and
+          is-minimum(table-size, 4)
+          is-maximum(add(candidate-offset, table-size), octets.length)
+
+        save string-table-offset, candidate-offset
+        save string-table-end, add(candidate-offset, table-size)
+
+  flex parsed-sections, like list, like pe-section-record
+    make list
+
+  flex section-index, 0
+
+  walk case, is-below(section-index, section-count)
+    firm entry-offset
+      add(section-table-offset, multiply(section-index, 40))
+
+    firm section-name
+      resolve-coff-section-name
+        bind octets, octets
+        bind entry-offset, entry-offset
+        bind string-table-offset, string-table-offset
+        bind string-table-end, string-table-end
+
+    parsed-sections.push
+      make pe-section-record
+        bind name, section-name
+        bind virtual-size, read-u32-le(octets, add(entry-offset, 8))
+        bind virtual-address, read-u32-le(octets, add(entry-offset, 12))
+        bind raw-size, read-u32-le(octets, add(entry-offset, 16))
+        bind raw-pointer, read-u32-le(octets, add(entry-offset, 20))
+
+    case not(contains-text-value(report.sections, section-name))
+      report.sections.push(section-name)
+
+    case is-forbidden-pe-section(section-name)
+      case not(contains-text-value(report.constructors, section-name))
+        report.constructors.push(section-name)
+
+      report.findings.push
+        make-finding
+          bind kind, 'static-constructor'
+          bind target, target-label
+          bind detail
+            'Forbidden PE constructor or TLS callback section {section-name}'
+
+    save section-index, add(section-index, 1)
+
+  # Parse DataDirectory[0] (Exports) and DataDirectory[9] (TLS)
+  # PE32: NumberOfRvaAndSizes at opt+92, DataDirectory at opt+96
+  # PE32+: NumberOfRvaAndSizes at opt+108, DataDirectory at
+  # opt+112
+  firm optional-end, add(optional-offset, optional-header-size)
+
+  flex rva-count-offset, add(optional-offset, 92)
+  flex data-directory-offset, add(optional-offset, 96)
+
+  case is-equal(optional-magic, 523)
+    save rva-count-offset, add(optional-offset, 108)
+    save data-directory-offset, add(optional-offset, 112)
+
+  case
+    and
+      or
+        is-equal(optional-magic, 267)
+        is-equal(optional-magic, 523)
+      is-maximum(data-directory-offset, optional-end)
+
+    firm directory-count, read-u32-le(octets, rva-count-offset)
+
+    # Export Directory is DataDirectory[0]. Windows loader reads
+    # IMAGE_EXPORT_DIRECTORY whenever export-rva > 0 even if
+    # export-size is 0. Fail closed when export-size < 40 and
+    # still audit the 40-byte header.
+    case is-minimum(directory-count, 1)
+      firm export-directory-end, add(data-directory-offset, 8)
+
+      fork
+        case
+          or
+            is-above(export-directory-end, optional-end)
+            is-above(export-directory-end, octets.length)
+
+          report.findings.push
+            make-finding
+              bind kind, 'truncated-binary'
+              bind target, target-label
+              bind detail
+                'PE export data directory entry exceeds optional header bounds'
+        miss
+          firm export-rva, read-u32-le(octets, data-directory-offset)
+          firm export-size, read-u32-le(octets, add(data-directory-offset, 4))
+
+          case is-above(export-rva, 0)
+            case is-below(export-size, 40)
+              report.findings.push
+                make-finding
+                  bind kind, 'truncated-binary'
+                  bind target, target-label
+                  bind detail
+                    'PE export data directory size {export-size} smaller than 40'
+
+            audit-pe-export-directory
+              bind octets, octets
+              bind sections, parsed-sections
+              bind export-rva, export-rva
+              bind report, report
+              bind target-label, target-label
+
+    # TLS Directory is DataDirectory[9] (offset + 72). Windows
+    # loader runs TLS callbacks whenever tls-rva > 0 even if
+    # tls-size is 0.
+    case is-minimum(directory-count, 10)
+      firm tls-directory-end, add(data-directory-offset, 80)
+
+      fork
+        case
+          or
+            is-above(tls-directory-end, optional-end)
+            is-above(tls-directory-end, octets.length)
+
+          report.findings.push
+            make-finding
+              bind kind, 'truncated-binary'
+              bind target, target-label
+              bind detail
+                'PE TLS data directory entry exceeds optional header bounds'
+        miss
+          firm tls-rva, read-u32-le(octets, add(data-directory-offset, 72))
+
+          case is-above(tls-rva, 0)
+            report.findings.push
+              make-finding
+                bind kind, 'static-constructor'
+                bind target, target-label
+                bind detail, 'PE binary declares a TLS callback directory'
+
+  check-export-allowlist
+    bind report, report
+    bind allowed-exports, allowed-exports
+    bind target-label, target-label
+    bind strip-leading-underscore, false
+
+  save report.passed, is-equal(report.findings.length, 0)
+  back report
+
+task audit-coff-octets, mark private
+  take octets, like list, like number
+  take allowed-exports, like list, like text
+  take target-label, like text
+  like dock-binary-report
+
+  flex report, make-empty-report('coff')
+
+  case is-below(octets.length, 20)
+    report.findings.push
+      make-finding
+        bind kind, 'truncated-binary'
+        bind target, target-label
+        bind detail, 'COFF object header shorter than 20 bytes'
+
+    save report.passed, false
+    back report
+
+  firm machine, read-u16-le(octets, 0)
+  firm section-count, read-u16-le(octets, 2)
+  firm symbol-table-offset, read-u32-le(octets, 8)
+  firm symbol-count, read-u32-le(octets, 12)
+  firm optional-header-size, read-u16-le(octets, 16)
+  firm section-table-offset, add(20, optional-header-size)
+
+  firm section-table-end
+    add(section-table-offset, multiply(section-count, 40))
+
+  case is-equal(section-count, 0)
+    report.findings.push
+      make-finding
+        bind kind, 'stripped-sections'
+        bind target, target-label
+        bind detail, 'COFF object has zero section headers'
+
+    save report.passed, false
+    back report
+
+  case is-above(section-table-end, octets.length)
+    report.findings.push
+      make-finding
+        bind kind, 'truncated-binary'
+        bind target, target-label
+        bind detail, 'COFF section header table exceeds binary bounds'
+
+    save report.passed, false
+    back report
+
+  flex string-table-offset, 0
+  flex string-table-end, 0
+
+  case
+    and
+      is-above(symbol-table-offset, 0)
+      is-above(symbol-count, 0)
+
+    firm symbol-table-end
+      add(symbol-table-offset, multiply(symbol-count, 18))
+
+    case is-above(symbol-table-end, octets.length)
+      report.findings.push
+        make-finding
+          bind kind, 'truncated-binary'
+          bind target, target-label
+          bind detail, 'COFF symbol table exceeds binary bounds'
+
+      save report.passed, false
+      back report
+
+    case is-maximum(add(symbol-table-end, 4), octets.length)
+      firm table-size, read-u32-le(octets, symbol-table-end)
+
+      case
+        and
+          is-minimum(table-size, 4)
+          is-maximum(add(symbol-table-end, table-size), octets.length)
+
+        save string-table-offset, symbol-table-end
+        save string-table-end, add(symbol-table-end, table-size)
+
+  flex section-index, 0
+
+  walk case, is-below(section-index, section-count)
+    firm entry-offset
+      add(section-table-offset, multiply(section-index, 40))
+
+    firm section-name
+      resolve-coff-section-name
+        bind octets, octets
+        bind entry-offset, entry-offset
+        bind string-table-offset, string-table-offset
+        bind string-table-end, string-table-end
+
+    case not(contains-text-value(report.sections, section-name))
+      report.sections.push(section-name)
+
+    case is-forbidden-pe-section(section-name)
+      case not(contains-text-value(report.constructors, section-name))
+        report.constructors.push(section-name)
+
+      report.findings.push
+        make-finding
+          bind kind, 'static-constructor'
+          bind target, target-label
+          bind detail, 'Forbidden COFF constructor or TLS section {section-name}'
+
+    save section-index, add(section-index, 1)
+
+  # Extract defined external symbols (IMAGE_SYM_CLASS_EXTERNAL =
+  # 2)
+  case
+    and
+      is-above(symbol-table-offset, 0)
+      is-above(symbol-count, 0)
+
+    flex symbol-index, 0
+    flex skip-aux, 0
+
+    walk case, is-below(symbol-index, symbol-count)
+      fork
+        case is-above(skip-aux, 0)
+          save skip-aux, subtract(skip-aux, 1)
+        miss
+          firm sym-offset, add(symbol-table-offset, multiply(symbol-index, 18))
+          firm section-number, read-u16-le(octets, add(sym-offset, 12))
+          firm storage-class, octets.get(add(sym-offset, 16))
+          firm aux-count, octets.get(add(sym-offset, 17))
+          save skip-aux, aux-count
+
+          case
+            and
+              is-equal(storage-class, 2)
+              is-above(section-number, 0)
+              is-below(section-number, 32768)
+
+            firm zero-check, read-u32-le(octets, sym-offset)
+            flex symbol-name, ''
+
+            fork
+              case
+                and
+                  is-equal(zero-check, 0)
+                  is-above(string-table-offset, 0)
+
+                firm str-offset, read-u32-le(octets, add(sym-offset, 4))
+
+                case
+                  and
+                    is-minimum(str-offset, 4)
+                    is-below(add(string-table-offset, str-offset), string-table-end)
+
+                  save symbol-name
+                    read-cstring
+                      bind octets, octets
+                      bind start-offset, add(string-table-offset, str-offset)
+                      bind limit-offset, string-table-end
+              miss
+                save symbol-name
+                  read-cstring
+                    bind octets, octets
+                    bind start-offset, sym-offset
+                    bind limit-offset, add(sym-offset, 8)
+
+            case not(contains-text-value(report.exports, symbol-name))
+              report.exports.push(symbol-name)
+
+      save symbol-index, add(symbol-index, 1)
+
+  check-export-allowlist
+    bind report, report
+    bind allowed-exports, allowed-exports
+    bind target-label, target-label
+    bind strip-leading-underscore, is-equal(machine, 332)
+
+  save report.passed, is-equal(report.findings.length, 0)
+  back report
+
+# ---- format dispatcher ----
+
+task audit-octets-dispatch
+  mark private
+  mark roam
+  take octets, like list, like number
+  take allowed-exports, like list, like text
+  take target-label, like text
+  take remaining-depth, like number
+  like dock-binary-report
+
+  case is-maximum(remaining-depth, 0)
+    firm deep-report, make-empty-report('unknown')
+
+    deep-report.findings.push
+      make-finding
+        bind kind, 'corrupt-archive'
+        bind target, target-label
+        bind detail, 'Maximum archive nesting depth exceeded'
+
+    save deep-report.passed, false
+    back deep-report
+
+  case is-equal(octets.length, 0)
+    firm empty-report, make-empty-report('unknown')
+
+    empty-report.findings.push
+      make-finding
+        bind kind, 'invalid-magic'
+        bind target, target-label
+        bind detail, 'Binary buffer is empty'
+
+    save empty-report.passed, false
+    back empty-report
+
+  case has-elf-magic(octets)
+    back audit-elf64-octets(octets, allowed-exports, target-label)
+  case is-above(macho64-endian-mode(octets), 0)
+    back audit-macho64-octets(octets, allowed-exports, target-label)
+
+  case is-above(macho-fat-mode(octets), 0)
+    back
+      audit-macho-fat-octets octets
+        allowed-exports
+        target-label
+        subtract(remaining-depth, 1)
+
+  case has-pe-magic(octets)
+    back audit-pe-octets(octets, allowed-exports, target-label)
+
+  case has-ar-magic(octets)
+    back
+      audit-ar-archive-octets octets
+        allowed-exports
+        target-label
+        subtract(remaining-depth, 1)
+
+  case has-coff-magic(octets)
+    back
+      audit-coff-octets
+        bind octets, octets
+        bind allowed-exports, allowed-exports
+        bind target-label, target-label
+
+  firm unknown-report, make-empty-report('unknown')
+
+  unknown-report.findings.push
+    make-finding
+      bind kind, 'invalid-magic'
+      bind target, target-label
+      bind detail, 'Unrecognized native binary magic header'
+
+  save unknown-report.passed, false
+  back unknown-report
+
+# ---- public audit API ----
+
+# Audit raw native binary bytes (ELF64, Mach-O 64, Mach-O
+# Universal Fat, or ar archive).
+task audit-native-binary
+  take binary-bytes, like bytes
+  take allowed-exports, like list, like text
+  like dock-binary-report
+
+  firm octets, to-byte-list(binary-bytes)
+  back audit-octets-dispatch(octets, allowed-exports, 'native-binary', 8)
+
+# Audit a native binary or archive file on disk.
+task audit-native-file
+  take file-path, like text
+  take allowed-exports, like list, like text
+  like dock-binary-report
+
+  fork
+    mark unsafe
+    firm content, read-bytes(file-path)
+    firm octets, to-byte-list(content)
+
+    back audit-octets-dispatch(octets, allowed-exports, file-path, 8)
+
+  halt take
+    take problem
+
+    firm failed-report, make-empty-report('unknown')
+
+    failed-report.findings.push
+      make-finding
+        bind kind, 'missing-file'
+        bind target, file-path
+        bind detail, 'Unable to read native binary file for audit'
+
+    save failed-report.passed, false
+    back failed-report
+
+# Verify SHA-256 digests of declared native shims/headers on
+# disk and reject any discovered local header that is not pinned
+# in the manifest.
+task verify-shim-pins
+  take pins, like list, like shim-pin
+  take discovered-headers, like list, like text
+  like shim-pin-report
+
+  flex findings, like list, like dock-audit-finding
+    make list
+
+  flex pinned-paths
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex verified-count, 0
+
+  walk pins
+    take pin, like shim-pin
+
+    pinned-paths.set(pin.path, true)
+
+    fork
+      mark unsafe
+      firm content, read-bytes(pin.path)
+      firm actual-digest, to-lower-case(digest-sha256-bytes-text(content))
+      firm expected-digest, to-lower-case(trim(pin.expected-sha256))
+
+      fork
+        case is-unequal(actual-digest, expected-digest)
+          findings.push
+            make-finding
+              bind kind, 'shim-digest-mismatch'
+              bind target, pin.path
+              bind detail
+                'SHA-256 mismatch: expected {expected-digest}, got {actual-digest}'
+        miss
+          save verified-count, add(verified-count, 1)
+
+    halt take
+      take problem
+
+      findings.push
+        make-finding
+          bind kind, 'missing-file'
+          bind target, pin.path
+          bind detail, 'Pinned shim or header could not be read from disk'
+
+  walk discovered-headers
+    take header-path, like text
+
+    case not(pinned-paths.has(header-path))
+      findings.push
+        make-finding
+          bind kind, 'unlisted-header'
+          bind target, header-path
+          bind detail
+            'Discovered local header {header-path} is not listed in shim pins'
+
+  back
+    make shim-pin-report
+      bind passed, is-equal(findings.length, 0)
+      bind verified-count, verified-count
+      bind findings, findings
+
+# In-memory SHA-256 shim and header pin verification for
+# deterministic testing.
+task verify-shim-bytes-pins
+  take pins, like list, like shim-pin
+  take file-contents
+    like hash
+      like text
+      like bytes
+  take discovered-headers, like list, like text
+  like shim-pin-report
+
+  flex findings, like list, like dock-audit-finding
+    make list
+
+  flex pinned-paths
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex verified-count, 0
+
+  walk pins
+    take pin, like shim-pin
+
+    pinned-paths.set(pin.path, true)
+
+    fork
+      case not(file-contents.has(pin.path))
+        findings.push
+          make-finding
+            bind kind, 'missing-file'
+            bind target, pin.path
+            bind detail, 'Pinned shim or header is missing from input map'
+      miss
+        firm content, file-contents.get(pin.path)
+        firm actual-digest, to-lower-case(digest-sha256-bytes-text(content))
+        firm expected-digest, to-lower-case(trim(pin.expected-sha256))
+
+        fork
+          case is-unequal(actual-digest, expected-digest)
+            findings.push
+              make-finding
+                bind kind, 'shim-digest-mismatch'
+                bind target, pin.path
+                bind detail
+                  'SHA-256 mismatch: expected {expected-digest}, got {actual-digest}'
+          miss
+            save verified-count, add(verified-count, 1)
+
+  walk discovered-headers
+    take header-path, like text
+
+    case not(pinned-paths.has(header-path))
+      findings.push
+        make-finding
+          bind kind, 'unlisted-header'
+          bind target, header-path
+          bind detail
+            'Discovered local header {header-path} is not listed in shim pins'
+
+  back
+    make shim-pin-report
+      bind passed, is-equal(findings.length, 0)
+      bind verified-count, verified-count
+      bind findings, findings
+
+# ---- GCC / Clang `-MMD` depfile parser and pin integration ----
+
+task unfold-depfile-continuations, mark private
+  take depfile-text, like text
+  like text
+
+  firm count, rune-count(depfile-text)
+  firm parts, make list
+
+  flex index, 0
+  flex skip-count, 0
+
+  walk case, is-below(index, count)
+    fork
+      case is-above(skip-count, 0)
+        save skip-count, subtract(skip-count, 1)
+      miss
+        firm code, rune-code-at(depfile-text, index)
+        flex next-code, -1
+        flex third-code, -1
+
+        case is-below(add(index, 1), count)
+          save next-code, rune-code-at(depfile-text, add(index, 1))
+
+        case is-below(add(index, 2), count)
+          save third-code, rune-code-at(depfile-text, add(index, 2))
+
+        fork
+          case and(is-equal(code, 92), is-equal(next-code, 10))
+            parts.push(' ')
+
+            save skip-count, 1
+          case
+            and
+              is-equal(code, 92)
+              is-equal(next-code, 13)
+              is-equal(third-code, 10)
+
+            parts.push(' ')
+
+            save skip-count, 2
+          case and(is-equal(code, 13), is-equal(next-code, 10))
+            parts.push(rune-to-text(10))
+
+            save skip-count, 1
+          case is-equal(code, 13)
+            parts.push(rune-to-text(10))
+          miss
+            parts.push(rune-to-text(code))
+
+    save index, add(index, 1)
+
+  back join(parts, '')
+
+task is-depfile-ascii-letter, mark private
+  take code, like number
+  like boolean
+
+  firm is-upper, and(is-minimum(code, 65), is-maximum(code, 90))
+  firm is-lower, and(is-minimum(code, 97), is-maximum(code, 122))
+
+  back or(is-upper, is-lower)
+
+task is-windows-drive-colon, mark private
+  take line, like text
+  take index, like number
+  take count, like number
+  like boolean
+
+  case
+    or
+      is-below(index, 1)
+      is-minimum(add(index, 1), count)
+
+    back false
+
+  firm previous, rune-code-at(line, subtract(index, 1))
+
+  case not(is-depfile-ascii-letter(previous))
+    back false
+
+  firm after, rune-code-at(line, add(index, 1))
+
+  case and(is-unequal(after, 47), is-unequal(after, 92))
+    back false
+  case is-equal(index, 1)
+    back true
+
+  firm before-letter, rune-code-at(line, subtract(index, 2))
+
+  back
+    or
+      is-equal(before-letter, 32)
+      is-equal(before-letter, 9)
+
+task find-depfile-rule-colon, mark private
+  take line, like text
+  like number
+
+  firm count, rune-count(line)
+
+  flex index, 0
+  flex escaped, false
+
+  walk case, is-below(index, count)
+    firm code, rune-code-at(line, index)
+
+    fork
+      case escaped
+        save escaped, false
+      case is-equal(code, 92)
+        save escaped, true
+      case is-equal(code, 58)
+        firm is-drive
+          is-windows-drive-colon
+            bind line, line
+            bind index, index
+            bind count, count
+
+        case not(is-drive)
+          back index
+
+    save index, add(index, 1)
+
+  back -1
+
+task collect-depfile-line-tokens, mark private
+  take dependency-slice, like text
+  like list, like text
+
+  firm count, rune-count(dependency-slice)
+
+  flex tokens, like list, like text
+    make list
+
+  flex buffer, like list, like text
+    make list
+
+  flex index, 0
+  flex skip-next, false
+
+  walk case, is-below(index, count)
+    fork
+      case skip-next
+        save skip-next, false
+      miss
+        firm code, rune-code-at(dependency-slice, index)
+        flex next-code, -1
+
+        case is-below(add(index, 1), count)
+          save next-code, rune-code-at(dependency-slice, add(index, 1))
+
+        fork
+          case or(is-equal(code, 32), is-equal(code, 9))
+            case is-above(buffer.length, 0)
+              tokens.push(join(buffer, ''))
+
+              save buffer, make list
+          case
+            and
+              is-equal(code, 92)
+              is-equal(next-code, 92)
+              is-equal(buffer.length, 0)
+
+            buffer.push(rune-to-text(92))
+            buffer.push(rune-to-text(92))
+
+            save skip-next, true
+          case
+            and
+              is-equal(code, 92)
+              or
+                is-equal(next-code, 32)
+                is-equal(next-code, 58)
+                is-equal(next-code, 35)
+                is-equal(next-code, 36)
+                is-equal(next-code, 92)
+
+            buffer.push(rune-to-text(next-code))
+
+            save skip-next, true
+          case and(is-equal(code, 36), is-equal(next-code, 36))
+            buffer.push('$')
+
+            save skip-next, true
+          miss
+            buffer.push(rune-to-text(code))
+
+    save index, add(index, 1)
+
+  case is-above(buffer.length, 0)
+    tokens.push(join(buffer, ''))
+
+  back tokens
+
+task extract-depfile-prerequisites, mark private
+  take depfile-text, like text
+  like list, like text
+
+  firm unfolded, unfold-depfile-continuations(depfile-text)
+  firm newline, rune-to-text(10)
+  firm logical-lines, unfolded.split(newline)
+
+  flex headers, like list, like text
+    make list
+
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk logical-lines
+    take raw-line, like text
+
+    firm cleaned, raw-line.trim()
+
+    case
+      and
+        is-present(cleaned)
+        not(cleaned.starts-with('#'))
+
+      firm colon-index, find-depfile-rule-colon(raw-line)
+
+      case is-minimum(colon-index, 0)
+        firm after-colon
+          raw-line.substring(add(colon-index, 1), rune-count(raw-line))
+
+        walk collect-depfile-line-tokens(after-colon)
+          take dependency-path, like text
+
+          case
+            and
+              is-present(dependency-path)
+              not(seen.has(dependency-path))
+
+            seen.set(dependency-path, true)
+            headers.push(dependency-path)
+
+  back headers
+
+# Parse a GCC/Clang `-MMD` Makefile dependency file into a
+# deduplicated list of prerequisite source and header paths,
+# handling `\<newline>` continuations and `\ ` escaped spaces.
+task parse-depfile-headers
+  take depfile-text, like text
+  like list, like text
+
+  back extract-depfile-prerequisites(depfile-text)
+
+# Parse a GCC/Clang `-MMD` depfile and verify all pinned shims
+# and discovered headers against in-memory file bytes.
+task verify-depfile-pins
+  take pins, like list, like shim-pin
+  take depfile-text, like text
+  take file-contents
+    like hash
+      like text
+      like bytes
+  like shim-pin-report
+
+  firm discovered-headers, parse-depfile-headers(depfile-text)
+
+  back
+    verify-shim-bytes-pins
+      bind pins, pins
+      bind file-contents, file-contents
+      bind discovered-headers, discovered-headers
+
+# Parse a GCC/Clang `-MMD` depfile and verify all pinned shims
+# and discovered headers on disk.
+task verify-depfile-pins-on-disk
+  take pins, like list, like shim-pin
+  take depfile-text, like text
+  like shim-pin-report
+
+  firm discovered-headers, parse-depfile-headers(depfile-text)
+  back verify-shim-pins(pins, discovered-headers)

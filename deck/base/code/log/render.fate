@@ -1,0 +1,1088 @@
+# Multi-mode log event renderers: pretty (interactive TTY),
+# minimal (CI plain), quiet (errors only), json (OTel-aligned
+# NDJSON), otel (OTLP LogRecord JSON), and structured browser
+# payload JSON. Shares error block rendering with
+# `@fate/base/error/render` and builds ANSI escapes dynamically
+# via `rune-to-text(27)`.
+mark stable
+
+load @fate/base/calendar
+  find format, name format-iso-time
+
+load @fate/base/error/render
+  find render-error-block
+
+load @fate/base/list
+  find join
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find rune-at, name rune-text-at
+  find contains
+  find pad-right
+  find substring
+  find trim
+
+load @fate/base/text/unicode
+  find rune-to-text
+  find to-runes
+
+load @fate/base/log/event
+  find level-label
+  find level-name
+  find level-rank
+  find log-error
+  find log-event
+  find log-field
+  find log-level
+  find log-mode
+  find log-value
+  find otel-severity-number
+  find otel-severity-text
+
+# ---- low-level formatting primitives ----
+
+task ansi-paint, mark private
+  take content, like text
+  take style-code, like text
+  take color, like boolean
+  like text
+
+  case not(color)
+    back content
+
+  firm escape, rune-to-text(27)
+  back '{escape}[{style-code}m{content}{escape}[0m'
+
+task severity-style, mark private
+  take level, like log-level
+  like text
+
+  sift level
+    case trace
+      back '90'
+    case debug
+      back '90'
+    case info
+      back '34'
+    case warn
+      back '33'
+    case error
+      back '31'
+    case fatal
+      back '1;97;41'
+
+task format-time-short
+  take time-ms, like number
+  take time-iso, like text
+  like text
+
+  case is-minimum(time-iso.length, 23)
+    back substring(time-iso, 11, 23)
+
+  firm computed, format-iso-time(time-ms)
+
+  case is-minimum(computed.length, 23)
+    back substring(computed, 11, 23)
+
+  back computed
+
+task needs-inline-quotes, mark private
+  take value, like text
+  like boolean
+
+  case is-absent(value)
+    back true
+
+  firm runes, to-runes(value)
+
+  walk runes
+    take code-point
+
+    case
+      or
+        is-equal(code-point, 32)
+        is-equal(code-point, 9)
+        is-equal(code-point, 10)
+        is-equal(code-point, 13)
+
+      back true
+    case or(is-equal(code-point, 34), is-equal(code-point, 61))
+      back true
+
+  back false
+
+task hex-digit, mark private
+  take nibble, like number
+  like text
+
+  firm digits, '0123456789abcdef'
+
+  case or(is-below(nibble, 0), is-above(nibble, 15))
+    back '0'
+
+  back rune-text-at(digits, nibble)
+
+task escape-json-text
+  take value, like text
+  like text
+
+  firm quote, rune-to-text(34)
+  firm slash, rune-to-text(92)
+  flex output, ''
+  firm runes, to-runes(value)
+
+  walk runes
+    take code-point
+
+    case is-equal(code-point, 34)
+      save output, '{output}{slash}{quote}'
+      turn next
+
+    case is-equal(code-point, 92)
+      save output, '{output}{slash}{slash}'
+      turn next
+
+    case is-equal(code-point, 8)
+      save output, '{output}{slash}b'
+      turn next
+
+    case is-equal(code-point, 9)
+      save output, '{output}{slash}t'
+      turn next
+
+    case is-equal(code-point, 10)
+      save output, '{output}{slash}n'
+      turn next
+
+    case is-equal(code-point, 12)
+      save output, '{output}{slash}f'
+      turn next
+
+    case is-equal(code-point, 13)
+      save output, '{output}{slash}r'
+      turn next
+
+    case is-below(code-point, 32)
+      firm high, divide(code-point, 16)
+      firm low, modulo(code-point, 16)
+      save output, '{output}{slash}u00{hex-digit(high)}{hex-digit(low)}'
+
+      turn next
+
+    firm piece, rune-to-text(code-point)
+    save output, '{output}{piece}'
+
+  back output
+
+task json-string
+  take value, like text
+  like text
+
+  firm quote, rune-to-text(34)
+  firm escaped, escape-json-text(value)
+
+  back '{quote}{escaped}{quote}'
+
+# ---- value scalar and tree formatting ----
+
+task is-scalar-value, mark private
+  take value, like log-value
+  like boolean
+
+  sift value
+    case text
+      take inner
+      firm line-feed, rune-to-text(10)
+
+      back not(contains(inner, line-feed))
+    case number
+      back true
+    case boolean
+      back true
+    case none
+      back true
+    case secret
+      back true
+    case personal
+      back true
+    case list
+      back false
+    case map
+      back false
+
+task is-flat-short-fields, mark private
+  take fields, like list, like log-field
+  like boolean
+
+  case is-above(fields.length, 4)
+    back false
+
+  walk fields
+    take entry
+
+    case not(is-scalar-value(entry.value))
+      back false
+
+  back true
+
+task format-scalar-inline, mark private
+  take value, like log-value
+  like text
+
+  sift value
+    case text
+      take inner
+
+      case needs-inline-quotes(inner)
+        back json-string(inner)
+
+      back inner
+    case number
+      take inner
+      back '{inner}'
+    case boolean
+      take inner
+
+      case inner
+        back 'true'
+
+      back 'false'
+    case none
+      back 'none'
+    case secret
+      back '[redacted]'
+    case personal
+      back '[redacted]'
+    case list
+      back '[...]'
+    case map
+      back '...'
+
+task format-compact-value, mark private
+  take value, like log-value
+  like text
+
+  sift value
+    case text
+      take inner
+
+      case needs-inline-quotes(inner)
+        back json-string(inner)
+
+      back inner
+    case number
+      take inner
+      back '{inner}'
+    case boolean
+      take inner
+
+      case inner
+        back 'true'
+
+      back 'false'
+    case none
+      back 'none'
+    case secret
+      back '[redacted]'
+    case personal
+      back '[redacted]'
+
+    case list
+      take items
+      flex parts, like list, like text
+        make list
+
+      walk items
+        take element
+        parts.push(format-compact-value(element))
+
+      firm joined, join(parts, ',')
+      back '[{joined}]'
+
+    case map
+      take entries
+      flex parts, like list, like text
+        make list
+
+      walk entries
+        take entry
+        parts.push('{entry.key}={format-compact-value(entry.value)}')
+
+      back join(parts, ' ')
+
+task render-value-tree, mark private
+  take value, like log-value
+  take indent, like text
+  take color, like boolean
+  like list, like text
+
+  flex lines, like list, like text
+    make list
+
+  sift value
+    case list
+      take items
+
+      walk items
+        take element
+
+        fork
+          case is-scalar-value(element)
+            firm dash, ansi-paint('-', '90', color)
+
+            lines.push('{indent}{dash} {format-scalar-inline(element)}')
+          miss
+            firm dash, ansi-paint('-', '90', color)
+
+            lines.push('{indent}{dash}')
+
+            firm nested, render-value-tree(element, '{indent}  ', color)
+
+            walk nested
+              take nested-line
+              lines.push(nested-line)
+
+    case map
+      take entries
+      firm nested, render-fields-tree(entries, indent, color)
+
+      walk nested
+        take nested-line
+        lines.push(nested-line)
+
+    miss lines.push('{indent}{format-scalar-inline(value)}')
+
+  back lines
+
+task render-fields-tree, mark private
+  take fields, like list, like log-field
+  take indent, like text
+  take color, like boolean
+  like list, like text
+
+  flex lines, like list, like text
+    make list
+  flex max-width, 0
+
+  walk fields
+    take entry
+
+    case and(is-scalar-value(entry.value), is-above(entry.key.length, max-width))
+      save max-width, entry.key.length
+
+  walk fields
+    take entry
+
+    fork
+      case is-scalar-value(entry.value)
+        firm padded, pad-right(entry.key, max-width, ' ')
+        firm styled-key, ansi-paint(padded, '90', color)
+
+        lines.push('{indent}{styled-key}  {format-scalar-inline(entry.value)}')
+      miss
+        firm styled-key, ansi-paint(entry.key, '90', color)
+
+        lines.push('{indent}{styled-key}')
+
+        firm nested, render-value-tree(entry.value, '{indent}  ', color)
+
+        walk nested
+          take nested-line
+          lines.push(nested-line)
+
+  back lines
+
+# ---- shared error cause flattening ----
+task collect-cause-errors, mark private
+  take failure, like log-error
+  like list, like log-error
+
+  flex chain, like list, like log-error
+    make list
+  flex current, failure.cause
+
+  walk size
+    bind base, 0
+    bind head, 32
+    hook next
+      sift current
+        case some
+          take inner
+          chain.push(inner)
+
+          save current, inner.cause
+        case none
+          halt
+
+  back chain
+
+task format-error-location, mark private
+  take file, like text
+  take line, like number
+  take column, like number
+  like text
+
+  case is-absent(file)
+    back ''
+
+  case is-above(line, 0)
+    case is-above(column, 0)
+      back '{file}:{line}:{column}'
+
+    back '{file}:{line}'
+
+  back file
+
+task collect-cause-lines, mark private
+  take failure, like log-error
+  like list, like text
+
+  flex lines, like list, like text
+    make list
+  firm causes, collect-cause-errors(failure)
+
+  walk causes
+    take item
+    flex label, item.kind
+    case is-absent(label)
+      save label, 'error'
+
+    case is-present(item.code)
+      save label, '{label}[{item.code}]'
+
+    flex head, label
+
+    case is-present(item.message)
+      save head, '{label}: {item.message}'
+
+    firm location, format-error-location(item.file, item.line, item.column)
+
+    case is-present(location)
+      save head, '{head} ({location})'
+
+    lines.push(head)
+
+  back lines
+
+# ---- pretty renderer ----
+
+task render-pretty
+  take event, like log-event
+  take color, like boolean
+  take show-stdlib, like boolean
+  like text
+
+  firm time-part
+    ansi-paint(format-time-short(event.time-ms, event.time-iso), '90', color)
+  firm level-part
+    ansi-paint(level-label(event.level), severity-style(event.level), color)
+  flex header, '{time-part}  {level-part}'
+
+  case is-present(event.scope)
+    firm scope-part, ansi-paint(event.scope, '90', color)
+    save header, '{header}  {scope-part}'
+
+  case is-present(event.message)
+    save header, '{header}  {event.message}'
+
+  case is-minimum(event.duration-ms, 0)
+    firm duration-part, ansi-paint('{event.duration-ms}ms', '90', color)
+    save header, '{header}  {duration-part}'
+
+  flex lines, like list, like text
+    make list
+  firm has-meta, or(is-present(event.request-id), is-present(event.trace-id))
+
+  fork
+    case and(is-above(event.fields.length, 0), is-flat-short-fields(event.fields))
+      flex inline-parts, like list, like text
+        make list
+
+      walk event.fields
+        take entry
+        firm key-text, ansi-paint('{entry.key}=', '90', color)
+
+        inline-parts.push('{key-text}{format-scalar-inline(entry.value)}')
+
+      case is-present(event.request-id)
+        firm req-key, ansi-paint('request=', '90', color)
+
+        inline-parts.push('{req-key}{event.request-id}')
+
+      case is-present(event.trace-id)
+        firm trace-key, ansi-paint('trace=', '90', color)
+
+        inline-parts.push('{trace-key}{event.trace-id}')
+
+      firm inline-joined, join(inline-parts, ' ')
+
+      lines.push('{header}  {inline-joined}')
+    miss
+      fork
+        case and(is-equal(event.fields.length, 0), has-meta)
+          flex meta-parts, like list, like text
+            make list
+
+          case is-present(event.request-id)
+            firm req-key, ansi-paint('request=', '90', color)
+
+            meta-parts.push('{req-key}{event.request-id}')
+
+          case is-present(event.trace-id)
+            firm trace-key, ansi-paint('trace=', '90', color)
+
+            meta-parts.push('{trace-key}{event.trace-id}')
+
+          firm meta-joined, join(meta-parts, ' ')
+
+          lines.push('{header}  {meta-joined}')
+        miss
+          lines.push(header)
+
+          case is-above(event.fields.length, 0)
+            firm tree-lines, render-fields-tree(event.fields, '  ', color)
+
+            walk tree-lines
+              take tree-line
+              lines.push(tree-line)
+
+          case is-present(event.request-id)
+            firm req-label, ansi-paint('request', '90', color)
+
+            lines.push('  {req-label}  {event.request-id}')
+
+          case is-present(event.trace-id)
+            firm trace-label, ansi-paint('trace', '90', color)
+
+            lines.push('  {trace-label}  {event.trace-id}')
+
+  sift event.error
+    case some
+      take failure
+      firm causes, collect-cause-lines(failure)
+      firm block
+        render-error-block
+          bind kind, failure.kind
+          bind code, failure.code
+          bind message, failure.message
+          bind hint, failure.hint
+          bind file, failure.file
+          bind line, failure.line
+          bind column, failure.column
+          bind source-lines, failure.source-lines
+          bind span-length, failure.span-length
+          bind flow, failure.frames
+          bind cause-lines, causes
+          bind color, color
+          bind show-stdlib, show-stdlib
+          bind indent, '  '
+
+      walk block
+        take block-line
+        lines.push(block-line)
+
+    case none
+      save lines, lines
+
+  back join(lines, rune-to-text(10))
+
+# ---- minimal renderer ----
+
+task render-minimal
+  take event, like log-event
+  like text
+
+  firm level-text, otel-severity-text(event.level)
+  flex line, level-text
+
+  case is-present(event.scope)
+    save line, '{line} {event.scope}:'
+
+  case is-present(event.message)
+    save line, '{line} {event.message}'
+
+  case is-minimum(event.duration-ms, 0)
+    save line, '{line} duration={event.duration-ms}ms'
+
+  walk event.fields
+    take entry
+    save line, '{line} {entry.key}={format-compact-value(entry.value)}'
+
+  case is-present(event.request-id)
+    save line, '{line} request={event.request-id}'
+
+  case is-present(event.trace-id)
+    save line, '{line} trace={event.trace-id}'
+
+  sift event.error
+    case some
+      take failure
+      flex kind-text, failure.kind
+
+      case is-absent(kind-text)
+        save kind-text, 'error'
+
+      fork
+        case is-present(failure.message)
+          save line, '{line} error={json-string('{kind-text}: {failure.message}')}'
+        miss
+          save line, '{line} error={kind-text}'
+
+    case none
+      save line, line
+
+  back trim(line)
+
+# ---- quiet renderer ----
+
+task render-quiet
+  take event, like log-event
+  take color, like boolean
+  take show-stdlib, like boolean
+  like text
+
+  case is-below(level-rank(event.level), 4)
+    back ''
+
+  back render-pretty(event, color, show-stdlib)
+
+# ---- deterministic JSON serializer ----
+
+task json-value, mark private
+  take value, like log-value
+  like text
+
+  sift value
+    case text
+      take inner
+      back json-string(inner)
+    case number
+      take inner
+      back '{inner}'
+    case boolean
+      take inner
+
+      case inner
+        back 'true'
+
+      back 'false'
+    case none
+      back 'null'
+    case secret
+      back json-string('[redacted]')
+    case personal
+      back json-string('[redacted]')
+
+    case list
+      take items
+      flex parts, like list, like text
+        make list
+
+      walk items
+        take element
+        parts.push(json-value(element))
+
+      firm joined, join(parts, ',')
+      back '[{joined}]'
+
+    case map
+      take entries
+      back json-fields-object(entries)
+
+task json-fields-object, mark private
+  take fields, like list, like log-field
+  like text
+
+  firm open-brace, rune-to-text(123)
+  firm close-brace, rune-to-text(125)
+  flex parts, like list, like text
+    make list
+
+  walk fields
+    take entry
+    firm key-json, json-string(entry.key)
+    firm value-json, json-value(entry.value)
+
+    parts.push('{key-json}:{value-json}')
+
+  firm joined, join(parts, ',')
+  back '{open-brace}{joined}{close-brace}'
+
+task json-text-list, mark private
+  take items, like list, like text
+  like text
+
+  flex parts, like list, like text
+    make list
+
+  walk items
+    take item
+    parts.push(json-string(item))
+
+  firm joined, join(parts, ',')
+  back '[{joined}]'
+
+task json-error-object, mark private
+  take failure, like log-error
+  like text
+
+  firm open-brace, rune-to-text(123)
+  firm close-brace, rune-to-text(125)
+  flex parts, like list, like text
+    make list
+
+  parts.push('{json-string('kind')}:{json-string(failure.kind)}')
+
+  case is-present(failure.code)
+    parts.push('{json-string('code')}:{json-string(failure.code)}')
+
+  parts.push('{json-string('message')}:{json-string(failure.message)}')
+
+  case is-present(failure.hint)
+    parts.push('{json-string('hint')}:{json-string(failure.hint)}')
+
+  case is-present(failure.file)
+    parts.push('{json-string('file')}:{json-string(failure.file)}')
+
+  case is-above(failure.line, 0)
+    parts.push('{json-string('line')}:{failure.line}')
+
+  case is-above(failure.column, 0)
+    parts.push('{json-string('column')}:{failure.column}')
+
+  case is-above(failure.source-lines.length, 0)
+    parts.push('{json-string('source_lines')}:{json-text-list(failure.source-lines)}')
+
+  case is-above(failure.span-length, 0)
+    parts.push('{json-string('span_length')}:{failure.span-length}')
+
+  case is-above(failure.frames.length, 0)
+    parts.push('{json-string('frames')}:{json-text-list(failure.frames)}')
+
+  firm causes, collect-cause-errors(failure)
+
+  case is-above(causes.length, 0)
+    flex cause-items, like list, like text
+      make list
+
+    walk causes
+      take cause-item
+      flex inner-parts, like list, like text
+        make list
+
+      inner-parts.push('{json-string('kind')}:{json-string(cause-item.kind)}')
+
+      case is-present(cause-item.code)
+        inner-parts.push('{json-string('code')}:{json-string(cause-item.code)}')
+
+      inner-parts.push('{json-string('message')}:{json-string(cause-item.message)}')
+
+      case is-present(cause-item.hint)
+        inner-parts.push('{json-string('hint')}:{json-string(cause-item.hint)}')
+
+      case is-present(cause-item.file)
+        inner-parts.push('{json-string('file')}:{json-string(cause-item.file)}')
+
+      case is-above(cause-item.line, 0)
+        inner-parts.push('{json-string('line')}:{cause-item.line}')
+
+      case is-above(cause-item.column, 0)
+        inner-parts.push('{json-string('column')}:{cause-item.column}')
+
+      firm inner-joined, join(inner-parts, ',')
+
+      cause-items.push('{open-brace}{inner-joined}{close-brace}')
+
+    firm causes-joined, join(cause-items, ',')
+
+    parts.push('{json-string('causes')}:[{causes-joined}]')
+
+  firm joined, join(parts, ',')
+  back '{open-brace}{joined}{close-brace}'
+
+# Deterministic NDJSON line with stable OTel-aligned key order.
+task render-json
+  take event, like log-event
+  like text
+
+  firm open-brace, rune-to-text(123)
+  firm close-brace, rune-to-text(125)
+  flex parts, like list, like text
+    make list
+
+  parts.push('{json-string('timestamp')}:{json-string(event.time-iso)}')
+  parts.push '{json-string('severity_text')}:{json-string(otel-severity-text(event.level))}'
+  parts.push('{json-string('severity_number')}:{otel-severity-number(event.level)}')
+  parts.push('{json-string('body')}:{json-string(event.message)}')
+  parts.push('{json-string('scope')}:{json-string(event.scope)}')
+  parts.push('{json-string('attributes')}:{json-fields-object(event.fields)}')
+
+  case is-present(event.trace-id)
+    parts.push('{json-string('trace_id')}:{json-string(event.trace-id)}')
+
+  case is-present(event.span-id)
+    parts.push('{json-string('span_id')}:{json-string(event.span-id)}')
+
+  case is-present(event.request-id)
+    parts.push('{json-string('request_id')}:{json-string(event.request-id)}')
+
+  case is-minimum(event.duration-ms, 0)
+    parts.push('{json-string('duration_ms')}:{event.duration-ms}')
+
+  case is-present(event.service)
+    parts.push('{json-string('service')}:{json-string(event.service)}')
+
+  case is-present(event.version)
+    parts.push('{json-string('version')}:{json-string(event.version)}')
+
+  case is-above(event.sequence, 0)
+    parts.push('{json-string('sequence')}:{event.sequence}')
+
+  sift event.error
+    case some
+      take failure
+      parts.push('{json-string('error')}:{json-error-object(failure)}')
+    case none
+      save parts, parts
+
+  firm joined, join(parts, ',')
+  back '{open-brace}{joined}{close-brace}'
+
+# ---- OpenTelemetry OTLP LogRecord JSON serializer ----
+
+task otel-any-value, mark private
+  take value, like log-value
+  like text
+
+  firm open-brace, rune-to-text(123)
+  firm close-brace, rune-to-text(125)
+
+  sift value
+    case text
+      take inner
+      back '{open-brace}{json-string('stringValue')}:{json-string(inner)}{close-brace}'
+    case number
+      take inner
+      back '{open-brace}{json-string('intValue')}:{json-string('{inner}')}{close-brace}'
+
+    case boolean
+      take inner
+
+      case inner
+        back '{open-brace}{json-string('boolValue')}:true{close-brace}'
+
+      back '{open-brace}{json-string('boolValue')}:false{close-brace}'
+
+    case none
+      back '{open-brace}{close-brace}'
+    case secret
+      back '{open-brace}{json-string('stringValue')}:{json-string('[redacted]')}{close-brace}'
+    case personal
+      back '{open-brace}{json-string('stringValue')}:{json-string('[redacted]')}{close-brace}'
+
+    case list
+      take items
+      flex parts, like list, like text
+        make list
+
+      walk items
+        take element
+        parts.push(otel-any-value(element))
+
+      firm joined, join(parts, ',')
+      back '{open-brace}{json-string('arrayValue')}:{open-brace}{json-string('values')}:[{joined}]{close-brace}{close-brace}'
+
+    case map
+      take entries
+      flex parts, like list, like text
+        make list
+
+      walk entries
+        take entry
+        parts.push(otel-kv(entry.key, otel-any-value(entry.value)))
+
+      firm joined, join(parts, ',')
+      back '{open-brace}{json-string('kvlistValue')}:{open-brace}{json-string('values')}:[{joined}]{close-brace}{close-brace}'
+
+task otel-kv, mark private
+  take key, like text
+  take value-json, like text
+  like text
+
+  firm open-brace, rune-to-text(123)
+  firm close-brace, rune-to-text(125)
+
+  back '{open-brace}{json-string('key')}:{json-string(key)},{json-string('value')}:{value-json}{close-brace}'
+
+task otel-string-attr, mark private
+  take key, like text
+  take value, like text
+  like text
+
+  firm open-brace, rune-to-text(123)
+  firm close-brace, rune-to-text(125)
+  firm wrapped
+    '{open-brace}{json-string('stringValue')}:{json-string(value)}{close-brace}'
+
+  back otel-kv(key, wrapped)
+
+task otel-int-attr, mark private
+  take key, like text
+  take value, like number
+  like text
+
+  firm open-brace, rune-to-text(123)
+  firm close-brace, rune-to-text(125)
+  firm wrapped
+    '{open-brace}{json-string('intValue')}:{json-string('{value}')}{close-brace}'
+
+  back otel-kv(key, wrapped)
+
+# Render an OpenTelemetry OTLP LogRecord JSON line. Uses string
+# nanosecond timestamp `"{time-ms}000000"` per OTLP proto3
+# fixed64 JSON encoding, avoiding 64-bit integer overflow on
+# TypeScript.
+task render-otel
+  take event, like log-event
+  like text
+
+  firm open-brace, rune-to-text(123)
+  firm close-brace, rune-to-text(125)
+  flex parts, like list, like text
+    make list
+  firm time-nano, '{event.time-ms}000000'
+
+  parts.push('{json-string('timeUnixNano')}:{json-string(time-nano)}')
+  parts.push('{json-string('severityNumber')}:{otel-severity-number(event.level)}')
+  parts.push '{json-string('severityText')}:{json-string(otel-severity-text(event.level))}'
+  parts.push '{json-string('body')}:{open-brace}{json-string('stringValue')}:{json-string(event.message)}{close-brace}'
+
+  flex attrs, like list, like text
+    make list
+
+  case is-present(event.scope)
+    attrs.push(otel-string-attr('code.scope', event.scope))
+
+  case is-present(event.request-id)
+    attrs.push(otel-string-attr('request.id', event.request-id))
+
+  case is-minimum(event.duration-ms, 0)
+    attrs.push(otel-int-attr('duration.ms', event.duration-ms))
+
+  case is-present(event.service)
+    attrs.push(otel-string-attr('service.name', event.service))
+
+  case is-present(event.version)
+    attrs.push(otel-string-attr('service.version', event.version))
+
+  walk event.fields
+    take entry
+    attrs.push(otel-kv(entry.key, otel-any-value(entry.value)))
+
+  sift event.error
+    case some
+      take failure
+
+      case is-present(failure.kind)
+        attrs.push(otel-string-attr('exception.type', failure.kind))
+
+      case is-present(failure.message)
+        attrs.push(otel-string-attr('exception.message', failure.message))
+
+      case is-above(failure.frames.length, 0)
+        attrs.push
+          otel-string-attr('exception.stacktrace', join(failure.frames, rune-to-text(10)))
+
+    case none
+      save attrs, attrs
+
+  firm attrs-joined, join(attrs, ',')
+
+  parts.push('{json-string('attributes')}:[{attrs-joined}]')
+
+  case is-present(event.trace-id)
+    parts.push('{json-string('traceId')}:{json-string(event.trace-id)}')
+
+  case is-present(event.span-id)
+    parts.push('{json-string('spanId')}:{json-string(event.span-id)}')
+
+  firm joined, join(parts, ',')
+  back '{open-brace}{joined}{close-brace}'
+
+# ---- browser sink structured JSON payload ----
+
+task render-browser-payload
+  take event, like log-event
+  like text
+
+  firm open-brace, rune-to-text(123)
+  firm close-brace, rune-to-text(125)
+  flex parts, like list, like text
+    make list
+  firm short-time, format-time-short(event.time-ms, event.time-iso)
+
+  parts.push('{json-string('time_short')}:{json-string(short-time)}')
+  parts.push('{json-string('time_iso')}:{json-string(event.time-iso)}')
+  parts.push('{json-string('level')}:{json-string(level-name(event.level))}')
+  parts.push('{json-string('scope')}:{json-string(event.scope)}')
+  parts.push('{json-string('message')}:{json-string(event.message)}')
+  parts.push('{json-string('fields')}:{json-fields-object(event.fields)}')
+
+  case is-minimum(event.duration-ms, 0)
+    parts.push('{json-string('duration_ms')}:{event.duration-ms}')
+
+  case is-present(event.request-id)
+    parts.push('{json-string('request_id')}:{json-string(event.request-id)}')
+
+  case is-present(event.trace-id)
+    parts.push('{json-string('trace_id')}:{json-string(event.trace-id)}')
+
+  case is-present(event.span-id)
+    parts.push('{json-string('span_id')}:{json-string(event.span-id)}')
+
+  case is-present(event.service)
+    parts.push('{json-string('service')}:{json-string(event.service)}')
+
+  case is-present(event.version)
+    parts.push('{json-string('version')}:{json-string(event.version)}')
+
+  case is-above(event.sequence, 0)
+    parts.push('{json-string('sequence')}:{event.sequence}')
+
+  sift event.error
+    case some
+      take failure
+      parts.push('{json-string('error')}:{json-error-object(failure)}')
+    case none
+      save parts, parts
+
+  firm joined, join(parts, ',')
+  back '{open-brace}{joined}{close-brace}'
+
+# ---- unified mode dispatcher ----
+task render-event
+  take event, like log-event
+  take mode, like log-mode
+  take color, like boolean
+  take show-stdlib, like boolean
+  like text
+
+  sift mode
+    case pretty
+      back render-pretty(event, color, show-stdlib)
+    case minimal
+      back render-minimal(event)
+    case quiet
+      back render-quiet(event, color, show-stdlib)
+    case json
+      back render-json(event)
+    case browser
+      back render-browser-payload(event)
+    case otel
+      back render-otel(event)
+    case memory
+      back render-json(event)

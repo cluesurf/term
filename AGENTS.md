@@ -11,7 +11,7 @@ Run `term teach --print` (or read `note/authoring-prompt.md`) for the single-fil
 ### Project layout
 
 - Place only `deck.term` at a project root. Put source modules under `code/` and tests under `test/`.
-- A manifest declares `deck @alice/tools`, `head 'Small tools'`, `mark '1.4.2'`, `boot ./code/boot`, and `link @term/base, mark '0.0.x'`. `code ./src` overrides the default `./code` root.
+- A manifest declares `deck @alice/tools`, `head 'Small tools'`, `mark '1.4.2'`, `boot ./code/boot`, and `link @fate/base, mark '0.0.x'`. `code ./src` overrides the default `./code` root.
 - Use `kebab-case` for directories, files, and identifiers. Never abbreviate names (`argument`, `configuration`, `directory`, `environment`, `maximum`, `minimum`, `notice`, `position`, `sequence`).
 - Use `rune` instead of `char` for Unicode code-point APIs (`rune-count`, `rune-at`, `rune-code-at`).
 - Canonical stdlib verbs: `rune-count`, `rune-at`, `rune-code-at`, `get-or`, `json.format`, `now-instant`, `now-monotonic`, and receiver methods (`xs.contains(v)`, `items.push(v)`).
@@ -25,7 +25,7 @@ Concise `.term` syntax is the default everywhere. Add `mark base` inside a `role
 - Strings use single quotes with `{expr}` interpolation (`'hello {name}'`). Concatenate text with interpolation, never `add`. Use indented `text` blocks for multi-line strings (never `\n`-escaped single-line blobs), and indented `role <language>` (`typescript`, `rust`, `swift`, `kotlin`, `code`) for verbatim host code.
 - Immutable bindings and module constants use `firm <name>, <value>`. Mutable locals use `flex <name>, <value>`, and `save <name>, <value>` reassigns an existing `flex` binding without shadowing inside inner blocks.
 - Dot-member access reads fields and dynamic indices (`user.name`, `items.{index}`). Slash `/` stays for import paths, file paths, globs, URL routes, and math division (never `user/name`).
-- Imports: `load @term/base/list` with `find get`, or `load @term/base/list, find get, name fetch-item` (never `find get as fetch-item`).
+- Imports: `load @fate/base/list` with `find get`, or `load @fate/base/list, find get, name fetch-item` (never `find get as fetch-item`).
 - Types: single-argument generics stay inline (`like list, like text` or `like list text`). Multi-argument generics take comma-separated arguments (`like hash text, number`) or indented sibling `like` children (`like hash` with indented `like text` and `like number`).
 - Hash literals use `make hash` with indented `save 'key', value` entries, never `bind`.
 - Forms, traits, and tasks: `form` defines records (`link` fields, `slot` positional fields) or tagged unions (`case` arms), declares generic type parameters with `suit <param>` (optional `need <mask>`), and implements traits inline with `wear <mask>`. Construct with `make user` + `bind field, value` (or `make ok, bind value, value`). `task` takes optional `suit` type parameters, `take` parameters (trailing `mark rest` for variadics, `rest xs` at call sites), a standalone `like` return type, and returns with `back value`.
@@ -53,20 +53,20 @@ Every package lives under `deck/` and is named by the `deck <name>` line of its 
 
 | package | path | what it is |
 | --- | --- | --- |
-| `@term/application` | `deck/application/` | web SSR/signals, HTTP routing, Canvas/2D/3D, Compose, UIKit, terminal |
-| `@term/audit` | `deck/audit/` | dependency, code, and security advisory scanning |
-| `@term/base` | `deck/base/` | the standard library |
-| `@term/benchmark` | `deck/benchmark/` | the `term benchmark compare` cross-backend benchmark runner |
-| `@term/command` | `deck/command/` | the CLI, built to `host/native/term` and `host/line.js` |
-| `@term/compiler` | `deck/compiler/` | parser, mill, type checker, proof kernel, IR optimizer, target emitters |
-| `@term/data` | `deck/data/` | the data dialect, JSON and binary codecs, typed encode/decode |
-| `@term/grammar` | `deck/grammar/` | tree dialects, text/binary format readers, ahead-of-time grammar compiler |
-| `@term/interface` | `deck/interface/` | headless UI components, layout, styling, accessibility |
-| `@term/language-server` | `deck/language-server/` | LSP server and VS Code extension |
-| `@term/native` | `deck/native/` | native desktop and mobile webview shell (window, bridge, device APIs) |
-| `@term/package` | `deck/package/` | package manager, manifests, lockfiles, signed OCI bundles |
-| `@term/platform` | `deck/platform/` | platform bindings, typed handles for host APIs |
-| `@term/test` | `deck/test/` | test, property checking, differential fuzzing, and SMT helpers |
+| `@fate/application` | `deck/application/` | web SSR/signals, HTTP routing, Canvas/2D/3D, Compose, UIKit, terminal |
+| `@fate/audit` | `deck/audit/` | dependency, code, and security advisory scanning |
+| `@fate/base` | `deck/base/` | the standard library |
+| `@fate/benchmark` | `deck/benchmark/` | the `term benchmark compare` cross-backend benchmark runner |
+| `@fate/command` | `deck/command/` | the CLI, built to `host/native/term` and `host/line.js` |
+| `@fate/compiler` | `deck/compiler/` | parser, mill, type checker, proof kernel, IR optimizer, target emitters |
+| `@fate/data` | `deck/data/` | the data dialect, JSON and binary codecs, typed encode/decode |
+| `@fate/grammar` | `deck/grammar/` | tree dialects, text/binary format readers, ahead-of-time grammar compiler |
+| `@fate/interface` | `deck/interface/` | headless UI components, layout, styling, accessibility |
+| `@fate/language-server` | `deck/language-server/` | LSP server and VS Code extension |
+| `@fate/native` | `deck/native/` | native desktop and mobile webview shell (window, bridge, device APIs) |
+| `@fate/package` | `deck/package/` | package manager, manifests, lockfiles, signed OCI bundles |
+| `@fate/platform` | `deck/platform/` | platform bindings, typed handles for host APIs |
+| `@fate/test` | `deck/test/` | test, property checking, differential fuzzing, and SMT helpers |
 
 ### Repository paths
 
@@ -123,7 +123,7 @@ Environment variables read by repo tools: `TERM_ROOT` (the root), `TERM_PARENT_R
 
 ### On disk
 
-Everything Term keeps lives under `.base/@term/code/`, built in one place (`projectHome`, `userHome`). Environment variables are `TERM_*`, never a bare `TERM`. All ephemeral test or scratch files belong in `tmp/` inside the repository.
+Everything Term keeps lives under `.base/@fate/code/`, built in one place (`projectHome`, `userHome`). Environment variables are `TERM_*`, never a bare `TERM`. All ephemeral test or scratch files belong in `tmp/` inside the repository.
 
 ### Never
 
@@ -132,7 +132,7 @@ Everything Term keeps lives under `.base/@term/code/`, built in one place (`proj
 - Use `take` inside a `load`, or `find X as Y`.
 - Use `term` for strings, or any manifest/module extension other than `.term`.
 - Name a task with a module prefix.
-- Add user docs to this repository. User docs go to the `term.surf` site.
+- Add user docs to this repository. User docs go to the `fate.surf` site.
 - Commit an absolute path, a home path into one machine, or a path that climbs out of the root (`pnpm term:self-contained` fails on one, and any fake root a test needs goes in `task/term/self-contained.allow`).
 
 ### Always

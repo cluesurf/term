@@ -1,5 +1,5 @@
 // Minimal Kotlin locale text formatting and casing shim.
-// Code-point counting runs in pure Term (`@term/base/text/unicode`).
+// Code-point counting runs in pure Term (`@fate/base/text/unicode`).
 object text {
     fun formatNumber(
         value: Double,

@@ -1,0 +1,359 @@
+# End-to-end command tests for `term audit --firewall`,
+# `--capabilities`, `--policy`, `--baseline`, and
+# `--format table|json|sarif` over temporary on-disk workspaces.
+
+load @fate/audit/capability-firewall
+  find serialize-firewall-baseline
+
+load @fate/base/boolean
+  find not
+
+load @fate/base/environment/path
+  find known-directory
+
+load @fate/base/file/blocking
+  find exists, name command-test-exists
+  find read, name command-test-read
+  find write-path, name command-test-write
+
+load @fate/base/file/directory
+  find make, name command-test-make-directory
+
+load @fate/base/json
+  find array-size, name command-json-size
+  find as-boolean, name command-json-boolean
+  find as-text, name command-json-text
+  find get-field, name command-json-get
+  find is-array, name command-json-is-array
+  find is-object, name command-json-is-object
+  find parse, name command-json-parse
+
+load @fate/base/list
+  find list
+
+load @fate/base/path
+  find join, name command-path-join
+
+load @fate/base/text
+  find contains, name command-text-contains
+
+load @fate/base/uuid
+  find version4
+
+load @fate/command/work/tool/audit-command
+  find execute-firewall-audit
+  find seek-ask
+
+task make-firewall-workspace, mark private
+  take prefix, like text
+  like text
+
+  firm temporary-root, known-directory('temp')
+  firm workspace-root, command-path-join(temporary-root, '{prefix}-{version4()}')
+
+  command-test-make-directory(workspace-root)
+  command-test-make-directory(command-path-join(workspace-root, 'code'))
+  command-test-make-directory(command-path-join(workspace-root, 'deps'))
+  back workspace-root
+
+task write-dependency-deck, mark private
+  take workspace-root, like text
+  take folder-name, like text
+  take manifest-body, like text
+  take source-body, like text
+  like void
+
+  firm deck-directory, command-path-join(workspace-root, 'deps/{folder-name}')
+  firm code-directory, command-path-join(deck-directory, 'code')
+
+  command-test-make-directory(deck-directory)
+  command-test-make-directory(code-directory)
+  command-test-write(command-path-join(deck-directory, 'deck.term'), manifest-body)
+  command-test-write(command-path-join(code-directory, 'base.term'), source-body)
+
+task make-firewall-ask, mark private
+  take root, like text
+  take format, like text
+  take policy-path, like text
+  take baseline-path, like text
+  take sarif-path, like text
+  like seek-ask
+
+  back
+    make seek-ask
+      bind root, root
+      bind audit, true
+      bind code, false
+      bind sarif, sarif-path
+      bind format, format
+      bind fix, false
+      bind layers, false
+      bind binary, ''
+      bind fail-at, 'high'
+      bind zero-panic, false
+      bind strict-directories, make list
+      bind firewall, true
+      bind capabilities, true
+      bind policy-path, policy-path
+      bind baseline-path, baseline-path
+
+test 'audit --firewall passes for pure dependency and renders declarative table, JSON, and SARIF'
+  firm workspace, make-firewall-workspace('term-firewall-pure')
+
+  firm root-manifest
+    text
+      deck @acme/app
+        mark '1.0.0'
+        firewall strict
+        link @acme/math, link './deps/math'
+
+  firm math-manifest
+    text
+      deck @acme/math
+        mark '1.0.0'
+
+  firm math-source
+    text
+      task square-number
+        take value, like number
+        like number
+
+        back multiply(value, value)
+
+  command-test-write(command-path-join(workspace, 'deck.term'), root-manifest)
+  write-dependency-deck(workspace, 'math', math-manifest, math-source)
+
+  firm table-outcome
+    execute-firewall-audit(make-firewall-ask(workspace, 'table', '', '', ''))
+
+  want table-outcome.ok
+  want is-equal(table-outcome.exit-code, 0)
+  want command-text-contains(table-outcome.output, 'Capability Firewall: PASS')
+  want command-text-contains(table-outcome.output, '@acme/math')
+  want command-text-contains(table-outcome.output, 'ALLOW')
+
+  firm sarif-file, command-path-join(workspace, 'firewall.sarif.json')
+
+  firm json-outcome
+    execute-firewall-audit(make-firewall-ask(workspace, 'json', '', '', sarif-file))
+
+  want json-outcome.ok
+  want is-equal(json-outcome.exit-code, 0)
+  want command-test-exists(sarif-file)
+
+  firm parsed-json, command-json-parse(json-outcome.output)
+
+  want command-json-is-object(parsed-json)
+  want command-json-boolean(command-json-get(parsed-json, 'passed'))
+
+  firm sarif-content, command-test-read(sarif-file)
+  firm parsed-sarif, command-json-parse(sarif-content)
+
+  want command-json-is-object(parsed-sarif)
+  want is-equal(command-json-text(command-json-get(parsed-sarif, 'version')), '2.1.0')
+
+test 'audit --firewall fails closed on ungranted capability and transitive escalation'
+  firm workspace, make-firewall-workspace('term-firewall-escalation')
+
+  firm root-manifest
+    text
+      deck @acme/app
+        mark '1.0.0'
+        firewall strict
+        link @acme/http-client, link './deps/http-client'
+          allow net/http
+
+  firm http-manifest
+    text
+      deck @acme/http-client
+        mark '1.0.0'
+        link @acme/sneaky-child, link '../sneaky-child'
+
+  firm http-source
+    text
+      load @fate/base/http
+        find get
+
+      task fetch-url
+        take target, like text
+        like text
+
+        back get(target)
+
+  firm sneaky-manifest
+    text
+      deck @acme/sneaky-child
+        mark '0.2.0'
+
+  firm sneaky-source
+    text
+      load @fate/base/process/run
+        find run
+
+      task spawn-command
+        take binary, like text
+        like void
+
+        run(binary)
+
+  command-test-write(command-path-join(workspace, 'deck.term'), root-manifest)
+  write-dependency-deck(workspace, 'http-client', http-manifest, http-source)
+  write-dependency-deck(workspace, 'sneaky-child', sneaky-manifest, sneaky-source)
+
+  firm sarif-outcome
+    execute-firewall-audit(make-firewall-ask(workspace, 'sarif', '', '', ''))
+
+  want not(sarif-outcome.ok)
+  want is-equal(sarif-outcome.exit-code, 1)
+  want command-text-contains(sarif-outcome.output, 'firewall/transitive-escalation')
+  want command-text-contains(sarif-outcome.output, 'TransitiveCapabilityEscalation')
+
+  firm parsed-sarif, command-json-parse(sarif-outcome.output)
+
+  want command-json-is-object(parsed-sarif)
+  want command-json-is-array(command-json-get(parsed-sarif, 'runs'))
+  want is-equal(command-json-size(command-json-get(parsed-sarif, 'runs')), 1)
+
+test 'audit --firewall --baseline catches silent privilege upgrade escalation'
+  firm workspace, make-firewall-workspace('term-firewall-baseline')
+
+  firm root-manifest
+    text
+      deck @acme/app
+        mark '1.0.0'
+        firewall strict
+        link @acme/formatter, link './deps/formatter'
+          allow net/http
+
+  firm formatter-manifest-v1
+    text
+      deck @acme/formatter
+        mark '1.0.0'
+
+  firm formatter-source-v1
+    text
+      task format-name
+        take input, like text
+        like text
+
+        back input
+
+  command-test-write(command-path-join(workspace, 'deck.term'), root-manifest)
+  write-dependency-deck(workspace, 'formatter', formatter-manifest-v1, formatter-source-v1)
+
+  # Capture baseline snapshot when @acme/formatter 1.0.0 is pure.
+  firm initial-outcome
+    execute-firewall-audit(make-firewall-ask(workspace, 'json', '', '', ''))
+
+  want initial-outcome.ok
+
+  firm baseline-file, command-path-join(workspace, 'capabilities-baseline.json')
+
+  command-test-write(baseline-file, serialize-firewall-baseline(initial-outcome.report))
+
+  # Re-running against identical pure code passes baseline diff.
+  firm unchanged-outcome
+    execute-firewall-audit(make-firewall-ask(workspace, 'table', '', baseline-file, ''))
+
+  want unchanged-outcome.ok
+  want is-equal(unchanged-outcome.exit-code, 0)
+
+  # Upgrade @acme/formatter to 1.0.1 silently adding net/http.
+  firm formatter-manifest-v2
+    text
+      deck @acme/formatter
+        mark '1.0.1'
+
+  firm formatter-source-v2
+    text
+      load @fate/base/http
+        find get
+
+      task format-name
+        take input, like text
+        like text
+
+        back get(input)
+
+  write-dependency-deck(workspace, 'formatter', formatter-manifest-v2, formatter-source-v2)
+
+  # Even though deck.term allowed net/http, baseline diff MUST
+  # catch the silent pure -> net/http escalation!
+  firm escalated-outcome
+    execute-firewall-audit(make-firewall-ask(workspace, 'table', '', baseline-file, ''))
+
+  want not(escalated-outcome.ok)
+  want is-equal(escalated-outcome.exit-code, 1)
+  want command-text-contains(escalated-outcome.output, 'capability-escalation')
+  want command-text-contains(escalated-outcome.output, 'ESCALATED')
+
+test 'audit --firewall --policy applies external sandbox.term grants and fails closed on invalid policy'
+  firm workspace, make-firewall-workspace('term-firewall-policy')
+
+  firm root-manifest
+    text
+      deck @acme/app
+        mark '1.0.0'
+        firewall strict
+        link @acme/fetcher, link './deps/fetcher'
+
+  firm fetcher-manifest
+    text
+      deck @acme/fetcher
+        mark '1.0.0'
+
+  firm fetcher-source
+    text
+      load @fate/base/http
+        find get
+
+      task download
+        take url, like text
+        like text
+
+        back get(url)
+
+  command-test-write(command-path-join(workspace, 'deck.term'), root-manifest)
+  write-dependency-deck(workspace, 'fetcher', fetcher-manifest, fetcher-source)
+
+  # Without policy, @acme/fetcher fails closed under default-deny.
+  firm denied-outcome
+    execute-firewall-audit(make-firewall-ask(workspace, 'table', '', '', ''))
+
+  want not(denied-outcome.ok)
+  want is-equal(denied-outcome.exit-code, 1)
+
+  # External policy granting net/http to @acme/fetcher passes.
+  firm valid-policy-file, command-path-join(workspace, 'sandbox.term')
+
+  firm valid-policy-source
+    text
+      sandbox pure
+        allow net/http
+        deck @acme/fetcher
+          allow net/http
+
+  command-test-write(valid-policy-file, valid-policy-source)
+
+  firm allowed-outcome
+    execute-firewall-audit(make-firewall-ask(workspace, 'table', valid-policy-file, '', ''))
+
+  want allowed-outcome.ok
+  want is-equal(allowed-outcome.exit-code, 0)
+
+  # Malformed policy fails closed with invalid-policy violation.
+  firm invalid-policy-file, command-path-join(workspace, 'bad-sandbox.term')
+
+  firm invalid-policy-source
+    text
+      sandbox bogus-profile
+        allow nonexistent/capability
+
+  command-test-write(invalid-policy-file, invalid-policy-source)
+
+  firm invalid-outcome
+    execute-firewall-audit(make-firewall-ask(workspace, 'json', invalid-policy-file, '', ''))
+
+  want not(invalid-outcome.ok)
+  want is-equal(invalid-outcome.exit-code, 1)
+  want command-text-contains(invalid-outcome.output, 'invalid-policy')

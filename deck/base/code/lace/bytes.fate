@@ -1,0 +1,871 @@
+# Zero-copy binary streaming sink for Term's `lace` DSL
+# (`mark bytes`). Writes raw octets, UTF-8 text, fixed-width
+# little-endian and big-endian integers, unsigned LEB128
+# varints, and automatic length-prefixed spans while tracking
+# the exact byte offset written so far.
+mark stable
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-or
+  find unsigned-shift-right
+
+load @fate/base/byte-builder
+  find byte-builder
+  find make-byte-builder
+
+load @fate/base/bytes
+  find bytes
+  find join-bytes
+  find length, name bytes-length
+  find slice, name bytes-slice
+  find to-byte-list
+
+load @fate/base/list
+  find list
+
+# Open span bookmark recording the 4-byte placeholder offset in
+# `builder` and the logical `offset` when `begin-span` ran.
+form span-mark
+  link builder-position, like number
+  link logical-offset, like number
+
+# Deferred varint header replacement applied once during
+# `finish-bytes`, replacing the 4 reserved placeholder bytes at
+# `builder-position` with `header`.
+form varint-patch
+  link builder-position, like number
+  link header, like bytes
+
+# Shared mutable binary streaming sink passed by reference
+# across nested `lace` invocations. Backed by a contiguous
+# `byte-builder` (1 byte per octet), with O(1) in-place patching
+# for `u32-le`/`u32-be` spans and single-pass flattening for
+# varint spans.
+form byte-sink, mark shared
+  link builder, like byte-builder
+  link offset, like number
+  link span-starts, like list, like span-mark
+  link varint-patches, like list, like varint-patch
+
+# Two octets representing a packed 16-bit unsigned integer in
+# wire order.
+form encoded-u16
+  link byte-zero, like number
+  link byte-one, like number
+
+# Four octets representing a packed 32-bit unsigned integer in
+# wire order.
+form encoded-u32
+  link byte-zero, like number
+  link byte-one, like number
+  link byte-two, like number
+  link byte-three, like number
+
+# Encode `value` in `[0, 65535]` as two little-endian octets,
+# proving both bytes lie in `[0, 255]` and reconstruct `value`
+# identically.
+task encode-u16-little
+  take value, like number
+  like encoded-u16
+
+  lead and(is-minimum(value, 0), is-maximum(value, 65535))
+  land and(is-minimum(back.byte-zero, 0), is-maximum(back.byte-zero, 255))
+  land and(is-minimum(back.byte-one, 0), is-maximum(back.byte-one, 255))
+  land is-equal(add(back.byte-zero, multiply(back.byte-one, 256)), value)
+
+  firm high-byte, divide(value, 256)
+  firm low-byte, subtract(value, multiply(high-byte, 256))
+
+  back
+    make encoded-u16
+      bind byte-zero, low-byte
+      bind byte-one, high-byte
+
+# Decode two little-endian octets in `[0, 255]` into `[0, 65535]`.
+task decode-u16-little
+  take byte-zero, like number
+  take byte-one, like number
+  like number
+
+  lead
+    and
+      is-minimum(byte-zero, 0)
+      is-maximum(byte-zero, 255)
+      is-minimum(byte-one, 0)
+      is-maximum(byte-one, 255)
+  land and(is-minimum(back, 0), is-maximum(back, 65535))
+  land is-equal(back, add(byte-zero, multiply(byte-one, 256)))
+
+  back add(byte-zero, multiply(byte-one, 256))
+
+# Encode `value` in `[0, 65535]` as two big-endian octets,
+# proving both bytes lie in `[0, 255]` and reconstruct `value`
+# identically.
+task encode-u16-big
+  take value, like number
+  like encoded-u16
+
+  lead and(is-minimum(value, 0), is-maximum(value, 65535))
+  land and(is-minimum(back.byte-zero, 0), is-maximum(back.byte-zero, 255))
+  land and(is-minimum(back.byte-one, 0), is-maximum(back.byte-one, 255))
+  land is-equal(add(multiply(back.byte-zero, 256), back.byte-one), value)
+
+  firm high-byte, divide(value, 256)
+  firm low-byte, subtract(value, multiply(high-byte, 256))
+
+  back
+    make encoded-u16
+      bind byte-zero, high-byte
+      bind byte-one, low-byte
+
+# Decode two big-endian octets in `[0, 255]` into `[0, 65535]`.
+task decode-u16-big
+  take byte-zero, like number
+  take byte-one, like number
+  like number
+
+  lead
+    and
+      is-minimum(byte-zero, 0)
+      is-maximum(byte-zero, 255)
+      is-minimum(byte-one, 0)
+      is-maximum(byte-one, 255)
+  land and(is-minimum(back, 0), is-maximum(back, 65535))
+  land is-equal(back, add(multiply(byte-zero, 256), byte-one))
+
+  back add(multiply(byte-zero, 256), byte-one)
+
+# Encode `value` in `[0, 4294967295]` as four little-endian
+# octets, proving every byte lies in `[0, 255]` and reconstructs
+# `value` identically.
+task encode-u32-little
+  take value, like number
+  like encoded-u32
+
+  lead and(is-minimum(value, 0), is-maximum(value, 4294967295))
+  land and(is-minimum(back.byte-zero, 0), is-maximum(back.byte-zero, 255))
+  land and(is-minimum(back.byte-one, 0), is-maximum(back.byte-one, 255))
+  land and(is-minimum(back.byte-two, 0), is-maximum(back.byte-two, 255))
+  land and(is-minimum(back.byte-three, 0), is-maximum(back.byte-three, 255))
+  land
+    is-equal
+      add
+        back.byte-zero
+        add
+          multiply(back.byte-one, 256)
+          add(multiply(back.byte-two, 65536), multiply(back.byte-three, 16777216))
+      value
+
+  firm shifted-24, divide(value, 16777216)
+  firm shifted-16, divide(value, 65536)
+  firm shifted-8, divide(value, 256)
+
+  firm octet-three, shifted-24
+  firm octet-two, subtract(shifted-16, multiply(shifted-24, 256))
+  firm octet-one, subtract(shifted-8, multiply(shifted-16, 256))
+  firm octet-zero, subtract(value, multiply(shifted-8, 256))
+
+  back
+    make encoded-u32
+      bind byte-zero, octet-zero
+      bind byte-one, octet-one
+      bind byte-two, octet-two
+      bind byte-three, octet-three
+
+# Decode four little-endian octets in `[0, 255]` into
+# `[0, 4294967295]`.
+task decode-u32-little
+  take byte-zero, like number
+  take byte-one, like number
+  take byte-two, like number
+  take byte-three, like number
+  like number
+
+  lead
+    and
+      is-minimum(byte-zero, 0)
+      is-maximum(byte-zero, 255)
+      is-minimum(byte-one, 0)
+      is-maximum(byte-one, 255)
+      is-minimum(byte-two, 0)
+      is-maximum(byte-two, 255)
+      is-minimum(byte-three, 0)
+      is-maximum(byte-three, 255)
+  land and(is-minimum(back, 0), is-maximum(back, 4294967295))
+  land
+    is-equal
+      back
+      add
+        byte-zero
+        add
+          multiply(byte-one, 256)
+          add(multiply(byte-two, 65536), multiply(byte-three, 16777216))
+
+  back
+    add
+      byte-zero
+      add
+        multiply(byte-one, 256)
+        add(multiply(byte-two, 65536), multiply(byte-three, 16777216))
+
+# Encode `value` in `[0, 4294967295]` as four big-endian octets,
+# proving every byte lies in `[0, 255]` and reconstructs `value`
+# identically.
+task encode-u32-big
+  take value, like number
+  like encoded-u32
+
+  lead and(is-minimum(value, 0), is-maximum(value, 4294967295))
+  land and(is-minimum(back.byte-zero, 0), is-maximum(back.byte-zero, 255))
+  land and(is-minimum(back.byte-one, 0), is-maximum(back.byte-one, 255))
+  land and(is-minimum(back.byte-two, 0), is-maximum(back.byte-two, 255))
+  land and(is-minimum(back.byte-three, 0), is-maximum(back.byte-three, 255))
+  land
+    is-equal
+      add
+        multiply(back.byte-zero, 16777216)
+        add
+          multiply(back.byte-one, 65536)
+          add(multiply(back.byte-two, 256), back.byte-three)
+      value
+
+  firm shifted-24, divide(value, 16777216)
+  firm shifted-16, divide(value, 65536)
+  firm shifted-8, divide(value, 256)
+
+  firm octet-three, shifted-24
+  firm octet-two, subtract(shifted-16, multiply(shifted-24, 256))
+  firm octet-one, subtract(shifted-8, multiply(shifted-16, 256))
+  firm octet-zero, subtract(value, multiply(shifted-8, 256))
+
+  back
+    make encoded-u32
+      bind byte-zero, octet-three
+      bind byte-one, octet-two
+      bind byte-two, octet-one
+      bind byte-three, octet-zero
+
+# Decode four big-endian octets in `[0, 255]` into
+# `[0, 4294967295]`.
+task decode-u32-big
+  take byte-zero, like number
+  take byte-one, like number
+  take byte-two, like number
+  take byte-three, like number
+  like number
+
+  lead
+    and
+      is-minimum(byte-zero, 0)
+      is-maximum(byte-zero, 255)
+      is-minimum(byte-one, 0)
+      is-maximum(byte-one, 255)
+      is-minimum(byte-two, 0)
+      is-maximum(byte-two, 255)
+      is-minimum(byte-three, 0)
+      is-maximum(byte-three, 255)
+  land and(is-minimum(back, 0), is-maximum(back, 4294967295))
+  land
+    is-equal
+      back
+      add
+        multiply(byte-zero, 16777216)
+        add
+          multiply(byte-one, 65536)
+          add(multiply(byte-two, 256), byte-three)
+
+  back
+    add
+      multiply(byte-zero, 16777216)
+      add
+        multiply(byte-one, 65536)
+        add(multiply(byte-two, 256), byte-three)
+
+# Create an empty `byte-sink`.
+task make-byte-sink
+  like byte-sink
+
+  land is-equal(back.offset, 0)
+
+  flex span-starts, make list
+  flex varint-patches, make list
+
+  back
+    make byte-sink
+      bind builder, make-byte-builder()
+      bind offset, 0
+      bind span-starts, span-starts
+      bind varint-patches, varint-patches
+
+# Write one unsigned 8-bit integer (low 8 bits).
+task write-u8
+  take sink, like byte-sink
+  take value, like number
+  like byte-sink
+
+  sink.builder.append-byte(value)
+  save sink.offset, add(sink.offset, 1)
+
+  back sink
+
+# Write all bytes from a `bytes` buffer into `sink`.
+task write-bytes
+  take sink, like byte-sink
+  take value, like bytes
+  like byte-sink
+
+  firm total, bytes-length(value)
+
+  case is-equal(total, 0)
+    back sink
+
+  sink.builder.append(value)
+  save sink.offset, add(sink.offset, total)
+
+  back sink
+
+# Write a list of octet numbers (masked to 0..255) into `sink`.
+task write-octet-list
+  take sink, like byte-sink
+  take values, like list, like number
+  like byte-sink
+
+  case is-equal(values.length, 0)
+    back sink
+
+  sink.builder.reserve(values.length)
+
+  walk values
+    take raw-octet
+
+    sink.builder.append-byte(raw-octet)
+
+  save sink.offset, add(sink.offset, values.length)
+
+  back sink
+
+# Encode `value` as UTF-8 and write its bytes directly into
+# `sink`.
+task write-utf8
+  take sink, like byte-sink
+  take value, like text
+  like byte-sink
+
+  case is-absent(value)
+    back sink
+
+  firm before, sink.builder.length()
+  sink.builder.append-text(value)
+  firm written, subtract(sink.builder.length(), before)
+  save sink.offset, add(sink.offset, written)
+
+  back sink
+
+# Write an unsigned 16-bit integer in little-endian byte order.
+task write-u16-le
+  take sink, like byte-sink
+  take value, like number
+  like byte-sink
+
+  fork
+    case and(is-minimum(value, 0), is-maximum(value, 65535))
+      firm encoded, encode-u16-little(value)
+
+      sink.builder.append-byte(encoded.byte-zero)
+      sink.builder.append-byte(encoded.byte-one)
+    miss
+      sink.builder.append-byte(value)
+      sink.builder.append-byte(unsigned-shift-right(value, 8))
+
+  save sink.offset, add(sink.offset, 2)
+
+  back sink
+
+# Write an unsigned 16-bit integer in big-endian byte order.
+task write-u16-be
+  take sink, like byte-sink
+  take value, like number
+  like byte-sink
+
+  fork
+    case and(is-minimum(value, 0), is-maximum(value, 65535))
+      firm encoded, encode-u16-big(value)
+
+      sink.builder.append-byte(encoded.byte-zero)
+      sink.builder.append-byte(encoded.byte-one)
+    miss
+      sink.builder.append-byte(unsigned-shift-right(value, 8))
+      sink.builder.append-byte(value)
+
+  save sink.offset, add(sink.offset, 2)
+
+  back sink
+
+# Write an unsigned 32-bit integer in little-endian byte order.
+task write-u32-le
+  take sink, like byte-sink
+  take value, like number
+  like byte-sink
+
+  fork
+    case and(is-minimum(value, 0), is-maximum(value, 4294967295))
+      firm encoded, encode-u32-little(value)
+
+      sink.builder.append-byte(encoded.byte-zero)
+      sink.builder.append-byte(encoded.byte-one)
+      sink.builder.append-byte(encoded.byte-two)
+      sink.builder.append-byte(encoded.byte-three)
+    miss
+      sink.builder.append-byte(value)
+      sink.builder.append-byte(unsigned-shift-right(value, 8))
+      sink.builder.append-byte(unsigned-shift-right(value, 16))
+      sink.builder.append-byte(unsigned-shift-right(value, 24))
+
+  save sink.offset, add(sink.offset, 4)
+
+  back sink
+
+# Write an unsigned 32-bit integer in big-endian byte order.
+task write-u32-be
+  take sink, like byte-sink
+  take value, like number
+  like byte-sink
+
+  fork
+    case and(is-minimum(value, 0), is-maximum(value, 4294967295))
+      firm encoded, encode-u32-big(value)
+
+      sink.builder.append-byte(encoded.byte-zero)
+      sink.builder.append-byte(encoded.byte-one)
+      sink.builder.append-byte(encoded.byte-two)
+      sink.builder.append-byte(encoded.byte-three)
+    miss
+      sink.builder.append-byte(unsigned-shift-right(value, 24))
+      sink.builder.append-byte(unsigned-shift-right(value, 16))
+      sink.builder.append-byte(unsigned-shift-right(value, 8))
+      sink.builder.append-byte(value)
+
+  save sink.offset, add(sink.offset, 4)
+
+  back sink
+
+# Write an unsigned 64-bit integer in little-endian byte order.
+task write-u64-le
+  take sink, like byte-sink
+  take value, like number
+  like byte-sink
+
+  sink.builder.append-byte(value)
+  sink.builder.append-byte(unsigned-shift-right(value, 8))
+  sink.builder.append-byte(unsigned-shift-right(value, 16))
+  sink.builder.append-byte(unsigned-shift-right(value, 24))
+  sink.builder.append-byte(unsigned-shift-right(value, 32))
+  sink.builder.append-byte(unsigned-shift-right(value, 40))
+  sink.builder.append-byte(unsigned-shift-right(value, 48))
+  sink.builder.append-byte(unsigned-shift-right(value, 56))
+  save sink.offset, add(sink.offset, 8)
+
+  back sink
+
+# Write an unsigned 64-bit integer in big-endian byte order.
+task write-u64-be
+  take sink, like byte-sink
+  take value, like number
+  like byte-sink
+
+  sink.builder.append-byte(unsigned-shift-right(value, 56))
+  sink.builder.append-byte(unsigned-shift-right(value, 48))
+  sink.builder.append-byte(unsigned-shift-right(value, 40))
+  sink.builder.append-byte(unsigned-shift-right(value, 32))
+  sink.builder.append-byte(unsigned-shift-right(value, 24))
+  sink.builder.append-byte(unsigned-shift-right(value, 16))
+  sink.builder.append-byte(unsigned-shift-right(value, 8))
+  sink.builder.append-byte(value)
+  save sink.offset, add(sink.offset, 8)
+
+  back sink
+
+# Encode an unsigned integer as LEB128 varint bytes.
+task encode-varint-bytes, mark private
+  take value, like number
+  like bytes
+
+  firm encoded, make-byte-builder()
+  flex remaining, value
+
+  case is-below(remaining, 0)
+    save remaining, 0
+
+  flex group-index, 0
+
+  walk case, is-below(group-index, 10)
+    case is-below(remaining, 128)
+      encoded.append-byte(bitwise-and(remaining, 127))
+      back encoded.finish()
+
+    firm chunk, bitwise-or(bitwise-and(remaining, 127), 128)
+    encoded.append-byte(chunk)
+    save remaining, unsigned-shift-right(remaining, 7)
+    save group-index, add(group-index, 1)
+
+  encoded.append-byte(bitwise-and(remaining, 127))
+
+  back encoded.finish()
+
+# Write an unsigned LEB128 variable-length integer into `sink`.
+task write-varint
+  take sink, like byte-sink
+  take value, like number
+  like byte-sink
+
+  flex remaining, value
+
+  case is-below(remaining, 0)
+    save remaining, 0
+
+  flex group-index, 0
+
+  walk case, is-below(group-index, 10)
+    case is-below(remaining, 128)
+      sink.builder.append-byte(bitwise-and(remaining, 127))
+      save sink.offset, add(sink.offset, 1)
+      back sink
+
+    firm chunk, bitwise-or(bitwise-and(remaining, 127), 128)
+    sink.builder.append-byte(chunk)
+    save sink.offset, add(sink.offset, 1)
+    save remaining, unsigned-shift-right(remaining, 7)
+    save group-index, add(group-index, 1)
+
+  sink.builder.append-byte(bitwise-and(remaining, 127))
+  save sink.offset, add(sink.offset, 1)
+
+  back sink
+
+# Insert `item` into `ordered` keeping `builder-position`
+# non-decreasing.
+task insert-varint-patch-sorted, mark private
+  take ordered, like list, like varint-patch
+  take item, like varint-patch
+  like list, like varint-patch
+
+  firm ordered-count, ordered.length
+  flex inserted, false
+  flex next-ordered, make list
+  flex inner, 0
+
+  walk case, and(is-below(inner, ordered-count), is-below(inner, ordered.length))
+    hold is-minimum(inner, 0)
+    hold is-maximum(inner, ordered-count)
+    fall subtract(ordered-count, inner)
+
+    firm existing, ordered.get(inner)
+
+    case
+      and
+        not(inserted)
+        is-below(item.builder-position, existing.builder-position)
+      next-ordered.push(item)
+      save inserted, true
+
+    next-ordered.push(existing)
+    save inner, add(inner, 1)
+
+  case not(inserted)
+    next-ordered.push(item)
+
+  back next-ordered
+
+# Sort `patches` ascending by `builder-position`. Runs in O(K)
+# when patches are already in order (sequential spans) and handles
+# arbitrarily nested varint spans without non-terminating helpers.
+task order-varint-patches, mark private
+  take patches, like list, like varint-patch
+  like list, like varint-patch
+
+  firm count, patches.length
+
+  case is-maximum(count, 1)
+    back patches
+
+  flex in-order, true
+  flex check-index, 1
+
+  walk case, and(is-below(check-index, count), is-below(check-index, patches.length))
+    hold is-minimum(check-index, 1)
+    hold is-maximum(check-index, count)
+    fall subtract(count, check-index)
+
+    firm previous, patches.get(subtract(check-index, 1))
+    firm current, patches.get(check-index)
+
+    case is-above(previous.builder-position, current.builder-position)
+      save in-order, false
+      halt
+
+    save check-index, add(check-index, 1)
+
+  case in-order
+    back patches
+
+  flex ordered, make list
+  flex outer, 0
+
+  walk case, and(is-below(outer, count), is-below(outer, patches.length))
+    hold is-minimum(outer, 0)
+    hold is-maximum(outer, count)
+    fall subtract(count, outer)
+
+    firm item, patches.get(outer)
+
+    save ordered, insert-varint-patch-sorted(ordered, item)
+    save outer, add(outer, 1)
+
+  back ordered
+
+# Open a length-prefixed sub-block starting at the current byte
+# offset. Reserves 4 placeholder bytes in `builder` so closing
+# with `end-span-u32-le` or `end-span-u32-be` patches in place
+# in O(1), while `end-span-varint` records a deferred patch
+# flattened once at `finish-bytes`.
+task begin-span
+  take sink, like byte-sink
+  like byte-sink
+
+  firm start-position, sink.builder.length()
+  sink.builder.append-byte(0)
+  sink.builder.append-byte(0)
+  sink.builder.append-byte(0)
+  sink.builder.append-byte(0)
+
+  sink.span-starts.push
+    make span-mark
+      bind builder-position, start-position
+      bind logical-offset, sink.offset
+
+  back sink
+
+# Close the most recent span and write its payload byte length
+# in place as a 32-bit little-endian unsigned integer in O(1).
+task end-span-u32-le
+  take sink, like byte-sink
+  like byte-sink
+
+  case is-equal(sink.span-starts.length, 0)
+    back sink
+
+  firm mark-entry, sink.span-starts.pop()
+  firm payload-length, subtract(sink.offset, mark-entry.logical-offset)
+  firm position, mark-entry.builder-position
+
+  sink.builder.set-byte(position, payload-length)
+  sink.builder.set-byte(add(position, 1), unsigned-shift-right(payload-length, 8))
+  sink.builder.set-byte(add(position, 2), unsigned-shift-right(payload-length, 16))
+  sink.builder.set-byte(add(position, 3), unsigned-shift-right(payload-length, 24))
+  save sink.offset, add(sink.offset, 4)
+
+  back sink
+
+# Close the most recent span and write its payload byte length
+# in place as a 32-bit big-endian unsigned integer in O(1).
+task end-span-u32-be
+  take sink, like byte-sink
+  like byte-sink
+
+  case is-equal(sink.span-starts.length, 0)
+    back sink
+
+  firm mark-entry, sink.span-starts.pop()
+  firm payload-length, subtract(sink.offset, mark-entry.logical-offset)
+  firm position, mark-entry.builder-position
+
+  sink.builder.set-byte(position, unsigned-shift-right(payload-length, 24))
+  sink.builder.set-byte(add(position, 1), unsigned-shift-right(payload-length, 16))
+  sink.builder.set-byte(add(position, 2), unsigned-shift-right(payload-length, 8))
+  sink.builder.set-byte(add(position, 3), payload-length)
+  save sink.offset, add(sink.offset, 4)
+
+  back sink
+
+# Close the most recent span and record its unsigned LEB128
+# varint length header for single-pass flattening at `finish-bytes`.
+task end-span-varint
+  take sink, like byte-sink
+  like byte-sink
+
+  case is-equal(sink.span-starts.length, 0)
+    back sink
+
+  firm mark-entry, sink.span-starts.pop()
+  firm payload-length, subtract(sink.offset, mark-entry.logical-offset)
+  firm header, encode-varint-bytes(payload-length)
+
+  sink.varint-patches.push
+    make varint-patch
+      bind builder-position, mark-entry.builder-position
+      bind header, header
+
+  save sink.offset, add(sink.offset, bytes-length(header))
+
+  back sink
+
+# Return the exact byte offset written into `sink` so far.
+task byte-sink-offset
+  take sink, like byte-sink
+  like number
+
+  back sink.offset
+
+# Materialize all written octets as a native `bytes` buffer.
+task finish-bytes
+  take sink, like byte-sink
+  like bytes
+
+  case
+    and
+      is-equal(sink.varint-patches.length, 0)
+      is-equal(sink.span-starts.length, 0)
+
+    back sink.builder.finish()
+
+  firm raw, sink.builder.finish()
+  firm total-raw, bytes-length(raw)
+  flex patches, make list
+
+  walk sink.varint-patches
+    take entry
+
+    patches.push(entry)
+
+  walk sink.span-starts
+    take open-mark
+
+    patches.push
+      make varint-patch
+        bind builder-position, open-mark.builder-position
+        bind header, make-byte-builder().finish()
+
+  firm ordered, order-varint-patches(patches)
+  flex segments, make list
+  flex cursor, 0
+
+  walk ordered
+    take entry
+
+    case is-above(entry.builder-position, cursor)
+      segments.push(bytes-slice(raw, cursor, entry.builder-position))
+
+    case is-above(bytes-length(entry.header), 0)
+      segments.push(entry.header)
+
+    save cursor, add(entry.builder-position, 4)
+
+  case is-below(cursor, total-raw)
+    segments.push(bytes-slice(raw, cursor, total-raw))
+
+  back join-bytes(segments)
+
+# Return an independent copy of the written octet list.
+task finish-octet-list
+  take sink, like byte-sink
+  like list, like number
+
+  back to-byte-list(finish-bytes(sink))
+
+# ---- Formally proved byte-sink offset & fixed-width laws ----
+
+# Verified monotonic offset advance (`offset-after = offset + delta >= offset`).
+task verified-offset-advance
+  take offset-before, like number
+  take delta, like number
+  like number
+
+  lead is-minimum(offset-before, 0)
+  lead is-minimum(delta, 0)
+  land is-minimum(back, offset-before)
+  land is-equal(back, add(offset-before, delta))
+
+  back add(offset-before, delta)
+
+# Exact byte widths emitted by fixed-width `byte-sink` writers.
+task fixed-width-u16-bytes
+  like number
+
+  land is-equal(back, 2)
+
+  back 2
+
+task fixed-width-u32-bytes
+  like number
+
+  land is-equal(back, 4)
+
+  back 4
+
+task fixed-width-u64-bytes
+  like number
+
+  land is-equal(back, 8)
+
+  back 8
+
+rule byte-sink-offset-monotone
+  take offset-before, like integer
+  take written, like integer
+  lead is-minimum(offset-before, 0)
+  lead is-minimum(written, 0)
+  hold
+    and
+      is-minimum(add(offset-before, written), offset-before)
+      is-minimum(add(offset-before, written), 0)
+  show
+    linear
+
+rule byte-sink-u16-be-exact-width
+  take offset-before, like integer
+  lead is-minimum(offset-before, 0)
+  hold
+    and
+      is-equal(add(add(offset-before, 1), 1), add(offset-before, 2))
+      is-minimum(add(add(offset-before, 1), 1), offset-before)
+  show
+    linear
+
+rule byte-sink-u32-be-exact-width
+  take offset-before, like integer
+  lead is-minimum(offset-before, 0)
+  hold
+    and
+      is-equal
+        add(add(add(add(offset-before, 1), 1), 1), 1)
+        add(offset-before, 4)
+      is-minimum(add(offset-before, 4), offset-before)
+  show
+    linear
+
+rule byte-sink-u64-be-exact-width
+  take offset-before, like integer
+  lead is-minimum(offset-before, 0)
+  hold
+    and
+      is-equal
+        add(add(offset-before, 4), 4)
+        add(offset-before, 8)
+      is-minimum(add(offset-before, 8), offset-before)
+  show
+    linear
+
+rule byte-sink-span-u32-growth
+  take start-offset, like integer
+  take payload-bytes, like integer
+  lead is-minimum(start-offset, 0)
+  lead is-minimum(payload-bytes, 0)
+  hold
+    and
+      is-equal
+        add(add(start-offset, 4), payload-bytes)
+        add(add(start-offset, payload-bytes), 4)
+      is-minimum(add(add(start-offset, payload-bytes), 4), add(start-offset, payload-bytes))
+  show
+    linear

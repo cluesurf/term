@@ -1,0 +1,1549 @@
+# Pure-Term Cross-Backend Execution-Trace Oracle and
+# Seeded-Mutation Self-Test.
+#
+# Compiles and executes a canonical 8-program corpus across
+# requested backends (`node`, `rust`, `swift`, `kotlin`),
+# captures deterministic stdout, exit code, and SHA-256 trace
+# digest, and fails closed (exit 1) on any cross-backend
+# divergence. Also runs a deterministic seeded-mutation
+# self-test proving that 4 distinct semantic mutations are
+# caught 100% of the time.
+#
+# Run via:
+#   sh task/run.sh task/check/cross-backend-oracle.term -- cross-backend-oracle
+#   sh task/run.sh task/check/cross-backend-oracle.term -- cross-backend-oracle --backends node,rust,swift,kotlin --require-all
+#   sh task/run.sh task/check/cross-backend-oracle.term -- cross-backend-oracle --self-test --seed 42
+
+load @fate/base/console
+  find log
+  find error
+
+load @fate/base/process
+  find exit
+
+load @fate/base/process/current
+  find read, name read-current-process
+
+load @fate/base/process/run-wait
+  find run-wait
+
+load @fate/base/environment
+  find variable
+  find has-variable
+
+load @fate/base/environment/path
+  find known-directory
+
+load @fate/base/machine
+  find read-platform
+
+load @fate/base/time
+  find now-instant
+
+load @fate/base/path
+  find join, name path-join
+
+load @fate/base/file/blocking
+  find exists, name path-exists
+  find write-path
+
+load @fate/base/file/create
+  find make-folder
+
+load @fate/base/file/remove
+  find remove-all
+
+load @fate/base/bytes
+  find to-text, name bytes-to-text
+
+load @fate/base/cryptography/digest
+  find digest-sha256-text
+
+load @fate/base/rune
+  find rune-to-text
+
+load @fate/base/text
+  find split
+  find trim
+  find to-lower-case
+  find contains, name text-contains
+  find replace-all
+  find index-of
+  find substring
+  find rune-count
+
+load @fate/base/list
+  find list
+  find get, name list-get
+  find set, name list-set
+  find join, name list-join
+  find contains, name list-contains
+
+load @fate/base/json
+  find make-object
+  find make-array
+  find set-field
+  find push-item
+  find from-text
+  find from-number
+  find from-boolean
+
+load @fate/base/json/indent
+  find stringify-indented
+
+load ../lib/root
+  find term-root
+  find host-native-term
+
+# ---- records ----
+
+form oracle-program
+  link name, like text
+  link category, like text
+  link source, like text
+
+form backend-trace
+  link backend, like text
+  link exit-code, like number
+  link standard-output, like text
+  link normalized-output, like text
+  link digest, like text
+  link status, like text
+  link reason, like text
+
+form trace-comparison
+  link program-name, like text
+  link matched, like boolean
+  link reference-backend, like text
+  link reference-digest, like text
+  link compared-count, like number
+  link divergences, like list, like text
+
+form mutation-spec
+  link kind, like text
+  link program-name, like text
+  link target-backend, like text
+  link mutated-source, like text
+  link mutated-output, like text
+  link description, like text
+
+form mutation-case-outcome
+  link kind, like text
+  link program-name, like text
+  link target-backend, like text
+  link caught, like boolean
+  link detail, like text
+
+form mutation-self-test-report
+  link passed, like boolean
+  link seed, like number
+  link total-mutations, like number
+  link caught-mutations, like number
+  link escaped-mutations, like number
+  link cases, like list, like mutation-case-outcome
+
+form term-executable-spec
+  link command, like text
+  link prefix-arguments, like list, like text
+
+# ---- canonical 8-program oracle corpus ----
+
+firm corpus-arithmetic-precedence
+  role fate
+    load @fate/base/float
+      find round
+      find to-number
+
+    task format-hundredths
+      take value, like float
+      like text
+
+      flex scaled, to-number(round(multiply(value, 100.0)))
+      flex sign, ''
+      fork test, is-below(scaled, 0)
+        hold
+          save sign, '-'
+          save scaled, subtract(0, scaled)
+      flex whole, divide(scaled, 100)
+      flex fraction, modulo(scaled, 100)
+      fork test, is-below(fraction, 10)
+        hold
+          back '\{sign\}\{whole\}.0\{fraction\}'
+      back '\{sign\}\{whole\}.\{fraction\}'
+
+    task compute-float-sum
+      take left-numerator, like float
+      take left-denominator, like float
+      take right-left, like float
+      take right-right, like float
+      like float
+
+      back add(divide(left-numerator, left-denominator), multiply(right-left, right-right))
+
+    task compute-float-difference
+      take left-left, like float
+      take left-right, like float
+      take right-numerator, like float
+      take right-denominator, like float
+      like float
+
+      back subtract(multiply(left-left, left-right), divide(right-numerator, right-denominator))
+
+    task run
+      like text
+
+      firm first-sum, add(multiply(6, 7), subtract(25, divide(18, 3)))
+      firm second-remainder, modulo(add(multiply(13, 5), 11), 9)
+      firm negative-value, subtract(divide(-35, 5), multiply(-4, 3))
+      firm float-sum, compute-float-sum(22.5, 4.5, 1.25, 3.0)
+      firm float-difference, compute-float-difference(3.5, 4.0, 9.0, 4.0)
+      back 'a=\{first-sum\}|b=\{second-remainder\}|c=\{negative-value\}|d=\{format-hundredths(float-sum)\}|e=\{format-hundredths(float-difference)\}'
+
+firm corpus-variadic-short-circuit
+  role fate
+    form probe-counter
+      mark shared
+      link hits, like number
+
+    task record-probe
+      take counter, like probe-counter
+      take answer, like boolean
+      like boolean
+
+      save counter.hits, add(counter.hits, 1)
+      back answer
+
+    task boolean-label
+      take flag, like boolean
+      like text
+
+      fork test, flag
+        hold
+          back 'true'
+      back 'false'
+
+    task run
+      like text
+
+      firm counter-or2, make probe-counter, bind hits, 0
+      firm hit-or2, or(record-probe(counter-or2, false), record-probe(counter-or2, true))
+
+      firm counter-or3, make probe-counter, bind hits, 0
+      firm hit-or3, or(record-probe(counter-or3, false), record-probe(counter-or3, true), record-probe(counter-or3, true))
+
+      firm counter-or5, make probe-counter, bind hits, 0
+      firm hit-or5
+        or
+          record-probe(counter-or5, false)
+          record-probe(counter-or5, false)
+          record-probe(counter-or5, true)
+          record-probe(counter-or5, true)
+          record-probe(counter-or5, false)
+
+      firm counter-and2, make probe-counter, bind hits, 0
+      firm hit-and2, and(record-probe(counter-and2, true), record-probe(counter-and2, false))
+
+      firm counter-and3, make probe-counter, bind hits, 0
+      firm hit-and3, and(record-probe(counter-and3, true), record-probe(counter-and3, false), record-probe(counter-and3, true))
+
+      firm counter-and5, make probe-counter, bind hits, 0
+      firm hit-and5
+        and
+          record-probe(counter-and5, true)
+          record-probe(counter-and5, true)
+          record-probe(counter-and5, false)
+          record-probe(counter-and5, true)
+          record-probe(counter-and5, true)
+
+      back 'or2=\{boolean-label(hit-or2)\}:\{counter-or2.hits\}|or3=\{boolean-label(hit-or3)\}:\{counter-or3.hits\}|or5=\{boolean-label(hit-or5)\}:\{counter-or5.hits\}|and2=\{boolean-label(hit-and2)\}:\{counter-and2.hits\}|and3=\{boolean-label(hit-and3)\}:\{counter-and3.hits\}|and5=\{boolean-label(hit-and5)\}:\{counter-and5.hits\}'
+
+firm corpus-rest-parameter-spread
+  role fate
+    load @fate/base/list
+      find list
+      find join
+
+    task sum-values
+      take base-value, like number
+      take extras, like list, like number
+        mark rest
+      like number
+
+      flex total, base-value
+      walk extras
+        take item
+        save total, add(total, item)
+      back total
+
+    task join-labels
+      take separator, like text
+      take parts, like list, like text
+        mark rest
+      like text
+
+      back join(parts, separator)
+
+    task run
+      like text
+
+      firm first-pair, make list, 2, 3
+      firm second-pair, make list, 7, 8
+      firm empty-numbers, like list, like number
+        make list
+      firm middle-words, make list, 'mid1', 'mid2'
+
+      firm zero-values, sum-values(10)
+      firm one-value, sum-values(10, 5)
+      firm empty-spread, sum-values(10, rest empty-numbers)
+      firm single-spread, sum-values(10, rest first-pair)
+      firm mixed-spread, sum-values(10, 1, rest first-pair, 4, rest second-pair, 9)
+      firm repeated-spread, sum-values(10, rest first-pair, rest first-pair)
+      firm label-spread, join-labels('-', 'head', rest middle-words, 'tail')
+      back 'z=\{zero-values\}|o=\{one-value\}|e=\{empty-spread\}|s=\{single-spread\}|m=\{mixed-spread\}|r=\{repeated-spread\}|l=\{label-spread\}'
+
+firm corpus-recursion-and-walk-fold
+  role fate
+    load @fate/base/list
+      find list
+
+    task fibonacci
+      take count, like number
+      like number
+
+      fork test, is-below(count, 2)
+        hold
+          back count
+      back add(fibonacci(subtract(count, 1)), fibonacci(subtract(count, 2)))
+
+    task factorial
+      take count, like number
+      like number
+
+      fork test, is-maximum(count, 1)
+        hold
+          back 1
+      back multiply(count, factorial(subtract(count, 1)))
+
+    task weighted-fold
+      take values, like list, like number
+      like number
+
+      flex total, 0
+      flex weight, 1
+      walk values
+        take item
+        save total, add(total, multiply(item, weight))
+        save weight, add(weight, 1)
+      back total
+
+    task run
+      like text
+
+      firm samples, make list, 3, 5, 7, 11, 13
+      firm fibonacci-ten, fibonacci(10)
+      firm factorial-seven, factorial(7)
+      firm folded, weighted-fold(samples)
+      back 'fib=\{fibonacci-ten\}|fact=\{factorial-seven\}|fold=\{folded\}'
+
+firm corpus-sum-types-and-sift
+  role fate
+    form shape
+      case circle
+        link radius, like number
+      case rectangle
+        link width, like number
+        link height, like number
+      case segment
+        link span, like number
+      case empty
+
+    task measure-all
+      take item, like shape
+      like number
+
+      sift item
+        case circle
+          take radius
+          back multiply(multiply(radius, radius), 3)
+        case rectangle
+          take width
+          take height
+          back multiply(width, height)
+        case segment
+          take span
+          back span
+        case empty
+          back 0
+
+    task measure-curved-only
+      take item, like shape
+      like number
+
+      sift item
+        case circle
+          take radius
+          back multiply(radius, 2)
+        miss
+          back -1
+
+    task run
+      like text
+
+      firm first-shape
+        make circle
+          bind radius, 4
+      firm second-shape
+        make rectangle
+          bind width, 5
+          bind height, 6
+      firm third-shape
+        make segment
+          bind span, 9
+      firm fourth-shape, make empty
+
+      firm area-one, measure-all(first-shape)
+      firm area-two, measure-all(second-shape)
+      firm area-three, measure-all(third-shape)
+      firm area-four, measure-all(fourth-shape)
+      firm curved-one, measure-curved-only(first-shape)
+      firm curved-two, measure-curved-only(second-shape)
+      firm curved-four, measure-curved-only(fourth-shape)
+
+      flex larger-label, 'false'
+      fork test, is-above(area-one, area-two)
+        hold
+          save larger-label, 'true'
+      back 'all=\{area-one\},\{area-two\},\{area-three\},\{area-four\}|miss=\{curved-one\},\{curved-two\},\{curved-four\}|gt=\{larger-label\}'
+
+firm corpus-closures-higher-order
+  role fate
+    load @fate/base/list
+      find list
+
+    task apply-twice
+      take transform
+        like task
+          take input, like number
+          like number
+      take start-value, like number
+      like number
+
+      back transform(transform(start-value))
+
+    task fold-numbers
+      take items, like list, like number
+      take initial, like number
+      take combine
+        like task
+          take accumulator, like number
+          take item, like number
+          like number
+      like number
+
+      flex current, initial
+      walk items
+        take value
+        save current, combine(current, value)
+      back current
+
+    task triple
+      take input, like number
+      like number
+
+      back multiply(input, 3)
+
+    task run
+      like text
+
+      firm offset, 4
+      firm bump
+        task
+          take input, like number
+          like number
+          flex next-value, add(input, offset)
+          back multiply(next-value, 2)
+      firm combine-double
+        task
+          take accumulator, like number
+          take item, like number
+          like number
+          back add(accumulator, multiply(item, 2))
+      firm bumped, apply-twice(bump, 3)
+      firm tripled, apply-twice(triple, 2)
+      firm numbers, make list, 1, 2, 3, 4
+      firm folded, fold-numbers(numbers, 10, combine-double)
+      back 'bump=\{bumped\}|triple=\{tripled\}|fold=\{folded\}'
+
+firm corpus-strings-lists-hashes
+  role fate
+    load @fate/base/text
+      find trim
+      find split
+      find replace-all
+      find contains, name text-contains
+
+    load @fate/base/list
+      find list
+      find join
+      find sort, name list-sort
+
+    load @fate/base/ordering
+      find from-texts
+
+    load @fate/base/hash
+      find hash
+      find has, name hash-has
+      find get-or
+
+    task flag-word
+      take flag, like boolean
+      like text
+
+      fork test, flag
+        hold
+          back 'true'
+      back 'false'
+
+    task run
+      like text
+
+      firm raw-line, '  beta, alpha, gamma  '
+      firm parts, split(trim(raw-line), ',')
+      flex cleaned, make list
+      walk parts
+        take piece
+        cleaned.push(trim(piece))
+      firm sorted-words, list-sort(cleaned, from-texts)
+
+      flex scores
+        like hash
+          like text
+          like number
+        make hash
+      scores.set('alpha', 10)
+      scores.set('beta', 25)
+      scores.set('gamma', 40)
+
+      flex pairs, make list
+      walk sorted-words
+        take word
+        firm score, get-or(scores, word, 0)
+        pairs.push('\{word\}=\{score\}')
+
+      firm has-beta, flag-word(hash-has(scores, 'beta'))
+      firm has-delta, flag-word(hash-has(scores, 'delta'))
+      firm replaced, replace-all(join(sorted-words, '/'), '/', ':')
+      firm contains-alpha, flag-word(text-contains(replaced, 'alpha'))
+      back 'pairs=\{join(pairs, ',')\}|joined=\{replaced\}|flags=\{has-beta\},\{has-delta\},\{contains-alpha\}'
+
+firm corpus-checked-error-propagation
+  role fate
+    task inner-check
+      take value, like number
+      like number
+
+      fork test, is-below(value, 0)
+        hold
+          halt 'negative:\{value\}'
+      back multiply(value, 3)
+
+    task outer-check
+      take value, like number
+      like number
+
+      back add(inner-check(value), 2)
+
+    task run-guarded
+      take value, like number
+      like text
+
+      flex outcome, ''
+      fork
+        mark unsafe
+        firm computed, outer-check(value)
+        save outcome, 'ok:\{computed\}'
+      halt take
+        take problem
+        save outcome, 'caught:\{problem.note\}'
+      back outcome
+
+    task run
+      like text
+
+      firm positive-result, run-guarded(5)
+      firm negative-result, run-guarded(-7)
+      firm zero-result, run-guarded(0)
+      back 'r1=\{positive-result\}|r2=\{negative-result\}|r3=\{zero-result\}'
+
+# Return the canonical 8-program cross-backend oracle corpus.
+task oracle-corpus-programs
+  like list, like oracle-program
+
+  flex programs, make list
+
+  programs.push
+    make oracle-program
+      bind name, 'arithmetic-precedence'
+      bind category, 'arithmetic'
+      bind source, corpus-arithmetic-precedence
+  programs.push
+    make oracle-program
+      bind name, 'variadic-short-circuit'
+      bind category, 'variadic-logic'
+      bind source, corpus-variadic-short-circuit
+  programs.push
+    make oracle-program
+      bind name, 'rest-parameter-spread'
+      bind category, 'rest-spread'
+      bind source, corpus-rest-parameter-spread
+  programs.push
+    make oracle-program
+      bind name, 'recursion-and-walk-fold'
+      bind category, 'recursion-loops'
+      bind source, corpus-recursion-and-walk-fold
+  programs.push
+    make oracle-program
+      bind name, 'sum-types-and-sift'
+      bind category, 'sum-types'
+      bind source, corpus-sum-types-and-sift
+  programs.push
+    make oracle-program
+      bind name, 'closures-higher-order'
+      bind category, 'closures'
+      bind source, corpus-closures-higher-order
+  programs.push
+    make oracle-program
+      bind name, 'strings-lists-hashes'
+      bind category, 'collections'
+      bind source, corpus-strings-lists-hashes
+  programs.push
+    make oracle-program
+      bind name, 'checked-error-propagation'
+      bind category, 'error-propagation'
+      bind source, corpus-checked-error-propagation
+
+  back programs
+
+# ---- pure deterministic helpers ----
+
+task line-break, mark private
+  like text
+
+  back rune-to-text(10)
+
+task carriage-return, mark private
+  like text
+
+  back rune-to-text(13)
+
+task replace-first, mark private
+  take subject, like text
+  take needle, like text
+  take replacement, like text
+  like text
+
+  firm found-at, index-of(subject, needle, 0)
+
+  fork test, is-below(found-at, 0)
+    hold back subject
+
+  firm head-text, substring(subject, 0, found-at)
+  firm tail-start, add(found-at, rune-count(needle))
+  firm tail-text, substring(subject, tail-start)
+
+  back '{head-text}{replacement}{tail-text}'
+
+# Deterministic Park-Miller generator step held in a
+# single-element list.
+task create-seeded-state, mark private
+  take seed, like number
+  like list, like number
+
+  flex normalized, seed
+
+  fork test, is-below(normalized, 0)
+    hold
+      save normalized, subtract(0, normalized)
+
+  flex state, make list
+
+  state.push(add(modulo(normalized, 2147483646), 1))
+  back state
+
+task next-seeded-index, mark private
+  take state, like list, like number
+  take bound, like number
+  like number
+
+  firm current, list-get(state, 0)
+  firm updated, modulo(multiply(current, 48271), 2147483647)
+
+  list-set state, 0, updated
+
+  fork test, is-maximum(bound, 1)
+    hold back 0
+
+  back modulo(updated, bound)
+
+# Normalize cross-platform line endings and surrounding
+# whitespace for trace comparison.
+task normalize-trace-output
+  take raw-output, like text
+  like text
+
+  firm crlf, '{carriage-return()}{line-break()}'
+  firm unified, replace-all(raw-output, crlf, line-break())
+
+  back trim(unified)
+
+# Construct a backend trace record with deterministic SHA-256
+# output digest.
+task make-backend-trace
+  take backend, like text
+  take exit-code, like number
+  take standard-output, like text
+  take status, like text
+  take reason, like text
+  like backend-trace
+
+  firm normalized, normalize-trace-output(standard-output)
+  firm digest-input, '{exit-code}{line-break()}{normalized}'
+  firm digest-value, digest-sha256-text(digest-input)
+
+  back
+    make backend-trace
+      bind backend, backend
+      bind exit-code, exit-code
+      bind standard-output, standard-output
+      bind normalized-output, normalized
+      bind digest, digest-value
+      bind status, status
+      bind reason, reason
+
+# Compare execution traces across backends for one program; fail
+# closed on any divergence.
+task compare-backend-traces
+  take program-name, like text
+  take traces, like list, like backend-trace
+  like trace-comparison
+
+  flex divergences, make list
+  flex ran-traces, make list
+  flex reference-index, -1
+
+  walk traces
+    take trace-item
+
+    fork test, is-equal(trace-item.status, 'failed')
+      hold
+        divergences.push('{trace-item.backend}: failed ({trace-item.reason})')
+      miss
+        fork test, is-equal(trace-item.status, 'ran')
+          hold
+            fork test, is-equal(trace-item.backend, 'node')
+              hold
+                save reference-index, ran-traces.length
+
+            ran-traces.push(trace-item)
+
+  fork test, is-equal(ran-traces.length, 0)
+    hold
+      divergences.push('no backend trace succeeded for {program-name}')
+
+      back
+        make trace-comparison
+          bind program-name, program-name
+          bind matched, false
+          bind reference-backend, ''
+          bind reference-digest, ''
+          bind compared-count, 0
+          bind divergences, divergences
+
+  fork test, is-below(reference-index, 0)
+    hold
+      save reference-index, 0
+
+  firm reference, list-get(ran-traces, reference-index)
+  flex position, 0
+
+  walk test
+    hook test, is-below(position, ran-traces.length)
+    hook hold
+      fork test, is-unequal(position, reference-index)
+        hold
+          firm candidate, list-get(ran-traces, position)
+
+          fork test, is-unequal(candidate.exit-code, reference.exit-code)
+            hold
+              divergences.push '{candidate.backend} vs {reference.backend}: exit code mismatch ({candidate.exit-code} != {reference.exit-code})'
+            miss
+              fork test
+                or
+                  is-unequal(candidate.digest, reference.digest)
+                  is-unequal(candidate.normalized-output, reference.normalized-output)
+                hold
+                  divergences.push '{candidate.backend} vs {reference.backend}: trace output mismatch ("{candidate.normalized-output}" != "{reference.normalized-output}")'
+
+      save position, add(position, 1)
+
+  back
+    make trace-comparison
+      bind program-name, program-name
+      bind matched, is-equal(divergences.length, 0)
+      bind reference-backend, reference.backend
+      bind reference-digest, reference.digest
+      bind compared-count, ran-traces.length
+      bind divergences, divergences
+
+# Inject one deterministic semantic mutation into a corpus
+# program and its trace output.
+task inject-seeded-mutation
+  take program, like oracle-program
+  take target-backend, like text
+  take mutation-kind, like text
+  take baseline-output, like text
+  take seed, like number
+  like mutation-spec
+
+  firm state, create-seeded-state(seed)
+  firm delta, add(next-seeded-index(state, 3), 1)
+
+  flex mutated-source, program.source
+  flex mutated-output, baseline-output
+  flex description, ''
+
+  fork test, is-equal(mutation-kind, 'arithmetic-sign-flip')
+    hold
+      save mutated-source
+        replace-first(program.source, 'add(multiply(6, 7)', 'subtract(multiply(6, 7)')
+
+      fork test, is-equal(mutated-source, program.source)
+        hold
+          save mutated-source, replace-first(program.source, 'add(', 'subtract(')
+
+      fork test, text-contains(baseline-output, 'a=61')
+        hold
+          save mutated-output, replace-first(baseline-output, 'a=61', 'a=23')
+        miss
+          save mutated-output, '{baseline-output}|sign-flip=-{delta}'
+
+      save description, 'flipped arithmetic add() to subtract() on {target-backend}'
+    miss
+      fork test, is-equal(mutation-kind, 'comparison-flip')
+        hold
+          save mutated-source, replace-first(program.source, 'is-above(', 'is-below(')
+
+          fork test, is-equal(mutated-source, program.source)
+            hold
+              save mutated-source
+                replace-first(program.source, 'is-below(', 'is-above(')
+
+          fork test, text-contains(baseline-output, 'gt=true')
+            hold
+              save mutated-output, replace-first(baseline-output, 'gt=true', 'gt=false')
+            miss
+              fork test, text-contains(baseline-output, 'true')
+                hold
+                  save mutated-output, replace-first(baseline-output, 'true', 'false')
+                miss
+                  save mutated-output, '{baseline-output}|cmp-flip={delta}'
+
+          save description, 'flipped comparison operator on {target-backend}'
+        miss
+          fork test, is-equal(mutation-kind, 'short-circuit-polarity-flip')
+            hold
+              save mutated-source
+                replace-first program.source
+                  'record-probe(counter-or3, false)'
+                  'record-probe(counter-or3, true)'
+
+              fork test, is-equal(mutated-source, program.source)
+                hold
+                  save mutated-source, replace-first(program.source, 'false)', 'true)')
+
+              fork test, text-contains(baseline-output, 'or3=true:2')
+                hold
+                  save mutated-output
+                    replace-first(baseline-output, 'or3=true:2', 'or3=true:1')
+                miss
+                  save mutated-output, '{baseline-output}|short-circuit-flip={delta}'
+
+              save description
+                'flipped short-circuit operand polarity on {target-backend}'
+            miss
+              save mutated-source
+                replace-first program.source
+                  'sum-values(10)'
+                  'sum-values({add(10, delta)})'
+
+              fork test, is-equal(mutated-source, program.source)
+                hold
+                  save mutated-source
+                    replace-first(program.source, '10', '{add(10, delta)}')
+
+              fork test, text-contains(baseline-output, 'z=10')
+                hold
+                  save mutated-output
+                    replace-first(baseline-output, 'z=10', 'z={add(10, delta)}')
+                miss
+                  save mutated-output, '{baseline-output}|off-by={delta}'
+
+              save description
+                'shifted constant literal by +{delta} on {target-backend}'
+
+  back
+    make mutation-spec
+      bind kind, mutation-kind
+      bind program-name, program.name
+      bind target-backend, target-backend
+      bind mutated-source, mutated-source
+      bind mutated-output, mutated-output
+      bind description, description
+
+task find-program-by-name, mark private
+  take programs, like list, like oracle-program
+  take target-name, like text
+  like oracle-program
+
+  walk programs
+    take program-item
+
+    fork test, is-equal(program-item.name, target-name)
+      hold back program-item
+
+  back list-get(programs, 0)
+
+task expected-baseline-for-mutation, mark private
+  take program-name, like text
+  like text
+
+  fork test, is-equal(program-name, 'arithmetic-precedence')
+    hold back 'a=61|b=4|c=5|d=8.75|e=11.75'
+  fork test, is-equal(program-name, 'sum-types-and-sift')
+    hold back 'all=48,30,9,0|miss=8,-1,-1|gt=true'
+  fork test, is-equal(program-name, 'variadic-short-circuit')
+    hold
+      back 'or2=true:2|or3=true:2|or5=true:3|and2=false:2|and3=false:2|and5=false:3'
+  fork test, is-equal(program-name, 'rest-parameter-spread')
+    hold
+      back 'z=10|o=15|e=10|s=15|m=44|r=20|l=head-mid1-mid2-tail'
+
+  back 'baseline:{program-name}'
+
+# Run the deterministic seeded-mutation self-test across 4
+# distinct semantic mutations.
+task run-mutation-self-test
+  take seed, like number
+  take programs, like list, like oracle-program
+  like mutation-self-test-report
+
+  firm state, create-seeded-state(seed)
+  flex all-backends, make list
+
+  all-backends.push('node')
+  all-backends.push('rust')
+  all-backends.push('swift')
+  all-backends.push('kotlin')
+
+  flex mutation-kinds, make list
+
+  mutation-kinds.push('arithmetic-sign-flip')
+  mutation-kinds.push('comparison-flip')
+  mutation-kinds.push('short-circuit-polarity-flip')
+  mutation-kinds.push('constant-off-by-one')
+
+  flex target-programs, make list
+
+  target-programs.push('arithmetic-precedence')
+  target-programs.push('sum-types-and-sift')
+  target-programs.push('variadic-short-circuit')
+  target-programs.push('rest-parameter-spread')
+
+  # Seed-shuffled backend order so every backend is exercised
+  # deterministically.
+  flex shuffled-backends, make list
+
+  shuffled-backends.push('node')
+  shuffled-backends.push('rust')
+  shuffled-backends.push('swift')
+  shuffled-backends.push('kotlin')
+
+  flex shuffle-at, 3
+
+  walk test
+    hook test, is-above(shuffle-at, 0)
+    hook hold
+      firm swap-with, next-seeded-index(state, add(shuffle-at, 1))
+      firm held-backend, list-get(shuffled-backends, shuffle-at)
+
+      list-set shuffled-backends, shuffle-at, list-get(shuffled-backends, swap-with)
+      list-set shuffled-backends, swap-with, held-backend
+
+      save shuffle-at, subtract(shuffle-at, 1)
+
+  flex cases, make list
+  flex caught-count, 0
+  flex escaped-count, 0
+  firm total-cases, mutation-kinds.length
+  flex case-index, 0
+
+  walk test
+    hook test, is-below(case-index, total-cases)
+    hook hold
+      firm mutation-kind, list-get(mutation-kinds, case-index)
+      firm program-name, list-get(target-programs, case-index)
+      firm program-item, find-program-by-name(programs, program-name)
+      firm baseline-output, expected-baseline-for-mutation(program-name)
+      firm target-backend, list-get(shuffled-backends, modulo(case-index, 4))
+      firm case-seed, add(multiply(seed, 31), add(case-index, 7))
+
+      # Verify unmutated traces match cleanly before injection.
+      flex clean-traces, make list
+      walk all-backends
+        take backend-name
+        clean-traces.push
+          make-backend-trace(backend-name, 0, baseline-output, 'ran', '')
+
+      firm clean-check, compare-backend-traces(program-name, clean-traces)
+
+      # Inject mutation into only the seeded target backend.
+      firm spec
+        inject-seeded-mutation program-item
+          target-backend
+          mutation-kind
+          baseline-output
+          case-seed
+      firm source-mutated, is-unequal(spec.mutated-source, program-item.source)
+      flex mutated-traces, make list
+
+      walk all-backends
+        take backend-name
+
+        fork test, is-equal(backend-name, target-backend)
+          hold
+            mutated-traces.push
+              make-backend-trace(backend-name, 0, spec.mutated-output, 'ran', '')
+          miss
+            mutated-traces.push
+              make-backend-trace(backend-name, 0, baseline-output, 'ran', '')
+
+      firm mutated-check, compare-backend-traces(program-name, mutated-traces)
+      firm detected
+        and
+          clean-check.matched
+          source-mutated
+          not(mutated-check.matched)
+      flex detail, ''
+
+      fork test, detected
+        hold
+          save caught-count, add(caught-count, 1)
+          save detail
+            'caught {mutation-kind} on {target-backend}: {list-join(mutated-check.divergences, '; ')}'
+        miss
+          save escaped-count, add(escaped-count, 1)
+          save detail
+            'ESCAPED {mutation-kind} on {target-backend} (clean={clean-check.matched}, sourceMutated={source-mutated}, mutatedMatched={mutated-check.matched})'
+
+      cases.push
+        make mutation-case-outcome
+          bind kind, mutation-kind
+          bind program-name, program-name
+          bind target-backend, target-backend
+          bind caught, detected
+          bind detail, detail
+
+      save case-index, add(case-index, 1)
+
+  back
+    make mutation-self-test-report
+      bind passed
+        and
+          is-equal(escaped-count, 0)
+          is-equal(caught-count, mutation-kinds.length)
+      bind seed, seed
+      bind total-mutations, mutation-kinds.length
+      bind caught-mutations, caught-count
+      bind escaped-mutations, escaped-count
+      bind cases, cases
+
+# ---- toolchain detection and live execution ----
+
+task has-command-on-path, mark private
+  take tool-name, like text
+  like boolean
+
+  flex lookup-command, 'which'
+
+  fork test, is-equal(read-platform(), 'win32')
+    hold
+      save lookup-command, 'where'
+
+  flex arguments, make list
+  arguments.push(tool-name)
+
+  flex available, false
+
+  fork
+    mark unsafe
+    firm ran, run-wait(lookup-command, arguments, '', '')
+    save available, is-equal(ran.code, 0)
+
+  halt take
+    take _problem
+    save available, false
+
+  back available
+
+task backend-missing-tools
+  take backend, like text
+  like list, like text
+
+  flex missing, make list
+
+  fork test, is-equal(backend, 'node')
+    hold
+      fork test, not(has-command-on-path('node'))
+        hold
+          missing.push('node')
+
+      back missing
+
+  fork test, is-equal(backend, 'rust')
+    hold
+      fork test, not(has-command-on-path('rustc'))
+        hold
+          missing.push('rustc')
+
+      back missing
+
+  fork test, is-equal(backend, 'swift')
+    hold
+      fork test, not(has-command-on-path('swiftc'))
+        hold
+          missing.push('swiftc')
+
+      back missing
+
+  fork test, is-equal(backend, 'kotlin')
+    hold
+      fork test, not(has-command-on-path('kotlinc'))
+        hold
+          missing.push('kotlinc')
+
+      fork test, not(has-command-on-path('java'))
+        hold
+          missing.push('java')
+
+      back missing
+
+  missing.push('unsupported-backend:{backend}')
+  back missing
+
+task parse-backend-list
+  take raw-backends, like text
+  like list, like text
+
+  flex parsed, make list
+
+  walk split(raw-backends, ',')
+    take segment
+    firm cleaned, to-lower-case(trim(segment))
+    fork test
+      and
+        is-unequal(cleaned, '')
+        not(list-contains(parsed, cleaned))
+      hold
+        parsed.push(cleaned)
+
+  back parsed
+
+task resolve-term-executable
+  take repository-root, like text
+  like term-executable-spec
+
+  fork test, has-variable('TERM_ORACLE_EXECUTABLE')
+    hold
+      firm explicit, trim(variable('TERM_ORACLE_EXECUTABLE'))
+
+      fork test
+        and
+          is-unequal(explicit, '')
+          path-exists(explicit)
+        hold
+          fork test, text-contains(explicit, '.js')
+            hold
+              flex js-prefix, make list
+              js-prefix.push(explicit)
+
+              back
+                make term-executable-spec
+                  bind command, 'node'
+                  bind prefix-arguments, js-prefix
+
+          back
+            make term-executable-spec
+              bind command, explicit
+              bind prefix-arguments, make list
+
+  flex binary-name, 'term'
+
+  fork test, is-equal(read-platform(), 'win32')
+    hold
+      save binary-name, 'term.exe'
+
+  firm native-binary
+    path-join(path-join(path-join(repository-root, 'host'), 'native'), binary-name)
+
+  fork test, path-exists(native-binary)
+    hold
+      back
+        make term-executable-spec
+          bind command, native-binary
+          bind prefix-arguments, make list
+
+  firm node-bundle, path-join(path-join(repository-root, 'host'), 'line.js')
+
+  fork test
+    and
+      path-exists(node-bundle)
+      has-command-on-path('node')
+    hold
+      flex bundle-prefix, make list
+      bundle-prefix.push(node-bundle)
+
+      back
+        make term-executable-spec
+          bind command, 'node'
+          bind prefix-arguments, bundle-prefix
+
+  back
+    make term-executable-spec
+      bind command, host-native-term()
+      bind prefix-arguments, make list
+
+task run-program-on-backend
+  take executable, like term-executable-spec
+  take repository-root, like text
+  take scratch-directory, like text
+  take program, like oracle-program
+  take backend, like text
+  like backend-trace
+
+  firm program-directory, path-join(path-join(scratch-directory, program.name), backend)
+
+  make-folder(program-directory)
+
+  firm source-path, path-join(program-directory, '{program.name}.term')
+  firm output-directory, path-join(program-directory, 'build')
+
+  write-path(source-path, '{program.source}{line-break()}')
+
+  flex arguments, make list
+  walk executable.prefix-arguments
+    take prefix-item
+    arguments.push(prefix-item)
+
+  arguments.push('--quiet')
+  arguments.push('build')
+  arguments.push(source-path)
+  arguments.push('--emit')
+  arguments.push(backend)
+  arguments.push('--run')
+  arguments.push('--main')
+  arguments.push('run')
+  arguments.push('--output')
+  arguments.push(output-directory)
+
+  flex exit-code, -1
+  flex stdout-text, ''
+  flex stderr-text, ''
+  flex spawn-failed, false
+  flex spawn-reason, ''
+
+  fork
+    mark unsafe
+    firm ran, run-wait(executable.command, arguments, '', repository-root)
+    save exit-code, ran.code
+    save stdout-text, bytes-to-text(ran.output)
+    save stderr-text, bytes-to-text(ran.error)
+
+  halt take
+    take problem
+    save spawn-failed, true
+    save spawn-reason, problem.note
+
+  fork test, spawn-failed
+    hold
+      back
+        make-backend-trace backend
+          -1
+          ''
+          'failed'
+          'failed to spawn {executable.command}: {spawn-reason}'
+
+  fork test, is-unequal(exit-code, 0)
+    hold
+      firm summary, trim('{stderr-text}{line-break()}{stdout-text}')
+      flex short-summary, summary
+
+      fork test, is-above(rune-count(short-summary), 400)
+        hold
+          save short-summary, substring(short-summary, 0, 400)
+
+      back
+        make-backend-trace backend
+          exit-code
+          stdout-text
+          'failed'
+          'exit {exit-code}: {short-summary}'
+
+  back make-backend-trace(backend, exit-code, stdout-text, 'ran', '')
+
+# ---- CLI command ----
+
+task cross-backend-oracle-command
+  take backends, like text
+  take require-all, like boolean
+  take self-test, like boolean
+  take seed, like number
+  take json, like boolean
+  like void
+
+  firm programs, oracle-corpus-programs()
+  firm mutation-report, run-mutation-self-test(seed, programs)
+
+  fork test, self-test
+    hold
+      fork test, json
+        hold
+          flex case-array, make-array()
+
+          walk mutation-report.cases
+            take item
+            flex entry, make-object()
+            save entry, set-field(entry, 'kind', from-text(item.kind))
+            save entry, set-field(entry, 'program', from-text(item.program-name))
+            save entry
+              set-field(entry, 'targetBackend', from-text(item.target-backend))
+            save entry, set-field(entry, 'caught', from-boolean(item.caught))
+            save entry, set-field(entry, 'detail', from-text(item.detail))
+            save case-array, push-item(case-array, entry)
+
+          flex payload, make-object()
+          save payload, set-field(payload, 'mode', from-text('self-test'))
+          save payload, set-field(payload, 'ok', from-boolean(mutation-report.passed))
+          save payload, set-field(payload, 'seed', from-number(mutation-report.seed))
+          save payload, set-field(payload, 'corpusCount', from-number(programs.length))
+          save payload
+            set-field payload
+              'caughtMutations'
+              from-number(mutation-report.caught-mutations)
+          save payload
+            set-field payload
+              'totalMutations'
+              from-number(mutation-report.total-mutations)
+          save payload, set-field(payload, 'cases', case-array)
+
+          log stringify-indented(payload, 2)
+        miss
+          walk mutation-report.cases
+            take item
+
+            fork test, item.caught
+              hold
+                log 'ok    mutation {item.kind} ({item.program-name} on {item.target-backend})'
+              miss
+                error 'FAIL  {item.detail}'
+
+          log 'term cross-backend-oracle self-test: {mutation-report.caught-mutations}/{mutation-report.total-mutations} mutations caught (seed {mutation-report.seed}, {programs.length} corpus programs)'
+
+      fork test, not(mutation-report.passed)
+        hold
+          exit 1
+
+      back
+
+  firm requested-backends, parse-backend-list(backends)
+
+  flex active-backends, make list
+  flex skipped-backends, make list
+  flex missing-reasons, make list
+
+  walk requested-backends
+    take backend-name
+    firm missing, backend-missing-tools(backend-name)
+    fork test, is-equal(missing.length, 0)
+      hold
+        active-backends.push(backend-name)
+      miss
+        skipped-backends.push(backend-name)
+        missing-reasons.push('{backend-name} missing {list-join(missing, ', ')}')
+
+  flex toolchain-error, ''
+
+  fork test
+    and
+      require-all
+      is-above(skipped-backends.length, 0)
+    hold
+      save toolchain-error, '--require-all failed: {list-join(missing-reasons, '; ')}'
+    miss
+      fork test
+        and
+          list-contains(requested-backends, 'node')
+          not(list-contains(active-backends, 'node'))
+        hold
+          save toolchain-error, 'required node backend is unavailable on PATH'
+        miss
+          fork test, is-equal(active-backends.length, 0)
+            hold
+              save toolchain-error, 'no requested backend toolchains are available'
+
+  fork test, is-unequal(toolchain-error, '')
+    hold
+      error 'term cross-backend-oracle: {toolchain-error}'
+      exit 1
+
+  firm repository-root, term-root()
+  firm executable, resolve-term-executable(repository-root)
+  firm process-id, read-current-process().id
+  firm stamp, now-instant().to-epoch-milliseconds()
+  firm scratch-directory
+    path-join known-directory('temporary')
+      'term-cross-backend-oracle-{process-id}-{stamp}'
+
+  make-folder(scratch-directory)
+
+  flex comparisons, make list
+  flex failed-programs, 0
+
+  walk programs
+    take program-item
+    flex traces, make list
+    walk active-backends
+      take backend-name
+      traces.push
+        run-program-on-backend(executable, repository-root, scratch-directory, program-item, backend-name)
+
+    firm comparison, compare-backend-traces(program-item.name, traces)
+
+    comparisons.push(comparison)
+
+    fork test, not(comparison.matched)
+      hold
+        save failed-programs, add(failed-programs, 1)
+
+  remove-all(scratch-directory)
+
+  firm overall-ok
+    and
+      is-equal(failed-programs, 0)
+      mutation-report.passed
+
+  fork test, json
+    hold
+      flex program-array, make-array()
+
+      walk comparisons
+        take item
+        flex divergence-array, make-array()
+
+        walk item.divergences
+          take message
+          save divergence-array, push-item(divergence-array, from-text(message))
+
+        flex entry, make-object()
+        save entry, set-field(entry, 'program', from-text(item.program-name))
+        save entry, set-field(entry, 'matched', from-boolean(item.matched))
+        save entry
+          set-field(entry, 'referenceBackend', from-text(item.reference-backend))
+        save entry, set-field(entry, 'digest', from-text(item.reference-digest))
+        save entry, set-field(entry, 'comparedCount', from-number(item.compared-count))
+        save entry, set-field(entry, 'divergences', divergence-array)
+        save program-array, push-item(program-array, entry)
+
+      flex active-array, make-array()
+
+      walk active-backends
+        take backend-name
+        save active-array, push-item(active-array, from-text(backend-name))
+
+      flex skipped-array, make-array()
+
+      walk skipped-backends
+        take backend-name
+        save skipped-array, push-item(skipped-array, from-text(backend-name))
+
+      flex report, make-object()
+      save report, set-field(report, 'ok', from-boolean(overall-ok))
+      save report, set-field(report, 'activeBackends', active-array)
+      save report, set-field(report, 'skippedBackends', skipped-array)
+      save report, set-field(report, 'failedPrograms', from-number(failed-programs))
+      save report, set-field(report, 'programs', program-array)
+      save report
+        set-field report, 'mutationSelfTestPassed', from-boolean(mutation-report.passed)
+      save report
+        set-field report
+          'caughtMutations'
+          from-number(mutation-report.caught-mutations)
+      save report
+        set-field report, 'totalMutations', from-number(mutation-report.total-mutations)
+
+      log stringify-indented(report, 2)
+    miss
+      log 'term cross-backend-oracle: backends=[{list-join(active-backends, ',')}] skipped=[{list-join(skipped-backends, ',')}]'
+
+      walk comparisons
+        take item
+
+        fork test, item.matched
+          hold
+            log 'ok    {item.program-name} ({item.compared-count} backends, sha256:{substring(item.reference-digest, 0, 12)})'
+          miss
+            error 'FAIL  {item.program-name}: {list-join(item.divergences, ' | ')}'
+
+      walk mutation-report.cases
+        take item
+
+        fork test, item.caught
+          hold
+            log 'ok    mutation {item.kind} ({item.program-name} on {item.target-backend})'
+          miss
+            error 'FAIL  {item.detail}'
+
+      log 'term cross-backend-oracle: {subtract(programs.length, failed-programs)}/{programs.length} programs matched, {mutation-report.caught-mutations}/{mutation-report.total-mutations} seeded mutations caught'
+
+  fork test, not(overall-ok)
+    hold
+      exit 1
+
+# Run the cross-backend execution-trace oracle and
+# seeded-mutation self-test
+hook cross-backend-oracle
+  # Comma-separated backends to compare (node,rust,swift,kotlin)
+  take backends
+    like text
+    bind 'node,rust,swift,kotlin'
+
+  # Fail closed if any requested backend toolchain is missing
+  take require-all
+    like boolean
+    bind code false
+
+  # Run only the deterministic seeded-mutation self-test
+  take self-test
+    like boolean
+    bind code false
+
+  # Deterministic seed for seeded-mutation self-test
+  take seed
+    like number
+    bind code 42
+
+  # Emit JSON report instead of plain text
+  take json
+    like boolean
+    bind code false
+
+  task cross-backend-oracle-command

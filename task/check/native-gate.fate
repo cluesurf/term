@@ -1,0 +1,1129 @@
+# Per-module native gate for @fate/base: compiles every
+# non-shelved stdlib module with its closure for Rust, Swift,
+# and Kotlin via `host/native/term build --emit`, and checks it
+# on each real toolchain.
+#
+# Pure Term port of task/fate/native-gate.ts using @fate/base/*.
+# Run via
+# `term run task/check/native-gate.tree -- native-gate [--only <env>]
+# [--match <substr>] [--front] [--keep]`.
+#
+#   --only <env>     one backend: rust | swift | kotlin (also reads NG_ONLY)
+# --match <substr> only modules whose path contains this
+# substring (also reads NG_MATCH)
+#   --front          front end only, no toolchain check (seconds, not minutes)
+#   --keep           keep temporary emitted sources directory and print its path
+load @fate/base/console
+  find log
+  find error
+
+load @fate/base/process
+  find exit
+
+load @fate/base/process/current
+  find read, name read-current-process
+
+load @fate/base/process/run-wait
+  find run-wait
+
+load @fate/base/environment
+  find variable
+  find has-variable
+
+load @fate/base/environment/path
+  find known-directory
+
+load @fate/base/path
+  find join, name path-join
+  find directory, name path-directory
+  find relative-path
+
+load @fate/base/file/blocking
+  find read, name read-file
+  find exists, name path-exists
+  find list, name list-dir
+  find write-path
+  find entry-kind
+
+load @fate/base/file/create
+  find make-folder
+
+load @fate/base/file/remove
+  find remove-all
+
+load @fate/base/bytes
+  find to-text
+
+load @fate/base/time
+  find now-instant, name epoch-now
+
+load @fate/base/text
+  find split
+  find starts-with
+  find ends-with
+  find contains, name text-contains
+  find substring
+  find rune-count
+  find trim
+  find to-lower-case
+
+load @fate/base/pattern
+  find pattern
+  find matches
+  find find-match
+  find match-group
+  find replace-matches
+
+load @fate/base/list
+  find list
+  find get, name list-get
+  find join, name list-join
+  find sort, name list-sort
+
+load @fate/base/ordering
+  find ordering
+  find from-texts
+
+load @fate/base/hash
+  find hash
+  find has, name hash-has
+  find get-or
+
+load ../lib/root
+  find term-root
+  find host-native-term
+
+# ---- records ----
+form front-outcome
+  link kind, like text
+  link source, like text
+  link why, like text
+
+form emitted-module
+  link rel, like text
+  link source, like text
+
+form gate-result
+  link module, like text
+  link ok, like boolean
+  link why, like text
+
+# ---- policy tables (native-decided.ts + native-gate.ts) ----
+task noop, mark private
+  like void
+
+  back
+
+task decided-entries, mark private
+  like hash
+    like text
+    like text
+
+  firm find-absent
+    'a native build reaches a find driver by a direct native call (AX, UIA, AT-SPI under native/macos, windows, linux find/), not written yet, and kotlin has no OS env to get one'
+  flex m, make hash
+
+  m.set 'rust/text/format'
+    'Rust\'s standard library carries no CLDR locale data, so a Rust build that loads @fate/base/text/format is refused at the load until the data is chosen'
+  m.set 'rust/find/send', find-absent
+  m.set 'swift/find/send', find-absent
+  m.set 'kotlin/find/send', find-absent
+
+  back m
+
+task is-other-native-path, mark private
+  take env, like text
+  take rel, like text
+  like boolean
+
+  flex others, make list
+
+  others.push 'node'
+  others.push 'browser'
+  others.push 'cloudflare'
+  others.push 'javascript'
+  others.push 'webview'
+
+  fork test, is-unequal(env, 'rust')
+    hold
+      others.push 'rust'
+
+  fork test, is-unequal(env, 'swift')
+    hold
+      others.push 'swift'
+
+  fork test, is-unequal(env, 'kotlin')
+    hold
+      others.push 'kotlin'
+
+  walk others
+    take other
+
+    fork test
+      or
+        starts-with(rel, 'code/native/{other}/')
+        is-equal(rel, 'code/native/{other}.term')
+        is-equal(rel, 'code/native/{other}.tree')
+      hold back true
+
+  back false
+
+task is-draft-module, mark private
+  take seed-dir, like text
+  take file, like text
+  take text, like text
+  like boolean
+
+  firm draft-pat, make pattern, bind text, '^(mark|note) draft\s*$'
+
+  walk split(text, '\n')
+    take line
+
+    fork test, matches(draft-pat, line)
+      hold back true
+
+  flex dir, path-directory(file)
+  flex depth, 0
+
+  walk test
+    hook test, is-below(depth, 64)
+    hook hold
+      fork test, not(starts-with(dir, seed-dir))
+        hold back false
+      fork test
+        or
+          path-exists(path-join(dir, 'draft.term'))
+          path-exists(path-join(dir, 'draft.tree'))
+        hold back true
+
+      firm up, path-directory(dir)
+
+      fork test, or(is-equal(up, dir), is-equal(up, ''))
+        hold back false
+
+      save dir, up
+      save depth, add(depth, 1)
+
+  back false
+
+# ---- filesystem & toolchain helpers ----
+task walk-tree-files, mark private
+  take start-dir, like text
+  like list, like text
+
+  flex out, make list
+
+  fork test, not(path-exists(start-dir))
+    hold back out
+
+  flex stack, make list
+  stack.push start-dir
+
+  flex budget, 0
+
+  walk test
+    hook test, is-below(budget, 50000)
+    hook hold
+      fork test, is-equal(stack.length, 0)
+        hold back list-sort(out, from-texts)
+
+      flex dir, stack.pop()
+      firm entries, list-dir(dir)
+
+      walk entries
+        take entry
+        firm full, path-join(dir, entry.name)
+
+        sift entry.kind
+          case directory
+            stack.push full
+
+          case file
+            fork test
+              or
+                ends-with(entry.name, '.term')
+                ends-with(entry.name, '.tree')
+              hold
+                out.push full
+
+          case link
+            fork test
+              or
+                ends-with(entry.name, '.term')
+                ends-with(entry.name, '.tree')
+              hold
+                out.push full
+
+          case other
+            noop()
+
+      save budget, add(budget, 1)
+
+  back list-sort(out, from-texts)
+
+task have-tool, mark private
+  take tool, like text
+  like boolean
+
+  flex args, make list
+  args.push tool
+
+  flex ok, false
+
+  fork
+    mark unsafe
+    firm ran, run-wait('which', args, '', '')
+    save ok, is-equal(ran.code, 0)
+
+  halt take
+    take problem
+    save ok, false
+
+  back ok
+
+task slug-of, mark private
+  take name, like text
+  like text
+
+  firm pat, make pattern, bind text, '[^a-z0-9]+'
+  back replace-matches(pat, to-lower-case(name), '_')
+
+task first-matching-line, mark private
+  take raw, like text
+  take expr, like text
+  take fallback, like text
+  take limit, like number
+  like text
+
+  firm pat, make pattern, bind text, expr
+  firm lines, split(raw, '\n')
+
+  walk lines
+    take line
+
+    fork test, matches(pat, line)
+      hold
+        fork test, is-above(rune-count(line), limit)
+          hold back substring(line, 0, limit)
+
+        back line
+
+  walk lines
+    take line
+    firm t, trim(line)
+    fork test, is-unequal(t, '')
+      hold
+        fork test, is-above(rune-count(t), limit)
+          hold back substring(t, 0, limit)
+
+        back t
+
+  back fallback
+
+task native-flags, mark private
+  take root, like text
+  take env, like text
+  like list, like text
+
+  flex out, make list
+
+  fork test, is-equal(env, 'rust')
+    hold back out
+
+  firm script, path-join(root, 'deck/base/code/native/toolchain/{env}.sh')
+
+  fork test, not(path-exists(script))
+    hold back out
+
+  flex args, make list
+
+  args.push script
+  args.push 'flags'
+
+  flex raw, ''
+  flex ok, false
+
+  fork
+    mark unsafe
+    firm ran, run-wait('bash', args, '', '')
+    fork test, is-equal(ran.code, 0)
+      hold
+        save raw, to-text(ran.output)
+        save ok, true
+
+  halt take
+    take problem
+    save ok, false
+
+  fork test, not(ok)
+    hold
+      log 'warn  {env}: no dependency flags (run deck/base/code/native/toolchain/{env}.sh deps). Modules that import its standard stack will fail.'
+      back out
+
+  fork test, is-equal(env, 'kotlin')
+    hold
+      firm cp, trim(raw)
+
+      fork test, is-unequal(cp, '')
+        hold
+          out.push '-classpath'
+          out.push cp
+
+      back out
+
+  walk split(raw, '\n')
+    take line
+
+    fork test, is-unequal(trim(line), '')
+      hold
+        out.push line
+
+  back out
+
+# ---- Cargo.toml matching task/fate/native-gate.ts ----
+task cargo-toml-text, mark private
+  like text
+
+  flex lines, make list
+
+  lines.push '[package]'
+  lines.push 'name = "term-native-gate"'
+  lines.push 'version = "0.1.0"'
+  lines.push 'edition = "2021"'
+  lines.push ''
+  lines.push '[dependencies]'
+  lines.push 'regex = "1"'
+  lines.push 'sha2 = "0.10"'
+  lines.push 'md-5 = "0.10"'
+  lines.push 'hmac = "0.12"'
+  lines.push 'base64 = "0.22"'
+  lines.push 'hex = "0.4"'
+  lines.push 'uuid = \{ version = "1", features = ["v4"] \}'
+  lines.push 'rand = "0.8"'
+  lines.push 'aes-gcm = "0.10"'
+  lines.push 'ed25519-dalek = \{ version = "2", features = ["rand_core"] \}'
+  lines.push 'x25519-dalek = \{ version = "2", features = ["static_secrets"] \}'
+  lines.push 'url = "2"'
+  lines.push 'chrono = "0.4"'
+  lines.push 'chrono-tz = "0.10"'
+  lines.push 'signal-hook = "0.3"'
+  lines.push 'libc = "0.2"'
+  lines.push 'reqwest = \{ version = "0.12", features = ["rustls-tls", "blocking"] \}'
+  lines.push 'serde_json = \{ version = "1", features = ["preserve_order", "float_roundtrip"] \}'
+  lines.push 'tokio = \{ version = "1", features = ["full"] \}'
+  lines.push 'unicode-normalization = "0.1"'
+  lines.push 'num-bigint = "0.4"'
+  lines.push 'unicode-segmentation = "1"'
+  lines.push 'tokio-tungstenite = "0.24"'
+  lines.push 'tungstenite = "0.24"'
+  lines.push 'futures-util = "0.3"'
+  lines.push 'hyper = \{ version = "1", features = ["server", "client", "http1", "http2"] \}'
+  lines.push 'hyper-util = \{ version = "0.1", features = ["tokio", "server", "server-auto", "service"] \}'
+  lines.push 'http-body-util = "0.1"'
+  lines.push 'bytes = "1"'
+  lines.push 'tokio-rustls = "0.26"'
+  lines.push 'rustls-pemfile = "2"'
+  lines.push 'notify = "7"'
+  lines.push ''
+  lines.push '[profile.dev]'
+  lines.push 'panic = "unwind"'
+  lines.push ''
+  lines.push '[profile.release]'
+  lines.push 'panic = "unwind"'
+
+  back '{list-join(lines, '\n')}\n'
+
+# ---- front end via native `term build --emit` ----
+task check-decided-in-error, mark private
+  take env, like text
+  take err-text, like text
+  take decided
+    like hash
+      like text
+      like text
+  like text
+
+  walk decided.keys()
+    take key
+
+    fork test, starts-with(key, '{env}/')
+      hold
+        firm mod-name, substring(key, add(rune-count(env), 1))
+
+        fork test
+          or
+            text-contains(err-text, '{mod-name} has no ')
+            text-contains(err-text, '@fate/base/{mod-name}')
+          hold
+            flex reason, get-or(decided, key, '')
+
+            fork test, is-above(rune-count(reason), 120)
+              hold
+                save reason, substring(reason, 0, 120)
+
+            back '{key} is absent by decision: {reason}'
+
+  back ''
+
+task run-front, mark private
+  take seed-dir, like text
+  take emit-dir, like text
+  take file, like text
+  take rel, like text
+  take env, like text
+  take decided
+    like hash
+      like text
+      like text
+  like front-outcome
+
+  flex ext, 'rs'
+
+  fork test, is-equal(env, 'swift')
+    hold
+      save ext, 'swift'
+
+  fork test, is-equal(env, 'kotlin')
+    hold
+      save ext, 'kt'
+
+  firm out-file, path-join(emit-dir, '{slug-of(rel)}.{ext}')
+  flex args, make list
+
+  args.push 'build'
+  args.push '--emit'
+  args.push env
+  args.push file
+  args.push '--output'
+  args.push out-file
+
+  firm bin, host-native-term()
+
+  flex code, -1
+  flex combined, ''
+
+  fork
+    mark unsafe
+    firm ran, run-wait(bin, args, '', seed-dir)
+    save code, ran.code
+    save combined, '{to-text(ran.error)}\n{to-text(ran.output)}'
+
+  halt take
+    take problem
+    back
+      make front-outcome
+        bind kind, 'fail'
+        bind source, ''
+        bind why, 'front: could not run {bin}'
+
+  fork test, is-unequal(code, 0)
+    hold
+      firm dec, check-decided-in-error(env, combined, decided)
+
+      fork test, is-unequal(dec, '')
+        hold
+          back
+            make front-outcome
+              bind kind, 'decided'
+              bind source, ''
+              bind why, dec
+
+      flex msg
+        first-matching-line combined
+          'error|refused|cannot|unknown'
+          'front failed'
+          160
+
+      back
+        make front-outcome
+          bind kind, 'fail'
+          bind source, ''
+          bind why, 'front: {msg}'
+
+  fork test, not(path-exists(out-file))
+    hold
+      back
+        make front-outcome
+          bind kind, 'fail'
+          bind source, ''
+          bind why, 'front: no emitted output at {out-file}'
+
+  firm src, read-file(out-file)
+
+  back
+    make front-outcome
+      bind kind, 'ok'
+      bind source, src
+      bind why, ''
+
+# ---- toolchain checks ----
+task run-rust-check, mark private
+  take work-dir, like text
+  take modules, like list, like emitted-module
+  like list, like gate-result
+
+  flex results, make list
+
+  fork test, is-equal(modules.length, 0)
+    hold back results
+
+  firm proj, path-join(work-dir, 'rust')
+  firm bin-dir, path-join(path-join(proj, 'src'), 'bin')
+
+  make-folder bin-dir
+  write-path path-join(proj, 'Cargo.toml'), cargo-toml-text()
+  write-path path-join(path-join(proj, 'src'), 'main.rs'), 'fn main() \{\}\n'
+
+  flex bin-names, make list
+  flex bin-mods, make list
+
+  walk modules
+    take m
+    firm bname, 'm_{slug-of(m.rel)}'
+
+    bin-names.push bname
+    bin-mods.push m.rel
+
+    firm body
+      '#![allow(dead_code, unused_variables, unused_mut, unused_imports, non_snake_case)]\n{m.source}\nfn main() \{\}\n'
+
+    write-path path-join(bin-dir, '{bname}.rs'), body
+
+  flex cargo-env, make hash
+
+  cargo-env.set 'CARGO_TARGET_DIR'
+    path-join path-join(known-directory('temporary'), 'seed-rust-runtime'), 'target'
+
+  flex batch-args, make list
+
+  batch-args.push 'check'
+  batch-args.push '--bins'
+  batch-args.push '--quiet'
+
+  flex batch-ok, false
+
+  fork
+    mark unsafe
+    firm ran, run-wait('cargo', batch-args, '', proj, cargo-env)
+    save batch-ok, is-equal(ran.code, 0)
+
+  halt take
+    take problem
+    save batch-ok, false
+
+  fork test, batch-ok
+    hold
+      walk bin-mods
+        take rel
+        results.push
+          make gate-result
+            bind module, rel
+            bind ok, true
+            bind why, ''
+
+      back results
+
+  firm n, bin-names.length
+  flex i, 0
+
+  walk test
+    hook test, is-below(i, n)
+    hook hold
+      firm bname, list-get(bin-names, i)
+      firm rel, list-get(bin-mods, i)
+      flex one-args, make list
+
+      one-args.push 'check'
+      one-args.push '--bin'
+      one-args.push bname
+      one-args.push '--quiet'
+
+      flex ok, false
+      flex err-out, ''
+
+      fork
+        mark unsafe
+        firm ran, run-wait('cargo', one-args, '', proj, cargo-env)
+        save ok, is-equal(ran.code, 0)
+        save err-out, to-text(ran.error)
+
+      halt take
+        take problem
+        save ok, false
+        save err-out, 'cargo failed'
+
+      fork test, ok
+        hold
+          results.push
+            make gate-result
+              bind module, rel
+              bind ok, true
+              bind why, ''
+        miss
+          results.push
+            make gate-result
+              bind module, rel
+              bind ok, false
+              bind why, first-matching-line(err-out, '^error', 'build failed', 160)
+
+      save i, add(i, 1)
+
+  back results
+
+task run-swift-check, mark private
+  take root, like text
+  take work-dir, like text
+  take modules, like list, like emitted-module
+  like list, like gate-result
+
+  flex results, make list
+
+  fork test, is-equal(modules.length, 0)
+    hold back results
+
+  flex dir, path-join(work-dir, 'swift')
+
+  make-folder dir
+
+  firm flags, native-flags(root, 'swift')
+
+  walk modules
+    take m
+    firm file, path-join(dir, '{slug-of(m.rel)}.swift')
+
+    write-path file, m.source
+
+    flex args, make list
+    args.push '-typecheck'
+
+    walk flags
+      take fl
+      args.push fl
+
+    args.push file
+
+    flex ok, false
+    flex err-out, ''
+
+    fork
+      mark unsafe
+      firm ran, run-wait('swiftc', args, '', '')
+      save ok, is-equal(ran.code, 0)
+      save err-out, to-text(ran.error)
+
+    halt take
+      take problem
+      save ok, false
+      save err-out, 'swiftc failed'
+
+    fork test, ok
+      hold
+        results.push
+          make gate-result
+            bind module, m.rel
+            bind ok, true
+            bind why, ''
+      miss
+        results.push
+          make gate-result
+            bind module, m.rel
+            bind ok, false
+            bind why, first-matching-line(err-out, 'error:', 'build failed', 160)
+
+  back results
+
+task unwrap-group, mark private
+  take m, like pattern-match
+  take idx, like number
+  like text
+
+  sift match-group(m, idx)
+    case some
+      back value
+    case none
+      back ''
+
+task run-kotlin-check, mark private
+  take root, like text
+  take work-dir, like text
+  take modules, like list, like emitted-module
+  like list, like gate-result
+
+  flex results, make list
+
+  fork test, is-equal(modules.length, 0)
+    hold back results
+
+  flex dir, path-join(work-dir, 'kotlin')
+
+  make-folder dir
+
+  firm classes-dir, path-join(dir, 'classes')
+
+  make-folder classes-dir
+
+  firm flags, native-flags(root, 'kotlin')
+
+  flex file-to-mod, make hash
+  flex all-files, make list
+  firm n, modules.length
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, n)
+    hook hold
+      firm m, list-get(modules, idx)
+      firm kfile, path-join(dir, 'm{idx}.kt')
+
+      file-to-mod.set kfile, m.rel
+      all-files.push kfile
+      write-path kfile, 'package p{idx}\n\n{m.source}'
+
+      save idx, add(idx, 1)
+
+  flex alive, all-files
+  flex failed-why, make hash
+  firm err-pat, make pattern, bind text, '^(.*\.kt):\d+:\d+: error: (.*)$'
+
+  flex round, 0
+  flex done-rounds, false
+
+  walk test
+    hook test, is-below(round, 12)
+    hook hold
+      fork test, or(done-rounds, is-equal(alive.length, 0))
+        hold
+          noop()
+        miss
+          flex args, make list
+          args.push '-J-Xmx12g'
+
+          walk alive
+            take f
+            args.push f
+
+          walk flags
+            take fl
+            args.push fl
+
+          args.push '-d'
+          args.push classes-dir
+
+          flex ok, false
+          flex stderr-text, ''
+
+          fork
+            mark unsafe
+            firm ran, run-wait('kotlinc', args, '', '')
+            save ok, is-equal(ran.code, 0)
+            save stderr-text, to-text(ran.error)
+
+          halt take
+            take problem
+            save ok, false
+            save stderr-text, 'kotlinc failed'
+
+          fork test, ok
+            hold
+              save done-rounds, true
+            miss
+              flex bad, make hash
+
+              walk split(stderr-text, '\n')
+                take line
+
+                sift find-match(err-pat, line)
+                  case some
+                    firm fpath, unwrap-group(value, 1)
+                    flex msg, unwrap-group(value, 2)
+
+                    fork test
+                      and
+                        hash-has(file-to-mod, fpath)
+                        not(hash-has(failed-why, fpath))
+                      hold
+                        bad.set fpath, true
+
+                        fork test, is-above(rune-count(msg), 160)
+                          hold
+                            save msg, substring(msg, 0, 160)
+
+                        failed-why.set fpath, msg
+
+                  case none
+                    noop()
+
+              fork test, is-equal(bad.length, 0)
+                hold
+                  firm fallback
+                    first-matching-line(stderr-text, 'error', 'build failed', 160)
+
+                  walk alive
+                    take f
+                    failed-why.set f, fallback
+
+                  save alive, make list
+                  save done-rounds, true
+                miss
+                  flex next-alive, make list
+
+                  walk alive
+                    take f
+
+                    fork test, not(hash-has(bad, f))
+                      hold
+                        next-alive.push f
+
+                  save alive, next-alive
+
+      save round, add(round, 1)
+
+  walk all-files
+    take f
+    firm rel, get-or(file-to-mod, f, f)
+    fork test, hash-has(failed-why, f)
+      hold
+        results.push
+          make gate-result
+            bind module, rel
+            bind ok, false
+            bind why, get-or(failed-why, f, 'build failed')
+      miss
+        results.push
+          make gate-result
+            bind module, rel
+            bind ok, true
+            bind why, ''
+
+  back results
+
+task compare-gate-results, mark private
+  take a, like gate-result
+  take b, like gate-result
+  like ordering
+
+  back from-texts(a.module, b.module)
+
+# ---- main command ----
+task native-gate-command
+  take only-arg, like text
+  take match-arg, like text
+  take front-only, like boolean
+  take keep, like boolean
+  like void
+
+  flex only, only-arg
+
+  fork test, and(is-equal(only, ''), has-variable('NG_ONLY'))
+    hold
+      save only, trim(variable('NG_ONLY'))
+
+  flex match, match-arg
+
+  fork test
+    and
+      is-equal(match, '')
+      has-variable('NG_MATCH')
+    hold
+      save match, trim(variable('NG_MATCH'))
+
+  firm root, term-root()
+  firm seed-dir, path-join(path-join(root, 'deck'), 'base')
+  firm all-files, walk-tree-files(path-join(seed-dir, 'code'))
+  firm decided, decided-entries()
+  firm info, read-current-process()
+  firm work-dir
+    path-join known-directory('temporary')
+      'term-native-gate-{info.id}-{epoch-now().to-epoch-milliseconds()}'
+
+  make-folder work-dir
+
+  fork test, keep
+    hold
+      log 'note   emitted sources kept in {work-dir}'
+
+  flex envs, make list
+
+  envs.push 'rust'
+  envs.push 'swift'
+  envs.push 'kotlin'
+
+  flex summary, make list
+  flex saw-fail, false
+
+  walk envs
+    take env
+
+    fork test, or(is-equal(only, ''), is-equal(only, env))
+      hold
+        flex tool, 'cargo'
+
+        fork test, is-equal(env, 'swift')
+          hold
+            save tool, 'swiftc'
+
+        fork test, is-equal(env, 'kotlin')
+          hold
+            save tool, 'kotlinc'
+
+        fork test, and(not(front-only), not(have-tool(tool)))
+          hold
+            log 'skip  {env}: {tool} not installed'
+            summary.push '{env}: skipped ({tool} not installed)'
+          miss
+            firm emit-dir, path-join(path-join(work-dir, 'emit'), env)
+
+            make-folder emit-dir
+
+            flex fronts, make list
+            flex front-fails, make list
+            flex shelved, 0
+
+            walk all-files
+              take file
+              firm rel, relative-path(seed-dir, file)
+              flex include, true
+
+              fork test
+                and
+                  is-unequal(match, '')
+                  not(text-contains(rel, match))
+                hold
+                  save include, false
+
+              fork test, and(include, is-other-native-path(env, rel))
+                hold
+                  save include, false
+
+              fork test, include
+                hold
+                  firm src-text, read-file(file)
+
+                  fork test
+                    or
+                      is-draft-module(seed-dir, file, src-text)
+                      starts-with(rel, 'code/proof/')
+                    hold
+                      save shelved, add(shelved, 1)
+                    miss
+                      firm out, run-front(seed-dir, emit-dir, file, rel, env, decided)
+
+                      fork test, is-equal(out.kind, 'fail')
+                        hold
+                          front-fails.push
+                            make gate-result
+                              bind module, rel
+                              bind ok, false
+                              bind why, out.why
+                        miss
+                          fork test, is-equal(out.kind, 'decided')
+                            hold
+                              log 'decided  {env}  {rel}  {out.why}'
+
+                              save shelved, add(shelved, 1)
+                            miss
+                              fronts.push
+                                make emitted-module
+                                  bind rel, rel
+                                  bind source, out.source
+
+            flex built, make list
+
+            fork test, front-only
+              hold
+                walk fronts
+                  take m
+                  built.push
+                    make gate-result
+                      bind module, m.rel
+                      bind ok, true
+                      bind why, ''
+              miss
+                fork test, is-equal(env, 'rust')
+                  hold
+                    save built, run-rust-check(work-dir, fronts)
+                  miss
+                    fork test, is-equal(env, 'swift')
+                      hold
+                        save built, run-swift-check(root, work-dir, fronts)
+                      miss
+                        save built, run-kotlin-check(root, work-dir, fronts)
+
+            flex combined, make list
+            walk front-fails
+              take r
+              combined.push r
+
+            walk built
+              take r
+              combined.push r
+
+            firm sorted, list-sort(combined, compare-gate-results)
+            flex pass-n, 0
+
+            walk sorted
+              take r
+
+              fork test, r.ok
+                hold
+                  save pass-n, add(pass-n, 1)
+                miss
+                  log 'FAIL  {env}  {r.module}  {r.why}'
+
+            firm fail-n, subtract(sorted.length, pass-n)
+
+            fork test, front-only
+              hold
+                log '{env}: {pass-n} front, {fail-n} fail, {shelved} shelved (--front: the toolchain was not run)'
+                summary.push '{env}: {pass-n} front, {fail-n} fail, {shelved} shelved'
+              miss
+                log '{env}: {pass-n} build, {fail-n} fail, {shelved} shelved (skipped); test blocks run on the node gate (term test), a named skip here'
+                summary.push '{env}: {pass-n} build, {fail-n} fail, {shelved} shelved'
+
+            fork test, is-above(fail-n, 0)
+              hold
+                save saw-fail, true
+
+  log ''
+  log 'native-gate: {list-join(summary, ' | ')}'
+
+  fork test, not(keep)
+    hold
+      fork
+        mark unsafe
+        remove-all work-dir
+
+      halt take
+        take problem
+        noop()
+
+  fork test, saw-fail
+    hold
+      exit 1
+
+# Compile and typecheck every non-shelved @fate/base module
+# across Rust, Swift, and Kotlin
+hook native-gate
+  # Restrict to one backend: rust, swift, or kotlin (also reads
+  # NG_ONLY)
+  take only
+    like text
+    bind ''
+
+  # Restrict to modules whose relative path contains this
+  # substring (also reads NG_MATCH)
+  take match
+    like text
+    bind ''
+
+  # Run the front end only (skip cargo, swiftc, and kotlinc)
+  take front
+    like boolean
+    bind code false
+
+  # Keep the temporary emitted sources directory
+  take keep
+    like boolean
+    bind code false
+
+  task native-gate-command

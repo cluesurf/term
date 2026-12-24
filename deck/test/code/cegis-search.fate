@@ -1,0 +1,960 @@
+# Counterexample-guided inductive synthesis: a function body
+# found from its specification by letting the checker hand back
+# counterexamples that carve away the wrong programs until a
+# right one remains. The loop takes the smallest expression
+# consistent with every counterexample so far, checks it on 500
+# random inputs, and on a failure keeps the failing input,
+# shrunk to the smallest that still fails, and goes again.
+#
+# Ported from deck/test/code/synthesize.ts and the part of
+# property.ts it runs (self-hosting, 2026-10-05). The property
+# engine was generic over closures, a generator being `sample`
+# and `shrink` functions and a claim a function of the input.
+# What synthesis uses of it is one generator, a tuple of
+# integers, and one claim, the spec on a candidate's output, so
+# that is what is written here, with the spec and the candidate
+# passed in, as repair-loop.term's `prove-candidate` does. The
+# general engine stays in property.ts for the callers that need
+# it. The result was a union tagged on a boolean, and is one
+# record whose `expr` is the constant 0 when nothing fits.
+load @fate/base/list
+  find list
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/float
+  find round-down
+  find to-decimal
+  find to-number
+
+load @fate/base/math
+  find absolute
+
+load ./seeded-random
+  find seed-state
+  find next-random
+  find draw-between
+
+load ./expression-grammar
+  find expression
+  find enumerate
+  find eval-expr
+  find show-expr
+  find constant-of
+
+load ./bounded-proof
+  find prove-result
+  find step-point
+
+load ./smt/query
+  find smt-term
+  find smt-sort
+  find smt-decl
+  find formula
+  find oracle-hint
+  find lowered-expr
+  find lowered-obligation
+  find value-term
+  find name-term
+  find related
+  find both
+  find negated
+  find formula-text
+  find eval-smt-term
+  find eval-smt-formula
+  find bounded-check-sat
+  find lowered-to-smt-term
+  find lowered-to-formula
+  find lowered-obligation-to-smt
+  find hint-counterexample
+  find hint-invariant
+  find hint-unknown
+
+load ./weakest-precondition
+  find lowered-stmt
+  find lowered-loop
+  find wp-lowered-stmt
+  find wp-loop-candidates
+
+form synthesis-result
+  link ok, like boolean
+  # the expression found, the constant 0 when nothing was
+  link expr, like expression
+  link counterexamples, like list, like list, like number
+  # how many times a candidate was weighed against the
+  # counterexamples
+  link candidates-tried, like number
+  # why nothing was found, `<>` when something was
+  link reason, like text
+
+form check-result
+  link ok, like boolean
+  # the smallest failing input found, empty when every run held
+  link counterexample, like list, like number
+
+# an integer, biased to the boundaries where bugs cluster:
+# `genInt.sample`
+task sample-int
+  take state, like list, like number
+  take size, like number
+  like number
+
+  firm roll, next-random(state)
+
+  case is-below(roll, 0.15)
+    back 0
+  case is-below(roll, 0.25)
+    back -1
+  case is-below(roll, 0.35)
+    back 1
+
+  back draw-between(state, subtract(0, size), size)
+
+# the smaller integers a failing one is retried as:
+# `genInt.shrink`
+task shrink-int
+  take value, like number
+  like list, like number
+
+  firm out, make list
+
+  case is-equal(value, 0)
+    back out
+
+  out.push(0)
+
+  case is-above(absolute(value), 1)
+    fork
+      case is-above(value, 0)
+        out.push(subtract(value, 1))
+      miss
+        out.push(add(value, 1))
+
+  case is-below(value, 0)
+    out.push(subtract(0, value))
+
+  back out
+
+task sample-tuple
+  take state, like list, like number
+  take size, like number
+  take arity, like number
+  like list, like number
+
+  firm out, make list
+  flex at, 0
+
+  walk case, is-below(at, arity)
+    out.push(sample-int(state, size))
+
+    save at, add(at, 1)
+
+  back out
+
+# one component at a time shrunk, the others held:
+# `genTuple.shrink`
+task shrink-tuple
+  take value, like list, like number
+  like list, like list, like number
+
+  firm out, make list
+  flex at, 0
+
+  walk value
+    take each
+
+    walk shrink-int(each)
+      take smaller
+      firm copied, copy(value)
+
+      copied.set(at, smaller)
+      out.push(copied)
+
+    save at, add(at, 1)
+
+  back out
+
+# the spec on the candidate's output at an input. A spec that
+# raises counts as refusing
+task meets
+  take spec
+    like task
+      take inputs, like list, like number
+      take output, like number
+      like boolean
+  take candidate, like expression
+  take inputs, like list, like number
+  like boolean
+
+  fork
+    mark unsafe
+    back spec(inputs, eval-expr(candidate, inputs))
+
+  halt take
+    take e
+    back false
+
+# a failing input shrunk greedily to a local minimum
+task minimize
+  take spec
+    like task
+      take inputs, like list, like number
+      take output, like number
+      like boolean
+  take candidate, like expression
+  take start, like list, like number
+  like list, like number
+
+  flex current, start
+
+  walk case, true
+    flex progressed, false
+
+    walk shrink-tuple(current)
+      take smaller
+
+      case and(not(progressed), not(meets(spec, candidate, smaller)))
+        save current, smaller
+        save progressed, true
+
+    case not(progressed)
+      back current
+
+  back current
+
+# the candidate on `runs` random inputs from `seed`, sizes
+# growing to `max-size`: `check` in property.ts
+task check-candidate
+  take spec
+    like task
+      take inputs, like list, like number
+      take output, like number
+      like boolean
+  take candidate, like expression
+  take arity, like number
+  take runs, like number
+  take seed, like number
+  take max-size, like number
+  like check-result
+
+  firm state, seed-state(seed)
+  flex run, 0
+
+  walk case, is-below(run, runs)
+    firm size
+      add 1
+        to-number(round-down(multiply(divide(to-decimal(run), to-decimal(runs)), to-decimal(max-size))))
+    firm value, sample-tuple(state, size, arity)
+
+    case not(meets(spec, candidate, value))
+      back
+        make check-result
+          bind ok, false
+          bind counterexample, minimize(spec, candidate, value)
+
+    save run, add(run, 1)
+
+  firm none, make list
+
+  back
+    make check-result
+      bind ok, true
+      bind counterexample, none
+
+task unsynthesized
+  take reason, like text
+  take counterexamples, like list, like list, like number
+  take tried, like number
+  like synthesis-result
+
+  back
+    make synthesis-result
+      bind ok, false
+      bind expr, constant-of(0)
+      bind counterexamples, counterexamples
+      bind candidates-tried, tried
+      bind reason, reason
+
+# an expression over `var-count` integer inputs meeting `spec`,
+# of up to `max-size` nodes
+task synthesize
+  take var-count, like number
+  take spec
+    like task
+      take inputs, like list, like number
+      take output, like number
+      like boolean
+  take max-size, like number
+  like synthesis-result
+
+  firm candidates, enumerate(max-size, var-count)
+  firm counterexamples, make list
+
+  flex tried, 0
+  flex round, 0
+
+  walk case, is-maximum(round, candidates.length)
+    # the smallest candidate consistent with every
+    # counterexample so far, each one weighed counted
+    flex found, false
+    flex pick, constant-of(0)
+
+    walk candidates
+      take each
+      save tried, add(tried, 1)
+      flex fits, true
+
+      walk counterexamples
+        take ce
+
+        case not(spec(ce, eval-expr(each, ce)))
+          save fits, false
+
+      case fits
+        save pick, each
+        save found, true
+
+        halt
+
+    case not(found)
+      back
+        unsynthesized 'no expression in the grammar satisfies the constraints'
+          counterexamples
+          tried
+
+    firm verdict, check-candidate(spec, pick, var-count, 500, 7, 64)
+
+    case verdict.ok
+      back
+        make synthesis-result
+          bind ok, true
+          bind expr, pick
+          bind counterexamples, counterexamples
+          bind candidates-tried, tried
+          bind reason, ''
+
+    counterexamples.push(verdict.counterexample)
+
+    save round, add(round, 1)
+
+  back
+    unsynthesized 'did not converge within the candidate budget', counterexamples, tried
+
+# ---- lowered compiler obligation & loop CEGIS hint synthesis (untrusted) ----
+task copy-int-env, mark private
+  take env
+    like hash
+      like text
+      like number
+  like hash
+    like text
+    like number
+
+  flex out, make hash
+
+  walk env.keys()
+    take k
+    save out.{k}, env.get(k)
+
+  back out
+
+task empty-bool-env, mark private
+  like hash
+    like text
+    like boolean
+
+  back make hash
+
+task empty-real-env, mark private
+  like hash
+    like text
+    like float
+
+  back make hash
+
+task holds-under, mark private
+  take f, like formula
+  take int-env
+    like hash
+      like text
+      like number
+  take bool-env
+    like hash
+      like text
+      like boolean
+  take real-env
+    like hash
+      like text
+      like float
+  like boolean
+
+  sift eval-smt-formula(f, int-env, bool-env, real-env)
+    case some
+      take flag
+      back flag
+    case none
+      back false
+
+# search for a shrunk concrete counterexample to a lowered
+# compiler obligation
+task cegis-counterexample-hint
+  take ob, like lowered-obligation
+  like oracle-hint
+
+  firm smt-ob, lowered-obligation-to-smt(ob)
+  firm found, bounded-check-sat(smt-ob.id, smt-ob.decls, smt-ob.assertion, 512)
+
+  case not(is-equal(found.status, 'sat'))
+    back hint-unknown('no counterexample found in CEGIS bounded domain')
+
+  flex int-env, make hash
+  firm bool-env, empty-bool-env()
+  firm real-env, empty-real-env()
+  flex idx, 0
+
+  walk ob.decls
+    take d
+
+    case is-below(idx, found.values.length)
+      sift d.sort
+        case sort-bool
+          save bool-env.{d.name}, is-unequal(get(found.values, idx), 0)
+        case sort-real
+          save real-env.{d.name}, to-decimal(get(found.values, idx))
+        miss save int-env.{d.name}, get(found.values, idx)
+
+    save idx, add(idx, 1)
+
+  # greedily shrink integer variables toward 0 while preserving
+  # violation
+  flex shrinking, true
+  flex pass, 0
+
+  walk case, and(shrinking, is-below(pass, 32))
+    save pass, add(pass, 1)
+    save shrinking, false
+
+    walk ob.decls
+      take d
+
+      sift d.sort
+        case sort-int
+          firm cur, int-env.get(d.name)
+
+          walk shrink-int(cur)
+            take smaller
+            firm trial, copy-int-env(int-env)
+            save trial.{d.name}, smaller
+
+            case holds-under(smt-ob.assertion, trial, bool-env, real-env)
+              save int-env, trial
+              save shrinking, true
+
+              halt
+
+        miss turn next
+
+  # final independent re-evaluation of the shrunk assignment
+  case not(holds-under(smt-ob.assertion, int-env, bool-env, real-env))
+    back hint-unknown('shrunk candidate failed independent verification')
+
+  flex text-vals, make hash
+
+  walk int-env.keys()
+    take k
+    save text-vals.{k}, '{int-env.get(k)}'
+
+  walk bool-env.keys()
+    take k
+
+    fork
+      case bool-env.get(k)
+        save text-vals.{k}, 'true'
+      miss
+        save text-vals.{k}, 'false'
+
+  walk real-env.keys()
+    take k
+    save text-vals.{k}, '{real-env.get(k)}'
+
+  back hint-counterexample(int-env, text-vals, 'cegis-verified-counterexample')
+
+# concrete execution of one lowered statement step for CEGIS
+# trace generation
+task exec-lowered-stmt, mark private
+  take stmt, like lowered-stmt
+  take int-env
+    like hash
+      like text
+      like number
+  take bool-env
+    like hash
+      like text
+      like boolean
+  take real-env
+    like hash
+      like text
+      like float
+  like boolean
+
+  sift stmt
+    case stmt-noop
+      back true
+    case stmt-hold
+      back true
+
+    case stmt-let
+      firm v, eval-smt-term(lowered-to-smt-term(init), int-env, bool-env, real-env)
+
+      sift v
+        case eval-int
+          save int-env.{name}, n
+          back true
+        case eval-bool
+          save bool-env.{name}, flag
+          back true
+        case eval-real
+          save real-env.{name}, r
+          back true
+        miss back false
+
+    case stmt-assign
+      firm v, eval-smt-term(lowered-to-smt-term(value), int-env, bool-env, real-env)
+
+      sift v
+        case eval-int
+          case is-equal(op, '=')
+            save int-env.{target}, n
+            back true
+
+          case not(int-env.has(target))
+            back false
+
+          firm prev, int-env.get(target)
+
+          case is-equal(op, '+=')
+            save int-env.{target}, add(prev, n)
+            back true
+
+          case is-equal(op, '-=')
+            save int-env.{target}, subtract(prev, n)
+            back true
+
+          case is-equal(op, '*=')
+            save int-env.{target}, multiply(prev, n)
+            back true
+
+          back false
+
+        miss back false
+
+    case stmt-seq
+      case not(exec-lowered-stmt(first, int-env, bool-env, real-env))
+        back false
+
+      back exec-lowered-stmt(second, int-env, bool-env, real-env)
+
+    case stmt-if
+      sift eval-smt-formula(lowered-to-formula(cond), int-env, bool-env, real-env)
+        case some
+          take taken
+
+          case taken
+            back exec-lowered-stmt(then-body, int-env, bool-env, real-env)
+
+          back exec-lowered-stmt(else-body, int-env, bool-env, real-env)
+
+        case none
+          back false
+
+    case stmt-while
+      back false
+
+task cegis-template-formulas, mark private
+  take loop-spec, like lowered-loop
+  like list, like formula
+
+  firm out, make list
+
+  # include WP candidates first
+  walk wp-loop-candidates(loop-spec)
+    take h
+    out.push(h.formula)
+
+  # collect integer variable names from declarations
+  firm int-vars, make list
+
+  walk loop-spec.decls
+    take d
+
+    sift d.sort
+      case sort-int
+        int-vars.push(d.name)
+      miss turn next
+
+  # unary bounds: v >= 0
+  walk int-vars
+    take v
+    out.push(related('>=', name-term(v), value-term(0)))
+
+  # pairwise ordering and sum/diff templates
+  flex i, 0
+
+  walk case, is-below(i, int-vars.length)
+    flex j, add(i, 1)
+
+    walk case, is-below(j, int-vars.length)
+      firm a, name-term(get(int-vars, i))
+      firm b, name-term(get(int-vars, j))
+
+      out.push(related('<=', a, b))
+      out.push(related('>=', a, b))
+      out.push(related('=', a, b))
+
+      # 3-variable sum conservation: a + b == c
+      flex k, 0
+
+      walk case, is-below(k, int-vars.length)
+        case and(is-unequal(k, i), is-unequal(k, j))
+          firm c, name-term(get(int-vars, k))
+          firm sum-ab
+            make plus
+              bind left, a
+              bind right, b
+
+          out.push(related('=', sum-ab, c))
+
+        save k, add(k, 1)
+
+      save j, add(j, 1)
+
+    save i, add(i, 1)
+
+  back out
+
+# CEGIS loop-invariant candidate synthesis on a lowered compiler
+# loop (untrusted!)
+task cegis-loop-invariant-hint
+  take loop-spec, like lowered-loop
+  like oracle-hint
+
+  firm pre-items, make list
+  walk loop-spec.pre
+    take p
+    pre-items.push(lowered-to-formula(p))
+
+  firm pre-f, make all-of, bind items, pre-items
+  firm cond-f, lowered-to-formula(loop-spec.cond)
+  firm post-f, lowered-to-formula(loop-spec.post)
+
+  # gather concrete reachable trace states from an entry
+  # assignment
+  firm states, make list
+  firm start, bounded-check-sat('cegis-entry', loop-spec.decls, pre-f, 256)
+
+  case is-equal(start.status, 'sat')
+    flex int-env, make hash
+    firm bool-env, empty-bool-env()
+    firm real-env, empty-real-env()
+    flex idx, 0
+
+    walk loop-spec.decls
+      take d
+
+      case is-below(idx, start.values.length)
+        sift d.sort
+          case sort-bool
+            save bool-env.{d.name}, is-unequal(get(start.values, idx), 0)
+          case sort-real
+            save real-env.{d.name}, to-decimal(get(start.values, idx))
+          miss save int-env.{d.name}, get(start.values, idx)
+
+      save idx, add(idx, 1)
+
+    states.push(copy-int-env(int-env))
+
+    flex step, 0
+
+    walk case, is-below(step, 8)
+      case not(holds-under(cond-f, int-env, bool-env, real-env))
+        # loop exited on a reachable trace: if
+        # postcondition fails, report counterexample
+        case not(holds-under(post-f, int-env, bool-env, real-env))
+          flex text-vals, make hash
+
+          walk int-env.keys()
+            take k
+            save text-vals.{k}, '{int-env.get(k)}'
+
+          back
+            hint-counterexample copy-int-env(int-env)
+              text-vals
+              'cegis-trace-exit-violates-post'
+
+        halt
+
+      case not(exec-lowered-stmt(loop-spec.body, int-env, bool-env, real-env))
+        halt
+
+      states.push(copy-int-env(int-env))
+
+      save step, add(step, 1)
+
+  firm templates, cegis-template-formulas(loop-spec)
+  firm surviving, make list
+  firm bool-empty, empty-bool-env()
+  firm real-empty, empty-real-env()
+
+  walk templates
+    take cand
+
+    # 1. must hold on every collected reachable trace state
+    flex ok-trace, true
+
+    walk states
+      take st
+
+      case not(holds-under(cand, st, bool-empty, real-empty))
+        save ok-trace, false
+
+        halt
+
+    case not(ok-trace)
+      turn next
+
+    # 2. initiation not refuted in bounded domain
+    firm init-bad
+      bounded-check-sat('cegis-init', loop-spec.decls, both(pre-f, negated(cand)), 128)
+
+    case is-equal(init-bad.status, 'sat')
+      turn next
+
+    # 3. consecution not refuted in bounded domain
+    firm wp-cand, wp-lowered-stmt(loop-spec.body, cand)
+    firm step-bad
+      bounded-check-sat 'cegis-step'
+        loop-spec.decls
+        both(both(cand, cond-f), negated(wp-cand))
+        128
+
+    case is-equal(step-bad.status, 'sat')
+      turn next
+
+    surviving.push(cand)
+
+    # 4. if cand && !cond => post is not refuted, return immediately
+    firm exit-bad
+      bounded-check-sat 'cegis-exit'
+        loop-spec.decls
+        both(both(cand, negated(cond-f)), negated(post-f))
+        128
+
+    case not(is-equal(exit-bad.status, 'sat'))
+      back hint-invariant(formula-text(cand), cand, 'cegis-inductive-post-candidate')
+
+  # combine surviving inductive templates into a joint
+  # conjunction candidate
+  case is-above(surviving.length, 0)
+    firm joint, make all-of, bind items, surviving
+    back hint-invariant(formula-text(joint), joint, 'cegis-joint-inductive-candidate')
+
+  back hint-unknown('no consistent CEGIS invariant template found')
+
+# ---- SyGuS / CEGIS typed-hole synthesis with observational-equivalence pruning ----
+
+form sygus-hole-result
+  link found, like boolean
+  link expression-node, like expression
+  link printed-term, like text
+  link counterexamples, like list, like list, like number
+  link candidates-considered, like number
+  link pruned-equivalent, like number
+  link bounded-verified, like boolean
+  link reason, like text
+
+task candidate-observation-key, mark private
+  take candidate, like expression
+  take points, like list, like list, like number
+  like text
+
+  flex pieces, make list
+  walk points
+    take point
+    pieces.push(text '{eval-expr(candidate, point)}')
+
+  back pieces.join(',')
+
+task verify-candidate-bounded, mark private
+  take specification
+    like task
+      take inputs, like list, like number
+      take output, like number
+      like boolean
+  take candidate, like expression
+  take arity, like number
+  take bound, like number
+  like prove-result
+
+  flex point, make list
+  flex index-value, 0
+
+  walk case, is-below(index-value, arity)
+    point.push(subtract(0, bound))
+
+    save index-value, add(index-value, 1)
+
+  flex checked, 0
+
+  walk case, true
+    save checked, add(checked, 1)
+
+    case not(meets(specification, candidate, point))
+      back
+        make prove-result
+          bind ok, false
+          bind counterexample, copy(point)
+          bind checked, checked
+    case not(step-point(point, subtract(0, bound), bound))
+      back
+        make prove-result
+          bind ok, true
+          bind counterexample, make list
+          bind checked, checked
+
+  back
+    make prove-result
+      bind ok, true
+      bind counterexample, make list
+      bind checked, checked
+
+# Synthesize a Term expression filling a typed hole from a
+# specification using CEGIS + observational-equivalence pruning
+#
+# + exact bounded verification over
+# `[-verification-bound, verification-bound]^arity`.
+task synthesize-hole-expression
+  take parameter-names, like list, like text
+  take specification
+    like task
+      take inputs, like list, like number
+      take output, like number
+      like boolean
+  take maximum-size, like number
+  take verification-bound, like number
+  like sygus-hole-result
+
+  firm arity, parameter-names.length
+  firm candidates, enumerate(maximum-size, arity)
+
+  flex counterexamples, make list
+
+  # Seed initial distinguishing points (zeros, ones, negatives,
+  # pairs)
+  flex seed-zero, make list
+  flex seed-one, make list
+  flex seed-neg, make list
+  flex index-value, 0
+
+  walk case, is-below(index-value, arity)
+    seed-zero.push(0)
+    seed-one.push(add(index-value, 1))
+    seed-neg.push(subtract(0, add(index-value, 1)))
+
+    save index-value, add(index-value, 1)
+
+  counterexamples.push(seed-zero)
+  counterexamples.push(seed-one)
+  counterexamples.push(seed-neg)
+
+  flex total-considered, 0
+  flex total-pruned, 0
+  flex round, 0
+  firm round-limit, add(candidates.length, 16)
+
+  walk case, is-below(round, round-limit)
+    flex seen-signatures, make hash
+    flex chosen-found, false
+    flex chosen-expression, constant-of(0)
+
+    walk candidates
+      take candidate
+      save total-considered, add(total-considered, 1)
+      firm signature, candidate-observation-key(candidate, counterexamples)
+
+      case seen-signatures.has(signature)
+        save total-pruned, add(total-pruned, 1)
+        turn next
+
+      save seen-signatures.{signature}, true
+      flex matches-all, true
+
+      walk counterexamples
+        take point
+
+        case not(meets(specification, candidate, point))
+          save matches-all, false
+
+          halt
+
+      case matches-all
+        save chosen-expression, candidate
+        save chosen-found, true
+
+        halt
+
+    case not(chosen-found)
+      back
+        make sygus-hole-result
+          bind found, false
+          bind expression-node, constant-of(0)
+          bind printed-term, ''
+          bind counterexamples, counterexamples
+          bind candidates-considered, total-considered
+          bind pruned-equivalent, total-pruned
+          bind bounded-verified, false
+          bind reason
+            text 'no expression up to size {maximum-size} satisfies all counterexamples'
+
+    # Exhaustively check candidate over [-verification-bound,
+    # verification-bound]^arity
+    firm verifier-outcome
+      verify-candidate-bounded specification
+        chosen-expression
+        arity
+        verification-bound
+
+    case verifier-outcome.ok
+      back
+        make sygus-hole-result
+          bind found, true
+          bind expression-node, chosen-expression
+          bind printed-term, show-expr(chosen-expression, parameter-names)
+          bind counterexamples, counterexamples
+          bind candidates-considered, total-considered
+          bind pruned-equivalent, total-pruned
+          bind bounded-verified, true
+          bind reason
+            text 'verified exhaustively over [-{verification-bound}, {verification-bound}]^{arity}'
+
+    # Shrink counterexample and refine
+    firm shrunk
+      minimize(specification, chosen-expression, verifier-outcome.counterexample)
+
+    counterexamples.push(shrunk)
+
+    save round, add(round, 1)
+
+  back
+    make sygus-hole-result
+      bind found, false
+      bind expression-node, constant-of(0)
+      bind printed-term, ''
+      bind counterexamples, counterexamples
+      bind candidates-considered, total-considered
+      bind pruned-equivalent, total-pruned
+      bind bounded-verified, false
+      bind reason, 'CEGIS hole synthesis reached round limit without converging'

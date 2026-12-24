@@ -1,0 +1,228 @@
+# Unified Perceus/hot-sharing/reuse ownership summary and
+# program-emit fusion tests
+
+load ../support/compiling
+  find compile-text
+  find compile-choice
+  find front-end
+
+load @fate/base/list
+  find list
+  find contains
+  find join
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/text
+  find contains, name text-contains
+
+load @fate/compiler/ir/reuse
+  find form-reuse-slot
+  find reusable-form-slots
+  find reuse-slot-arities
+
+load @fate/compiler/ir/hot-sharing
+  find form-ownership-entry
+  find form-ownership-summary
+  find form-ownership-table
+
+load @fate/compiler/ir/perceus
+  find inst
+  find perceus-reuse-plan
+  find perceus-reuse-slot
+  find show-inst
+  find value
+
+task join-lines
+  take lines, like list, like text
+  like text
+
+  back join(lines, '\n')
+
+task let-make
+  take name, like text
+  take constructor-name, like text
+  take arguments, like list, like text
+  like inst
+
+  back
+    make let
+      bind name, name
+      bind value
+        make make
+          bind ctor, constructor-name
+          bind args, arguments
+          bind reuse, ''
+
+task let-literal
+  take name, like text
+  like inst
+
+  back
+    make let
+      bind name, name
+      bind value, make lit
+
+task return-binding
+  take name, like text
+  like inst
+
+  back make return, bind name, name
+
+# ---- 1. Unified form-ownership-summary + reusable-form-slots ----
+test 'form-ownership-summary classifies unshared-owned, reusable-linear, and shared-counted forms with slot arities'
+  flex lines, make list
+
+  lines.push('form ticket')
+  lines.push('  link amount, like number')
+  lines.push('')
+  lines.push('form chain')
+  push(lines, '  case empty')
+  push(lines, '  case node')
+  push(lines, '    link head, like number')
+  push(lines, '    link tail, like chain')
+  push(lines, '')
+  push(lines, 'form shared-bag')
+  push(lines, '  mark shared')
+  push(lines, '  link first, like number')
+  push(lines, '  link second, like number')
+  push(lines, '  link third, like number')
+  push(lines, '')
+  push(lines, 'task read-ticket')
+  push(lines, '  take item, like ticket')
+  push(lines, '  like number')
+  push(lines, '  back item.amount')
+  push(lines, '')
+  push(lines, 'task bump-chain')
+  push(lines, '  take current, like chain')
+  push(lines, '  like chain')
+  push(lines, '  sift current')
+  push(lines, '    case empty')
+  push(lines, '      back make empty')
+  push(lines, '    case node')
+  push(lines, '      back make(node, bind(head, add(head, 1)), bind(tail, tail))')
+  push(lines, '  back make empty')
+  push(lines, '')
+  push(lines, 'task read-bag')
+  push(lines, '  take bag, like shared-bag')
+  push(lines, '  like number')
+  push(lines, '  back add(bag.first, bag.second)')
+
+  flex source, join-lines(lines)
+  flex checked
+    front-end source, make compile-choice, bind file, 'ownership.term'
+  flex summary, form-ownership-summary(checked.program)
+  flex arities, reuse-slot-arities(checked.program)
+  flex slots, reusable-form-slots(checked.program)
+
+  want summary.by-form.has('ticket')
+  want summary.by-form.has('chain')
+  want summary.by-form.has('shared-bag')
+
+  flex ticket-entry, summary.by-form.get('ticket')
+  flex chain-entry, summary.by-form.get('chain')
+  flex bag-entry, summary.by-form.get('shared-bag')
+
+  want is-equal('{ticket-entry.tier}', 'unshared-owned')
+  want is-equal('{chain-entry.tier}', 'reusable-linear')
+  want is-equal('{bag-entry.tier}', 'shared-counted')
+  want is-equal(arities.get('ticket'), 1)
+  want is-equal(arities.get('chain'), 2)
+  want is-equal(arities.get('shared-bag'), 3)
+  want is-minimum(slots.length, 4)
+
+# ---- 2. perceus-reuse-plan combines RC elision, FBIP slot matching, and balance proof ----
+test 'perceus-reuse-plan elides RC for unshared forms and records FBIP reuse slots for tracked linear cells'
+  flex lines, make list
+
+  push(lines, 'form ticket')
+  push(lines, '  link amount, like number')
+  push(lines, '')
+  push(lines, 'form chain')
+  push(lines, '  case empty')
+  push(lines, '  case node')
+  push(lines, '    link head, like number')
+  push(lines, '    link tail, like chain')
+  push(lines, '')
+  push(lines, 'task use-ticket')
+  push(lines, '  take item, like ticket')
+  push(lines, '  like number')
+  push(lines, '  back item.amount')
+
+  flex source, join-lines(lines)
+  flex checked
+    front-end source, make compile-choice, bind file, 'plan.term'
+  flex parameters, make list
+  flex body, make list
+
+  body.push(let-literal('h'))
+  body.push(let-literal('t'))
+
+  flex ticket-args, make list
+
+  ticket-args.push('h')
+  push(body, let-make('local-ticket', 'ticket', ticket-args))
+
+  flex first-args, make list
+
+  first-args.push('h')
+  first-args.push('t')
+  push(body, let-make('old-node', 'node', first-args))
+
+  flex second-args, make list
+
+  second-args.push('h')
+  second-args.push('t')
+  push(body, let-make('new-node', 'node', second-args))
+  body.push(return-binding('new-node'))
+
+  flex heap-names, make list
+
+  heap-names.push('old-node')
+  heap-names.push('local-ticket')
+  heap-names.push('new-node')
+
+  flex binding-forms, make hash
+
+  binding-forms.set('old-node', 'chain')
+  binding-forms.set('local-ticket', 'ticket')
+  binding-forms.set('new-node', 'chain')
+
+  flex plan
+    perceus-reuse-plan(checked.program, parameters, body, heap-names, binding-forms)
+
+  want plan.verification.ok
+  want contains(plan.unshared-bindings, 'local-ticket')
+  want contains(plan.tracked-heap, 'old-node')
+  want is-equal(plan.reuse-slots.length, 1)
+
+# ---- 3. End-to-end program-emit with fuse-collections wired in ----
+test 'program-emit compiles pure collection pipelines cleanly with fusion enabled'
+  flex lines, make list
+
+  push(lines, 'load @fate/base/list')
+  push(lines, '  find list')
+  push(lines, '')
+  push(lines, 'task total-even-doubles')
+  push(lines, '  take items, like list, like number')
+  push(lines, '  like number')
+  push(lines, '  flex total, 0')
+  push(lines, '  walk items')
+  push(lines, '    take item')
+  push(lines, '    flex doubled, multiply(item, 2)')
+  push(lines, '    fork test, is-above(doubled, 4)')
+  push(lines, '      hold')
+  push(lines, '        save total, add(total, doubled)')
+  push(lines, '  back total')
+
+  flex source, join-lines(lines)
+  flex built
+    compile-text source
+      make compile-choice
+        bind file, 'fused.term'
+        bind stdlib, 'node'
+        bind env, 'node'
+
+  want built.ok
+  want text-contains(built.emitted, 'totalEvenDoubles')

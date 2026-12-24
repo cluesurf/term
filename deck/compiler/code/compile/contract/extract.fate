@@ -1,0 +1,965 @@
+# Extracts a canonical `contract-graph` directly from baked Term compiler
+# `statement` AST (`record-type`, `form-field`, `form-variant`, `invariants`)
+# and `extract-application-graph` routes — zero ad-hoc source scanning.
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find join
+  find list
+  find sort
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/ordering
+  find ordering
+
+load @fate/base/text
+  find contains, name contract-text-contains
+  find ends-with
+  find replace-all
+  find rune-count
+  find starts-with
+  find substring
+  find to-lower-case
+
+load @fate/compiler/check/eliminate
+  find utf16-order
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse
+
+load @fate/compiler/term/hash
+  find hash-key
+
+load @fate/compiler/compile/app/graph
+  find extract-application-graph
+
+load @fate/compiler/compile/mill/generated/grammar
+  find baked-read-text
+
+load @fate/compiler/compile/mill/grammar-text
+  find grammar-of-json
+
+load @fate/compiler/compile/mill/running
+  find mill-capture
+  find minted
+  find run-mine
+  find run-mint
+
+load @fate/compiler/compile/minting/flow
+  find flow-of
+  find function-of
+
+load @fate/compiler/compile/minting/forms
+  find form-of
+  find mold-of
+
+load @fate/compiler/compile/minting/reads
+  find mint-grammar
+  find new-mint-state
+
+load @fate/compiler/compile/minting/routes
+  find hook-of
+
+load @fate/compiler/compile/node
+  find binary-op
+  find expression
+  find form-field
+  find form-variant
+  find statement
+  find type
+  find unary-op
+
+load @fate/compiler/compile/node/query
+  find file-of-statement
+
+load @fate/compiler/compile/type-text
+  find integer-text
+  find type-key
+
+load ./model
+  find contract-column
+  find contract-constraint
+  find contract-enum
+  find contract-graph
+  find contract-index
+  find contract-table
+
+# ---- Naming & classification helpers ----
+
+task to-sql-identifier
+  take raw, like text
+  like text
+
+  flex normalized, replace-all(to-lower-case(raw), '-', '_')
+  save normalized, replace-all(normalized, '!', '_action')
+  back normalized
+
+task is-sensitive-column, mark private
+  take field-name, like text
+  like boolean
+
+  firm lowered, to-lower-case(field-name)
+  back
+    or
+      contract-text-contains(lowered, 'password')
+      contract-text-contains(lowered, 'secret')
+      contract-text-contains(lowered, 'token-hash')
+      contract-text-contains(lowered, 'private-key')
+      contract-text-contains(lowered, 'signing-key')
+      contract-text-contains(lowered, 'api-key')
+
+task is-tenant-column, mark private
+  take field-name, like text
+  like boolean
+
+  firm lowered, to-lower-case(field-name)
+  back
+    or
+      is-equal(lowered, 'workspace-id')
+      is-equal(lowered, 'tenant-id')
+      is-equal(lowered, 'organization-id')
+      is-equal(lowered, 'account-id')
+
+task is-version-column, mark private
+  take field-name, like text
+  like boolean
+
+  firm lowered, to-lower-case(field-name)
+  back
+    or
+      is-equal(lowered, 'revision')
+      is-equal(lowered, 'version')
+      is-equal(lowered, 'etag')
+
+task is-unique-hint-column, mark private
+  take field-name, like text
+  like boolean
+
+  firm lowered, to-lower-case(field-name)
+  back
+    or
+      is-equal(lowered, 'email')
+      is-equal(lowered, 'slug')
+
+task sql-quote-string, mark private
+  take raw, like text
+  like text
+
+  firm escaped, replace-all(raw, '\'', '\'\'')
+  back '\'{escaped}\''
+
+task fallback-to-sql, mark private
+  take fallback, like maybe, like expression
+  like text
+
+  sift fallback
+    case none
+      back ''
+    case some
+      take expr
+      sift expr
+        case integer
+          back integer-text(expr)
+        case float
+          take value, name float-value
+          back '{float-value}'
+        case boolean
+          take value, name flag-value
+          fork
+            case flag-value
+              back 'TRUE'
+            miss
+              back 'FALSE'
+        case string
+          take value, name string-value
+          back sql-quote-string(string-value)
+        miss
+          back ''
+
+task is-maybe-type-key, mark private
+  take key, like text
+  like boolean
+
+  back and(starts-with(key, 'maybe<'), ends-with(key, '>'))
+
+task unwrap-maybe-type-key, mark private
+  take key, like text
+  like text
+
+  case is-maybe-type-key(key)
+    back substring(key, 6, subtract(rune-count(key), 1))
+
+  back key
+
+# ---- Lowering baked `hold` invariant AST expressions to SQL & metadata ----
+
+task binary-op-sql, mark private
+  take operator, like binary-op
+  like text
+
+  sift operator
+    case plus
+      back '+'
+    case minus
+      back '-'
+    case times
+      back '*'
+    case divide
+      back '/'
+    case remainder
+      back '%'
+    case equal
+      back '='
+    case unequal
+      back '<>'
+    case below
+      back '<'
+    case at-most
+      back '<='
+    case above
+      back '>'
+    case at-least
+      back '>='
+    case both
+      back 'AND'
+    case either
+      back 'OR'
+
+task expression-callee-name, mark private
+  take candidate, like expression
+  like text
+
+  sift candidate
+    case variable
+      take name, name callee-name
+      back callee-name
+    case member
+      take name, name member-name
+      back member-name
+    miss
+      back ''
+
+task render-expression-sql, mark private
+  mark roam
+  take expr, like expression
+  like text
+
+  sift expr
+    case integer
+      back integer-text(expr)
+    case float
+      take value, name float-value
+      back '{float-value}'
+    case boolean
+      take value, name flag-value
+      fork
+        case flag-value
+          back 'TRUE'
+        miss
+          back 'FALSE'
+    case string
+      take value, name text-value
+      back sql-quote-string(text-value)
+    case variable
+      take name, name variable-name
+      back to-sql-identifier(variable-name)
+    case member
+      take name, name member-name
+      back to-sql-identifier(member-name)
+    case unary
+      take op, name unary-operator
+      take operand, name unary-operand
+      sift unary-operator
+        case negate
+          back '(-{render-expression-sql(unary-operand)})'
+        case not
+          back '(NOT {render-expression-sql(unary-operand)})'
+    case binary
+      take op, name binary-operator
+      take left, name left-operand
+      take right, name right-operand
+      back '({render-expression-sql(left-operand)} {binary-op-sql(binary-operator)} {render-expression-sql(right-operand)})'
+    case call
+      take callee, name call-target
+      take args, name call-arguments
+      firm callee-name, expression-callee-name(call-target)
+
+      case and(is-equal(callee-name, 'and'), is-minimum(call-arguments.length, 2))
+        flex parts, like list, like text
+          make list
+        walk call-arguments
+          take argument-expr
+          parts.push(render-expression-sql(argument-expr))
+        back '({join(parts, ' AND ')})'
+
+      case and(is-equal(callee-name, 'or'), is-minimum(call-arguments.length, 2))
+        flex parts, like list, like text
+          make list
+        walk call-arguments
+          take argument-expr
+          parts.push(render-expression-sql(argument-expr))
+        back '({join(parts, ' OR ')})'
+
+      case and(is-equal(callee-name, 'not'), is-equal(call-arguments.length, 1))
+        firm inner, call-arguments.get(0)
+        sift inner
+          case call
+            take callee, name inner-callee
+            take args, name inner-args
+            firm inner-name, expression-callee-name(inner-callee)
+            case and(or(is-equal(inner-name, 'is-equal'), is-equal(inner-name, 'is-same')), is-equal(inner-args.length, 2))
+              back '({render-expression-sql(inner-args.get(0))} <> {render-expression-sql(inner-args.get(1))})'
+          miss
+            void
+        back '(NOT {render-expression-sql(inner)})'
+
+      case and(or(is-equal(callee-name, 'is-equal'), is-equal(callee-name, 'is-same')), is-equal(call-arguments.length, 2))
+        back '({render-expression-sql(call-arguments.get(0))} = {render-expression-sql(call-arguments.get(1))})'
+
+      case and(or(is-equal(callee-name, 'is-unequal'), is-equal(callee-name, 'is-different')), is-equal(call-arguments.length, 2))
+        back '({render-expression-sql(call-arguments.get(0))} <> {render-expression-sql(call-arguments.get(1))})'
+
+      case and(is-equal(callee-name, 'is-minimum'), is-equal(call-arguments.length, 2))
+        back '({render-expression-sql(call-arguments.get(0))} >= {render-expression-sql(call-arguments.get(1))})'
+
+      case and(is-equal(callee-name, 'is-maximum'), is-equal(call-arguments.length, 2))
+        back '({render-expression-sql(call-arguments.get(0))} <= {render-expression-sql(call-arguments.get(1))})'
+
+      case and(is-equal(callee-name, 'is-above'), is-equal(call-arguments.length, 2))
+        back '({render-expression-sql(call-arguments.get(0))} > {render-expression-sql(call-arguments.get(1))})'
+
+      case and(is-equal(callee-name, 'is-below'), is-equal(call-arguments.length, 2))
+        back '({render-expression-sql(call-arguments.get(0))} < {render-expression-sql(call-arguments.get(1))})'
+
+      case and(is-equal(callee-name, 'rune-count'), is-equal(call-arguments.length, 1))
+        back 'char_length({render-expression-sql(call-arguments.get(0))})'
+
+      flex rendered-arguments, like list, like text
+        make list
+      walk call-arguments
+        take argument-expr
+        rendered-arguments.push(render-expression-sql(argument-expr))
+      back '{to-sql-identifier(callee-name)}({join(rendered-arguments, ', ')})'
+    miss
+      back 'TRUE'
+
+task render-expression-source, mark private
+  mark roam
+  take expr, like expression
+  like text
+
+  sift expr
+    case integer
+      back integer-text(expr)
+    case float
+      take value, name float-value
+      back '{float-value}'
+    case boolean
+      take value, name flag-value
+      fork
+        case flag-value
+          back 'true'
+        miss
+          back 'false'
+    case string
+      take value, name text-value
+      back '\'{text-value}\''
+    case variable
+      take name, name variable-name
+      back variable-name
+    case member
+      take name, name member-name
+      back member-name
+    case unary
+      take op, name unary-operator
+      take operand, name unary-operand
+      sift unary-operator
+        case negate
+          back '-{render-expression-source(unary-operand)}'
+        case not
+          back 'not({render-expression-source(unary-operand)})'
+    case binary
+      take op, name binary-operator
+      take left, name left-operand
+      take right, name right-operand
+      back '({render-expression-source(left-operand)} {binary-op-sql(binary-operator)} {render-expression-source(right-operand)})'
+    case call
+      take callee, name call-target
+      take args, name call-arguments
+      firm callee-name, expression-callee-name(call-target)
+      flex rendered-arguments, like list, like text
+        make list
+      walk call-arguments
+        take argument-expr
+        rendered-arguments.push(render-expression-source(argument-expr))
+      back '{callee-name}({join(rendered-arguments, ', ')})'
+    miss
+      back 'true'
+
+task extract-column-target, mark private
+  mark roam
+  take expr, like expression
+  like text
+
+  sift expr
+    case variable
+      take name, name variable-name
+      back variable-name
+    case member
+      take name, name member-name
+      back member-name
+    case call
+      take callee, name call-target
+      take args, name call-arguments
+      case and(is-equal(expression-callee-name(call-target), 'rune-count'), is-equal(call-arguments.length, 1))
+        back extract-column-target(call-arguments.get(0))
+      back ''
+    miss
+      back ''
+
+task is-rune-count-call, mark private
+  take expr, like expression
+  like boolean
+
+  sift expr
+    case call
+      take callee, name call-target
+      back is-equal(expression-callee-name(call-target), 'rune-count')
+    miss
+      back false
+
+task extract-literal-text, mark private
+  take expr, like expression
+  like text
+
+  sift expr
+    case integer
+      back integer-text(expr)
+    case float
+      take value, name float-value
+      back '{float-value}'
+    case string
+      take value, name text-value
+      back text-value
+    case boolean
+      take value, name flag-value
+      fork
+        case flag-value
+          back 'true'
+        miss
+          back 'false'
+    miss
+      back ''
+
+form contract-constraint-bag, mark shared
+  link items, like list, like contract-constraint
+
+# Flatten conjunctive `and(a, b, ...)` invariants into individual constraints
+# so SQL CHECK clauses, JSON Schema bounds, and native validators stay atomic.
+task collect-invariant-constraints, mark private
+  mark roam
+  take table-sql-name, like text
+  take expr, like expression
+  take bag, like contract-constraint-bag
+  like void
+
+  sift expr
+    case call
+      take callee, name call-target
+      take args, name call-arguments
+      case and(is-equal(expression-callee-name(call-target), 'and'), is-minimum(call-arguments.length, 2))
+        walk call-arguments
+          take sub-expr
+          collect-invariant-constraints(table-sql-name, sub-expr, bag)
+        back
+    case binary
+      take op, name binary-operator
+      take left, name left-operand
+      take right, name right-operand
+      sift binary-operator
+        case both
+          collect-invariant-constraints(table-sql-name, left-operand, bag)
+          collect-invariant-constraints(table-sql-name, right-operand, bag)
+          back
+        miss
+          void
+    miss
+      void
+
+  firm sql-text, render-expression-sql(expr)
+  firm source-text, render-expression-source(expr)
+  flex column-name, ''
+  flex operator-name, ''
+  flex literal-value, ''
+  flex is-length, false
+
+  sift expr
+    case call
+      take callee, name call-target
+      take args, name call-arguments
+      firm callee-name, expression-callee-name(call-target)
+
+      case and(is-equal(callee-name, 'not'), is-equal(call-arguments.length, 1))
+        firm inner, call-arguments.get(0)
+        sift inner
+          case call
+            take callee, name inner-callee
+            take args, name inner-args
+            firm inner-name, expression-callee-name(inner-callee)
+            case and(or(is-equal(inner-name, 'is-equal'), is-equal(inner-name, 'is-same')), is-equal(inner-args.length, 2))
+              save column-name, extract-column-target(inner-args.get(0))
+              save is-length, is-rune-count-call(inner-args.get(0))
+              save operator-name, '!='
+              save literal-value, extract-literal-text(inner-args.get(1))
+          miss
+            void
+
+      case is-equal(call-arguments.length, 2)
+        save column-name, extract-column-target(call-arguments.get(0))
+        save is-length, is-rune-count-call(call-arguments.get(0))
+        save literal-value, extract-literal-text(call-arguments.get(1))
+        sift callee-name
+          case 'is-minimum'
+            save operator-name, '>='
+          case 'is-maximum'
+            save operator-name, '<='
+          case 'is-above'
+            save operator-name, '>'
+          case 'is-below'
+            save operator-name, '<'
+          case 'is-equal'
+            save operator-name, '=='
+          case 'is-same'
+            save operator-name, '=='
+          case 'is-unequal'
+            save operator-name, '!='
+          case 'is-different'
+            save operator-name, '!='
+          miss
+            void
+    case binary
+      take op, name binary-operator
+      take left, name left-operand
+      take right, name right-operand
+      save column-name, extract-column-target(left-operand)
+      save is-length, is-rune-count-call(left-operand)
+      save literal-value, extract-literal-text(right-operand)
+      sift binary-operator
+        case at-least
+          save operator-name, '>='
+        case at-most
+          save operator-name, '<='
+        case above
+          save operator-name, '>'
+        case below
+          save operator-name, '<'
+        case equal
+          save operator-name, '=='
+        case unequal
+          save operator-name, '!='
+        miss
+          void
+    miss
+      void
+
+  firm constraint-index, add(bag.items.length, 1)
+  flex constraint-name, 'chk_{table-sql-name}_{constraint-index}'
+  case is-present(column-name)
+    save constraint-name, 'chk_{table-sql-name}_{to-sql-identifier(column-name)}_{constraint-index}'
+
+  bag.items.push
+    make contract-constraint
+      bind name, constraint-name
+      bind kind, 'check'
+      bind expression-sql, sql-text
+      bind expression-source, source-text
+      bind column-name, column-name
+      bind operator, operator-name
+      bind literal-value, literal-value
+      bind is-string-length, is-length
+      bind target-table, ''
+      bind target-column, ''
+
+# ---- Deterministic sorting & fingerprinting ----
+
+task compare-contract-enums, mark private
+  take left, like contract-enum
+  take right, like contract-enum
+  like ordering
+
+  back utf16-order(left.name, right.name)
+
+task compare-contract-tables, mark private
+  take left, like contract-table
+  take right, like contract-table
+  like ordering
+
+  back utf16-order(left.name, right.name)
+
+task compare-contract-indexes, mark private
+  take left, like contract-index
+  take right, like contract-index
+  like ordering
+
+  back utf16-order(left.name, right.name)
+
+task is-pure-enum-variants, mark private
+  take variants, like list, like form-variant
+  like boolean
+
+  case is-equal(variants.length, 0)
+    back false
+
+  walk variants
+    take variant
+    case is-above(variant.fields.length, 0)
+      back false
+
+  back true
+
+task compute-contract-fingerprint, mark private
+  take application-name, like text
+  take enums, like list, like contract-enum
+  take tables, like list, like contract-table
+  take app-fingerprint, like text
+  like text
+
+  flex lines, like list, like text
+    make list
+  lines.push('app:{application-name}:{app-fingerprint}')
+
+  walk enums
+    take enum-item
+    lines.push('enum:{enum-item.sql-name}:{join(enum-item.values, ',')}')
+
+  walk tables
+    take table-item
+    lines.push('table:{table-item.sql-name}')
+    walk table-item.columns
+      take column
+      lines.push('col:{column.sql-name}:{column.type-key}:{column.nullable}:{column.primary-key}:{column.default-sql}:{column.references-table}')
+    walk table-item.constraints
+      take constraint
+      lines.push('chk:{constraint.name}:{constraint.expression-sql}')
+    walk table-item.indexes
+      take index-entry
+      lines.push('idx:{index-entry.name}:{index-entry.unique}:{join(index-entry.columns, ',')}')
+
+  back hash-key(join(lines, '\n'))
+
+# ---- Public extraction entry points ----
+
+# Extract a canonical `contract-graph` directly from a baked Term compiler
+# `statement` AST.
+task extract-contract-graph
+  mark roam
+  take program, like list, like statement
+  take application-name, like text
+    fall 'application'
+  like contract-graph
+
+  firm app-graph, extract-application-graph(program, application-name)
+
+  # Pass 1: discover all enum names and table names so foreign keys resolve cleanly.
+  flex enum-names
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex table-names
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk program
+    take item
+    sift item
+      case record-type
+        take name, name form-name
+        take fields, name form-fields
+        take variants, name form-variants
+        take text, name is-text-enum
+        fork
+          case or(is-text-enum, and(is-equal(form-fields.length, 0), is-pure-enum-variants(form-variants)))
+            enum-names.set(form-name, true)
+          case is-above(form-fields.length, 0)
+            table-names.set(form-name, true)
+          miss
+            void
+      miss
+        void
+
+  # Pass 2: build `contract-enum` and `contract-table` records.
+  flex enums, like list, like contract-enum
+    make list
+  flex tables, like list, like contract-table
+    make list
+
+  walk program
+    take item
+    sift item
+      case record-type
+        take name, name form-name
+        take fields, name form-fields
+        take variants, name form-variants
+        take text, name is-text-enum
+        take invariants, name form-invariants
+
+        fork
+          case enum-names.has(form-name)
+            flex enum-values, like list, like text
+              make list
+            walk form-variants
+              take variant
+              flex label, to-sql-identifier(variant.name)
+              sift variant.text
+                case some
+                  take explicit-text
+                  save label, explicit-text
+                case none
+                  void
+              enum-values.push(label)
+
+            enums.push
+              make contract-enum
+                bind name, form-name
+                bind sql-name, to-sql-identifier(form-name)
+                bind values, enum-values
+
+          case table-names.has(form-name)
+            firm table-sql-name, to-sql-identifier(form-name)
+            flex columns, like list, like contract-column
+              make list
+            firm constraint-bag
+              make contract-constraint-bag
+                bind items, make list
+            flex indexes, like list, like contract-index
+              make list
+            flex index-seen
+              like hash
+                like text
+                like boolean
+              make hash
+
+            flex tenant-scoped, false
+            flex versioned, false
+
+            walk form-fields
+              take field
+              firm column-sql-name, to-sql-identifier(field.name)
+              firm raw-type-key, type-key(field.type)
+              firm nullable-type, or(field.optional, is-maybe-type-key(raw-type-key))
+              firm clean-type-key, unwrap-maybe-type-key(raw-type-key)
+              firm is-pk, or(field.identity, is-equal(field.name, 'id'))
+              firm is-masked, or(field.masked, is-sensitive-column(field.name))
+              firm is-unique-col, is-unique-hint-column(field.name)
+              firm default-sql, fallback-to-sql(field.fallback)
+
+              case is-tenant-column(field.name)
+                save tenant-scoped, true
+              case is-version-column(field.name)
+                save versioned, true
+
+              # Detect foreign key references: `<model>-id` where `<model>` is a known table.
+              flex references-table, ''
+              flex references-column, ''
+              case and(not(is-pk), ends-with(field.name, '-id'))
+                firm stem, substring(field.name, 0, subtract(rune-count(field.name), 3))
+                case table-names.has(stem)
+                  save references-table, to-sql-identifier(stem)
+                  save references-column, 'id'
+
+              columns.push
+                make contract-column
+                  bind name, field.name
+                  bind sql-name, column-sql-name
+                  bind type-key, clean-type-key
+                  bind nullable, nullable-type
+                  bind primary-key, is-pk
+                  bind unique, is-unique-col
+                  bind masked, is-masked
+                  bind default-sql, default-sql
+                  bind references-table, references-table
+                  bind references-column, references-column
+                  bind width, field.width
+
+              # Auto-index foreign keys, tenant keys, and unique hint columns.
+              firm should-index
+                or
+                  is-present(references-table)
+                  is-tenant-column(field.name)
+                  is-unique-col
+
+              case and(should-index, not(index-seen.has(column-sql-name)))
+                index-seen.set(column-sql-name, true)
+                flex index-columns, like list, like text
+                  make list
+                index-columns.push(column-sql-name)
+                indexes.push
+                  make contract-index
+                    bind name, 'idx_{table-sql-name}_{column-sql-name}'
+                    bind columns, index-columns
+                    bind unique, is-unique-col
+
+            # Extract every `hold` invariant on the `form`.
+            walk form-invariants
+              take invariant-expr
+              collect-invariant-constraints(table-sql-name, invariant-expr, constraint-bag)
+
+            tables.push
+              make contract-table
+                bind name, form-name
+                bind sql-name, table-sql-name
+                bind columns, columns
+                bind constraints, constraint-bag.items
+                bind indexes, sort(indexes, compare-contract-indexes)
+                bind tenant-scoped, tenant-scoped
+                bind versioned, versioned
+                bind source-file, file-of-statement(item)
+
+          miss
+            void
+      miss
+        void
+
+  firm sorted-enums, sort(enums, compare-contract-enums)
+  firm sorted-tables, sort(tables, compare-contract-tables)
+  firm fingerprint, compute-contract-fingerprint(application-name, sorted-enums, sorted-tables, app-graph.fingerprint)
+
+  back
+    make contract-graph
+      bind application-name, application-name
+      bind tables, sorted-tables
+      bind enums, sorted-enums
+      bind application, app-graph
+      bind fingerprint, fingerprint
+
+form contract-grammar-cell, mark shared
+  link grammar, like maybe, like mint-grammar
+    need false
+
+firm contract-baked-grammar-cell, make contract-grammar-cell
+
+task contract-baked-grammar, mark private
+  mark roam
+  like mint-grammar
+
+  sift contract-baked-grammar-cell.grammar
+    case some
+      take known
+      back known
+    case none
+      firm loaded, grammar-of-json(baked-read-text())
+      firm built
+        make mint-grammar
+          bind mine, loaded.mine
+          bind mint, loaded.mint
+          bind lean, loaded.lean
+      save contract-baked-grammar-cell.grammar, make some, bind value, built
+      back built
+
+# Parse and mill raw Term source text through the baked compiler `code` mill
+# (`run-mine` -> `run-mint` -> `form-of`/`mold-of`/`function-of`/`hook-of`)
+# and extract its `contract-graph`.
+task extract-contract-from-source
+  mark roam
+  take source-text, like text
+  take file-path, like text
+    fall 'contract.term'
+  take application-name, like text
+    fall 'application'
+  like contract-graph
+
+  firm token-input
+    make token-source
+      bind file, file-path
+      bind text, source-text
+
+  firm parsed, parse(token-input)
+  case not(parsed.ok)
+    flex empty-statements, like list, like statement
+      make list
+    back extract-contract-graph(empty-statements, application-name)
+
+  firm grammar, contract-baked-grammar()
+  firm no-role, like maybe, like text
+    make none
+  firm state, new-mint-state(file-path, no-role, false, parsed.tree, grammar)
+  save state.flow
+    task
+      take values, like list, like minted
+      like list, like statement
+      back flow-of(state, values)
+
+  firm mined, run-mine(grammar.mine, 'code', parsed.tree)
+  case not(mined.ok)
+    flex empty-statements, like list, like statement
+      make list
+    back extract-contract-graph(empty-statements, application-name)
+
+  firm no-index, like maybe, like number
+    make none
+
+  flex program, like list, like statement
+    make list
+
+  walk mined.match.keys()
+    take site-key
+    walk mined.match.get(site-key)
+      take capture
+      sift capture
+        case match
+          take rule, name rule-name
+          take match, name rule-match
+          take node, name rule-node
+
+          firm minted-values
+            run-mint
+              bind mints, grammar.mint
+              bind name, rule-name
+              bind match, rule-match
+              bind from, make some, bind value, rule-node
+              bind from-at, no-index
+
+          walk minted-values
+            take minted-item
+            save state.declared, make hash
+            save state.bound, make hash
+
+            sift minted-item
+              case form
+                take form, name form-kind
+                sift form-kind
+                  case 'form'
+                    walk form-of(state, minted-item)
+                      take built
+                      program.push(built)
+                  case 'mold'
+                    walk mold-of(state, minted-item)
+                      take built
+                      program.push(built)
+                  case 'task'
+                    walk function-of(state, minted-item)
+                      take built
+                      program.push(built)
+                  case 'hook'
+                    walk hook-of(state, minted-item)
+                      take built
+                      program.push(built)
+                  miss
+                    void
+              miss
+                void
+        miss
+          void
+
+  back extract-contract-graph(program, application-name)

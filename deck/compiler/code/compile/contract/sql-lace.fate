@@ -1,0 +1,980 @@
+# Declarative streaming `lace` Postgres and SQLite DDL emitters and
+# deterministic migration diff generator for `contract-graph`.
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find ends-with
+  find starts-with
+  find to-lower-case
+
+load @fate/compiler/compile/contract/model
+  find contract-column
+  find contract-constraint
+  find contract-enum
+  find contract-graph
+  find contract-index
+  find contract-migration-diff
+  find contract-migration-step
+  find contract-table
+
+# ---- Internal view forms for declarative `lace` SQL templates ----
+
+form sql-schema-header, mark hide
+  link application-name, like text
+  link fingerprint, like text
+
+form sql-enum-view, mark hide
+  link sql-name, like text
+  link quoted-values-csv, like text
+
+form sql-column-view, mark hide
+  link sql-name, like text
+  link sql-type, like text
+  link primary-key, like boolean
+  link not-null, like boolean
+  link unique, like boolean
+  link default-sql, like text
+  link check-in-sql, like text
+  link references-table, like text
+  link references-column, like text
+
+form sql-index-view, mark hide
+  link name, like text
+  link table-sql-name, like text
+  link columns-csv, like text
+  link unique, like boolean
+
+form sql-migration-header, mark hide
+  link dialect, like text
+  link previous-fingerprint, like text
+  link next-fingerprint, like text
+  link additive-count-text, like text
+  link breaking-count-text, like text
+
+form sql-migration-step-view, mark hide
+  link breaking, like boolean
+  link message, like text
+  link statement-sql, like text
+
+# ---- Declarative streaming `lace` SQL templates ----
+
+lace sql-enum-statement, mark private
+  take enum-item, like sql-enum-view
+
+  'CREATE TYPE {enum-item.sql-name} AS ENUM ({enum-item.quoted-values-csv});'
+
+lace sql-column-definition, mark private
+  take column, like sql-column-view
+
+  '{column.sql-name} {column.sql-type}'
+  case column.primary-key
+    ' PRIMARY KEY'
+  case column.not-null
+    ' NOT NULL'
+  case column.unique
+    ' UNIQUE'
+  case is-present(column.default-sql)
+    ' DEFAULT {column.default-sql}'
+  case is-present(column.check-in-sql)
+    ' CHECK ({column.sql-name} IN ({column.check-in-sql}))'
+  case is-present(column.references-table)
+    ' REFERENCES {column.references-table}({column.references-column})'
+
+lace sql-check-clause, mark private
+  take name, like text
+  take expression-sql, like text
+
+  'CONSTRAINT {name} CHECK ({expression-sql})'
+
+lace sql-index-statement, mark private
+  take index-entry, like sql-index-view
+
+  fork
+    case index-entry.unique
+      'CREATE UNIQUE INDEX '
+    miss
+      'CREATE INDEX '
+  '{index-entry.name} ON {index-entry.table-sql-name} ({index-entry.columns-csv});'
+
+lace sql-table-statement, mark private
+  take table-sql-name, like text
+  take entries, like list, like text
+
+  'CREATE TABLE {table-sql-name} ('
+  walk entries
+    take entry
+    join ','
+    line
+    '  {entry}'
+  line
+  ');'
+  line
+
+lace sql-table-with-indexes, mark private
+  take table-sql, like text
+  take indexes, like list, like sql-index-view
+
+  '{table-sql}'
+  walk indexes
+    take index-entry
+    lace sql-index-statement(index-entry)
+    line
+
+lace sql-add-column-statement, mark private
+  take table-sql-name, like text
+  take column, like sql-column-view
+
+  'ALTER TABLE {table-sql-name} ADD COLUMN '
+  lace sql-column-definition(column)
+  ';'
+
+lace sql-postgres-preamble, mark private
+  take header, like sql-schema-header
+  take enums, like list, like sql-enum-view
+
+  '-- Generated PostgreSQL schema for {header.application-name} (fingerprint: {header.fingerprint})'
+  line
+  line
+  walk enums
+    take enum-item
+    lace sql-enum-statement(enum-item)
+    line
+  case is-above(enums.length, 0)
+    line
+
+lace sql-sqlite-preamble, mark private
+  take header, like sql-schema-header
+
+  '-- Generated SQLite schema for {header.application-name} (fingerprint: {header.fingerprint})'
+  line
+  'PRAGMA foreign_keys = ON;'
+  line
+  line
+
+lace sql-schema-document, mark private
+  take preamble, like text
+  take table-blocks, like list, like text
+
+  '{preamble}'
+  flex has-previous, false
+  walk table-blocks
+    take block
+    case has-previous
+      line
+    '{block}'
+    save has-previous, true
+
+lace sql-migration-document, mark private
+  take header, like sql-migration-header
+  take steps, like list, like sql-migration-step-view
+
+  '-- Migration diff ({header.dialect}): {header.previous-fingerprint} -> {header.next-fingerprint}'
+  line
+  '-- Additive: {header.additive-count-text}, Breaking: {header.breaking-count-text}'
+  line
+  fork
+    case is-equal(steps.length, 0)
+      '-- No schema changes.'
+      line
+    miss
+      'BEGIN;'
+      line
+      walk steps
+        take step-entry
+        case step-entry.breaking
+          '-- WARNING (BREAKING): {step-entry.message}'
+          line
+        '{step-entry.statement-sql}'
+        line
+      'COMMIT;'
+      line
+
+# ---- SQL dialect type mapping & view builders ----
+
+task sql-quote-enum-literal, mark private
+  take raw, like text
+  like text
+
+  firm escaped, raw.replace-all('\'', '\'\'')
+  back '\'{escaped}\''
+
+task format-quoted-enum-values, mark private
+  take values, like list, like text
+  like text
+
+  flex quoted-values, like list, like text
+    make list
+
+  walk values
+    take enum-value
+    quoted-values.push(sql-quote-enum-literal(enum-value))
+
+  back quoted-values.join(', ')
+
+task postgres-type-for, mark private
+  take column, like contract-column
+  take enum-map
+    like hash
+      like text
+      like contract-enum
+  like text
+
+  case enum-map.has(column.type-key)
+    back enum-map.get(column.type-key).sql-name
+
+  case
+    or
+      is-equal(column.width, 'i8')
+      is-equal(column.width, 'i16')
+      is-equal(column.width, 'u8')
+
+    back 'SMALLINT'
+
+  case or(is-equal(column.width, 'i32'), is-equal(column.width, 'u16'))
+    back 'INTEGER'
+
+  firm lowered, to-lower-case(column.type-key)
+
+  sift lowered
+    case 'string'
+      back 'TEXT'
+    case 'text'
+      back 'TEXT'
+    case 'number'
+      back 'BIGINT'
+    case 'integer'
+      back 'BIGINT'
+    case 'float'
+      back 'DOUBLE PRECISION'
+    case 'boolean'
+      back 'BOOLEAN'
+    case 'bytes'
+      back 'BYTEA'
+    miss
+      case
+        or
+          ends-with(lowered, '[]')
+          starts-with(lowered, 'list<')
+          starts-with(lowered, 'map<')
+
+        back 'JSONB'
+
+      back 'TEXT'
+
+task sqlite-type-for, mark private
+  take column, like contract-column
+  like text
+
+  firm lowered, to-lower-case(column.type-key)
+
+  sift lowered
+    case 'string'
+      back 'TEXT'
+    case 'text'
+      back 'TEXT'
+    case 'number'
+      back 'INTEGER'
+    case 'integer'
+      back 'INTEGER'
+    case 'boolean'
+      back 'INTEGER'
+    case 'float'
+      back 'REAL'
+    case 'bytes'
+      back 'BLOB'
+    miss
+      back 'TEXT'
+
+task sqlite-check-expression, mark private
+  take expression-sql, like text
+  like text
+
+  flex converted, expression-sql.replace-all('char_length(', 'length(')
+  save converted, converted.replace-all('TRUE', '1')
+  save converted, converted.replace-all('FALSE', '0')
+  back converted
+
+task sqlite-default-literal, mark private
+  take default-sql, like text
+  like text
+
+  case is-equal(default-sql, 'TRUE')
+    back '1'
+
+  case is-equal(default-sql, 'FALSE')
+    back '0'
+
+  back default-sql
+
+task index-enums-by-name, mark private
+  take graph, like contract-graph
+  like hash
+    like text
+    like contract-enum
+
+  flex enum-map
+    like hash
+      like text
+      like contract-enum
+    make hash
+
+  walk graph.enums
+    take enum-item
+    enum-map.set(enum-item.name, enum-item)
+
+  back enum-map
+
+task build-sql-enum-view, mark private
+  take enum-item, like contract-enum
+  like sql-enum-view
+
+  back
+    make sql-enum-view
+      bind sql-name, enum-item.sql-name
+      bind quoted-values-csv, format-quoted-enum-values(enum-item.values)
+
+task build-sql-index-view, mark private
+  take table-sql-name, like text
+  take index-entry, like contract-index
+  like sql-index-view
+
+  back
+    make sql-index-view
+      bind name, index-entry.name
+      bind table-sql-name, table-sql-name
+      bind columns-csv, index-entry.columns.join(', ')
+      bind unique, index-entry.unique
+
+task build-sql-column-view, mark private
+  take column, like contract-column
+  take enum-map
+    like hash
+      like text
+      like contract-enum
+  take is-sqlite, like boolean
+  like sql-column-view
+
+  flex sql-type, ''
+
+  fork
+    case is-sqlite
+      save sql-type, sqlite-type-for(column)
+    miss
+      save sql-type, postgres-type-for(column, enum-map)
+
+  flex default-sql, ''
+
+  case is-present(column.default-sql)
+    fork
+      case is-sqlite
+        save default-sql, sqlite-default-literal(column.default-sql)
+      miss
+        save default-sql, column.default-sql
+
+  flex check-in-sql, ''
+
+  case and(is-sqlite, enum-map.has(column.type-key))
+    firm enum-item, enum-map.get(column.type-key)
+    save check-in-sql, format-quoted-enum-values(enum-item.values)
+
+  back
+    make sql-column-view
+      bind sql-name, column.sql-name
+      bind sql-type, sql-type
+      bind primary-key, column.primary-key
+      bind not-null, and(not(column.nullable), not(column.primary-key))
+      bind unique, and(column.unique, not(column.primary-key))
+      bind default-sql, default-sql
+      bind check-in-sql, check-in-sql
+      bind references-table, column.references-table
+      bind references-column, column.references-column
+
+task render-table-ddl, mark private
+  take table-item, like contract-table
+  take enum-map
+    like hash
+      like text
+      like contract-enum
+  take is-sqlite, like boolean
+  like text
+
+  flex entries, like list, like text
+    make list
+
+  walk table-item.columns
+    take column
+
+    firm column-view
+      build-sql-column-view
+        bind column, column
+        bind enum-map, enum-map
+        bind is-sqlite, is-sqlite
+
+    firm column-sql, lace sql-column-definition(column-view)
+    entries.push(column-sql)
+
+  walk table-item.constraints
+    take constraint
+
+    flex expression-text, constraint.expression-sql
+
+    case is-sqlite
+      save expression-text, sqlite-check-expression(constraint.expression-sql)
+
+    firm check-sql, lace sql-check-clause(constraint.name, expression-text)
+    entries.push(check-sql)
+
+  firm table-sql, lace sql-table-statement(table-item.sql-name, entries)
+  flex index-views, like list, like sql-index-view
+    make list
+
+  walk table-item.indexes
+    take index-entry
+
+    index-views.push
+      build-sql-index-view
+        bind table-sql-name, table-item.sql-name
+        bind index-entry, index-entry
+
+  firm rendered, lace sql-table-with-indexes(table-sql, index-views)
+  back rendered
+
+# ---- Public PostgreSQL and SQLite DDL emitters ----
+
+# Emit canonical PostgreSQL DDL for `graph` through declarative `lace` templates.
+task emit-postgres-ddl
+  take graph, like contract-graph
+  like text
+
+  firm enum-map, index-enums-by-name(graph)
+  firm header
+    make sql-schema-header
+      bind application-name, graph.application-name
+      bind fingerprint, graph.fingerprint
+
+  flex enum-views, like list, like sql-enum-view
+    make list
+
+  walk graph.enums
+    take enum-item
+    enum-views.push(build-sql-enum-view(enum-item))
+
+  firm preamble, lace sql-postgres-preamble(header, enum-views)
+  flex table-blocks, like list, like text
+    make list
+
+  walk graph.tables
+    take table-item
+
+    table-blocks.push
+      render-table-ddl
+        bind table-item, table-item
+        bind enum-map, enum-map
+        bind is-sqlite, false
+
+  firm rendered, lace sql-schema-document(preamble, table-blocks)
+  back rendered
+
+# Emit canonical SQLite DDL for `graph` through declarative `lace` templates.
+task emit-sqlite-ddl
+  take graph, like contract-graph
+  like text
+
+  firm enum-map, index-enums-by-name(graph)
+  firm header
+    make sql-schema-header
+      bind application-name, graph.application-name
+      bind fingerprint, graph.fingerprint
+
+  firm preamble, lace sql-sqlite-preamble(header)
+  flex table-blocks, like list, like text
+    make list
+
+  walk graph.tables
+    take table-item
+
+    table-blocks.push
+      render-table-ddl
+        bind table-item, table-item
+        bind enum-map, enum-map
+        bind is-sqlite, true
+
+  firm rendered, lace sql-schema-document(preamble, table-blocks)
+  back rendered
+
+# ---- Deterministic schema migration diff & breaking-change detection ----
+
+task single-table-ddl-text, mark private
+  take table-item, like contract-table
+  take enum-map
+    like hash
+      like text
+      like contract-enum
+  take is-sqlite, like boolean
+  like text
+
+  firm rendered
+    render-table-ddl
+      bind table-item, table-item
+      bind enum-map, enum-map
+      bind is-sqlite, is-sqlite
+
+  back rendered.trim()
+
+task single-column-add-sql, mark private
+  take table-sql-name, like text
+  take column, like contract-column
+  take enum-map
+    like hash
+      like text
+      like contract-enum
+  take is-sqlite, like boolean
+  like text
+
+  firm column-view
+    build-sql-column-view
+      bind column, column
+      bind enum-map, enum-map
+      bind is-sqlite, is-sqlite
+
+  firm rendered, lace sql-add-column-statement(table-sql-name, column-view)
+  back rendered
+
+form migration-step-bag, mark shared
+  link steps, like list, like contract-migration-step
+
+task push-migration-step, mark private
+  take bag, like migration-step-bag
+  take kind, like text
+  take breaking, like boolean
+  take table-name, like text
+  take subject, like text
+  take sql-postgres, like text
+  take sql-sqlite, like text
+  take message, like text
+
+  bag.steps.push
+    make contract-migration-step
+      bind kind, kind
+      bind breaking, breaking
+      bind table-name, table-name
+      bind subject, subject
+      bind sql-postgres, sql-postgres
+      bind sql-sqlite, sql-sqlite
+      bind message, message
+
+# Diff two `contract-graph` snapshots, producing additive and breaking
+# migration steps for both PostgreSQL and SQLite.
+task diff-contract-graphs
+  take previous, like contract-graph
+  take next, like contract-graph
+  like contract-migration-diff
+
+  firm bag
+    make migration-step-bag
+      bind steps, make list
+
+  firm previous-enums, index-enums-by-name(previous)
+  firm next-enums, index-enums-by-name(next)
+
+  # 1. Diff enums.
+  walk next.enums
+    take next-enum
+
+    fork
+      case not(previous-enums.has(next-enum.name))
+        firm enum-view, build-sql-enum-view(next-enum)
+        firm pg-sql, lace sql-enum-statement(enum-view)
+
+        push-migration-step
+          bind bag, bag
+          bind kind, 'create-enum'
+          bind breaking, false
+          bind table-name, ''
+          bind subject, next-enum.sql-name
+          bind sql-postgres, pg-sql
+          bind sql-sqlite, '-- SQLite enforces enum `{next-enum.sql-name}` via column CHECK'
+          bind message, 'added enum `{next-enum.sql-name}`'
+      miss
+        firm prior-enum, previous-enums.get(next-enum.name)
+        flex prior-values
+          like hash
+            like text
+            like boolean
+          make hash
+
+        walk prior-enum.values
+          take prior-value
+          prior-values.set(prior-value, true)
+
+        flex next-values
+          like hash
+            like text
+            like boolean
+          make hash
+
+        walk next-enum.values
+          take next-value
+
+          next-values.set(next-value, true)
+
+          case not(prior-values.has(next-value))
+            firm pg-add, 'ALTER TYPE {next-enum.sql-name} ADD VALUE IF NOT EXISTS {sql-quote-enum-literal(next-value)};'
+
+            push-migration-step
+              bind bag, bag
+              bind kind, 'add-enum-value'
+              bind breaking, false
+              bind table-name, ''
+              bind subject, '{next-enum.sql-name}.{next-value}'
+              bind sql-postgres, pg-add
+              bind sql-sqlite, '-- SQLite requires table rebuild to extend enum `{next-enum.sql-name}` with `{next-value}`'
+              bind message, 'added enum value `{next-value}` to `{next-enum.sql-name}`'
+
+        walk prior-enum.values
+          take prior-value
+
+          case not(next-values.has(prior-value))
+            push-migration-step
+              bind bag, bag
+              bind kind, 'drop-enum-value'
+              bind breaking, true
+              bind table-name, ''
+              bind subject, '{next-enum.sql-name}.{prior-value}'
+              bind sql-postgres, '-- BREAKING: manual enum migration required to remove `{prior-value}` from `{next-enum.sql-name}`'
+              bind sql-sqlite, '-- BREAKING: manual table rebuild required to remove `{prior-value}` from `{next-enum.sql-name}`'
+              bind message, 'removed enum value `{prior-value}` from `{next-enum.sql-name}`'
+
+  # 2. Index tables.
+  flex previous-tables
+    like hash
+      like text
+      like contract-table
+    make hash
+
+  walk previous.tables
+    take table-item
+    previous-tables.set(table-item.sql-name, table-item)
+
+  flex next-tables
+    like hash
+      like text
+      like contract-table
+    make hash
+
+  walk next.tables
+    take table-item
+    next-tables.set(table-item.sql-name, table-item)
+
+  # 3. Added tables & modified tables.
+  walk next.tables
+    take next-table
+
+    fork
+      case not(previous-tables.has(next-table.sql-name))
+        firm pg-create
+          single-table-ddl-text
+            bind table-item, next-table
+            bind enum-map, next-enums
+            bind is-sqlite, false
+
+        firm sqlite-create
+          single-table-ddl-text
+            bind table-item, next-table
+            bind enum-map, next-enums
+            bind is-sqlite, true
+
+        push-migration-step
+          bind bag, bag
+          bind kind, 'create-table'
+          bind breaking, false
+          bind table-name, next-table.sql-name
+          bind subject, next-table.sql-name
+          bind sql-postgres, pg-create
+          bind sql-sqlite, sqlite-create
+          bind message, 'added table `{next-table.sql-name}`'
+      miss
+        firm prior-table, previous-tables.get(next-table.sql-name)
+        flex prior-columns
+          like hash
+            like text
+            like contract-column
+          make hash
+
+        walk prior-table.columns
+          take column
+          prior-columns.set(column.sql-name, column)
+
+        flex next-columns
+          like hash
+            like text
+            like contract-column
+          make hash
+
+        walk next-table.columns
+          take column
+          next-columns.set(column.sql-name, column)
+
+        # Added or modified columns.
+        walk next-table.columns
+          take next-col
+
+          fork
+            case not(prior-columns.has(next-col.sql-name))
+              firm is-breaking, and(not(next-col.nullable), is-absent(next-col.default-sql))
+              firm pg-add
+                single-column-add-sql
+                  bind table-sql-name, next-table.sql-name
+                  bind column, next-col
+                  bind enum-map, next-enums
+                  bind is-sqlite, false
+
+              firm sqlite-add
+                single-column-add-sql
+                  bind table-sql-name, next-table.sql-name
+                  bind column, next-col
+                  bind enum-map, next-enums
+                  bind is-sqlite, true
+
+              flex add-message, 'added column `{next-table.sql-name}.{next-col.sql-name}`'
+
+              case is-breaking
+                save add-message, 'added required column `{next-table.sql-name}.{next-col.sql-name}` without DEFAULT'
+
+              push-migration-step
+                bind bag, bag
+                bind kind, 'add-column'
+                bind breaking, is-breaking
+                bind table-name, next-table.sql-name
+                bind subject, '{next-table.sql-name}.{next-col.sql-name}'
+                bind sql-postgres, pg-add
+                bind sql-sqlite, sqlite-add
+                bind message, add-message
+            miss
+              firm prior-col, prior-columns.get(next-col.sql-name)
+              firm prior-pg-type, postgres-type-for(prior-col, previous-enums)
+              firm next-pg-type, postgres-type-for(next-col, next-enums)
+
+              case is-unequal(prior-pg-type, next-pg-type)
+                firm pg-alter, 'ALTER TABLE {next-table.sql-name} ALTER COLUMN {next-col.sql-name} TYPE {next-pg-type};'
+                firm sqlite-alter, '-- BREAKING: SQLite table rebuild required to alter `{next-table.sql-name}.{next-col.sql-name}` type to {sqlite-type-for(next-col)}'
+
+                push-migration-step
+                  bind bag, bag
+                  bind kind, 'alter-column-type'
+                  bind breaking, true
+                  bind table-name, next-table.sql-name
+                  bind subject, '{next-table.sql-name}.{next-col.sql-name}'
+                  bind sql-postgres, pg-alter
+                  bind sql-sqlite, sqlite-alter
+                  bind message, 'changed `{next-table.sql-name}.{next-col.sql-name}` type from {prior-pg-type} to {next-pg-type}'
+
+              case and(prior-col.nullable, not(next-col.nullable))
+                firm pg-not-null, 'ALTER TABLE {next-table.sql-name} ALTER COLUMN {next-col.sql-name} SET NOT NULL;'
+                firm sqlite-not-null, '-- BREAKING: SQLite table rebuild required to set NOT NULL on `{next-table.sql-name}.{next-col.sql-name}`'
+
+                push-migration-step
+                  bind bag, bag
+                  bind kind, 'alter-column-nullability'
+                  bind breaking, true
+                  bind table-name, next-table.sql-name
+                  bind subject, '{next-table.sql-name}.{next-col.sql-name}'
+                  bind sql-postgres, pg-not-null
+                  bind sql-sqlite, sqlite-not-null
+                  bind message, 'tightened `{next-table.sql-name}.{next-col.sql-name}` from nullable to NOT NULL'
+
+              case and(not(prior-col.nullable), next-col.nullable)
+                firm pg-drop-nn, 'ALTER TABLE {next-table.sql-name} ALTER COLUMN {next-col.sql-name} DROP NOT NULL;'
+                firm sqlite-drop-nn, '-- SQLite table rebuild optional to relax NOT NULL on `{next-table.sql-name}.{next-col.sql-name}`'
+
+                push-migration-step
+                  bind bag, bag
+                  bind kind, 'alter-column-nullability'
+                  bind breaking, false
+                  bind table-name, next-table.sql-name
+                  bind subject, '{next-table.sql-name}.{next-col.sql-name}'
+                  bind sql-postgres, pg-drop-nn
+                  bind sql-sqlite, sqlite-drop-nn
+                  bind message, 'relaxed `{next-table.sql-name}.{next-col.sql-name}` to nullable'
+
+        # Dropped columns.
+        walk prior-table.columns
+          take prior-col
+
+          case not(next-columns.has(prior-col.sql-name))
+            firm drop-sql, 'ALTER TABLE {next-table.sql-name} DROP COLUMN {prior-col.sql-name};'
+
+            push-migration-step
+              bind bag, bag
+              bind kind, 'drop-column'
+              bind breaking, true
+              bind table-name, next-table.sql-name
+              bind subject, '{next-table.sql-name}.{prior-col.sql-name}'
+              bind sql-postgres, drop-sql
+              bind sql-sqlite, drop-sql
+              bind message, 'dropped column `{next-table.sql-name}.{prior-col.sql-name}`'
+
+        # Diff CHECK constraints.
+        flex prior-checks
+          like hash
+            like text
+            like contract-constraint
+          make hash
+
+        walk prior-table.constraints
+          take constraint
+          prior-checks.set(constraint.expression-sql, constraint)
+
+        flex next-checks
+          like hash
+            like text
+            like contract-constraint
+          make hash
+
+        walk next-table.constraints
+          take constraint
+
+          next-checks.set(constraint.expression-sql, constraint)
+
+          case not(prior-checks.has(constraint.expression-sql))
+            firm pg-chk, 'ALTER TABLE {next-table.sql-name} ADD CONSTRAINT {constraint.name} CHECK ({constraint.expression-sql});'
+            firm sqlite-chk, '-- BREAKING: SQLite table rebuild required to add CHECK ({sqlite-check-expression(constraint.expression-sql)}) on `{next-table.sql-name}`'
+
+            push-migration-step
+              bind bag, bag
+              bind kind, 'add-constraint'
+              bind breaking, true
+              bind table-name, next-table.sql-name
+              bind subject, '{next-table.sql-name}.{constraint.name}'
+              bind sql-postgres, pg-chk
+              bind sql-sqlite, sqlite-chk
+              bind message, 'added CHECK constraint `{constraint.name}` on `{next-table.sql-name}`'
+
+        walk prior-table.constraints
+          take constraint
+
+          case not(next-checks.has(constraint.expression-sql))
+            firm pg-drop-chk, 'ALTER TABLE {next-table.sql-name} DROP CONSTRAINT {constraint.name};'
+            firm sqlite-drop-chk, '-- SQLite table rebuild required to drop CHECK `{constraint.name}` on `{next-table.sql-name}`'
+
+            push-migration-step
+              bind bag, bag
+              bind kind, 'drop-constraint'
+              bind breaking, false
+              bind table-name, next-table.sql-name
+              bind subject, '{next-table.sql-name}.{constraint.name}'
+              bind sql-postgres, pg-drop-chk
+              bind sql-sqlite, sqlite-drop-chk
+              bind message, 'dropped CHECK constraint `{constraint.name}` on `{next-table.sql-name}`'
+
+        # Diff indexes.
+        flex prior-indexes
+          like hash
+            like text
+            like contract-index
+          make hash
+
+        walk prior-table.indexes
+          take index-entry
+          prior-indexes.set(index-entry.name, index-entry)
+
+        walk next-table.indexes
+          take index-entry
+
+          case not(prior-indexes.has(index-entry.name))
+            firm index-view
+              build-sql-index-view
+                bind table-sql-name, next-table.sql-name
+                bind index-entry, index-entry
+
+            firm idx-sql, lace sql-index-statement(index-view)
+
+            push-migration-step
+              bind bag, bag
+              bind kind, 'create-index'
+              bind breaking, false
+              bind table-name, next-table.sql-name
+              bind subject, index-entry.name
+              bind sql-postgres, idx-sql
+              bind sql-sqlite, idx-sql
+              bind message, 'added index `{index-entry.name}` on `{next-table.sql-name}`'
+
+  # 4. Dropped tables.
+  walk previous.tables
+    take prior-table
+
+    case not(next-tables.has(prior-table.sql-name))
+      firm drop-table-sql, 'DROP TABLE {prior-table.sql-name};'
+
+      push-migration-step
+        bind bag, bag
+        bind kind, 'drop-table'
+        bind breaking, true
+        bind table-name, prior-table.sql-name
+        bind subject, prior-table.sql-name
+        bind sql-postgres, drop-table-sql
+        bind sql-sqlite, drop-table-sql
+        bind message, 'dropped table `{prior-table.sql-name}`'
+
+  flex breaking-count, 0
+  flex additive-count, 0
+
+  walk bag.steps
+    take step-entry
+
+    fork
+      case step-entry.breaking
+        save breaking-count, add(breaking-count, 1)
+      miss
+        save additive-count, add(additive-count, 1)
+
+  back
+    make contract-migration-diff
+      bind compatible, is-equal(breaking-count, 0)
+      bind breaking-count, breaking-count
+      bind additive-count, additive-count
+      bind previous-fingerprint, previous.fingerprint
+      bind next-fingerprint, next.fingerprint
+      bind steps, bag.steps
+
+# Emit deterministic migration SQL (`dialect` = `'postgres'` or `'sqlite'`)
+# streamed through declarative `lace` templates.
+task emit-migration-sql
+  take diff, like contract-migration-diff
+  take dialect, like text
+    fall 'postgres'
+  like text
+
+  firm is-sqlite, is-equal(to-lower-case(dialect.trim()), 'sqlite')
+  firm header
+    make sql-migration-header
+      bind dialect, dialect
+      bind previous-fingerprint, diff.previous-fingerprint
+      bind next-fingerprint, diff.next-fingerprint
+      bind additive-count-text, '{diff.additive-count}'
+      bind breaking-count-text, '{diff.breaking-count}'
+
+  flex step-views, like list, like sql-migration-step-view
+    make list
+
+  walk diff.steps
+    take step-entry
+
+    flex statement-sql, step-entry.sql-postgres
+
+    case is-sqlite
+      save statement-sql, step-entry.sql-sqlite
+
+    step-views.push
+      make sql-migration-step-view
+        bind breaking, step-entry.breaking
+        bind message, step-entry.message
+        bind statement-sql, statement-sql
+
+  firm rendered, lace sql-migration-document(header, step-views)
+  back rendered

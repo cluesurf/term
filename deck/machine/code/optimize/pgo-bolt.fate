@@ -1,0 +1,959 @@
+# PGO & BOLT-Style Post-Link Code Layout Engine for `@fate/machine`.
+#
+# Ingests sampled or instrumented execution profiles
+# (`function-call-counts`, `call-edge-weights`, `block-branch-counts`)
+# and runs clean-room ExtTSP intra-function basic-block ordering with
+# hot/cold splitting plus HFSort / Call-Chain Clustering across
+# functions to co-locate hot caller-callee pairs onto shared 4 KiB
+# I-cache and iTLB pages, producing an ordered symbol layout plan
+# ready for `emit/macho.term` and `emit/elf.term`.
+
+mark stable
+
+load @fate/base/boolean
+  find not
+
+load @fate/base/float
+  find to-decimal
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+# ---- Public Profile & Layout Forms ----
+
+# Directed intra-function branch edge with observed taken count.
+form pgo-bolt-branch-edge
+  link target-block-id, like number
+  link taken-count, like number
+
+# Profiled basic block inside a single function.
+form pgo-bolt-block-input
+  link block-id, like number
+  link label, like text
+  link byte-size, like number
+  link execution-count, like number
+  link is-cold-or-trap, like boolean
+  link outgoing-edges, like list, like pgo-bolt-branch-edge
+
+# Profiled function with intra-function control-flow counts.
+form pgo-bolt-function-input
+  link symbol-name, like text
+  link byte-size, like number
+  link call-count, like number
+  link entry-block-id, like number
+  link blocks, like list, like pgo-bolt-block-input
+
+# Directed weighted call-graph edge between two symbols.
+form pgo-bolt-call-edge
+  link caller-symbol, like text
+  link callee-symbol, like text
+  link call-count, like number
+
+# Complete execution profile handed to the post-link layout engine.
+form pgo-bolt-profile
+  link functions, like list, like pgo-bolt-function-input
+  link call-edges, like list, like pgo-bolt-call-edge
+  link page-size-bytes, like number
+  link icache-line-bytes, like number
+
+# Intra-function basic-block ordering result with hot/cold split
+# telemetry and ExtTSP fall-through metrics.
+form pgo-bolt-function-layout
+  link symbol-name, like text
+  link hot-block-order, like list, like number
+  link cold-block-order, like list, like number
+  link full-block-order, like list, like number
+  link hot-bytes, like number
+  link cold-bytes, like number
+  link fallthrough-rate-before, like float
+  link fallthrough-rate-after, like float
+  link ext-tsp-score-before, like float
+  link ext-tsp-score-after, like float
+
+# One ordered symbol placement ready for Mach-O / ELF `.text` emission.
+form pgo-bolt-symbol-placement
+  link symbol-name, like text
+  link section-name, like text
+  link section-offset, like number
+  link hot-bytes, like number
+  link cold-bytes, like number
+  link page-index, like number
+  link cluster-id, like number
+
+# Complete binary-wide post-link layout plan and locality telemetry.
+form pgo-bolt-binary-layout
+  link ordered-symbols, like list, like pgo-bolt-symbol-placement
+  link cold-split-symbols, like list, like pgo-bolt-symbol-placement
+  link function-layouts, like list, like pgo-bolt-function-layout
+  link total-hot-bytes, like number
+  link total-cold-bytes, like number
+  link cross-page-calls-before, like number
+  link cross-page-calls-after, like number
+  link fallthrough-rate-before, like float
+  link fallthrough-rate-after, like float
+  link estimated-icache-miss-reduction-percent, like float
+
+# ---- Internal Mutable Clustering Structures ----
+
+# Mutable basic-block chain used during ExtTSP chain merging.
+form pgo-bolt-block-chain, mark shared
+  mark hide
+  link chain-id, like number
+  link blocks, like list, like number
+  link total-bytes, like number
+  link total-executions, like number
+  link is-entry-chain, like boolean
+  link active, like boolean
+
+# Mutable function cluster used during HFSort / Call-Chain Clustering.
+form pgo-bolt-function-cluster, mark shared
+  mark hide
+  link cluster-id, like number
+  link members, like list, like text
+  link total-bytes, like number
+  link total-calls, like number
+  link active, like boolean
+
+# ---- Helpers ----
+
+# Round `offset` up to the next multiple of `alignment` (power of 2).
+task pgo-bolt-align-up, mark private
+  take offset, like number
+  take alignment, like number
+  like number
+
+  case is-maximum(alignment, 1)
+    back offset
+
+  firm remainder, modulo(offset, alignment)
+
+  case is-equal(remainder, 0)
+    back offset
+
+  back add(offset, subtract(alignment, remainder))
+
+# Compute ExtTSP score for a concrete block ordering and block map.
+# Direct fall-through (`distance == 0`) earns `1.0 * weight`; short
+# forward jumps (`<= 1024 B`) and short backward jumps (`<= 640 B`)
+# earn decaying locality bonuses matching Newell-Pupyrev ExtTSP.
+task pgo-bolt-compute-ext-tsp-score, mark private
+  take block-order, like list, like number
+  take block-by-id
+    like hash
+      like number
+      like pgo-bolt-block-input
+  like float
+
+  flex offset-by-id
+    like hash
+      like number
+      like number
+    make hash
+
+  flex position-by-id
+    like hash
+      like number
+      like number
+    make hash
+
+  flex cursor, 0
+  flex index, 0
+
+  walk block-order
+    take block-id
+
+    offset-by-id.set(block-id, cursor)
+    position-by-id.set(block-id, index)
+
+    case block-by-id.has(block-id)
+      firm block, block-by-id.get(block-id)
+      save cursor, add(cursor, block.byte-size)
+
+    save index, add(index, 1)
+
+  flex score, 0.0
+
+  walk block-order
+    take source-id
+
+    case not(block-by-id.has(source-id))
+      turn next
+
+    firm source-block, block-by-id.get(source-id)
+    firm source-position, position-by-id.get(source-id)
+    firm source-end, add(offset-by-id.get(source-id), source-block.byte-size)
+
+    walk source-block.outgoing-edges
+      take edge
+
+      case is-maximum(edge.taken-count, 0)
+        turn next
+
+      case not(offset-by-id.has(edge.target-block-id))
+        turn next
+
+      firm target-position, position-by-id.get(edge.target-block-id)
+      firm target-offset, offset-by-id.get(edge.target-block-id)
+      firm weight, to-decimal(edge.taken-count)
+
+      fork
+        case is-equal(target-position, add(source-position, 1))
+          save score, add(score, weight)
+        case is-above(target-offset, source-end)
+          firm forward-distance, subtract(target-offset, source-end)
+
+          case is-maximum(forward-distance, 1024)
+            firm decay, subtract(1.0, divide(to-decimal(forward-distance), 1024.0))
+            save score, add(score, multiply(weight, multiply(0.1, decay)))
+        miss
+          firm backward-distance, subtract(source-end, target-offset)
+
+          case and(is-above(backward-distance, 0), is-maximum(backward-distance, 640))
+            firm decay, subtract(1.0, divide(to-decimal(backward-distance), 640.0))
+            save score, add(score, multiply(weight, multiply(0.1, decay)))
+
+  back score
+
+# Compute fraction of taken branch transitions that become zero-cost
+# fall-throughs (`target-position == source-position + 1`).
+task pgo-bolt-compute-fallthrough-rate, mark private
+  take block-order, like list, like number
+  take block-by-id
+    like hash
+      like number
+      like pgo-bolt-block-input
+  like float
+
+  flex position-by-id
+    like hash
+      like number
+      like number
+    make hash
+
+  flex index, 0
+
+  walk block-order
+    take block-id
+
+    position-by-id.set(block-id, index)
+    save index, add(index, 1)
+
+  flex total-transitions, 0
+  flex fallthrough-transitions, 0
+
+  walk block-order
+    take source-id
+
+    case not(block-by-id.has(source-id))
+      turn next
+
+    firm source-block, block-by-id.get(source-id)
+    firm source-position, position-by-id.get(source-id)
+
+    walk source-block.outgoing-edges
+      take edge
+
+      case is-maximum(edge.taken-count, 0)
+        turn next
+
+      save total-transitions, add(total-transitions, edge.taken-count)
+
+      case position-by-id.has(edge.target-block-id)
+        firm target-position, position-by-id.get(edge.target-block-id)
+
+        case is-equal(target-position, add(source-position, 1))
+          save fallthrough-transitions, add(fallthrough-transitions, edge.taken-count)
+
+  case is-equal(total-transitions, 0)
+    back 1.0
+
+  back divide(to-decimal(fallthrough-transitions), to-decimal(total-transitions))
+
+# Concatenate two block-id lists into a fresh list.
+task pgo-bolt-concat-block-lists, mark private
+  take first-list, like list, like number
+  take second-list, like list, like number
+  like list, like number
+
+  flex merged, like list, like number
+    make list
+
+  walk first-list
+    take item
+
+    merged.push(item)
+
+  walk second-list
+    take item
+
+    merged.push(item)
+
+  back merged
+
+# ---- Intra-Function ExtTSP + Hot/Cold Splitting ----
+
+# Reorder basic blocks inside `function-input` using ExtTSP chain
+# merging with entry-block pinning and cold/trap tail splitting.
+task pgo-bolt-order-function-blocks
+  take function-input, like pgo-bolt-function-input
+  like pgo-bolt-function-layout
+
+  flex block-by-id
+    like hash
+      like number
+      like pgo-bolt-block-input
+    make hash
+
+  flex original-order, like list, like number
+    make list
+
+  walk function-input.blocks
+    take block
+
+    block-by-id.set(block.block-id, block)
+    original-order.push(block.block-id)
+
+  firm fallthrough-before
+    pgo-bolt-compute-fallthrough-rate(original-order, block-by-id)
+
+  firm ext-tsp-before
+    pgo-bolt-compute-ext-tsp-score(original-order, block-by-id)
+
+  flex hot-chains, like list, like pgo-bolt-block-chain
+    make list
+
+  flex cold-blocks, like list, like number
+    make list
+
+  flex cold-bytes, 0
+  flex next-chain-id, 0
+
+  walk function-input.blocks
+    take block
+
+    firm is-entry, is-equal(block.block-id, function-input.entry-block-id)
+    firm split-as-cold
+      and
+        not(is-entry)
+        or(block.is-cold-or-trap, is-maximum(block.execution-count, 0))
+
+    fork
+      case split-as-cold
+        cold-blocks.push(block.block-id)
+        save cold-bytes, add(cold-bytes, block.byte-size)
+      miss
+        flex members, like list, like number
+          make list
+
+        members.push(block.block-id)
+
+        hot-chains.push
+          make pgo-bolt-block-chain
+            bind chain-id, next-chain-id
+            bind blocks, members
+            bind total-bytes, block.byte-size
+            bind total-executions, block.execution-count
+            bind is-entry-chain, is-entry
+            bind active, true
+
+        save next-chain-id, add(next-chain-id, 1)
+
+  # Iteratively merge the pair of active hot chains that maximizes
+  # ExtTSP score gain, never prepending in front of the pinned
+  # entry chain.
+  flex merge-step, 0
+  firm maximum-merges, hot-chains.length
+
+  walk case, is-below(merge-step, maximum-merges)
+    flex best-left, -1
+    flex best-right, -1
+    flex best-gain, 0.0
+    flex left-index, 0
+
+    walk case, is-below(left-index, maximum-merges)
+      firm left-chain, hot-chains.get(left-index)
+      save left-index, add(left-index, 1)
+
+      case not(left-chain.active)
+        turn next
+
+      firm left-position, subtract(left-index, 1)
+      firm left-score, pgo-bolt-compute-ext-tsp-score(left-chain.blocks, block-by-id)
+      flex right-index, 0
+
+      walk case, is-below(right-index, maximum-merges)
+        firm right-position, right-index
+        save right-index, add(right-index, 1)
+
+        case is-equal(left-position, right-position)
+          turn next
+
+        firm right-chain, hot-chains.get(right-position)
+
+        # Never merge another chain before the pinned entry chain.
+        case or(not(right-chain.active), right-chain.is-entry-chain)
+          turn next
+
+        firm right-score, pgo-bolt-compute-ext-tsp-score(right-chain.blocks, block-by-id)
+        firm candidate-blocks, pgo-bolt-concat-block-lists(left-chain.blocks, right-chain.blocks)
+        firm merged-score, pgo-bolt-compute-ext-tsp-score(candidate-blocks, block-by-id)
+        firm gain, subtract(merged-score, add(left-score, right-score))
+
+        case is-above(gain, best-gain)
+          save best-gain, gain
+          save best-left, left-position
+          save best-right, right-position
+
+    case is-below(best-left, 0)
+      halt
+
+    firm winner-left, hot-chains.get(best-left)
+    firm winner-right, hot-chains.get(best-right)
+
+    save winner-left.blocks
+      pgo-bolt-concat-block-lists(winner-left.blocks, winner-right.blocks)
+    save winner-left.total-bytes
+      add(winner-left.total-bytes, winner-right.total-bytes)
+    save winner-left.total-executions
+      add(winner-left.total-executions, winner-right.total-executions)
+    save winner-right.active, false
+
+    save merge-step, add(merge-step, 1)
+
+  # Emit the entry chain first, then remaining active hot chains in
+  # descending execution density (`total-executions / total-bytes`).
+  flex ordered-hot, like list, like number
+    make list
+
+  flex hot-bytes, 0
+
+  flex emitted-chain
+    like hash
+      like number
+      like boolean
+    make hash
+
+  walk hot-chains
+    take chain
+
+    case and(chain.active, chain.is-entry-chain)
+      emitted-chain.set(chain.chain-id, true)
+      save hot-bytes, add(hot-bytes, chain.total-bytes)
+
+      walk chain.blocks
+        take block-id
+
+        ordered-hot.push(block-id)
+
+  flex remaining-step, 0
+
+  walk case, is-below(remaining-step, maximum-merges)
+    save remaining-step, add(remaining-step, 1)
+    flex best-chain-index, -1
+    flex best-density, -1.0
+    flex scan-index, 0
+
+    walk case, is-below(scan-index, maximum-merges)
+      firm chain, hot-chains.get(scan-index)
+
+      case and(chain.active, not(emitted-chain.has(chain.chain-id)))
+        firm safe-bytes
+          fork
+            case is-above(chain.total-bytes, 0)
+              to-decimal(chain.total-bytes)
+            miss
+              1.0
+
+        firm density, divide(to-decimal(chain.total-executions), safe-bytes)
+
+        case is-above(density, best-density)
+          save best-density, density
+          save best-chain-index, scan-index
+
+      save scan-index, add(scan-index, 1)
+
+    case is-below(best-chain-index, 0)
+      halt
+
+    firm chosen, hot-chains.get(best-chain-index)
+    emitted-chain.set(chosen.chain-id, true)
+    save hot-bytes, add(hot-bytes, chosen.total-bytes)
+
+    walk chosen.blocks
+      take block-id
+
+      ordered-hot.push(block-id)
+
+  firm full-order, pgo-bolt-concat-block-lists(ordered-hot, cold-blocks)
+  firm fallthrough-after, pgo-bolt-compute-fallthrough-rate(full-order, block-by-id)
+  firm ext-tsp-after, pgo-bolt-compute-ext-tsp-score(full-order, block-by-id)
+
+  back
+    make pgo-bolt-function-layout
+      bind symbol-name, function-input.symbol-name
+      bind hot-block-order, ordered-hot
+      bind cold-block-order, cold-blocks
+      bind full-block-order, full-order
+      bind hot-bytes, hot-bytes
+      bind cold-bytes, cold-bytes
+      bind fallthrough-rate-before, fallthrough-before
+      bind fallthrough-rate-after, fallthrough-after
+      bind ext-tsp-score-before, ext-tsp-before
+      bind ext-tsp-score-after, ext-tsp-after
+
+# ---- Inter-Function HFSort / Call-Chain Clustering ----
+
+# Compute weighted cross-page call count given a map from symbol name
+# to its assigned 4 KiB page index.
+task pgo-bolt-count-cross-page-calls, mark private
+  take call-edges, like list, like pgo-bolt-call-edge
+  take page-by-symbol
+    like hash
+      like text
+      like number
+  like number
+
+  flex cross-page-weight, 0
+
+  walk call-edges
+    take edge
+
+    case and(page-by-symbol.has(edge.caller-symbol), page-by-symbol.has(edge.callee-symbol))
+      firm caller-page, page-by-symbol.get(edge.caller-symbol)
+      firm callee-page, page-by-symbol.get(edge.callee-symbol)
+
+      case is-unequal(caller-page, callee-page)
+        save cross-page-weight, add(cross-page-weight, edge.call-count)
+
+  back cross-page-weight
+
+# Sort call edges in descending order of `call-count` (deterministic
+# stable selection sort for modest symbol graphs).
+task pgo-bolt-sort-call-edges-descending, mark private
+  take edges, like list, like pgo-bolt-call-edge
+  like list, like pgo-bolt-call-edge
+
+  flex used
+    like hash
+      like number
+      like boolean
+    make hash
+
+  flex sorted, like list, like pgo-bolt-call-edge
+    make list
+
+  flex step, 0
+
+  walk case, is-below(step, edges.length)
+    flex best-index, -1
+    flex best-weight, -1
+    flex scan, 0
+
+    walk case, is-below(scan, edges.length)
+      case not(used.has(scan))
+        firm edge, edges.get(scan)
+
+        case is-above(edge.call-count, best-weight)
+          save best-weight, edge.call-count
+          save best-index, scan
+
+      save scan, add(scan, 1)
+
+    case is-below(best-index, 0)
+      halt
+
+    used.set(best-index, true)
+    sorted.push(edges.get(best-index))
+    save step, add(step, 1)
+
+  back sorted
+
+# Run complete PGO/BOLT post-link layout across `profile`:
+#   1. ExtTSP + hot/cold splitting per function
+#   2. HFSort / Call-Chain Clustering of hot functions onto shared
+#      4 KiB I-cache/iTLB pages
+#   3. Ordered symbol layout plan + estimated I-cache miss reduction
+task pgo-bolt-cluster-functions
+  take profile, like pgo-bolt-profile
+  like pgo-bolt-binary-layout
+
+  firm page-size
+    fork
+      case is-above(profile.page-size-bytes, 0)
+        profile.page-size-bytes
+      miss
+        4096
+
+  flex function-layouts, like list, like pgo-bolt-function-layout
+    make list
+
+  flex layout-by-symbol
+    like hash
+      like text
+      like pgo-bolt-function-layout
+    make hash
+
+  flex function-by-symbol
+    like hash
+      like text
+      like pgo-bolt-function-input
+    make hash
+
+  flex original-page-by-symbol
+    like hash
+      like text
+      like number
+    make hash
+
+  flex original-offset, 0
+  flex total-fallthrough-before, 0.0
+  flex total-fallthrough-after, 0.0
+  flex fallthrough-weight-sum, 0.0
+
+  walk profile.functions
+    take function-item
+
+    firm function-layout, pgo-bolt-order-function-blocks(function-item)
+    function-layouts.push(function-layout)
+    layout-by-symbol.set(function-item.symbol-name, function-layout)
+    function-by-symbol.set(function-item.symbol-name, function-item)
+
+    firm aligned-original, pgo-bolt-align-up(original-offset, 16)
+    original-page-by-symbol.set(function-item.symbol-name, divide(aligned-original, page-size))
+
+    firm function-total-size
+      fork
+        case is-above(function-item.byte-size, 0)
+          function-item.byte-size
+        miss
+          add(function-layout.hot-bytes, function-layout.cold-bytes)
+
+    save original-offset, add(aligned-original, function-total-size)
+
+    firm weight
+      fork
+        case is-above(function-item.call-count, 0)
+          to-decimal(function-item.call-count)
+        miss
+          1.0
+
+    save total-fallthrough-before
+      add(total-fallthrough-before, multiply(weight, function-layout.fallthrough-rate-before))
+    save total-fallthrough-after
+      add(total-fallthrough-after, multiply(weight, function-layout.fallthrough-rate-after))
+    save fallthrough-weight-sum, add(fallthrough-weight-sum, weight)
+
+  firm cross-page-before
+    pgo-bolt-count-cross-page-calls(profile.call-edges, original-page-by-symbol)
+
+  # Build initial HFSort singleton clusters for hot functions and
+  # collect cold functions separately.
+  flex clusters, like list, like pgo-bolt-function-cluster
+    make list
+
+  flex cluster-index-by-symbol
+    like hash
+      like text
+      like number
+    make hash
+
+  flex cold-functions, like list, like text
+    make list
+
+  walk profile.functions
+    take function-item
+
+    firm function-layout, layout-by-symbol.get(function-item.symbol-name)
+    firm effective-hot-bytes
+      fork
+        case is-above(function-layout.hot-bytes, 0)
+          function-layout.hot-bytes
+        miss
+          function-item.byte-size
+
+    fork
+      case is-above(function-item.call-count, 0)
+        flex members, like list, like text
+          make list
+
+        members.push(function-item.symbol-name)
+        firm cluster-index, clusters.length
+
+        clusters.push
+          make pgo-bolt-function-cluster
+            bind cluster-id, cluster-index
+            bind members, members
+            bind total-bytes, effective-hot-bytes
+            bind total-calls, function-item.call-count
+            bind active, true
+
+        cluster-index-by-symbol.set(function-item.symbol-name, cluster-index)
+      miss
+        cold-functions.push(function-item.symbol-name)
+
+  # HFSort / Call-Chain Clustering: process call edges in descending
+  # weight, merging caller and callee clusters when combined size
+  # fits inside the page cluster cap and density stays healthy.
+  firm sorted-edges, pgo-bolt-sort-call-edges-descending(profile.call-edges)
+  firm maximum-cluster-bytes, multiply(page-size, 4)
+
+  walk sorted-edges
+    take edge
+
+    case is-maximum(edge.call-count, 0)
+      turn next
+
+    case or(not(cluster-index-by-symbol.has(edge.caller-symbol)), not(cluster-index-by-symbol.has(edge.callee-symbol)))
+      turn next
+
+    firm caller-cluster-index, cluster-index-by-symbol.get(edge.caller-symbol)
+    firm callee-cluster-index, cluster-index-by-symbol.get(edge.callee-symbol)
+
+    case is-equal(caller-cluster-index, callee-cluster-index)
+      turn next
+
+    firm caller-cluster, clusters.get(caller-cluster-index)
+    firm callee-cluster, clusters.get(callee-cluster-index)
+
+    case or(not(caller-cluster.active), not(callee-cluster.active))
+      turn next
+
+    firm combined-bytes, add(caller-cluster.total-bytes, callee-cluster.total-bytes)
+
+    case is-above(combined-bytes, maximum-cluster-bytes)
+      turn next
+
+    # Guard against extreme density dilution (HFSort max density ratio 8x).
+    firm caller-safe-bytes
+      fork
+        case is-above(caller-cluster.total-bytes, 0)
+          to-decimal(caller-cluster.total-bytes)
+        miss
+          1.0
+
+    firm callee-safe-bytes
+      fork
+        case is-above(callee-cluster.total-bytes, 0)
+          to-decimal(callee-cluster.total-bytes)
+        miss
+          1.0
+
+    firm caller-density, divide(to-decimal(caller-cluster.total-calls), caller-safe-bytes)
+    firm callee-density, divide(to-decimal(callee-cluster.total-calls), callee-safe-bytes)
+    firm combined-density
+      divide(to-decimal(add(caller-cluster.total-calls, callee-cluster.total-calls)), to-decimal(combined-bytes))
+
+    firm hotter-density
+      fork
+        case is-above(caller-density, callee-density)
+          caller-density
+        miss
+          callee-density
+
+    case is-below(multiply(combined-density, 8.0), hotter-density)
+      turn next
+
+    # Merge callee cluster immediately after caller cluster so
+    # caller -> callee sits contiguously on the same 4 KiB page.
+    walk callee-cluster.members
+      take member-name
+
+      caller-cluster.members.push(member-name)
+      cluster-index-by-symbol.set(member-name, caller-cluster-index)
+
+    save caller-cluster.total-bytes, combined-bytes
+    save caller-cluster.total-calls, add(caller-cluster.total-calls, callee-cluster.total-calls)
+    save callee-cluster.active, false
+
+  # Order active hot clusters by descending heat density
+  # (`total-calls / total-bytes`).
+  flex ordered-symbols, like list, like pgo-bolt-symbol-placement
+    make list
+
+  flex cold-split-symbols, like list, like pgo-bolt-symbol-placement
+    make list
+
+  flex optimized-page-by-symbol
+    like hash
+      like text
+      like number
+    make hash
+
+  flex emitted-cluster
+    like hash
+      like number
+      like boolean
+    make hash
+
+  flex hot-cursor, 0
+  flex emit-step, 0
+  firm cluster-count, clusters.length
+
+  walk case, is-below(emit-step, cluster-count)
+    save emit-step, add(emit-step, 1)
+    flex best-index, -1
+    flex best-density, -1.0
+    flex scan, 0
+
+    walk case, is-below(scan, cluster-count)
+      firm cluster, clusters.get(scan)
+
+      case and(cluster.active, not(emitted-cluster.has(cluster.cluster-id)))
+        firm safe-bytes
+          fork
+            case is-above(cluster.total-bytes, 0)
+              to-decimal(cluster.total-bytes)
+            miss
+              1.0
+
+        firm density, divide(to-decimal(cluster.total-calls), safe-bytes)
+
+        case is-above(density, best-density)
+          save best-density, density
+          save best-index, scan
+
+      save scan, add(scan, 1)
+
+    case is-below(best-index, 0)
+      halt
+
+    firm chosen-cluster, clusters.get(best-index)
+    emitted-cluster.set(chosen-cluster.cluster-id, true)
+
+    walk chosen-cluster.members
+      take symbol-name
+
+      firm function-layout, layout-by-symbol.get(symbol-name)
+      firm function-item, function-by-symbol.get(symbol-name)
+      firm effective-hot-bytes
+        fork
+          case is-above(function-layout.hot-bytes, 0)
+            function-layout.hot-bytes
+          miss
+            function-item.byte-size
+
+      firm aligned-offset, pgo-bolt-align-up(hot-cursor, 16)
+      firm assigned-page, divide(aligned-offset, page-size)
+      optimized-page-by-symbol.set(symbol-name, assigned-page)
+
+      ordered-symbols.push
+        make pgo-bolt-symbol-placement
+          bind symbol-name, symbol-name
+          bind section-name, '.text.hot'
+          bind section-offset, aligned-offset
+          bind hot-bytes, effective-hot-bytes
+          bind cold-bytes, function-layout.cold-bytes
+          bind page-index, assigned-page
+          bind cluster-id, chosen-cluster.cluster-id
+
+      save hot-cursor, add(aligned-offset, effective-hot-bytes)
+
+  # Place split cold tails and completely cold functions in `.text.cold`
+  # starting on a clean 4 KiB page boundary past `.text.hot`.
+  flex cold-cursor, pgo-bolt-align-up(hot-cursor, page-size)
+
+  walk ordered-symbols
+    take hot-entry
+
+    case is-above(hot-entry.cold-bytes, 0)
+      firm aligned-cold, pgo-bolt-align-up(cold-cursor, 16)
+      firm cold-page, divide(aligned-cold, page-size)
+
+      cold-split-symbols.push
+        make pgo-bolt-symbol-placement
+          bind symbol-name, '{hot-entry.symbol-name}.cold'
+          bind section-name, '.text.cold'
+          bind section-offset, aligned-cold
+          bind hot-bytes, 0
+          bind cold-bytes, hot-entry.cold-bytes
+          bind page-index, cold-page
+          bind cluster-id, -1
+
+      save cold-cursor, add(aligned-cold, hot-entry.cold-bytes)
+
+  walk cold-functions
+    take symbol-name
+
+    firm function-item, function-by-symbol.get(symbol-name)
+    firm function-layout, layout-by-symbol.get(symbol-name)
+    firm effective-cold-bytes
+      fork
+        case is-above(function-item.byte-size, 0)
+          function-item.byte-size
+        miss
+          add(function-layout.hot-bytes, function-layout.cold-bytes)
+
+    firm aligned-cold, pgo-bolt-align-up(cold-cursor, 16)
+    firm cold-page, divide(aligned-cold, page-size)
+    optimized-page-by-symbol.set(symbol-name, cold-page)
+
+    ordered-symbols.push
+      make pgo-bolt-symbol-placement
+        bind symbol-name, symbol-name
+        bind section-name, '.text.cold'
+        bind section-offset, aligned-cold
+        bind hot-bytes, 0
+        bind cold-bytes, effective-cold-bytes
+        bind page-index, cold-page
+        bind cluster-id, -1
+
+    save cold-cursor, add(aligned-cold, effective-cold-bytes)
+
+  firm cross-page-after
+    pgo-bolt-count-cross-page-calls(profile.call-edges, optimized-page-by-symbol)
+
+  firm average-fallthrough-before
+    fork
+      case is-above(fallthrough-weight-sum, 0.0)
+        divide(total-fallthrough-before, fallthrough-weight-sum)
+      miss
+        1.0
+
+  firm average-fallthrough-after
+    fork
+      case is-above(fallthrough-weight-sum, 0.0)
+        divide(total-fallthrough-after, fallthrough-weight-sum)
+      miss
+        1.0
+
+  # Estimate I-cache & iTLB miss reduction percentage from both
+  # cross-page call elimination (60% weight) and intra-function
+  # branch fall-through improvement (40% weight).
+  firm page-reduction
+    fork
+      case is-above(cross-page-before, 0)
+        divide(to-decimal(subtract(cross-page-before, cross-page-after)), to-decimal(cross-page-before))
+      miss
+        0.0
+
+  firm taken-before, subtract(1.0, average-fallthrough-before)
+  firm taken-after, subtract(1.0, average-fallthrough-after)
+
+  firm branch-reduction
+    fork
+      case is-above(taken-before, 0.0001)
+        divide(subtract(taken-before, taken-after), taken-before)
+      miss
+        0.0
+
+  firm combined-reduction
+    multiply(add(multiply(0.60, page-reduction), multiply(0.40, branch-reduction)), 100.0)
+
+  firm total-cold-bytes
+    subtract(cold-cursor, pgo-bolt-align-up(hot-cursor, page-size))
+
+  back
+    make pgo-bolt-binary-layout
+      bind ordered-symbols, ordered-symbols
+      bind cold-split-symbols, cold-split-symbols
+      bind function-layouts, function-layouts
+      bind total-hot-bytes, hot-cursor
+      bind total-cold-bytes, total-cold-bytes
+      bind cross-page-calls-before, cross-page-before
+      bind cross-page-calls-after, cross-page-after
+      bind fallthrough-rate-before, average-fallthrough-before
+      bind fallthrough-rate-after, average-fallthrough-after
+      bind estimated-icache-miss-reduction-percent, combined-reduction

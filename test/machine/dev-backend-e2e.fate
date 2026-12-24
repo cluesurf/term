@@ -1,0 +1,364 @@
+# End-to-End Live Native Execution & Benchmark Suite for the
+# Direct Machine Backend (`@fate/machine` + `emit-machine` +
+# `native-testing`).
+#
+# Compiles real Term 4.0 programs (arithmetic, recursion,
+# control flow, forms, lists, console output, exit codes)
+# directly into native signed Mach-O / W^X ELF64 binaries with
+# ZERO `cargo`, ZERO `rustc`, ZERO `clang`, ZERO `ld`, and ZERO
+# `codesign`, executes each compiled native binary live on the
+# host OS, verifies bit-exact stdout and exit codes, verifies
+# content-addressed cache hit speedups, and verifies sub-second
+# end-to-end compile latency.
+
+load @fate/base/bytes
+  find length, name bytes-length
+  find to-text
+
+load @fate/base/file/blocking
+  find exists, name path-exists
+  find read, name read-whole
+  find write-path
+
+load @fate/base/list
+  find join
+  find list
+
+load @fate/base/path
+  find join, name path-join
+
+load @fate/base/process/run-wait
+  find run-wait
+  find wait-result
+
+load @fate/base/test/temp
+  find temp-folder
+
+load @fate/base/text
+  find contains
+
+load @fate/base/time
+  find now-instant
+
+load @fate/command/work/build/emit-machine
+  find compile-term-file-to-machine
+  find default-host-machine-target
+  find emit-machine
+  find machine-emit-request
+  find prepare-machine-run-binary
+
+load @fate/command/work/output/agent-report
+  find render-agent-test-report
+
+load @fate/command/work/testing/native-testing
+  find build-direct-agent-test-report
+  find native-ask
+  find read-last-direct-test-timing
+  find run-native-test-file
+
+load @fate/command/work/testing/running
+  find listed-test
+
+load @fate/machine/emit/elf
+  find verify-elf-wx-invariants
+
+load @fate/machine/emit/macho
+  find verify-macho-code-signature
+
+task read-machine-fixture, mark private
+  take file-name, like text
+  like text
+
+  flex fixture-path, path-join('test/machine/fixture', file-name)
+
+  case not(path-exists(fixture-path))
+    save fixture-path, path-join('fixture', file-name)
+
+  case not(path-exists(fixture-path))
+    save fixture-path, path-join('machine/fixture', file-name)
+
+  back read-whole(fixture-path)
+
+task write-fixture-file, mark private
+  take folder, like text
+  take file-name, like text
+  like text
+
+  firm file-path, path-join(folder, file-name)
+
+  write-path(file-path, read-machine-fixture(file-name))
+  back file-path
+
+task run-live-binary
+  mark private
+  mark unsafe
+  take binary-path, like text
+  like wait-result
+
+  flex empty-args, like list, like text
+    make list
+
+  back run-wait(binary-path, empty-args, '')
+
+task compile-and-run-host
+  mark async
+  mark private
+  mark roam
+  take folder, like text
+  take file-name, like text
+  take tier, like number
+    fall 0
+  like wait-result
+
+  firm source-path, write-fixture-file(folder, file-name)
+  firm binary-path, path-join(folder, '{file-name}.bin')
+
+  firm request
+    make machine-emit-request
+      bind root, folder
+      bind file, source-path
+      bind mode, 'machine'
+      bind target-name, ''
+      bind entry-name, ''
+      bind output-path, binary-path
+      bind tier, tier
+      bind hot-patch-slots, false
+      bind tiny-elf, false
+      bind use-cache, true
+      bind cache-namespace, 'build'
+      bind emit-assembly, false
+
+  firm outcome, emit-machine(request, wait true)
+
+  case not(outcome.ok)
+    halt 'compile failed for {file-name}: {join(outcome.errors, '; ')}'
+
+  case not(outcome.audit-passed)
+    halt 'binary audit failed for {file-name}'
+
+  case not(path-exists(binary-path))
+    halt 'missing output binary for {file-name}'
+
+  case is-equal(bytes-length(outcome.binary), 0)
+    halt 'empty output binary for {file-name}'
+
+  back run-live-binary(binary-path)
+
+test '1. arithmetic expressions compile and execute live with exact exit code'
+  firm folder, temp-folder('term-dev-e2e-arith-')
+
+  # (11 * 7 + (18 - 3)) = 92; 92 / 2 = 46; 92 % 5 = 2; 46 + 2 = 48
+  firm execution, compile-and-run-host(folder, 'arith.term', 0, wait true)
+
+  want is-equal(execution.signal, 0)
+  want is-equal(execution.code, 48)
+
+test '2. recursion (fibonacci and factorial) compiles and executes live'
+  firm folder, temp-folder('term-dev-e2e-rec-')
+
+  # fib(10) = 55, fact(5) = 120 -> 175
+  firm execution, compile-and-run-host(folder, 'recursion.term', 0, wait true)
+
+  want is-equal(execution.signal, 0)
+  want is-equal(execution.code, 175)
+
+test '3. control flow (walk loops, fork/case/miss, sift) executes live'
+  firm folder, temp-folder('term-dev-e2e-flow-')
+
+  # 4 complete cycles of (1 + 2 + 3) = 24
+  firm execution, compile-and-run-host(folder, 'flow.term', 0, wait true)
+
+  want is-equal(execution.signal, 0)
+  want is-equal(execution.code, 24)
+
+test '4. forms and structured field access compile and execute live'
+  firm folder, temp-folder('term-dev-e2e-forms-')
+
+  # (42 - 10) + (60 - 15) = 32 + 45 = 77
+  firm execution, compile-and-run-host(folder, 'forms.term', 0, wait true)
+
+  want is-equal(execution.signal, 0)
+  want is-equal(execution.code, 77)
+
+test '5. lists and indexed loop summation compile and execute live'
+  firm folder, temp-folder('term-dev-e2e-lists-')
+
+  # 5 + 11 + 19 + 28 = 63
+  firm execution, compile-and-run-host(folder, 'lists.term', 0, wait true)
+
+  want is-equal(execution.signal, 0)
+  want is-equal(execution.code, 63)
+
+test '6. console output via @fate/base/console writes bit-exact stdout live'
+  firm folder, temp-folder('term-dev-e2e-stdout-')
+
+  firm execution, compile-and-run-host(folder, 'stdout.term', 0, wait true)
+  firm stdout-text, to-text(execution.output)
+
+  want is-equal(execution.signal, 0)
+  want is-equal(execution.code, 0)
+  want is-equal(stdout-text, 'direct machine ok\n')
+
+test '7. cache hit speedup and sub-second end-to-end compile latency'
+  firm folder, temp-folder('term-dev-e2e-bench-')
+
+  # sum(1^2..10^2) = 385; 385 % 200 = 185
+  firm source-path, write-fixture-file(folder, 'bench.term')
+
+  firm cold-started, now-instant().to-epoch-milliseconds()
+  firm cold, prepare-machine-run-binary(folder, source-path, 0, wait true)
+  firm cold-elapsed, subtract(now-instant().to-epoch-milliseconds(), cold-started)
+
+  want cold.ok
+  want cold.audit-passed
+  want not(cold.cached)
+  want is-below(cold-elapsed, 1000)
+
+  firm live-cold, run-live-binary(cold.output-path)
+
+  want is-equal(live-cold.signal, 0)
+  want is-equal(live-cold.code, 185)
+
+  firm warm-started, now-instant().to-epoch-milliseconds()
+  firm warm, prepare-machine-run-binary(folder, source-path, 0, wait true)
+  firm warm-elapsed, subtract(now-instant().to-epoch-milliseconds(), warm-started)
+
+  want warm.ok
+  want warm.cached
+  want is-equal(warm.compile-milliseconds, 0)
+  want is-equal(warm.output-path, cold.output-path)
+  want is-below(warm-elapsed, 50)
+
+  # Also verify Linux ELF64 cross-compilation meets W^X invariants
+  firm elf-outcome
+    compile-term-file-to-machine
+      make machine-emit-request
+        bind root, folder
+        bind file, source-path
+        bind mode, 'machine'
+        bind target-name, 'x86-64-linux'
+        bind entry-name, ''
+        bind output-path, ''
+        bind tier, 1
+        bind hot-patch-slots, false
+        bind tiny-elf, false
+        bind use-cache, false
+        bind cache-namespace, 'build'
+        bind emit-assembly, false
+
+  want elf-outcome.ok
+  want elf-outcome.audit-passed
+  want verify-elf-wx-invariants(elf-outcome.binary)
+
+  case is-equal(default-host-machine-target(), 'aarch64-darwin')
+    want verify-macho-code-signature(cold.binary)
+
+test '8. native-testing direct/machine runner executes passing and failing tests with JSON timings'
+  firm folder, temp-folder('term-dev-e2e-test-runner-')
+  firm pass-file, path-join(folder, 'pass-suite.term')
+  firm fail-file, path-join(folder, 'fail-suite.term')
+
+  firm pass-source, read-machine-fixture('pass-suite.term')
+
+  write-path(pass-file, pass-source)
+
+  flex pass-listed, like list, like listed-test
+    make list
+
+  pass-listed.push
+    make listed-test
+      bind name, 'test-one'
+      bind label, 'addition holds'
+      bind line, 1
+      bind cases, ''
+  pass-listed.push
+    make listed-test
+      bind name, 'test-two'
+      bind label, 'subtraction holds'
+      bind line, 6
+      bind cases, ''
+
+  firm gate-fn
+    task
+      mark async
+      like number
+      back 1
+
+  firm pass-ran
+    run-native-test-file
+      make native-ask
+        bind root, folder
+        bind file, pass-file
+        bind text, pass-source
+        bind source, pass-source
+        bind tests, pass-listed
+        bind env, 'machine'
+        bind role-of, false
+        bind lean-of, false
+        bind deck-of, false
+        bind limit, 30
+        bind chosen, ''
+        bind gate, gate-fn
+      wait true
+
+  want pass-ran.ok
+  want is-equal(pass-ran.results.length, 2)
+  want pass-ran.results.0.held
+  want pass-ran.results.1.held
+
+  firm pass-timing, read-last-direct-test-timing()
+  firm pass-json
+    render-agent-test-report
+      build-direct-agent-test-report
+        bind file, 'pass-suite.term'
+        bind ran, pass-ran
+        bind compile-milliseconds, pass-timing.compile-milliseconds
+        bind run-milliseconds, pass-timing.run-milliseconds
+
+  want contains(pass-json, '"ok":true')
+  want contains(pass-json, '"passed":2')
+  want contains(pass-json, '"compile_ms":')
+  want contains(pass-json, '"run_ms":')
+
+  # Failing test pinpoints exact failing index without crashing
+  firm fail-source, read-machine-fixture('fail-suite.term')
+
+  write-path(fail-file, fail-source)
+
+  flex fail-listed, like list, like listed-test
+    make list
+
+  fail-listed.push
+    make listed-test
+      bind name, 'test-ok'
+      bind label, 'first holds'
+      bind line, 1
+      bind cases, ''
+  fail-listed.push
+    make listed-test
+      bind name, 'test-bad'
+      bind label, 'second fails'
+      bind line, 6
+      bind cases, ''
+
+  firm fail-ran
+    run-native-test-file
+      make native-ask
+        bind root, folder
+        bind file, fail-file
+        bind text, fail-source
+        bind source, fail-source
+        bind tests, fail-listed
+        bind env, 'machine'
+        bind role-of, false
+        bind lean-of, false
+        bind deck-of, false
+        bind limit, 30
+        bind chosen, ''
+        bind gate, gate-fn
+      wait true
+
+  want not(fail-ran.ok)
+  want is-equal(fail-ran.results.length, 2)
+  want fail-ran.results.0.held
+  want not(fail-ran.results.1.held)

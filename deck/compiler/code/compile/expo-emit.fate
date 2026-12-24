@@ -1,0 +1,3086 @@
+# Expo / React Native target emitter: lowers platform-neutral
+# Term `view`, `look`, and `hook /path` declarations into clean,
+# readable React Native TSX, typed StyleSheet themes, and Expo
+# Router screen files formatted to <= 96 columns via
+# `format-emitted-code`.
+#
+# User `.tree` code never imports React, JSX, or Expo directly.
+# All lowering targets standard React Native and Expo SDK
+# packages (`react-native`, `expo-router`, `expo-image`,
+# `@shopify/flash-list`, `react-native-safe-area-context`,
+# `react-native-gesture-handler`).
+load @fate/base/list
+  find list
+  find get
+  find join
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find rune-at
+  find rune-count
+  find contains
+  find ends-with
+  find split
+  find starts-with
+  find substring
+  find trim
+
+load @fate/compiler/parser/tree
+  find node
+  find parse
+  find root-node
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/term/quote
+  find json-quote
+
+load ./code-format
+  find format-emitted-code
+
+load ./look/ir
+  find look-decl
+  find look-variant
+  find look-rule
+  find look-style-diagnostic
+  find lower-look-ir
+  find look-sheet-theme-tokens
+  find evaluate-look-sheet-diagnostics
+
+load ./look/css
+  find arg-name
+  find children-named
+  find collect-host-tokens
+  find head-name
+  find is-host-theme-block
+  find render-token-value
+  find render-value
+
+load ./node
+  find binary-op
+  find closure-param
+  find dock-route
+  find expression
+  find statement
+  find unary-op
+  find view-node
+
+load ./typescript/names
+  find to-camel
+  find to-pascal
+
+# ---- public result forms ----
+form expo-view-result
+  link code, like text
+  link imports, like list, like text
+  link warnings, like list, like text
+
+form expo-style-warning
+  link rule, like text
+  link property, like text
+  link reason, like text
+
+form expo-style-result
+  link code, like text
+  link tokens, like list, like text
+  link warnings, like list, like expo-style-warning
+  link style-diagnostics, like list, like look-style-diagnostic
+    fall make list
+
+form expo-route-file
+  link path, like text
+  link code, like text
+
+form expo-router-result
+  link files, like list, like expo-route-file
+  link warnings, like list, like text
+
+# ---- internal emitter state ----
+form expo-imports, mark shared
+  link rn, like list, like text
+  link router, like list, like text
+  link safe-area, like boolean
+  link expo-image, like boolean
+  link flash-list, like boolean
+  link use-signal, like boolean
+  link use-theme, like boolean
+  link needs-react, like boolean
+  link warnings, like list, like text
+
+form theme-collector, mark shared
+  link tokens, like list, like text
+  link light
+    like hash
+      like text
+      like text
+  link dark
+    like hash
+      like text
+      like text
+
+form style-warnings-box, mark shared
+  link items, like list, like expo-style-warning
+
+form route-collector, mark shared
+  link screens, like list, like expo-route-file
+  link modals, like list, like text
+
+form tag-spec
+  link jsx, like text
+  link source, like text
+  link is-text, like boolean
+  link is-row, like boolean
+  link is-input, like boolean
+  link is-image, like boolean
+  link is-list, like boolean
+  link is-modal, like boolean
+  link is-link, like boolean
+  link is-scroll, like boolean
+  link is-safe, like boolean
+  link is-keyboard-avoid, like boolean
+  link is-button, like boolean, fall false
+  link is-icon, like boolean, fall false
+
+# ---- shared list / string utilities ----
+task has-item
+  take items, like list, like text
+  take target, like text
+  like boolean
+  mark private
+
+  walk items
+    take one
+
+    case is-equal(one, target)
+      back true
+
+  back false
+
+task add-unique
+  take items, like list, like text
+  take value, like text
+  like list, like text
+  mark private
+
+  case
+    and
+      is-present(value)
+      not(has-item(items, value))
+
+    items.push(value)
+
+  back items
+
+task fresh-imports
+  like expo-imports
+  mark private
+
+  back
+    make expo-imports
+      bind rn, make list
+      bind router, make list
+      bind safe-area, false
+      bind expo-image, false
+      bind flash-list, false
+      bind use-signal, false
+      bind use-theme, false
+      bind needs-react, false
+      bind warnings, make list
+
+task pad-indent
+  take depth, like number
+  like text
+  mark private
+
+  flex out, ''
+  flex i, 0
+
+  walk case, is-below(i, depth)
+    save out, '{out}  '
+    save i, add(i, 1)
+
+  back out
+
+task escape-jsx-text
+  take raw, like text
+  like text
+  mark private
+
+  case
+    or
+      or(contains(raw, '\{'), contains(raw, '\}'))
+      or(contains(raw, '\<'), contains(raw, '\>'))
+
+    back '\{{json-quote(raw)}\}'
+
+  back raw
+
+task split-spaces
+  take raw, like text
+  like list, like text
+  mark private
+
+  flex out, make list
+  flex current, ''
+  flex count, rune-count(raw)
+  flex i, 0
+
+  walk case, is-below(i, count)
+    flex c, rune-at(raw, i)
+
+    fork
+      case is-equal(trim(c), '')
+        case is-present(current)
+          out.push(current)
+
+          save current, ''
+      miss
+        save current, '{current}{c}'
+
+    save i, add(i, 1)
+
+  case is-present(current)
+    out.push(current)
+
+  back out
+
+# ---- view primitive mapping ----
+task map-expo-tag
+  take name, like text
+  like tag-spec
+  mark private
+
+  case
+    or
+      or(is-equal(name, 'box'), is-equal(name, 'stack'))
+      or(is-equal(name, 'div'), is-equal(name, 'main'))
+
+    back
+      make tag-spec
+        bind jsx, 'View'
+        bind source, 'react-native'
+        bind is-text, false
+        bind is-row, false
+        bind is-input, false
+        bind is-image, false
+        bind is-list, false
+        bind is-modal, false
+        bind is-link, false
+        bind is-scroll, false
+        bind is-safe, false
+        bind is-keyboard-avoid, false
+  case
+    or
+      or(is-equal(name, 'section'), is-equal(name, 'header'))
+      or(or(is-equal(name, 'nav'), is-equal(name, 'footer')), or(is-equal(name, 'article'), or(is-equal(name, 'aside'), is-equal(name, 'form'))))
+
+    back
+      make tag-spec
+        bind jsx, 'View'
+        bind source, 'react-native'
+        bind is-text, false
+        bind is-row, false
+        bind is-input, false
+        bind is-image, false
+        bind is-list, false
+        bind is-modal, false
+        bind is-link, false
+        bind is-scroll, false
+        bind is-safe, false
+        bind is-keyboard-avoid, false
+  case is-equal(name, 'row')
+    back
+      make tag-spec
+        bind jsx, 'View'
+        bind source, 'react-native'
+        bind is-text, false
+        bind is-row, true
+        bind is-input, false
+        bind is-image, false
+        bind is-list, false
+        bind is-modal, false
+        bind is-link, false
+        bind is-scroll, false
+        bind is-safe, false
+        bind is-keyboard-avoid, false
+  case
+    or
+      or(is-equal(name, 'text'), is-equal(name, 'p'))
+      or(is-equal(name, 'span'), is-equal(name, 'label'))
+
+    back
+      make tag-spec
+        bind jsx, 'Text'
+        bind source, 'react-native'
+        bind is-text, true
+        bind is-row, false
+        bind is-input, false
+        bind is-image, false
+        bind is-list, false
+        bind is-modal, false
+        bind is-link, false
+        bind is-scroll, false
+        bind is-safe, false
+        bind is-keyboard-avoid, false
+  case
+    or
+      or(is-equal(name, 'h1'), is-equal(name, 'h2'))
+      or(or(is-equal(name, 'h3'), is-equal(name, 'h4')), or(or(is-equal(name, 'h5'), is-equal(name, 'h6')), or(is-equal(name, 'strong'), or(is-equal(name, 'em'), is-equal(name, 'heading')))))
+
+    back
+      make tag-spec
+        bind jsx, 'Text'
+        bind source, 'react-native'
+        bind is-text, true
+        bind is-row, false
+        bind is-input, false
+        bind is-image, false
+        bind is-list, false
+        bind is-modal, false
+        bind is-link, false
+        bind is-scroll, false
+        bind is-safe, false
+        bind is-keyboard-avoid, false
+  case
+    or
+      is-equal(name, 'button')
+      is-equal(name, 'press')
+
+    back
+      make tag-spec
+        bind jsx, 'Pressable'
+        bind source, 'react-native'
+        bind is-text, false
+        bind is-row, false
+        bind is-input, false
+        bind is-image, false
+        bind is-list, false
+        bind is-modal, false
+        bind is-link, false
+        bind is-scroll, false
+        bind is-safe, false
+        bind is-keyboard-avoid, false
+        bind is-button, true
+        bind is-icon, false
+  case is-equal(name, 'icon')
+    back
+      make tag-spec
+        bind jsx, 'Text'
+        bind source, 'react-native'
+        bind is-text, true
+        bind is-row, false
+        bind is-input, false
+        bind is-image, false
+        bind is-list, false
+        bind is-modal, false
+        bind is-link, false
+        bind is-scroll, false
+        bind is-safe, false
+        bind is-keyboard-avoid, false
+        bind is-button, false
+        bind is-icon, true
+  case
+    or
+      is-equal(name, 'input')
+      is-equal(name, 'field')
+
+    back
+      make tag-spec
+        bind jsx, 'TextInput'
+        bind source, 'react-native'
+        bind is-text, false
+        bind is-row, false
+        bind is-input, true
+        bind is-image, false
+        bind is-list, false
+        bind is-modal, false
+        bind is-link, false
+        bind is-scroll, false
+        bind is-safe, false
+        bind is-keyboard-avoid, false
+  case is-equal(name, 'scroll')
+    back
+      make tag-spec
+        bind jsx, 'ScrollView'
+        bind source, 'react-native'
+        bind is-text, false
+        bind is-row, false
+        bind is-input, false
+        bind is-image, false
+        bind is-list, false
+        bind is-modal, false
+        bind is-link, false
+        bind is-scroll, true
+        bind is-safe, false
+        bind is-keyboard-avoid, false
+  case is-equal(name, 'list')
+    back
+      make tag-spec
+        bind jsx, 'FlashList'
+        bind source, '@shopify/flash-list'
+        bind is-text, false
+        bind is-row, false
+        bind is-input, false
+        bind is-image, false
+        bind is-list, true
+        bind is-modal, false
+        bind is-link, false
+        bind is-scroll, false
+        bind is-safe, false
+        bind is-keyboard-avoid, false
+  case
+    or
+      is-equal(name, 'image')
+      is-equal(name, 'img')
+
+    back
+      make tag-spec
+        bind jsx, 'Image'
+        bind source, 'expo-image'
+        bind is-text, false
+        bind is-row, false
+        bind is-input, false
+        bind is-image, true
+        bind is-list, false
+        bind is-modal, false
+        bind is-link, false
+        bind is-scroll, false
+        bind is-safe, false
+        bind is-keyboard-avoid, false
+  case is-equal(name, 'safe')
+    back
+      make tag-spec
+        bind jsx, 'SafeAreaView'
+        bind source, 'react-native-safe-area-context'
+        bind is-text, false
+        bind is-row, false
+        bind is-input, false
+        bind is-image, false
+        bind is-list, false
+        bind is-modal, false
+        bind is-link, false
+        bind is-scroll, false
+        bind is-safe, true
+        bind is-keyboard-avoid, false
+  case is-equal(name, 'keyboard-avoid')
+    back
+      make tag-spec
+        bind jsx, 'KeyboardAvoidingView'
+        bind source, 'react-native'
+        bind is-text, false
+        bind is-row, false
+        bind is-input, false
+        bind is-image, false
+        bind is-list, false
+        bind is-modal, false
+        bind is-link, false
+        bind is-scroll, false
+        bind is-safe, false
+        bind is-keyboard-avoid, true
+  case
+    or
+      is-equal(name, 'modal')
+      is-equal(name, 'sheet')
+
+    back
+      make tag-spec
+        bind jsx, 'Modal'
+        bind source, 'react-native'
+        bind is-text, false
+        bind is-row, false
+        bind is-input, false
+        bind is-image, false
+        bind is-list, false
+        bind is-modal, true
+        bind is-link, false
+        bind is-scroll, false
+        bind is-safe, false
+        bind is-keyboard-avoid, false
+  case or(is-equal(name, 'link'), is-equal(name, 'a'))
+    back
+      make tag-spec
+        bind jsx, 'Link'
+        bind source, 'expo-router'
+        bind is-text, false
+        bind is-row, false
+        bind is-input, false
+        bind is-image, false
+        bind is-list, false
+        bind is-modal, false
+        bind is-link, true
+        bind is-scroll, false
+        bind is-safe, false
+        bind is-keyboard-avoid, false
+
+  back
+    make tag-spec
+      bind jsx, to-pascal(name)
+      bind source, ''
+      bind is-text, false
+      bind is-row, false
+      bind is-input, false
+      bind is-image, false
+      bind is-list, false
+      bind is-modal, false
+      bind is-link, false
+      bind is-scroll, false
+      bind is-safe, false
+      bind is-keyboard-avoid, false
+
+task record-tag-import
+  take spec, like tag-spec
+  take imps, like expo-imports
+  like void
+  mark private
+
+  case is-equal(spec.source, 'react-native')
+    save imps.rn, add-unique(imps.rn, spec.jsx)
+
+    case spec.is-keyboard-avoid
+      save imps.rn, add-unique(imps.rn, 'Platform')
+
+    back
+
+  case is-equal(spec.source, 'expo-router')
+    save imps.router, add-unique(imps.router, spec.jsx)
+    back
+
+  case is-equal(spec.source, 'react-native-safe-area-context')
+    save imps.safe-area, true
+    back
+
+  case is-equal(spec.source, 'expo-image')
+    save imps.expo-image, true
+    back
+
+  case is-equal(spec.source, '@shopify/flash-list')
+    save imps.flash-list, true
+    back
+
+# ---- expression emission for TSX ----
+task emit-binary-op
+  take op, like binary-op
+  like text
+  mark private
+
+  sift op
+    case plus
+      back '+'
+    case minus
+      back '-'
+    case times
+      back '*'
+    case divide
+      back '/'
+    case remainder
+      back '%'
+    case equal
+      back '==='
+    case unequal
+      back '!=='
+    case below
+      back '\<'
+    case at-most
+      back '\<='
+    case above
+      back '\>'
+    case at-least
+      back '\>='
+    case both
+      back '&&'
+    case either
+      back '||'
+
+task emit-unary-op
+  take op, like unary-op
+  like text
+  mark private
+
+  sift op
+    case negate
+      back '-'
+    case not
+      back '!'
+
+task emit-callee-name
+  take callee, like expression
+  like text
+  mark private
+
+  sift callee
+    case variable
+      back name
+    miss back ''
+
+task emit-stmt-inline
+  take stmt, like statement
+  take imps, like expo-imports
+  take fuel, like number
+  like text
+  mark private
+
+  case is-maximum(fuel, 0)
+    back ''
+
+  flex next-fuel, subtract(fuel, 1)
+
+  sift stmt
+    case let
+      flex kw, 'const'
+
+      case mutable
+        save kw, 'let'
+
+      back '{kw} {to-camel(name)} = {emit-expr-at(init, imps, next-fuel)}'
+
+    case assign
+      back '{emit-expr-at(target, imps, next-fuel)} = {emit-expr-at(value, imps, next-fuel)}'
+    case expression
+      back emit-expr-at(expr, imps, next-fuel)
+
+    case return
+      sift value
+        case some
+          take val
+          back 'return {emit-expr-at(val, imps, next-fuel)}'
+        case none
+          back 'return'
+
+    miss back ''
+
+task emit-single-closure-stmt
+  take only, like statement
+  take async-prefix, like text
+  take p-list, like text
+  take imps, like expo-imports
+  take fuel, like number
+  like text
+  mark private
+
+  case is-maximum(fuel, 0)
+    back '{async-prefix}({p-list}) => \{\}'
+
+  flex next-fuel, subtract(fuel, 1)
+
+  sift only
+    case expression
+      back '{async-prefix}({p-list}) => {emit-expr-at(expr, imps, next-fuel)}'
+
+    case return
+      sift value
+        case some
+          take ret-val
+          back '{async-prefix}({p-list}) => {emit-expr-at(ret-val, imps, next-fuel)}'
+        case none
+          back '{async-prefix}({p-list}) => \{\}'
+
+    miss
+      flex st, emit-stmt-inline(only, imps, next-fuel)
+      back '{async-prefix}({p-list}) => \{ {st} \}'
+
+task emit-expr
+  take given, like expression
+  take imps, like expo-imports
+  like text
+  mark private
+
+  back emit-expr-at(given, imps, 128)
+
+task emit-expr-at
+  take given, like expression
+  take imps, like expo-imports
+  take fuel, like number
+  like text
+  mark private
+
+  case is-maximum(fuel, 0)
+    back 'undefined'
+
+  flex next-fuel, subtract(fuel, 1)
+
+  sift given
+    case integer
+      case is-present(digits)
+        back digits
+
+      back '{value}'
+    case float
+      back '{value}'
+    case boolean
+      case value
+        back 'true'
+
+      back 'false'
+    case string
+      back json-quote(value)
+
+    case template
+      flex chunks, make list
+
+      walk parts
+        take part
+
+        sift part
+          case chunk
+            take raw
+            chunks.push(raw)
+          case value
+            take inner
+            chunks.push('$\{{emit-expr-at(inner, imps, next-fuel)}\}')
+
+      back '`{join(chunks, '')}`'
+
+    case unit
+      back 'undefined'
+    case null
+      back 'null'
+    case variable
+      back to-camel(name)
+    case hole
+      back to-camel(name)
+    case binary
+      back '({emit-expr-at(left, imps, next-fuel)} {emit-binary-op(op)} {emit-expr-at(right, imps, next-fuel)})'
+    case unary
+      back '{emit-unary-op(op)}({emit-expr-at(operand, imps, next-fuel)})'
+
+    case call
+      flex fn-name, emit-callee-name(callee)
+
+      case
+        and
+          or(is-equal(fn-name, 'read-signal'), is-equal(fn-name, 'signal-read'))
+          is-above(args.length, 0)
+
+        save imps.use-signal, true
+        back 'useSignal({emit-expr-at(get(args, 0), imps, next-fuel)})'
+
+      case
+        and
+          or(is-equal(fn-name, 'write-signal'), is-equal(fn-name, 'signal-write'))
+          is-above(args.length, 1)
+
+        back '{emit-expr-at(get(args, 0), imps, next-fuel)}.set({emit-expr-at(get(args, 1), imps, next-fuel)})'
+
+      case
+        and
+          is-equal(fn-name, 'navigate')
+          is-above(args.length, 0)
+
+        save imps.router, add-unique(imps.router, 'router')
+        back 'router.push({emit-expr-at(get(args, 0), imps, next-fuel)})'
+
+      case is-equal(fn-name, 'navigate-back')
+        save imps.router, add-unique(imps.router, 'router')
+        back 'router.back()'
+
+      case
+        and
+          is-equal(fn-name, 'add')
+          is-equal(args.length, 2)
+
+        back '({emit-expr-at(get(args, 0), imps, next-fuel)} + {emit-expr-at(get(args, 1), imps, next-fuel)})'
+      case
+        and
+          is-equal(fn-name, 'subtract')
+          is-equal(args.length, 2)
+
+        back '({emit-expr-at(get(args, 0), imps, next-fuel)} - {emit-expr-at(get(args, 1), imps, next-fuel)})'
+      case
+        and
+          is-equal(fn-name, 'multiply')
+          is-equal(args.length, 2)
+
+        back '({emit-expr-at(get(args, 0), imps, next-fuel)} * {emit-expr-at(get(args, 1), imps, next-fuel)})'
+      case
+        and
+          or(is-equal(fn-name, 'is-equal'), is-equal(fn-name, 'is-same'))
+          is-equal(args.length, 2)
+
+        back '({emit-expr-at(get(args, 0), imps, next-fuel)} === {emit-expr-at(get(args, 1), imps, next-fuel)})'
+      case
+        and
+          or(is-equal(fn-name, 'is-unequal'), is-equal(fn-name, 'is-different'))
+          is-equal(args.length, 2)
+
+        back '({emit-expr-at(get(args, 0), imps, next-fuel)} !== {emit-expr-at(get(args, 1), imps, next-fuel)})'
+      case
+        and
+          is-equal(fn-name, 'not')
+          is-equal(args.length, 1)
+
+        back '!({emit-expr-at(get(args, 0), imps, next-fuel)})'
+
+      flex emitted-args, make list
+      walk args
+        take arg
+        emitted-args.push(emit-expr-at(arg, imps, next-fuel))
+
+      back '{emit-expr-at(callee, imps, next-fuel)}({join(emitted-args, ', ')})'
+
+    case array
+      flex rendered, make list
+      walk items
+        take item
+        rendered.push(emit-expr-at(item, imps, next-fuel))
+
+      back '[{join(rendered, ', ')}]'
+
+    case map
+      flex rendered, make list
+      walk entries
+        take entry
+        rendered.push
+          '[{emit-expr-at(entry.key, imps, next-fuel)}]: {emit-expr-at(entry.value, imps, next-fuel)}'
+
+      back '\{ {join(rendered, ', ')} \}'
+
+    case record
+      flex rendered, make list
+      walk fields
+        take field
+        rendered.push
+          '{to-camel(field.name)}: {emit-expr-at(field.value, imps, next-fuel)}'
+
+      back '\{ {join(rendered, ', ')} \}'
+
+    case member
+      sift index
+        case some
+          take idx
+          back '{emit-expr-at(target, imps, next-fuel)}[{emit-expr-at(idx, imps, next-fuel)}]'
+        case none
+          back '{emit-expr-at(target, imps, next-fuel)}.{to-camel(name)}'
+
+    case await
+      back 'await {emit-expr-at(expr, imps, next-fuel)}'
+
+    case closure
+      flex p-names, make list
+      walk params
+        take param
+        p-names.push(to-camel(param.name))
+
+      flex p-list, join(p-names, ', ')
+      flex async-prefix, ''
+
+      case async
+        save async-prefix, 'async '
+
+      case is-equal(body.length, 1)
+        back
+          emit-single-closure-stmt
+            bind(only, get(body, 0))
+            bind(async-prefix, async-prefix)
+            bind(p-list, p-list)
+            bind(imps, imps)
+            bind(fuel, next-fuel)
+
+      flex stmts, make list
+
+      walk body
+        take st
+        flex rendered, emit-stmt-inline(st, imps, next-fuel)
+        case is-present(rendered)
+          stmts.push(rendered)
+
+      back '{async-prefix}({p-list}) => \{ {join(stmts, '; ')} \}'
+
+    case conditional
+      flex out, 'undefined'
+
+      sift otherwise
+        case some
+          take fallback
+          save out, emit-expr-at(fallback, imps, next-fuel)
+        case none
+          save out, 'undefined'
+
+      flex idx, subtract(branches.length, 1)
+
+      walk case, is-minimum(idx, 0)
+        flex br, get(branches, idx)
+        save out
+          '({emit-expr-at(br.cond, imps, next-fuel)} ? {emit-expr-at(br.value, imps, next-fuel)} : {out})'
+        save idx, subtract(idx, 1)
+
+      back out
+
+# ---- view attribute / prop mapping ----
+task map-event-prop
+  take event-name, like text
+  take spec, like tag-spec
+  like text
+  mark private
+
+  case
+    or
+      is-equal(event-name, 'press')
+      is-equal(event-name, 'click')
+
+    back 'onPress'
+  case is-equal(event-name, 'long-press')
+    back 'onLongPress'
+  case is-equal(event-name, 'press-in')
+    back 'onPressIn'
+  case is-equal(event-name, 'press-out')
+    back 'onPressOut'
+
+  case
+    or
+      is-equal(event-name, 'change')
+      is-equal(event-name, 'input')
+
+    case spec.is-input
+      back 'onChangeText'
+
+    back 'onChange'
+
+  case is-equal(event-name, 'submit')
+    back 'onSubmitEditing'
+  case is-equal(event-name, 'focus')
+    back 'onFocus'
+  case is-equal(event-name, 'blur')
+    back 'onBlur'
+
+  case is-equal(event-name, 'close')
+    case spec.is-modal
+      back 'onRequestClose'
+
+    back 'onClose'
+
+  case is-equal(event-name, 'scroll')
+    back 'onScroll'
+
+  back 'on{to-pascal(event-name)}'
+
+task class-expr-to-style
+  take given, like expression
+  take imps, like expo-imports
+  like text
+  mark private
+
+  save imps.use-theme, true
+
+  sift given
+    case string
+      flex names, split-spaces(value)
+
+      case is-equal(names.length, 0)
+        back ''
+      case is-equal(names.length, 1)
+        back 'styles.{to-camel(get(names, 0))}'
+
+      flex refs, make list
+      walk names
+        take cls
+        refs.push('styles.{to-camel(cls)}')
+
+      back '[{join(refs, ', ')}]'
+
+    miss back 'styles[{emit-expr(given, imps)}]'
+
+task style-expr-to-part
+  take given, like expression
+  take imps, like expo-imports
+  like text
+  mark private
+
+  sift given
+    case string
+      back class-expr-to-style(given, imps)
+    miss back emit-expr(given, imps)
+
+task map-prop-name
+  take prop-name, like text
+  take spec, like tag-spec
+  like text
+  mark private
+
+  case spec.is-input
+    case is-equal(prop-name, 'secure')
+      back 'secureTextEntry'
+    case is-equal(prop-name, 'keyboard')
+      back 'keyboardType'
+    case is-equal(prop-name, 'placeholder')
+      back 'placeholder'
+    case is-equal(prop-name, 'value')
+      back 'value'
+    case is-equal(prop-name, 'multiline')
+      back 'multiline'
+
+  case spec.is-image
+    case
+      or
+        is-equal(prop-name, 'source')
+        is-equal(prop-name, 'src')
+
+      back 'source'
+    case is-equal(prop-name, 'fit')
+      back 'contentFit'
+    case is-equal(prop-name, 'alt')
+      back 'accessibilityLabel'
+
+  case spec.is-scroll
+    case is-equal(prop-name, 'keyboard-dismiss')
+      back 'keyboardDismissMode'
+
+  case spec.is-list
+    case is-equal(prop-name, 'items')
+      back 'data'
+    case is-equal(prop-name, 'key')
+      back 'keyExtractor'
+    case is-equal(prop-name, 'item-height')
+      back 'estimatedItemSize'
+
+  case spec.is-modal
+    case is-equal(prop-name, 'open')
+      back 'visible'
+    case is-equal(prop-name, 'animation')
+      back 'animationType'
+
+  case spec.is-link
+    case is-equal(prop-name, 'href')
+      back 'href'
+    case is-equal(prop-name, 'replace')
+      back 'replace'
+
+  case spec.is-safe
+    case is-equal(prop-name, 'edges')
+      back 'edges'
+
+  case
+    or
+      is-equal(prop-name, 'role')
+      is-equal(prop-name, 'accessibility-role')
+
+    back 'accessibilityRole'
+  case
+    or
+      is-equal(prop-name, 'aria-label')
+      is-equal(prop-name, 'accessibility-label')
+
+    back 'accessibilityLabel'
+  case is-equal(prop-name, 'accessibility-hint')
+    back 'accessibilityHint'
+
+  back to-camel(prop-name)
+
+task emit-jsx-prop
+  take prop-name, like text
+  take given, like expression
+  take imps, like expo-imports
+  like text
+  mark private
+
+  sift given
+    case string
+      back '{prop-name}={json-quote(value)}'
+    miss back '{prop-name}=\{{emit-expr(given, imps)}\}'
+
+# ---- view node -> TSX emission ----
+task collect-slots
+  take nodes, like list, like view-node
+  take acc, like list, like text
+  take fuel, like number
+  like list, like text
+  mark private
+
+  case is-maximum(fuel, 0)
+    back acc
+
+  flex next-fuel, subtract(fuel, 1)
+  flex out, acc
+
+  walk nodes
+    take one
+
+    sift one
+      case slot
+        fork
+          case is-absent(name)
+            save out, add-unique(out, 'children')
+          miss
+            save out, add-unique(out, to-camel(name))
+
+      case element
+        save out, collect-slots(children, out, next-fuel)
+
+      case fork
+        walk branches
+          take br
+          save out, collect-slots(br.body, out, next-fuel)
+
+        walk otherwise
+          take other
+          flex single, make list
+
+          single.push(other)
+
+          save out, collect-slots(single, out, next-fuel)
+
+      case walk
+        save out, collect-slots(body, out, next-fuel)
+      miss turn next
+
+  back out
+
+task collect-saves
+  take nodes, like list, like view-node
+  take imps, like expo-imports
+  like list, like text
+  mark private
+
+  flex out, make list
+
+  walk nodes
+    take one
+
+    sift one
+      case save
+        out.push('  const {to-camel(name)} = {emit-expr(value, imps)}')
+      miss turn next
+
+  back out
+
+task non-save-nodes
+  take nodes, like list, like view-node
+  like list, like view-node
+  mark private
+
+  flex out, make list
+
+  walk nodes
+    take one
+
+    sift one
+      case save
+        turn next
+      miss out.push(one)
+
+  back out
+
+task try-inline-text-child
+  take child, like view-node
+  take indent, like text
+  take jsx, like text
+  take attr-str, like text
+  take imps, like expo-imports
+  like text
+  mark private
+
+  sift child
+    case text
+      back '{indent}\<{jsx}{attr-str}\>{escape-jsx-text(value)}\</{jsx}\>'
+    case read
+      back '{indent}\<{jsx}{attr-str}\>\{{emit-expr(value, imps)}\}</{jsx}\>'
+    miss back ''
+
+task format-jsx-tag
+  take indent, like text
+  take jsx, like text
+  take jsx-props, like list, like text
+  take self-closing, like boolean
+  like text
+  mark private
+
+  flex close-tok, '\>'
+
+  case self-closing
+    save close-tok, ' />'
+
+  case is-equal(jsx-props.length, 0)
+    back '{indent}\<{jsx}{close-tok}'
+
+  flex single, '{indent}\<{jsx} {join(jsx-props, ' ')}{close-tok}'
+
+  case
+    and
+      is-maximum(rune-count(single), 96)
+      not(contains(single, '\n'))
+
+    back single
+
+  flex prop-indent, '{indent}  '
+  flex lines, make list
+
+  lines.push('{indent}\<{jsx}')
+
+  walk jsx-props
+    take prop
+    lines.push('{prop-indent}{prop}')
+
+  fork
+    case self-closing
+      lines.push('{indent}/>')
+    miss
+      lines.push('{indent}\>')
+
+  back join(lines, '\n')
+
+task expo-is-inline-text-node
+  take given, like view-node
+  like boolean
+  mark private
+
+  sift given
+    case text
+      back true
+    case read
+      back true
+    miss back false
+
+task expo-has-icon-child
+  take nodes, like list, like view-node
+  like boolean
+  mark private
+
+  walk nodes
+    take child
+
+    sift child
+      case element
+        case is-equal(name, 'icon')
+          back true
+      miss turn next
+
+  back false
+
+task expo-has-inline-text-child
+  take nodes, like list, like view-node
+  like boolean
+  mark private
+
+  walk nodes
+    take child
+
+    case expo-is-inline-text-node(child)
+      back true
+
+  back false
+
+task expo-inline-text-run
+  take nodes, like list, like view-node
+  take indent, like text
+  take in-text, like boolean
+  take imps, like expo-imports
+  like text
+  mark private
+
+  flex parts, make list
+
+  walk nodes
+    take item
+
+    sift item
+      case text
+        parts.push(escape-jsx-text(value))
+      case read
+        parts.push('\{{emit-expr(value, imps)}\}')
+      miss turn next
+
+  flex body, join(parts, '')
+
+  case in-text
+    back '{indent}{body}'
+
+  save imps.rn, add-unique(imps.rn, 'Text')
+  back '{indent}\<Text>{body}\</Text>'
+
+task expo-should-join-inline
+  take previous, like view-node
+  take following, like view-node
+  like boolean
+  mark private
+
+  sift previous
+    case text
+      case
+        or
+          ends-with(value, ' ')
+          or(ends-with(value, ':'), or(ends-with(value, '-'), ends-with(value, '/')))
+
+        back true
+
+    miss flex ignored-prev, 0
+
+  sift following
+    case text
+      case
+        or
+          starts-with(value, ' ')
+          or(starts-with(value, ','), or(starts-with(value, '.'), or(starts-with(value, '!'), or(starts-with(value, '?'), starts-with(value, ')')))))
+
+        back true
+
+    miss flex ignored-next, 0
+
+  back false
+
+task emit-children-jsx
+  take nodes, like list, like view-node
+  take depth, like number
+  take in-text, like boolean
+  take imps, like expo-imports
+  take fuel, like number
+  like list, like text
+  mark private
+
+  case is-maximum(fuel, 0)
+    back make list
+
+  flex next-fuel, subtract(fuel, 1)
+  flex indent, pad-indent(depth)
+  flex lines, make list
+  flex text-run, like list, like view-node
+    make list
+
+  walk nodes
+    take child
+
+    case
+      and
+        not(in-text)
+        expo-is-inline-text-node(child)
+
+      case is-above(text-run.length, 0)
+        firm last-item, get(text-run, subtract(text-run.length, 1))
+
+        case not(expo-should-join-inline(last-item, child))
+          lines.push(expo-inline-text-run(text-run, indent, false, imps))
+
+          save text-run, make list
+
+      text-run.push(child)
+      turn next
+
+    case is-above(text-run.length, 0)
+      lines.push(expo-inline-text-run(text-run, indent, false, imps))
+
+      save text-run, make list
+
+    flex rendered
+      emit-view-node
+        bind(given, child)
+        bind(depth, depth)
+        bind(in-text, in-text)
+        bind(imps, imps)
+        bind(fuel, next-fuel)
+
+    case is-present(rendered)
+      lines.push(rendered)
+
+  case is-above(text-run.length, 0)
+    lines.push(expo-inline-text-run(text-run, indent, false, imps))
+
+  back lines
+
+task emit-view-node
+  take given, like view-node
+  take depth, like number
+  take in-text, like boolean
+  take imps, like expo-imports
+  take fuel, like number
+  like text
+  mark private
+
+  case is-maximum(fuel, 0)
+    back ''
+
+  flex next-fuel, subtract(fuel, 1)
+  flex indent, pad-indent(depth)
+
+  sift given
+    case text
+      flex content, escape-jsx-text(value)
+
+      case in-text
+        back '{indent}{content}'
+
+      save imps.rn, add-unique(imps.rn, 'Text')
+      back '{indent}\<Text>{content}\</Text>'
+
+    case read
+      flex expr-code, emit-expr(value, imps)
+
+      case in-text
+        back '{indent}\{{expr-code}\}'
+
+      save imps.rn, add-unique(imps.rn, 'Text')
+      back '{indent}\<Text>\{{expr-code}\}</Text>'
+
+    case slot
+      flex slot-name, 'children'
+
+      case is-present(name)
+        save slot-name, to-camel(name)
+
+      back '{indent}\{{slot-name}\}'
+
+    case save
+      back ''
+    case call
+      flex expr-code, emit-expr(value, imps)
+      back '{indent}\{{expr-code}\}'
+
+    case walk
+      flex iter-code, emit-expr(iterable, imps)
+      flex item-ident, to-camel(item)
+      flex inner-lines
+        emit-children-jsx
+          bind(nodes, body)
+          bind(depth, add(depth, 2))
+          bind(in-text, in-text)
+          bind(imps, imps)
+          bind(fuel, next-fuel)
+      flex body-text, join(inner-lines, '\n')
+
+      case is-equal(body.length, 1)
+        back '{indent}\{{iter-code}.map(({item-ident}, index) => (\n{body-text}\n{indent}))\}'
+
+      save imps.needs-react, true
+      flex map-lines, make list
+
+      map-lines.push('{indent}\{{iter-code}.map(({item-ident}, index) => (')
+      map-lines.push('{indent}  <React.Fragment key=\{index\}>')
+      map-lines.push(body-text)
+      map-lines.push('{indent}  </React.Fragment>')
+      map-lines.push('{indent}))\}')
+
+      back join(map-lines, '\n')
+
+    case fork
+      flex fallback-code, 'null'
+
+      case is-above(otherwise.length, 0)
+        flex else-lines
+          emit-children-jsx
+            bind(nodes, otherwise)
+            bind(depth, add(depth, 1))
+            bind(in-text, in-text)
+            bind(imps, imps)
+            bind(fuel, next-fuel)
+
+        fork
+          case is-equal(otherwise.length, 1)
+            save fallback-code, '(\n{join(else-lines, '\n')}\n{indent})'
+          miss
+            save fallback-code
+              '(\n{indent}  <>\n{join(else-lines, '\n')}\n{indent}  </>\n{indent})'
+
+      flex idx, subtract(branches.length, 1)
+
+      walk case, is-minimum(idx, 0)
+        flex br, get(branches, idx)
+        flex cond-code, emit-expr(br.cond, imps)
+        flex then-lines
+          emit-children-jsx
+            bind(nodes, br.body)
+            bind(depth, add(depth, 1))
+            bind(in-text, in-text)
+            bind(imps, imps)
+            bind(fuel, next-fuel)
+        flex then-code, 'null'
+
+        fork
+          case is-equal(br.body.length, 1)
+            save then-code, '(\n{join(then-lines, '\n')}\n{indent})'
+          miss
+            save then-code
+              '(\n{indent}  <>\n{join(then-lines, '\n')}\n{indent}  </>\n{indent})'
+
+        save fallback-code, '{cond-code} ? {then-code} : {fallback-code}'
+        save idx, subtract(idx, 1)
+
+      back '{indent}\{{fallback-code}\}'
+
+    case element
+      flex spec, map-expo-tag(name)
+
+      record-tag-import(spec, imps)
+
+      flex jsx-props, make list
+      flex style-parts, make list
+      flex has-behavior, false
+      flex has-a11y-role, false
+      flex has-a11y-label, false
+      flex disabled-code, ''
+      flex icon-glyph, ''
+
+      walk attributes
+        take attr
+
+        case attr.event
+          flex ev-prop, map-event-prop(attr.name, spec)
+
+          jsx-props.push('{ev-prop}=\{{emit-expr(attr.value, imps)}\}')
+          turn next
+
+        case is-equal(attr.name, 'class')
+          flex st-code, class-expr-to-style(attr.value, imps)
+
+          case is-present(st-code)
+            style-parts.push(st-code)
+
+          turn next
+
+        case is-equal(attr.name, 'style')
+          flex st-code, style-expr-to-part(attr.value, imps)
+
+          case is-present(st-code)
+            style-parts.push(st-code)
+
+          turn next
+
+        case
+          and
+            spec.is-icon
+            or(is-equal(attr.name, 'name'), is-equal(attr.name, 'symbol'))
+
+          save icon-glyph, emit-expr(attr.value, imps)
+          turn next
+
+        case is-equal(attr.name, 'behavior')
+          save has-behavior, true
+
+        case is-equal(attr.name, 'disabled')
+          save disabled-code, emit-expr(attr.value, imps)
+
+        flex mapped-name, map-prop-name(attr.name, spec)
+
+        case is-equal(mapped-name, 'accessibilityRole')
+          save has-a11y-role, true
+
+        case is-equal(mapped-name, 'accessibilityLabel')
+          save has-a11y-label, true
+
+        jsx-props.push(emit-jsx-prop(mapped-name, attr.value, imps))
+
+      walk props
+        take prop
+
+        case is-equal(prop.name, 'class')
+          flex st-code, class-expr-to-style(prop.value, imps)
+
+          case is-present(st-code)
+            style-parts.push(st-code)
+
+          turn next
+
+        case is-equal(prop.name, 'style')
+          flex st-code, style-expr-to-part(prop.value, imps)
+
+          case is-present(st-code)
+            style-parts.push(st-code)
+
+          turn next
+
+        case
+          and
+            spec.is-icon
+            or(is-equal(prop.name, 'name'), is-equal(prop.name, 'symbol'))
+
+          save icon-glyph, emit-expr(prop.value, imps)
+          turn next
+
+        case is-equal(prop.name, 'behavior')
+          save has-behavior, true
+
+        case is-equal(prop.name, 'disabled')
+          save disabled-code, emit-expr(prop.value, imps)
+
+        flex mapped-name, map-prop-name(prop.name, spec)
+
+        case is-equal(mapped-name, 'accessibilityRole')
+          save has-a11y-role, true
+
+        case is-equal(mapped-name, 'accessibilityLabel')
+          save has-a11y-label, true
+
+        jsx-props.push(emit-jsx-prop(mapped-name, prop.value, imps))
+
+      case spec.is-icon
+        case not(has-a11y-role)
+          jsx-props.push('accessibilityRole="image"')
+
+        case not(has-a11y-label)
+          jsx-props.push('accessible=\{false\}')
+
+        fork
+          case is-equal(style-parts.length, 1)
+            jsx-props.push('style=\{{get(style-parts, 0)}\}')
+          miss
+            case is-above(style-parts.length, 1)
+              jsx-props.push('style=\{[{join(style-parts, ', ')}]\}')
+
+        flex icon-attr-str, ''
+
+        case is-above(jsx-props.length, 0)
+          save icon-attr-str, ' {join(jsx-props, ' ')}'
+
+        case is-present(icon-glyph)
+          back '{indent}\<Text{icon-attr-str}\>\{{icon-glyph}\}</Text>'
+
+        case is-above(children.length, 0)
+          flex icon-children
+            emit-children-jsx
+              bind(nodes, children)
+              bind(depth, add(depth, 1))
+              bind(in-text, true)
+              bind(imps, imps)
+              bind(fuel, next-fuel)
+
+          back '{indent}\<Text{icon-attr-str}\>{trim(join(icon-children, ''))}\</Text>'
+
+        back '{indent}\<Text{icon-attr-str}\>★\</Text>'
+
+      case spec.is-button
+        firm has-icon-kid, expo-has-icon-child(children)
+        firm needs-default-role
+          or
+            has-a11y-label
+            or(is-present(disabled-code), has-icon-kid)
+
+        case and(not(has-a11y-role), needs-default-role)
+          jsx-props.push('accessibilityRole="button"')
+
+        case is-present(disabled-code)
+          jsx-props.push
+            'accessibilityState=\{\{ disabled: Boolean({disabled-code}) \}\}'
+
+        case
+          and
+            has-icon-kid
+            expo-has-inline-text-child(children)
+
+          style-parts.push
+            '\{ flexDirection: "row", alignItems: "center", gap: 6 \}'
+
+      case spec.is-row
+        style-parts.push('\{ flexDirection: "row" \}')
+
+      fork
+        case is-equal(style-parts.length, 1)
+          jsx-props.push('style=\{{get(style-parts, 0)}\}')
+        miss
+          case is-above(style-parts.length, 1)
+            jsx-props.push('style=\{[{join(style-parts, ', ')}]\}')
+
+      case and(spec.is-keyboard-avoid, not(has-behavior))
+        jsx-props.push('behavior=\{Platform.OS === "ios" ? "padding" : "height"\}')
+
+      case and(spec.is-list, is-above(children.length, 0))
+        flex item-lines
+          emit-children-jsx
+            bind(nodes, children)
+            bind(depth, add(depth, 2))
+            bind(in-text, false)
+            bind(imps, imps)
+            bind(fuel, next-fuel)
+        flex item-body, join(item-lines, '\n')
+
+        jsx-props.push('renderItem=\{(\{ item \}) => (\n{item-body}\n{indent}  )\}')
+
+        back
+          format-jsx-tag
+            bind(indent, indent)
+            bind(jsx, spec.jsx)
+            bind(jsx-props, jsx-props)
+            bind(self-closing, true)
+
+      case is-equal(children.length, 0)
+        back
+          format-jsx-tag
+            bind(indent, indent)
+            bind(jsx, spec.jsx)
+            bind(jsx-props, jsx-props)
+            bind(self-closing, true)
+
+      flex attr-str, ''
+
+      case is-above(jsx-props.length, 0)
+        save attr-str, ' {join(jsx-props, ' ')}'
+
+      case and(spec.is-text, is-equal(children.length, 1))
+        flex inline-text
+          try-inline-text-child
+            bind(child, get(children, 0))
+            bind(indent, indent)
+            bind(jsx, spec.jsx)
+            bind(attr-str, attr-str)
+            bind(imps, imps)
+
+        case
+          and
+            is-present(inline-text)
+            is-maximum(rune-count(inline-text), 96)
+
+          back inline-text
+
+      flex open-tag
+        format-jsx-tag
+          bind(indent, indent)
+          bind(jsx, spec.jsx)
+          bind(jsx-props, jsx-props)
+          bind(self-closing, false)
+      flex child-lines
+        emit-children-jsx
+          bind(nodes, children)
+          bind(depth, add(depth, 1))
+          bind(in-text, spec.is-text)
+          bind(imps, imps)
+          bind(fuel, next-fuel)
+      flex inner, join(child-lines, '\n')
+
+      back '{open-tag}\n{inner}\n{indent}\</{spec.jsx}\>'
+
+# ---- import block assembly ----
+task emit-import-lines
+  take imps, like expo-imports
+  like list, like text
+  mark private
+
+  flex lines, make list
+
+  case imps.needs-react
+    lines.push('import React from "react"')
+
+  case is-above(imps.rn.length, 0)
+    lines.push('import \{ {join(imps.rn, ', ')} \} from "react-native"')
+
+  case imps.safe-area
+    lines.push('import \{ SafeAreaView \} from "react-native-safe-area-context"')
+
+  case imps.expo-image
+    lines.push('import \{ Image \} from "expo-image"')
+
+  case imps.flash-list
+    lines.push('import \{ FlashList \} from "@shopify/flash-list"')
+
+  case is-above(imps.router.length, 0)
+    lines.push('import \{ {join(imps.router, ', ')} \} from "expo-router"')
+
+  case imps.use-signal
+    lines.push('import \{ useSignal \} from "deck/term/signal"')
+
+  case imps.use-theme
+    lines.push('import \{ useTheme \} from "deck/term/theme"')
+
+  back lines
+
+task imported-module-names
+  take imps, like expo-imports
+  like list, like text
+  mark private
+
+  flex out, make list
+
+  case imps.needs-react
+    out.push('react')
+
+  case is-above(imps.rn.length, 0)
+    out.push('react-native')
+
+  case imps.safe-area
+    out.push('react-native-safe-area-context')
+
+  case imps.expo-image
+    out.push('expo-image')
+
+  case imps.flash-list
+    out.push('@shopify/flash-list')
+
+  case is-above(imps.router.length, 0)
+    out.push('expo-router')
+
+  case imps.use-signal
+    out.push('deck/term/signal')
+
+  case imps.use-theme
+    out.push('deck/term/theme')
+
+  back out
+
+# ---- view component emission ----
+task emit-view-component
+  take view-name, like text
+  take view-params, like list, like closure-param
+  take view-body, like list, like view-node
+  take imps, like expo-imports
+  like text
+  mark private
+
+  flex comp-name, to-pascal(view-name)
+  flex empty-slots, make list
+  flex slots
+    collect-slots
+      bind(nodes, view-body)
+      bind(acc, empty-slots)
+      bind(fuel, 128)
+  flex prop-fields, make list
+  flex destructured, make list
+
+  walk view-params
+    take param
+
+    case is-equal(param.name, 'host')
+      turn next
+
+    flex p-camel, to-camel(param.name)
+
+    destructured.push(p-camel)
+    prop-fields.push('  {p-camel}: any')
+
+  walk slots
+    take slot-name
+    save imps.needs-react, true
+
+    destructured.push(slot-name)
+    prop-fields.push('  {slot-name}?: React.ReactNode')
+
+  flex save-lines, collect-saves(view-body, imps)
+  flex visible-nodes, non-save-nodes(view-body)
+  flex jsx-body, '    null'
+
+  fork
+    case is-equal(visible-nodes.length, 1)
+      save jsx-body
+        emit-view-node
+          bind(given, get(visible-nodes, 0))
+          bind(depth, 2)
+          bind(in-text, false)
+          bind(imps, imps)
+          bind(fuel, 128)
+    miss
+      case is-above(visible-nodes.length, 1)
+        flex many
+          emit-children-jsx
+            bind(nodes, visible-nodes)
+            bind(depth, 3)
+            bind(in-text, false)
+            bind(imps, imps)
+            bind(fuel, 128)
+        save jsx-body, '    <>\n{join(many, '\n')}\n    </>'
+
+  flex out, make list
+
+  fork
+    case is-above(prop-fields.length, 0)
+      out.push('export interface {comp-name}Props \{\n{join(prop-fields, '\n')}\n\}')
+      out.push('')
+      out.push
+        'export function {comp-name}(\{ {join(destructured, ', ')} \}: {comp-name}Props) \{'
+    miss
+      out.push('export function {comp-name}() \{')
+
+  case imps.use-theme
+    out.push('  const theme = useTheme()')
+    out.push('  const styles = makeStyles(theme)')
+
+  walk save-lines
+    take s-line
+    out.push(s-line)
+
+  out.push('  return (')
+  out.push(jsx-body)
+  out.push('  )')
+  out.push('\}')
+
+  back join(out, '\n')
+
+# Lower a single `statement/view` into clean React Native TSX
+# formatted <= 96 columns.
+task emit-expo-tsx
+  take view-stmt, like statement
+  take theme-tokens, like list, like text
+    fall make list
+  like text
+
+  sift view-stmt
+    case view
+      flex imps, fresh-imports()
+      flex comp, emit-view-component(name, params, body, imps)
+      flex import-lines, emit-import-lines(imps)
+      flex sections, make list
+
+      case is-above(import-lines.length, 0)
+        sections.push(join(import-lines, '\n'))
+
+      sections.push(comp)
+
+      flex raw, join(sections, '\n\n')
+
+      back
+        format-emitted-code
+          bind(code, raw)
+          bind(max-width, 96)
+          bind(single-quotes-strings, true)
+          bind(indent-width, 2)
+
+    miss back ''
+
+# Lower every `statement/view` in a Term program into a single
+# formatted React Native TSX module.
+task emit-expo-view
+  take program, like list, like statement
+  take theme-tokens, like list, like text
+    fall make list
+  like expo-view-result
+
+  flex imps, fresh-imports()
+  flex components, make list
+
+  walk program
+    take stmt
+
+    sift stmt
+      case view
+        components.push(emit-view-component(name, params, body, imps))
+      miss turn next
+
+  flex import-lines, emit-import-lines(imps)
+  flex sections, make list
+
+  case is-above(import-lines.length, 0)
+    sections.push(join(import-lines, '\n'))
+
+  walk components
+    take comp
+    sections.push(comp)
+
+  flex raw, join(sections, '\n\n')
+  flex formatted
+    format-emitted-code
+      bind(code, raw)
+      bind(max-width, 96)
+      bind(single-quotes-strings, true)
+      bind(indent-width, 2)
+
+  back
+    make expo-view-result
+      bind code, formatted
+      bind imports, imported-module-names(imps)
+      bind warnings, imps.warnings
+
+# ---- look -> StyleSheet.create + Theme Tokens ----
+task normalize-color-value
+  take raw, like text
+  like text
+  mark private
+
+  flex clean, trim(raw)
+
+  case starts-with(clean, '##')
+    back substring(clean, 1, rune-count(clean))
+
+  back clean
+
+task root-groups-of
+  take root, like root-node
+  like list, like node
+  mark private
+
+  flex out, make list
+
+  sift root
+    case root
+      walk nodes
+        take one
+
+        case is-equal(one.kind, 'group')
+          out.push(one)
+
+  back out
+
+task digit-value
+  take ch, like text
+  like number
+  mark private
+
+  case is-equal(ch, '0')
+    back 0
+  case is-equal(ch, '1')
+    back 1
+  case is-equal(ch, '2')
+    back 2
+  case is-equal(ch, '3')
+    back 3
+  case is-equal(ch, '4')
+    back 4
+  case is-equal(ch, '5')
+    back 5
+  case is-equal(ch, '6')
+    back 6
+  case is-equal(ch, '7')
+    back 7
+  case is-equal(ch, '8')
+    back 8
+  case is-equal(ch, '9')
+    back 9
+
+  back -1
+
+task is-number-literal
+  take raw, like text
+  like boolean
+  mark private
+
+  flex s, trim(raw)
+  flex n, rune-count(s)
+
+  case is-equal(n, 0)
+    back false
+
+  flex i, 0
+
+  case is-equal(rune-at(s, 0), '-')
+    save i, 1
+
+  case is-minimum(i, n)
+    back false
+
+  flex seen-dot, false
+  flex digits, 0
+
+  walk case, is-below(i, n)
+    flex c, rune-at(s, i)
+
+    fork
+      case is-equal(c, '.')
+        case seen-dot
+          back false
+
+        save seen-dot, true
+      miss
+        case is-below(digit-value(c), 0)
+          back false
+
+        save digits, add(digits, 1)
+
+    save i, add(i, 1)
+
+  back is-above(digits, 0)
+
+# Multiply a decimal string (like `1.5` or `0.5` or `2`) by 16
+# with exact integer rounding.
+task scale-rem-to-px
+  take raw, like text
+  like text
+  mark private
+
+  flex s, trim(raw)
+  flex neg, false
+
+  case starts-with(s, '-')
+    save neg, true
+    save s, substring(s, 1, rune-count(s))
+
+  flex whole, 0
+  flex frac, 0
+  flex frac-scale, 1
+  flex in-frac, false
+  flex n, rune-count(s)
+  flex i, 0
+
+  walk case, is-below(i, n)
+    flex c, rune-at(s, i)
+
+    fork
+      case is-equal(c, '.')
+        save in-frac, true
+      miss
+        flex d, digit-value(c)
+
+        case is-minimum(d, 0)
+          fork
+            case in-frac
+              case is-below(frac-scale, 10000)
+                save frac, add(multiply(frac, 10), d)
+                save frac-scale, multiply(frac-scale, 10)
+            miss
+              save whole, add(multiply(whole, 10), d)
+
+    save i, add(i, 1)
+
+  flex numerator
+    add(multiply(add(multiply(whole, frac-scale), frac), 16), divide(frac-scale, 2))
+  flex px, divide(numerator, frac-scale)
+
+  case and(neg, is-above(px, 0))
+    back '-{px}'
+
+  back '{px}'
+
+task is-web-only-css-prop
+  take prop, like text
+  like text
+  mark private
+
+  case is-equal(prop, 'cursor')
+    back 'pointer cursor is web-only and has no mobile equivalent'
+  case is-equal(prop, 'user-select')
+    back 'user-select is web-only; use Text selectable prop on mobile'
+  case is-equal(prop, 'outline')
+    back 'outline is web-only; React Native uses borderWidth and borderColor'
+  case
+    or
+      is-equal(prop, 'transition')
+      is-equal(prop, 'animation')
+
+    back 'CSS transitions and animations are web-only; use @fate/interface/motion on mobile'
+  case is-equal(prop, 'box-shadow')
+    back 'box-shadow is web-only; use platform elevation or shadow properties'
+  case
+    or
+      is-equal(prop, 'backdrop-filter')
+      is-equal(prop, 'filter')
+
+    back 'CSS filters are web-only and unsupported in React Native StyleSheet'
+  case
+    or
+      starts-with(prop, 'grid-')
+      is-equal(prop, 'grid')
+
+    back 'CSS Grid is web-only; React Native Yoga uses Flexbox'
+  case is-equal(prop, 'white-space')
+    back 'white-space is web-only; use Text numberOfLines on mobile'
+  case
+    or
+      is-equal(prop, 'float')
+      is-equal(prop, 'clear')
+
+    back 'float layout is web-only; React Native Yoga uses Flexbox'
+  case
+    or
+      is-equal(prop, 'appearance')
+      or(is-equal(prop, 'resize'), is-equal(prop, 'scroll-behavior'))
+
+    back 'web-only CSS property unsupported in React Native StyleSheet'
+
+  back ''
+
+task map-rn-style-prop
+  take prop, like text
+  like text
+  mark private
+
+  case is-equal(prop, 'radius')
+    back 'borderRadius'
+  case is-equal(prop, 'background')
+    back 'backgroundColor'
+  case is-equal(prop, 'padding-x')
+    back 'paddingHorizontal'
+  case is-equal(prop, 'padding-y')
+    back 'paddingVertical'
+  case is-equal(prop, 'margin-x')
+    back 'marginHorizontal'
+  case is-equal(prop, 'margin-y')
+    back 'marginVertical'
+
+  back to-camel(prop)
+
+task is-unitless-number-prop
+  take prop, like text
+  like boolean
+  mark private
+
+  case
+    or
+      or(is-equal(prop, 'flex'), is-equal(prop, 'flex-grow'))
+      or(is-equal(prop, 'flex-shrink'), is-equal(prop, 'opacity'))
+
+    back true
+
+  back
+    or
+      is-equal(prop, 'z-index')
+      is-equal(prop, 'aspect-ratio')
+
+task convert-rn-scalar
+  take prop, like text
+  take raw, like text
+  take token-names, like list, like text
+  like text
+  mark private
+
+  flex val, normalize-color-value(raw)
+
+  case is-absent(val)
+    back '""'
+
+  case
+    and
+      starts-with(val, 'var(--')
+      ends-with(val, ')')
+
+    flex tok, substring(val, 6, subtract(rune-count(val), 1))
+    back 'theme.{to-camel(tok)}'
+
+  case has-item(token-names, val)
+    back 'theme.{to-camel(val)}'
+  case is-equal(prop, 'font-weight')
+    back json-quote(val)
+
+  case ends-with(val, 'px')
+    flex digits, substring(val, 0, subtract(rune-count(val), 2))
+
+    case is-number-literal(digits)
+      back digits
+
+  case ends-with(val, 'rem')
+    flex digits, substring(val, 0, subtract(rune-count(val), 3))
+
+    case is-number-literal(digits)
+      back scale-rem-to-px(digits)
+
+  case ends-with(val, '%')
+    back json-quote(val)
+  case
+    and
+      is-number-literal(val)
+      or(is-equal(val, '0'), is-unitless-number-prop(prop))
+
+    back val
+
+  back json-quote(val)
+
+task emit-style-declarations
+  take rule-name, like text
+  take group, like node
+  take token-names, like list, like text
+  take warn-box, like style-warnings-box
+  like list, like text
+  mark private
+
+  flex lines, make list
+
+  walk children-named(group, 'have')
+    take have-node
+    flex prop, arg-name(have-node, 0)
+    case is-absent(prop)
+      turn next
+
+    flex web-reason, is-web-only-css-prop(prop)
+
+    case is-present(web-reason)
+      warn-box.items.push
+        make expo-style-warning
+          bind rule, rule-name
+          bind property, prop
+          bind reason, web-reason
+
+      turn next
+
+    flex raw-val, render-value(have-node, token-names)
+
+    case is-equal(prop, 'border')
+      flex parts, split-spaces(raw-val)
+
+      case is-minimum(parts.length, 3)
+        flex bw, convert-rn-scalar('border-width', get(parts, 0), token-names)
+        flex bc, convert-rn-scalar('border-color', get(parts, 2), token-names)
+
+        lines.push('      borderWidth: {bw},')
+        lines.push('      borderColor: {bc},')
+
+        turn next
+
+      warn-box.items.push
+        make expo-style-warning
+          bind rule, rule-name
+          bind property, prop
+          bind reason, 'border shorthand expects width, style, and color'
+
+      turn next
+
+    case
+      or
+        is-equal(prop, 'padding')
+        is-equal(prop, 'margin')
+
+      flex parts, split-spaces(raw-val)
+
+      case is-equal(parts.length, 2)
+        flex v-val, convert-rn-scalar(prop, get(parts, 0), token-names)
+        flex h-val, convert-rn-scalar(prop, get(parts, 1), token-names)
+
+        lines.push('      {prop}Vertical: {v-val},')
+        lines.push('      {prop}Horizontal: {h-val},')
+
+        turn next
+
+      case is-equal(parts.length, 4)
+        lines.push
+          '      {prop}Top: {convert-rn-scalar(prop, get(parts, 0), token-names)},'
+        lines.push
+          '      {prop}Right: {convert-rn-scalar(prop, get(parts, 1), token-names)},'
+        lines.push
+          '      {prop}Bottom: {convert-rn-scalar(prop, get(parts, 2), token-names)},'
+        lines.push
+          '      {prop}Left: {convert-rn-scalar(prop, get(parts, 3), token-names)},'
+
+        turn next
+
+    flex rn-prop, map-rn-style-prop(prop)
+    flex rn-val, convert-rn-scalar(prop, raw-val, token-names)
+
+    lines.push('      {rn-prop}: {rn-val},')
+
+  walk children-named(group, 'case')
+    take variant-node
+    flex variant, arg-name(variant-node, 0)
+    case is-present(variant)
+      warn-box.items.push
+        make expo-style-warning
+          bind rule, rule-name
+          bind property, 'case {variant}'
+          bind reason
+            'CSS pseudo-state or media variant is stripped on React Native StyleSheet'
+
+  back lines
+
+task collect-theme-pair
+  take groups, like list, like node
+  take col, like theme-collector
+  like void
+  mark private
+
+  walk groups
+    take group
+    flex head, head-name(group)
+    case is-equal(head, 'host')
+      fork
+        case is-host-theme-block(group)
+          flex scope, arg-name(group, 0)
+
+          walk children-named(group, 'host')
+            take child
+            flex t-name, arg-name(child, 0)
+            flex t-val, normalize-color-value(render-token-value(child, make list))
+
+            case
+              and
+                is-present(t-name)
+                is-present(t-val)
+
+              fork
+                case is-equal(scope, 'dark')
+                  save col.dark.{t-name}, t-val
+                miss
+                  save col.light.{t-name}, t-val
+
+          walk children-named(group, 'have')
+            take child
+            flex t-name, arg-name(child, 0)
+            flex t-val, normalize-color-value(render-value(child, make list))
+
+            case
+              and
+                is-present(t-name)
+                is-present(t-val)
+
+              fork
+                case is-equal(scope, 'dark')
+                  save col.dark.{t-name}, t-val
+                miss
+                  save col.light.{t-name}, t-val
+        miss
+          flex t-name, arg-name(group, 0)
+          flex t-val, normalize-color-value(render-token-value(group, make list))
+
+          case
+            and
+              is-present(t-name)
+              is-present(t-val)
+
+            save col.light.{t-name}, t-val
+
+            case not(col.dark.has(t-name))
+              save col.dark.{t-name}, t-val
+
+          walk children-named(group, 'case')
+            take override
+
+            case is-equal(arg-name(override, 0), 'dark')
+              flex d-val
+                normalize-color-value(render-token-value(override, make list))
+
+              case
+                and
+                  is-present(t-name)
+                  is-present(d-val)
+
+                save col.dark.{t-name}, d-val
+
+      turn next
+
+    case is-equal(head, 'tone')
+      flex scope, arg-name(group, 0)
+
+      walk children-named(group, 'have')
+        take child
+        flex t-name, arg-name(child, 0)
+        flex t-val, normalize-color-value(render-value(child, make list))
+
+        case
+          and
+            is-present(t-name)
+            is-present(t-val)
+
+          save col.tokens, add-unique(col.tokens, t-name)
+
+          fork
+            case is-equal(scope, 'dark')
+              save col.dark.{t-name}, t-val
+            miss
+              save col.light.{t-name}, t-val
+
+              case not(col.dark.has(t-name))
+                save col.dark.{t-name}, t-val
+
+task emit-ir-style-declarations
+  take rule-name, like text
+  take declarations, like list, like look-decl
+  take variants, like list, like look-variant
+  take token-names, like list, like text
+  take warn-box, like style-warnings-box
+  like list, like text
+  mark private
+
+  flex lines, make list
+
+  walk declarations
+    take decl
+    flex prop, decl.property
+    case is-absent(prop)
+      turn next
+
+    flex web-reason, is-web-only-css-prop(prop)
+
+    case is-present(web-reason)
+      warn-box.items.push
+        make expo-style-warning
+          bind rule, rule-name
+          bind property, prop
+          bind reason, web-reason
+
+      turn next
+
+    flex raw-val, decl.rendered
+
+    case is-equal(prop, 'border')
+      flex parts, split-spaces(raw-val)
+
+      case is-minimum(parts.length, 3)
+        flex bw, convert-rn-scalar('border-width', get(parts, 0), token-names)
+        flex bc, convert-rn-scalar('border-color', get(parts, 2), token-names)
+
+        lines.push('      borderWidth: {bw},')
+        lines.push('      borderColor: {bc},')
+
+        turn next
+
+      warn-box.items.push
+        make expo-style-warning
+          bind rule, rule-name
+          bind property, prop
+          bind reason, 'border shorthand expects width, style, and color'
+
+      turn next
+
+    case
+      or
+        is-equal(prop, 'padding')
+        is-equal(prop, 'margin')
+
+      flex parts, split-spaces(raw-val)
+
+      case is-equal(parts.length, 2)
+        flex v-val, convert-rn-scalar(prop, get(parts, 0), token-names)
+        flex h-val, convert-rn-scalar(prop, get(parts, 1), token-names)
+
+        lines.push('      {prop}Vertical: {v-val},')
+        lines.push('      {prop}Horizontal: {h-val},')
+
+        turn next
+
+      case is-equal(parts.length, 4)
+        lines.push
+          '      {prop}Top: {convert-rn-scalar(prop, get(parts, 0), token-names)},'
+        lines.push
+          '      {prop}Right: {convert-rn-scalar(prop, get(parts, 1), token-names)},'
+        lines.push
+          '      {prop}Bottom: {convert-rn-scalar(prop, get(parts, 2), token-names)},'
+        lines.push
+          '      {prop}Left: {convert-rn-scalar(prop, get(parts, 3), token-names)},'
+
+        turn next
+
+    flex rn-prop, map-rn-style-prop(prop)
+    flex rn-val, convert-rn-scalar(prop, raw-val, token-names)
+
+    lines.push('      {rn-prop}: {rn-val},')
+
+  walk variants
+    take variant
+
+    case is-present(variant.name)
+      warn-box.items.push
+        make expo-style-warning
+          bind rule, rule-name
+          bind property, 'case {variant.name}'
+          bind reason
+            'CSS pseudo-state or media variant is stripped on React Native StyleSheet'
+
+  back lines
+
+# Parse and lower a `look` stylesheet through the canonical
+# `look-ir` pass (`host` tokens + `case dark` + `face`/`look`
+# rules) and emit typed React Native `lightTheme`, `darkTheme`,
+# `useTheme()`, `makeStyles(theme)`, and explicit
+# `style-diagnostics` (zero silent drops).
+task emit-expo-styles
+  take look-source, like text
+  like expo-style-result
+
+  flex warn-box, make style-warnings-box, bind items, make list
+  flex src
+    make token-source
+      bind file, 'look.term'
+      bind text, look-source
+  flex parsed, parse(src)
+
+  case not(parsed.ok)
+    warn-box.items.push
+      make expo-style-warning
+        bind rule, 'look.term'
+        bind property, 'parse'
+        bind reason, 'failed to parse look stylesheet'
+
+    back
+      make expo-style-result
+        bind code, ''
+        bind tokens, make list
+        bind warnings, warn-box.items
+        bind style-diagnostics, make list
+
+  flex sheet, lower-look-ir(src)
+  flex theme-tokens, look-sheet-theme-tokens(sheet)
+  flex style-diags, evaluate-look-sheet-diagnostics(sheet, 'expo')
+  flex light-entries, make list
+  flex dark-entries, make list
+
+  walk sheet.token-names
+    take tok
+    flex key, to-camel(tok)
+    flex l-val, ''
+
+    case theme-tokens.light.has(tok)
+      save l-val, normalize-color-value(theme-tokens.light.get(tok))
+
+    flex d-val, l-val
+
+    case theme-tokens.dark.has(tok)
+      save d-val, normalize-color-value(theme-tokens.dark.get(tok))
+
+    light-entries.push('  {key}: {json-quote(l-val)},')
+    dark-entries.push('  {key}: {json-quote(d-val)},')
+
+  flex face-blocks, make list
+
+  walk sheet.rules
+    take rule
+
+    sift rule
+      case base-rule
+        take base-kind
+        warn-box.items.push
+          make expo-style-warning
+            bind rule, 'base {base-kind}'
+            bind property, 'base'
+            bind reason
+              'CSS selector and at-rules are web-only; React Native styles apply by face class'
+
+      case face
+        take name
+        take declarations
+        take variants
+
+        case is-absent(name)
+          turn next
+
+        flex decls
+          emit-ir-style-declarations
+            bind(rule-name, name)
+            bind(declarations, declarations)
+            bind(variants, variants)
+            bind(token-names, sheet.token-names)
+            bind(warn-box, warn-box)
+        flex key, to-camel(name)
+
+        fork
+          case is-above(decls.length, 0)
+            face-blocks.push('    {key}: \{\n{join(decls, '\n')}\n    \},')
+          miss
+            face-blocks.push('    {key}: \{\},')
+
+  flex parts, make list
+
+  parts.push('import \{ StyleSheet, useColorScheme \} from "react-native"')
+  parts.push('')
+
+  fork
+    case is-above(light-entries.length, 0)
+      parts.push
+        'export const lightTheme = \{\n{join(light-entries, '\n')}\n\} as const'
+      parts.push('')
+      parts.push('export const darkTheme = \{\n{join(dark-entries, '\n')}\n\} as const')
+      parts.push('')
+      parts.push('export type Theme = \{ [K in keyof typeof lightTheme]: string \}')
+    miss
+      parts.push('export const lightTheme = \{\} as const')
+      parts.push('export const darkTheme = \{\} as const')
+      parts.push('export type Theme = Record<string, string>')
+
+  parts.push('')
+  parts.push('export function useTheme(): Theme \{')
+  parts.push('  return useColorScheme() === "dark" ? darkTheme : lightTheme')
+  parts.push('\}')
+  parts.push('')
+
+  fork
+    case is-above(face-blocks.length, 0)
+      parts.push
+        'export function makeStyles(theme: Theme) \{\n  return StyleSheet.create(\{\n{join(face-blocks, '\n')}\n  \})\n\}'
+    miss
+      parts.push('export function makeStyles(_theme: Theme) \{')
+      parts.push('  return StyleSheet.create(\{\})')
+      parts.push('\}')
+
+  flex raw, join(parts, '\n')
+  flex formatted
+    format-emitted-code
+      bind(code, raw)
+      bind(max-width, 96)
+      bind(single-quotes-strings, true)
+      bind(indent-width, 2)
+
+  back
+    make expo-style-result
+      bind code, formatted
+      bind tokens, sheet.token-names
+      bind warnings, warn-box.items
+      bind style-diagnostics, style-diags
+
+# ---- hook /path -> Expo Router ----
+task join-route-paths
+  take prefix, like text
+  take sub, like text
+  like text
+  mark private
+
+  case or(is-absent(prefix), is-equal(prefix, '/'))
+    case starts-with(sub, '/')
+      back sub
+
+    back '/{sub}'
+
+  case or(is-absent(sub), is-equal(sub, '/'))
+    back prefix
+
+  flex clean-prefix, prefix
+
+  case ends-with(clean-prefix, '/')
+    save clean-prefix
+      substring(clean-prefix, 0, subtract(rune-count(clean-prefix), 1))
+
+  flex clean-sub, sub
+
+  case starts-with(clean-sub, '/')
+    save clean-sub, substring(clean-sub, 1, rune-count(clean-sub))
+
+  back '{clean-prefix}/{clean-sub}'
+
+task has-route-directive
+  take route, like dock-route
+  take target, like text
+  like boolean
+  mark private
+
+  walk route.directives
+    take dir
+
+    case is-equal(dir.name, target)
+      back true
+
+  back false
+
+task route-segment-to-expo
+  take segment, like text
+  like text
+  mark private
+
+  case starts-with(segment, ':')
+    back '[{substring(segment, 1, rune-count(segment))}]'
+  case starts-with(segment, '*')
+    back '[...{substring(segment, 1, rune-count(segment))}]'
+
+  back segment
+
+task route-params-of
+  take full-path, like text
+  like list, like text
+  mark private
+
+  flex params, make list
+
+  walk split(full-path, '/')
+    take seg
+
+    fork
+      case starts-with(seg, ':')
+        params.push(substring(seg, 1, rune-count(seg)))
+      miss
+        case starts-with(seg, '*')
+          params.push(substring(seg, 1, rune-count(seg)))
+
+  back params
+
+task route-screen-name
+  take file-path, like text
+  like text
+  mark private
+
+  flex s, file-path
+
+  case starts-with(s, 'app/')
+    save s, substring(s, 4, rune-count(s))
+
+  case ends-with(s, '.tsx')
+    save s, substring(s, 0, subtract(rune-count(s), 4))
+
+  back s
+
+task relative-prefix-for
+  take file-path, like text
+  like text
+  mark private
+
+  flex segs, split(file-path, '/')
+  flex depth, subtract(segs.length, 1)
+  flex out, ''
+  flex i, 0
+
+  walk case, is-below(i, depth)
+    save out, '{out}../'
+    save i, add(i, 1)
+
+  back out
+
+task emit-route-screen
+  take full-path, like text
+  take route, like dock-route
+  like expo-route-file
+  mark private
+
+  flex clean, trim(full-path)
+  flex out-segs, make list
+
+  walk split(clean, '/')
+    take seg
+
+    case is-present(seg)
+      out-segs.push(route-segment-to-expo(seg))
+
+  flex file-path, 'app/index.tsx'
+
+  case is-above(out-segs.length, 0)
+    save file-path, 'app/{join(out-segs, '/')}.tsx'
+
+  flex params, route-params-of(full-path)
+  flex rel, relative-prefix-for(file-path)
+  flex lines, make list
+
+  case is-above(params.length, 0)
+    lines.push('import \{ useLocalSearchParams \} from "expo-router"')
+
+  flex comp-name, ''
+  flex comp-props, make list
+
+  sift route.component
+    case some
+      take comp
+      save comp-name, to-pascal(comp.name)
+
+      lines.push('import \{ {comp-name} \} from "{rel}code/components/{comp.name}"')
+
+      flex dummy-imps, fresh-imports()
+
+      walk comp.props
+        take prop
+        comp-props.push('{to-camel(prop.name)}=\{{emit-expr(prop.value, dummy-imps)}\}')
+
+    case none
+      lines.push('import \{ Text, View \} from "react-native"')
+
+  lines.push('')
+
+  flex fn-name, 'Screen'
+
+  case is-present(comp-name)
+    save fn-name, '{comp-name}Screen'
+
+  lines.push('export default function {fn-name}() \{')
+
+  case is-above(params.length, 0)
+    flex param-names, make list
+    flex param-types, make list
+
+    walk params
+      take p
+      flex p-camel, to-camel(p)
+
+      param-names.push(p-camel)
+      param-types.push('{p-camel}: string')
+
+      case is-present(comp-name)
+        flex prop-entry, '{p-camel}=\{{p-camel}\}'
+
+        case not(has-item(comp-props, prop-entry))
+          comp-props.push(prop-entry)
+
+    lines.push
+      '  const \{ {join(param-names, ', ')} \} = useLocalSearchParams<\{ {join(param-types, '; ')} \}>()'
+
+  fork
+    case is-present(comp-name)
+      flex prop-str, ''
+
+      case is-above(comp-props.length, 0)
+        save prop-str, ' {join(comp-props, ' ')}'
+
+      lines.push('  return <{comp-name}{prop-str} />')
+    miss
+      flex label, full-path
+
+      case is-absent(label)
+        save label, '/'
+
+      lines.push('  return (')
+      lines.push('    <View>')
+      lines.push('      <Text>{label}\</Text>')
+      lines.push('    </View>')
+      lines.push('  )')
+
+  lines.push('\}')
+
+  flex raw, join(lines, '\n')
+  flex formatted
+    format-emitted-code
+      bind(code, raw)
+      bind(max-width, 96)
+      bind(single-quotes-strings, true)
+      bind(indent-width, 2)
+
+  back
+    make expo-route-file
+      bind path, file-path
+      bind code, formatted
+
+task emit-root-layout
+  take modal-screens, like list, like text
+  like expo-route-file
+  mark private
+
+  flex lines, make list
+
+  lines.push('import \{ Stack \} from "expo-router"')
+  lines.push('import \{ GestureHandlerRootView \} from "react-native-gesture-handler"')
+  lines.push('import \{ SafeAreaProvider \} from "react-native-safe-area-context"')
+  lines.push('import \{ ThemeProvider \} from "../deck/term/theme"')
+  lines.push('')
+  lines.push('export default function RootLayout() \{')
+  lines.push('  return (')
+  lines.push('    <GestureHandlerRootView style=\{\{ flex: 1 \}\}>')
+  lines.push('      <SafeAreaProvider>')
+  lines.push('        <ThemeProvider>')
+
+  fork
+    case is-above(modal-screens.length, 0)
+      lines.push('          <Stack>')
+
+      walk modal-screens
+        take m-name
+        lines.push
+          '            <Stack.Screen name={json-quote(m-name)} options=\{\{ presentation: "modal" \}\} />'
+
+      lines.push('          </Stack>')
+    miss
+      lines.push('          <Stack />')
+
+  lines.push('        </ThemeProvider>')
+  lines.push('      </SafeAreaProvider>')
+  lines.push('    </GestureHandlerRootView>')
+  lines.push('  )')
+  lines.push('\}')
+
+  flex raw, join(lines, '\n')
+  flex formatted
+    format-emitted-code
+      bind(code, raw)
+      bind(max-width, 96)
+      bind(single-quotes-strings, true)
+      bind(indent-width, 2)
+
+  back
+    make expo-route-file
+      bind path, 'app/_layout.tsx'
+      bind code, formatted
+
+task emit-tabs-layout
+  take group-prefix, like text
+  take tab-routes, like list, like dock-route
+  like expo-route-file
+  mark private
+
+  flex lines, make list
+
+  lines.push('import \{ Tabs \} from "expo-router"')
+  lines.push('')
+  lines.push('export default function TabsLayout() \{')
+  lines.push('  return (')
+  lines.push('    <Tabs>')
+
+  walk tab-routes
+    take child
+    flex seg, child.path
+    case starts-with(seg, '/')
+      save seg, substring(seg, 1, rune-count(seg))
+
+    case is-absent(seg)
+      save seg, 'index'
+
+    flex title, to-pascal(seg)
+
+    lines.push
+      '      <Tabs.Screen name={json-quote(seg)} options=\{\{ title: {json-quote(title)} \}\} />'
+
+  lines.push('    </Tabs>')
+  lines.push('  )')
+  lines.push('\}')
+
+  flex raw, join(lines, '\n')
+  flex formatted
+    format-emitted-code
+      bind(code, raw)
+      bind(max-width, 96)
+      bind(single-quotes-strings, true)
+      bind(indent-width, 2)
+
+  back
+    make expo-route-file
+      bind path, 'app/{group-prefix}/_layout.tsx'
+      bind code, formatted
+
+task collect-route-files
+  take routes, like list, like dock-route
+  take prefix, like text
+  take col, like route-collector
+  take fuel, like number
+  like void
+  mark private
+
+  case is-maximum(fuel, 0)
+    back
+
+  flex next-fuel, subtract(fuel, 1)
+
+  walk routes
+    take route
+    flex is-tabs
+      or
+        has-route-directive(route, 'tabs')
+        is-equal(route.path, '/(tabs)')
+
+    case is-tabs
+      flex group-dir, '(tabs)'
+
+      col.screens.push(emit-tabs-layout(group-dir, route.children))
+      collect-route-files
+        bind(routes, route.children)
+        bind(prefix, '/(tabs)')
+        bind(col, col)
+        bind(fuel, next-fuel)
+
+      turn next
+
+    flex full-path, join-route-paths(prefix, route.path)
+    flex screen, emit-route-screen(full-path, route)
+
+    col.screens.push(screen)
+
+    flex is-modal
+      or
+        has-route-directive(route, 'modal')
+        starts-with(full-path, '/modal/')
+
+    case is-modal
+      save col.modals, add-unique(col.modals, route-screen-name(screen.path))
+
+    case is-above(route.children.length, 0)
+      collect-route-files
+        bind(routes, route.children)
+        bind(prefix, full-path)
+        bind(col, col)
+        bind(fuel, next-fuel)
+
+# Lower `hook /path` declarations into Expo Router file-based
+# screen files plus `app/_layout.tsx`.
+task emit-expo-router
+  take routes, like list, like dock-route
+  like expo-router-result
+
+  flex col
+    make route-collector
+      bind screens, make list
+      bind modals, make list
+  flex warnings, make list
+
+  collect-route-files
+    bind(routes, routes)
+    bind(prefix, '')
+    bind(col, col)
+    bind(fuel, 64)
+
+  flex files, make list
+
+  files.push(emit-root-layout(col.modals))
+
+  walk col.screens
+    take sc
+    files.push(sc)
+
+  back
+    make expo-router-result
+      bind files, files
+      bind warnings, warnings
+
+# Extract all `statement/dock` routes from a program and emit
+# their Expo Router files.
+task emit-expo-router-program
+  take program, like list, like statement
+  like expo-router-result
+
+  flex routes, make list
+
+  walk program
+    take stmt
+
+    sift stmt
+      case dock
+        routes.push(route)
+      miss turn next
+
+  back emit-expo-router(routes)

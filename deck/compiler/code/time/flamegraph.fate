@@ -1,0 +1,1186 @@
+# Call-stack folding and declarative `lace` SVG flamegraph profiler.
+#
+# Reconstructs parent-to-child call stacks from V8 `.cpuprofile` trees,
+# WebAssembly profiler samples, and generic `(frames, sample-count)` traces,
+# computes canonical Brendan-Gregg folded-stack counts and deterministic
+# hierarchical flamegraph frame geometry, and renders both folded stacks
+# and standalone interactive SVG flamegraphs through declarative `lace`
+# templates with zero imperative text-sink or array-push emitter loops.
+mark stable
+
+load @fate/base/bytes
+  find byte-at-or
+  find from-text, name flamegraph-bytes-from-text
+  find length, name flamegraph-bytes-length
+
+load @fate/base/float
+  find to-decimal
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+  find sort
+
+load @fate/base/ordering
+  find ordering
+  find from-texts
+
+load @fate/base/text
+  find contains
+  find rune-count
+  find split
+  find substring
+  find to-lower-case
+
+load @fate/base/text/number
+  find to-fixed
+
+load @fate/base/text/unicode
+  find rune-to-text
+
+load ./profile
+  find is-synthetic
+  find profile-node
+  find v8-profile
+
+load @fate/compiler/compile/lace/form
+  find lace-declaration
+  find lace-expression
+  find lace-mode
+  find lace-parameter
+  find lace-step
+  find lace-value-type
+  find make-lace-list-type
+
+load @fate/compiler/compile/lace/lower
+  find lace-value
+  find make-boolean-value
+  find make-list-value
+  find make-number-value
+  find make-record-value
+  find make-text-value
+  find run-lace-text
+
+# ---- Public Data Forms ----
+
+# One generic stack trace observation with caller-to-callee frame list.
+form stack-trace-sample
+  link frames, like list, like text
+  link sample-count, like number
+
+# One WebAssembly profiler function sample with optional caller chain.
+form wasm-sample-entry
+  link function-name, like text
+  link step-count, like number
+  link call-count, like number
+    fall 1
+  link caller-chain, like list, like text
+    fall make list
+
+# One Brendan-Gregg folded stack entry (`a;b;c 42`).
+form folded-stack-entry
+  link stack, like text
+  link samples, like number
+
+# One laid-out horizontal bar in a hierarchical SVG flamegraph.
+form flamegraph-frame
+  link depth, like number
+  link x-start, like float
+  link width, like float
+  link x-pixels, like float
+  link width-pixels, like float
+  link y-pixels, like number
+  link label, like text
+  link full-stack, like text
+  link self-samples, like number
+  link total-samples, like number
+  link self-percent, like float
+  link total-percent, like float
+  link category, like text
+  link fill-color, like text
+  link stroke-color, like text
+  link text-color, like text
+
+# Complete hierarchical flamegraph ready for declarative `lace` rendering.
+form flamegraph-document
+  link title, like text
+  link subtitle, like text
+  link total-samples, like number
+  link maximum-depth, like number
+  link width, like number
+  link height, like number
+  link row-height, like number
+  link folded-entries, like list, like folded-stack-entry
+  link frames, like list, like flamegraph-frame
+
+# Internal open frame tracked while merging adjacent sorted folded stacks.
+form open-flame-span, mark hide
+  link label, like text
+  link full-stack, like text
+  link start-samples, like number
+  link total-samples, like number
+  link self-samples, like number
+
+# ClueSurf Tailwind palette swatch (`zinc`, `emerald`, `blue`, `violet`, `rose`).
+form palette-swatch, mark hide
+  link category, like text
+  link fill-color, like text
+  link stroke-color, like text
+  link text-color, like text
+
+# ---- Declarative Surface `lace` SVG Wrapper Templates ----
+
+# Declarative surface `lace` generator for the SVG root opening tag and
+# background sheet.
+lace flamegraph-svg-open
+  take width, like number
+  take height, like number
+
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}" role="img">'
+  line
+  '<rect x="0" y="0" width="{width}" height="{height}" fill="#fafafa"/>'
+  line
+
+# Declarative surface `lace` generator for closing the SVG root tag.
+lace flamegraph-svg-close
+  '</svg>'
+  line
+
+# ---- XML Escaping and Palette Classification ----
+
+# Escape XML special characters linearly over UTF-8 bytes without quadratic scans.
+task escape-xml-text, mark private
+  take raw, like text
+  like text
+
+  firm octets, flamegraph-bytes-from-text(raw)
+  firm total, flamegraph-bytes-length(octets)
+  flex pieces, like list, like text
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet, byte-at-or(octets, index, 0)
+
+    sift octet
+      case 38
+        pieces.push('&amp;')
+      case 60
+        pieces.push('&lt;')
+      case 62
+        pieces.push('&gt;')
+      case 34
+        pieces.push('&quot;')
+      case 39
+        pieces.push('&#39;')
+      miss
+        pieces.push(rune-to-text(octet))
+
+    save index, add(index, 1)
+
+  back pieces.join('')
+
+# Classify a function label into ClueSurf's Tailwind flamegraph palette
+# (`blue`, `violet`, `rose`, `emerald`, `zinc`).
+task classify-frame-palette, mark private
+  take label, like text
+  like palette-swatch
+
+  firm lowered, to-lower-case(label)
+
+  firm is-compiler
+    or
+      contains(lowered, 'parse')
+      contains(lowered, 'compile')
+      contains(lowered, 'check')
+      contains(lowered, 'mint')
+      contains(lowered, 'emit')
+      contains(lowered, 'lower')
+      contains(lowered, 'type')
+
+  case is-compiler
+    back
+      make palette-swatch
+        bind category, 'compiler'
+        bind fill-color, '#dbeafe'
+        bind stroke-color, '#2563eb'
+        bind text-color, '#1e3a8a'
+
+  firm is-machine
+    or
+      contains(lowered, 'wasm')
+      contains(lowered, 'native')
+      contains(lowered, 'dwarf')
+      contains(lowered, 'elf')
+      contains(lowered, 'macho')
+      contains(lowered, 'machine')
+      contains(lowered, 'kernel')
+
+  case is-machine
+    back
+      make palette-swatch
+        bind category, 'machine'
+        bind fill-color, '#ede9fe'
+        bind stroke-color, '#7c3aed'
+        bind text-color, '#4c1d95'
+
+  firm is-runtime
+    or
+      contains(lowered, 'alloc')
+      contains(lowered, 'memory')
+      contains(lowered, 'heap')
+      contains(lowered, 'gc')
+      contains(lowered, 'runtime')
+      contains(lowered, 'file')
+      contains(lowered, 'socket')
+
+  case is-runtime
+    back
+      make palette-swatch
+        bind category, 'runtime'
+        bind fill-color, '#ffe4e6'
+        bind stroke-color, '#e11d48'
+        bind text-color, '#881337'
+
+  firm is-application
+    or
+      contains(lowered, 'main')
+      contains(lowered, 'test')
+      contains(lowered, 'time-')
+      contains(lowered, 'bench')
+      contains(lowered, 'profile')
+      contains(lowered, 'render')
+
+  case is-application
+    back
+      make palette-swatch
+        bind category, 'application'
+        bind fill-color, '#d1fae5'
+        bind stroke-color, '#059669'
+        bind text-color, '#064e3b'
+
+  back
+    make palette-swatch
+      bind category, 'general'
+      bind fill-color, '#f4f4f5'
+      bind stroke-color, '#52525b'
+      bind text-color, '#18181b'
+
+# ---- Call-Stack Reconstruction and Folding ----
+
+task compare-folded-entries, mark private
+  take left, like folded-stack-entry
+  take right, like folded-stack-entry
+  like ordering
+
+  back from-texts(left.stack, right.stack)
+
+task normalize-frame-label, mark private
+  take raw-name, like text
+  like text
+
+  case is-absent(raw-name)
+    back '(anonymous)'
+
+  back raw-name
+
+task finalize-folded-counts, mark private
+  take counts
+    like hash
+      like text
+      like number
+  take keys, like list, like text
+  like list, like folded-stack-entry
+
+  flex entries, like list, like folded-stack-entry
+    make list
+
+  walk keys
+    take stack-key
+
+    firm sample-total, counts.get(stack-key)
+
+    case is-above(sample-total, 0)
+      entries.push
+        make folded-stack-entry
+          bind stack, stack-key
+          bind samples, sample-total
+
+  back sort(entries, compare-folded-entries)
+
+# Reconstruct complete parent-to-child call stacks from a V8 `v8-profile`
+# using `profile-node.children`, skipping synthetic V8 root/idle/GC frames
+# and conserving exact user sample counts.
+task fold-v8-profile
+  take profile, like v8-profile
+  like list, like folded-stack-entry
+
+  flex node-by-id
+    like hash
+      like number
+      like profile-node
+    make hash
+
+  flex parent-by-id
+    like hash
+      like number
+      like number
+    make hash
+
+  walk profile.nodes
+    take node
+
+    node-by-id.set(node.id, node)
+
+    walk node.children
+      take child-id
+
+      parent-by-id.set(child-id, node.id)
+
+  flex counts
+    like hash
+      like text
+      like number
+    make hash
+
+  flex seen-stacks, like list, like text
+    make list
+
+  walk profile.samples
+    take sample-node-id
+
+    case node-by-id.has(sample-node-id)
+      flex reversed-frames, like list, like text
+        make list
+
+      flex cursor-id, sample-node-id
+      flex depth-guard, 0
+      flex walking, true
+
+      walk case, and(walking, is-below(depth-guard, 512))
+        fork
+          case node-by-id.has(cursor-id)
+            firm current-node, node-by-id.get(cursor-id)
+            firm frame-label, normalize-frame-label(current-node.call-frame.function-name)
+
+            case not(is-synthetic(frame-label))
+              reversed-frames.push(frame-label)
+
+            fork
+              case parent-by-id.has(cursor-id)
+                firm parent-id, parent-by-id.get(cursor-id)
+
+                fork
+                  case is-equal(parent-id, cursor-id)
+                    save walking, false
+                  miss
+                    save cursor-id, parent-id
+              miss
+                save walking, false
+          miss
+            save walking, false
+
+        save depth-guard, add(depth-guard, 1)
+
+      case is-above(reversed-frames.length, 0)
+        flex ordered-frames, like list, like text
+          make list
+
+        flex reverse-index, subtract(reversed-frames.length, 1)
+
+        walk case, is-minimum(reverse-index, 0)
+          ordered-frames.push(reversed-frames.get(reverse-index))
+          save reverse-index, subtract(reverse-index, 1)
+
+        firm stack-key, ordered-frames.join(';')
+
+        fork
+          case counts.has(stack-key)
+            counts.set(stack-key, add(counts.get(stack-key), 1))
+          miss
+            seen-stacks.push(stack-key)
+            counts.set(stack-key, 1)
+
+  back finalize-folded-counts(counts, seen-stacks)
+
+# Fold WebAssembly profiler samples into canonical Brendan-Gregg folded
+# stacks while conserving exact step counts.
+task fold-wasm-samples
+  take root-name, like text
+  take samples, like list, like wasm-sample-entry
+  like list, like folded-stack-entry
+
+  flex counts
+    like hash
+      like text
+      like number
+    make hash
+
+  flex seen-stacks, like list, like text
+    make list
+
+  walk samples
+    take sample
+
+    case is-above(sample.step-count, 0)
+      flex frames, like list, like text
+        make list
+
+      case is-present(root-name)
+        frames.push(root-name)
+
+      walk sample.caller-chain
+        take caller-frame
+
+        case is-present(caller-frame)
+          frames.push(caller-frame)
+
+      frames.push(normalize-frame-label(sample.function-name))
+      firm stack-key, frames.join(';')
+
+      fork
+        case counts.has(stack-key)
+          counts.set(stack-key, add(counts.get(stack-key), sample.step-count))
+        miss
+          seen-stacks.push(stack-key)
+          counts.set(stack-key, sample.step-count)
+
+  back finalize-folded-counts(counts, seen-stacks)
+
+# Fold generic `(frames, sample-count)` traces into merged sorted folded
+# stacks while conserving total sample counts.
+task fold-trace-samples
+  take samples, like list, like stack-trace-sample
+  like list, like folded-stack-entry
+
+  flex counts
+    like hash
+      like text
+      like number
+    make hash
+
+  flex seen-stacks, like list, like text
+    make list
+
+  walk samples
+    take sample
+
+    case and(is-above(sample.frames.length, 0), is-above(sample.sample-count, 0))
+      flex clean-frames, like list, like text
+        make list
+
+      walk sample.frames
+        take raw-frame
+
+        clean-frames.push(normalize-frame-label(raw-frame))
+
+      firm stack-key, clean-frames.join(';')
+
+      fork
+        case counts.has(stack-key)
+          counts.set(stack-key, add(counts.get(stack-key), sample.sample-count))
+        miss
+          seen-stacks.push(stack-key)
+          counts.set(stack-key, sample.sample-count)
+
+  back finalize-folded-counts(counts, seen-stacks)
+
+# Sum the total sample count across a folded stack list.
+task count-folded-samples
+  take entries, like list, like folded-stack-entry
+  like number
+
+  flex total, 0
+
+  walk entries
+    take entry
+
+    save total, add(total, entry.samples)
+
+  back total
+
+# ---- Deterministic Hierarchical Flamegraph Layout ----
+
+task emit-closed-span, mark private
+  take depth, like number
+  take span, like open-flame-span
+  take total-samples, like number
+  take maximum-depth, like number
+  take svg-width, like number
+  take header-height, like number
+  take row-height, like number
+  take padding-x, like number
+  take frames, like list, like flamegraph-frame
+  like void
+
+  firm usable-width, to-decimal(subtract(svg-width, multiply(padding-x, 2)))
+  firm total-decimal, to-decimal(total-samples)
+  firm x-start, divide(to-decimal(span.start-samples), total-decimal)
+  firm width-fraction, divide(to-decimal(span.total-samples), total-decimal)
+  firm x-pixels, add(to-decimal(padding-x), multiply(x-start, usable-width))
+  firm width-pixels, multiply(width-fraction, usable-width)
+  firm row-from-top, subtract(maximum-depth, depth)
+  firm y-pixels, add(header-height, multiply(row-from-top, row-height))
+  firm self-percent, multiply(divide(to-decimal(span.self-samples), total-decimal), 100.0)
+  firm total-percent, multiply(width-fraction, 100.0)
+  firm swatch, classify-frame-palette(span.label)
+
+  frames.push
+    make flamegraph-frame
+      bind depth, depth
+      bind x-start, x-start
+      bind width, width-fraction
+      bind x-pixels, x-pixels
+      bind width-pixels, width-pixels
+      bind y-pixels, y-pixels
+      bind label, span.label
+      bind full-stack, span.full-stack
+      bind self-samples, span.self-samples
+      bind total-samples, span.total-samples
+      bind self-percent, self-percent
+      bind total-percent, total-percent
+      bind category, swatch.category
+      bind fill-color, swatch.fill-color
+      bind stroke-color, swatch.stroke-color
+      bind text-color, swatch.text-color
+
+# Compute deterministic hierarchical flamegraph frames from folded stack
+# entries using prefix merging so sibling call stacks share enclosing
+# ancestor bars cleanly.
+task build-flamegraph-document
+  take title, like text
+  take folded-entries, like list, like folded-stack-entry
+  take svg-width, like number
+    fall 1200
+  like flamegraph-document
+
+  firm sorted-entries, sort(folded-entries, compare-folded-entries)
+  firm total-samples, count-folded-samples(sorted-entries)
+  firm row-height, 22
+  firm header-height, 56
+  firm footer-height, 34
+  firm padding-x, 16
+
+  flex effective-width, svg-width
+
+  case is-below(effective-width, 320)
+    save effective-width, 320
+
+  # First pass: compute exact maximum stack depth
+  flex maximum-depth, 0
+
+  walk sorted-entries
+    take entry
+
+    firm parts, split(entry.stack, ';')
+
+    case is-above(parts.length, maximum-depth)
+      save maximum-depth, parts.length
+
+  # Depth 0 is the synthetic "all" root bar spanning 100% of samples
+  firm total-rows, add(maximum-depth, 1)
+  firm svg-height, add(add(header-height, footer-height), multiply(total-rows, row-height))
+
+  flex frames, like list, like flamegraph-frame
+    make list
+
+  case is-maximum(total-samples, 0)
+    back
+      make flamegraph-document
+        bind title, title
+        bind subtitle, '0 samples'
+        bind total-samples, 0
+        bind maximum-depth, 0
+        bind width, effective-width
+        bind height, svg-height
+        bind row-height, row-height
+        bind folded-entries, sorted-entries
+        bind frames, frames
+
+  # Add depth-0 root frame spanning all samples
+  firm root-span
+    make open-flame-span
+      bind label, 'all'
+      bind full-stack, 'all'
+      bind start-samples, 0
+      bind total-samples, total-samples
+      bind self-samples, 0
+
+  emit-closed-span
+    bind depth, 0
+    bind span, root-span
+    bind total-samples, total-samples
+    bind maximum-depth, maximum-depth
+    bind svg-width, effective-width
+    bind header-height, header-height
+    bind row-height, row-height
+    bind padding-x, padding-x
+    bind frames, frames
+
+  # Second pass: canonical Brendan-Gregg adjacent-stack prefix merging
+  flex open-spans, like list, like open-flame-span
+    make list
+
+  flex running-samples, 0
+
+  walk sorted-entries
+    take entry
+
+    firm parts, split(entry.stack, ';')
+    flex common-prefix, 0
+    flex prefix-prefix, ''
+    flex matching-prefix, true
+
+    walk case
+      and
+        matching-prefix
+        is-below(common-prefix, open-spans.length)
+        is-below(common-prefix, parts.length)
+      firm segment, parts.get(common-prefix)
+      flex candidate-stack, segment
+
+      case is-above(common-prefix, 0)
+        save candidate-stack, '{prefix-prefix};{segment}'
+
+      firm existing, open-spans.get(common-prefix)
+
+      fork
+        case is-equal(existing.full-stack, candidate-stack)
+          save prefix-prefix, candidate-stack
+          save common-prefix, add(common-prefix, 1)
+        miss
+          save matching-prefix, false
+
+    # Close diverged deeper spans from deepest back to `common-prefix`
+    walk case, is-above(open-spans.length, common-prefix)
+      firm closing-depth, open-spans.length
+      firm closed, open-spans.pop()
+
+      emit-closed-span
+        bind depth, closing-depth
+        bind span, closed
+        bind total-samples, total-samples
+        bind maximum-depth, maximum-depth
+        bind svg-width, effective-width
+        bind header-height, header-height
+        bind row-height, row-height
+        bind padding-x, padding-x
+        bind frames, frames
+
+    # Extend surviving shared ancestor spans with this entry's samples
+    flex ancestor-index, 0
+
+    walk case, is-below(ancestor-index, common-prefix)
+      firm ancestor, open-spans.get(ancestor-index)
+      flex extra-self, 0
+
+      case is-equal(add(ancestor-index, 1), parts.length)
+        save extra-self, entry.samples
+
+      firm updated
+        make open-flame-span
+          bind label, ancestor.label
+          bind full-stack, ancestor.full-stack
+          bind start-samples, ancestor.start-samples
+          bind total-samples, add(ancestor.total-samples, entry.samples)
+          bind self-samples, add(ancestor.self-samples, extra-self)
+
+      open-spans.set(ancestor-index, updated)
+      save ancestor-index, add(ancestor-index, 1)
+
+    # Open new spans for remaining frames beyond `common-prefix`
+    flex open-index, common-prefix
+
+    walk case, is-below(open-index, parts.length)
+      firm segment, parts.get(open-index)
+      flex stack-path, segment
+
+      case is-above(open-index, 0)
+        firm prior, open-spans.get(subtract(open-index, 1))
+        save stack-path, '{prior.full-stack};{segment}'
+
+      flex self-for-level, 0
+
+      case is-equal(add(open-index, 1), parts.length)
+        save self-for-level, entry.samples
+
+      open-spans.push
+        make open-flame-span
+          bind label, segment
+          bind full-stack, stack-path
+          bind start-samples, running-samples
+          bind total-samples, entry.samples
+          bind self-samples, self-for-level
+
+      save open-index, add(open-index, 1)
+
+    save running-samples, add(running-samples, entry.samples)
+
+  # Flush remaining open spans
+  walk case, is-above(open-spans.length, 0)
+    firm closing-depth, open-spans.length
+    firm closed, open-spans.pop()
+
+    emit-closed-span
+      bind depth, closing-depth
+      bind span, closed
+      bind total-samples, total-samples
+      bind maximum-depth, maximum-depth
+      bind svg-width, effective-width
+      bind header-height, header-height
+      bind row-height, row-height
+      bind padding-x, padding-x
+      bind frames, frames
+
+  firm subtitle, '{total-samples} samples, {sorted-entries.length} folded stacks, depth {maximum-depth}'
+
+  back
+    make flamegraph-document
+      bind title, title
+      bind subtitle, subtitle
+      bind total-samples, total-samples
+      bind maximum-depth, maximum-depth
+      bind width, effective-width
+      bind height, svg-height
+      bind row-height, row-height
+      bind folded-entries, sorted-entries
+      bind frames, frames
+
+# ---- Declarative `lace` Template Builders ----
+
+task lace-literal, mark private
+  take content, like text
+  like lace-step
+
+  back make lace-step.emit-literal, bind content, content
+
+task lace-field-step, mark private
+  take owner, like text
+  take field-name, like text
+  like lace-step
+
+  flex path, like list, like text
+    make list
+
+  path.push(field-name)
+
+  firm expr
+    make lace-expression.field-read
+      bind owner, owner
+      bind path, path
+      bind value-type, make lace-value-type.text-type
+
+  back make lace-step.emit-expression, bind value, expr
+
+task lace-variable-step, mark private
+  take variable-name, like text
+  like lace-step
+
+  firm expr
+    make lace-expression.variable-read
+      bind name, variable-name
+      bind value-type, make lace-value-type.text-type
+
+  back make lace-step.emit-expression, bind value, expr
+
+task lace-variable-expr, mark private
+  take variable-name, like text
+  take value-type, like lace-value-type
+  like lace-expression
+
+  back
+    make lace-expression.variable-read
+      bind name, variable-name
+      bind value-type, value-type
+
+task lace-field-boolean-expr, mark private
+  take owner, like text
+  take field-name, like text
+  like lace-expression
+
+  flex path, like list, like text
+    make list
+
+  path.push(field-name)
+
+  back
+    make lace-expression.field-read
+      bind owner, owner
+      bind path, path
+      bind value-type, make lace-value-type.boolean-type
+
+task truncate-svg-label, mark private
+  take label, like text
+  take width-pixels, like float
+  like text
+
+  firm max-chars, divide(subtract(to-number-floor(width-pixels), 8), 7)
+
+  case is-below(max-chars, 3)
+    back ''
+
+  firm total-chars, rune-count(label)
+
+  case is-maximum(total-chars, max-chars)
+    back label
+
+  case is-below(max-chars, 5)
+    back substring(label, 0, max-chars)
+
+  back '{substring(label, 0, subtract(max-chars, 1))}...'
+
+task to-number-floor, mark private
+  take value, like float
+  like number
+
+  firm fixed, to-fixed(value, 0)
+  firm octets, flamegraph-bytes-from-text(fixed)
+  firm total, flamegraph-bytes-length(octets)
+  flex result, 0
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet, byte-at-or(octets, index, 0)
+
+    case and(is-minimum(octet, 48), is-maximum(octet, 57))
+      save result, add(multiply(result, 10), subtract(octet, 48))
+
+    save index, add(index, 1)
+
+  back result
+
+# Build the declarative `lace` declaration that streams Brendan-Gregg
+# folded-stack rows (`stack samples\n`).
+task make-folded-stacks-lace-declarations, mark private
+  like list, like lace-declaration
+
+  firm entry-type
+    make lace-value-type.custom-type
+      bind name, 'folded-entry'
+  firm entry-list-type, make-lace-list-type(entry-type)
+
+  flex parameters, like list, like lace-parameter
+    make list
+
+  parameters.push
+    make lace-parameter
+      bind name, 'entries'
+      bind value-type, entry-list-type
+
+  flex row-steps, like list, like lace-step
+    make list
+
+  row-steps.push(lace-field-step('entry', 'stack'))
+  row-steps.push(lace-literal(' '))
+  row-steps.push(lace-field-step('entry', 'samples'))
+  row-steps.push(make lace-step.emit-line)
+
+  flex body-steps, like list, like lace-step
+    make list
+
+  body-steps.push
+    make lace-step.walk-step
+      bind collection, lace-variable-expr('entries', entry-list-type)
+      bind item-name, 'entry'
+      bind separator, make none
+      bind body, row-steps
+
+  flex declarations, like list, like lace-declaration
+    make list
+
+  declarations.push
+    make lace-declaration
+      bind name, 'folded-stacks'
+      bind mode, make lace-mode.text
+      bind parameters, parameters
+      bind body, body-steps
+
+  back declarations
+
+# Build the declarative `lace` declaration that streams the SVG title band,
+# interactive `<g><title>...</title><rect .../><text .../></g>` bars,
+# and ClueSurf palette legend.
+task make-flamegraph-svg-body-lace-declarations, mark private
+  like list, like lace-declaration
+
+  flex parameters, like list, like lace-parameter
+    make list
+
+  parameters.push
+    make lace-parameter
+      bind name, 'title'
+      bind value-type, make lace-value-type.text-type
+
+  parameters.push
+    make lace-parameter
+      bind name, 'subtitle'
+      bind value-type, make lace-value-type.text-type
+
+  parameters.push
+    make lace-parameter
+      bind name, 'legend-y'
+      bind value-type, make lace-value-type.text-type
+
+  parameters.push
+    make lace-parameter
+      bind name, 'legend-text-y'
+      bind value-type, make lace-value-type.text-type
+
+  firm frame-type
+    make lace-value-type.custom-type
+      bind name, 'svg-frame'
+  firm frame-list-type, make-lace-list-type(frame-type)
+
+  parameters.push
+    make lace-parameter
+      bind name, 'frames'
+      bind value-type, frame-list-type
+
+  flex label-steps, like list, like lace-step
+    make list
+
+  label-steps.push(lace-literal('  <text x="'))
+  label-steps.push(lace-field-step('frame', 'text-x'))
+  label-steps.push(lace-literal('" y="'))
+  label-steps.push(lace-field-step('frame', 'text-y'))
+  label-steps.push(lace-literal('" font-family="CrowMark, ui-sans-serif, system-ui, sans-serif" font-size="11" fill="'))
+  label-steps.push(lace-field-step('frame', 'text-color'))
+  label-steps.push(lace-literal('">'))
+  label-steps.push(lace-field-step('frame', 'display-label'))
+  label-steps.push(lace-literal('</text>'))
+  label-steps.push(make lace-step.emit-line)
+
+  flex frame-steps, like list, like lace-step
+    make list
+
+  frame-steps.push(lace-literal('<g data-category="'))
+  frame-steps.push(lace-field-step('frame', 'category'))
+  frame-steps.push(lace-literal('" data-depth="'))
+  frame-steps.push(lace-field-step('frame', 'depth'))
+  frame-steps.push(lace-literal('">'))
+  frame-steps.push(make lace-step.emit-line)
+  frame-steps.push(lace-literal('  <title>'))
+  frame-steps.push(lace-field-step('frame', 'tooltip'))
+  frame-steps.push(lace-literal('</title>'))
+  frame-steps.push(make lace-step.emit-line)
+  frame-steps.push(lace-literal('  <rect x="'))
+  frame-steps.push(lace-field-step('frame', 'x'))
+  frame-steps.push(lace-literal('" y="'))
+  frame-steps.push(lace-field-step('frame', 'y'))
+  frame-steps.push(lace-literal('" width="'))
+  frame-steps.push(lace-field-step('frame', 'width'))
+  frame-steps.push(lace-literal('" height="'))
+  frame-steps.push(lace-field-step('frame', 'height'))
+  frame-steps.push(lace-literal('" rx="2" fill="'))
+  frame-steps.push(lace-field-step('frame', 'fill-color'))
+  frame-steps.push(lace-literal('" stroke="'))
+  frame-steps.push(lace-field-step('frame', 'stroke-color'))
+  frame-steps.push(lace-literal('" stroke-width="0.75"/>'))
+  frame-steps.push(make lace-step.emit-line)
+  frame-steps.push
+    make lace-step.fork-step
+      bind condition, lace-field-boolean-expr('frame', 'show-label')
+      bind hold-body, label-steps
+      bind miss-body, make list
+
+  frame-steps.push(lace-literal('</g>'))
+  frame-steps.push(make lace-step.emit-line)
+
+  flex body-steps, like list, like lace-step
+    make list
+
+  # Header title and subtitle
+  body-steps.push(lace-literal('<text x="16" y="24" font-family="CrowMark, ui-sans-serif, system-ui, sans-serif" font-size="16" font-weight="600" fill="#18181b">'))
+  body-steps.push(lace-variable-step('title'))
+  body-steps.push(lace-literal('</text>'))
+  body-steps.push(make lace-step.emit-line)
+  body-steps.push(lace-literal('<text x="16" y="42" font-family="CrowMark, ui-sans-serif, system-ui, sans-serif" font-size="12" fill="#52525b">'))
+  body-steps.push(lace-variable-step('subtitle'))
+  body-steps.push(lace-literal('</text>'))
+  body-steps.push(make lace-step.emit-line)
+
+  # Flamegraph frame bars
+  body-steps.push
+    make lace-step.walk-step
+      bind collection, lace-variable-expr('frames', frame-list-type)
+      bind item-name, 'frame'
+      bind separator, make none
+      bind body, frame-steps
+
+  # Footer palette legend (ClueSurf Tailwind swatches)
+  body-steps.push(lace-literal('<g font-family="CrowMark, ui-sans-serif, system-ui, sans-serif" font-size="11" fill="#52525b">'))
+  body-steps.push(make lace-step.emit-line)
+  body-steps.push(lace-literal('  <rect x="16" y="'))
+  body-steps.push(lace-variable-step('legend-y'))
+  body-steps.push(lace-literal('" width="10" height="10" rx="2" fill="#dbeafe" stroke="#2563eb" stroke-width="0.75"/>'))
+  body-steps.push(lace-literal('<text x="32" y="'))
+  body-steps.push(lace-variable-step('legend-text-y'))
+  body-steps.push(lace-literal('">compiler</text>'))
+  body-steps.push(make lace-step.emit-line)
+  body-steps.push(lace-literal('  <rect x="104" y="'))
+  body-steps.push(lace-variable-step('legend-y'))
+  body-steps.push(lace-literal('" width="10" height="10" rx="2" fill="#ede9fe" stroke="#7c3aed" stroke-width="0.75"/>'))
+  body-steps.push(lace-literal('<text x="120" y="'))
+  body-steps.push(lace-variable-step('legend-text-y'))
+  body-steps.push(lace-literal('">machine</text>'))
+  body-steps.push(make lace-step.emit-line)
+  body-steps.push(lace-literal('  <rect x="192" y="'))
+  body-steps.push(lace-variable-step('legend-y'))
+  body-steps.push(lace-literal('" width="10" height="10" rx="2" fill="#ffe4e6" stroke="#e11d48" stroke-width="0.75"/>'))
+  body-steps.push(lace-literal('<text x="208" y="'))
+  body-steps.push(lace-variable-step('legend-text-y'))
+  body-steps.push(lace-literal('">runtime</text>'))
+  body-steps.push(make lace-step.emit-line)
+  body-steps.push(lace-literal('  <rect x="276" y="'))
+  body-steps.push(lace-variable-step('legend-y'))
+  body-steps.push(lace-literal('" width="10" height="10" rx="2" fill="#d1fae5" stroke="#059669" stroke-width="0.75"/>'))
+  body-steps.push(lace-literal('<text x="292" y="'))
+  body-steps.push(lace-variable-step('legend-text-y'))
+  body-steps.push(lace-literal('">application</text>'))
+  body-steps.push(make lace-step.emit-line)
+  body-steps.push(lace-literal('  <rect x="376" y="'))
+  body-steps.push(lace-variable-step('legend-y'))
+  body-steps.push(lace-literal('" width="10" height="10" rx="2" fill="#f4f4f5" stroke="#52525b" stroke-width="0.75"/>'))
+  body-steps.push(lace-literal('<text x="392" y="'))
+  body-steps.push(lace-variable-step('legend-text-y'))
+  body-steps.push(lace-literal('">general</text>'))
+  body-steps.push(make lace-step.emit-line)
+  body-steps.push(lace-literal('</g>'))
+  body-steps.push(make lace-step.emit-line)
+
+  flex declarations, like list, like lace-declaration
+    make list
+
+  declarations.push
+    make lace-declaration
+      bind name, 'flamegraph-svg-body'
+      bind mode, make lace-mode.text
+      bind parameters, parameters
+      bind body, body-steps
+
+  back declarations
+
+# ---- Public Declarative `lace` Renderers ----
+
+# Render folded stack entries into canonical Brendan-Gregg folded-stack text
+# via the declarative `folded-stacks` `lace` template.
+task render-folded-stacks
+  take entries, like list, like folded-stack-entry
+  like text
+
+  firm sorted-entries, sort(entries, compare-folded-entries)
+  flex lace-entries, like list, like lace-value
+    make list
+
+  walk sorted-entries
+    take entry
+
+    flex fields
+      like hash
+        like text
+        like lace-value
+      make hash
+
+    fields.set('stack', make-text-value(entry.stack))
+    fields.set('samples', make-number-value(entry.samples))
+    lace-entries.push(make-record-value('folded-entry', fields))
+
+  flex bindings
+    like hash
+      like text
+      like lace-value
+    make hash
+
+  bindings.set('entries', make-list-value(lace-entries))
+
+  firm declarations, make-folded-stacks-lace-declarations()
+  back run-lace-text(declarations, 'folded-stacks', bindings, 120)
+
+# Render a complete standalone interactive SVG flamegraph via declarative
+# `lace` blocks (`flamegraph-svg-open`, `flamegraph-svg-body`, and
+# `flamegraph-svg-close`).
+task render-flamegraph-svg
+  take document, like flamegraph-document
+  like text
+
+  firm opening, lace flamegraph-svg-open(document.width, document.height)
+  firm closing, lace flamegraph-svg-close()
+  firm bar-height, subtract(document.row-height, 2)
+
+  flex lace-frames, like list, like lace-value
+    make list
+
+  walk document.frames
+    take frame
+
+    flex draw-width, frame.width-pixels
+
+    case is-below(draw-width, 1.0)
+      save draw-width, 1.0
+
+    firm raw-display, truncate-svg-label(frame.label, draw-width)
+    firm escaped-label, escape-xml-text(frame.label)
+    firm escaped-display, escape-xml-text(raw-display)
+    firm self-pct, to-fixed(frame.self-percent, 1)
+    firm total-pct, to-fixed(frame.total-percent, 1)
+    firm tooltip-text, '{escaped-label} ({self-pct}% self, {total-pct}% total, {frame.total-samples} samples)'
+    firm text-x, to-fixed(add(frame.x-pixels, 4.0), 1)
+    firm text-y, '{add(frame.y-pixels, 14)}'
+
+    flex fields
+      like hash
+        like text
+        like lace-value
+      make hash
+
+    fields.set('category', make-text-value(frame.category))
+    fields.set('depth', make-text-value('{frame.depth}'))
+    fields.set('tooltip', make-text-value(tooltip-text))
+    fields.set('x', make-text-value(to-fixed(frame.x-pixels, 2)))
+    fields.set('y', make-text-value('{frame.y-pixels}'))
+    fields.set('width', make-text-value(to-fixed(draw-width, 2)))
+    fields.set('height', make-text-value('{bar-height}'))
+    fields.set('fill-color', make-text-value(frame.fill-color))
+    fields.set('stroke-color', make-text-value(frame.stroke-color))
+    fields.set('text-color', make-text-value(frame.text-color))
+    fields.set('text-x', make-text-value(text-x))
+    fields.set('text-y', make-text-value(text-y))
+    fields.set('display-label', make-text-value(escaped-display))
+    fields.set('show-label', make-boolean-value(is-present(raw-display)))
+    lace-frames.push(make-record-value('svg-frame', fields))
+
+  firm legend-y, subtract(document.height, 22)
+  firm legend-text-y, add(legend-y, 9)
+
+  flex bindings
+    like hash
+      like text
+      like lace-value
+    make hash
+
+  bindings.set('title', make-text-value(escape-xml-text(document.title)))
+  bindings.set('subtitle', make-text-value(escape-xml-text(document.subtitle)))
+  bindings.set('legend-y', make-text-value('{legend-y}'))
+  bindings.set('legend-text-y', make-text-value('{legend-text-y}'))
+  bindings.set('frames', make-list-value(lace-frames))
+
+  firm declarations, make-flamegraph-svg-body-lace-declarations()
+  firm body-markup, run-lace-text(declarations, 'flamegraph-svg-body', bindings, 120)
+
+  back '{opening}{body-markup}{closing}'
+
+# Convenience end-to-end helper: fold a V8 profile and render its standalone
+# interactive SVG flamegraph.
+task render-v8-flamegraph-svg
+  take title, like text
+  take profile, like v8-profile
+  take svg-width, like number
+    fall 1200
+  like text
+
+  firm folded, fold-v8-profile(profile)
+  firm document, build-flamegraph-document(title, folded, svg-width)
+  back render-flamegraph-svg(document)

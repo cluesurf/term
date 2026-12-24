@@ -1,0 +1,395 @@
+# Flat arena-indexed 3D Bounding Volume Hierarchy (BVH) with
+# Surface Area Heuristic (SAH) splitting, box overlap queries,
+# and Kay-Kajiya slab ray queries. Zero recursive pointers for
+# native-Rust safety across all backends.
+mark unstable
+
+load @fate/base/float
+  find to-decimal
+
+load @fate/base/list
+  find list
+
+load @fate/math/geometry/point
+  find bounding-box-3
+  find box-intersects-3
+  find box-merge-3
+  find ray-3
+  find ray-intersects-box
+
+# A node inside the flat BVH arena. Leaves have `count > 0` and
+# `left == -1`, `right == -1`.
+form bvh-node
+  link bounds, like bounding-box-3
+  link left, like number
+  link right, like number
+  link start, like number
+  link count, like number
+
+# A 3D Bounding Volume Hierarchy over indexed bounding boxes.
+form bvh-3
+  link nodes, like list, like bvh-node
+  link primitives, like list, like number
+  link boxes, like list, like bounding-box-3
+
+  # Return original primitive indices whose bounding boxes
+  # overlap `box`.
+  task query-box
+    take self
+    take box, like bounding-box-3
+    like list, like number
+
+    flex hits, make list
+
+    case is-equal(self.nodes.length, 0)
+      back hits
+
+    flex stack, make list
+    stack.push(0)
+
+    walk case, is-above(stack.length, 0)
+      firm node-index, stack.pop()
+      firm node, self.nodes.at(node-index)
+
+      case box-intersects-3(node.bounds, box)
+        fork
+          case is-above(node.count, 0)
+            flex idx, node.start
+            firm limit, add(node.start, node.count)
+
+            walk case, is-below(idx, limit)
+              firm primitive-index, self.primitives.at(idx)
+
+              case box-intersects-3(self.boxes.at(primitive-index), box)
+                hits.push(primitive-index)
+
+              save idx, add(idx, 1)
+          miss
+            case is-minimum(node.right, 0)
+              stack.push(node.right)
+
+            case is-minimum(node.left, 0)
+              stack.push(node.left)
+
+    back hits
+
+  # Return original primitive indices whose bounding boxes are
+  # intersected by `ray`.
+  task query-ray
+    take self
+    take ray, like ray-3
+    like list, like number
+
+    flex hits, make list
+
+    case is-equal(self.nodes.length, 0)
+      back hits
+
+    flex stack, make list
+    stack.push(0)
+
+    walk case, is-above(stack.length, 0)
+      firm node-index, stack.pop()
+      firm node, self.nodes.at(node-index)
+
+      case ray-intersects-box(ray, node.bounds)
+        fork
+          case is-above(node.count, 0)
+            flex idx, node.start
+            firm limit, add(node.start, node.count)
+
+            walk case, is-below(idx, limit)
+              firm primitive-index, self.primitives.at(idx)
+
+              case ray-intersects-box(ray, self.boxes.at(primitive-index))
+                hits.push(primitive-index)
+
+              save idx, add(idx, 1)
+          miss
+            case is-minimum(node.right, 0)
+              stack.push(node.right)
+
+            case is-minimum(node.left, 0)
+              stack.push(node.left)
+
+    back hits
+
+task box-centroid-axis, mark private
+  take box, like bounding-box-3
+  take axis, like number
+  like float
+
+  case is-equal(axis, 0)
+    back multiply(0.5, add(box.minimum-x, box.maximum-x))
+  case is-equal(axis, 1)
+    back multiply(0.5, add(box.minimum-y, box.maximum-y))
+
+  back multiply(0.5, add(box.minimum-z, box.maximum-z))
+
+task box-surface-area, mark private
+  take box, like bounding-box-3
+  like float
+
+  firm dx, subtract(box.maximum-x, box.minimum-x)
+  firm dy, subtract(box.maximum-y, box.minimum-y)
+  firm dz, subtract(box.maximum-z, box.minimum-z)
+
+  back multiply(2.0, add(add(multiply(dx, dy), multiply(dy, dz)), multiply(dz, dx)))
+
+task range-bounds, mark private
+  take boxes, like list, like bounding-box-3
+  take primitives, like list, like number
+  take start, like number
+  take count, like number
+  like bounding-box-3
+
+  flex bounds, boxes.at(primitives.at(start))
+  flex idx, add(start, 1)
+  firm limit, add(start, count)
+
+  walk case, is-below(idx, limit)
+    save bounds, box-merge-3(bounds, boxes.at(primitives.at(idx)))
+    save idx, add(idx, 1)
+
+  back bounds
+
+task build-node, mark private
+  take nodes, like list, like bvh-node
+  take boxes, like list, like bounding-box-3
+  take primitives, like list, like number
+  take start, like number
+  take count, like number
+  like number
+
+  firm bounds
+    call range-bounds
+      bind boxes, boxes
+      bind primitives, primitives
+      bind start, start
+      bind count, count
+  firm node-index, nodes.length
+
+  nodes.push
+    make bvh-node
+      bind bounds, bounds
+      bind left, subtract(0, 1)
+      bind right, subtract(0, 1)
+      bind start, start
+      bind count, count
+
+  case is-maximum(count, 4)
+    back node-index
+
+  # Compute centroid extent to select the split axis.
+  firm first-box, boxes.at(primitives.at(start))
+
+  flex min-cx, box-centroid-axis(first-box, 0)
+  flex max-cx, min-cx
+  flex min-cy, box-centroid-axis(first-box, 1)
+  flex max-cy, min-cy
+  flex min-cz, box-centroid-axis(first-box, 2)
+  flex max-cz, min-cz
+  flex idx, add(start, 1)
+  firm limit, add(start, count)
+
+  walk case, is-below(idx, limit)
+    firm box, boxes.at(primitives.at(idx))
+    firm cx, box-centroid-axis(box, 0)
+    firm cy, box-centroid-axis(box, 1)
+    firm cz, box-centroid-axis(box, 2)
+
+    case is-below(cx, min-cx)
+      save min-cx, cx
+
+    case is-above(cx, max-cx)
+      save max-cx, cx
+
+    case is-below(cy, min-cy)
+      save min-cy, cy
+
+    case is-above(cy, max-cy)
+      save max-cy, cy
+
+    case is-below(cz, min-cz)
+      save min-cz, cz
+
+    case is-above(cz, max-cz)
+      save max-cz, cz
+
+    save idx, add(idx, 1)
+
+  firm ex, subtract(max-cx, min-cx)
+  firm ey, subtract(max-cy, min-cy)
+  firm ez, subtract(max-cz, min-cz)
+
+  flex axis, 0
+  flex axis-min, min-cx
+  flex axis-span, ex
+
+  case is-above(ey, axis-span)
+    save axis, 1
+    save axis-min, min-cy
+    save axis-span, ey
+
+  case is-above(ez, axis-span)
+    save axis, 2
+    save axis-min, min-cz
+    save axis-span, ez
+
+  # Evaluate 7 candidate split planes with Surface Area
+  # Heuristic.
+  flex split-pos, add(axis-min, multiply(0.5, axis-span))
+  flex best-cost, 1000000000000000000000000000000.0
+
+  case is-above(axis-span, 0.000000000001)
+    flex plane, 1
+
+    walk case, is-below(plane, 8)
+      firm frac, divide(to-decimal(plane), 8.0)
+      firm candidate, add(axis-min, multiply(frac, axis-span))
+      flex left-count, 0
+      flex right-count, 0
+      flex has-left, false
+      flex has-right, false
+      flex left-box, bounds
+      flex right-box, bounds
+      flex scan, start
+
+      walk case, is-below(scan, limit)
+        firm b, boxes.at(primitives.at(scan))
+        firm c, box-centroid-axis(b, axis)
+
+        fork
+          case is-below(c, candidate)
+            fork
+              case has-left
+                save left-box, box-merge-3(left-box, b)
+              miss
+                save left-box, b
+                save has-left, true
+
+            save left-count, add(left-count, 1)
+          miss
+            fork
+              case has-right
+                save right-box, box-merge-3(right-box, b)
+              miss
+                save right-box, b
+                save has-right, true
+
+            save right-count, add(right-count, 1)
+
+        save scan, add(scan, 1)
+
+      case
+        and
+          is-above(left-count, 0)
+          is-above(right-count, 0)
+
+        firm cost
+          add multiply(to-decimal(left-count), box-surface-area(left-box))
+            multiply(to-decimal(right-count), box-surface-area(right-box))
+
+        case is-below(cost, best-cost)
+          save best-cost, cost
+          save split-pos, candidate
+
+      save plane, add(plane, 1)
+
+  # Partition primitives in place around `split-pos`.
+  flex left-list, make list
+  flex right-list, make list
+  flex part, start
+
+  walk case, is-below(part, limit)
+    firm prim, primitives.at(part)
+    firm c, box-centroid-axis(boxes.at(prim), axis)
+
+    fork
+      case is-below(c, split-pos)
+        left-list.push(prim)
+      miss
+        right-list.push(prim)
+
+    save part, add(part, 1)
+
+  flex split-count, left-list.length
+
+  # Fallback to exact median split if all centroids coincided.
+  fork
+    case
+      or
+        is-equal(split-count, 0)
+        is-equal(split-count, count)
+
+      save split-count, divide(count, 2)
+    miss
+      flex write, start
+      flex li, 0
+
+      walk case, is-below(li, left-list.length)
+        primitives.set(write, left-list.at(li))
+
+        save write, add(write, 1)
+        save li, add(li, 1)
+
+      flex ri, 0
+
+      walk case, is-below(ri, right-list.length)
+        primitives.set(write, right-list.at(ri))
+
+        save write, add(write, 1)
+        save ri, add(ri, 1)
+
+  firm left-child
+    call build-node
+      bind nodes, nodes
+      bind boxes, boxes
+      bind primitives, primitives
+      bind start, start
+      bind count, split-count
+  firm right-child
+    call build-node
+      bind nodes, nodes
+      bind boxes, boxes
+      bind primitives, primitives
+      bind start, add(start, split-count)
+      bind count, subtract(count, split-count)
+
+  nodes.set node-index
+    make bvh-node
+      bind bounds, bounds
+      bind left, left-child
+      bind right, right-child
+      bind start, start
+      bind count, 0
+
+  back node-index
+
+# Build a flat arena-indexed 3D BVH over `boxes`.
+task build
+  take boxes, like list, like bounding-box-3
+  like bvh-3
+
+  flex nodes, make list
+  flex primitives, make list
+  flex idx, 0
+
+  walk case, is-below(idx, boxes.length)
+    primitives.push(idx)
+
+    save idx, add(idx, 1)
+
+  case is-above(boxes.length, 0)
+    call build-node
+      bind nodes, nodes
+      bind boxes, boxes
+      bind primitives, primitives
+      bind start, 0
+      bind count, boxes.length
+
+  back
+    make bvh-3
+      bind nodes, nodes
+      bind primitives, primitives
+      bind boxes, boxes

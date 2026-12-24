@@ -1,0 +1,610 @@
+# Verification and performance suite for core compiler, stdlib,
+# and grammar multipliers (C-01, C-02, C-03, C-05, C-10).
+#
+# Covers:
+# - C-03: `resource-bounds`, `session-types`, `separation-logic`
+#   catch real violations AND complete in milliseconds on a
+#   500-function annotation-free synthetic program
+# - C-05: `ir/simplifying` `simplify` / `fill-templates` folds
+#   module-constant templates identically with O(1) change
+#   tracking and O(1) `roots` hash lookup
+# - C-01: `text/unicode` `rune-count`, `byte-count`, `from-runes`
+#   match ASCII, BMP, CJK, astral emoji, and lone-surrogate rules
+#   without O(N^2) blowup
+# - C-10: `@fate/data` (`scan`, `toml`, `csv`) cached singletons
+#   and `@fate/grammar/engine` pre-decoded code-point matching +
+#   integer packrat memo keys over 500-line inputs
+
+load @fate/base/boolean
+  find and
+  find not
+
+load @fate/base/list
+  find list
+  find join
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains, name text-contains
+
+load @fate/base/text/unicode
+  find rune-count
+  find byte-count
+  find to-runes
+  find from-runes
+
+load @fate/base/time
+  find now-instant
+
+load @fate/data/base
+  find data
+
+load @fate/data/scan
+  find scan
+
+load @fate/data/toml
+  find parse, name parse-toml
+
+load @fate/data/csv
+  find parse-rows
+
+load @fate/grammar/engine
+  find grammar-pattern
+  find grammar-rule
+  find make-grammar-engine
+  find run-grammar-engine
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse, name parse-tree
+
+load @fate/compiler/parser/diagnostic
+  find diagnostic
+  find severity
+
+load @fate/compiler/compile/templates
+  find expand-templates
+
+load @fate/compiler/compile/minting
+  find mill, name mill-tree
+
+load @fate/compiler/compile/node
+  find statement
+  find expression
+
+load @fate/compiler/check/checker-switches
+  find checker-switches
+
+load @fate/compiler/check/resolving
+  find resolve-program
+
+load @fate/compiler/check/inferring/main
+  find infer-program
+
+load @fate/compiler/check/resource-bounds
+  find check-resource-bounds
+  find audit-resource-bounds
+  find check-n-plus-one-queries
+
+load @fate/compiler/check/session-types
+  find check-session-types
+
+load @fate/compiler/check/separation-logic
+  find check-separation-logic
+
+load @fate/compiler/ir/simplifying
+  find simplify
+
+task default-switches, mark private
+  like checker-switches
+
+  back
+    make checker-switches
+      bind await-outside, true
+      bind seam, false
+      bind strict, false
+      bind ambiguous, true
+      bind widths, false
+
+form compiled-probe
+  link parsed-ok, like boolean
+  link frontend-ok, like boolean
+  link program, like list, like statement
+
+task compile-probe, mark private
+  take source, like text
+  take file-name, like text
+  like compiled-probe
+
+  firm parsed
+    parse-tree
+      make token-source
+        bind file, file-name
+        bind text, source
+
+  case not(parsed.ok)
+    back
+      make compiled-probe
+        bind parsed-ok, false
+        bind frontend-ok, false
+        bind program, make list
+
+  flex empty-templates, make hash
+  flex empty-enums, make hash
+  flex empty-problems, make list
+  firm expanded
+    expand-templates(parsed.tree, empty-templates, empty-enums, empty-problems)
+  firm no-role, make none
+  firm milled, mill-tree(expanded, file-name, no-role, false)
+
+  case not(milled.ok)
+    back
+      make compiled-probe
+        bind parsed-ok, false
+        bind frontend-ok, false
+        bind program, make list
+
+  flex empty-groups, make hash
+  firm no-scope, make none
+  firm no-only, make none
+  firm resolved
+    resolve-program(milled.program, file-name, empty-groups, no-scope, no-only)
+  firm no-profile, make none
+  flex infer-groups, make hash
+  firm checked
+    infer-program milled.program
+      file-name
+      false
+      no-only
+      default-switches()
+      no-profile
+      infer-groups
+  flex error-count, 0
+
+  walk resolved
+    take item
+
+    case is-unequal(item.severity, make severity.warning)
+      save error-count, add(error-count, 1)
+
+  walk checked.diagnostics
+    take item
+
+    case is-unequal(item.severity, make severity.warning)
+      save error-count, add(error-count, 1)
+
+  back
+    make compiled-probe
+      bind parsed-ok, true
+      bind frontend-ok, is-equal(error-count, 0)
+      bind program, checked.program
+
+task has-diagnostic-fragment, mark private
+  take diagnostics, like list, like diagnostic
+  take fragment, like text
+  like boolean
+
+  walk diagnostics
+    take item
+
+    fork test, text-contains(item.message, fragment)
+      hold back true
+
+  back false
+
+task build-synthetic-plain-program, mark private
+  take count, like number
+  like list, like statement
+
+  firm seed-source
+    role fate
+      task plain-worker
+        take x, like number
+        like number
+        firm doubled, add(x, x)
+        firm shifted, add(doubled, 1)
+        back shifted
+
+  firm seed, compile-probe(seed-source, 'synthetic-seed.term')
+  flex statements, like list, like statement
+    make list
+
+  case is-equal(seed.program.length, 0)
+    back statements
+
+  firm template-stmt, seed.program.get(0)
+  flex index, 0
+
+  walk case, is-below(index, count)
+    statements.push(template-stmt)
+    save index, add(index, 1)
+
+  back statements
+
+task no-foreign, mark private
+  take given, like statement
+  like boolean
+
+  back false
+
+task program-has-string-literal, mark private
+  take program, like list, like statement
+  take target-value, like text
+  like boolean
+
+  walk program
+    take stmt
+
+    sift stmt
+      case function
+        take body
+        walk body
+          take inner
+          sift inner
+            case return
+              take value
+              sift value
+                case some
+                  take expr
+                  sift expr
+                    case string
+                      take value, name literal-text
+                      case is-equal(literal-text, target-value)
+                        back true
+                    miss flex skip-a, 0
+                case none
+                  flex skip-b, 0
+            miss flex skip-c, 0
+      miss flex skip-d, 0
+
+  back false
+
+task program-has-function-name, mark private
+  take program, like list, like statement
+  take target-name, like text
+  like boolean
+
+  walk program
+    take stmt
+
+    sift stmt
+      case function
+        take name
+        case is-equal(name, target-name)
+          back true
+      miss flex skip-fn, 0
+
+  back false
+
+# ---- C-03: resource-bounds, session-types, separation-logic ----
+test 'C-03 gates catch real alloc-0, N+1, session, and separation violations'
+  firm alloc-source
+    role fate
+      task helper-alloc
+        take count, like number
+        like list, like number
+        flex items, make list
+        items.push(count)
+        back items
+
+      task bad-transitive-alloc
+        need alloc-0
+        take value, like number
+        like number
+        firm allocated, helper-alloc(value)
+        back allocated.length
+
+      task query-one
+        take sql-text, like text
+        take row-id, like number
+        like text
+        back sql-text
+
+      task load-user
+        take row-id, like number
+        like text
+        back query-one('SELECT name FROM users WHERE id = $1', row-id)
+
+      task bad-n-plus-one
+        take ids, like list, like number
+        like number
+        flex seen, 0
+        walk ids
+          take row-id
+          firm loaded, load-user(row-id)
+          save seen, add(seen, 1)
+        back seen
+
+  firm alloc-probe, compile-probe(alloc-source, 'c03-resource.term')
+  firm resource-diags, check-resource-bounds(alloc-probe.program, 'c03-resource.term')
+  firm n-plus-one-diags, check-n-plus-one-queries(alloc-probe.program, 'c03-resource.term')
+  firm full-audit, audit-resource-bounds(alloc-probe.program, 'c03-resource.term')
+
+  want, alloc-probe.parsed-ok
+  want, alloc-probe.frontend-ok
+  want, has-diagnostic-fragment(resource-diags, 'transitive allocation')
+  want, has-diagnostic-fragment(resource-diags, 'bad-n-plus-one')
+  want, has-diagnostic-fragment(n-plus-one-diags, 'transitive query')
+  want, not(full-audit.ok)
+
+  firm session-source
+    role fate
+      form session-send
+        mark sole
+        link token, like number
+
+      task session-receive
+        take endpoint, like session-send
+        like text
+        back 'wrong'
+
+      task bad-session
+        take channel, like session-send
+        like text
+        firm first, session-receive(channel)
+        firm second, session-receive(channel)
+        back first
+
+  firm session-probe, compile-probe(session-source, 'c03-session.term')
+  firm session-diags, check-session-types(session-probe.program, 'c03-session.term')
+
+  want, session-probe.parsed-ok
+  want, session-probe.frontend-ok
+  want, has-diagnostic-fragment(session-diags, 'protocol mismatch')
+  want, has-diagnostic-fragment(session-diags, 'already stepped')
+
+  firm sep-source
+    role fate
+      task full-permission
+        like number
+        back 1
+
+      task split-permission
+        take handle, like number
+        like number
+        back handle
+
+      task write-permission
+        take handle, like number
+        like number
+        back handle
+
+      task ghost-permission
+        like number
+        back 1
+
+      task read-permission
+        take handle, like number
+        like number
+        back handle
+
+      task bad-sep
+        like number
+        firm exclusive, full-permission()
+        firm share, split-permission(exclusive)
+        firm ghost-handle, ghost-permission()
+        firm leak, read-permission(ghost-handle)
+        back write-permission(share)
+
+  firm sep-probe, compile-probe(sep-source, 'c03-sep.term')
+  firm sep-diags, check-separation-logic(sep-probe.program, 'c03-sep.term')
+
+  want, sep-probe.parsed-ok
+  want, sep-probe.frontend-ok
+  want, has-diagnostic-fragment(sep-diags, 'shared permission 1/2')
+  want, has-diagnostic-fragment(sep-diags, 'ghost permission')
+
+test 'C-03 gates fast-exit in milliseconds on a 500-function annotation-free program'
+  firm big-program, build-synthetic-plain-program(500)
+
+  want, is-equal(big-program.length, 500)
+
+  firm started, now-instant()
+  firm resource-diags, check-resource-bounds(big-program, 'synthetic-500.term')
+  firm session-diags, check-session-types(big-program, 'synthetic-500.term')
+  firm sep-diags, check-separation-logic(big-program, 'synthetic-500.term')
+  firm elapsed-ms, now-instant().difference(started).to-milliseconds()
+
+  want, is-equal(resource-diags.length, 0)
+  want, is-equal(session-diags.length, 0)
+  want, is-equal(sep-diags.length, 0)
+  want, is-below(elapsed-ms, 500)
+
+# ---- C-05: ir/simplifying fill-templates O(1) changed + roots hash ----
+test 'C-05 simplify folds module-constant templates and respects roots hash'
+  firm source
+    role fate
+      firm prefix, 'release'
+      firm version, '42'
+
+      task greet-constant
+        like text
+        back '\{prefix\}-\{version\}'
+
+      task greet-shadowed
+        take prefix, like text
+        like text
+        back '\{prefix\}-\{version\}'
+
+      task tiny-unused
+        take n, like number
+        like number
+        back add(n, 1)
+
+      task tiny-kept-root
+        take n, like number
+        like number
+        back add(n, 2)
+
+  firm probe, compile-probe(source, 'c05-simplify.term')
+
+  want, probe.parsed-ok
+  want, probe.frontend-ok
+
+  flex root-names, like list, like text
+    make list
+  root-names.push('greet-constant')
+  root-names.push('greet-shadowed')
+  root-names.push('tiny-kept-root')
+
+  firm some-roots
+    make some
+      bind value, root-names
+
+  firm started, now-instant()
+  firm simplified, simplify(probe.program, some-roots, no-foreign)
+  firm elapsed-ms, now-instant().difference(started).to-milliseconds()
+
+  want, program-has-string-literal(simplified, 'release-42')
+  want, program-has-function-name(simplified, 'tiny-kept-root')
+  want, not(program-has-function-name(simplified, 'tiny-unused'))
+  want, is-below(elapsed-ms, 500)
+
+# ---- C-01: text/unicode zero-alloc rune-count, byte-count, O(N) from-runes ----
+test 'C-01 unicode rune-count, byte-count, and from-runes preserve exact Unicode semantics'
+  want, is-equal(rune-count(''), 0)
+  want, is-equal(byte-count(''), 0)
+  want, is-equal(rune-count('hello world'), 11)
+  want, is-equal(byte-count('hello world'), 11)
+  want, is-equal(rune-count('café'), 4)
+  want, is-equal(byte-count('café'), 5)
+  want, is-equal(rune-count('नमस्ते'), 6)
+  want, is-equal(byte-count('नमस्ते'), 18)
+  want, is-equal(rune-count('世界你好'), 4)
+  want, is-equal(byte-count('世界你好'), 12)
+  want, is-equal(rune-count('𝄞🚀🌍'), 3)
+  want, is-equal(byte-count('𝄞🚀🌍'), 12)
+  want, is-equal(rune-count('aé中🚀'), 4)
+  want, is-equal(byte-count('aé中🚀'), 10)
+
+  flex mixed-parts, like list, like text
+    make list
+  flex i, 0
+
+  walk case, is-below(i, 500)
+    mixed-parts.push('aé中🚀')
+    save i, add(i, 1)
+
+  firm large-text, join(mixed-parts, '')
+  firm runes, to-runes(large-text)
+  firm rebuilt, from-runes(runes)
+
+  want, is-equal(rune-count(large-text), 2000)
+  want, is-equal(byte-count(large-text), 5000)
+  want, is-equal(runes.length, 2000)
+  want, is-equal(rebuilt, large-text)
+
+  flex lone-surrogate, like list, like number
+    make list
+  lone-surrogate.push(55296)
+  firm replaced, from-runes(lone-surrogate)
+
+  want, is-equal(rune-count(replaced), 1)
+  want, is-equal(byte-count(replaced), 3)
+  want, is-equal(to-runes(replaced).get(0), 65533)
+
+# ---- C-10: cached scan/toml/csv engines + fast grammar engine ----
+test 'C-10 scan, toml, csv, and grammar-engine parse 500-line inputs cleanly and rapidly'
+  flex tree-lines, like list, like text
+    make list
+  flex toml-lines, like list, like text
+    make list
+  flex csv-lines, like list, like text
+    make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, 500)
+    hook hold
+      tree-lines.push('item node-{index}, {index}')
+      toml-lines.push('key_{index} = {index}')
+      csv-lines.push('row-{index},"alpha, {index}",{index}')
+      save index, add(index, 1)
+
+  firm tree-doc, join(tree-lines, '\n')
+  firm toml-doc, join(toml-lines, '\n')
+  firm csv-doc, join(csv-lines, '\n')
+
+  firm started-scan, now-instant()
+  firm scanned, scan(tree-doc)
+  firm scan-ms, now-instant().difference(started-scan).to-milliseconds()
+
+  want, is-equal(scanned.length, 500)
+  want, is-below(scan-ms, 2000)
+
+  firm started-toml, now-instant()
+  firm parsed-toml, parse-toml(toml-doc)
+  firm toml-ms, now-instant().difference(started-toml).to-milliseconds()
+
+  sift parsed-toml
+    case hash
+      take list, name toml-entries
+      want, is-equal(toml-entries.length, 500)
+      want, is-equal(toml-entries.get(0).name, 'key_0')
+      want, is-equal(toml-entries.get(499).name, 'key_499')
+    miss want, false
+
+  want, is-below(toml-ms, 2000)
+
+  firm started-csv, now-instant()
+  firm csv-rows, parse-rows(csv-doc, ',')
+  firm csv-ms, now-instant().difference(started-csv).to-milliseconds()
+
+  want, is-equal(csv-rows.length, 500)
+  want, is-equal(csv-rows.get(0).get(0), 'row-0')
+  want, is-equal(csv-rows.get(0).get(1), 'alpha, 0')
+  want, is-equal(csv-rows.get(499).get(2), '499')
+  want, is-below(csv-ms, 2000)
+
+  # Custom semicolon delimiter also caches and parses identically
+  firm semi-rows, parse-rows('a;b;c\n1;2;3', ';')
+
+  want, is-equal(semi-rows.length, 2)
+  want, is-equal(semi-rows.get(1).get(2), '3')
+
+  # Direct grammar-engine verification with Unicode literals + ranges + packrat memo
+  flex rules, like list, like grammar-rule
+    make list
+  rules.push
+    make grammar-rule
+      bind name, 'digit'
+      bind pattern
+        make match-range
+          bind minimum-code, 48
+          bind maximum-code, 57
+  rules.push
+    make grammar-rule
+      bind name, 'tag'
+      bind pattern
+        make match-literal
+          bind value, 'é🚀:'
+  flex pair-items, like list, like grammar-pattern
+    make list
+  pair-items.push(make match-reference, bind rule-name, 'tag')
+  pair-items.push
+    make match-repeat
+      bind inner, make match-reference, bind rule-name, 'digit'
+      bind minimum-count, 1
+  rules.push
+    make grammar-rule
+      bind name, 'doc'
+      bind pattern
+        make match-sequence
+          bind items, pair-items
+
+  firm engine, make-grammar-engine('doc', rules)
+  firm outcome, run-grammar-engine(engine, 'é🚀:12345')
+
+  sift outcome.value
+    case some
+      take value, name matched
+      want, is-equal(matched.rule-name, 'doc')
+      want, is-equal(matched.matched-text, 'é🚀:12345')
+      want, is-equal(matched.start-offset, 0)
+      want, is-equal(matched.end-offset, 8)
+    case none
+      want, false

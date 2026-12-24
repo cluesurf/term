@@ -1,6 +1,6 @@
 // Node raising directory and exclusive-file creation calls over `node:fs`
 // `*Sync`. Answers `[code, step, text]` with empty strings when carried out.
-// Reached only through `@term/base/file/create`.
+// Reached only through `@fate/base/file/create`.
 import * as fileCreateFs from 'node:fs'
 
 const fileCreateRefusal = (problem: unknown): Array<string> => {

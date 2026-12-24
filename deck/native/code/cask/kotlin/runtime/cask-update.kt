@@ -13,7 +13,7 @@
 //
 // Nothing here trusts the network: a manifest is used only after its exact bytes verify (Ed25519) against the key
 // inside the APK (`update-key.ed25519`, the 32 raw bytes of the public key), and an asset only after its sha256 equals
-// the one the signed manifest names. The verify is @term/base's own: `eddsa.verify`, the runtime its
+// the one the signed manifest names. The verify is @fate/base's own: `eddsa.verify`, the runtime its
 // cryptography/signature `verify` forwards to on Kotlin, which ../cask.tree docks so it is in every cask program. It is
 // called here, on the worker thread, because a Term task cannot run off the main thread.
 import android.os.Handler

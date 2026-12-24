@@ -11,7 +11,7 @@ import kotlin.math.max
 
 // Kotlin/JVM local IPC Unix domain socket runtime shim over
 // `java.net.StandardProtocolFamily.UNIX` and NIO channels.
-// Reached only through `@term/base/system/ipc`.
+// Reached only through `@fate/base/system/ipc`.
 object systemIpc {
     private val nextId = AtomicLong(1L)
     private val servers = ConcurrentHashMap<Long, Pair<ServerSocketChannel, String>>()

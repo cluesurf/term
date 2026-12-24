@@ -1,0 +1,2554 @@
+# TIERED REGEX LOWERING ENGINE for `pattern()`: inspects the
+# parsed `pattern-node` AST and lowers it to the
+# lowest-complexity sound form for the target backend (`ts`,
+# `rust`, `swift`, `kotlin`, `generic`):
+#
+# Level 0 (`direct`): literal exact (`^foo$`), substring
+# (`foo`), prefix (`^foo`), suffix (`foo$`), single char-class
+# (`^[a-z]+$`), or literal alternation (`^(foo|bar)$`) Level 1
+# (`native`): backend capability check (`supports-native`) ->
+# translates Term `\u(hex)` / `\x(hex)` to native regex syntax
+# (`\u{hex}` / `\xHH`) with identical semantics Level 2 (`dfa`):
+# purely regular AST -> Thompson NFA -> subset-construction DFA
+# -> Hopcroft state minimization (falling back to Thompson NFA
+# if DFA states exceed budget 256) Level 3 (`vm`): extended PCRE
+# bytecode VM (backreferences, lookahead/lookbehind,
+# atomic/possessive, recursion, conditionals, branch reset,
+# interpolations) with required-literal prefix prefilter
+#
+# Browser-safe, pure Term.
+load @fate/base/list
+  find list
+  find get
+  find join
+  find sort
+  find contains, name list-contains
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/ordering
+  find ordering
+  find from-numbers
+
+load @fate/base/bit
+  find bitwise-or
+  find shift-left
+  find bitwise-and
+  find unsigned-shift-right
+
+load @fate/base/text
+  find substring
+
+load @fate/base/text/unicode
+  find from-runes
+
+load ./form
+  find char-range
+  find pattern-node
+  find pattern-read
+  find pattern-features
+  find direct-plan
+  find nfa-edge
+  find nfa-state
+  find nfa-program
+  find dfa-transition
+  find dfa-state
+  find dfa-program
+  find vm-inst
+  find vm-program
+  find compiled-pattern
+
+load ./read
+  find parse-pattern
+  find expand-shorthand-ranges
+  find is-negated-shorthand
+
+# ---- internal shared builders ----
+form feature-acc, mark shared
+  link has-backref, like boolean
+  link has-lookahead, like boolean
+  link has-lookbehind, like boolean
+  link has-atomic, like boolean
+  link has-possessive, like boolean
+  link has-recursion, like boolean
+  link has-conditional, like boolean
+  link has-branch-reset, like boolean
+  link has-inline-flags, like boolean
+  link has-interp, like boolean
+  link has-captures, like boolean
+  link has-named-captures, like boolean
+  link has-anchors, like boolean
+  link has-word-boundary, like boolean
+  link has-non-ascii, like boolean
+  link has-lazy, like boolean
+
+form nfa-builder, mark shared
+  link states, like list, like nfa-state
+
+form nfa-frag
+  link start, like number
+  link end, like number
+
+form vm-builder, mark shared
+  link code, like list, like vm-inst
+  link named-groups
+    like hash
+      like text
+      like number
+  link group-entry
+    like hash
+      like number
+      like number
+  link group-exit
+    like hash
+      like number
+      like number
+
+form anchor-strip
+  link body, like pattern-node
+  link anchored-start, like boolean
+  link anchored-end, like boolean
+
+form direct-bitset
+  link w0, like number
+  link w1, like number
+  link w2, like number
+  link w3, like number
+  link overflow, like list, like char-range
+
+# ---- helpers ----
+task compare-nums, mark private
+  take a, like number
+  take b, like number
+  like ordering
+
+  back from-numbers(a, b)
+
+task compare-ranges, mark private
+  take a, like char-range
+  take b, like char-range
+  like ordering
+
+  back from-numbers(a.low, b.low)
+
+task normalize-ranges, mark private
+  take ranges, like list, like char-range
+  like list, like char-range
+
+  case is-equal(ranges.length, 0)
+    back make list
+
+  firm sorted, sort(ranges, compare-ranges)
+  flex out, make list
+
+  walk sorted
+    take rg
+
+    fork
+      case is-above(out.length, 0)
+        firm last-idx, subtract(out.length, 1)
+        firm last, get(out, last-idx)
+
+        fork
+          case is-maximum(rg.low, add(last.high, 1))
+            flex nh, last.high
+
+            case is-above(rg.high, nh)
+              save nh, rg.high
+
+            out.set last-idx
+              make char-range
+                bind low, last.low
+                bind high, nh
+          miss
+            out.push(rg)
+      miss
+        out.push(rg)
+
+  back out
+
+task code-in-ranges, mark private
+  take code, like number
+  take ranges, like list, like char-range
+  take negated, like boolean
+  like boolean
+
+  flex hit, false
+
+  walk ranges
+    take rg
+
+    case
+      and
+        is-minimum(code, rg.low)
+        is-maximum(code, rg.high)
+
+      save hit, true
+
+      halt
+
+  case negated
+    back not(hit)
+
+  back hit
+
+task build-direct-bitset, mark private
+  take ranges, like list, like char-range
+  like direct-bitset
+
+  firm merged, normalize-ranges(ranges)
+
+  flex w0, 0
+  flex w1, 0
+  flex w2, 0
+  flex w3, 0
+  flex overflow, make list
+
+  walk merged
+    take rg
+    flex alo, rg.low
+    case is-below(alo, 0)
+      save alo, 0
+
+    flex ahi, rg.high
+
+    case is-above(ahi, 127)
+      save ahi, 127
+
+    case is-maximum(alo, ahi)
+      flex c, alo
+
+      walk case, is-maximum(c, ahi)
+        fork
+          case is-below(c, 32)
+            save w0, bitwise-or(w0, shift-left(1, c))
+          miss
+            fork
+              case is-below(c, 64)
+                save w1, bitwise-or(w1, shift-left(1, subtract(c, 32)))
+              miss
+                fork
+                  case is-below(c, 96)
+                    save w2, bitwise-or(w2, shift-left(1, subtract(c, 64)))
+                  miss
+                    save w3, bitwise-or(w3, shift-left(1, subtract(c, 96)))
+
+        save c, add(c, 1)
+
+    case is-minimum(rg.high, 128)
+      flex olo, rg.low
+
+      case is-below(olo, 128)
+        save olo, 128
+
+      overflow.push
+        make char-range
+          bind low, olo
+          bind high, rg.high
+
+  back
+    make direct-bitset
+      bind w0, w0
+      bind w1, w1
+      bind w2, w2
+      bind w3, w3
+      bind overflow, overflow
+
+# ---- 1. Feature analysis ----
+task scan-features, mark private
+  take node, like pattern-node
+  take acc, like feature-acc
+  like void
+
+  sift node
+    case pat-alt
+      take start, name astart
+      take end, name aend
+      take branches
+
+      walk branches
+        take br
+        scan-features(br, acc)
+
+    case pat-seq
+      take start, name sstart
+      take end, name send
+      take items
+
+      walk items
+        take it
+        scan-features(it, acc)
+
+    case pat-lit
+      take start, name lstart
+      take end, name lend
+      take code
+
+      case is-minimum(code, 128)
+        save acc.has-non-ascii, true
+
+    case pat-anchor
+      take start, name anstart
+      take end, name anend
+      take anchor-kind, name akind
+      save acc.has-anchors, true
+
+      case
+        or
+          is-equal(akind, 'word-boundary')
+          is-equal(akind, 'non-word-boundary')
+
+        save acc.has-word-boundary, true
+
+    case pat-class
+      take start, name cstart
+      take end, name cend
+      take negated, name cneg
+      take ranges, name cranges
+      take posix, name cposix
+      take shorthands, name cshort
+
+      walk cranges
+        take rg
+
+        case is-minimum(rg.high, 128)
+          save acc.has-non-ascii, true
+
+    case pat-repeat
+      take start, name rstart
+      take end, name rend
+      take body, name rbody
+      take min, name rmin
+      take max, name rmax
+      take mode, name rmode
+
+      case is-equal(rmode, 'lazy')
+        save acc.has-lazy, true
+
+      case is-equal(rmode, 'possessive')
+        save acc.has-possessive, true
+
+      scan-features(rbody, acc)
+
+    case pat-group
+      take start, name gstart
+      take end, name gend
+      take group-kind, name gkind
+      take group-index, name gidx
+      take group-name, name gname
+      take flags-on, name gfon
+      take flags-off, name gfoff
+      take body, name gbody
+
+      case is-equal(gkind, 'capture')
+        save acc.has-captures, true
+
+      case is-equal(gkind, 'named')
+        save acc.has-captures, true
+        save acc.has-named-captures, true
+
+      case is-equal(gkind, 'atomic')
+        save acc.has-atomic, true
+
+      case is-equal(gkind, 'branch-reset')
+        save acc.has-branch-reset, true
+
+      case is-equal(gkind, 'flags')
+        save acc.has-inline-flags, true
+
+      scan-features(gbody, acc)
+
+    case pat-lookaround
+      take start, name lkstart
+      take end, name lkend
+      take direction, name lkdir
+      take positive, name lkpos
+      take body, name lkbody
+
+      fork
+        case is-equal(lkdir, 'ahead')
+          save acc.has-lookahead, true
+        miss
+          save acc.has-lookbehind, true
+
+      scan-features(lkbody, acc)
+
+    case pat-backref
+      save acc.has-backref, true
+    case pat-recurse
+      save acc.has-recursion, true
+
+    case pat-conditional
+      take start, name cdstart
+      take end, name cdend
+      take cond-index, name cdidx
+      take cond-name, name cdname
+      take yes-branch, name cdyes
+      take no-branch, name cdno
+      save acc.has-conditional, true
+
+      scan-features(cdyes, acc)
+
+      sift cdno
+        case some
+          take nb
+          scan-features(nb, acc)
+        case none
+          firm nothing, 0
+
+    case pat-interp
+      save acc.has-interp, true
+    miss firm nothing, 0
+
+# Compute the exact feature flags of a `pattern-node` AST.
+task analyze-pattern-features
+  take ast, like pattern-node
+  take group-count, like number
+  like pattern-features
+
+  firm acc
+    make feature-acc
+      bind has-backref, false
+      bind has-lookahead, false
+      bind has-lookbehind, false
+      bind has-atomic, false
+      bind has-possessive, false
+      bind has-recursion, false
+      bind has-conditional, false
+      bind has-branch-reset, false
+      bind has-inline-flags, false
+      bind has-interp, false
+      bind has-captures, false
+      bind has-named-captures, false
+      bind has-anchors, false
+      bind has-word-boundary, false
+      bind has-non-ascii, false
+      bind has-lazy, false
+
+  scan-features(ast, acc)
+
+  back
+    make pattern-features
+      bind has-backref, acc.has-backref
+      bind has-lookahead, acc.has-lookahead
+      bind has-lookbehind, acc.has-lookbehind
+      bind has-atomic, acc.has-atomic
+      bind has-possessive, acc.has-possessive
+      bind has-recursion, acc.has-recursion
+      bind has-conditional, acc.has-conditional
+      bind has-branch-reset, acc.has-branch-reset
+      bind has-inline-flags, acc.has-inline-flags
+      bind has-interp, acc.has-interp
+      bind has-captures, acc.has-captures
+      bind has-named-captures, acc.has-named-captures
+      bind has-anchors, acc.has-anchors
+      bind has-word-boundary, acc.has-word-boundary
+      bind has-non-ascii, acc.has-non-ascii
+      bind has-lazy, acc.has-lazy
+      bind capture-count, group-count
+
+# ---- 2. Backend capability matrix ----
+# True when `target` (`ts`, `rust`, `swift`, `kotlin`,
+# `generic`) natively supports every feature in `features` with
+# identical semantics (enabling Level 1 native passthrough).
+task supports-native
+  take features, like pattern-features
+  take target, like text
+  like boolean
+
+  case
+    or
+      features.has-recursion
+      features.has-conditional
+      features.has-branch-reset
+      features.has-interp
+
+    back false
+  case is-equal(target, 'generic')
+    back false
+
+  case is-equal(target, 'ts')
+    case
+      or
+        features.has-atomic
+        features.has-possessive
+        features.has-inline-flags
+
+      back false
+
+    back true
+
+  case is-equal(target, 'rust')
+    case
+      or
+        features.has-lookahead
+        features.has-lookbehind
+        features.has-backref
+        features.has-atomic
+        features.has-possessive
+
+      back false
+
+    back true
+
+  case
+    or
+      is-equal(target, 'swift')
+      is-equal(target, 'kotlin')
+
+    back true
+
+  back false
+
+# True when the AST is strictly regular and safe for Level 2
+# Thompson NFA / Hopcroft-minimized DFA execution.
+task is-dfa-eligible
+  take features, like pattern-features
+  like boolean
+
+  back
+    not
+      or
+        features.has-backref
+        features.has-lookahead
+        features.has-lookbehind
+        features.has-atomic
+        features.has-possessive
+        features.has-recursion
+        features.has-conditional
+        features.has-branch-reset
+        features.has-inline-flags
+        features.has-interp
+        features.has-word-boundary
+        features.has-captures
+        features.has-lazy
+
+# ---- 3. Level 0 direct matcher detection ----
+task unwrap-noncap, mark private
+  take node, like pattern-node
+  like pattern-node
+
+  sift node
+    case pat-group
+      take start, name gstart
+      take end, name gend
+      take group-kind, name gkind
+      take group-index, name gidx
+      take group-name, name gname
+      take flags-on, name gfon
+      take flags-off, name gfoff
+      take body, name gbody
+
+      case is-equal(gkind, 'non-capture')
+        back unwrap-noncap(gbody)
+
+      back node
+
+    miss back node
+
+task extract-pure-literal, mark private
+  take node, like pattern-node
+  like maybe, like text
+
+  firm n, unwrap-noncap(node)
+
+  sift n
+    case pat-empty
+      back make some, ''
+
+    case pat-lit
+      take start, name lstart
+      take end, name lend
+      take code
+      flex rs, make list
+
+      rs.push(code)
+
+      firm one-text, from-runes(rs)
+      back make some, one-text
+
+    case pat-seq
+      take start, name sstart
+      take end, name send
+      take items
+      flex runes, make list
+
+      walk items
+        take it
+        firm u, unwrap-noncap(it)
+
+        sift u
+          case pat-lit
+            take start, name is1
+            take end, name ie1
+            take code, name c
+            runes.push(c)
+          case pat-empty
+            firm nothing, 0
+          miss back make none
+
+      firm seq-text, from-runes(runes)
+      back make some, seq-text
+
+    miss back make none
+
+task strip-outer-anchors, mark private
+  take ast, like pattern-node
+  like anchor-strip
+
+  firm n, unwrap-noncap(ast)
+
+  sift n
+    case pat-seq
+      take start, name sstart
+      take end, name send
+      take items
+      flex a-start, false
+      flex a-end, false
+      flex lo, 0
+      flex hi, items.length
+
+      case is-above(hi, lo)
+        firm first, unwrap-noncap(get(items, lo))
+
+        sift first
+          case pat-anchor
+            take start, name as1
+            take end, name ae1
+            take anchor-kind, name ak1
+
+            case
+              or
+                is-equal(ak1, 'start')
+                is-equal(ak1, 'text-start')
+
+              save a-start, true
+              save lo, add(lo, 1)
+
+          miss firm nothing, 0
+
+      case is-above(hi, lo)
+        firm last, unwrap-noncap(get(items, subtract(hi, 1)))
+
+        sift last
+          case pat-anchor
+            take start, name as2
+            take end, name ae2
+            take anchor-kind, name ak2
+
+            case
+              or
+                is-equal(ak2, 'end')
+                is-equal(ak2, 'text-end')
+
+              save a-end, true
+              save hi, subtract(hi, 1)
+
+          miss firm nothing, 0
+
+      flex mid, make list
+      flex k, lo
+
+      walk case, is-below(k, hi)
+        mid.push(get(items, k))
+
+        save k, add(k, 1)
+
+      flex body
+        make pat-empty
+          bind start, sstart
+          bind end, send
+
+      fork
+        case is-equal(mid.length, 1)
+          save body, get(mid, 0)
+        miss
+          case is-above(mid.length, 1)
+            save body
+              make pat-seq
+                bind start, sstart
+                bind end, send
+                bind items, mid
+
+      back
+        make anchor-strip
+          bind body, body
+          bind anchored-start, a-start
+          bind anchored-end, a-end
+
+    miss
+      back
+        make anchor-strip
+          bind body, n
+          bind anchored-start, false
+          bind anchored-end, false
+
+task try-direct-plan, mark private
+  take ast, like pattern-node
+  take features, like pattern-features
+  like maybe, like direct-plan
+
+  case
+    or
+      features.has-captures
+      features.has-backref
+      features.has-lookahead
+      features.has-lookbehind
+      features.has-recursion
+      features.has-conditional
+      features.has-interp
+      features.has-inline-flags
+      features.has-word-boundary
+
+    back make none
+
+  firm stripped, strip-outer-anchors(ast)
+  flex body, unwrap-noncap(stripped.body)
+
+  # 1. Exact / prefix / suffix / contains pure literal
+  sift extract-pure-literal(body)
+    case some
+      take lit
+      flex kind, 'contains'
+
+      fork
+        case
+          and
+            stripped.anchored-start
+            stripped.anchored-end
+
+          save kind, 'exact'
+        miss
+          fork
+            case stripped.anchored-start
+              save kind, 'prefix'
+            miss
+              case stripped.anchored-end
+                save kind, 'suffix'
+
+      back
+        make some
+          make direct-plan
+            bind direct-kind, kind
+            bind literal, lit
+            bind literals, make list
+            bind w0, 0
+            bind w1, 0
+            bind w2, 0
+            bind w3, 0
+            bind overflow, make list
+            bind negated, false
+            bind min-len, 0
+            bind max-len, -1
+
+    case none
+      firm nothing, 0
+
+  # 2. Anchored single character-class scan (`^[a-z]+$`, `^\d{2,4}$`, `^[0-9]*$`)
+  case
+    and
+      stripped.anchored-start
+      stripped.anchored-end
+
+    sift body
+      case pat-repeat
+        take start, name rstart
+        take end, name rend
+        take body, name rbody
+        take min, name rmin
+        take max, name rmax
+        take mode, name rmode
+        firm inner, unwrap-noncap(rbody)
+
+        sift inner
+          case pat-class
+            take start, name cs
+            take end, name ce
+            take negated, name cneg
+            take ranges, name cranges
+            take posix, name cpos
+            take shorthands, name csh
+            firm bs, build-direct-bitset(cranges)
+
+            back
+              make some
+                make direct-plan
+                  bind direct-kind, 'char-class'
+                  bind literal, ''
+                  bind literals, make list
+                  bind w0, bs.w0
+                  bind w1, bs.w1
+                  bind w2, bs.w2
+                  bind w3, bs.w3
+                  bind overflow, bs.overflow
+                  bind negated, cneg
+                  bind min-len, rmin
+                  bind max-len, rmax
+
+          case pat-shorthand
+            take start, name ss
+            take end, name se
+            take shorthand-kind, name skind
+            firm rgs, expand-shorthand-ranges(skind)
+            firm bs, build-direct-bitset(rgs)
+
+            back
+              make some
+                make direct-plan
+                  bind direct-kind, 'char-class'
+                  bind literal, ''
+                  bind literals, make list
+                  bind w0, bs.w0
+                  bind w1, bs.w1
+                  bind w2, bs.w2
+                  bind w3, bs.w3
+                  bind overflow, bs.overflow
+                  bind negated, is-negated-shorthand(skind)
+                  bind min-len, rmin
+                  bind max-len, rmax
+
+          miss firm nothing, 0
+
+      case pat-alt
+        take start, name as1
+        take end, name ae1
+        take branches
+        flex lits, make list
+        flex all-lit, true
+
+        walk branches
+          take br
+
+          sift extract-pure-literal(br)
+            case some
+              take lit
+              lits.push(lit)
+            case none
+              save all-lit, false
+
+        case and(all-lit, is-minimum(lits.length, 2))
+          back
+            make some
+              make direct-plan
+                bind direct-kind, 'literal-alt'
+                bind literal, ''
+                bind literals, lits
+                bind w0, 0
+                bind w1, 0
+                bind w2, 0
+                bind w3, 0
+                bind overflow, make list
+                bind negated, false
+                bind min-len, 0
+                bind max-len, -1
+
+      miss firm nothing, 0
+
+  back make none
+
+# ---- 4. Level 1 native backend regex emitter (`\u(hex)` -> `\u{hex}`, `\x(hex)` ->
+# `\xHH` / `\u{hex}`) ----
+task hex-digit-char, mark private
+  take n, like number
+  like text
+
+  firm digits, '0123456789abcdef'
+  back substring(digits, n, add(n, 1))
+
+task to-hex-min, mark private
+  take value, like number
+  take min-digits, like number
+  like text
+
+  flex rev, make list
+  flex v, value
+
+  walk case
+    or
+      is-above(v, 0)
+      is-below(rev.length, min-digits)
+
+    rev.push(hex-digit-char(bitwise-and(v, 15)))
+
+    save v, unsigned-shift-right(v, 4)
+
+  flex out, make list
+  flex i, subtract(rev.length, 1)
+
+  walk case, is-minimum(i, 0)
+    out.push(get(rev, i))
+
+    save i, subtract(i, 1)
+
+  back join(out, '')
+
+task emit-native-code, mark private
+  take code, like number
+  take in-class, like boolean
+  like text
+
+  case is-equal(code, 10)
+    back '\\n'
+  case is-equal(code, 13)
+    back '\\r'
+  case is-equal(code, 9)
+    back '\\t'
+  case is-equal(code, 12)
+    back '\\f'
+  case is-equal(code, 11)
+    back '\\v'
+  case is-equal(code, 0)
+    back '\\x00'
+
+  case is-above(code, 126)
+    case is-maximum(code, 255)
+      back '\\x{to-hex-min(code, 2)}'
+
+    back '\\u\{{to-hex-min(code, 4)}\}'
+
+  case is-below(code, 32)
+    back '\\x{to-hex-min(code, 2)}'
+
+  # escape regex metacharacters
+  flex one, make list
+  one.push(code)
+
+  firm ch, from-runes(one)
+
+  case in-class
+    case
+      or
+        is-equal(code, 92)
+        is-equal(code, 93)
+        is-equal(code, 45)
+        is-equal(code, 94)
+
+      back '\\{ch}'
+
+    back ch
+
+  case
+    or
+      is-equal(code, 92)
+      is-equal(code, 46)
+      is-equal(code, 42)
+      is-equal(code, 43)
+      is-equal(code, 63)
+      is-equal(code, 40)
+      is-equal(code, 41)
+      is-equal(code, 91)
+      is-equal(code, 93)
+      is-equal(code, 123)
+      is-equal(code, 125)
+      is-equal(code, 124)
+      is-equal(code, 94)
+      is-equal(code, 36)
+      is-equal(code, 47)
+
+    back '\\{ch}'
+
+  back ch
+
+task emit-native-shorthand, mark private
+  take kind, like text
+  like text
+
+  case is-equal(kind, 'digit')
+    back '\\d'
+  case is-equal(kind, 'non-digit')
+    back '\\D'
+  case is-equal(kind, 'word')
+    back '\\w'
+  case is-equal(kind, 'non-word')
+    back '\\W'
+  case is-equal(kind, 'space')
+    back '\\s'
+
+  back '\\S'
+
+task emit-native-anchor, mark private
+  take kind, like text
+  take target, like text
+  like text
+
+  case is-equal(kind, 'start')
+    back '^'
+  case is-equal(kind, 'end')
+    back '$'
+  case is-equal(kind, 'word-boundary')
+    back '\\b'
+  case is-equal(kind, 'non-word-boundary')
+    back '\\B'
+
+  case is-equal(kind, 'text-start')
+    case is-equal(target, 'ts')
+      back '^'
+
+    back '\\A'
+
+  case is-equal(kind, 'text-end')
+    case is-equal(target, 'ts')
+      back '$'
+
+    back '\\z'
+
+  case is-equal(target, 'ts')
+    back '$'
+
+  back '\\Z'
+
+# Translate a `pattern-node` AST to clean native regex source
+# for `target` (`\u(hex)` -> `\u{hex}`, `\x(hex)` -> `\xHH` /
+# `\u{hex}`).
+task emit-native-source
+  take node, like pattern-node
+  take target, like text
+  like text
+
+  sift node
+    case pat-empty
+      back ''
+    case pat-lit
+      take start, name ls
+      take end, name le
+      take code
+      back emit-native-code(code, false)
+    case pat-dot
+      back '.'
+    case pat-anchor
+      take start, name ans
+      take end, name ane
+      take anchor-kind, name akind
+      back emit-native-anchor(akind, target)
+    case pat-shorthand
+      take start, name shs
+      take end, name she
+      take shorthand-kind, name skind
+      back emit-native-shorthand(skind)
+
+    case pat-class
+      take start, name cs
+      take end, name ce
+      take negated, name cneg
+      take ranges, name cranges
+      take posix, name cposix
+      take shorthands, name csh
+      flex parts, make list
+
+      parts.push('[')
+
+      case cneg
+        parts.push('^')
+
+      firm norm, normalize-ranges(cranges)
+
+      walk norm
+        take rg
+
+        fork
+          case is-equal(rg.low, rg.high)
+            parts.push(emit-native-code(rg.low, true))
+          miss
+            parts.push '{emit-native-code(rg.low, true)}-{emit-native-code(rg.high, true)}'
+
+      parts.push(']')
+      back join(parts, '')
+
+    case pat-seq
+      take start, name ss
+      take end, name se
+      take items
+      flex parts, make list
+      walk items
+        take it
+        parts.push(emit-native-source(it, target))
+
+      back join(parts, '')
+
+    case pat-alt
+      take start, name als
+      take end, name ale
+      take branches
+      flex parts, make list
+      walk branches
+        take br
+        parts.push(emit-native-source(br, target))
+
+      back join(parts, '|')
+
+    case pat-repeat
+      take start, name rs
+      take end, name re
+      take body, name rbody
+      take min, name rmin
+      take max, name rmax
+      take mode, name rmode
+      firm btxt, emit-native-source(rbody, target)
+      flex qtxt, ''
+
+      fork
+        case and(is-equal(rmin, 0), is-equal(rmax, -1))
+          save qtxt, '*'
+        miss
+          fork
+            case and(is-equal(rmin, 1), is-equal(rmax, -1))
+              save qtxt, '+'
+            miss
+              fork
+                case and(is-equal(rmin, 0), is-equal(rmax, 1))
+                  save qtxt, '?'
+                miss
+                  fork
+                    case is-equal(rmin, rmax)
+                      save qtxt, '\{{rmin}\}'
+                    miss
+                      fork
+                        case is-below(rmax, 0)
+                          save qtxt, '\{{rmin},\}'
+                        miss
+                          save qtxt, '\{{rmin},{rmax}\}'
+
+      flex mtxt, ''
+
+      case is-equal(rmode, 'lazy')
+        save mtxt, '?'
+
+      case is-equal(rmode, 'possessive')
+        save mtxt, '+'
+
+      back '{btxt}{qtxt}{mtxt}'
+
+    case pat-group
+      take start, name gs
+      take end, name ge
+      take group-kind, name gkind
+      take group-index, name gidx
+      take group-name, name gname
+      take flags-on, name gfon
+      take flags-off, name gfoff
+      take body, name gbody
+      firm btxt, emit-native-source(gbody, target)
+
+      case is-equal(gkind, 'capture')
+        back '({btxt})'
+      case is-equal(gkind, 'non-capture')
+        back '(?:{btxt})'
+
+      case is-equal(gkind, 'named')
+        case is-equal(target, 'rust')
+          back '(?P<{gname}\>{btxt})'
+
+        back '(?<{gname}\>{btxt})'
+
+      case is-equal(gkind, 'atomic')
+        back '(?>{btxt})'
+
+      case is-equal(gkind, 'flags')
+        flex fpart, gfon
+
+        case is-present(gfoff)
+          save fpart, '{fpart}-{gfoff}'
+
+        case is-absent(btxt)
+          back '(?{fpart})'
+
+        back '(?{fpart}:{btxt})'
+
+      back '(?|{btxt})'
+
+    case pat-lookaround
+      take start, name lks
+      take end, name lke
+      take direction, name lkdir
+      take positive, name lkpos
+      take body, name lkbody
+      firm btxt, emit-native-source(lkbody, target)
+
+      case is-equal(lkdir, 'ahead')
+        case lkpos
+          back '(?={btxt})'
+
+        back '(?!{btxt})'
+
+      case lkpos
+        back '(?<={btxt})'
+
+      back '(?<!{btxt})'
+
+    case pat-backref
+      take start, name brs
+      take end, name bre
+      take ref-index, name bridx
+      take ref-name, name brname
+
+      case is-present(brname)
+        back '\\k<{brname}\>'
+
+      back '\\{bridx}'
+
+    miss back ''
+
+# ---- 5. Level 2 Thompson NFA -> Subset Construction DFA -> Hopcroft Minimization
+# ----
+task nfa-new-state, mark private
+  take nb, like nfa-builder
+  like number
+
+  firm id, nb.states.length
+
+  nb.states.push
+    make nfa-state
+      bind id, id
+      bind accept, false
+      bind edges, make list
+
+  back id
+
+task nfa-add-eps, mark private
+  take nb, like nfa-builder
+  take from, like number
+  take to, like number
+  like void
+
+  firm st, get(nb.states, from)
+
+  st.edges.push
+    make nfa-edge
+      bind edge-kind, 'eps'
+      bind code, 0
+      bind negated, false
+      bind ranges, make list
+      bind target, to
+
+task nfa-build-node, mark private
+  take nb, like nfa-builder
+  take node, like pattern-node
+  like nfa-frag
+
+  sift node
+    case pat-empty
+      firm s, nfa-new-state(nb)
+      firm e, nfa-new-state(nb)
+
+      nfa-add-eps(nb, s, e)
+
+      back
+        make nfa-frag
+          bind start, s
+          bind end, e
+
+    case pat-lit
+      take start, name ls
+      take end, name le
+      take code
+      firm s, nfa-new-state(nb)
+      firm e, nfa-new-state(nb)
+      firm st, get(nb.states, s)
+
+      st.edges.push
+        make nfa-edge
+          bind edge-kind, 'lit'
+          bind code, code
+          bind negated, false
+          bind ranges, make list
+          bind target, e
+
+      back
+        make nfa-frag
+          bind start, s
+          bind end, e
+
+    case pat-dot
+      firm s, nfa-new-state(nb)
+      firm e, nfa-new-state(nb)
+      firm st, get(nb.states, s)
+
+      st.edges.push
+        make nfa-edge
+          bind edge-kind, 'dot'
+          bind code, 0
+          bind negated, false
+          bind ranges, make list
+          bind target, e
+
+      back
+        make nfa-frag
+          bind start, s
+          bind end, e
+
+    case pat-shorthand
+      take start, name shs
+      take end, name she
+      take shorthand-kind, name skind
+      firm s, nfa-new-state(nb)
+      firm e, nfa-new-state(nb)
+      firm st, get(nb.states, s)
+
+      st.edges.push
+        make nfa-edge
+          bind edge-kind, 'class'
+          bind code, 0
+          bind negated, is-negated-shorthand(skind)
+          bind ranges, normalize-ranges(expand-shorthand-ranges(skind))
+          bind target, e
+
+      back
+        make nfa-frag
+          bind start, s
+          bind end, e
+
+    case pat-class
+      take start, name cs
+      take end, name ce
+      take negated, name cneg
+      take ranges, name cranges
+      take posix, name cpos
+      take shorthands, name csh
+      firm s, nfa-new-state(nb)
+      firm e, nfa-new-state(nb)
+      firm st, get(nb.states, s)
+
+      st.edges.push
+        make nfa-edge
+          bind edge-kind, 'class'
+          bind code, 0
+          bind negated, cneg
+          bind ranges, normalize-ranges(cranges)
+          bind target, e
+
+      back
+        make nfa-frag
+          bind start, s
+          bind end, e
+
+    case pat-seq
+      take start, name ss
+      take end, name se
+      take items
+
+      case is-equal(items.length, 0)
+        firm s, nfa-new-state(nb)
+        firm e, nfa-new-state(nb)
+
+        nfa-add-eps(nb, s, e)
+
+        back
+          make nfa-frag
+            bind start, s
+            bind end, e
+
+      firm first, nfa-build-node(nb, get(items, 0))
+      flex cur-end, first.end
+      flex i, 1
+
+      walk case, is-below(i, items.length)
+        firm nxt, nfa-build-node(nb, get(items, i))
+
+        nfa-add-eps(nb, cur-end, nxt.start)
+
+        save cur-end, nxt.end
+        save i, add(i, 1)
+
+      back
+        make nfa-frag
+          bind start, first.start
+          bind end, cur-end
+
+    case pat-alt
+      take start, name als
+      take end, name ale
+      take branches
+      firm s, nfa-new-state(nb)
+      firm e, nfa-new-state(nb)
+
+      walk branches
+        take br
+        firm f, nfa-build-node(nb, br)
+
+        nfa-add-eps(nb, s, f.start)
+        nfa-add-eps(nb, f.end, e)
+
+      back
+        make nfa-frag
+          bind start, s
+          bind end, e
+
+    case pat-group
+      take start, name gs
+      take end, name ge
+      take group-kind, name gkind
+      take group-index, name gidx
+      take group-name, name gname
+      take flags-on, name gfon
+      take flags-off, name gfoff
+      take body, name gbody
+      back nfa-build-node(nb, gbody)
+
+    case pat-repeat
+      take start, name rs
+      take end, name re
+      take body, name rbody
+      take min, name rmin
+      take max, name rmax
+      take mode, name rmode
+      firm s, nfa-new-state(nb)
+      flex cur, s
+
+      # mandatory `rmin` copies
+      flex k, 0
+
+      walk case, is-below(k, rmin)
+        firm f, nfa-build-node(nb, rbody)
+
+        nfa-add-eps(nb, cur, f.start)
+
+        save cur, f.end
+        save k, add(k, 1)
+
+      fork
+        case is-below(rmax, 0)
+          # unbounded tail `body*`
+          firm loop-f, nfa-build-node(nb, rbody)
+          firm e, nfa-new-state(nb)
+
+          nfa-add-eps(nb, cur, loop-f.start)
+          nfa-add-eps(nb, cur, e)
+          nfa-add-eps(nb, loop-f.end, loop-f.start)
+          nfa-add-eps(nb, loop-f.end, e)
+
+          back
+            make nfa-frag
+              bind start, s
+              bind end, e
+        miss
+          # bounded optional copies `rmin .. rmax`
+          firm e, nfa-new-state(nb)
+
+          nfa-add-eps(nb, cur, e)
+
+          flex opt, rmin
+
+          walk case, is-below(opt, rmax)
+            firm f, nfa-build-node(nb, rbody)
+
+            nfa-add-eps(nb, cur, f.start)
+            nfa-add-eps(nb, f.end, e)
+
+            save cur, f.end
+            save opt, add(opt, 1)
+
+          back
+            make nfa-frag
+              bind start, s
+              bind end, e
+
+    miss
+      firm s, nfa-new-state(nb)
+      firm e, nfa-new-state(nb)
+
+      nfa-add-eps(nb, s, e)
+
+      back
+        make nfa-frag
+          bind start, s
+          bind end, e
+
+# Compile a regular `pattern-node` AST into a Thompson NFA.
+task compile-nfa
+  take ast, like pattern-node
+  like nfa-program
+
+  firm stripped, strip-outer-anchors(ast)
+  firm nb, make nfa-builder, bind states, make list
+  firm frag, nfa-build-node(nb, stripped.body)
+  firm acc-st, get(nb.states, frag.end)
+  save acc-st.accept, true
+
+  back
+    make nfa-program
+      bind start, frag.start
+      bind accept, frag.end
+      bind states, nb.states
+      bind anchored-start, stripped.anchored-start
+      bind anchored-end, stripped.anchored-end
+
+task nfa-eps-closure, mark private
+  take nfa, like nfa-program
+  take seeds, like list, like number
+  like list, like number
+
+  flex seen, make list
+  flex stack, make list
+
+  walk seeds
+    take sid
+
+    case not(list-contains(seen, sid))
+      seen.push(sid)
+      stack.push(sid)
+
+  walk case, is-above(stack.length, 0)
+    flex cur, stack.pop()
+    firm st, get(nfa.states, cur)
+
+    walk st.edges
+      take edge
+
+      case is-equal(edge.edge-kind, 'eps')
+        case not(list-contains(seen, edge.target))
+          seen.push(edge.target)
+          stack.push(edge.target)
+
+  back sort(seen, compare-nums)
+
+task set-key, mark private
+  take ids, like list, like number
+  like text
+
+  flex parts, make list
+  walk ids
+    take id
+    parts.push('{id}')
+
+  back join(parts, ',')
+
+task collect-alphabet-intervals, mark private
+  take nfa, like nfa-program
+  like list, like char-range
+
+  flex pts, make list
+
+  pts.push(0)
+  pts.push(1114112)
+
+  walk nfa.states
+    take st
+
+    walk st.edges
+      take edge
+
+      case is-equal(edge.edge-kind, 'lit')
+        pts.push(edge.code)
+        pts.push(add(edge.code, 1))
+
+      case is-equal(edge.edge-kind, 'dot')
+        pts.push(10)
+        pts.push(11)
+
+      case is-equal(edge.edge-kind, 'class')
+        walk edge.ranges
+          take rg
+          pts.push(rg.low)
+          pts.push(add(rg.high, 1))
+
+  firm sorted, sort(pts, compare-nums)
+  flex uniq, make list
+
+  walk sorted
+    take p
+
+    case
+      or
+        is-equal(uniq.length, 0)
+        is-unequal(get(uniq, subtract(uniq.length, 1)), p)
+
+      uniq.push(p)
+
+  flex out, make list
+  flex i, 0
+
+  walk case, is-below(add(i, 1), uniq.length)
+    flex lo, get(uniq, i)
+    flex hi, subtract(get(uniq, add(i, 1)), 1)
+
+    case is-maximum(lo, hi)
+      out.push
+        make char-range
+          bind low, lo
+          bind high, hi
+
+    save i, add(i, 1)
+
+  back out
+
+task nfa-edge-matches, mark private
+  take edge, like nfa-edge
+  take code, like number
+  like boolean
+
+  case is-equal(edge.edge-kind, 'lit')
+    back is-equal(code, edge.code)
+  case is-equal(edge.edge-kind, 'dot')
+    back is-unequal(code, 10)
+  case is-equal(edge.edge-kind, 'class')
+    back code-in-ranges(code, edge.ranges, edge.negated)
+
+  back false
+
+# Hopcroft-style partition-refinement DFA state minimization.
+task minimize-dfa
+  take dfa, like dfa-program
+  like dfa-program
+
+  firm n, dfa.states.length
+
+  case is-maximum(n, 1)
+    back dfa
+
+  # collect all elementary alphabet intervals appearing in the
+  # DFA
+  flex pts, make list
+
+  walk dfa.states
+    take st
+
+    walk st.transitions
+      take tr
+      pts.push(tr.low)
+      pts.push(add(tr.high, 1))
+
+  firm sorted-pts, sort(pts, compare-nums)
+  flex uniq-pts, make list
+
+  walk sorted-pts
+    take p
+
+    case
+      or
+        is-equal(uniq-pts.length, 0)
+        is-unequal(get(uniq-pts, subtract(uniq-pts.length, 1)), p)
+
+      uniq-pts.push(p)
+
+  flex alpha, make list
+  flex pi, 0
+
+  walk case, is-below(add(pi, 1), uniq-pts.length)
+    flex lo, get(uniq-pts, pi)
+    flex hi, subtract(get(uniq-pts, add(pi, 1)), 1)
+
+    case is-maximum(lo, hi)
+      alpha.push
+        make char-range
+          bind low, lo
+          bind high, hi
+
+    save pi, add(pi, 1)
+
+  # initial partition: 0 = non-accepting, 1 = accepting
+  flex part, make list
+  flex has-acc, false
+  flex has-non, false
+
+  walk dfa.states
+    take st
+
+    fork
+      case st.accept
+        part.push(1)
+
+        save has-acc, true
+      miss
+        part.push(0)
+
+        save has-non, true
+
+  # normalize initial partition ids if all states share one
+  # class
+  case not(and(has-acc, has-non))
+    flex k0, 0
+
+    walk case, is-below(k0, n)
+      part.set(k0, 0)
+
+      save k0, add(k0, 1)
+
+  # refine partitions until fixed point (bounded by n
+  # iterations)
+  flex changed, true
+  flex rounds, 0
+
+  walk case, and(changed, is-below(rounds, add(n, 1)))
+    save changed, false
+    flex sig-map, make hash
+    flex next-part, make list
+    flex next-cid, 0
+    flex si, 0
+
+    walk dfa.states
+      take st
+      flex sig-parts, make list
+
+      sig-parts.push('{get(part, si)}')
+
+      walk alpha
+        take iv
+        flex target-cid, -1
+
+        walk st.transitions
+          take tr
+
+          case
+            and
+              is-minimum(iv.low, tr.low)
+              is-maximum(iv.low, tr.high)
+
+            save target-cid, get(part, tr.target)
+
+            halt
+
+        sig-parts.push('{target-cid}')
+
+      firm sig, join(sig-parts, ':')
+
+      fork
+        case sig-map.has(sig)
+          next-part.push(sig-map.get(sig))
+        miss
+          sig-map.set(sig, next-cid)
+          next-part.push(next-cid)
+
+          save next-cid, add(next-cid, 1)
+
+      save si, add(si, 1)
+
+    # check if number of classes grew
+    flex prev-max, -1
+
+    walk part
+      take c
+
+      case is-above(c, prev-max)
+        save prev-max, c
+
+    case is-above(next-cid, add(prev-max, 1))
+      save changed, true
+
+    save part, next-part
+    save rounds, add(rounds, 1)
+
+  # build canonical minimized DFA states
+  flex class-count, 0
+
+  walk part
+    take cid
+
+    case is-minimum(cid, class-count)
+      save class-count, add(cid, 1)
+
+  flex rep-of, make list
+  flex cidx, 0
+
+  walk case, is-below(cidx, class-count)
+    rep-of.push(-1)
+
+    save cidx, add(cidx, 1)
+
+  flex sidx, 0
+
+  walk part
+    take cid
+
+    case is-below(get(rep-of, cid), 0)
+      rep-of.set(cid, sidx)
+
+    save sidx, add(sidx, 1)
+
+  flex min-states, make list
+  flex mc, 0
+
+  walk case, is-below(mc, class-count)
+    firm rep, get(dfa.states, get(rep-of, mc))
+    flex merged-trs, make list
+
+    walk alpha
+      take iv
+      flex tgt, -1
+
+      walk rep.transitions
+        take tr
+
+        case
+          and
+            is-minimum(iv.low, tr.low)
+            is-maximum(iv.low, tr.high)
+
+          save tgt, get(part, tr.target)
+
+          halt
+
+      case is-minimum(tgt, 0)
+        fork
+          case is-above(merged-trs.length, 0)
+            firm last-i, subtract(merged-trs.length, 1)
+            firm last-t, get(merged-trs, last-i)
+
+            fork
+              case
+                and
+                  is-equal(last-t.target, tgt)
+                  is-equal(add(last-t.high, 1), iv.low)
+
+                merged-trs.set last-i
+                  make dfa-transition
+                    bind low, last-t.low
+                    bind high, iv.high
+                    bind target, tgt
+              miss
+                merged-trs.push
+                  make dfa-transition
+                    bind low, iv.low
+                    bind high, iv.high
+                    bind target, tgt
+          miss
+            merged-trs.push
+              make dfa-transition
+                bind low, iv.low
+                bind high, iv.high
+                bind target, tgt
+
+    min-states.push
+      make dfa-state
+        bind id, mc
+        bind accept, rep.accept
+        bind transitions, merged-trs
+
+    save mc, add(mc, 1)
+
+  back
+    make dfa-program
+      bind start, get(part, dfa.start)
+      bind states, min-states
+      bind unminimized-count, n
+      bind minimized-count, min-states.length
+      bind anchored-start, dfa.anchored-start
+      bind anchored-end, dfa.anchored-end
+      bind overflow-nfa, make none
+
+# Compile a regular `pattern-node` AST into a Hopcroft-minimized
+# DFA (falling back to Thompson NFA if > 256 states).
+task compile-dfa
+  take ast, like pattern-node
+  like dfa-program
+
+  firm nfa, compile-nfa(ast)
+  firm alpha, collect-alphabet-intervals(nfa)
+  flex start-seeds, make list
+
+  start-seeds.push(nfa.start)
+
+  firm start-set, nfa-eps-closure(nfa, start-seeds)
+
+  flex set-to-id, make hash
+  flex queue, make list
+  flex dfa-states, make list
+
+  set-to-id.set(set-key(start-set), 0)
+  queue.push(start-set)
+
+  firm budget, 256
+  flex qi, 0
+
+  walk case, is-below(qi, queue.length)
+    firm cur-set, get(queue, qi)
+    firm is-acc, list-contains(cur-set, nfa.accept)
+    flex trs, make list
+
+    walk alpha
+      take iv
+      firm rep-code, iv.low
+      flex moved, make list
+
+      walk cur-set
+        take nid
+        firm nst, get(nfa.states, nid)
+
+        walk nst.edges
+          take edge
+
+          case nfa-edge-matches(edge, rep-code)
+            case not(list-contains(moved, edge.target))
+              moved.push(edge.target)
+
+      case is-above(moved.length, 0)
+        firm closed, nfa-eps-closure(nfa, moved)
+        firm key, set-key(closed)
+        flex tid, -1
+
+        fork
+          case set-to-id.has(key)
+            save tid, set-to-id.get(key)
+          miss
+            case is-minimum(queue.length, budget)
+              # Exceeded DFA state budget: return Thompson
+              # NFA fallback cleanly
+              back
+                make dfa-program
+                  bind start, 0
+                  bind states, make list
+                  bind unminimized-count, add(budget, 1)
+                  bind minimized-count, 0
+                  bind anchored-start, nfa.anchored-start
+                  bind anchored-end, nfa.anchored-end
+                  bind overflow-nfa, make some, nfa
+
+            save tid, queue.length
+
+            set-to-id.set(key, tid)
+            queue.push(closed)
+
+        trs.push
+          make dfa-transition
+            bind low, iv.low
+            bind high, iv.high
+            bind target, tid
+
+    dfa-states.push
+      make dfa-state
+        bind id, qi
+        bind accept, is-acc
+        bind transitions, trs
+
+    save qi, add(qi, 1)
+
+  firm raw-dfa
+    make dfa-program
+      bind start, 0
+      bind states, dfa-states
+      bind unminimized-count, dfa-states.length
+      bind minimized-count, dfa-states.length
+      bind anchored-start, nfa.anchored-start
+      bind anchored-end, nfa.anchored-end
+      bind overflow-nfa, make none
+
+  back minimize-dfa(raw-dfa)
+
+# ---- 6. Level 3 extended bytecode VM compiler + required-literal prefilter ----
+task extract-required-prefix, mark private
+  take ast, like pattern-node
+  like text
+
+  firm stripped, strip-outer-anchors(ast)
+  firm n, unwrap-noncap(stripped.body)
+
+  sift n
+    case pat-lit
+      take start, name ls
+      take end, name le
+      take code
+      flex one, make list
+
+      one.push(code)
+      back from-runes(one)
+
+    case pat-seq
+      take start, name ss
+      take end, name se
+      take items
+      flex runes, make list
+
+      walk items
+        take it
+        firm u, unwrap-noncap(it)
+
+        sift u
+          case pat-lit
+            take start, name is1
+            take end, name ie1
+            take code, name c
+            runes.push(c)
+          case pat-anchor
+            firm nothing, 0
+          miss halt
+
+      back from-runes(runes)
+
+    miss back ''
+
+task vm-emit, mark private
+  take vb, like vm-builder
+  take inst, like vm-inst
+  like number
+
+  firm pc, vb.code.length
+
+  vb.code.push(inst)
+  back pc
+
+task vm-compile-node, mark private
+  take vb, like vm-builder
+  take node, like pattern-node
+  like void
+
+  sift node
+    case pat-empty
+      firm nothing, 0
+    case pat-lit
+      take start, name ls
+      take end, name le
+      take code
+      vm-emit vb, make op-lit, bind code, code
+    case pat-dot
+      vm-emit vb, make op-dot, bind flags, 0
+    case pat-anchor
+      take start, name ans
+      take end, name ane
+      take anchor-kind, name akind
+      vm-emit vb, make op-anchor, bind anchor-kind, akind
+
+    case pat-shorthand
+      take start, name shs
+      take end, name she
+      take shorthand-kind, name skind
+      vm-emit vb
+        make op-class
+          bind negated, is-negated-shorthand(skind)
+          bind ranges, normalize-ranges(expand-shorthand-ranges(skind))
+
+    case pat-class
+      take start, name cs
+      take end, name ce
+      take negated, name cneg
+      take ranges, name cranges
+      take posix, name cpos
+      take shorthands, name csh
+      vm-emit vb
+        make op-class
+          bind negated, cneg
+          bind ranges, normalize-ranges(cranges)
+
+    case pat-seq
+      take start, name ss
+      take end, name se
+      take items
+
+      walk items
+        take it
+        vm-compile-node(vb, it)
+
+    case pat-alt
+      take start, name als
+      take end, name ale
+      take branches
+
+      case is-equal(branches.length, 0)
+        back
+
+      case is-equal(branches.length, 1)
+        vm-compile-node(vb, get(branches, 0))
+        back
+
+      flex jumps, make list
+      flex i, 0
+
+      walk branches
+        take br
+        firm is-last, is-equal(add(i, 1), branches.length)
+        fork
+          case not(is-last)
+            firm split-pc
+              vm-emit vb
+                make op-split
+                  bind first, 0
+                  bind second, 0
+            firm b-start, vb.code.length
+
+            vm-compile-node(vb, br)
+
+            firm j-pc
+              vm-emit vb, make op-jump, bind target, 0
+
+            jumps.push(j-pc)
+
+            firm next-pc, vb.code.length
+
+            vb.code.set split-pc
+              make op-split
+                bind first, b-start
+                bind second, next-pc
+          miss
+            vm-compile-node(vb, br)
+
+        save i, add(i, 1)
+
+      firm end-pc, vb.code.length
+
+      walk jumps
+        take jpc
+        vb.code.set jpc, make op-jump, bind target, end-pc
+
+    case pat-repeat
+      take start, name rs
+      take end, name re
+      take body, name rbody
+      take min, name rmin
+      take max, name rmax
+      take mode, name rmode
+
+      case is-equal(rmode, 'possessive')
+        # wrap possessive repeat in an atomic frame so inner
+        # choices never backtrack
+        firm atom-pc
+          vm-emit vb
+            make op-atomic
+              bind sub-start, 0
+              bind sub-end, 0
+        firm sub-jump
+          vm-emit vb, make op-jump, bind target, 0
+        firm s-start, vb.code.length
+
+        vm-compile-node vb
+          make pat-repeat
+            bind start, rs
+            bind end, re
+            bind body, rbody
+            bind min, rmin
+            bind max, rmax
+            bind mode, 'greedy'
+
+        firm s-end
+          vm-emit vb, make op-match, bind code, 0
+        firm after, vb.code.length
+
+        vb.code.set atom-pc
+          make op-atomic
+            bind sub-start, s-start
+            bind sub-end, s-end
+        vb.code.set sub-jump, make op-jump, bind target, after
+
+        back
+
+      # mandatory `rmin` copies
+      flex k, 0
+
+      walk case, is-below(k, rmin)
+        vm-compile-node(vb, rbody)
+
+        save k, add(k, 1)
+
+      firm is-lazy, is-equal(rmode, 'lazy')
+
+      fork
+        case is-below(rmax, 0)
+          firm loop-pc
+            vm-emit vb
+              make op-split
+                bind first, 0
+                bind second, 0
+          firm body-pc, vb.code.length
+
+          vm-compile-node(vb, rbody)
+          vm-emit vb, make op-jump, bind target, loop-pc
+
+          firm out-pc, vb.code.length
+
+          fork
+            case is-lazy
+              vb.code.set loop-pc
+                make op-split
+                  bind first, out-pc
+                  bind second, body-pc
+            miss
+              vb.code.set loop-pc
+                make op-split
+                  bind first, body-pc
+                  bind second, out-pc
+        miss
+          flex opt, rmin
+
+          walk case, is-below(opt, rmax)
+            firm sp-pc
+              vm-emit vb
+                make op-split
+                  bind first, 0
+                  bind second, 0
+            firm body-pc, vb.code.length
+
+            vm-compile-node(vb, rbody)
+
+            firm out-pc, vb.code.length
+
+            fork
+              case is-lazy
+                vb.code.set sp-pc
+                  make op-split
+                    bind first, out-pc
+                    bind second, body-pc
+              miss
+                vb.code.set sp-pc
+                  make op-split
+                    bind first, body-pc
+                    bind second, out-pc
+
+            save opt, add(opt, 1)
+
+    case pat-group
+      take start, name gs
+      take end, name ge
+      take group-kind, name gkind
+      take group-index, name gidx
+      take group-name, name gname
+      take flags-on, name gfon
+      take flags-off, name gfoff
+      take body, name gbody
+
+      case
+        or
+          is-equal(gkind, 'capture')
+          is-equal(gkind, 'named')
+
+        vm-emit vb, make op-save-start, bind group-index, gidx
+
+        firm entry-pc, vb.code.length
+
+        vb.group-entry.set(gidx, entry-pc)
+        vm-compile-node(vb, gbody)
+
+        firm exit-pc, vb.code.length
+
+        vb.group-exit.set(gidx, exit-pc)
+        vm-emit vb, make op-save-end, bind group-index, gidx
+
+        back
+
+      case is-equal(gkind, 'atomic')
+        firm atom-pc
+          vm-emit vb
+            make op-atomic
+              bind sub-start, 0
+              bind sub-end, 0
+        firm j-pc
+          vm-emit vb, make op-jump, bind target, 0
+        firm s-start, vb.code.length
+
+        vm-compile-node(vb, gbody)
+
+        firm s-end
+          vm-emit vb, make op-match, bind code, 0
+        firm after, vb.code.length
+
+        vb.code.set atom-pc
+          make op-atomic
+            bind sub-start, s-start
+            bind sub-end, s-end
+        vb.code.set j-pc, make op-jump, bind target, after
+
+        back
+
+      case is-equal(gkind, 'flags')
+        vm-emit vb
+          make op-flags
+            bind flags-on, gfon
+            bind flags-off, gfoff
+        vm-compile-node(vb, gbody)
+
+        case is-present(gfon)
+          vm-emit vb
+            make op-flags
+              bind flags-on, gfoff
+              bind flags-off, gfon
+
+        back
+
+      vm-compile-node(vb, gbody)
+
+    case pat-lookaround
+      take start, name lks
+      take end, name lke
+      take direction, name lkdir
+      take positive, name lkpos
+      take body, name lkbody
+      firm lk-pc
+        vm-emit vb
+          make op-lookaround
+            bind direction, lkdir
+            bind positive, lkpos
+            bind sub-start, 0
+            bind sub-end, 0
+      firm j-pc
+        vm-emit vb, make op-jump, bind target, 0
+      firm s-start, vb.code.length
+
+      vm-compile-node(vb, lkbody)
+
+      firm s-end
+        vm-emit vb, make op-match, bind code, 0
+      firm after, vb.code.length
+
+      vb.code.set lk-pc
+        make op-lookaround
+          bind direction, lkdir
+          bind positive, lkpos
+          bind sub-start, s-start
+          bind sub-end, s-end
+      vb.code.set j-pc, make op-jump, bind target, after
+
+    case pat-backref
+      take start, name brs
+      take end, name bre
+      take ref-index, name bridx
+      take ref-name, name brname
+      flex idx, bridx
+
+      case
+        and
+          is-present(brname)
+          vb.named-groups.has(brname)
+
+        save idx, vb.named-groups.get(brname)
+
+      vm-emit vb, make op-backref, bind ref-index, idx
+
+    case pat-recurse
+      take start, name rcs
+      take end, name rce
+      take target-index, name tidx
+      take target-name, name tname
+      flex idx, tidx
+
+      case
+        and
+          is-present(tname)
+          vb.named-groups.has(tname)
+
+        save idx, vb.named-groups.get(tname)
+
+      vm-emit vb, make op-recurse, bind target-index, idx
+
+    case pat-conditional
+      take start, name cds
+      take end, name cde
+      take cond-index, name cidx
+      take cond-name, name cname
+      take yes-branch, name cyes
+      take no-branch, name cno
+      flex idx, cidx
+
+      case
+        and
+          is-present(cname)
+          vb.named-groups.has(cname)
+
+        save idx, vb.named-groups.get(cname)
+
+      firm c-pc
+        vm-emit vb
+          make op-cond
+            bind cond-index, idx
+            bind yes-pc, 0
+            bind no-pc, 0
+      firm y-pc, vb.code.length
+
+      vm-compile-node(vb, cyes)
+
+      firm j-pc
+        vm-emit vb, make op-jump, bind target, 0
+      firm n-pc, vb.code.length
+
+      sift cno
+        case some
+          take nb
+          vm-compile-node(vb, nb)
+        case none
+          firm nothing, 0
+
+      firm end-pc, vb.code.length
+
+      vb.code.set c-pc
+        make op-cond
+          bind cond-index, idx
+          bind yes-pc, y-pc
+          bind no-pc, n-pc
+      vb.code.set j-pc, make op-jump, bind target, end-pc
+
+    case pat-interp
+      take start, name ins
+      take end, name ine
+      take expr
+      vm-emit vb, make op-interp, bind expr, expr
+
+# Compile any `pattern-node` AST to a Level 3 bytecode VM
+# program with required-literal prefix prefilter.
+task compile-vm
+  take ast, like pattern-node
+  take group-count, like number
+  take named-groups
+    like hash
+      like text
+      like number
+  like vm-program
+
+  firm vb
+    make vm-builder
+      bind code, make list
+      bind named-groups, named-groups
+      bind group-entry, make hash
+      bind group-exit, make hash
+
+  vb.group-entry.set(0, 0)
+  vm-compile-node(vb, ast)
+
+  firm end-pc, vb.code.length
+
+  vb.group-exit.set(0, end-pc)
+  vm-emit vb, make op-match, bind code, 0
+
+  firm stripped, strip-outer-anchors(ast)
+  firm prefix, extract-required-prefix(ast)
+
+  back
+    make vm-program
+      bind code, vb.code
+      bind group-count, group-count
+      bind named-groups, named-groups
+      bind group-entry, vb.group-entry
+      bind group-exit, vb.group-exit
+      bind required-prefix, prefix
+      bind anchored-start, stripped.anchored-start
+
+# ---- 7. Top-level automatic tiered lowering ----
+# Lower a parsed `pattern-node` AST to its minimal complexity
+# tier (`direct` / `native` / `dfa` / `vm`) for `target`.
+task lower-pattern-node
+  take source, like text
+  take ast, like pattern-node
+  take group-count, like number
+  take named-groups
+    like hash
+      like text
+      like number
+  take target, like text
+  like compiled-pattern
+
+  firm features, analyze-pattern-features(ast, group-count)
+
+  # Level 0: Trivial Direct Match
+  sift try-direct-plan(ast, features)
+    case some
+      take dplan
+      back
+        make compiled-pattern
+          bind source, source
+          bind target, target
+          bind tier, 'direct'
+          bind level, 0
+          bind features, features
+          bind native-source, emit-native-source(ast, target)
+          bind native-flags, ''
+          bind direct, make some, dplan
+          bind dfa, make none
+          bind vm, make none
+          bind ast, ast
+          bind group-count, group-count
+          bind named-groups, named-groups
+
+    case none
+      firm nothing, 0
+
+  # Level 1: Native Backend Passthrough (with `\u(hex)` /
+  # `\x(hex)` translation)
+  case supports-native(features, target)
+    firm nsrc, emit-native-source(ast, target)
+    flex nflags, ''
+
+    case is-equal(target, 'ts')
+      save nflags, 'u'
+
+    # Also build an executable fallback (DFA when regular,
+    # else VM) so pure-Term `match-pattern` executes
+    # everywhere
+    flex dfa-opt, make none
+    flex vm-opt, make none
+
+    fork
+      case is-dfa-eligible(features)
+        firm dfa-built, compile-dfa(ast)
+        save dfa-opt, make some, dfa-built
+      miss
+        firm vm-built, compile-vm(ast, group-count, named-groups)
+        save vm-opt, make some, vm-built
+
+    back
+      make compiled-pattern
+        bind source, source
+        bind target, target
+        bind tier, 'native'
+        bind level, 1
+        bind features, features
+        bind native-source, nsrc
+        bind native-flags, nflags
+        bind direct, make none
+        bind dfa, dfa-opt
+        bind vm, vm-opt
+        bind ast, ast
+        bind group-count, group-count
+        bind named-groups, named-groups
+
+  # Level 2: Minimized DFA / Thompson NFA (linear time, zero
+  # backtracking)
+  case is-dfa-eligible(features)
+    firm dfa-prog, compile-dfa(ast)
+
+    back
+      make compiled-pattern
+        bind source, source
+        bind target, target
+        bind tier, 'dfa'
+        bind level, 2
+        bind features, features
+        bind native-source, ''
+        bind native-flags, ''
+        bind direct, make none
+        bind dfa, make some, dfa-prog
+        bind vm, make none
+        bind ast, ast
+        bind group-count, group-count
+        bind named-groups, named-groups
+
+  # Level 3: Extended Bytecode VM with required-literal prefix
+  # prefilter + memoized (pc, pos) execution
+  firm vm-prog, compile-vm(ast, group-count, named-groups)
+
+  back
+    make compiled-pattern
+      bind source, source
+      bind target, target
+      bind tier, 'vm'
+      bind level, 3
+      bind features, features
+      bind native-source, ''
+      bind native-flags, ''
+      bind direct, make none
+      bind dfa, make none
+      bind vm, make some, vm-prog
+      bind ast, ast
+      bind group-count, group-count
+      bind named-groups, named-groups
+
+# Parse and automatically lower a `pattern()` source string for
+# `target` (`ts`, `rust`, `swift`, `kotlin`, `generic`).
+task lower-pattern
+  take source, like text
+  take target, like text
+  like compiled-pattern
+
+  firm parsed, parse-pattern(source)
+
+  sift parsed.node
+    case some
+      take ast
+      back
+        lower-pattern-node(source, ast, parsed.group-count, parsed.named-groups, target)
+
+    case none
+      firm empty
+        make pat-empty
+          bind start, 0
+          bind end, 0
+      flex empty-names, make hash
+
+      back lower-pattern-node(source, empty, 0, empty-names, target)

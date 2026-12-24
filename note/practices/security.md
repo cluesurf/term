@@ -1,6 +1,6 @@
 # Security Engineering Practices and Differential Oracle Spec
 
-Security-critical functionality in Term (`@term/application/http/*`, `@term/base/cryptography/*`, cookies, CORS, CSRF, sessions, auth, escaping, database parameterization, and sandboxes) must **never ship hand-rolled implementations** while battle-tested platform libraries exist.
+Security-critical functionality in Term (`@fate/application/http/*`, `@fate/base/cryptography/*`, cookies, CORS, CSRF, sessions, auth, escaping, database parameterization, and sandboxes) must **never ship hand-rolled implementations** while battle-tested platform libraries exist.
 
 ## Base Policy: Wrap First, Cook Slowly, Prove by Differential Oracle
 
@@ -34,14 +34,14 @@ Every new or modified security module must ship with a differential test file (`
 
 ## Wrapped Standard Library vs Pure-Term Status
 
-Production defaults in `@term/application/http/*` (`mark stable`) wrap audited platform libraries behind one uniform Term interface (`deck/application/code/http/native/security.term`) so identical user code runs across Node, Cloudflare Workers, Rust, Swift, and Kotlin with zero backend-specific branching. Experimental pure-Term implementations remain exported as `*-draft` tasks so differential suites continuously verify BOTH `production == reference oracle` AND `draft == production`:
+Production defaults in `@fate/application/http/*` (`mark stable`) wrap audited platform libraries behind one uniform Term interface (`deck/application/code/http/native/security.term`) so identical user code runs across Node, Cloudflare Workers, Rust, Swift, and Kotlin with zero backend-specific branching. Experimental pure-Term implementations remain exported as `*-draft` tasks so differential suites continuously verify BOTH `production == reference oracle` AND `draft == production`:
 
-| Module | Mark | Production Platform-Wrapped Defaults (`native/security.term` + `@term/base`) | Experimental Pure-Term Oracle Track (`*-draft`) |
+| Module | Mark | Production Platform-Wrapped Defaults (`native/security.term` + `@fate/base`) | Experimental Pure-Term Oracle Track (`*-draft`) |
 | --- | --- | --- | --- |
 | `deck/application/code/http/cookie.term` | `mark stable` | Node: `hono/utils/cookie` (`parse`/`serialize`) + Web `Headers`. Cloudflare/Browser: Web RFC 6265 + Web `Headers`. Rust: `cookie` crate (`cookie::Cookie::split_parse`, `cookie::Cookie::build`, `cookie::SameSite`, `cookie::time::Duration`) + `hyper::header::HeaderValue`. Swift/Kotlin: `Foundation` / JVM | `parse-cookies-draft`, `format-cookie-draft` |
 | `deck/application/code/http/cors.term` | `mark stable` | Node/Cloudflare: Web `Headers` validation + `Vary` merging + `hono/cors` Fetch Standard semantics. Rust: `hyper::header::{HeaderName, HeaderValue}` + `tower-http::cors` Fetch Standard semantics | `apply-cors-draft`, `handle-cors-preflight-draft` |
-| `deck/application/code/http/csrf.term` | `mark stable` | `@term/base/cryptography/{hmac,random}` + `host-constant-time-equal` (`node:crypto.timingSafeEqual`, Cloudflare `crypto.subtle.timingSafeEqual`, Rust `subtle::ConstantTimeEq`, Kotlin `MessageDigest.isEqual`) + `host-parse-form-field` (`URLSearchParams` on Node/Cloudflare, platform form decoder on Rust/Swift/Kotlin) | `verify-csrf-token-draft`, `require-csrf-draft` |
-| `deck/application/code/http/session.term` | `mark stable` | `@term/base/cryptography/hmac` + `host-constant-time-equal` (`node:crypto.timingSafeEqual` / Rust `subtle::ConstantTimeEq`) + `host-to-base64url` / `host-from-base64url` (`Buffer(..., 'base64url')` on Node, Worker-safe `TextEncoder`/`btoa`/`atob` on Cloudflare, `base64::engine::general_purpose::URL_SAFE_NO_PAD` on Rust, `Foundation.Data` on Swift, `java.util.Base64` on Kotlin) | `sign-session-draft`, `verify-session-draft` |
+| `deck/application/code/http/csrf.term` | `mark stable` | `@fate/base/cryptography/{hmac,random}` + `host-constant-time-equal` (`node:crypto.timingSafeEqual`, Cloudflare `crypto.subtle.timingSafeEqual`, Rust `subtle::ConstantTimeEq`, Kotlin `MessageDigest.isEqual`) + `host-parse-form-field` (`URLSearchParams` on Node/Cloudflare, platform form decoder on Rust/Swift/Kotlin) | `verify-csrf-token-draft`, `require-csrf-draft` |
+| `deck/application/code/http/session.term` | `mark stable` | `@fate/base/cryptography/hmac` + `host-constant-time-equal` (`node:crypto.timingSafeEqual` / Rust `subtle::ConstantTimeEq`) + `host-to-base64url` / `host-from-base64url` (`Buffer(..., 'base64url')` on Node, Worker-safe `TextEncoder`/`btoa`/`atob` on Cloudflare, `base64::engine::general_purpose::URL_SAFE_NO_PAD` on Rust, `Foundation.Data` on Swift, `java.util.Base64` on Kotlin) | `sign-session-draft`, `verify-session-draft` |
 | `deck/application/code/http/middleware.term` | `mark stable` | `host-apply-security-headers` (Web `Headers` non-clobbering `hono/secure-headers({ overwrite: false })` defaults on Node/Cloudflare, `hyper::header::{HeaderName, HeaderValue}` + `tower-http::set_header` `if_not_present` semantics on Rust) + platform-wrapped `cors.term` and `csrf.term` | `apply-security-headers-draft` |
 
 ## Intentional Stricter Guarantees in Term

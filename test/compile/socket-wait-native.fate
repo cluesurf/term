@@ -1,0 +1,465 @@
+# a socket waiting on Rust's loop costs no wakeups while it is
+# quiet, and is served as soon as it is ready
+
+# Item term-self-host-001-2140. A Rust socket that would block
+# notes its descriptor with the loop, and the loop waits in
+# poll(2) until it is ready, a hand-back comes back or a timer
+# is due (compile/rust-executor.tree, __term_wait_ready).
+# Before, it noted a wake time and backed off to 8 ms while it
+# stayed quiet, so an idle server woke about 125 times a second
+# and a request to a quiet one waited up to 8 ms to be seen.
+# Each case fails on that loop:
+#
+#   idle     an accept that waits beside a 2 s timer: the program's context switches over the whole run, voluntary and
+#            involuntary, counted by /usr/bin/time (-l on darwin, -v on linux), under 60. On the mini a program that
+#            waits so takes about 22 (starting its threads), and the backoff about 216
+#   prompt   the program connects to a server in this process and echoes what it reads, 20 times. The server waits
+#            300 ms, then pings, each ping 30 ms after the last answer, so every read the program makes has gone quiet
+#            first. The mean round trip, measured here, under 2 ms (the backoff: about 4 ms)
+#
+# Rust only: the others wait on their own runtime's readiness
+# (node's libuv, the JVM and Swift's threads), and a JVM's own
+# threads would swamp a count of the process's switches. Every
+# run has a 20 s limit, so a hang is a failure and never a stuck
+# suite. Each program is built once (../support/running
+# build-text) and run once, by the test that asks.
+
+load ../support/running
+  find build-text
+  find built-program
+
+load ../support/temp
+  find temp-folder
+
+load @fate/base/clock
+  find sleep
+
+load @fate/base/process/run
+  find run
+  find run-result
+
+load @fate/base/list
+  find push
+
+dock load
+  load 'node:net', name ping-net
+
+firm limit, 20000
+
+firm most-switches, 60
+
+firm most-round-trip, 2
+
+bind perf-now
+  like number
+
+  case node
+    text 'performance.now()'
+
+bind float-div
+  take first, like number
+  take second, like number
+  like number
+
+  case node
+    role typescript
+      ({first} / {second})
+
+bind server-port
+  take server, like dynamic
+  like number
+
+  case node
+    role typescript
+      {server}.address().port
+
+bind await-promise
+  take run
+    like task
+      take done
+        like task
+          take value, like dynamic
+          like void
+      like void
+  like dynamic
+  mark async
+
+  case node
+    role typescript
+      (await new Promise({run}))
+
+bind fire-one
+  take fn, like dynamic
+  take arg, like dynamic
+  like void
+
+  case node
+    role typescript
+      void {fn}({arg})
+
+bind call-done
+  take fn, like dynamic
+  like void
+
+  case node
+    role typescript
+      {fn}(0)
+
+bind match-number
+  take report, like text
+  take expr, like text
+  like number
+
+  case node
+    role typescript
+      Number(new RegExp({expr}).exec({report})?.[1] ?? -1)
+
+form ping-state, mark shared
+  link mean, like number
+  link times, like list, like number
+  link sent, like number
+  link waiting, like boolean
+  link heard, like dynamic
+
+firm ping
+  make ping-state
+    bind mean, -1
+    bind times, make list
+    bind sent, 0
+    bind waiting, false
+    bind heard, void
+
+task ignore-error
+  take cause, like dynamic
+  like void
+
+  firm ignored, cause
+
+task on-ping-data
+  take chunk, like dynamic
+  like void
+
+  case ping.waiting
+    ping.times.push(subtract(perf-now(), ping.sent))
+
+    firm go, ping.heard
+    save ping.waiting, false
+
+    call-done(go)
+
+task ping-one
+  take socket, like dynamic
+  like void
+  mark async
+
+  await-promise
+    task
+      take done
+        like task
+          take value, like dynamic
+          like void
+      like void
+
+      save ping.heard, done
+      save ping.waiting, true
+      save ping.sent, perf-now()
+
+      socket.write('ping')
+
+task drive-pings
+  take socket, like dynamic
+  like void
+  mark async
+
+  sleep(300)
+
+  flex beat, 0
+
+  walk case, is-below(beat, 20)
+    case is-above(beat, 0)
+      sleep(30)
+
+    ping-one(socket)
+
+    save beat, add(beat, 1)
+
+  flex total, 0
+
+  walk ping.times
+    take one, like number
+    save total, add(total, one)
+
+  save ping.mean, float-div(total, ping.times.length)
+
+  socket.end()
+
+# a server on 127.0.0.1 that pings its first connection 20
+# times, waiting 300 ms before the first and 30 ms after each
+# answer, and keeps the mean round trip in milliseconds for
+# `ping-mean`. Its port. It runs in this process, which `run`
+# never blocks while the program runs in its child, and `unref`
+# lets the process end
+task ping-server
+  take seed, like number
+  like number
+  mark async
+
+  save ping.mean, -1
+  save ping.times, make list
+  save ping.waiting, false
+  firm server
+    ping-net.create-server
+      task
+        take socket, like dynamic
+        like void
+
+        socket.set-no-delay(true)
+        socket.on('error', ignore-error)
+        socket.on('data', on-ping-data)
+        fire-one(drive-pings, socket)
+
+  await-promise
+    task
+      take done
+        like task
+          take value, like dynamic
+          like void
+      like void
+
+      server.listen 0, '127.0.0.1'
+        task
+          like void
+
+          server.unref()
+          done(0)
+
+  back server-port(server)
+
+# the mean round trip the ping server measured, -1 before it has
+task ping-mean
+  take seed, like number
+  like number
+
+  back ping.mean
+
+task pick-count
+  take report, like text
+  take first, like text
+  take second, like text
+  like number
+
+  firm found, match-number(report, first)
+
+  case is-above(found, -1)
+    back found
+
+  back match-number(report, second)
+
+# the context switches /usr/bin/time reported, voluntary and
+# involuntary together (darwin's -l counts every wait of a
+# sleeping thread as involuntary, and voluntary as 0), darwin's
+# or linux's (-v), -1 when it said none
+task context-switches
+  take report, like text
+  like number
+
+  firm mine
+    pick-count report
+      '([0-9]+) +voluntary context switches'
+      'Voluntary context switches: *([0-9]+)'
+  firm taken
+    pick-count report
+      '([0-9]+) +involuntary context switches'
+      'Involuntary context switches: *([0-9]+)'
+
+  case or(is-below(mine, 0), is-below(taken, 0))
+    back -1
+
+  back add(mine, taken)
+
+# one case's run: `state` <ran>, <skipped>, <failed> (did not
+# build) or <hung> (past the limit)
+form wait-run
+  link state, like text
+  link reason, like text, fall ''
+  link code, like number, fall -1
+  link output, like text, fall ''
+  link error, like text, fall ''
+
+task idle-program
+  like text
+
+  back
+    role fate
+      load @fate/base/task
+        find spawn
+        find handle
+
+      load @fate/base/clock
+        find delay
+
+      load @fate/base/network/tcp
+        find listen
+        find listener
+
+      task take-one
+        mark async
+        take server, like listener
+        like text
+        flex peer, server.accept()
+        back 'taken \{peer.port\}'
+
+      task run
+        mark async
+        like text
+        flex server, listen(0, '127.0.0.1')
+        flex waiting, tick take-one(server)
+        call delay(2000)
+        call waiting.cancel()
+        back 'idle'
+
+task echo-program
+  take port, like text
+  like text
+
+  back
+    role fate
+      load @fate/base/network/tcp
+        find connect
+        find connection
+
+      task run
+        mark async
+        like text
+        flex link, connect(<127.0.0.1>, {port})
+        flex beats, make list(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20)
+        flex count, 0
+        flex total, 0
+        walk beats
+          take beat, like number
+          flex got, link.read()
+          flex wrote, link.write(got)
+          save total, add(total, wrote)
+          save count, beat
+        call link.close()
+        back <echoed \{count\} \{total\}>
+
+# `command` run once under the limit: its first part is the
+# program, the rest its arguments
+task run-limited
+  take command, like list, like text
+  like run-result
+  mark async
+
+  flex rest, make list
+  flex at, 0
+
+  walk command
+    take part, like text
+
+    case is-above(at, 0)
+      rest.push part
+
+    save at, add(at, 1)
+
+  back run(command.0, rest, bind(limit, limit))
+
+# a run past the limit, or a command that would not start,
+# raises: read as a hang
+task run-or-hung
+  take command, like list, like text
+  like wait-run
+  mark async
+
+  fork
+    mark unsafe
+    firm ran, run-limited(command)
+    back
+      make wait-run
+        bind state, 'ran'
+        bind code, ran.code
+        bind output, ran.output
+        bind error, ran.error
+
+  halt take
+    take cause
+    back
+      make wait-run
+        bind state, 'hung'
+        bind reason, 'hung past {limit} ms, or would not start'
+
+# `name`'s program built for rust, run by `timer` (the
+# /usr/bin/time flag, or <> for none)
+task case-run
+  take name, like text
+  take timer, like text
+  like wait-run
+  mark async
+
+  firm folder, temp-folder('term-socket-wait-native-')
+  flex program, idle-program()
+
+  case is-equal(name, 'prompt')
+    firm port, ping-server(0)
+    save program, echo-program('{port}')
+
+  firm built, build-text(program, 'rust', folder, name)
+
+  case is-equal(built.state, 'skipped')
+    back
+      make wait-run
+        bind state, 'skipped'
+        bind reason, built.reason
+  case is-equal(built.state, 'failed')
+    back
+      make wait-run
+        bind state, 'failed'
+        bind reason, '{built.stage}: {built.reason}'
+
+  flex command, make list
+
+  case is-unequal(timer, '')
+    command.push('/usr/bin/time')
+    command.push(timer)
+
+  walk built.command
+    take part, like text
+    command.push(part)
+
+  back run-or-hung(command)
+
+test 'rust: an accept that waits beside a 2 s timer costs fewer than 60 context switches (idle)'
+  flex got, case-run('idle', '-l')
+
+  case is-equal(got.state, 'skipped')
+    skip got.reason
+
+  flex report, got.error
+  flex switches, context-switches(report)
+
+  case and(is-equal(got.state, 'ran'), is-below(switches, 0))
+    save got, case-run('idle', '-v')
+    save report, got.error
+    save switches, context-switches(report)
+
+  case and(is-equal(got.state, 'ran'), is-below(switches, 0))
+    skip 'no /usr/bin/time here counts context switches'
+
+  want is-equal(got.state, 'ran')
+  want is-equal(got.code, 0)
+  want is-equal(got.output, 'idle')
+  want is-below(switches, most-switches)
+
+test 'rust: a read that went quiet is answered at once: 20 echoes, mean round trip under 2 ms (prompt)'
+  flex got, case-run('prompt', '')
+
+  case is-equal(got.state, 'skipped')
+    skip got.reason
+
+  flex mean, ping-mean(0)
+
+  want is-equal(got.state, 'ran')
+  want is-equal(got.code, 0)
+  want is-equal(got.output, 'echoed 20 80')
+  want is-above(mean, 0)
+  want is-below(mean, most-round-trip)
