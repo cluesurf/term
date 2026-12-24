@@ -2462,6 +2462,24 @@ task filter-self-method-candidates
         matched.push(candidate)
   back matched
 
+task filter-static-method-candidates
+  take st, like infer-state
+  take candidates, like list, like text
+
+  like list, like text
+
+  mark private
+
+  flex matched, make list
+
+  walk candidates
+    take candidate
+    case st.functions.has(candidate)
+      flex signature, st.functions.get(candidate)
+      case is-unequal(text-at(signature.names, 0), 'self')
+        matched.push(candidate)
+  back matched
+
 task format-candidate-ids
   take st, like infer-state
   take candidates, like list, like text
@@ -2762,6 +2780,71 @@ task resolve-member-method
       take nick, name method-nick
       take tag, name method-tag
       take span, name method-span
+      # static type-qualified method call (`MyEnum.from-case-name(s)`):
+      # resolve against non-`self` methods on `owner-name` before inferring
+      # `method-target` as a runtime value
+      sift method-target
+        case variable
+          take name, name static-target-name
+          case not(env.has(static-target-name))
+            flex static-owner, ''
+            fork
+              case
+                or
+                  st.enums.has(static-target-name)
+                  or
+                    st.records.has(static-target-name)
+                    st.opaque-types.has(static-target-name)
+                save static-owner, static-target-name
+              miss
+                flex suffixed-owner, '{static-target-name}__form'
+                case
+                  or
+                    st.enums.has(suffixed-owner)
+                    or
+                      st.records.has(suffixed-owner)
+                      st.opaque-types.has(suffixed-owner)
+                  save static-owner, suffixed-owner
+            case is-present(static-owner)
+              flex static-arity, arguments-of(current).length
+              flex raw-static-candidates
+                method-candidates-of
+                  bind st, st
+                  bind owner, static-owner
+                  bind name, method-name
+              flex static-candidates
+                filter-static-method-candidates(st, raw-static-candidates)
+              flex matched-static
+                filter-candidates-by-arity st
+                  static-candidates
+                  static-arity
+              case is-equal(matched-static.length, 0)
+                save matched-static
+                  draft-under-arity-candidates
+                    bind st, st
+                    bind candidates, static-candidates
+                    bind total-arity, static-arity
+              case is-above(matched-static.length, 1)
+                flex joined-ids, format-candidate-ids(st, matched-static)
+                say-hinted st
+                  make type-mismatch
+                  method-span
+                  'ambiguous static method "{method-name}" on "{static-owner}": {matched-static.length} candidates match ({joined-ids})'
+                  'call the intended symbol directly'
+                back
+                  make member-bind-result
+                    bind node, current
+                    bind handled, true
+                    bind result-type, error-type()
+              case is-equal(matched-static.length, 1)
+                flex static-mangled, get(matched-static, 0)
+                case st.functions.has(static-mangled)
+                  flex static-callee
+                    make expression.variable
+                      bind name, static-mangled
+                      bind span, method-span
+                  back unhandled-member-bind(with-callee(current, static-callee))
+        miss flex nothing, 0
       flex target-node, method-target
       flex target-known, expression-type(method-target)
       flex target-held, unknown-type()
@@ -10791,25 +10874,96 @@ task infer-expression
     case array
       take items, name array-items
       take spreads, name array-spreads
+      take type, name array-declared-type
+      take span, name array-span
+      flex working-items, array-items
       # a list literal declared or wanted as a list of a width takes that element
       # (infer-wanted); taken here, before
       # the items are inferred, so a list nested in an item does not take it too
       flex hinted, st.wanted-element
       save st.wanted-element, make none
-      flex element, unknown-type()
-      sift hinted
+      flex declared-element-type, make none
+      sift array-declared-type
         case some
-          take hinted-type
-          save element, hinted-type
+          take declared-array-type
+          sift declared-array-type
+            case array
+              take element, name raw-declared-element
+              save declared-element-type
+                make some
+                  seed-given-type(st, raw-declared-element, active-generics(st))
+            miss flex nothing, 0
         case none
-          save element, fresh-variable(st)
+          # cross-module `make list scan-finding`: when a single unspread
+          # variable item names a known form, enum, opaque, or alias type and
+          # is not bound as a value, treat it as a typed empty list
+          case and(is-equal(array-items.length, 1), not(flag-at(array-spreads, 0)))
+            sift get(array-items, 0)
+              case variable
+                take name, name sole-item-name
+                case
+                  and
+                    not(env.has(sole-item-name))
+                    and
+                      not(st.functions.has(sole-item-name))
+                      not(st.module-env.has(sole-item-name))
+
+                  flex sole-type-name, ''
+                  fork
+                    case
+                      or
+                        or(st.records.has(sole-item-name), st.enums.has(sole-item-name))
+                        or(st.opaque-types.has(sole-item-name), st.transparent-alias.has(sole-item-name))
+                      save sole-type-name, sole-item-name
+                    miss
+                      flex suffixed-sole-name, '{sole-item-name}__form'
+                      case
+                        or
+                          or(st.records.has(suffixed-sole-name), st.enums.has(suffixed-sole-name))
+                          or(st.opaque-types.has(suffixed-sole-name), st.transparent-alias.has(suffixed-sole-name))
+                        save sole-type-name, suffixed-sole-name
+                  case is-present(sole-type-name)
+                    save working-items, make list
+                    flex named-sole-type
+                      make type.named
+                        bind name, sole-type-name
+                        bind args, make list
+                    save declared-element-type, make some, named-sole-type
+              miss flex nothing, 0
+      flex element, unknown-type()
+      flex item-wanted, hinted
+      sift declared-element-type
+        case some
+          take seeded-element
+          save element, seeded-element
+          save item-wanted, make some, seeded-element
+          sift hinted
+            case some
+              take hinted-type
+              expect
+                bind st, st
+                bind actual, element
+                bind wanted, hinted-type
+                bind at, array-span
+                bind what, 'array element'
+            case none
+              flex nothing, 0
+        case none
+          sift hinted
+            case some
+              take hinted-type
+              save element, hinted-type
+            case none
+              save element, fresh-variable(st)
       flex items-out, make list
       flex item-index, 0
-      walk array-items
+      walk working-items
         take item
         fork
           case flag-at(array-spreads, item-index)
-            flex spread-list-type, make type.array, bind element, element
+            flex spread-list-type
+              make type.array
+                bind element, element
             flex spread-wanted, make some, spread-list-type
             flex item-found, infer-wanted(st, item, spread-wanted, env)
             check-spread-list(st, item-found.type, element, expression-span(item-found.node))
@@ -10817,7 +10971,12 @@ task infer-expression
           miss
             # a list or hash nested in a wanted list wants the element in turn, and
             # infer-wanted leaves anything else alone
-            flex item-found, infer-wanted(st, item, hinted, env)
+            flex item-found
+              infer-wanted
+                bind st, st
+                bind node, item
+                bind wanted, item-wanted
+                bind env, env
             expect st
               item-found.type
               element
@@ -10826,10 +10985,14 @@ task infer-expression
             items-out.push(item-found.node)
         save item-index, add(item-index, 1)
       save node.items, items-out
-      flex found-type, make type.array, bind element, element
+      flex found-type
+        make type.array
+          bind element, element
       back inferred-of(found-type, with-type(node, found-type))
     case map
       take entries, name map-entries
+      take type, name map-declared-type
+      take span, name map-span
       # a hash literal wanted at a concrete or loose map type takes that key and value
       flex hinted-map, st.wanted-element
       save st.wanted-element, make none
@@ -10837,23 +11000,73 @@ task infer-expression
       flex value-type, unknown-type()
       flex wanted-key, make none
       flex wanted-value, make none
-      sift hinted-map
+      flex has-declared-map, false
+      sift map-declared-type
         case some
-          take hinted-hash
-          sift hinted-hash
+          take declared-hash
+          sift declared-hash
             case map
-              take key, name hinted-key
-              take value, name hinted-value
-              save key-type, hinted-key
-              save value-type, hinted-value
-              save wanted-key, make some, hinted-key
-              save wanted-value, make some, hinted-value
-            miss
+              take key, name declared-key
+              take value, name declared-value
+              flex generics-map, active-generics(st)
+              save key-type
+                seed-given-type
+                  bind st, st
+                  bind given, declared-key
+                  bind generics, generics-map
+              save value-type
+                seed-given-type
+                  bind st, st
+                  bind given, declared-value
+                  bind generics, generics-map
+              save wanted-key, make some, key-type
+              save wanted-value, make some, value-type
+              save has-declared-map, true
+            miss flex nothing, 0
+        case none
+          flex nothing, 0
+      fork
+        case has-declared-map
+          sift hinted-map
+            case some
+              take hinted-hash
+              sift hinted-hash
+                case map
+                  take key, name hinted-key
+                  take value, name hinted-value
+                  expect
+                    bind st, st
+                    bind actual, key-type
+                    bind wanted, hinted-key
+                    bind at, map-span
+                    bind what, 'map key'
+                  expect
+                    bind st, st
+                    bind actual, value-type
+                    bind wanted, hinted-value
+                    bind at, map-span
+                    bind what, 'map value'
+                miss flex nothing, 0
+            case none
+              flex nothing, 0
+        miss
+          sift hinted-map
+            case some
+              take hinted-hash
+              sift hinted-hash
+                case map
+                  take key, name hinted-key
+                  take value, name hinted-value
+                  save key-type, hinted-key
+                  save value-type, hinted-value
+                  save wanted-key, make some, hinted-key
+                  save wanted-value, make some, hinted-value
+                miss
+                  save key-type, fresh-variable(st)
+                  save value-type, fresh-variable(st)
+            case none
               save key-type, fresh-variable(st)
               save value-type, fresh-variable(st)
-        case none
-          save key-type, fresh-variable(st)
-          save value-type, fresh-variable(st)
       flex entries-out, make list
       walk map-entries
         take entry
@@ -11642,7 +11855,11 @@ task case-fits
     walk st.case-required.get(key)
       take required
       case not(contains(given, required))
-        back false
+        flex required-is-maybe, false
+        case own.has(required)
+          save required-is-maybe, is-maybe-declared(own.get(required))
+        case not(required-is-maybe)
+          back false
   back true
 
 # A CONSTRUCTION. The qualified spelling is the same construction: `make light/red`
@@ -11785,6 +12002,13 @@ task infer-construction-with
       take span, name record-span
       take type, name record-type
       take positional, name record-positional
+      take base, name record-base
+      flex has-base, false
+      sift record-base
+        case some
+          save has-base, true
+        case none
+          save has-base, false
       flex positional-count, 0
       walk record-positional
         take pos-one
@@ -11848,6 +12072,59 @@ task infer-construction-with
             and(is-above(owners.length, 1), is-equal(fitting.length, 1))
 
         save chosen, get(fitting, 0)
+      # fail closed when `base` spread is used on non-struct forms,
+      # native collections (`hash`/`list`/`void`), or union variants
+      case has-base
+        flex is-struct-record
+          and
+            st.records.has(record-name)
+            and
+              is-absent(chosen)
+              and
+                not(st.variant-enum.has(record-name))
+                and
+                  is-unequal(record-name, 'hash')
+                  and
+                    is-unequal(record-name, 'list')
+                    is-unequal(record-name, 'void')
+        case not(is-struct-record)
+          sift record-base
+            case some
+              take invalid-base-expression
+              flex invalid-base-found
+                infer-expression
+                  bind st, st
+                  bind node, invalid-base-expression
+                  bind env, env
+              save node.base, make some, invalid-base-found.node
+            case none
+              flex nothing, 0
+          flex invalid-fields, make list
+          walk record-fields
+            take field
+            flex field-found
+              infer-expression
+                bind st, st
+                bind node, field.value
+                bind env, env
+            save field.value, field-found.node
+            invalid-fields.push(field)
+          save node.fields, invalid-fields
+          fork
+            case or(is-present(chosen), or(st.variant-enum.has(record-name), is-above(owners.length, 0)))
+              say-hinted st
+                make type-mismatch
+                record-span
+                '`base` spread update is only supported on record forms, not union case "{record-name}"'
+                'construct the case explicitly with `bind` fields instead of `base`'
+            miss
+              say-hinted st
+                make type-mismatch
+                record-span
+                '`base` spread update is only supported on declared record forms, not "{record-name}"'
+                'use `base` with a record `form` whose fields are declared with `link`'
+          flex poisoned-spread, error-type()
+          back inferred-of(poisoned-spread, with-type(node, poisoned-spread))
       # an OVERLOADED variant constructor (a name more than one enum declares) its
       # fields and context do not settle: the values are inferred for their own sake
       # and the construction left open, for the position to decide and the kernel to verify
@@ -11909,6 +12186,51 @@ task infer-construction-with
             miss save enum-name, enum-name
         case none
           save enum-name, enum-name
+      # unify explicit inline type arguments on the construction itself
+      # (for example `make none text` carrying `type.named('maybe', [text])`)
+      sift record-type
+        case some
+          take explicit-record-type
+          flex resolved-explicit
+            unfold-held st
+              resolve-held st
+                seed-given-type(st, explicit-record-type, active-generics(st))
+          sift resolved-explicit
+            case named
+              take name, name explicit-form-name
+              take args, name explicit-type-args
+              case is-equal(explicit-form-name, enum-name)
+                flex explicit-arg-index, 0
+                walk explicit-type-args
+                  take explicit-type-arg
+                  case is-below(explicit-arg-index, args.length)
+                    unify-at(st, get(args, explicit-arg-index), explicit-type-arg, record-span)
+                  save explicit-arg-index, add(explicit-arg-index, 1)
+            miss flex nothing, 0
+        case none
+          flex nothing, 0
+      # unify record spread `base` source against `enum-name<args>` before checking
+      # override fields so generic type arguments flow from `base` into overrides
+      sift record-base
+        case some
+          take base-expression
+          flex expected-base-type
+            make type.named
+              bind name, enum-name
+              bind args, args
+          flex base-found
+            infer-wanted st
+              base-expression
+              make some, expected-base-type
+              env
+          save node.base, make some, base-found.node
+          expect st
+            base-found.type
+            expected-base-type
+            expression-span(base-found.node)
+            'record spread base'
+        case none
+          flex nothing, 0
       flex declared, make none
       case not(native-empty)
         fork
@@ -12015,10 +12337,15 @@ task infer-construction-with
         fields-out.push(field)
       save node.fields, fields-out
       # missing required fields on unambiguous record or variant constructions
-      # (skipping native empty, positional,
+      # (skipping native empty, positional, spread updates with `base`,
       # duplicate/overloaded, stub/empty, optional, defaulted, and maybe-typed
       # fields)
-      case and(not(native-empty), is-equal(positional-count, 0))
+      case
+        and
+          not(native-empty)
+          and
+            is-equal(positional-count, 0)
+            not(has-base)
         sift declared
           case some
             take declared-fields
@@ -12048,6 +12375,7 @@ task infer-construction-with
                 and(is-present(req-key), st.case-required.has(req-key))
 
               flex missing-fields, make list
+              flex synthesized-maybe, false
               walk st.case-required.get(req-key)
                 take req-field
                 case not(contains(given, req-field))
@@ -12055,8 +12383,30 @@ task infer-construction-with
                   case declared-fields.has(req-field)
                     save req-is-maybe
                       is-maybe-declared(declared-fields.get(req-field))
-                  case not(req-is-maybe)
-                    missing-fields.push('"{req-field}"')
+                  fork
+                    case req-is-maybe
+                      flex seeded-maybe
+                        substitute-type-value-args
+                          seed-given-type(st, declared-fields.get(req-field), by-generic)
+                          field-value-bindings
+                      flex synthesized-none
+                        make expression.record
+                          bind name, 'none'
+                          bind owner, 'maybe'
+                          bind fields, make list
+                          bind function-free, true
+                          bind type, make some, seeded-maybe
+                          bind span, record-span
+                      flex synthesized-field
+                        make field-value
+                          bind name, req-field
+                          bind value, synthesized-none
+                      fields-out.push(synthesized-field)
+                      save synthesized-maybe, true
+                    miss
+                      missing-fields.push('"{req-field}"')
+              case synthesized-maybe
+                save node.fields, fields-out
               case is-above(missing-fields.length, 0)
                 flex missing-sep, ', '
                 flex missing-listed, missing-fields.join(missing-sep)
@@ -12070,6 +12420,22 @@ task infer-construction-with
       case is-equal(enum-name, 'hash')
         flex key-type, fresh-variable(st)
         flex value-type, fresh-variable(st)
+        sift record-type
+          case some
+            take explicit-hash-raw
+            flex resolved-explicit-hash
+              unfold-held st
+                resolve-held st
+                  seed-given-type(st, explicit-hash-raw, active-generics(st))
+            sift resolved-explicit-hash
+              case map
+                take key, name explicit-hash-key
+                take value, name explicit-hash-value
+                save key-type, explicit-hash-key
+                save value-type, explicit-hash-value
+              miss flex nothing, 0
+          case none
+            flex nothing, 0
         sift wanted
           case some
             take wanted-raw
@@ -12078,18 +12444,32 @@ task infer-construction-with
               case map
                 take key, name wanted-key
                 take value, name wanted-value
-                save key-type, resolve-held(st, wanted-key)
-                save value-type, resolve-held(st, wanted-value)
+                unify-at(st, key-type, resolve-held(st, wanted-key), record-span)
+                unify-at(st, value-type, resolve-held(st, wanted-value), record-span)
               miss save key-type, key-type
           case none
             save key-type, key-type
         flex found-type
           make type.map
-            bind key, key-type
-            bind value, value-type
+            bind key, resolve-held(st, key-type)
+            bind value, resolve-held(st, value-type)
         back inferred-of(found-type, with-type(node, found-type))
       case is-equal(enum-name, 'list')
         flex element-type, fresh-variable(st)
+        sift record-type
+          case some
+            take explicit-list-raw
+            flex resolved-explicit-list
+              unfold-held st
+                resolve-held st
+                  seed-given-type(st, explicit-list-raw, active-generics(st))
+            sift resolved-explicit-list
+              case array
+                take element, name explicit-list-element
+                save element-type, explicit-list-element
+              miss flex nothing, 0
+          case none
+            flex nothing, 0
         sift wanted
           case some
             take wanted-raw
@@ -12097,11 +12477,13 @@ task infer-construction-with
             sift resolved-list
               case array
                 take wanted-element
-                save element-type, resolve-held(st, wanted-element)
+                unify-at(st, element-type, resolve-held(st, wanted-element), record-span)
               miss save element-type, element-type
           case none
             save element-type, element-type
-        flex found-type, make type.array, bind element, element-type
+        flex found-type
+          make type.array
+            bind element, resolve-held(st, element-type)
         back inferred-of(found-type, with-type(node, found-type))
       flex found-type
         make type.named

@@ -1,0 +1,1097 @@
+# Modular backend runtime preludes and binary primitive emitters
+# for Term's `lace` code generator (lazy start-of-line indentation,
+# Wadler-Lindig `group`/`soft` token replay, nested offset counters,
+# IEEE-754 floats, signed LEB128, and byte alignment).
+mark stable
+
+load @term/base/list
+  find list
+
+load @term/base/lace/sink
+  find text-sink
+  find write-line
+  find write-text
+
+load @term/compiler/compile/rust/names
+  find pascal, name rust-type-name
+
+load @term/compiler/compile/typescript/names
+  find to-pascal, name ts-type-name
+
+load @term/compiler/compile/swift/names
+  find pascal, name swift-type-name
+
+load @term/compiler/compile/kotlin/names
+  find kotlin-pascal, name kotlin-type-name
+
+load ./form
+  find lace-expression
+  find lace-integer-kind
+  find lace-step
+  find lace-value-type
+
+task emit-code-line, mark private
+  take output, like text-sink
+  take code, like text
+  like text-sink
+
+  write-line(output)
+  write-text(output, code)
+  back output
+
+# Emit the Rust local lazy-indent / group-layout state struct and
+# `std::fmt::Write` implementation inside `<name>_into`.
+task emit-rust-text-state-prelude, mark roam
+  take output, like text-sink
+  take unit-literal, like text
+  take uses-group, like boolean
+  like text-sink
+
+  emit-code-line(output, 'struct __LaceTextState<\'a, W: std::fmt::Write> \{ sink: &\'a mut W, indent: usize, at_line_start: bool, col: usize, offset: usize, unit: &\'static str, unit_cols: usize, buf_depth: usize, tokens: Vec<(u8, String)> \}')
+  emit-code-line(output, '#[allow(dead_code)]')
+  emit-code-line(output, 'impl<\'a, W: std::fmt::Write> __LaceTextState<\'a, W> \{')
+  emit-code-line(output, '  fn write_direct(&mut self, s: &str) \{')
+  emit-code-line(output, '    if s.is_empty() \{ return; \}')
+  emit-code-line(output, '    let mut first = true;')
+  emit-code-line(output, '    for seg in s.split(\'\\n\') \{')
+  emit-code-line(output, '      if !first \{')
+  emit-code-line(output, '        let _ = std::fmt::Write::write_char(self.sink, \'\\n\');')
+  emit-code-line(output, '        self.offset += 1; self.col = 0; self.at_line_start = true;')
+  emit-code-line(output, '      \}')
+  emit-code-line(output, '      first = false;')
+  emit-code-line(output, '      if !seg.is_empty() \{')
+  emit-code-line(output, '        if self.at_line_start && self.indent > 0 \{')
+  emit-code-line(output, '          for _ in 0..self.indent \{')
+  emit-code-line(output, '            let _ = std::fmt::Write::write_str(self.sink, self.unit);')
+  emit-code-line(output, '            self.offset += self.unit.len(); self.col += self.unit_cols;')
+  emit-code-line(output, '          \}')
+  emit-code-line(output, '        \}')
+  emit-code-line(output, '        let _ = std::fmt::Write::write_str(self.sink, seg);')
+  emit-code-line(output, '        self.offset += seg.len(); self.col += seg.chars().count();')
+  emit-code-line(output, '        self.at_line_start = false;')
+  emit-code-line(output, '      \}')
+  emit-code-line(output, '    \}')
+  emit-code-line(output, '  \}')
+  emit-code-line(output, '  fn write_text(&mut self, s: &str) \{ if self.buf_depth > 0 \{ if s.is_empty() \{ return; \} let mut first = true; for seg in s.split(\'\\n\') \{ if !first \{ self.tokens.push((2, String::new())); \} first = false; if !seg.is_empty() \{ self.tokens.push((0, seg.to_string())); \} \} \} else \{ self.write_direct(s); \} \}')
+  emit-code-line(output, '  fn write_line(&mut self) \{ if self.buf_depth > 0 \{ self.tokens.push((2, String::new())); \} else \{ let _ = std::fmt::Write::write_char(self.sink, \'\\n\'); self.offset += 1; self.col = 0; self.at_line_start = true; \} \}')
+  emit-code-line(output, '  fn write_soft(&mut self) \{ if self.buf_depth > 0 \{ self.tokens.push((1, String::new())); \} else \{ self.write_direct(" "); \} \}')
+  emit-code-line(output, '  fn push_indent(&mut self) \{ if self.buf_depth > 0 \{ self.tokens.push((3, String::new())); \} else \{ self.indent += 1; \} \}')
+  emit-code-line(output, '  fn pop_indent(&mut self) \{ if self.buf_depth > 0 \{ self.tokens.push((4, String::new())); \} else if self.indent > 0 \{ self.indent -= 1; \} \}')
+
+  case uses-group
+    emit-code-line(output, '  fn begin_group(&mut self) \{ self.tokens.push((5, String::new())); self.buf_depth += 1; \}')
+    emit-code-line(output, '  fn end_group(&mut self) \{')
+    emit-code-line(output, '    self.tokens.push((6, String::new()));')
+    emit-code-line(output, '    if self.buf_depth > 0 \{ self.buf_depth -= 1; \}')
+    emit-code-line(output, '    if self.buf_depth == 0 \{')
+    emit-code-line(output, '      let pending = std::mem::take(&mut self.tokens);')
+    emit-code-line(output, '      let mut modes: Vec<bool> = Vec::new();')
+    emit-code-line(output, '      let mut i = 0;')
+    emit-code-line(output, '      while i < pending.len() \{')
+    emit-code-line(output, '        match pending[i].0 \{')
+    emit-code-line(output, '          0 => self.write_direct(&pending[i].1),')
+    emit-code-line(output, '          1 => if *modes.last().unwrap_or(&true) \{ self.write_direct(" "); \} else \{ self.write_line(); \},')
+    emit-code-line(output, '          2 => self.write_line(),')
+    emit-code-line(output, '          3 => self.indent += 1,')
+    emit-code-line(output, '          4 => if self.indent > 0 \{ self.indent -= 1; \},')
+    emit-code-line(output, '          5 => if *modes.last().unwrap_or(&false) \{ modes.push(true); \} else \{')
+    emit-code-line(output, '            let mut w = if self.at_line_start \{ self.indent * self.unit_cols \} else \{ self.col \};')
+    emit-code-line(output, '            let mut d = 1usize; let mut fits = true; let mut j = i + 1;')
+    emit-code-line(output, '            while j < pending.len() && d > 0 \{')
+    emit-code-line(output, '              match pending[j].0 \{')
+    emit-code-line(output, '                5 => d += 1, 6 => d -= 1, 2 => \{ fits = false; break; \},')
+    emit-code-line(output, '                1 => \{ w += 1; if w > 80 \{ fits = false; break; \} \},')
+    emit-code-line(output, '                0 => \{ w += pending[j].1.chars().count(); if w > 80 \{ fits = false; break; \} \},')
+    emit-code-line(output, '                _ => \{\}')
+    emit-code-line(output, '              \}')
+    emit-code-line(output, '              j += 1;')
+    emit-code-line(output, '            \}')
+    emit-code-line(output, '            modes.push(fits);')
+    emit-code-line(output, '          \},')
+    emit-code-line(output, '          6 => \{ modes.pop(); \},')
+    emit-code-line(output, '          _ => \{\}')
+    emit-code-line(output, '        \}')
+    emit-code-line(output, '        i += 1;')
+    emit-code-line(output, '      \}')
+    emit-code-line(output, '    \}')
+    emit-code-line(output, '  \}')
+
+  emit-code-line(output, '\}')
+  emit-code-line(output, 'impl<\'a, W: std::fmt::Write> std::fmt::Write for __LaceTextState<\'a, W> \{ fn write_str(&mut self, s: &str) -> std::fmt::Result \{ self.write_text(s); Ok(()) \} \}')
+  emit-code-line(output, 'let mut __lace_state = __LaceTextState \{ sink, indent: 0, at_line_start: true, col: 0, offset: 0, unit: {unit-literal}, unit_cols: ({unit-literal}).chars().count(), buf_depth: 0, tokens: Vec::new() \};')
+  back output
+
+# Emit Rust lightweight byte/text offset-counting sink adapters when
+# `track-offset` is active with nested `lace` calls and no indent/group.
+task emit-rust-offset-adapter-prelude, mark roam
+  take output, like text-sink
+  take is-bytes, like boolean
+  like text-sink
+
+  fork
+    case is-bytes
+      emit-code-line(output, 'struct __LaceCountWrite<\'a, W: std::io::Write> \{ sink: &\'a mut W, offset: &\'a mut usize \}')
+      emit-code-line(output, 'impl<\'a, W: std::io::Write> std::io::Write for __LaceCountWrite<\'a, W> \{ fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> \{ let n = self.sink.write(buf)?; *self.offset += n; Ok(n) \} fn flush(&mut self) -> std::io::Result<()> \{ self.sink.flush() \} \}')
+    miss
+      emit-code-line(output, 'struct __LaceCountFmt<\'a, W: std::fmt::Write> \{ sink: &\'a mut W, offset: &\'a mut usize \}')
+      emit-code-line(output, 'impl<\'a, W: std::fmt::Write> std::fmt::Write for __LaceCountFmt<\'a, W> \{ fn write_str(&mut self, s: &str) -> std::fmt::Result \{ *self.offset += s.len(); self.sink.write_str(s) \} \}')
+
+  back output
+
+# Emit TypeScript lazy-indent / group-layout helpers inside `<name>Into`.
+task emit-ts-text-state-prelude, mark roam
+  take output, like text-sink
+  take unit-literal, like text
+  take track-offset, like boolean
+  take uses-group, like boolean
+  like text-sink
+
+  emit-code-line(output, 'let __laceIndent = 0;')
+  emit-code-line(output, 'let __laceAtLineStart = true;')
+  emit-code-line(output, 'let __laceCol = 0;')
+  emit-code-line(output, 'const __laceUnit = {unit-literal};')
+
+  fork
+    case track-offset
+      emit-code-line(output, 'let __laceOffset = 0;')
+      emit-code-line(output, 'const __encoder = new TextEncoder();')
+      emit-code-line(output, 'const __rawWrite = Array.isArray(__lace) ? (s: string) => \{ __laceOffset += __encoder.encode(s).length; __lace.push(s); \} : (s: string) => \{ __laceOffset += __encoder.encode(s).length; __lace.write(s); \};')
+    miss
+      emit-code-line(output, 'const __rawWrite = Array.isArray(__lace) ? (s: string) => \{ __lace.push(s); \} : (s: string) => \{ __lace.write(s); \};')
+
+  emit-code-line(output, 'const __writeDirect = (s: string): void => \{ if (!s) return; const segs = s.split(\'\\n\'); for (let i = 0; i < segs.length; i++) \{ if (i > 0) \{ __rawWrite(\'\\n\'); __laceCol = 0; __laceAtLineStart = true; \} const seg = segs[i]; if (seg) \{ if (__laceAtLineStart && __laceIndent > 0) \{ const pad = __laceUnit.repeat(__laceIndent); __rawWrite(pad); __laceCol += pad.length; \} __rawWrite(seg); __laceCol += seg.length; __laceAtLineStart = false; \} \} \};')
+
+  fork
+    case uses-group
+      emit-code-line(output, 'let __laceBufDepth = 0;')
+      emit-code-line(output, 'const __laceTokens: [number, string][] = [];')
+      emit-code-line(output, 'const __write = (s: string): void => \{ if (__laceBufDepth > 0) \{ if (!s) return; const segs = s.split(\'\\n\'); for (let i = 0; i < segs.length; i++) \{ if (i > 0) __laceTokens.push([2, \'\']); if (segs[i]) __laceTokens.push([0, segs[i]]); \} \} else \{ __writeDirect(s); \} \};')
+      emit-code-line(output, 'const __writeLine = (): void => \{ if (__laceBufDepth > 0) \{ __laceTokens.push([2, \'\']); \} else \{ __rawWrite(\'\\n\'); __laceCol = 0; __laceAtLineStart = true; \} \};')
+      emit-code-line(output, 'const __writeSoft = (): void => \{ if (__laceBufDepth > 0) \{ __laceTokens.push([1, \'\']); \} else \{ __writeDirect(\' \'); \} \};')
+      emit-code-line(output, 'const __pushIndent = (): void => \{ if (__laceBufDepth > 0) \{ __laceTokens.push([3, \'\']); \} else \{ __laceIndent += 1; \} \};')
+      emit-code-line(output, 'const __popIndent = (): void => \{ if (__laceBufDepth > 0) \{ __laceTokens.push([4, \'\']); \} else if (__laceIndent > 0) \{ __laceIndent -= 1; \} \};')
+      emit-code-line(output, 'const __beginGroup = (): void => \{ __laceTokens.push([5, \'\']); __laceBufDepth += 1; \};')
+      emit-code-line(output, 'const __endGroup = (): void => \{')
+      emit-code-line(output, '  __laceTokens.push([6, \'\']);')
+      emit-code-line(output, '  if (__laceBufDepth > 0) __laceBufDepth -= 1;')
+      emit-code-line(output, '  if (__laceBufDepth === 0) \{')
+      emit-code-line(output, '    const pending = __laceTokens.splice(0);')
+      emit-code-line(output, '    const modes: boolean[] = [];')
+      emit-code-line(output, '    for (let i = 0; i < pending.length; i++) \{')
+      emit-code-line(output, '      const [tag, text] = pending[i];')
+      emit-code-line(output, '      if (tag === 0) \{ __writeDirect(text); \}')
+      emit-code-line(output, '      else if (tag === 1) \{ if (modes.length === 0 || modes[modes.length - 1]) __writeDirect(\' \'); else __writeLine(); \}')
+      emit-code-line(output, '      else if (tag === 2) \{ __writeLine(); \}')
+      emit-code-line(output, '      else if (tag === 3) \{ __laceIndent += 1; \}')
+      emit-code-line(output, '      else if (tag === 4) \{ if (__laceIndent > 0) __laceIndent -= 1; \}')
+      emit-code-line(output, '      else if (tag === 5) \{')
+      emit-code-line(output, '        if (modes.length > 0 && modes[modes.length - 1]) \{ modes.push(true); \} else \{')
+      emit-code-line(output, '          let w = __laceAtLineStart ? __laceIndent * __laceUnit.length : __laceCol;')
+      emit-code-line(output, '          let d = 1; let fits = true;')
+      emit-code-line(output, '          for (let j = i + 1; j < pending.length && d > 0; j++) \{')
+      emit-code-line(output, '            const [t, s] = pending[j];')
+      emit-code-line(output, '            if (t === 5) d += 1; else if (t === 6) d -= 1; else if (t === 2) \{ fits = false; break; \}')
+      emit-code-line(output, '            else if (t === 1) \{ w += 1; if (w > 80) \{ fits = false; break; \} \}')
+      emit-code-line(output, '            else if (t === 0) \{ w += s.length; if (w > 80) \{ fits = false; break; \} \}')
+      emit-code-line(output, '          \}')
+      emit-code-line(output, '          modes.push(fits);')
+      emit-code-line(output, '        \}')
+      emit-code-line(output, '      \} else if (tag === 6) \{ modes.pop(); \}')
+      emit-code-line(output, '    \}')
+      emit-code-line(output, '  \}')
+      emit-code-line(output, '\};')
+    miss
+      emit-code-line(output, 'const __write = __writeDirect;')
+      emit-code-line(output, 'const __writeLine = (): void => \{ __rawWrite(\'\\n\'); __laceCol = 0; __laceAtLineStart = true; \};')
+      emit-code-line(output, 'const __writeSoft = (): void => \{ __writeDirect(\' \'); \};')
+      emit-code-line(output, 'const __pushIndent = (): void => \{ __laceIndent += 1; \};')
+      emit-code-line(output, 'const __popIndent = (): void => \{ if (__laceIndent > 0) __laceIndent -= 1; \};')
+
+  emit-code-line(output, 'const __laceChildSink = \{ write: __write \};')
+  back output
+
+# Emit a top-level Swift private generic `TextOutputStream` wrapper
+# struct right above `func <name>Into` (Swift forbids nested generic
+# structs inside generic functions).
+task emit-swift-text-state-struct, mark roam
+  take output, like text-sink
+  take struct-name, like text
+  take unit-literal, like text
+  take uses-group, like boolean
+  like text-sink
+
+  write-text(output, 'private struct {struct-name}<W: TextOutputStream>: TextOutputStream \{')
+  emit-code-line(output, '  var sink: UnsafeMutablePointer<W>')
+  emit-code-line(output, '  var indent: Int = 0')
+  emit-code-line(output, '  var atLineStart: Bool = true')
+  emit-code-line(output, '  var col: Int = 0')
+  emit-code-line(output, '  var offset: Int = 0')
+  emit-code-line(output, '  let unit: String = {unit-literal}')
+  emit-code-line(output, '  var bufDepth: Int = 0')
+  emit-code-line(output, '  var tokens: [(Int, String)] = []')
+  emit-code-line(output, '  mutating func writeDirect(_ s: String) \{')
+  emit-code-line(output, '    if s.isEmpty \{ return \}')
+  emit-code-line(output, '    let segs = s.split(separator: "\\n", omittingEmptySubsequences: false)')
+  emit-code-line(output, '    for (i, sub) in segs.enumerated() \{')
+  emit-code-line(output, '      if i > 0 \{ sink.pointee.write("\\n"); offset += 1; col = 0; atLineStart = true \}')
+  emit-code-line(output, '      if !sub.isEmpty \{')
+  emit-code-line(output, '        if atLineStart && indent > 0 \{')
+  emit-code-line(output, '          let pad = String(repeating: unit, count: indent)')
+  emit-code-line(output, '          sink.pointee.write(pad); offset += pad.utf8.count; col += pad.count')
+  emit-code-line(output, '        \}')
+  emit-code-line(output, '        let seg = String(sub)')
+  emit-code-line(output, '        sink.pointee.write(seg); offset += seg.utf8.count; col += seg.count; atLineStart = false')
+  emit-code-line(output, '      \}')
+  emit-code-line(output, '    \}')
+  emit-code-line(output, '  \}')
+  emit-code-line(output, '  mutating func write(_ string: String) \{ if bufDepth > 0 \{ if string.isEmpty \{ return \}; let segs = string.split(separator: "\\n", omittingEmptySubsequences: false); for (i, sub) in segs.enumerated() \{ if i > 0 \{ tokens.append((2, "")) \}; if !sub.isEmpty \{ tokens.append((0, String(sub))) \} \} \} else \{ writeDirect(string) \} \}')
+  emit-code-line(output, '  mutating func writeLine() \{ if bufDepth > 0 \{ tokens.append((2, "")) \} else \{ sink.pointee.write("\\n"); offset += 1; col = 0; atLineStart = true \} \}')
+  emit-code-line(output, '  mutating func writeSoft() \{ if bufDepth > 0 \{ tokens.append((1, "")) \} else \{ writeDirect(" ") \} \}')
+  emit-code-line(output, '  mutating func pushIndent() \{ if bufDepth > 0 \{ tokens.append((3, "")) \} else \{ indent += 1 \} \}')
+  emit-code-line(output, '  mutating func popIndent() \{ if bufDepth > 0 \{ tokens.append((4, "")) \} else if indent > 0 \{ indent -= 1 \} \}')
+
+  case uses-group
+    emit-code-line(output, '  mutating func beginGroup() \{ tokens.append((5, "")); bufDepth += 1 \}')
+    emit-code-line(output, '  mutating func endGroup() \{')
+    emit-code-line(output, '    tokens.append((6, ""))')
+    emit-code-line(output, '    if bufDepth > 0 \{ bufDepth -= 1 \}')
+    emit-code-line(output, '    if bufDepth == 0 \{')
+    emit-code-line(output, '      let pending = tokens; tokens = []; var modes: [Bool] = []')
+    emit-code-line(output, '      for i in 0..<pending.count \{')
+    emit-code-line(output, '        let (tag, text) = pending[i]')
+    emit-code-line(output, '        if tag == 0 \{ writeDirect(text) \}')
+    emit-code-line(output, '        else if tag == 1 \{ if modes.last ?? true \{ writeDirect(" ") \} else \{ writeLine() \} \}')
+    emit-code-line(output, '        else if tag == 2 \{ writeLine() \}')
+    emit-code-line(output, '        else if tag == 3 \{ indent += 1 \}')
+    emit-code-line(output, '        else if tag == 4 \{ if indent > 0 \{ indent -= 1 \} \}')
+    emit-code-line(output, '        else if tag == 5 \{')
+    emit-code-line(output, '          if modes.last ?? false \{ modes.append(true) \} else \{')
+    emit-code-line(output, '            var w = atLineStart ? indent * unit.count : col; var d = 1; var fits = true; var j = i + 1')
+    emit-code-line(output, '            while j < pending.count && d > 0 \{')
+    emit-code-line(output, '              let (t, s) = pending[j]')
+    emit-code-line(output, '              if t == 5 \{ d += 1 \} else if t == 6 \{ d -= 1 \} else if t == 2 \{ fits = false; break \}')
+    emit-code-line(output, '              else if t == 1 \{ w += 1; if w > 80 \{ fits = false; break \} \}')
+    emit-code-line(output, '              else if t == 0 \{ w += s.count; if w > 80 \{ fits = false; break \} \}')
+    emit-code-line(output, '              j += 1')
+    emit-code-line(output, '            \}')
+    emit-code-line(output, '            modes.append(fits)')
+    emit-code-line(output, '          \}')
+    emit-code-line(output, '        \} else if tag == 6 \{ _ = modes.popLast() \}')
+    emit-code-line(output, '      \}')
+    emit-code-line(output, '    \}')
+    emit-code-line(output, '  \}')
+
+  emit-code-line(output, '\}')
+  write-line(output)
+  back output
+
+# Emit Kotlin local lazy-indent / group-layout helpers and `Appendable`
+# adapter inside `fun <name>Into`.
+task emit-kotlin-text-state-prelude, mark roam
+  take output, like text-sink
+  take unit-literal, like text
+  take track-offset, like boolean
+  take uses-group, like boolean
+  like text-sink
+
+  emit-code-line(output, 'var __laceIndent = 0')
+  emit-code-line(output, 'var __laceAtLineStart = true')
+  emit-code-line(output, 'var __laceCol = 0')
+  emit-code-line(output, 'val __laceUnit = {unit-literal}')
+
+  case not(track-offset)
+    emit-code-line(output, 'var __laceOffset = 0L')
+
+  emit-code-line(output, 'fun __writeDirect(s: String) \{')
+  emit-code-line(output, '  if (s.isEmpty()) return')
+  emit-code-line(output, '  val segs = s.split(\'\\n\')')
+  emit-code-line(output, '  for (i in segs.indices) \{')
+  emit-code-line(output, '    if (i > 0) \{ sink.append("\\n"); __laceOffset += 1L; __laceCol = 0; __laceAtLineStart = true \}')
+  emit-code-line(output, '    val seg = segs[i]')
+  emit-code-line(output, '    if (seg.isNotEmpty()) \{')
+  emit-code-line(output, '      if (__laceAtLineStart && __laceIndent > 0) \{')
+  emit-code-line(output, '        val pad = __laceUnit.repeat(__laceIndent)')
+  emit-code-line(output, '        sink.append(pad); __laceOffset += pad.toByteArray(Charsets.UTF_8).size.toLong(); __laceCol += pad.length')
+  emit-code-line(output, '      \}')
+  emit-code-line(output, '      sink.append(seg); __laceOffset += seg.toByteArray(Charsets.UTF_8).size.toLong(); __laceCol += seg.length; __laceAtLineStart = false')
+  emit-code-line(output, '    \}')
+  emit-code-line(output, '  \}')
+  emit-code-line(output, '\}')
+
+  fork
+    case uses-group
+      emit-code-line(output, 'var __laceBufDepth = 0')
+      emit-code-line(output, 'val __laceTokens = mutableListOf<Pair<Int, String>>()')
+      emit-code-line(output, 'fun __writeText(s: String) \{ if (__laceBufDepth > 0) \{ if (s.isEmpty()) return; val segs = s.split(\'\\n\'); for (i in segs.indices) \{ if (i > 0) __laceTokens.add(2 to ""); if (segs[i].isNotEmpty()) __laceTokens.add(0 to segs[i]) \} \} else \{ __writeDirect(s) \} \}')
+      emit-code-line(output, 'fun __writeLine() \{ if (__laceBufDepth > 0) \{ __laceTokens.add(2 to "") \} else \{ sink.append("\\n"); __laceOffset += 1L; __laceCol = 0; __laceAtLineStart = true \} \}')
+      emit-code-line(output, 'fun __writeSoft() \{ if (__laceBufDepth > 0) \{ __laceTokens.add(1 to "") \} else \{ __writeDirect(" ") \} \}')
+      emit-code-line(output, 'fun __pushIndent() \{ if (__laceBufDepth > 0) \{ __laceTokens.add(3 to "") \} else \{ __laceIndent += 1 \} \}')
+      emit-code-line(output, 'fun __popIndent() \{ if (__laceBufDepth > 0) \{ __laceTokens.add(4 to "") \} else if (__laceIndent > 0) \{ __laceIndent -= 1 \} \}')
+      emit-code-line(output, 'fun __beginGroup() \{ __laceTokens.add(5 to ""); __laceBufDepth += 1 \}')
+      emit-code-line(output, 'fun __endGroup() \{')
+      emit-code-line(output, '  __laceTokens.add(6 to "")')
+      emit-code-line(output, '  if (__laceBufDepth > 0) __laceBufDepth -= 1')
+      emit-code-line(output, '  if (__laceBufDepth == 0) \{')
+      emit-code-line(output, '    val pending = __laceTokens.toList(); __laceTokens.clear()')
+      emit-code-line(output, '    val modes = mutableListOf<Boolean>()')
+      emit-code-line(output, '    for (i in pending.indices) \{')
+      emit-code-line(output, '      val (tag, text) = pending[i]')
+      emit-code-line(output, '      when (tag) \{')
+      emit-code-line(output, '        0 -> __writeDirect(text)')
+      emit-code-line(output, '        1 -> if (modes.lastOrNull() ?: true) __writeDirect(" ") else __writeLine()')
+      emit-code-line(output, '        2 -> __writeLine()')
+      emit-code-line(output, '        3 -> __laceIndent += 1')
+      emit-code-line(output, '        4 -> if (__laceIndent > 0) __laceIndent -= 1')
+      emit-code-line(output, '        5 -> if (modes.lastOrNull() ?: false) \{ modes.add(true) \} else \{')
+      emit-code-line(output, '          var w = if (__laceAtLineStart) __laceIndent * __laceUnit.length else __laceCol')
+      emit-code-line(output, '          var d = 1; var fits = true; var j = i + 1')
+      emit-code-line(output, '          while (j < pending.size && d > 0) \{')
+      emit-code-line(output, '            val (t, s) = pending[j]')
+      emit-code-line(output, '            when (t) \{')
+      emit-code-line(output, '              5 -> d += 1; 6 -> d -= 1; 2 -> \{ fits = false; break \}')
+      emit-code-line(output, '              1 -> \{ w += 1; if (w > 80) \{ fits = false; break \} \}')
+      emit-code-line(output, '              0 -> \{ w += s.length; if (w > 80) \{ fits = false; break \} \}')
+      emit-code-line(output, '            \}')
+      emit-code-line(output, '            j += 1')
+      emit-code-line(output, '          \}')
+      emit-code-line(output, '          modes.add(fits)')
+      emit-code-line(output, '        \}')
+      emit-code-line(output, '        6 -> if (modes.isNotEmpty()) modes.removeAt(modes.lastIndex)')
+      emit-code-line(output, '      \}')
+      emit-code-line(output, '    \}')
+      emit-code-line(output, '  \}')
+      emit-code-line(output, '\}')
+    miss
+      emit-code-line(output, 'fun __writeText(s: String) = __writeDirect(s)')
+      emit-code-line(output, 'fun __writeLine() \{ sink.append("\\n"); __laceOffset += 1L; __laceCol = 0; __laceAtLineStart = true \}')
+      emit-code-line(output, 'fun __writeSoft() = __writeDirect(" ")')
+      emit-code-line(output, 'fun __pushIndent() \{ __laceIndent += 1 \}')
+      emit-code-line(output, 'fun __popIndent() \{ if (__laceIndent > 0) __laceIndent -= 1 \}')
+
+  emit-code-line(output, 'val __laceState = object : Appendable \{ override fun append(csq: CharSequence?): Appendable \{ if (csq != null) __writeText(csq.toString()); return this \}; override fun append(csq: CharSequence?, start: Int, end: Int): Appendable \{ if (csq != null) __writeText(csq.subSequence(start, end).toString()); return this \}; override fun append(c: Char): Appendable \{ __writeText(c.toString()); return this \} \}')
+  back output
+
+# Emit fixed-width integer, IEEE-754 float, unsigned LEB128 varint,
+# and signed LEB128 (`sleb128`) binary writes across all four backends.
+task emit-binary-primitive-step, mark roam
+  take target-kind, like text
+  take kind, like lace-integer-kind
+  take value-code, like text
+  take output, like text-sink
+  take track-offset, like boolean
+  like text-sink
+
+  sift target-kind
+    case 'rust'
+      sift kind
+        case unsigned-8
+          emit-code-line(output, 'let _ = std::io::Write::write_all(sink, &[({value-code}) as u8]);')
+          case track-offset
+            emit-code-line(output, '__lace_offset += 1;')
+        case unsigned-16-little
+          emit-code-line(output, 'let _ = std::io::Write::write_all(sink, &( ({value-code}) as u16 ).to_le_bytes());')
+          case track-offset
+            emit-code-line(output, '__lace_offset += 2;')
+        case unsigned-16-big
+          emit-code-line(output, 'let _ = std::io::Write::write_all(sink, &( ({value-code}) as u16 ).to_be_bytes());')
+          case track-offset
+            emit-code-line(output, '__lace_offset += 2;')
+        case unsigned-32-little
+          emit-code-line(output, 'let _ = std::io::Write::write_all(sink, &( ({value-code}) as u32 ).to_le_bytes());')
+          case track-offset
+            emit-code-line(output, '__lace_offset += 4;')
+        case unsigned-32-big
+          emit-code-line(output, 'let _ = std::io::Write::write_all(sink, &( ({value-code}) as u32 ).to_be_bytes());')
+          case track-offset
+            emit-code-line(output, '__lace_offset += 4;')
+        case unsigned-64-little
+          emit-code-line(output, 'let _ = std::io::Write::write_all(sink, &( ({value-code}) as u64 ).to_le_bytes());')
+          case track-offset
+            emit-code-line(output, '__lace_offset += 8;')
+        case unsigned-64-big
+          emit-code-line(output, 'let _ = std::io::Write::write_all(sink, &( ({value-code}) as u64 ).to_be_bytes());')
+          case track-offset
+            emit-code-line(output, '__lace_offset += 8;')
+        case float-32-little
+          emit-code-line(output, 'let _ = std::io::Write::write_all(sink, &( ({value-code}) as f32 ).to_le_bytes());')
+          case track-offset
+            emit-code-line(output, '__lace_offset += 4;')
+        case float-32-big
+          emit-code-line(output, 'let _ = std::io::Write::write_all(sink, &( ({value-code}) as f32 ).to_be_bytes());')
+          case track-offset
+            emit-code-line(output, '__lace_offset += 4;')
+        case float-64-little
+          emit-code-line(output, 'let _ = std::io::Write::write_all(sink, &( ({value-code}) as f64 ).to_le_bytes());')
+          case track-offset
+            emit-code-line(output, '__lace_offset += 8;')
+        case float-64-big
+          emit-code-line(output, 'let _ = std::io::Write::write_all(sink, &( ({value-code}) as f64 ).to_be_bytes());')
+          case track-offset
+            emit-code-line(output, '__lace_offset += 8;')
+        case variable-integer
+          fork
+            case track-offset
+              emit-code-line(output, '\{ let mut __value = ({value-code}) as u64; while __value >= 0x80 \{ let _ = std::io::Write::write_all(sink, &[((__value & 0x7F) as u8) | 0x80]); __lace_offset += 1; __value >>= 7; \} let _ = std::io::Write::write_all(sink, &[(__value & 0x7F) as u8]); __lace_offset += 1; \}')
+            miss
+              emit-code-line(output, '\{ let mut __value = ({value-code}) as u64; while __value >= 0x80 \{ let _ = std::io::Write::write_all(sink, &[((__value & 0x7F) as u8) | 0x80]); __value >>= 7; \} let _ = std::io::Write::write_all(sink, &[(__value & 0x7F) as u8]); \}')
+        case signed-variable-integer
+          fork
+            case track-offset
+              emit-code-line(output, '\{ let mut __value = ({value-code}) as i64; loop \{ let __byte = (__value & 0x7F) as u8; __value >>= 7; if (__value == 0 && (__byte & 0x40) == 0) || (__value == -1 && (__byte & 0x40) != 0) \{ let _ = std::io::Write::write_all(sink, &[__byte]); __lace_offset += 1; break; \} let _ = std::io::Write::write_all(sink, &[__byte | 0x80]); __lace_offset += 1; \} \}')
+            miss
+              emit-code-line(output, '\{ let mut __value = ({value-code}) as i64; loop \{ let __byte = (__value & 0x7F) as u8; __value >>= 7; if (__value == 0 && (__byte & 0x40) == 0) || (__value == -1 && (__byte & 0x40) != 0) \{ let _ = std::io::Write::write_all(sink, &[__byte]); break; \} let _ = std::io::Write::write_all(sink, &[__byte | 0x80]); \} \}')
+    case 'typescript'
+      sift kind
+        case unsigned-8
+          emit-code-line(output, '__sink.writeU8({value-code});')
+        case unsigned-16-little
+          emit-code-line(output, '__sink.writeU16Le({value-code});')
+        case unsigned-16-big
+          emit-code-line(output, '__sink.writeU16Be({value-code});')
+        case unsigned-32-little
+          emit-code-line(output, '__sink.writeU32Le({value-code});')
+        case unsigned-32-big
+          emit-code-line(output, '__sink.writeU32Be({value-code});')
+        case unsigned-64-little
+          emit-code-line(output, '__sink.writeU64Le({value-code});')
+        case unsigned-64-big
+          emit-code-line(output, '__sink.writeU64Be({value-code});')
+        case float-32-little
+          emit-code-line(output, '\{ const __dv = new DataView(new ArrayBuffer(4)); __dv.setFloat32(0, {value-code}, true); __sink.writeBytes(new Uint8Array(__dv.buffer)); \}')
+        case float-32-big
+          emit-code-line(output, '\{ const __dv = new DataView(new ArrayBuffer(4)); __dv.setFloat32(0, {value-code}, false); __sink.writeBytes(new Uint8Array(__dv.buffer)); \}')
+        case float-64-little
+          emit-code-line(output, '\{ const __dv = new DataView(new ArrayBuffer(8)); __dv.setFloat64(0, {value-code}, true); __sink.writeBytes(new Uint8Array(__dv.buffer)); \}')
+        case float-64-big
+          emit-code-line(output, '\{ const __dv = new DataView(new ArrayBuffer(8)); __dv.setFloat64(0, {value-code}, false); __sink.writeBytes(new Uint8Array(__dv.buffer)); \}')
+        case variable-integer
+          emit-code-line(output, '__sink.writeVarint({value-code});')
+        case signed-variable-integer
+          emit-code-line(output, '\{ let __value = BigInt(Math.trunc({value-code})); for (;;) \{ const __byte = Number(__value & 0x7Fn); __value >>= 7n; if ((__value === 0n && (__byte & 0x40) === 0) || (__value === -1n && (__byte & 0x40) !== 0)) \{ __sink.writeU8(__byte); break; \} __sink.writeU8(__byte | 0x80); \} \}')
+    case 'swift'
+      sift kind
+        case unsigned-8
+          emit-code-line(output, 'sink(Data([UInt8(truncatingIfNeeded: {value-code})]))')
+        case unsigned-16-little
+          emit-code-line(output, 'withUnsafeBytes(of: UInt16(truncatingIfNeeded: {value-code}).littleEndian) \{ sink(Data($0)) \}')
+        case unsigned-16-big
+          emit-code-line(output, 'withUnsafeBytes(of: UInt16(truncatingIfNeeded: {value-code}).bigEndian) \{ sink(Data($0)) \}')
+        case unsigned-32-little
+          emit-code-line(output, 'withUnsafeBytes(of: UInt32(truncatingIfNeeded: {value-code}).littleEndian) \{ sink(Data($0)) \}')
+        case unsigned-32-big
+          emit-code-line(output, 'withUnsafeBytes(of: UInt32(truncatingIfNeeded: {value-code}).bigEndian) \{ sink(Data($0)) \}')
+        case unsigned-64-little
+          emit-code-line(output, 'withUnsafeBytes(of: UInt64(truncatingIfNeeded: {value-code}).littleEndian) \{ sink(Data($0)) \}')
+        case unsigned-64-big
+          emit-code-line(output, 'withUnsafeBytes(of: UInt64(truncatingIfNeeded: {value-code}).bigEndian) \{ sink(Data($0)) \}')
+        case float-32-little
+          emit-code-line(output, 'withUnsafeBytes(of: Float({value-code}).bitPattern.littleEndian) \{ sink(Data($0)) \}')
+        case float-32-big
+          emit-code-line(output, 'withUnsafeBytes(of: Float({value-code}).bitPattern.bigEndian) \{ sink(Data($0)) \}')
+        case float-64-little
+          emit-code-line(output, 'withUnsafeBytes(of: Double({value-code}).bitPattern.littleEndian) \{ sink(Data($0)) \}')
+        case float-64-big
+          emit-code-line(output, 'withUnsafeBytes(of: Double({value-code}).bitPattern.bigEndian) \{ sink(Data($0)) \}')
+        case variable-integer
+          emit-code-line(output, 'do \{ var __value = UInt64(bitPattern: Int64({value-code})); var __chunk = Data(); while __value >= 0x80 \{ __chunk.append(UInt8((__value & 0x7F) | 0x80)); __value >>= 7 \}; __chunk.append(UInt8(__value & 0x7F)); sink(__chunk) \}')
+        case signed-variable-integer
+          emit-code-line(output, 'do \{ var __value = Int64({value-code}); var __chunk = Data(); while true \{ let __byte = UInt8(truncatingIfNeeded: __value & 0x7F); __value >>= 7; if (__value == 0 && (__byte & 0x40) == 0) || (__value == -1 && (__byte & 0x40) != 0) \{ __chunk.append(__byte); break \}; __chunk.append(__byte | 0x80) \}; sink(__chunk) \}')
+    miss
+      sift kind
+        case unsigned-8
+          emit-code-line(output, 'sink.write((({value-code}) and 0xFFL).toInt())')
+        case unsigned-16-little
+          emit-code-line(output, 'run \{ val __v = ({value-code}); sink.write((__v and 0xFFL).toInt()); sink.write(((__v ushr 8) and 0xFFL).toInt()) \}')
+        case unsigned-16-big
+          emit-code-line(output, 'run \{ val __v = ({value-code}); sink.write(((__v ushr 8) and 0xFFL).toInt()); sink.write((__v and 0xFFL).toInt()) \}')
+        case unsigned-32-little
+          emit-code-line(output, 'run \{ val __v = ({value-code}); for (__shift in intArrayOf(0, 8, 16, 24)) sink.write(((__v ushr __shift) and 0xFFL).toInt()) \}')
+        case unsigned-32-big
+          emit-code-line(output, 'run \{ val __v = ({value-code}); for (__shift in intArrayOf(24, 16, 8, 0)) sink.write(((__v ushr __shift) and 0xFFL).toInt()) \}')
+        case unsigned-64-little
+          emit-code-line(output, 'run \{ val __v = ({value-code}); for (__shift in intArrayOf(0, 8, 16, 24, 32, 40, 48, 56)) sink.write(((__v ushr __shift) and 0xFFL).toInt()) \}')
+        case unsigned-64-big
+          emit-code-line(output, 'run \{ val __v = ({value-code}); for (__shift in intArrayOf(56, 48, 40, 32, 24, 16, 8, 0)) sink.write(((__v ushr __shift) and 0xFFL).toInt()) \}')
+        case float-32-little
+          emit-code-line(output, 'run \{ val __v = ({value-code}).toFloat().toBits(); for (__shift in intArrayOf(0, 8, 16, 24)) sink.write((__v ushr __shift) and 0xFF) \}')
+        case float-32-big
+          emit-code-line(output, 'run \{ val __v = ({value-code}).toFloat().toBits(); for (__shift in intArrayOf(24, 16, 8, 0)) sink.write((__v ushr __shift) and 0xFF) \}')
+        case float-64-little
+          emit-code-line(output, 'run \{ val __v = ({value-code}).toDouble().toBits(); for (__shift in intArrayOf(0, 8, 16, 24, 32, 40, 48, 56)) sink.write(((__v ushr __shift) and 0xFFL).toInt()) \}')
+        case float-64-big
+          emit-code-line(output, 'run \{ val __v = ({value-code}).toDouble().toBits(); for (__shift in intArrayOf(56, 48, 40, 32, 24, 16, 8, 0)) sink.write(((__v ushr __shift) and 0xFFL).toInt()) \}')
+        case variable-integer
+          emit-code-line(output, 'run \{ var __v = ({value-code}); while ((__v and -0x80L) != 0L) \{ sink.write(((__v and 0x7FL) or 0x80L).toInt()); __v = __v ushr 7 \}; sink.write((__v and 0x7FL).toInt()) \}')
+        case signed-variable-integer
+          emit-code-line(output, 'run \{ var __v = ({value-code}).toLong(); while (true) \{ val __b = (__v and 0x7FL).toInt(); __v = __v shr 7; if ((__v == 0L && (__b and 0x40) == 0) || (__v == -1L && (__b and 0x40) != 0)) \{ sink.write(__b); break \}; sink.write(__b or 0x80) \} \}')
+
+  back output
+
+# Emit zero-byte alignment padding (`align <n>`) using current offset.
+task emit-align-step, mark roam
+  take target-kind, like text
+  take alignment, like number
+  take output, like text-sink
+  like text-sink
+
+  case is-maximum(alignment, 1)
+    back output
+
+  sift target-kind
+    case 'rust'
+      emit-code-line(output, '\{ let __rem = __lace_offset % {alignment}; if __rem > 0 \{ for _ in 0..({alignment} - __rem) \{ let _ = std::io::Write::write_all(sink, &[0u8]); __lace_offset += 1; \} \} \}')
+    case 'typescript'
+      emit-code-line(output, '\{ const __rem = __sink.offset % {alignment}; if (__rem > 0) \{ for (let __p = 0; __p < {alignment} - __rem; __p++) \{ __sink.writeU8(0); \} \} \}')
+    case 'swift'
+      emit-code-line(output, 'do \{ let __rem = __laceOffset % {alignment}; if __rem > 0 \{ sink(Data(repeating: 0, count: {alignment} - __rem)) \} \}')
+    miss
+      emit-code-line(output, 'run \{ val __rem = (__laceOffset % {alignment}L).toInt(); if (__rem > 0) \{ for (__p in 0 until ({alignment} - __rem)) \{ sink.write(0) \} \} \}')
+
+  back output
+
+# ---- Type formatting & static step-usage analysis helpers ----
+
+task format-rust-owned-type, mark roam
+  take value-type, like lace-value-type
+  like text
+
+  sift value-type
+    case text-type
+      back 'String'
+    case bytes-type
+      back 'Vec<u8>'
+    case number-type
+      back 'i64'
+    case float-type
+      back 'f64'
+    case boolean-type
+      back 'bool'
+    case void-type
+      back '()'
+    case list-type
+      take element-types, name inner-types
+
+      case is-above(inner-types.length, 0)
+        back 'Vec<{format-rust-owned-type(inner-types.get(0))}>'
+
+      back 'Vec<String>'
+    case maybe-type
+      take inner-types
+
+      case is-above(inner-types.length, 0)
+        back 'Maybe<{format-rust-owned-type(inner-types.get(0))}>'
+
+      back 'Maybe<String>'
+    case hash-type
+      take key-types
+      take value-types
+      firm key-code
+        fork
+          case is-above(key-types.length, 0)
+            format-rust-owned-type(key-types.get(0))
+          miss
+            'String'
+      firm value-code
+        fork
+          case is-above(value-types.length, 0)
+            format-rust-owned-type(value-types.get(0))
+          miss
+            'String'
+      back 'std::rc::Rc<std::cell::RefCell<TermMap<{key-code}, {value-code}\>\>\>'
+    case custom-type
+      take name, name custom-name
+      back rust-type-name(custom-name)
+
+task format-value-type-for, mark roam
+  take target-kind, like text
+  take value-type, like lace-value-type
+  like text
+
+  sift target-kind
+    case 'rust'
+      sift value-type
+        case text-type
+          back '&str'
+        case bytes-type
+          back '&[u8]'
+        case number-type
+          back 'i64'
+        case float-type
+          back 'f64'
+        case boolean-type
+          back 'bool'
+        case void-type
+          back '()'
+        case list-type
+          take element-types, name inner-types
+
+          case is-above(inner-types.length, 0)
+            back '&[{format-rust-owned-type(inner-types.get(0))}]'
+
+          back '&[String]'
+        case maybe-type
+          take inner-types
+
+          case is-above(inner-types.length, 0)
+            back '&Maybe<{format-rust-owned-type(inner-types.get(0))}>'
+
+          back '&Maybe<String>'
+        case hash-type
+          take key-types
+          take value-types
+          firm key-code
+            fork
+              case is-above(key-types.length, 0)
+                format-rust-owned-type(key-types.get(0))
+              miss
+                'String'
+          firm value-code
+            fork
+              case is-above(value-types.length, 0)
+                format-rust-owned-type(value-types.get(0))
+              miss
+                'String'
+          back 'std::rc::Rc<std::cell::RefCell<TermMap<{key-code}, {value-code}\>\>\>'
+        case custom-type
+          take name, name custom-name
+          back '&{rust-type-name(custom-name)}'
+    case 'typescript'
+      sift value-type
+        case text-type
+          back 'string'
+        case bytes-type
+          back 'Uint8Array'
+        case number-type
+          back 'number'
+        case float-type
+          back 'number'
+        case boolean-type
+          back 'boolean'
+        case void-type
+          back 'void'
+        case list-type
+          take element-types, name inner-types
+          case is-above(inner-types.length, 0)
+            back '{format-value-type-for(target-kind, inner-types.get(0))}[]'
+          back 'unknown[]'
+        case maybe-type
+          take inner-types
+          case is-above(inner-types.length, 0)
+            back 'Maybe<{format-value-type-for(target-kind, inner-types.get(0))}>'
+          back 'Maybe<unknown>'
+        case hash-type
+          take key-types
+          take value-types
+          firm key-code
+            fork
+              case is-above(key-types.length, 0)
+                format-value-type-for(target-kind, key-types.get(0))
+              miss
+                'string'
+          firm value-code
+            fork
+              case is-above(value-types.length, 0)
+                format-value-type-for(target-kind, value-types.get(0))
+              miss
+                'unknown'
+          back 'Map<{key-code}, {value-code}>'
+        case custom-type
+          take name, name custom-name
+          back ts-type-name(custom-name)
+    case 'swift'
+      sift value-type
+        case text-type
+          back 'String'
+        case bytes-type
+          back 'Data'
+        case number-type
+          back 'Int'
+        case float-type
+          back 'Double'
+        case boolean-type
+          back 'Bool'
+        case void-type
+          back 'Void'
+        case list-type
+          take element-types, name inner-types
+          case is-above(inner-types.length, 0)
+            back '[{format-value-type-for(target-kind, inner-types.get(0))}]'
+          back '[Any]'
+        case maybe-type
+          take inner-types
+          case is-above(inner-types.length, 0)
+            back 'Maybe<{format-value-type-for(target-kind, inner-types.get(0))}>'
+          back 'Maybe<Any>'
+        case hash-type
+          take key-types
+          take value-types
+          firm key-code
+            fork
+              case is-above(key-types.length, 0)
+                format-value-type-for(target-kind, key-types.get(0))
+              miss
+                'String'
+          firm value-code
+            fork
+              case is-above(value-types.length, 0)
+                format-value-type-for(target-kind, value-types.get(0))
+              miss
+                'Any'
+          back 'SeedMap<{key-code}, {value-code}>'
+        case custom-type
+          take name, name custom-name
+          back swift-type-name(custom-name)
+    miss
+      sift value-type
+        case text-type
+          back 'String'
+        case bytes-type
+          back 'ByteArray'
+        case number-type
+          back 'Long'
+        case float-type
+          back 'Double'
+        case boolean-type
+          back 'Boolean'
+        case void-type
+          back 'Unit'
+        case list-type
+          take element-types, name inner-types
+          case is-above(inner-types.length, 0)
+            back 'List<{format-value-type-for(target-kind, inner-types.get(0))}>'
+          back 'List<Any>'
+        case maybe-type
+          take inner-types
+          case is-above(inner-types.length, 0)
+            back 'Maybe<{format-value-type-for(target-kind, inner-types.get(0))}>'
+          back 'Maybe<Any>'
+        case hash-type
+          take key-types
+          take value-types
+          firm key-code
+            fork
+              case is-above(key-types.length, 0)
+                format-value-type-for(target-kind, key-types.get(0))
+              miss
+                'String'
+          firm value-code
+            fork
+              case is-above(value-types.length, 0)
+                format-value-type-for(target-kind, value-types.get(0))
+              miss
+                'Any'
+          back 'MutableMap<{key-code}, {value-code}>'
+        case custom-type
+          take name, name custom-name
+          back kotlin-type-name(custom-name)
+
+task expression-uses-sink-offset, mark roam
+  take expression, like lace-expression
+  like boolean
+
+  sift expression
+    case sink-offset
+      back true
+    case call-expression
+      take arguments
+
+      walk arguments
+        take item
+
+        case expression-uses-sink-offset(item)
+          back true
+    case binary-expression
+      take operands
+
+      walk operands
+        take item
+
+        case expression-uses-sink-offset(item)
+          back true
+    case record-literal
+      take field-values
+
+      walk field-values
+        take item
+
+        case expression-uses-sink-offset(item)
+          back true
+    case list-literal
+      take items
+
+      walk items
+        take item
+
+        case expression-uses-sink-offset(item)
+          back true
+    case template-expression
+      take parts
+
+      walk parts
+        take part
+
+        sift part
+          case expression-part
+            take value
+
+            case expression-uses-sink-offset(value)
+              back true
+          miss
+            firm ignored-tpl-part, 0
+    case conditional-expression
+      take branches
+
+      walk branches
+        take item
+
+        case expression-uses-sink-offset(item)
+          back true
+    miss
+      firm ignored-expr, 0
+
+  back false
+
+task steps-use-sink-offset, mark roam
+  take steps, like list, like lace-step
+  like boolean
+
+  walk steps
+    take step
+
+    sift step
+      case capture-offset
+        back true
+      case emit-expression
+        take value
+        case expression-uses-sink-offset(value)
+          back true
+      case emit-indent
+        take body
+        case steps-use-sink-offset(body)
+          back true
+      case emit-group
+        take body
+        case steps-use-sink-offset(body)
+          back true
+      case emit-pad
+        take value
+        case expression-uses-sink-offset(value)
+          back true
+      case emit-call
+        take arguments
+
+        walk arguments
+          take item
+
+          case expression-uses-sink-offset(item)
+            back true
+      case emit-bytes-expression
+        take value
+        case expression-uses-sink-offset(value)
+          back true
+      case emit-utf8
+        take value
+        case expression-uses-sink-offset(value)
+          back true
+      case emit-integer
+        take value
+        case expression-uses-sink-offset(value)
+          back true
+      case emit-align
+        back true
+      case emit-span
+        take body
+        case steps-use-sink-offset(body)
+          back true
+      case walk-step
+        take collection
+        take body
+        take separator-steps
+        case or(expression-uses-sink-offset(collection), or(steps-use-sink-offset(body), steps-use-sink-offset(separator-steps)))
+          back true
+      case fork-step
+        take condition
+        take hold-body
+        take miss-body
+        case
+          or
+            expression-uses-sink-offset(condition)
+            or(steps-use-sink-offset(hold-body), steps-use-sink-offset(miss-body))
+          back true
+      case sift-step
+        take subject
+        take arms
+        take fallback
+        case or(expression-uses-sink-offset(subject), steps-use-sink-offset(fallback))
+          back true
+
+        walk arms
+          take arm
+
+          case steps-use-sink-offset(arm.body)
+            back true
+      case meet-step
+        take condition
+        take body
+        case or(expression-uses-sink-offset(condition), steps-use-sink-offset(body))
+          back true
+      case bind-local
+        take value
+        case expression-uses-sink-offset(value)
+          back true
+      case save-local
+        take value
+        case expression-uses-sink-offset(value)
+          back true
+      case call-void
+        take arguments
+
+        walk arguments
+          take item
+
+          case expression-uses-sink-offset(item)
+            back true
+      miss
+        firm ignored-step, 0
+
+  back false
+
+task steps-use-indent, mark roam
+  take steps, like list, like lace-step
+  like boolean
+
+  walk steps
+    take step
+
+    sift step
+      case emit-indent
+        back true
+      case emit-group
+        take body
+        case steps-use-indent(body)
+          back true
+      case walk-step
+        take body
+        take separator-steps
+        case or(steps-use-indent(body), steps-use-indent(separator-steps))
+          back true
+      case fork-step
+        take hold-body
+        take miss-body
+        case or(steps-use-indent(hold-body), steps-use-indent(miss-body))
+          back true
+      case sift-step
+        take arms
+        take fallback
+        case steps-use-indent(fallback)
+          back true
+
+        walk arms
+          take arm
+
+          case steps-use-indent(arm.body)
+            back true
+      case meet-step
+        take body
+        case steps-use-indent(body)
+          back true
+      miss
+        firm ignored-indent-step, 0
+
+  back false
+
+task steps-use-group, mark roam
+  take steps, like list, like lace-step
+  like boolean
+
+  walk steps
+    take step
+
+    sift step
+      case emit-group
+        back true
+      case emit-indent
+        take body
+        case steps-use-group(body)
+          back true
+      case walk-step
+        take body
+        take separator-steps
+        case or(steps-use-group(body), steps-use-group(separator-steps))
+          back true
+      case fork-step
+        take hold-body
+        take miss-body
+        case or(steps-use-group(hold-body), steps-use-group(miss-body))
+          back true
+      case sift-step
+        take arms
+        take fallback
+        case steps-use-group(fallback)
+          back true
+
+        walk arms
+          take arm
+
+          case steps-use-group(arm.body)
+            back true
+      case meet-step
+        take body
+        case steps-use-group(body)
+          back true
+      miss
+        firm ignored-group-step, 0
+
+  back false
+
+task steps-use-emit-call, mark roam
+  take steps, like list, like lace-step
+  like boolean
+
+  walk steps
+    take step
+
+    sift step
+      case emit-call
+        back true
+      case emit-indent
+        take body
+        case steps-use-emit-call(body)
+          back true
+      case emit-group
+        take body
+        case steps-use-emit-call(body)
+          back true
+      case emit-span
+        take body
+        case steps-use-emit-call(body)
+          back true
+      case walk-step
+        take body
+        take separator-steps
+        case or(steps-use-emit-call(body), steps-use-emit-call(separator-steps))
+          back true
+      case fork-step
+        take hold-body
+        take miss-body
+        case or(steps-use-emit-call(hold-body), steps-use-emit-call(miss-body))
+          back true
+      case sift-step
+        take arms
+        take fallback
+        case steps-use-emit-call(fallback)
+          back true
+
+        walk arms
+          take arm
+
+          case steps-use-emit-call(arm.body)
+            back true
+      case meet-step
+        take body
+        case steps-use-emit-call(body)
+          back true
+      miss
+        firm ignored-call-step, 0
+
+  back false

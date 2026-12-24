@@ -57,6 +57,7 @@ load ./node
   find statement
   find statement-branch
   find statement-span
+  find template-part
   find type
   find unary-op
   find value-branch
@@ -73,6 +74,9 @@ load ./type-text
 
 load ./hvm
   find fragment-gap
+
+load ./lace/desugar
+  find desugar-lace-program
 
 form llvm-field-layout
   link name, like text
@@ -181,6 +185,20 @@ form llvm-module-state, mark shared
   link uses-sadd-overflow, like boolean
   link uses-ssub-overflow, like boolean
   link uses-smul-overflow, like boolean
+  link lace-runtime-enabled, like boolean
+  link string-globals, like list, like text
+
+  link interned-strings
+    like hash
+      like text
+      like text
+
+  link runtime-declares, like list, like text
+
+  link runtime-declare-set
+    like hash
+      like text
+      like boolean
 
 form llvm-function-context, mark shared
   link module-state, like llvm-module-state
@@ -415,6 +433,88 @@ task struct-needs-sret, mark private
 
   back false
 
+task program-has-lace, mark private
+  take program, like list, like statement
+  like boolean
+
+  walk program
+    take current
+
+    sift current
+      case function
+        sift lace-spec
+          case some
+            back true
+          case none
+            flex idle, 0
+      miss
+        flex idle, 0
+
+  back false
+
+task is-text-node-type, mark private
+  take given, like type
+  like boolean
+
+  sift given
+    case string
+      back true
+    case named
+      back or(is-equal(name, 'text'), is-equal(name, 'string'))
+    miss
+      back false
+
+task is-bytes-node-type, mark private
+  take given, like type
+  like boolean
+
+  sift given
+    case bytes
+      back true
+    case named
+      back is-equal(name, 'bytes')
+    miss
+      back false
+
+task is-list-node-type, mark private
+  take given, like type
+  like boolean
+
+  sift given
+    case array
+      back true
+    case named
+      back or(is-equal(name, 'list'), is-equal(name, 'slice'))
+    miss
+      back false
+
+task ensure-llvm-runtime-declare, mark private
+  take state, like llvm-module-state
+  take symbol-name, like text
+  take declaration-line, like text
+
+  case state.runtime-declare-set.has(symbol-name)
+    back
+
+  state.runtime-declare-set.set(symbol-name, true)
+  state.runtime-declares.push(declaration-line)
+
+task list-suffix-for-ir-type, mark private
+  take ir-type, like text
+  like text
+
+  sift ir-type
+    case 'i64'
+      back 'i64'
+    case 'double'
+      back 'f64'
+    case 'i1'
+      back 'i1'
+    case '\{ ptr, i64 \}'
+      back 'text'
+    miss
+      back 'ptr'
+
 task lower-concrete-llvm-type, mark private
   take known, like type
   take state, like llvm-module-state
@@ -431,11 +531,50 @@ task lower-concrete-llvm-type, mark private
     case unit
       back make some, 'void'
 
+    case string
+      case state.lace-runtime-enabled
+        back make some, '\{ ptr, i64 \}'
+
+      record-llvm-gap
+        bind state, state
+        bind construct, 'unsupported type "{show-type(known)}"'
+        bind at, at
+
+      back make none
+
+    case bytes
+      case state.lace-runtime-enabled
+        back make some, 'ptr'
+
+      record-llvm-gap
+        bind state, state
+        bind construct, 'unsupported type "{show-type(known)}"'
+        bind at, at
+
+      back make none
+
+    case array
+      case state.lace-runtime-enabled
+        back make some, 'ptr'
+
+      record-llvm-gap
+        bind state, state
+        bind construct, 'unsupported type "{show-type(known)}"'
+        bind at, at
+
+      back make none
+
     case named
       case state.records.has(name)
         back make some, state.records.get(name).struct-type
       case state.variants.has(name)
         back make some, state.variants.get(name).struct-type
+
+      case state.lace-runtime-enabled
+        case or(is-equal(name, 'text'), is-equal(name, 'string'))
+          back make some, '\{ ptr, i64 \}'
+        case or(is-equal(name, 'bytes'), is-equal(name, 'list'), is-equal(name, 'slice'))
+          back make some, 'ptr'
 
       record-llvm-gap
         bind state, state
@@ -677,7 +816,11 @@ task compute-record-words, mark private
                     bind memo, memo
 
               case none
-                save field-words, 1
+                fork
+                  case is-text-node-type(field.type)
+                    save field-words, 2
+                  miss
+                    save field-words, 1
 
             save sum, add(sum, field-words)
 
@@ -695,7 +838,23 @@ task compute-record-words, mark private
             case is-above(variant.fields.length, maximum-fields)
               save maximum-fields, variant.fields.length
 
-          save total, add(1, maximum-fields)
+          flex payload-words, 0
+          flex slot-position, 0
+
+          walk case, is-below(slot-position, maximum-fields)
+            flex slot-width, 1
+
+            walk variants
+              take variant
+
+              case is-below(slot-position, variant.fields.length)
+                case is-text-node-type(variant.fields.get(slot-position).type)
+                  save slot-width, 2
+
+            save payload-words, add(payload-words, slot-width)
+            save slot-position, add(slot-position, 1)
+
+          save total, add(1, payload-words)
 
     miss save total, 1
 
@@ -725,6 +884,36 @@ task check-candidate-field-type, mark private
       back true
     case boolean
       back true
+    case string
+      case state.lace-runtime-enabled
+        back true
+
+      record-llvm-gap
+        bind state, state
+        bind construct, 'unsupported type "{show-type(field-type)}"'
+        bind at, at
+
+      back false
+    case bytes
+      case state.lace-runtime-enabled
+        back true
+
+      record-llvm-gap
+        bind state, state
+        bind construct, 'unsupported type "{show-type(field-type)}"'
+        bind at, at
+
+      back false
+    case array
+      case state.lace-runtime-enabled
+        back true
+
+      record-llvm-gap
+        bind state, state
+        bind construct, 'unsupported type "{show-type(field-type)}"'
+        bind at, at
+
+      back false
 
     case unit
       record-llvm-gap
@@ -740,6 +929,18 @@ task check-candidate-field-type, mark private
         or
           declared-records.has(name)
           declared-variants.has(name)
+
+        back true
+
+      case
+        and
+          state.lace-runtime-enabled
+          or
+            is-equal(name, 'text')
+            is-equal(name, 'string')
+            is-equal(name, 'bytes')
+            is-equal(name, 'list')
+            is-equal(name, 'slice')
 
         back true
 
@@ -1127,7 +1328,17 @@ task register-llvm-records, mark private
               flex payload-index, 0
 
               walk case, is-below(payload-index, maximum-fields)
-                slot-types.push('i64')
+                flex slot-type, 'i64'
+
+                case state.lace-runtime-enabled
+                  walk variants
+                    take variant
+
+                    case is-below(payload-index, variant.fields.length)
+                      case is-text-node-type(variant.fields.get(payload-index).type)
+                        save slot-type, '\{ ptr, i64 \}'
+
+                slot-types.push(slot-type)
 
                 save payload-index, add(payload-index, 1)
 
@@ -1754,6 +1965,37 @@ task emit-binary-instruction, mark private
             bind register, ''
             bind ir-type, 'void'
 
+  case is-equal(operand-type, '\{ ptr, i64 \}')
+    sift operator
+      case equal
+        ensure-llvm-runtime-declare
+          bind state, context.module-state
+          bind symbol-name, '@__term_text_eq'
+          bind declaration-line, 'declare i1 @__term_text_eq(\{ ptr, i64 \}, \{ ptr, i64 \})'
+        firm eq-register, fresh-register(context, 'streq')
+        emit-line context
+          '  {eq-register} = call i1 @__term_text_eq(\{ ptr, i64 \} {left.register}, \{ ptr, i64 \} {right.register})'
+        back
+          make llvm-operand
+            bind register, eq-register
+            bind ir-type, 'i1'
+      case unequal
+        ensure-llvm-runtime-declare
+          bind state, context.module-state
+          bind symbol-name, '@__term_text_eq'
+          bind declaration-line, 'declare i1 @__term_text_eq(\{ ptr, i64 \}, \{ ptr, i64 \})'
+        firm eq-register, fresh-register(context, 'streq')
+        firm ne-register, fresh-register(context, 'strne')
+        emit-line context
+          '  {eq-register} = call i1 @__term_text_eq(\{ ptr, i64 \} {left.register}, \{ ptr, i64 \} {right.register})'
+        emit-line(context, '  {ne-register} = xor i1 {eq-register}, true')
+        back
+          make llvm-operand
+            bind register, ne-register
+            bind ir-type, 'i1'
+      miss
+        flex idle, 0
+
   sift operator
     case divide
       back
@@ -2032,6 +2274,512 @@ task emit-llvm-conditional, mark private
       bind register, phi-register
       bind ir-type, then-value.ir-type
 
+task intern-llvm-string-literal, mark private
+  take context, like llvm-function-context
+  take content, like text
+  like llvm-operand
+
+  firm raw, from-text(content)
+  firm octet-count, bytes-length(raw)
+
+  case is-equal(octet-count, 0)
+    back
+      make llvm-operand
+        bind register, 'zeroinitializer'
+        bind ir-type, '\{ ptr, i64 \}'
+
+  firm state, context.module-state
+  flex global-name, ''
+
+  fork
+    case state.interned-strings.has(content)
+      save global-name, state.interned-strings.get(content)
+    miss
+      save global-name, '@.str.{state.string-globals.length}'
+      state.interned-strings.set(content, global-name)
+      firm escaped, escape-llvm-byte-constant(content)
+      state.string-globals.push('{global-name} = private unnamed_addr constant [{octet-count} x i8] {escaped}, align 1')
+
+  firm with-pointer, fresh-register(context, 'str.ptr')
+  firm with-length, fresh-register(context, 'str')
+
+  emit-line context
+    '  {with-pointer} = insertvalue \{ ptr, i64 \} undef, ptr {global-name}, 0'
+  emit-line context
+    '  {with-length} = insertvalue \{ ptr, i64 \} {with-pointer}, i64 {octet-count}, 1'
+
+  back
+    make llvm-operand
+      bind register, with-length
+      bind ir-type, '\{ ptr, i64 \}'
+
+task emit-llvm-to-text-operand, mark private
+  take context, like llvm-function-context
+  take value, like llvm-operand
+  like llvm-operand
+
+  case is-equal(value.ir-type, '\{ ptr, i64 \}')
+    back value
+
+  case is-equal(value.ir-type, 'i64')
+    ensure-llvm-runtime-declare
+      bind state, context.module-state
+      bind symbol-name, '@__term_text_from_number'
+      bind declaration-line, 'declare \{ ptr, i64 \} @__term_text_from_number(i64)'
+    firm converted, fresh-register(context, 'txt')
+    emit-line context
+      '  {converted} = call \{ ptr, i64 \} @__term_text_from_number(i64 {value.register})'
+    back
+      make llvm-operand
+        bind register, converted
+        bind ir-type, '\{ ptr, i64 \}'
+
+  case is-equal(value.ir-type, 'double')
+    ensure-llvm-runtime-declare
+      bind state, context.module-state
+      bind symbol-name, '@__term_text_from_float'
+      bind declaration-line, 'declare \{ ptr, i64 \} @__term_text_from_float(double)'
+    firm converted, fresh-register(context, 'txt')
+    emit-line context
+      '  {converted} = call \{ ptr, i64 \} @__term_text_from_float(double {value.register})'
+    back
+      make llvm-operand
+        bind register, converted
+        bind ir-type, '\{ ptr, i64 \}'
+
+  case is-equal(value.ir-type, 'i1')
+    ensure-llvm-runtime-declare
+      bind state, context.module-state
+      bind symbol-name, '@__term_text_from_boolean'
+      bind declaration-line, 'declare \{ ptr, i64 \} @__term_text_from_boolean(i1)'
+    firm converted, fresh-register(context, 'txt')
+    emit-line context
+      '  {converted} = call \{ ptr, i64 \} @__term_text_from_boolean(i1 {value.register})'
+    back
+      make llvm-operand
+        bind register, converted
+        bind ir-type, '\{ ptr, i64 \}'
+
+  back
+    make llvm-operand
+      bind register, 'zeroinitializer'
+      bind ir-type, '\{ ptr, i64 \}'
+
+task emit-llvm-text-concat, mark private
+  take context, like llvm-function-context
+  take left, like llvm-operand
+  take right, like llvm-operand
+  like llvm-operand
+
+  ensure-llvm-runtime-declare
+    bind state, context.module-state
+    bind symbol-name, '@__term_text_concat'
+    bind declaration-line, 'declare \{ ptr, i64 \} @__term_text_concat(\{ ptr, i64 \}, \{ ptr, i64 \})'
+  firm joined, fresh-register(context, 'cat')
+  emit-line context
+    '  {joined} = call \{ ptr, i64 \} @__term_text_concat(\{ ptr, i64 \} {left.register}, \{ ptr, i64 \} {right.register})'
+
+  back
+    make llvm-operand
+      bind register, joined
+      bind ir-type, '\{ ptr, i64 \}'
+
+task try-emit-llvm-builtin-call, mark private
+  take context, like llvm-function-context
+  take builtin-name, like text
+  take arguments, like list, like expression
+  take result-node-type, like maybe, like type
+  take call-span, like span
+  like maybe, like llvm-operand
+
+  firm state, context.module-state
+
+  sift builtin-name
+    case 'bitwise-and'
+      case is-equal(arguments.length, 2)
+        firm left, emit-llvm-expression(context, arguments.get(0))
+        firm right, emit-llvm-expression(context, arguments.get(1))
+        firm target-register, fresh-register(context, 'bit')
+        emit-line context
+          '  {target-register} = and i64 {left.register}, {right.register}'
+        back
+          make some
+            make llvm-operand
+              bind register, target-register
+              bind ir-type, 'i64'
+
+    case 'bitwise-or'
+      case is-equal(arguments.length, 2)
+        firm left, emit-llvm-expression(context, arguments.get(0))
+        firm right, emit-llvm-expression(context, arguments.get(1))
+        firm target-register, fresh-register(context, 'bit')
+        emit-line context
+          '  {target-register} = or i64 {left.register}, {right.register}'
+        back
+          make some
+            make llvm-operand
+              bind register, target-register
+              bind ir-type, 'i64'
+
+    case 'bitwise-exclusive-or'
+      case is-equal(arguments.length, 2)
+        firm left, emit-llvm-expression(context, arguments.get(0))
+        firm right, emit-llvm-expression(context, arguments.get(1))
+        firm target-register, fresh-register(context, 'bit')
+        emit-line context
+          '  {target-register} = xor i64 {left.register}, {right.register}'
+        back
+          make some
+            make llvm-operand
+              bind register, target-register
+              bind ir-type, 'i64'
+
+    case 'shift-left'
+      case is-equal(arguments.length, 2)
+        firm left, emit-llvm-expression(context, arguments.get(0))
+        firm right, emit-llvm-expression(context, arguments.get(1))
+        firm target-register, fresh-register(context, 'bit')
+        emit-line context
+          '  {target-register} = shl i64 {left.register}, {right.register}'
+        back
+          make some
+            make llvm-operand
+              bind register, target-register
+              bind ir-type, 'i64'
+
+    case 'shift-right'
+      case is-equal(arguments.length, 2)
+        firm left, emit-llvm-expression(context, arguments.get(0))
+        firm right, emit-llvm-expression(context, arguments.get(1))
+        firm target-register, fresh-register(context, 'bit')
+        emit-line context
+          '  {target-register} = ashr i64 {left.register}, {right.register}'
+        back
+          make some
+            make llvm-operand
+              bind register, target-register
+              bind ir-type, 'i64'
+
+    case 'unsigned-shift-right'
+      case is-equal(arguments.length, 2)
+        firm left, emit-llvm-expression(context, arguments.get(0))
+        firm right, emit-llvm-expression(context, arguments.get(1))
+        firm target-register, fresh-register(context, 'bit')
+        emit-line context
+          '  {target-register} = lshr i64 {left.register}, {right.register}'
+        back
+          make some
+            make llvm-operand
+              bind register, target-register
+              bind ir-type, 'i64'
+
+    case 'float32-bits'
+      case is-equal(arguments.length, 1)
+        firm value, emit-llvm-expression(context, arguments.get(0))
+        firm narrow, fresh-register(context, 'f32')
+        firm raw-i32, fresh-register(context, 'f32bits')
+        firm widened, fresh-register(context, 'f32u64')
+        emit-line(context, '  {narrow} = fptrunc double {value.register} to float')
+        emit-line(context, '  {raw-i32} = bitcast float {narrow} to i32')
+        emit-line(context, '  {widened} = zext i32 {raw-i32} to i64')
+        back
+          make some
+            make llvm-operand
+              bind register, widened
+              bind ir-type, 'i64'
+
+    case 'float64-bits'
+      case is-equal(arguments.length, 1)
+        firm value, emit-llvm-expression(context, arguments.get(0))
+        firm raw-i64, fresh-register(context, 'f64bits')
+        emit-line(context, '  {raw-i64} = bitcast double {value.register} to i64')
+        back
+          make some
+            make llvm-operand
+              bind register, raw-i64
+              bind ir-type, 'i64'
+
+    case 'is-equal'
+    case 'is-same'
+      case is-equal(arguments.length, 2)
+        firm left, emit-llvm-expression(context, arguments.get(0))
+        firm right, emit-llvm-expression(context, arguments.get(1))
+        firm equal-operator, make binary-op.equal
+        firm equal-result
+          emit-binary-instruction
+            bind context, context
+            bind operator, equal-operator
+            bind left, left
+            bind right, right
+
+        back make some, equal-result
+
+    case 'is-unequal'
+    case 'is-different'
+      case is-equal(arguments.length, 2)
+        firm left, emit-llvm-expression(context, arguments.get(0))
+        firm right, emit-llvm-expression(context, arguments.get(1))
+        firm unequal-operator, make binary-op.unequal
+        firm unequal-result
+          emit-binary-instruction
+            bind context, context
+            bind operator, unequal-operator
+            bind left, left
+            bind right, right
+
+        back make some, unequal-result
+
+    miss
+      flex idle, 0
+
+  case not(state.lace-runtime-enabled)
+    back make none
+
+  sift builtin-name
+    case 'concat'
+      case is-minimum(arguments.length, 2)
+        flex accumulator, emit-llvm-to-text-operand(context, emit-llvm-expression(context, arguments.get(0)))
+        flex argument-index, 1
+
+        walk case, is-below(argument-index, arguments.length)
+          firm next-piece, emit-llvm-to-text-operand(context, emit-llvm-expression(context, arguments.get(argument-index)))
+          save accumulator
+            emit-llvm-text-concat
+              bind context, context
+              bind left, accumulator
+              bind right, next-piece
+
+          save argument-index, add(argument-index, 1)
+
+        back make some, accumulator
+
+    case 'to-text'
+      case is-equal(arguments.length, 1)
+        firm evaluated, emit-llvm-expression(context, arguments.get(0))
+        back make some, emit-llvm-to-text-operand(context, evaluated)
+
+    case 'from-text'
+      case is-equal(arguments.length, 1)
+        firm text-operand, emit-llvm-to-text-operand(context, emit-llvm-expression(context, arguments.get(0)))
+        ensure-llvm-runtime-declare
+          bind state, state
+          bind symbol-name, '@__term_text_to_bytes'
+          bind declaration-line, 'declare ptr @__term_text_to_bytes(\{ ptr, i64 \})'
+        firm bytes-register, fresh-register(context, 'utf8')
+        emit-line context
+          '  {bytes-register} = call ptr @__term_text_to_bytes(\{ ptr, i64 \} {text-operand.register})'
+        back
+          make some
+            make llvm-operand
+              bind register, bytes-register
+              bind ir-type, 'ptr'
+
+    case 'byte-length'
+    case 'byte-count'
+      case is-equal(arguments.length, 1)
+        firm evaluated, emit-llvm-expression(context, arguments.get(0))
+
+        fork
+          case is-equal(evaluated.ir-type, '\{ ptr, i64 \}')
+            firm length-register, fresh-register(context, 'strlen')
+            emit-line context
+              '  {length-register} = extractvalue \{ ptr, i64 \} {evaluated.register}, 1'
+            back
+              make some
+                make llvm-operand
+                  bind register, length-register
+                  bind ir-type, 'i64'
+          miss
+            ensure-llvm-runtime-declare
+              bind state, state
+              bind symbol-name, '@__term_bytes_length'
+              bind declaration-line, 'declare i64 @__term_bytes_length(ptr)'
+            firm length-register, fresh-register(context, 'blen')
+            emit-line(context, '  {length-register} = call i64 @__term_bytes_length(ptr {evaluated.register})')
+            back
+              make some
+                make llvm-operand
+                  bind register, length-register
+                  bind ir-type, 'i64'
+
+    case 'make-bytes'
+      case is-equal(arguments.length, 1)
+        firm size-operand, emit-llvm-expression(context, arguments.get(0))
+        ensure-llvm-runtime-declare
+          bind state, state
+          bind symbol-name, '@__term_bytes_make'
+          bind declaration-line, 'declare ptr @__term_bytes_make(i64)'
+        firm bytes-register, fresh-register(context, 'bytes')
+        emit-line(context, '  {bytes-register} = call ptr @__term_bytes_make(i64 {size-operand.register})')
+        back
+          make some
+            make llvm-operand
+              bind register, bytes-register
+              bind ir-type, 'ptr'
+
+    case 'bytes-length'
+      case is-equal(arguments.length, 1)
+        firm target-operand, emit-llvm-expression(context, arguments.get(0))
+        ensure-llvm-runtime-declare
+          bind state, state
+          bind symbol-name, '@__term_bytes_length'
+          bind declaration-line, 'declare i64 @__term_bytes_length(ptr)'
+        firm length-register, fresh-register(context, 'blen')
+        emit-line(context, '  {length-register} = call i64 @__term_bytes_length(ptr {target-operand.register})')
+        back
+          make some
+            make llvm-operand
+              bind register, length-register
+              bind ir-type, 'i64'
+
+    case 'byte-at'
+      case is-equal(arguments.length, 2)
+        firm target-operand, emit-llvm-expression(context, arguments.get(0))
+        firm index-operand, emit-llvm-expression(context, arguments.get(1))
+        ensure-llvm-runtime-declare
+          bind state, state
+          bind symbol-name, '@__term_bytes_at'
+          bind declaration-line, 'declare i64 @__term_bytes_at(ptr, i64)'
+        firm octet-register, fresh-register(context, 'bat')
+        emit-line context
+          '  {octet-register} = call i64 @__term_bytes_at(ptr {target-operand.register}, i64 {index-operand.register})'
+        back
+          make some
+            make llvm-operand
+              bind register, octet-register
+              bind ir-type, 'i64'
+
+    case 'byte-at-or'
+      case is-equal(arguments.length, 3)
+        firm target-operand, emit-llvm-expression(context, arguments.get(0))
+        firm index-operand, emit-llvm-expression(context, arguments.get(1))
+        firm fallback-operand, emit-llvm-expression(context, arguments.get(2))
+        ensure-llvm-runtime-declare
+          bind state, state
+          bind symbol-name, '@__term_bytes_at_or'
+          bind declaration-line, 'declare i64 @__term_bytes_at_or(ptr, i64, i64)'
+        firm octet-register, fresh-register(context, 'bator')
+        emit-line context
+          '  {octet-register} = call i64 @__term_bytes_at_or(ptr {target-operand.register}, i64 {index-operand.register}, i64 {fallback-operand.register})'
+        back
+          make some
+            make llvm-operand
+              bind register, octet-register
+              bind ir-type, 'i64'
+
+    case 'set-byte'
+      case is-equal(arguments.length, 3)
+        firm target-operand, emit-llvm-expression(context, arguments.get(0))
+        firm index-operand, emit-llvm-expression(context, arguments.get(1))
+        firm value-operand, emit-llvm-expression(context, arguments.get(2))
+        ensure-llvm-runtime-declare
+          bind state, state
+          bind symbol-name, '@__term_bytes_set'
+          bind declaration-line, 'declare void @__term_bytes_set(ptr, i64, i64)'
+        emit-line context
+          '  call void @__term_bytes_set(ptr {target-operand.register}, i64 {index-operand.register}, i64 {value-operand.register})'
+        back
+          make some
+            make llvm-operand
+              bind register, ''
+              bind ir-type, 'void'
+
+    case 'length'
+    case 'list-length'
+      case is-equal(arguments.length, 1)
+        firm target-operand, emit-llvm-expression(context, arguments.get(0))
+
+        fork
+          case is-equal(target-operand.ir-type, '\{ ptr, i64 \}')
+            firm length-register, fresh-register(context, 'strlen')
+            emit-line context
+              '  {length-register} = extractvalue \{ ptr, i64 \} {target-operand.register}, 1'
+            back
+              make some
+                make llvm-operand
+                  bind register, length-register
+                  bind ir-type, 'i64'
+          miss
+            ensure-llvm-runtime-declare
+              bind state, state
+              bind symbol-name, '@__term_list_length'
+              bind declaration-line, 'declare i64 @__term_list_length(ptr)'
+            firm length-register, fresh-register(context, 'llen')
+            emit-line(context, '  {length-register} = call i64 @__term_list_length(ptr {target-operand.register})')
+            back
+              make some
+                make llvm-operand
+                  bind register, length-register
+                  bind ir-type, 'i64'
+
+    case 'push'
+      case is-minimum(arguments.length, 2)
+        firm list-operand, emit-llvm-expression(context, arguments.get(0))
+        flex item-index, 1
+
+        walk case, is-below(item-index, arguments.length)
+          firm item-operand, emit-llvm-expression(context, arguments.get(item-index))
+          firm suffix, list-suffix-for-ir-type(item-operand.ir-type)
+          firm symbol-name, '@__term_list_push_{suffix}'
+          ensure-llvm-runtime-declare
+            bind state, state
+            bind symbol-name, symbol-name
+            bind declaration-line, 'declare void {symbol-name}(ptr, {item-operand.ir-type})'
+          emit-line context
+            '  call void {symbol-name}(ptr {list-operand.register}, {item-operand.ir-type} {item-operand.register})'
+          save item-index, add(item-index, 1)
+
+        back
+          make some
+            make llvm-operand
+              bind register, ''
+              bind ir-type, 'void'
+
+    case 'get'
+      case is-equal(arguments.length, 2)
+        firm list-operand, emit-llvm-expression(context, arguments.get(0))
+        firm index-operand, emit-llvm-expression(context, arguments.get(1))
+        flex element-ir-type, 'i64'
+
+        sift result-node-type
+          case some
+            take known-element
+            firm span-maybe, make some, call-span
+            firm lowered-element-type
+              lower-concrete-llvm-type
+                bind known, known-element
+                bind state, state
+                bind at, span-maybe
+
+            sift lowered-element-type
+              case some
+                take lowered-element
+                save element-ir-type, lowered-element
+              case none
+                flex idle, 0
+          case none
+            flex idle, 0
+
+        firm suffix, list-suffix-for-ir-type(element-ir-type)
+        firm symbol-name, '@__term_list_get_{suffix}'
+        ensure-llvm-runtime-declare
+          bind state, state
+          bind symbol-name, symbol-name
+          bind declaration-line, 'declare {element-ir-type} {symbol-name}(ptr, i64)'
+        firm item-register, fresh-register(context, 'item')
+        emit-line context
+          '  {item-register} = call {element-ir-type} {symbol-name}(ptr {list-operand.register}, i64 {index-operand.register})'
+        back
+          make some
+            make llvm-operand
+              bind register, item-register
+              bind ir-type, element-ir-type
+
+    miss
+      back make none
+
+  back make none
+
 task emit-llvm-expression
   take context, like llvm-function-context
   take node, like expression
@@ -2153,6 +2901,7 @@ task emit-llvm-expression
     case call
       firm call-span, span
       firm call-args, args
+      firm call-result-type, type
 
       case background
         record-llvm-gap
@@ -2278,9 +3027,53 @@ task emit-llvm-expression
                       bind register, call-register
                       bind ir-type, signature.result-type
             miss
+              sift
+                try-emit-llvm-builtin-call
+                  bind context, context
+                  bind builtin-name, callee-name
+                  bind arguments, call-args
+                  bind result-node-type, call-result-type
+                  bind call-span, call-span
+                case some
+                  take builtin-operand
+                  back builtin-operand
+                case none
+                  record-llvm-gap
+                    bind state, context.module-state
+                    bind construct, 'call "{callee-name}"'
+                    bind at, make some, call-span
+
+                  back
+                    make llvm-operand
+                      bind register, ''
+                      bind ir-type, 'void'
+
+        case member
+          take target, name method-target
+          take name, name method-name
+
+          flex method-arguments, like list, like expression
+            make list
+          method-arguments.push(method-target)
+
+          walk call-args
+            take argument
+            method-arguments.push(argument)
+
+          sift
+            try-emit-llvm-builtin-call
+              bind context, context
+              bind builtin-name, method-name
+              bind arguments, method-arguments
+              bind result-node-type, call-result-type
+              bind call-span, call-span
+            case some
+              take builtin-operand
+              back builtin-operand
+            case none
               record-llvm-gap
                 bind state, context.module-state
-                bind construct, 'call "{callee-name}"'
+                bind construct, 'method call "{method-name}"'
                 bind at, make some, call-span
 
               back
@@ -2535,6 +3328,54 @@ task emit-llvm-expression
                   bind ir-type, 'void'
 
         case none
+          case and(context.module-state.lace-runtime-enabled, is-equal(name, 'length'))
+            firm receiver, emit-llvm-expression(context, target)
+
+            fork
+              case is-equal(receiver.ir-type, '\{ ptr, i64 \}')
+                firm length-register, fresh-register(context, 'strlen')
+                emit-line context
+                  '  {length-register} = extractvalue \{ ptr, i64 \} {receiver.register}, 1'
+                back
+                  make llvm-operand
+                    bind register, length-register
+                    bind ir-type, 'i64'
+              case is-equal(receiver.ir-type, 'ptr')
+                flex target-is-bytes, false
+
+                sift expression-type(target)
+                  case some
+                    take target-node-type
+                    save target-is-bytes, is-bytes-node-type(target-node-type)
+                  case none
+                    flex idle, 0
+
+                fork
+                  case target-is-bytes
+                    ensure-llvm-runtime-declare
+                      bind state, context.module-state
+                      bind symbol-name, '@__term_bytes_length'
+                      bind declaration-line, 'declare i64 @__term_bytes_length(ptr)'
+                    firm length-register, fresh-register(context, 'blen')
+                    emit-line(context, '  {length-register} = call i64 @__term_bytes_length(ptr {receiver.register})')
+                    back
+                      make llvm-operand
+                        bind register, length-register
+                        bind ir-type, 'i64'
+                  miss
+                    ensure-llvm-runtime-declare
+                      bind state, context.module-state
+                      bind symbol-name, '@__term_list_length'
+                      bind declaration-line, 'declare i64 @__term_list_length(ptr)'
+                    firm length-register, fresh-register(context, 'llen')
+                    emit-line(context, '  {length-register} = call i64 @__term_list_length(ptr {receiver.register})')
+                    back
+                      make llvm-operand
+                        bind register, length-register
+                        bind ir-type, 'i64'
+              miss
+                flex idle, 0
+
           record-llvm-gap
             bind state, context.module-state
             bind construct, 'member "{name}"'
@@ -2554,6 +3395,9 @@ task emit-llvm-expression
           bind ir-type, 'i64'
 
     case string
+      case context.module-state.lace-runtime-enabled
+        back intern-llvm-string-literal(context, value)
+
       record-llvm-gap context.module-state, 'string', make some, span
 
       back
@@ -2562,6 +3406,37 @@ task emit-llvm-expression
           bind ir-type, 'i64'
 
     case template
+      case context.module-state.lace-runtime-enabled
+        case is-equal(parts.length, 0)
+          back intern-llvm-string-literal(context, '')
+
+        flex accumulator, intern-llvm-string-literal(context, '')
+        flex part-index, 0
+
+        walk parts
+          take part
+          flex next-operand, intern-llvm-string-literal(context, '')
+
+          sift part
+            case chunk
+              save next-operand, intern-llvm-string-literal(context, value)
+            case value
+              save next-operand, emit-llvm-to-text-operand(context, emit-llvm-expression(context, value))
+
+          fork
+            case is-equal(part-index, 0)
+              save accumulator, next-operand
+            miss
+              save accumulator
+                emit-llvm-text-concat
+                  bind context, context
+                  bind left, accumulator
+                  bind right, next-operand
+
+          save part-index, add(part-index, 1)
+
+        back accumulator
+
       record-llvm-gap context.module-state, 'template', make some, span
 
       back
@@ -2570,6 +3445,31 @@ task emit-llvm-expression
           bind ir-type, 'i64'
 
     case array
+      case context.module-state.lace-runtime-enabled
+        ensure-llvm-runtime-declare
+          bind state, context.module-state
+          bind symbol-name, '@__term_list_make'
+          bind declaration-line, 'declare ptr @__term_list_make(i64)'
+        firm list-register, fresh-register(context, 'list')
+        emit-line(context, '  {list-register} = call ptr @__term_list_make(i64 {items.length})')
+
+        walk items
+          take item
+          firm item-operand, emit-llvm-expression(context, item)
+          firm suffix, list-suffix-for-ir-type(item-operand.ir-type)
+          firm symbol-name, '@__term_list_push_{suffix}'
+          ensure-llvm-runtime-declare
+            bind state, context.module-state
+            bind symbol-name, symbol-name
+            bind declaration-line, 'declare void {symbol-name}(ptr, {item-operand.ir-type})'
+          emit-line context
+            '  call void {symbol-name}(ptr {list-register}, {item-operand.ir-type} {item-operand.register})'
+
+        back
+          make llvm-operand
+            bind register, list-register
+            bind ir-type, 'ptr'
+
       record-llvm-gap context.module-state, 'array', make some, span
 
       back
@@ -3057,8 +3957,26 @@ task emit-llvm-statement, mark private
                 take field-layout
 
                 flex bind-name, field-layout.name
+                flex matched-named-field, false
 
-                case is-below(field-index, arm.binds.length)
+                case is-above(arm.bind-fields.length, 0)
+                  flex bind-position, 0
+
+                  walk arm.bind-fields
+                    take declared-field
+
+                    case
+                      and
+                        is-equal(declared-field, field-layout.name)
+                        is-below(bind-position, arm.binds.length)
+
+                      save bind-name, arm.binds.get(bind-position)
+                      save matched-named-field, true
+                      halt
+
+                    save bind-position, add(bind-position, 1)
+
+                case and(not(matched-named-field), is-below(field-index, arm.binds.length))
                   save bind-name, arm.binds.get(field-index)
 
                 firm field-pointer, fresh-register(context, 'bind.ptr')
@@ -3214,7 +4132,9 @@ task emit-llvm-ir-with-noalias-for-target
     fall 'aarch64-apple-macosx'
   like text
 
-  firm program, monomorphize(input)
+  firm monomorphized, monomorphize(input)
+  firm lace-enabled, program-has-lace(monomorphized)
+  firm program, desugar-lace-program(monomorphized)
 
   flex override-map
     like hash
@@ -3245,6 +4165,11 @@ task emit-llvm-ir-with-noalias-for-target
       bind uses-sadd-overflow, false
       bind uses-ssub-overflow, false
       bind uses-smul-overflow, false
+      bind lace-runtime-enabled, lace-enabled
+      bind string-globals, make list
+      bind interned-strings, make hash
+      bind runtime-declares, make list
+      bind runtime-declare-set, make hash
 
   register-llvm-records(program, state)
   register-llvm-functions(program, state)
@@ -3452,6 +4377,14 @@ task emit-llvm-ir-with-noalias-for-target
     overflow-lines.push('  unreachable')
     overflow-lines.push('\}')
     definitions.push(join(overflow-lines, '\n'))
+
+  walk state.string-globals
+    take global-line
+    definitions.push(global-line)
+
+  walk state.runtime-declares
+    take declare-line
+    definitions.push(declare-line)
 
   walk function-definitions
     take definition

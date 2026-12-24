@@ -1,0 +1,520 @@
+# Regression suite for record spread update (`make <form> / base <source>`),
+# statement-position unit no-op emission across backends, TypeScript maybe
+# field fallback preservation, and O(1) single-element list splice fast paths.
+
+load ../support/compiling
+  find compile-text
+  find compile-choice
+  find compile-outcome
+  find emit-text
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains, name text-contains
+
+load @term/machine/tir/lower
+  find lower-program
+
+# ---- Live Test Forms ----
+
+form user-profile
+  link name, like text
+  link role, like text
+    fall 'member'
+  link level, like number
+    fall 1
+  link note, like maybe, like text
+  link tag, like maybe, like text
+    need false
+
+form shared-counter, mark shared
+  link label, like text
+  link count, like number
+
+form tagged-box
+  suit item
+  link label, like text
+  link value, like item
+
+form base-document
+  link kind, like text
+  link title, like text
+  link revision, like number
+    fall 1
+
+mold report-document
+  like base-document
+  bind kind, 'report'
+
+# ---- Helpers ----
+
+task compile-lean, mark private
+  take source-text, like text
+  like compile-outcome
+
+  back
+    compile-text source-text
+      make compile-choice
+        bind file, '/gate/code/record-base-spread.term'
+        bind lean, true
+        bind stdlib, 'node'
+
+task diagnostic-messages, mark private
+  take source-text, like text
+  like text
+
+  firm outcome, compile-lean(source-text)
+  back outcome.messages.join(' | ')
+
+task maybe-text-or, mark private
+  take value, like maybe, like text
+  take fallback, like text
+  like text
+
+  sift value
+    case some
+      take inner
+      back inner
+    case none
+      back fallback
+
+# ---- 1. Live Record Spread Runtime Semantics ----
+
+test 'value form spread updates overridden fields and preserves omitted fields, defaults, and maybe values'
+  firm original
+    make user-profile
+      bind name, 'Ada'
+      bind role, 'author'
+      bind level, 7
+      bind note, make some, 'kept-note'
+      bind tag, make some, 'kept-tag'
+
+  firm promoted
+    make user-profile
+      base original
+      bind role, 'admin'
+
+  want is-same(promoted.name, 'Ada')
+  want is-same(promoted.role, 'admin')
+  want is-same(promoted.level, 7)
+  want is-same(maybe-text-or(promoted.note, 'missing'), 'kept-note')
+  want is-same(maybe-text-or(promoted.tag, 'missing'), 'kept-tag')
+  want is-same(original.role, 'author')
+
+  firm multi-updated
+    make user-profile
+      base original
+      bind role, 'owner'
+      bind level, add(original.level, 3)
+
+  want is-same(multi-updated.name, 'Ada')
+  want is-same(multi-updated.role, 'owner')
+  want is-same(multi-updated.level, 10)
+  want is-same(maybe-text-or(multi-updated.note, 'missing'), 'kept-note')
+
+  firm pure-clone
+    make user-profile
+      base original
+
+  want is-same(pure-clone.name, 'Ada')
+  want is-same(pure-clone.role, 'author')
+  want is-same(pure-clone.level, 7)
+  want is-same(maybe-text-or(pure-clone.note, 'missing'), 'kept-note')
+  want is-same(maybe-text-or(pure-clone.tag, 'missing'), 'kept-tag')
+
+  firm fully-overridden
+    make user-profile
+      base original
+      bind name, 'Grace'
+      bind role, 'lead'
+      bind level, 99
+      bind note, make none
+      bind tag, make none
+
+  want is-same(fully-overridden.name, 'Grace')
+  want is-same(fully-overridden.role, 'lead')
+  want is-same(fully-overridden.level, 99)
+  want is-same(maybe-text-or(fully-overridden.note, 'none'), 'none')
+  want is-same(maybe-text-or(fully-overridden.tag, 'none'), 'none')
+
+test 'mark shared spread allocates an independent shared copy without mutating the source'
+  firm original
+    make shared-counter
+      bind label, 'requests'
+      bind count, 10
+
+  firm updated
+    make shared-counter
+      base original
+      bind count, 42
+
+  save updated.count, 50
+
+  want is-same(original.label, 'requests')
+  want is-same(original.count, 10)
+  want is-same(updated.label, 'requests')
+  want is-same(updated.count, 50)
+
+  firm cloned
+    make shared-counter
+      base original
+
+  save cloned.count, 77
+  want is-same(original.count, 10)
+  want is-same(cloned.count, 77)
+
+test 'generic form spread unifies type arguments from base and allows typed overrides'
+  firm number-box
+    make tagged-box
+      bind label, 'first'
+      bind value, 12
+
+  firm relabeled
+    make tagged-box
+      base number-box
+      bind label, 'second'
+
+  firm bumped
+    make tagged-box
+      base number-box
+      bind value, add(number-box.value, 8)
+
+  want is-same(relabeled.label, 'second')
+  want is-same(relabeled.value, 12)
+  want is-same(bumped.label, 'first')
+  want is-same(bumped.value, 20)
+
+test 'nested record spread and pinned mold spread preserve pinned fields'
+  firm first-document
+    make report-document
+      bind title, 'Q1'
+      bind revision, 4
+
+  firm revised-document
+    make report-document
+      base first-document
+      bind title, 'Q2'
+
+  firm nested-document
+    make report-document
+      base
+        make report-document
+          base revised-document
+          bind revision, 9
+      bind title, 'Q3'
+
+  want is-same(revised-document.kind, 'report')
+  want is-same(revised-document.title, 'Q2')
+  want is-same(revised-document.revision, 4)
+  want is-same(nested-document.kind, 'report')
+  want is-same(nested-document.title, 'Q3')
+  want is-same(nested-document.revision, 9)
+
+# ---- 2. Multi-Backend Codegen (TS, Rust, Swift, Kotlin, TIR) ----
+
+test 'record spread emits idiomatic code across TypeScript, Rust, Swift, Kotlin, and TIR'
+  firm spread-source
+    role term
+      form account
+        link name, like text
+        link role, like text
+        link active, like boolean
+
+      form shared-box, mark shared
+        link label, like text
+        link count, like number
+
+      form wrapper
+        suit item
+        link tag, like text
+        link payload, like item
+
+      task promote-account
+        take current, like account
+        like account
+
+        back
+          make account
+            base current
+            bind role, 'admin'
+
+      task clone-shared
+        take current, like shared-box
+        like shared-box
+
+        back
+          make shared-box
+            base current
+            bind count, add(current.count, 1)
+
+      task retag-wrapper
+        take current, like wrapper number
+        like wrapper number
+
+        back
+          make wrapper
+            base current
+            bind tag, 'updated'
+
+  firm outcome, compile-lean(spread-source)
+  want outcome.ok
+
+  firm typescript-text, emit-text(outcome, 'typescript')
+  want text-contains(typescript-text, '...current')
+  want text-contains(typescript-text, '__termShare(\{ ...current')
+
+  firm rust-text, emit-text(outcome, 'rust')
+  want text-contains(rust-text, '..current')
+  want text-contains(rust-text, 'TermShared::new(SharedBox \{')
+  want text-contains(rust-text, '.borrow().clone()')
+
+  firm swift-text, emit-text(outcome, 'swift')
+  want text-contains(swift-text, 'let __base')
+  want text-contains(swift-text, 'Account(name: __base')
+  want text-contains(swift-text, 'SharedBox(label: __base')
+
+  firm kotlin-text, emit-text(outcome, 'kotlin')
+  want text-contains(kotlin-text, 'kotlin.run \{ val __base')
+  want text-contains(kotlin-text, 'Account(name = __base')
+  want text-contains(kotlin-text, 'SharedBox(label = __base')
+
+  firm tir-module, lower-program('record_spread', outcome.program)
+  want is-same(tir-module.fragment-gaps.length, 0)
+
+  flex base-load-count, 0
+  flex base-store-count, 0
+
+  walk tir-module.functions
+    take function-item
+
+    case is-same(function-item.name, 'promote-account')
+      walk function-item.blocks
+        take block-item
+
+        walk block-item.instructions
+          take instruction
+
+          sift instruction.op
+            case load
+              save base-load-count, add(base-load-count, 1)
+            case store
+              save base-store-count, add(base-store-count, 1)
+            miss firm idle, 0
+
+  want is-minimum(base-load-count, 2)
+  want is-minimum(base-store-count, 3)
+
+# ---- 3. Negative Compile-Time Refusals ----
+
+test 'base spread refuses native collections, multiple bases, union cases, pinned overrides, and type mismatches'
+  firm list-base-source
+    role term
+      load @term/base/list
+        find list
+
+      task bad-list
+        take items, like list number
+        like list number
+
+        back
+          make list
+            base items
+
+  firm list-outcome, compile-lean(list-base-source)
+  want not(list-outcome.ok)
+  want text-contains(diagnostic-messages(list-base-source), 'make list')
+
+  firm hash-base-source
+    role term
+      load @term/base/hash
+        find hash
+
+      task bad-hash
+        take table, like hash text, number
+        like hash text, number
+
+        back
+          make hash
+            base table
+
+  firm hash-outcome, compile-lean(hash-base-source)
+  want not(hash-outcome.ok)
+  want text-contains(diagnostic-messages(hash-base-source), 'make hash')
+
+  firm void-base-source
+    role term
+      task bad-void
+        take value, like number
+        like void
+
+        make void
+          base value
+
+  firm void-outcome, compile-lean(void-base-source)
+  want not(void-outcome.ok)
+  want text-contains(diagnostic-messages(void-base-source), 'make void')
+
+  firm double-base-source
+    role term
+      form point
+        link x, like number
+        link y, like number
+
+      task bad-double
+        take first, like point
+        take second, like point
+        like point
+
+        back
+          make point
+            base first
+            base second
+
+  firm double-outcome, compile-lean(double-base-source)
+  want not(double-outcome.ok)
+  want text-contains(diagnostic-messages(double-base-source), 'at most one `base`')
+
+  firm union-base-source
+    role term
+      form shape
+        case circle
+          link radius, like number
+        case square
+          link side, like number
+
+      task bad-union
+        take existing, like shape
+        like shape
+
+        back
+          make circle
+            base existing
+            bind radius, 5
+
+  firm union-outcome, compile-lean(union-base-source)
+  want not(union-outcome.ok)
+  want text-contains(diagnostic-messages(union-base-source), 'union case')
+
+  firm pinned-override-source
+    role term
+      form item
+        link kind, like text
+        link name, like text
+
+      mold book
+        like item
+        bind kind, 'book'
+
+      task bad-pin
+        take existing, like book
+        like book
+
+        back
+          make book
+            base existing
+            bind kind, 'other'
+
+  firm pinned-outcome, compile-lean(pinned-override-source)
+  want not(pinned-outcome.ok)
+  want text-contains(diagnostic-messages(pinned-override-source), 'is pinned by')
+
+  firm wrong-form-source
+    role term
+      form alpha
+        link count, like number
+
+      form beta
+        link count, like number
+
+      task bad-type
+        take existing, like beta
+        like alpha
+
+        back
+          make alpha
+            base existing
+
+  firm wrong-form-outcome, compile-lean(wrong-form-source)
+  want not(wrong-form-outcome.ok)
+
+  firm wrong-generic-source
+    role term
+      form box
+        suit item
+        link label, like text
+        link value, like item
+
+      task bad-generic
+        take existing, like box number
+        like box number
+
+        back
+          make box
+            base existing
+            bind value, 'wrong-type'
+
+  firm wrong-generic-outcome, compile-lean(wrong-generic-source)
+  want not(wrong-generic-outcome.ok)
+
+# ---- 4. B7 Unit Statement No-Op, B18 TS Fallback, and O(1) Splice ----
+
+test 'unit statement no-op emits cleanly across all four backends and single-element splice uses O(1) write'
+  firm polish-source
+    role term
+      load @term/base/list
+        find list
+
+      load @term/base/maybe
+        find maybe
+
+      form maybe-holder
+        link label, like text
+        link required-maybe, like maybe, like text
+        link optional-maybe, like maybe, like text
+          need false
+
+      task exercise-pass
+        take code, like text
+        like void
+
+        sift code
+          case 'skip'
+            pass
+          miss
+            pass
+
+      task exercise-splice
+        take values, like list number
+        like number
+
+        back values.splice(0, 1, 99)
+
+      task exercise-holder
+        like maybe-holder
+
+        back
+          make maybe-holder
+            bind label, 'minimal'
+
+  firm outcome, compile-lean(polish-source)
+  want outcome.ok
+
+  firm typescript-text, emit-text(outcome, 'typescript')
+  want text-contains(typescript-text, 'void 0')
+  want text-contains(typescript-text, 'optionalMaybe: undefined')
+
+  firm rust-text, emit-text(outcome, 'rust')
+  want text-contains(rust-text, '();')
+
+  firm swift-text, emit-text(outcome, 'swift')
+  want text-contains(swift-text, '_ = ()')
+  want text-contains(swift-text, '__l.data[__s] = __item')
+
+  firm kotlin-text, emit-text(outcome, 'kotlin')
+  want text-contains(kotlin-text, 'Unit')
+  want text-contains(kotlin-text, '__l[s] = __item')

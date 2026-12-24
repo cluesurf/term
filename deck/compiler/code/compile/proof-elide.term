@@ -74,6 +74,9 @@ load @term/compiler/check/fast-relational
 load @term/compiler/parser/diagnostic
   find span
 
+load @term/compiler/ir/constant-pool
+  find analyze-constant-pool
+
 load ./node
   find expression
   find statement
@@ -1140,6 +1143,18 @@ form flow-env, mark shared
     like hash
       like text
       like interval
+  link top-consts
+    like hash
+      like text
+      like interval
+  link readonly-list-keys
+    like hash
+      like text
+      like boolean
+  link shadowed
+    like hash
+      like text
+      like boolean
   link below-length
     like hash
       like text
@@ -1161,6 +1176,14 @@ task empty-env-with
       like text
       like boolean
   take operations, like operation-registry
+  take top-consts
+    like hash
+      like text
+      like interval
+  take readonly-list-keys
+    like hash
+      like text
+      like boolean
   like flow-env
   mark private
 
@@ -1168,6 +1191,9 @@ task empty-env-with
     make flow-env
       bind reachable, true
       bind intervals, make hash
+      bind top-consts, top-consts
+      bind readonly-list-keys, readonly-list-keys
+      bind shadowed, make hash
       bind below-length, make hash
       bind length-aliases, make hash
       bind offsets, make-labeled-union-find()
@@ -1182,6 +1208,9 @@ task unreachable-env
     make flow-env
       bind reachable, false
       bind intervals, make hash
+      bind top-consts, make hash
+      bind readonly-list-keys, make hash
+      bind shadowed, make hash
       bind below-length, make hash
       bind length-aliases, make hash
       bind offsets, make-labeled-union-find()
@@ -1199,6 +1228,12 @@ task clone-env
     take k
     save ivs.{k}, env.intervals.get(k)
 
+  flex shadowed, make hash
+
+  walk env.shadowed.keys()
+    take k
+    save shadowed.{k}, env.shadowed.get(k)
+
   flex below, make hash
 
   walk env.below-length.keys()
@@ -1215,6 +1250,9 @@ task clone-env
     make flow-env
       bind reachable, env.reachable
       bind intervals, ivs
+      bind top-consts, env.top-consts
+      bind readonly-list-keys, env.readonly-list-keys
+      bind shadowed, shadowed
       bind below-length, below
       bind length-aliases, aliases
       bind offsets, clone-labeled-union-find(env.offsets)
@@ -1255,6 +1293,13 @@ task lookup-interval
   case env.intervals.has(key)
     back env.intervals.get(key)
 
+  case
+    and
+      not(env.shadowed.has(key))
+      env.top-consts.has(key)
+
+    back env.top-consts.get(key)
+
   back default-interval-for(key)
 
 task set-interval
@@ -1274,6 +1319,9 @@ task set-interval
           save env.intervals.{key}, nonneg-range()
         miss
           env.intervals.delete(key)
+
+          case env.top-consts.has(key)
+            save env.shadowed.{key}, true
 
     case range
       save env.intervals.{key}, iv
@@ -1302,6 +1350,15 @@ task invalidate-var
   mark private
 
   env.intervals.delete(name)
+
+  case env.top-consts.has(name)
+    save env.shadowed.{name}, true
+
+  flex shadowed-len, len-key(name)
+
+  case env.top-consts.has(shadowed-len)
+    save env.shadowed.{shadowed-len}, true
+
   env.length-aliases.delete(name)
   detach-variable(env.offsets, name)
 
@@ -1328,6 +1385,10 @@ task invalidate-list
 
   flex len-prefix, len-key(list-key)
   flex len-sub, '{len-prefix}/'
+
+  case env.top-consts.has(len-prefix)
+    save env.shadowed.{len-prefix}, true
+
   flex drop-ivs, make list
 
   walk env.intervals.keys()
@@ -1456,27 +1517,47 @@ task join-env
   case not(b.reachable)
     back clone-env(a)
 
-  flex out, empty-env-with(a.user-functions, a.operations)
+  flex out
+    empty-env-with
+      bind user-functions, a.user-functions
+      bind operations, a.operations
+      bind top-consts, a.top-consts
+      bind readonly-list-keys, a.readonly-list-keys
+
+  walk a.shadowed.keys()
+    take k
+    save out.shadowed.{k}, true
+
+  walk b.shadowed.keys()
+    take k
+    save out.shadowed.{k}, true
 
   walk a.intervals.keys()
     take k
+    flex b-iv, lookup-interval(b, k)
+    flex joined, join-interval(a.intervals.get(k), b-iv)
 
-    fork
-      case b.intervals.has(k)
-        flex joined, join-interval(a.intervals.get(k), b.intervals.get(k))
+    set-interval
+      bind(env, out)
+      bind(key, k)
+      bind(iv, joined)
+
+  walk b.intervals.keys()
+    take k
+
+    case not(a.intervals.has(k))
+      case
+        or
+          a.top-consts.has(k)
+          starts-with(k, '@len:')
+
+        flex a-iv, lookup-interval(a, k)
+        flex joined, join-interval(a-iv, b.intervals.get(k))
 
         set-interval
           bind(env, out)
           bind(key, k)
           bind(iv, joined)
-      miss
-        case starts-with(k, '@len:')
-          flex joined, join-interval(a.intervals.get(k), nonneg-range())
-
-          set-interval
-            bind(env, out)
-            bind(key, k)
-            bind(iv, joined)
 
   walk a.below-length.keys()
     take k
@@ -1515,27 +1596,47 @@ task widen-env
   case not(after.reachable)
     back clone-env(before)
 
-  flex out, empty-env-with(before.user-functions, before.operations)
+  flex out
+    empty-env-with
+      bind user-functions, before.user-functions
+      bind operations, before.operations
+      bind top-consts, before.top-consts
+      bind readonly-list-keys, before.readonly-list-keys
+
+  walk before.shadowed.keys()
+    take k
+    save out.shadowed.{k}, true
+
+  walk after.shadowed.keys()
+    take k
+    save out.shadowed.{k}, true
 
   walk before.intervals.keys()
     take k
+    flex after-iv, lookup-interval(after, k)
+    flex widened, widen-interval(before.intervals.get(k), after-iv)
 
-    fork
-      case after.intervals.has(k)
-        flex widened, widen-interval(before.intervals.get(k), after.intervals.get(k))
+    set-interval
+      bind(env, out)
+      bind(key, k)
+      bind(iv, widened)
+
+  walk after.intervals.keys()
+    take k
+
+    case not(before.intervals.has(k))
+      case
+        or
+          before.top-consts.has(k)
+          starts-with(k, '@len:')
+
+        flex before-iv, lookup-interval(before, k)
+        flex widened, widen-interval(before-iv, after.intervals.get(k))
 
         set-interval
           bind(env, out)
           bind(key, k)
           bind(iv, widened)
-      miss
-        case starts-with(k, '@len:')
-          flex widened, widen-interval(before.intervals.get(k), nonneg-range())
-
-          set-interval
-            bind(env, out)
-            bind(key, k)
-            bind(iv, widened)
 
   walk before.below-length.keys()
     take k
@@ -1581,6 +1682,18 @@ task env-equal
     case not(b.intervals.has(k))
       back false
     case not(equal-interval(a.intervals.get(k), b.intervals.get(k)))
+      back false
+
+  flex a-shadowed-keys, a.shadowed.keys()
+  flex b-shadowed-keys, b.shadowed.keys()
+
+  case is-unequal(a-shadowed-keys.length, b-shadowed-keys.length)
+    back false
+
+  walk a-shadowed-keys
+    take k
+
+    case not(b.shadowed.has(k))
       back false
 
   flex a-bl-keys, a.below-length.keys()
@@ -2333,6 +2446,10 @@ form elision-collector, mark shared
     like hash
       like text
       like interval
+  link readonly-list-keys
+    like hash
+      like text
+      like boolean
   link user-functions
     like hash
       like text
@@ -2405,6 +2522,7 @@ task new-collector
       bind break-envs, make list
       bind continue-envs, make list
       bind top-consts, make hash
+      bind readonly-list-keys, make hash
       bind user-functions, make hash
       bind gradual-params, make hash
       bind address-taken-functions, make hash
@@ -3820,15 +3938,17 @@ task eval-expr
         miss back acc
 
     case closure
-      flex closure-env, empty-env-with(col.user-functions, col.operations)
-
-      walk col.top-consts.keys()
-        take k
-        save closure-env.intervals.{k}, col.top-consts.get(k)
+      flex closure-env
+        empty-env-with
+          bind user-functions, col.user-functions
+          bind operations, col.operations
+          bind top-consts, col.top-consts
+          bind readonly-list-keys, col.readonly-list-keys
 
       walk params
         take param
         invalidate-var(closure-env, param.name)
+        invalidate-list(closure-env, param.name)
 
       walk-block
         bind(col, col)
@@ -5256,13 +5376,12 @@ task analyze-function
       save col.fn-unsafe-arith, false
       save col.loop-depth, 0
       save col.loop-step-budget, 64
-      flex fn-env, empty-env-with(col.user-functions, col.operations)
-
-      # seed top-level immutable constants, shadowed by
-      # parameters below
-      walk col.top-consts.keys()
-        take k
-        save fn-env.intervals.{k}, col.top-consts.get(k)
+      flex fn-env
+        empty-env-with
+          bind user-functions, col.user-functions
+          bind operations, col.operations
+          bind top-consts, col.top-consts
+          bind readonly-list-keys, col.readonly-list-keys
 
       walk params
         take param
@@ -5332,9 +5451,14 @@ task compute-elision-facts-in-context
   scan-program-block(col, context-program)
   scan-program-block(col, program)
 
-  # 1. collect immutable top-level integer constants so functions may use them
-  # safely
-  flex const-env, empty-env-with(col.user-functions, col.operations)
+  # 1. collect immutable top-level integer constants and provably
+  # read-only literal list lengths so functions may use them safely
+  flex const-env
+    empty-env-with
+      bind user-functions, col.user-functions
+      bind operations, col.operations
+      bind top-consts, make hash
+      bind readonly-list-keys, make hash
 
   walk program
     take stmt
@@ -5350,8 +5474,27 @@ task compute-elision-facts-in-context
 
       miss noop()
 
+  flex pool-source, program
+
+  case is-above(context-program.length, 0)
+    save pool-source, context-program
+
+  flex constant-pool, analyze-constant-pool(pool-source)
+
+  walk constant-pool.readonly-literal-lists.keys()
+    take list-name
+    flex summary, constant-pool.readonly-literal-lists.get(list-name)
+    flex list-length-key, len-key(list-name)
+    save col.top-consts.{list-length-key}, point-range(to-decimal(summary.length))
+    save col.readonly-list-keys.{list-length-key}, true
+
   # 2. walk top-level statements and every function declaration
-  flex top-env, empty-env-with(col.user-functions, col.operations)
+  flex top-env
+    empty-env-with
+      bind user-functions, col.user-functions
+      bind operations, col.operations
+      bind top-consts, col.top-consts
+      bind readonly-list-keys, col.readonly-list-keys
 
   walk-block
     bind(col, col)

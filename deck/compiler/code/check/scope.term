@@ -77,6 +77,7 @@ load @term/compiler/compile/import-scope
   find targets-of
 
 load @term/compiler/compile/node
+  find expression
   find statement
   find statement-span
   find type
@@ -709,6 +710,11 @@ task bind-forms-by-import
     save program.{position}, rewrite-statement(owned, rule)
     save position, add(position, 1)
 
+  save program
+    resolve-qualified-forms
+      bind program, program
+      bind scopes, scopes
+      bind scope-by-file, scope-by-file
   save program, bind-shared-cases(program, scopes)
   save program, with-identities(program, roots)
 
@@ -1253,6 +1259,638 @@ task bind-shared-cases, mark private
         bind scopes, scopes
     firm rule, make shared-cases, bind sharing, sharing
     save program.{position}, rewrite-statement(one, rule)
+    save position, add(position, 1)
+
+  back program
+
+# ---- qualified forms and constructors (`alias.my-form` / `alias.my-enum.my-case`) ----
+form qualified-form-context
+  link aliases
+    like hash
+      like text
+      like text
+  link scope-by-file
+    like hash
+      like text
+      like file-scope
+  link forms-map
+    like hash
+      like text
+      like text
+  link variant-owner-map
+    like hash
+      like text
+      like text
+
+task lookup-qualified-form, mark private
+  take context, like qualified-form-context
+  take alias-name, like text
+  take form-written, like text
+  like text
+
+  case not(context.aliases.has(alias-name))
+    back ''
+
+  firm target-file, context.aliases.get(alias-name)
+  firm direct-key, '{target-file}\n{form-written}'
+
+  case context.forms-map.has(direct-key)
+    back context.forms-map.get(direct-key)
+
+  firm reach
+    make reached-file-set
+      bind files, make hash
+  gather-exported-indexed
+    bind scope-by-file, context.scope-by-file
+    bind file, target-file
+    bind reached, reach
+
+  walk reach.files.keys()
+    take candidate-file
+    firm key, '{candidate-file}\n{form-written}'
+
+    case context.forms-map.has(key)
+      back context.forms-map.get(key)
+
+  back ''
+
+task lookup-qualified-variant-owner, mark private
+  take context, like qualified-form-context
+  take alias-name, like text
+  take form-written, like text
+  take case-name, like text
+  like text
+
+  case not(context.aliases.has(alias-name))
+    back ''
+
+  firm target-file, context.aliases.get(alias-name)
+  firm direct-key, '{target-file}\n{form-written}\n{case-name}'
+
+  case context.variant-owner-map.has(direct-key)
+    back context.variant-owner-map.get(direct-key)
+
+  firm reach
+    make reached-file-set
+      bind files, make hash
+  gather-exported-indexed
+    bind scope-by-file, context.scope-by-file
+    bind file, target-file
+    bind reached, reach
+
+  walk reach.files.keys()
+    take candidate-file
+    firm key, '{candidate-file}\n{form-written}\n{case-name}'
+
+    case context.variant-owner-map.has(key)
+      back context.variant-owner-map.get(key)
+
+  back ''
+
+# roam-reason: mutually recursive structural AST traversal over finite type/expression/statement trees
+task qualify-type, mark private
+  mark roam
+  take context, like qualified-form-context
+  take given, like type
+  like type
+
+  sift given
+    case array
+      save given.element, qualify-type(context, element)
+    case map
+      save given.key, qualify-type(context, key)
+      save given.value, qualify-type(context, value)
+    case named
+      firm dot-index
+        index-of
+          bind value, name
+          bind search, '.'
+          bind start-index, 0
+
+      case is-above(dot-index, 0)
+        firm alias-name
+          substring
+            bind value, name
+            bind start-index, 0
+            bind end-index, dot-index
+        firm member-name
+          substring
+            bind value, name
+            bind start-index, add(dot-index, 1)
+            bind end-index, name.length
+        firm resolved
+          lookup-qualified-form
+            bind context, context
+            bind alias-name, alias-name
+            bind form-written, member-name
+
+        case is-present(resolved)
+          save given.name, resolved
+
+      case is-above(args.length, 0)
+        flex rewritten-args, make list
+
+        walk args
+          take type-argument
+          rewritten-args.push(qualify-type(context, type-argument))
+
+        save given.args, rewritten-args
+
+      case is-above(value-args.length, 0)
+        flex rewritten-values, make list
+
+        walk value-args
+          take value-argument
+          rewritten-values.push(qualify-expression(context, value-argument))
+
+        save given.value-args, rewritten-values
+    case function
+      flex rewritten-params, make list
+
+      walk params
+        take param-type
+        rewritten-params.push(qualify-type(context, param-type))
+
+      save given.params, rewritten-params
+      save given.result, qualify-type(context, result)
+    miss firm nothing, 0
+
+  back given
+
+task qualify-maybe-type, mark private
+  take context, like qualified-form-context
+  take given, like maybe, like type
+  like maybe, like type
+
+  sift given
+    case some
+      take inner
+      back make some, qualify-type(context, inner)
+    case none
+      back make none
+
+# roam-reason: mutually recursive structural AST traversal over finite expression/type/block trees
+task qualify-expression, mark private
+  mark roam
+  take context, like qualified-form-context
+  take node, like expression
+  like expression
+
+  sift node
+    case template
+      flex rewritten-parts, make list
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            take inner
+            save part.value, qualify-expression(context, inner)
+          miss firm nothing, 0
+
+        rewritten-parts.push(part)
+
+      save node.parts, rewritten-parts
+    case binary
+      save node.left, qualify-expression(context, left)
+      save node.right, qualify-expression(context, right)
+    case unary
+      save node.operand, qualify-expression(context, operand)
+    case call
+      save node.callee, qualify-expression(context, callee)
+      flex rewritten-args, make list
+
+      walk args
+        take argument
+        rewritten-args.push(qualify-expression(context, argument))
+
+      save node.args, rewritten-args
+      save node.into, qualify-maybe-type(context, into)
+
+      sift lace-into
+        case some
+          take writer
+          save node.lace-into, make some, qualify-expression(context, writer)
+        case none
+          firm nothing, 0
+    case array
+      flex rewritten-items, make list
+
+      walk items
+        take item
+        rewritten-items.push(qualify-expression(context, item))
+
+      save node.items, rewritten-items
+    case map
+      flex rewritten-entries, make list
+
+      walk entries
+        take entry
+        save entry.key, qualify-expression(context, entry.key)
+        save entry.value, qualify-expression(context, entry.value)
+        rewritten-entries.push(entry)
+
+      save node.entries, rewritten-entries
+    case record
+      firm first-dot
+        index-of
+          bind value, name
+          bind search, '.'
+          bind start-index, 0
+
+      case is-above(first-dot, 0)
+        firm alias-name
+          substring
+            bind value, name
+            bind start-index, 0
+            bind end-index, first-dot
+        firm remainder
+          substring
+            bind value, name
+            bind start-index, add(first-dot, 1)
+            bind end-index, name.length
+        firm second-dot
+          index-of
+            bind value, remainder
+            bind search, '.'
+            bind start-index, 0
+
+        fork
+          case is-above(second-dot, 0)
+            firm form-written
+              substring
+                bind value, remainder
+                bind start-index, 0
+                bind end-index, second-dot
+            firm case-name
+              substring
+                bind value, remainder
+                bind start-index, add(second-dot, 1)
+                bind end-index, remainder.length
+            firm resolved-owner
+              lookup-qualified-variant-owner
+                bind context, context
+                bind alias-name, alias-name
+                bind form-written, form-written
+                bind case-name, case-name
+
+            case is-present(resolved-owner)
+              save node.name, case-name
+              save node.owner, resolved-owner
+          miss
+            firm resolved-form
+              lookup-qualified-form
+                bind context, context
+                bind alias-name, alias-name
+                bind form-written, remainder
+
+            case is-present(resolved-form)
+              save node.name, resolved-form
+
+      flex rewritten-fields, make list
+
+      walk fields
+        take field
+        save field.value, qualify-expression(context, field.value)
+        rewritten-fields.push(field)
+
+      save node.fields, rewritten-fields
+
+      case is-above(positional.length, 0)
+        flex rewritten-positional, make list
+
+        walk positional
+          take item
+          rewritten-positional.push(qualify-expression(context, item))
+
+        save node.positional, rewritten-positional
+
+      sift base
+        case some
+          take base-source
+          save node.base, make some, qualify-expression(context, base-source)
+        case none
+          firm nothing, 0
+    case member
+      save node.target, qualify-expression(context, target)
+
+      sift index
+        case some
+          take at
+          save node.index, make some, qualify-expression(context, at)
+        case none
+          firm nothing, 0
+    case await
+      save node.expr, qualify-expression(context, expr)
+    case closure
+      flex rewritten-params, make list
+
+      walk params
+        take parameter
+        save parameter.type, qualify-maybe-type(context, parameter.type)
+        rewritten-params.push(parameter)
+
+      save node.params, rewritten-params
+      save node.result, qualify-maybe-type(context, result)
+      save node.body, qualify-block(context, body)
+    case conditional
+      flex rewritten-branches, make list
+
+      walk branches
+        take branch
+        save branch.cond, qualify-expression(context, branch.cond)
+        save branch.value, qualify-expression(context, branch.value)
+        rewritten-branches.push(branch)
+
+      save node.branches, rewritten-branches
+
+      sift otherwise
+        case some
+          take fallback
+          save node.otherwise, make some, qualify-expression(context, fallback)
+        case none
+          firm nothing, 0
+    miss firm nothing, 0
+
+  back node
+
+# roam-reason: mutually recursive structural AST traversal over finite statement blocks
+task qualify-block, mark private
+  mark roam
+  take context, like qualified-form-context
+  take body, like list, like statement
+  like list, like statement
+
+  flex rewritten, make list
+
+  walk body
+    take one
+    rewritten.push(qualify-statement(context, one))
+
+  back rewritten
+
+# roam-reason: mutually recursive structural AST traversal over finite statement/expression trees
+task qualify-statement, mark private
+  mark roam
+  take context, like qualified-form-context
+  take node, like statement
+  like statement
+
+  sift node
+    case let
+      save node.type, qualify-maybe-type(context, type)
+      save node.init, qualify-expression(context, init)
+    case assign
+      save node.target, qualify-expression(context, target)
+      save node.value, qualify-expression(context, value)
+    case expression
+      save node.expr, qualify-expression(context, expr)
+    case if
+      flex rewritten-branches, make list
+
+      walk branches
+        take branch
+        save branch.cond, qualify-expression(context, branch.cond)
+        save branch.body, qualify-block(context, branch.body)
+        rewritten-branches.push(branch)
+
+      save node.branches, rewritten-branches
+
+      sift otherwise
+        case some
+          take fallback
+          save node.otherwise, make some, qualify-block(context, fallback)
+        case none
+          firm nothing, 0
+    case while
+      save node.cond, qualify-expression(context, cond)
+      save node.body, qualify-block(context, body)
+    case for-each
+      save node.iterable, qualify-expression(context, iterable)
+      save node.body, qualify-block(context, body)
+    case match
+      save node.subject, qualify-expression(context, subject)
+      flex rewritten-cases, make list
+
+      walk cases
+        take arm
+        save arm.type, qualify-maybe-type(context, arm.type)
+        save arm.body, qualify-block(context, arm.body)
+        rewritten-cases.push(arm)
+
+      save node.cases, rewritten-cases
+
+      sift otherwise
+        case some
+          take fallback
+          save node.otherwise, make some, qualify-block(context, fallback)
+        case none
+          firm nothing, 0
+    case return
+      sift value
+        case some
+          take given
+          save node.value, make some, qualify-expression(context, given)
+        case none
+          firm nothing, 0
+    case throw
+      firm dot-index
+        index-of
+          bind value, raise
+          bind search, '.'
+          bind start-index, 0
+
+      case is-above(dot-index, 0)
+        firm alias-name
+          substring
+            bind value, raise
+            bind start-index, 0
+            bind end-index, dot-index
+        firm member-name
+          substring
+            bind value, raise
+            bind start-index, add(dot-index, 1)
+            bind end-index, raise.length
+        firm resolved
+          lookup-qualified-form
+            bind context, context
+            bind alias-name, alias-name
+            bind form-written, member-name
+
+        case is-present(resolved)
+          save node.raise, resolved
+
+      save node.value, qualify-expression(context, value)
+    case hold
+      save node.expr, qualify-expression(context, expr)
+    case guard
+      save node.body, qualify-block(context, body)
+      flex rewritten-catches, make list
+
+      walk catches
+        take clause
+        save clause.type, qualify-maybe-type(context, clause.type)
+        save clause.body, qualify-block(context, clause.body)
+        rewritten-catches.push(clause)
+
+      save node.catches, rewritten-catches
+
+      sift finally
+        case some
+          take finally-body
+          save node.finally, make some, qualify-block(context, finally-body)
+        case none
+          firm nothing, 0
+    case function
+      flex rewritten-params, make list
+
+      walk params
+        take parameter
+        save parameter.type, qualify-maybe-type(context, parameter.type)
+
+        sift parameter.fallback
+          case some
+            take default-value
+            save parameter.fallback, make some, qualify-expression(context, default-value)
+          case none
+            firm nothing, 0
+
+        rewritten-params.push(parameter)
+
+      save node.params, rewritten-params
+      save node.result, qualify-maybe-type(context, result)
+      save node.body, qualify-block(context, body)
+    case record-type
+      flex rewritten-fields, make list
+
+      walk fields
+        take field
+        save field.type, qualify-type(context, field.type)
+
+        sift field.fallback
+          case some
+            take default-value
+            save field.fallback, make some, qualify-expression(context, default-value)
+          case none
+            firm nothing, 0
+
+        rewritten-fields.push(field)
+
+      save node.fields, rewritten-fields
+      flex rewritten-variants, make list
+
+      walk variants
+        take variant
+        flex rewritten-variant-fields, make list
+
+        walk variant.fields
+          take variant-field
+          save variant-field.type, qualify-type(context, variant-field.type)
+          rewritten-variant-fields.push(variant-field)
+
+        save variant.fields, rewritten-variant-fields
+        rewritten-variants.push(variant)
+
+      save node.variants, rewritten-variants
+      save node.alias, qualify-maybe-type(context, alias)
+    case
+      bind
+      flex rewritten-params, make list
+
+      walk params
+        take parameter
+        save parameter.type, qualify-maybe-type(context, parameter.type)
+        rewritten-params.push(parameter)
+
+      save node.params, rewritten-params
+      save node.result, qualify-maybe-type(context, result)
+    case view
+      flex rewritten-params, make list
+
+      walk params
+        take parameter
+        save parameter.type, qualify-maybe-type(context, parameter.type)
+        rewritten-params.push(parameter)
+
+      save node.params, rewritten-params
+    miss firm nothing, 0
+
+  back node
+
+task resolve-qualified-forms, mark private
+  take program, like list, like statement
+  take scopes, like list, like file-scope
+  take scope-by-file
+    like hash
+      like text
+      like file-scope
+  like list, like statement
+
+  flex has-any-aliases, false
+
+  walk scopes
+    take one-scope
+
+    case is-above(one-scope.module-aliases.keys().length, 0)
+      save has-any-aliases, true
+      halt
+
+  case not(has-any-aliases)
+    back program
+
+  flex forms-map
+    like hash
+      like text
+      like text
+    make hash
+  flex variant-owner-map
+    like hash
+      like text
+      like text
+    make hash
+
+  walk program
+    take one
+    firm file, file-of(one)
+
+    case is-absent(file)
+      turn next
+
+    sift one
+      case record-type
+        firm written, written-form-name(name)
+        firm form-key, '{file}\n{written}'
+        save forms-map.{form-key}, name
+
+        walk variants
+          take variant
+          firm variant-key, '{file}\n{written}\n{variant.name}'
+          save variant-owner-map.{variant-key}, name
+      case mask
+        firm written, written-form-name(name)
+        firm form-key, '{file}\n{written}'
+        save forms-map.{form-key}, name
+      miss firm nothing, 0
+
+  flex position, 0
+
+  walk program
+    take one
+    firm file, file-of(one)
+
+    case scope-by-file.has(file)
+      firm own-scope, scope-by-file.get(file)
+
+      case is-above(own-scope.module-aliases.keys().length, 0)
+        firm context
+          make qualified-form-context
+            bind aliases, own-scope.module-aliases
+            bind scope-by-file, scope-by-file
+            bind forms-map, forms-map
+            bind variant-owner-map, variant-owner-map
+        save program.{position}, qualify-statement(context, one)
+
     save position, add(position, 1)
 
   back program

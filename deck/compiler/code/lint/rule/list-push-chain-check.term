@@ -1,0 +1,922 @@
+# L096 (`prefer-inline-list-literal`): detects `flex`/`firm <name>, make list`
+# (or typed `flex`/`firm <name>, like list ...\n  make list`) immediately
+# followed by 2+ consecutive `<name>.push(<expr>)` statements and autofixes
+# the chain into a compact `make list` literal, packing uniform scalar rows
+# within 88 columns and upgrading `flex` to `firm` only when `<name>` is
+# never mutated later in the enclosing block.
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains
+  find starts-with
+  find substring
+  find trim
+  find trim-end
+
+load @term/base/text/string
+  find repeat
+
+load @term/base/text/unicode
+  find to-runes
+
+load @term/compiler/parser/diagnostic
+  find span
+
+load @term/compiler/parser/tree
+  find node
+  find render-head
+  find root-node
+
+load @term/compiler/parser/words
+  find span-of-whole
+
+load ./surface-syntax-check
+  find surface-complete-span
+  find surface-group-head-word
+  find surface-group-nodes
+  find surface-is-grammar-root
+  find surface-line-has-code-comment
+  find surface-node-joins-newlines
+  find surface-node-leading-comments
+  find surface-node-trailing-comments
+  find surface-plain-word-text
+  find surface-reindent-block
+  find surface-replacement-keeps-comments
+  find surface-slice-source-span
+  find surface-split-source-lines
+  find surface-syntax-finding
+  find surface-units-length
+
+form list-binding-info
+  link keyword, like text
+  link name, like text
+  link type-nodes, like list node
+
+form list-push-collector, mark shared
+  link findings, like list surface-syntax-finding
+
+task is-empty-make-list-node, mark private
+  take item, like node
+  like boolean
+
+  firm children, surface-group-nodes(item)
+
+  case is-different(children.length, 2)
+    back false
+
+  back
+    and
+      is-same(surface-plain-word-text(children.get(0)), 'make')
+      is-same(surface-plain-word-text(children.get(1)), 'list')
+
+task parse-empty-list-binding, mark private
+  take item, like node
+  like maybe list-binding-info
+
+  firm children, surface-group-nodes(item)
+
+  case is-below(children.length, 3)
+    back make none
+
+  firm keyword, surface-plain-word-text(children.get(0))
+
+  case and(is-different(keyword, 'flex'), is-different(keyword, 'firm'))
+    back make none
+
+  firm binding-name, surface-plain-word-text(children.get(1))
+
+  case or(is-absent(binding-name), contains(binding-name, '.'))
+    back make none
+
+  firm last-index, subtract(children.length, 1)
+
+  case not(is-empty-make-list-node(children.get(last-index)))
+    back make none
+
+  flex type-nodes, like list node
+    make list
+  flex middle-index, 2
+
+  walk case, is-below(middle-index, last-index)
+    firm middle, children.get(middle-index)
+
+    case is-different(surface-group-head-word(middle), 'like')
+      back make none
+
+    type-nodes.push(middle)
+    save middle-index, add(middle-index, 1)
+
+  firm parsed
+    make list-binding-info
+      bind keyword
+      bind name, binding-name
+      bind type-nodes
+
+  back make some, parsed
+
+task extract-push-arguments, mark private
+  take item, like node
+  take receiver, like text
+  like maybe list node
+
+  firm children, surface-group-nodes(item)
+
+  case is-below(children.length, 2)
+    back make none
+
+  firm head, render-head(children.get(0))
+
+  case is-different(head, '{receiver}.push')
+    back make none
+
+  flex arguments, like list node
+    make list
+  flex index, 1
+
+  walk case, is-below(index, children.length)
+    firm argument, children.get(index)
+
+    case is-same(surface-group-head-word(argument), 'bind')
+      back make none
+
+    arguments.push(argument)
+    save index, add(index, 1)
+
+  back make some, arguments
+
+task chunk-matches-identifier, mark private
+  take word, like text
+  take identifier, like text
+  like boolean
+
+  case is-same(word, identifier)
+    back true
+
+  case starts-with(word, '{identifier}.')
+    back true
+
+  back false
+
+task node-references-identifier, mark private
+  take item, like node
+  take identifier, like text
+  like boolean
+
+  sift item
+    case name
+      take parts
+
+      walk parts
+        take part
+
+        sift part
+          case chunk
+            take text, name word-text
+
+            case chunk-matches-identifier(word-text, identifier)
+              back true
+          case interpolation
+            take group
+
+            sift group
+              case some
+                take inner
+
+                case node-references-identifier(inner, identifier)
+                  back true
+              case none
+                void
+          miss void
+
+      back false
+
+    case text
+      take parts
+
+      walk parts
+        take part
+
+        sift part
+          case interpolation
+            take group
+
+            sift group
+              case some
+                take inner
+
+                case node-references-identifier(inner, identifier)
+                  back true
+              case none
+                void
+          miss void
+
+      back false
+
+    case interpolation
+      take group
+
+      sift group
+        case some
+          take inner
+          back node-references-identifier(inner, identifier)
+        case none
+          back false
+
+    case group
+      take nodes
+
+      walk nodes
+        take child
+
+        case node-references-identifier(child, identifier)
+          back true
+
+      back false
+
+    miss back false
+
+task is-mutating-list-method, mark private
+  take method-name, like text
+  like boolean
+
+  sift method-name
+    case 'push'
+      back true
+    case 'pop'
+      back true
+    case 'set'
+      back true
+    case 'clear'
+      back true
+    case 'splice'
+      back true
+    case 'sort'
+      back true
+    case 'reverse'
+      back true
+    case 'shift'
+      back true
+    case 'unshift'
+      back true
+    case 'insert'
+      back true
+    case 'remove'
+      back true
+    case 'remove-at'
+      back true
+    case 'swap'
+      back true
+    case 'fill'
+      back true
+    case 'append'
+      back true
+    case 'extend'
+      back true
+    case 'truncate'
+      back true
+    case 'drain'
+      back true
+    case 'retain'
+      back true
+    case 'pop-if-present'
+      back true
+    case 'write'
+      back true
+    miss back false
+
+task is-non-mutating-statement-head, mark private
+  take head, like text
+  like boolean
+
+  sift head
+    case 'back'
+      back true
+    case 'firm'
+      back true
+    case 'flex'
+      back true
+    case 'case'
+      back true
+    case 'fork'
+      back true
+    case 'sift'
+      back true
+    case 'miss'
+      back true
+    case 'walk'
+      back true
+    case 'risk'
+      back true
+    case 'hook'
+      back true
+    case 'want'
+      back true
+    case 'halt'
+      back true
+    case 'log'
+      back true
+    case 'print'
+      back true
+    case 'hold'
+      back true
+    case 'lead'
+      back true
+    case 'land'
+      back true
+    case 'fall'
+      back true
+    case 'take'
+      back true
+    miss back false
+
+task subtree-mutates-binding, mark private
+  take item, like node
+  take binding-name, like text
+  take at-statement-level, like boolean
+  like boolean
+
+  sift item
+    case group
+      take nodes
+
+      case is-same(nodes.length, 0)
+        back false
+
+      firm head, render-head(nodes.get(0))
+
+      case and(is-same(head, 'save'), is-minimum(nodes.length, 2))
+        firm target, render-head(nodes.get(1))
+
+        case chunk-matches-identifier(target, binding-name)
+          back true
+
+      firm receiver-prefix, '{binding-name}.'
+
+      case starts-with(head, receiver-prefix)
+        firm prefix-length, to-runes(receiver-prefix).length
+        firm suffix, substring(head, prefix-length)
+
+        case is-mutating-list-method(suffix)
+          back true
+
+      case
+        and
+          is-mutating-list-method(head)
+          is-minimum(nodes.length, 2)
+          is-same(surface-plain-word-text(nodes.get(1)), binding-name)
+
+        back true
+
+      case
+        and
+          at-statement-level
+          not(is-non-mutating-statement-head(head))
+          not(contains(head, '.'))
+
+        flex argument-index, 1
+
+        walk case, is-below(argument-index, nodes.length)
+          firm argument-node, nodes.get(argument-index)
+
+          case is-same(surface-plain-word-text(argument-node), binding-name)
+            back true
+
+          firm argument-children, surface-group-nodes(argument-node)
+
+          case
+            and
+              is-minimum(argument-children.length, 2)
+              is-same(surface-plain-word-text(argument-children.get(0)), 'bind')
+              or
+                is-same(surface-plain-word-text(argument-children.get(1)), binding-name)
+                and
+                  is-minimum(argument-children.length, 3)
+                  is-same
+                    surface-plain-word-text(argument-children.get(2))
+                    binding-name
+
+            back true
+
+          save argument-index, add(argument-index, 1)
+
+      firm child-is-statement
+        or
+          is-same(head, 'case')
+          is-same(head, 'fork')
+          is-same(head, 'sift')
+          is-same(head, 'miss')
+          is-same(head, 'walk')
+          is-same(head, 'risk')
+          is-same(head, 'hook')
+
+      flex index, 1
+
+      walk case, is-below(index, nodes.length)
+        firm mutated
+          subtree-mutates-binding
+            bind item, nodes.get(index)
+            bind binding-name
+            bind at-statement-level, child-is-statement
+
+        case mutated
+          back true
+
+        save index, add(index, 1)
+
+      back false
+
+    miss back false
+
+task binding-mutated-after, mark private
+  take siblings, like list node
+  take start-index, like number
+  take binding-name, like text
+  like boolean
+
+  flex index, start-index
+
+  walk case, is-below(index, siblings.length)
+    firm mutated
+      subtree-mutates-binding
+        bind item, siblings.get(index)
+        bind binding-name
+        bind at-statement-level, true
+
+    case mutated
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+task scalar-pack-kind, mark private
+  take item, like node
+  like text
+
+  sift item
+    case text
+      take parts
+      take scope
+
+      sift scope
+        case some
+          back ''
+        case none
+          void
+
+      walk parts
+        take part
+
+        sift part
+          case chunk
+            void
+          miss back ''
+
+      back 'text'
+
+    case integer
+      back 'number'
+
+    case decimal
+      back 'number'
+
+    case radix
+      back 'radix'
+
+    case group
+      take nodes
+
+      case is-same(nodes.length, 1)
+        back scalar-pack-kind(nodes.get(0))
+
+      back ''
+
+    miss back ''
+
+task row-width-fits, mark private
+  take items, like list text
+  take columns, like number
+  take indent, like number
+  like boolean
+
+  flex index, 0
+
+  walk case, is-below(index, items.length)
+    flex row-pieces, like list text
+      make list
+    flex taken, 0
+
+    walk case, and(is-below(taken, columns), is-below(index, items.length))
+      row-pieces.push(items.get(index))
+      save index, add(index, 1)
+      save taken, add(taken, 1)
+
+    firm row-text, row-pieces.join(', ')
+
+    case is-above(add(indent, surface-units-length(row-text)), 88)
+      back false
+
+  back true
+
+task pack-fixed-columns, mark private
+  take items, like list text
+  take columns, like number
+  take pad, like text
+  like list text
+
+  flex rows, like list text
+    make list
+  flex index, 0
+
+  walk case, is-below(index, items.length)
+    flex row-pieces, like list text
+      make list
+    flex taken, 0
+
+    walk case, and(is-below(taken, columns), is-below(index, items.length))
+      row-pieces.push(items.get(index))
+      save index, add(index, 1)
+      save taken, add(taken, 1)
+
+    rows.push('{pad}{row-pieces.join(', ')}')
+
+  back rows
+
+task pack-greedy-rows, mark private
+  take items, like list text
+  take indent, like number
+  take pad, like text
+  like list text
+
+  flex rows, like list text
+    make list
+  flex current, like list text
+    make list
+  flex current-width, 0
+
+  walk items
+    take entry
+    firm entry-width, surface-units-length(entry)
+
+    fork
+      case is-same(current.length, 0)
+        current.push(entry)
+        save current-width, entry-width
+      case is-maximum(add(indent, add(current-width, add(2, entry-width))), 88)
+        current.push(entry)
+        save current-width, add(current-width, add(2, entry-width))
+      miss
+        rows.push('{pad}{current.join(', ')}')
+        save current, make list
+        current.push(entry)
+        save current-width, entry-width
+
+  case is-above(current.length, 0)
+    rows.push('{pad}{current.join(', ')}')
+
+  back rows
+
+task format-collapsed-items, mark private
+  take item-nodes, like list node
+  take lines, like list text
+  take item-indent, like number
+  like list text
+
+  firm item-pad, repeat(' ', item-indent)
+  flex uniform-kind, ''
+  flex all-packable, is-minimum(item-nodes.length, 4)
+  flex scalar-texts, like list text
+    make list
+
+  case all-packable
+    walk item-nodes
+      take element
+      firm kind, scalar-pack-kind(element)
+      firm element-span, surface-complete-span(lines, span-of-whole(element))
+      firm raw-text, trim(surface-slice-source-span(lines, element-span))
+
+      fork
+        case
+          or
+            is-absent(kind)
+            is-absent(raw-text)
+            contains(raw-text, '\n')
+          save all-packable, false
+        case is-absent(uniform-kind)
+          save uniform-kind, kind
+          scalar-texts.push(raw-text)
+        case is-same(kind, uniform-kind)
+          scalar-texts.push(raw-text)
+        miss
+          save all-packable, false
+
+  case all-packable
+    firm fits-eight
+      and
+        is-minimum(scalar-texts.length, 16)
+        row-width-fits
+          bind items, scalar-texts
+          bind columns, 8
+          bind indent, item-indent
+
+    case fits-eight
+      back
+        pack-fixed-columns
+          bind items, scalar-texts
+          bind columns, 8
+          bind pad, item-pad
+
+    firm fits-four
+      row-width-fits
+        bind items, scalar-texts
+        bind columns, 4
+        bind indent, item-indent
+
+    case fits-four
+      back
+        pack-fixed-columns
+          bind items, scalar-texts
+          bind columns, 4
+          bind pad, item-pad
+
+    back
+      pack-greedy-rows
+        bind items, scalar-texts
+        bind indent, item-indent
+        bind pad, item-pad
+
+  flex output-rows, like list text
+    make list
+
+  walk item-nodes
+    take element
+    firm element-span, surface-complete-span(lines, span-of-whole(element))
+    firm raw-slice, surface-slice-source-span(lines, element-span)
+    firm leading-pad, repeat(' ', element-span.start.column)
+    firm reindented, surface-reindent-block('{leading-pad}{raw-slice}', item-indent)
+
+    output-rows.push(reindented)
+
+  back output-rows
+
+task lines-have-any-code-comment, mark private
+  take lines, like list text
+  take start-line, like number
+  take end-line, like number
+  like boolean
+
+  flex row, start-line
+
+  walk case, and(is-maximum(row, end-line), is-below(row, lines.length))
+    case surface-line-has-code-comment(lines.get(row))
+      back true
+
+    save row, add(row, 1)
+
+  back false
+
+task build-list-header-lines, mark private
+  take final-keyword, like text
+  take binding, like list-binding-info
+  take lines, like list text
+  take base-indent, like number
+  like list text
+
+  flex header-rows, like list text
+    make list
+
+  case is-same(binding.type-nodes.length, 0)
+    header-rows.push('{final-keyword} {binding.name}')
+    back header-rows
+
+  firm type-node, binding.type-nodes.get(0)
+  firm type-span, surface-complete-span(lines, span-of-whole(type-node))
+  firm type-raw, surface-slice-source-span(lines, type-span)
+  firm type-trimmed, trim(type-raw)
+
+  fork
+    case and(is-same(binding.type-nodes.length, 1), not(contains(type-trimmed, '\n')))
+      header-rows.push('{final-keyword} {binding.name}, {type-trimmed}')
+    miss
+      header-rows.push('{final-keyword} {binding.name}')
+
+      walk binding.type-nodes
+        take clause
+        firm clause-span, surface-complete-span(lines, span-of-whole(clause))
+        firm clause-raw, surface-slice-source-span(lines, clause-span)
+        firm clause-pad, repeat(' ', clause-span.start.column)
+
+        firm clause-reindented
+          surface-reindent-block('{clause-pad}{clause-raw}', add(base-indent, 2))
+
+        header-rows.push(clause-reindented)
+
+  back header-rows
+
+task scan-list-push-siblings, mark private
+  take owner, like maybe node
+  take siblings, like list node
+  take start-index, like number
+  take lines, like list text
+  take collector, like list-push-collector
+
+  flex index, start-index
+
+  walk case, is-below(index, siblings.length)
+    firm current, siblings.get(index)
+    flex consumed, false
+
+    sift parse-empty-list-binding(current)
+      case some
+        take binding
+        firm declaration-span, surface-complete-span(lines, span-of-whole(current))
+        firm base-indent, declaration-span.start.column
+        flex push-items, like list node
+          make list
+        flex push-count, 0
+        flex chain-end, index
+        flex chain-last-span, declaration-span
+        flex chain-aborted, false
+        flex look-ahead, add(index, 1)
+
+        walk case, and(is-below(look-ahead, siblings.length), not(chain-aborted))
+          firm candidate, siblings.get(look-ahead)
+
+          sift extract-push-arguments(candidate, binding.name)
+            case some
+              take pushed-arguments
+              firm candidate-span
+                surface-complete-span(lines, span-of-whole(candidate))
+              firm has-cst-comments
+                or
+                  is-above(surface-node-leading-comments(candidate).length, 0)
+                  is-above(surface-node-trailing-comments(candidate).length, 0)
+              flex references-self, false
+
+              walk pushed-arguments
+                take argument
+                case node-references-identifier(argument, binding.name)
+                  save references-self, true
+
+              fork
+                case
+                  or
+                    is-different(candidate-span.start.column, base-indent)
+                    has-cst-comments
+                    references-self
+                  save chain-aborted, true
+                miss
+                  walk pushed-arguments
+                    take argument
+                    push-items.push(argument)
+
+                  save push-count, add(push-count, 1)
+                  save chain-end, look-ahead
+                  save chain-last-span, candidate-span
+                  save look-ahead, add(look-ahead, 1)
+            case none
+              save chain-aborted, true
+
+        case is-minimum(push-count, 2)
+          flex joins-newlines, false
+
+          sift owner
+            case some
+              take owner-node
+              save joins-newlines
+                surface-node-joins-newlines
+                  bind item, owner-node
+                  bind receiver, binding.name
+                  bind lines
+            case none
+              void
+
+          firm has-inline-comment
+            lines-have-any-code-comment
+              bind lines
+              bind start-line, declaration-span.start.line
+              bind end-line, chain-last-span.end.line
+
+          case and(not(joins-newlines), not(has-inline-comment))
+            flex final-keyword, binding.keyword
+
+            case is-same(binding.keyword, 'flex')
+              firm mutated-later
+                binding-mutated-after
+                  bind siblings
+                  bind start-index, add(chain-end, 1)
+                  bind binding-name, binding.name
+
+              case not(mutated-later)
+                save final-keyword, 'firm'
+
+            firm make-pad, repeat(' ', add(base-indent, 2))
+            firm header-rows
+              build-list-header-lines
+                bind final-keyword
+                bind binding
+                bind lines
+                bind base-indent
+            firm item-rows
+              format-collapsed-items
+                bind item-nodes, push-items
+                bind lines
+                bind item-indent, add(base-indent, 4)
+
+            flex output-rows, like list text
+              make list
+
+            walk header-rows
+              take header-line
+              output-rows.push(trim-end(header-line))
+
+            output-rows.push('{make-pad}make list')
+
+            walk item-rows
+              take item-line
+              output-rows.push(trim-end(item-line))
+
+            firm replacement, output-rows.join('\n')
+            firm replace-span
+              make span
+                bind start, declaration-span.start
+                bind end, chain-last-span.end
+
+            flex comments-ok, surface-replacement-keeps-comments(current, replacement)
+
+            case comments-ok
+              firm finding-message
+                'collapse `{binding.name}` `make list` and {push-count} `.push` calls'
+
+              collector.findings.push
+                make surface-syntax-finding
+                  bind message, finding-message
+                  bind span, replace-span
+                  bind fix-span, make some, replace-span
+                  bind fix-text, replacement
+
+              save consumed, true
+              save index, add(chain-end, 1)
+      case none
+        void
+
+    case not(consumed)
+      firm child-head, surface-group-head-word(current)
+      firm skip-subtree
+        or
+          is-same(child-head, 'load')
+          is-same(child-head, 'find')
+          is-same(child-head, 'bear')
+          is-same(child-head, 'role')
+          is-same(child-head, 'text')
+          is-same(child-head, 'mine')
+          is-same(child-head, 'mint')
+          is-same(child-head, 'lace')
+          is-same(child-head, 'form')
+          is-same(child-head, 'mold')
+          is-same(child-head, 'mask')
+
+      case not(skip-subtree)
+        firm child-nodes, surface-group-nodes(current)
+
+        case is-above(child-nodes.length, 1)
+          scan-list-push-siblings
+            bind owner, make some, current
+            bind siblings, child-nodes
+            bind start-index, 1
+            bind lines
+            bind collector
+
+      save index, add(index, 1)
+
+task check-prefer-inline-list-literal
+  take tree, like root-node
+  take source, like text
+  like list surface-syntax-finding
+
+  firm collector
+    make list-push-collector
+      bind findings, make list
+
+  case surface-is-grammar-root(tree)
+    back collector.findings
+
+  firm lines, surface-split-source-lines(source)
+
+  sift tree
+    case root
+      take nodes
+
+      scan-list-push-siblings
+        bind owner, make none
+        bind siblings, nodes
+        bind start-index, 0
+        bind lines
+        bind collector
+
+  back collector.findings

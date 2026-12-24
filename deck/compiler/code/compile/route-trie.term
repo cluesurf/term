@@ -97,13 +97,15 @@ form trie-param-branch
   link child, like compiled-trie-node
 
 # Compile-time compressed segment trie node.
+# Recursive children live inside lists/hashes so every form stays heap-indirected
+# across every backend including native Rust.
 form compiled-trie-node
   link static-keys, like list text
   link static-children, like hash text compiled-trie-node
   link affix-children, like list trie-affix-branch
   link constrained-children, like list trie-constrained-branch
-  link param-child, like maybe trie-param-branch
-  link wildcard-child, like maybe compiled-trie-node
+  link param-children, like list trie-param-branch
+  link wildcard-children, like list compiled-trie-node
   link exact-entry, like maybe compiled-route-entry
   link catchall-entry, like maybe compiled-route-entry
 
@@ -519,6 +521,10 @@ task make-empty-trie-node, mark private
     make list
   flex constrained-children, like list trie-constrained-branch
     make list
+  flex param-children, like list trie-param-branch
+    make list
+  flex wildcard-children, like list compiled-trie-node
+    make list
 
   back
     make compiled-trie-node
@@ -526,13 +532,13 @@ task make-empty-trie-node, mark private
       bind static-children
       bind affix-children
       bind constrained-children
-      bind param-child, make none
-      bind wildcard-child, make none
+      bind param-children
+      bind wildcard-children
       bind exact-entry, make none
       bind catchall-entry, make none
 
-# roam-reason: structural recursion over finite segment list with strictly increasing depth bounded by segments.length
 task insert-trie-entry, mark private
+  # roam-reason: structural recursion over finite segment list with strictly increasing depth bounded by segments.length
   mark roam
   take node, like compiled-trie-node
   take segments, like list parsed-segment
@@ -633,40 +639,41 @@ task insert-trie-entry, mark private
     case param-seg
       take param-name
 
-      sift node.param-child
-        case some
-          take existing
+      fork
+        case is-above(node.param-children.length, 0)
+          firm existing, node.param-children.get(0)
+
           insert-trie-entry
             bind node, existing.child
             bind segments
             bind depth, add(depth, 1)
             bind entry
-        case none
+        miss
           firm child, make-empty-trie-node()
 
-          save node.param-child
-            make some
-              make trie-param-branch
-                bind param-name
-                bind child
+          node.param-children.push
+            make trie-param-branch
+              bind param-name
+              bind child
           insert-trie-entry
             bind node, child
             bind segments
             bind depth, add(depth, 1)
             bind entry
     case wildcard-seg
-      sift node.wildcard-child
-        case some
-          take existing
+      fork
+        case is-above(node.wildcard-children.length, 0)
+          firm existing, node.wildcard-children.get(0)
+
           insert-trie-entry
             bind node, existing
             bind segments
             bind depth, add(depth, 1)
             bind entry
-        case none
+        miss
           firm child, make-empty-trie-node()
 
-          save node.wildcard-child, make some, child
+          node.wildcard-children.push(child)
           insert-trie-entry
             bind node, child
             bind segments
@@ -675,8 +682,8 @@ task insert-trie-entry, mark private
 
 # Compile a `compiled-trie-node` at segment `depth` into pure nested Term AST `if` statements.
 # Strict per-segment precedence: exact terminal -> static -> affixed -> constrained -> param -> `*` -> `**`.
-# roam-reason: structural tree descent over finite compiled-trie-node DAG built from finite route segments
 task emit-trie-node-statements, mark private
+  # roam-reason: structural tree descent over finite compiled-trie-node DAG built from finite route segments
   mark roam
   take node, like compiled-trie-node
   take depth, like number
@@ -707,8 +714,8 @@ task emit-trie-node-statements, mark private
       is-above(node.static-keys.length, 0)
       is-above(node.affix-children.length, 0)
       is-above(node.constrained-children.length, 0)
-      has-maybe-param(node.param-child)
-      has-maybe-node(node.wildcard-child)
+      is-above(node.param-children.length, 0)
+      is-above(node.wildcard-children.length, 0)
 
   case has-deeper
     flex deeper-body, like list statement
@@ -828,34 +835,28 @@ task emit-trie-node-statements, mark private
           bind at
 
     # 5. Unconstrained `:param` child
-    sift node.param-child
-      case some
-        take param-branch
-        walk
-          emit-trie-node-statements
-            bind node, param-branch.child
-            bind depth, add(depth, 1)
-            bind at
-          take stmt
+    walk node.param-children
+      take param-branch
+      walk
+        emit-trie-node-statements
+          bind node, param-branch.child
+          bind depth, add(depth, 1)
+          bind at
+        take stmt
 
-          deeper-body.push(stmt)
-      case none
-        firm no-param, 0
+        deeper-body.push(stmt)
 
     # 6. Single-segment wildcard `*` child
-    sift node.wildcard-child
-      case some
-        take wild-node
-        walk
-          emit-trie-node-statements
-            bind node, wild-node
-            bind depth, add(depth, 1)
-            bind at
-          take stmt
+    walk node.wildcard-children
+      take wild-node
+      walk
+        emit-trie-node-statements
+          bind node, wild-node
+          bind depth, add(depth, 1)
+          bind at
+        take stmt
 
-          deeper-body.push(stmt)
-      case none
-        firm no-wild, 0
+        deeper-body.push(stmt)
 
     out.push
       trie-if-single
@@ -884,26 +885,6 @@ task emit-trie-node-statements, mark private
       firm no-catch, 0
 
   back out
-
-task has-maybe-param, mark private
-  take value, like maybe trie-param-branch
-  like boolean
-
-  sift value
-    case some
-      back true
-    case none
-      back false
-
-task has-maybe-node, mark private
-  take value, like maybe compiled-trie-node
-  like boolean
-
-  sift value
-    case some
-      back true
-    case none
-      back false
 
 # Build the complete compiled 2-tier route dispatch statement sequence:
 #   Tier 0: Static prefix-partitioned radix dispatch (O(depth), zero `split`)

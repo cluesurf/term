@@ -603,6 +603,16 @@ form rust-facts, mark shared
       like text
       like boolean
 
+  link readonly-list-consts
+    like hash
+      like text
+      like boolean
+
+  link readonly-text-list-consts
+    like hash
+      like text
+      like boolean
+
   link host-struct-of
     like hash
       like text
@@ -934,6 +944,11 @@ form rust-state, mark shared
       like text
       like boolean
 
+  link static-str-locals
+    like hash
+      like text
+      like boolean
+
   link borrow-slice, like boolean
   link raw-fresh, like boolean
   link emitting-fresh, like boolean
@@ -1129,6 +1144,7 @@ task new-rust-state
       bind owned-maps, make hash
       bind borrowed-names, make hash
       bind slice-names, make hash
+      bind static-str-locals, make hash
       bind borrow-slice, false
       bind raw-fresh, false
       bind emitting-fresh, false
@@ -3301,9 +3317,148 @@ task is-caught-flow
 
     miss back false
 
+# whether a list expression refers to a top-level read-only
+# `const &[T]` slice (never shadowed by a local binding)
+task is-readonly-const-list
+  take target, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+  like boolean
+  mark private
+
+  sift target
+    case variable
+      take name, name variable-name
+
+      back
+        and
+          facts.readonly-list-consts.has(variable-name)
+          not(st.local-names.has(variable-name))
+
+    miss back false
+
+# whether a list expression refers to a top-level read-only
+# `const &[&str]` slice (never shadowed by a local binding)
+task is-readonly-text-const-list
+  take target, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+  like boolean
+  mark private
+
+  sift target
+    case variable
+      take name, name variable-name
+
+      back
+        and
+          facts.readonly-text-list-consts.has(variable-name)
+          not(st.local-names.has(variable-name))
+
+    miss back false
+
+# whether an expression reads an element from a top-level
+# read-only `const &[&str]` slice (`table.get(i)`, `table.at(i)`,
+# `table.{i}`, or free `get(table, i)` / `at(table, i)`)
+task is-readonly-text-list-read
+  take target, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+  like boolean
+  mark private
+
+  sift target
+    case member
+      take target, name member-target
+      take index, name member-index
+
+      sift member-index
+        case some
+          back
+            is-readonly-text-const-list
+              bind target, member-target
+              bind st, st
+              bind facts, facts
+        case none
+          back false
+
+    case call
+      take callee, name call-callee
+      take args, name call-args
+
+      sift call-callee
+        case member
+          take target, name member-target
+          take name, name method-name
+          take index, name member-index
+
+          sift member-index
+            case none
+              back
+                and
+                  and
+                    or(is-equal(method-name, 'get'), is-equal(method-name, 'at'))
+                    is-minimum(call-args.length, 1)
+                  is-readonly-text-const-list
+                    bind target, member-target
+                    bind st, st
+                    bind facts, facts
+
+            case some
+              back false
+
+        case variable
+          take name, name callee-name
+
+          back
+            and
+              and
+                not(st.local-names.has(callee-name))
+                or(is-equal(callee-name, 'get'), is-equal(callee-name, 'at'))
+              and
+                is-minimum(call-args.length, 2)
+                is-readonly-text-const-list
+                  bind target, get(call-args, 0)
+                  bind st, st
+                  bind facts, facts
+
+        miss back false
+
+    miss back false
+
+# whether a local immutable string initializer produces a
+# `&'static str` directly with zero heap allocation
+task is-static-str-init
+  take init, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+  like boolean
+  mark private
+
+  sift init
+    case string
+      back true
+    case variable
+      take name, name variable-name
+
+      case st.static-str-locals.has(variable-name)
+        back not(st.cell-vars.has(variable-name))
+
+      back
+        and
+          facts.text-consts.has(variable-name)
+          not(st.local-names.has(variable-name))
+
+    miss
+      back
+        is-readonly-text-list-read
+          bind target, init
+          bind st, st
+          bind facts, facts
+
 # a list's contents for reading or writing: the lent Vec itself,
-# a record's own Vec read through its path, or a borrow of the
-# shared cell
+# a top-level read-only `const &[T]` slice, a record's own Vec
+# read through its path, or a borrow of the shared cell
 task view
   take target, like expression
   take write, like boolean
@@ -3315,6 +3470,14 @@ task view
   sift target
     case variable
       take name, name variable-name
+
+      case
+        and
+          not(write)
+          facts.readonly-list-consts.has(variable-name)
+          not(st.local-names.has(variable-name))
+
+        back module-const-name(variable-name)
 
       case
         or
@@ -3341,8 +3504,9 @@ task view
   back '{emit-expr(target, st, facts)}.{word}()'
 
 # whether a list expression is already held directly as a lent
-# slice (`&[T]`), lent mutable `Vec`, owned `Vec`, or a plain
-# record's owned `Vec` field (never wrapped in `Rc<RefCell<...>>`)
+# slice (`&[T]`), top-level `const &[T]`, lent mutable `Vec`,
+# owned `Vec`, or a plain record's owned `Vec` field (never
+# wrapped in `Rc<RefCell<...>>`)
 task is-direct-list-expr
   take target, like expression
   take st, like rust-state
@@ -3353,6 +3517,13 @@ task is-direct-list-expr
   sift target
     case variable
       take name, name variable-name
+
+      case
+        and
+          facts.readonly-list-consts.has(variable-name)
+          not(st.local-names.has(variable-name))
+
+        back true
 
       case st.cell-vars.has(variable-name)
         back false
@@ -3368,8 +3539,8 @@ task is-direct-list-expr
 
     miss back owned-path(target, facts)
 
-# render a direct list expression (`&[T]`, `&mut Vec<T>`, or
-# `Vec<T>`) without `.borrow()`
+# render a direct list expression (`&[T]`, `const &[T]`, `&mut Vec<T>`,
+# or `Vec<T>`) without `.borrow()`
 task direct-list-expr
   take target, like expression
   take st, like rust-state
@@ -3380,6 +3551,14 @@ task direct-list-expr
   sift target
     case variable
       take name, name variable-name
+
+      case
+        and
+          facts.readonly-list-consts.has(variable-name)
+          not(st.local-names.has(variable-name))
+
+        back module-const-name(variable-name)
+
       back vname(variable-name)
 
     miss back view(target, false, st, facts)
@@ -3769,7 +3948,35 @@ task str-of
     case string
       take value, name string-value
       back rust-string(string-value)
+    case variable
+      take name, name variable-name
+
+      case
+        and
+          st.static-str-locals.has(variable-name)
+          not(st.cell-vars.has(variable-name))
+
+        back vname(variable-name)
+
     miss firm nothing, 0
+
+  case
+    is-readonly-text-list-read
+      bind target, target
+      bind st, st
+      bind facts, facts
+
+    flex prev-borrow-slice, st.borrow-slice
+    save st.borrow-slice, true
+    flex slice-text
+      emit-expr
+        bind node, target
+        bind st, st
+        bind facts, facts
+
+    save st.borrow-slice, prev-borrow-slice
+
+    back slice-text
 
   case is-plain-struct-string-member(target, st, facts)
     firm place, member-path(target, st, facts)
@@ -3820,7 +4027,29 @@ task str-slice-of
     case string
       take value, name string-value
       back rust-string(string-value)
+    case variable
+      take name, name variable-name
+
+      case
+        and
+          st.static-str-locals.has(variable-name)
+          not(st.cell-vars.has(variable-name))
+
+        back vname(variable-name)
+
     miss firm nothing, 0
+
+  case
+    is-readonly-text-list-read
+      bind target, target
+      bind st, st
+      bind facts, facts
+
+    back
+      str-of
+        bind target, target
+        bind st, st
+        bind facts, facts
 
   firm borrowed, str-of(target, st, facts)
 
@@ -4104,6 +4333,8 @@ task collection-expr
   like text
   mark private
 
+  flex outer-borrow-slice, st.borrow-slice
+  save st.borrow-slice, false
   flex op-target, op.target
   flex name, op.op
   flex target, emit-expr(op-target, st, facts)
@@ -4144,6 +4375,7 @@ task collection-expr
 
     save st.value-slot, outer-slot
 
+  save st.borrow-slice, outer-borrow-slice
   flex first, ''
 
   case is-above(arg.length, 0)
@@ -4496,8 +4728,8 @@ task collection-expr
 
     back '\{ let __start = {first}; let __drop = {drop-text}; let __items = vec![{join-texts(items, ', ')}]; let mut __b = {target}.borrow_mut(); let __n = __b.len() as i64; let __s = (__start).max(0).min(__n); let __d = (__drop).max(0).min(__n - __s); let (__s, __d) = (__s as usize, __d as usize); let _: Vec<_> = __b.splice(__s..__s + __d, __items).collect(); 0i64 \}'
 
-  # a lent list or an owned Vec is read as itself, a shared one
-  # through its cell
+  # a lent list, top-level read-only `const &[T]`, or owned Vec is
+  # read as itself, a shared one through its cell
   flex data
     view op-target
       false
@@ -4506,26 +4738,91 @@ task collection-expr
 
   case or(is-equal(name, 'at'), is-equal(name, 'get'))
     flex target-list-name, variable-name-of(op-target)
+    flex read-suffix, '.clone()'
+
+    fork
+      case
+        is-readonly-text-const-list
+          bind target, op-target
+          bind st, st
+          bind facts, facts
+
+        fork
+          case outer-borrow-slice
+            save read-suffix, ''
+          miss
+            save read-suffix, '.to_string()'
+      case
+        is-readonly-const-list
+          bind target, op-target
+          bind st, st
+          bind facts, facts
+
+        save read-suffix, ''
+      miss flex nothing, 0
 
     flex list-unchecked
       and
         is-present(target-list-name)
         has-text(st.unchecked-lists, target-list-name)
 
+    save st.borrow-slice, outer-borrow-slice
+
     case
       or
         st.unchecked-ints
         or(elided-index, list-unchecked)
 
-      back '{data}[{as-usize(first)}].clone()'
+      back '{data}[{as-usize(first)}]{read-suffix}'
 
-    back guarded-list-read(data, first, '.clone()', st)
+    back
+      guarded-list-read
+        bind data, data
+        bind index-expr, first
+        bind suffix, read-suffix
+        bind st, st
 
   case is-equal(name, 'includes')
+    case
+      and
+        is-readonly-text-const-list
+          bind target, op-target
+          bind st, st
+          bind facts, facts
+        is-above(args.length, 0)
+
+      save st.borrow-slice, outer-borrow-slice
+      back '{data}.contains(&({str-slice-of(get(args, 0), st, facts)}))'
+
+    save st.borrow-slice, outer-borrow-slice
     back '{data}.contains(&{first})'
   case is-equal(name, 'indexOf')
+    case
+      and
+        is-readonly-text-const-list
+          bind target, op-target
+          bind st, st
+          bind facts, facts
+        is-above(args.length, 0)
+
+      save st.borrow-slice, outer-borrow-slice
+      back '{data}.iter().position(|e| *e == {str-slice-of(get(args, 0), st, facts)}).map(|i| i as i64).unwrap_or(-1)'
+
+    save st.borrow-slice, outer-borrow-slice
     back '{data}.iter().position(|e| *e == {first}).map(|i| i as i64).unwrap_or(-1)'
   case is-equal(name, 'lastIndexOf')
+    case
+      and
+        is-readonly-text-const-list
+          bind target, op-target
+          bind st, st
+          bind facts, facts
+        is-above(args.length, 0)
+
+      save st.borrow-slice, outer-borrow-slice
+      back '{data}.iter().rposition(|e| *e == {str-slice-of(get(args, 0), st, facts)}).map(|i| i as i64).unwrap_or(-1)'
+
+    save st.borrow-slice, outer-borrow-slice
     back '{data}.iter().rposition(|e| *e == {first}).map(|i| i as i64).unwrap_or(-1)'
 
   case is-equal(name, 'concat')
@@ -5849,6 +6146,38 @@ task format-text-operand
   like text
   mark private
 
+  sift part
+    case variable
+      take name, name part-var-name
+
+      case
+        and
+          st.static-str-locals.has(part-var-name)
+          not(st.cell-vars.has(part-var-name))
+
+        back vname(part-var-name)
+
+      case
+        and
+          facts.text-consts.has(part-var-name)
+          not(st.local-names.has(part-var-name))
+
+        back module-const-name(part-var-name)
+
+    miss flex nothing, 0
+
+  case
+    is-readonly-text-list-read
+      bind target, part
+      bind st, st
+      bind facts, facts
+
+    back
+      str-of
+        bind target, part
+        bind st, st
+        bind facts, facts
+
   flex rendered, emit-expr(part, st, facts)
   flex part-type, resolved-type(part, st, facts)
   flex part-kind, kind-of(part-type)
@@ -6674,6 +7003,9 @@ task emit-name
     note-clone(given, st, facts)
     back finish-owned-expression('{vname(name)}.borrow().clone()', st)
 
+  case st.static-str-locals.has(name)
+    back finish-owned-expression('{vname(name)}.to_string()', st)
+
   back finish-place-expression(vname(name), st)
 
 # whether an expression is a concrete caught-exception prop read
@@ -7177,6 +7509,15 @@ task emit-record
       take fields, name record-fields
       take span, name record-span
       take type, name record-type
+      take base, name record-base
+
+      flex has-base, false
+
+      sift record-base
+        case some
+          save has-base, true
+        case none
+          save has-base, false
 
       flex field-count, record-fields.length
 
@@ -7655,6 +7996,7 @@ task emit-record
         back '({join-texts(tuple-values, ', ')})'
 
       flex missing, make list
+      flex omitted-field-count, 0
 
       walk declared-fields
         take field
@@ -7665,16 +8007,19 @@ task emit-record
           turn next
 
         case not(has-text(given, field.name))
-          flex empty
-            left-out-empty
-              make some, field.type
-              facts
-              make list
+          save omitted-field-count, add(omitted-field-count, 1)
 
-          case facts.field-lists.has('{record-name}/{field.name}')
-            save empty, 'Vec::new()'
+          case not(has-base)
+            flex empty
+              left-out-empty
+                make some, field.type
+                facts
+                make list
 
-          missing.push('{snake(field.name)}: {empty}')
+            case facts.field-lists.has('{record-name}/{field.name}')
+              save empty, 'Vec::new()'
+
+            missing.push('{snake(field.name)}: {empty}')
 
       flex parts, make list
 
@@ -7700,6 +8045,22 @@ task emit-record
 
         flex field-var, variable-name-of(field.value)
         flex used-later, field-used-later(record-fields, field-index, field-var)
+
+        sift record-base
+          case some
+            take base-expression
+
+            case
+              and
+                not(used-later)
+                and
+                  is-present(field-var)
+                  has-text(names-of-expression(base-expression), field-var)
+
+              save used-later, true
+          case none
+            flex nothing, 0
+
         flex value, ''
 
         fork
@@ -7776,23 +8137,72 @@ task emit-record
 
         parts.push(field-entry(field.name, value))
 
-      walk missing
-        take one
+      sift record-base
+        case some
+          take base-expression
+          flex is-shared-record, facts.context.shared-forms.has(record-name)
+          flex base-struct, ''
 
-        parts.push(one)
+          fork
+            case is-shared-record
+              note-clone(record-type, st, facts)
+              save base-struct, '({emit-expr(base-expression, st, facts)}).borrow().clone()'
+            miss
+              firm owned-base
+                owned
+                  bind value, base-expression
+                  bind st, st
+                  bind facts, facts
 
-      case facts.phantom-forms.has(record-name)
-        parts.push('_marker: std::marker::PhantomData')
+              save base-struct, bare(owned-base)
 
-      flex built, '{pascal(record-name)} \{\}'
+          case is-equal(parts.length, 0)
+            case is-shared-record
+              back 'TermShared::new({base-struct})'
 
-      case is-above(parts.length, 0)
-        save built, '{pascal(record-name)} \{ {join-texts(parts, ', ')} \}'
+            back base-struct
 
-      case facts.context.shared-forms.has(record-name)
-        back 'TermShared::new({built})'
+          flex has-omitted
+            or
+              is-above(omitted-field-count, 0)
+              facts.phantom-forms.has(record-name)
 
-      back built
+          fork
+            case has-omitted
+              parts.push('..{base-struct}')
+
+              flex spread-built, '{pascal(record-name)} \{ {join-texts(parts, ', ')} \}'
+
+              case is-shared-record
+                back 'TermShared::new({spread-built})'
+
+              back spread-built
+            miss
+              flex full-built, '{pascal(record-name)} \{ {join-texts(parts, ', ')} \}'
+
+              case is-shared-record
+                back 'TermShared::new(\{ let _ = {base-struct}; {full-built} \})'
+
+              back '\{ let _ = {base-struct}; {full-built} \}'
+
+        case none
+          walk missing
+            take one
+
+            parts.push(one)
+
+          case facts.phantom-forms.has(record-name)
+            parts.push('_marker: std::marker::PhantomData')
+
+          flex built, '{pascal(record-name)} \{\}'
+
+          case is-above(parts.length, 0)
+            save built, '{pascal(record-name)} \{ {join-texts(parts, ', ')} \}'
+
+          case facts.context.shared-forms.has(record-name)
+            back 'TermShared::new({built})'
+
+          back built
 
     miss back ''
 
@@ -8056,13 +8466,34 @@ task emit-member
         case some
           take index
 
-          case not(copy-type(given))
-            note-clone(given, st, facts)
-
+          flex outer-borrow-slice, st.borrow-slice
           flex suffix, '.clone()'
 
-          case copy-type(given)
-            save suffix, ''
+          fork
+            case
+              is-readonly-text-const-list
+                bind target, member-target
+                bind st, st
+                bind facts, facts
+
+              fork
+                case outer-borrow-slice
+                  save suffix, ''
+                miss
+                  save suffix, '.to_string()'
+            case
+              is-readonly-const-list
+                bind target, member-target
+                bind st, st
+                bind facts, facts
+
+              save suffix, ''
+            case copy-type(given)
+              save suffix, ''
+            miss
+              note-clone(given, st, facts)
+
+          save st.borrow-slice, false
 
           flex seen
             view member-target
@@ -8071,6 +8502,7 @@ task emit-member
               facts
 
           flex idx-expr, emit-expr(index, st, facts)
+          save st.borrow-slice, outer-borrow-slice
           flex member-list-name, variable-name-of(member-target)
 
           flex member-list-unchecked
@@ -8725,6 +9157,10 @@ form rust-local-binding-scope
     like hash
       like text
       like boolean
+  link static-str-locals
+    like hash
+      like text
+      like boolean
   link lent-names
     like hash
       like text
@@ -8742,7 +9178,7 @@ form rust-local-binding-scope
       like text
       like boolean
 
-# remove outer borrowed/slice/lent/owned/map/stack tags for
+# remove outer borrowed/slice/static-str/lent/owned/map/stack tags for
 # names rebound by a match arm, loop item, or catch clause,
 # returning the outer maps for restoration after the inner block
 task shadow-local-bindings
@@ -8755,6 +9191,7 @@ task shadow-local-bindings
     make rust-local-binding-scope
       bind borrowed-names, st.borrowed-names
       bind slice-names, st.slice-names
+      bind static-str-locals, st.static-str-locals
       bind lent-names, st.lent-names
       bind owned-names, st.owned-names
       bind owned-maps, st.owned-maps
@@ -8762,6 +9199,7 @@ task shadow-local-bindings
 
   flex hit-borrowed, false
   flex hit-slice, false
+  flex hit-static-str, false
   flex hit-lent, false
   flex hit-owned, false
   flex hit-owned-map, false
@@ -8775,6 +9213,8 @@ task shadow-local-bindings
         save hit-borrowed, true
       case st.slice-names.has(name)
         save hit-slice, true
+      case st.static-str-locals.has(name)
+        save hit-static-str, true
       case st.lent-names.has(name)
         save hit-lent, true
       case st.owned-names.has(name)
@@ -8803,6 +9243,16 @@ task shadow-local-bindings
         next-slice.delete(name)
 
     save st.slice-names, next-slice
+
+  case hit-static-str
+    flex next-static-strs, copy-flags(st.static-str-locals)
+
+    walk names
+      take name
+      case is-present(name)
+        next-static-strs.delete(name)
+
+    save st.static-str-locals, next-static-strs
 
   case hit-lent
     flex next-lent, copy-texts(st.lent-names)
@@ -8853,6 +9303,7 @@ task restore-local-bindings
 
   save st.borrowed-names, scope.borrowed-names
   save st.slice-names, scope.slice-names
+  save st.static-str-locals, scope.static-str-locals
   save st.lent-names, scope.lent-names
   save st.owned-names, scope.owned-names
   save st.owned-maps, scope.owned-maps
@@ -8954,6 +9405,14 @@ task emit-closure
         shadowed-cells.push(name)
 
       flex previous-cells, shadow-cells(shadowed-cells, st)
+      flex previous-static-strs, st.static-str-locals
+      flex closure-static-strs, copy-flags(st.static-str-locals)
+
+      walk shadowed-cells
+        take name
+        closure-static-strs.delete(name)
+
+      save st.static-str-locals, closure-static-strs
       flex outer-move-args, st.move-args
       save st.move-args, make hash
       flex previous-async, st.current-async
@@ -9254,6 +9713,7 @@ task emit-closure
 
       save st.local-names, previous-locals
       save st.slot-param-types, previous-slot-params
+      save st.static-str-locals, previous-static-strs
       flex body, join-texts(lines, ' ')
       flex closure-output, st.current-result
       save st.closure-depth, subtract(st.closure-depth, 1)
@@ -9858,7 +10318,9 @@ task emit-borrowed-ref-arg
           st.borrowed-names.has(variable-name)
           and
             allow-slice
-            st.slice-names.has(variable-name)
+            or
+              st.slice-names.has(variable-name)
+              st.static-str-locals.has(variable-name)
 
         back vname(variable-name)
 
@@ -10474,25 +10936,84 @@ task emit-call
       flex raw, st.raw-fresh
       save st.raw-fresh, false
 
-      # a push onto, or the size of, an owned list local is the
-      # Vec's own
+      # a push onto, or the size of, an owned list local or a read
+      # / size on a top-level read-only `const &[T]` slice
       case
         and
           callee-variable
           or
-            is-equal(callee-name, 'list_push')
-            has-text(list-length-tasks(), callee-name)
+            or
+              is-equal(callee-name, 'list_push')
+              has-text(list-length-tasks(), callee-name)
+            or
+              is-equal(callee-name, 'get')
+              is-equal(callee-name, 'at')
 
         case is-above(call-args.length, 0)
           # saved first: sifted straight off the call, the
           # arm was read as a type's `variable` case
           flex pushed-list, get(call-args, 0)
 
+          case
+            and
+              is-readonly-const-list
+                bind target, pushed-list
+                bind st, st
+                bind facts, facts
+              not(st.local-names.has(callee-name))
+
+            flex const-list-name, module-const-name(variable-name-of(pushed-list))
+
+            case has-text(list-length-tasks(), callee-name)
+              back '({const-list-name}.len() as i64)'
+
+            case
+              and
+                or(is-equal(callee-name, 'get'), is-equal(callee-name, 'at'))
+                is-minimum(call-args.length, 2)
+
+              flex outer-borrow-slice, st.borrow-slice
+              flex read-suffix, ''
+
+              case
+                and
+                  is-readonly-text-const-list
+                    bind target, pushed-list
+                    bind st, st
+                    bind facts, facts
+                  not(outer-borrow-slice)
+
+                save read-suffix, '.to_string()'
+
+              save st.borrow-slice, false
+              flex index-text, emit-expr(get(call-args, 1), st, facts)
+              save st.borrow-slice, outer-borrow-slice
+
+              case
+                or
+                  st.unchecked-ints
+                  is-index-elided(st.elision, expression-span(node))
+
+                back '{const-list-name}[{as-usize(index-text)}]{read-suffix}'
+
+              back
+                guarded-list-read
+                  bind data, const-list-name
+                  bind index-expr, index-text
+                  bind suffix, read-suffix
+                  bind st, st
+
           sift pushed-list
             case variable
               take name, name variable-name
 
-              case st.owned-names.has(variable-name)
+              case
+                and
+                  st.owned-names.has(variable-name)
+                  or
+                    is-equal(callee-name, 'list_push')
+                    has-text(list-length-tasks(), callee-name)
+
                 flex list, vname(variable-name)
 
                 case has-text(list-length-tasks(), callee-name)
@@ -11923,6 +12444,7 @@ task emit-block
   # the outer one again once the block ends, as the local's
   # scope does
   flex outer-borrowed, st.borrowed-names
+  flex outer-static-strs, st.static-str-locals
   flex lines, make list
   flex at, 0
 
@@ -12138,6 +12660,7 @@ task emit-block
           save at, add(at, 1)
 
   save st.borrowed-names, outer-borrowed
+  save st.static-str-locals, outer-static-strs
   back join-texts(lines, '\n')
 
 # ---- let ----
@@ -12258,6 +12781,13 @@ task emit-let
 
         save st.borrowed-names, unborrowed
 
+      case st.static-str-locals.has(let-name)
+        flex unstatic, copy-flags(st.static-str-locals)
+
+        unstatic.delete(let-name)
+
+        save st.static-str-locals, unstatic
+
       # a bare `save x`, given its value by a later assignment:
       # declared with its type and no value
       case declared-later(node)
@@ -12346,6 +12876,59 @@ task emit-let
         save st.borrow-slice, false
 
         back 'let {vname(let-name)}: &str = {slice};'
+
+      # an immutable local initialized from a static string
+      # literal, module `&str` const, or read-only `const &[&str]`
+      # lookup stays a zero-allocation `&str` local; owned reads
+      # materialize `.to_string()` on demand while borrowed text
+      # reads (`rune-at`, `format!`, comparisons) stay zero-copy
+      case
+        and
+          and
+            not(let-mutable)
+            not(st.assigned-vars.has(let-name))
+            not(st.cell-vars.has(let-name))
+          and
+            is-equal(kind-of(type-or(let-type, expression-type(let-init))), 'string')
+            is-static-str-init
+              bind init, let-init
+              bind st, st
+              bind facts, facts
+
+        flex static-rendered, ''
+        flex init-var-name, variable-name-of(let-init)
+
+        fork
+          case
+            and
+              is-present(init-var-name)
+              st.static-str-locals.has(init-var-name)
+              not(st.cell-vars.has(init-var-name))
+
+            save static-rendered, vname(init-var-name)
+          miss
+            flex prev-borrow-slice, st.borrow-slice
+            save st.borrow-slice, true
+            save static-rendered
+              emit-expr
+                bind node, let-init
+                bind st, st
+                bind facts, facts
+
+            save st.borrow-slice, prev-borrow-slice
+
+            sift static-text(static-rendered)
+              case some
+                take raw-static
+                save static-rendered, raw-static
+              case none
+                flex nothing, 0
+
+        flex next-static-strs, copy-flags(st.static-str-locals)
+        next-static-strs.set(let-name, true)
+        save st.static-str-locals, next-static-strs
+
+        back 'let {vname(let-name)}: &str = {static-rendered};'
 
       # an owned list local is a plain `Vec`: made empty, or
       # taken as it is from a fresh task
@@ -13477,6 +14060,12 @@ task emit-expression-statement
           st.erased-vars
 
         back ''
+
+      # unit expression in statement position (e.g. `pass`) emits warning-free `();`
+      sift expression-expr
+        case unit
+          back '();'
+        miss flex nothing, 0
 
       # a statement-position push whose return length is unused
       # avoids the 7-line return-length block for owned, lent,
@@ -14940,7 +15529,9 @@ task capture-owned-expr
   case
     and
       kind-is-text(kind)
-      st.borrowed-names.has(name)
+      or
+        st.borrowed-names.has(name)
+        st.static-str-locals.has(name)
 
     back '{ident}.to_string()'
 
@@ -15051,6 +15642,7 @@ task emit-parallel-for-each
     flex prev-owned-maps, st.owned-maps
     flex prev-borrowed, st.borrowed-names
     flex prev-slice, st.slice-names
+    flex prev-static-strs, st.static-str-locals
     flex prev-cells, st.cell-vars
     flex prev-stack, st.stack-names
     flex prev-narrowing, st.narrowing
@@ -15111,6 +15703,7 @@ task emit-parallel-for-each
     save st.owned-maps, make hash
     save st.borrowed-names, make hash
     save st.slice-names, make hash
+    save st.static-str-locals, make hash
     save st.cell-vars, turn-cells
     save st.stack-names, make hash
     save st.narrowing, make hash
@@ -15148,6 +15741,7 @@ task emit-parallel-for-each
     save st.owned-maps, prev-owned-maps
     save st.borrowed-names, prev-borrowed
     save st.slice-names, prev-slice
+    save st.static-str-locals, prev-static-strs
     save st.cell-vars, prev-cells
     save st.stack-names, prev-stack
     save st.narrowing, prev-narrowing
@@ -15748,6 +16342,45 @@ task emit-seq-for-each
       loop-lines.push('{named}for {each} \{')
       loop-lines.push
         '{pad(add(depth, 1))}let {item-mut}{vname(for-each-item)} = __item.to_string(); {index}'
+      loop-lines.push('{trace-line}{budget}{walked}')
+      loop-lines.push('{pad(depth)}\}')
+
+      back join-texts(loop-lines, '\n')
+
+    case
+      is-readonly-const-list
+        bind target, for-each-iterable
+        bind st, st
+        bind facts, facts
+
+      flex const-source, module-const-name(walked-name)
+      flex const-each, '__item in {const-source}.iter()'
+
+      case has-index
+        save const-each, '(__at, __item) in {const-source}.iter().enumerate()'
+
+      flex const-elem, '*__item'
+
+      case
+        is-readonly-text-const-list
+          bind target, for-each-iterable
+          bind st, st
+          bind facts, facts
+
+        save const-elem, '__item.to_string()'
+
+      flex outer-cells, shadow-cells(loop-cell-shadows, st)
+      firm outer-bindings, shadow-local-bindings(loop-cell-shadows, st)
+      flex walked, emit-block(for-each-body, add(depth, 1), st, facts)
+      restore-local-bindings(outer-bindings, st)
+      save st.cell-vars, outer-cells
+
+      flex loop-lines, like list, like text
+        make list
+
+      loop-lines.push('{named}for {const-each} \{')
+      loop-lines.push
+        '{pad(add(depth, 1))}let {item-mut}{vname(for-each-item)} = {const-elem}; {index}'
       loop-lines.push('{trace-line}{budget}{walked}')
       loop-lines.push('{pad(depth)}\}')
 
@@ -18693,6 +19326,7 @@ task emit-function
       flex previous-fresh, st.emitting-fresh
       flex previous-borrowed, st.borrowed-names
       flex previous-slices, st.slice-names
+      flex previous-static-strs, st.static-str-locals
       flex previous-stack, st.stack-names
 
       # what the face works out for this task: the texts read
@@ -18701,6 +19335,7 @@ task emit-function
       # until `leave-task`
       flex entry, facts.enter-task(node)
       save st.slice-names, flag-set(entry.slice-names)
+      save st.static-str-locals, make hash
       flex borrowed, make hash
 
       case facts.borrow-params.has(fn-name)
@@ -19137,6 +19772,7 @@ task emit-function
       save st.emitting-fresh, previous-fresh
       save st.borrowed-names, previous-borrowed
       save st.slice-names, previous-slices
+      save st.static-str-locals, previous-static-strs
       save st.stack-names, previous-stack
       save st.move-args, previous-move-args
       save st.cell-vars, previous-cells

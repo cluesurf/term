@@ -16,6 +16,13 @@
 # expressions are written out by character: `\b` is a place
 # where a word character (`[A-Za-z0-9_]`) meets a non-word one
 # or an end, and `\w+` a run of word characters.
+load @term/base/bytes
+  find from-text, name bytes-from-text
+  find decode-utf8-lossy, name bytes-to-text
+  find length, name bytes-length
+  find byte-at-or
+  find slice, name bytes-slice
+
 load @term/base/list
   find list
   find get
@@ -930,35 +937,179 @@ task reuse-pool, mark private
 
   back join-texts(out, '\n')
 
-# whether any emitted text mentions `part` as a whole word
-# (`\b<part>\b`)
-task any-bounded, mark private
+form rust-prelude-usage
+  mark private
+  mark shared
+  link key, like boolean
+  link map, like boolean
+  link hash, like boolean
+  link shared, like boolean
+  link cursor, like boolean
+  link text-fast, like boolean
+  link any-text, like boolean
+  link int-float, like boolean
+  link number, like boolean
+  link carrier, like boolean
+  link float-guard, like boolean
+  link catching, like boolean
+
+task record-prelude-token, mark private
+  take usage, like rust-prelude-usage
+  take first-code, like number
+  take token, like text
+
+  case is-equal(first-code, 84)
+    case is-equal(token, 'TermKey')
+      save usage.key, true
+    case is-equal(token, 'TermMap')
+      save usage.map, true
+    case is-equal(token, 'TermHash')
+      save usage.hash, true
+    case is-equal(token, 'TermShared')
+      save usage.shared, true
+    case is-equal(token, 'TermFloatStateGuard')
+      save usage.float-guard, true
+    case
+      or
+        is-equal(token, 'TermException')
+        is-equal(token, 'TermRaised')
+        is-equal(token, 'TermResult')
+
+      save usage.carrier, true
+
+    back
+
+  case is-equal(first-code, 70)
+    case is-equal(token, 'FxHasher')
+      save usage.map, true
+
+    back
+
+  case is-equal(first-code, 95)
+    case is-equal(token, '__TERM_CATCHING')
+      save usage.catching, true
+    case
+      or
+        is-equal(token, '__term_unhandled')
+        is-equal(token, '__term_unhandled_async')
+        is-equal(token, '__TERM_JOB_RAISED')
+        is-equal(token, '__TermUnwind')
+        is-equal(token, '__TermFinally')
+
+      save usage.carrier, true
+
+    back
+
+  case starts-with(token, 'term_str_')
+    save usage.text-fast, true
+    back
+
+  case starts-with(token, 'term_cursor')
+    save usage.cursor, true
+    back
+
+  case or(is-equal(token, 'term_hash'), is-equal(token, 'term_eq'))
+    save usage.hash, true
+  case is-equal(token, 'term_width')
+    save usage.cursor, true
+  case is-equal(token, 'term_any_text')
+    save usage.any-text, true
+  case
+    or
+      is-equal(token, 'term_eq_int_float')
+      is-equal(token, 'term_cmp_int_float')
+
+    save usage.int-float, true
+  case is-equal(token, 'term_number')
+    save usage.number, true
+  case
+    or
+      is-equal(token, 'term_fail')
+      is-equal(token, 'term_fail_with')
+      is-equal(token, 'term_defect')
+      is-equal(token, 'term_defect_at')
+      is-equal(token, 'term_defect_div_zero')
+
+    save usage.carrier, true
+
+# Single-pass scan over emitted Rust fragments for all optional
+# prelude symbols, avoiding repeated full-output text scans.
+task scan-rust-prelude-usage, mark private
   take texts, like list, like text
-  take part, like text
-  like boolean
+  like rust-prelude-usage
+
+  firm usage
+    make rust-prelude-usage
+      bind key, false
+      bind map, false
+      bind hash, false
+      bind shared, false
+      bind cursor, false
+      bind text-fast, false
+      bind any-text, false
+      bind int-float, false
+      bind number, false
+      bind carrier, false
+      bind float-guard, false
+      bind catching, false
 
   walk texts
-    take one
+    take source
+    firm source-bytes, bytes-from-text(source)
+    firm limit, bytes-length(source-bytes)
+    flex at, 0
 
-    case has-bounded(one, part, true)
-      back true
+    walk case, is-below(at, limit)
+      firm code
+        byte-at-or
+          bind value, source-bytes
+          bind index, at
+          bind fallback, 0
 
-  back false
+      case not(word-code(code))
+        save at, add(at, 1)
+        turn next
 
-# whether any emitted text mentions an identifier starting with
-# `part` (`\b<part>`)
-task any-prefix-bounded, mark private
-  take texts, like list, like text
-  take part, like text
-  like boolean
+      firm start, at
+      save at, add(at, 1)
 
-  walk texts
-    take one
+      walk case, is-below(at, limit)
+        firm next-code
+          byte-at-or
+            bind value, source-bytes
+            bind index, at
+            bind fallback, 0
 
-    case has-bounded(one, part, false)
-      back true
+        case not(word-code(next-code))
+          halt
 
-  back false
+        save at, add(at, 1)
+
+      firm interesting-start
+        or
+          is-equal(code, 84)
+          is-equal(code, 70)
+          is-equal(code, 116)
+          is-equal(code, 95)
+
+      case
+        and
+          interesting-start
+          is-minimum(subtract(at, start), 7)
+
+        firm token-bytes
+          bytes-slice
+            bind value, source-bytes
+            bind start, start
+            bind end, at
+
+        firm token, bytes-to-text(token-bytes)
+        record-prelude-token
+          bind usage, usage
+          bind first-code, code
+          bind token, token
+
+  back usage
 
 # whether the program docks any of these native module names
 task docks-any, mark private
@@ -985,18 +1136,12 @@ task shim-needs-map
   take program, like list, like statement
   like boolean
 
-  flex shims, make list
-
-  shims.push('global:runner')
-  shims.push('global:child-process')
-  shims.push('global:wait-runner')
-  shims.push('global:env-variable')
-  shims.push('global:shape')
-  shims.push('global:http')
-  shims.push('global:server')
-  shims.push('global:server-serve')
-  shims.push('global:http-exchange')
-  shims.push('global:http2')
+  firm shims
+    make list
+      'global:runner', 'global:child-process', 'global:wait-runner'
+      'global:env-variable', 'global:shape', 'global:http'
+      'global:server', 'global:server-serve', 'global:http-exchange'
+      'global:http2'
 
   back docks-any(program, shims)
 
@@ -1006,59 +1151,11 @@ task shim-needs-carrier, mark private
   take program, like list, like statement
   like boolean
 
-  flex shims, make list
-
-  shims.push('global:job')
-  shims.push('global:server')
+  firm shims
+    make list
+      'global:job', 'global:server'
 
   back docks-any(program, shims)
-
-# whether the emitted module or any docked runtime shim
-# references the exception carrier or its helpers
-task uses-carrier, mark private
-  take scanned, like list, like text
-  take program, like list, like statement
-  like boolean
-
-  case shim-needs-carrier(program)
-    back true
-  case
-    or
-      any-bounded(scanned, 'TermException')
-      any-bounded(scanned, 'TermRaised')
-
-    back true
-  case
-    or
-      any-bounded(scanned, 'term_fail')
-      any-bounded(scanned, 'term_fail_with')
-
-    back true
-  case
-    or
-      any-bounded(scanned, 'term_defect')
-      any-bounded(scanned, 'term_defect_at')
-
-    back true
-  case
-    or
-      any-bounded(scanned, 'term_defect_div_zero')
-      any-bounded(scanned, '__term_unhandled')
-
-    back true
-  case
-    or
-      any-bounded(scanned, '__term_unhandled_async')
-      any-bounded(scanned, '__TERM_JOB_RAISED')
-
-    back true
-
-  back
-    or
-      any-bounded(scanned, '__TermUnwind')
-      or
-        any-bounded(scanned, 'TermResult')
-        any-bounded(scanned, '__TermFinally')
 
 # whether any text of the body starts a task, `\basync fn\b`,
 # sleeps, `__term_sleep(`, reads a job, `\bjob::`, or calls into
@@ -1381,44 +1478,39 @@ task rust-module
     take one
     scanned.push(one)
 
+  firm usage, scan-rust-prelude-usage(scanned)
   firm needs-key
     and
       input.text-keys
-      any-bounded(scanned, 'TermKey')
+      usage.key
   firm needs-map
     or
-      any-bounded(scanned, 'TermMap')
-      any-bounded(scanned, 'FxHasher')
+      usage.map
       needs-key
       shim-needs-map(program)
   firm needs-hash
     or
       needs-map
-      any-bounded(scanned, 'TermHash')
-      any-bounded(scanned, 'term_hash')
-      any-bounded(scanned, 'term_eq')
-  firm needs-shared, any-bounded(scanned, 'TermShared')
-  firm needs-cursor
-    or
-      any-prefix-bounded(scanned, 'term_cursor')
-      any-bounded(scanned, 'term_width')
-  firm needs-text-fast, any-prefix-bounded(scanned, 'term_str_')
-  firm needs-any-text, any-bounded(scanned, 'term_any_text')
-  firm needs-int-float
-    or
-      any-bounded(scanned, 'term_eq_int_float')
-      any-bounded(scanned, 'term_cmp_int_float')
+      usage.hash
+  firm needs-shared, usage.shared
+  firm needs-cursor, usage.cursor
+  firm needs-text-fast, usage.text-fast
+  firm needs-any-text, usage.any-text
+  firm needs-int-float, usage.int-float
   firm needs-number
     or
-      any-bounded(scanned, 'term_number')
+      usage.number
       needs-any-text
-  firm needs-carrier, uses-carrier(scanned, program)
-  firm needs-float-guard, any-bounded(scanned, 'TermFloatStateGuard')
+  firm needs-carrier
+    or
+      usage.carrier
+      shim-needs-carrier(program)
+  firm needs-float-guard, usage.float-guard
   firm needs-catching
     or
       needs-carrier
       runs
-      any-bounded(scanned, '__TERM_CATCHING')
+      usage.catching
 
   # the order the original joined them in: the uses, the
   # self-contained core runtime (delimited so Cargo workspace

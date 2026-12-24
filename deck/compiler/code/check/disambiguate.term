@@ -45,6 +45,7 @@ load @term/base/text
   find split
   find starts-with
   find ends-with
+  find substring
 
 load @term/compiler/parser/diagnostic
   find diagnostic
@@ -59,6 +60,9 @@ load @term/compiler/compile/lace/form
   find lace-match-arm
   find lace-step
   find lace-template-part
+
+load @term/compiler/compile/lace/lower
+  find resolve-program-laces
 
 load @term/compiler/compile/node
   find closure-param
@@ -102,6 +106,9 @@ load ./lean/nest
 
 load ./private
   find overload-group
+
+load ./scope
+  find written-form-name
 
 form disambiguated
   link program, like list, like statement
@@ -268,6 +275,16 @@ form native-apart
   link file, like text
   link renamed, like text
 
+# one top-level declaration indexed by its declaring file and
+# original written name so qualified module references
+# (`alias.member`) resolve to the post-disambiguation symbol
+form module-export-entry
+  link file, like text
+  link written, like text
+  link place, like number
+  link is-private, like boolean
+  link has-body, like boolean
+
 form walk-state, mark shared
   link program, like list, like statement
   link mode, like text
@@ -314,6 +331,18 @@ form walk-state, mark shared
     like hash
       like text
       like list, like text
+  # qualified module aliases (`load <spec>, name <alias>`):
+  # `<file>\n<alias>` -> target module file path, plus top-level
+  # declarations indexed by `<file>\n<written-name>`
+  link module-aliases-map
+    like hash
+      like text
+      like text
+  link has-module-aliases, like boolean
+  link module-exports-map
+    like hash
+      like text
+      like list, like module-export-entry
   # lazy per-file statement index for host and value passes
   link file-statements-ready, like boolean
   link file-statements
@@ -434,6 +463,9 @@ task new-walk-state
       bind exported-pair-set, make hash
       bind finders-by-name, make hash
       bind find-targets-by-name, make hash
+      bind module-aliases-map, make hash
+      bind has-module-aliases, false
+      bind module-exports-map, make hash
       bind file-statements-ready, false
       bind file-statements, make hash
       bind definition-param-map, make hash
@@ -599,6 +631,15 @@ task index-scopes
 
         case not(state.plain-map.has(key))
           save state.plain-map.{key}, entry.targets
+
+      walk scope.module-aliases.keys()
+        take module-alias
+        firm alias-key, '{file}\n{module-alias}'
+        firm alias-target, scope.module-aliases.get(module-alias)
+
+        case not(state.module-aliases-map.has(alias-key))
+          save state.module-aliases-map.{alias-key}, alias-target
+          save state.has-module-aliases, true
 
     flex scope-find-seen
       like hash
@@ -952,6 +993,37 @@ task walk-expression
         save node.positional, positional-out
 
     case member
+      firm member-name, name
+      firm member-span, span
+
+      sift index
+        case none
+          sift target
+            case variable
+              take name, name target-name
+
+              case not(has-local(state, target-name))
+                firm is-target-alias
+                  has-module-alias
+                    bind state, state
+                    bind file, state.file
+                    bind alias-name, target-name
+
+                case is-target-alias
+                  case is-equal(state.mode, 'qualified')
+                    back
+                      resolve-qualified-member
+                        bind state, state
+                        bind alias-name, target-name
+                        bind member-name, member-name
+                        bind at, member-span
+
+                  case refs
+                    back node
+            miss flex nothing, 0
+        case some
+          flex nothing, 0
+
       save node.target, walk-expression(state, target)
 
       sift index
@@ -1111,6 +1183,48 @@ task walk-lace-expression
       take path
       take value-type
 
+      case not(has-local(state, owner))
+        firm is-owner-alias
+          has-module-alias
+            bind state, state
+            bind file, state.file
+            bind alias-name, owner
+
+        case is-owner-alias
+          case and(is-equal(state.mode, 'qualified'), is-above(path.length, 0))
+            firm first-member, path.get(0)
+            firm resolved-member
+              resolve-qualified-name
+                bind state, state
+                bind alias-name, owner
+                bind member-name, first-member
+                bind at, at
+
+            case is-present(resolved-member)
+              case is-equal(path.length, 1)
+                back
+                  make lace-expression.variable-read
+                    bind name, resolved-member
+                    bind value-type, value-type
+
+              flex remaining-path, make list
+              flex path-index, 1
+
+              walk case, is-below(path-index, path.length)
+                remaining-path.push(path.get(path-index))
+                save path-index, add(path-index, 1)
+
+              back
+                make lace-expression.field-read
+                  bind owner, resolved-member
+                  bind path, remaining-path
+                  bind value-type, value-type
+
+            back node
+
+          case refs
+            back node
+
       case refs
         firm renamed, bound-name(state, owner, -1, '', at, true)
 
@@ -1127,6 +1241,82 @@ task walk-lace-expression
       take arguments
       take value-type
       flex next-callee, callee
+
+      case and(starts-with(callee, '__method:'), is-above(arguments.length, 0))
+        firm receiver-argument, arguments.get(0)
+
+        sift receiver-argument
+          case variable-read
+            take name, name receiver-name
+
+            case not(has-local(state, receiver-name))
+              firm is-receiver-alias
+                has-module-alias
+                  bind state, state
+                  bind file, state.file
+                  bind alias-name, receiver-name
+
+              case is-receiver-alias
+                flex rest-arguments, make list
+                flex argument-index, 1
+
+                walk case, is-below(argument-index, arguments.length)
+                  rest-arguments.push(arguments.get(argument-index))
+                  save argument-index, add(argument-index, 1)
+
+                firm walked-rest
+                  walk-lace-expressions
+                    bind state, state
+                    bind values, rest-arguments
+                    bind at, at
+
+                case is-equal(state.mode, 'qualified')
+                  firm member-name
+                    substring
+                      bind value, callee
+                      bind start-index, 9
+                      bind end-index, callee.length
+                  firm resolved-member
+                    resolve-qualified-name
+                      bind state, state
+                      bind alias-name, receiver-name
+                      bind member-name, member-name
+                      bind at, at
+
+                  case is-present(resolved-member)
+                    back
+                      make lace-expression.call-expression
+                        bind callee, resolved-member
+                        bind arguments, walked-rest
+                        bind value-type, value-type
+
+                  flex kept-arguments, make list
+                  kept-arguments.push(receiver-argument)
+
+                  walk walked-rest
+                    take walked-item
+                    kept-arguments.push(walked-item)
+
+                  back
+                    make lace-expression.call-expression
+                      bind callee, callee
+                      bind arguments, kept-arguments
+                      bind value-type, value-type
+
+                case refs
+                  flex kept-arguments, make list
+                  kept-arguments.push(receiver-argument)
+
+                  walk walked-rest
+                    take walked-item
+                    kept-arguments.push(walked-item)
+
+                  back
+                    make lace-expression.call-expression
+                      bind callee, callee
+                      bind arguments, kept-arguments
+                      bind value-type, value-type
+          miss flex nothing, 0
 
       case and(refs, not(starts-with(callee, '__method:')))
         firm renamed, bound-name(state, callee, arguments.length, '', at, true)
@@ -1151,6 +1341,73 @@ task walk-lace-expression
         make lace-expression.binary-expression
           bind operator, operator
           bind operands, next-operands
+          bind value-type, value-type
+    case record-literal
+      take type-name
+      take field-names
+      take field-values
+      take value-type
+      firm next-field-values
+        walk-lace-expressions
+          bind state, state
+          bind values, field-values
+          bind at, at
+
+      back
+        make lace-expression.record-literal
+          bind type-name, type-name
+          bind field-names, field-names
+          bind field-values, next-field-values
+          bind value-type, value-type
+    case list-literal
+      take items
+      take value-type
+      firm next-items
+        walk-lace-expressions
+          bind state, state
+          bind values, items
+          bind at, at
+
+      back
+        make lace-expression.list-literal
+          bind items, next-items
+          bind value-type, value-type
+    case template-expression
+      take parts
+      flex next-parts, make list
+
+      walk parts
+        take part
+
+        sift part
+          case expression-part
+            take value
+            firm next-value
+              walk-lace-expression
+                bind state, state
+                bind node, value
+                bind at, at
+            next-parts.push
+              make lace-template-part.expression-part
+                bind value, next-value
+          miss
+            next-parts.push(part)
+
+      back
+        make lace-expression.template-expression
+          bind parts, next-parts
+    case conditional-expression
+      take branches
+      take value-type
+      firm next-branches
+        walk-lace-expressions
+          bind state, state
+          bind values, branches
+          bind at, at
+
+      back
+        make lace-expression.conditional-expression
+          bind branches, next-branches
           bind value-type, value-type
     miss
       back node
@@ -1216,6 +1473,7 @@ task walk-lace-steps
       case emit-call
         take target
         take arguments
+        take argument-names
         flex next-target, target
 
         case reference-mode(state)
@@ -1228,6 +1486,7 @@ task walk-lace-steps
           make lace-step.emit-call
             bind target, next-target
             bind arguments, walk-lace-expressions(state, arguments, at)
+            bind argument-names, argument-names
       case emit-bytes-expression
         take value
         out.push
@@ -1256,8 +1515,14 @@ task walk-lace-steps
         take collection
         take item-name
         take separator
+        take separator-steps
         take body
         firm next-collection, walk-lace-expression(state, collection, at)
+        firm next-separator-steps
+          walk-lace-steps
+            bind state, state
+            bind steps, separator-steps
+            bind at, at
         flex loop-locals, like list, like text
           make list
         loop-locals.push(item-name)
@@ -1270,6 +1535,7 @@ task walk-lace-steps
             bind collection, next-collection
             bind item-name, item-name
             bind separator, separator
+            bind separator-steps, next-separator-steps
             bind body, next-body
       case fork-step
         take condition
@@ -1310,6 +1576,7 @@ task walk-lace-steps
               bind body, next-arm-body
               bind field-bindings, arm.field-bindings
               bind is-literal, arm.is-literal
+              bind binding-type, arm.binding-type
 
         out.push
           make lace-step.sift-step
@@ -1410,6 +1677,11 @@ task walk-lace-declaration
       bind mode, declaration.mode
       bind parameters, declaration.parameters
       bind body, walk-lace-steps(state, declaration.body, at)
+      bind brace-depth, declaration.brace-depth
+      bind open-delimiter, declaration.open-delimiter
+      bind close-delimiter, declaration.close-delimiter
+      bind indent-unit, declaration.indent-unit
+      bind is-private, declaration.is-private
 
 task walk-statement
   take state, like walk-state
@@ -2078,6 +2350,11 @@ task renamed-statement
               bind mode, decl.mode
               bind parameters, decl.parameters
               bind body, decl.body
+              bind brace-depth, decl.brace-depth
+              bind open-delimiter, decl.open-delimiter
+              bind close-delimiter, decl.close-delimiter
+              bind indent-unit, decl.indent-unit
+              bind is-private, decl.is-private
           save one.lace-spec, make some, renamed-lace
         case none
           flex nothing, 0
@@ -4361,6 +4638,294 @@ task short-file
 
   back join(kept, '/')
 
+# ---- qualified module aliases (`load <spec>, name <alias>`) ----
+task has-module-alias, mark private
+  take state, like walk-state
+  take file, like text
+  take alias-name, like text
+  like boolean
+
+  case not(state.has-module-aliases)
+    back false
+
+  firm key, '{file}\n{alias-name}'
+  back state.module-aliases-map.has(key)
+
+task lookup-module-alias, mark private
+  take state, like walk-state
+  take file, like text
+  take alias-name, like text
+  like text
+
+  firm key, '{file}\n{alias-name}'
+
+  case state.module-aliases-map.has(key)
+    back state.module-aliases-map.get(key)
+
+  back ''
+
+task push-module-export, mark private
+  take state, like walk-state
+  take file, like text
+  take written-name, like text
+  take place, like number
+  take is-private, like boolean
+  take has-body, like boolean
+
+  case is-absent(written-name)
+    back
+
+  firm key, '{file}\n{written-name}'
+  firm entry
+    make module-export-entry
+      bind file, file
+      bind written, written-name
+      bind place, place
+      bind is-private, is-private
+      bind has-body, has-body
+
+  fork
+    case state.module-exports-map.has(key)
+      flex existing, state.module-exports-map.get(key)
+      existing.push(entry)
+      save state.module-exports-map.{key}, existing
+    miss
+      flex fresh, make list
+      fresh.push(entry)
+      save state.module-exports-map.{key}, fresh
+
+task snapshot-module-exports, mark private
+  take state, like walk-state
+
+  case not(state.has-module-aliases)
+    back
+
+  walk state.program
+    take top-statement
+    take place
+    firm file, file-of(top-statement)
+
+    case is-absent(file)
+      turn next
+
+    sift top-statement
+      case function
+        case claim
+          turn next
+
+        sift method
+          case some
+            turn next
+          case none
+            push-module-export
+              bind state, state
+              bind file, file
+              bind written-name, name
+              bind place, place
+              bind is-private, private
+              bind has-body, defines(top-statement)
+      case let
+        push-module-export
+          bind state, state
+          bind file, file
+          bind written-name, name
+          bind place, place
+          bind is-private, false
+          bind has-body, true
+      case
+        bind
+        push-module-export
+          bind state, state
+          bind file, file
+          bind written-name, name
+          bind place, place
+          bind is-private, false
+          bind has-body, true
+      case view
+        push-module-export
+          bind state, state
+          bind file, file
+          bind written-name, name
+          bind place, place
+          bind is-private, false
+          bind has-body, true
+      case record-type
+        firm written-name, written-form-name(name)
+        push-module-export
+          bind state, state
+          bind file, file
+          bind written-name, written-name
+          bind place, place
+          bind is-private, false
+          bind has-body, true
+      case mask
+        firm written-name, written-form-name(name)
+        push-module-export
+          bind state, state
+          bind file, file
+          bind written-name, written-name
+          bind place, place
+          bind is-private, false
+          bind has-body, true
+      miss flex nothing, 0
+
+task report-qualified-private, mark private
+  take state, like walk-state
+  take alias-name, like text
+  take member-name, like text
+  take target-file, like text
+  take at, like span
+
+  firm short-target, short-file(target-file)
+  firm message
+    '"{member-name}" in module "{alias-name}" ({short-target}) is marked private and cannot be accessed from another file'
+  firm hint
+    'remove `mark private` from "{member-name}" in {short-target}, or call a public export of "{alias-name}" instead'
+  firm input
+    make diagnostic-input
+      bind file, state.file
+      bind span, at
+      bind message, make some, message
+      bind hint, make some, hint
+  firm kind, make private-name
+
+  state.diagnostics.push(diagnose(kind, input))
+
+task report-qualified-missing, mark private
+  take state, like walk-state
+  take alias-name, like text
+  take member-name, like text
+  take target-file, like text
+  take at, like span
+
+  firm short-target, short-file(target-file)
+  firm message
+    'module "{alias-name}" ({short-target}) has no public export named "{member-name}"'
+  firm hint
+    'check the spelling of "{member-name}" or inspect the public exports of {short-target}'
+  firm input
+    make diagnostic-input
+      bind file, state.file
+      bind span, at
+      bind message, make some, message
+      bind hint, make some, hint
+  firm kind, make unknown-name
+
+  state.diagnostics.push(diagnose(kind, input))
+
+task resolve-qualified-name, mark private
+  take state, like walk-state
+  take alias-name, like text
+  take member-name, like text
+  take at, like span
+  like text
+
+  firm target-file
+    lookup-module-alias
+      bind state, state
+      bind file, state.file
+      bind alias-name, alias-name
+
+  case is-absent(target-file)
+    back ''
+
+  flex search-files, make list
+
+  fork
+    case state.exported-map.has(target-file)
+      save search-files, state.exported-map.get(target-file)
+    miss
+      search-files.push(target-file)
+
+  flex public-entries, like list, like module-export-entry
+    make list
+  flex private-entries, like list, like module-export-entry
+    make list
+
+  walk search-files
+    take candidate-file
+    firm key, '{candidate-file}\n{member-name}'
+
+    case state.module-exports-map.has(key)
+      walk state.module-exports-map.get(key)
+        take export-entry
+
+        fork
+          case and(export-entry.is-private, is-unequal(state.file, export-entry.file))
+            private-entries.push(export-entry)
+          miss
+            public-entries.push(export-entry)
+
+  case is-above(public-entries.length, 0)
+    walk public-entries
+      take chosen-entry
+
+      case chosen-entry.has-body
+        back name-of(state.program.get(chosen-entry.place))
+
+    firm first-entry, public-entries.get(0)
+    back name-of(state.program.get(first-entry.place))
+
+  case is-above(private-entries.length, 0)
+    report-qualified-private
+      bind state, state
+      bind alias-name, alias-name
+      bind member-name, member-name
+      bind target-file, target-file
+      bind at, at
+    back ''
+
+  report-qualified-missing
+    bind state, state
+    bind alias-name, alias-name
+    bind member-name, member-name
+    bind target-file, target-file
+    bind at, at
+  back ''
+
+task resolve-qualified-member, mark private
+  take state, like walk-state
+  take alias-name, like text
+  take member-name, like text
+  take at, like span
+  like expression
+
+  firm resolved
+    resolve-qualified-name
+      bind state, state
+      bind alias-name, alias-name
+      bind member-name, member-name
+      bind at, at
+
+  case is-present(resolved)
+    back
+      make expression.variable
+        bind name, resolved
+        bind span, at
+
+  back
+    make expression.hole
+      bind name, '{alias-name}.{member-name}'
+      bind span, at
+      bind deferred, true
+
+task bind-qualified-modules, mark private
+  take state, like walk-state
+
+  case not(state.has-module-aliases)
+    back
+
+  save state.mode, 'qualified'
+
+  walk state.program
+    take top-statement
+    take place
+    save state.file, file-of(top-statement)
+    save state.file-key, file-key-of(top-statement)
+    set-top-locals(state, top-statement)
+
+    set(state.program, place, walk-statement(state, top-statement))
+
 # ---- the arity pass ----
 # one overloaded definition: the name it was defined under, the
 # name it takes, the arguments it accepts, and the typed group
@@ -5082,6 +5647,53 @@ task arity-lace-expression
           bind operator, operator
           bind operands, arity-lace-expressions(arity-of, operands)
           bind value-type, value-type
+    case record-literal
+      take type-name
+      take field-names
+      take field-values
+      take value-type
+
+      back
+        make lace-expression.record-literal
+          bind type-name, type-name
+          bind field-names, field-names
+          bind field-values, arity-lace-expressions(arity-of, field-values)
+          bind value-type, value-type
+    case list-literal
+      take items
+      take value-type
+
+      back
+        make lace-expression.list-literal
+          bind items, arity-lace-expressions(arity-of, items)
+          bind value-type, value-type
+    case template-expression
+      take parts
+      flex next-parts, make list
+
+      walk parts
+        take part
+
+        sift part
+          case expression-part
+            take value
+            next-parts.push
+              make lace-template-part.expression-part
+                bind value, arity-lace-expression(arity-of, value)
+          miss
+            next-parts.push(part)
+
+      back
+        make lace-expression.template-expression
+          bind parts, next-parts
+    case conditional-expression
+      take branches
+      take value-type
+
+      back
+        make lace-expression.conditional-expression
+          bind branches, arity-lace-expressions(arity-of, branches)
+          bind value-type, value-type
     miss
       back node
 
@@ -5143,6 +5755,7 @@ task arity-lace-steps
       case emit-call
         take target
         take arguments
+        take argument-names
         flex next-target, target
 
         case arity-of.overloaded-set.has(target)
@@ -5152,6 +5765,7 @@ task arity-lace-steps
           make lace-step.emit-call
             bind target, next-target
             bind arguments, arity-lace-expressions(arity-of, arguments)
+            bind argument-names, argument-names
       case emit-bytes-expression
         take value
         out.push
@@ -5180,12 +5794,14 @@ task arity-lace-steps
         take collection
         take item-name
         take separator
+        take separator-steps
         take body
         out.push
           make lace-step.walk-step
             bind collection, arity-lace-expression(arity-of, collection)
             bind item-name, item-name
             bind separator, separator
+            bind separator-steps, arity-lace-steps(arity-of, separator-steps)
             bind body, arity-lace-steps(arity-of, body)
       case fork-step
         take condition
@@ -5211,6 +5827,7 @@ task arity-lace-steps
               bind body, arity-lace-steps(arity-of, arm.body)
               bind field-bindings, arm.field-bindings
               bind is-literal, arm.is-literal
+              bind binding-type, arm.binding-type
 
         out.push
           make lace-step.sift-step
@@ -5269,6 +5886,11 @@ task arity-lace-declaration
       bind mode, declaration.mode
       bind parameters, declaration.parameters
       bind body, arity-lace-steps(arity-of, declaration.body)
+      bind brace-depth, declaration.brace-depth
+      bind open-delimiter, declaration.open-delimiter
+      bind close-delimiter, declaration.close-delimiter
+      bind indent-unit, declaration.indent-unit
+      bind is-private, declaration.is-private
 
 task arity-statement
   take arity-of, like arity-state
@@ -5537,13 +6159,16 @@ task disambiguate
   flex state, new-walk-state(program, scopes)
 
   index-scopes(state)
+  snapshot-module-exports(state)
   nest-lean-labels(state)
   bind-sibling-methods(state)
   bind-hosts-apart(state, entry)
   bind-values-apart(state)
   bind-natives-apart(state)
   bind-by-import(state, entry)
+  bind-qualified-modules(state)
   arity-pass(state, entry)
+  save state.program, resolve-program-laces(state.program)
 
   flex bound, bind-runtime(state, runtime, render)
 

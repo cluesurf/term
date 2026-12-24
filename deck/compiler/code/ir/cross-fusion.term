@@ -35,7 +35,7 @@ load @term/base/text
   find to-lower-case
 
 load ./fusion
-  find fuse-collections-with-report
+  find fuse-function-with-report
   find fusion-report
   find is-pure-callback
 
@@ -71,7 +71,6 @@ load @term/compiler/compile/node/walk
   find statements-in
 
 load @term/compiler/compile/node/rewrite
-  find copy-program
   find copy-statement
 
 # ---- Public result form ----
@@ -4026,15 +4025,46 @@ task record-rejected-site, mark private
 
 # ---- Public inter-procedural deforestation pass ----
 
+task find-function-index, mark private
+  take program, like list, like statement
+  take caller-name, like text
+  like number
+
+  walk program
+    take top
+    take index
+
+    sift top
+      case function
+        case is-equal(name, caller-name)
+          back index
+      miss firm ignored-statement, 0
+
+  back -1
+
+task shallow-copy-statements, mark private
+  take items, like list, like statement
+  like list, like statement
+
+  flex copied, like list, like statement
+    make list
+
+  walk items
+    take item
+    copied.push(item)
+
+  back copied
+
 # Run inter-procedural producer-consumer deforestation over
-# `program` using bounded single-site inlining on deep clones
-# with atomic rollback whenever intermediate allocation
-# elimination fails.
+# `program` using bounded single-site inlining on an isolated
+# single-function clone with atomic rollback whenever
+# intermediate allocation elimination fails.
 task fuse-cross-function-collections, mark roam
   take program, like list, like statement
   like cross-fusion-result
 
-  flex current-program, copy-program(program)
+  flex current-program, program
+  flex program-copied, false
   firm operations, build-operation-registry(current-program)
   firm used-names, collect-program-used-names(current-program)
 
@@ -4234,77 +4264,104 @@ task fuse-cross-function-collections, mark roam
                 bind producers, producers
                 bind operations, operations
 
-            # Atomic clone: speculate on an isolated deep copy
-            # so rollback leaves `current-program` untouched.
-            firm cloned-program, copy-program(current-program)
+            # Atomic single-function clone: speculate on an
+            # isolated deep copy of ONLY the caller function so
+            # rollback leaves `current-program` untouched
+            # without cloning the entire program.
+            firm caller-index, find-function-index(current-program, site.caller-name)
 
-            sift find-function-body(cloned-program, site.caller-name)
-              case none
+            case is-below(caller-index, 0)
+              record-rejected-site(rejected-counts, picked-group)
+
+              save rolled-back-sites, add(rolled-back-sites, 1)
+              turn next
+
+            flex cloned-caller, copy-statement(current-program.get(caller-index))
+            flex cloned-body, like list, like statement
+              make list
+
+            sift cloned-caller
+              case function
+                save cloned-body, body
+              miss
                 record-rejected-site(rejected-counts, picked-group)
 
                 save rolled-back-sites, add(rolled-back-sites, 1)
                 turn next
 
-              case some
-                take value, name cloned-body
+            firm inlined
+              inline-site-into-body
+                bind body, cloned-body
+                bind site, site
+                bind summary, summary
+                bind functions, functions
+                bind used-names, used-names
 
-                firm inlined
-                  inline-site-into-body
-                    bind body, cloned-body
-                    bind site, site
-                    bind summary, summary
-                    bind functions, functions
-                    bind used-names, used-names
+            case not(inlined.succeeded)
+              record-rejected-site(rejected-counts, picked-group)
 
-                case not(inlined.succeeded)
-                  record-rejected-site(rejected-counts, picked-group)
+              save rolled-back-sites, add(rolled-back-sites, 1)
+              turn next
 
-                  save rolled-back-sites, add(rolled-back-sites, 1)
-                  turn next
+            sift cloned-caller
+              case function
+                save cloned-caller.body, inlined.statements
+              miss turn next
 
-                firm spliced-program
-                  replace-function-body-in-program
-                    bind program, cloned-program
-                    bind caller-name, site.caller-name
-                    bind next-body, inlined.statements
+            firm fused-report
+              fuse-function-with-report
+                bind program, current-program
+                bind candidate, cloned-caller
+                bind operations, operations
 
-                firm fused-report, fuse-collections-with-report(spliced-program)
+            case is-equal(fused-report.program.length, 0)
+              record-rejected-site(rejected-counts, picked-group)
 
-                sift find-function-body(fused-report.program, site.caller-name)
-                  case none
-                    record-rejected-site(rejected-counts, picked-group)
+              save rolled-back-sites, add(rolled-back-sites, 1)
+              turn next
 
-                    save rolled-back-sites, add(rolled-back-sites, 1)
-                    turn next
+            firm fused-caller, fused-report.program.get(0)
+            flex after-body, like list, like statement
+              make list
 
-                  case some
-                    take value, name after-body
+            sift fused-caller
+              case function
+                save after-body, body
+              miss
+                record-rejected-site(rejected-counts, picked-group)
 
-                    firm after-allocations
-                      count-function-allocations
-                        bind body, after-body
-                        bind producers, producers
-                        bind operations, operations
+                save rolled-back-sites, add(rolled-back-sites, 1)
+                turn next
 
-                    # Atomic commit ONLY when the intermediate
-                    # collection allocation is strictly
-                    # eliminated.
-                    fork
-                      case
-                        and
-                          is-above(fused-report.fused-count, 0)
-                          is-below(after-allocations, before-allocations)
+            firm after-allocations
+              count-function-allocations
+                bind body, after-body
+                bind producers, producers
+                bind operations, operations
 
-                        save current-program, fused-report.program
-                        save fused-sites, add(fused-sites, 1)
+            # Atomic commit ONLY when the intermediate
+            # collection allocation is strictly eliminated.
+            fork
+              case
+                and
+                  is-above(fused-report.fused-count, 0)
+                  is-below(after-allocations, before-allocations)
 
-                        save allocations-eliminated
-                          add allocations-eliminated
-                            subtract(before-allocations, after-allocations)
-                      miss
-                        record-rejected-site(rejected-counts, picked-group)
+                case not(program-copied)
+                  save current-program, shallow-copy-statements(current-program)
+                  save program-copied, true
 
-                        save rolled-back-sites, add(rolled-back-sites, 1)
+                current-program.set(caller-index, fused-caller)
+                functions.set(site.caller-name, fused-caller)
+                save fused-sites, add(fused-sites, 1)
+
+                save allocations-eliminated
+                  add allocations-eliminated
+                    subtract(before-allocations, after-allocations)
+              miss
+                record-rejected-site(rejected-counts, picked-group)
+
+                save rolled-back-sites, add(rolled-back-sites, 1)
 
   back
     make cross-fusion-result
