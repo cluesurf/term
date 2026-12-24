@@ -49,6 +49,13 @@ load @term/compiler/compile/node
   find value-branch
   find variant-field
 
+load @term/compiler/compile/lace/desugar
+  find desugar-lace-body
+
+load @term/compiler/ir/constant-pool
+  find analyze-constant-pool
+  find constant-list-summary
+
 load @term/machine/runtime/async
   find async-frame-result-offset
   find async-frame-state-offset
@@ -186,6 +193,13 @@ form block-builder
   link terminated, like boolean
   link terminator, like tir-terminator
 
+form rodata-array-record
+  mark hide
+  link blob-id, like number
+  link element-type, like tir-type
+  link count, like number
+  link byte-length, like number
+
 form module-lower-context
   mark hide
   mark shared
@@ -197,6 +211,21 @@ form module-lower-context
     like hash
       like text
       like number
+
+  link rodata-array-by-key
+    like hash
+      like text
+      like number
+
+  link global-rodata-arrays
+    like hash
+      like text
+      like rodata-array-record
+
+  link readonly-literal-lists
+    like hash
+      like text
+      like constant-list-summary
 
   link globals, like list, like tir-global
 
@@ -329,6 +358,7 @@ form function-lower-context
   link proof-facts, like list, like tir-proof-fact
   link is-leaf, like boolean
   link is-alloc-zero, like boolean
+  link is-global-init, like boolean
 
 # ---- AST type to TIR type conversion ----
 
@@ -531,6 +561,127 @@ task intern-rodata-string, mark private
   context.rodata-by-text.set(content, blob-id)
 
   back blob
+
+task append-i64-le-octets, mark private
+  take octets, like list, like number
+  take value, like number
+
+  flex remaining, value
+  flex byte-index, 0
+
+  walk case, is-below(byte-index, 8)
+    firm low-byte, bitwise-and(remaining, 255)
+    octets.push(low-byte)
+    save remaining, divide(subtract(remaining, low-byte), 256)
+    save byte-index, add(byte-index, 1)
+
+task intern-rodata-scalar-array, mark private
+  take context, like module-lower-context
+  take element-kind, like text
+  take items, like list, like expression
+  like maybe, like rodata-array-record
+
+  case is-equal(items.length, 0)
+    back make none
+
+  fork
+    case is-equal(element-kind, 'integer')
+      flex key-parts, like list, like text
+        make list
+      flex octets, like list, like number
+        make list
+
+      walk items
+        take item
+
+        sift item
+          case integer
+            take value
+            key-parts.push('{value}')
+            append-i64-le-octets(octets, value)
+          miss back make none
+
+      firm key, 'i64:{key-parts.join(',')}'
+      flex blob-id, 0
+
+      fork
+        case context.rodata-array-by-key.has(key)
+          save blob-id, context.rodata-array-by-key.get-or(key, 0)
+        miss
+          save blob-id, context.rodata.length
+          firm blob
+            make tir-rodata-blob
+              bind id, blob-id
+              bind name, 'rodata-arr-{blob-id}'
+              bind octets, octets
+              bind alignment, 8
+              bind is-string, false
+              bind text-preview, ''
+
+          context.rodata.push(blob)
+          context.rodata-array-by-key.set(key, blob-id)
+
+      firm record
+        make rodata-array-record
+          bind blob-id, blob-id
+          bind element-type, make tir-type.i64
+          bind count, items.length
+          bind byte-length, octets.length
+
+      back make some, record
+
+    case is-equal(element-kind, 'boolean')
+      flex key-parts, like list, like text
+        make list
+      flex octets, like list, like number
+        make list
+
+      walk items
+        take item
+
+        sift item
+          case boolean
+            take value
+            flex flag-byte, 0
+
+            case value
+              save flag-byte, 1
+
+            key-parts.push('{flag-byte}')
+            octets.push(flag-byte)
+          miss back make none
+
+      firm key, 'bool:{key-parts.join(',')}'
+
+      flex blob-id, 0
+
+      fork
+        case context.rodata-array-by-key.has(key)
+          save blob-id, context.rodata-array-by-key.get-or(key, 0)
+        miss
+          save blob-id, context.rodata.length
+          firm blob
+            make tir-rodata-blob
+              bind id, blob-id
+              bind name, 'rodata-arr-{blob-id}'
+              bind octets, octets
+              bind alignment, 1
+              bind is-string, false
+              bind text-preview, ''
+
+          context.rodata.push(blob)
+          context.rodata-array-by-key.set(key, blob-id)
+
+      firm record
+        make rodata-array-record
+          bind blob-id, blob-id
+          bind element-type, make tir-type.bool
+          bind count, items.length
+          bind byte-length, octets.length
+
+      back make some, record
+
+    miss back make none
 
 task fresh-value, mark private
   take context, like function-lower-context
@@ -834,6 +985,13 @@ task is-empty-record-constructor, mark private
       take name
       take fields
       take positional
+      take base
+
+      sift base
+        case some
+          back false
+        case none
+          void
 
       back
         and
@@ -3389,6 +3547,44 @@ task lower-expression
             bind proven-safe, true
             bind label, name
 
+      case context.module-context.global-rodata-arrays.has(name)
+        firm array-record, context.module-context.global-rodata-arrays.get(name)
+
+        firm ptr-id
+          emit-instruction
+            bind context, context
+            bind op
+              make tir-op.const-rodata
+                bind blob-index, array-record.blob-id
+                bind byte-length, array-record.byte-length
+            bind result-type, tir-typed-ptr(array-record.element-type)
+            bind proven-safe, true
+            bind label, 'global-rodata-arr-ptr'
+
+        firm len-id
+          emit-instruction
+            bind context, context
+            bind op
+              make tir-op.const-int
+                bind value, array-record.count
+                bind result-type, make tir-type.i64
+            bind result-type, make tir-type.i64
+            bind proven-safe, true
+            bind label, 'global-rodata-arr-len'
+
+        back
+          emit-instruction
+            bind context, context
+            bind op
+              make tir-op.span-make
+                bind pointer, ptr-id
+                bind length, len-id
+            bind result-type
+              make tir-type.span
+                bind element, array-record.element-type
+            bind proven-safe, true
+            bind label, name
+
       case context.module-context.global-types.has(name)
         firm global-type
           context.module-context.global-types.get-or(name, make tir-type.i64)
@@ -3870,6 +4066,7 @@ task lower-expression
       take name
       take fields
       take positional
+      take base
 
       # Freestanding collection constructors (`make list`,
       # `make hash`).
@@ -4109,6 +4306,78 @@ task lower-expression
 
       context.value-record-names.set(alloc-id, name)
 
+      sift base
+        case some
+          take base-expression
+          firm base-id, lower-expression(context, base-expression)
+          flex overridden-names
+            like hash
+              like text
+              like boolean
+            make hash
+
+          walk fields
+            take override-field
+            overridden-names.set(override-field.name, true)
+
+          walk slots
+            take slot
+
+            case not(overridden-names.has(slot.field-name))
+              firm source-address
+                emit-instruction
+                  bind context, context
+                  bind op
+                    make tir-op.gep
+                      bind base, base-id
+                      bind index, subtract(0, 1)
+                      bind stride, 0
+                      bind field-offset, slot.byte-offset
+                      bind field-name, slot.field-name
+                  bind result-type, tir-typed-ptr(slot.field-type)
+                  bind proven-safe, true
+                  bind label, 'base-gep-{slot.field-name}'
+
+              firm copied-value
+                emit-instruction
+                  bind context, context
+                  bind op
+                    make tir-op.load
+                      bind address, source-address
+                      bind value-type, slot.field-type
+                      bind alignment, tir-type-alignment(slot.field-type)
+                  bind result-type, slot.field-type
+                  bind proven-safe, true
+                  bind label, 'base-load-{slot.field-name}'
+
+              firm target-address
+                emit-instruction
+                  bind context, context
+                  bind op
+                    make tir-op.gep
+                      bind base, alloc-id
+                      bind index, subtract(0, 1)
+                      bind stride, 0
+                      bind field-offset, slot.byte-offset
+                      bind field-name, slot.field-name
+                  bind result-type, tir-typed-ptr(slot.field-type)
+                  bind proven-safe, true
+                  bind label, 'gep-{slot.field-name}'
+
+              emit-void-instruction
+                bind context, context
+                bind op
+                  make tir-op.store
+                    bind address, target-address
+                    bind value, copied-value
+                    bind value-type, slot.field-type
+                    bind alignment, tir-type-alignment(slot.field-type)
+                bind proven-safe, true
+                bind label, 'base-store-{slot.field-name}'
+
+        case none
+          void
+
       walk fields
         take fv
 
@@ -4229,18 +4498,34 @@ task lower-expression
           bind element, elem-type
           bind count, count
 
-      firm buf-id
-        emit-instruction
-          bind context, context
-          bind op
-            make tir-op.alloca
-              bind allocated-type, arr-type
-              bind count, count
-              bind byte-size, total-bytes
-              bind alignment, elem-align
-          bind result-type, tir-typed-ptr(elem-type)
-          bind proven-safe, true
-          bind label, 'array-buf'
+      flex buf-id, 0
+
+      fork
+        case context.is-global-init
+          save buf-id
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.arena-alloc
+                  bind arena-id, 1
+                  bind byte-size, total-bytes
+                  bind alignment, elem-align
+              bind result-type, tir-typed-ptr(elem-type)
+              bind proven-safe, true
+              bind label, 'global-array-buf'
+        miss
+          save buf-id
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.alloca
+                  bind allocated-type, arr-type
+                  bind count, count
+                  bind byte-size, total-bytes
+                  bind alignment, elem-align
+              bind result-type, tir-typed-ptr(elem-type)
+              bind proven-safe, true
+              bind label, 'array-buf'
 
       flex idx, 0
 
@@ -8150,6 +8435,16 @@ task expr-is-leaf-sync-async
     case record
       take fields
       take positional
+      take base
+
+      sift base
+        case some
+          take base-expression
+
+          case not(expr-is-leaf-sync-async(base-expression))
+            back false
+        case none
+          void
 
       walk fields
         take fv
@@ -8689,6 +8984,7 @@ task build-module-init-function, mark private
       bind proof-facts, proof-facts
       bind is-leaf, false
       bind is-alloc-zero, false
+      bind is-global-init, true
 
   create-block(init-context, 'entry')
 
@@ -8858,6 +9154,7 @@ task lower-function-statement
       bind proof-facts, proof-facts
       bind is-leaf, true
       bind is-alloc-zero, true
+      bind is-global-init, false
 
   create-block(context, 'entry')
 
@@ -9964,6 +10261,7 @@ task tir-rewrite-mono-expr
       take name
       take fields
       take positional
+      take base
       take span
       take type, name node-type
 
@@ -9984,6 +10282,22 @@ task tir-rewrite-mono-expr
       walk positional
         take pos-expr
         next-pos.push(tir-rewrite-mono-expr(state, pos-expr, env))
+
+      flex next-base, like maybe, like expression
+        make none
+
+      sift base
+        case some
+          take base-expression
+          firm rewritten-base
+            tir-rewrite-mono-expr
+              bind state, state
+              bind node, base-expression
+              bind env, env
+
+          save next-base, make some, rewritten-base
+        case none
+          void
 
       case state.generic-forms.has(name)
         flex concrete-args, like list, like type
@@ -10051,6 +10365,7 @@ task tir-rewrite-mono-expr
             bind positional, next-pos
             bind span, span
             bind type, make some, mangled-type
+            bind base, next-base
 
       firm rec-named-type
         make type.named
@@ -10063,6 +10378,7 @@ task tir-rewrite-mono-expr
           bind positional, next-pos
           bind span, span
           bind type, make some, rec-named-type
+          bind base, next-base
 
     case binary
       take op
@@ -10920,6 +11236,7 @@ task lower-async-state-machine-pair
       bind proof-facts, poll-facts
       bind is-leaf, false
       bind is-alloc-zero, false
+      bind is-global-init, false
 
   firm entry-block, create-block(poll-ctx, 'entry')
   firm frame-param-id, fresh-value(poll-ctx, tir-ptr-type())
@@ -11133,6 +11450,7 @@ task lower-async-state-machine-pair
       bind proof-facts, drv-facts
       bind is-leaf, false
       bind is-alloc-zero, false
+      bind is-global-init, false
 
   create-block(drv-ctx, 'entry')
 
@@ -11410,12 +11728,17 @@ task lower-program-with-hints, mark roam
   flex records, make list
   flex gaps, make list
 
+  firm constant-pool, analyze-constant-pool(program)
+
   firm module-context
     make module-lower-context
       bind module-name, module-name
       bind hints, hints
       bind rodata, rodata
       bind rodata-by-text, make hash
+      bind rodata-array-by-key, make hash
+      bind global-rodata-arrays, make hash
+      bind readonly-literal-lists, constant-pool.readonly-literal-lists
       bind globals, globals
       bind global-types, make hash
       bind global-values, make hash
@@ -11590,6 +11913,42 @@ task lower-program-with-hints, mark roam
 
               save folded, true
 
+            case array
+              take items
+
+              case module-context.readonly-literal-lists.has(name)
+                firm list-summary
+                  module-context.readonly-literal-lists.get(name)
+
+                firm rodata-array
+                  intern-rodata-scalar-array
+                    bind context, module-context
+                    bind element-kind, list-summary.element-kind
+                    bind items, items
+
+                sift rodata-array
+                  case some
+                    take array-record
+                    firm span-type
+                      make tir-type.span
+                        bind element, array-record.element-type
+
+                    module-context.global-types.set(name, span-type)
+                    module-context.global-rodata-arrays.set(name, array-record)
+                    module-context.global-slot-indices.set(name, slot-index)
+
+                    module-context.globals.push
+                      make tir-global
+                        bind name, name
+                        bind global-type, span-type
+                        bind mutable, mutable
+                        bind initial-integer, 0
+                        bind initial-rodata, array-record.blob-id
+
+                    save folded, true
+                  case none
+                    save folded, false
+
             miss
               sift try-fold-constant-int(module-context, init)
                 case some
@@ -11726,9 +12085,19 @@ task lower-program-with-hints, mark roam
         take private
         take have, name fn-preconditions
         take span
+        take lace-spec
 
         case stub
           turn next
+
+        flex effective-body, body
+
+        sift lace-spec
+          case some
+            take declaration
+            save effective-body, desugar-lace-body(declaration, span)
+          case none
+            firm ignored-lace, 0
 
         flex allow-sync-await, false
 
@@ -11741,7 +12110,7 @@ task lower-program-with-hints, mark roam
               bind slot-tir-types, make hash
               bind await-count, 0
 
-          collect-async-frame-slots(body, async-check)
+          collect-async-frame-slots(effective-body, async-check)
 
           fork
             case is-above(async-check.await-count, 0)
@@ -11750,7 +12119,7 @@ task lower-program-with-hints, mark roam
                   bind module-context, module-context
                   bind fn-name, name
                   bind params, params
-                  bind body, body
+                  bind body, effective-body
                   bind result-type, result
                   bind result-width, result-width
                   bind is-private, private
@@ -11768,7 +12137,7 @@ task lower-program-with-hints, mark roam
             bind module-context, module-context
             bind fn-name, name
             bind params, params
-            bind body, body
+            bind body, effective-body
             bind result-type, result
             bind result-width, result-width
             bind preconditions, fn-preconditions

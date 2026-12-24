@@ -1167,33 +1167,97 @@ task line-findings-by, mark private
 
 # ---- fixes ----
 # an edit placed in the source: its start and end offsets, in
-# UTF-16 units
+# UTF-16 units, plus its original arrival index for deterministic
+# tie-breaking across all backends
 form placed-edit
   link start, like number
   link end, like number
   link text, like text
   link code, like text
+  link order, like number
 
-# a position's offset: every line before it with its line break,
-# then the column
-task offset-in, mark private
-  take lengths, like list, like number
+form applied-fixes-result
+  link text, like text
+  link count, like number
+
+# precompute UTF-16 line-start offsets in one O(N) linear scan
+task compute-line-starts, mark private
+  take source-units, like list number
+  like list number
+
+  flex starts, like list number
+    make list
+
+  starts.push(0)
+
+  flex index, 0
+
+  walk case, is-below(index, source-units.length)
+    case is-same(source-units.get(index), 10)
+      starts.push(add(index, 1))
+
+    save index, add(index, 1)
+
+  back starts
+
+# O(1) UTF-16 offset lookup matching line-length accumulation
+task offset-from-starts, mark private
+  take starts, like list number
+  take total-length, like number
   take at, like position
   like number
 
-  flex offset, 0
-  flex i, 0
+  case is-below(at.line, 0)
+    back at.column
 
-  walk case, is-below(i, at.line)
-    flex length, 0
+  case is-below(at.line, starts.length)
+    back add(starts.get(at.line), at.column)
 
-    case and(is-minimum(i, 0), is-below(i, lengths.length))
-      save length, get(lengths, i)
+  firm extra-lines, subtract(at.line, starts.length)
 
-    save offset, add(offset, add(length, 1))
-    save i, add(i, 1)
+  back add(add(add(total-length, 1), extra-lines), at.column)
 
-  back add(offset, at.column)
+# Sort ascending by start, descending by end (wider spans first),
+# then ascending by original order
+task outer-span-first, mark private
+  take left, like placed-edit
+  take right, like placed-edit
+  like ordering
+
+  case is-below(left.start, right.start)
+    back make less
+  case is-above(left.start, right.start)
+    back make greater
+  case is-above(left.end, right.end)
+    back make less
+  case is-below(left.end, right.end)
+    back make greater
+  case is-below(left.order, right.order)
+    back make less
+  case is-above(left.order, right.order)
+    back make greater
+
+  back make equal
+
+task ending-first, mark private
+  take left, like placed-edit
+  take right, like placed-edit
+  like ordering
+
+  case is-below(left.end, right.end)
+    back make less
+  case is-above(left.end, right.end)
+    back make greater
+  case is-below(left.start, right.start)
+    back make less
+  case is-above(left.start, right.start)
+    back make greater
+  case is-below(left.order, right.order)
+    back make less
+  case is-above(left.order, right.order)
+    back make greater
+
+  back make equal
 
 task later-first, mark private
   take left, like placed-edit
@@ -1204,30 +1268,181 @@ task later-first, mark private
     back make less
   case is-below(left.start, right.start)
     back make greater
+  case is-below(left.order, right.order)
+    back make less
+  case is-above(left.order, right.order)
+    back make greater
 
   back make equal
 
-# the source with the findings' fixes written, from the end
-# back, an edit that overlaps one already written skipped
-task apply-fixes
+# O(E log E) containment and layout-overlap filter:
+# - semantic edits strictly contained inside a wider semantic edit
+#   are dropped
+# - L044 layout edits overlapping or strictly contained inside any
+#   semantic edit are dropped
+task filter-shadowed-edits, mark private
+  take edits, like list placed-edit
+  like list placed-edit
+
+  flex semantic-edits, like list placed-edit
+    make list
+  flex positive-layout-edits, like list placed-edit
+    make list
+  flex zero-layout-edits, like list placed-edit
+    make list
+
+  walk edits
+    take entry
+
+    fork
+      case is-same(entry.code, 'L044')
+        fork
+          case is-same(entry.start, entry.end)
+            zero-layout-edits.push(entry)
+          miss
+            positive-layout-edits.push(entry)
+      miss
+        semantic-edits.push(entry)
+
+  firm sorted-semantic, sort(semantic-edits, outer-span-first)
+  flex kept-semantic, like list placed-edit
+    make list
+  flex has-best, false
+  flex best-start, 0
+  flex best-end, 0
+
+  walk sorted-semantic
+    take candidate
+
+    firm strictly-contained
+      and
+        has-best
+        is-maximum(candidate.end, best-end)
+        or
+          is-below(best-start, candidate.start)
+          is-above(best-end, candidate.end)
+
+    case not(strictly-contained)
+      kept-semantic.push(candidate)
+
+      case or(not(has-best), is-above(candidate.end, best-end))
+        save has-best, true
+        save best-start, candidate.start
+        save best-end, candidate.end
+
+  flex kept, like list placed-edit
+    make list
+
+  walk kept-semantic
+    take entry
+    kept.push(entry)
+
+  case is-same(kept-semantic.length, 0)
+    walk positive-layout-edits
+      take entry
+      kept.push(entry)
+
+    walk zero-layout-edits
+      take entry
+      kept.push(entry)
+
+    back kept
+
+  # Sweep positive-width layout edits (sorted by end asc) against
+  # kept semantic edits (sorted by start asc): overlaps iff some
+  # semantic edit has start < layout.end and end > layout.start.
+  firm sorted-positive-layout, sort(positive-layout-edits, ending-first)
+  flex semantic-cursor, 0
+  flex maximum-semantic-end, -1
+
+  walk sorted-positive-layout
+    take candidate
+
+    walk case
+      and
+        is-below(semantic-cursor, kept-semantic.length)
+        is-below(kept-semantic.get(semantic-cursor).start, candidate.end)
+
+      firm semantic-item, kept-semantic.get(semantic-cursor)
+
+      case is-above(semantic-item.end, maximum-semantic-end)
+        save maximum-semantic-end, semantic-item.end
+
+      save semantic-cursor, add(semantic-cursor, 1)
+
+    case is-maximum(maximum-semantic-end, candidate.start)
+      kept.push(candidate)
+
+  # Sweep zero-width layout edits (sorted by start asc) against
+  # positive-width semantic edits: shadowed iff some positive-width
+  # semantic edit has start <= point <= end.
+  firm sorted-zero-layout, sort(zero-layout-edits, outer-span-first)
+  flex zero-cursor, 0
+  flex maximum-positive-end, -1
+
+  walk sorted-zero-layout
+    take candidate
+
+    walk case
+      and
+        is-below(zero-cursor, kept-semantic.length)
+        is-maximum(kept-semantic.get(zero-cursor).start, candidate.start)
+
+      firm semantic-item, kept-semantic.get(zero-cursor)
+
+      case
+        and
+          is-above(semantic-item.end, semantic-item.start)
+          is-above(semantic-item.end, maximum-positive-end)
+
+        save maximum-positive-end, semantic-item.end
+
+      save zero-cursor, add(zero-cursor, 1)
+
+    case is-below(maximum-positive-end, candidate.start)
+      kept.push(candidate)
+
+  back kept
+
+# Apply non-overlapping lint fixes in O(N + E log E) time via
+# single UTF-16 encoding, sorted conflict resolution, and one
+# linear forward chunk reconstruction pass.
+task apply-fixes-counted
   take source, like text
   take findings, like list, like lint-finding
-  like text
+  like applied-fixes-result
+
+  flex has-any-fix, false
+
+  walk findings
+    take finding
+
+    sift finding.fix
+      case some
+        save has-any-fix, true
+      case none
+        void
+
+  case not(has-any-fix)
+    back
+      make applied-fixes-result
+        bind text, source
+        bind count, 0
 
   flex bom-prefix, ''
   flex working, source
   firm source-runes, to-runes(source)
 
-  case and(is-above(source-runes.length, 0), is-equal(get(source-runes, 0), 65279))
+  case and(is-above(source-runes.length, 0), is-same(source-runes.get(0), 65279))
     save bom-prefix, from-runes(source-runes.slice(0, 1))
     save working, from-runes(source-runes.slice(1))
 
-  flex lengths, make list
-  walk split(working, '\n')
-    take line
-    lengths.push(unit-length(line))
-
-  flex edits, make list
+  firm source-units, units-of(working)
+  firm total-length, source-units.length
+  firm starts, compute-line-starts(source-units)
+  flex edits, like list placed-edit
+    make list
+  flex arrival-order, 0
 
   walk findings
     take finding
@@ -1235,56 +1450,34 @@ task apply-fixes
     sift finding.fix
       case some
         take edit
+        firm start-offset
+          offset-from-starts
+            bind starts
+            bind total-length
+            bind at, edit.span.start
+        firm end-offset
+          offset-from-starts
+            bind starts
+            bind total-length
+            bind at, edit.span.end
         firm placed
           make placed-edit
-            bind start, offset-in(lengths, edit.span.start)
-            bind end, offset-in(lengths, edit.span.end)
+            bind start, start-offset
+            bind end, end-offset
             bind text, edit.text
             bind code, finding.code
+            bind order, arrival-order
 
         edits.push(placed)
+        save arrival-order, add(arrival-order, 1)
 
       case none
         turn next
 
-  # Let semantic simplifications beat overlapping L044 layout
-  # edits, and let wider non-L044 structural rewrites (e.g. L031)
-  # beat strictly contained inner rewrites (e.g. L063).
-  flex kept, make list
-
-  walk edits
-    take candidate
-    flex shadowed, false
-    firm candidate-width, subtract(candidate.end, candidate.start)
-    firm candidate-is-layout, is-equal(candidate.code, 'L044')
-
-    walk edits
-      take other
-      firm other-is-layout, is-equal(other.code, 'L044')
-
-      case
-        and
-          candidate-is-layout
-          not(other-is-layout)
-          is-below(other.start, candidate.end)
-          is-above(other.end, candidate.start)
-
-        save shadowed, true
-
-      case
-        and
-          not(other-is-layout)
-          is-maximum(other.start, candidate.start)
-          is-minimum(other.end, candidate.end)
-          is-above(subtract(other.end, other.start), candidate-width)
-
-        save shadowed, true
-
-    case not(shadowed)
-      kept.push(candidate)
-
-  flex out, working
-  flex applied-start, unit-length(working)
+  firm kept, filter-shadowed-edits(edits)
+  flex selected, like list placed-edit
+    make list
+  flex applied-start, total-length
   flex applied-zero, false
 
   walk sort(kept, later-first)
@@ -1293,14 +1486,77 @@ task apply-fixes
     case
       or
         is-above(edit.end, applied-start)
-        and(is-equal(edit.start, edit.end), is-equal(edit.start, applied-start), applied-zero)
+        and
+          is-same(edit.start, edit.end)
+          is-same(edit.start, applied-start)
+          applied-zero
 
       turn next
 
-    firm units, units-of(out)
-    save out
-      '{js-slice(units, 0, edit.start)}{edit.text}{js-slice(units, edit.end, units.length)}'
-    save applied-zero, is-equal(edit.start, edit.end)
+    selected.push(edit)
+    save applied-zero, is-same(edit.start, edit.end)
     save applied-start, edit.start
 
-  back '{bom-prefix}{out}'
+  case is-same(selected.length, 0)
+    back
+      make applied-fixes-result
+        bind text, source
+        bind count, 0
+
+  # Single linear O(N + E) forward pass over non-overlapping edits
+  flex chunks, like list text
+    make list
+
+  case is-present(bom-prefix)
+    chunks.push(bom-prefix)
+
+  flex cursor, 0
+  flex pick-index, subtract(selected.length, 1)
+
+  walk case, is-minimum(pick-index, 0)
+    firm edit, selected.get(pick-index)
+    firm clamped-start, slice-bound(edit.start, total-length)
+    flex clamped-end, slice-bound(edit.end, total-length)
+
+    case is-below(clamped-end, clamped-start)
+      save clamped-end, clamped-start
+
+    case is-above(clamped-start, cursor)
+      firm unchanged-slice
+        units-text
+          bind units, source-units
+          bind start, cursor
+          bind stop, clamped-start
+
+      chunks.push(unchanged-slice)
+
+    case is-present(edit.text)
+      chunks.push(edit.text)
+
+    case is-above(clamped-end, cursor)
+      save cursor, clamped-end
+
+    save pick-index, subtract(pick-index, 1)
+
+  case is-below(cursor, total-length)
+    firm trailing-slice
+      units-text
+        bind units, source-units
+        bind start, cursor
+        bind stop, total-length
+
+    chunks.push(trailing-slice)
+
+  back
+    make applied-fixes-result
+      bind text, chunks.join('')
+      bind count, selected.length
+
+# the source with the findings' fixes written, from the end
+# back, an edit that overlaps one already written skipped
+task apply-fixes
+  take source, like text
+  take findings, like list, like lint-finding
+  like text
+
+  back apply-fixes-counted(source, findings).text

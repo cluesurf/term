@@ -132,6 +132,7 @@ load @term/compiler/compile/backend/shapes
 load @term/compiler/compile/backend/names
   find host-spelled
   find names-in
+  find let-names
   find assigns-name
   find text-append-of
   find ascii-char-append
@@ -141,6 +142,11 @@ load @term/compiler/compile/backend/names
   find empty-text
   find text-builders
   find declared-later
+
+load @term/compiler/ir/constant-pool
+  find analyze-constant-pool
+  find constant-pool-facts
+  find constant-list-summary
 
 load @term/compiler/compile/backend/loops
   find list-generator-at
@@ -682,12 +688,26 @@ form kotlin-state, mark shared
   # computed once per program)
   link elision-ready, like boolean
   link elision, like elision-facts
+  # constant-pool read-only table and static string facts (lazy,
+  # computed once per program)
+  link constant-pool-ready, like boolean
+  link constant-pool, like constant-pool-facts
   # typed catch bindings mapped to their enclosing `TermException`
   # carrier name so `halt kink, error` re-throws the original carrier
   link typed-caught-carriers
     like hash
       like text
       like text
+
+task empty-constant-pool-facts, mark private
+  like constant-pool-facts
+
+  back
+    make constant-pool-facts
+      bind readonly-literal-lists, make hash
+      bind readonly-static-strings, make hash
+      bind file-local-strings, make hash
+      bind string-pool, make list
 
 task new-kotlin-state
   like kotlin-state
@@ -738,6 +758,8 @@ task new-kotlin-state
       bind bounded-params, make hash
       bind elision-ready, false
       bind elision, empty-elision-facts()
+      bind constant-pool-ready, false
+      bind constant-pool, empty-constant-pool-facts()
       bind typed-caught-carriers, text-texts()
 
 # ---- zero-cost proof / Prop / mult-0 erasure predicates ----
@@ -3247,6 +3269,42 @@ task elision-of
 
   back st.elision
 
+# lazily compute read-only constant-pool facts once per program
+task constant-pool-of
+  take st, like kotlin-state
+  take facts, like kotlin-facts
+  like constant-pool-facts
+  mark private
+
+  case not(st.constant-pool-ready)
+    save st.constant-pool, analyze-constant-pool(facts.program)
+    save st.constant-pool-ready, true
+
+  back st.constant-pool
+
+task is-plain-kotlin-scalar-type, mark private
+  take declared, like maybe, like type
+  take expected, like text
+  like boolean
+
+  sift declared
+    case none
+      back true
+    case some
+      take known
+
+      sift known
+        case string
+          back is-equal(expected, 'string')
+        case number
+          take width, name number-width
+          back and(is-equal(expected, 'integer'), is-absent(number-width))
+        case float
+          back is-equal(expected, 'float')
+        case boolean
+          back is-equal(expected, 'boolean')
+        miss back false
+
 # whether an expression is proven inside [0, 2147483647] by
 # interval analysis, safe for `.toInt()` without
 # `Math.toIntExact`
@@ -5279,6 +5337,18 @@ task kt-collection
 
       save at, add(at, 1)
 
+    # fast path: single-element replacement splice(index, 1, item) emits
+    # direct O(1) indexed write instead of O(N) subList().clear() + addAll()
+    case
+      and
+        is-equal(items.length, 1)
+        or
+          is-equal(drop-long, '1L')
+          is-equal(drop-long, '1')
+
+      firm single-item, get(items, 0)
+      back '{target}.let \{ __l -> val __n = __l.size.toLong(); val s = ({start-long}).coerceIn(0L, __n).toInt(); val __item = {single-item}; if (s < __l.size) __l[s] = __item else __l.add(__item); __l.size.toLong() \}'
+
     flex add-part, ''
 
     case is-above(items.length, 0)
@@ -5617,87 +5687,101 @@ task kt-record
     case record
       take name, name record-name
       take fields, name record-fields
+      take base, name record-base
+      flex has-base, false
+
+      sift record-base
+        case some
+          save has-base, true
+        case none
+          save has-base, false
 
       # a build the reusing copy makes in the object it was
       # given: every field computed first, then assigned on it
-      sift st.reusing
-        case some
-          take using
-          flex build, make none
-          flex build-is-node, false
+      # (disabled when spreading from a `base` record)
+      case not(has-base)
+        sift st.reusing
+          case some
+            take using
+            flex build, make none
+            flex build-is-node, false
 
-          fork
-            case
-              and
-                is-present(using.keep)
-                facts.is-carrier(using.task, node)
+            fork
+              case
+                and
+                  is-present(using.keep)
+                  facts.is-carrier(using.task, node)
 
-              walk record-fields
-                take field
+                walk record-fields
+                  take field
 
-                sift build
-                  case none
-                    case facts.is-build(using.task, field.value)
-                      save build, make some, field.value
-                  case some
-                    flex nothing, 0
-            miss
-              case facts.is-build(using.task, node)
-                save build, make some, node
-                save build-is-node, true
+                  sift build
+                    case none
+                      case facts.is-build(using.task, field.value)
+                        save build, make some, field.value
+                    case some
+                      flex nothing, 0
+              miss
+                case facts.is-build(using.task, node)
+                  save build, make some, node
+                  save build-is-node, true
 
-          sift build
-            case some
-              take built
+            sift build
+              case some
+                take built
 
-              sift built
-                case record
-                  take name, name built-name
-                  take fields, name built-fields
-                  flex parts, make list
-                  flex at, 0
+                sift built
+                  case record
+                    take name, name built-name
+                    take fields, name built-fields
+                    flex parts, make list
+                    flex at, 0
 
-                  walk built-fields
-                    take field
-                    parts.push('val __reuse{at} = {kt-expr(field.value, st, facts)}')
-
-                    save at, add(at, 1)
-
-                  save at, 0
-
-                  walk built-fields
-                    take field
-                    parts.push
-                      '{kotlin-camel(using.param)}.{kotlin-camel(field.name)} = __reuse{at}'
-
-                    save at, add(at, 1)
-
-                  flex answer, kotlin-camel(using.param)
-
-                  case not(build-is-node)
-                    flex kept-done, false
-
-                    walk record-fields
+                    walk built-fields
                       take field
+                      parts.push('val __reuse{at} = {kt-expr(field.value, st, facts)}')
 
-                      case
-                        and
-                          not(kept-done)
-                          is-equal(field.name, using.keep)
+                      save at, add(at, 1)
 
-                        save kept-done, true
-                        save answer, kt-expr(field.value, st, facts)
+                    save at, 0
 
-                  parts.push(answer)
-                  back 'kotlin.run \{ {join-texts(parts, '; ')} \}'
+                    walk built-fields
+                      take field
+                      parts.push
+                        '{kotlin-camel(using.param)}.{kotlin-camel(field.name)} = __reuse{at}'
 
-                miss flex nothing, 0
+                      save at, add(at, 1)
 
-            case none
-              flex nothing, 0
+                    flex answer, kotlin-camel(using.param)
 
-        case none
-          flex nothing, 0
+                    case not(build-is-node)
+                      flex kept-done, false
+
+                      walk record-fields
+                        take field
+
+                        case
+                          and
+                            not(kept-done)
+                            is-equal(field.name, using.keep)
+
+                          save kept-done, true
+                          save answer
+                            kt-expr
+                              bind node, field.value
+                              bind st, st
+                              bind facts, facts
+
+                    parts.push(answer)
+                    back 'kotlin.run \{ {join-texts(parts, '; ')} \}'
+
+                  miss flex nothing, 0
+
+              case none
+                flex nothing, 0
+
+          case none
+            flex nothing, 0
 
       flex node-type, expression-type(node)
 
@@ -5970,6 +6054,94 @@ task kt-record
           case is-equal(tuple-values.length, 3)
             back 'Triple({join-texts(tuple-values, ', ')})'
           back 'listOf({join-texts(tuple-values, ', ')})'
+
+        sift record-base
+          case some
+            take base-expression
+            flex base-counter, st.spare-temps
+            save st.spare-temps, add(base-counter, 1)
+            firm base-binding, '__base{base-counter}'
+            flex base-text
+              kt-expr
+                bind node, base-expression
+                bind st, st
+                bind facts, facts
+
+            flex given-map
+              like hash
+                like text
+                like expression
+              make hash
+
+            walk record-fields
+              take field
+              save given-map.{field.name}, field.value
+
+            flex spread-arguments, make list
+            flex uses-base-binding, false
+
+            walk facts.record-fields.get(record-name)
+              take declared
+
+              case lazy-pin-names.has(declared.name)
+                turn next
+              case
+                kt-is-erased-type
+                  bind given, declared.type
+                  bind inspect-forms, facts.inspect-forms
+                  bind erased-vars, record-ev
+
+                turn next
+
+              fork
+                case given-map.has(declared.name)
+                  firm override-value, given-map.get(declared.name)
+                  spread-arguments.push
+                    '{kotlin-camel(declared.name)} = {kt-field-value(record-name, declared.name, override-value, st, facts)}'
+                miss
+                  save uses-base-binding, true
+                  spread-arguments.push
+                    '{kotlin-camel(declared.name)} = {base-binding}.{kotlin-camel(declared.name)}'
+
+            flex spread-type-arguments-text, ''
+            flex spread-type-arguments, type-args(node-type)
+
+            case is-above(spread-type-arguments.length, 0)
+              flex spread-pinned, true
+              flex spread-spelled, make list
+
+              walk spread-type-arguments
+                take one
+
+                case
+                  or
+                    stray-generic
+                      bind given, one
+                      bind st, st
+                      bind facts, facts
+                    open-type(one)
+
+                  save spread-pinned, false
+
+              case spread-pinned
+                walk spread-type-arguments
+                  take one
+                  spread-spelled.push
+                    kotlin-type
+                      make some, one
+                      st
+                      facts
+
+                save spread-type-arguments-text, '\<{join-texts(spread-spelled, ', ')}\>'
+
+            flex constructor-call, '{kotlin-pascal(record-name)}{spread-type-arguments-text}({join-texts(spread-arguments, ', ')})'
+
+            case uses-base-binding
+              back 'kotlin.run \{ val {base-binding} = {base-text}; {constructor-call} \}'
+
+            back 'kotlin.run \{ {base-text}; {constructor-call} \}'
+          case none
+            flex nothing, 0
 
         flex missing, make list
         flex erased-names, make hash
@@ -7314,6 +7486,12 @@ task kt-statement
 
         back ''
 
+      # unit expression in statement position (e.g. `pass`) emits `Unit`
+      sift expression-value
+        case unit
+          back 'Unit'
+        miss flex nothing, 0
+
       # a map entry updated from its own value is one probe
       # through `compute`, the sum still stopping past Long
       sift map-update-of(node)
@@ -7911,6 +8089,88 @@ task kt-let
       # declared with its type and no value
       case declared-later(node)
         back 'var {spelled-name}: {kotlin-type(let-type, st, facts)}'
+
+      # top-level immutable constant tables and compile-time
+      # scalar constants: emit native Kotlin `Array`/`LongArray`/
+      # `DoubleArray`/`BooleanArray` for read-only literal lists
+      # and `const val` for compile-time scalar literals
+      flex is-top-level-let, false
+
+      sift st.current-fn
+        case none
+          sift st.scope-fn
+            case none
+              save is-top-level-let, true
+            case some
+              flex nothing, 0
+        case some
+          flex nothing, 0
+
+      case and(is-top-level-let, not(let-mutable))
+        firm pool, constant-pool-of(st, facts)
+
+        case pool.readonly-literal-lists.has(let-name)
+          sift let-init
+            case array
+              take items, name const-items
+              firm list-summary, pool.readonly-literal-lists.get(let-name)
+              flex visibility, ''
+
+              case list-summary.file-local
+                save visibility, 'private '
+
+              case is-equal(list-summary.element-kind, 'string')
+                save st.array-names.{let-name}, 'Object'
+                back '{visibility}val {spelled-name}: Array<String\> = arrayOf({join-texts(kt-all(const-items, st, facts), ', ')})'
+
+              case is-equal(list-summary.element-kind, 'integer')
+                save st.array-names.{let-name}, 'Long'
+                back '{visibility}val {spelled-name}: LongArray = longArrayOf({join-texts(kt-all(const-items, st, facts), ', ')})'
+
+              case is-equal(list-summary.element-kind, 'float')
+                save st.array-names.{let-name}, 'Double'
+                back '{visibility}val {spelled-name}: DoubleArray = doubleArrayOf({join-texts(kt-all(const-items, st, facts), ', ')})'
+
+              case is-equal(list-summary.element-kind, 'boolean')
+                save st.array-names.{let-name}, 'Boolean'
+                back '{visibility}val {spelled-name}: BooleanArray = booleanArrayOf({join-texts(kt-all(const-items, st, facts), ', ')})'
+
+            miss flex nothing, 0
+
+        sift let-init
+          case string
+            case
+              and
+                pool.readonly-static-strings.has(let-name)
+                is-plain-kotlin-scalar-type(let-type, 'string')
+
+              flex string-visibility, ''
+
+              case pool.file-local-strings.has(let-name)
+                save string-visibility, 'private '
+
+              back '{string-visibility}const val {spelled-name}: String = {kt-expr(let-init, st, facts)}'
+
+          case integer
+            case is-plain-kotlin-scalar-type(let-type, 'integer')
+              back 'const val {spelled-name}: Long = {kt-expr(let-init, st, facts)}'
+
+          case float
+            case is-plain-kotlin-scalar-type(let-type, 'float')
+              firm rendered-float
+                kt-expr
+                  bind node, let-init
+                  bind st, st
+                  bind facts, facts
+
+              case is-below(index-of(rendered-float, 'Double.'), 0)
+                back 'const val {spelled-name}: Double = {rendered-float}'
+
+          case boolean
+            case is-plain-kotlin-scalar-type(let-type, 'boolean')
+              back 'const val {spelled-name}: Boolean = {kt-expr(let-init, st, facts)}'
+
+          miss flex nothing, 0
 
       # a carrier at a reuse site holds its kept field alone
       sift facts.reuse-kept-of(node)
@@ -10625,6 +10885,41 @@ task kt-function
         walk arm-locals-of.keys()
           take local
           save arrays.{local}, arm-locals-of.get(local)
+
+      # top-level read-only literal tables emitted as native
+      # Kotlin arrays are visible inside functions unless
+      # shadowed by a parameter or local binding
+      firm pool-for-fn, constant-pool-of(st, facts)
+      flex shadowed-locals, make hash
+
+      walk fn-params
+        take param
+        shadowed-locals.set(param.name, true)
+
+      walk let-names(fn-body)
+        take local-name
+        shadowed-locals.set(local-name, true)
+
+      walk pool-for-fn.readonly-literal-lists.keys()
+        take const-name
+
+        case
+          and
+            not(shadowed-locals.has(const-name))
+            not(arrays.has(const-name))
+
+          firm summary, pool-for-fn.readonly-literal-lists.get(const-name)
+
+          fork
+            case is-equal(summary.element-kind, 'string')
+              save arrays.{const-name}, 'Object'
+            case is-equal(summary.element-kind, 'integer')
+              save arrays.{const-name}, 'Long'
+            case is-equal(summary.element-kind, 'float')
+              save arrays.{const-name}, 'Double'
+            case is-equal(summary.element-kind, 'boolean')
+              save arrays.{const-name}, 'Boolean'
+            miss flex nothing, 0
 
       save st.array-names, arrays
       flex param-texts, make list

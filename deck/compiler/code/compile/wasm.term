@@ -52,6 +52,9 @@ load ./backend/registry
 load ./hvm
   find fragment-gap
 
+load ./lace/desugar
+  find desugar-lace-program
+
 load ./node
   find assign-op
   find binary-op
@@ -118,6 +121,7 @@ form wasm-field-layout
   link name, like text
   link offset, like number
   link value-type, like wasm-value-type
+  link semantic-kind, like wasm-semantic-kind
 
 form wasm-variant-layout
   link name, like text
@@ -161,6 +165,7 @@ form wasm-module-state, mark shared
   link uses-str-eq, like boolean
   link uses-str-concat, like boolean
   link uses-str-rune-count, like boolean
+  link uses-i64-to-str, like boolean
   link uses-make-bytes, like boolean
   link uses-bytes-at, like boolean
   link uses-bytes-at-or, like boolean
@@ -177,6 +182,7 @@ form wasm-module-state, mark shared
   link str-eq-index, like number
   link str-concat-index, like number
   link str-rune-count-index, like number
+  link i64-to-str-index, like number
   link make-bytes-index, like number
   link bytes-at-index, like number
   link bytes-at-or-index, like number
@@ -411,13 +417,23 @@ task mark-builtin-name-usage, mark private
 
   sift builtin-name
     case 'is-equal'
+    case 'is-same'
     case 'is-unequal'
+    case 'is-different'
       save state.uses-any-equality, true
     case 'concat'
       save state.uses-memory, true
       save state.uses-alloc, true
       save state.has-any-string, true
       save state.uses-str-concat, true
+    case 'to-text'
+      save state.uses-memory, true
+      save state.uses-alloc, true
+      save state.has-any-string, true
+      save state.uses-i64-to-str, true
+    case 'from-text'
+      save state.uses-memory, true
+      save state.has-any-string, true
     case 'rune-count'
       save state.uses-memory, true
       save state.has-any-string, true
@@ -738,6 +754,10 @@ task prescan-program-memory-features, mark private
     save state.str-rune-count-index, next-index
     save next-index, add(next-index, 1)
 
+  case state.uses-i64-to-str
+    save state.i64-to-str-index, next-index
+    save next-index, add(next-index, 1)
+
   case state.uses-make-bytes
     save state.make-bytes-index, next-index
     save next-index, add(next-index, 1)
@@ -868,6 +888,7 @@ task register-record-layouts, mark private
                   bind name, field.name
                   bind offset, offset
                   bind value-type, lower-concrete-type(field.type, state)
+                  bind semantic-kind, classify-concrete-semantic-type(field.type, state)
 
               save offset, add(offset, 8)
 
@@ -914,6 +935,7 @@ task register-record-layouts, mark private
                     bind name, field.name
                     bind offset, field-offset
                     bind value-type, lower-concrete-type(field.type, state)
+                    bind semantic-kind, classify-concrete-semantic-type(field.type, state)
 
                 save field-offset, add(field-offset, 8)
 
@@ -1040,8 +1062,10 @@ task infer-expression-semantic-kind, mark private
 
           sift callee-name
             case 'concat'
+            case 'to-text'
               back make string-kind
             case 'make-bytes'
+            case 'from-text'
               back make bytes-kind
             case 'slice'
               case is-above(args.length, 0)
@@ -1082,8 +1106,12 @@ task infer-builtin-result-type, mark private
 
   sift builtin-name
     case 'is-equal'
+    case 'is-same'
     case 'is-unequal'
+    case 'is-different'
     case 'concat'
+    case 'to-text'
+    case 'from-text'
     case 'make-bytes'
     case 'slice'
       back make some, bind value, make i32-type
@@ -1095,6 +1123,14 @@ task infer-builtin-result-type, mark private
     case 'length'
     case 'byte-at'
     case 'byte-at-or'
+    case 'bitwise-and'
+    case 'bitwise-or'
+    case 'bitwise-exclusive-or'
+    case 'shift-left'
+    case 'shift-right'
+    case 'unsigned-shift-right'
+    case 'float32-bits'
+    case 'float64-bits'
       back make some, bind value, make i64-type
     case 'set-byte'
     case 'push'
@@ -1566,6 +1602,7 @@ task try-emit-builtin-call, mark private
 
   sift builtin-name
     case 'is-equal'
+    case 'is-same'
       case is-equal(arguments.length, 2)
         firm left-arg, arguments.get(0)
         firm right-arg, arguments.get(1)
@@ -1589,6 +1626,7 @@ task try-emit-builtin-call, mark private
         back true
 
     case 'is-unequal'
+    case 'is-different'
       case is-equal(arguments.length, 2)
         firm left-arg, arguments.get(0)
         firm right-arg, arguments.get(1)
@@ -1603,8 +1641,11 @@ task try-emit-builtin-call, mark private
               bind context, context
               bind helper-name, '__term_str_eq'
               bind function-index, state.str-eq-index
-            context.wat-lines.push('    i32.eqz')
-            context.bytecode.octets.push(69)
+            emit-wasm-op
+              bind wat-lines, context.wat-lines
+              bind bytecode, context.bytecode
+              bind instruction, 'i32.eqz'
+              bind opcode, 69
           miss
             emit-binary-opcode
               bind context, context
@@ -1766,6 +1807,158 @@ task try-emit-builtin-call, mark private
 
           save index, add(index, 1)
 
+        back true
+
+    case 'to-text'
+      case is-equal(arguments.length, 1)
+        firm target-argument, arguments.get(0)
+        firm target-kind, infer-expression-semantic-kind(target-argument, context)
+        firm target-type, infer-expression-value-type(target-argument, context)
+
+        fork
+          case is-string-semantic-kind(target-kind)
+            emit-expression(context, target-argument)
+          case is-i32-value-type(target-type)
+            firm true-offset, intern-string-literal(state, 'true')
+            firm false-offset, intern-string-literal(state, 'false')
+            emit-expression(context, target-argument)
+            emit-wasm-op
+              bind wat-lines, context.wat-lines
+              bind bytecode, context.bytecode
+              bind instruction, 'if (result i32)'
+              bind opcode, 4
+            write-octet(context.bytecode, 127)
+            emit-i32-const(context, true-offset)
+            emit-wasm-op
+              bind wat-lines, context.wat-lines
+              bind bytecode, context.bytecode
+              bind instruction, 'else'
+              bind opcode, 5
+            emit-i32-const(context, false-offset)
+            emit-wasm-op
+              bind wat-lines, context.wat-lines
+              bind bytecode, context.bytecode
+              bind instruction, 'end'
+              bind opcode, 11
+          case is-float-value-type(target-type)
+            emit-expression(context, target-argument)
+            emit-wasm-op
+              bind wat-lines, context.wat-lines
+              bind bytecode, context.bytecode
+              bind instruction, 'i64.trunc_f64_s'
+              bind opcode, 176
+            emit-direct-call
+              bind context, context
+              bind helper-name, '__term_i64_to_str'
+              bind function-index, state.i64-to-str-index
+          miss
+            emit-expression(context, target-argument)
+            emit-direct-call
+              bind context, context
+              bind helper-name, '__term_i64_to_str'
+              bind function-index, state.i64-to-str-index
+
+        back true
+
+    case 'from-text'
+      case is-equal(arguments.length, 1)
+        emit-expression(context, arguments.get(0))
+        back true
+
+    case 'bitwise-and'
+      case is-equal(arguments.length, 2)
+        emit-expression(context, arguments.get(0))
+        emit-expression(context, arguments.get(1))
+        emit-wasm-op
+          bind wat-lines, context.wat-lines
+          bind bytecode, context.bytecode
+          bind instruction, 'i64.and'
+          bind opcode, 131
+        back true
+
+    case 'bitwise-or'
+      case is-equal(arguments.length, 2)
+        emit-expression(context, arguments.get(0))
+        emit-expression(context, arguments.get(1))
+        emit-wasm-op
+          bind wat-lines, context.wat-lines
+          bind bytecode, context.bytecode
+          bind instruction, 'i64.or'
+          bind opcode, 132
+        back true
+
+    case 'bitwise-exclusive-or'
+      case is-equal(arguments.length, 2)
+        emit-expression(context, arguments.get(0))
+        emit-expression(context, arguments.get(1))
+        emit-wasm-op
+          bind wat-lines, context.wat-lines
+          bind bytecode, context.bytecode
+          bind instruction, 'i64.xor'
+          bind opcode, 133
+        back true
+
+    case 'shift-left'
+      case is-equal(arguments.length, 2)
+        emit-expression(context, arguments.get(0))
+        emit-expression(context, arguments.get(1))
+        emit-wasm-op
+          bind wat-lines, context.wat-lines
+          bind bytecode, context.bytecode
+          bind instruction, 'i64.shl'
+          bind opcode, 134
+        back true
+
+    case 'shift-right'
+      case is-equal(arguments.length, 2)
+        emit-expression(context, arguments.get(0))
+        emit-expression(context, arguments.get(1))
+        emit-wasm-op
+          bind wat-lines, context.wat-lines
+          bind bytecode, context.bytecode
+          bind instruction, 'i64.shr_s'
+          bind opcode, 135
+        back true
+
+    case 'unsigned-shift-right'
+      case is-equal(arguments.length, 2)
+        emit-expression(context, arguments.get(0))
+        emit-expression(context, arguments.get(1))
+        emit-wasm-op
+          bind wat-lines, context.wat-lines
+          bind bytecode, context.bytecode
+          bind instruction, 'i64.shr_u'
+          bind opcode, 136
+        back true
+
+    case 'float32-bits'
+      case is-equal(arguments.length, 1)
+        emit-expression(context, arguments.get(0))
+        emit-wasm-op
+          bind wat-lines, context.wat-lines
+          bind bytecode, context.bytecode
+          bind instruction, 'f32.demote_f64'
+          bind opcode, 182
+        emit-wasm-op
+          bind wat-lines, context.wat-lines
+          bind bytecode, context.bytecode
+          bind instruction, 'i32.reinterpret_f32'
+          bind opcode, 188
+        emit-wasm-op
+          bind wat-lines, context.wat-lines
+          bind bytecode, context.bytecode
+          bind instruction, 'i64.extend_i32_u'
+          bind opcode, 173
+        back true
+
+    case 'float64-bits'
+      case is-equal(arguments.length, 1)
+        emit-expression(context, arguments.get(0))
+        emit-wasm-op
+          bind wat-lines, context.wat-lines
+          bind bytecode, context.bytecode
+          bind instruction, 'i64.reinterpret_f64'
+          bind opcode, 189
         back true
 
     miss
@@ -2381,8 +2574,26 @@ task emit-match-arms, mark private
     take field-layout
 
     flex bind-name, field-layout.name
+    flex matched-named-field, false
 
-    case is-below(field-index, arm.binds.length)
+    case is-above(arm.bind-fields.length, 0)
+      flex bind-position, 0
+
+      walk arm.bind-fields
+        take declared-field
+
+        case
+          and
+            is-equal(declared-field, field-layout.name)
+            is-below(bind-position, arm.binds.length)
+
+          save bind-name, arm.binds.get(bind-position)
+          save matched-named-field, true
+          halt
+
+        save bind-position, add(bind-position, 1)
+
+    case and(not(matched-named-field), is-below(field-index, arm.binds.length))
       save bind-name, arm.binds.get(field-index)
 
     firm bound-slot
@@ -2390,7 +2601,7 @@ task emit-match-arms, mark private
         bind context, context
         bind name, bind-name
         bind value-type, field-layout.value-type
-        bind semantic-kind, make scalar-kind
+        bind semantic-kind, field-layout.semantic-kind
 
     emit-local-get(context, subject-slot)
     emit-load
@@ -2684,6 +2895,7 @@ task initial-wasm-module-state, mark private
       bind uses-str-eq, false
       bind uses-str-concat, false
       bind uses-str-rune-count, false
+      bind uses-i64-to-str, false
       bind uses-make-bytes, false
       bind uses-bytes-at, false
       bind uses-bytes-at-or, false
@@ -2700,6 +2912,7 @@ task initial-wasm-module-state, mark private
       bind str-eq-index, 0
       bind str-concat-index, 0
       bind str-rune-count-index, 0
+      bind i64-to-str-index, 0
       bind make-bytes-index, 0
       bind bytes-at-index, 0
       bind bytes-at-or-index, 0
@@ -2711,6 +2924,575 @@ task initial-wasm-module-state, mark private
       bind array-push-i64-index, 0
       bind array-push-f64-index, 0
       bind array-push-i32-index, 0
+
+task emit-wasm-op, mark private
+  take wat-lines, like list, like text
+  take bytecode, like octet-buffer
+  take instruction, like text
+  take opcode, like number
+
+  wat-lines.push('    {instruction}')
+  write-octet(bytecode, opcode)
+
+task emit-wasm-op-u, mark private
+  take wat-lines, like list, like text
+  take bytecode, like octet-buffer
+  take instruction, like text
+  take opcode, like number
+  take immediate, like number
+
+  wat-lines.push('    {instruction}')
+  write-octet(bytecode, opcode)
+  push-unsigned-leb128(bytecode, immediate)
+
+task emit-wasm-op-s, mark private
+  take wat-lines, like list, like text
+  take bytecode, like octet-buffer
+  take instruction, like text
+  take opcode, like number
+  take immediate, like number
+
+  wat-lines.push('    {instruction}')
+  write-octet(bytecode, opcode)
+  push-signed-leb128(bytecode, immediate)
+
+task emit-wasm-op-mem, mark private
+  take wat-lines, like list, like text
+  take bytecode, like octet-buffer
+  take instruction, like text
+  take opcode, like number
+  take alignment, like number
+  take offset, like number
+
+  wat-lines.push('    {instruction}')
+  write-octet(bytecode, opcode)
+  push-unsigned-leb128(bytecode, alignment)
+  push-unsigned-leb128(bytecode, offset)
+
+task emit-wasm-op-block, mark private
+  take wat-lines, like list, like text
+  take bytecode, like octet-buffer
+  take instruction, like text
+  take opcode, like number
+
+  wat-lines.push('    {instruction}')
+  write-octet(bytecode, opcode)
+  write-octet(bytecode, 64)
+
+task build-i64-to-str-function, mark private
+  take function-index, like number
+  take alloc-index, like number
+  like compiled-wasm-function
+
+  flex parameter-names, like list, like text
+    make list
+  parameter-names.push('val')
+  flex parameter-types, like list, like wasm-value-type
+    make list
+  parameter-types.push(make i64-type)
+  flex parameter-kinds, like list, like wasm-semantic-kind
+    make list
+  parameter-kinds.push(make scalar-kind)
+
+  firm signature
+    make wasm-function-signature
+      bind name, '__term_i64_to_str'
+      bind index, function-index
+      bind type-index, function-index
+      bind parameter-names, parameter-names
+      bind parameter-types, parameter-types
+      bind parameter-kinds, parameter-kinds
+      bind result-type, make i32-type
+      bind result-kind, make string-kind
+      bind exported, false
+
+  flex extra-locals, like list, like wasm-local-slot
+    make list
+  extra-locals.push
+    make wasm-local-slot
+      bind name, 'buf'
+      bind index, 1
+      bind value-type, make i32-type
+      bind semantic-kind, make scalar-kind
+  extra-locals.push
+    make wasm-local-slot
+      bind name, 'cursor'
+      bind index, 2
+      bind value-type, make i32-type
+      bind semantic-kind, make scalar-kind
+  extra-locals.push
+    make wasm-local-slot
+      bind name, 'cur'
+      bind index, 3
+      bind value-type, make i64-type
+      bind semantic-kind, make scalar-kind
+  extra-locals.push
+    make wasm-local-slot
+      bind name, 'neg'
+      bind index, 4
+      bind value-type, make i32-type
+      bind semantic-kind, make scalar-kind
+  extra-locals.push
+    make wasm-local-slot
+      bind name, 'digit'
+      bind index, 5
+      bind value-type, make i64-type
+      bind semantic-kind, make scalar-kind
+  extra-locals.push
+    make wasm-local-slot
+      bind name, 'header'
+      bind index, 6
+      bind value-type, make i32-type
+      bind semantic-kind, make scalar-kind
+
+  flex wat-lines, like list, like text
+    make list
+  firm bytecode, new-octet-buffer()
+
+  # buf = __alloc(32); cursor = buf + 32
+  emit-wasm-op-s
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i32.const 32'
+    bind opcode, 65
+    bind immediate, 32
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'call $__alloc'
+    bind opcode, 16
+    bind immediate, alloc-index
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.set $buf'
+    bind opcode, 33
+    bind immediate, 1
+
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $buf'
+    bind opcode, 32
+    bind immediate, 1
+  emit-wasm-op-s
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i32.const 32'
+    bind opcode, 65
+    bind immediate, 32
+  emit-wasm-op
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i32.add'
+    bind opcode, 106
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.set $cursor'
+    bind opcode, 33
+    bind immediate, 2
+
+  # cur = val; neg = val < 0
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $val'
+    bind opcode, 32
+    bind immediate, 0
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.set $cur'
+    bind opcode, 33
+    bind immediate, 3
+
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $val'
+    bind opcode, 32
+    bind immediate, 0
+  emit-wasm-op-s
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i64.const 0'
+    bind opcode, 66
+    bind immediate, 0
+  emit-wasm-op
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i64.lt_s'
+    bind opcode, 83
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.set $neg'
+    bind opcode, 33
+    bind immediate, 4
+
+  # loop formatting decimal digits right-to-left
+  emit-wasm-op-block
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'block'
+    bind opcode, 2
+  emit-wasm-op-block
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'loop'
+    bind opcode, 3
+
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $cur'
+    bind opcode, 32
+    bind immediate, 3
+  emit-wasm-op-s
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i64.const 10'
+    bind opcode, 66
+    bind immediate, 10
+  emit-wasm-op
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i64.rem_s'
+    bind opcode, 129
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.set $digit'
+    bind opcode, 33
+    bind immediate, 5
+
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $digit'
+    bind opcode, 32
+    bind immediate, 5
+  emit-wasm-op-s
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i64.const 0'
+    bind opcode, 66
+    bind immediate, 0
+  emit-wasm-op
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i64.lt_s'
+    bind opcode, 83
+  emit-wasm-op-block
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'if'
+    bind opcode, 4
+  emit-wasm-op-s
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i64.const 0'
+    bind opcode, 66
+    bind immediate, 0
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $digit'
+    bind opcode, 32
+    bind immediate, 5
+  emit-wasm-op
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i64.sub'
+    bind opcode, 125
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.set $digit'
+    bind opcode, 33
+    bind immediate, 5
+  emit-wasm-op
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'end'
+    bind opcode, 11
+
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $cursor'
+    bind opcode, 32
+    bind immediate, 2
+  emit-wasm-op-s
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i32.const 1'
+    bind opcode, 65
+    bind immediate, 1
+  emit-wasm-op
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i32.sub'
+    bind opcode, 107
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.set $cursor'
+    bind opcode, 33
+    bind immediate, 2
+
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $cursor'
+    bind opcode, 32
+    bind immediate, 2
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $digit'
+    bind opcode, 32
+    bind immediate, 5
+  emit-wasm-op
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i32.wrap_i64'
+    bind opcode, 167
+  emit-wasm-op-s
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i32.const 48'
+    bind opcode, 65
+    bind immediate, 48
+  emit-wasm-op
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i32.add'
+    bind opcode, 106
+  emit-wasm-op-mem
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i32.store8'
+    bind opcode, 58
+    bind alignment, 0
+    bind offset, 0
+
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $cur'
+    bind opcode, 32
+    bind immediate, 3
+  emit-wasm-op-s
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i64.const 10'
+    bind opcode, 66
+    bind immediate, 10
+  emit-wasm-op
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i64.div_s'
+    bind opcode, 127
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.set $cur'
+    bind opcode, 33
+    bind immediate, 3
+
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $cur'
+    bind opcode, 32
+    bind immediate, 3
+  emit-wasm-op-s
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i64.const 0'
+    bind opcode, 66
+    bind immediate, 0
+  emit-wasm-op
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i64.ne'
+    bind opcode, 82
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'br_if 0'
+    bind opcode, 13
+    bind immediate, 0
+
+  emit-wasm-op
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'end'
+    bind opcode, 11
+  emit-wasm-op
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'end'
+    bind opcode, 11
+
+  # prepend '-' when negative
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $neg'
+    bind opcode, 32
+    bind immediate, 4
+  emit-wasm-op-block
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'if'
+    bind opcode, 4
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $cursor'
+    bind opcode, 32
+    bind immediate, 2
+  emit-wasm-op-s
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i32.const 1'
+    bind opcode, 65
+    bind immediate, 1
+  emit-wasm-op
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i32.sub'
+    bind opcode, 107
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.set $cursor'
+    bind opcode, 33
+    bind immediate, 2
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $cursor'
+    bind opcode, 32
+    bind immediate, 2
+  emit-wasm-op-s
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i32.const 45'
+    bind opcode, 65
+    bind immediate, 45
+  emit-wasm-op-mem
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i32.store8'
+    bind opcode, 58
+    bind alignment, 0
+    bind offset, 0
+  emit-wasm-op
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'end'
+    bind opcode, 11
+
+  # allocate 8-byte string header (ptr, byte_len)
+  emit-wasm-op-s
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i32.const 8'
+    bind opcode, 65
+    bind immediate, 8
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'call $__alloc'
+    bind opcode, 16
+    bind immediate, alloc-index
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.set $header'
+    bind opcode, 33
+    bind immediate, 6
+
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $header'
+    bind opcode, 32
+    bind immediate, 6
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $cursor'
+    bind opcode, 32
+    bind immediate, 2
+  emit-wasm-op-mem
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, '(i32.store offset=0)'
+    bind opcode, 54
+    bind alignment, 2
+    bind offset, 0
+
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $header'
+    bind opcode, 32
+    bind immediate, 6
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $buf'
+    bind opcode, 32
+    bind immediate, 1
+  emit-wasm-op-s
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i32.const 32'
+    bind opcode, 65
+    bind immediate, 32
+  emit-wasm-op
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i32.add'
+    bind opcode, 106
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $cursor'
+    bind opcode, 32
+    bind immediate, 2
+  emit-wasm-op
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i32.sub'
+    bind opcode, 107
+  emit-wasm-op-mem
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, '(i32.store offset=4)'
+    bind opcode, 54
+    bind alignment, 2
+    bind offset, 4
+
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $header'
+    bind opcode, 32
+    bind immediate, 6
+  write-octet(bytecode, 11)
+
+  back
+    make compiled-wasm-function
+      bind signature, signature
+      bind extra-locals, extra-locals
+      bind wat-lines, wat-lines
+      bind bytecode, bytecode.octets
 
 task append-runtime-helpers, mark private
   take state, like wasm-module-state
@@ -2732,6 +3514,10 @@ task append-runtime-helpers, mark private
 
   case state.uses-str-rune-count
     compiled-functions.push(build-str-rune-count-function(state.str-rune-count-index))
+
+  case state.uses-i64-to-str
+    compiled-functions.push
+      build-i64-to-str-function(state.i64-to-str-index, state.alloc-function-index)
 
   case state.uses-make-bytes
     compiled-functions.push
@@ -2800,7 +3586,7 @@ task compile-wasm-module, mark private
   take gaps, like list fragment-gap
   like compiled-wasm-module
 
-  firm program, monomorphize(input)
+  firm program, desugar-lace-program(monomorphize(input))
   firm state, initial-wasm-module-state(gaps)
 
   register-record-layouts(program, state)

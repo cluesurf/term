@@ -1,0 +1,1006 @@
+# Static String and Constant Table Hoisting IR Pass.
+#
+# Hoists provably read-only function-local constant literal lists
+# (`make list '0', '1', ...` or empty `make list` followed
+# immediately by consecutive literal `.push(...)` statements) and
+# static string literals (`firm digits, '0123456789ABCDEF'`) into
+# per-file deduplicated top-level `firm` bindings
+# (`__const-table-<n>`, `__const-string-<n>`).
+#
+# Read-only immutability is proved fail-closed via
+# `@term/compiler/ir/constant-pool`: any list that is mutated,
+# reassigned, returned, stored, or passed to an unknown function
+# is never hoisted.
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find replace-all
+  find to-lower-case
+
+load @term/compiler/parser/diagnostic
+  find span
+
+load @term/compiler/compile/node
+  find binding
+  find expression
+  find statement
+  find string-type
+  find type
+
+load @term/compiler/compile/node/rewrite
+  find copy-expression
+
+load @term/compiler/compile/node/walk
+  find expressions-in
+  find statements-in
+
+load ./constant-pool
+  find array-has-spreads
+  find is-homogeneous-literal-array
+  find is-plain-scalar-list-type
+  find is-plain-string-type
+  find readonly-usage-state
+  find scalar-array-type
+  find scalar-literal-key
+  find scalar-literal-kind
+  find span-file-of
+  find visit-readonly-block
+
+# ---- local hoisting state ----
+
+form local-hoist-candidate, mark private
+  link local-name, like text
+  link is-list, like boolean
+  link init-expression, like expression
+  link declared-type, like maybe type
+  link origin-span, like span
+  link dedup-key, like text
+  link collapsed-push-count, like number
+
+form hoist-constants-state, mark private
+  mark shared
+  link used-spelled, like hash text, boolean
+  link next-table-index, like number
+  link next-string-index, like number
+  link hoisted-tables-by-key, like hash text, text
+  link hoisted-strings-by-key, like hash text, text
+  link hoisted-statements, like list statement
+
+form local-scan-context, mark private
+  link origin-file, like text
+  link declaration-counts, like hash text, number
+  link assigned, like hash text, boolean
+  link loop-used, like hash text, boolean
+  link candidates, like list local-hoist-candidate
+
+task spelled-identifier, mark private
+  take name, like text
+  like text
+
+  firm without-dashes
+    replace-all
+      bind value, name
+      bind search, '-'
+      bind replacement, ''
+  firm without-underscores
+    replace-all
+      bind value, without-dashes
+      bind search, '_'
+      bind replacement, ''
+  back to-lower-case(without-underscores)
+
+task record-used-name, mark private
+  take state, like hoist-constants-state
+  take name, like text
+
+  case is-present(name)
+    state.used-spelled.set(spelled-identifier(name), true)
+
+task survey-program-names, mark private
+  take program, like list statement
+  take state, like hoist-constants-state
+
+  walk statements-in(program)
+    take inner
+    sift inner
+      case let
+        take name
+        record-used-name(state, name)
+      case for-each
+        take item
+        take index
+        record-used-name(state, item)
+        record-used-name(state, index)
+      case match
+        take cases
+        walk cases
+          take arm
+          walk arm.binds
+            take bound
+            record-used-name(state, bound)
+      case guard
+        take catches
+        walk catches
+          take clause
+          record-used-name(state, clause.name)
+      case function
+        take name
+        take params, name function-parameters
+        record-used-name(state, name)
+        walk function-parameters
+          take parameter
+          record-used-name(state, parameter.name)
+      miss firm idle, 0
+
+  walk expressions-in(program)
+    take inner-expression
+    sift inner-expression
+      case variable
+        take name
+        record-used-name(state, name)
+      case closure
+        take params, name closure-parameters
+        walk closure-parameters
+          take parameter
+          record-used-name(state, parameter.name)
+      miss firm idle, 0
+
+task allocate-hoisted-name, mark private
+  take state, like hoist-constants-state
+  take is-list, like boolean
+  like text
+
+  flex prefix, '__const-string-'
+  flex counter, state.next-string-index
+  case is-list
+    save prefix, '__const-table-'
+    save counter, state.next-table-index
+
+  walk case, true
+    firm candidate, '{prefix}{counter}'
+    firm key, spelled-identifier(candidate)
+    save counter, add(counter, 1)
+    case not(state.used-spelled.has(key))
+      state.used-spelled.set(key, true)
+      fork
+        case is-list
+          save state.next-table-index, counter
+        miss
+          save state.next-string-index, counter
+      back candidate
+  back '{prefix}0'
+
+task build-array-dedup-key, mark private
+  take origin-file, like text
+  take element-kind, like text
+  take items, like list expression
+  like text
+
+  flex parts, make list
+  parts.push('{origin-file.length}:{origin-file}')
+  parts.push(element-kind)
+  parts.push('{items.length}')
+  walk items
+    take item
+    parts.push(scalar-literal-key(item))
+  back parts.join('|')
+
+task is-empty-list-initializer, mark private
+  take initializer, like expression
+  like boolean
+
+  sift initializer
+    case array
+      take items
+      take spreads
+      back and(is-same(items.length, 0), not(array-has-spreads(spreads)))
+    case record
+      take name
+      take fields
+      take positional
+      back
+        and
+          is-same(name, 'list')
+          is-same(fields.length, 0)
+          is-same(positional.length, 0)
+    miss back false
+
+# If `node` is `<target-name>.push(<literal>)` as a statement,
+# return the pushed literal expression.
+task literal-push-item-of, mark private
+  take node, like statement
+  take target-name, like text
+  like maybe expression
+
+  sift node
+    case expression
+      take expr, name call-expression
+      sift call-expression
+        case call
+          take callee
+          take args, name call-arguments
+          take spreads
+          case or(is-different(call-arguments.length, 1), array-has-spreads(spreads))
+            back make none
+          sift callee
+            case member
+              take target
+              take name, name member-name
+              take index
+              case is-different(member-name, 'push')
+                back make none
+              sift index
+                case some
+                  back make none
+                case none
+                  sift target
+                    case variable
+                      take name, name receiver-name
+                      case is-different(receiver-name, target-name)
+                        back make none
+                      firm item, call-arguments.get(0)
+                      case is-absent(scalar-literal-kind(item))
+                        back make none
+                      back make some, item
+                    miss back make none
+            miss back make none
+        miss back make none
+    miss back make none
+
+task build-local-scan-context, mark private
+  take origin-file, like text
+  take body, like list statement
+  take parameter-names, like hash text, boolean
+  like local-scan-context
+
+  flex counts, like hash text, number
+    make hash
+  flex assigned, like hash text, boolean
+    make hash
+  flex loop-names, like hash text, boolean
+    make hash
+
+  walk parameter-names.keys()
+    take parameter-name
+    counts.set(parameter-name, 1)
+
+  walk statements-in(body)
+    take inner
+    sift inner
+      case let
+        take name
+        counts.set(name, add(counts.get-or(name, 0), 1))
+      case assign
+        take target
+        sift target
+          case variable
+            take name
+            assigned.set(name, true)
+          case member
+            take target, name root-expression
+            sift root-expression
+              case variable
+                take name
+                assigned.set(name, true)
+              miss firm idle, 0
+          miss firm idle, 0
+      case while
+        flex single, make list
+        single.push(inner)
+        walk expressions-in(single)
+          take inner-expression
+          sift inner-expression
+            case variable
+              take name
+              loop-names.set(name, true)
+            miss firm idle, 0
+      case for-each
+        take item
+        take index
+        counts.set(item, add(counts.get-or(item, 0), 1))
+        case is-present(index)
+          counts.set(index, add(counts.get-or(index, 0), 1))
+        flex single, make list
+        single.push(inner)
+        walk expressions-in(single)
+          take inner-expression
+          sift inner-expression
+            case variable
+              take name
+              loop-names.set(name, true)
+            miss firm idle, 0
+      case match
+        take cases
+        walk cases
+          take arm
+          walk arm.binds
+            take bound
+            counts.set(bound, add(counts.get-or(bound, 0), 1))
+      case guard
+        take catches
+        walk catches
+          take clause
+          counts.set(clause.name, add(counts.get-or(clause.name, 0), 1))
+      case function
+        take name
+        take params, name nested-parameters
+        counts.set(name, add(counts.get-or(name, 0), 1))
+        walk nested-parameters
+          take parameter
+          counts.set(parameter.name, add(counts.get-or(parameter.name, 0), 1))
+      miss firm idle, 0
+
+  walk expressions-in(body)
+    take inner-expression
+    sift inner-expression
+      case closure
+        take params, name closure-parameters
+        walk closure-parameters
+          take parameter
+          counts.set(parameter.name, add(counts.get-or(parameter.name, 0), 1))
+      miss firm idle, 0
+
+  back
+    make local-scan-context
+      bind origin-file, origin-file
+      bind declaration-counts, counts
+      bind assigned, assigned
+      bind loop-used, loop-names
+      bind candidates, make list
+
+# roam-reason: mutually recursive structural AST traversal over finite maybe-block nodes
+task collect-maybe-block-candidates, mark private
+  mark roam
+  take block, like maybe list statement
+  take in-loop, like boolean
+  take context, like local-scan-context
+
+  sift block
+    case some
+      take body
+      collect-local-candidates
+        bind block, body
+        bind in-loop, in-loop
+        bind context, context
+    case none
+      back
+
+# roam-reason: mutually recursive structural AST traversal over finite statement blocks
+task collect-local-candidates, mark private
+  mark roam
+  take block, like list statement
+  take in-loop, like boolean
+  take context, like local-scan-context
+
+  flex position, 0
+  walk case, is-below(position, block.length)
+    firm current, block.get(position)
+    sift current
+      case let
+        take name
+        take init
+        take mutable
+        take span, name binding-span
+        take type, name binding-type
+        take foreign
+        take masked
+
+        firm eligible
+          and
+            is-same(context.declaration-counts.get-or(name, 0), 1)
+            not(context.assigned.has(name))
+            is-absent(foreign)
+            not(masked)
+
+        case eligible
+          firm direct-kind, is-homogeneous-literal-array(init)
+          fork
+            case and(is-present(direct-kind), is-plain-scalar-list-type(binding-type, direct-kind))
+              sift init
+                case array
+                  take items
+                  firm dedup-key
+                    build-array-dedup-key
+                      bind origin-file, context.origin-file
+                      bind element-kind, direct-kind
+                      bind items, items
+                  context.candidates.push
+                    make local-hoist-candidate
+                      bind local-name, name
+                      bind is-list, true
+                      bind init-expression, copy-expression(init)
+                      bind declared-type, scalar-array-type(direct-kind)
+                      bind origin-span, binding-span
+                      bind dedup-key, dedup-key
+                      bind collapsed-push-count, 0
+                miss firm idle, 0
+            miss
+              fork
+                case is-empty-list-initializer(init)
+                  flex pushed-items, make list
+                  flex pushed-kind, ''
+                  flex cursor, add(position, 1)
+                  flex scanning, true
+                  walk case, and(scanning, is-below(cursor, block.length))
+                    sift literal-push-item-of(block.get(cursor), name)
+                      case some
+                        take pushed-item
+                        firm item-kind, scalar-literal-kind(pushed-item)
+                        fork
+                          case or(is-absent(pushed-kind), is-same(item-kind, pushed-kind))
+                            save pushed-kind, item-kind
+                            pushed-items.push(copy-expression(pushed-item))
+                            save cursor, add(cursor, 1)
+                          miss
+                            save scanning, false
+                      case none
+                        save scanning, false
+
+                  case and(is-above(pushed-items.length, 0), is-plain-scalar-list-type(binding-type, pushed-kind))
+                    firm array-type, scalar-array-type(pushed-kind)
+                    firm collapsed-array
+                      make expression.array
+                        bind items, pushed-items
+                        bind span, binding-span
+                        bind type, array-type
+                    firm dedup-key
+                      build-array-dedup-key
+                        bind origin-file, context.origin-file
+                        bind element-kind, pushed-kind
+                        bind items, pushed-items
+                    context.candidates.push
+                      make local-hoist-candidate
+                        bind local-name, name
+                        bind is-list, true
+                        bind init-expression, collapsed-array
+                        bind declared-type, array-type
+                        bind origin-span, binding-span
+                        bind dedup-key, dedup-key
+                        bind collapsed-push-count, pushed-items.length
+                    save position, add(position, pushed-items.length)
+                miss
+                  sift init
+                    case string
+                      take value
+                      case
+                        and
+                          not(mutable)
+                          is-plain-string-type(binding-type)
+                          is-present(value)
+                          or
+                            in-loop
+                            context.loop-used.has(name)
+                            is-minimum(value.length, 8)
+                        firm text-type, string-type()
+                        context.candidates.push
+                          make local-hoist-candidate
+                            bind local-name, name
+                            bind is-list, false
+                            bind init-expression, copy-expression(init)
+                            bind declared-type, make some, text-type
+                            bind origin-span, binding-span
+                            bind dedup-key, '{context.origin-file.length}:{context.origin-file}|s:{value.length}:{value}'
+                            bind collapsed-push-count, 0
+                    miss firm idle, 0
+
+      case if
+        take branches
+        take otherwise
+        walk branches
+          take branch
+          collect-local-candidates
+            bind block, branch.body
+            bind in-loop, in-loop
+            bind context, context
+        collect-maybe-block-candidates
+          bind block, otherwise
+          bind in-loop, in-loop
+          bind context, context
+      case while
+        take body
+        collect-local-candidates
+          bind block, body
+          bind in-loop, true
+          bind context, context
+      case for-each
+        take body
+        collect-local-candidates
+          bind block, body
+          bind in-loop, true
+          bind context, context
+      case match
+        take cases
+        take otherwise
+        walk cases
+          take arm
+          collect-local-candidates
+            bind block, arm.body
+            bind in-loop, in-loop
+            bind context, context
+        collect-maybe-block-candidates
+          bind block, otherwise
+          bind in-loop, in-loop
+          bind context, context
+      case guard
+        take body
+        take catches
+        take finally
+        collect-local-candidates
+          bind block, body
+          bind in-loop, in-loop
+          bind context, context
+        walk catches
+          take clause
+          collect-local-candidates
+            bind block, clause.body
+            bind in-loop, in-loop
+            bind context, context
+        collect-maybe-block-candidates
+          bind block, finally
+          bind in-loop, in-loop
+          bind context, context
+      miss firm idle, 0
+
+    save position, add(position, 1)
+
+# ---- AST rewriting for hoisted local references ----
+
+# roam-reason: mutually recursive structural AST rewriter over finite expression lists
+task rewrite-expression-list, mark private
+  mark roam
+  take items, like list expression
+  take replacements, like hash text, text
+  like list expression
+
+  flex next-items, make list
+  walk items
+    take item
+    next-items.push(rewrite-expression-names(item, replacements))
+  back next-items
+
+# roam-reason: mutually recursive structural AST rewriter over finite maybe-expressions
+task rewrite-maybe-expression, mark private
+  mark roam
+  take value, like maybe expression
+  take replacements, like hash text, text
+  like maybe expression
+
+  sift value
+    case some
+      take inner
+      firm rewritten, rewrite-expression-names(inner, replacements)
+      back make some, rewritten
+    case none
+      back make none
+
+# roam-reason: mutually recursive structural AST rewriter over finite maybe-blocks
+task rewrite-maybe-block, mark private
+  mark roam
+  take value, like maybe list statement
+  take replacements, like hash text, text
+  take drop-pushes, like hash text, number
+  like maybe list statement
+
+  sift value
+    case some
+      take body
+      firm rewritten
+        rewrite-block-hoisted
+          bind block, body
+          bind replacements, replacements
+          bind drop-pushes, drop-pushes
+      back make some, rewritten
+    case none
+      back make none
+
+# roam-reason: mutually recursive structural AST rewriter over finite expression trees
+task rewrite-expression-names, mark private
+  mark roam
+  take node, like expression
+  take replacements, like hash text, text
+  like expression
+
+  sift node
+    case variable
+      take name
+      take span, name variable-span
+      take type, name variable-type
+      case replacements.has(name)
+        firm bound, make binding.local
+        back
+          make expression.variable
+            bind name, replacements.get(name)
+            bind binding, make some, bound
+            bind span, variable-span
+            bind type, variable-type
+      back node
+    case template
+      take parts
+      flex next-parts, make list
+      walk parts
+        take part
+        sift part
+          case value
+            take value, name inner
+            save part.value, rewrite-expression-names(inner, replacements)
+            next-parts.push(part)
+          case chunk
+            next-parts.push(part)
+      save node.parts, next-parts
+    case binary
+      take left
+      take right
+      save node.left, rewrite-expression-names(left, replacements)
+      save node.right, rewrite-expression-names(right, replacements)
+    case unary
+      take operand
+      save node.operand, rewrite-expression-names(operand, replacements)
+    case call
+      take callee
+      take args, name call-arguments
+      take lace-into
+      save node.callee, rewrite-expression-names(callee, replacements)
+      save node.args, rewrite-expression-list(call-arguments, replacements)
+      save node.lace-into, rewrite-maybe-expression(lace-into, replacements)
+    case array
+      take items
+      save node.items, rewrite-expression-list(items, replacements)
+    case map
+      take entries
+      flex next-entries, make list
+      walk entries
+        take entry
+        save entry.key, rewrite-expression-names(entry.key, replacements)
+        save entry.value, rewrite-expression-names(entry.value, replacements)
+        next-entries.push(entry)
+      save node.entries, next-entries
+    case record
+      take fields
+      take positional
+      take base
+      flex next-fields, make list
+      walk fields
+        take field
+        save field.value, rewrite-expression-names(field.value, replacements)
+        next-fields.push(field)
+      save node.fields, next-fields
+      case is-above(positional.length, 0)
+        save node.positional, rewrite-expression-list(positional, replacements)
+      save node.base, rewrite-maybe-expression(base, replacements)
+    case member
+      take target
+      take index
+      save node.target, rewrite-expression-names(target, replacements)
+      save node.index, rewrite-maybe-expression(index, replacements)
+    case await
+      take expr, name awaited
+      save node.expr, rewrite-expression-names(awaited, replacements)
+    case closure
+      take body
+      flex empty-skip, like hash text, number
+        make hash
+      save node.body
+        rewrite-block-hoisted
+          bind block, body
+          bind replacements, replacements
+          bind drop-pushes, empty-skip
+    case conditional
+      take branches
+      take otherwise
+      flex next-branches, make list
+      walk branches
+        take branch
+        save branch.cond, rewrite-expression-names(branch.cond, replacements)
+        save branch.value, rewrite-expression-names(branch.value, replacements)
+        next-branches.push(branch)
+      save node.branches, next-branches
+      save node.otherwise, rewrite-maybe-expression(otherwise, replacements)
+    miss firm idle, 0
+
+  back node
+
+# roam-reason: mutually recursive structural AST rewriter over finite statement blocks
+task rewrite-block-hoisted, mark private
+  mark roam
+  take block, like list statement
+  take replacements, like hash text, text
+  take drop-pushes, like hash text, number
+  like list statement
+
+  flex rewritten, make list
+  flex position, 0
+  walk case, is-below(position, block.length)
+    firm current, block.get(position)
+    sift current
+      case let
+        take name
+        take init
+        case replacements.has(name)
+          save position, add(position, add(1, drop-pushes.get-or(name, 0)))
+          turn next
+        save current.init, rewrite-expression-names(init, replacements)
+      case assign
+        take target
+        take value
+        save current.target, rewrite-expression-names(target, replacements)
+        save current.value, rewrite-expression-names(value, replacements)
+      case expression
+        take expr, name inner-expression
+        save current.expr, rewrite-expression-names(inner-expression, replacements)
+      case if
+        take branches
+        take otherwise
+        flex next-branches, make list
+        walk branches
+          take branch
+          save branch.cond, rewrite-expression-names(branch.cond, replacements)
+          save branch.body
+            rewrite-block-hoisted
+              bind block, branch.body
+              bind replacements, replacements
+              bind drop-pushes, drop-pushes
+          next-branches.push(branch)
+        save current.branches, next-branches
+        save current.otherwise
+          rewrite-maybe-block
+            bind value, otherwise
+            bind replacements, replacements
+            bind drop-pushes, drop-pushes
+      case while
+        take cond, name condition-expression
+        take body
+        take must, name invariants
+        take down, name measure
+        save current.cond, rewrite-expression-names(condition-expression, replacements)
+        save current.body
+          rewrite-block-hoisted
+            bind block, body
+            bind replacements, replacements
+            bind drop-pushes, drop-pushes
+        case is-above(invariants.length, 0)
+          save current.must, rewrite-expression-list(invariants, replacements)
+        save current.down, rewrite-maybe-expression(measure, replacements)
+      case for-each
+        take iterable
+        take body
+        take must, name invariants
+        save current.iterable, rewrite-expression-names(iterable, replacements)
+        save current.body
+          rewrite-block-hoisted
+            bind block, body
+            bind replacements, replacements
+            bind drop-pushes, drop-pushes
+        case is-above(invariants.length, 0)
+          save current.must, rewrite-expression-list(invariants, replacements)
+      case match
+        take subject
+        take cases
+        take otherwise
+        save current.subject, rewrite-expression-names(subject, replacements)
+        flex next-cases, make list
+        walk cases
+          take arm
+          save arm.guard, rewrite-maybe-expression(arm.guard, replacements)
+          save arm.body
+            rewrite-block-hoisted
+              bind block, arm.body
+              bind replacements, replacements
+              bind drop-pushes, drop-pushes
+          next-cases.push(arm)
+        save current.cases, next-cases
+        save current.otherwise
+          rewrite-maybe-block
+            bind value, otherwise
+            bind replacements, replacements
+            bind drop-pushes, drop-pushes
+      case guard
+        take body
+        take catches
+        take finally
+        save current.body
+          rewrite-block-hoisted
+            bind block, body
+            bind replacements, replacements
+            bind drop-pushes, drop-pushes
+        flex next-catches, make list
+        walk catches
+          take clause
+          save clause.body
+            rewrite-block-hoisted
+              bind block, clause.body
+              bind replacements, replacements
+              bind drop-pushes, drop-pushes
+          next-catches.push(clause)
+        save current.catches, next-catches
+        save current.finally
+          rewrite-maybe-block
+            bind value, finally
+            bind replacements, replacements
+            bind drop-pushes, drop-pushes
+      case return
+        take value
+        save current.value, rewrite-maybe-expression(value, replacements)
+      case throw
+        take value
+        save current.value, rewrite-expression-names(value, replacements)
+      case hold
+        take expr, name check-expression
+        save current.expr, rewrite-expression-names(check-expression, replacements)
+      case function
+        take body
+        save current.body
+          rewrite-block-hoisted
+            bind block, body
+            bind replacements, replacements
+            bind drop-pushes, drop-pushes
+      miss firm idle, 0
+
+    rewritten.push(current)
+    save position, add(position, 1)
+
+  back rewritten
+
+# ---- public pass entrypoint ----
+
+task register-hoisted-constant, mark private
+  take state, like hoist-constants-state
+  take candidate, like local-hoist-candidate
+  like text
+
+  flex lookup, state.hoisted-strings-by-key
+  case candidate.is-list
+    save lookup, state.hoisted-tables-by-key
+
+  case lookup.has(candidate.dedup-key)
+    back lookup.get(candidate.dedup-key)
+
+  firm hoisted-name, allocate-hoisted-name(state, candidate.is-list)
+  lookup.set(candidate.dedup-key, hoisted-name)
+  state.hoisted-statements.push
+    make statement.let
+      bind name, hoisted-name
+      bind init, candidate.init-expression
+      bind mutable, false
+      bind span, candidate.origin-span
+      bind type, candidate.declared-type
+  back hoisted-name
+
+# Hoist provably read-only function-local constant literal lists
+# and static string literals to deduplicated top-level `firm`
+# bindings (`__const-table-<n>`, `__const-string-<n>`).
+task hoist-constants, mark roam
+  take program, like list statement
+  like list statement
+
+  firm state
+    make hoist-constants-state
+      bind used-spelled, make hash
+      bind next-table-index, 0
+      bind next-string-index, 0
+      bind hoisted-tables-by-key, make hash
+      bind hoisted-strings-by-key, make hash
+      bind hoisted-statements, make list
+
+  survey-program-names(program, state)
+
+  flex rewritten-program, make list
+  walk program
+    take top
+    sift top
+      case function
+        take params, name function-parameters
+        take body
+        take stub
+        take span, name function-span
+
+        case or(stub, is-same(body.length, 0))
+          rewritten-program.push(top)
+          turn next
+
+        firm origin-file, span-file-of(function-span)
+        flex parameter-names, like hash text, boolean
+          make hash
+        walk function-parameters
+          take parameter
+          parameter-names.set(parameter.name, true)
+
+        firm scan-context
+          build-local-scan-context
+            bind origin-file, origin-file
+            bind body, body
+            bind parameter-names, parameter-names
+        collect-local-candidates
+          bind block, body
+          bind in-loop, false
+          bind context, scan-context
+        case is-same(scan-context.candidates.length, 0)
+          rewritten-program.push(top)
+          turn next
+
+        flex tracked-lists, like hash text, boolean
+          make hash
+        flex skip-pushes, like hash text, number
+          make hash
+        walk scan-context.candidates
+          take candidate
+          case candidate.is-list
+            tracked-lists.set(candidate.local-name, true)
+            skip-pushes.set(candidate.local-name, candidate.collapsed-push-count)
+
+        flex disqualified-lists, like hash text, boolean
+          make hash
+        case is-above(tracked-lists.keys().length, 0)
+          firm local-usage
+            make readonly-usage-state
+              bind tracked, tracked-lists
+              bind string-tracked, make hash
+              bind disqualified, make hash
+              bind assigned-strings, make hash
+              bind declared-file, make hash
+              bind cross-file, make hash
+              bind skip-pushes, skip-pushes
+              bind track-locals, true
+              bind current-file, origin-file
+              bind string-seen, make hash
+              bind string-pool, make list
+          flex empty-shadow, like hash text, boolean
+            make hash
+          visit-readonly-block
+            bind block, body
+            bind state, local-usage
+            bind shadowed, empty-shadow
+          save disqualified-lists, local-usage.disqualified
+
+        flex replacements, like hash text, text
+          make hash
+        flex drop-pushes, like hash text, number
+          make hash
+        walk scan-context.candidates
+          take candidate
+          case and(candidate.is-list, disqualified-lists.has(candidate.local-name))
+            turn next
+          replacements.set(candidate.local-name, register-hoisted-constant(state, candidate))
+          drop-pushes.set(candidate.local-name, candidate.collapsed-push-count)
+
+        case is-above(replacements.keys().length, 0)
+          save top.body
+            rewrite-block-hoisted
+              bind block, body
+              bind replacements, replacements
+              bind drop-pushes, drop-pushes
+
+        rewritten-program.push(top)
+      miss
+        rewritten-program.push(top)
+
+  case is-same(state.hoisted-statements.length, 0)
+    back program
+
+  flex output, make list
+  flex inserted, false
+  walk rewritten-program
+    take entry
+    case not(inserted)
+      sift entry
+        case function
+          walk state.hoisted-statements
+            take hoisted
+            output.push(hoisted)
+          save inserted, true
+        miss firm idle, 0
+    output.push(entry)
+
+  case not(inserted)
+    walk state.hoisted-statements
+      take hoisted
+      output.push(hoisted)
+
+  back output

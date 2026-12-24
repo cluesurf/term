@@ -1,0 +1,378 @@
+# Shared `lace` AST desugaring (`compile/lace/desugar`) and direct
+# WebAssembly (WAT + binary) & LLVM IR lowering regression suite.
+#
+# Verifies:
+# - `desugar-lace-body` zero-cost flat elision vs lazy `indent`, `walk` + `join`, and `sift`
+# - `desugar-lace-body` `mark bytes` lowering (`u8`, `u32-le`, `varint`, `align`, `span`, `utf8`)
+# - Real end-to-end WASM (WAT + binary octets) and LLVM IR output for text & bytes `lace`
+#   declarations with zero fragment gaps and zero placeholder `""` or `lace-bytes` stubs
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains
+
+load @term/compiler/parser/diagnostic
+  find zero-span
+
+load @term/compiler/compile/hvm
+  find fragment-gap
+
+load @term/compiler/compile/lace/desugar
+  find desugar-lace-body
+  find desugar-lace-function
+
+load @term/compiler/compile/lace/form
+  find lace-declaration
+  find lace-expression
+  find lace-integer-kind
+  find lace-mode
+  find lace-parameter
+  find lace-span-kind
+  find lace-step
+  find lace-value-type
+  find make-lace-list-type
+
+load @term/compiler/compile/llvm
+  find emit-llvm-ir
+
+load @term/compiler/compile/node
+  find statement
+
+load @term/compiler/compile/wasm
+  find emit-wasm-octets
+  find emit-wasm-wat
+
+load ../support/compiling
+  find compile-choice
+  find front-end
+
+task has-let-named, mark private
+  take statements, like list, like statement
+  take target-name, like text
+  like boolean
+
+  walk statements
+    take current
+
+    sift current
+      case let
+        case is-equal(name, target-name)
+          back true
+      miss
+        flex idle, 0
+
+  back false
+
+task has-while-statement, mark private
+  take statements, like list, like statement
+  like boolean
+
+  walk statements
+    take current
+
+    sift current
+      case while
+        back true
+      miss
+        flex idle, 0
+
+  back false
+
+task has-throw-statement, mark private
+  take statements, like list, like statement
+  like boolean
+
+  walk statements
+    take current
+
+    sift current
+      case throw
+        back true
+      miss
+        flex idle, 0
+
+  back false
+
+# ---- 1. Direct `desugar-lace-body` unit checks (flat elision, lazy indent, walk+join, bytes) ----
+
+test 'desugar-lace-body elides layout locals for flat text laces and emits lazy indent + indexed walk loops when needed'
+  flex flat-parameters, like list, like lace-parameter
+    make list
+  flat-parameters.push
+    make lace-parameter
+      bind name, 'name'
+      bind value-type, make lace-value-type.text-type
+
+  flex flat-steps, like list, like lace-step
+    make list
+  flat-steps.push
+    make lace-step.emit-literal
+      bind content, 'hello '
+  flat-steps.push
+    make lace-step.emit-expression
+      bind value
+        make lace-expression.variable-read
+          bind name, 'name'
+          bind value-type, make lace-value-type.text-type
+
+  firm flat-declaration
+    make lace-declaration
+      bind name, 'greet-flat'
+      bind mode, make lace-mode.text
+      bind parameters, flat-parameters
+      bind body, flat-steps
+
+  firm flat-body, desugar-lace-body(flat-declaration, zero-span())
+
+  want has-let-named(flat-body, '__lace-out')
+  want not(has-let-named(flat-body, '__lace-indent'))
+  want not(has-let-named(flat-body, '__lace-line-start'))
+
+  flex indented-parameters, like list, like lace-parameter
+    make list
+  indented-parameters.push
+    make lace-parameter
+      bind name, 'items'
+      bind value-type, make-lace-list-type(make lace-value-type.text-type)
+
+  flex loop-body, like list, like lace-step
+    make list
+  loop-body.push
+    make lace-step.emit-expression
+      bind value
+        make lace-expression.variable-read
+          bind name, 'item'
+          bind value-type, make lace-value-type.text-type
+
+  flex indent-body, like list, like lace-step
+    make list
+  indent-body.push
+    make lace-step.walk-step
+      bind collection
+        make lace-expression.variable-read
+          bind name, 'items'
+          bind value-type, make-lace-list-type(make lace-value-type.text-type)
+      bind item-name, 'item'
+      bind separator, make some, ', '
+      bind body, loop-body
+      bind separator-steps, make list
+  indent-body.push(make lace-step.emit-line)
+
+  flex indented-steps, like list, like lace-step
+    make list
+  indented-steps.push
+    make lace-step.emit-literal
+      bind content, 'list:'
+  indented-steps.push(make lace-step.emit-line)
+  indented-steps.push
+    make lace-step.emit-indent
+      bind body, indent-body
+
+  firm indented-declaration
+    make lace-declaration
+      bind name, 'render-indented'
+      bind mode, make lace-mode.text
+      bind parameters, indented-parameters
+      bind body, indented-steps
+      bind indent-unit, '  '
+
+  firm indented-body, desugar-lace-body(indented-declaration, zero-span())
+
+  want has-let-named(indented-body, '__lace-out')
+  want has-let-named(indented-body, '__lace-indent')
+  want has-let-named(indented-body, '__lace-line-start')
+  want not(has-throw-statement(indented-body))
+
+test 'desugar-lace-body lowers mark bytes declarations with u8, u32-le, varint, align, and span into real byte-buffer AST'
+  flex parameters, like list, like lace-parameter
+    make list
+  parameters.push
+    make lace-parameter
+      bind name, 'count'
+      bind value-type, make lace-value-type.number-type
+
+  flex span-body, like list, like lace-step
+    make list
+  span-body.push
+    make lace-step.emit-integer
+      bind kind, make lace-integer-kind.unsigned-8
+      bind value
+        make lace-expression.number-literal
+          bind value, 7
+  span-body.push
+    make lace-step.emit-integer
+      bind kind, make lace-integer-kind.variable-integer
+      bind value
+        make lace-expression.variable-read
+          bind name, 'count'
+          bind value-type, make lace-value-type.number-type
+
+  flex steps, like list, like lace-step
+    make list
+  steps.push
+    make lace-step.emit-integer
+      bind kind, make lace-integer-kind.unsigned-32-little
+      bind value
+        make lace-expression.number-literal
+          bind value, 16909060
+  steps.push
+    make lace-step.emit-span
+      bind kind, make lace-span-kind.unsigned-16-little
+      bind body, span-body
+  steps.push
+    make lace-step.emit-align
+      bind alignment, 4
+
+  firm declaration
+    make lace-declaration
+      bind name, 'encode-packet'
+      bind mode, make lace-mode.bytes
+      bind parameters, parameters
+      bind body, steps
+
+  firm body, desugar-lace-body(declaration, zero-span())
+
+  want has-let-named(body, '__lace-buf')
+  want has-while-statement(body)
+  want not(has-throw-statement(body))
+
+# ---- 2. End-to-end WASM & LLVM lowering for text `lace` (lazy indent + walk + join + sift) ----
+
+firm text-lace-program
+  role term
+    form item-kind
+      case heading
+        link label, like text
+      case divider
+
+    lace render-doc
+      take title, like text
+      take items, like list, like text
+      take kind, like item-kind
+
+      'title: \{title\}'
+      line
+      indent
+        walk items, join ', '
+          take entry
+          entry
+        line
+        line
+        sift kind
+          case heading
+            take label
+            'head: \{label\}'
+          case divider
+            '---'
+        line
+
+test 'text lace with lazy indent, walk join, and sift lowers to non-placeholder WASM and LLVM IR with zero gaps'
+  firm checked
+    front-end text-lace-program
+      make compile-choice
+        bind file, 'text-lace.term'
+        bind lean, true
+
+  flex wat-gaps, like list, like fragment-gap
+    make list
+  firm wat, emit-wasm-wat(checked.program, wat-gaps)
+
+  want is-equal(wat-gaps.length, 0)
+  want contains(wat, '(func $render_doc (export "render-doc")')
+  want contains(wat, 'call $__term_str_concat')
+  want contains(wat, 'call $__term_array_get_i32')
+  want contains(wat, 'loop')
+  want contains(wat, '"title: "')
+  want contains(wat, '", "')
+  want contains(wat, '"head: "')
+
+  flex bin-gaps, like list, like fragment-gap
+    make list
+  firm octets, emit-wasm-octets(checked.program, bin-gaps)
+
+  want is-equal(bin-gaps.length, 0)
+  want is-above(octets.length, 128)
+  want is-equal(octets.get(0), 0)
+  want is-equal(octets.get(1), 97)
+  want is-equal(octets.get(2), 115)
+  want is-equal(octets.get(3), 109)
+  want is-equal(octets.get(4), 1)
+
+  flex llvm-gaps, like list, like fragment-gap
+    make list
+  firm ir, emit-llvm-ir(checked.program, llvm-gaps)
+
+  want is-equal(llvm-gaps.length, 0)
+  want contains(ir, 'define \{ ptr, i64 \} @render_doc(')
+  want contains(ir, '@.str.')
+  want contains(ir, 'declare \{ ptr, i64 \} @__term_text_concat(\{ ptr, i64 \}, \{ ptr, i64 \})')
+  want contains(ir, 'call \{ ptr, i64 \} @__term_text_concat(')
+  want contains(ir, 'call i64 @__term_list_length(')
+  want contains(ir, 'switch i32')
+  want contains(ir, 'while.cond.')
+
+# ---- 3. End-to-end WASM & LLVM lowering for `mark bytes` `lace` (`u8`, `u32-le`, `varint`, `align`, `utf8`) ----
+
+firm bytes-lace-program
+  role term
+    lace encode-frame
+      mark bytes
+      take version, like number
+      take payload-size, like number
+
+      u8 version
+      u32-le payload-size
+      varint payload-size
+      utf8 'TERM'
+      align 4
+
+test 'mark bytes lace lowers u8, u32-le, varint, utf8, and align to real WASM and LLVM IR with zero gaps'
+  firm checked
+    front-end bytes-lace-program
+      make compile-choice
+        bind file, 'bytes-lace.term'
+        bind lean, true
+
+  flex wat-gaps, like list, like fragment-gap
+    make list
+  firm wat, emit-wasm-wat(checked.program, wat-gaps)
+
+  want is-equal(wat-gaps.length, 0)
+  want contains(wat, '(func $encode_frame (export "encode-frame")')
+  want contains(wat, 'call $__term_make_bytes')
+  want contains(wat, 'call $__term_bytes_set')
+  want contains(wat, 'call $__term_array_push_i64')
+  want contains(wat, 'i64.and')
+  want contains(wat, 'i64.shr_u')
+  want not(contains(wat, 'lace-bytes'))
+
+  flex bin-gaps, like list, like fragment-gap
+    make list
+  firm octets, emit-wasm-octets(checked.program, bin-gaps)
+
+  want is-equal(bin-gaps.length, 0)
+  want is-above(octets.length, 128)
+  want is-equal(octets.get(0), 0)
+  want is-equal(octets.get(1), 97)
+  want is-equal(octets.get(2), 115)
+  want is-equal(octets.get(3), 109)
+
+  flex llvm-gaps, like list, like fragment-gap
+    make list
+  firm ir, emit-llvm-ir(checked.program, llvm-gaps)
+
+  want is-equal(llvm-gaps.length, 0)
+  want contains(ir, 'define ptr @encode_frame(i64 %version, i64 %payload_size)')
+  want contains(ir, 'declare ptr @__term_bytes_make(i64)')
+  want contains(ir, 'declare void @__term_bytes_set(ptr, i64, i64)')
+  want contains(ir, 'call ptr @__term_bytes_make(')
+  want contains(ir, 'call void @__term_bytes_set(')
+  want contains(ir, 'call void @__term_list_push_i64(')
+  want contains(ir, 'and i64')
+  want contains(ir, 'lshr i64')
+  want not(contains(ir, 'lace-bytes'))

@@ -122,6 +122,7 @@ load @term/compiler/compile/backend/shapes
 load @term/compiler/compile/backend/names
   find host-spelled
   find names-in
+  find let-names
   find text-append-of
   find ascii-char-append
   find map-update-of
@@ -129,6 +130,9 @@ load @term/compiler/compile/backend/names
   find empty-text
   find declared-later
   find fill
+
+load @term/compiler/ir/constant-pool
+  find constant-list-summary
 
 load @term/compiler/compile/node/children
   find node-handle
@@ -484,6 +488,10 @@ form swift-facts
       take left, like expression
       take right, like expression
       like boolean
+  link readonly-literal-lists
+    like hash
+      like text
+      like constant-list-summary
 
 # ---- parallel walk slot staging ----
 form swift-parallel-slot
@@ -4934,6 +4942,24 @@ task collection-expr
 
       save at, add(at, 1)
 
+    # fast path: single-element replacement splice(index, 1, item) emits
+    # direct O(1) indexed write without allocating an intermediate `[T]` array
+    case
+      and
+        is-equal(rest.length, 1)
+        is-equal(second, '1')
+
+      firm single-item, get(rest, 0)
+      firm fast-body
+        'let __l = {target}; let __s = min(max({first}, 0), __l.data.count); let __item = {single-item}; if __s < __l.data.count \{ __l.data[__s] = __item \} else \{ __l.data.append(__item) \}; return __l.data.count'
+
+      case
+        and
+          is-below(index-of(fast-body, 'try '), 0)
+          is-below(index-of(fast-body, 'await '), 0)
+
+        back '(\{ () -> Int in {fast-body} \})()'
+
     back '{target}.splicing({first}, {second}, [{join-texts(rest, ', ')}])'
 
   back ''
@@ -5053,6 +5079,7 @@ task emit-record
     case record
       take name, name record-name
       take fields, name record-fields
+      take base, name record-base
       flex node-type, expression-type(node)
 
       # zero-cost proof erasure: constructing an erased
@@ -5319,6 +5346,73 @@ task emit-record
                 miss
                   tuple-values.push(empty-of(make(some, field.type)))
           back '({join-texts(tuple-values, ', ')})'
+
+        sift record-base
+          case some
+            take base-expression
+            save st.carrier-count, add(st.carrier-count, 1)
+            firm base-binding, '__base{st.carrier-count}'
+            flex base-text
+              emit-expr
+                bind node, base-expression
+                bind field-scope, field-scope
+                bind st, st
+                bind facts, facts
+
+            flex spread-parts, make list
+            flex uses-base-binding, false
+
+            walk declared
+              take field
+
+              case lazy-pin-names.has(field.name)
+                turn next
+
+              case
+                swift-is-erased-type
+                  bind given, field.type
+                  bind inspect-forms, facts.inspect-forms
+                  bind erased-vars, record-ev
+
+                turn next
+
+              fork
+                case given.has(field.name)
+                  save st.slot-throws, type-raises make some, field.type
+                  flex field-text
+                    field-value record-name
+                      field.name
+                      given.get(field.name)
+                      declared
+                      field-scope
+                      st
+                      facts
+                  save st.slot-throws, false
+
+                  spread-parts.push('{camel(field.name)}: {field-text}')
+                miss
+                  save uses-base-binding, true
+                  spread-parts.push('{camel(field.name)}: {base-binding}.{camel(field.name)}')
+
+            flex bind-line, 'let _ = {base-text}'
+
+            case uses-base-binding
+              save bind-line, 'let {base-binding} = {base-text}'
+
+            flex body-text, '{bind-line}; return {pascal(record-name)}({join-texts(spread-parts, ', ')})'
+            flex has-try, is-minimum(index-of(body-text, 'try '), 0)
+            flex has-await, is-minimum(index-of(body-text, 'await '), 0)
+
+            case and(has-await, has-try)
+              back '({try-word(st)} await (\{ () async throws in {body-text} \})())'
+            case has-try
+              back '({try-word(st)} (\{ () throws in {body-text} \})())'
+            case has-await
+              back '(await (\{ () async in {body-text} \})())'
+
+            back '(\{ {body-text} \})()'
+          case none
+            flex nothing, 0
 
         flex parts, make list
 
@@ -7126,6 +7220,63 @@ task emit-let
 
       flex type-kind, kind-of(let-type)
 
+      # a provably read-only top-level literal table is emitted
+      # once at file scope as a plain Swift value `Array` (never a
+      # `SeedList` heap wrapper)
+      flex is-top-level-let, false
+
+      sift st.current-fn
+        case none
+          save is-top-level-let, true
+        case some
+          flex nothing, 0
+
+      case
+        and
+          is-top-level-let
+          not(let-mutable)
+          facts.readonly-literal-lists.has(let-name)
+
+        sift let-init
+          case array
+            take items, name literal-items
+            firm list-summary, facts.readonly-literal-lists.get(let-name)
+            flex swift-elem, ''
+
+            fork
+              case is-equal(list-summary.element-kind, 'string')
+                save swift-elem, 'String'
+              case is-equal(list-summary.element-kind, 'integer')
+                save swift-elem, 'Int'
+              case is-equal(list-summary.element-kind, 'float')
+                save swift-elem, 'Double'
+              case is-equal(list-summary.element-kind, 'boolean')
+                save swift-elem, 'Bool'
+              miss save swift-elem, ''
+
+            case is-present(swift-elem)
+              flex rendered-items, make list
+
+              walk literal-items
+                take one
+                rendered-items.push
+                  emit-expr
+                    bind node, one
+                    bind field-scope, field-scope
+                    bind st, st
+                    bind facts, facts
+
+              flex visibility, ''
+
+              case list-summary.file-local
+                save visibility, 'private '
+
+              save st.plain-names.{let-name}, 'read'
+
+              back '{visibility}let {vname(let-name)}: [{swift-elem}] = [{join-texts(rendered-items, ', ')}]'
+
+          miss flex nothing, 0
+
       # a strictly non-escaping local numeric list is an unboxed
       # `ContiguousArray<Int>` or `ContiguousArray<Double>`
       case
@@ -7156,8 +7307,9 @@ task emit-let
 
         back '{keyword} {vname(let-name)}: ContiguousArray<{elem-text}\> = []'
 
-      # an owned list local is a plain array: made empty, or
-      # taken as it is from a fresh task
+      # an owned list local is a plain array: made empty,
+      # initialized from a non-spread array literal, or taken as
+      # it is from a fresh task
       case
         and
           st.owned-names.has(let-name)
@@ -7168,12 +7320,6 @@ task emit-let
         case st.owned-names.get(let-name)
           save keyword, 'var'
 
-        sift let-init
-          case call
-            flex made, emit-raw(let-init, field-scope, st, facts)
-            back '{keyword} {vname(let-name)} = {made}'
-          miss flex nothing, 0
-
         flex element-text, ''
 
         sift let-type
@@ -7182,6 +7328,34 @@ task emit-let
             save element-text, swift-element(list-type, st, facts)
           case none
             flex nothing, 0
+
+        sift let-init
+          case call
+            flex made
+              emit-raw
+                bind node, let-init
+                bind field-scope, field-scope
+                bind st, st
+                bind facts, facts
+
+            back '{keyword} {vname(let-name)} = {made}'
+          case array
+            take items, name owned-items
+
+            case is-above(owned-items.length, 0)
+              flex rendered-items, make list
+
+              walk owned-items
+                take one
+                rendered-items.push
+                  emit-expr
+                    bind node, one
+                    bind field-scope, field-scope
+                    bind st, st
+                    bind facts, facts
+
+              back '{keyword} {vname(let-name)}: [{element-text}] = [{join-texts(rendered-items, ', ')}]'
+          miss flex nothing, 0
 
         back '{keyword} {vname(let-name)}: [{element-text}] = []'
 
@@ -7837,6 +8011,14 @@ task emit-expression-statement
           st.erased-vars
 
         back ''
+
+      # unit expression in statement position (e.g. `pass`) emits `_ = ()`
+      # so every Swift statement position (`if`, `switch` case, `catch`,
+      # function body) compiles with zero unused-expression warnings
+      sift expr
+        case unit
+          back '_ = ()'
+        miss flex nothing, 0
 
       # a map entry updated from its own value is one probe
       # through the ordered map's `update`
@@ -10965,6 +11147,22 @@ task emit-function
       save st.contiguous-mutable, contiguous-mut
       save st.emitting-fresh, facts.fresh-lists.has(fn-name)
       flex plain, make hash
+      flex shadowed-locals, make hash
+
+      walk fn-params
+        take param
+        shadowed-locals.set(param.name, true)
+
+      walk let-names(fn-body)
+        take local-name
+        shadowed-locals.set(local-name, true)
+
+      walk facts.readonly-literal-lists.keys()
+        take const-name
+
+        case not(shadowed-locals.has(const-name))
+          save plain.{const-name}, 'read'
+
       save at, 0
 
       walk fn-params

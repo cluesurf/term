@@ -2197,7 +2197,20 @@ task fill-record
           miss flex nothing, 0
 
         case not(inside-own-ctor)
-          back lower-constructor-record(state, top, node, ctor-fn)
+          sift base
+            case some
+              error state
+                top
+                span
+                '"{name}" defines a custom `hook make` constructor and cannot be spread directly with `base`'
+              back node
+            case none
+              back
+                lower-constructor-record
+                  bind state, state
+                  bind top, top
+                  bind node, node
+                  bind ctor-fn, ctor-fn
 
       case not(state.forms.has(name))
         back fill-variant(state, top, node)
@@ -2242,6 +2255,30 @@ task fill-record
 
     miss back node
 
+task is-maybe-type
+  take given, like type
+  like boolean
+  mark private
+
+  sift given
+    case named
+      take name, name named-name
+      back is-equal(named-name, 'maybe')
+    miss back false
+
+task none-expression
+  take at, like span
+  like expression
+  mark private
+
+  back
+    make expression.record
+      bind name, 'none'
+      bind owner, 'maybe'
+      bind fields, make list
+      bind function-free, true
+      bind span, at
+
 task fill-defaults
   take state, like extend-state
   take top, like statement
@@ -2257,6 +2294,13 @@ task fill-defaults
   sift node
     case record
       flex given-fields, fields
+      flex has-base, false
+
+      sift base
+        case some
+          save has-base, true
+        case none
+          save has-base, false
 
       # Compute active constant pins and pinned field names (both constant
       # and lazy pins) before injecting parent `fall` defaults, so a child
@@ -2288,63 +2332,76 @@ task fill-defaults
             expression-span(field.value)
             '"{field.name}" is pinned by "{rt-name}" and cannot be given here'
 
-      walk rt-fields
-        take field
-
-        sift field.fallback
-          case some
-            take fallback
-
-            case
-              and
-                not(has-text(pin-names, field.name))
-                not(has-text(names-given(given-fields), field.name))
-
-              given-fields.push(new-field(field.name, copy-expression(fallback)))
-          case none
-            flex nothing, 0
-
-      # A field with no `need false` and no `fall` is required,
-      # and a construction that leaves it out is refused. An
-      # exception's own fields are the runtime's to fill, and a
-      # pin (constant or lazy) fills its field below
-      case is-equal(rt-chain.length, 0)
-        flex pinned, names-given(rt-pins)
-
-        walk rt-lazy-pins
-          take lazy-pin
-          pinned.push(lazy-pin.name)
-
-        flex missing, make list
-
+      # When spreading from an existing `base` record, omitted fields come
+      # from `base`, so skip injecting `fall` defaults, `none` for omitted
+      # `maybe` fields, missing-required-field errors, and redundant pins.
+      case not(has-base)
         walk rt-fields
           take field
 
-          case
-            and
-              not(field.optional)
-              and not(has-text(pinned, field.name)), not(has-text(names-given(given-fields), field.name))
+          sift field.fallback
+            case some
+              take fallback
 
-            missing.push('"{field.name}"')
+              case
+                and
+                  not(has-text(pin-names, field.name))
+                  not(has-text(names-given(given-fields), field.name))
 
-        case is-above(missing.length, 0)
-          flex which, 'each'
+                given-fields.push(new-field(field.name, copy-expression(fallback)))
+            case none
+              case
+                and
+                  not(field.optional)
+                  and
+                    is-maybe-type(field.type)
+                    and
+                      not(has-text(pin-names, field.name))
+                      not(has-text(names-given(given-fields), field.name))
 
-          case is-equal(missing.length, 1)
-            save which, 'it'
+                given-fields.push(new-field(field.name, none-expression(span)))
 
-          flex listed, join(missing, ', ')
+        # A field with no `need false` and no `fall` is required,
+        # and a construction that leaves it out is refused. An
+        # exception's own fields are the runtime's to fill, and a
+        # pin (constant or lazy) fills its field below
+        case is-equal(rt-chain.length, 0)
+          flex pinned, names-given(rt-pins)
 
-          error state
-            top
-            span
-            '"{rt-name}" needs {listed}, which this construction leaves out. Give {which} with `bind`, or mark the field `need false` or give it a `fall`'
+          walk rt-lazy-pins
+            take lazy-pin
+            pinned.push(lazy-pin.name)
 
-      walk pins
-        take pin
+          flex missing, make list
 
-        case not(has-text(names-given(given-fields), pin.name))
-          given-fields.push(new-field(pin.name, copy-expression(pin.value)))
+          walk rt-fields
+            take field
+
+            case
+              and
+                not(field.optional)
+                and not(has-text(pinned, field.name)), not(has-text(names-given(given-fields), field.name))
+
+              missing.push('"{field.name}"')
+
+          case is-above(missing.length, 0)
+            flex which, 'each'
+
+            case is-equal(missing.length, 1)
+              save which, 'it'
+
+            flex listed, join(missing, ', ')
+
+            error state
+              top
+              span
+              '"{rt-name}" needs {listed}, which this construction leaves out. Give {which} with `bind`, or mark the field `need false` or give it a `fall`'
+
+        walk pins
+          take pin
+
+          case not(has-text(names-given(given-fields), pin.name))
+            given-fields.push(new-field(pin.name, copy-expression(pin.value)))
 
       save node.fields, given-fields
 
@@ -2604,10 +2661,14 @@ task fill-raise
 
           case none
             case not(field.optional)
-              error state
-                top
-                at
-                '"{form-name}" needs "{field.name}", which this raise does not give'
+              fork
+                case is-maybe-type(field.type)
+                  link-fields.push(new-field(field.name, none-expression(at)))
+                miss
+                  error state
+                    top
+                    at
+                    '"{form-name}" needs "{field.name}", which this raise does not give'
 
       flex fields-out, make list
 
@@ -2841,6 +2902,18 @@ task walk-record
   sift node
     case record
       save node.fields, walk-fields(state, top, fields)
+
+      sift base
+        case some
+          take base-expression
+          flex walked-base
+            walk-expression
+              bind state, state
+              bind top, top
+              bind node, base-expression
+          save node.base, make some, walked-base
+        case none
+          flex nothing, 0
     miss flex nothing, 0
 
   back node
@@ -3646,6 +3719,13 @@ task collect-pin-variables-into
       walk fields
         take field
         collect-pin-variables-into(field.value, found)
+
+      sift base
+        case some
+          take base-expression
+          collect-pin-variables-into(base-expression, found)
+        case none
+          flex nothing, 0
     case conditional
       walk branches
         take branch
@@ -3860,6 +3940,7 @@ task prepare-function-packs-and-ctor
                 case
                   and
                     not(field.optional)
+                    not(is-maybe-type(field.type))
                     not(has-fall)
                     not(has-text(owner-pinned, field.name))
                     not(has-text(initialized, field.name))
@@ -4016,7 +4097,8 @@ task lower-ctor-body
               take fall-expr
               record-fields.push(new-field(field.name, copy-expression(fall-expr)))
             case none
-              flex nothing, 0
+              case and(not(field.optional), is-maybe-type(field.type))
+                record-fields.push(new-field(field.name, none-expression(at)))
 
     flex built-self, record-expression(owner-name, record-fields, at)
     rewritten.push

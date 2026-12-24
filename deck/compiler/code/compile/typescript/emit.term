@@ -118,6 +118,9 @@ load @term/compiler/compile/backend/shapes
 load @term/compiler/compile/parallel-lower
   find parallel-walk-fact
 
+load @term/compiler/ir/constant-pool
+  find constant-list-summary
+
 load @term/compiler/compile/backend/names
   find host-spelled
   find names-in
@@ -484,6 +487,10 @@ form emit-facts, mark shared
     like task
       take node, like statement
       like maybe, like parallel-walk-fact
+  link readonly-literal-lists
+    like hash
+      like text
+      like constant-list-summary
 
 # ---- the emitter's state ----
 form reusing
@@ -2310,6 +2317,16 @@ task inert
 
     case record
       take fields
+      take base, name record-base
+
+      sift record-base
+        case some
+          take base-expression
+
+          case not(inert(base-expression))
+            back false
+        case none
+          flex nothing, 0
 
       walk fields
         take field
@@ -4578,24 +4595,34 @@ task emit-record
     case record
       take name, name record-name
       take fields, name record-fields
+      take base, name record-base
+
+      flex has-base, false
+
+      sift record-base
+        case some
+          save has-base, true
+        case none
+          save has-base, false
 
       # the build this `return` has assigned on the object the
-      # task was given
-      sift st.reusing
-        case some
-          take reusing
+      # task was given (disabled when spreading from a `base` record)
+      case not(has-base)
+        sift st.reusing
+          case some
+            take reusing
 
-          sift st.reused
-            case some
-              take reused
+            sift st.reused
+              case some
+                take reused
 
-              case facts.same-node(reused, node)
-                back to-camel(reusing.param)
-            case none
-              flex nothing, 0
+                case facts.same-node(reused, node)
+                  back to-camel(reusing.param)
+              case none
+                flex nothing, 0
 
-        case none
-          flex nothing, 0
+          case none
+            flex nothing, 0
 
       flex node-type, expression-type(node)
 
@@ -4800,7 +4827,22 @@ task emit-record
 
         back variant-made
 
-      flex ordered-entries, in-declared-order(kept-declared, kept-record-fields, fields)
+      flex ordered-entries, make list
+
+      sift record-base
+        case some
+          take base-expression
+          ordered-entries.push('...{emit-expression(base-expression, 0, st, facts)}')
+
+          walk fields
+            take rendered-field
+            ordered-entries.push(rendered-field)
+        case none
+          save ordered-entries
+            in-declared-order
+              bind declared, kept-declared
+              bind given, kept-record-fields
+              bind rendered, fields
 
       case is-above(form-lazy-pins.length, 0)
         flex previous-lazy-this, st.lazy-this
@@ -5514,6 +5556,13 @@ task emit-statement
 
         back ''
 
+      # unit expression in statement position (e.g. `pass`) emits a clean
+      # warning-free no-op valid in every JS/TS block and switch arm
+      sift expr
+        case unit
+          back 'void 0'
+        miss flex nothing, 0
+
       # a map entry updated from its own value: the read and the
       # write the hand version writes
       sift map-update-of(node)
@@ -5875,6 +5924,58 @@ task emit-let
 
       case st.assigned-set.has(let-name)
         save keyword, 'let'
+
+      # a provably read-only top-level literal table is emitted
+      # once at module scope as a frozen `readonly` array
+      flex is-top-level-let, false
+
+      sift st.current-fn
+        case none
+          save is-top-level-let, true
+        case some
+          flex nothing, 0
+
+      case
+        and
+          is-top-level-let
+          not(let-mutable)
+          not(st.assigned-set.has(let-name))
+          facts.readonly-literal-lists.has(let-name)
+
+        sift let-init
+          case array
+            take items, name literal-items
+            firm list-summary, facts.readonly-literal-lists.get(let-name)
+            flex element-type-text, 'string'
+
+            fork
+              case is-equal(list-summary.element-kind, 'string')
+                save element-type-text, 'string'
+              case
+                or
+                  is-equal(list-summary.element-kind, 'integer')
+                  is-equal(list-summary.element-kind, 'float')
+
+                save element-type-text, 'number'
+              case is-equal(list-summary.element-kind, 'boolean')
+                save element-type-text, 'boolean'
+              miss save element-type-text, ''
+
+            case is-present(element-type-text)
+              flex rendered-items, make list
+
+              walk literal-items
+                take one
+                rendered-items.push
+                  emit-expression
+                    bind node, one
+                    bind parent, 0
+                    bind st, st
+                    bind facts, facts
+
+              back 'const {to-camel(let-name)}: readonly {element-type-text}[] = Object.freeze([{join-texts(rendered-items, ', ')}])'
+
+          miss flex nothing, 0
 
       # a declared type is spelled on the binding an anonymous
       # record (a nested `host` table, typed `named ''`) has no
@@ -6456,58 +6557,68 @@ task emit-return
                     case record
                       take name, name build-name
                       take fields, name build-fields
-                      flex k, st.reuse-count
-                      save st.reuse-count, add(k, 1)
-                      flex parts, make list
-                      flex at, 0
+                      take base, name build-base
+                      flex build-has-base, false
 
-                      walk build-fields
-                        take field
-                        parts.push
-                          'const __reuse{k}_{at} = {emit-expression(field.value, 0, st, facts)}'
+                      sift build-base
+                        case some
+                          save build-has-base, true
+                        case none
+                          save build-has-base, false
 
-                        save at, add(at, 1)
+                      case not(build-has-base)
+                        flex k, st.reuse-count
+                        save st.reuse-count, add(k, 1)
+                        flex parts, make list
+                        flex at, 0
 
-                      save at, 0
+                        walk build-fields
+                          take field
+                          parts.push
+                            'const __reuse{k}_{at} = {emit-expression(field.value, 0, st, facts)}'
 
-                      walk build-fields
-                        take field
-                        parts.push
-                          '{to-camel(reusing.param)}.{to-member(field.name)} = __reuse{k}_{at}'
+                          save at, add(at, 1)
 
-                        save at, add(at, 1)
+                        save at, 0
 
-                      save st.reused, make some, build
+                        walk build-fields
+                          take field
+                          parts.push
+                            '{to-camel(reusing.param)}.{to-member(field.name)} = __reuse{k}_{at}'
 
-                      # the kept field of a carrier alone, the
-                      # record already being in the caller's
-                      # slot
-                      flex shown, returned
+                          save at, add(at, 1)
 
-                      case
-                        and
-                          is-present(reusing.keep)
-                          facts.is-carrier(reusing.task, returned)
+                        save st.reused, make some, build
 
-                        sift returned
-                          case record
-                            take name, name carrier-name
-                            take fields, name carrier-fields
+                        # the kept field of a carrier alone, the
+                        # record already being in the caller's
+                        # slot
+                        flex shown, returned
 
-                            walk carrier-fields
-                              take field
+                        case
+                          and
+                            is-present(reusing.keep)
+                            facts.is-carrier(reusing.task, returned)
 
-                              case is-equal(field.name, reusing.keep)
-                                save shown, field.value
+                          sift returned
+                            case record
+                              take name, name carrier-name
+                              take fields, name carrier-fields
 
-                                halt
+                              walk carrier-fields
+                                take field
 
-                          miss flex nothing, 0
+                                case is-equal(field.name, reusing.keep)
+                                  save shown, field.value
 
-                      parts.push('return {emit-expression(shown, 0, st, facts)}')
+                                  halt
 
-                      save st.reused, make none
-                      back join-texts(parts, '\n{pad(depth)}')
+                            miss flex nothing, 0
+
+                        parts.push('return {emit-expression(shown, 0, st, facts)}')
+
+                        save st.reused, make none
+                        back join-texts(parts, '\n{pad(depth)}')
 
                     miss flex nothing, 0
 
@@ -10467,6 +10578,7 @@ task make-standalone-emit-facts, mark private
       bind cursor-of, none-cursor
       bind same-node, false-expression-pair
       bind parallel-of, none-parallel
+      bind readonly-literal-lists, make hash
 
 # Emit a Term AST `program` to TypeScript paired with a full
 # ECMA-426 Source Map v3 (`emitted-with-map`), recording 0-based

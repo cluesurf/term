@@ -1,0 +1,1101 @@
+# Shared `lace` AST desugaring: lowers any `lace` declaration
+# (text mode or `mark bytes` binary mode) into plain Term AST
+# statements for WASM, LLVM, TIR, and any statement backend.
+mark stable
+
+load @term/base/bit
+  find bitwise-and
+
+load @term/base/bytes
+  find byte-at-or
+  find from-text
+  find length, name bytes-length
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find split
+
+load @term/compiler/parser/diagnostic
+  find span
+
+load @term/compiler/compile/node
+  find boolean-type
+  find bytes-type
+  find expression
+  find match-case
+  find number-type
+  find statement
+  find statement-branch
+  find string-type
+  find unary-op
+
+load ./desugar-ast
+  find assign-statement
+  find binary-node
+  find boolean-node
+  find byte-buffer-type
+  find call-node
+  find call-one
+  find call-two
+  find current-offset-expression
+  find desugar-as-text-expression
+  find desugar-lace-expression
+  find desugar-state
+  find emit-counted-loop
+  find empty-byte-buffer-node
+  find empty-statements
+  find expression-statement
+  find if-statement
+  find integer-node
+  find lace-type-to-node-type
+  find let-statement
+  find literal-match-expression
+  find member-node
+  find next-identifier
+  find none-type
+  find some-type
+  find step-assign
+  find steps-use-layout
+  find string-node
+  find unary-node
+  find variable-node
+  find while-statement
+
+load ./form
+  find expression-value-type
+  find lace-declaration
+  find lace-expression
+  find lace-integer-kind
+  find lace-match-arm
+  find lace-mode
+  find lace-span-kind
+  find lace-step
+  find lace-value-type
+
+load ./lower
+  find lower-lace-declaration
+
+# ---- Text-mode emission helpers ----
+
+task emit-concat-assign, mark private
+  take state, like desugar-state
+  take chunk, like expression
+  take statements, like list, like statement
+
+  firm output-variable, variable-node(state, state.buffer-name, some-type(string-type()))
+  firm joined, call-two(state, 'concat', output-variable, chunk, some-type(string-type()))
+  statements.push(assign-statement(state, state.buffer-name, joined, some-type(string-type())))
+
+task emit-lazy-indent-flush, mark private
+  take state, like desugar-state
+  take statements, like list, like statement
+
+  case not(state.uses-layout)
+    back
+
+  firm step-name, next-identifier(state, 'indent-step')
+  firm line-start-variable, variable-node(state, '__lace-line-start', some-type(boolean-type()))
+  firm indent-variable, variable-node(state, '__lace-indent', some-type(number-type()))
+
+  flex loop-body, empty-statements()
+  emit-concat-assign(state, string-node(state, state.indent-unit), loop-body)
+
+  flex flush-body, empty-statements()
+  emit-counted-loop
+    bind state, state
+    bind index-name, step-name
+    bind limit-expression, indent-variable
+    bind loop-body, loop-body
+    bind statements, flush-body
+  flush-body.push(assign-statement(state, '__lace-line-start', boolean-node(state, false), some-type(boolean-type())))
+  statements.push(if-statement(state, line-start-variable, flush-body, empty-statements()))
+
+task emit-text-newline, mark private
+  take state, like desugar-state
+  take statements, like list, like statement
+
+  emit-concat-assign(state, string-node(state, '\n'), statements)
+
+  case state.uses-layout
+    statements.push(assign-statement(state, '__lace-line-start', boolean-node(state, true), some-type(boolean-type())))
+
+task emit-text-literal, mark private
+  take state, like desugar-state
+  take content, like text
+  take statements, like list, like statement
+
+  case is-absent(content)
+    back
+
+  case not(state.uses-layout)
+    emit-concat-assign(state, string-node(state, content), statements)
+    back
+
+  firm lines, split(content, '\n')
+  flex line-index, 0
+
+  walk lines
+    take line-piece
+
+    case is-above(line-index, 0)
+      emit-text-newline(state, statements)
+
+    case is-present(line-piece)
+      emit-lazy-indent-flush(state, statements)
+      emit-concat-assign(state, string-node(state, line-piece), statements)
+      statements.push(assign-statement(state, '__lace-line-start', boolean-node(state, false), some-type(boolean-type())))
+
+    save line-index, add(line-index, 1)
+
+task emit-dynamic-text, mark private
+  take state, like desugar-state
+  take text-expression, like expression
+  take statements, like list, like statement
+
+  case not(state.uses-layout)
+    emit-concat-assign
+      bind state, state
+      bind chunk, text-expression
+      bind statements, statements
+    back
+
+  firm segment-name, next-identifier(state, 'segment')
+  firm segment-variable, variable-node(state, segment-name, some-type(string-type()))
+  statements.push(let-statement(state, segment-name, false, text-expression, some-type(string-type())))
+
+  firm segment-length, call-one(state, 'byte-length', segment-variable, some-type(number-type()))
+  firm non-empty, binary-node(state, '\>', segment-length, integer-node(state, 0), boolean-type())
+
+  flex write-body, empty-statements()
+  emit-lazy-indent-flush(state, write-body)
+  emit-concat-assign
+    bind state, state
+    bind chunk, segment-variable
+    bind statements, write-body
+  write-body.push(assign-statement(state, '__lace-line-start', boolean-node(state, false), some-type(boolean-type())))
+  statements.push(if-statement(state, non-empty, write-body, empty-statements()))
+
+# ---- Bytes-mode emission helpers ----
+
+task emit-push-byte, mark private
+  take state, like desugar-state
+  take target-buffer, like text
+  take byte-expression, like expression
+  take statements, like list, like statement
+
+  firm buffer-variable, variable-node(state, target-buffer, some-type(byte-buffer-type()))
+  statements.push(expression-statement(state, call-two(state, 'push', buffer-variable, byte-expression, none-type())))
+
+task mask-node, mark private
+  take state, like desugar-state
+  take value, like expression
+  take mask, like number
+  like expression
+
+  back call-two(state, 'bitwise-and', value, integer-node(state, mask), some-type(number-type()))
+
+task emit-shifted-bytes, mark private
+  take state, like desugar-state
+  take target-buffer, like text
+  take value-expression, like expression
+  take byte-count, like number
+  take little-endian, like boolean
+  take statements, like list, like statement
+
+  firm value-name, next-identifier(state, 'integer')
+  firm value-variable, variable-node(state, value-name, some-type(number-type()))
+  statements.push(let-statement(state, value-name, false, value-expression, some-type(number-type())))
+
+  flex position, 0
+
+  walk case, is-below(position, byte-count)
+    flex byte-slot, position
+
+    case not(little-endian)
+      save byte-slot, subtract(subtract(byte-count, 1), position)
+
+    firm shift-amount, multiply(byte-slot, 8)
+    flex octet-expression, value-variable
+
+    case is-above(shift-amount, 0)
+      save octet-expression, call-two(state, 'unsigned-shift-right', value-variable, integer-node(state, shift-amount), some-type(number-type()))
+
+    firm masked-octet
+      mask-node
+        bind state, state
+        bind value, octet-expression
+        bind mask, 255
+    emit-push-byte
+      bind state, state
+      bind target-buffer, target-buffer
+      bind byte-expression, masked-octet
+      bind statements, statements
+    save position, add(position, 1)
+
+task emit-variable-integer, mark private
+  take state, like desugar-state
+  take target-buffer, like text
+  take value-expression, like expression
+  take is-signed, like boolean
+  take statements, like list, like statement
+
+  firm value-name, next-identifier(state, 'varint')
+  firm more-name, next-identifier(state, 'varint-more')
+  firm chunk-name, next-identifier(state, 'varint-chunk')
+  firm value-variable, variable-node(state, value-name, some-type(number-type()))
+  firm more-variable, variable-node(state, more-name, some-type(boolean-type()))
+  firm chunk-variable, variable-node(state, chunk-name, some-type(number-type()))
+
+  statements.push(let-statement(state, value-name, true, value-expression, some-type(number-type())))
+  statements.push(let-statement(state, more-name, true, boolean-node(state, true), some-type(boolean-type())))
+
+  flex shift-helper, 'unsigned-shift-right'
+
+  case is-signed
+    save shift-helper, 'shift-right'
+
+  flex loop-body, empty-statements()
+  firm masked-chunk
+    mask-node
+      bind state, state
+      bind value, value-variable
+      bind mask, 127
+  loop-body.push
+    let-statement
+      bind state, state
+      bind variable-name, chunk-name
+      bind mutable, false
+      bind initial-value, masked-chunk
+      bind declared-type, some-type(number-type())
+  loop-body.push(assign-statement(state, value-name, call-two(state, shift-helper, value-variable, integer-node(state, 7), some-type(number-type())), some-type(number-type())))
+
+  flex done-condition, binary-node(state, '==', value-variable, integer-node(state, 0), boolean-type())
+
+  case is-signed
+    firm sign-name, next-identifier(state, 'varint-sign')
+    firm sign-variable, variable-node(state, sign-name, some-type(number-type()))
+    firm masked-sign
+      mask-node
+        bind state, state
+        bind value, chunk-variable
+        bind mask, 64
+    loop-body.push
+      let-statement
+        bind state, state
+        bind variable-name, sign-name
+        bind mutable, false
+        bind initial-value, masked-sign
+        bind declared-type, some-type(number-type())
+    firm positive-done, binary-node(state, '&&', binary-node(state, '==', value-variable, integer-node(state, 0), boolean-type()), binary-node(state, '==', sign-variable, integer-node(state, 0), boolean-type()), boolean-type())
+    firm negative-done, binary-node(state, '&&', binary-node(state, '==', value-variable, integer-node(state, -1), boolean-type()), binary-node(state, '!=', sign-variable, integer-node(state, 0), boolean-type()), boolean-type())
+    save done-condition, binary-node(state, '||', positive-done, negative-done, boolean-type())
+
+  flex done-body, empty-statements()
+  emit-push-byte
+    bind state, state
+    bind target-buffer, target-buffer
+    bind byte-expression, chunk-variable
+    bind statements, done-body
+  done-body.push(assign-statement(state, more-name, boolean-node(state, false), some-type(boolean-type())))
+
+  flex continue-body, empty-statements()
+  emit-push-byte(state, target-buffer, call-two(state, 'bitwise-or', chunk-variable, integer-node(state, 128), some-type(number-type())), continue-body)
+
+  loop-body.push
+    if-statement
+      bind state, state
+      bind condition, done-condition
+      bind then-body, done-body
+      bind else-body, continue-body
+  statements.push
+    while-statement
+      bind state, state
+      bind condition, more-variable
+      bind loop-body, loop-body
+
+task emit-integer-step, mark private
+  take state, like desugar-state
+  take kind, like lace-integer-kind
+  take value-expression, like expression
+  take statements, like list, like statement
+
+  sift kind
+    case unsigned-8
+      firm masked-byte
+        mask-node
+          bind state, state
+          bind value, value-expression
+          bind mask, 255
+      emit-push-byte
+        bind state, state
+        bind target-buffer, state.buffer-name
+        bind byte-expression, masked-byte
+        bind statements, statements
+    case unsigned-16-little
+      emit-shifted-bytes
+        bind state, state
+        bind target-buffer, state.buffer-name
+        bind value-expression, value-expression
+        bind byte-count, 2
+        bind little-endian, true
+        bind statements, statements
+    case unsigned-16-big
+      emit-shifted-bytes
+        bind state, state
+        bind target-buffer, state.buffer-name
+        bind value-expression, value-expression
+        bind byte-count, 2
+        bind little-endian, false
+        bind statements, statements
+    case unsigned-32-little
+      emit-shifted-bytes
+        bind state, state
+        bind target-buffer, state.buffer-name
+        bind value-expression, value-expression
+        bind byte-count, 4
+        bind little-endian, true
+        bind statements, statements
+    case unsigned-32-big
+      emit-shifted-bytes
+        bind state, state
+        bind target-buffer, state.buffer-name
+        bind value-expression, value-expression
+        bind byte-count, 4
+        bind little-endian, false
+        bind statements, statements
+    case unsigned-64-little
+      emit-shifted-bytes
+        bind state, state
+        bind target-buffer, state.buffer-name
+        bind value-expression, value-expression
+        bind byte-count, 8
+        bind little-endian, true
+        bind statements, statements
+    case unsigned-64-big
+      emit-shifted-bytes
+        bind state, state
+        bind target-buffer, state.buffer-name
+        bind value-expression, value-expression
+        bind byte-count, 8
+        bind little-endian, false
+        bind statements, statements
+    case float-32-little
+      emit-shifted-bytes(state, state.buffer-name, call-one(state, 'float32-bits', value-expression, some-type(number-type())), 4, true, statements)
+    case float-32-big
+      emit-shifted-bytes(state, state.buffer-name, call-one(state, 'float32-bits', value-expression, some-type(number-type())), 4, false, statements)
+    case float-64-little
+      emit-shifted-bytes(state, state.buffer-name, call-one(state, 'float64-bits', value-expression, some-type(number-type())), 8, true, statements)
+    case float-64-big
+      emit-shifted-bytes(state, state.buffer-name, call-one(state, 'float64-bits', value-expression, some-type(number-type())), 8, false, statements)
+    case variable-integer
+      emit-variable-integer
+        bind state, state
+        bind target-buffer, state.buffer-name
+        bind value-expression, value-expression
+        bind is-signed, false
+        bind statements, statements
+    case signed-variable-integer
+      emit-variable-integer
+        bind state, state
+        bind target-buffer, state.buffer-name
+        bind value-expression, value-expression
+        bind is-signed, true
+        bind statements, statements
+
+task emit-append-bytes-expression, mark private
+  take state, like desugar-state
+  take bytes-expression, like expression
+  take statements, like list, like statement
+
+  firm raw-name, next-identifier(state, 'raw')
+  firm length-name, next-identifier(state, 'raw-length')
+  firm index-name, next-identifier(state, 'raw-index')
+  firm raw-variable, variable-node(state, raw-name, some-type(bytes-type()))
+  firm length-variable, variable-node(state, length-name, some-type(number-type()))
+  firm index-variable, variable-node(state, index-name, some-type(number-type()))
+
+  statements.push(let-statement(state, raw-name, false, bytes-expression, some-type(bytes-type())))
+  statements.push(let-statement(state, length-name, false, call-one(state, 'bytes-length', raw-variable, some-type(number-type())), some-type(number-type())))
+
+  flex loop-body, empty-statements()
+  emit-push-byte(state, state.buffer-name, call-two(state, 'byte-at', raw-variable, index-variable, some-type(number-type())), loop-body)
+  emit-counted-loop
+    bind state, state
+    bind index-name, index-name
+    bind limit-expression, length-variable
+    bind loop-body, loop-body
+    bind statements, statements
+
+task emit-static-utf8, mark private
+  take state, like desugar-state
+  take content, like text
+  take statements, like list, like statement
+
+  firm encoded, from-text(content)
+  firm octet-count, bytes-length(encoded)
+  flex position, 0
+
+  walk case, is-below(position, octet-count)
+    firm octet
+      byte-at-or
+        bind value, encoded
+        bind index, position
+        bind fallback, 0
+    emit-push-byte
+      bind state, state
+      bind target-buffer, state.buffer-name
+      bind byte-expression, integer-node(state, octet)
+      bind statements, statements
+    save position, add(position, 1)
+
+task emit-finish-bytes-return, mark private
+  take state, like desugar-state
+  take statements, like list, like statement
+
+  firm total-name, next-identifier(state, 'total')
+  firm output-name, next-identifier(state, 'bytes-out')
+  firm index-name, next-identifier(state, 'copy-index')
+  firm buffer-variable, variable-node(state, state.buffer-name, some-type(byte-buffer-type()))
+  firm total-variable, variable-node(state, total-name, some-type(number-type()))
+  firm output-variable, variable-node(state, output-name, some-type(bytes-type()))
+  firm index-variable, variable-node(state, index-name, some-type(number-type()))
+
+  statements.push(let-statement(state, total-name, false, member-node(state, buffer-variable, 'length', some-type(number-type())), some-type(number-type())))
+  statements.push(let-statement(state, output-name, false, call-one(state, 'make-bytes', total-variable, some-type(bytes-type())), some-type(bytes-type())))
+
+  flex loop-body, empty-statements()
+  flex set-arguments, like list, like expression
+    make list
+  set-arguments.push(output-variable)
+  set-arguments.push(index-variable)
+  set-arguments.push(call-two(state, 'get', buffer-variable, index-variable, some-type(number-type())))
+  loop-body.push(expression-statement(state, call-node(state, 'set-byte', set-arguments, none-type())))
+  emit-counted-loop
+    bind state, state
+    bind index-name, index-name
+    bind limit-expression, total-variable
+    bind loop-body, loop-body
+    bind statements, statements
+  statements.push
+    make statement.return
+      bind value, make some, output-variable
+      bind span, state.source-span
+
+# ---- Step lowering ----
+
+# roam-reason: structural recursion over finite lace-step AST lists
+task desugar-steps, mark private
+  mark roam
+  take state, like desugar-state
+  take steps, like list, like lace-step
+  like list, like statement
+
+  flex statements, empty-statements()
+
+  walk steps
+    take step
+
+    sift step
+      case emit-literal
+        take content
+
+        fork
+          case state.is-bytes
+            emit-static-utf8
+              bind state, state
+              bind content, content
+              bind statements, statements
+          miss
+            emit-text-literal
+              bind state, state
+              bind content, content
+              bind statements, statements
+      case emit-template
+        take parts
+
+        walk parts
+          take part
+
+          sift part
+            case literal-part
+              take content
+
+              fork
+                case state.is-bytes
+                  emit-static-utf8
+                    bind state, state
+                    bind content, content
+                    bind statements, statements
+                miss
+                  emit-text-literal
+                    bind state, state
+                    bind content, content
+                    bind statements, statements
+            case expression-part
+              take value
+
+              fork
+                case state.is-bytes
+                  emit-append-bytes-expression(state, call-one(state, 'from-text', desugar-as-text-expression(state, value), some-type(bytes-type())), statements)
+                miss
+                  emit-dynamic-text(state, desugar-as-text-expression(state, value), statements)
+      case emit-expression
+        take value
+
+        fork
+          case state.is-bytes
+            emit-append-bytes-expression(state, desugar-lace-expression(state, value), statements)
+          miss
+            emit-dynamic-text(state, desugar-as-text-expression(state, value), statements)
+      case emit-line
+        fork
+          case state.is-bytes
+            emit-push-byte(state, state.buffer-name, integer-node(state, 10), statements)
+          miss
+            emit-text-newline(state, statements)
+      case emit-soft
+        fork
+          case state.in-group
+            emit-text-literal
+              bind state, state
+              bind content, ' '
+              bind statements, statements
+          miss
+            emit-text-newline(state, statements)
+      case emit-indent
+        take body
+        statements.push
+          step-assign
+            bind state, state
+            bind variable-name, '__lace-indent'
+            bind operator-name, '+'
+            bind delta, 1
+
+        walk desugar-steps(state, body)
+          take inner
+          statements.push(inner)
+
+        statements.push
+          step-assign
+            bind state, state
+            bind variable-name, '__lace-indent'
+            bind operator-name, '-'
+            bind delta, 1
+      case emit-group
+        take body
+        firm previous-group, state.in-group
+        save state.in-group, true
+
+        walk desugar-steps(state, body)
+          take inner
+          statements.push(inner)
+
+        save state.in-group, previous-group
+      case emit-pad
+        take fill
+        take width
+        take value
+        firm pad-name, next-identifier(state, 'pad')
+        firm remaining-name, next-identifier(state, 'pad-remaining')
+        firm pad-variable, variable-node(state, pad-name, some-type(string-type()))
+        firm remaining-variable, variable-node(state, remaining-name, some-type(number-type()))
+
+        statements.push(let-statement(state, pad-name, false, desugar-as-text-expression(state, value), some-type(string-type())))
+
+        case state.uses-layout
+          emit-lazy-indent-flush(state, statements)
+
+        firm pad-length, call-one(state, 'byte-length', pad-variable, some-type(number-type()))
+        statements.push(let-statement(state, remaining-name, true, binary-node(state, '-', integer-node(state, width), pad-length, number-type()), some-type(number-type())))
+
+        flex pad-loop, empty-statements()
+        emit-concat-assign(state, string-node(state, fill), pad-loop)
+        pad-loop.push
+          step-assign
+            bind state, state
+            bind variable-name, remaining-name
+            bind operator-name, '-'
+            bind delta, 1
+        statements.push(while-statement(state, binary-node(state, '\>', remaining-variable, integer-node(state, 0), boolean-type()), pad-loop))
+        emit-concat-assign
+          bind state, state
+          bind chunk, pad-variable
+          bind statements, statements
+
+        case state.uses-layout
+          statements.push(assign-statement(state, '__lace-line-start', boolean-node(state, false), some-type(boolean-type())))
+      case emit-call
+        take target
+        take arguments
+        flex lowered-arguments, like list, like expression
+          make list
+
+        walk arguments
+          take argument
+          lowered-arguments.push(desugar-lace-expression(state, argument))
+
+        fork
+          case state.is-bytes
+            emit-append-bytes-expression(state, call-node(state, target, lowered-arguments, some-type(bytes-type())), statements)
+          miss
+            emit-dynamic-text(state, call-node(state, target, lowered-arguments, some-type(string-type())), statements)
+      case emit-bytes
+        take octets
+
+        walk octets
+          take octet
+          emit-push-byte(state, state.buffer-name, integer-node(state, bitwise-and(octet, 255)), statements)
+      case emit-bytes-expression
+        take value
+        emit-append-bytes-expression(state, desugar-lace-expression(state, value), statements)
+      case emit-utf8
+        take value
+
+        sift value
+          case text-literal
+            take content
+            emit-static-utf8
+              bind state, state
+              bind content, content
+              bind statements, statements
+          miss
+            emit-append-bytes-expression(state, call-one(state, 'from-text', desugar-as-text-expression(state, value), some-type(bytes-type())), statements)
+      case emit-integer
+        take kind
+        take value
+        emit-integer-step(state, kind, desugar-lace-expression(state, value), statements)
+      case emit-align
+        take alignment
+
+        case is-above(alignment, 1)
+          firm remainder-name, next-identifier(state, 'align-remainder')
+          firm pad-name, next-identifier(state, 'align-pad')
+          firm remainder-variable, variable-node(state, remainder-name, some-type(number-type()))
+          firm pad-variable, variable-node(state, pad-name, some-type(number-type()))
+          firm buffer-variable, variable-node(state, state.buffer-name, some-type(byte-buffer-type()))
+          firm buffer-length, member-node(state, buffer-variable, 'length', some-type(number-type()))
+          statements.push(let-statement(state, remainder-name, false, binary-node(state, '%', buffer-length, integer-node(state, alignment), number-type()), some-type(number-type())))
+
+          flex align-loop, empty-statements()
+          emit-push-byte(state, state.buffer-name, integer-node(state, 0), align-loop)
+          align-loop.push
+            step-assign
+              bind state, state
+              bind variable-name, pad-name
+              bind operator-name, '-'
+              bind delta, 1
+
+          flex align-branch, empty-statements()
+          align-branch.push(let-statement(state, pad-name, true, binary-node(state, '-', integer-node(state, alignment), remainder-variable, number-type()), some-type(number-type())))
+          align-branch.push(while-statement(state, binary-node(state, '\>', pad-variable, integer-node(state, 0), boolean-type()), align-loop))
+          statements.push(if-statement(state, binary-node(state, '!=', remainder-variable, integer-node(state, 0), boolean-type()), align-branch, empty-statements()))
+      case emit-span
+        take kind
+        take body
+        firm span-buffer, next-identifier(state, 'span')
+        firm span-offset-base, next-identifier(state, 'span-offset')
+        firm span-length-name, next-identifier(state, 'span-length')
+        firm span-index-name, next-identifier(state, 'span-index')
+        firm outer-buffer, state.buffer-name
+        firm outer-offset-base, state.offset-base-name
+
+        statements.push(let-statement(state, span-offset-base, false, current-offset-expression(state), some-type(number-type())))
+        statements.push(let-statement(state, span-buffer, true, empty-byte-buffer-node(state), some-type(byte-buffer-type())))
+
+        save state.buffer-name, span-buffer
+        save state.offset-base-name, span-offset-base
+
+        walk desugar-steps(state, body)
+          take inner
+          statements.push(inner)
+
+        save state.buffer-name, outer-buffer
+        save state.offset-base-name, outer-offset-base
+
+        firm span-buffer-variable, variable-node(state, span-buffer, some-type(byte-buffer-type()))
+        firm span-length-variable, variable-node(state, span-length-name, some-type(number-type()))
+        firm span-index-variable, variable-node(state, span-index-name, some-type(number-type()))
+        statements.push(let-statement(state, span-length-name, false, member-node(state, span-buffer-variable, 'length', some-type(number-type())), some-type(number-type())))
+
+        sift kind
+          case unsigned-16-little
+            emit-shifted-bytes
+              bind state, state
+              bind target-buffer, outer-buffer
+              bind value-expression, span-length-variable
+              bind byte-count, 2
+              bind little-endian, true
+              bind statements, statements
+          case unsigned-16-big
+            emit-shifted-bytes
+              bind state, state
+              bind target-buffer, outer-buffer
+              bind value-expression, span-length-variable
+              bind byte-count, 2
+              bind little-endian, false
+              bind statements, statements
+          case unsigned-32-little
+            emit-shifted-bytes
+              bind state, state
+              bind target-buffer, outer-buffer
+              bind value-expression, span-length-variable
+              bind byte-count, 4
+              bind little-endian, true
+              bind statements, statements
+          case unsigned-32-big
+            emit-shifted-bytes
+              bind state, state
+              bind target-buffer, outer-buffer
+              bind value-expression, span-length-variable
+              bind byte-count, 4
+              bind little-endian, false
+              bind statements, statements
+          case variable-integer
+            emit-variable-integer
+              bind state, state
+              bind target-buffer, outer-buffer
+              bind value-expression, span-length-variable
+              bind is-signed, false
+              bind statements, statements
+
+        flex copy-loop, empty-statements()
+        emit-push-byte(state, outer-buffer, call-two(state, 'get', span-buffer-variable, span-index-variable, some-type(number-type())), copy-loop)
+        emit-counted-loop
+          bind state, state
+          bind index-name, span-index-name
+          bind limit-expression, span-length-variable
+          bind loop-body, copy-loop
+          bind statements, statements
+      case walk-step
+        take collection
+        take item-name
+        take separator
+        take body
+        take separator-steps
+        firm list-name, next-identifier(state, 'list')
+        firm length-name, next-identifier(state, 'length')
+        firm index-name, next-identifier(state, 'index')
+        firm first-name, next-identifier(state, 'first')
+        firm collection-type, expression-value-type(collection)
+        firm collection-node-type, lace-type-to-node-type(collection-type)
+        flex item-node-type, none-type()
+
+        sift collection-type
+          case list-type
+            take element-types
+
+            case is-above(element-types.length, 0)
+              save item-node-type, some-type(lace-type-to-node-type(element-types.get(0)))
+          miss firm nothing, 0
+
+        firm list-variable, variable-node(state, list-name, some-type(collection-node-type))
+        firm length-variable, variable-node(state, length-name, some-type(number-type()))
+        firm index-variable, variable-node(state, index-name, some-type(number-type()))
+        firm first-variable, variable-node(state, first-name, some-type(boolean-type()))
+
+        statements.push(let-statement(state, list-name, false, desugar-lace-expression(state, collection), some-type(collection-node-type)))
+        statements.push(let-statement(state, length-name, false, member-node(state, list-variable, 'length', some-type(number-type())), some-type(number-type())))
+        statements.push(let-statement(state, index-name, true, integer-node(state, 0), some-type(number-type())))
+
+        flex loop-body, empty-statements()
+        firm item-read
+          call-two
+            bind state, state
+            bind callee-name, 'get'
+            bind first, list-variable
+            bind second, index-variable
+            bind declared-type, item-node-type
+        loop-body.push
+          let-statement
+            bind state, state
+            bind variable-name, item-name
+            bind mutable, false
+            bind initial-value, item-read
+            bind declared-type, item-node-type
+        loop-body.push(let-statement(state, first-name, false, binary-node(state, '==', index-variable, integer-node(state, 0), boolean-type()), some-type(boolean-type())))
+        loop-body.push
+          step-assign
+            bind state, state
+            bind variable-name, index-name
+            bind operator-name, '+'
+            bind delta, 1
+
+        flex separator-body, empty-statements()
+
+        fork
+          case is-above(separator-steps.length, 0)
+            save separator-body, desugar-steps(state, separator-steps)
+          miss
+            sift separator
+              case some
+                take separator-text
+
+                fork
+                  case state.is-bytes
+                    emit-static-utf8
+                      bind state, state
+                      bind content, separator-text
+                      bind statements, separator-body
+                  miss
+                    emit-text-literal
+                      bind state, state
+                      bind content, separator-text
+                      bind statements, separator-body
+              case none
+                firm nothing, 0
+
+        case is-above(separator-body.length, 0)
+          firm not-operator, make unary-op.not
+          loop-body.push(if-statement(state, unary-node(state, not-operator, first-variable, boolean-type()), separator-body, empty-statements()))
+
+        walk desugar-steps(state, body)
+          take inner
+          loop-body.push(inner)
+
+        statements.push(while-statement(state, binary-node(state, '\<', index-variable, length-variable, boolean-type()), loop-body))
+      case fork-step
+        take condition
+        take hold-body
+        take miss-body
+        statements.push(if-statement(state, desugar-lace-expression(state, condition), desugar-steps(state, hold-body), desugar-steps(state, miss-body)))
+      case sift-step
+        take subject
+        take arms
+        take fallback
+        firm subject-expression, desugar-lace-expression(state, subject)
+        firm subject-type, expression-value-type(subject)
+        flex literal-dispatch, false
+
+        case is-above(arms.length, 0)
+          save literal-dispatch, arms.get(0).is-literal
+
+        flex otherwise, like maybe, like list, like statement
+          make none
+
+        case is-above(fallback.length, 0)
+          save otherwise, make some, desugar-steps(state, fallback)
+
+        fork
+          case literal-dispatch
+            firm subject-name, next-identifier(state, 'subject')
+            firm subject-node-type, lace-type-to-node-type(subject-type)
+            firm subject-variable, variable-node(state, subject-name, some-type(subject-node-type))
+            statements.push(let-statement(state, subject-name, false, subject-expression, some-type(subject-node-type)))
+
+            flex branches, like list, like statement-branch
+              make list
+
+            walk arms
+              take arm
+              firm literal-node
+                literal-match-expression
+                  bind state, state
+                  bind tag, arm.tag
+                  bind subject-type, subject-type
+              branches.push
+                make statement-branch
+                  bind cond, binary-node(state, '==', subject-variable, literal-node, boolean-type())
+                  bind body, desugar-steps(state, arm.body)
+
+            statements.push
+              make statement.if
+                bind branches, branches
+                bind otherwise, otherwise
+                bind span, state.source-span
+          miss
+            flex match-cases, like list, like match-case
+              make list
+
+            walk arms
+              take arm
+              flex binds, like list, like text
+                make list
+              flex bind-fields, like list, like text
+                make list
+
+              fork
+                case is-above(arm.field-bindings.length, 0)
+                  walk arm.field-bindings
+                    take field-binding
+                    binds.push(field-binding.alias)
+                    bind-fields.push(field-binding.field)
+                case is-present(arm.binding)
+                  binds.push(arm.binding)
+                miss firm nothing, 0
+
+              match-cases.push
+                make match-case
+                  bind label, arm.tag
+                  bind body, desugar-steps(state, arm.body)
+                  bind binds, binds
+                  bind bind-fields, bind-fields
+
+            statements.push
+              make statement.match
+                bind subject, subject-expression
+                bind cases, match-cases
+                bind otherwise, otherwise
+                bind span, state.source-span
+      case meet-step
+        take condition
+        take body
+        statements.push(while-statement(state, desugar-lace-expression(state, condition), desugar-steps(state, body)))
+      case bind-local
+        take name
+        take mutable
+        take value
+        firm value-node-type, lace-type-to-node-type(expression-value-type(value))
+        statements.push(let-statement(state, name, mutable, desugar-lace-expression(state, value), some-type(value-node-type)))
+      case save-local
+        take name
+        take value
+        firm value-node-type, lace-type-to-node-type(expression-value-type(value))
+        statements.push(assign-statement(state, name, desugar-lace-expression(state, value), some-type(value-node-type)))
+      case call-void
+        take callee
+        take arguments
+        firm call-node-value
+          desugar-lace-expression
+            bind state, state
+            bind node
+              make lace-expression.call-expression
+                bind callee, callee
+                bind arguments, arguments
+                bind value-type, make lace-value-type.void-type
+        statements.push(expression-statement(state, call-node-value))
+      case capture-offset
+        take name
+        take push-into
+        statements.push(let-statement(state, name, false, current-offset-expression(state), some-type(number-type())))
+
+        sift push-into
+          case some
+            take target-list
+            firm target-variable, variable-node(state, target-list, some-type(byte-buffer-type()))
+            firm offset-variable, variable-node(state, name, some-type(number-type()))
+            statements.push(expression-statement(state, call-two(state, 'push', target-variable, offset-variable, none-type())))
+          case none
+            firm nothing, 0
+      case halt-step
+        take label
+        statements.push
+          make statement.break
+            bind label, label
+            bind span, state.source-span
+      case continue-step
+        take label
+        statements.push
+          make statement.continue
+            bind label, label
+            bind span, state.source-span
+      case return-step
+        fork
+          case state.is-bytes
+            emit-finish-bytes-return(state, statements)
+          miss
+            statements.push
+              make statement.return
+                bind value, make some, variable-node(state, state.buffer-name, some-type(string-type()))
+                bind span, state.source-span
+
+  back statements
+
+# ---- Public entry points ----
+
+task desugar-lace-body
+  take declaration, like lace-declaration
+  take source-span, like span
+  like list, like statement
+
+  firm lowered-result, lower-lace-declaration(declaration)
+  firm lowered, lowered-result.declaration
+  flex is-bytes, false
+
+  sift lowered.mode
+    case bytes
+      save is-bytes, true
+    case text
+      save is-bytes, false
+
+  flex indent-unit, '  '
+
+  case is-present(lowered.indent-unit)
+    save indent-unit, lowered.indent-unit
+
+  firm uses-layout, and(not(is-bytes), steps-use-layout(lowered.body))
+  flex buffer-name, '__lace-out'
+
+  case is-bytes
+    save buffer-name, '__lace-buf'
+
+  firm state
+    make desugar-state
+      bind source-span, source-span
+      bind is-bytes, is-bytes
+      bind uses-layout, uses-layout
+      bind indent-unit, indent-unit
+      bind in-group, false
+      bind buffer-name, buffer-name
+      bind offset-base-name, ''
+      bind counter, 0
+
+  flex statements, empty-statements()
+
+  fork
+    case is-bytes
+      statements.push(let-statement(state, buffer-name, true, empty-byte-buffer-node(state), some-type(byte-buffer-type())))
+    miss
+      statements.push(let-statement(state, buffer-name, true, string-node(state, ''), some-type(string-type())))
+
+      case uses-layout
+        statements.push(let-statement(state, '__lace-indent', true, integer-node(state, 0), some-type(number-type())))
+        statements.push(let-statement(state, '__lace-line-start', true, boolean-node(state, true), some-type(boolean-type())))
+
+  walk desugar-steps(state, lowered.body)
+    take body-statement
+    statements.push(body-statement)
+
+  fork
+    case is-bytes
+      emit-finish-bytes-return(state, statements)
+    miss
+      statements.push
+        make statement.return
+          bind value, make some, variable-node(state, buffer-name, some-type(string-type()))
+          bind span, source-span
+
+  back statements
+
+task desugar-lace-function
+  take given, like statement
+  like statement
+
+  sift given
+    case function
+      sift lace-spec
+        case some
+          take declaration
+          save given.body, desugar-lace-body(declaration, span)
+          save given.lace-spec, make none
+        case none
+          firm nothing, 0
+    miss firm nothing, 0
+
+  back given
+
+task desugar-lace-program
+  take program, like list, like statement
+  like list, like statement
+
+  flex out, empty-statements()
+
+  walk program
+    take current
+    out.push(desugar-lace-function(current))
+
+  back out
