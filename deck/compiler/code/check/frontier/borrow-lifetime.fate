@@ -37,6 +37,15 @@ load @fate/compiler/compile/node
 form lifetime-id
   link name, like text
   link scope-depth, like number
+  link scope-id, like number
+    need false
+    fall -1
+  link enter-point, like number
+    need false
+    fall -1
+  link exit-point, like number
+    need false
+    fall -1
 
 form borrow-mutability
   case shared
@@ -62,6 +71,14 @@ form active-borrow
 form borrow-environment, mark shared
   link active-borrows, like list, like active-borrow
   link constraints, like list, like outlives-constraint
+  link scope-parents
+    like hash
+      like number
+      like number
+    need false
+  link next-scope-id, like number
+    need false
+    fall 1
 
 form borrow-check-verdict
   case borrow-allowed
@@ -80,6 +97,9 @@ task make-static-lifetime
     make lifetime-id
       bind name, 'static'
       bind scope-depth, 0
+      bind scope-id, 0
+      bind enter-point, -1
+      bind exit-point, -1
 
 task make-lifetime-id
   take name, like text
@@ -90,6 +110,56 @@ task make-lifetime-id
     make lifetime-id
       bind name, name
       bind scope-depth, scope-depth
+      bind scope-id, -1
+      bind enter-point, -1
+      bind exit-point, -1
+
+task make-scoped-lifetime-id
+  take name, like text
+  take scope-depth, like number
+  take scope-id, like number
+  like lifetime-id
+
+  back
+    make lifetime-id
+      bind name, name
+      bind scope-depth, scope-depth
+      bind scope-id, scope-id
+      bind enter-point, -1
+      bind exit-point, -1
+
+task make-interval-lifetime-id
+  take name, like text
+  take scope-depth, like number
+  take scope-id, like number
+  take enter-point, like number
+  take exit-point, like number
+  like lifetime-id
+
+  back
+    make lifetime-id
+      bind name, name
+      bind scope-depth, scope-depth
+      bind scope-id, scope-id
+      bind enter-point, enter-point
+      bind exit-point, exit-point
+
+task register-child-scope
+  take environment, like borrow-environment
+  take parent-scope-id, like number
+  like number
+
+  flex child-id, environment.next-scope-id
+
+  case is-below(child-id, 1)
+    save child-id, 1
+
+  walk case, environment.scope-parents.has(child-id)
+    save child-id, add(child-id, 1)
+
+  save environment.next-scope-id, add(child-id, 1)
+  environment.scope-parents.set(child-id, parent-scope-id)
+  back child-id
 
 task make-reference-type
   take lifetime, like lifetime-id
@@ -144,10 +214,13 @@ task make-borrow-environment
 
   flex empty-borrows, make list
   flex empty-constraints, make list
+  flex empty-parents, make hash
   back
     make borrow-environment
       bind active-borrows, empty-borrows
       bind constraints, empty-constraints
+      bind scope-parents, empty-parents
+      bind next-scope-id, 1
 
 task add-outlives-constraint
   take environment, like borrow-environment
@@ -323,9 +396,59 @@ task solve-outlives-closure
 
   back closure
 
+# Verifies true lexical scope dominance using DFS `[enter, exit]`
+# intervals or parent-chain ancestry in `environment.scope-parents`.
+# Disjoint sibling scopes never dominate one another regardless of
+# their nesting depths.
+task scope-dominates, mark private
+  take environment, like borrow-environment
+  take longer, like lifetime-id
+  take shorter, like lifetime-id
+  like boolean
+
+  case
+    and
+      is-minimum(longer.enter-point, 0)
+      is-minimum(longer.exit-point, 0)
+      is-minimum(shorter.enter-point, 0)
+      is-minimum(shorter.exit-point, 0)
+
+    back
+      and
+        is-maximum(longer.enter-point, shorter.enter-point)
+        is-minimum(longer.exit-point, shorter.exit-point)
+
+  case
+    and
+      is-minimum(longer.scope-id, 0)
+      is-minimum(shorter.scope-id, 0)
+
+    case is-equal(longer.scope-id, shorter.scope-id)
+      back true
+    case is-equal(longer.scope-id, 0)
+      back true
+
+    flex cursor, shorter.scope-id
+    flex steps, 0
+
+    walk case, and(is-below(steps, 512), environment.scope-parents.has(cursor))
+      firm parent-id, environment.scope-parents.get(cursor)
+
+      case is-equal(parent-id, longer.scope-id)
+        back true
+      case or(is-below(parent-id, 0), is-equal(parent-id, cursor))
+        halt
+
+      save cursor, parent-id
+      save steps, add(steps, 1)
+
+  back false
+
 # Returns true when `longer` provably outlives `shorter` under
-# reflexive, `'static`, strict lexical containment, or explicit
-# transitive outlives constraints.
+# reflexive identity, `'static`, true lexical scope dominance
+# (parent chain or DFS `[enter, exit]` interval containment), or
+# explicit transitive outlives constraints. Never compares bare
+# `scope-depth` across disjoint sibling scopes.
 task lifetime-outlives
   mark roam
   take environment, like borrow-environment
@@ -333,13 +456,20 @@ task lifetime-outlives
   take shorter, like lifetime-id
   like boolean
 
-  case is-equal(longer.name, shorter.name)
+  case
+    and
+      is-equal(longer.name, shorter.name)
+      or
+        is-equal(longer.scope-id, shorter.scope-id)
+        is-below(longer.scope-id, 0)
+        is-below(shorter.scope-id, 0)
+
     back true
 
   case is-equal(longer.name, 'static')
     back true
 
-  case is-below(longer.scope-depth, shorter.scope-depth)
+  case scope-dominates(environment, longer, shorter)
     back true
 
   firm closure, solve-outlives-closure(environment.constraints)
@@ -379,6 +509,9 @@ form borrow-binding
   link lifetime, like lifetime-id
   link referent-type-name, like text
   link closure-borrows, like list, like active-borrow
+  link owner-scope-id, like number
+    need false
+    fall -1
 
 form borrow-clock, mark shared
   link current, like number
@@ -423,6 +556,7 @@ form use-point-table, mark shared
       like text
       like number
   link closure-captures, like list, like closure-capture-entry
+  link escaping-captures, like list, like text
 
 task make-borrow-clock
   mark private
@@ -1071,6 +1205,17 @@ task extend-loop-last-uses
 task propagate-closure-captures
   mark private
   take last-uses, like use-point-table
+  take function-end-point, like number
+
+  walk last-uses.escaping-captures
+    take escaped-key
+
+    fork
+      case last-uses.points.has(escaped-key)
+        case is-above(function-end-point, last-uses.points.get(escaped-key))
+          last-uses.points.set(escaped-key, function-end-point)
+      miss
+        last-uses.points.set(escaped-key, function-end-point)
 
   flex pass-index, 0
   flex pass-limit, add(last-uses.closure-captures.length, 1)
@@ -1101,6 +1246,9 @@ task propagate-closure-captures
 
 # Linear-time variable-reference collector for NLL last-use points
 # using one shared monotonic CFG clock across all nested blocks.
+# `owner-key` names the enclosing variable binding (`name@decl`)
+# receiving this expression (or `''` when anonymous/escaping, such
+# as `return`, `throw`, call arguments, or member writes).
 task record-expression-uses
   mark private
   mark roam
@@ -1113,6 +1261,7 @@ task record-expression-uses
   take clock, like borrow-clock
   take last-uses, like use-point-table
   take capture-sink, like maybe, like capture-collector
+  take owner-key, like text
 
   sift node
     case variable
@@ -1134,6 +1283,7 @@ task record-expression-uses
         bind clock, clock
         bind last-uses, last-uses
         bind capture-sink, capture-sink
+        bind owner-key, ''
 
       sift index
         case some
@@ -1145,6 +1295,7 @@ task record-expression-uses
             bind clock, clock
             bind last-uses, last-uses
             bind capture-sink, capture-sink
+            bind owner-key, ''
         case none
           back
 
@@ -1158,6 +1309,7 @@ task record-expression-uses
         bind clock, clock
         bind last-uses, last-uses
         bind capture-sink, capture-sink
+        bind owner-key, ''
 
       walk args
         take argument
@@ -1168,6 +1320,7 @@ task record-expression-uses
           bind clock, clock
           bind last-uses, last-uses
           bind capture-sink, capture-sink
+          bind owner-key, ''
 
     case binary
       take left
@@ -1179,6 +1332,7 @@ task record-expression-uses
         bind clock, clock
         bind last-uses, last-uses
         bind capture-sink, capture-sink
+        bind owner-key, ''
       record-expression-uses
         bind node, right
         bind point, point
@@ -1186,6 +1340,7 @@ task record-expression-uses
         bind clock, clock
         bind last-uses, last-uses
         bind capture-sink, capture-sink
+        bind owner-key, ''
 
     case unary
       take operand
@@ -1196,6 +1351,7 @@ task record-expression-uses
         bind clock, clock
         bind last-uses, last-uses
         bind capture-sink, capture-sink
+        bind owner-key, ''
 
     case array
       take items
@@ -1209,6 +1365,7 @@ task record-expression-uses
           bind clock, clock
           bind last-uses, last-uses
           bind capture-sink, capture-sink
+          bind owner-key, owner-key
 
     case map
       take entries
@@ -1222,6 +1379,7 @@ task record-expression-uses
           bind clock, clock
           bind last-uses, last-uses
           bind capture-sink, capture-sink
+          bind owner-key, owner-key
         record-expression-uses
           bind node, entry.value
           bind point, point
@@ -1229,10 +1387,12 @@ task record-expression-uses
           bind clock, clock
           bind last-uses, last-uses
           bind capture-sink, capture-sink
+          bind owner-key, owner-key
 
     case record
       take fields
       take positional
+      take base
 
       walk fields
         take field
@@ -1243,6 +1403,7 @@ task record-expression-uses
           bind clock, clock
           bind last-uses, last-uses
           bind capture-sink, capture-sink
+          bind owner-key, owner-key
 
       walk positional
         take item
@@ -1253,6 +1414,21 @@ task record-expression-uses
           bind clock, clock
           bind last-uses, last-uses
           bind capture-sink, capture-sink
+          bind owner-key, owner-key
+
+      sift base
+        case some
+          take base-expr
+          record-expression-uses
+            bind node, base-expr
+            bind point, point
+            bind scope-decls, scope-decls
+            bind clock, clock
+            bind last-uses, last-uses
+            bind capture-sink, capture-sink
+            bind owner-key, owner-key
+        case none
+          borrow-noop()
 
     case template
       take parts
@@ -1270,6 +1446,7 @@ task record-expression-uses
               bind clock, clock
               bind last-uses, last-uses
               bind capture-sink, capture-sink
+              bind owner-key, ''
           case chunk
             turn next
 
@@ -1282,6 +1459,7 @@ task record-expression-uses
         bind clock, clock
         bind last-uses, last-uses
         bind capture-sink, capture-sink
+        bind owner-key, owner-key
 
     case conditional
       take branches
@@ -1296,6 +1474,7 @@ task record-expression-uses
           bind clock, clock
           bind last-uses, last-uses
           bind capture-sink, capture-sink
+          bind owner-key, ''
         record-expression-uses
           bind node, branch.value
           bind point, point
@@ -1303,6 +1482,7 @@ task record-expression-uses
           bind clock, clock
           bind last-uses, last-uses
           bind capture-sink, capture-sink
+          bind owner-key, owner-key
 
       sift otherwise
         case some
@@ -1314,12 +1494,18 @@ task record-expression-uses
             bind clock, clock
             bind last-uses, last-uses
             bind capture-sink, capture-sink
+            bind owner-key, owner-key
         case none
           back
 
     case closure
       take params, name closure-params
       take body, name closure-body
+      firm inner-sink
+        make capture-collector
+          bind threshold-point, point
+          bind keys, make list
+          bind seen, make hash
       firm closure-decls, clone-number-hash(scope-decls)
 
       walk closure-params
@@ -1332,7 +1518,36 @@ task record-expression-uses
         bind scope-decls, closure-decls
         bind clock, clock
         bind last-uses, last-uses
-        bind capture-sink, capture-sink
+        bind capture-sink, make some, inner-sink
+
+      fork
+        case is-present(owner-key)
+          last-uses.closure-captures.push
+            make closure-capture-entry
+              bind closure-key, owner-key
+              bind captured-keys, inner-sink.keys
+        miss
+          walk inner-sink.keys
+            take escaped-key
+            last-uses.escaping-captures.push(escaped-key)
+
+      sift capture-sink
+        case some
+          take outer-sink
+
+          walk inner-sink.keys
+            take captured-key
+            flex captured-decl, -1
+
+            case last-uses.decl-points.has(captured-key)
+              save captured-decl, last-uses.decl-points.get(captured-key)
+
+            case is-below(captured-decl, outer-sink.threshold-point)
+              case not(outer-sink.seen.has(captured-key))
+                outer-sink.seen.set(captured-key, true)
+                outer-sink.keys.push(captured-key)
+        case none
+          borrow-noop()
 
     miss
       back
@@ -1354,57 +1569,19 @@ task record-statement-uses
     case let
       take name
       take init
+      firm binding-key, '{name}@{point}'
 
-      sift init
-        case closure
-          firm inner-sink
-            make capture-collector
-              bind threshold-point, point
-              bind keys, make list
-              bind seen, make hash
-          record-expression-uses
-            bind node, init
-            bind point, point
-            bind scope-decls, scope-decls
-            bind clock, clock
-            bind last-uses, last-uses
-            bind capture-sink, make some, inner-sink
-
-          firm closure-key, '{name}@{point}'
-          last-uses.closure-captures.push
-            make closure-capture-entry
-              bind closure-key, closure-key
-              bind captured-keys, inner-sink.keys
-
-          sift capture-sink
-            case some
-              take outer-sink
-
-              walk inner-sink.keys
-                take captured-key
-                flex captured-decl, -1
-
-                case last-uses.decl-points.has(captured-key)
-                  save captured-decl, last-uses.decl-points.get(captured-key)
-
-                case is-below(captured-decl, outer-sink.threshold-point)
-                  case not(outer-sink.seen.has(captured-key))
-                    outer-sink.seen.set(captured-key, true)
-                    outer-sink.keys.push(captured-key)
-            case none
-              borrow-noop()
-        # miss-safe: every non-closure initializer delegates directly to exhaustive record-expression-uses
-        miss
-          record-expression-uses
-            bind node, init
-            bind point, point
-            bind scope-decls, scope-decls
-            bind clock, clock
-            bind last-uses, last-uses
-            bind capture-sink, capture-sink
+      record-expression-uses
+        bind node, init
+        bind point, point
+        bind scope-decls, scope-decls
+        bind clock, clock
+        bind last-uses, last-uses
+        bind capture-sink, capture-sink
+        bind owner-key, binding-key
 
       scope-decls.set(name, point)
-      last-uses.decl-points.set('{name}@{point}', point)
+      last-uses.decl-points.set(binding-key, point)
 
     case assign
       take target
@@ -1416,6 +1593,20 @@ task record-statement-uses
         bind clock, clock
         bind last-uses, last-uses
         bind capture-sink, capture-sink
+        bind owner-key, ''
+
+      flex target-owner-key, ''
+
+      sift target
+        case variable
+          take name, name target-name
+
+          case scope-decls.has(target-name)
+            firm target-decl, scope-decls.get(target-name)
+            save target-owner-key, '{target-name}@{target-decl}'
+        miss
+          borrow-noop()
+
       record-expression-uses
         bind node, value
         bind point, point
@@ -1423,6 +1614,7 @@ task record-statement-uses
         bind clock, clock
         bind last-uses, last-uses
         bind capture-sink, capture-sink
+        bind owner-key, target-owner-key
 
     case expression
       take expr
@@ -1433,6 +1625,7 @@ task record-statement-uses
         bind clock, clock
         bind last-uses, last-uses
         bind capture-sink, capture-sink
+        bind owner-key, ''
 
     case return
       take value
@@ -1447,6 +1640,7 @@ task record-statement-uses
             bind clock, clock
             bind last-uses, last-uses
             bind capture-sink, capture-sink
+            bind owner-key, ''
         case none
           back
 
@@ -1459,6 +1653,7 @@ task record-statement-uses
         bind clock, clock
         bind last-uses, last-uses
         bind capture-sink, capture-sink
+        bind owner-key, ''
 
     case if
       take branches
@@ -1473,6 +1668,7 @@ task record-statement-uses
           bind clock, clock
           bind last-uses, last-uses
           bind capture-sink, capture-sink
+          bind owner-key, ''
         firm branch-decls, clone-number-hash(scope-decls)
         record-block-uses
           bind statements, branch.body
@@ -1505,6 +1701,7 @@ task record-statement-uses
         bind clock, clock
         bind last-uses, last-uses
         bind capture-sink, capture-sink
+        bind owner-key, ''
 
       walk cases
         take arm
@@ -1525,6 +1722,7 @@ task record-statement-uses
               bind clock, clock
               bind last-uses, last-uses
               bind capture-sink, capture-sink
+              bind owner-key, ''
           case none
             borrow-noop()
 
@@ -1558,6 +1756,7 @@ task record-statement-uses
         bind clock, clock
         bind last-uses, last-uses
         bind capture-sink, capture-sink
+        bind owner-key, ''
       firm loop-decls, clone-number-hash(scope-decls)
       record-block-uses
         bind statements, body
@@ -1582,6 +1781,7 @@ task record-statement-uses
         bind clock, clock
         bind last-uses, last-uses
         bind capture-sink, capture-sink
+        bind owner-key, ''
       firm loop-decls, clone-number-hash(scope-decls)
       loop-decls.set(item, point)
       last-uses.decl-points.set('{item}@{point}', point)
@@ -1679,6 +1879,7 @@ task collect-function-last-uses
       bind points, make hash
       bind decl-points, make hash
       bind closure-captures, make list
+      bind escaping-captures, make list
   flex initial-decls, make hash
 
   walk parameters
@@ -1693,7 +1894,7 @@ task collect-function-last-uses
     bind clock, prepass-clock
     bind last-uses, last-uses
     bind capture-sink, make none
-  propagate-closure-captures(last-uses)
+  propagate-closure-captures(last-uses, prepass-clock.current)
   back last-uses
 
 task clone-borrow-environment, mark private
@@ -1716,6 +1917,8 @@ task clone-borrow-environment, mark private
     make borrow-environment
       bind active-borrows, copied-borrows
       bind constraints, copied-constraints
+      bind scope-parents, source.scope-parents
+      bind next-scope-id, source.next-scope-id
 
 task clone-borrow-bindings, mark private
   take source
@@ -1803,6 +2006,161 @@ task resolve-place-path
     miss
       back ''
 
+task push-closure-access
+  mark private
+  take target, like closure-access-collector
+  take access, like active-borrow
+
+  walk target.accesses
+    take existing
+
+    case
+      and
+        is-equal(existing.place-path, access.place-path)
+        is-equal(existing.lifetime.name, access.lifetime.name)
+        is-equal(existing.lifetime.scope-id, access.lifetime.scope-id)
+        is-equal(is-mutable-borrow(existing.mutability), is-mutable-borrow(access.mutability))
+        is-equal(existing.start-point, access.start-point)
+        is-equal(existing.end-point, access.end-point)
+
+      back
+
+  target.accesses.push(access)
+
+task forward-closure-accesses
+  mark private
+  take source, like closure-access-collector
+  take target, like closure-access-collector
+
+  walk source.accesses
+    take entry
+    push-closure-access(target, entry)
+
+task expression-contains-closure
+  mark private
+  # roam-reason: recursive structural descent over finite expression AST
+  mark roam
+  take node, like expression
+  like boolean
+
+  sift node
+    case closure
+      back true
+    case member
+      take target
+      take index
+
+      case expression-contains-closure(target)
+        back true
+
+      sift index
+        case some
+          take key
+          back expression-contains-closure(key)
+        case none
+          back false
+    case call
+      take callee
+      take args
+
+      case expression-contains-closure(callee)
+        back true
+
+      walk args
+        take argument
+
+        case expression-contains-closure(argument)
+          back true
+
+      back false
+    case binary
+      take left
+      take right
+      back or(expression-contains-closure(left), expression-contains-closure(right))
+    case unary
+      take operand
+      back expression-contains-closure(operand)
+    case array
+      take items
+
+      walk items
+        take item
+
+        case expression-contains-closure(item)
+          back true
+
+      back false
+    case map
+      take entries
+
+      walk entries
+        take entry
+
+        case or(expression-contains-closure(entry.key), expression-contains-closure(entry.value))
+          back true
+
+      back false
+    case record
+      take fields
+      take positional
+      take base
+
+      walk fields
+        take field
+
+        case expression-contains-closure(field.value)
+          back true
+
+      walk positional
+        take item
+
+        case expression-contains-closure(item)
+          back true
+
+      sift base
+        case some
+          take spread-base
+          back expression-contains-closure(spread-base)
+        case none
+          back false
+    case template
+      take parts
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            take inner
+
+            case expression-contains-closure(inner)
+              back true
+          case chunk
+            turn next
+
+      back false
+    case await
+      take expr, name inner
+      back expression-contains-closure(inner)
+    case conditional
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+
+        case or(expression-contains-closure(branch.cond), expression-contains-closure(branch.value))
+          back true
+
+      sift otherwise
+        case some
+          take fallback
+          back expression-contains-closure(fallback)
+        case none
+          back false
+    miss
+      back false
+
 task resolve-owner-lifetime
   mark private
   mark roam
@@ -1812,12 +2170,13 @@ task resolve-owner-lifetime
       like text
       like borrow-binding
   take current-depth, like number
+  take current-scope-id, like number
   like lifetime-id
 
   firm root-name, root-variable-of(node)
 
   case is-absent(root-name)
-    back make-lifetime-id('temporary-{current-depth}', add(current-depth, 1))
+    back make-scoped-lifetime-id('temporary-{current-depth}-{current-scope-id}', add(current-depth, 1), -1)
 
   case bindings.has(root-name)
     firm bound, bindings.get(root-name)
@@ -1846,6 +2205,7 @@ task inspect-loan-expression
       like text
       like borrow-binding
   take current-depth, like number
+  take current-scope-id, like number
   like borrow-expression-summary
 
   sift node
@@ -1875,7 +2235,12 @@ task inspect-loan-expression
         case is-absent(place)
           save place, '<temporary>'
 
-        firm owner-life, resolve-owner-lifetime(target-expression, bindings, current-depth)
+        firm owner-life
+          resolve-owner-lifetime
+            bind node, target-expression
+            bind bindings, bindings
+            bind current-depth, current-depth
+            bind current-scope-id, current-scope-id
         firm referent, referent-name-from-type(expression-type(target-expression))
 
         back
@@ -1906,7 +2271,12 @@ task inspect-loan-expression
         case is-absent(place)
           save place, '<temporary>'
 
-        firm owner-life, resolve-owner-lifetime(target-expression, bindings, current-depth)
+        firm owner-life
+          resolve-owner-lifetime
+            bind node, target-expression
+            bind bindings, bindings
+            bind current-depth, current-depth
+            bind current-scope-id, current-scope-id
         firm referent, referent-name-from-type(expression-type(target-expression))
 
         back
@@ -1919,13 +2289,18 @@ task inspect-loan-expression
             bind referent-type-name, referent
 
       case is-loan-type-maybe(expression-type(node))
-        flex chosen-life, make-lifetime-id('param', 0)
+        flex chosen-life, make-scoped-lifetime-id('param', 0, 1)
         flex chosen-place, ''
         flex found-argument-loan, false
 
         walk args
           take argument
-          firm argument-summary, inspect-loan-expression(argument, bindings, current-depth)
+          firm argument-summary
+            inspect-loan-expression
+              bind node, argument
+              bind bindings, bindings
+              bind current-depth, current-depth
+              bind current-scope-id, current-scope-id
 
           case argument-summary.is-loan
             case or(not(found-argument-loan), is-above(argument-summary.lifetime.scope-depth, chosen-life.scope-depth))
@@ -1981,6 +2356,7 @@ task check-target-mutation-conflict
       like text
       like borrow-binding
   take current-depth, like number
+  take current-scope-id, like number
   take access-collector, like closure-access-collector
   take file-name, like text
   take collector, like borrow-analysis-collector
@@ -1997,15 +2373,22 @@ task check-target-mutation-conflict
         case bound.is-loan
           back
 
+      firm owner-life
+        resolve-owner-lifetime
+          bind node, target
+          bind bindings, bindings
+          bind current-depth, current-depth
+          bind current-scope-id, current-scope-id
+
       firm write-access
         make-active-borrow
           bind place-path, target-name
-          bind lifetime, make-lifetime-id('write-{point}', current-depth)
+          bind lifetime, owner-life
           bind mutability, make borrow-mutability.mutable
           bind start-point, point
           bind end-point, point
 
-      access-collector.accesses.push(write-access)
+      push-closure-access(access-collector, write-access)
 
       firm verdict, check-borrow-conflict(environment, write-access)
 
@@ -2048,15 +2431,22 @@ task check-target-mutation-conflict
       case is-absent(target-place)
         back
 
+      firm owner-life
+        resolve-owner-lifetime
+          bind node, target
+          bind bindings, bindings
+          bind current-depth, current-depth
+          bind current-scope-id, current-scope-id
+
       firm write-access
         make-active-borrow
           bind place-path, target-place
-          bind lifetime, make-lifetime-id('write-{point}', current-depth)
+          bind lifetime, owner-life
           bind mutability, make borrow-mutability.mutable
           bind start-point, point
           bind end-point, point
 
-      access-collector.accesses.push(write-access)
+      push-closure-access(access-collector, write-access)
 
       firm verdict
         check-borrow-conflict-excluding
@@ -2094,6 +2484,7 @@ task check-closure-expression
       like text
       like borrow-binding
   take current-depth, like number
+  take current-scope-id, like number
   take last-uses, like use-point-table
   take clock, like borrow-clock
   take outer-collector, like closure-access-collector
@@ -2101,11 +2492,18 @@ task check-closure-expression
   take collector, like borrow-analysis-collector
   like list, like active-borrow
 
+  firm closure-param-scope, register-child-scope(environment, current-scope-id)
+  firm closure-return-scope, register-child-scope(environment, closure-param-scope)
+  firm closure-body-scope, register-child-scope(environment, closure-return-scope)
   firm closure-environment, clone-borrow-environment(environment)
   firm closure-bindings, clone-borrow-bindings(bindings)
+  firm closure-param-lifetime
+    make-scoped-lifetime-id('closure-param-{current-depth}-{closure-param-scope}', current-depth, closure-param-scope)
   firm closure-return-lifetime
-    make-lifetime-id('closure-return-{current-depth}', add(current-depth, 1))
+    make-scoped-lifetime-id('closure-return-{current-depth}-{closure-return-scope}', add(current-depth, 1), closure-return-scope)
   firm body-depth, add(current-depth, 2)
+  firm closure-body-lifetime
+    make-scoped-lifetime-id('scope-{body-depth}-{closure-body-scope}', body-depth, closure-body-scope)
   flex param-names, make hash
 
   walk params
@@ -2123,12 +2521,13 @@ task check-closure-expression
           parameter.name
           make borrow-binding
             bind owner-depth, current-depth
+            bind owner-scope-id, closure-param-scope
             bind decl-point, point
             bind borrow-start, -1
             bind is-loan, true
             bind place-path, parameter.name
             bind mutability, mutability
-            bind lifetime, make-lifetime-id('closure-param-{current-depth}', current-depth)
+            bind lifetime, closure-param-lifetime
             bind referent-type-name, referent-name-from-type(parameter.type)
             bind closure-borrows, make list
       miss
@@ -2136,12 +2535,13 @@ task check-closure-expression
           parameter.name
           make borrow-binding
             bind owner-depth, body-depth
+            bind owner-scope-id, closure-body-scope
             bind decl-point, point
             bind borrow-start, -1
             bind is-loan, false
             bind place-path, parameter.name
             bind mutability, make borrow-mutability.shared
-            bind lifetime, make-lifetime-id('scope-{body-depth}', body-depth)
+            bind lifetime, closure-body-lifetime
             bind referent-type-name, referent-name-from-type(parameter.type)
             bind closure-borrows, make list
 
@@ -2151,6 +2551,7 @@ task check-closure-expression
     bind environment, closure-environment
     bind bindings, closure-bindings
     bind current-depth, body-depth
+    bind current-scope-id, closure-body-scope
     bind return-lifetime, closure-return-lifetime
     bind last-uses, last-uses
     bind clock, clock
@@ -2171,7 +2572,7 @@ task check-closure-expression
         bindings.has(root)
 
       captured-outer.push(access)
-      outer-collector.accesses.push(access)
+      push-closure-access(outer-collector, access)
 
   back captured-outer
 
@@ -2186,6 +2587,7 @@ task check-inline-borrows-in-expression
       like text
       like borrow-binding
   take current-depth, like number
+  take current-scope-id, like number
   take last-uses, like use-point-table
   take clock, like borrow-clock
   take access-collector, like closure-access-collector
@@ -2193,6 +2595,23 @@ task check-inline-borrows-in-expression
   take collector, like borrow-analysis-collector
 
   sift node
+    case variable
+      take name
+
+      case bindings.has(name)
+        firm bound, bindings.get(name)
+
+        case and(bound.is-loan, is-present(bound.place-path), is-different(bound.place-path, '<temporary>'))
+          firm read-access
+            make-active-borrow
+              bind place-path, bound.place-path
+              bind lifetime, bound.lifetime
+              bind mutability, bound.mutability
+              bind start-point, point
+              bind end-point, point
+
+          push-closure-access(access-collector, read-access)
+
     case call
       take callee
       take args
@@ -2202,29 +2621,52 @@ task check-inline-borrows-in-expression
         bind environment, environment
         bind bindings, bindings
         bind current-depth, current-depth
+        bind current-scope-id, current-scope-id
         bind last-uses, last-uses
         bind clock, clock
         bind access-collector, access-collector
         bind file-name, file-name
         bind collector, collector
 
-      walk args
-        take argument
+      firm called, callee-variable-name(callee)
+
+      case and(is-same(args.length, 1), is-loan-constructor-call(called))
         check-inline-borrows-in-expression
-          bind node, argument
+          bind node, get(args, 0)
           bind point, point
           bind environment, environment
           bind bindings, bindings
           bind current-depth, current-depth
+          bind current-scope-id, current-scope-id
           bind last-uses, last-uses
           bind clock, clock
           bind access-collector, access-collector
           bind file-name, file-name
           bind collector, collector
 
-      firm called, callee-variable-name(callee)
+        firm loan-summary
+          inspect-loan-expression
+            bind node, node
+            bind bindings, bindings
+            bind current-depth, current-depth
+            bind current-scope-id, current-scope-id
 
-      case and(is-same(args.length, 1), is-loan-constructor-call(called))
+        case
+          and
+            loan-summary.is-loan
+            is-present(loan-summary.place-path)
+            is-different(loan-summary.place-path, '<temporary>')
+
+          firm loan-access
+            make-active-borrow
+              bind place-path, loan-summary.place-path
+              bind lifetime, loan-summary.lifetime
+              bind mutability, loan-summary.mutability
+              bind start-point, point
+              bind end-point, point
+
+          push-closure-access(access-collector, loan-access)
+
         back
 
       case and(is-present(called), bindings.has(called))
@@ -2240,7 +2682,7 @@ task check-inline-borrows-in-expression
               bind start-point, point
               bind end-point, point
 
-          access-collector.accesses.push(invocation-access)
+          push-closure-access(access-collector, invocation-access)
 
           firm closure-verdict, check-borrow-conflict(environment, invocation-access)
 
@@ -2261,11 +2703,68 @@ task check-inline-borrows-in-expression
 
       walk args
         take argument
+        firm arg-accesses, make-closure-access-collector()
+        check-inline-borrows-in-expression
+          bind node, argument
+          bind point, point
+          bind environment, environment
+          bind bindings, bindings
+          bind current-depth, current-depth
+          bind current-scope-id, current-scope-id
+          bind last-uses, last-uses
+          bind clock, clock
+          bind access-collector, arg-accesses
+          bind file-name, file-name
+          bind collector, collector
+        forward-closure-accesses(arg-accesses, access-collector)
+
+        case expression-contains-closure(argument)
+          walk arg-accesses.accesses
+            take captured-access
+            firm closure-arg-access
+              make-active-borrow
+                bind place-path, captured-access.place-path
+                bind lifetime, captured-access.lifetime
+                bind mutability, captured-access.mutability
+                bind start-point, point
+                bind end-point, point
+
+            firm outer-closure-verdict, check-borrow-conflict(environment, closure-arg-access)
+
+            sift outer-closure-verdict
+              case borrow-conflict
+                take reason
+                record-borrow-diagnostic
+                  bind collector, collector
+                  bind file-name, file-name
+                  bind source-span, expression-span(argument)
+                  bind category, 'borrow-conflict'
+                  bind message, 'passing closure argument conflicts with active borrow: {reason}'
+                  bind hint, 'end conflicting borrows before passing a closure that captures the same place'
+              miss
+                borrow-noop()
+
+            firm sibling-closure-verdict, borrow-place(sibling-environment, closure-arg-access)
+
+            sift sibling-closure-verdict
+              case borrow-conflict
+                take reason
+                record-borrow-diagnostic
+                  bind collector, collector
+                  bind file-name, file-name
+                  bind source-span, expression-span(argument)
+                  bind category, 'borrow-conflict'
+                  bind message, reason
+                  bind hint, 'do not pass conflicting overlapping borrows and capturing closures in one call'
+              miss
+                borrow-noop()
+
         firm summary
           inspect-loan-expression
             bind node, argument
             bind bindings, bindings
             bind current-depth, current-depth
+            bind current-scope-id, current-scope-id
 
         case
           and
@@ -2282,7 +2781,7 @@ task check-inline-borrows-in-expression
               bind end-point, point
 
           case summary.is-fresh-creation
-            access-collector.accesses.push(candidate)
+            push-closure-access(access-collector, candidate)
             firm outer-verdict, check-borrow-conflict(environment, candidate)
 
             sift outer-verdict
@@ -2322,6 +2821,7 @@ task check-inline-borrows-in-expression
         bind environment, environment
         bind bindings, bindings
         bind current-depth, current-depth
+        bind current-scope-id, current-scope-id
         bind last-uses, last-uses
         bind clock, clock
         bind access-collector, access-collector
@@ -2337,6 +2837,7 @@ task check-inline-borrows-in-expression
             bind environment, environment
             bind bindings, bindings
             bind current-depth, current-depth
+            bind current-scope-id, current-scope-id
             bind last-uses, last-uses
             bind clock, clock
             bind access-collector, access-collector
@@ -2354,6 +2855,7 @@ task check-inline-borrows-in-expression
         bind environment, environment
         bind bindings, bindings
         bind current-depth, current-depth
+        bind current-scope-id, current-scope-id
         bind last-uses, last-uses
         bind clock, clock
         bind access-collector, access-collector
@@ -2365,6 +2867,7 @@ task check-inline-borrows-in-expression
         bind environment, environment
         bind bindings, bindings
         bind current-depth, current-depth
+        bind current-scope-id, current-scope-id
         bind last-uses, last-uses
         bind clock, clock
         bind access-collector, access-collector
@@ -2379,6 +2882,7 @@ task check-inline-borrows-in-expression
         bind environment, environment
         bind bindings, bindings
         bind current-depth, current-depth
+        bind current-scope-id, current-scope-id
         bind last-uses, last-uses
         bind clock, clock
         bind access-collector, access-collector
@@ -2396,6 +2900,7 @@ task check-inline-borrows-in-expression
           bind environment, environment
           bind bindings, bindings
           bind current-depth, current-depth
+          bind current-scope-id, current-scope-id
           bind last-uses, last-uses
           bind clock, clock
           bind access-collector, access-collector
@@ -2413,6 +2918,7 @@ task check-inline-borrows-in-expression
           bind environment, environment
           bind bindings, bindings
           bind current-depth, current-depth
+          bind current-scope-id, current-scope-id
           bind last-uses, last-uses
           bind clock, clock
           bind access-collector, access-collector
@@ -2424,6 +2930,7 @@ task check-inline-borrows-in-expression
           bind environment, environment
           bind bindings, bindings
           bind current-depth, current-depth
+          bind current-scope-id, current-scope-id
           bind last-uses, last-uses
           bind clock, clock
           bind access-collector, access-collector
@@ -2431,8 +2938,10 @@ task check-inline-borrows-in-expression
           bind collector, collector
 
     case record
+      take name
       take fields
       take positional
+      take base
 
       walk fields
         take field
@@ -2442,6 +2951,7 @@ task check-inline-borrows-in-expression
           bind environment, environment
           bind bindings, bindings
           bind current-depth, current-depth
+          bind current-scope-id, current-scope-id
           bind last-uses, last-uses
           bind clock, clock
           bind access-collector, access-collector
@@ -2456,11 +2966,54 @@ task check-inline-borrows-in-expression
           bind environment, environment
           bind bindings, bindings
           bind current-depth, current-depth
+          bind current-scope-id, current-scope-id
           bind last-uses, last-uses
           bind clock, clock
           bind access-collector, access-collector
           bind file-name, file-name
           bind collector, collector
+
+      sift base
+        case some
+          take spread-base
+          check-inline-borrows-in-expression
+            bind node, spread-base
+            bind point, point
+            bind environment, environment
+            bind bindings, bindings
+            bind current-depth, current-depth
+            bind current-scope-id, current-scope-id
+            bind last-uses, last-uses
+            bind clock, clock
+            bind access-collector, access-collector
+            bind file-name, file-name
+            bind collector, collector
+        case none
+          borrow-noop()
+
+      case or(is-equal(name, 'loan'), is-equal(name, 'loan-mutable'))
+        firm loan-summary
+          inspect-loan-expression
+            bind node, node
+            bind bindings, bindings
+            bind current-depth, current-depth
+            bind current-scope-id, current-scope-id
+
+        case
+          and
+            loan-summary.is-loan
+            is-present(loan-summary.place-path)
+            is-different(loan-summary.place-path, '<temporary>')
+
+          firm loan-access
+            make-active-borrow
+              bind place-path, loan-summary.place-path
+              bind lifetime, loan-summary.lifetime
+              bind mutability, loan-summary.mutability
+              bind start-point, point
+              bind end-point, point
+
+          push-closure-access(access-collector, loan-access)
 
     case template
       take parts
@@ -2477,6 +3030,7 @@ task check-inline-borrows-in-expression
               bind environment, environment
               bind bindings, bindings
               bind current-depth, current-depth
+              bind current-scope-id, current-scope-id
               bind last-uses, last-uses
               bind clock, clock
               bind access-collector, access-collector
@@ -2493,6 +3047,7 @@ task check-inline-borrows-in-expression
         bind environment, environment
         bind bindings, bindings
         bind current-depth, current-depth
+        bind current-scope-id, current-scope-id
         bind last-uses, last-uses
         bind clock, clock
         bind access-collector, access-collector
@@ -2511,6 +3066,7 @@ task check-inline-borrows-in-expression
           bind environment, environment
           bind bindings, bindings
           bind current-depth, current-depth
+          bind current-scope-id, current-scope-id
           bind last-uses, last-uses
           bind clock, clock
           bind access-collector, access-collector
@@ -2522,6 +3078,7 @@ task check-inline-borrows-in-expression
           bind environment, environment
           bind bindings, bindings
           bind current-depth, current-depth
+          bind current-scope-id, current-scope-id
           bind last-uses, last-uses
           bind clock, clock
           bind access-collector, access-collector
@@ -2537,6 +3094,7 @@ task check-inline-borrows-in-expression
             bind environment, environment
             bind bindings, bindings
             bind current-depth, current-depth
+            bind current-scope-id, current-scope-id
             bind last-uses, last-uses
             bind clock, clock
             bind access-collector, access-collector
@@ -2555,6 +3113,7 @@ task check-inline-borrows-in-expression
         bind environment, environment
         bind bindings, bindings
         bind current-depth, current-depth
+        bind current-scope-id, current-scope-id
         bind last-uses, last-uses
         bind clock, clock
         bind outer-collector, access-collector
@@ -2574,6 +3133,7 @@ task check-borrow-block
       like text
       like borrow-binding
   take current-depth, like number
+  take current-scope-id, like number
   take return-lifetime, like lifetime-id
   take last-uses, like use-point-table
   take clock, like borrow-clock
@@ -2602,6 +3162,7 @@ task check-borrow-block
                 bind environment, environment
                 bind bindings, bindings
                 bind current-depth, current-depth
+                bind current-scope-id, current-scope-id
                 bind last-uses, last-uses
                 bind clock, clock
                 bind outer-collector, access-collector
@@ -2612,33 +3173,45 @@ task check-borrow-block
               name
               make borrow-binding
                 bind owner-depth, current-depth
+                bind owner-scope-id, current-scope-id
                 bind decl-point, point
                 bind borrow-start, -1
                 bind is-loan, false
                 bind place-path, name
                 bind mutability, make borrow-mutability.shared
-                bind lifetime, make-lifetime-id('scope-{current-depth}', current-depth)
+                bind lifetime, make-scoped-lifetime-id('scope-{current-depth}-{current-scope-id}', current-depth, current-scope-id)
                 bind referent-type-name, referent-name-from-type(expression-type(init))
                 bind closure-borrows, captured-borrows
           # miss-safe: every non-closure initializer delegates directly to check-inline-borrows-in-expression and inspect-loan-expression
           miss
+            firm init-accesses, make-closure-access-collector()
             check-inline-borrows-in-expression
               bind node, init
               bind point, point
               bind environment, environment
               bind bindings, bindings
               bind current-depth, current-depth
+              bind current-scope-id, current-scope-id
               bind last-uses, last-uses
               bind clock, clock
-              bind access-collector, access-collector
+              bind access-collector, init-accesses
               bind file-name, file-name
               bind collector, collector
+            forward-closure-accesses(init-accesses, access-collector)
+
+            flex attached-closure-borrows, make list
+
+            case expression-contains-closure(init)
+              walk init-accesses.accesses
+                take captured-access
+                attached-closure-borrows.push(captured-access)
 
             firm summary
               inspect-loan-expression
                 bind node, init
                 bind bindings, bindings
                 bind current-depth, current-depth
+                bind current-scope-id, current-scope-id
 
             fork
               case summary.is-loan
@@ -2667,7 +3240,7 @@ task check-borrow-block
                       bind start-point, point
                       bind end-point, end-point
 
-                  access-collector.accesses.push(candidate)
+                  push-closure-access(access-collector, candidate)
                   firm verdict, borrow-place(environment, candidate)
 
                   sift verdict
@@ -2689,6 +3262,7 @@ task check-borrow-block
                   name
                   make borrow-binding
                     bind owner-depth, current-depth
+                    bind owner-scope-id, current-scope-id
                     bind decl-point, point
                     bind borrow-start, recorded-start
                     bind is-loan, true
@@ -2696,20 +3270,21 @@ task check-borrow-block
                     bind mutability, summary.mutability
                     bind lifetime, summary.lifetime
                     bind referent-type-name, summary.referent-type-name
-                    bind closure-borrows, make list
+                    bind closure-borrows, attached-closure-borrows
               miss
                 bindings.set
                   name
                   make borrow-binding
                     bind owner-depth, current-depth
+                    bind owner-scope-id, current-scope-id
                     bind decl-point, point
                     bind borrow-start, -1
                     bind is-loan, false
                     bind place-path, name
                     bind mutability, make borrow-mutability.shared
-                    bind lifetime, make-lifetime-id('scope-{current-depth}', current-depth)
+                    bind lifetime, make-scoped-lifetime-id('scope-{current-depth}-{current-scope-id}', current-depth, current-scope-id)
                     bind referent-type-name, referent-name-from-type(expression-type(init))
-                    bind closure-borrows, make list
+                    bind closure-borrows, attached-closure-borrows
 
       case assign
         take target
@@ -2721,22 +3296,27 @@ task check-borrow-block
           bind environment, environment
           bind bindings, bindings
           bind current-depth, current-depth
+          bind current-scope-id, current-scope-id
           bind last-uses, last-uses
           bind clock, clock
           bind access-collector, access-collector
           bind file-name, file-name
           bind collector, collector
+
+        firm value-accesses, make-closure-access-collector()
         check-inline-borrows-in-expression
           bind node, value
           bind point, point
           bind environment, environment
           bind bindings, bindings
           bind current-depth, current-depth
+          bind current-scope-id, current-scope-id
           bind last-uses, last-uses
           bind clock, clock
-          bind access-collector, access-collector
+          bind access-collector, value-accesses
           bind file-name, file-name
           bind collector, collector
+        forward-closure-accesses(value-accesses, access-collector)
 
         check-target-mutation-conflict
           bind target, target
@@ -2745,15 +3325,81 @@ task check-borrow-block
           bind environment, environment
           bind bindings, bindings
           bind current-depth, current-depth
+          bind current-scope-id, current-scope-id
           bind access-collector, access-collector
           bind file-name, file-name
           bind collector, collector
+
+        case expression-contains-closure(value)
+          firm target-root, root-variable-of(target)
+
+          case and(is-present(target-root), bindings.has(target-root))
+            firm target-binding, bindings.get(target-root)
+            flex target-life
+              make-scoped-lifetime-id
+                'scope-{target-binding.owner-depth}-{target-binding.owner-scope-id}'
+                target-binding.owner-depth
+                target-binding.owner-scope-id
+
+            sift target
+              case member
+                case target-binding.is-loan
+                  save target-life, target-binding.lifetime
+              miss
+                borrow-noop()
+
+            walk value-accesses.accesses
+              take captured-access
+              firm captured-reference
+                make-reference-type
+                  bind lifetime, captured-access.lifetime
+                  bind mutability, captured-access.mutability
+                  bind referent-type-name, 'value'
+              firm closure-escape-verdict
+                check-return-reference
+                  bind environment, environment
+                  bind returned-reference, captured-reference
+                  bind required-lifetime, target-life
+
+              sift closure-escape-verdict
+                case borrow-dangling
+                  record-borrow-diagnostic
+                    bind collector, collector
+                    bind file-name, file-name
+                    bind source-span, assign-span
+                    bind category, 'borrow-escape-scope'
+                    bind message, 'dangling closure capture: captured borrow of "{captured-access.place-path}" at lifetime "\'{captured-access.lifetime.name}" does not live long enough for outer binding "{target-root}"'
+                    bind hint, 'capture owned values or bind the borrowed value in the same or outer scope'
+                miss
+                  borrow-noop()
+
+            sift target
+              case variable
+                take name, name assigned-name
+
+                case not(target-binding.is-loan)
+                  bindings.set
+                    assigned-name
+                    make borrow-binding
+                      bind owner-depth, target-binding.owner-depth
+                      bind owner-scope-id, target-binding.owner-scope-id
+                      bind decl-point, target-binding.decl-point
+                      bind borrow-start, target-binding.borrow-start
+                      bind is-loan, false
+                      bind place-path, target-binding.place-path
+                      bind mutability, target-binding.mutability
+                      bind lifetime, target-binding.lifetime
+                      bind referent-type-name, target-binding.referent-type-name
+                      bind closure-borrows, value-accesses.accesses
+              miss
+                borrow-noop()
 
         firm summary
           inspect-loan-expression
             bind node, value
             bind bindings, bindings
             bind current-depth, current-depth
+            bind current-scope-id, current-scope-id
 
         case summary.is-loan
           sift target
@@ -2763,7 +3409,10 @@ task check-borrow-block
               case bindings.has(target-name)
                 firm target-binding, bindings.get(target-name)
                 firm target-life
-                  make-lifetime-id('scope-{target-binding.owner-depth}', target-binding.owner-depth)
+                  make-scoped-lifetime-id
+                    'scope-{target-binding.owner-depth}-{target-binding.owner-scope-id}'
+                    target-binding.owner-depth
+                    target-binding.owner-scope-id
                 firm value-reference
                   make-reference-type
                     bind lifetime, summary.lifetime
@@ -2810,7 +3459,7 @@ task check-borrow-block
                           bind start-point, point
                           bind end-point, end-point
 
-                      access-collector.accesses.push(candidate)
+                      push-closure-access(access-collector, candidate)
                       firm assign-verdict
                         check-borrow-conflict-excluding
                           bind environment, environment
@@ -2837,6 +3486,7 @@ task check-borrow-block
                       target-name
                       make borrow-binding
                         bind owner-depth, target-binding.owner-depth
+                        bind owner-scope-id, target-binding.owner-scope-id
                         bind decl-point, target-binding.decl-point
                         bind borrow-start, assign-start
                         bind is-loan, true
@@ -2854,25 +3504,67 @@ task check-borrow-block
         sift value
           case some
             take return-expression
+            firm return-accesses, make-closure-access-collector()
             check-inline-borrows-in-expression
               bind node, return-expression
               bind point, point
               bind environment, environment
               bind bindings, bindings
               bind current-depth, current-depth
+              bind current-scope-id, current-scope-id
               bind last-uses, last-uses
               bind clock, clock
-              bind access-collector, access-collector
+              bind access-collector, return-accesses
               bind file-name, file-name
               bind collector, collector
+            forward-closure-accesses(return-accesses, access-collector)
+
+            case expression-contains-closure(return-expression)
+              walk return-accesses.accesses
+                take captured-access
+                firm captured-reference
+                  make-reference-type
+                    bind lifetime, captured-access.lifetime
+                    bind mutability, captured-access.mutability
+                    bind referent-type-name, 'value'
+                firm closure-return-verdict
+                  check-return-reference
+                    bind environment, environment
+                    bind returned-reference, captured-reference
+                    bind required-lifetime, return-lifetime
+
+                sift closure-return-verdict
+                  case borrow-dangling
+                    take reason
+                    record-borrow-diagnostic
+                      bind collector, collector
+                      bind file-name, file-name
+                      bind source-span, expression-span(return-expression)
+                      bind category, 'borrow-dangling-return'
+                      bind message, 'dangling closure return: captured borrow of "{captured-access.place-path}" ({reason})'
+                      bind hint, 'return a closure capturing owned values or loans derived from a longer-lived parameter'
+                  miss
+                    borrow-noop()
 
             firm summary
               inspect-loan-expression
                 bind node, return-expression
                 bind bindings, bindings
                 bind current-depth, current-depth
+                bind current-scope-id, current-scope-id
 
             case summary.is-loan
+              case and(is-present(summary.place-path), is-different(summary.place-path, '<temporary>'))
+                firm returned-access
+                  make-active-borrow
+                    bind place-path, summary.place-path
+                    bind lifetime, summary.lifetime
+                    bind mutability, summary.mutability
+                    bind start-point, point
+                    bind end-point, point
+
+                push-closure-access(access-collector, returned-access)
+
               firm return-reference
                 make-reference-type
                   bind lifetime, summary.lifetime
@@ -2907,6 +3599,7 @@ task check-borrow-block
           bind environment, environment
           bind bindings, bindings
           bind current-depth, current-depth
+          bind current-scope-id, current-scope-id
           bind last-uses, last-uses
           bind clock, clock
           bind access-collector, access-collector
@@ -2921,6 +3614,7 @@ task check-borrow-block
           bind environment, environment
           bind bindings, bindings
           bind current-depth, current-depth
+          bind current-scope-id, current-scope-id
           bind last-uses, last-uses
           bind clock, clock
           bind access-collector, access-collector
@@ -2939,11 +3633,13 @@ task check-borrow-block
             bind environment, environment
             bind bindings, bindings
             bind current-depth, current-depth
+            bind current-scope-id, current-scope-id
             bind last-uses, last-uses
             bind clock, clock
             bind access-collector, access-collector
             bind file-name, file-name
             bind collector, collector
+          firm branch-scope-id, register-child-scope(environment, current-scope-id)
           firm branch-environment, clone-borrow-environment(environment)
           firm branch-bindings, clone-borrow-bindings(bindings)
           check-borrow-block
@@ -2951,6 +3647,7 @@ task check-borrow-block
             bind environment, branch-environment
             bind bindings, branch-bindings
             bind current-depth, add(current-depth, 1)
+            bind current-scope-id, branch-scope-id
             bind return-lifetime, return-lifetime
             bind last-uses, last-uses
             bind clock, clock
@@ -2961,6 +3658,7 @@ task check-borrow-block
         sift otherwise
           case some
             take fallback
+            firm fallback-scope-id, register-child-scope(environment, current-scope-id)
             firm fallback-environment, clone-borrow-environment(environment)
             firm fallback-bindings, clone-borrow-bindings(bindings)
             check-borrow-block
@@ -2968,6 +3666,7 @@ task check-borrow-block
               bind environment, fallback-environment
               bind bindings, fallback-bindings
               bind current-depth, add(current-depth, 1)
+              bind current-scope-id, fallback-scope-id
               bind return-lifetime, return-lifetime
               bind last-uses, last-uses
               bind clock, clock
@@ -2987,6 +3686,7 @@ task check-borrow-block
           bind environment, environment
           bind bindings, bindings
           bind current-depth, current-depth
+          bind current-scope-id, current-scope-id
           bind last-uses, last-uses
           bind clock, clock
           bind access-collector, access-collector
@@ -2995,6 +3695,7 @@ task check-borrow-block
 
         walk cases
           take arm
+          firm arm-scope-id, register-child-scope(environment, current-scope-id)
           firm arm-environment, clone-borrow-environment(environment)
           firm arm-bindings, clone-borrow-bindings(bindings)
           firm arm-depth, add(current-depth, 1)
@@ -3005,12 +3706,13 @@ task check-borrow-block
               bound-name
               make borrow-binding
                 bind owner-depth, arm-depth
+                bind owner-scope-id, arm-scope-id
                 bind decl-point, point
                 bind borrow-start, -1
                 bind is-loan, false
                 bind place-path, bound-name
                 bind mutability, make borrow-mutability.shared
-                bind lifetime, make-lifetime-id('scope-{arm-depth}', arm-depth)
+                bind lifetime, make-scoped-lifetime-id('scope-{arm-depth}-{arm-scope-id}', arm-depth, arm-scope-id)
                 bind referent-type-name, 'value'
                 bind closure-borrows, make list
 
@@ -3023,6 +3725,7 @@ task check-borrow-block
                 bind environment, arm-environment
                 bind bindings, arm-bindings
                 bind current-depth, arm-depth
+                bind current-scope-id, arm-scope-id
                 bind last-uses, last-uses
                 bind clock, clock
                 bind access-collector, access-collector
@@ -3036,6 +3739,7 @@ task check-borrow-block
             bind environment, arm-environment
             bind bindings, arm-bindings
             bind current-depth, arm-depth
+            bind current-scope-id, arm-scope-id
             bind return-lifetime, return-lifetime
             bind last-uses, last-uses
             bind clock, clock
@@ -3046,6 +3750,7 @@ task check-borrow-block
         sift otherwise
           case some
             take fallback
+            firm fallback-scope-id, register-child-scope(environment, current-scope-id)
             firm fallback-environment, clone-borrow-environment(environment)
             firm fallback-bindings, clone-borrow-bindings(bindings)
             check-borrow-block
@@ -3053,6 +3758,7 @@ task check-borrow-block
               bind environment, fallback-environment
               bind bindings, fallback-bindings
               bind current-depth, add(current-depth, 1)
+              bind current-scope-id, fallback-scope-id
               bind return-lifetime, return-lifetime
               bind last-uses, last-uses
               bind clock, clock
@@ -3071,11 +3777,13 @@ task check-borrow-block
           bind environment, environment
           bind bindings, bindings
           bind current-depth, current-depth
+          bind current-scope-id, current-scope-id
           bind last-uses, last-uses
           bind clock, clock
           bind access-collector, access-collector
           bind file-name, file-name
           bind collector, collector
+        firm loop-scope-id, register-child-scope(environment, current-scope-id)
         firm loop-environment, clone-borrow-environment(environment)
         firm loop-bindings, clone-borrow-bindings(bindings)
         check-borrow-block
@@ -3083,6 +3791,7 @@ task check-borrow-block
           bind environment, loop-environment
           bind bindings, loop-bindings
           bind current-depth, add(current-depth, 1)
+          bind current-scope-id, loop-scope-id
           bind return-lifetime, return-lifetime
           bind last-uses, last-uses
           bind clock, clock
@@ -3101,11 +3810,13 @@ task check-borrow-block
           bind environment, environment
           bind bindings, bindings
           bind current-depth, current-depth
+          bind current-scope-id, current-scope-id
           bind last-uses, last-uses
           bind clock, clock
           bind access-collector, access-collector
           bind file-name, file-name
           bind collector, collector
+        firm loop-scope-id, register-child-scope(environment, current-scope-id)
         firm loop-environment, clone-borrow-environment(environment)
         firm loop-bindings, clone-borrow-bindings(bindings)
         firm loop-depth, add(current-depth, 1)
@@ -3113,12 +3824,13 @@ task check-borrow-block
           item
           make borrow-binding
             bind owner-depth, loop-depth
+            bind owner-scope-id, loop-scope-id
             bind decl-point, point
             bind borrow-start, -1
             bind is-loan, false
             bind place-path, item
             bind mutability, make borrow-mutability.shared
-            bind lifetime, make-lifetime-id('scope-{loop-depth}', loop-depth)
+            bind lifetime, make-scoped-lifetime-id('scope-{loop-depth}-{loop-scope-id}', loop-depth, loop-scope-id)
             bind referent-type-name, 'value'
             bind closure-borrows, make list
 
@@ -3127,12 +3839,13 @@ task check-borrow-block
             index
             make borrow-binding
               bind owner-depth, loop-depth
+              bind owner-scope-id, loop-scope-id
               bind decl-point, point
               bind borrow-start, -1
               bind is-loan, false
               bind place-path, index
               bind mutability, make borrow-mutability.shared
-              bind lifetime, make-lifetime-id('scope-{loop-depth}', loop-depth)
+              bind lifetime, make-scoped-lifetime-id('scope-{loop-depth}-{loop-scope-id}', loop-depth, loop-scope-id)
               bind referent-type-name, 'number'
               bind closure-borrows, make list
 
@@ -3141,6 +3854,7 @@ task check-borrow-block
           bind environment, loop-environment
           bind bindings, loop-bindings
           bind current-depth, loop-depth
+          bind current-scope-id, loop-scope-id
           bind return-lifetime, return-lifetime
           bind last-uses, last-uses
           bind clock, clock
@@ -3152,6 +3866,7 @@ task check-borrow-block
         take body
         take catches
         take finally
+        firm guard-scope-id, register-child-scope(environment, current-scope-id)
         firm guard-environment, clone-borrow-environment(environment)
         firm guard-bindings, clone-borrow-bindings(bindings)
         check-borrow-block
@@ -3159,6 +3874,7 @@ task check-borrow-block
           bind environment, guard-environment
           bind bindings, guard-bindings
           bind current-depth, add(current-depth, 1)
+          bind current-scope-id, guard-scope-id
           bind return-lifetime, return-lifetime
           bind last-uses, last-uses
           bind clock, clock
@@ -3168,6 +3884,7 @@ task check-borrow-block
 
         walk catches
           take clause
+          firm catch-scope-id, register-child-scope(environment, current-scope-id)
           firm catch-environment, clone-borrow-environment(environment)
           firm catch-bindings, clone-borrow-bindings(bindings)
           firm catch-depth, add(current-depth, 1)
@@ -3177,12 +3894,13 @@ task check-borrow-block
               clause.name
               make borrow-binding
                 bind owner-depth, catch-depth
+                bind owner-scope-id, catch-scope-id
                 bind decl-point, point
                 bind borrow-start, -1
                 bind is-loan, false
                 bind place-path, clause.name
                 bind mutability, make borrow-mutability.shared
-                bind lifetime, make-lifetime-id('scope-{catch-depth}', catch-depth)
+                bind lifetime, make-scoped-lifetime-id('scope-{catch-depth}-{catch-scope-id}', catch-depth, catch-scope-id)
                 bind referent-type-name, 'value'
                 bind closure-borrows, make list
 
@@ -3191,6 +3909,7 @@ task check-borrow-block
             bind environment, catch-environment
             bind bindings, catch-bindings
             bind current-depth, catch-depth
+            bind current-scope-id, catch-scope-id
             bind return-lifetime, return-lifetime
             bind last-uses, last-uses
             bind clock, clock
@@ -3201,6 +3920,7 @@ task check-borrow-block
         sift finally
           case some
             take finally-body
+            firm finally-scope-id, register-child-scope(environment, current-scope-id)
             firm finally-environment, clone-borrow-environment(environment)
             firm finally-bindings, clone-borrow-bindings(bindings)
             check-borrow-block
@@ -3208,6 +3928,7 @@ task check-borrow-block
               bind environment, finally-environment
               bind bindings, finally-bindings
               bind current-depth, add(current-depth, 1)
+              bind current-scope-id, finally-scope-id
               bind return-lifetime, return-lifetime
               bind last-uses, last-uses
               bind clock, clock
@@ -3250,8 +3971,12 @@ task check-borrow-lifetimes, mark roam
           turn next
 
         firm environment, make-borrow-environment()
-        firm parameter-lifetime, make-lifetime-id('param', 0)
-        firm return-lifetime, make-lifetime-id('return', 1)
+        firm param-scope-id, register-child-scope(environment, 0)
+        firm return-scope-id, register-child-scope(environment, param-scope-id)
+        firm body-scope-id, register-child-scope(environment, return-scope-id)
+        firm parameter-lifetime, make-scoped-lifetime-id('param', 0, param-scope-id)
+        firm return-lifetime, make-scoped-lifetime-id('return', 1, return-scope-id)
+        firm body-lifetime, make-scoped-lifetime-id('scope-2-{body-scope-id}', 2, body-scope-id)
         add-outlives-constraint environment
           make-outlives-constraint(parameter-lifetime, return-lifetime)
 
@@ -3271,6 +3996,7 @@ task check-borrow-lifetimes, mark roam
                 parameter.name
                 make borrow-binding
                   bind owner-depth, 0
+                  bind owner-scope-id, param-scope-id
                   bind decl-point, -1
                   bind borrow-start, -1
                   bind is-loan, true
@@ -3284,12 +4010,13 @@ task check-borrow-lifetimes, mark roam
                 parameter.name
                 make borrow-binding
                   bind owner-depth, 2
+                  bind owner-scope-id, body-scope-id
                   bind decl-point, -1
                   bind borrow-start, -1
                   bind is-loan, false
                   bind place-path, parameter.name
                   bind mutability, make borrow-mutability.shared
-                  bind lifetime, make-lifetime-id('scope-2', 2)
+                  bind lifetime, body-lifetime
                   bind referent-type-name, referent-name-from-type(parameter.type)
                   bind closure-borrows, make list
 
@@ -3301,6 +4028,7 @@ task check-borrow-lifetimes, mark roam
           bind environment, environment
           bind bindings, bindings
           bind current-depth, 2
+          bind current-scope-id, body-scope-id
           bind return-lifetime, return-lifetime
           bind last-uses, last-uses
           bind clock, check-clock

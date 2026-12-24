@@ -294,6 +294,7 @@ form wire-state
   link plain, like boolean
   link front, like text
   link origin, like text
+  link trusted-auth-hosts, like text
   link chunk, like number
   link whole, like number
   link retries, like number
@@ -464,19 +465,606 @@ task accept-manifest, mark private
 
   back 'application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json'
 
+# Integer floor division for non-negative integers safe across
+# JS float and Rust i64 backends.
+task integer-quotient, mark private
+  take dividend, like number
+  take divisor, like number
+  like number
+
+  back divide(subtract(dividend, modulo(dividend, divisor)), divisor)
+
+# Strip port, IPv6 brackets, whitespace, and trailing DNS dots
+# from a URL host component, returning lowercase canonical text.
+task strip-host-port-and-brackets, mark private
+  take raw-host, like text
+  like text
+
+  flex cleaned, to-lower-case(trim(raw-host))
+
+  case is-absent(cleaned)
+    back ''
+
+  fork
+    case starts-with(cleaned, '[')
+      firm closing, index-of(cleaned, ']')
+
+      case is-below(closing, 1)
+        back ''
+
+      save cleaned, substring(cleaned, 1, closing)
+    miss
+      firm first-colon, index-of(cleaned, ':')
+
+      case is-minimum(first-colon, 0)
+        firm after-first, substring(cleaned, add(first-colon, 1))
+
+        case is-below(index-of(after-first, ':'), 0)
+          save cleaned, substring(cleaned, 0, first-colon)
+
+  walk case
+    and
+      is-above(rune-count(cleaned), 0)
+      ends-with(cleaned, '.')
+
+    save cleaned, substring(cleaned, 0, subtract(rune-count(cleaned), 1))
+
+  back cleaned
+
+task hex-digit-value, mark private
+  take code, like number
+  like number
+
+  case and(is-minimum(code, 48), is-maximum(code, 57))
+    back subtract(code, 48)
+
+  case and(is-minimum(code, 97), is-maximum(code, 102))
+    back add(subtract(code, 97), 10)
+
+  case and(is-minimum(code, 65), is-maximum(code, 70))
+    back add(subtract(code, 65), 10)
+
+  back -1
+
+# Parse one IPv4 component in decimal, octal (`0...`), or hex (`0x...`).
+task parse-ipv4-part, mark private
+  take part, like text
+  like number
+
+  firm size, rune-count(part)
+
+  case is-equal(size, 0)
+    back -1
+
+  flex radix, 10
+  flex start-index, 0
+
+  case and(is-above(size, 2), or(starts-with(part, '0x'), starts-with(part, '0X')))
+    save radix, 16
+    save start-index, 2
+
+  case and(is-equal(radix, 10), is-above(size, 1), starts-with(part, '0'))
+    save radix, 8
+    save start-index, 1
+
+  case is-minimum(start-index, size)
+    back -1
+
+  flex total, 0
+  flex index, start-index
+
+  walk case, is-below(index, size)
+    firm digit, hex-digit-value(rune-code-at(part, index))
+
+    case or(is-below(digit, 0), is-minimum(digit, radix))
+      back -1
+
+    save total, add(multiply(total, radix), digit)
+
+    case is-above(total, 4294967295)
+      back -1
+
+    save index, add(index, 1)
+
+  back total
+
+# Parse canonical 1/2/3/4-part IPv4 literal (decimal, octal, hex,
+# or packed 32-bit integer) into 4 octets `[a, b, c, d]`, or an
+# empty list if `bare` is not an IPv4 literal.
+task parse-canonical-ipv4, mark private
+  take bare, like text
+  like list, like number
+
+  flex empty, like list, like number
+    make list
+
+  case is-absent(bare)
+    back empty
+
+  firm parts, split(bare, '.')
+  firm count, parts.length
+
+  case or(is-below(count, 1), is-above(count, 4))
+    back empty
+
+  flex values, like list, like number
+    make list
+
+  walk parts
+    take piece
+    firm parsed, parse-ipv4-part(piece)
+
+    case is-below(parsed, 0)
+      back empty
+
+    values.push(parsed)
+
+  flex packed, 0
+
+  sift count
+    case 1
+      save packed, values.get(0)
+    case 2
+      firm p0, values.get(0)
+      firm p1, values.get(1)
+
+      case or(is-above(p0, 255), is-above(p1, 16777215))
+        back empty
+
+      save packed, add(multiply(p0, 16777216), p1)
+    case 3
+      firm p0, values.get(0)
+      firm p1, values.get(1)
+      firm p2, values.get(2)
+
+      case or(is-above(p0, 255), is-above(p1, 255), is-above(p2, 65535))
+        back empty
+
+      save packed, add(add(multiply(p0, 16777216), multiply(p1, 65536)), p2)
+    case 4
+      firm p0, values.get(0)
+      firm p1, values.get(1)
+      firm p2, values.get(2)
+      firm p3, values.get(3)
+
+      case or(is-above(p0, 255), is-above(p1, 255), is-above(p2, 255), is-above(p3, 255))
+        back empty
+
+      save packed, add(add(add(multiply(p0, 16777216), multiply(p1, 65536)), multiply(p2, 256)), p3)
+    miss
+      back empty
+
+  firm d, modulo(packed, 256)
+  firm r1, integer-quotient(packed, 256)
+  firm c, modulo(r1, 256)
+  firm r2, integer-quotient(r1, 256)
+  firm b, modulo(r2, 256)
+  firm a, integer-quotient(r2, 256)
+
+  flex octets, like list, like number
+    make list
+
+  octets.push(a)
+  octets.push(b)
+  octets.push(c)
+  octets.push(d)
+  back octets
+
+task is-private-or-reserved-ipv4, mark private
+  take octets, like list, like number
+  take allow-loopback, like boolean
+  like boolean
+
+  case not(is-equal(octets.length, 4))
+    back false
+
+  firm a, octets.get(0)
+  firm b, octets.get(1)
+  firm c, octets.get(2)
+
+  # 127.0.0.0/8 loopback
+  case is-equal(a, 127)
+    back not(allow-loopback)
+
+  # 0.0.0.0/8 unspecified, 10.0.0.0/8 RFC1918, 224.0.0.0/4 multicast/reserved/broadcast
+  case or(is-equal(a, 0), is-equal(a, 10), is-minimum(a, 224))
+    back true
+
+  # 100.64.0.0/10 CGNAT / shared address space
+  case and(is-equal(a, 100), is-minimum(b, 64), is-maximum(b, 127))
+    back true
+
+  # 169.254.0.0/16 link-local & cloud metadata (169.254.169.254)
+  case and(is-equal(a, 169), is-equal(b, 254))
+    back true
+
+  # 172.16.0.0/12 RFC1918
+  case and(is-equal(a, 172), is-minimum(b, 16), is-maximum(b, 31))
+    back true
+
+  # 192.168.0.0/16 RFC1918 & 192.0.0.0/24 IETF protocol assignments
+  case and(is-equal(a, 192), or(is-equal(b, 168), and(is-equal(b, 0), is-equal(c, 0))))
+    back true
+
+  # 198.18.0.0/15 benchmarking
+  case and(is-equal(a, 198), or(is-equal(b, 18), is-equal(b, 19)))
+    back true
+
+  back false
+
+task parse-hex-group, mark private
+  take group-text, like text
+  like number
+
+  firm size, rune-count(group-text)
+
+  case or(is-equal(size, 0), is-above(size, 4))
+    back -1
+
+  flex value, 0
+  flex index, 0
+
+  walk case, is-below(index, size)
+    firm digit, hex-digit-value(rune-code-at(group-text, index))
+
+    case is-below(digit, 0)
+      back -1
+
+    save value, add(multiply(value, 16), digit)
+    save index, add(index, 1)
+
+  back value
+
+task parse-ipv6-side-groups, mark private
+  take side-text, like text
+  take allow-trailing-ipv4, like boolean
+  like list, like number
+
+  flex out, like list, like number
+    make list
+
+  case is-absent(side-text)
+    back out
+
+  firm pieces, split(side-text, ':')
+  flex index, 0
+
+  walk case, is-below(index, pieces.length)
+    firm piece, pieces.get(index)
+    firm is-last, is-equal(add(index, 1), pieces.length)
+
+    fork
+      case and(allow-trailing-ipv4, is-last, is-minimum(index-of(piece, '.'), 0))
+        firm octets, parse-canonical-ipv4(piece)
+
+        case not(is-equal(octets.length, 4))
+          flex invalid, like list, like number
+            make list
+          invalid.push(-1)
+          back invalid
+
+        out.push(add(multiply(octets.get(0), 256), octets.get(1)))
+        out.push(add(multiply(octets.get(2), 256), octets.get(3)))
+      miss
+        firm parsed, parse-hex-group(piece)
+
+        case is-below(parsed, 0)
+          flex invalid, like list, like number
+            make list
+          invalid.push(-1)
+          back invalid
+
+        out.push(parsed)
+
+    save index, add(index, 1)
+
+  back out
+
+# Parse canonical IPv6 literal into 8 16-bit groups, or empty list
+# if `bare` is not a valid IPv6 literal.
+task parse-canonical-ipv6, mark private
+  take bare, like text
+  like list, like number
+
+  flex empty, like list, like number
+    make list
+
+  case is-below(index-of(bare, ':'), 0)
+    back empty
+
+  flex cleaned, bare
+  firm percent, index-of(cleaned, '%')
+
+  case is-minimum(percent, 0)
+    save cleaned, substring(cleaned, 0, percent)
+
+  firm double-colon, index-of(cleaned, '::')
+
+  fork
+    case is-minimum(double-colon, 0)
+      firm left-text, substring(cleaned, 0, double-colon)
+      firm right-text, substring(cleaned, add(double-colon, 2))
+
+      case is-minimum(index-of(right-text, '::'), 0)
+        back empty
+
+      firm left-groups, parse-ipv6-side-groups(left-text, false)
+
+      case and(is-above(left-groups.length, 0), is-below(left-groups.get(0), 0))
+        back empty
+
+      firm right-groups, parse-ipv6-side-groups(right-text, true)
+
+      case and(is-above(right-groups.length, 0), is-below(right-groups.get(0), 0))
+        back empty
+
+      firm missing, subtract(8, add(left-groups.length, right-groups.length))
+
+      case is-below(missing, 1)
+        back empty
+
+      flex groups, like list, like number
+        make list
+
+      walk left-groups
+        take g
+        groups.push(g)
+
+      flex zero-index, 0
+
+      walk case, is-below(zero-index, missing)
+        groups.push(0)
+        save zero-index, add(zero-index, 1)
+
+      walk right-groups
+        take g
+        groups.push(g)
+
+      back groups
+    miss
+      firm groups, parse-ipv6-side-groups(cleaned, true)
+
+      case or(not(is-equal(groups.length, 8)), is-below(groups.get(0), 0))
+        back empty
+
+      back groups
+
+task embedded-ipv4-from-groups, mark private
+  take high-group, like number
+  take low-group, like number
+  like list, like number
+
+  flex octets, like list, like number
+    make list
+
+  octets.push(integer-quotient(high-group, 256))
+  octets.push(modulo(high-group, 256))
+  octets.push(integer-quotient(low-group, 256))
+  octets.push(modulo(low-group, 256))
+  back octets
+
+task is-private-or-reserved-ipv6, mark private
+  take groups, like list, like number
+  take allow-loopback, like boolean
+  like boolean
+
+  case not(is-equal(groups.length, 8))
+    back false
+
+  firm g0, groups.get(0)
+  firm g1, groups.get(1)
+  firm g2, groups.get(2)
+  firm g3, groups.get(3)
+  firm g4, groups.get(4)
+  firm g5, groups.get(5)
+  firm g6, groups.get(6)
+  firm g7, groups.get(7)
+
+  firm first-five-zero
+    and
+      is-equal(g0, 0)
+      is-equal(g1, 0)
+      is-equal(g2, 0)
+      is-equal(g3, 0)
+      is-equal(g4, 0)
+
+  # Unspecified `::`
+  case and(first-five-zero, is-equal(g5, 0), is-equal(g6, 0), is-equal(g7, 0))
+    back true
+
+  # Loopback `::1`
+  case and(first-five-zero, is-equal(g5, 0), is-equal(g6, 0), is-equal(g7, 1))
+    back not(allow-loopback)
+
+  # IPv4-mapped `::ffff:0:0/96`
+  case and(first-five-zero, is-equal(g5, 65535))
+    back is-private-or-reserved-ipv4(embedded-ipv4-from-groups(g6, g7), allow-loopback)
+
+  # IPv4-compatible `::/96`
+  case and(first-five-zero, is-equal(g5, 0))
+    back true
+
+  # NAT64 `64:ff9b::/96`
+  case and(is-equal(g0, 100), is-equal(g1, 65435), is-equal(g2, 0), is-equal(g3, 0), is-equal(g4, 0), is-equal(g5, 0))
+    back is-private-or-reserved-ipv4(embedded-ipv4-from-groups(g6, g7), allow-loopback)
+
+  # 6to4 `2002::/16`
+  case is-equal(g0, 8194)
+    back is-private-or-reserved-ipv4(embedded-ipv4-from-groups(g1, g2), allow-loopback)
+
+  # ULA `fc00::/7` (0xfc00..0xfdff), Link-local `fe80::/10` (0xfe80..0xfebf),
+  # Site-local `fec0::/10` (0xfec0..0xfeff), Multicast `ff00::/8` (0xff00..0xffff)
+  case is-minimum(g0, 64512)
+    back true
+
+  back false
+
+# True when `target-host` resolves lexically to a private, CGNAT,
+# link-local, cloud-metadata, ULA, multicast, or loopback host
+# (loopback is permitted ONLY when `registry-host` itself is loopback,
+# preserving local fake-registry tests while blocking remote SSRF).
+task is-blocked-oci-target-host
+  take registry-host, like text
+  take target-host, like text
+  like boolean
+
+  firm bare, strip-host-port-and-brackets(target-host)
+
+  case is-absent(bare)
+    back true
+
+  firm allow-loopback, is-loopback(registry-host)
+
+  case or(is-equal(bare, 'localhost'), ends-with(bare, '.localhost'))
+    back not(allow-loopback)
+
+  firm is-metadata-or-local-name
+    or
+      is-equal(bare, 'metadata.google.internal')
+      is-equal(bare, 'metadata.goog')
+      is-equal(bare, 'instance-data')
+      ends-with(bare, '.local')
+      ends-with(bare, '.internal')
+
+  case is-metadata-or-local-name
+    back true
+
+  firm ipv4-octets, parse-canonical-ipv4(bare)
+
+  case is-equal(ipv4-octets.length, 4)
+    back is-private-or-reserved-ipv4(ipv4-octets, allow-loopback)
+
+  firm ipv6-groups, parse-canonical-ipv6(bare)
+
+  case is-equal(ipv6-groups.length, 8)
+    back is-private-or-reserved-ipv6(ipv6-groups, allow-loopback)
+
+  # Malformed IPv6-like literal with colons fails closed.
+  case is-minimum(index-of(bare, ':'), 0)
+    back true
+
+  back false
+
+# True when `realm-host` is permitted to receive credentials stored
+# for `registry-host`: same bare host, official Docker Hub auth
+# pair (`auth.docker.io`), or explicitly allowlisted via
+# `FATE_OCI_TRUSTED_AUTH_HOSTS` / `TERM_OCI_TRUSTED_AUTH_HOSTS`.
+task is-trusted-auth-realm
+  take registry-host, like text
+  take realm-host, like text
+  take allowlist-text, like text
+  like boolean
+
+  firm bare-registry, strip-host-port-and-brackets(registry-host)
+  firm bare-realm, strip-host-port-and-brackets(realm-host)
+
+  case or(is-absent(bare-registry), is-absent(bare-realm))
+    back false
+
+  case is-equal(bare-registry, bare-realm)
+    back true
+
+  firm is-docker-hub-registry
+    or
+      is-equal(bare-registry, 'registry-1.docker.io')
+      is-equal(bare-registry, 'index.docker.io')
+      is-equal(bare-registry, 'docker.io')
+
+  case and(is-docker-hub-registry, is-equal(bare-realm, 'auth.docker.io'))
+    back true
+
+  case is-absent(allowlist-text)
+    back false
+
+  walk split(allowlist-text, ',')
+    take entry
+    firm cleaned, to-lower-case(trim(entry))
+
+    case is-absent(cleaned)
+      turn next
+
+    firm equals-index, index-of(cleaned, '=')
+
+    fork
+      case is-above(equals-index, 0)
+        firm allowed-registry, strip-host-port-and-brackets(substring(cleaned, 0, equals-index))
+        firm allowed-realm, strip-host-port-and-brackets(substring(cleaned, add(equals-index, 1)))
+
+        case and(is-equal(allowed-registry, bare-registry), is-equal(allowed-realm, bare-realm))
+          back true
+      miss
+        case is-equal(strip-host-port-and-brackets(cleaned), bare-realm)
+          back true
+
+  back false
+
 # whether a host is this machine: localhost, ::1 or 127.x.y.z
 # once its port and its IPv6 brackets are dropped
 task is-loopback, mark private
   take host, like text
   like boolean
 
-  firm bare, replace-matches('^\\[|\\]$', replace-matches(':[0-9]+$', host, ''), '')
+  firm bare, strip-host-port-and-brackets(host)
 
-  back
-    or
-      is-equal(bare, 'localhost')
-      is-equal(bare, '::1')
-      matches('^127\\.[0-9]+\\.[0-9]+\\.[0-9]+$', bare)
+  case or(is-equal(bare, 'localhost'), ends-with(bare, '.localhost'))
+    back true
+
+  firm ipv4-octets, parse-canonical-ipv4(bare)
+
+  case is-equal(ipv4-octets.length, 4)
+    back is-equal(ipv4-octets.get(0), 127)
+
+  firm ipv6-groups, parse-canonical-ipv6(bare)
+
+  case is-equal(ipv6-groups.length, 8)
+    back
+      and
+        is-equal(ipv6-groups.get(0), 0)
+        is-equal(ipv6-groups.get(1), 0)
+        is-equal(ipv6-groups.get(2), 0)
+        is-equal(ipv6-groups.get(3), 0)
+        is-equal(ipv6-groups.get(4), 0)
+        is-equal(ipv6-groups.get(5), 0)
+        is-equal(ipv6-groups.get(6), 0)
+        is-equal(ipv6-groups.get(7), 1)
+
+  back false
+
+task env-trusted-auth-hosts-text, mark private
+  take env, like dynamic
+  like text
+
+  firm fate-listed, json-field(env, 'FATE_OCI_TRUSTED_AUTH_HOSTS')
+
+  case json-is-text(fate-listed)
+    firm fate-text, json-as-text(fate-listed)
+
+    case is-present(fate-text)
+      back fate-text
+
+  firm legacy-listed, json-field(env, 'TERM_OCI_TRUSTED_AUTH_HOSTS')
+
+  case json-is-text(legacy-listed)
+    back json-as-text(legacy-listed)
+
+  back ''
+
+task read-trusted-auth-hosts, mark private
+  take env, like maybe, like dynamic
+    need false
+  like text
+
+  sift env
+    case some
+      take given-env
+      back env-trusted-auth-hosts-text(given-env)
+    case none
+      firm primary, env-variable('FATE_OCI_TRUSTED_AUTH_HOSTS')
+
+      case is-present(primary)
+        back primary
+
+      back env-variable('TERM_OCI_TRUSTED_AUTH_HOSTS')
 
 # whether `TERM_OCI_INSECURE=host1,host2` (the text `listed`)
 # names this non-loopback host, which may then be spoken to over
@@ -1332,6 +1920,7 @@ task error-text, mark private
 task upload-location, mark private
   take response, like http-exchange
   take front, like text
+  take registry-host, like text
   like text
 
   flex location, header-of(response, 'location')
@@ -1354,6 +1943,11 @@ task upload-location, mark private
       is-equal(protocol, 'http:')
 
     halt oci-failure, bind thing, 'upload location downgrades https to http'
+
+  case is-blocked-oci-target-host(registry-host, address.host)
+    halt oci-failure
+      bind thing
+        'upload location {url-origin(address)} targets a private, loopback, or metadata host and is refused'
 
   back url-href(address)
 
@@ -1498,6 +2092,11 @@ task fetch-token, mark private
   firm realm, wire-url(realm-text, '')
   firm protocol, protocol-of(realm)
 
+  case is-blocked-oci-target-host(wire.host, realm.host)
+    halt oci-failure
+      bind thing
+        'token realm {url-origin(realm)} targets a private, loopback, or metadata host and is refused'
+
   # a plain http realm only for a plain registry, and only on
   # loopback or at the registry's own origin: a loopback registry
   # never vouches for a realm on another host (audit 0145)
@@ -1519,6 +2118,22 @@ task fetch-token, mark private
 
   case not(anonymous)
     save creds, load-credentials(wire)
+
+  # Never leak stored registry credentials to an untrusted cross-host
+  # token realm. Pull-only public requests strip credentials and proceed
+  # anonymously; push/write requests fail closed unless explicitly allowed.
+  case
+    and
+      not(json-is-null(creds))
+      not(is-trusted-auth-realm(wire.host, realm.host, wire.trusted-auth-hosts))
+
+    fork
+      case is-pull-only(scope)
+        save creds, json-null()
+      miss
+        halt oci-failure
+          bind thing
+            'refusing to send credentials for {wire.host} to untrusted token realm {realm.host}; set FATE_OCI_TRUSTED_AUTH_HOSTS to allow this realm explicitly'
 
   # the rule basic's challenge keeps in authorize: a credential,
   # and the bearer token it would buy, crosses plain http only
@@ -1745,6 +2360,11 @@ task send-request, mark private
             bind thing
               'refusing a redirect from https to http ({url-origin(next)})'
 
+        case is-blocked-oci-target-host(wire.host, next.host)
+          halt oci-failure
+            bind thing
+              'refusing a redirect to private, loopback, or metadata host ({url-origin(next)})'
+
         save address, next
         save hop, add(hop, 1)
 
@@ -1966,7 +2586,7 @@ task upload-once, mark private
 
   cancel-exchange(opened)
 
-  flex location, upload-location(opened, front)
+  flex location, upload-location(opened, front, host)
   firm size, bytes-length(bytes)
 
   flex whole, wire.whole
@@ -2003,7 +2623,7 @@ task upload-once, mark private
 
       cancel-exchange(patched)
 
-      save location, upload-location(patched, front)
+      save location, upload-location(patched, front, host)
       save at, add(at, chunk)
 
   firm finish, set-param(wire-url(location, front), 'digest', digest)
@@ -2585,6 +3205,7 @@ task http-transport
       bind plain, plain
       bind front, front
       bind origin, home
+      bind trusted-auth-hosts, read-trusted-auth-hosts(env)
       bind chunk, chunk
       bind whole, whole
       bind retries, tries

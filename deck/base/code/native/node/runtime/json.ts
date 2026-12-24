@@ -1,4 +1,26 @@
 // JSON over the host JSON. The parsed value is the opaque dynamic value (any); the accessors navigate it directly.
+const defineJsonField = (
+  target: Record<string, any>,
+  key: string,
+  field: any,
+): void => {
+  if (key === '__proto__') {
+    return
+  }
+  if (
+    Object.getPrototypeOf(target) !== null &&
+    (key === 'constructor' || key === 'prototype')
+  ) {
+    return
+  }
+  Object.defineProperty(target, key, {
+    value: field,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  })
+}
+
 const jsonReplacer = (_key: string, value: any): any => {
   if (typeof value === 'bigint') {
     const asNumber = Number(value)
@@ -7,7 +29,7 @@ const jsonReplacer = (_key: string, value: any): any => {
   if (value instanceof Map) {
     const plain: Record<string, any> = Object.create(null)
     for (const [k, v] of value.entries()) {
-      plain[String(k)] = v
+      defineJsonField(plain, String(k), v)
     }
     return plain
   }
@@ -42,7 +64,7 @@ const mapKeysForPolicy = (value: any, keyCase: string): any => {
   if (value instanceof Map) {
     const plain: Record<string, any> = Object.create(null)
     for (const [k, v] of value.entries()) {
-      plain[String(k)] = mapKeysForPolicy(v, keyCase)
+      defineJsonField(plain, String(k), mapKeysForPolicy(v, keyCase))
     }
     return plain
   }
@@ -51,7 +73,7 @@ const mapKeysForPolicy = (value: any, keyCase: string): any => {
   }
   const out: Record<string, any> = Object.create(null)
   for (const key of Object.keys(value)) {
-    out[convertKeyPolicy(key, keyCase)] = mapKeysForPolicy(value[key], keyCase)
+    defineJsonField(out, convertKeyPolicy(key, keyCase), mapKeysForPolicy(value[key], keyCase))
   }
   return out
 }
@@ -80,9 +102,11 @@ const json = {
     typeof value === 'boolean' ? value : false,
   isNull: (value: any): boolean =>
     value === null || value === undefined,
-  makeObject: (): any => ({}),
+  makeObject: (): any => Object.create(null),
   setField: (value: any, key: string, field: any): any => {
-    value[key] = field
+    if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+      defineJsonField(value, key, field)
+    }
     return value
   },
   makeArray: (): any => [],

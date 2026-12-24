@@ -54,6 +54,10 @@ load @fate/base/text
 load @fate/base/float
   find to-decimal
 
+load @fate/base/environment
+  find variable, name sandbox-environment-variable
+  find directory, name sandbox-current-directory
+
 load @fate/base/json
   find format, name json-format
   find make-object, name json-make-object
@@ -115,6 +119,11 @@ load @fate/compiler/package/paths
   find strip-term-ext
   find is-safe-package-segment
   find is-safe-package-rest
+
+load @fate/compiler/package/paths-disk
+  find path-exists
+  find real-of
+  find is-within-root
 
 load ./code-cap
   find code-caps
@@ -3529,7 +3538,10 @@ task analyze-graph
     save unit-index, add(unit-index, 1)
     flex deck, unit-deck-name(unit.deck)
     flex key, unit-key-of(unit)
-    flex is-trusted, deck-is-in-list(policy.trusted-decks, deck)
+    flex is-trusted
+      and
+        deck-is-in-list(policy.trusted-decks, deck)
+        not(and(is-third-party-path(unit.file), is-reserved-first-party-deck(deck)))
 
     flex imports
       like hash
@@ -4011,11 +4023,12 @@ task analyze-graph
         bag.items.push(cap-finding-to-sandbox(err, deck))
 
     # Gate 1: `dock load` and raw `bind` ban outside
-    # trusted-decks
+    # trusted-decks (exhaustive walk across closures, expressions,
+    # forms, views, and nested blocks).
     case and(enforce, not(is-trusted))
       flex saw-native, false
 
-      walk prog
+      walk collect-foreign-statements-in(prog)
         take stmt
 
         sift stmt
@@ -6821,9 +6834,61 @@ task diff-capability-rows
       bind summary, join(summary-lines, '\n')
 
 # ---- Fail-closed default foreign boundary gate (`program-gate`) ----
+task is-official-first-party-deck-slug, mark private
+  take slug, like text
+  like boolean
+
+  back
+    or
+      is-equal(slug, 'base')
+      is-equal(slug, 'code')
+      is-equal(slug, 'compiler')
+      is-equal(slug, 'command')
+      is-equal(slug, 'application')
+      is-equal(slug, 'interface')
+      is-equal(slug, 'machine')
+      is-equal(slug, 'native')
+      is-equal(slug, 'language-server')
+      is-equal(slug, 'test')
+      is-equal(slug, 'audit')
+      is-equal(slug, 'package')
+      is-equal(slug, 'grammar')
+      is-equal(slug, 'data')
+      is-equal(slug, 'device')
+      is-equal(slug, 'platform')
+      is-equal(slug, 'benchmark')
+
+task official-first-party-slug, mark private
+  take deck-name, like text
+  like text
+
+  case starts-with(deck-name, '@fate/')
+    firm slug, substring(deck-name, 6, rune-count(deck-name))
+
+    case is-official-first-party-deck-slug(slug)
+      back slug
+
+  case starts-with(deck-name, '@term/')
+    firm slug, substring(deck-name, 6, rune-count(deck-name))
+
+    case is-official-first-party-deck-slug(slug)
+      back slug
+
+  back ''
+
+task is-reserved-first-party-deck, mark private
+  take deck-name, like text
+  like boolean
+
+  back
+    or
+      starts-with(deck-name, '@fate/')
+      starts-with(deck-name, '@term/')
+      starts-with(deck-name, '@tool/')
+
 # Whether `deck-name` is trusted to declare raw host `bind` or
-# `dock load` (`native`) bindings: any stdlib/workspace
-# `@term/*` deck or explicitly permitted deck in
+# `dock load` (`native`) bindings: only an official in-tree
+# `@fate/*`/`@term/*` deck or an explicitly permitted deck in
 # `extra-trusted`.
 task is-trusted-foreign-deck
   take deck-name, like text
@@ -6833,12 +6898,7 @@ task is-trusted-foreign-deck
   case is-absent(deck-name)
     back false
 
-  case
-    or
-      starts-with(deck-name, '@fate/')
-      starts-with(deck-name, '@term/')
-      starts-with(deck-name, '@tool/')
-
+  case is-present(official-first-party-slug(deck-name))
     back true
 
   back deck-is-in-list(extra-trusted, deck-name)
@@ -6873,6 +6933,114 @@ task is-third-party-path
       contains(normalized, '/link/')
       contains(normalized, '/node_modules/')
 
+task has-unsafe-sandbox-path, mark private
+  take normalized, like text
+  like boolean
+
+  back
+    or
+      contains(normalized, '..')
+      contains(normalized, '//')
+      contains(normalized, '/./')
+      starts-with(normalized, './')
+
+task safe-sandbox-real-path, mark private
+  take path, like text
+  like text
+
+  fork
+    mark unsafe
+    back replace-all(real-of(path), '\\', '/')
+
+  halt take
+    take problem
+    back ''
+
+task canonical-sandbox-stdlib-code-root, mark private
+  like text
+
+  fork
+    mark unsafe
+    firm pinned-fate, sandbox-environment-variable('FATE_STDLIB')
+
+    case is-present(pinned-fate)
+      firm pinned-code, join-two(pinned-fate, 'code')
+
+      case path-exists(pinned-code)
+        back replace-all(real-of(pinned-code), '\\', '/')
+
+    firm pinned-term, sandbox-environment-variable('TERM_STDLIB')
+
+    case is-present(pinned-term)
+      firm pinned-code, join-two(pinned-term, 'code')
+
+      case path-exists(pinned-code)
+        back replace-all(real-of(pinned-code), '\\', '/')
+
+    back ''
+
+  halt take
+    take problem
+    back ''
+
+task canonical-sandbox-workspace-deck-root, mark private
+  like text
+
+  fork
+    mark unsafe
+    # When FATE_STDLIB/TERM_STDLIB is pinned, never trust a
+    # spoofed `deck/` folder inside an arbitrary current working
+    # directory.
+    firm pinned-fate, sandbox-environment-variable('FATE_STDLIB')
+    firm pinned-term, sandbox-environment-variable('TERM_STDLIB')
+
+    case or(is-present(pinned-fate), is-present(pinned-term))
+      flex pinned-root, pinned-fate
+
+      case is-absent(pinned-root)
+        save pinned-root, pinned-term
+
+      firm candidate-deck, dirname-of(pinned-root)
+      firm base-sentinel, join-two(join-two(join-two(candidate-deck, 'base'), 'code'), 'float.fate')
+      firm compiler-sentinel, join-two(join-two(join-two(candidate-deck, 'compiler'), 'code'), 'check')
+      firm sandbox-sentinel, join-two(compiler-sentinel, 'sandbox.fate')
+
+      case and(path-exists(base-sentinel), path-exists(sandbox-sentinel))
+        back replace-all(real-of(candidate-deck), '\\', '/')
+
+      back ''
+
+    flex cursor, sandbox-current-directory()
+    flex depth, 0
+
+    walk case, is-below(depth, 10)
+      firm deck-dir, join-two(cursor, 'deck')
+      firm base-sentinel, join-two(join-two(join-two(deck-dir, 'base'), 'code'), 'float.fate')
+      firm sandbox-sentinel, join-two(join-two(join-two(join-two(deck-dir, 'compiler'), 'code'), 'check'), 'sandbox.fate')
+      firm gate-sentinel, join-two(join-two(join-two(join-two(join-two(deck-dir, 'compiler'), 'code'), 'compile'), 'program'), 'gate.fate')
+
+      case
+        and
+          path-exists(base-sentinel)
+          path-exists(sandbox-sentinel)
+          path-exists(gate-sentinel)
+
+        back replace-all(real-of(deck-dir), '\\', '/')
+
+      firm parent, dirname-of(cursor)
+
+      case is-equal(parent, cursor)
+        back ''
+
+      save cursor, parent
+      save depth, add(depth, 1)
+
+    back ''
+
+  halt take
+    take problem
+    back ''
+
 task inferred-term-deck-from-path, mark private
   take file-path, like text
   like text
@@ -6882,14 +7050,34 @@ task inferred-term-deck-from-path, mark private
 
   firm normalized, replace-all(file-path, '\\', '/')
 
-  case contains(normalized, '..')
+  # Check traversal and third-party dependency directories FIRST
+  # so `link/` and `node_modules/` can never spoof first-party
+  # deck paths.
+  case or(has-unsafe-sandbox-path(normalized), is-third-party-path(normalized))
     back ''
 
-  case contains(normalized, '/link/@fate/base/')
-    back '@fate/base'
-  case contains(normalized, '/link/@term/base/')
-    back '@term/base'
-  case is-third-party-path(normalized)
+  case starts-with(normalized, '@fate/')
+    firm after-scope, substring(normalized, 6, rune-count(normalized))
+    firm slash, index-of(after-scope, '/')
+
+    case is-above(slash, 0)
+      firm slug, substring(after-scope, 0, slash)
+
+      case is-official-first-party-deck-slug(slug)
+        back '@fate/{slug}'
+
+    back ''
+
+  case starts-with(normalized, '@term/')
+    firm after-scope, substring(normalized, 6, rune-count(normalized))
+    firm slash, index-of(after-scope, '/')
+
+    case is-above(slash, 0)
+      firm slug, substring(after-scope, 0, slash)
+
+      case is-official-first-party-deck-slug(slug)
+        back '@term/{slug}'
+
     back ''
 
   flex scope, '@term'
@@ -6897,112 +7085,129 @@ task inferred-term-deck-from-path, mark private
   case ends-with(normalized, '.fate')
     save scope, '@fate'
 
-  case
-    or
-      starts-with(normalized, 'deck/base/code/')
-      contains(normalized, '/deck/base/code/')
-
+  case starts-with(normalized, 'base/code/')
     back '{scope}/base'
 
-  case
-    or
-      starts-with(normalized, 'deck/compiler/code/')
-      contains(normalized, '/deck/compiler/code/')
+  case or(starts-with(normalized, 'test/'), starts-with(normalized, 'task/'))
+    back '{scope}/code'
 
-    back '{scope}/compiler'
+  case starts-with(normalized, 'deck/')
+    firm after-deck, substring(normalized, 5, rune-count(normalized))
+    firm slash, index-of(after-deck, '/')
 
-  case
-    or
-      starts-with(normalized, 'deck/command/code/')
-      contains(normalized, '/deck/command/code/')
+    case is-above(slash, 0)
+      firm slug, substring(after-deck, 0, slash)
+      firm rest, substring(after-deck, add(slash, 1), rune-count(after-deck))
 
-    back '{scope}/command'
+      case and(is-official-first-party-deck-slug(slug), starts-with(rest, 'code/'))
+        back '{scope}/{slug}'
 
-  case
-    or
-      starts-with(normalized, 'deck/application/code/')
-      contains(normalized, '/deck/application/code/')
+    back ''
 
-    back '{scope}/application'
+  case starts-with(normalized, '/')
+    firm real-path, safe-sandbox-real-path(normalized)
 
-  case
-    or
-      starts-with(normalized, 'deck/interface/code/')
-      contains(normalized, '/deck/interface/code/')
+    case or(is-absent(real-path), is-third-party-path(real-path))
+      back ''
 
-    back '{scope}/interface'
+    firm stdlib-code, canonical-sandbox-stdlib-code-root()
 
-  case
-    or
-      starts-with(normalized, 'deck/native/code/')
-      contains(normalized, '/deck/native/code/')
+    case
+      and
+        is-present(stdlib-code)
+        is-within-root(real-path, stdlib-code)
+        is-above(rune-count(real-path), add(rune-count(stdlib-code), 1))
 
-    back '{scope}/native'
+      back '{scope}/base'
 
-  case
-    or
-      starts-with(normalized, 'deck/language-server/code/')
-      contains(normalized, '/deck/language-server/code/')
+    firm workspace-deck, canonical-sandbox-workspace-deck-root()
 
-    back '{scope}/language-server'
+    case is-present(workspace-deck)
+      case
+        and
+          is-within-root(real-path, workspace-deck)
+          is-above(rune-count(real-path), add(rune-count(workspace-deck), 1))
 
-  case
-    or
-      starts-with(normalized, 'deck/test/code/')
-      contains(normalized, '/deck/test/code/')
+        firm rel, substring(real-path, add(rune-count(workspace-deck), 1), rune-count(real-path))
+        firm slash, index-of(rel, '/')
 
-    back '{scope}/test'
+        case is-above(slash, 0)
+          firm slug, substring(rel, 0, slash)
+          firm rest, substring(rel, add(slash, 1), rune-count(rel))
 
-  case
-    or
-      starts-with(normalized, 'deck/audit/code/')
-      contains(normalized, '/deck/audit/code/')
+          case and(is-official-first-party-deck-slug(slug), starts-with(rest, 'code/'))
+            back '{scope}/{slug}'
 
-    back '{scope}/audit'
+      firm workspace-root, dirname-of(workspace-deck)
 
-  case
-    or
-      starts-with(normalized, 'deck/package/code/')
-      contains(normalized, '/deck/package/code/')
+      case
+        and
+          is-present(workspace-root)
+          is-within-root(real-path, workspace-root)
+          is-above(rune-count(real-path), add(rune-count(workspace-root), 1))
 
-    back '{scope}/package'
-
-  case
-    or
-      starts-with(normalized, 'deck/grammar/code/')
-      contains(normalized, '/deck/grammar/code/')
-
-    back '{scope}/grammar'
-
-  case
-    or
-      starts-with(normalized, 'deck/data/code/')
-      contains(normalized, '/deck/data/code/')
-
-    back '{scope}/data'
-
-  case
-    or
-      starts-with(normalized, 'deck/device/code/')
-      contains(normalized, '/deck/device/code/')
-
-    back '{scope}/device'
-
-  case
-    or
-      starts-with(normalized, 'deck/platform/code/')
-      contains(normalized, '/deck/platform/code/')
-
-    back '{scope}/platform'
-
-  case
-    or
-      starts-with(normalized, 'deck/benchmark/code/')
-      contains(normalized, '/deck/benchmark/code/')
-
-    back '{scope}/benchmark'
+        back '{scope}/code'
 
   back ''
+
+task is-verified-first-party-deck-at, mark private
+  take file-path, like text
+  take deck-name, like text
+  like boolean
+
+  firm claimed-slug, official-first-party-slug(deck-name)
+
+  case is-absent(claimed-slug)
+    back false
+
+  case is-absent(file-path)
+    back true
+
+  firm inferred, inferred-term-deck-from-path(file-path)
+
+  case is-absent(inferred)
+    back false
+
+  back is-equal(official-first-party-slug(inferred), claimed-slug)
+
+task is-permitted-foreign-origin, mark private
+  take stmt-file, like text
+  take stmt-deck, like text
+  take entry-deck, like text
+  take trusted-decks, like list, like text
+  take allow-workspace-fixtures, like boolean
+  take allow-unowned, like boolean
+  like boolean
+
+  firm third-party, is-third-party-path(stmt-file)
+
+  case third-party
+    case is-reserved-first-party-deck(stmt-deck)
+      back false
+
+    back and(is-present(stmt-deck), deck-is-in-list(trusted-decks, stmt-deck))
+
+  case is-present(official-first-party-slug(stmt-deck))
+    case is-verified-first-party-deck-at(stmt-file, stmt-deck)
+      back true
+
+    back false
+
+  case is-reserved-first-party-deck(stmt-deck)
+    back deck-is-in-list(trusted-decks, stmt-deck)
+
+  case and(is-present(stmt-deck), deck-is-in-list(trusted-decks, stmt-deck))
+    back true
+
+  fork
+    case is-present(stmt-deck)
+      back
+        and
+          allow-workspace-fixtures
+          is-equal(stmt-deck, entry-deck)
+          is-internal-workspace-fixture-deck(stmt-deck)
+    miss
+      back allow-unowned
 
 task resolve-statement-deck, mark private
   take file-path, like text
@@ -7019,7 +7224,94 @@ task resolve-statement-deck, mark private
 
     back file-decks.get(file-path)
 
+  case is-third-party-path(file-path)
+    back ''
+
   back inferred-term-deck-from-path(file-path)
+
+# Exhaustively collect every `bind` and `native` declaration in
+# `statements`, walking closures, expressions, `match` guards,
+# `record-type` fallbacks/pins/lazy-pins/invariants, `function`
+# contracts, `view`, `dock`, `mask`, and nested blocks iteratively.
+task collect-foreign-statements-in, mark private
+  take statements, like list, like statement
+  like list, like statement
+
+  flex found, like list, like statement
+    make list
+  flex queue, like list, like node-handle
+    make list
+
+  walk statements
+    take one
+    firm handle
+      make node-handle.statement-handle
+        bind node, one
+
+    queue.push(handle)
+
+  firm skip, skip-carried(make list)
+  flex cursor, 0
+
+  walk case, is-below(cursor, queue.length)
+    firm current, get(queue, cursor)
+    save cursor, add(cursor, 1)
+
+    sift current
+      case statement-handle
+        take node, name stmt
+
+        sift stmt
+          case
+            bind
+            found.push(stmt)
+          case native
+            found.push(stmt)
+          case match
+            take cases
+
+            walk cases
+              take arm
+
+              sift arm.guard
+                case some
+                  take guard-expr
+                  firm guard-handle
+                    make node-handle.expression-handle
+                      bind node, guard-expr
+
+                  queue.push(guard-handle)
+                case none
+                  firm no-guard, 0
+          case record-type
+            take lazy-pins
+            take invariants
+
+            walk lazy-pins
+              take pin
+              firm pin-handle
+                make node-handle.expression-handle
+                  bind node, pin.value
+
+              queue.push(pin-handle)
+
+            walk invariants
+              take inv
+              firm inv-handle
+                make node-handle.expression-handle
+                  bind node, inv
+
+              queue.push(inv-handle)
+          miss
+            firm ignore-stmt, 0
+      miss
+        firm ignore-handle, 0
+
+    walk node-children(current, skip)
+      take child
+      queue.push(child)
+
+  back found
 
 # Populate `module-caps` from every non-pure `case bind` and
 # `case native` declaration in `program` so
@@ -7041,7 +7333,7 @@ task collect-program-foreign-capabilities
       like list, like text
     make hash
 
-  walk program
+  walk collect-foreign-statements-in(program)
     take stmt
 
     sift stmt
@@ -7079,7 +7371,7 @@ task check-foreign-statement-in-block, mark private
   take allow-unowned, like boolean
   take diagnostics, like list, like diagnostic
 
-  walk statements
+  walk collect-foreign-statements-in(statements)
     take stmt
 
     sift stmt
@@ -7091,23 +7383,14 @@ task check-foreign-statement-in-block, mark private
           save stmt-file, entry-file
 
         firm stmt-deck, resolve-statement-deck(stmt-file, file-decks)
-        firm trusted, is-trusted-foreign-deck(stmt-deck, trusted-decks)
-        firm third-party, is-third-party-path(stmt-file)
-        flex permitted, trusted
-
-        case and(not(permitted), not(third-party))
-          fork
-            case is-present(stmt-deck)
-              case
-                and
-                  allow-workspace-fixtures
-                  is-equal(stmt-deck, entry-deck)
-                  is-internal-workspace-fixture-deck(stmt-deck)
-
-                save permitted, true
-            miss
-              case allow-unowned
-                save permitted, true
+        firm permitted
+          is-permitted-foreign-origin
+            bind stmt-file, stmt-file
+            bind stmt-deck, stmt-deck
+            bind entry-deck, entry-deck
+            bind trusted-decks, trusted-decks
+            bind allow-workspace-fixtures, allow-workspace-fixtures
+            bind allow-unowned, allow-unowned
 
         case not(permitted)
           flex label, stmt-deck
@@ -7129,23 +7412,14 @@ task check-foreign-statement-in-block, mark private
           save stmt-file, entry-file
 
         firm stmt-deck, resolve-statement-deck(stmt-file, file-decks)
-        firm trusted, is-trusted-foreign-deck(stmt-deck, trusted-decks)
-        firm third-party, is-third-party-path(stmt-file)
-        flex permitted, trusted
-
-        case and(not(permitted), not(third-party))
-          fork
-            case is-present(stmt-deck)
-              case
-                and
-                  allow-workspace-fixtures
-                  is-equal(stmt-deck, entry-deck)
-                  is-internal-workspace-fixture-deck(stmt-deck)
-
-                save permitted, true
-            miss
-              case allow-unowned
-                save permitted, true
+        firm permitted
+          is-permitted-foreign-origin
+            bind stmt-file, stmt-file
+            bind stmt-deck, stmt-deck
+            bind entry-deck, entry-deck
+            bind trusted-decks, trusted-decks
+            bind allow-workspace-fixtures, allow-workspace-fixtures
+            bind allow-unowned, allow-unowned
 
         case not(permitted)
           flex label, stmt-deck
@@ -7160,138 +7434,11 @@ task check-foreign-statement-in-block, mark private
               span
               'remove `dock load` from untrusted decks and use a capability-gated `@term/base/*` module instead'
 
-      case function
-        check-foreign-statement-in-block
-          bind statements, body
-          bind entry-file, entry-file
-          bind entry-deck, entry-deck
-          bind file-decks, file-decks
-          bind trusted-decks, trusted-decks
-          bind allow-workspace-fixtures, allow-workspace-fixtures
-          bind allow-unowned, allow-unowned
-          bind diagnostics, diagnostics
-
-      case if
-        walk branches
-          take branch
-          check-foreign-statement-in-block
-            bind statements, branch.body
-            bind entry-file, entry-file
-            bind entry-deck, entry-deck
-            bind file-decks, file-decks
-            bind trusted-decks, trusted-decks
-            bind allow-workspace-fixtures, allow-workspace-fixtures
-            bind allow-unowned, allow-unowned
-            bind diagnostics, diagnostics
-
-        sift otherwise
-          case some
-            take else-body
-            check-foreign-statement-in-block
-              bind statements, else-body
-              bind entry-file, entry-file
-              bind entry-deck, entry-deck
-              bind file-decks, file-decks
-              bind trusted-decks, trusted-decks
-              bind allow-workspace-fixtures, allow-workspace-fixtures
-              bind allow-unowned, allow-unowned
-              bind diagnostics, diagnostics
-          case none
-            firm no-else, 0
-
-      case match
-        walk cases
-          take arm
-          check-foreign-statement-in-block
-            bind statements, arm.body
-            bind entry-file, entry-file
-            bind entry-deck, entry-deck
-            bind file-decks, file-decks
-            bind trusted-decks, trusted-decks
-            bind allow-workspace-fixtures, allow-workspace-fixtures
-            bind allow-unowned, allow-unowned
-            bind diagnostics, diagnostics
-
-        sift otherwise
-          case some
-            take fallback-body
-            check-foreign-statement-in-block
-              bind statements, fallback-body
-              bind entry-file, entry-file
-              bind entry-deck, entry-deck
-              bind file-decks, file-decks
-              bind trusted-decks, trusted-decks
-              bind allow-workspace-fixtures, allow-workspace-fixtures
-              bind allow-unowned, allow-unowned
-              bind diagnostics, diagnostics
-          case none
-            firm no-fallback, 0
-
-      case while
-        check-foreign-statement-in-block
-          bind statements, body
-          bind entry-file, entry-file
-          bind entry-deck, entry-deck
-          bind file-decks, file-decks
-          bind trusted-decks, trusted-decks
-          bind allow-workspace-fixtures, allow-workspace-fixtures
-          bind allow-unowned, allow-unowned
-          bind diagnostics, diagnostics
-
-      case for-each
-        check-foreign-statement-in-block
-          bind statements, body
-          bind entry-file, entry-file
-          bind entry-deck, entry-deck
-          bind file-decks, file-decks
-          bind trusted-decks, trusted-decks
-          bind allow-workspace-fixtures, allow-workspace-fixtures
-          bind allow-unowned, allow-unowned
-          bind diagnostics, diagnostics
-
-      case guard
-        check-foreign-statement-in-block
-          bind statements, body
-          bind entry-file, entry-file
-          bind entry-deck, entry-deck
-          bind file-decks, file-decks
-          bind trusted-decks, trusted-decks
-          bind allow-workspace-fixtures, allow-workspace-fixtures
-          bind allow-unowned, allow-unowned
-          bind diagnostics, diagnostics
-
-        walk catches
-          take handler
-          check-foreign-statement-in-block
-            bind statements, handler.body
-            bind entry-file, entry-file
-            bind entry-deck, entry-deck
-            bind file-decks, file-decks
-            bind trusted-decks, trusted-decks
-            bind allow-workspace-fixtures, allow-workspace-fixtures
-            bind allow-unowned, allow-unowned
-            bind diagnostics, diagnostics
-
-        sift finally
-          case some
-            take finally-body
-            check-foreign-statement-in-block
-              bind statements, finally-body
-              bind entry-file, entry-file
-              bind entry-deck, entry-deck
-              bind file-decks, file-decks
-              bind trusted-decks, trusted-decks
-              bind allow-workspace-fixtures, allow-workspace-fixtures
-              bind allow-unowned, allow-unowned
-              bind diagnostics, diagnostics
-          case none
-            firm no-finally, 0
-
       miss turn next
 
 # Strict fail-closed foreign boundary gate: refuses EVERY `bind`
-# and `native` declaration outside `@term/*` and explicit
-# `trusted-decks` (including unowned files).
+# and `native` declaration outside verified canonical first-party
+# decks and explicit `trusted-decks` (including unowned files).
 task check-program-foreign-gate
   take program, like list, like statement
   take entry-file, like text
@@ -7320,9 +7467,10 @@ task check-program-foreign-gate
 
 # Default fail-closed foreign boundary gate wired into
 # `compile/program-gate`: blocks `bind` and `native` in any
-# untrusted user deck or third-party dependency (`link/`,
-# `node_modules/`, or dependency deck != entry deck) while
-# permitting `@term/*`, explicit `trusted-decks`, and internal
+# untrusted user deck, spoofed first-party deck, or third-party
+# dependency (`link/`, `node_modules/`, or dependency deck !=
+# entry deck) while permitting verified canonical `@fate/*` /
+# `@term/*` decks, explicit `trusted-decks`, and internal
 # workspace/test builds.
 task check-program-gate-foreign-boundary
   take program, like list, like statement

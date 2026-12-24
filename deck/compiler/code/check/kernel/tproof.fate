@@ -72,6 +72,7 @@ load ./arena
   find transparency-tag
   find declaration-kind-tag
   find environment-add-declaration
+  find environment-add-checked-declaration
 
 form tproof-import-seal
   link module-path, like text
@@ -106,6 +107,8 @@ form tproof-declaration
   link transparency, like transparency-mode
   link axiom-bitmask, like number
   link proof-erased, like boolean
+  link constructors, like list, like number
+    need false
 
 form tproof-module
   link module-name, like text
@@ -414,6 +417,18 @@ task canonical-level-fingerprint, mark roam
     case level-parameter
       back 'LP({get-string(arena, name-id)})'
 
+task quantity-fingerprint-tag, mark private
+  take value, like quantity
+  like text
+
+  sift value
+    case zero
+      back '0'
+    case one
+      back '1'
+    case many
+      back 'w'
+
 task canonical-term-fingerprint, mark roam
   take arena, like kernel-arena
   take term-id, like number
@@ -446,13 +461,15 @@ task canonical-term-fingerprint, mark roam
     case lambda
       firm dom-fp, canonical-term-fingerprint(arena, domain-id)
       firm body-fp, canonical-term-fingerprint(arena, body-id)
+      firm quantity-fp, quantity-fingerprint-tag(binder-quantity)
 
-      back 'Lam({get-string(arena, binder-name)},{dom-fp},{body-fp})'
+      back 'Lam({quantity-fp},{get-string(arena, binder-name)},{dom-fp},{body-fp})'
     case pi
       firm dom-fp, canonical-term-fingerprint(arena, domain-id)
       firm body-fp, canonical-term-fingerprint(arena, body-id)
+      firm quantity-fp, quantity-fingerprint-tag(binder-quantity)
 
-      back 'Pi({get-string(arena, binder-name)},{dom-fp},{body-fp})'
+      back 'Pi({quantity-fp},{get-string(arena, binder-name)},{dom-fp},{body-fp})'
     case let-bind
       firm type-fp, canonical-term-fingerprint(arena, type-id)
       firm val-fp, canonical-term-fingerprint(arena, value-id)
@@ -535,8 +552,10 @@ task compute-signature-seal
             case none
               save body-fp, 'NONE'
 
+    firm constructors-fp, decl.constructors.join(',')
+
     save transcript
-      '{transcript}DECL:{decl.name}|{kind-num}|{transp-num}|{decl.axiom-bitmask}|{type-fp}|{body-fp};'
+      '{transcript}DECL:{decl.name}|{kind-num}|{transp-num}|{decl.axiom-bitmask}|{type-fp}|{body-fp}|C:{constructors-fp};'
     save decl-idx, add(decl-idx, 1)
 
   back digest-sha256-text(transcript)
@@ -669,8 +688,10 @@ task compute-semantic-proof-seal
             case none
               save body-fp, 'NONE'
 
+    firm constructors-fp, decl.constructors.join(',')
+
     save transcript
-      '{transcript}DECL:{decl.name}|{kind-num}|{transp-num}|{decl.axiom-bitmask}|{type-fp}|{body-fp};'
+      '{transcript}DECL:{decl.name}|{kind-num}|{transp-num}|{decl.axiom-bitmask}|{type-fp}|{body-fp}|C:{constructors-fp};'
 
   back digest-sha256-text(transcript)
 
@@ -753,6 +774,15 @@ task extract-tproof-module
         case decl.proof-erased
           save stored-value, make none
 
+    flex constructor-name-ids, like list, like number
+      make list
+    flex constructor-index, 0
+    firm constructor-count, decl.constructors.length
+
+    walk case, is-below(constructor-index, constructor-count)
+      constructor-name-ids.push intern-string(arena, decl.constructors.get(constructor-index))
+      save constructor-index, add(constructor-index, 1)
+
     encoded-decls.push
       make tproof-declaration
         bind name-id, name-id
@@ -764,6 +794,7 @@ task extract-tproof-module
         bind transparency, decl.transparency
         bind axiom-bitmask, decl.axiom-bitmask
         bind proof-erased, erased-flag
+        bind constructors, constructor-name-ids
 
     save idx, add(idx, 1)
 
@@ -1039,6 +1070,7 @@ task serialize-tproof
     builder.append-byte transparency-tag(decl.transparency)
     write-u32-le builder, decl.axiom-bitmask
     write-bool-byte builder, decl.proof-erased
+    write-number-list builder, decl.constructors
 
     save decl-idx, add(decl-idx, 1)
 
@@ -1775,6 +1807,8 @@ task deserialize-tproof
       make semireducible
     flex axiom-bitmask, 0
     flex proof-erased, false
+    flex constructors, like list, like number
+      make list
 
     sift read-u32-le(cursor)
       case error
@@ -1837,6 +1871,12 @@ task deserialize-tproof
       case okay
         save proof-erased, value
 
+    sift read-number-list(cursor)
+      case error
+        back make error, bind value, value
+      case okay
+        save constructors, value
+
     declarations.push
       make tproof-declaration
         bind name-id, name-id
@@ -1848,6 +1888,7 @@ task deserialize-tproof
         bind transparency, transparency
         bind axiom-bitmask, axiom-bitmask
         bind proof-erased, proof-erased
+        bind constructors, constructors
 
     save decl-idx, add(decl-idx, 1)
 
@@ -2002,38 +2043,79 @@ task deserialize-tproof
 
   back make okay, bind value, decoded
 
-# ---- relocating arena loader (verifies import seals, relocates IDs, registers decls) ----
+# ---- relocating arena loader (verifies seals, bounds-checks IDs, validates decls) ----
 
-task map-id, mark private
+task try-map-id, mark private
   take table, like list, like number
   take local-id, like number
-  like number
+  take label, like text
+  like result
+    like number
+    like tproof-error
 
   case
     and
       is-minimum(local-id, 0)
       is-below(local-id, table.length)
 
-    back table.get(local-id)
+    back make okay, bind value, table.get(local-id)
 
-  back local-id
+  back
+    make error
+      bind value
+        make-tproof-err
+          bind code, 'invalid-local-id'
+          bind message
+            'Out-of-bounds or forward {label} reference {local-id} (table size {table.length})'
 
-task map-id-list, mark private
+task try-map-id-list, mark private
   take table, like list, like number
   take items, like list, like number
-  like list, like number
+  take label, like text
+  like result
+    like list, like number
+    like tproof-error
 
-  flex out, like list, like number
+  flex mapped, like list, like number
     make list
-  flex idx, 0
+  flex index, 0
   firm count, items.length
 
-  walk case, is-below(idx, count)
-    out.push map-id(table, items.get(idx))
+  walk case, is-below(index, count)
+    sift try-map-id(table, items.get(index), label)
+      case error
+        back make error, bind value, value
+      case okay
+        mapped.push value
 
-    save idx, add(idx, 1)
+    save index, add(index, 1)
 
-  back out
+  back make okay, bind value, mapped
+
+task try-map-string-list, mark private
+  take arena, like kernel-arena
+  take string-map, like list, like number
+  take items, like list, like number
+  take label, like text
+  like result
+    like list, like text
+    like tproof-error
+
+  flex mapped, like list, like text
+    make list
+  flex index, 0
+  firm count, items.length
+
+  walk case, is-below(index, count)
+    sift try-map-id(string-map, items.get(index), label)
+      case error
+        back make error, bind value, value
+      case okay
+        mapped.push get-string(arena, value)
+
+    save index, add(index, 1)
+
+  back make okay, bind value, mapped
 
 task load-tproof-into-arena
   take module, like tproof-module
@@ -2089,7 +2171,7 @@ task load-tproof-into-arena
 
     save str-idx, add(str-idx, 1)
 
-  # 3. Relocate universe levels into target arena.
+  # 3. Relocate universe levels into target arena (rejecting forward/out-of-bounds IDs).
   flex level-map, like list, like number
     make list
   flex lvl-idx, 0
@@ -2099,37 +2181,72 @@ task load-tproof-into-arena
     sift module.levels.get(lvl-idx)
       case level-zero
         level-map.push intern-level(arena, make level-zero)
-      case level-successor
-        firm relocated-lvl
-          make level-successor, bind inner-id, map-id(level-map, inner-id)
 
-        level-map.push intern-level(arena, relocated-lvl)
+      case level-successor
+        sift try-map-id(level-map, inner-id, 'level')
+          case error
+            back make error, bind value, value
+          case okay
+            firm relocated-lvl, make level-successor, bind inner-id, value
+            level-map.push intern-level(arena, relocated-lvl)
 
       case level-maximum
+        flex mapped-left, 0
+        flex mapped-right, 0
+
+        sift try-map-id(level-map, left-id, 'level')
+          case error
+            back make error, bind value, value
+          case okay
+            save mapped-left, value
+
+        sift try-map-id(level-map, right-id, 'level')
+          case error
+            back make error, bind value, value
+          case okay
+            save mapped-right, value
+
         firm relocated-lvl
           make level-maximum
-            bind left-id, map-id(level-map, left-id)
-            bind right-id, map-id(level-map, right-id)
+            bind left-id, mapped-left
+            bind right-id, mapped-right
 
         level-map.push intern-level(arena, relocated-lvl)
 
       case level-imax
+        flex mapped-left, 0
+        flex mapped-right, 0
+
+        sift try-map-id(level-map, left-id, 'level')
+          case error
+            back make error, bind value, value
+          case okay
+            save mapped-left, value
+
+        sift try-map-id(level-map, right-id, 'level')
+          case error
+            back make error, bind value, value
+          case okay
+            save mapped-right, value
+
         firm relocated-lvl
           make level-imax
-            bind left-id, map-id(level-map, left-id)
-            bind right-id, map-id(level-map, right-id)
+            bind left-id, mapped-left
+            bind right-id, mapped-right
 
         level-map.push intern-level(arena, relocated-lvl)
 
       case level-parameter
-        firm relocated-lvl
-          make level-parameter, bind name-id, map-id(string-map, name-id)
-
-        level-map.push intern-level(arena, relocated-lvl)
+        sift try-map-id(string-map, name-id, 'string')
+          case error
+            back make error, bind value, value
+          case okay
+            firm relocated-lvl, make level-parameter, bind name-id, value
+            level-map.push intern-level(arena, relocated-lvl)
 
     save lvl-idx, add(lvl-idx, 1)
 
-  # 4. Relocate kernel nodes into target arena (preserving hash-consing).
+  # 4. Relocate kernel nodes into target arena (strict bounds + acyclic DAG order).
   flex node-map, like list, like number
     make list
   flex node-idx, 0
@@ -2138,131 +2255,369 @@ task load-tproof-into-arena
   walk case, is-below(node-idx, node-count)
     sift module.nodes.get(node-idx)
       case sort
-        firm rel-node, make sort, bind level-id, map-id(level-map, level-id)
+        sift try-map-id(level-map, level-id, 'level')
+          case error
+            back make error, bind value, value
+          case okay
+            firm rel-node, make sort, bind level-id, value
+            node-map.push intern-node(arena, rel-node)
 
-        node-map.push intern-node(arena, rel-node)
       case bound
         firm rel-node, make bound, bind index, index
-
         node-map.push intern-node(arena, rel-node)
+
       case free
         firm rel-node, make free, bind free-id, free-id
-
         node-map.push intern-node(arena, rel-node)
 
       case constant
+        flex mapped-name, 0
+        flex mapped-levels, like list, like number
+          make list
+
+        sift try-map-id(string-map, name-id, 'string')
+          case error
+            back make error, bind value, value
+          case okay
+            save mapped-name, value
+
+        sift try-map-id-list(level-map, levels, 'level')
+          case error
+            back make error, bind value, value
+          case okay
+            save mapped-levels, value
+
         firm rel-node
           make constant
-            bind name-id, map-id(string-map, name-id)
-            bind levels, map-id-list(level-map, levels)
+            bind name-id, mapped-name
+            bind levels, mapped-levels
 
         node-map.push intern-node(arena, rel-node)
 
       case application
+        flex mapped-function, 0
+        flex mapped-argument, 0
+
+        sift try-map-id(node-map, function-id, 'node')
+          case error
+            back make error, bind value, value
+          case okay
+            save mapped-function, value
+
+        sift try-map-id(node-map, argument-id, 'node')
+          case error
+            back make error, bind value, value
+          case okay
+            save mapped-argument, value
+
         firm rel-node
           make application
-            bind function-id, map-id(node-map, function-id)
-            bind argument-id, map-id(node-map, argument-id)
+            bind function-id, mapped-function
+            bind argument-id, mapped-argument
 
         node-map.push intern-node(arena, rel-node)
 
       case lambda
+        flex mapped-binder, 0
+        flex mapped-domain, 0
+        flex mapped-body, 0
+
+        sift try-map-id(string-map, binder-name, 'string')
+          case error
+            back make error, bind value, value
+          case okay
+            save mapped-binder, value
+
+        sift try-map-id(node-map, domain-id, 'node')
+          case error
+            back make error, bind value, value
+          case okay
+            save mapped-domain, value
+
+        sift try-map-id(node-map, body-id, 'node')
+          case error
+            back make error, bind value, value
+          case okay
+            save mapped-body, value
+
         firm rel-node
           make lambda
-            bind binder-name, map-id(string-map, binder-name)
-            bind domain-id, map-id(node-map, domain-id)
-            bind body-id, map-id(node-map, body-id)
+            bind binder-name, mapped-binder
+            bind domain-id, mapped-domain
+            bind body-id, mapped-body
             bind binder-quantity, binder-quantity
 
         node-map.push intern-node(arena, rel-node)
 
       case pi
+        flex mapped-binder, 0
+        flex mapped-domain, 0
+        flex mapped-body, 0
+
+        sift try-map-id(string-map, binder-name, 'string')
+          case error
+            back make error, bind value, value
+          case okay
+            save mapped-binder, value
+
+        sift try-map-id(node-map, domain-id, 'node')
+          case error
+            back make error, bind value, value
+          case okay
+            save mapped-domain, value
+
+        sift try-map-id(node-map, body-id, 'node')
+          case error
+            back make error, bind value, value
+          case okay
+            save mapped-body, value
+
         firm rel-node
           make pi
-            bind binder-name, map-id(string-map, binder-name)
-            bind domain-id, map-id(node-map, domain-id)
-            bind body-id, map-id(node-map, body-id)
+            bind binder-name, mapped-binder
+            bind domain-id, mapped-domain
+            bind body-id, mapped-body
             bind binder-quantity, binder-quantity
 
         node-map.push intern-node(arena, rel-node)
 
       case let-bind
+        flex mapped-binder, 0
+        flex mapped-type, 0
+        flex mapped-value, 0
+        flex mapped-body, 0
+
+        sift try-map-id(string-map, binder-name, 'string')
+          case error
+            back make error, bind value, value
+          case okay
+            save mapped-binder, value
+
+        sift try-map-id(node-map, type-id, 'node')
+          case error
+            back make error, bind value, value
+          case okay
+            save mapped-type, value
+
+        sift try-map-id(node-map, value-id, 'node')
+          case error
+            back make error, bind value, value
+          case okay
+            save mapped-value, value
+
+        sift try-map-id(node-map, body-id, 'node')
+          case error
+            back make error, bind value, value
+          case okay
+            save mapped-body, value
+
         firm rel-node
           make let-bind
-            bind binder-name, map-id(string-map, binder-name)
-            bind type-id, map-id(node-map, type-id)
-            bind value-id, map-id(node-map, value-id)
-            bind body-id, map-id(node-map, body-id)
+            bind binder-name, mapped-binder
+            bind type-id, mapped-type
+            bind value-id, mapped-value
+            bind body-id, mapped-body
 
         node-map.push intern-node(arena, rel-node)
 
       case literal-number
         firm rel-node, make literal-number, bind value, value
-
         node-map.push intern-node(arena, rel-node)
+
       case literal-text
-        firm rel-node, make literal-text, bind text-id, map-id(string-map, text-id)
-
-        node-map.push intern-node(arena, rel-node)
+        sift try-map-id(string-map, text-id, 'string')
+          case error
+            back make error, bind value, value
+          case okay
+            firm rel-node, make literal-text, bind text-id, value
+            node-map.push intern-node(arena, rel-node)
 
       case projection
+        flex mapped-form, 0
+        flex mapped-structure, 0
+
+        sift try-map-id(string-map, form-name, 'string')
+          case error
+            back make error, bind value, value
+          case okay
+            save mapped-form, value
+
+        sift try-map-id(node-map, structure-id, 'node')
+          case error
+            back make error, bind value, value
+          case okay
+            save mapped-structure, value
+
         firm rel-node
           make projection
-            bind form-name, map-id(string-map, form-name)
+            bind form-name, mapped-form
             bind field-index, field-index
-            bind structure-id, map-id(node-map, structure-id)
+            bind structure-id, mapped-structure
 
         node-map.push intern-node(arena, rel-node)
 
       case metavariable
         firm rel-node, make metavariable, bind meta-id, meta-id
-
         node-map.push intern-node(arena, rel-node)
 
       case quotient-type
+        flex mapped-carrier, 0
+        flex mapped-relation, 0
+
+        sift try-map-id(node-map, carrier-id, 'node')
+          case error
+            back make error, bind value, value
+          case okay
+            save mapped-carrier, value
+
+        sift try-map-id(node-map, relation-id, 'node')
+          case error
+            back make error, bind value, value
+          case okay
+            save mapped-relation, value
+
         firm rel-node
           make quotient-type
-            bind carrier-id, map-id(node-map, carrier-id)
-            bind relation-id, map-id(node-map, relation-id)
+            bind carrier-id, mapped-carrier
+            bind relation-id, mapped-relation
 
         node-map.push intern-node(arena, rel-node)
 
       case quotient-mk
+        flex mapped-quotient-type, 0
+        flex mapped-value, 0
+
+        sift try-map-id(node-map, quotient-type-id, 'node')
+          case error
+            back make error, bind value, value
+          case okay
+            save mapped-quotient-type, value
+
+        sift try-map-id(node-map, value-id, 'node')
+          case error
+            back make error, bind value, value
+          case okay
+            save mapped-value, value
+
         firm rel-node
           make quotient-mk
-            bind quotient-type-id, map-id(node-map, quotient-type-id)
-            bind value-id, map-id(node-map, value-id)
+            bind quotient-type-id, mapped-quotient-type
+            bind value-id, mapped-value
 
         node-map.push intern-node(arena, rel-node)
 
       case quotient-lift
+        flex mapped-function, 0
+        flex mapped-respect, 0
+        flex mapped-target, 0
+
+        sift try-map-id(node-map, function-id, 'node')
+          case error
+            back make error, bind value, value
+          case okay
+            save mapped-function, value
+
+        sift try-map-id(node-map, respect-proof-id, 'node')
+          case error
+            back make error, bind value, value
+          case okay
+            save mapped-respect, value
+
+        sift try-map-id(node-map, target-id, 'node')
+          case error
+            back make error, bind value, value
+          case okay
+            save mapped-target, value
+
         firm rel-node
           make quotient-lift
-            bind function-id, map-id(node-map, function-id)
-            bind respect-proof-id, map-id(node-map, respect-proof-id)
-            bind target-id, map-id(node-map, target-id)
+            bind function-id, mapped-function
+            bind respect-proof-id, mapped-respect
+            bind target-id, mapped-target
 
         node-map.push intern-node(arena, rel-node)
 
       case quotient-sound
+        flex mapped-quotient-type, 0
+        flex mapped-left, 0
+        flex mapped-right, 0
+        flex mapped-relation-proof, 0
+
+        sift try-map-id(node-map, quotient-type-id, 'node')
+          case error
+            back make error, bind value, value
+          case okay
+            save mapped-quotient-type, value
+
+        sift try-map-id(node-map, left-id, 'node')
+          case error
+            back make error, bind value, value
+          case okay
+            save mapped-left, value
+
+        sift try-map-id(node-map, right-id, 'node')
+          case error
+            back make error, bind value, value
+          case okay
+            save mapped-right, value
+
+        sift try-map-id(node-map, relation-proof-id, 'node')
+          case error
+            back make error, bind value, value
+          case okay
+            save mapped-relation-proof, value
+
         firm rel-node
           make quotient-sound
-            bind quotient-type-id, map-id(node-map, quotient-type-id)
-            bind left-id, map-id(node-map, left-id)
-            bind right-id, map-id(node-map, right-id)
-            bind relation-proof-id, map-id(node-map, relation-proof-id)
+            bind quotient-type-id, mapped-quotient-type
+            bind left-id, mapped-left
+            bind right-id, mapped-right
+            bind relation-proof-id, mapped-relation-proof
 
         node-map.push intern-node(arena, rel-node)
 
     save node-idx, add(node-idx, 1)
 
-  # 5. Register relocated declarations in environment.
+  # 5. Relocate declarations, verify signature-seal, and strictly validate each declaration.
+  flex relocated-declarations, like list, like kernel-declaration
+    make list
   flex decl-idx, 0
   firm decl-count, module.declarations.length
 
   walk case, is-below(decl-idx, decl-count)
     firm entry, module.declarations.get(decl-idx)
-    firm decl-name, get-string(arena, map-id(string-map, entry.name-id))
+    flex mapped-name-id, 0
+    flex mapped-type-id, 0
+    flex mapped-universe-parameters, like list, like number
+      make list
+    flex mapped-constructors, like list, like text
+      make list
+
+    sift try-map-id(string-map, entry.name-id, 'string')
+      case error
+        back make error, bind value, value
+      case okay
+        save mapped-name-id, value
+
+    sift try-map-id(node-map, entry.type-id, 'node')
+      case error
+        back make error, bind value, value
+      case okay
+        save mapped-type-id, value
+
+    sift try-map-id-list(string-map, entry.universe-parameters, 'string')
+      case error
+        back make error, bind value, value
+      case okay
+        save mapped-universe-parameters, value
+
+    sift try-map-string-list(arena, string-map, entry.constructors, 'string')
+      case error
+        back make error, bind value, value
+      case okay
+        save mapped-constructors, value
+
+    firm decl-name, get-string(arena, mapped-name-id)
     flex rel-value
       like maybe
         like number
@@ -2270,25 +2625,70 @@ task load-tproof-into-arena
 
     sift entry.value-id
       case some
-        save rel-value, make some, bind value, map-id(node-map, value)
+        sift try-map-id(node-map, value, 'node')
+          case error
+            back make error, bind value, value
+          case okay
+            save rel-value, make some, bind value, value
       case none
         save rel-value, make none
 
-    firm decl
+    relocated-declarations.push
       make kernel-declaration
         bind name, decl-name
         bind kind, entry.kind
-        bind type-id, map-id(node-map, entry.type-id)
+        bind type-id, mapped-type-id
         bind value-id, rel-value
-        bind universe-parameters, map-id-list(string-map, entry.universe-parameters)
+        bind universe-parameters, mapped-universe-parameters
         bind definition-height, entry.definition-height
         bind transparency, entry.transparency
         bind axiom-bitmask, entry.axiom-bitmask
         bind proof-erased, entry.proof-erased
-
-    environment-add-declaration environment, arena, decl
+        bind constructors, mapped-constructors
 
     save decl-idx, add(decl-idx, 1)
+
+  # Recompute and verify the Red-Green public signature seal before mutating environment.
+  firm recomputed-seal
+    compute-signature-seal
+      bind arena, arena
+      bind declarations, relocated-declarations
+      bind import-seals, module.import-seals
+
+  case is-unequal(recomputed-seal, module.signature-seal)
+    back
+      make error
+        bind value
+          make-tproof-err
+            bind code, 'signature-seal-mismatch'
+            bind message
+              'Module signature seal mismatch for {module.module-name}'
+
+  # Strictly validate and register every relocated declaration.
+  flex register-index, 0
+
+  walk case, is-below(register-index, decl-count)
+    firm declaration, relocated-declarations.get(register-index)
+
+    sift
+      environment-add-checked-declaration
+        bind environment, environment
+        bind arena, arena
+        bind declaration, declaration
+
+      case error
+        take value, name kernel-failure
+        back
+          make error
+            bind value
+              make-tproof-err
+                bind code, 'declaration-validation-failed'
+                bind message
+                  'Declaration {declaration.name} failed kernel validation ({kernel-failure.code}): {kernel-failure.message}'
+      case okay
+        firm registered-ok, value
+
+    save register-index, add(register-index, 1)
 
   # 6. Relocate rule-delta term IDs for downstream DiscrTree registration.
   flex relocated-deltas, like list, like tproof-rule-delta
@@ -2298,6 +2698,20 @@ task load-tproof-into-arena
 
   walk case, is-below(delta-idx, delta-count)
     firm delta, module.rule-deltas.get(delta-idx)
+    flex mapped-left, 0
+    flex mapped-right, 0
+
+    sift try-map-id(node-map, delta.left-id, 'node')
+      case error
+        back make error, bind value, value
+      case okay
+        save mapped-left, value
+
+    sift try-map-id(node-map, delta.right-id, 'node')
+      case error
+        back make error, bind value, value
+      case okay
+        save mapped-right, value
 
     relocated-deltas.push
       make tproof-rule-delta
@@ -2306,8 +2720,8 @@ task load-tproof-into-arena
         bind priority, delta.priority
         bind scope-kind, delta.scope-kind
         bind scope-owner, delta.scope-owner
-        bind left-id, map-id(node-map, delta.left-id)
-        bind right-id, map-id(node-map, delta.right-id)
+        bind left-id, mapped-left
+        bind right-id, mapped-right
         bind reverse, delta.reverse
         bind key-tokens, delta.key-tokens
 

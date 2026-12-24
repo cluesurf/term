@@ -14,10 +14,14 @@ load @fate/base/list
 
 load @fate/base/text
   find contains
-  find substring
+  find index-of
+  find rune-code-at
   find rune-count
-  find trim
+  find split
+  find starts-with
+  find substring
   find to-lower-case
+  find trim
 
 load @fate/base/bytes
   find from-text, name bytes-from-text
@@ -235,12 +239,148 @@ task wasm-policy-with-limits
       bind wasi-target, policy.wasi-target
       bind max-output-bytes, policy.max-output-bytes
 
+task has-unsafe-control-rune, mark private
+  take value, like text
+  like boolean
+
+  firm total, rune-count(value)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code-point, rune-code-at(value, index)
+
+    case or(is-below(code-point, 32), is-equal(code-point, 127))
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+# Validate one host or guest path for `wasmtime`: reject empty,
+# control characters, leading `-` option injection, backslashes,
+# `::` delimiter smuggling, and `..` traversal segments.
+task is-safe-wasm-path
+  take raw-path, like text
+  like boolean
+
+  firm cleaned, trim(raw-path)
+
+  case
+    or
+      is-absent(cleaned)
+      has-unsafe-control-rune(cleaned)
+      starts-with(cleaned, '-')
+      contains(cleaned, '::')
+
+    back false
+
+  firm total, rune-count(cleaned)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    case is-equal(rune-code-at(cleaned, index), 92)
+      back false
+
+    save index, add(index, 1)
+
+  walk split(cleaned, '/')
+    take segment
+
+    case is-equal(segment, '..')
+      back false
+
+  back true
+
+# Validate a `--dir` specification (`<host>`, `<host>::<guest>`, or
+# `<host>::<guest>::ro|rw`).
+task is-safe-wasm-dir-spec
+  take raw-spec, like text
+  like boolean
+
+  firm cleaned, trim(raw-spec)
+
+  case or(is-absent(cleaned), has-unsafe-control-rune(cleaned), starts-with(cleaned, '-'))
+    back false
+
+  firm parts, split(cleaned, '::')
+
+  case is-equal(parts.length, 1)
+    back is-safe-wasm-path(get(parts, 0))
+
+  case is-equal(parts.length, 2)
+    back
+      and
+        is-safe-wasm-path(get(parts, 0))
+        is-safe-wasm-path(get(parts, 1))
+
+  case is-equal(parts.length, 3)
+    firm mode-suffix, get(parts, 2)
+
+    back
+      and
+        is-safe-wasm-path(get(parts, 0))
+        is-safe-wasm-path(get(parts, 1))
+        or(is-equal(mode-suffix, 'ro'), is-equal(mode-suffix, 'rw'))
+
+  back false
+
+task is-valid-wasm-env-key, mark private
+  take key-text, like text
+  like boolean
+
+  firm total, rune-count(key-text)
+
+  case is-equal(total, 0)
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, rune-code-at(key-text, index)
+    firm is-upper, and(is-minimum(code, 65), is-maximum(code, 90))
+    firm is-lower, and(is-minimum(code, 97), is-maximum(code, 122))
+    firm is-digit, and(is-minimum(code, 48), is-maximum(code, 57))
+    firm is-underscore, is-equal(code, 95)
+
+    case is-equal(index, 0)
+      case not(or(is-upper, is-lower, is-underscore))
+        back false
+
+    case not(or(is-upper, is-lower, is-digit, is-underscore))
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+# Validate an `--env` specification (`NAME` or `NAME=VALUE`) without
+# control characters or option-flag injection.
+task is-safe-wasm-env-spec
+  take raw-spec, like text
+  like boolean
+
+  firm cleaned, trim(raw-spec)
+
+  case or(is-absent(cleaned), has-unsafe-control-rune(cleaned), starts-with(cleaned, '-'))
+    back false
+
+  firm equals-index, index-of(cleaned, '=')
+
+  case is-equal(equals-index, 0)
+    back false
+
+  case is-above(equals-index, 0)
+    back is-valid-wasm-env-key(substring(cleaned, 0, equals-index))
+
+  back is-valid-wasm-env-key(cleaned)
+
 # ---- argv builders ----
 # Construct hardened `wasmtime run` CLI arguments enforcing
 # deterministic fuel, linear memory cap (`max-memory-size`),
 # epoch interruption, and explicit scoped grants. Never emits
-# `--inherit-env` or `--inherit-network`, and emits zero
-# `--dir`/`--env` under `pure`.
+# `--inherit-env` or `--inherit-network`, preserves `::ro` on
+# read-only directory grants, defaults bare directory paths to
+# `::ro`, and emits zero `--dir`/`--env` under `pure`.
 task build-wasmtime-args
   take wasm-path, like text
   take policy, like wasm-policy
@@ -272,23 +412,23 @@ task build-wasmtime-args
     walk policy.allow-dirs
       take dir-spec, like text
       firm cleaned, trim(dir-spec)
-      case is-present(cleaned)
+      case is-safe-wasm-dir-spec(cleaned)
         args.push('--dir')
 
         fork
           case contains(cleaned, '::')
             args.push(cleaned)
           miss
-            args.push('{cleaned}::{cleaned}')
+            args.push('{cleaned}::{cleaned}::ro')
 
     walk policy.allow-env
       take env-spec, like text
       firm cleaned, trim(env-spec)
-      case is-present(cleaned)
+      case is-safe-wasm-env-spec(cleaned)
         args.push('--env')
         args.push(cleaned)
 
-  args.push(wasm-path)
+  args.push(trim(wasm-path))
 
   case is-above(program-args.length, 0)
     args.push('--')
@@ -333,7 +473,7 @@ task run-wasm-sandboxed, mark async
   take program-args, like list, like text
   like wasm-run-result
 
-  case is-equal(trim(wasm-path), '')
+  case not(is-safe-wasm-path(wasm-path))
     back
       make wasm-run-result
         bind ok, false
@@ -343,7 +483,36 @@ task run-wasm-sandboxed, mark async
         bind truncated, false
         bind timed-out, false
         bind code, 'sandbox/wasm-invalid-path'
-        bind error, 'wasm module path is empty'
+        bind error, 'wasm module path is empty, traversing, or starts with a leading hyphen'
+
+  case is-unequal(policy.profile, 'pure')
+    walk policy.allow-dirs
+      take dir-spec, like text
+      case not(is-safe-wasm-dir-spec(dir-spec))
+        back
+          make wasm-run-result
+            bind ok, false
+            bind exit-code, 2
+            bind stdout, ''
+            bind stderr, ''
+            bind truncated, false
+            bind timed-out, false
+            bind code, 'sandbox/wasm-invalid-dir'
+            bind error, 'wasm directory grant "{dir-spec}" is unsafe, traversing, or malformed'
+
+    walk policy.allow-env
+      take env-spec, like text
+      case not(is-safe-wasm-env-spec(env-spec))
+        back
+          make wasm-run-result
+            bind ok, false
+            bind exit-code, 2
+            bind stdout, ''
+            bind stderr, ''
+            bind truncated, false
+            bind timed-out, false
+            bind code, 'sandbox/wasm-invalid-env'
+            bind error, 'wasm environment grant "{env-spec}" is invalid or unsafe'
 
   firm tool-path, find-tool('wasmtime')
 

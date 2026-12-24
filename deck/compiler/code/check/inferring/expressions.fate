@@ -8417,10 +8417,8 @@ task body-has-guarded-exit
       miss flex nothing, 0
   back false
 
-# whether a match arm is conditionally guarded (can fall through without
-# unconditionally exiting, because of a fallible guard after zero or more statements)
-task is-guarded-arm
-  take st, like infer-state
+# whether a match arm carries an explicit pattern guard (`case <label>, test <cond>`)
+task arm-has-explicit-guard
   take branch, like match-case
 
   like boolean
@@ -8432,13 +8430,82 @@ task is-guarded-arm
       take ignored-guard
       back true
     case none
-      flex unguarded-arm, 0
+      back false
+
+# whether a match arm is conditionally guarded (can fall through without
+# unconditionally exiting, because of a fallible guard after zero or more statements)
+task is-guarded-arm
+  take st, like infer-state
+  take branch, like match-case
+
+  like boolean
+
+  mark private
+
+  case arm-has-explicit-guard(branch)
+    back true
 
   case is-equal(branch.body.length, 0)
     back false
   case body-leaves-unconditionally(st, branch.body)
     back false
   back body-has-guarded-exit(st, branch.body)
+
+# whether `form-name` is an unconstructible empty `mark hold` proposition
+# (0 fields, 0 variants, no alias/extend/chain, and `mark hold` set — matching
+# `elaborating/data.fate` `encode-empty-hold`). Constructible 0-field unit
+# records without `mark hold` are inhabited and never satisfy empty-type
+# elimination.
+task is-uninhabited-empty-form
+  take st, like infer-state
+  take form-name, like text
+
+  like boolean
+
+  mark private
+
+  flex found-uninhabited, false
+
+  walk st.program
+    take top
+    sift top
+      case record-type
+        take name
+        take fields
+        take variants
+        take alias
+        take extend
+        take chain
+
+        case is-equal(name, form-name)
+          flex has-alias, false
+          sift alias
+            case some
+              take ignored-alias
+              save has-alias, true
+            case none
+              flex no-alias, 0
+
+          flex has-extend, false
+          sift extend
+            case some
+              take ignored-extend
+              save has-extend, true
+            case none
+              flex no-extend, 0
+
+          save found-uninhabited
+            and
+              is-equal(top.hold, true)
+              is-equal(fields.length, 0)
+              is-equal(variants.length, 0)
+              is-equal(chain.length, 0)
+              not(has-alias)
+              not(has-extend)
+
+      miss turn next
+
+  back found-uninhabited
 
 # whether a statement block contains any value-returning `back <expr>` (as opposed
 # to bare void `back` or purely imperative statements)
@@ -8588,6 +8655,7 @@ task enum-closes
               'duplicate `case {branch.label}` arm in match on "{enum-name}": "{branch.label}" is already handled by an earlier arm'
               'remove the duplicate `case {branch.label}` arm'
           miss
+            flex explicit-guard, arm-has-explicit-guard(branch)
             flex branch-guarded, is-guarded-arm(st, branch)
             fork
               case branch-guarded
@@ -8596,7 +8664,12 @@ task enum-closes
               miss
                 unconditional-seen.push(branch.label)
                 covered.push(branch.label)
-            case and(not(guard-strict), branch-guarded)
+            case
+              and
+                not(guard-strict)
+                branch-guarded
+                not(explicit-guard)
+
               covered.push(branch.label)
   case not(has-otherwise)
     flex subject-heads, subject-heads-of(subject-type)
@@ -9181,11 +9254,15 @@ task check-match
                     match-span
                     'cannot match literal `{arm.label}` against form "{enum-name}"'
                     'sift a text, number, or boolean value for literal cases'
-              # an empty form with no fields and no variants (e.g. `form falsity`)
-              # is closed on a zero-arm `sift`
+              # only an unconstructible empty `mark hold` proposition (0 fields,
+              # 0 variants, `mark hold`, e.g. `form falsity / mark hold`) is
+              # closed on a zero-arm `sift`; inhabited 0-field unit records are
+              # constructible via `make` and never close a zero-arm match
               case
-                and not(has-otherwise)
-                  and(is-equal(cleared.length, 0), and(st.records.has(enum-name), is-equal(entry-count(st.records.get(enum-name)), 0)))
+                and
+                  not(has-otherwise)
+                  is-equal(cleared.length, 0)
+                  is-uninhabited-empty-form(st, enum-name)
 
                 save node.closed, true
                 save is-empty-closed, true
@@ -9295,6 +9372,7 @@ task check-match
                 'cannot match literal `{arm.label}` against a `boolean` value'
                 'write `case true` or `case false` instead'
               turn next
+            flex explicit-guard, arm-has-explicit-guard(arm)
             flex arm-guarded, is-guarded-arm(st, arm)
             fork
               case is-equal(arm.label, 'true')
@@ -9312,7 +9390,7 @@ task check-match
                         save unconditional-true, true
                         save covered-true, true
                       miss
-                        case not(guard-strict)
+                        case and(not(guard-strict), not(explicit-guard))
                           save covered-true, true
               miss
                 fork
@@ -9331,7 +9409,7 @@ task check-match
                             save unconditional-false, true
                             save covered-false, true
                           miss
-                            case not(guard-strict)
+                            case and(not(guard-strict), not(explicit-guard))
                               save covered-false, true
                   miss
                     case not(or(is-equal(arm.label, 'some'), is-equal(arm.label, 'none')))
@@ -12485,6 +12563,20 @@ task infer-construction-with
           make type.array
             bind element, resolve-held(st, element-type)
         back inferred-of(found-type, with-type(node, found-type))
+      case
+        and
+          not(native-empty)
+          is-absent(chosen)
+          not(st.variant-enum.has(record-name))
+          is-uninhabited-empty-form(st, record-name)
+
+        say-hinted st
+          make type-mismatch
+          record-span
+          'cannot construct uninhabited empty proposition form "{record-name}"'
+          'an empty `mark hold` form has no constructors; remove `mark hold` for an inhabited unit record'
+        flex poisoned-empty, error-type()
+        back inferred-of(poisoned-empty, with-type(node, poisoned-empty))
       flex found-type
         make type.named
           bind name, enum-name

@@ -47,8 +47,25 @@ load @fate/base/maybe
 load @fate/base/text
   find split
   find starts-with
+  find ends-with
   find contains, name text-contains
   find replace-all
+  find substring
+  find index-of
+  find rune-code-at
+
+load @fate/base/environment
+  find variable, name environment-variable
+  find directory, name current-directory
+
+load @fate/compiler/package/paths
+  find dirname-of
+  find join-two
+
+load @fate/compiler/package/paths-disk
+  find path-exists
+  find real-of
+  find is-within-root
 
 load @fate/compiler/parser/diagnostic
   find span
@@ -103,14 +120,11 @@ task immutable-kinds
 
 # The STATE-FREE tasks' scalars: a native function handed only
 # these reaches no Term value (the trust ledger names the
-# assumption)
+# assumption). `bytes` is a mutable buffer and is excluded.
 task scalar-kinds, mark private
   like list, like text
 
-  firm out, immutable-kinds()
-
-  out.push('bytes')
-  back out
+  back immutable-kinds()
 
 # the list methods that only READ the list they are called on
 # (deck/base/code/list.tree): calling one changes no length.
@@ -269,53 +283,376 @@ task pure-bind-whitelist, mark private
 
   back out
 
-# Whether a source path belongs to the trusted `@term/base`
+task is-ascii-digit-code, mark private
+  take code, like number
+  like boolean
+
+  back and(is-minimum(code, 48), is-maximum(code, 57))
+
+task is-all-ascii-digits, mark private
+  take value, like text
+  like boolean
+
+  case is-equal(value.length, 0)
+    back false
+
+  flex at, 0
+
+  walk case, is-below(at, value.length)
+    case not(is-ascii-digit-code(rune-code-at(value, at)))
+      back false
+
+    save at, add(at, 1)
+
+  back true
+
+# Whether `suffix` (after `__`) is solely a compiler-generated
+# overload/file-scope mangling suffix (`<d>`, `<d>__<d>`,
+# `in<d>_<d>`, or `in<d>_<d>__<d>`), never an arbitrary user
+# suffix such as `evil`.
+task is-compiler-mangle-suffix, mark private
+  take suffix, like text
+  like boolean
+
+  case is-equal(suffix.length, 0)
+    back false
+
+  case is-all-ascii-digits(suffix)
+    back true
+
+  case starts-with(suffix, 'in')
+    firm after-in, substring(suffix, 2, suffix.length)
+    firm underscore, index-of(after-in, '_')
+
+    case is-below(underscore, 1)
+      back false
+
+    firm first-digits, substring(after-in, 0, underscore)
+
+    case not(is-all-ascii-digits(first-digits))
+      back false
+
+    firm rest, substring(after-in, add(underscore, 1), after-in.length)
+
+    case is-all-ascii-digits(rest)
+      back true
+
+    firm extra-sep, index-of(rest, '__')
+
+    case is-below(extra-sep, 1)
+      back false
+
+    firm second-digits, substring(rest, 0, extra-sep)
+    firm trailing, substring(rest, add(extra-sep, 2), rest.length)
+
+    back and(is-all-ascii-digits(second-digits), is-all-ascii-digits(trailing))
+
+  firm sep, index-of(suffix, '__')
+
+  case is-below(sep, 1)
+    back false
+
+  firm left-digits, substring(suffix, 0, sep)
+  firm right-digits, substring(suffix, add(sep, 2), suffix.length)
+
+  back and(is-all-ascii-digits(left-digits), is-all-ascii-digits(right-digits))
+
+task has-unsafe-origin-path, mark private
+  take normalized, like text
+  like boolean
+
+  back
+    or
+      text-contains(normalized, '..')
+      text-contains(normalized, '//')
+      text-contains(normalized, '/./')
+      starts-with(normalized, './')
+
+task is-third-party-origin-path, mark private
+  take normalized, like text
+  like boolean
+
+  back
+    or
+      starts-with(normalized, 'link/')
+      starts-with(normalized, 'node_modules/')
+      text-contains(normalized, '/link/')
+      text-contains(normalized, '/node_modules/')
+
+task strip-source-extension, mark private
+  take path, like text
+  like text
+
+  case ends-with(path, '.fate')
+    back substring(path, 0, subtract(path.length, 5))
+  case ends-with(path, '.term')
+    back substring(path, 0, subtract(path.length, 5))
+  case ends-with(path, '.tree')
+    back substring(path, 0, subtract(path.length, 5))
+
+  back path
+
+task safe-real-origin-path, mark private
+  take path, like text
+  like text
+
+  fork
+    mark unsafe
+    back replace-all(real-of(path), '\\', '/')
+
+  halt take
+    take problem
+    back ''
+
+# Resolves the canonical on-disk `@fate/base` `code/` directory
+# anchored to `FATE_STDLIB`/`TERM_STDLIB` or the compiler's own
+# verified workspace tree (requiring both `deck/base/code` and
+# `deck/compiler/code` side-by-side).
+task canonical-stdlib-code-root, mark private
+  like text
+
+  fork
+    mark unsafe
+    firm pinned-fate, environment-variable('FATE_STDLIB')
+    firm pinned-term, environment-variable('TERM_STDLIB')
+
+    case or(is-present(pinned-fate), is-present(pinned-term))
+      flex pinned-root, pinned-fate
+
+      case is-absent(pinned-root)
+        save pinned-root, pinned-term
+
+      firm pinned-code, join-two(pinned-root, 'code')
+
+      case path-exists(pinned-code)
+        back replace-all(real-of(pinned-code), '\\', '/')
+
+      back ''
+
+    flex cursor, current-directory()
+    flex depth, 0
+
+    walk case, is-below(depth, 10)
+      firm base-code, join-two(join-two(join-two(cursor, 'deck'), 'base'), 'code')
+      firm compiler-code, join-two(join-two(join-two(cursor, 'deck'), 'compiler'), 'code')
+      firm base-sentinel, join-two(base-code, 'float.fate')
+      firm compiler-sentinel, join-two(join-two(compiler-code, 'check'), 'sandbox.fate')
+      firm gate-sentinel, join-two(join-two(join-two(compiler-code, 'compile'), 'program'), 'gate.fate')
+
+      case
+        and
+          path-exists(base-sentinel)
+          path-exists(compiler-sentinel)
+          path-exists(gate-sentinel)
+
+        back replace-all(real-of(base-code), '\\', '/')
+
+      firm parent, dirname-of(cursor)
+
+      case is-equal(parent, cursor)
+        back ''
+
+      save cursor, parent
+      save depth, add(depth, 1)
+
+    back ''
+
+  halt take
+    take problem
+    back ''
+
+# Extracts the canonical module subpath inside `@fate/base` (for
+# example `float`, `native/node/bit`, `text/unicode`) or `none`
+# when `file-path` is untrusted, third-party (`link/` or
+# `node_modules/`), traversal-bearing, or outside the verified
+# compiler stdlib root.
+task canonical-base-module-subpath, mark private
+  take file-path, like text
+  like maybe, like text
+
+  case is-absent(file-path)
+    back make none
+
+  firm normalized, replace-all(file-path, '\\', '/')
+
+  case or(has-unsafe-origin-path(normalized), is-third-party-origin-path(normalized))
+    back make none
+
+  flex relative, ''
+
+  fork
+    case starts-with(normalized, '@fate/base/')
+      save relative, substring(normalized, 11, normalized.length)
+      case starts-with(relative, 'code/')
+        save relative, substring(relative, 5, relative.length)
+    case starts-with(normalized, '@term/base/')
+      save relative, substring(normalized, 11, normalized.length)
+      case starts-with(relative, 'code/')
+        save relative, substring(relative, 5, relative.length)
+    case starts-with(normalized, 'deck/base/code/')
+      save relative, substring(normalized, 15, normalized.length)
+    case starts-with(normalized, 'base/code/')
+      save relative, substring(normalized, 10, normalized.length)
+    miss
+      case starts-with(normalized, '/')
+        firm stdlib-code, canonical-stdlib-code-root()
+
+        case is-present(stdlib-code)
+          firm resolved, safe-real-origin-path(normalized)
+
+          case
+            and
+              is-present(resolved)
+              not(is-third-party-origin-path(resolved))
+              is-within-root(resolved, stdlib-code)
+              is-above(resolved.length, add(stdlib-code.length, 1))
+
+            save relative, substring(resolved, add(stdlib-code.length, 1), resolved.length)
+
+  case is-absent(relative)
+    back make none
+
+  firm stripped, strip-source-extension(relative)
+
+  case is-absent(stripped)
+    back make none
+
+  back make some, stripped
+
+# Whether a source path belongs to the trusted `@fate/base`
 # standard library deck. Rejects empty paths, traversal
-# segments, and third-party dependency directories.
+# segments, third-party dependency directories (`link/` and
+# `node_modules/`), and arbitrary user paths containing
+# `/deck/base/code/`.
 task is-term-base-origin
   take file-path, like text
   like boolean
 
-  case is-absent(file-path)
-    back false
+  sift canonical-base-module-subpath(file-path)
+    case some
+      take ignored-subpath
+      back true
+    case none
+      back false
 
-  firm normalized, replace-all(file-path, '\\', '/')
+task canonical-pure-bind-base-name, mark private
+  take name, like text
+  like maybe, like text
 
-  case text-contains(normalized, '..')
-    back false
+  firm allowed, pure-bind-whitelist()
 
-  back
-    or
-      starts-with(normalized, '@fate/base/')
-      starts-with(normalized, '@term/base/')
-      starts-with(normalized, 'deck/base/code/')
-      starts-with(normalized, 'base/code/')
-      text-contains(normalized, '/deck/base/code/')
-      text-contains(normalized, '/link/@fate/base/')
-      text-contains(normalized, '/node_modules/@fate/base/')
-      text-contains(normalized, '/link/@term/base/')
-      text-contains(normalized, '/node_modules/@term/base/')
+  case contains(allowed, name)
+    back make some, name
+
+  firm sep, index-of(name, '__')
+
+  case is-below(sep, 1)
+    back make none
+
+  firm prefix, substring(name, 0, sep)
+
+  case not(contains(allowed, prefix))
+    back make none
+
+  firm suffix, substring(name, add(sep, 2), name.length)
+
+  case is-compiler-mangle-suffix(suffix)
+    back make some, prefix
+
+  back make none
 
 task is-pure-bind-symbol, mark private
   take name, like text
   like boolean
 
-  firm allowed, pure-bind-whitelist()
+  sift canonical-pure-bind-base-name(name)
+    case some
+      take ignored-base
+      back true
+    case none
+      back false
 
-  case contains(allowed, name)
-    back true
+task strip-native-platform-prefix, mark private
+  take module-subpath, like text
+  like text
 
-  firm parts, split(name, '__')
+  case not(starts-with(module-subpath, 'native/'))
+    back module-subpath
 
-  case is-above(parts.length, 0)
-    back contains(allowed, get(parts, 0))
+  firm after-native, substring(module-subpath, 7, module-subpath.length)
+  firm slash, index-of(after-native, '/')
 
-  back false
+  case is-below(slash, 1)
+    back module-subpath
+
+  back substring(after-native, add(slash, 1), after-native.length)
+
+task module-is-or-under, mark private
+  take module-name, like text
+  take prefix, like text
+  like boolean
+
+  back or(is-equal(module-name, prefix), starts-with(module-name, '{prefix}/'))
+
+# Exact `(canonical-module-id, exact-symbol)` pure-bind gate:
+# ensures an audited pure symbol is only trusted in the stdlib
+# module domain that defines it.
+task pure-bind-matches-module, mark private
+  take base-symbol, like text
+  take module-subpath, like text
+  like boolean
+
+  firm domain, strip-native-platform-prefix(module-subpath)
+
+  case or(starts-with(base-symbol, 'bit-'), starts-with(base-symbol, 'shift-'))
+    back module-is-or-under(domain, 'bit')
+
+  case
+    or
+      starts-with(base-symbol, 'scalar-')
+      is-equal(base-symbol, 'rune-to-text')
+      is-equal(base-symbol, 'code-point-count')
+
+    back or(module-is-or-under(domain, 'rune'), module-is-or-under(domain, 'text'))
+
+  case starts-with(base-symbol, 'decimal-')
+    back module-is-or-under(domain, 'decimal')
+
+  case is-equal(base-symbol, 'hex-of-rgb')
+    back or(module-is-or-under(domain, 'color'), module-is-or-under(domain, 'style'))
+
+  case or(starts-with(base-symbol, 'host-'), starts-with(base-symbol, 'is-host-'))
+    back
+      or
+        module-is-or-under(domain, 'text')
+        module-is-or-under(domain, 'list')
+        module-is-or-under(domain, 'hash')
+        module-is-or-under(domain, 'map')
+        module-is-or-under(domain, 'value')
+        module-is-or-under(domain, 'dynamic')
+        module-is-or-under(domain, 'json')
+        module-is-or-under(domain, 'host')
+        module-is-or-under(domain, 'runtime')
+        module-is-or-under(domain, 'base')
+        module-is-or-under(domain, 'format')
+        module-is-or-under(domain, 'encode')
+        module-is-or-under(domain, 'decode')
+        module-is-or-under(domain, 'float')
+        module-is-or-under(domain, 'number')
+
+  back
+    or
+      module-is-or-under(domain, 'float')
+      module-is-or-under(domain, 'math')
+      module-is-or-under(domain, 'number')
+      module-is-or-under(domain, 'integer')
+      module-is-or-under(domain, 'decimal')
+      module-is-or-under(domain, 'text')
 
 # Origin-keyed pure-bind check: a `bind` is pure ONLY when its
-# base symbol is in the audited pure allowlist AND its origin
-# deck is `@term/base` (never trusting bare function names from
-# arbitrary user or third-party decks).
+# exact symbol (with optional compiler numeric/scope suffix) is
+# in the audited pure allowlist AND its origin resolves to a
+# canonical `@fate/base` module matching that symbol.
 task is-pure-bind-at
   take name, like text
   take file-path, like text
@@ -323,16 +660,36 @@ task is-pure-bind-at
     fall ''
   like boolean
 
-  case not(is-pure-bind-symbol(name))
-    back false
+  flex base-symbol, ''
+
+  sift canonical-pure-bind-base-name(name)
+    case some
+      take found-symbol
+      save base-symbol, found-symbol
+    case none
+      back false
 
   case is-present(origin-deck)
-    back
-      or
-        is-equal(origin-deck, '@fate/base')
-        is-equal(origin-deck, '@term/base')
+    case
+      not
+        or
+          is-equal(origin-deck, '@fate/base')
+          is-equal(origin-deck, '@term/base')
 
-  back is-term-base-origin(file-path)
+      back false
+
+  case is-present(file-path)
+    sift canonical-base-module-subpath(file-path)
+      case some
+        take module-subpath
+        back pure-bind-matches-module(base-symbol, module-subpath)
+      case none
+        back false
+
+  back
+    or
+      is-equal(origin-deck, '@fate/base')
+      is-equal(origin-deck, '@term/base')
 
 task bind-origin-is-pure, mark private
   take name, like text
@@ -1715,6 +2072,293 @@ task block-has-impure-tearoff, mark private
 
   back false
 
+task copy-local-flags, mark private
+  take source
+    like hash
+      like text
+      like boolean
+  like hash
+    like text
+    like boolean
+
+  flex copied, make hash
+
+  walk source.keys()
+    take key
+    save copied.{key}, true
+
+  back copied
+
+# Collects top-level function references appearing in VALUE
+# position (i.e. anything other than the direct `callee` of a
+# `call` expression). Keeping value-position references separate
+# from direct call sites closes the dual direct+first-class
+# mutator bypass where a task calls `mutator(make list)` directly
+# and also passes `mutator` to a higher-order helper.
+task collect-value-func-refs-expr, mark private
+  take node, like expression
+  take in-callee, like boolean
+  take declared-locals
+    like hash
+      like text
+      like boolean
+  take functions
+    like hash
+      like text
+      like statement
+  take out, like list, like text
+  like void
+
+  sift node
+    case variable
+      take name
+
+      case
+        and
+          not(in-callee)
+          functions.has(name)
+          not(declared-locals.has(name))
+
+        add-text(out, name)
+
+    case call
+      take callee
+      take args
+
+      collect-value-func-refs-expr(callee, true, declared-locals, functions, out)
+
+      walk args
+        take argument
+        collect-value-func-refs-expr(argument, false, declared-locals, functions, out)
+
+    case member
+      take target
+      take index
+
+      collect-value-func-refs-expr(target, false, declared-locals, functions, out)
+
+      sift index
+        case some
+          take segment
+          collect-value-func-refs-expr(segment, false, declared-locals, functions, out)
+        case none
+          firm nothing, 0
+
+    case binary
+      take left
+      take right
+      collect-value-func-refs-expr(left, false, declared-locals, functions, out)
+      collect-value-func-refs-expr(right, false, declared-locals, functions, out)
+
+    case unary
+      take operand
+      collect-value-func-refs-expr(operand, false, declared-locals, functions, out)
+
+    case array
+      take items
+
+      walk items
+        take item
+        collect-value-func-refs-expr(item, false, declared-locals, functions, out)
+
+    case map
+      take entries
+
+      walk entries
+        take entry
+        collect-value-func-refs-expr(entry.key, false, declared-locals, functions, out)
+        collect-value-func-refs-expr(entry.value, false, declared-locals, functions, out)
+
+    case record
+      take fields
+      take positional
+      take base
+
+      walk fields
+        take field
+        collect-value-func-refs-expr(field.value, false, declared-locals, functions, out)
+
+      walk positional
+        take item
+        collect-value-func-refs-expr(item, false, declared-locals, functions, out)
+
+      sift base
+        case some
+          take base-expr
+          collect-value-func-refs-expr(base-expr, false, declared-locals, functions, out)
+        case none
+          firm nothing, 0
+
+    case template
+      take parts
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            take inner
+            collect-value-func-refs-expr(inner, false, declared-locals, functions, out)
+          miss firm nothing, 0
+
+    case await
+      take expr, name inner
+      collect-value-func-refs-expr(inner, false, declared-locals, functions, out)
+
+    case conditional
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+        collect-value-func-refs-expr(branch.cond, false, declared-locals, functions, out)
+        collect-value-func-refs-expr(branch.value, false, declared-locals, functions, out)
+
+      sift otherwise
+        case some
+          take other
+          collect-value-func-refs-expr(other, false, declared-locals, functions, out)
+        case none
+          firm nothing, 0
+
+    case closure
+      take params
+      take body
+      flex inner-locals, copy-local-flags(declared-locals)
+
+      walk params
+        take param
+        save inner-locals.{param.name}, true
+
+      collect-value-func-refs-block(body, inner-locals, functions, out)
+
+    miss firm nothing, 0
+
+task collect-value-func-refs-block, mark private
+  take body, like list, like statement
+  take declared-locals
+    like hash
+      like text
+      like boolean
+  take functions
+    like hash
+      like text
+      like statement
+  take out, like list, like text
+  like void
+
+  walk body
+    take one
+
+    sift one
+      case let
+        collect-value-func-refs-expr(init, false, declared-locals, functions, out)
+
+      case assign
+        collect-value-func-refs-expr(target, false, declared-locals, functions, out)
+        collect-value-func-refs-expr(value, false, declared-locals, functions, out)
+
+      case expression
+        collect-value-func-refs-expr(expr, false, declared-locals, functions, out)
+
+      case return
+        sift value
+          case some
+            take given
+            collect-value-func-refs-expr(given, false, declared-locals, functions, out)
+          case none
+            firm nothing, 0
+
+      case throw
+        collect-value-func-refs-expr(value, false, declared-locals, functions, out)
+
+      case hold
+        collect-value-func-refs-expr(expr, false, declared-locals, functions, out)
+
+      case while
+        collect-value-func-refs-expr(cond, false, declared-locals, functions, out)
+        collect-value-func-refs-block(body, declared-locals, functions, out)
+
+      case for-each
+        collect-value-func-refs-expr(iterable, false, declared-locals, functions, out)
+        flex loop-locals, copy-local-flags(declared-locals)
+        save loop-locals.{item}, true
+
+        case is-present(index)
+          save loop-locals.{index}, true
+
+        collect-value-func-refs-block(body, loop-locals, functions, out)
+
+      case if
+        walk branches
+          take branch
+          collect-value-func-refs-expr(branch.cond, false, declared-locals, functions, out)
+          collect-value-func-refs-block(branch.body, declared-locals, functions, out)
+
+        sift otherwise
+          case some
+            take other
+            collect-value-func-refs-block(other, declared-locals, functions, out)
+          case none
+            firm nothing, 0
+
+      case match
+        collect-value-func-refs-expr(subject, false, declared-locals, functions, out)
+
+        walk cases
+          take arm
+          flex arm-locals, copy-local-flags(declared-locals)
+
+          walk arm.binds
+            take bound
+            save arm-locals.{bound}, true
+
+          sift arm.guard
+            case some
+              take guard-expr
+              collect-value-func-refs-expr(guard-expr, false, arm-locals, functions, out)
+            case none
+              firm nothing, 0
+
+          collect-value-func-refs-block(arm.body, arm-locals, functions, out)
+
+        sift otherwise
+          case some
+            take other
+            collect-value-func-refs-block(other, declared-locals, functions, out)
+          case none
+            firm nothing, 0
+
+      case guard
+        collect-value-func-refs-block(body, declared-locals, functions, out)
+
+        walk catches
+          take clause
+          flex catch-locals, copy-local-flags(declared-locals)
+
+          case is-present(clause.name)
+            save catch-locals.{clause.name}, true
+
+          collect-value-func-refs-block(clause.body, catch-locals, functions, out)
+
+        sift finally
+          case some
+            take finally-body
+            collect-value-func-refs-block(finally-body, declared-locals, functions, out)
+          case none
+            firm nothing, 0
+
+      case function
+        flex nested-locals, copy-local-flags(declared-locals)
+
+        walk params
+          take param
+          save nested-locals.{param.name}, true
+
+        collect-value-func-refs-block(body, nested-locals, functions, out)
+
+      miss firm nothing, 0
+
 form pure-state, mark shared
   # the tasks of the program by name, the last of a name
   # winning, in the order each name first appears
@@ -1744,6 +2388,10 @@ form pure-state, mark shared
       like text
       like boolean
   link calls
+    like hash
+      like text
+      like list, like text
+  link value-refs
     like hash
       like text
       like list, like text
@@ -1832,6 +2480,7 @@ task purity-with-decks
       bind impure-binds, make hash
       bind impure, make hash
       bind calls, make hash
+      bind value-refs, make hash
       bind writes, make hash
       bind sites, make hash
       bind known, make hash
@@ -1912,6 +2561,7 @@ task scan-pure, mark private
   like void
 
   save state.calls.{task-name}, make list
+  save state.value-refs.{task-name}, make list
   save state.writes.{task-name}, make list
   save state.sites.{task-name}, make list
 
@@ -2194,8 +2844,10 @@ task scan-body, mark private
 
   save state.known.{task-name}, known
   flex called, make list
+  flex value-refs, make list
   flex written, make list
   flex at-sites, make list
+  collect-value-func-refs-block(statements, declared-locals, state.functions, value-refs)
   flex dirty
     block-has-impure-tearoff statements
       declared-locals
@@ -2418,6 +3070,7 @@ task scan-body, mark private
       miss firm nothing, 0
 
   save state.calls.{task-name}, called
+  save state.value-refs.{task-name}, value-refs
   save state.writes.{task-name}, written
   save state.sites.{task-name}, at-sites
 
@@ -2641,13 +3294,13 @@ task taints, mark private
     case state.impure.has(site.callee)
       save saw-impure, true
 
-  walk state.calls.get(name)
+  walk state.value-refs.get(name)
     take callee
 
     case
-      and
-        not(contains(at-site, callee))
-        or(state.impure.has(callee), is-above(state.writes.get(callee).length, 0))
+      or
+        state.impure.has(callee)
+        is-above(state.writes.get(callee).length, 0)
 
       save saw-impure, true
 

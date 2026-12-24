@@ -168,7 +168,11 @@ load @fate/base/file/create
 load @fate/base/file/remove
   find remove-all
 
+load @fate/base/bit
+  find bitwise-and
+
 load @fate/base/file/permission
+  find read, name read-mode
   find write, name write-mode
 
 # what a lockfile pins of a version: the manifest digest, the
@@ -491,9 +495,59 @@ task copy-folder-recursive, mark private
       miss
         void
 
+# Strip all POSIX write bits (`0o222 = 146`) on a shared
+# content-addressed store blob so no hard-linked consumer can
+# mutate shared store bytes in place.
+task enforce-store-readonly-mode, mark private
+  take target-path, like text
+  take executable, like boolean
+  like void
+
+  flex mode, 292
+
+  case executable
+    save mode, 365
+
+  write-mode(target-path, mode)
+
+task is-executable-file-mode, mark private
+  take target-path, like text
+  like boolean
+
+  fork
+    mark unsafe
+    firm current-mode, read-mode(target-path)
+    back is-unequal(bitwise-and(current-mode, 73), 0)
+
+  halt take
+    take ignored
+    back false
+
+task strip-existing-store-write-bits, mark private
+  take store-path, like text
+  like void
+
+  fork
+    mark unsafe
+    firm current-mode, read-mode(store-path)
+
+    case is-unequal(bitwise-and(current-mode, 146), 0)
+      firm keep-executable, is-unequal(bitwise-and(current-mode, 73), 0)
+      enforce-store-readonly-mode(store-path, keep-executable)
+
+  halt take
+    take ignored
+    fork
+      mark unsafe
+      write-mode(store-path, 292)
+    halt take
+      take fallback-ignored
+      void
+
 # Atomically write `data` into the shared content-addressed store
 # under `~/.base/@fate/code/tree/<prefix>/<sha512>` using a
-# temporary sibling file + rename, returning its store path.
+# temporary sibling file + read-only chmod (`0o444`) + rename,
+# returning its store path.
 task store-bytes-atomically, mark private
   take data, like bytes
   like text
@@ -502,6 +556,7 @@ task store-bytes-atomically, mark private
   firm store-path, get-file-path(digest-hex)
 
   case oci-path-exists(store-path)
+    strip-existing-store-write-bits(store-path)
     back store-path
 
   make-folder(path-directory(store-path))
@@ -511,6 +566,7 @@ task store-bytes-atomically, mark private
   fork
     mark unsafe
     write-bytes(temporary-path, data)
+    write-mode(temporary-path, 292)
     firm moved, rename-path(temporary-path, store-path)
 
     case not(moved)
@@ -518,6 +574,7 @@ task store-bytes-atomically, mark private
 
       case not(oci-path-exists(store-path))
         write-bytes(store-path, data)
+        write-mode(store-path, 292)
 
   halt take
     take store-error
@@ -526,10 +583,13 @@ task store-bytes-atomically, mark private
     case not(oci-path-exists(store-path))
       halt kink, store-error
 
+  strip-existing-store-write-bits(store-path)
   back store-path
 
 # Hard-link `target-path` to the shared content-addressed store
 # copy of `data`, falling back to a direct write on EXDEV or EPERM.
+# Enforces read-only mode (`0o444` regular, `0o555` executable) so
+# shared store inodes cannot be mutated through package hard links.
 task link-file-from-store, mark private
   take target-path, like text
   take data, like bytes
@@ -557,16 +617,11 @@ task link-file-from-store, mark private
   case not(linked)
     write-bytes(target-path, data)
 
-  flex mode, 420
-
-  case executable
-    save mode, 493
-
-  write-mode(target-path, mode)
+  enforce-store-readonly-mode(target-path, executable)
 
 # Deduplicate every file under `directory` into the shared
-# content-addressed store and replace it with a hard link,
-# falling back to a regular copy on EXDEV or EPERM.
+# content-addressed store and replace it with a read-only hard link
+# (`0o444` / `0o555`), falling back to a regular copy on EXDEV or EPERM.
 task link-to-store, mark roam
   take directory, like text
   like void
@@ -581,6 +636,7 @@ task link-to-store, mark roam
       case is-oci-folder-entry(entry)
         link-to-store(full-path)
       case is-oci-file-entry(entry)
+        firm preserve-executable, is-executable-file-mode(full-path)
         firm data, oci-read-file-bytes(full-path)
         firm store-path, store-bytes-atomically(data)
 
@@ -596,6 +652,8 @@ task link-to-store, mark roam
         halt take
           take link-error
           write-bytes(full-path, data)
+
+        enforce-store-readonly-mode(full-path, preserve-executable)
       miss
         void
 

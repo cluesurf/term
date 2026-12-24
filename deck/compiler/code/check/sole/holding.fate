@@ -30,6 +30,15 @@ load @fate/base/list
 load @fate/base/maybe
   find maybe
 
+load @fate/base/text
+  find starts-with
+  find ends-with
+  find contains, name text-contains
+  find substring
+  find replace-all
+  find index-of
+  find rune-code-at
+
 load @fate/compiler/parser/diagnostic
   find diagnostic
   find diagnose
@@ -46,6 +55,9 @@ load @fate/compiler/check/alias
   find transparent-aliases
   find through-alias
 
+load @fate/compiler/check/purity
+  find is-term-base-origin
+
 # a form as this check reads it: its name, whether it says `mark sole`, whether it
 # says `mark shared`, its fields and its cases' fields in order, and where it is
 # declared
@@ -55,6 +67,9 @@ form held-form
   link shared, like boolean
   link fields, like list, like held-field
   link span, like span
+  link identity, like text
+    need false
+    fall ''
 
 form held-field
   link name, like text
@@ -138,11 +153,124 @@ task is-channel-conduit-name
   back
     or
       is-equal(name, 'channel')
-      or
-        is-equal(name, 'sender')
-        or
-          is-equal(name, 'receiver')
-          or(is-equal(name, 'bounded-channel'), is-equal(name, 'channel-pair'))
+      is-equal(name, 'sender')
+      is-equal(name, 'receiver')
+      is-equal(name, 'bounded-channel')
+      is-equal(name, 'channel-pair')
+
+task is-sole-digit-code, mark private
+  take code, like number
+  like boolean
+
+  back and(is-minimum(code, 48), is-maximum(code, 57))
+
+task strip-sole-split-suffix, mark private
+  take value, like text
+  like text
+
+  flex at, 0
+
+  walk case, is-below(at, value.length)
+    case starts-with(substring(value, at, value.length), '__in')
+      firm p, add(at, 4)
+      flex d1, p
+
+      walk case
+        and
+          is-below(d1, value.length)
+          is-sole-digit-code(rune-code-at(value, d1))
+
+        save d1, add(d1, 1)
+
+      case
+        and
+          is-above(d1, p)
+          is-below(d1, value.length)
+          starts-with(substring(value, d1, value.length), '_')
+
+        firm q, add(d1, 1)
+        flex d2, q
+
+        walk case
+          and
+            is-below(d2, value.length)
+            is-sole-digit-code(rune-code-at(value, d2))
+
+          save d2, add(d2, 1)
+
+        case and(is-above(d2, q), is-equal(d2, value.length))
+          back substring(value, 0, at)
+
+    save at, add(at, 1)
+
+  back value
+
+task is-canonical-channel-file, mark private
+  take file-path, like text
+  like boolean
+
+  case not(is-term-base-origin(file-path))
+    back false
+
+  firm normalized, replace-all(file-path, '\\', '/')
+
+  back
+    or
+      ends-with(normalized, '/channel.fate')
+      ends-with(normalized, '/channel.term')
+      ends-with(normalized, '/channel.tree')
+      ends-with(normalized, '/channel')
+
+task is-canonical-channel-identity, mark private
+  take identity, like text
+  like boolean
+
+  case is-absent(identity)
+    back false
+
+  firm colon, index-of(identity, ':')
+
+  case is-below(colon, 1)
+    back false
+
+  firm module-part, substring(identity, 0, colon)
+  firm form-part, substring(identity, add(colon, 1), identity.length)
+
+  case not(is-channel-conduit-name(form-part))
+    back false
+
+  back is-canonical-channel-file(module-part)
+
+# Anchors channel-conduit exemption strictly to canonical `@fate/base`
+# channel declarations (`@fate/base/channel` or `@fate/base/task/channel`),
+# rejecting user-defined copyable `form channel<T>` wrappers.
+task is-canonical-channel-conduit, mark private
+  take type-name, like text
+  take forms
+    like hash
+      like text
+      like held-form
+  like boolean
+
+  firm base-name, strip-sole-split-suffix(type-name)
+
+  case not(is-channel-conduit-name(base-name))
+    back false
+
+  case not(forms.has(type-name))
+    back false
+
+  firm declaration, forms.get(type-name)
+
+  case is-canonical-channel-identity(declaration.identity)
+    back true
+
+  sift declaration.span.file
+    case some
+      take origin-file
+      back is-canonical-channel-file(origin-file)
+    case none
+      back false
 
 # unfolded transparent alias together with the per-branch alias names
 # already expanded along the path to it
@@ -174,7 +302,20 @@ task copy-sole-names
     copied.push(item)
   back copied
 
-# unfold transparent type aliases along a per-branch visited set so
+# Shared per-search DFS visited set and cross-search cleared cache so
+# mutually recursive form graphs (ASTs, IRs, schemas) run in O(V + E)
+# instead of O(V!) simple-path enumeration.
+form sole-search-state, mark shared
+  link visited
+    like hash
+      like text
+      like boolean
+  link cleared
+    like hash
+      like text
+      like boolean
+
+# unfold transparent type aliases along a bounded alias-only cycle set so
 # recursive transparent aliases terminate safely while `sole-unearned`
 # sees through every transparent alias chain
 task unfold-sole-alias
@@ -221,9 +362,10 @@ task unfold-sole-alias
 
 # walk into a field's type (direct form, transparent aliases,
 # container/generic type arguments, array elements, maps, linear
-# carriers) using a per-branch ancestor stack so sibling
-# branches never poison cycle detection. Function/callback types
-# do NOT store owned values of their parameter or return types.
+# carriers) using a shared O(V + E) visited set and cleared cache so
+# mutually recursive form graphs never blow up exponentially. Function
+# / callback types do NOT store owned values of their parameter or
+# return types.
 task type-path-to-sole
   mark private
   take given, like type
@@ -236,19 +378,20 @@ task type-path-to-sole
     like hash
       like text
       like type-alias
-  take ancestors, like list, like text
+  take state, like sole-search-state
 
   like held-path
 
-  firm unfolded, unfold-sole-alias(given, aliases, ancestors)
+  flex alias-seen, like list, like text
+    make list
+  firm unfolded, unfold-sole-alias(given, aliases, alias-seen)
   firm resolved, unfolded.type
-  firm branch-ancestors, unfolded.seen
 
   sift resolved
     case named
       take name, name type-name
       take args, name type-args
-      case is-channel-conduit-name(type-name)
+      case is-canonical-channel-conduit(type-name, forms)
         back
           make held-path
             bind path, make list
@@ -269,10 +412,9 @@ task type-path-to-sole
             make held-path
               bind path, path
               bind sole, inner.name
-        case not(branch-ancestors.contains(inner.name))
-          flex next-ancestors, copy-sole-names(branch-ancestors)
-          next-ancestors.push(inner.name)
-          firm deeper, path-to-sole(inner, forms, aliases, next-ancestors)
+        case and(not(state.cleared.has(inner.name)), not(state.visited.has(inner.name)))
+          state.visited.set(inner.name, true)
+          firm deeper, path-to-sole(inner, forms, aliases, state)
           case is-above(deeper.path.length, 0)
             flex path, make list
             path.push(field-name)
@@ -285,7 +427,7 @@ task type-path-to-sole
                 bind sole, deeper.sole
       walk type-args
         take argument
-        firm argument-hit, type-path-to-sole(argument, field-name, forms, aliases, branch-ancestors)
+        firm argument-hit, type-path-to-sole(argument, field-name, forms, aliases, state)
         case is-above(argument-hit.path.length, 0)
           back argument-hit
       back
@@ -294,14 +436,14 @@ task type-path-to-sole
           bind sole, ''
     case array
       take element
-      back type-path-to-sole(element, field-name, forms, aliases, branch-ancestors)
+      back type-path-to-sole(element, field-name, forms, aliases, state)
     case map
       take key, name map-key
       take value, name map-value
-      firm key-hit, type-path-to-sole(map-key, field-name, forms, aliases, branch-ancestors)
+      firm key-hit, type-path-to-sole(map-key, field-name, forms, aliases, state)
       case is-above(key-hit.path.length, 0)
         back key-hit
-      back type-path-to-sole(map-value, field-name, forms, aliases, branch-ancestors)
+      back type-path-to-sole(map-value, field-name, forms, aliases, state)
     case function
       # a callback type over `mark sole` parameters or results
       # does not hold an owned sole value in the enclosing form
@@ -317,7 +459,7 @@ task type-path-to-sole
 
 # the path of fields from `form` to a sole/linear form it holds. A field typed by
 # a sole/linear form (directly or inside a container) ends the path; a field typed
-# by another form not on the current ancestor stack is walked into
+# by another form not yet visited or cleared is walked into once in O(V + E).
 task path-to-sole
   mark private
   take holder, like held-form
@@ -329,13 +471,13 @@ task path-to-sole
     like hash
       like text
       like type-alias
-  take ancestors, like list, like text
+  take state, like sole-search-state
 
   like held-path
 
   walk holder.fields
     take field
-    firm hit, type-path-to-sole(field.type, field.name, forms, aliases, ancestors)
+    firm hit, type-path-to-sole(field.type, field.name, forms, aliases, state)
     case is-above(hit.path.length, 0)
       back hit
   back
@@ -474,6 +616,7 @@ task check-sole-earned
         take sole
         take shared
         take span
+        take identity
         flex held, make list
         walk fields
           take field
@@ -499,13 +642,21 @@ task check-sole-earned
             held.push(one)
         case not(forms.has(name))
           order.push(name)
+        flex origin-file, file
+        sift span.file
+          case some
+            take written
+            save origin-file, written
+          case none
+            firm nothing, 0
         firm made
           make held-form
             bind name, name
             bind sole, sole
             bind shared, shared
             bind fields, held
-            bind span, span
+            bind span, with-file(span, origin-file)
+            bind identity, identity
         save forms.{name}, made
       miss firm nothing, 0
   walk order
@@ -515,6 +666,11 @@ task check-sole-earned
       save any-sole, true
   case not(any-sole)
     back out
+  flex cleared-forms
+    like hash
+      like text
+      like boolean
+    make hash
   walk order
     take each-name
     firm holder, forms.get(each-name)
@@ -545,10 +701,23 @@ task check-sole-earned
       turn next
     case and(holder.sole, not(holder.shared))
       turn next
-    flex seen, make list
-    seen.push(holder.name)
-    firm found, path-to-sole(holder, forms, aliases, seen)
+    case cleared-forms.has(holder.name)
+      turn next
+    flex visited-forms
+      like hash
+        like text
+        like boolean
+      make hash
+    visited-forms.set(holder.name, true)
+    firm search-state
+      make sole-search-state
+        bind visited, visited-forms
+        bind cleared, cleared-forms
+    firm found, path-to-sole(holder, forms, aliases, search-state)
     case is-equal(found.path.length, 0)
+      walk search-state.visited.keys()
+        take cleared-name
+        cleared-forms.set(cleared-name, true)
       turn next
     flex from, file
     sift holder.span.file
@@ -636,6 +805,7 @@ task collect-sole-field-inventory
             bind shared, shared
             bind fields, collected-fields
             bind span, span
+            bind identity, identity
         save raw-forms.{name}, built-form
         case or(sole, has-linear-field)
           save sole-names.{name}, true
@@ -650,27 +820,50 @@ task collect-sole-field-inventory
       miss turn next
 
   flex ownership-map, make hash
+  firm has-any-sole, or(is-above(sole-names.keys().length, 0), is-above(linear-names.keys().length, 0))
+  flex cleared-inventory
+    like hash
+      like text
+      like boolean
+    make hash
   walk order
     take form-name
     firm holder, raw-forms.get(form-name)
     flex sole-fields, make list
     flex linear-fields, make list
     flex copyable-fields, make list
-    walk holder.fields
-      take field-item
-      flex ancestors, make list
-      ancestors.push(form-name)
-      firm sole-hit, type-path-to-sole(field-item.type, field-item.name, raw-forms, aliases, ancestors)
-      firm field-is-linear, type-has-linear-carrier(field-item.type, aliases)
-      fork
-        case or(is-above(sole-hit.path.length, 0), field-is-linear)
-          case not(sole-fields.contains(field-item.name))
-            sole-fields.push(field-item.name)
-          case and(field-is-linear, not(linear-fields.contains(field-item.name)))
-            linear-fields.push(field-item.name)
-        miss
+    fork
+      case not(has-any-sole)
+        walk holder.fields
+          take field-item
           case not(copyable-fields.contains(field-item.name))
             copyable-fields.push(field-item.name)
+      miss
+        walk holder.fields
+          take field-item
+          flex field-visited
+            like hash
+              like text
+              like boolean
+            make hash
+          field-visited.set(form-name, true)
+          firm field-state
+            make sole-search-state
+              bind visited, field-visited
+              bind cleared, cleared-inventory
+          firm sole-hit, type-path-to-sole(field-item.type, field-item.name, raw-forms, aliases, field-state)
+          firm field-is-linear, type-has-linear-carrier(field-item.type, aliases)
+          fork
+            case or(is-above(sole-hit.path.length, 0), field-is-linear)
+              case not(sole-fields.contains(field-item.name))
+                sole-fields.push(field-item.name)
+              case and(field-is-linear, not(linear-fields.contains(field-item.name)))
+                linear-fields.push(field-item.name)
+            miss
+              case not(copyable-fields.contains(field-item.name))
+                copyable-fields.push(field-item.name)
+        case and(is-equal(sole-fields.length, 0), not(holder.sole))
+          cleared-inventory.set(form-name, true)
     firm summary
       make form-field-ownership
         bind form-name, form-name

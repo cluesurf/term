@@ -5,6 +5,9 @@ mod signal_sender {
     // whether kill(2) took the signal: false when no process has the id (ESRCH) or this one may not signal it (EPERM)
     #[cfg(unix)]
     pub fn send(id: i64, number: i64) -> bool {
+        if id < 1 || id > i32::MAX as i64 || number < 1 || number > 64 {
+            return false;
+        }
         extern "C" {
             fn kill(pid: i32, signum: i32) -> i32;
         }

@@ -81,6 +81,10 @@ form match-step, mark hide
     link matched, like grammar-match
     link next-offset, like number
   case step-miss
+  case step-abort
+    link code, like text
+    link message, like text
+    link at-offset, like number
 
 form grammar-engine, mark shared
   link start-rule, like text
@@ -91,6 +95,7 @@ form grammar-engine, mark shared
   link rule-order, like list, like text
   link left-recursive-rules, like list, like text
   link maximum-memo-entries, like number
+  link maximum-depth, like number
   link rule-ids
     like hash
       like text
@@ -205,6 +210,10 @@ task collect-literal-codes, mark private
 
 task pattern-nullable, mark private
   take pattern, like grammar-pattern
+  take nullable-rules
+    like hash
+      like text
+      like boolean
   like boolean
 
   sift pattern
@@ -214,29 +223,71 @@ task pattern-nullable, mark private
     case match-range
       back false
     case match-reference
-      back false
+      take rule-name
+      back nullable-rules.has(rule-name)
     case match-optional
       back true
     case match-repeat
+      take inner
       take minimum-count
-      back is-equal(minimum-count, 0)
+      back or(is-equal(minimum-count, 0), pattern-nullable(inner, nullable-rules))
     case match-sequence
       take items
       walk items
         take item
-        case not(pattern-nullable(item))
+        case not(pattern-nullable(item, nullable-rules))
           back false
       back true
     case match-choice
       take branches
       walk branches
         take branch
-        case pattern-nullable(branch)
+        case pattern-nullable(branch, nullable-rules)
           back true
       back false
 
+# Monotone least-fixpoint computation of all nullable rules so
+# indirect left recursion hidden behind nullable prefixes (such
+# as `opt -> 'a'?`, `expr -> opt expr`) is always detected.
+task compute-nullable-rules, mark private
+  take rules
+    like hash
+      like text
+      like grammar-rule
+  take rule-order, like list, like text
+  like hash
+    like text
+    like boolean
+
+  flex nullable
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex changed, true
+
+  walk case, changed
+    save changed, false
+
+    walk rule-order
+      take name
+
+      case and(not(nullable.has(name)), rules.has(name))
+        firm rule, rules.get(name)
+
+        case pattern-nullable(rule.pattern, nullable)
+          nullable.set(name, true)
+          save changed, true
+
+  back nullable
+
 task leading-rule-references, mark private
   take pattern, like grammar-pattern
+  take nullable-rules
+    like hash
+      like text
+      like boolean
   like list, like text
 
   flex names, make list
@@ -247,19 +298,19 @@ task leading-rule-references, mark private
       names.push(rule-name)
     case match-optional
       take inner
-      walk leading-rule-references(inner)
+      walk leading-rule-references(inner, nullable-rules)
         take found
         names.push(found)
     case match-repeat
       take inner
-      walk leading-rule-references(inner)
+      walk leading-rule-references(inner, nullable-rules)
         take found
         names.push(found)
     case match-choice
       take branches
       walk branches
         take branch
-        walk leading-rule-references(branch)
+        walk leading-rule-references(branch, nullable-rules)
           take found
           names.push(found)
     case match-sequence
@@ -268,10 +319,10 @@ task leading-rule-references, mark private
       walk items
         take item
         case keep-going
-          walk leading-rule-references(item)
+          walk leading-rule-references(item, nullable-rules)
             take found
             names.push(found)
-          case not(pattern-nullable(item))
+          case not(pattern-nullable(item, nullable-rules))
             save keep-going, false
     case match-literal
     case match-range
@@ -315,6 +366,8 @@ task detect-left-recursive-rules, mark private
   take rule-order, like list, like text
   like list, like text
 
+  firm nullable-rules, compute-nullable-rules(rules, rule-order)
+
   flex edges
     like hash
       like text
@@ -325,7 +378,7 @@ task detect-left-recursive-rules, mark private
     take name
     case rules.has(name)
       firm rule, rules.get(name)
-      edges.set(name, leading-rule-references(rule.pattern))
+      edges.set(name, leading-rule-references(rule.pattern, nullable-rules))
 
   flex cycles, make list
 
@@ -345,6 +398,7 @@ task make-grammar-engine
   take start-rule, like text
   take rules, like list, like grammar-rule
   take maximum-memo-entries, like number, fall 131072
+  take maximum-depth, like number, fall 1024
   like grammar-engine
 
   flex table
@@ -386,6 +440,7 @@ task make-grammar-engine
       bind rule-order, order
       bind left-recursive-rules, cycles
       bind maximum-memo-entries, maximum-memo-entries
+      bind maximum-depth, maximum-depth
       bind rule-ids, rule-ids
       bind rules-by-id, rules-by-id
       bind literal-codes, literal-collector.table
@@ -407,7 +462,17 @@ task execute-pattern, mark private
   take state, like engine-run-state
   take pattern, like grammar-pattern
   take offset, like number
+  take depth, like number
   like match-step
+
+  case is-minimum(depth, engine.maximum-depth)
+    back
+      make step-abort
+        bind code, 'recursion-depth-exceeded'
+        bind message, 'grammar exceeded maximum recursion depth of {engine.maximum-depth}'
+        bind at-offset, offset
+
+  firm next-depth, add(depth, 1)
 
   sift pattern
     case match-literal
@@ -509,15 +574,31 @@ task execute-pattern, mark private
 
       firm target-rule, engine.rules-by-id.get(rule-id)
       state.active.set(key, true)
-      firm outcome, execute-pattern(engine, state, target-rule.pattern, offset)
+      firm outcome, execute-pattern(engine, state, target-rule.pattern, offset, next-depth)
       state.active.remove(key)
 
-      firm can-store, is-below(state.memo-count, engine.maximum-memo-entries)
-
       sift outcome
+        case step-abort
+          take code
+          take message
+          take at-offset
+          back
+            make step-abort
+              bind code, code
+              bind message, message
+              bind at-offset, at-offset
+
         case step-okay
           take matched
           take next-offset
+
+          case not(is-below(state.memo-count, engine.maximum-memo-entries))
+            back
+              make step-abort
+                bind code, 'memo-limit-exceeded'
+                bind message, 'grammar exceeded maximum memo table budget of {engine.maximum-memo-entries} entries'
+                bind at-offset, offset
+
           firm tagged
             make grammar-match
               bind rule-name, rule-name
@@ -526,14 +607,13 @@ task execute-pattern, mark private
               bind end-offset, matched.end-offset
               bind children, matched.children
 
-          case can-store
-            firm hit-slot
-              make memo-hit
-                bind matched, tagged
-                bind next-offset, next-offset
+          firm hit-slot
+            make memo-hit
+              bind matched, tagged
+              bind next-offset, next-offset
 
-            state.memo.set(key, hit-slot)
-            save state.memo-count, add(state.memo-count, 1)
+          state.memo.set(key, hit-slot)
+          save state.memo-count, add(state.memo-count, 1)
 
           back
             make step-okay
@@ -541,10 +621,16 @@ task execute-pattern, mark private
               bind next-offset, next-offset
 
         case step-miss
-          case can-store
-            firm miss-slot, make memo-miss
-            state.memo.set(key, miss-slot)
-            save state.memo-count, add(state.memo-count, 1)
+          case not(is-below(state.memo-count, engine.maximum-memo-entries))
+            back
+              make step-abort
+                bind code, 'memo-limit-exceeded'
+                bind message, 'grammar exceeded maximum memo table budget of {engine.maximum-memo-entries} entries'
+                bind at-offset, offset
+
+          firm miss-slot, make memo-miss
+          state.memo.set(key, miss-slot)
+          save state.memo-count, add(state.memo-count, 1)
 
           back make step-miss
 
@@ -556,7 +642,7 @@ task execute-pattern, mark private
 
       walk items
         take item
-        firm step, execute-pattern(engine, state, item, cursor)
+        firm step, execute-pattern(engine, state, item, cursor, next-depth)
 
         sift step
           case step-okay
@@ -567,6 +653,15 @@ task execute-pattern, mark private
             save cursor, next-offset
           case step-miss
             back make step-miss
+          case step-abort
+            take code
+            take message
+            take at-offset
+            back
+              make step-abort
+                bind code, code
+                bind message, message
+                bind at-offset, at-offset
 
       firm matched
         make grammar-match
@@ -586,7 +681,7 @@ task execute-pattern, mark private
 
       walk branches
         take branch
-        firm step, execute-pattern(engine, state, branch, offset)
+        firm step, execute-pattern(engine, state, branch, offset, next-depth)
 
         sift step
           case step-okay
@@ -597,12 +692,22 @@ task execute-pattern, mark private
                 bind matched, matched
                 bind next-offset, next-offset
           case step-miss
+            void
+          case step-abort
+            take code
+            take message
+            take at-offset
+            back
+              make step-abort
+                bind code, code
+                bind message, message
+                bind at-offset, at-offset
 
       back make step-miss
 
     case match-optional
       take inner
-      firm step, execute-pattern(engine, state, inner, offset)
+      firm step, execute-pattern(engine, state, inner, offset, next-depth)
 
       sift step
         case step-okay
@@ -626,6 +731,15 @@ task execute-pattern, mark private
             make step-okay
               bind matched, matched
               bind next-offset, offset
+        case step-abort
+          take code
+          take message
+          take at-offset
+          back
+            make step-abort
+              bind code, code
+              bind message, message
+              bind at-offset, at-offset
 
     case match-repeat
       take inner
@@ -637,7 +751,7 @@ task execute-pattern, mark private
       flex keep-going, true
 
       walk case, keep-going
-        firm step, execute-pattern(engine, state, inner, cursor)
+        firm step, execute-pattern(engine, state, inner, cursor, next-depth)
 
         sift step
           case step-okay
@@ -653,6 +767,15 @@ task execute-pattern, mark private
                 save count, add(count, 1)
           case step-miss
             save keep-going, false
+          case step-abort
+            take code
+            take message
+            take at-offset
+            back
+              make step-abort
+                bind code, code
+                bind message, message
+                bind at-offset, at-offset
 
       case is-below(count, minimum-count)
         back make step-miss
@@ -717,7 +840,7 @@ task run-grammar-engine
   firm root-pattern
     make match-reference
       bind rule-name, engine.start-rule
-  firm step, execute-pattern(engine, state, root-pattern, 0)
+  firm step, execute-pattern(engine, state, root-pattern, 0, 0)
 
   sift step
     case step-okay
@@ -749,6 +872,23 @@ task run-grammar-engine
         make-parse-diagnostic
           bind code, 'parse-failed'
           bind message, 'input did not match start rule "{engine.start-rule}"'
+          bind span, span
+          bind severity, err-sev
+          bind hint, no-hint
+
+      back make-parse-failure(diagnostics)
+    case step-abort
+      take code
+      take message
+      take at-offset
+      flex diagnostics, make list
+      firm span, make-source-span(at-offset, at-offset, 1, add(at-offset, 1))
+      firm err-sev, make severity-error
+      firm no-hint, make none
+      diagnostics.push
+        make-parse-diagnostic
+          bind code, code
+          bind message, message
           bind span, span
           bind severity, err-sev
           bind hint, no-hint

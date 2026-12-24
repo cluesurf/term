@@ -354,20 +354,45 @@ mod aio {
 
     // ---- temporary ----
 
-    // A unique name under the system temp directory. `kind` is "file" or "directory". No mkdtemp: the name is a
-    // uuid, so the collision the racy-name problem is about cannot happen, and the create is exclusive anyway.
+    fn is_safe_temp_affix(text: &str) -> bool {
+        !text.contains('/') && !text.contains('\\') && !text.contains('\0') && !text.contains("..")
+    }
+
+    // A unique private name under the system temp directory. `kind` is "file" or "directory".
+    // Rejects path separators, NUL bytes, and `..` in `prefix`/`suffix` and creates exclusively
+    // with `0o600` (file) or `0o700` (directory) on Unix.
     pub async fn temporary_make(kind: String, prefix: String, suffix: String) -> String {
+        if !is_safe_temp_affix(&prefix) || !is_safe_temp_affix(&suffix) {
+            return String::new();
+        }
         let name = format!("{}{}{}", prefix, uuid::Uuid::new_v4(), suffix);
         let path = std::env::temp_dir().join(name);
 
         crate::__term_hand_back(move || {
-            if kind == "directory" {
-                let _ = std::fs::create_dir_all(&path);
+            let created = if kind == "directory" {
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                builder.create(&path).is_ok()
             } else {
-                let _ = std::fs::write(&path, "");
-            }
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                options.open(&path).is_ok()
+            };
 
-            path.to_string_lossy().to_string()
+            if created {
+                path.to_string_lossy().to_string()
+            } else {
+                String::new()
+            }
         })
         .await
     }

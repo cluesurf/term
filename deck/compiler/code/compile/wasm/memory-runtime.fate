@@ -15,9 +15,9 @@ load @fate/base/bytes
   find from-text, name bytes-from-text
   find length, name bytes-length
 
-load @fate/base/float
-  find round-down
-  find to-number
+load @fate/base/float/bits
+  find float-high-word
+  find float-low-word
 
 load @fate/base/list
   find join
@@ -89,11 +89,67 @@ form wasm-code-sink, mark shared
   link wat-lines, like list text
   link bytecode, like octet-buffer
 
+task wasm-is-ascii-letter-or-underscore, mark private
+  take octet, like number
+  like boolean
+
+  back
+    or
+      and is-minimum(octet, 65), is-maximum(octet, 90)
+      and is-minimum(octet, 97), is-maximum(octet, 122)
+      is-equal(octet, 95)
+
+task wasm-is-ascii-digit, mark private
+  take octet, like number
+  like boolean
+
+  back and(is-minimum(octet, 48), is-maximum(octet, 57))
+
+# Sanitize an arbitrary Fate symbol into a strictly safe WebAssembly
+# WAT identifier (`[A-Za-z_][A-Za-z0-9_]*`), hex-escaping every other
+# UTF-8 byte so no whitespace, quote, parenthesis, or control byte can
+# inject WAT tokens.
 task wasm-identifier
   take name, like text
   like text
 
-  back name.replace-all('-', '_')
+  firm normalized, name.replace-all('-', '_')
+  firm raw, bytes-from-text(normalized)
+  firm total, bytes-length(raw)
+
+  case is-equal(total, 0)
+    back '_empty'
+
+  flex pieces, like list text
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet
+      byte-at-or
+        bind value, raw
+        bind index, index
+        bind fallback, 0
+    firm allowed
+      or
+        wasm-is-ascii-letter-or-underscore(octet)
+        and is-above(index, 0), wasm-is-ascii-digit(octet)
+
+    fork
+      case allowed
+        pieces.push(rune-to-text(octet))
+      case and(is-equal(index, 0), wasm-is-ascii-digit(octet))
+        pieces.push('_')
+        pieces.push(rune-to-text(octet))
+      miss
+        firm high, bitwise-and(unsigned-shift-right(octet, 4), 15)
+        firm low, bitwise-and(octet, 15)
+        pieces.push('_x{hex-nibble(high)}{hex-nibble(low)}_')
+
+    save index, add(index, 1)
+
+  back join(pieces, '')
 
 task value-type-opcode
   take value-type, like wasm-value-type
@@ -279,67 +335,51 @@ task push-u32-le
     bitwise-and(unsigned-shift-right(value, 16), 255)
     bitwise-and(unsigned-shift-right(value, 24), 255)
 
-# Encode an IEEE-754 binary64 float as 8 little-endian octets.
+# Encode an IEEE-754 binary64 float as 8 little-endian octets
+# directly from its exact 32-bit bit words (handles Infinity,
+# -Infinity, NaN, -0.0, and subnormals in O(1) without loops).
 task push-ieee754-f64
   take buffer, like octet-buffer
   take value, like float
 
-  case is-equal(value, 0.0)
-    flex index, 0
+  firm low, float-low-word(value)
+  firm high, float-high-word(value)
 
-    walk case, is-below(index, 8)
-      buffer.octets.push(0)
-      save index, add(index, 1)
+  push-u32-le(buffer, low)
+  push-u32-le(buffer, high)
 
-    back
+# Format a float64 constant cleanly in WebAssembly Text (WAT),
+# emitting `inf`, `-inf`, `nan`, and `-0.0` explicitly.
+task wat-f64-literal
+  take value, like float
+  like text
 
-  flex sign, 0
-  flex magnitude, value
+  firm high, float-high-word(value)
+  firm low, float-low-word(value)
+  firm exponent, bitwise-and(unsigned-shift-right(high, 20), 2047)
+  firm sign, bitwise-and(unsigned-shift-right(high, 31), 1)
+  firm high-fraction, bitwise-and(high, 1048575)
 
-  case is-below(magnitude, 0.0)
-    save sign, 1
-    save magnitude, subtract(0.0, magnitude)
+  case is-equal(exponent, 2047)
+    case and(is-equal(high-fraction, 0), is-equal(low, 0))
+      fork
+        case is-equal(sign, 1)
+          back '-inf'
+        miss
+          back 'inf'
 
-  flex exponent, 0
+    back 'nan'
 
-  walk case, is-minimum(magnitude, 2.0)
-    save magnitude, divide(magnitude, 2.0)
-    save exponent, add(exponent, 1)
+  case
+    and
+      is-equal(exponent, 0)
+      is-equal(high-fraction, 0)
+      is-equal(low, 0)
+      is-equal(sign, 1)
 
-  walk case, is-below(magnitude, 1.0)
-    save magnitude, multiply(magnitude, 2.0)
-    save exponent, subtract(exponent, 1)
+    back '-0.0'
 
-  firm biased, add(exponent, 1023)
-  firm fraction, subtract(magnitude, 1.0)
-  firm scaled-high, multiply(fraction, 16.0)
-  firm top-nibble, to-number(round-down(scaled-high))
-  flex remainder-fraction, subtract(scaled-high, round-down(scaled-high))
-  flex low-bytes, like list number
-    make list
-  flex byte-index, 0
-
-  walk case, is-below(byte-index, 6)
-    firm scaled, multiply(remainder-fraction, 256.0)
-    firm chunk, to-number(round-down(scaled))
-
-    low-bytes.push(chunk)
-    save remainder-fraction, subtract(scaled, round-down(scaled))
-    save byte-index, add(byte-index, 1)
-
-  firm byte-seven, bitwise-or(multiply(sign, 128), shift-right(biased, 4))
-  firm byte-six
-    bitwise-or(multiply(bitwise-and(biased, 15), 16), bitwise-and(top-nibble, 15))
-
-  buffer.octets.push
-    low-bytes.get(5)
-    low-bytes.get(4)
-    low-bytes.get(3)
-    low-bytes.get(2)
-    low-bytes.get(1)
-    low-bytes.get(0)
-    byte-six
-    byte-seven
+  back '{value}'
 
 task push-utf8-name
   take buffer, like octet-buffer

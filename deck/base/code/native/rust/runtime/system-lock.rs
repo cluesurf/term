@@ -1,8 +1,37 @@
-// Rust advisory file lock runtime shim over POSIX `libc::open` and
-// `libc::flock`. Returns `fd + 1` as the opaque handle id so `0` remains
-// reserved for `busy` and `-1` for OS errors. Reached only through
-// `@fate/base/system/lock`.
+// Rust advisory file lock runtime shim over POSIX `libc::open` (with
+// `O_NOFOLLOW`) and `libc::flock`. Stores owned `std::fs::File` handles in a
+// monotonic opaque handle table so `0` stays reserved for `busy`, `-1` for OS
+// errors, and forged or stale IDs can never target unrelated descriptors.
+// Reached only through `@fate/base/system/lock`.
 mod system_lock {
+    #[cfg(unix)]
+    use std::collections::HashMap;
+    #[cfg(unix)]
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    #[cfg(unix)]
+    use std::sync::atomic::{AtomicI64, Ordering};
+    #[cfg(unix)]
+    use std::sync::{Mutex, OnceLock};
+
+    #[cfg(unix)]
+    static NEXT_LOCK_ID: AtomicI64 = AtomicI64::new(1);
+
+    #[cfg(unix)]
+    fn locks() -> &'static Mutex<HashMap<i64, std::fs::File>> {
+        static LOCKS: OnceLock<Mutex<HashMap<i64, std::fs::File>>> = OnceLock::new();
+        LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    #[cfg(unix)]
+    fn next_lock_id() -> i64 {
+        loop {
+            let candidate = NEXT_LOCK_ID.fetch_add(1, Ordering::Relaxed);
+            if candidate > 0 {
+                return candidate;
+            }
+        }
+    }
+
     #[cfg(unix)]
     pub fn try_acquire_lock(
         path: impl AsRef<str>,
@@ -16,39 +45,50 @@ mod system_lock {
                 let descriptor = unsafe {
                     libc::open(
                         c_path.as_ptr(),
-                        libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC,
+                        libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW,
                         0o600 as libc::c_uint,
                     )
                 };
                 if descriptor < 0 {
                     return -1i64;
                 }
+                let file = unsafe { std::fs::File::from_raw_fd(descriptor) };
+                if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+                    return -1i64;
+                }
+                let fd = file.as_raw_fd();
                 let flags = if exclusive {
                     libc::LOCK_EX | libc::LOCK_NB
                 } else {
                     libc::LOCK_SH | libc::LOCK_NB
                 };
-                let lock_result = unsafe { libc::flock(descriptor, flags) };
+                let lock_result = unsafe { libc::flock(fd, flags) };
                 if lock_result != 0 {
-                    unsafe {
-                        libc::close(descriptor);
-                    }
                     return 0i64;
                 }
                 if exclusive && !metadata.is_empty() {
                     unsafe {
-                        libc::ftruncate(descriptor, 0);
-                        libc::lseek(descriptor, 0, libc::SEEK_SET);
+                        libc::ftruncate(fd, 0);
+                        libc::lseek(fd, 0, libc::SEEK_SET);
                         let raw = metadata.as_bytes();
                         libc::write(
-                            descriptor,
+                            fd,
                             raw.as_ptr() as *const libc::c_void,
                             raw.len(),
                         );
-                        libc::fsync(descriptor);
+                        libc::fsync(fd);
                     }
                 }
-                (descriptor as i64) + 1i64
+                let id = next_lock_id();
+                if let Ok(mut table) = locks().lock() {
+                    table.insert(id, file);
+                    id
+                } else {
+                    unsafe {
+                        libc::flock(fd, libc::LOCK_UN);
+                    }
+                    -1i64
+                }
             }
         }
     }
@@ -67,11 +107,18 @@ mod system_lock {
         if handle_id <= 0 {
             return false;
         }
-        let descriptor = (handle_id - 1i64) as libc::c_int;
+        let file = match locks().lock() {
+            Ok(mut table) => match table.remove(&handle_id) {
+                Some(found) => found,
+                None => return false,
+            },
+            Err(_) => return false,
+        };
         unsafe {
-            libc::flock(descriptor, libc::LOCK_UN);
-            libc::close(descriptor) == 0
+            libc::flock(file.as_raw_fd(), libc::LOCK_UN);
         }
+        drop(file);
+        true
     }
 
     #[cfg(not(unix))]
@@ -85,7 +132,7 @@ mod system_lock {
 
     #[cfg(unix)]
     pub fn is_process_alive(process_id: i64) -> bool {
-        if process_id <= 0 {
+        if process_id <= 0 || process_id > i32::MAX as i64 {
             return false;
         }
         let result = unsafe { libc::kill(process_id as libc::pid_t, 0) };
@@ -106,6 +153,10 @@ mod system_lock {
     }
 
     pub fn remove_stale_lock_file(path: impl AsRef<str>) -> bool {
-        std::fs::remove_file(path.as_ref()).is_ok()
+        let target = path.as_ref();
+        match std::fs::symlink_metadata(target) {
+            Ok(meta) if meta.file_type().is_file() => std::fs::remove_file(target).is_ok(),
+            _ => false,
+        }
     }
 }

@@ -92,15 +92,23 @@ const bit = {
     )
   },
   shiftRightUnsigned: (value: number, count: number): number => {
-    if (count < 0 || count >= 64) {
+    if (
+      !Number.isFinite(value) ||
+      !Number.isFinite(count) ||
+      count < 0 ||
+      count >= 64
+    ) {
       return 0
     }
     const shiftCount = Math.trunc(count)
-    if (Number.isSafeInteger(value) && value >= 0 && Number.isFinite(count)) {
+    if (Number.isSafeInteger(value) && value >= 0) {
       return Math.floor(value / 2 ** shiftCount) + 0
     }
     return Number(
-      BigInt.asUintN(64, BigInt(Math.trunc(value))) >> BigInt(shiftCount),
+      BigInt.asIntN(
+        64,
+        BigInt.asUintN(64, BigInt(Math.trunc(value))) >> BigInt(shiftCount),
+      ),
     )
   },
   // A SIGNED 32-BIT MULTIPLY WITH WRAPAROUND. `Math.imul` exactly: the high bits are DISCARDED, which is what

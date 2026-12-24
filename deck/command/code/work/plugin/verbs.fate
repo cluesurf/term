@@ -15,10 +15,11 @@ load @fate/base/maybe
   find some
   find none
 
+load @fate/base/confined-directory
+  find normalize-confined-path
+
 load @fate/base/path
-  find is-absolute
   find normalize-path
-  find resolve-path
 
 load @fate/base/text
   find ends-with
@@ -26,6 +27,7 @@ load @fate/base/text
   find lines, name text-lines
   find rune-code-at
   find rune-count
+  find split
   find starts-with
   find substring
   find trim
@@ -465,8 +467,95 @@ task split-top-level-commas, mark private
 
   back segments
 
-# Resolve a relative entry or directory path against
-# `package-directory` when provided.
+# Check whether `raw-path` stays strictly confined beneath
+# `package-directory`: rejects absolute paths, Windows drive
+# prefixes, backslashes, NUL bytes, and any `..` traversal
+# escaping the package root.
+task is-confined-plugin-path
+  take package-directory, like text
+  take raw-path, like text
+  like boolean
+
+  firm cleaned, strip-delimiters(raw-path)
+
+  case is-absent(cleaned)
+    back false
+
+  flex root-path, '/workspace'
+
+  case is-present(package-directory)
+    save root-path, normalize-path(package-directory)
+
+  firm outcome, normalize-confined-path(root-path, cleaned)
+
+  back and(outcome.ok, not(outcome.escapes-root))
+
+# Validate a workspace `deck <member-path>` pattern so it stays
+# strictly relative and confined beneath the project root.
+task is-safe-workspace-member-pattern, mark private
+  take raw-pattern, like text
+  like boolean
+
+  firm cleaned, strip-delimiters(raw-pattern)
+
+  case is-absent(cleaned)
+    back false
+
+  flex candidate, cleaned
+
+  case ends-with(candidate, '/*')
+    save candidate
+      substring
+        bind value, candidate
+        bind start-index, 0
+        bind end-index, subtract(rune-count(candidate), 2)
+
+  case is-absent(candidate)
+    back false
+
+  firm outcome, normalize-confined-path('/workspace', candidate)
+
+  back and(outcome.ok, not(outcome.escapes-root))
+
+# Validate a manifest `link <dependency-name>` token so it cannot
+# carry path traversal segments, absolute prefixes, backslashes,
+# or NUL bytes when joined under `link/` or `.base/`.
+task is-safe-dependency-name, mark private
+  take raw-name, like text
+  like boolean
+
+  firm cleaned, strip-delimiters(raw-name)
+
+  case or(is-absent(cleaned), starts-with(cleaned, '/'), starts-with(cleaned, '-'))
+    back false
+
+  firm total, rune-count(cleaned)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, rune-code-at(cleaned, index)
+
+    case or(is-below(code, 32), is-equal(code, 127), is-equal(code, 92), is-equal(code, 58))
+      back false
+
+    save index, add(index, 1)
+
+  firm parts, split(cleaned, '/')
+
+  case or(is-below(parts.length, 1), is-above(parts.length, 2))
+    back false
+
+  walk parts
+    take segment
+
+    case or(is-absent(segment), is-equal(segment, '.'), is-equal(segment, '..'))
+      back false
+
+  back true
+
+# Resolve a relative entry or directory path strictly confined
+# beneath `package-directory`. Returns empty text on any absolute
+# path, backslash, NUL byte, or `..` root escape.
 task resolve-manifest-path, mark private
   take package-directory, like text
   take raw-path, like text
@@ -477,10 +566,26 @@ task resolve-manifest-path, mark private
   case is-absent(cleaned)
     back ''
 
-  case or(is-absent(package-directory), is-absolute(cleaned))
-    back normalize-path(cleaned)
+  case is-absent(package-directory)
+    firm outcome, normalize-confined-path('/workspace', cleaned)
 
-  back resolve-path(package-directory, cleaned)
+    case or(not(outcome.ok), outcome.escapes-root)
+      back ''
+
+    case starts-with(outcome.normalized, '/workspace/')
+      back substring(outcome.normalized, 11)
+
+    case is-equal(outcome.normalized, '/workspace')
+      back ''
+
+    back outcome.normalized
+
+  firm outcome, normalize-confined-path(normalize-path(package-directory), cleaned)
+
+  case or(not(outcome.ok), outcome.escapes-root)
+    back ''
+
+  back outcome.normalized
 
 # Parse an optional inline `note '...'` or `summary '...'` clause.
 task parse-note-clause, mark private
@@ -642,7 +747,7 @@ task parse-manifest-plugins
     case and(is-above(indent, 0), starts-with(trimmed, 'deck '))
       firm member-path, extract-first-token(substring(trimmed, 5))
 
-      case is-present(member-path)
+      case is-safe-workspace-member-pattern(member-path)
         workspace-decks.push(member-path)
 
       save pending-comment, ''
@@ -651,7 +756,7 @@ task parse-manifest-plugins
     case and(is-above(indent, 0), starts-with(trimmed, 'link '))
       firm dependency-name, extract-first-token(substring(trimmed, 5))
 
-      case is-present(dependency-name)
+      case is-safe-dependency-name(dependency-name)
         dependencies.push(dependency-name)
 
       save pending-comment, ''

@@ -620,7 +620,8 @@ task scan-axioms-said
 
           walk split(found.listed, ',')
             take piece
-            flex named, term-name(trim(piece))
+            # Keep raw unstripped axiom names so `TermExport.<canonical>` cannot spoof canonical axioms.
+            firm named, trim(piece)
             case is-present(named)
               axioms.push(named)
 
@@ -755,7 +756,7 @@ task status-failure-reason, mark private
 # per-run nonce fencing, duplicate `#print axioms` rejection,
 # and fail-closed rejection of `'checked'` on any non-zero exit
 # code, error, warning, or `declaration uses 'sorry'`.
-task read-run-verified
+task read-run-checked, mark private
   take status, like maybe, like number
   take stdout, like text
   take stderr, like text
@@ -764,6 +765,7 @@ task read-run-verified
   take claims, like list, like text
   take nonce, like text
   take allowed-axioms, like list, like text
+  take require-nonce, like boolean
   like lean-run
 
   firm output, '{stdout}{stderr}'
@@ -833,15 +835,22 @@ task read-run-verified
   flex nonce-reason, ''
   flex scoped-stdout, stdout
 
-  case is-present(nonce)
-    sift slice-transcript-after-nonce(stdout, nonce)
-      case some
-        take after-nonce
-        save scoped-stdout, after-nonce
-      case none
-        save scoped-stdout, ''
-        save nonce-reason
-          'unique per-run verification nonce missing from Lean stdout'
+  fork
+    case is-present(trim(nonce))
+      sift slice-transcript-after-nonce(stdout, nonce)
+        case some
+          take after-nonce
+          save scoped-stdout, after-nonce
+        case none
+          save scoped-stdout, ''
+          save nonce-reason
+            'unique per-run verification nonce missing from Lean stdout'
+    case require-nonce
+      save scoped-stdout, ''
+      save nonce-reason
+        'verified Lean transcript requires a non-empty per-run verification nonce'
+    miss
+      save scoped-stdout, stdout
 
   firm parsed-axioms, parse-axiom-lines(scoped-stdout)
   flex said, parsed-axioms.claims
@@ -1020,23 +1029,35 @@ task read-run-verified
 
     walk axioms
       take axiom
+      firm raw-axiom, trim(axiom)
 
       fork
-        case is-equal(axiom, 'sorryAx')
+        case
+          or
+            is-equal(raw-axiom, 'sorryAx')
+            is-equal(raw-axiom, 'TermExport.sorryAx')
+
           save sorry, true
         miss
-          kept.push(axiom)
+          kept.push(raw-axiom)
 
-          firm bare-axiom, term-name(axiom)
+          flex axiom-approved, false
 
-          case
-            and
-              not(is-canonical-lean-axiom(axiom))
-              not(list-has-text(allowed-axioms, axiom))
-              not(list-has-text(allowed-axioms, bare-axiom))
+          fork
+            case is-canonical-lean-axiom(raw-axiom)
+              save axiom-approved, true
+            case
+              and
+                starts-with(raw-axiom, 'TermExport.')
+                is-canonical-lean-axiom(term-name(raw-axiom))
 
+              save axiom-approved, false
+            miss
+              save axiom-approved, list-has-text(allowed-axioms, raw-axiom)
+
+          case not(axiom-approved)
             case is-absent(unknown-axiom)
-              save unknown-axiom, axiom
+              save unknown-axiom, raw-axiom
 
     # Fail closed: NEVER award `'axioms'` or `'checked'` when
     # exit status != 0 or any error/warning/sorry/diagnostic
@@ -1105,6 +1126,30 @@ task read-run-verified
       bind warnings, warnings
       bind claims, verdicts
 
+# Hardened transcript reader requiring a non-empty per-run verification nonce.
+task read-run-verified
+  take status, like maybe, like number
+  take stdout, like text
+  take stderr, like text
+  take failed, like text
+  take source, like text
+  take claims, like list, like text
+  take nonce, like text
+  take allowed-axioms, like list, like text
+  like lean-run
+
+  back
+    read-run-checked
+      bind status, status
+      bind stdout, stdout
+      bind stderr, stderr
+      bind failed, failed
+      bind source, source
+      bind claims, claims
+      bind nonce, nonce
+      bind allowed-axioms, allowed-axioms
+      bind require-nonce, true
+
 # what a run printed, read: its errors, its warnings and a
 # verdict for each of `claims`. `failed` is why Lean did not
 # run, the empty text when it did
@@ -1118,7 +1163,7 @@ task read-run
   like lean-run
 
   back
-    read-run-verified
+    read-run-checked
       bind status, status
       bind stdout, stdout
       bind stderr, stderr
@@ -1127,6 +1172,7 @@ task read-run
       bind claims, claims
       bind nonce, ''
       bind allowed-axioms, make list
+      bind require-nonce, false
 
 # ---- running Lean ----
 # Run Lean on `file` with anti-tamper source pre-audit, unique

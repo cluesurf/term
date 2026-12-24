@@ -47,6 +47,12 @@ load @fate/base/float
 load @fate/base/rune
   find rune-to-text
 
+load @fate/base/text
+  find starts-with
+  find substring
+  find rune-code-at
+  find trim
+
 load @fate/compiler/parser/diagnostic
   find diagnostic
   find diagnose
@@ -1500,9 +1506,108 @@ task shifted
       bind terms, given.terms
       bind constant, add(given.constant, c)
 
-# whether an expression is floating-point (IEEE-754 floats break
-# integer well-foundedness and step-decrease guarantees via NaN,
-# Infinity, and ULP absorption)
+task is-termination-digit-code, mark private
+  take code, like number
+  like boolean
+
+  back and(is-minimum(code, 48), is-maximum(code, 57))
+
+# Whether a decimal integer literal text reaches or exceeds 2^53
+# (`9007199254740992`), where IEEE-754 float64 loses unit ULP
+# precision (`2^53 + 1 === 2^53`) on JavaScript targets.
+task digits-reach-unsafe-integer, mark private
+  take raw-digits, like text
+  like boolean
+
+  firm trimmed, trim(raw-digits)
+
+  case is-equal(trimmed.length, 0)
+    back false
+
+  flex at, 0
+
+  case or(starts-with(trimmed, '+'), starts-with(trimmed, '-'))
+    save at, 1
+
+  flex cleaned-codes, like list, like number
+    make list
+  flex saw-nonzero, false
+
+  walk case, is-below(at, trimmed.length)
+    # perf-allow: bounded integer-literal length (< 32 chars)
+    firm code, rune-code-at(trimmed, at)
+
+    case is-termination-digit-code(code)
+      case or(saw-nonzero, is-unequal(code, 48))
+        save saw-nonzero, true
+        cleaned-codes.push(code)
+
+    save at, add(at, 1)
+
+  case is-below(cleaned-codes.length, 16)
+    back false
+  case is-above(cleaned-codes.length, 16)
+    back true
+
+  firm limit-codes
+    make list
+      57, 48, 48, 55
+      49, 57, 57, 50
+      53, 52, 55, 52
+      48, 57, 57, 50
+  flex index, 0
+
+  walk case, is-below(index, 16)
+    firm left-code, cleaned-codes.get(index)
+    firm right-code, limit-codes.get(index)
+
+    case is-above(left-code, right-code)
+      back true
+    case is-below(left-code, right-code)
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+task float-value-is-unsafe-integer, mark private
+  take value, like float
+  like boolean
+
+  # NaN fails reflexivity; >= 2^53 or <= -2^53 loses unit ULP
+  # precision on IEEE-754 float64
+  back
+    or
+      is-unequal(value, value)
+      is-minimum(value, 9007199254740992.0)
+      is-maximum(value, -9007199254740992.0)
+
+task integer-literal-is-unsafe, mark private
+  take value, like number
+  take digits, like text
+  like boolean
+
+  case and(is-present(digits), digits-reach-unsafe-integer(digits))
+    back true
+
+  back float-value-is-unsafe-integer(to-decimal(value))
+
+task is-nonfinite-name, mark private
+  take name, like text
+  like boolean
+
+  back
+    or
+      is-equal(name, 'Infinity')
+      is-equal(name, 'NaN')
+      is-equal(name, 'infinity')
+      is-equal(name, 'nan')
+      is-equal(name, 'f64-maximum-value')
+      is-equal(name, 'f32-maximum-value')
+
+# whether an expression is floating-point or non-finite
+# (IEEE-754 floats break integer well-foundedness and
+# step-decrease guarantees via NaN, Infinity, and ULP absorption)
 task is-float-expression
   take candidate, like expression
   like boolean
@@ -1517,7 +1622,13 @@ task is-float-expression
           back true
         case named
           take name, name type-name
-          back is-equal(type-name, 'float')
+          case
+            or
+              is-equal(type-name, 'float')
+              is-equal(type-name, 'f32')
+              is-equal(type-name, 'f64')
+
+            back true
         miss flex nothing, 0
 
     case none
@@ -1526,10 +1637,178 @@ task is-float-expression
   sift candidate
     case float
       back true
+    case variable
+      take name
+      back is-nonfinite-name(name)
+    case unary
+      take operand
+      back is-float-expression(operand)
+    case binary
+      take left
+      take right
+      back or(is-float-expression(left), is-float-expression(right))
+    case call
+      take callee
+      sift callee
+        case variable
+          take name, name callee-name
+          case
+            or
+              is-equal(callee-name, 'to-decimal')
+              starts-with(callee-name, 'float-')
+              starts-with(callee-name, 'f32-')
+              starts-with(callee-name, 'f64-')
+
+            back true
+        miss flex nothing, 0
+      back false
     miss back false
 
-# a linear expression over integer variables and integer
-# literals, or none
+# whether an expression is floating-point, non-finite, or
+# contains an integer literal whose magnitude reaches `>= 2^53`
+task expr-has-unsafe-number
+  take candidate, like expression
+  like boolean
+  mark private
+
+  case is-float-expression(candidate)
+    back true
+
+  sift candidate
+    case integer
+      take value
+      take digits
+      back integer-literal-is-unsafe(value, digits)
+    case unary
+      take operand
+      back expr-has-unsafe-number(operand)
+    case binary
+      take left
+      take right
+      back or(expr-has-unsafe-number(left), expr-has-unsafe-number(right))
+    case member
+      take target
+      take index
+
+      case expr-has-unsafe-number(target)
+        back true
+
+      sift index
+        case some
+          take segment
+          back expr-has-unsafe-number(segment)
+        case none
+          back false
+    case call
+      take callee
+      take args
+
+      case expr-has-unsafe-number(callee)
+        back true
+
+      walk args
+        take argument
+        case expr-has-unsafe-number(argument)
+          back true
+
+      back false
+    case conditional
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+        case or(expr-has-unsafe-number(branch.cond), expr-has-unsafe-number(branch.value))
+          back true
+
+      sift otherwise
+        case some
+          take fallback
+          back expr-has-unsafe-number(fallback)
+        case none
+          back false
+    miss back false
+
+task expr-mentions-unsafe-var
+  take candidate, like expression
+  take unsafe-vars
+    like hash
+      like text
+      like boolean
+  like boolean
+  mark private
+
+  sift candidate
+    case variable
+      take name
+      back unsafe-vars.has(name)
+    case unary
+      take operand
+      back expr-mentions-unsafe-var(operand, unsafe-vars)
+    case binary
+      take left
+      take right
+      back or(expr-mentions-unsafe-var(left, unsafe-vars), expr-mentions-unsafe-var(right, unsafe-vars))
+    case member
+      take target
+      take index
+
+      case expr-mentions-unsafe-var(target, unsafe-vars)
+        back true
+
+      sift index
+        case some
+          take segment
+          back expr-mentions-unsafe-var(segment, unsafe-vars)
+        case none
+          back false
+    case call
+      take callee
+      take args
+
+      case expr-mentions-unsafe-var(callee, unsafe-vars)
+        back true
+
+      walk args
+        take argument
+        case expr-mentions-unsafe-var(argument, unsafe-vars)
+          back true
+
+      back false
+    case conditional
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+        case
+          or
+            expr-mentions-unsafe-var(branch.cond, unsafe-vars)
+            expr-mentions-unsafe-var(branch.value, unsafe-vars)
+
+          back true
+
+      sift otherwise
+        case some
+          take fallback
+          back expr-mentions-unsafe-var(fallback, unsafe-vars)
+        case none
+          back false
+    miss back false
+
+task guards-have-unsafe-number, mark private
+  take guards, like list, like expression
+  like boolean
+
+  walk guards
+    take guard
+    case expr-has-unsafe-number(guard)
+      back true
+
+  back false
+
+# a linear expression over integer variables and exact safe
+# integer literals (`|c| < 2^53`), or none
 task linear-of
   take e, like expression
   like maybe, like linear
@@ -1543,6 +1822,12 @@ task linear-of
       flex single, one-variable(name)
       back make some, single
     case integer
+      take value
+      take digits
+
+      case integer-literal-is-unsafe(value, digits)
+        back make none
+
       flex fixed, constant-only(to-decimal(value))
       back make some, fixed
 
@@ -3173,6 +3458,9 @@ task strictly-decreases
       back false
 
     case call
+      case frame.descends.has('thunk-unsafe')
+        back false
+
       sift callee
         case variable
           take name, name callee-name
@@ -3182,6 +3470,9 @@ task strictly-decreases
         miss flex nothing, 0
 
     case binary
+      case or(expr-has-unsafe-number(arg), guards-have-unsafe-number(guards))
+        back false
+
       sift left
         case variable
           take name, name left-name
@@ -3196,9 +3487,17 @@ task strictly-decreases
           sift right
             case integer
               take value, name by-value
+              take digits, name by-digits
+
+              case integer-literal-is-unsafe(by-value, by-digits)
+                back false
+
               flex by, to-decimal(by-value)
               flex n, one-variable(param)
               flex facts, sharpened(guard-facts(guards), guards, proves)
+
+              case proves(facts, at-least(n, constant-only(9007199254740992.0)))
+                back false
 
               sift op
                 case minus
@@ -3860,6 +4159,808 @@ task stub-says
 
     miss back false
 
+task type-contains-function
+  take given, like type
+  like boolean
+  mark private
+
+  sift given
+    case function
+      back true
+    case array
+      take element
+      back type-contains-function(element)
+    case map
+      take key
+      take value
+      back or(type-contains-function(key), type-contains-function(value))
+    case named
+      take args
+
+      walk args
+        take arg
+        case type-contains-function(arg)
+          back true
+
+      back false
+    miss back false
+
+task function-field-type-is-pure-acyclic
+  take given, like type
+  take shared-forms
+    like hash
+      like text
+      like boolean
+  like boolean
+  mark private
+
+  sift given
+    case dynamic
+      back false
+    case unknown
+      back false
+    case function
+      take params
+      take result
+      take effects
+
+      case is-above(effects.length, 0)
+        back false
+
+      walk params
+        take param
+        case not(function-field-type-is-pure-acyclic(param, shared-forms))
+          back false
+
+      back function-field-type-is-pure-acyclic(result, shared-forms)
+    case array
+      take element
+      back function-field-type-is-pure-acyclic(element, shared-forms)
+    case map
+      take key
+      take value
+      back
+        and
+          function-field-type-is-pure-acyclic(key, shared-forms)
+          function-field-type-is-pure-acyclic(value, shared-forms)
+    case named
+      take name
+      take args
+
+      case shared-forms.has(name)
+        back false
+
+      walk args
+        take arg
+        case not(function-field-type-is-pure-acyclic(arg, shared-forms))
+          back false
+
+      back true
+    miss back true
+
+task expr-references-mutable-state
+  take candidate, like expression
+  take inner-locals
+    like hash
+      like text
+      like boolean
+  take mutable-names
+    like hash
+      like text
+      like boolean
+  take shared-forms
+    like hash
+      like text
+      like boolean
+  like boolean
+  mark private
+
+  sift expression-type(candidate)
+    case some
+      take known
+      sift known
+        case named
+          take name, name type-name
+          case shared-forms.has(type-name)
+            back true
+        miss flex nothing, 0
+    case none
+      flex nothing, 0
+
+  sift candidate
+    case variable
+      take name
+      back and(not(inner-locals.has(name)), mutable-names.has(name))
+    case member
+      take target
+      take index
+
+      case expr-references-mutable-state(target, inner-locals, mutable-names, shared-forms)
+        back true
+
+      sift index
+        case some
+          take segment
+          back expr-references-mutable-state(segment, inner-locals, mutable-names, shared-forms)
+        case none
+          back false
+    case call
+      take callee
+      take args
+
+      case expr-references-mutable-state(callee, inner-locals, mutable-names, shared-forms)
+        back true
+
+      walk args
+        take argument
+        case expr-references-mutable-state(argument, inner-locals, mutable-names, shared-forms)
+          back true
+
+      back false
+    case binary
+      take left
+      take right
+      back
+        or
+          expr-references-mutable-state(left, inner-locals, mutable-names, shared-forms)
+          expr-references-mutable-state(right, inner-locals, mutable-names, shared-forms)
+    case unary
+      take operand
+      back expr-references-mutable-state(operand, inner-locals, mutable-names, shared-forms)
+    case array
+      take items
+
+      walk items
+        take item
+        case expr-references-mutable-state(item, inner-locals, mutable-names, shared-forms)
+          back true
+
+      back false
+    case map
+      take entries
+
+      walk entries
+        take entry
+        case
+          or
+            expr-references-mutable-state(entry.key, inner-locals, mutable-names, shared-forms)
+            expr-references-mutable-state(entry.value, inner-locals, mutable-names, shared-forms)
+
+          back true
+
+      back false
+    case record
+      take fields
+      take positional
+
+      walk fields
+        take field
+        case expr-references-mutable-state(field.value, inner-locals, mutable-names, shared-forms)
+          back true
+
+      walk positional
+        take item
+        case expr-references-mutable-state(item, inner-locals, mutable-names, shared-forms)
+          back true
+
+      back false
+    case conditional
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+        case
+          or
+            expr-references-mutable-state(branch.cond, inner-locals, mutable-names, shared-forms)
+            expr-references-mutable-state(branch.value, inner-locals, mutable-names, shared-forms)
+
+          back true
+
+      sift otherwise
+        case some
+          take fallback
+          back expr-references-mutable-state(fallback, inner-locals, mutable-names, shared-forms)
+        case none
+          back false
+    case template
+      take parts
+
+      walk parts
+        take part
+        sift part
+          case value
+            take inner
+            case expr-references-mutable-state(inner, inner-locals, mutable-names, shared-forms)
+              back true
+          case chunk
+            turn next
+
+      back false
+    case await
+      take expr
+      back expr-references-mutable-state(expr, inner-locals, mutable-names, shared-forms)
+    case closure
+      take params
+      take body
+      flex param-added, make list
+
+      walk params
+        take param
+        add-flag-tracked(inner-locals, param.name, param-added)
+
+      firm found, stmts-reference-mutable-state(body, inner-locals, mutable-names, shared-forms)
+      rollback-flags(inner-locals, param-added)
+      back found
+    miss back false
+
+task add-flag-tracked
+  take flags
+    like hash
+      like text
+      like boolean
+  take key, like text
+  take added, like list, like text
+  like void
+  mark private
+
+  case not(flags.has(key))
+    save flags.{key}, true
+    added.push(key)
+
+task rollback-flags
+  take flags
+    like hash
+      like text
+      like boolean
+  take added, like list, like text
+  like void
+  mark private
+
+  walk added
+    take key
+    flags.remove(key)
+
+task stmts-reference-mutable-state
+  take stmts, like list, like statement
+  take inner-locals
+    like hash
+      like text
+      like boolean
+  take mutable-names
+    like hash
+      like text
+      like boolean
+  take shared-forms
+    like hash
+      like text
+      like boolean
+  like boolean
+  mark private
+
+  flex added-locals, make list
+
+  walk stmts
+    take current
+
+    sift current
+      case assign
+        back true
+      case native
+        back true
+      case while
+        back true
+      case let
+        take name
+        take init
+
+        case expr-references-mutable-state(init, inner-locals, mutable-names, shared-forms)
+          back true
+
+        add-flag-tracked(inner-locals, name, added-locals)
+      case expression
+        take expr
+        case expr-references-mutable-state(expr, inner-locals, mutable-names, shared-forms)
+          back true
+      case return
+        take value
+        sift value
+          case some
+            take returned
+            case expr-references-mutable-state(returned, inner-locals, mutable-names, shared-forms)
+              back true
+          case none
+            flex nothing, 0
+      case throw
+        take value
+        case expr-references-mutable-state(value, inner-locals, mutable-names, shared-forms)
+          back true
+      case if
+        take branches
+        take otherwise
+
+        walk branches
+          take branch
+          case expr-references-mutable-state(branch.cond, inner-locals, mutable-names, shared-forms)
+            back true
+          case stmts-reference-mutable-state(branch.body, inner-locals, mutable-names, shared-forms)
+            back true
+
+        sift otherwise
+          case some
+            take rest
+            case stmts-reference-mutable-state(rest, inner-locals, mutable-names, shared-forms)
+              back true
+          case none
+            flex nothing, 0
+      case match
+        take subject
+        take cases
+        take otherwise
+
+        case expr-references-mutable-state(subject, inner-locals, mutable-names, shared-forms)
+          back true
+
+        walk cases
+          take arm
+          flex arm-added, make list
+
+          walk arm.binds
+            take bound
+            add-flag-tracked(inner-locals, bound, arm-added)
+
+          firm arm-found, stmts-reference-mutable-state(arm.body, inner-locals, mutable-names, shared-forms)
+          rollback-flags(inner-locals, arm-added)
+
+          case arm-found
+            back true
+
+        sift otherwise
+          case some
+            take rest
+            case stmts-reference-mutable-state(rest, inner-locals, mutable-names, shared-forms)
+              back true
+          case none
+            flex nothing, 0
+      case for-each
+        take item
+        take index
+        take iterable
+        take body
+
+        case expr-references-mutable-state(iterable, inner-locals, mutable-names, shared-forms)
+          back true
+
+        flex loop-added, make list
+        add-flag-tracked(inner-locals, item, loop-added)
+
+        case is-present(index)
+          add-flag-tracked(inner-locals, index, loop-added)
+
+        firm loop-found, stmts-reference-mutable-state(body, inner-locals, mutable-names, shared-forms)
+        rollback-flags(inner-locals, loop-added)
+
+        case loop-found
+          back true
+      case guard
+        take body
+        take catches
+        take finally
+
+        case stmts-reference-mutable-state(body, inner-locals, mutable-names, shared-forms)
+          back true
+
+        walk catches
+          take clause
+          flex catch-added, make list
+
+          case is-present(clause.name)
+            add-flag-tracked(inner-locals, clause.name, catch-added)
+
+          firm catch-found, stmts-reference-mutable-state(clause.body, inner-locals, mutable-names, shared-forms)
+          rollback-flags(inner-locals, catch-added)
+
+          case catch-found
+            back true
+
+        sift finally
+          case some
+            take finally-body
+            case stmts-reference-mutable-state(finally-body, inner-locals, mutable-names, shared-forms)
+              back true
+          case none
+            flex nothing, 0
+      case function
+        take params
+        take body
+        flex fn-added, make list
+
+        walk params
+          take param
+          add-flag-tracked(inner-locals, param.name, fn-added)
+
+        firm fn-found, stmts-reference-mutable-state(body, inner-locals, mutable-names, shared-forms)
+        rollback-flags(inner-locals, fn-added)
+
+        case fn-found
+          back true
+      miss turn next
+
+  rollback-flags(inner-locals, added-locals)
+  back false
+
+task collect-mutable-bindings-stmts
+  take stmts, like list, like statement
+  take mutable-names
+    like hash
+      like text
+      like boolean
+  take added, like list, like text
+  like void
+  mark private
+
+  walk stmts
+    take current
+
+    sift current
+      case let
+        take name
+        take mutable
+        take init
+
+        case or(mutable, is-fresh-container(init))
+          add-flag-tracked(mutable-names, name, added)
+      case assign
+        take target
+        firm root, root-variable-name(target)
+
+        case is-present(root)
+          add-flag-tracked(mutable-names, root, added)
+      case if
+        take branches
+        take otherwise
+
+        walk branches
+          take branch
+          collect-mutable-bindings-stmts(branch.body, mutable-names, added)
+
+        sift otherwise
+          case some
+            take rest
+            collect-mutable-bindings-stmts(rest, mutable-names, added)
+          case none
+            flex nothing, 0
+      case while
+        take body
+        collect-mutable-bindings-stmts(body, mutable-names, added)
+      case for-each
+        take body
+        collect-mutable-bindings-stmts(body, mutable-names, added)
+      case match
+        take cases
+        take otherwise
+
+        walk cases
+          take arm
+          collect-mutable-bindings-stmts(arm.body, mutable-names, added)
+
+        sift otherwise
+          case some
+            take rest
+            collect-mutable-bindings-stmts(rest, mutable-names, added)
+          case none
+            flex nothing, 0
+      case guard
+        take body
+        take catches
+        take finally
+        collect-mutable-bindings-stmts(body, mutable-names, added)
+
+        walk catches
+          take clause
+          collect-mutable-bindings-stmts(clause.body, mutable-names, added)
+
+        sift finally
+          case some
+            take finally-body
+            collect-mutable-bindings-stmts(finally-body, mutable-names, added)
+          case none
+            flex nothing, 0
+      miss turn next
+
+task expr-has-cyclic-thunk-closure
+  take candidate, like expression
+  take mutable-names
+    like hash
+      like text
+      like boolean
+  take shared-forms
+    like hash
+      like text
+      like boolean
+  like boolean
+  mark private
+
+  sift candidate
+    case closure
+      take params
+      take body
+      flex inner-locals, make hash
+
+      walk params
+        take param
+        save inner-locals.{param.name}, true
+
+      back stmts-reference-mutable-state(body, inner-locals, mutable-names, shared-forms)
+    case binary
+      take left
+      take right
+      back
+        or
+          expr-has-cyclic-thunk-closure(left, mutable-names, shared-forms)
+          expr-has-cyclic-thunk-closure(right, mutable-names, shared-forms)
+    case unary
+      take operand
+      back expr-has-cyclic-thunk-closure(operand, mutable-names, shared-forms)
+    case member
+      take target
+      take index
+
+      case expr-has-cyclic-thunk-closure(target, mutable-names, shared-forms)
+        back true
+
+      sift index
+        case some
+          take segment
+          back expr-has-cyclic-thunk-closure(segment, mutable-names, shared-forms)
+        case none
+          back false
+    case call
+      take callee
+      take args
+
+      case expr-has-cyclic-thunk-closure(callee, mutable-names, shared-forms)
+        back true
+
+      walk args
+        take argument
+        case expr-has-cyclic-thunk-closure(argument, mutable-names, shared-forms)
+          back true
+
+      back false
+    case array
+      take items
+
+      walk items
+        take item
+        case expr-has-cyclic-thunk-closure(item, mutable-names, shared-forms)
+          back true
+
+      back false
+    case map
+      take entries
+
+      walk entries
+        take entry
+        case
+          or
+            expr-has-cyclic-thunk-closure(entry.key, mutable-names, shared-forms)
+            expr-has-cyclic-thunk-closure(entry.value, mutable-names, shared-forms)
+
+          back true
+
+      back false
+    case record
+      take fields
+      take positional
+
+      walk fields
+        take field
+        case expr-has-cyclic-thunk-closure(field.value, mutable-names, shared-forms)
+          back true
+
+      walk positional
+        take item
+        case expr-has-cyclic-thunk-closure(item, mutable-names, shared-forms)
+          back true
+
+      back false
+    case conditional
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+        case
+          or
+            expr-has-cyclic-thunk-closure(branch.cond, mutable-names, shared-forms)
+            expr-has-cyclic-thunk-closure(branch.value, mutable-names, shared-forms)
+
+          back true
+
+      sift otherwise
+        case some
+          take fallback
+          back expr-has-cyclic-thunk-closure(fallback, mutable-names, shared-forms)
+        case none
+          back false
+    case await
+      take expr
+      back expr-has-cyclic-thunk-closure(expr, mutable-names, shared-forms)
+    case template
+      take parts
+
+      walk parts
+        take part
+        sift part
+          case value
+            take inner
+            case expr-has-cyclic-thunk-closure(inner, mutable-names, shared-forms)
+              back true
+          case chunk
+            turn next
+
+      back false
+    miss back false
+
+task stmts-have-cyclic-thunk-closure
+  take stmts, like list, like statement
+  take mutable-names
+    like hash
+      like text
+      like boolean
+  take shared-forms
+    like hash
+      like text
+      like boolean
+  like boolean
+  mark private
+
+  walk stmts
+    take current
+
+    sift current
+      case let
+        take init
+        case expr-has-cyclic-thunk-closure(init, mutable-names, shared-forms)
+          back true
+      case assign
+        take target
+        take value
+        case
+          or
+            expr-has-cyclic-thunk-closure(target, mutable-names, shared-forms)
+            expr-has-cyclic-thunk-closure(value, mutable-names, shared-forms)
+
+          back true
+      case expression
+        take expr
+        case expr-has-cyclic-thunk-closure(expr, mutable-names, shared-forms)
+          back true
+      case return
+        take value
+        sift value
+          case some
+            take returned
+            case expr-has-cyclic-thunk-closure(returned, mutable-names, shared-forms)
+              back true
+          case none
+            flex nothing, 0
+      case throw
+        take value
+        case expr-has-cyclic-thunk-closure(value, mutable-names, shared-forms)
+          back true
+      case if
+        take branches
+        take otherwise
+
+        walk branches
+          take branch
+          case
+            or
+              expr-has-cyclic-thunk-closure(branch.cond, mutable-names, shared-forms)
+              stmts-have-cyclic-thunk-closure(branch.body, mutable-names, shared-forms)
+
+            back true
+
+        sift otherwise
+          case some
+            take rest
+            case stmts-have-cyclic-thunk-closure(rest, mutable-names, shared-forms)
+              back true
+          case none
+            flex nothing, 0
+      case while
+        take cond
+        take body
+        case
+          or
+            expr-has-cyclic-thunk-closure(cond, mutable-names, shared-forms)
+            stmts-have-cyclic-thunk-closure(body, mutable-names, shared-forms)
+
+          back true
+      case for-each
+        take iterable
+        take body
+        case
+          or
+            expr-has-cyclic-thunk-closure(iterable, mutable-names, shared-forms)
+            stmts-have-cyclic-thunk-closure(body, mutable-names, shared-forms)
+
+          back true
+      case match
+        take subject
+        take cases
+        take otherwise
+
+        case expr-has-cyclic-thunk-closure(subject, mutable-names, shared-forms)
+          back true
+
+        walk cases
+          take arm
+          case stmts-have-cyclic-thunk-closure(arm.body, mutable-names, shared-forms)
+            back true
+
+        sift otherwise
+          case some
+            take rest
+            case stmts-have-cyclic-thunk-closure(rest, mutable-names, shared-forms)
+              back true
+          case none
+            flex nothing, 0
+      case guard
+        take body
+        take catches
+        take finally
+
+        case stmts-have-cyclic-thunk-closure(body, mutable-names, shared-forms)
+          back true
+
+        walk catches
+          take clause
+          case stmts-have-cyclic-thunk-closure(clause.body, mutable-names, shared-forms)
+            back true
+
+        sift finally
+          case some
+            take finally-body
+            case stmts-have-cyclic-thunk-closure(finally-body, mutable-names, shared-forms)
+              back true
+          case none
+            flex nothing, 0
+      case function
+        take body
+        case is-equal(body.length, 0)
+          turn next
+
+        flex added-mutable, make list
+        collect-mutable-bindings-stmts(body, mutable-names, added-mutable)
+        firm found, stmts-have-cyclic-thunk-closure(body, mutable-names, shared-forms)
+        rollback-flags(mutable-names, added-mutable)
+
+        case found
+          back true
+      miss turn next
+
+  back false
+
+# Whether any closure in `program` captures mutable `flex`,
+# mutable containers, `mark shared` records, or mutations —
+# enabling Landin's knot cycles through function-typed fields.
+task program-has-mutable-thunk-capture, mark private
+  take program, like list, like statement
+  take shared-forms
+    like hash
+      like text
+      like boolean
+  like boolean
+
+  flex global-mutable, make hash
+  flex global-added, make list
+  collect-mutable-bindings-stmts(program, global-mutable, global-added)
+
+  back stmts-have-cyclic-thunk-closure(program, global-mutable, shared-forms)
+
 # every task's calls and the tasks it reads as values, each task
 # that calls through a value given an edge to every task the
 # program reads as one
@@ -3889,6 +4990,21 @@ task program-calls-of
   flex variant-fields, make hash
   flex descends, make hash
   flex form-names, make hash
+  flex shared-forms, make hash
+
+  walk program
+    take one
+    sift one
+      case record-type
+        case is-equal(shared, true)
+          save shared-forms.{name}, true
+      miss flex nothing, 0
+
+  firm mutable-thunks, program-has-mutable-thunk-capture(program, shared-forms)
+
+  case mutable-thunks
+    firm thunk-unsafe-key, 'thunk-unsafe'
+    save descends.{thunk-unsafe-key}, true
 
   walk program
     take one
@@ -3903,6 +5019,7 @@ task program-calls-of
       case record-type
         save form-names.{name}, true
         flex by-value, true
+        firm is-hold-form, is-equal(one.hold, true)
 
         case is-equal(flow, true)
           save known.flow-forms.{name}, true
@@ -3912,9 +5029,20 @@ task program-calls-of
 
         walk fields
           take field
+          flex field-thunk-ok, true
+
+          case type-contains-function(field.type)
+            save field-thunk-ok
+              and
+                is-hold-form
+                not(mutable-thunks)
+                function-field-type-is-pure-acyclic(field.type, shared-forms)
+
           flex ok
             and
               by-value
+              not(is-equal(field.mutable, true))
+              field-thunk-ok
               or(not(is-equal(field.optional, true)), is-maybe-type(field.type))
 
           walk field-keys(name, '', field.name)
@@ -3935,10 +5063,19 @@ task program-calls-of
           walk variant.fields
             take field
             field-names.push(field.name)
+            flex variant-thunk-ok, true
+
+            case type-contains-function(field.type)
+              save variant-thunk-ok
+                and
+                  is-hold-form
+                  not(mutable-thunks)
+                  function-field-type-is-pure-acyclic(field.type, shared-forms)
 
             flex ok
               and
                 by-value
+                variant-thunk-ok
                 or(not(is-equal(field.optional, true)), is-maybe-type(field.type))
 
             walk field-keys(name, variant.name, field.name)
@@ -4244,6 +5381,10 @@ form loop-scope
       like text
       like boolean
   link captured-mutated
+    like hash
+      like text
+      like boolean
+  link unsafe-vars
     like hash
       like text
       like boolean
@@ -5143,6 +6284,143 @@ task is-unshared-local
       scope.locals.has(name)
       not(scope.captured-mutated.has(name))
 
+task scan-unsafe-number-vars-stmts
+  take stmts, like list, like statement
+  take unsafe-vars
+    like hash
+      like text
+      like boolean
+  like boolean
+  mark private
+
+  flex changed, false
+
+  walk stmts
+    take current
+
+    sift current
+      case let
+        take name
+        take init
+
+        case
+          and
+            not(unsafe-vars.has(name))
+            or(expr-has-unsafe-number(init), expr-mentions-unsafe-var(init, unsafe-vars))
+
+          save unsafe-vars.{name}, true
+          save changed, true
+      case assign
+        take target
+        take value
+        firm root, root-variable-name(target)
+
+        case
+          and
+            is-present(root)
+            not(unsafe-vars.has(root))
+            or(expr-has-unsafe-number(value), expr-mentions-unsafe-var(value, unsafe-vars))
+
+          save unsafe-vars.{root}, true
+          save changed, true
+      case if
+        take branches
+        take otherwise
+
+        walk branches
+          take branch
+          case scan-unsafe-number-vars-stmts(branch.body, unsafe-vars)
+            save changed, true
+
+        sift otherwise
+          case some
+            take rest
+            case scan-unsafe-number-vars-stmts(rest, unsafe-vars)
+              save changed, true
+          case none
+            flex nothing, 0
+      case while
+        take body
+        case scan-unsafe-number-vars-stmts(body, unsafe-vars)
+          save changed, true
+      case for-each
+        take body
+        case scan-unsafe-number-vars-stmts(body, unsafe-vars)
+          save changed, true
+      case match
+        take cases
+        take otherwise
+
+        walk cases
+          take arm
+          case scan-unsafe-number-vars-stmts(arm.body, unsafe-vars)
+            save changed, true
+
+        sift otherwise
+          case some
+            take rest
+            case scan-unsafe-number-vars-stmts(rest, unsafe-vars)
+              save changed, true
+          case none
+            flex nothing, 0
+      case guard
+        take body
+        take catches
+        take finally
+
+        case scan-unsafe-number-vars-stmts(body, unsafe-vars)
+          save changed, true
+
+        walk catches
+          take clause
+          case scan-unsafe-number-vars-stmts(clause.body, unsafe-vars)
+            save changed, true
+
+        sift finally
+          case some
+            take finally-body
+            case scan-unsafe-number-vars-stmts(finally-body, unsafe-vars)
+              save changed, true
+          case none
+            flex nothing, 0
+      miss turn next
+
+  back changed
+
+task unsafe-number-vars-of
+  take one, like statement
+  take known, like program-calls
+  like hash
+    like text
+    like boolean
+  mark private
+
+  flex unsafe-vars, make hash
+
+  walk known.program
+    take top
+    sift top
+      case let
+        take name
+        take init
+
+        case or(expr-has-unsafe-number(init), expr-mentions-unsafe-var(init, unsafe-vars))
+          save unsafe-vars.{name}, true
+      miss turn next
+
+  sift one
+    case function
+      take body
+      flex pass, 0
+      flex grew, true
+
+      walk case, and(grew, is-below(pass, 8))
+        save grew, scan-unsafe-number-vars-stmts(body, unsafe-vars)
+        save pass, add(pass, 1)
+    miss flex nothing, 0
+
+  back unsafe-vars
+
 task make-loop-scope
   take one, like statement
   take known, like program-calls
@@ -5160,6 +6438,7 @@ task make-loop-scope
       bind locals, text-set(local-names(one))
       bind fresh, fresh-local-containers(one)
       bind captured-mutated, closure-mutated-names(one)
+      bind unsafe-vars, unsafe-number-vars-of(one, known)
       bind bounds, natural-guards(one)
       bind proves, proves
 
@@ -5185,6 +6464,7 @@ task loop-scope-with-params
       bind locals, next-locals
       bind fresh, scope.fresh
       bind captured-mutated, scope.captured-mutated
+      bind unsafe-vars, scope.unsafe-vars
       bind bounds, scope.bounds
       bind proves, scope.proves
 
@@ -6142,6 +7422,10 @@ task counted-step-delta
               sift binary-right
                 case integer
                   take value, name amount
+                  take digits, name amount-digits
+
+                  case integer-literal-is-unsafe(amount, amount-digits)
+                    back make none
 
                   sift binary-op
                     case plus
@@ -6158,6 +7442,11 @@ task counted-step-delta
           sift value
             case integer
               take value, name amount
+              take digits, name amount-digits
+
+              case integer-literal-is-unsafe(amount, amount-digits)
+                back make none
+
               back make some, bind value, amount
             miss back make none
 
@@ -6165,6 +7454,11 @@ task counted-step-delta
           sift value
             case integer
               take value, name amount
+              take digits, name amount-digits
+
+              case integer-literal-is-unsafe(amount, amount-digits)
+                back make none
+
               back make some, bind value, subtract(0, amount)
             miss back make none
 
@@ -6225,8 +7519,10 @@ task is-counted-while-with
 
       case
         or
-          is-float-expression(left)
-          is-float-expression(right)
+          expr-has-unsafe-number(left)
+          expr-has-unsafe-number(right)
+          expr-mentions-unsafe-var(left, scope.unsafe-vars)
+          expr-mentions-unsafe-var(right, scope.unsafe-vars)
 
         back false
 
@@ -6235,6 +7531,9 @@ task is-counted-while-with
           take name
           save counter, name
         miss back false
+
+      case scope.unsafe-vars.has(counter)
+        back false
 
       sift static-bound-root(right)
         case some
@@ -6387,6 +7686,10 @@ task constant-step-delta
           sift bright
             case integer
               take value, name amount
+              take digits, name amount-digits
+
+              case integer-literal-is-unsafe(amount, amount-digits)
+                back make none
 
               sift bop
                 case plus
@@ -6405,6 +7708,11 @@ task constant-step-delta
       sift value
         case integer
           take value, name amount
+          take digits, name amount-digits
+
+          case integer-literal-is-unsafe(amount, amount-digits)
+            back make none
+
           flex delta, to-decimal(amount)
 
           back make some, delta
@@ -6414,6 +7722,11 @@ task constant-step-delta
       sift value
         case integer
           take value, name amount
+          take digits, name amount-digits
+
+          case integer-literal-is-unsafe(amount, amount-digits)
+            back make none
+
           flex delta, multiply(-1.0, to-decimal(amount))
 
           back make some, delta
@@ -6437,7 +7750,14 @@ task while-down-decreases
     back true
   case is-equal(body.length, 0)
     back false
-  case is-float-expression(measure)
+  case
+    or
+      expr-has-unsafe-number(cond)
+      expr-has-unsafe-number(measure)
+      expr-mentions-unsafe-var(cond, scope.unsafe-vars)
+      expr-mentions-unsafe-var(measure, scope.unsafe-vars)
+      guards-have-unsafe-number(scope.bounds)
+
     back false
   case stmts-has-outer-continue(body, loop-label, 0)
     back false
@@ -6459,6 +7779,8 @@ task while-down-decreases
       flex contradiction, at-least(constant-only(0.0), constant-only(1.0))
 
       case scope.proves(facts, contradiction)
+        back false
+      case scope.proves(facts, at-least(measure-linear, constant-only(9007199254740992.0)))
         back false
       case not(scope.proves(facts, at-least(measure-linear, constant-only(0.0))))
         back false
@@ -7630,6 +8952,14 @@ task down-descends
 
         case some
           take measure
+          case
+            or
+              expr-has-unsafe-number(measure)
+              guards-have-unsafe-number(have)
+              guards-have-unsafe-number(bounds)
+
+            back false
+
           flex components, measure-components-of(measure)
 
           case is-equal(components.length, 0)
@@ -7687,7 +9017,10 @@ task down-descends
 
             # refuse calls discharged only by contradiction
             # between `have` and branch guards (since `have` is
-            # erased in the kernel)
+            # erased in the kernel), or guards with >= 2^53 /
+            # non-finite values
+            case guards-have-unsafe-number(call.guards)
+              back false
             case proves(facts, contradiction)
               back false
 
@@ -7706,10 +9039,12 @@ task down-descends
                 back false
 
             # every measure component must be bounded below by 0
-            # (well-founded on N^k)
+            # (well-founded on N^k) and not provably >= 2^53
             walk linear-components
               take comp-lin
 
+              case proves(facts, at-least(comp-lin, constant-only(9007199254740992.0)))
+                back false
               case not(proves(facts, at-least(comp-lin, constant-only(0.0))))
                 back false
 
@@ -8140,6 +9475,19 @@ task group-is-guarded-cofix
 task flow-cofix-functions
   take program, like list, like statement
   like list, like text
+
+  flex has-flow, false
+
+  walk program
+    take one
+    sift one
+      case record-type
+        case is-equal(flow, true)
+          save has-flow, true
+      miss flex nothing, 0
+
+  case not(has-flow)
+    back make list
 
   flex known, program-calls-of(program)
   flex out, make list

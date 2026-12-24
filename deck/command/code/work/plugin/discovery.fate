@@ -17,6 +17,12 @@
 load @fate/base/bit
   find bitwise-and
 
+load @fate/base/confined-directory
+  find normalize-confined-path
+
+load @fate/base/cryptography/digest
+  find digest-sha256-text
+
 load @fate/base/environment
   find variable
 
@@ -27,6 +33,7 @@ load @fate/base/file/blocking
   find path-entry
   find read, name blocking-read
   find stat, name blocking-stat
+  find try-resolve-real
   find write-path, name blocking-write
 
 load @fate/base/file/directory
@@ -84,7 +91,6 @@ load @fate/base/path
   find directory, name path-directory
   find join, name path-join
   find normalize-path
-  find resolve-path
 
 load @fate/base/text
   find ends-with
@@ -95,7 +101,7 @@ load @fate/base/text
   find substring
 
 load @fate/command/work/small/home-folder
-  find project-home
+  find script-cache-root
   find user-base
 
 load @fate/command/work/plugin/verbs
@@ -181,18 +187,74 @@ task default-discovery-options
       bind path-variable, variable('PATH')
       bind use-cache, true
 
-# Path to the project-scoped plugin cache file under
-# `<project>/.base/@term/code/verb-plugins.json`.
+task canonical-path-best-effort, mark private
+  take target-path, like text
+  like text
+
+  firm normalized, normalize-path(target-path)
+  firm resolved, try-resolve-real(normalized)
+
+  case is-present(resolved)
+    back normalize-path(resolved)
+
+  back normalized
+
+task is-path-within-root-lexical, mark private
+  take candidate-path, like text
+  take root-directory, like text
+  like boolean
+
+  case or(is-absent(candidate-path), is-absent(root-directory))
+    back false
+
+  firm clean-candidate, normalize-path(candidate-path)
+  firm clean-root, normalize-path(root-directory)
+
+  case is-equal(clean-candidate, clean-root)
+    back true
+
+  case is-equal(clean-root, '/')
+    back starts-with(clean-candidate, '/')
+
+  back starts-with(clean-candidate, '{clean-root}/')
+
+# Verify both lexical and canonical realpath containment beneath
+# `root-directory` so symlinks inside an untrusted repository can
+# never escape the package or workspace boundary.
+task is-real-path-within-root, mark private
+  take candidate-path, like text
+  take root-directory, like text
+  like boolean
+
+  case not(is-path-within-root-lexical(candidate-path, root-directory))
+    back false
+
+  case and(blocking-exists(candidate-path), blocking-exists(root-directory))
+    firm real-candidate, try-resolve-real(candidate-path)
+    firm real-root, try-resolve-real(root-directory)
+
+    case and(is-present(real-candidate), is-present(real-root))
+      back is-path-within-root-lexical(real-candidate, real-root)
+
+  back true
+
+# Path to the user-owned plugin discovery cache file under
+# `<XDG_CACHE_HOME>/fate/verb-plugins/<sha256(project-realpath)>.json`.
+# Never reads or writes inside `<project>/.base/`, so cloned
+# repositories cannot ship pre-poisoned plugin caches.
 task plugin-cache-file-path
   take project-directory, like text
   like text
 
-  flex parts
-    like list, like text
-    make list
+  firm canonical-project, canonical-path-best-effort(project-directory)
+  firm digest-hex, digest-sha256-text(canonical-project)
+  firm digest-prefix
+    substring
+      bind value, digest-hex
+      bind start-index, 0
+      bind end-index, 32
 
-  parts.push('verb-plugins.json')
-  back project-home(project-directory, parts)
+  back path-join(path-join(script-cache-root(), 'verb-plugins'), '{digest-prefix}.json')
 
 # Safe wrapper around `blocking-stat` returning mtime in
 # milliseconds, or `0.0` if missing or unreadable.
@@ -454,6 +516,10 @@ task scan-package-directory, mark private
 
       walk declarations.verbs
         take plugin
+
+        case not(is-real-path-within-root(plugin.entry-path, normalized))
+          turn next
+
         flex resolved-package, plugin.package-name
 
         case is-absent(resolved-package)
@@ -472,6 +538,10 @@ task scan-package-directory, mark private
       # `line <directory>` declared by the package.
       walk declarations.line-directories
         take line-directory
+
+        case not(is-real-path-within-root(line-directory, normalized))
+          turn next
+
         record-watched-path(watched, line-directory)
 
         case is-existing-directory(line-directory)
@@ -502,7 +572,7 @@ task scan-package-directory, mark private
 
               firm full-entry, path-join(line-directory, entry-name)
 
-              case is-existing-file(full-entry)
+              case and(is-existing-file(full-entry), is-real-path-within-root(full-entry, normalized))
                 declared-verbs.set(verb-stem, true)
                 scan-state.collected.push
                   make verb-plugin
@@ -650,16 +720,23 @@ task discover-project-tier, mark private
 
           turn next
 
-        firm link-candidate, path-join(link-root, dependency-name)
-        firm base-candidate, path-join(base-root, dependency-name)
-        firm sibling-candidate, path-join(deck-root, unscoped-package-name(dependency-name))
+        firm link-check, normalize-confined-path(link-root, dependency-name)
+        firm base-check, normalize-confined-path(base-root, dependency-name)
+        firm sibling-check, normalize-confined-path(deck-root, unscoped-package-name(dependency-name))
+
+        case or(not(link-check.ok), not(base-check.ok), not(sibling-check.ok))
+          turn next
+
+        firm link-candidate, link-check.normalized
+        firm base-candidate, base-check.normalized
+        firm sibling-candidate, sibling-check.normalized
 
         record-watched-path(watched, link-candidate)
         record-watched-path(watched, base-candidate)
         record-watched-path(watched, sibling-candidate)
 
         fork
-          case is-existing-directory(link-candidate)
+          case and(is-existing-directory(link-candidate), is-real-path-within-root(link-candidate, project-directory))
             scan-package-directory
               bind package-directory, link-candidate
               bind fallback-package-name, dependency-name
@@ -668,7 +745,7 @@ task discover-project-tier, mark private
               bind scan-state, scan-state
           miss
             fork
-              case is-existing-directory(base-candidate)
+              case and(is-existing-directory(base-candidate), is-real-path-within-root(base-candidate, project-directory))
                 scan-package-directory
                   bind package-directory, base-candidate
                   bind fallback-package-name, dependency-name
@@ -676,7 +753,7 @@ task discover-project-tier, mark private
                   bind watched, watched
                   bind scan-state, scan-state
               miss
-                case is-existing-directory(sibling-candidate)
+                case and(is-existing-directory(sibling-candidate), is-real-path-within-root(sibling-candidate, project-directory))
                   scan-package-directory
                     bind package-directory, sibling-candidate
                     bind fallback-package-name, dependency-name
@@ -685,7 +762,7 @@ task discover-project-tier, mark private
                     bind scan-state, scan-state
 
       # Resolve workspace `deck` declarations (`./deck/*` or
-      # direct member paths).
+      # direct member paths), strictly confined inside `project-directory`.
       walk root-manifest.workspace-decks
         take member-pattern
 
@@ -696,7 +773,16 @@ task discover-project-tier, mark private
                 bind value, member-pattern
                 bind start-index, 0
                 bind end-index, subtract(rune-count(member-pattern), 2)
-            firm parent-directory, resolve-path(project-directory, prefix-pattern)
+            firm parent-check, normalize-confined-path(normalize-path(project-directory), prefix-pattern)
+
+            case or(not(parent-check.ok), parent-check.escapes-root)
+              turn next
+
+            firm parent-directory, parent-check.normalized
+
+            case not(is-real-path-within-root(parent-directory, project-directory))
+              turn next
+
             record-watched-path(watched, parent-directory)
 
             case is-existing-directory(parent-directory)
@@ -708,7 +794,7 @@ task discover-project-tier, mark private
 
                 firm child-directory, path-join(parent-directory, child-name)
 
-                case is-existing-directory(child-directory)
+                case and(is-existing-directory(child-directory), is-real-path-within-root(child-directory, project-directory))
                   scan-package-directory
                     bind package-directory, child-directory
                     bind fallback-package-name, child-name
@@ -716,9 +802,14 @@ task discover-project-tier, mark private
                     bind watched, watched
                     bind scan-state, scan-state
           miss
-            firm member-directory, resolve-path(project-directory, member-pattern)
+            firm member-check, normalize-confined-path(normalize-path(project-directory), member-pattern)
 
-            case is-existing-directory(member-directory)
+            case or(not(member-check.ok), member-check.escapes-root)
+              turn next
+
+            firm member-directory, member-check.normalized
+
+            case and(is-existing-directory(member-directory), is-real-path-within-root(member-directory, project-directory))
               scan-package-directory
                 bind package-directory, member-directory
                 bind fallback-package-name, member-pattern
@@ -799,9 +890,14 @@ task discover-global-tier, mark private
 
           turn next
 
-        firm installed-directory, path-join(user-base-directory, dependency-name)
+        firm installed-check, normalize-confined-path(normalize-path(user-base-directory), dependency-name)
 
-        case is-existing-directory(installed-directory)
+        case or(not(installed-check.ok), installed-check.escapes-root)
+          turn next
+
+        firm installed-directory, installed-check.normalized
+
+        case and(is-existing-directory(installed-directory), is-real-path-within-root(installed-directory, user-base-directory))
           scan-package-directory
             bind package-directory, installed-directory
             bind fallback-package-name, dependency-name
@@ -1004,7 +1100,53 @@ task merge-tier-plugins, mark private
 
       builder.higher-tier-verbs.set(verb-name, true)
 
+task is-path-in-path-variable, mark private
+  take entry-path, like text
+  take path-variable, like text
+  like boolean
+
+  case or(is-absent(entry-path), is-absent(path-variable))
+    back false
+
+  flex separator, ':'
+
+  case is-equal(read-platform(), 'win32')
+    save separator, ';'
+
+  walk split(path-variable, separator)
+    take raw-directory
+
+    case is-present(raw-directory)
+      case is-real-path-within-root(entry-path, raw-directory)
+        back true
+
+  back false
+
+task is-valid-cached-plugin, mark private
+  take verb-name, like text
+  take entry-path, like text
+  take source-kind, like text
+  take options, like plugin-discovery-options
+  like boolean
+
+  case or(not(is-valid-verb-name(verb-name)), is-absent(entry-path))
+    back false
+
+  case is-equal(source-kind, 'project')
+    back is-real-path-within-root(entry-path, options.project-directory)
+
+  case is-equal(source-kind, 'global')
+    back is-real-path-within-root(entry-path, options.user-base-directory)
+
+  case is-equal(source-kind, 'path')
+    back is-path-in-path-variable(entry-path, options.path-variable)
+
+  back false
+
 # Try to read and validate the mtime-keyed plugin cache file.
+# Rejects empty `watched` arrays, missing project-directory watches,
+# mismatched project/user/PATH keys, or any plugin entry escaping
+# its authorized discovery tier.
 task try-read-plugin-cache, mark private
   take cache-path, like text
   take options, like plugin-discovery-options
@@ -1012,6 +1154,8 @@ task try-read-plugin-cache, mark private
 
   case not(blocking-exists(cache-path))
     back make none
+
+  firm normalized-project, normalize-path(options.project-directory)
 
   sift safe-read-text(cache-path)
     case none
@@ -1028,7 +1172,10 @@ task try-read-plugin-cache, mark private
 
         firm version, field-number(parsed, 'version')
 
-        case not(is-equal(version, 1.0))
+        case not(is-equal(version, 2.0))
+          back make none
+
+        case is-unequal(field-text(parsed, 'project_directory'), normalized-project)
           back make none
 
         case is-unequal(field-text(parsed, 'path_variable'), options.path-variable)
@@ -1043,6 +1190,11 @@ task try-read-plugin-cache, mark private
           back make none
 
         firm watched-count, array-size(watched-array)
+
+        case is-below(watched-count, 1)
+          back make none
+
+        flex watched-project-root, false
         flex watched-index, 0
 
         walk case, is-below(watched-index, watched-count)
@@ -1052,6 +1204,13 @@ task try-read-plugin-cache, mark private
             back make none
 
           firm entry-path, field-text(entry, 'path')
+
+          case is-absent(entry-path)
+            back make none
+
+          case is-equal(normalize-path(entry-path), normalized-project)
+            save watched-project-root, true
+
           firm expected-exists, field-boolean(entry, 'exists')
           firm expected-changed, field-number(entry, 'changed')
           firm expected-size, field-number(entry, 'size')
@@ -1073,6 +1232,9 @@ task try-read-plugin-cache, mark private
 
           save watched-index, add(watched-index, 1)
 
+        case not(watched-project-root)
+          back make none
+
         firm plugins-array, get-field(parsed, 'plugins')
         firm conflicts-array, get-field(parsed, 'conflicts')
 
@@ -1088,13 +1250,26 @@ task try-read-plugin-cache, mark private
 
         walk case, is-below(plugin-index, plugin-count)
           firm item, array-item(plugins-array, plugin-index)
+
+          case not(is-object(item))
+            back make none
+
+          firm cached-verb, field-text(item, 'verb')
+          firm cached-package, field-text(item, 'package_name')
+          firm cached-entry, field-text(item, 'entry_path')
+          firm cached-summary, field-text(item, 'summary')
+          firm cached-kind, field-text(item, 'source_kind')
+
+          case not(is-valid-cached-plugin(cached-verb, cached-entry, cached-kind, options))
+            back make none
+
           plugins.push
             make verb-plugin
-              bind verb, field-text(item, 'verb')
-              bind package-name, field-text(item, 'package_name')
-              bind entry-path, field-text(item, 'entry_path')
-              bind summary, field-text(item, 'summary')
-              bind source-kind, field-text(item, 'source_kind')
+              bind verb, cached-verb
+              bind package-name, cached-package
+              bind entry-path, cached-entry
+              bind summary, cached-summary
+              bind source-kind, cached-kind
           save plugin-index, add(plugin-index, 1)
 
         flex conflicts
@@ -1136,35 +1311,8 @@ task try-read-plugin-cache, mark private
         take problem
         back make none
 
-# Refresh an already-watched path fingerprint after creating the
-# cache directory so creating `.base/@term/code` never
-# self-invalidates the cache.
-task refresh-watched-path, mark private
-  take watched, like watched-store
-  take target-path, like text
-  like void
-
-  case or(is-absent(target-path), not(watched.entries.has(target-path)))
-    back
-
-  firm refreshed-exists, blocking-exists(target-path)
-  flex refreshed-changed, 0.0
-  flex refreshed-size, 0.0
-
-  case refreshed-exists
-    save refreshed-changed, safe-changed-time(target-path)
-    save refreshed-size, safe-byte-size(target-path)
-
-  watched.entries.set
-    target-path
-    make watched-entry
-      bind path, target-path
-      bind exists, refreshed-exists
-      bind changed, refreshed-changed
-      bind size, refreshed-size
-
 # Persist the discovered catalog and watched mtime fingerprints
-# to `<project>/.base/@term/code/verb-plugins.json`.
+# to the user-owned cache under `<XDG_CACHE_HOME>/fate/verb-plugins/`.
 task write-plugin-cache, mark private
   take cache-path, like text
   take options, like plugin-discovery-options
@@ -1176,14 +1324,12 @@ task write-plugin-cache, mark private
     mark unsafe
     make-directory(path-directory(cache-path))
 
-    case is-present(options.project-directory)
-      firm normalized-project, normalize-path(options.project-directory)
-      refresh-watched-path(watched, normalized-project)
-      refresh-watched-path(watched, path-join(normalized-project, '.base'))
+    firm normalized-project, normalize-path(options.project-directory)
 
     flex root, make-object()
 
-    save root, set-field(root, 'version', from-number(1.0))
+    save root, set-field(root, 'version', from-number(2.0))
+    save root, set-field(root, 'project_directory', from-text(normalized-project))
     save root, set-field(root, 'path_variable', from-text(options.path-variable))
     save root, set-field(root, 'user_base_directory', from-text(options.user-base-directory))
 

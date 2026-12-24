@@ -43,6 +43,7 @@ load @fate/base/text
   find split
   find starts-with
   find substring
+  find rune-code-at
   find rune-count
   find index-of
   find replace-all
@@ -58,13 +59,6 @@ load @fate/base/hash
 
 load @fate/base/uuid
   find version4
-
-load @fate/base/environment
-  find variable, name environment-variable
-  find has-variable
-
-load @fate/base/machine
-  find read-platform, name current-platform
 
 load @fate/base/task
   find handle
@@ -89,12 +83,12 @@ load @fate/base/cryptography/digest
   find sha256
   find sha512
 
-load @fate/base/process/run
-  find run, name run-command
-
 load @fate/base/file
   find write, name write-text-file
   find write-bytes
+
+load @fate/base/file/permission
+  find write, name write-mode
 
 load @fate/base/file/link
   find make, name make-link
@@ -127,6 +121,14 @@ load ./content-hash
 load ./registry/fetching
   find fetch-tarball
 
+load ./oci/archive
+  find archive-entry
+  find check-archive-path
+  find unpack-archive
+
+load ./oci/artifact-format
+  find unpacked-limit
+
 load ./oci/routing
   find oci-route-of
   find transport-for
@@ -137,6 +139,8 @@ load ./oci/version/installing
   find read-oci-version
   find install-oci-version
   find link-to-store
+  find max-archive-files
+  find validate-archive-entries
   find version-expect
 
 load ./oci/registry/transport
@@ -240,6 +244,114 @@ task unlink-quietly, mark private
     take missing
     firm nothing, 0
 
+# Validate a single lowercase kebab-case package or scope segment:
+# must start with [a-z0-9] (preventing leading `-` option injection)
+# and contain only [a-z0-9-].
+task is-valid-package-segment, mark private
+  take segment, like text
+  like boolean
+
+  firm length, rune-count(segment)
+
+  case or(is-equal(length, 0), is-above(length, 100))
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, length)
+    firm code, rune-code-at(segment, index)
+    firm is-digit, and(is-minimum(code, 48), is-maximum(code, 57))
+    firm is-lower, and(is-minimum(code, 97), is-maximum(code, 122))
+    firm is-hyphen, is-equal(code, 45)
+
+    case is-equal(index, 0)
+      case not(or(is-digit, is-lower))
+        back false
+
+    case not(or(is-digit, is-lower, is-hyphen))
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+# Strict package name grammar: `^(@[a-z0-9][a-z0-9-]*/)?[a-z0-9][a-z0-9-]*$`
+# (rejects traversal segments, absolute paths, slashes, backslashes,
+# NUL bytes, whitespace, and option-like leading hyphens).
+task is-valid-package-name
+  take name, like text
+  like boolean
+
+  firm length, rune-count(name)
+
+  case or(is-equal(length, 0), is-above(length, 214))
+    back false
+
+  firm parts, split(name, '/')
+
+  case is-equal(parts.length, 1)
+    back is-valid-package-segment(get(parts, 0))
+
+  case is-equal(parts.length, 2)
+    firm scope-segment, get(parts, 0)
+    firm package-segment, get(parts, 1)
+
+    case not(starts-with(scope-segment, '@'))
+      back false
+
+    firm bare-scope, substring(scope-segment, 1)
+
+    back
+      and
+        is-valid-package-segment(bare-scope)
+        is-valid-package-segment(package-segment)
+
+  back false
+
+task assert-valid-package-name, mark private
+  take name, like text
+  like void
+
+  case not(is-valid-package-name(name))
+    halt package-install-failure
+      bind target, name
+      bind detail, 'invalid package name (must match ^(@[a-z0-9][a-z0-9-]*/)?[a-z0-9][a-z0-9-]*$)'
+
+task assert-valid-version-segment, mark private
+  take version-text, like text
+  like void
+
+  firm length, rune-count(version-text)
+
+  case
+    or
+      is-equal(length, 0)
+      is-above(length, 128)
+      is-equal(version-text, '.')
+      is-equal(version-text, '..')
+
+    halt package-install-failure
+      bind target, version-text
+      bind detail, 'invalid package version path segment'
+
+  flex index, 0
+
+  walk case, is-below(index, length)
+    firm code, rune-code-at(version-text, index)
+
+    case
+      or
+        is-equal(code, 0)
+        is-equal(code, 47)
+        is-equal(code, 92)
+        is-equal(code, 58)
+
+      halt package-install-failure
+        bind target, version-text
+        bind detail, 'package version contains forbidden path separator or NUL byte'
+
+    save index, add(index, 1)
+
 # Virtual store key for a resolved deck under `link/.store/`:
 # `@scope/name` at `1.0.0` becomes `scope+name@1.0.0`, and an
 # unscoped `name` at `1.0.0` becomes `name@1.0.0`.
@@ -247,6 +359,9 @@ task virtual-store-key
   take name, like text
   take code-text, like text
   like text
+
+  assert-valid-package-name(name)
+  assert-valid-version-segment(code-text)
 
   flex normalized, name
 
@@ -268,6 +383,9 @@ task deck-folder, mark private
   take code-text, like text
   take by-name, like boolean
   like text
+
+  assert-valid-package-name(name)
+  assert-valid-version-segment(code-text)
 
   case by-name
     case or(is-equal(name, '@fate/code'), is-equal(name, '@term/code'))
@@ -302,6 +420,8 @@ task link-target, mark private
   take link-dir, like text
   take name, like text
   like text
+
+  assert-valid-package-name(name)
 
   firm parts, split(name, '/')
 
@@ -500,20 +620,98 @@ task warn-indented, mark private
     take problem
     firm dropped, problem
 
-# Portable tar binary: on Windows use System32\tar.exe so Git
-# for Windows GNU tar does not misread `C:\...` as a remote host
-task tar-executable, mark private
-  like text
+# Unpack a registry `.tgz` archive strictly in pure Fate using the
+# vetted OCI ustar reader (`unpack-archive`), stripping one leading
+# archive directory component (`--strip-components=1`) and enforcing
+# full path confinement, regular-file/directory-only filtering,
+# reserved install marker rejection, file-count caps, and byte caps.
+task unpack-stripped-tarball
+  take tarball, like bytes
+  take limit, like number
+  like list, like archive-entry
 
-  case is-unequal(current-platform(), 'win32')
-    back 'tar'
+  flex raw-entries, like list, like archive-entry
+    make list
 
-  flex root, 'C:\\Windows'
+  fork
+    mark unsafe
+    save raw-entries, unpack-archive(tarball, limit)
 
-  case has-variable('SystemRoot')
-    save root, environment-variable('SystemRoot')
+  halt take
+    take problem
+    flex detail, 'archive layer failed validation'
 
-  back path-join(path-join(root, 'System32'), 'tar.exe')
+    case is-equal(problem.form, 'oci-failure')
+      save detail, '{problem.link.thing}'
+
+    halt package-install-failure
+      bind target, 'tarball'
+      bind detail, detail
+
+  flex stripped, like list, like archive-entry
+    make list
+
+  walk raw-entries
+    take entry, like archive-entry
+    firm slash, index-of(entry.path, '/')
+
+    case is-below(slash, 0)
+      turn next
+
+    firm stripped-path, substring(entry.path, add(slash, 1))
+
+    case is-absent(stripped-path)
+      turn next
+
+    firm is-reserved-marker
+      or
+        is-equal(stripped-path, '.integrity')
+        is-equal(stripped-path, '.digest')
+        is-equal(stripped-path, '.term-digest')
+
+    case is-reserved-marker
+      halt package-install-failure
+        bind target, stripped-path
+        bind detail, 'archive entry attempts to forge a reserved install marker'
+
+    fork
+      mark unsafe
+      check-archive-path(stripped-path)
+
+    halt take
+      take problem
+      flex detail, 'archive entry path failed validation'
+
+      case is-equal(problem.form, 'oci-failure')
+        save detail, '{problem.link.thing}'
+
+      halt package-install-failure
+        bind target, stripped-path
+        bind detail, detail
+
+    stripped.push
+      make archive-entry
+        bind path, stripped-path
+        bind kind, entry.kind
+        bind executable, entry.executable
+        bind bytes, entry.bytes
+
+  fork
+    mark unsafe
+    validate-archive-entries(stripped, max-archive-files(), limit)
+
+  halt take
+    take problem
+    flex detail, 'archive entries failed safety limits'
+
+    case is-equal(problem.form, 'oci-failure')
+      save detail, '{problem.link.thing}'
+
+    halt package-install-failure
+      bind target, 'tarball'
+      bind detail, detail
+
+  back stripped
 
 # Recursive directory copy fallback when folder symlinks or
 # junctions fail (e.g. Windows EPERM without Developer Mode)
@@ -606,10 +804,11 @@ task integrity-marker-matches, mark private
     take unread
     back false
 
-# Atomically unpack a tarball into a temporary staging folder,
-# link files into the store, write the `.integrity` marker LAST,
-# and rename into `deck-dir` so interrupted extractions never
-# leave a partial directory behind.
+# Atomically unpack a tarball in pure Fate into a temporary staging
+# folder, link files into the store, write the `.integrity` marker
+# LAST, and rename into `deck-dir` so interrupted extractions never
+# leave a partial directory behind and no external `tar` subprocess
+# is ever executed.
 task extract-and-link, mark private
   take tarball, like bytes
   take deck-dir, like text
@@ -619,28 +818,42 @@ task extract-and-link, mark private
   make-folder(path-directory(deck-dir))
 
   firm staging, '{deck-dir}.staging-{version4()}'
-  firm archive, '{staging}.tgz'
 
   make-folder(staging)
 
   fork
     mark unsafe
-    write-bytes(archive, tarball)
-    firm args
-      make list
-        'xzf'
-        archive
-        '-C'
-        staging
-        '--strip-components=1'
-    firm tar-bin, tar-executable()
-    firm outcome, run-command(tar-bin, args)
-    case not(is-equal(outcome.code, 0))
-      halt package-install-failure
-        bind target, tar-bin
-        bind detail, outcome.error
+    firm entries, unpack-stripped-tarball(tarball, unpacked-limit())
+    firm staging-root, resolve-path(staging, '.')
 
-    unlink-quietly(archive)
+    walk entries
+      take entry, like archive-entry
+      firm destination, resolve-path(staging-root, entry.path)
+
+      firm confined
+        or
+          is-equal(destination, staging-root)
+          starts-with(destination, '{staging-root}/')
+
+      case not(confined)
+        halt package-install-failure
+          bind target, entry.path
+          bind detail, 'archive entry resolves outside staging root'
+
+      fork
+        case is-equal(entry.kind, 'directory')
+          make-folder(destination)
+        miss
+          make-folder(path-directory(destination))
+          write-bytes(destination, entry.bytes)
+
+          flex mode, 292
+
+          case entry.executable
+            save mode, 365
+
+          write-mode(destination, mode)
+
     link-to-store(staging)
 
     case not(is-absent(integrity-hash))
@@ -654,7 +867,6 @@ task extract-and-link, mark private
 
   halt take
     take refused
-    unlink-quietly(archive)
     unlink-quietly(staging)
 
     halt kink, refused
@@ -1170,6 +1382,8 @@ task dev-unlink
   take name, like text
   like void
 
+  assert-valid-package-name(name)
+
   firm link-dir, link-folder(root)
   firm parts, split(name, '/')
   flex target, path-join(link-dir, name)
@@ -1189,6 +1403,8 @@ task dev-unlink
 task global-link-path, mark private
   take full-name, like text
   like text
+
+  assert-valid-package-name(full-name)
 
   back path-join(path-join(get-store-root(), 'link'), full-name)
 

@@ -57,11 +57,30 @@ task escape-double-quoted, mark private
 
   back replace-all(step-four, '\t', '\\t')
 
+task escape-kotlin-double-quoted, mark private
+  take value, like text
+  like text
+
+  firm base, escape-double-quoted(value)
+
+  back replace-all(base, '$', '\\$')
+
 task quote-literal, mark private
   take value, like text
   like text
 
   back '"{escape-double-quoted(value)}"'
+
+task quote-literal-for, mark private
+  take target, like command-target
+  take value, like text
+  like text
+
+  sift target
+    case kotlin
+      back '"{escape-kotlin-double-quoted(value)}"'
+    miss
+      back quote-literal(value)
 
 task find-option, mark private
   take options, like list, like command-option-entry
@@ -164,7 +183,7 @@ task render-arg-expression, mark private
   case is-equal(argument.parts.length, 0)
     fork
       case shell-escape
-        back quote-literal('\'\'')
+        back quote-literal-for(target, '\'\'')
       miss
         back '""'
 
@@ -175,7 +194,7 @@ task render-arg-expression, mark private
     sift only
       case literal-part
         take text, name piece
-        back quote-literal(piece)
+        back quote-literal-for(target, piece)
 
       case interpolation-part
         take expression
@@ -231,7 +250,7 @@ task render-arg-expression, mark private
     sift part
       case literal-part
         take text, name piece
-        chunks.push(quote-literal(piece))
+        chunks.push(quote-literal-for(target, piece))
 
       case interpolation-part
         take expression
@@ -439,11 +458,11 @@ task emit-typescript-stage, mark private
 
   flex option-fields, make list
 
-  fork
-    case stage.shell-enabled
-      option-fields.push('shell: true')
-    miss
-      option-fields.push('shell: false')
+  # Always keep `shell: false` so POSIX-quoted arguments are never
+  # forwarded to `cmd.exe` on Windows (`win32`). Explicit shell
+  # stages invoke `/bin/sh -c` directly on POSIX and fail closed
+  # on `win32`.
+  option-fields.push('shell: false')
 
   fork
     case synchronous
@@ -482,10 +501,27 @@ task emit-typescript-stage, mark private
   firm program, render-arg-expression(target, stage.program, stage.shell-enabled)
 
   fork
-    case synchronous
-      lines.push '  const {binding-name} = __cp.spawnSync({program}, [{rendered-arguments.join(', ')}], \{ {option-fields.join(', ')} \});'
+    case stage.shell-enabled
+      flex shell-parts, make list
+      shell-parts.push(program)
+
+      walk rendered-arguments
+        take rendered-argument
+        shell-parts.push(rendered-argument)
+
+      lines.push '  if (process.platform === "win32") \{ throw new Error("POSIX shell command stage cannot run on win32"); \}'
+
+      fork
+        case synchronous
+          lines.push '  const {binding-name} = __cp.spawnSync("/bin/sh", ["-c", [{shell-parts.join(', ')}].join(" ")], \{ {option-fields.join(', ')} \});'
+        miss
+          lines.push '  const {binding-name} = __cp.spawn("/bin/sh", ["-c", [{shell-parts.join(', ')}].join(" ")], \{ {option-fields.join(', ')} \});'
     miss
-      lines.push '  const {binding-name} = __cp.spawn({program}, [{rendered-arguments.join(', ')}], \{ {option-fields.join(', ')} \});'
+      fork
+        case synchronous
+          lines.push '  const {binding-name} = __cp.spawnSync({program}, [{rendered-arguments.join(', ')}], \{ {option-fields.join(', ')} \});'
+        miss
+          lines.push '  const {binding-name} = __cp.spawn({program}, [{rendered-arguments.join(', ')}], \{ {option-fields.join(', ')} \});'
 
   back lines.join('\n')
 
@@ -647,9 +683,6 @@ task emit-swift-pipeline, mark private
 
     lines.push('  do \{ try {name}.run() \} catch \{ return (code: 1, stdout: "", stderr: String(describing: error)) \}')
 
-    case stage.wait-for-exit
-      lines.push('  {name}.waitUntilExit()')
-
     save index, add(index, 1)
 
   firm final-stage, pipeline.stages.get(last-index)
@@ -657,12 +690,41 @@ task emit-swift-pipeline, mark private
 
   fork
     case final-stage.wait-for-exit
-      lines.push('  let stdoutText = String(data: stdoutPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""')
       fork
         case final-merge
+          lines.push('  let stdoutText = String(data: stdoutPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""')
+
+          flex wait-index, 0
+
+          walk case, is-below(wait-index, count)
+            lines.push('  process{wait-index}.waitUntilExit()')
+            save wait-index, add(wait-index, 1)
+
           lines.push('  return (code: process{last-index}.terminationStatus, stdout: stdoutText, stderr: "")')
         miss
-          lines.push('  let stderrText = String(data: stderrPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""')
+          lines.push('  var stdoutData = Data()')
+          lines.push('  var stderrData = Data()')
+          lines.push('  let drainGroup = DispatchGroup()')
+          lines.push('  drainGroup.enter()')
+          lines.push('  DispatchQueue.global().async \{')
+          lines.push('    stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()')
+          lines.push('    drainGroup.leave()')
+          lines.push('  \}')
+          lines.push('  drainGroup.enter()')
+          lines.push('  DispatchQueue.global().async \{')
+          lines.push('    stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()')
+          lines.push('    drainGroup.leave()')
+          lines.push('  \}')
+          lines.push('  drainGroup.wait()')
+
+          flex wait-index, 0
+
+          walk case, is-below(wait-index, count)
+            lines.push('  process{wait-index}.waitUntilExit()')
+            save wait-index, add(wait-index, 1)
+
+          lines.push('  let stdoutText = String(data: stdoutData, encoding: .utf8) ?? ""')
+          lines.push('  let stderrText = String(data: stderrData, encoding: .utf8) ?? ""')
           lines.push('  return (code: process{last-index}.terminationStatus, stdout: stdoutText, stderr: stderrText)')
     miss
       lines.push('  return (code: 0, stdout: "", stderr: "")')
@@ -721,7 +783,7 @@ task emit-kotlin-pipeline, mark private
     firm directory, option-working-directory(stage.options)
 
     case is-present(directory)
-      lines.push('  {name}.directory(java.io.File({quote-literal(directory)}))')
+      lines.push('  {name}.directory(java.io.File({quote-literal-for(target, directory)}))')
 
     case option-boolean-or(stage.options, 'merge-output', false)
       lines.push('  {name}.redirectErrorStream(true)')
@@ -731,7 +793,7 @@ task emit-kotlin-pipeline, mark private
 
     walk option-environment-entries(stage.options)
       take entry
-      lines.push '  {name}.environment()[{quote-literal(entry.name)}] = {quote-literal(entry.value)}'
+      lines.push '  {name}.environment()[{quote-literal-for(target, entry.name)}] = {quote-literal-for(target, entry.value)}'
 
     save index, add(index, 1)
 
@@ -748,16 +810,25 @@ task emit-kotlin-pipeline, mark private
 
   fork
     case final-stage.wait-for-exit
+      lines.push('  var stdoutText = ""')
+      lines.push('  var stderrText = ""')
+      lines.push('  val stdoutReader = Thread \{ stdoutText = process.inputStream.bufferedReader().use \{ it.readText() \} \}')
+      lines.push('  val stderrReader = Thread \{ stderrText = process.errorStream.bufferedReader().use \{ it.readText() \} \}')
+      lines.push('  stdoutReader.start()')
+      lines.push('  stderrReader.start()')
+
       fork
         case is-above(timeout, 0)
           lines.push('  val finished = process.waitFor({timeout}L, java.util.concurrent.TimeUnit.MILLISECONDS)')
           lines.push('  if (!finished) \{ process.destroyForcibly() \}')
           lines.push('  val exitCode = if (finished) process.exitValue() else 124')
+          lines.push('  stdoutReader.join(1000L)')
+          lines.push('  stderrReader.join(1000L)')
         miss
           lines.push('  val exitCode = process.waitFor()')
+          lines.push('  stdoutReader.join()')
+          lines.push('  stderrReader.join()')
 
-      lines.push('  val stdoutText = process.inputStream.bufferedReader().readText()')
-      lines.push('  val stderrText = process.errorStream.bufferedReader().readText()')
       lines.push('  Triple(exitCode, stdoutText, stderrText)')
     miss
       lines.push('  Triple(0, "", "")')
