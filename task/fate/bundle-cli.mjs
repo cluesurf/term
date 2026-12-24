@@ -128,7 +128,7 @@ function resolvePortManifestPath() {
   if (existsSync(fateManifest)) {
     return fateManifest
   }
-  const termManifest = '.base/@term/code/port-build.json'
+  const termManifest = '.base/@fate/code/port-build.json'
   if (existsSync(termManifest)) {
     return termManifest
   }

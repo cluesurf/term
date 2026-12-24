@@ -211,6 +211,7 @@ export interface VscodeModule {
     }
   }
   workspace: {
+    isTrusted?: boolean
     workspaceFolders?: readonly VscodeWorkspaceFolder[]
     textDocuments: readonly VscodeTextDocument[]
     getConfiguration(section: string): VscodeWorkspaceConfiguration
@@ -337,13 +338,11 @@ interface ProofPanelMessage {
 }
 
 function isTermLanguageId(languageId: unknown): boolean {
-  return languageId === 'fate' || languageId === 'term' || languageId === 'tree'
+  return languageId === 'fate'
 }
 
 function termBinaryNames(): string[] {
-  return process.platform === 'win32'
-    ? ['fate.exe', 'fate.cmd', 'term.exe', 'term.cmd']
-    : ['fate', 'term']
+  return process.platform === 'win32' ? ['fate.exe', 'fate.cmd'] : ['fate']
 }
 
 function findProjectDirectory(startPath: string, fallback: string): string {
@@ -359,11 +358,7 @@ function findProjectDirectory(startPath: string, fallback: string): string {
     // ignore stat errors and continue from startPath
   }
   for (let depth = 0; depth < 16; depth++) {
-    if (
-      fs.existsSync(path.join(current, 'deck.fate')) ||
-      fs.existsSync(path.join(current, 'deck.term')) ||
-      fs.existsSync(path.join(current, 'deck.tree'))
-    ) {
+    if (fs.existsSync(path.join(current, 'deck.fate'))) {
       return current
     }
     const parent = path.dirname(current)
@@ -375,29 +370,16 @@ function findProjectDirectory(startPath: string, fallback: string): string {
   return fallback
 }
 
+function isWorkspaceTrusted(vscode: VscodeModule): boolean {
+  return vscode?.workspace?.isTrusted === true
+}
+
 function findNativeTermBinary(vscode: VscodeModule): string {
   const binaryNames = termBinaryNames()
-  const folders = vscode?.workspace?.workspaceFolders ?? []
-  for (const folder of folders) {
-    if (folder?.uri?.fsPath) {
-      for (const binaryName of binaryNames) {
-        const nativeBinary = path.join(folder.uri.fsPath, 'host', 'native', binaryName)
-        if (fs.existsSync(nativeBinary)) {
-          return nativeBinary
-        }
-        const localBinary = path.join(folder.uri.fsPath, 'host', binaryName)
-        if (fs.existsSync(localBinary)) {
-          return localBinary
-        }
-      }
-    }
-  }
-  for (const scope of ['@fate', '@term']) {
-    for (const binaryName of binaryNames) {
-      const homeBinary = path.join(os.homedir(), '.base', scope, 'code', 'call', binaryName)
-      if (fs.existsSync(homeBinary)) {
-        return homeBinary
-      }
+  for (const binaryName of binaryNames) {
+    const homeBinary = path.join(os.homedir(), '.base', '@fate', 'code', 'call', binaryName)
+    if (fs.existsSync(homeBinary)) {
+      return homeBinary
     }
   }
   const rawPath = String(process.env.PATH || '')
@@ -416,48 +398,66 @@ function findNativeTermBinary(vscode: VscodeModule): string {
       }
     }
   }
+  if (isWorkspaceTrusted(vscode)) {
+    const folders = vscode?.workspace?.workspaceFolders ?? []
+    for (const folder of folders) {
+      if (folder?.uri?.fsPath) {
+        for (const binaryName of binaryNames) {
+          const nativeBinary = path.join(folder.uri.fsPath, 'host', 'native', binaryName)
+          if (fs.existsSync(nativeBinary)) {
+            return nativeBinary
+          }
+          const localBinary = path.join(folder.uri.fsPath, 'host', binaryName)
+          if (fs.existsSync(localBinary)) {
+            return localBinary
+          }
+        }
+      }
+    }
+  }
   return ''
 }
 
 function resolveTermCli(vscode: VscodeModule, initialRoots: string[]): ResolvedCli {
-  const roots = [...initialRoots]
-  const folders = vscode.workspace.workspaceFolders ?? []
-  for (const folder of folders) {
-    if (folder?.uri?.fsPath) {
-      roots.push(folder.uri.fsPath)
-    }
-  }
+  const trusted = isWorkspaceTrusted(vscode)
   const binaryNames = termBinaryNames()
-  for (const root of roots) {
-    if (!root) {
-      continue
-    }
-    for (const binaryName of binaryNames) {
-      const nativeBinary = path.join(root, 'host', 'native', binaryName)
-      if (fs.existsSync(nativeBinary)) {
-        return { command: nativeBinary, prefixArguments: [] }
-      }
-      const localBinary = path.join(root, 'host', binaryName)
-      if (fs.existsSync(localBinary)) {
-        return { command: localBinary, prefixArguments: [] }
-      }
+  for (const binaryName of binaryNames) {
+    const homeBinary = path.join(os.homedir(), '.base', '@fate', 'code', 'call', binaryName)
+    if (fs.existsSync(homeBinary)) {
+      return { command: homeBinary, prefixArguments: [] }
     }
   }
-  for (const scope of ['@fate', '@term']) {
-    for (const binaryName of binaryNames) {
-      const homeBinary = path.join(os.homedir(), '.base', scope, 'code', 'call', binaryName)
-      if (fs.existsSync(homeBinary)) {
-        return { command: homeBinary, prefixArguments: [] }
+  if (trusted) {
+    const roots = [...initialRoots]
+    const folders = vscode.workspace.workspaceFolders ?? []
+    for (const folder of folders) {
+      if (folder?.uri?.fsPath) {
+        roots.push(folder.uri.fsPath)
       }
     }
-  }
-  for (const root of roots) {
-    if (!root) {
-      continue
+    for (const root of roots) {
+      if (!root) {
+        continue
+      }
+      for (const binaryName of binaryNames) {
+        const nativeBinary = path.join(root, 'host', 'native', binaryName)
+        if (fs.existsSync(nativeBinary)) {
+          return { command: nativeBinary, prefixArguments: [] }
+        }
+        const localBinary = path.join(root, 'host', binaryName)
+        if (fs.existsSync(localBinary)) {
+          return { command: localBinary, prefixArguments: [] }
+        }
+      }
     }
-    const lineScript = path.join(root, 'host', 'line.js')
-    if (fs.existsSync(lineScript)) {
-      return { command: process.execPath, prefixArguments: [lineScript] }
+    for (const root of roots) {
+      if (!root) {
+        continue
+      }
+      const lineScript = path.join(root, 'host', 'line.js')
+      if (fs.existsSync(lineScript)) {
+        return { command: process.execPath, prefixArguments: [lineScript] }
+      }
     }
   }
   return { command: 'fate', prefixArguments: [] }
@@ -465,7 +465,7 @@ function resolveTermCli(vscode: VscodeModule, initialRoots: string[]): ResolvedC
 
 function quoteShellToken(text: string): string {
   if (process.platform === 'win32') {
-    return '"' + text.replace(/"/g, '\\"') + '"'
+    return "'" + text.replace(/'/g, "''") + "'"
   }
   return "'" + text.replace(/'/g, "'\\''") + "'"
 }
@@ -612,23 +612,14 @@ export function stdioTransport(languageClient: LanguageClientModule): number {
 }
 
 export function configuredServerPath(vscode: VscodeModule): string {
-  const fatePath = String(
-    vscode.workspace.getConfiguration('fate').get('server.path', '') || '',
-  ).trim()
-  if (fatePath) {
-    return fatePath
+  if (!isWorkspaceTrusted(vscode)) {
+    return ''
   }
-  return String(vscode.workspace.getConfiguration('term').get('server.path', '') || '').trim()
+  return String(vscode.workspace.getConfiguration('fate').get('server.path', '') || '').trim()
 }
 
 export function configuredServerMode(vscode: VscodeModule): string {
-  const fateMode = String(
-    vscode.workspace.getConfiguration('fate').get('server.mode', '') || '',
-  ).trim()
-  if (fateMode) {
-    return fateMode.toLowerCase()
-  }
-  return String(vscode.workspace.getConfiguration('term').get('server.mode', 'auto') || 'auto')
+  return String(vscode.workspace.getConfiguration('fate').get('server.mode', 'auto') || 'auto')
     .trim()
     .toLowerCase()
 }
@@ -684,10 +675,6 @@ export function clientOptions(
     documentSelector: [
       { scheme: 'file', language: 'fate' },
       { scheme: 'untitled', language: 'fate' },
-      { scheme: 'file', language: 'term' },
-      { scheme: 'untitled', language: 'term' },
-      { scheme: 'file', language: 'tree' },
-      { scheme: 'untitled', language: 'tree' },
     ],
     synchronize: {
       fileEvents: watcher,
@@ -804,8 +791,8 @@ export function stopClientPromise(
 }
 
 // Run `fate <verb> <file>` (with optional `--case <name>` for
-// `test`) from the file's nearest deck.fate/deck.term/deck.tree
-// folder in a reusable "Fate" integrated terminal.
+// `test`) from the file's nearest deck.fate folder in a reusable
+// "Fate" integrated terminal.
 export function runInTermTerminal(
   vscode: VscodeModule,
   verb: string,
@@ -838,7 +825,7 @@ export function runInTermTerminal(
 
   const filePath = resolveFilePath(targetArgument)
   if (!filePath) {
-    void vscode.window.showInformationMessage('Open a saved .fate, .term, or .tree file to run Fate.')
+    void vscode.window.showInformationMessage('Open a saved .fate file to run Fate.')
     return
   }
 
@@ -875,7 +862,7 @@ export function runInTermTerminal(
 // Register the read-only `fate-emit://`
 // TextDocumentContentProvider and `fate.showGeneratedCode`
 // QuickPick command, opening generated code beside the active
-// `.fate`/`.term`/`.tree` editor and refreshing on edit and save.
+// `.fate` editor and refreshing on edit and save.
 export function startEmitPreview(
   vscode: VscodeModule,
   context: VscodeExtensionContext,
@@ -941,7 +928,7 @@ export function startEmitPreview(
       const target = (uri.authority || 'typescript').toLowerCase()
       const sourceUri = parseSourceQuery(uri.query)
       if (!sourceUri) {
-        return '// No source .fate, .term, or .tree document URI specified.\n'
+        return '// No source .fate document URI specified.\n'
       }
       const client = getClient()
       if (!client) {
@@ -979,7 +966,7 @@ export function startEmitPreview(
         lastTermUri = editor.document.uri.toString()
         return lastTermUri
       }
-      if (editor.document.uri.scheme === 'fate-emit' || editor.document.uri.scheme === 'term-emit') {
+      if (editor.document.uri.scheme === 'fate-emit') {
         const fromQuery = parseSourceQuery(editor.document.uri.query)
         if (fromQuery) {
           return fromQuery
@@ -993,7 +980,7 @@ export function startEmitPreview(
     const sourceUri = activeTermUri()
     if (!sourceUri) {
       void vscode.window.showInformationMessage(
-        'Open a .fate, .term, or .tree file to show generated code.',
+        'Open a .fate file to show generated code.',
       )
       return
     }
@@ -1007,10 +994,7 @@ export function startEmitPreview(
     try {
       const parsed = vscode.Uri.parse(sourceUri)
       const baseName = path.basename(parsed.path || 'preview.fate')
-      stem =
-        baseName.endsWith('.fate') || baseName.endsWith('.term') || baseName.endsWith('.tree')
-          ? baseName.slice(0, -5)
-          : baseName
+      stem = baseName.endsWith('.fate') ? baseName.slice(0, -5) : baseName
     } catch {
       // fall back to default preview stem
     }
@@ -1084,10 +1068,7 @@ export function startEmitPreview(
   })
 
   const onClose = vscode.workspace.onDidCloseTextDocument((document) => {
-    if (
-      !document ||
-      (document.uri.scheme !== 'fate-emit' && document.uri.scheme !== 'term-emit')
-    ) {
+    if (!document || document.uri.scheme !== 'fate-emit') {
       return
     }
     const sourceUri = parseSourceQuery(document.uri.query)
@@ -1123,8 +1104,8 @@ export function refreshEmitPreviews(
 }
 
 // Register zero-config F5 debugging (`type: "fate"`): fills
-// active `.fate`/`.term`/`.tree` launch config when no launch.json
-// exists and spawns `fate debug --dap` via the resolved CLI.
+// active `.fate` launch config when no launch.json exists and
+// spawns `fate debug --dap` via the resolved CLI.
 export function startDebugger(vscode: VscodeModule, context: VscodeExtensionContext): void {
   const configurationProvider = {
     provideDebugConfigurations(folder: VscodeWorkspaceFolder | undefined) {
@@ -1157,7 +1138,7 @@ export function startDebugger(vscode: VscodeModule, context: VscodeExtensionCont
       }
       if (!resolved.program) {
         return vscode.window
-          .showInformationMessage('Open a .fate, .term, or .tree file to debug with Fate.')
+          .showInformationMessage('Open a .fate file to debug with Fate.')
           .then(() => undefined)
       }
       if (!resolved.cwd) {
@@ -1268,7 +1249,7 @@ export function startTestExplorer(
     }
     try {
       const uris = await vscode.workspace.findFiles(
-        '**/*.{fate,term,tree}',
+        '**/*.fate',
         '**/{node_modules,host,.base,.git,tmp,make}/**',
         500,
       )
@@ -1585,8 +1566,7 @@ export function affectsProofStyle(event: VscodeConfigurationChangeEvent | undefi
   return Boolean(
     event &&
       typeof event.affectsConfiguration === 'function' &&
-      (event.affectsConfiguration('fate.proofView.style') ||
-        event.affectsConfiguration('term.proofView.style')),
+      event.affectsConfiguration('fate.proofView.style'),
   )
 }
 
@@ -1643,36 +1623,18 @@ export function cursorCharacter(editor: VscodeTextEditor): number {
 }
 
 export function configDebounceMilliseconds(vscode: VscodeModule): number {
-  const fateValue = vscode.workspace
-    .getConfiguration('fate')
-    .get<number | undefined>('proofView.debounceMs', undefined)
-  if (typeof fateValue === 'number' && !Number.isNaN(fateValue)) {
-    return Math.max(0, fateValue)
-  }
   return Math.max(
     0,
-    Number(vscode.workspace.getConfiguration('term').get('proofView.debounceMs', 50)) || 0,
+    Number(vscode.workspace.getConfiguration('fate').get('proofView.debounceMs', 50)) || 0,
   )
 }
 
 export function configAutoOpen(vscode: VscodeModule): boolean {
-  const fateValue = vscode.workspace
-    .getConfiguration('fate')
-    .get<boolean | undefined>('proofView.autoOpen', undefined)
-  if (typeof fateValue === 'boolean') {
-    return fateValue
-  }
-  return Boolean(vscode.workspace.getConfiguration('term').get('proofView.autoOpen', false))
+  return Boolean(vscode.workspace.getConfiguration('fate').get('proofView.autoOpen', false))
 }
 
 export function configCustomStyle(vscode: VscodeModule): string {
-  const fateStyle = String(
-    vscode.workspace.getConfiguration('fate').get('proofView.style', '') || '',
-  )
-  if (fateStyle) {
-    return fateStyle
-  }
-  return String(vscode.workspace.getConfiguration('term').get('proofView.style', '') || '')
+  return String(vscode.workspace.getConfiguration('fate').get('proofView.style', '') || '')
 }
 
 export function sendProofState(
@@ -1719,7 +1681,7 @@ export function copyToClipboard(vscode: VscodeModule, content: string): void {
 }
 
 // Insert a one-click tactic or `down` measure line beneath the
-// target rule line in the active `.term`/`.tree` editor without
+// target rule line in the active `.fate` editor without
 // stealing focus from Proof View.
 export function insertTacticAtLine(
   vscode: VscodeModule,
@@ -1762,7 +1724,7 @@ export function insertTacticAtLine(
   })()
 }
 
-// Jump the matching `.term`/`.tree` editor to `line` (0-based),
+// Jump the matching `.fate` editor to `line` (0-based),
 // opening it if needed.
 export function revealEditorLine(
   vscode: VscodeModule,

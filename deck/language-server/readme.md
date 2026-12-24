@@ -1,6 +1,6 @@
 # Fate for VS Code
 
-The official VS Code extension for the Fate programming language. It brings `.fate` (plus `.term` and `.tree`) syntax highlighting, Markdown code block highlighting (`fate`, `term`, and `tree`), snippets, the bundled Fate language server, an interactive Proof View, generated-code previews, integrated terminal runners for `fate run` and `fate test`, a status bar health indicator, a `$fate` problem matcher, and an opt-in file icon theme.
+The official VS Code extension for the Fate programming language. It brings `.fate` syntax highlighting, Markdown `fate` code block highlighting, snippets, the bundled Fate language server, an interactive Proof View, generated-code previews, integrated terminal runners for `fate run` and `fate test`, a status bar health indicator, a `$fate` problem matcher, and an opt-in file icon theme.
 
 ## Install
 
@@ -10,7 +10,7 @@ Install from the [Visual Studio Code Marketplace](https://marketplace.visualstud
 code --install-extension cluesurf.fate-code
 ```
 
-To run and test `.fate`, `.term`, or `.tree` files from the editor, install the Fate CLI from [fate.surf](https://fate.surf):
+To run and test `.fate` files from the editor, install the Fate CLI from [fate.surf](https://fate.surf):
 
 ```bash
 fate --version
@@ -18,7 +18,7 @@ fate --version
 
 ## Features
 
-- Syntax highlighting for `.fate`, `.term`, and `.tree` files and fenced `fate`, `term`, or `tree` code blocks inside Markdown documents
+- Syntax highlighting for `.fate` files and fenced `fate` code blocks inside Markdown documents
 - Auto-indent, off-side folding, bracket matching, and `#` line comments
 - Full language server support: live diagnostics, hover signatures, completion, go-to-definition, type definition, implementation lookup, references, rename, document symbols, folding ranges, selection ranges, semantic tokens, inlay hints, CodeLens, formatting, and quick-fix code actions
 - Interactive Proof View displaying proved, refuted, and open verification `rule` blocks beside the editor with pin, pause, refresh, jump-to-line, copy, and audit actions
@@ -41,7 +41,7 @@ fate --version
 
 ## CLI integration
 
-Terminal actions run from the nearest `deck.fate`, `deck.term`, or `deck.tree` package root using the unified Fate CLI:
+Terminal actions run from the nearest `deck.fate` package root using the unified Fate CLI:
 
 ```bash
 fate create
