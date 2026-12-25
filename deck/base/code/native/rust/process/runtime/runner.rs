@@ -1,9 +1,4 @@
-// Subprocess runner over std::process::Command. Runs the command to completion, capturing stdout and stderr, and
-// returns the exit code with both streams. A spawn failure returns code -1 and the error text, so the public run API
-// stays total. A child a signal ended answers code 128 plus the signal's number and `signal` that number; one that
-// exited by itself answers its code and signal 0. `directory` (empty is this process's own) and `environment`
-// (entries added over the inherited one) shape the child; a directory that is not there fails the spawn, as a missing
-// command does. Reached only through the public run API.
+// Subprocess runner over std::process::Command. Reached only through @fate/base/process/run.
 mod runner {
     #[derive(Clone)]
     pub struct RawRunResult {
@@ -20,19 +15,21 @@ mod runner {
 
     type Environment = std::rc::Rc<std::cell::RefCell<crate::TermMap<String, String>>>;
 
-    // the command with its arguments, working directory and added variables. With `group` the child leads a new process
-    // group, so a signal to the group reaches everything it starts
     fn shaped(
         command: &str,
         argument_list: &std::rc::Rc<std::cell::RefCell<Vec<String>>>,
         directory: &str,
         environment: &Environment,
         group: bool,
+        clear_environment: bool,
     ) -> std::process::Command {
         let mut shaped = std::process::Command::new(command);
         shaped.args(argument_list.borrow().iter());
         if !directory.is_empty() {
             shaped.current_dir(directory);
+        }
+        if clear_environment {
+            shaped.env_clear();
         }
         for (name, value) in environment.borrow().iter() {
             shaped.env(name.as_str(), value.as_str());
@@ -211,9 +208,6 @@ mod runner {
         RawRunResult { code, output: read_text(&output), error: read_text(&error), signal }
     }
 
-    // `argument_list` arrives as the seed list representation (a reference-counted mutable vec); borrow it on the main
-    // thread to build the Send `Command`, then hand the blocking subprocess wait back to the runtime pool so timers
-    // and sibling tasks keep progressing.
     pub async fn run(
         command: String,
         argument_list: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
@@ -221,8 +215,9 @@ mod runner {
         environment: Environment,
         limit: i64,
         group: bool,
+        clear_environment: bool,
     ) -> RawRunResult {
-        let mut cmd = shaped(&command, &argument_list, &directory, &environment, group);
+        let mut cmd = shaped(&command, &argument_list, &directory, &environment, group, clear_environment);
         crate::__term_hand_back(move || {
             if limit > 0 {
                 return captured_limited(cmd, None, limit, group);
@@ -317,19 +312,15 @@ mod runner {
         pub fn release(_held: Held) {}
     }
 
-    // the command on this terminal: it reads the keyboard and writes as it goes; its exit code (128 plus the signal for
-    // a signal death), -1 when it could not start. While it runs, INT and QUIT are ignored here and TERM and HUP sent to
-    // this process are passed to it (`passing`, as system(3) does). The wait is a poll of `try_wait` with a short sleep,
-    // so a recorded signal is passed within a few milliseconds. A `limit` above 0 ends the child as `wait_limited` does,
-    // and answers -2. Runs on the hand-back pool so the main executor thread is not frozen.
     pub async fn attached(
         command: String,
         argument_list: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
         directory: String,
         environment: Environment,
         limit: i64,
+        clear_environment: bool,
     ) -> i64 {
-        let mut cmd = shaped(&command, &argument_list, &directory, &environment, false);
+        let mut cmd = shaped(&command, &argument_list, &directory, &environment, false, clear_environment);
         crate::__term_hand_back(move || {
             let mut child = match cmd.spawn() {
                 Ok(child) => child,
@@ -347,9 +338,6 @@ mod runner {
         .await
     }
 
-    // the command with `input` written to its standard input and then closed, its output captured as `run` captures it.
-    // Runs on the hand-back pool with stdin written concurrently on a separate thread so large input + output never
-    // deadlocks.
     pub async fn with_input(
         command: String,
         argument_list: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
@@ -358,8 +346,9 @@ mod runner {
         environment: Environment,
         limit: i64,
         group: bool,
+        clear_environment: bool,
     ) -> RawRunResult {
-        let mut cmd = shaped(&command, &argument_list, &directory, &environment, group);
+        let mut cmd = shaped(&command, &argument_list, &directory, &environment, group, clear_environment);
         crate::__term_hand_back(move || {
             if limit > 0 {
                 return captured_limited(cmd, Some(input), limit, group);

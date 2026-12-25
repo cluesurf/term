@@ -1,23 +1,7 @@
-// Subprocess runner over the JDK's Foreign Function & Memory API (java.lang.foreign), calling posix_spawnp and waitpid
-// of the C library. MINIMUM JDK 22, where the API is final and takes no flag: an older JDK makes every call here
-// answer code -1 with a message naming the JDK in use (`needJdk`). It is used and not java.lang.ProcessBuilder because
-// the JVM reaps its own children and folds a signal death into 128 plus the number, so a child a signal ended could
-// not be told from an `exit` of that number. Here waitpid hands over the raw status: a death by signal n answers code
-// 128+n and signal n, and `exit 143` answers code 143 and signal 0, as node, rust and swift do. Runs the command to
-// completion, capturing stdout and stderr (read at the same time, on two threads, so a child filling one pipe never
-// waits on the other), and returns the exit code with both streams. A failure returns code -1 and the error text, so
-// the public run API stays total. `directory` (empty is this process's own) and `environment` (entries added over the
-// inherited one, after what `set-variable` stored as `term.env.<NAME>` and removed as `term.env-removed.<NAME>`) shape
-// the child, and a directory that is not there fails the start, as a missing command does. `limit` (milliseconds, 0 or
-// below none) ends the child at the limit with TERM, then KILL 2000 ms later, and answers code -2 with what it wrote
-// once both pipes closed or 500 ms after the exit (`kill` and a WNOHANG `waitpid` poll). `attached` spawns with no
-// pipes, so the child keeps this terminal. Fully qualified (no top-level imports) so the file can be prepended as a
-// runtime prelude. Reached only through the public run API. Native access is restricted: a JDK 24 or newer prints one
-// warning to stderr unless the program runs with --enable-native-access=ALL-UNNAMED.
+// Subprocess runner over JDK 22+ FFM posix_spawnp/waitpid. Reached only through @fate/base/process/run.
 object runner {
-    // a child's environment is the program's: what `set-variable` stored and removed, over the process's own, as a node
-    // child inherits `process.env` (env-variable.kt), and then the entries the caller adds
-    fun environmentOf(added: Map<String, String>): Map<String, String> {
+    fun environmentOf(added: Map<String, String>, clearEnvironment: Boolean): Map<String, String> {
+        if (clearEnvironment) return LinkedHashMap<String, String>(added)
         val environment = LinkedHashMap<String, String>(System.getenv())
         for (key in System.getProperties().stringPropertyNames()) {
             if (key.startsWith("term.env-removed.")) {
@@ -119,9 +103,7 @@ object runner {
         }
     }
 
-    // posix_spawnp the command, wiring `pipes` (stdin read end, stdout write end, stderr write end, then the parent's
-    // ends to close in the child) when given; the pid
-    fun spawn(arena: java.lang.foreign.Arena, command: String, argumentList: List<String>, directory: String, added: Map<String, String>, pipes: List<IntArray>?): Int {
+    fun spawn(arena: java.lang.foreign.Arena, command: String, argumentList: List<String>, directory: String, added: Map<String, String>, clearEnvironment: Boolean, pipes: List<IntArray>?): Int {
         val pointer = java.lang.foreign.ValueLayout.ADDRESS
         if (directory.isNotEmpty() && !java.io.File(directory).isDirectory) {
             throw IllegalStateException("no such directory: " + directory)
@@ -152,7 +134,7 @@ object runner {
                 argv.setAtIndex(pointer, index.toLong(), arena.allocateFrom(word))
             }
             argv.setAtIndex(pointer, words.size.toLong(), java.lang.foreign.MemorySegment.NULL)
-            val table = environmentOf(added)
+            val table = environmentOf(added, clearEnvironment)
             val environment = table.entries.toList()
             val envp = arena.allocate(8L * (environment.size + 1), 8L)
             for ((index, entry) in environment.withIndex()) {
@@ -268,10 +250,7 @@ object runner {
         }
     }
 
-    // a captured run. Under a `limit` above 0 the child is waited by a poll and ended at the limit, and the answer is
-    // taken once both readers are done or 500 ms after the exit (a grandchild may hold a pipe; the reader threads are
-    // daemons, so one left reading never holds the program open). Code -2 when the limit ended it
-    fun capture(command: String, argumentList: List<String>, input: ByteArray, directory: String, environment: Map<String, String>, limit: Long): RunResult {
+    fun capture(command: String, argumentList: List<String>, input: ByteArray, directory: String, environment: Map<String, String>, limit: Long, clearEnvironment: Boolean): RunResult {
         val arena = java.lang.foreign.Arena.ofShared()
         try {
             val stdin = makePipe(arena)
@@ -279,7 +258,7 @@ object runner {
             val stderr = makePipe(arena)
             val pid: Int
             try {
-                pid = spawn(arena, command, argumentList, directory, environment, kotlin.collections.listOf(stdin, stdout, stderr))
+                pid = spawn(arena, command, argumentList, directory, environment, clearEnvironment, kotlin.collections.listOf(stdin, stdout, stderr))
             } catch (cause: Throwable) {
                 for (fd in kotlin.collections.listOf(stdin[0], stdin[1], stdout[0], stdout[1], stderr[0], stderr[1])) {
                     closeFd(fd)
@@ -327,23 +306,21 @@ object runner {
         }
     }
 
-    suspend fun run(command: String, argumentList: List<String>, directory: String, environment: Map<String, String>, limit: Long): RunResult {
+    suspend fun run(command: String, argumentList: List<String>, directory: String, environment: Map<String, String>, limit: Long, clearEnvironment: Boolean): RunResult {
         return try {
-            capture(command, argumentList, ByteArray(0), directory, environment, limit)
+            capture(command, argumentList, ByteArray(0), directory, environment, limit, clearEnvironment)
         } catch (cause: Throwable) {
             RunResult(-1L, "", cause.toString(), 0L)
         }
     }
 
-    // the command on this terminal: it reads the keyboard and writes as it goes; its exit code, -1 when it could not
-    // start, -2 when its limit ended it
-    suspend fun attached(command: String, argumentList: List<String>, directory: String, environment: Map<String, String>, limit: Long): Long {
+    suspend fun attached(command: String, argumentList: List<String>, directory: String, environment: Map<String, String>, limit: Long, clearEnvironment: Boolean): Long {
         return try {
             val arena = java.lang.foreign.Arena.ofShared()
             try {
                 System.out.flush()
                 System.err.flush()
-                val pid = spawn(arena, command, argumentList, directory, environment, null)
+                val pid = spawn(arena, command, argumentList, directory, environment, clearEnvironment, null)
                 if (limit > 0L) {
                     val (status, ended) = waitLimited(arena, pid, limit)
                     if (ended) -2L else status[0]
@@ -358,10 +335,9 @@ object runner {
         }
     }
 
-    // the command with `input` written to its standard input and then closed, its output captured as `run` captures it
-    suspend fun withInput(command: String, argumentList: List<String>, input: String, directory: String, environment: Map<String, String>, limit: Long): RunResult {
+    suspend fun withInput(command: String, argumentList: List<String>, input: String, directory: String, environment: Map<String, String>, limit: Long, clearEnvironment: Boolean): RunResult {
         return try {
-            capture(command, argumentList, input.toByteArray(), directory, environment, limit)
+            capture(command, argumentList, input.toByteArray(), directory, environment, limit, clearEnvironment)
         } catch (cause: Throwable) {
             RunResult(-1L, "", cause.toString(), 0L)
         }

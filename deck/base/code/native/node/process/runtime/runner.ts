@@ -1,12 +1,4 @@
-// Subprocess runner over node:child_process. Spawns the command, accumulates stdout and stderr, and resolves with the
-// exit code and captured streams when the process closes. A spawn failure resolves with code -1 and the error text, so
-// the public run API stays total. A child a signal ended answers code 128 plus the signal's number and `signal` that
-// number; one that exited by itself answers its code and signal 0. `directory` (empty is this process's own) and
-// `environment` (entries added over the inherited one) shape the child. `limit` (milliseconds, 0 or below none) ends
-// the child at the limit with TERM, then KILL 2000 ms later, and resolves with code -2 and what it wrote once it has
-// exited and both pipes closed, or 500 ms after the exit (a grandchild may hold a pipe). `group` (run and withInput
-// only) makes the child lead a new process group, and the limit then signals the whole group. Reached only through the
-// public run API.
+// Subprocess runner over node:child_process. Reached only through @fate/base/process/run.
 import { spawn as runnerSpawn } from 'node:child_process'
 import { constants as runnerConstants } from 'node:os'
 
@@ -37,17 +29,16 @@ const closeCode = (
   return code !== null ? code : 1
 }
 
-// `group` makes the child lead a new process group (detached), so the limit can signal everything it started
 const runnerOptions = (
   directory: string,
   environment: Map<string, string> | undefined,
   group: boolean = false,
+  clearEnvironment: boolean = false,
 ) => ({
   cwd: directory === '' ? undefined : directory,
-  env: {
-    ...process.env,
-    ...Object.fromEntries(environment ?? new Map()),
-  },
+  env: clearEnvironment
+    ? Object.fromEntries(environment ?? new Map())
+    : { ...process.env, ...Object.fromEntries(environment ?? new Map()) },
   detached: group,
 })
 
@@ -187,45 +178,32 @@ const runner = {
     environment: Map<string, string> | undefined,
     limit: number,
     group: boolean = false,
+    clearEnvironment: boolean = false,
   ): Promise<RunnerResult> =>
     new Promise(resolve => {
       try {
         runnerCapture(
-          runnerSpawn(
-            command,
-            argumentList,
-            runnerOptions(directory, environment, group),
-          ),
+          runnerSpawn(command, argumentList, runnerOptions(directory, environment, group, clearEnvironment)),
           limit,
           resolve,
           group,
         )
       } catch (cause) {
-        resolve({
-          code: -1,
-          output: '',
-          error: String(cause),
-          signal: 0,
-        })
+        resolve({ code: -1, output: '', error: String(cause), signal: 0 })
       }
     }),
-  // the command on this terminal: it reads the keyboard and writes as it goes (a password prompt, a progress bar),
-  // and the answer is its exit code (128 plus the signal for a signal death), -1 when it could not start, -2 when its
-  // limit ended it. While it runs this process does what system(3) does: it ignores INT and QUIT (the terminal's
-  // ctrl-c and ctrl-backslash reach the child through the foreground group, so it gets each once) and passes TERM and
-  // HUP, sent to this process alone, on to the child. The handlers go in after the spawn, so the child keeps the
-  // default dispositions, and come out when the child ends
   attached: (
     command: string,
     argumentList: string[],
     directory: string,
     environment: Map<string, string> | undefined,
     limit: number,
+    clearEnvironment: boolean = false,
   ): Promise<number> =>
     new Promise(resolve => {
       try {
         const child = runnerSpawn(command, argumentList, {
-          ...runnerOptions(directory, environment),
+          ...runnerOptions(directory, environment, false, clearEnvironment),
           stdio: 'inherit',
         })
         const timer = runnerLimit(child, limit)
@@ -262,8 +240,6 @@ const runner = {
         resolve(-1)
       }
     }),
-  // the command with `input` written to its standard input and then closed (an installer's prompts answered), its
-  // output captured as `run` captures it
   withInput: (
     command: string,
     argumentList: string[],
@@ -272,24 +248,16 @@ const runner = {
     environment: Map<string, string> | undefined,
     limit: number,
     group: boolean = false,
+    clearEnvironment: boolean = false,
   ): Promise<RunnerResult> =>
     new Promise(resolve => {
       try {
-        const child = runnerSpawn(
-          command,
-          argumentList,
-          runnerOptions(directory, environment, group),
-        )
+        const child = runnerSpawn(command, argumentList, runnerOptions(directory, environment, group, clearEnvironment))
         runnerCapture(child, limit, resolve, group)
         child.stdin.on('error', () => {})
         child.stdin.end(input)
       } catch (cause) {
-        resolve({
-          code: -1,
-          output: '',
-          error: String(cause),
-          signal: 0,
-        })
+        resolve({ code: -1, output: '', error: String(cause), signal: 0 })
       }
     }),
 }

@@ -170,6 +170,10 @@ pub struct KernelModule {
     pub import_seals: Vec<ImportSeal>,
 }
 
+/// Canonical compiled-in SHA-256 digest of `deck/proof/code/kernel/KERNEL.lock`.
+pub const FROZEN_KERNEL_LOCK_DIGEST: &str =
+    "fcd185ca4e37a3ceacff43a0f880d32cf990cc5cedb2a1afb72ad55eaf57ac58";
+
 #[derive(Clone, Debug)]
 pub struct VerifyPolicy {
     pub expected_lock_digest: String,
@@ -182,7 +186,7 @@ pub struct VerifyPolicy {
 impl Default for VerifyPolicy {
     fn default() -> Self {
         Self {
-            expected_lock_digest: String::new(),
+            expected_lock_digest: FROZEN_KERNEL_LOCK_DIGEST.to_string(),
             expected_import_seals: BTreeMap::new(),
             enforce_pure_constructive: true,
             allowed_axioms: BTreeSet::new(),
@@ -712,7 +716,7 @@ impl Checker {
                 let res = self.count_usage(&c[1], target + 1, linear);
                 self.context.pop();
                 let inner = res?;
-                Ok(if inner.1 == 0 || expr.data == 1 { inner } else { Self::scale_many(inner) })
+                Ok(if inner.1 == 0 { inner } else { Self::scale_many(inner) })
             }
             5 => {
                 let fu = self.count_usage(&c[0], target, linear)?;
@@ -1082,7 +1086,7 @@ impl Checker {
 }
 
 pub fn verify_module(module: &KernelModule, policy: &VerifyPolicy) -> TrustManifest {
-    if !policy.expected_lock_digest.is_empty() && module.lock_digest != policy.expected_lock_digest {
+    if policy.expected_lock_digest.is_empty() || module.lock_digest != policy.expected_lock_digest {
         return TrustManifest::fail("kernel-lock-digest-mismatch");
     }
     if !module.declared_open_claims.is_empty() {
@@ -1091,11 +1095,21 @@ pub fn verify_module(module: &KernelModule, policy: &VerifyPolicy) -> TrustManif
     if !module.declared_oracles.is_empty() {
         return TrustManifest::fail("oracles-forbidden");
     }
+    let mut actual_seals: BTreeMap<&str, &str> = BTreeMap::new();
     for seal in &module.import_seals {
-        if let Some(expected) = policy.expected_import_seals.get(&seal.module_path) {
-            if expected != &seal.digest {
+        if let Some(previous) = actual_seals.insert(seal.module_path.as_str(), seal.digest.as_str()) {
+            if previous != seal.digest.as_str() {
                 return TrustManifest::fail("import-seal-mismatch");
             }
+        }
+    }
+    for (module_path, expected) in &policy.expected_import_seals {
+        match actual_seals.get(module_path.as_str()) {
+            None => return TrustManifest::fail("missing-import-seal"),
+            Some(actual) if *actual != expected.as_str() => {
+                return TrustManifest::fail("import-seal-mismatch");
+            }
+            Some(_) => {}
         }
     }
     if let Err(code) = check_universe_acyclicity(&module.constraints) {
@@ -1293,6 +1307,9 @@ mod tests {
         fn add_oracle(&self, s: &str) {
             self.inner.borrow_mut().oracles.push(s.to_string());
         }
+        fn add_seal(&self, path: &str, digest: [u8; 32]) {
+            self.inner.borrow_mut().seals.push((path.to_string(), digest));
+        }
         fn finish(self) -> Vec<u8> {
             let (axioms, open_claims, oracles, seals) = {
                 let m = self.inner.borrow();
@@ -1401,9 +1418,16 @@ mod tests {
         assert!(m.axioms.is_empty());
     }
 
+    fn default_lock_bytes() -> [u8; 32] {
+        let raw = from_hex(FROZEN_KERNEL_LOCK_DIGEST).expect("valid compiled-in lock digest");
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&raw);
+        out
+    }
+
     #[test]
     fn positive_quotient_sound_recorded_and_policy_enforced() {
-        let e = Encoder::new([0u8; 32]);
+        let e = Encoder::new(default_lock_bytes());
         let unit = e.node(12, &[]);
         let star = e.node(13, &[]);
         // Relation r x y = Id Unit x y
@@ -1431,7 +1455,7 @@ mod tests {
 
     #[test]
     fn negative_forged_false_rejected() {
-        let e = Encoder::new([0u8; 32]);
+        let e = Encoder::new(default_lock_bytes());
         let empty = e.node(10, &[]);
         let star = e.node(13, &[]);
         e.add_decl(1, "bad-false", empty, Some(star), 0);
@@ -1442,7 +1466,7 @@ mod tests {
 
     #[test]
     fn negative_imax_cycle_rejected() {
-        let e = Encoder::new([0u8; 32]);
+        let e = Encoder::new(default_lock_bytes());
         let u = e.lv_param("u");
         let l0 = e.lv_zero();
         let l1 = e.lv_succ(l0);
@@ -1456,7 +1480,7 @@ mod tests {
 
     #[test]
     fn negative_universe_below_zero_rejected() {
-        let e = Encoder::new([0u8; 32]);
+        let e = Encoder::new(default_lock_bytes());
         e.add_offset("__zero__", "__zero__", 1);
         let m = verify_tproof_min(&e.finish(), &VerifyPolicy::default());
         assert!(!m.ok);
@@ -1465,7 +1489,7 @@ mod tests {
 
     #[test]
     fn negative_prop_to_type_large_elim_rejected() {
-        let e = Encoder::new([0u8; 32]);
+        let e = Encoder::new(default_lock_bytes());
         let unit = e.node(12, &[]);
         let star = e.node(13, &[]);
         let bit = e.node(15, &[]);
@@ -1485,7 +1509,7 @@ mod tests {
 
     #[test]
     fn negative_qtt_linear_duplication_in_j_rejected() {
-        let e = Encoder::new([0u8; 32]);
+        let e = Encoder::new(default_lock_bytes());
         let unit = e.node(12, &[]);
         let star = e.node(13, &[]);
         let id_ss = e.node(22, &[unit, star, star]);
@@ -1502,7 +1526,7 @@ mod tests {
 
     #[test]
     fn negative_qtt_linear_capture_in_many_rejected() {
-        let e = Encoder::new([0u8; 32]);
+        let e = Encoder::new(default_lock_bytes());
         let unit = e.node(12, &[]);
         let bad_ty = e.pi(1, unit, e.pi(2, unit, unit));
         let bad_fn = e.lam(1, unit, e.lam(2, unit, e.var(1)));
@@ -1510,6 +1534,63 @@ mod tests {
         let m = verify_tproof_min(&e.finish(), &VerifyPolicy::default());
         assert!(!m.ok);
         assert_eq!(m.error_code, "qtt-linear-violation");
+    }
+
+    #[test]
+    fn negative_qtt_linear_capture_in_linear_param_lambda_rejected() {
+        // Paired negative control for PS-1: capturing linear x inside inner lambda whose OWN
+        // parameter y has multiplicity 1 (`\1 x. \1 y. Pair(x, y)`) MUST be rejected because the
+        // returned closure itself can be dropped or called arbitrarily many times.
+        let e = Encoder::new(default_lock_bytes());
+        let unit = e.node(12, &[]);
+        let sigma_uu = e.node(6, &[unit, unit]);
+        let pair_xy = e.node(7, &[e.var(1), e.var(0), sigma_uu]);
+        let bad_ty = e.pi(1, unit, e.pi(1, unit, sigma_uu));
+        let bad_fn = e.lam(1, unit, e.lam(1, unit, pair_xy));
+        e.add_decl(1, "capture-linear-in-linear-param", bad_ty, Some(bad_fn), 0);
+        let m = verify_tproof_min(&e.finish(), &VerifyPolicy::default());
+        assert!(!m.ok, "expected closure capture of linear var to fail, got {:?}", m);
+        assert_eq!(m.error_code, "qtt-linear-violation");
+
+        // Positive control: applying a non-capturing linear identity lambda to linear x still passes.
+        let ok_enc = Encoder::new(default_lock_bytes());
+        let ok_unit = ok_enc.node(12, &[]);
+        let id_lam = ok_enc.lam(1, ok_unit, ok_enc.var(0));
+        let app_body = ok_enc.node(5, &[id_lam, ok_enc.var(0)]);
+        let ok_ty = ok_enc.pi(1, ok_unit, ok_unit);
+        let ok_fn = ok_enc.lam(1, ok_unit, app_body);
+        ok_enc.add_decl(1, "non-capturing-linear-apply", ok_ty, Some(ok_fn), 0);
+        let ok_m = verify_tproof_min(&ok_enc.finish(), &VerifyPolicy::default());
+        assert!(ok_m.ok, "expected non-capturing linear application to pass, got {:?}", ok_m);
+    }
+
+    #[test]
+    fn negative_missing_and_mismatched_import_seals_rejected() {
+        let seal_bytes = [0xab_u8; 32];
+        let wrong_bytes = [0xcd_u8; 32];
+        let seal_hex = to_hex(&seal_bytes);
+
+        let mut policy = VerifyPolicy::default();
+        policy.expected_import_seals.insert("@app/math".to_string(), seal_hex.clone());
+
+        // 1. Supplying import_seals: [] MUST FAIL with missing-import-seal.
+        let empty_enc = Encoder::new(default_lock_bytes());
+        let m_missing = verify_tproof_min(&empty_enc.finish(), &policy);
+        assert!(!m_missing.ok, "expected missing import seal to fail");
+        assert_eq!(m_missing.error_code, "missing-import-seal");
+
+        // 2. Supplying wrong digest MUST FAIL with import-seal-mismatch.
+        let wrong_enc = Encoder::new(default_lock_bytes());
+        wrong_enc.add_seal("@app/math", wrong_bytes);
+        let m_wrong = verify_tproof_min(&wrong_enc.finish(), &policy);
+        assert!(!m_wrong.ok, "expected wrong import seal to fail");
+        assert_eq!(m_wrong.error_code, "import-seal-mismatch");
+
+        // 3. Supplying exact expected digest PASSES.
+        let ok_enc = Encoder::new(default_lock_bytes());
+        ok_enc.add_seal("@app/math", seal_bytes);
+        let m_ok = verify_tproof_min(&ok_enc.finish(), &policy);
+        assert!(m_ok.ok, "expected matching import seal to pass, got {:?}", m_ok);
     }
 
     #[test]
@@ -1526,15 +1607,21 @@ mod tests {
         assert!(!m1.ok);
         assert_eq!(m1.error_code, "sha256-trailer-mismatch");
 
-        // 2. Mismatched KERNEL.lock digest
+        // 2. Mismatched KERNEL.lock digest (including empty policy digest failing closed)
         let mut policy = VerifyPolicy::default();
         policy.expected_lock_digest = to_hex(&[0x22u8; 32]);
         let m2 = verify_tproof_min(&valid, &policy);
         assert!(!m2.ok);
         assert_eq!(m2.error_code, "kernel-lock-digest-mismatch");
 
+        let mut empty_lock_policy = VerifyPolicy::default();
+        empty_lock_policy.expected_lock_digest = String::new();
+        let m2b = verify_tproof_min(&valid, &empty_lock_policy);
+        assert!(!m2b.ok);
+        assert_eq!(m2b.error_code, "kernel-lock-digest-mismatch");
+
         // 3. Cyclic expression DAG index (child == id == 0)
-        let cyc = Encoder::new(lock);
+        let cyc = Encoder::new(default_lock_bytes());
         cyc.node(8, &[0]); // First(expr_id = 0) at id 0 -> child >= id
         let m3 = verify_tproof_min(&cyc.finish(), &VerifyPolicy::default());
         assert!(!m3.ok);
@@ -1543,19 +1630,19 @@ mod tests {
 
     #[test]
     fn negative_open_claims_and_oracles_fail_closed() {
-        let e1 = Encoder::new([0u8; 32]);
+        let e1 = Encoder::new(default_lock_bytes());
         e1.add_open_claim("unproved-lemma");
         let m1 = verify_tproof_min(&e1.finish(), &VerifyPolicy::default());
         assert!(!m1.ok);
         assert_eq!(m1.error_code, "open-claims-forbidden");
 
-        let e2 = Encoder::new([0u8; 32]);
+        let e2 = Encoder::new(default_lock_bytes());
         e2.add_oracle("smt-z3");
         let m2 = verify_tproof_min(&e2.finish(), &VerifyPolicy::default());
         assert!(!m2.ok);
         assert_eq!(m2.error_code, "oracles-forbidden");
 
-        let e3 = Encoder::new([0u8; 32]);
+        let e3 = Encoder::new(default_lock_bytes());
         let unit = e3.node(12, &[]);
         let star = e3.node(13, &[]);
         e3.add_decl(1, "open-flag-thm", unit, Some(star), 16);

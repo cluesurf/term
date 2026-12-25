@@ -17,14 +17,13 @@ import Darwin
 #endif
 
 enum tcp {
-    // a refusal's code: minus the errno, or below NAMED minus getaddrinfo's own code
     private static let NAMED: Int32 = -100000
+    private static let TLS_UNSUPPORTED: Int32 = -200000
 
-    // whether `connect` or `listen` answered a refusal's code rather than a descriptor
     static func refused(_ raw: Int32) -> Bool { return raw < 0 }
 
-    // the host's words for a negative code `connect` or `listen` answered
     static func refusal(_ code: Int32) -> String {
+        if code == TLS_UNSUPPORTED { return "TLS is not supported on POSIX Swift TCP runtime; refusing plaintext downgrade" }
         if code <= NAMED { return String(cString: gai_strerror(NAMED - code)) }
         return String(cString: strerror(-code))
     }
@@ -61,6 +60,7 @@ enum tcp {
     }
 
     static func connect(_ host: String, _ port: Int, _ secure: Bool) async -> Int32 {
+        if secure { return TLS_UNSUPPORTED }
         let (found, unnamed) = addresses(host, port, false)
         var last = unnamed
         for (family, bytes) in found {
@@ -75,13 +75,8 @@ enum tcp {
         return last
     }
 
-    static func listen(
-        _ port: Int,
-        _ host: String,
-        _ secure: Bool,
-        _ certificate: String,
-        _ key: String,
-    ) async -> Int32 {
+    static func listen(_ port: Int, _ host: String, _ secure: Bool, _ certificate: String, _ key: String) async -> Int32 {
+        if secure { return TLS_UNSUPPORTED }
         let (found, unnamed) = addresses(host, port, true)
         var last = unnamed
         for (family, bytes) in found {

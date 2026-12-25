@@ -39,20 +39,19 @@ const tcp = {
     key?: string,
   ): Promise<Server> =>
     new Promise((ok, fail) => {
-      const server =
-        secure && certificate && key
-          ? tlsCreateServer({ cert: certificate, key })
-          : tcpCreateServer()
+      if (secure && (!certificate?.trim() || !key?.trim())) {
+        fail(new Error('listen tls: certificate and key are required when secure is true'))
+        return
+      }
+      const server = secure
+        ? tlsCreateServer({ cert: certificate, key })
+        : tcpCreateServer()
       server.on('error', fail)
-      // every connection is queued from the moment the server listens, so one that arrives before `accept` is asked
-      // for is not lost: a client's connect resolves only once the connection exists, and the `connection` event had
-      // often fired by then, leaving accept waiting for good. Rust and the others accept from the OS backlog
+      // Queue incoming connections before accept() is called so early arrivals are not lost.
       const waiting: Socket[] = []
       const takers: ((socket: Socket) => void)[] = []
-      server.on('connection', socket => {
-        // an accepted socket's error (a peer that resets the connection) is heard here, so it never ends the program as
-        // an unheard 'error' event: a read waiting on it answers the end of the stream, and one asked later meets the
-        // closed socket's end. A connected socket already has its connect's listener (item term-self-host-001-1544)
+      server.on(secure ? 'secureConnection' : 'connection', socket => {
+        // Absorb peer resets so an unhandled socket error never terminates the process.
         socket.on('error', () => undefined)
         const taker = takers.shift()
 

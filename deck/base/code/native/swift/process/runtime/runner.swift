@@ -1,14 +1,4 @@
-// Subprocess runner over Foundation.Process. Runs the command to completion, capturing stdout and stderr, read at the
-// same time on two threads so a child filling one pipe never waits on the other. A command that cannot start returns
-// code -1 and the reason, which the public run API raises as `command-absence`. A bare name is found on PATH here, by
-// `locate`: it went through /usr/bin/env, which answers a missing command as an exit of 127, so on Swift alone a typo
-// read as a program that ran and failed. A child a signal ended answers code 128 plus the signal's number and `signal`
-// that number (`terminationReason` is `.uncaughtSignal` and `terminationStatus` the number); one that exited by itself
-// answers its code and signal 0. `directory` (empty is this process's own) and `environment` (entries added over the
-// inherited one) shape the child, and a directory that is not there is a command that cannot start. `limit`
-// (milliseconds, 0 or below none) ends the child at the limit with `terminate()` (TERM), then KILL 2000 ms later, and
-// answers code -2 with what it wrote once both pipes closed, or 500 ms after the exit (a grandchild may hold a pipe).
-// Reached only through the public run API.
+// Subprocess runner over Foundation.Process. Reached only through @fate/base/process/run.
 import Foundation
 
 enum runner {
@@ -142,12 +132,13 @@ enum runner {
         return "\(directory): no such directory"
     }
 
-    // the working directory and the added variables, set on a process that is about to run
-    static func shape(_ process: Process, _ directory: String, _ environment: SeedMap<String, String>) {
+    static func shape(_ process: Process, _ directory: String, _ environment: SeedMap<String, String>, _ clearEnvironment: Bool) {
         if !directory.isEmpty {
             process.currentDirectoryURL = URL(fileURLWithPath: directory)
         }
-        if !environment.data.isEmpty {
+        if clearEnvironment {
+            process.environment = environment.data
+        } else if !environment.data.isEmpty {
             var merged = Foundation.ProcessInfo.processInfo.environment
             for (name, value) in environment.data {
                 merged[name] = value
@@ -197,7 +188,7 @@ enum runner {
         }
     }
 
-    static func run(_ command: String, _ argumentList: SeedList<String>, _ directory: String, _ environment: SeedMap<String, String>, _ limit: Int) async -> RunResult {
+    static func run(_ command: String, _ argumentList: SeedList<String>, _ directory: String, _ environment: SeedMap<String, String>, _ limit: Int, _ clearEnvironment: Bool) async -> RunResult {
         if let reason = absent(directory) {
             return RunResult(code: -1, output: "", error: reason, signal: 0)
         }
@@ -207,13 +198,11 @@ enum runner {
         let process = Process()
         process.executableURL = executable
         process.arguments = argumentList.data
-        shape(process, directory, environment)
+        shape(process, directory, environment, clearEnvironment)
         return captured(process, nil, limit)
     }
 
-    // the command on this terminal: no pipes, so it reads the keyboard and writes as it goes; its exit code (128 plus
-    // the signal for a signal death), -1 when it could not start, -2 when its limit ended it
-    static func attached(_ command: String, _ argumentList: SeedList<String>, _ directory: String, _ environment: SeedMap<String, String>, _ limit: Int) async -> Int {
+    static func attached(_ command: String, _ argumentList: SeedList<String>, _ directory: String, _ environment: SeedMap<String, String>, _ limit: Int, _ clearEnvironment: Bool) async -> Int {
         if absent(directory) != nil {
             return -1
         }
@@ -223,7 +212,7 @@ enum runner {
         let process = Process()
         process.executableURL = executable
         process.arguments = argumentList.data
-        shape(process, directory, environment)
+        shape(process, directory, environment, clearEnvironment)
         do {
             try process.run()
             let fired = limiting(process, limit)
@@ -234,8 +223,7 @@ enum runner {
         }
     }
 
-    // the command with `input` written to its standard input and then closed, its output captured as `run` captures it
-    static func withInput(_ command: String, _ argumentList: SeedList<String>, _ input: String, _ directory: String, _ environment: SeedMap<String, String>, _ limit: Int) async -> RunResult {
+    static func withInput(_ command: String, _ argumentList: SeedList<String>, _ input: String, _ directory: String, _ environment: SeedMap<String, String>, _ limit: Int, _ clearEnvironment: Bool) async -> RunResult {
         if let reason = absent(directory) {
             return RunResult(code: -1, output: "", error: reason, signal: 0)
         }
@@ -245,7 +233,7 @@ enum runner {
         let process = Process()
         process.executableURL = executable
         process.arguments = argumentList.data
-        shape(process, directory, environment)
+        shape(process, directory, environment, clearEnvironment)
         return captured(process, input, limit)
     }
 }

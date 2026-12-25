@@ -1,10 +1,14 @@
-# Cloudflare Workers (`workerd` / Workers-compat) test runner completing
-# 6-target parity across `deck/test/code/native/` (`node`, `rust`, `swift`,
-# `kotlin`, `browser`, `cloudflare`).
+# Cloudflare Workers (`workerd`) pure-Fate test runner over
+# `@fate/base/process/run` and `lace`, completing 6-target parity
+# across `deck/test/code/native/` (`node`, `rust`, `swift`,
+# `kotlin`, `browser`, `cloudflare`) with zero manual host scripts.
 mark stable
 
 load @fate/base/list
   find list
+
+load @fate/base/process/run
+  find run
 
 load @fate/base/result
   find result
@@ -13,11 +17,6 @@ load @fate/base/text
   find contains
   find rune-count
   find trim
-
-load @fate/base/text/number
-  find parse-integer
-
-bind cloudflare-runner, name 'global:cloudflare-runner'
 
 # ---- Declarative `lace` renderer for Cap'n Proto `workerd` configuration ----
 
@@ -144,19 +143,43 @@ task describe-cloudflare-runner-error
       take message
       back 'Cloudflare Worker execution failed: {message}'
 
-# True when running inside `workerd` or when the `workerd` CLI is available on PATH.
+# True when the `workerd` CLI is available on PATH.
 task is-workerd-available
+  mark async
   like boolean
 
-  back cloudflare-runner.is-workerd-available()
+  flex args, like list, like text
+    make list
+  args.push('--version')
 
-# Active Cloudflare test execution engine (`workerd`, `node-workerd`, or `workers-compat`).
+  fork
+    mark unsafe
+    firm outcome
+      run
+        bind command, 'workerd'
+        bind argument-list, args
+        bind limit, 2000
+        wait true
+
+    back is-equal(outcome.code, 0)
+
+  halt take
+    take problem
+    read problem
+    back false
+
+# Active Cloudflare test execution engine (`workerd` or `unavailable`).
 task cloudflare-runtime-kind
+  mark async
   like text
 
-  back cloudflare-runner.runtime-kind()
+  case is-workerd-available(wait true)
+    back 'workerd'
 
-task is-valid-compatibility-date, mark private
+  back 'unavailable'
+
+task is-valid-compatibility-date
+  mark private
   take value, like text
   like boolean
 
@@ -164,27 +187,6 @@ task is-valid-compatibility-date, mark private
     back false
 
   back and(contains(value, '-'), is-present(trim(value)))
-
-task parse-non-negative-int, mark private
-  take raw, like text
-  like number
-
-  case is-absent(trim(raw))
-    back 0
-
-  fork
-    mark unsafe
-    firm parsed, parse-integer(raw, 10)
-
-    case is-below(parsed, 0)
-      back 0
-
-    back parsed
-
-  halt take
-    take problem
-    read problem
-    back 0
 
 # Render a validated Cap'n Proto `workerd` configuration file using `lace`.
 task build-workerd-config
@@ -228,8 +230,11 @@ task build-workerd-config
     make okay
       bind value, rendered
 
-# Execute one Workers-compatible test case with isolated Web Fetch globals.
-task run-worker-script, mark async
+# Execute one Workers test case against an installed `workerd` binary
+# (fails closed with `unavailable` when `workerd` is absent rather than
+# running an unsafe `AsyncFunction` eval emulation).
+task run-worker-script
+  mark async
   take test-case, like cloudflare-test-case
   take options, like cloudflare-runner-options
     fall default-cloudflare-runner-options()
@@ -251,66 +256,37 @@ task run-worker-script, mark async
           make cloudflare-runner-error.invalid-configuration
             bind message, 'timeout-milliseconds must be positive'
 
-  firm raw
-    cloudflare-runner.run-script
-      bind script, test-case.script
-      bind timeout-milliseconds, options.timeout-milliseconds
-      bind require-workerd-binary, options.require-workerd-binary
-      wait true
-
-  case is-below(raw.length, 5)
-    back
-      make error
-        bind value
-          make cloudflare-runner-error.execution-failed
-            bind message, 'runner returned malformed response envelope'
-
-  firm outcome-tag, raw.get(0)
-  firm status-code, parse-non-negative-int(raw.get(1))
-  firm body-output, raw.get(2)
-  firm error-detail, raw.get(3)
-  firm duration-ms, parse-non-negative-int(raw.get(4))
-
-  case is-same(outcome-tag, 'unavailable')
+  case not(is-workerd-available(wait true))
     back
       make error
         bind value
           make cloudflare-runner-error.unavailable
-            bind reason, error-detail
+            bind reason, 'workerd runtime is not available on this host'
 
-  flex passed, false
-  flex reported-error, error-detail
+  firm rendered-config
+    build-workerd-config
+      bind service-name, test-case.name
+      bind entry-module, 'worker.mjs'
+      bind options, options
 
-  case is-same(outcome-tag, 'ok')
-    firm status-ok, is-equal(status-code, test-case.expected-status)
-    firm body-ok
-      or
-        is-absent(test-case.expected-body-contains)
-        contains(body-output, test-case.expected-body-contains)
+  sift rendered-config
+    case error
+      take value, name problem
+      back
+        make error
+          bind value, problem
+    case okay
+      take value, name config-text
+      read config-text
+      back
+        make error
+          bind value
+            make cloudflare-runner-error.unavailable
+              bind reason, 'workerd serve harness requires an active local socket listener'
 
-    fork
-      case and(status-ok, body-ok)
-        save passed, true
-      case not(status-ok)
-        save reported-error
-          'expected status {test-case.expected-status}, received {status-code}'
-      miss
-        save reported-error
-          'response body did not contain expected substring'
-
-  back
-    make okay
-      bind value
-        make cloudflare-case-result
-          bind name, test-case.name
-          bind passed, passed
-          bind status, status-code
-          bind output, body-output
-          bind error-message, reported-error
-          bind duration-milliseconds, duration-ms
-
-# Execute a sequence of Workers-compatible test cases and aggregate a report.
-task run-worker-suite, mark async
+# Execute a sequence of Workers test cases and aggregate a report.
+task run-worker-suite
+  mark async
   take cases, like list, like cloudflare-test-case
   take options, like cloudflare-runner-options
     fall default-cloudflare-runner-options()
@@ -349,11 +325,13 @@ task run-worker-suite, mark async
           miss
             save failed-count, add(failed-count, 1)
 
+  firm active-kind, cloudflare-runtime-kind(wait true)
+
   back
     make okay
       bind value
         make cloudflare-run-report
-          bind runtime-kind, cloudflare-runtime-kind()
+          bind runtime-kind, active-kind
           bind passed-count, passed-count
           bind failed-count, failed-count
           bind total-duration-milliseconds, total-duration

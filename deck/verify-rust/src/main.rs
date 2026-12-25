@@ -48,6 +48,25 @@ fn main() {
                     }
                 }
             }
+            "--expected-import-seal" => {
+                i += 1;
+                let entry = match args.get(i) {
+                    Some(v) => v,
+                    None => {
+                        eprintln!("missing value for --expected-import-seal");
+                        process::exit(2);
+                    }
+                };
+                match entry.split_once('=') {
+                    Some((module_path, digest)) if !module_path.is_empty() && !digest.is_empty() => {
+                        policy.expected_import_seals.insert(module_path.to_string(), digest.to_lowercase());
+                    }
+                    _ => {
+                        eprintln!("invalid value for --expected-import-seal (expected <module>=<hex>)");
+                        process::exit(2);
+                    }
+                }
+            }
             "--allow-axiom" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
@@ -114,7 +133,7 @@ fn main() {
             }
         }
     } else {
-        eprintln!("usage: fate-verify-min [--stdin | --stdin-hex | <file>] [--expected-lock-hash <hex>] [--lock-file <path>] [--allow-axiom <name>] [--allow-all-axioms] [--step-limit <n>] [--format json|text]");
+        eprintln!("usage: fate-verify-min [--stdin | --stdin-hex | <file>] [--expected-lock-hash <hex>] [--lock-file <path>] [--expected-import-seal <module=hex>] [--allow-axiom <name>] [--allow-all-axioms] [--step-limit <n>] [--format json|text]");
         process::exit(2);
     };
 
