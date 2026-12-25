@@ -39,6 +39,7 @@ load @fate/base/text
   find to-lower-case
 
 load @fate/base/bytes
+  find byte-at-or, name sandbox-byte-at-or
   find from-text, name bytes-from-text
   find length, name bytes-length
 
@@ -61,6 +62,14 @@ load @fate/base/process/run
   find run, name run-process
   find command-absence
   find command-timeout
+
+load @fate/command/work/sandbox/wasm/http-proxy
+  find make-wasi-proxy-configuration
+  find start-wasi-http-proxy
+  find stop-wasi-http-proxy
+  find wasi-http-proxy-handle
+  find wasi-proxy-allow-entry
+  find wasi-proxy-configuration
 
 # ---- Public Forms ----
 
@@ -1971,6 +1980,299 @@ task build-wasm-sandbox-command
       bind error, ''
       bind violations, violations
 
+task sandbox-has-control-octet, mark private
+  take raw-value, like text
+  like boolean
+
+  firm raw-bytes, bytes-from-text(raw-value)
+  firm total, bytes-length(raw-bytes)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet
+      sandbox-byte-at-or
+        bind value, raw-bytes
+        bind index, index
+        bind fallback, -1
+
+    case or(is-below(octet, 32), is-equal(octet, 127))
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+task is-valid-loopback-proxy-url, mark private
+  take raw-url, like text
+  like boolean
+
+  firm cleaned, trim(raw-url)
+
+  case or(is-absent(cleaned), sandbox-has-control-octet(cleaned))
+    back false
+
+  case not(starts-with(cleaned, 'http://127.0.0.1:'))
+    back false
+
+  firm port-text, cleaned.substring(17, cleaned.length)
+  firm parsed-port, parse-positive-integer(port-text)
+
+  back and(is-minimum(parsed-port, 1), is-maximum(parsed-port, 65535))
+
+task is-valid-proxy-token, mark private
+  take raw-token, like text
+  like boolean
+
+  firm cleaned, trim(raw-token)
+
+  case or(is-absent(cleaned), sandbox-has-control-octet(cleaned), text-contains(cleaned, ' '))
+    back false
+
+  back true
+
+task redact-wasm-proxy-arguments, mark private
+  take arguments, like list, like text
+  like list, like text
+
+  flex redacted, like list, like text
+    make list
+
+  walk arguments
+    take item
+
+    fork
+      case starts-with(item, 'FATE_WASI_HTTP_PROXY_TOKEN=')
+        redacted.push('FATE_WASI_HTTP_PROXY_TOKEN=<redacted>')
+      miss
+        redacted.push(item)
+
+  back redacted
+
+# Build the hardened `wasmtime` CLI argv array wired to a
+# host-side loopback WASI-HTTP allowlist proxy (`127.0.0.1:<port>`)
+# and ephemeral per-run bearer token. NEVER emits `-S http=y`,
+# `--inherit-network`, or `--inherit-env`.
+task build-wasm-sandbox-arguments-with-proxy
+  take module-path, like text
+  take policy, like wasm-sandbox-policy
+  take program-arguments, like list, like text
+  take proxy-url, like text
+  take proxy-token, like text
+  like list, like text
+
+  flex arguments, like list, like text
+    make list
+
+  arguments.push('run')
+  arguments.push('--fuel')
+  arguments.push('{policy.fuel-limit}')
+  arguments.push('-W')
+  arguments.push('consume-fuel=y')
+  arguments.push('-W')
+  arguments.push('max-memory-size={policy.maximum-memory-bytes}')
+  arguments.push('-W')
+  arguments.push('epoch-interruption=y')
+
+  walk policy.directory-grants
+    take grant
+    arguments.push('--dir')
+
+    fork
+      case grant.writable
+        arguments.push('{grant.host-path}::{grant.guest-path}')
+      miss
+        arguments.push('{grant.host-path}::{grant.guest-path}::ro')
+
+  case policy.clock-policy.deterministic
+    arguments.push('--env')
+    arguments.push('TERM_DETERMINISTIC=1')
+    arguments.push('--env')
+    arguments.push 'TERM_VIRTUAL_WALL_EPOCH_MILLISECONDS={policy.clock-policy.wall-epoch-milliseconds}'
+    arguments.push('--env')
+    arguments.push 'TERM_VIRTUAL_MONOTONIC_START_NANOSECONDS={policy.clock-policy.monotonic-start-nanoseconds}'
+    arguments.push('--env')
+    arguments.push 'TERM_VIRTUAL_CLOCK_STEP_NANOSECONDS={policy.clock-policy.tick-step-nanoseconds}'
+
+  case
+    and
+      is-minimum(policy.stage, 4)
+      is-above(policy.network-grants.length, 0)
+      is-valid-loopback-proxy-url(proxy-url)
+      is-valid-proxy-token(proxy-token)
+
+    flex allowed-endpoints, like list, like text
+      make list
+
+    walk policy.network-grants
+      take grant
+      allowed-endpoints.push('{grant.protocol}://{grant.host}:{grant.port}')
+
+    firm cleaned-proxy-url, trim(proxy-url)
+    firm cleaned-proxy-token, trim(proxy-token)
+
+    arguments.push('--env')
+    arguments.push('FATE_WASI_HTTP_PROXY={cleaned-proxy-url}')
+    arguments.push('--env')
+    arguments.push('FATE_WASI_HTTP_PROXY_TOKEN={cleaned-proxy-token}')
+    arguments.push('--env')
+    arguments.push('TERM_SANDBOX_ALLOWED_NETWORK={allowed-endpoints.join(',')}')
+
+  case is-minimum(policy.stage, 4)
+    walk policy.environment-grants
+      take grant
+      arguments.push('--env')
+      arguments.push('{grant.name}={grant.value}')
+
+  arguments.push(trim(module-path))
+
+  case is-above(program-arguments.length, 0)
+    arguments.push('--')
+
+    walk program-arguments
+      take argument
+      arguments.push(argument)
+
+  back arguments
+
+# Validate policy, verify `wasmtime` presence, and build a
+# fail-closed command specification wired to a running
+# host-side WASI-HTTP allowlist proxy on `127.0.0.1:<port>`.
+# Fails closed whenever `policy.network-grants` is non-empty
+# without a valid loopback proxy endpoint and ephemeral token,
+# or whenever any network grant uses a non-HTTP(S) protocol.
+task build-wasm-sandbox-command-with-proxy
+  take module-path, like text
+  take policy, like wasm-sandbox-policy
+  take program-arguments, like list, like text
+  take runtime-path, like text
+  take proxy-url, like text
+  take proxy-token, like text
+  like wasm-sandbox-command
+
+  flex empty-arguments, like list, like text
+    make list
+  flex empty-capabilities, like list, like text
+    make list
+  flex violations, like list, like wasm-sandbox-violation
+    make list
+
+  case not(is-safe-wasi-path(module-path, true))
+    push-violation
+      bind violations, violations
+      bind violation-code, 'sandbox/invalid-module-path'
+      bind stage-number, policy.stage
+      bind field-name, 'module-path'
+      bind message
+        'wasm module path "{module-path}" is empty, unsafe, or contains path traversal'
+
+    back
+      make wasm-sandbox-command
+        bind okay, false
+        bind executable, ''
+        bind arguments, empty-arguments
+        bind granted-capabilities, empty-capabilities
+        bind code, 'sandbox/invalid-module-path'
+        bind error, 'wasm module path is invalid or unsafe'
+        bind violations, violations
+
+  firm validation, validate-wasm-sandbox-policy(policy)
+
+  case not(validation.okay)
+    firm first-violation, validation.violations.get(0)
+
+    back
+      make wasm-sandbox-command
+        bind okay, false
+        bind executable, ''
+        bind arguments, empty-arguments
+        bind granted-capabilities, empty-capabilities
+        bind code, first-violation.code
+        bind error, first-violation.message
+        bind violations, validation.violations
+
+  case is-above(policy.network-grants.length, 0)
+    walk policy.network-grants
+      take grant
+      firm grant-protocol, to-lower-case(trim(grant.protocol))
+
+      case and(is-unequal(grant-protocol, 'http'), is-unequal(grant-protocol, 'https'))
+        push-violation
+          bind violations, violations
+          bind violation-code, 'sandbox/network-protocol-unsupported'
+          bind stage-number, 4
+          bind field-name, 'network-grants.protocol'
+          bind message
+            'host-side WASI HTTP allowlist proxy only supports http and https grants'
+
+        back
+          make wasm-sandbox-command
+            bind okay, false
+            bind executable, ''
+            bind arguments, empty-arguments
+            bind granted-capabilities, empty-capabilities
+            bind code, 'sandbox/network-protocol-unsupported'
+            bind error, 'host-side WASI HTTP allowlist proxy only supports http and https grants'
+            bind violations, violations
+
+    case or(not(is-valid-loopback-proxy-url(proxy-url)), not(is-valid-proxy-token(proxy-token)))
+      push-violation
+        bind violations, violations
+        bind violation-code, 'sandbox/network-proxy-required'
+        bind stage-number, 4
+        bind field-name, 'network-grants'
+        bind message
+          'valid loopback host-side WASI HTTP allowlist proxy and ephemeral token are required for network grants'
+
+      back
+        make wasm-sandbox-command
+          bind okay, false
+          bind executable, ''
+          bind arguments, empty-arguments
+          bind granted-capabilities, empty-capabilities
+          bind code, 'sandbox/network-proxy-required'
+          bind error
+            'valid loopback host-side WASI HTTP allowlist proxy and ephemeral token are required for network grants'
+          bind violations, violations
+
+  firm cleaned-runtime, trim(runtime-path)
+
+  case is-absent(cleaned-runtime)
+    push-violation
+      bind violations, violations
+      bind violation-code, 'sandbox/wasmtime-missing'
+      bind stage-number, policy.stage
+      bind field-name, 'runtime-path'
+      bind message, wasmtime-missing-message()
+
+    back
+      make wasm-sandbox-command
+        bind okay, false
+        bind executable, ''
+        bind arguments, empty-arguments
+        bind granted-capabilities, empty-capabilities
+        bind code, 'sandbox/wasmtime-missing'
+        bind error, wasmtime-missing-message()
+        bind violations, violations
+
+  firm arguments
+    build-wasm-sandbox-arguments-with-proxy
+      bind module-path, module-path
+      bind policy, policy
+      bind program-arguments, program-arguments
+      bind proxy-url, proxy-url
+      bind proxy-token, proxy-token
+  firm capabilities, collect-granted-capabilities(policy)
+
+  back
+    make wasm-sandbox-command
+      bind okay, true
+      bind executable, cleaned-runtime
+      bind arguments, arguments
+      bind granted-capabilities, capabilities
+      bind code, 'okay'
+      bind error, ''
+      bind violations, violations
+
 # ---- Stage 5 Execution Transcript ----
 
 # Construct a Stage 5 deterministic execution transcript
@@ -2149,53 +2451,51 @@ task compare-wasm-transcripts
 
 # ---- Runtime Execution ----
 
-# Execute a compiled WebAssembly module under `wasmtime`
-# enforcing Stages 2 through 5. Fails closed when `wasmtime` is
-# absent or when any policy check fails.
-task run-wasm-sandbox, mark async
+task failed-sandbox-outcome, mark private
   take module-path, like text
   take policy, like wasm-sandbox-policy
+  take command-arguments, like list, like text
   take program-arguments, like list, like text
+  take exit-code, like number
+  take error-code, like text
+  take error-message, like text
+  take violations, like list, like wasm-sandbox-violation
   like wasm-sandbox-outcome
 
-  firm runtime-path, find-tool('wasmtime')
-  firm command
-    build-wasm-sandbox-command
+  firm fail-transcript
+    record-wasm-transcript
       bind module-path, module-path
       bind policy, policy
+      bind command-arguments, command-arguments
       bind program-arguments, program-arguments
-      bind runtime-path, runtime-path
+      bind virtual-clock-ticks, 0
+      bind exit-code, exit-code
+      bind fuel-consumed, 0
+      bind standard-output, ''
+      bind standard-error, error-message
 
-  case not(command.okay)
-    flex fail-exit, 2
+  back
+    make wasm-sandbox-outcome
+      bind okay, false
+      bind exit-code, exit-code
+      bind standard-output, ''
+      bind standard-error, error-message
+      bind truncated, false
+      bind timed-out, false
+      bind code, error-code
+      bind error, error-message
+      bind transcript, fail-transcript
+      bind violations, violations
 
-    case is-equal(command.code, 'sandbox/wasmtime-missing')
-      save fail-exit, 127
-
-    firm fail-transcript
-      record-wasm-transcript
-        bind module-path, module-path
-        bind policy, policy
-        bind command-arguments, command.arguments
-        bind program-arguments, program-arguments
-        bind virtual-clock-ticks, 0
-        bind exit-code, fail-exit
-        bind fuel-consumed, 0
-        bind standard-output, ''
-        bind standard-error, command.error
-
-    back
-      make wasm-sandbox-outcome
-        bind okay, false
-        bind exit-code, fail-exit
-        bind standard-output, ''
-        bind standard-error, command.error
-        bind truncated, false
-        bind timed-out, false
-        bind code, command.code
-        bind error, command.error
-        bind transcript, fail-transcript
-        bind violations, command.violations
+task execute-wasm-sandbox-command
+  mark async
+  mark private
+  take module-path, like text
+  take policy, like wasm-sandbox-policy
+  take command, like wasm-sandbox-command
+  take transcript-arguments, like list, like text
+  take program-arguments, like list, like text
+  like wasm-sandbox-outcome
 
   flex empty-violations, like list, like wasm-sandbox-violation
     make list
@@ -2209,6 +2509,7 @@ task run-wasm-sandbox, mark async
         bind directory, ''
         bind limit, policy.timeout-milliseconds
         bind group, true
+        wait true
     firm capped-output
       cap-stream-bytes(process-result.output, policy.maximum-output-bytes)
     firm capped-error
@@ -2222,7 +2523,7 @@ task run-wasm-sandbox, mark async
         record-wasm-transcript
           bind module-path, module-path
           bind policy, policy
-          bind command-arguments, command.arguments
+          bind command-arguments, transcript-arguments
           bind program-arguments, program-arguments
           bind virtual-clock-ticks, 0
           bind exit-code, 0
@@ -2261,7 +2562,7 @@ task run-wasm-sandbox, mark async
       record-wasm-transcript
         bind module-path, module-path
         bind policy, policy
-        bind command-arguments, command.arguments
+        bind command-arguments, transcript-arguments
         bind program-arguments, program-arguments
         bind virtual-clock-ticks, 0
         bind exit-code, process-result.code
@@ -2292,7 +2593,7 @@ task run-wasm-sandbox, mark async
           record-wasm-transcript
             bind module-path, module-path
             bind policy, policy
-            bind command-arguments, command.arguments
+            bind command-arguments, transcript-arguments
             bind program-arguments, program-arguments
             bind virtual-clock-ticks, 0
             bind exit-code, 124
@@ -2321,7 +2622,7 @@ task run-wasm-sandbox, mark async
           record-wasm-transcript
             bind module-path, module-path
             bind policy, policy
-            bind command-arguments, command.arguments
+            bind command-arguments, transcript-arguments
             bind program-arguments, program-arguments
             bind virtual-clock-ticks, 0
             bind exit-code, 127
@@ -2347,7 +2648,7 @@ task run-wasm-sandbox, mark async
           record-wasm-transcript
             bind module-path, module-path
             bind policy, policy
-            bind command-arguments, command.arguments
+            bind command-arguments, transcript-arguments
             bind program-arguments, program-arguments
             bind virtual-clock-ticks, 0
             bind exit-code, 1
@@ -2367,3 +2668,163 @@ task run-wasm-sandbox, mark async
             bind error, 'wasmtime execution failed'
             bind transcript, error-transcript
             bind violations, empty-violations
+
+# Execute a compiled WebAssembly module under `wasmtime`
+# enforcing Stages 2 through 5. When `policy.network-grants` is
+# non-empty, binds an ephemeral host-side WASI-HTTP allowlist
+# proxy on `127.0.0.1:0` with a per-run bearer token, passes
+# only the loopback proxy endpoint and token to the guest, and
+# tears down the proxy deterministically on exit. Fails closed
+# whenever `wasmtime` is absent, policy validation fails, or
+# the host-side proxy cannot bind.
+task run-wasm-sandbox, mark async
+  take module-path, like text
+  take policy, like wasm-sandbox-policy
+  take program-arguments, like list, like text
+  like wasm-sandbox-outcome
+
+  firm runtime-path, find-tool('wasmtime')
+
+  case is-equal(policy.network-grants.length, 0)
+    firm direct-command
+      build-wasm-sandbox-command
+        bind module-path, module-path
+        bind policy, policy
+        bind program-arguments, program-arguments
+        bind runtime-path, runtime-path
+
+    case not(direct-command.okay)
+      flex fail-exit, 2
+
+      case is-equal(direct-command.code, 'sandbox/wasmtime-missing')
+        save fail-exit, 127
+
+      back
+        failed-sandbox-outcome
+          bind module-path, module-path
+          bind policy, policy
+          bind command-arguments, direct-command.arguments
+          bind program-arguments, program-arguments
+          bind exit-code, fail-exit
+          bind error-code, direct-command.code
+          bind error-message, direct-command.error
+          bind violations, direct-command.violations
+
+    back
+      execute-wasm-sandbox-command
+        bind module-path, module-path
+        bind policy, policy
+        bind command, direct-command
+        bind transcript-arguments, direct-command.arguments
+        bind program-arguments, program-arguments
+        wait true
+
+  # Stage 4+ outbound HTTP allowlist: pre-check path, policy,
+  # protocol, and runtime before binding the loopback proxy.
+  firm preflight-command
+    build-wasm-sandbox-command-with-proxy
+      bind module-path, module-path
+      bind policy, policy
+      bind program-arguments, program-arguments
+      bind runtime-path, runtime-path
+      bind proxy-url, 'http://127.0.0.1:1'
+      bind proxy-token, 'preflight-placeholder'
+
+  case not(preflight-command.okay)
+    flex preflight-exit, 2
+
+    case is-equal(preflight-command.code, 'sandbox/wasmtime-missing')
+      save preflight-exit, 127
+
+    back
+      failed-sandbox-outcome
+        bind module-path, module-path
+        bind policy, policy
+        bind command-arguments, preflight-command.arguments
+        bind program-arguments, program-arguments
+        bind exit-code, preflight-exit
+        bind error-code, preflight-command.code
+        bind error-message, preflight-command.error
+        bind violations, preflight-command.violations
+
+  flex proxy-entries, like list, like wasi-proxy-allow-entry
+    make list
+
+  walk policy.network-grants
+    take grant
+    firm entry
+      make wasi-proxy-allow-entry
+        bind host, grant.host
+        bind port, grant.port
+        bind protocol, grant.protocol
+
+    proxy-entries.push(entry)
+
+  firm proxy-configuration
+    make-wasi-proxy-configuration
+      bind allowed-entries, proxy-entries
+      bind maximum-body-bytes, policy.maximum-output-bytes
+      bind timeout-milliseconds, policy.timeout-milliseconds
+      bind maximum-redirects, 5
+      bind allow-loopback, false
+  firm proxy-handle, start-wasi-http-proxy(proxy-configuration, wait true)
+
+  case not(proxy-handle.okay)
+    flex bind-violations, like list, like wasm-sandbox-violation
+      make list
+    flex empty-command-arguments, like list, like text
+      make list
+
+    push-violation
+      bind violations, bind-violations
+      bind violation-code, proxy-handle.code
+      bind stage-number, 4
+      bind field-name, 'network-grants'
+      bind message, proxy-handle.error
+
+    back
+      failed-sandbox-outcome
+        bind module-path, module-path
+        bind policy, policy
+        bind command-arguments, empty-command-arguments
+        bind program-arguments, program-arguments
+        bind exit-code, 2
+        bind error-code, proxy-handle.code
+        bind error-message, proxy-handle.error
+        bind violations, bind-violations
+
+  firm proxy-command
+    build-wasm-sandbox-command-with-proxy
+      bind module-path, module-path
+      bind policy, policy
+      bind program-arguments, program-arguments
+      bind runtime-path, runtime-path
+      bind proxy-url, proxy-handle.proxy-url
+      bind proxy-token, proxy-handle.token
+
+  case not(proxy-command.okay)
+    stop-wasi-http-proxy proxy-handle, wait true
+
+    back
+      failed-sandbox-outcome
+        bind module-path, module-path
+        bind policy, policy
+        bind command-arguments, proxy-command.arguments
+        bind program-arguments, program-arguments
+        bind exit-code, 2
+        bind error-code, proxy-command.code
+        bind error-message, proxy-command.error
+        bind violations, proxy-command.violations
+
+  firm transcript-arguments, redact-wasm-proxy-arguments(proxy-command.arguments)
+  firm outcome
+    execute-wasm-sandbox-command
+      bind module-path, module-path
+      bind policy, policy
+      bind command, proxy-command
+      bind transcript-arguments, transcript-arguments
+      bind program-arguments, program-arguments
+      wait true
+
+  stop-wasi-http-proxy proxy-handle, wait true
+  back outcome

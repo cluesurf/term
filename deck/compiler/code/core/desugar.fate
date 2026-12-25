@@ -1,0 +1,973 @@
+# Single Canonical Surface-to-Core Desugaring Pass
+# (`deck/compiler/code/core/desugar.fate`).
+#
+# Lowers Fate surface AST (`compile/node/base.fate`) into the single
+# shared typed Core IR (`core/ir.fate`), delegating type/operator
+# helpers to `./types` and `lace` lowering to `./lace`.
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/compiler/parser/diagnostic
+  find span
+
+load @fate/compiler/compile/node/base
+  find expression
+  find statement
+  find template-part
+  find match-case
+  find statement-branch
+
+load ./ir
+  find core-arithmetic-kind
+  find core-arithmetic-operator
+  find core-logic-operator
+  find core-type
+  find core-parameter
+  find core-field-bind
+  find core-hash-entry
+  find core-value-branch
+  find core-contract-kind
+  find core-contract
+  find core-halt-handler
+  find core-decision-bind
+  find core-decision-branch
+  find core-decision-tree
+  find core-expression
+  find core-statement
+  find core-program
+  find core-int64-checked-type
+  find core-float64-type
+  find core-list-of
+  find core-hash-of
+  find core-type-arithmetic-kind
+  find core-expression-type
+
+load ./types
+  bear desugar-type
+  find desugar-maybe-type
+  find resolve-arithmetic-kind
+  find desugar-assign-operator
+  find single-expr
+  find build-binary-core
+  find lower-form-fields
+  find lower-form-variants
+  find build-core-contracts
+  find lower-task-parameters
+  find extract-catch-form-name
+  find build-template-concat
+  find build-form-variant-index
+
+load ./lace
+  find lace-mode-is-binary
+  find desugar-lace-steps
+
+# ---- 1. Expression lowering ----
+
+task desugar-expr-list
+  mark private
+  take items, like list, like expression
+  like list, like core-expression
+
+  flex lowered, like list, like core-expression
+    make list
+  walk items
+    take item
+    lowered.push(desugar-expression(item))
+  back lowered
+
+task desugar-template-parts
+  mark private
+  take parts, like list, like template-part
+  take location, like span
+  like core-expression
+
+  flex arguments, like list, like core-expression
+    make list
+  walk parts
+    take part
+    sift part
+      case chunk
+        take value
+        arguments.push
+          make core-expression.expr-text
+            bind value
+            bind span, location
+      case value
+        take inner
+        arguments.push(desugar-expression(inner))
+
+  back build-template-concat(arguments, location)
+
+# roam-reason: bounded by structural depth of finite surface expression AST
+task desugar-expression
+  mark roam
+  take node, like expression
+  like core-expression
+
+  sift node
+    case integer
+      take value
+      take digits
+      take span
+      take type, name surface-type
+      firm resolved, desugar-maybe-type(surface-type, core-int64-checked-type())
+      flex kind, make core-arithmetic-kind.int64-checked
+      sift core-type-arithmetic-kind(resolved)
+        case some
+          take found
+          save kind, found
+        case none
+          void
+      back
+        make core-expression.expr-integer
+          bind value
+          bind digits
+          bind arithmetic, kind
+          bind value-type, resolved
+          bind span
+
+    case float
+      take value
+      take span
+      back
+        make core-expression.expr-float
+          bind value
+          bind value-type, core-float64-type()
+          bind span
+    case boolean
+      take value
+      take span
+      back
+        make core-expression.expr-boolean
+          bind value
+          bind span
+    case string
+      take value
+      take span
+      back
+        make core-expression.expr-text
+          bind value
+          bind span
+    case template
+      take parts
+      take span
+      back desugar-template-parts(parts, span)
+    case unit
+      take span
+      back
+        make core-expression.expr-unit
+          bind span
+    case null
+      take span
+      back
+        make core-expression.expr-unit
+          bind span
+    case variable
+      take name
+      take span
+      take type, name surface-type
+      back
+        make core-expression.expr-variable
+          bind name
+          bind value-type, desugar-maybe-type(surface-type, make core-type.core-unknown)
+          bind span
+
+    case binary
+      take op
+      take left
+      take right
+      take span
+      take type, name surface-type
+      back
+        build-binary-core
+          bind operator, op
+          bind left-core, desugar-expression(left)
+          bind right-core, desugar-expression(right)
+          bind surface-type
+          bind location, span
+
+    case unary
+      take op
+      take operand
+      take span
+      take type, name surface-type
+      firm operand-core, desugar-expression(operand)
+      firm operands, single-expr(operand-core)
+      sift op
+        case negate
+          firm op-type, core-expression-type(operand-core)
+          firm result-type, desugar-maybe-type(surface-type, op-type)
+          firm kind
+            resolve-arithmetic-kind
+              bind result-type
+              bind left-type, op-type
+              bind right-type, op-type
+          back
+            make core-expression.expr-arithmetic-unary
+              bind operator, make core-arithmetic-operator.negate
+              bind arithmetic, kind
+              bind operands
+              bind value-type, result-type
+              bind span
+        case not
+          back
+            make core-expression.expr-logic
+              bind operator, make core-logic-operator.logic-not
+              bind operands
+              bind span
+
+    case call
+      take callee
+      take args
+      take names
+      take propagate
+      take lace-call
+      take lace-into
+      take span
+      take type, name surface-type
+      firm lowered-args, desugar-expr-list(args)
+
+      case lace-call
+        flex template-name, 'lace'
+        sift callee
+          case variable
+            take name, name callee-name
+            save template-name, callee-name
+          miss void
+        flex writers, like list, like core-expression
+          make list
+        sift lace-into
+          case some
+            take writer-expr
+            writers.push(desugar-expression(writer-expr))
+          case none
+            void
+        back
+          make core-expression.expr-lace-emit
+            bind template-name
+            bind is-binary, false
+            bind arguments, lowered-args
+            bind writers
+            bind value-type, desugar-maybe-type(surface-type, make core-type.core-text)
+            bind span
+
+      flex canonical-names, like list, like text
+        make list
+      flex index, 0
+      walk case, is-below(index, lowered-args.length)
+        fork
+          case is-below(index, names.length)
+            canonical-names.push(names.get(index))
+          miss
+            canonical-names.push('')
+        save index, add(index, 1)
+
+      back
+        make core-expression.expr-call
+          bind callees, single-expr(desugar-expression(callee))
+          bind arguments, lowered-args
+          bind argument-names, canonical-names
+          bind value-type, desugar-maybe-type(surface-type, make core-type.core-unknown)
+          bind propagate
+          bind span
+
+    case array
+      take items
+      take span
+      take type, name surface-type
+      back
+        make core-expression.expr-list
+          bind items, desugar-expr-list(items)
+          bind value-type
+            desugar-maybe-type(surface-type, core-list-of(make core-type.core-unknown))
+          bind span
+
+    case map
+      take entries
+      take span
+      take type, name surface-type
+      flex lowered, like list, like core-hash-entry
+        make list
+      walk entries
+        take entry
+        lowered.push
+          make core-hash-entry
+            bind key, desugar-expression(entry.key)
+            bind value, desugar-expression(entry.value)
+      back
+        make core-expression.expr-hash
+          bind entries, lowered
+          bind value-type
+            desugar-maybe-type
+              bind surface-type
+              bind fallback
+                core-hash-of(make core-type.core-unknown, make core-type.core-unknown)
+          bind span
+
+    case record
+      take name
+      take fields
+      take positional
+      take owner
+      take base
+      take span
+      take type, name surface-type
+      flex lowered-fields, like list, like core-field-bind
+        make list
+      walk fields
+        take entry
+        lowered-fields.push
+          make core-field-bind
+            bind name, entry.name
+            bind value, desugar-expression(entry.value)
+      flex pos-index, 0
+      walk positional
+        take pos-item
+        lowered-fields.push
+          make core-field-bind
+            bind name, 'slot-{pos-index}'
+            bind value, desugar-expression(pos-item)
+        save pos-index, add(pos-index, 1)
+      flex base-values, like list, like core-expression
+        make list
+      sift base
+        case some
+          take base-expr
+          base-values.push(desugar-expression(base-expr))
+        case none
+          void
+      flex form-name, name
+      flex variant-name, ''
+      case is-present(owner)
+        save form-name, owner
+        save variant-name, name
+      flex empty-args, like list, like core-type
+        make list
+      firm default-type
+        make core-type.core-named
+          bind name, form-name
+          bind arguments, empty-args
+      back
+        make core-expression.expr-record
+          bind form-name
+          bind variant-name
+          bind fields, lowered-fields
+          bind base-values
+          bind value-type, desugar-maybe-type(surface-type, default-type)
+          bind span
+
+    case member
+      take target
+      take name
+      take index
+      take span
+      take type, name surface-type
+      flex indices, like list, like core-expression
+        make list
+      sift index
+        case some
+          take idx-expr
+          indices.push(desugar-expression(idx-expr))
+        case none
+          void
+      back
+        make core-expression.expr-field
+          bind targets, single-expr(desugar-expression(target))
+          bind field-name, name
+          bind indices
+          bind value-type, desugar-maybe-type(surface-type, make core-type.core-unknown)
+          bind span
+
+    case await
+      take expr
+      take span
+      take type, name surface-type
+      back
+        make core-expression.expr-await
+          bind inners, single-expr(desugar-expression(expr))
+          bind value-type, desugar-maybe-type(surface-type, make core-type.core-unknown)
+          bind span
+
+    case closure
+      take params
+      take body
+      take result
+      take async
+      take span
+      take type, name surface-type
+      flex lowered-params, like list, like core-parameter
+        make list
+      flex param-types, like list, like core-type
+        make list
+      walk params
+        take param
+        firm ptype, desugar-maybe-type(param.type, make core-type.core-unknown)
+        param-types.push(ptype)
+        lowered-params.push
+          make core-parameter
+            bind name, param.name
+            bind value-type, ptype
+            bind is-rest, param.rest
+            bind has-fallback, false
+      flex result-types, like list, like core-type
+        make list
+      result-types.push(desugar-maybe-type(result, make core-type.core-unit))
+      flex empty-effects, like list, like text
+        make list
+      firm default-fn-type
+        make core-type.core-function
+          bind parameters, param-types
+          bind results, result-types
+          bind effects, empty-effects
+      back
+        make core-expression.expr-closure
+          bind parameters, lowered-params
+          bind body, desugar-statements(body)
+          bind value-type, desugar-maybe-type(surface-type, default-fn-type)
+          bind is-async, async
+          bind span
+
+    case conditional
+      take branches
+      take otherwise
+      take span
+      take type, name surface-type
+      flex lowered-branches, like list, like core-value-branch
+        make list
+      walk branches
+        take br
+        lowered-branches.push
+          make core-value-branch
+            bind condition, desugar-expression(br.cond)
+            bind value, desugar-expression(br.value)
+      flex fallbacks, like list, like core-expression
+        make list
+      sift otherwise
+        case some
+          take alt
+          fallbacks.push(desugar-expression(alt))
+        case none
+          void
+      back
+        make core-expression.expr-branch-value
+          bind branches, lowered-branches
+          bind fallbacks
+          bind value-type, desugar-maybe-type(surface-type, make core-type.core-unknown)
+          bind span
+
+    case hole
+      take name
+      take span
+      firm error-type
+        make core-type.core-error
+          bind diagnostic-id, 0
+      back
+        make core-expression.expr-variable
+          bind name
+          bind value-type, error-type
+          bind span
+
+# ---- 2. `sift` decision tree and `if` chain lowering ----
+
+task desugar-match-decision-tree
+  mark private
+  take subject-core, like core-expression
+  take cases, like list, like match-case
+  take otherwise, like maybe, like list, like statement
+  take closed-flag, like boolean
+  take location, like span
+  like core-decision-tree
+
+  flex fallback-tree, like core-decision-tree
+    make core-decision-tree.decision-fail
+      bind reason, 'non-exhaustive sift without miss fallback'
+      bind span, location
+  flex has-default, false
+  sift otherwise
+    case some
+      take fallback-body
+      save fallback-tree
+        make core-decision-tree.decision-leaf
+          bind body, desugar-statements(fallback-body)
+          bind span, location
+      save has-default, true
+    case none
+      void
+
+  flex branches, like list, like core-decision-branch
+    make list
+  walk cases
+    take arm
+    flex bindings, like list, like core-decision-bind
+      make list
+    flex bind-index, 0
+    walk case, is-below(bind-index, arm.binds.length)
+      firm local-name, arm.binds.get(bind-index)
+      flex field-name, local-name
+      case is-below(bind-index, arm.bind-fields.length)
+        firm declared-field, arm.bind-fields.get(bind-index)
+        case is-present(declared-field)
+          save field-name, declared-field
+      bindings.push
+        make core-decision-bind
+          bind field-name
+          bind local-name
+      save bind-index, add(bind-index, 1)
+
+    firm leaf-node
+      make core-decision-tree.decision-leaf
+        bind body, desugar-statements(arm.body)
+        bind span, location
+    flex next-nodes, like list, like core-decision-tree
+      make list
+    flex is-guarded, false
+    sift arm.guard
+      case some
+        take guard-expr
+        save is-guarded, true
+        flex on-true, like list, like core-decision-tree
+          make list
+        on-true.push(leaf-node)
+        flex on-false, like list, like core-decision-tree
+          make list
+        on-false.push(fallback-tree)
+        next-nodes.push
+          make core-decision-tree.decision-guard
+            bind condition, desugar-expression(guard-expr)
+            bind on-true
+            bind on-false
+            bind span, location
+      case none
+        next-nodes.push(leaf-node)
+
+    branches.push
+      make core-decision-branch
+        bind tag, arm.label
+        bind bindings
+        bind next-nodes
+        bind is-guarded
+
+  flex subject-name, ''
+  sift subject-core
+    case expr-variable
+      take name
+      save subject-name, name
+    miss void
+  flex defaults, like list, like core-decision-tree
+    make list
+  case has-default
+    defaults.push(fallback-tree)
+
+  back
+    make core-decision-tree.decision-switch
+      bind subject-name
+      bind subject-type, core-expression-type(subject-core)
+      bind branches
+      bind defaults
+      bind exhaustive, or(closed-flag, has-default)
+      bind span, location
+
+task desugar-if-chain
+  mark private
+  take branches, like list, like statement-branch
+  take otherwise, like maybe, like list, like statement
+  take location, like span
+  like core-statement
+
+  flex current-else, like list, like core-statement
+    make list
+  sift otherwise
+    case some
+      take alt-body
+      save current-else, desugar-statements(alt-body)
+    case none
+      void
+
+  case is-same(branches.length, 0)
+    flex empty-then, like list, like core-statement
+      make list
+    back
+      make core-statement.stmt-branch
+        bind condition
+          make core-expression.expr-boolean
+            bind value, false
+            bind span, location
+        bind then-body, empty-then
+        bind else-body, current-else
+        bind span, location
+
+  flex idx, subtract(branches.length, 1)
+  walk case, is-above(idx, 0)
+    firm br, branches.get(idx)
+    flex wrapped, like list, like core-statement
+      make list
+    wrapped.push
+      make core-statement.stmt-branch
+        bind condition, desugar-expression(br.cond)
+        bind then-body, desugar-statements(br.body)
+        bind else-body, current-else
+        bind span, location
+    save current-else, wrapped
+    save idx, subtract(idx, 1)
+
+  firm first-branch, branches.get(0)
+  back
+    make core-statement.stmt-branch
+      bind condition, desugar-expression(first-branch.cond)
+      bind then-body, desugar-statements(first-branch.body)
+      bind else-body, current-else
+      bind span, location
+
+# ---- 3. Statement and program lowering ----
+
+# roam-reason: bounded by structural depth of finite surface statement AST
+task desugar-statement
+  mark roam
+  take node, like statement
+  like maybe, like core-statement
+
+  sift node
+    case let
+      take name
+      take init
+      take mutable
+      take span
+      take type, name surface-type
+      firm init-core, desugar-expression(init)
+      firm stmt
+        make core-statement.stmt-bind
+          bind name
+          bind is-mutable, mutable
+          bind declared-type, desugar-maybe-type(surface-type, core-expression-type(init-core))
+          bind initializer, init-core
+          bind span
+      back make some, stmt
+
+    case assign
+      take target
+      take op
+      take value
+      take span
+      firm stmt
+        make core-statement.stmt-assign
+          bind target, desugar-expression(target)
+          bind operator, desugar-assign-operator(op)
+          bind value, desugar-expression(value)
+          bind span
+      back make some, stmt
+
+    case expression
+      take expr
+      take span
+      firm stmt
+        make core-statement.stmt-evaluate
+          bind value, desugar-expression(expr)
+          bind span
+      back make some, stmt
+
+    case if
+      take branches
+      take otherwise
+      take span
+      firm stmt
+        desugar-if-chain
+          bind branches
+          bind otherwise
+          bind location, span
+      back make some, stmt
+
+    case while
+      take cond
+      take body
+      take must, name loop-invariants
+      take down, name loop-decrease
+      take label
+      take span
+      flex empty-pre, like list, like core-expression
+        make list
+      flex no-dec, like maybe, like core-expression
+        make none
+      flex lowered-dec, like maybe, like core-expression
+        make none
+      sift loop-decrease
+        case some
+          take dec
+          save lowered-dec, make some, desugar-expression(dec)
+        case none
+          void
+      firm stmt
+        make core-statement.stmt-while
+          bind condition, desugar-expression(cond)
+          bind invariants
+            build-core-contracts
+              bind preconditions, empty-pre
+              bind postconditions, desugar-expr-list(loop-invariants)
+              bind decrease, no-dec
+          bind decrease, lowered-dec
+          bind body, desugar-statements(body)
+          bind label
+          bind span
+      back make some, stmt
+
+    case match
+      take subject
+      take cases
+      take otherwise
+      take closed
+      take span
+      firm subject-core, desugar-expression(subject)
+      firm stmt
+        make core-statement.stmt-decision
+          bind subject, subject-core
+          bind tree
+            desugar-match-decision-tree
+              bind subject-core
+              bind cases
+              bind otherwise
+              bind closed-flag, closed
+              bind location, span
+          bind span
+      back make some, stmt
+
+    case for-each
+      take item
+      take index
+      take iterable
+      take body
+      take must, name loop-invariants
+      take label
+      take span
+      flex empty-pre, like list, like core-expression
+        make list
+      flex no-dec, like maybe, like core-expression
+        make none
+      firm stmt
+        make core-statement.stmt-for-each
+          bind item-name, item
+          bind index-name, index
+          bind iterable, desugar-expression(iterable)
+          bind invariants
+            build-core-contracts
+              bind preconditions, empty-pre
+              bind postconditions, desugar-expr-list(loop-invariants)
+              bind decrease, no-dec
+          bind body, desugar-statements(body)
+          bind label
+          bind span
+      back make some, stmt
+
+    case break
+      take label
+      take span
+      firm stmt
+        make core-statement.stmt-break
+          bind label
+          bind span
+      back make some, stmt
+    case continue
+      take label
+      take span
+      firm stmt
+        make core-statement.stmt-continue
+          bind label
+          bind span
+      back make some, stmt
+
+    case return
+      take value
+      take span
+      flex lowered, like maybe, like core-expression
+        make none
+      sift value
+        case some
+          take inner
+          save lowered, make some, desugar-expression(inner)
+        case none
+          void
+      firm stmt
+        make core-statement.stmt-return
+          bind value, lowered
+          bind span
+      back make some, stmt
+
+    case guard
+      take body
+      take catches
+      take finally
+      take span
+      flex handlers, like list, like core-halt-handler
+        make list
+      walk catches
+        take clause
+        handlers.push
+          make core-halt-handler
+            bind binding-name, clause.name
+            bind form-name, extract-catch-form-name(clause.type)
+            bind body, desugar-statements(clause.body)
+            bind span, clause.span
+      flex end-body, like list, like core-statement
+        make list
+      sift finally
+        case some
+          take final-stmts
+          save end-body, desugar-statements(final-stmts)
+        case none
+          void
+      firm stmt
+        make core-statement.stmt-risk
+          bind body, desugar-statements(body)
+          bind handlers
+          bind end-body
+          bind span
+      back make some, stmt
+
+    case throw
+      take value
+      take raise
+      take again
+      take span
+      firm stmt
+        make core-statement.stmt-halt
+          bind value, desugar-expression(value)
+          bind form-name, raise
+          bind is-rethrow, again
+          bind span
+      back make some, stmt
+
+    case hold
+      take expr
+      take name
+      take span
+      firm stmt
+        make core-statement.stmt-hold
+          bind contract
+            make core-contract
+              bind kind, make core-contract-kind.contract-assertion
+              bind name
+              bind predicate, desugar-expression(expr)
+              bind span
+          bind span
+      back make some, stmt
+
+    case function
+      take name
+      take params
+      take body
+      take result
+      take async
+      take private
+      take claim
+      take theorem
+      take axiom
+      take declared-pure
+      take have, name preconditions
+      take must, name postconditions
+      take down, name decrease-expr
+      take lace-spec
+      take span
+
+      firm lowered-params, lower-task-parameters(params)
+
+      flex lowered-dec, like maybe, like core-expression
+        make none
+      sift decrease-expr
+        case some
+          take dec
+          save lowered-dec, make some, desugar-expression(dec)
+        case none
+          void
+
+      flex lowered-body, desugar-statements(body)
+      flex is-lace, false
+      sift lace-spec
+        case some
+          take spec
+          save is-lace, true
+          case is-same(lowered-body.length, 0)
+            save lowered-body
+              desugar-lace-steps
+                bind steps, spec.body
+                bind is-binary, lace-mode-is-binary(spec.mode)
+                bind location, span
+        case none
+          void
+
+      firm stmt
+        make core-statement.stmt-task
+          bind name
+          bind parameters, lowered-params
+          bind result-type, desugar-maybe-type(result, make core-type.core-unit)
+          bind contracts
+            build-core-contracts
+              bind preconditions, desugar-expr-list(preconditions)
+              bind postconditions, desugar-expr-list(postconditions)
+              bind decrease, lowered-dec
+          bind body, lowered-body
+          bind is-pure, declared-pure
+          bind is-async, async
+          bind is-private, private
+          bind is-lace
+          bind is-proof-only, or(claim, theorem, axiom)
+          bind span
+      back make some, stmt
+
+    case record-type
+      take name
+      take params
+      take fields
+      take variants
+      take invariants
+      take sole
+      take hold, name is-hold
+      take span
+      firm stmt
+        make core-statement.stmt-form
+          bind name
+          bind type-parameters, params
+          bind fields, lower-form-fields(fields)
+          bind variants, lower-form-variants(variants)
+          bind invariants, desugar-expr-list(invariants)
+          bind is-sole, sole
+          bind is-hold
+          bind span
+      back make some, stmt
+
+    miss back make none
+
+# roam-reason: bounded by finite statement list length
+task desugar-statements
+  mark roam
+  take statements, like list, like statement
+  like list, like core-statement
+
+  flex output, like list, like core-statement
+    make list
+  walk statements
+    take item
+    sift desugar-statement(item)
+      case some
+        take lowered
+        output.push(lowered)
+      case none
+        void
+  back output
+
+task desugar-program-to-core
+  take program, like list, like statement
+  take proofs-verified, like boolean
+    fall true
+  like core-program
+
+  firm lowered, desugar-statements(program)
+  back
+    make core-program
+      bind statements, lowered
+      bind form-variants, build-form-variant-index(lowered)
+      bind proofs-verified

@@ -1,0 +1,1038 @@
+# Elaboration-Fidelity Differential Oracle & Core IR Verification Suite
+# (`test/check/elaboration-fidelity.fate`).
+#
+# Verifies end-to-end semantic agreement across:
+#   1. Surface AST -> single shared Core IR (`@fate/compiler/core`)
+#   2. Closed-world Core IR well-formedness (`verify-core-program`)
+#   3. Fuel-bounded deterministic Core IR evaluation (`evaluate-core-task`)
+#   4. Sealed kernel arena WHNF normalization (`verify-core-value-whnf-fidelity`)
+#   5. Live runtime execution on Node (TypeScript) and Native Rust
+#   6. 6-stage / 8-boundary `--verify-ir` pipeline verification
+#   7. Layered/COW `proof-elide` with Wave 1 fail-closed & `int64-checked` gates
+#   8. Paired negative controls rejecting malformed Core IR and unsound elision
+
+load ../support/compiling
+  find compile-text
+  find compile-choice
+  find compile-outcome
+
+load ../support/running
+  find run-text
+  find ran-program
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/test/temp
+  find temp-folder
+
+load @fate/base/text
+  find trim
+
+load @fate/compiler/parser/diagnostic
+  find position
+  find span
+
+load @fate/compiler/compile/node
+  find statement
+  find expression
+  find type
+  find function-param
+
+load @fate/compiler/compile/node/verify-ir
+  find pipeline-pass-stage
+  find pipeline-stage-snapshot
+  find verify-ir-at-pipeline-stage
+  find verify-ir-pipeline-boundaries
+  find verify-ir-full-pipeline
+  find audit-core-ir-self-contract
+
+load @fate/compiler/compile/proof-elide
+  find elision-facts
+  find span-key-of
+  find compute-elision-facts-with-verification
+
+load @fate/compiler/core
+  find core-arithmetic-kind
+  find core-arithmetic-operator
+  find core-type
+  find core-parameter
+  find core-decision-bind
+  find core-decision-branch
+  find core-decision-tree
+  find core-expression
+  find core-statement
+  find core-program
+  find core-violation
+  find core-verification-report
+  find core-value
+  find core-eval-outcome
+  find core-int64-checked-type
+  find core-uint64-wrap-type
+  find core-float64-type
+  find core-proof-nat-type
+  find core-proof-int-type
+  find core-value-canonical-text
+  find desugar-program-to-core
+  find verify-core-program
+  find verify-core-elision-contract
+  find evaluate-core-task
+  find verify-core-value-whnf-fidelity
+  find lower-and-verify-core
+
+# ---- Helpers ----
+
+task test-span
+  mark private
+  take line-num, like number
+    fall 1
+  take col-num, like number
+    fall 1
+  like span
+
+  firm start-pos
+    make position
+      bind line, line-num
+      bind column, col-num
+  firm end-pos
+    make position
+      bind line, line-num
+      bind column, add(col-num, 1)
+  back
+    make span
+      bind start, start-pos
+      bind end, end-pos
+      bind file, make some, 'fidelity.fate'
+
+task compile-fixture
+  mark private
+  take source, like text
+  like compile-outcome
+
+  firm out
+    compile-text source
+      make compile-choice
+        bind file, 'fidelity.fate'
+        bind lean, true
+        bind stdlib, 'node'
+        bind env, 'node'
+        bind optimize, false
+
+  case not(out.ok)
+    firm joined, out.messages.join(' | ')
+    halt 'fixture compile failed: {joined}'
+
+  back out
+
+task has-violation-code
+  mark private
+  take violations, like list, like core-violation
+  take expected-code, like text
+  like boolean
+
+  walk violations
+    take entry
+    case is-same(entry.code, expected-code)
+      back true
+  back false
+
+task check-core-and-whnf
+  mark private
+  take source, like text
+  take expected-output, like text
+  like boolean
+
+  firm compiled, compile-fixture(source)
+  firm lowered
+    lower-and-verify-core
+      bind statements, compiled.program
+      bind proofs-verified, true
+  case not(lowered.report.ok)
+    back false
+
+  flex empty-args, like list, like core-value
+    make list
+  firm outcome
+    evaluate-core-task
+      bind program, lowered.program
+      bind task-name, 'run'
+      bind arguments, empty-args
+      bind step-budget, 50000
+
+  sift outcome
+    case eval-ok
+      take value
+      firm canonical, core-value-canonical-text(value)
+      firm whnf, verify-core-value-whnf-fidelity(value)
+      back
+        and
+          is-same(canonical, 'text:{expected-output}')
+          whnf.agrees
+          whnf.defeq-ok
+    miss back false
+
+task check-backend-output
+  mark private
+  take source, like text
+  take backend, like text
+  take case-name, like text
+  take expected-output, like text
+  like boolean
+
+  firm folder, temp-folder('fate-fidelity-')
+  firm ran
+    run-text
+      bind program, source
+      bind backend
+      bind folder
+      bind name, case-name
+      bind choice
+        make compile-choice
+          bind lean, true
+  case is-same(ran.state, 'skipped')
+    back true
+  case is-unequal(ran.state, 'ran')
+    back false
+  back is-same(trim(ran.output), expected-output)
+
+task check-full-fidelity
+  mark private
+  take source, like text
+  take case-name, like text
+  take expected-output, like text
+  like boolean
+
+  firm core-whnf-ok, check-core-and-whnf(source, expected-output)
+  firm node-ok
+    check-backend-output
+      bind source
+      bind backend, 'typescript'
+      bind case-name, '{case-name}-ts'
+      bind expected-output
+  firm rust-ok
+    check-backend-output
+      bind source
+      bind backend, 'rust'
+      bind case-name, '{case-name}-rs'
+      bind expected-output
+  back and(core-whnf-ok, node-ok, rust-ok)
+
+# ---- 1. Positive Elaboration-Fidelity Differential Oracle ----
+
+test 'fidelity: integer arithmetic matches Core IR, kernel WHNF, Node, and Native Rust'
+  firm source
+    role fate
+      task compute
+        take a, like number
+        take b, like number
+        like number
+        firm sum, add(multiply(a, b), subtract(a, b))
+        firm q, divide(sum, 3)
+        firm r, remainder(sum, 3)
+        back add(multiply(q, 10), r)
+
+      task run
+        like text
+        firm ans, compute(14, 5)
+        back 'arith={ans}'
+
+  want
+    check-full-fidelity
+      bind source
+      bind case-name, 'int-arith'
+      bind expected-output, 'arith=261'
+
+test 'fidelity: i64 boundary values and exact trapping vs uint64-wrap semantics'
+  firm boundary-source
+    role fate
+      task run
+        like text
+        firm near-max, 9007199254740990
+        firm stepped, add(near-max, 1)
+        firm neg-edge, subtract(0, stepped)
+        firm back-zero, add(stepped, neg-edge)
+        back 'b={stepped}:{back-zero}'
+
+  want
+    check-full-fidelity
+      bind source, boundary-source
+      bind case-name, 'i64-boundary'
+      bind expected-output, 'b=9007199254740991:0'
+
+  # Direct Core IR exact arbitrary-precision i64 overflow trap checks
+  # (`INT64_MAX + 1`, `INT64_MIN / -1`) vs `uint64-wrap` (`2^64 - 1 + 1 == 0`).
+  firm loc, test-span(1, 1)
+  flex overflow-ops, like list, like core-expression
+    make list
+  overflow-ops.push
+    make core-expression.expr-integer
+      bind value, 0
+      bind digits, '9223372036854775807'
+      bind arithmetic, make core-arithmetic-kind.int64-checked
+      bind value-type, core-int64-checked-type()
+      bind span, loc
+  overflow-ops.push
+    make core-expression.expr-integer
+      bind value, 1
+      bind digits, '1'
+      bind arithmetic, make core-arithmetic-kind.int64-checked
+      bind value-type, core-int64-checked-type()
+      bind span, loc
+  firm overflow-expr
+    make core-expression.expr-arithmetic-binary
+      bind operator, make core-arithmetic-operator.add
+      bind arithmetic, make core-arithmetic-kind.int64-checked
+      bind operands, overflow-ops
+      bind value-type, core-int64-checked-type()
+      bind span, loc
+
+  flex div-min-ops, like list, like core-expression
+    make list
+  div-min-ops.push
+    make core-expression.expr-integer
+      bind value, 0
+      bind digits, '-9223372036854775808'
+      bind arithmetic, make core-arithmetic-kind.int64-checked
+      bind value-type, core-int64-checked-type()
+      bind span, loc
+  div-min-ops.push
+    make core-expression.expr-integer
+      bind value, -1
+      bind digits, '-1'
+      bind arithmetic, make core-arithmetic-kind.int64-checked
+      bind value-type, core-int64-checked-type()
+      bind span, loc
+  firm div-min-expr
+    make core-expression.expr-arithmetic-binary
+      bind operator, make core-arithmetic-operator.divide
+      bind arithmetic, make core-arithmetic-kind.int64-checked
+      bind operands, div-min-ops
+      bind value-type, core-int64-checked-type()
+      bind span, loc
+
+  flex wrap-ops, like list, like core-expression
+    make list
+  wrap-ops.push
+    make core-expression.expr-integer
+      bind value, 0
+      bind digits, '18446744073709551615'
+      bind arithmetic, make core-arithmetic-kind.uint64-wrap
+      bind value-type, core-uint64-wrap-type()
+      bind span, loc
+  wrap-ops.push
+    make core-expression.expr-integer
+      bind value, 1
+      bind digits, '1'
+      bind arithmetic, make core-arithmetic-kind.uint64-wrap
+      bind value-type, core-uint64-wrap-type()
+      bind span, loc
+  firm wrap-expr
+    make core-expression.expr-arithmetic-binary
+      bind operator, make core-arithmetic-operator.add
+      bind arithmetic, make core-arithmetic-kind.uint64-wrap
+      bind operands, wrap-ops
+      bind value-type, core-uint64-wrap-type()
+      bind span, loc
+
+  flex empty-params, like list, like core-parameter
+    make list
+  flex ov-body, like list, like core-statement
+    make list
+  ov-body.push
+    make core-statement.stmt-return
+      bind value, make some, overflow-expr
+      bind span, loc
+  flex dm-body, like list, like core-statement
+    make list
+  dm-body.push
+    make core-statement.stmt-return
+      bind value, make some, div-min-expr
+      bind span, loc
+  flex wr-body, like list, like core-statement
+    make list
+  wr-body.push
+    make core-statement.stmt-return
+      bind value, make some, wrap-expr
+      bind span, loc
+
+  flex prog-stmts, like list, like core-statement
+    make list
+  prog-stmts.push
+    make core-statement.stmt-task
+      bind name, 'add-max'
+      bind parameters, empty-params
+      bind result-type, core-int64-checked-type()
+      bind contracts, make list
+      bind body, ov-body
+      bind is-pure, true
+      bind is-async, false
+      bind is-private, false
+      bind is-lace, false
+      bind is-proof-only, false
+      bind span, loc
+  prog-stmts.push
+    make core-statement.stmt-task
+      bind name, 'div-min'
+      bind parameters, empty-params
+      bind result-type, core-int64-checked-type()
+      bind contracts, make list
+      bind body, dm-body
+      bind is-pure, true
+      bind is-async, false
+      bind is-private, false
+      bind is-lace, false
+      bind is-proof-only, false
+      bind span, loc
+  prog-stmts.push
+    make core-statement.stmt-task
+      bind name, 'wrap-u64'
+      bind parameters, empty-params
+      bind result-type, core-uint64-wrap-type()
+      bind contracts, make list
+      bind body, wr-body
+      bind is-pure, true
+      bind is-async, false
+      bind is-private, false
+      bind is-lace, false
+      bind is-proof-only, false
+      bind span, loc
+
+  firm core-prog
+    make core-program
+      bind statements, prog-stmts
+      bind form-variants, make hash
+      bind proofs-verified, true
+  want verify-core-program(core-prog).ok
+
+  flex empty-args, like list, like core-value
+    make list
+  flex add-trapped, false
+  sift
+    evaluate-core-task
+      bind program, core-prog
+      bind task-name, 'add-max'
+      bind arguments, empty-args
+    case eval-overflow
+      save add-trapped, true
+    miss void
+  want add-trapped
+
+  flex div-trapped, false
+  sift
+    evaluate-core-task
+      bind program, core-prog
+      bind task-name, 'div-min'
+      bind arguments, empty-args
+    case eval-overflow
+      save div-trapped, true
+    miss void
+  want div-trapped
+
+  flex wrapped-zero, false
+  sift
+    evaluate-core-task
+      bind program, core-prog
+      bind task-name, 'wrap-u64'
+      bind arguments, empty-args
+    case eval-ok
+      take value
+      firm whnf, verify-core-value-whnf-fidelity(value)
+      save wrapped-zero, and(is-same(core-value-canonical-text(value), 'int:0'), whnf.agrees)
+    miss void
+  want wrapped-zero
+
+test 'fidelity: recursive factorial and fibonacci agree across Core IR, WHNF, Node, and Rust'
+  firm source
+    role fate
+      task factorial
+        take n, like number
+        like number
+        case is-maximum(n, 1)
+          back 1
+        back multiply(n, factorial(subtract(n, 1)))
+
+      task fibonacci
+        take n, like number
+        like number
+        case is-maximum(n, 1)
+          back n
+        back add(fibonacci(subtract(n, 1)), fibonacci(subtract(n, 2)))
+
+      task run
+        like text
+        firm f, factorial(7)
+        firm g, fibonacci(10)
+        back 'rec={f}:{g}'
+
+  want
+    check-full-fidelity
+      bind source
+      bind case-name, 'recursion'
+      bind expected-output, 'rec=5040:55'
+
+test 'fidelity: records, variants, and sift pattern matching with field bindings'
+  firm source
+    role fate
+      form point
+        link x, like number
+        link y, like number
+
+      form shape
+        case circle
+          link radius, like number
+        case rect
+          link width, like number
+          link height, like number
+        case empty
+
+      task area-score
+        take item, like shape
+        like number
+        sift item
+          case circle
+            take radius
+            back multiply(multiply(radius, radius), 3)
+          case rect
+            take width
+            take height
+            back multiply(width, height)
+          case empty
+            back 0
+
+      task run
+        like text
+        firm p
+          make point
+            bind x, 4
+            bind y, 9
+        firm p2
+          make point
+            base p
+            bind y, 11
+        firm a
+          area-score
+            make shape.circle
+              bind radius, 5
+        firm b
+          area-score
+            make shape.rect
+              bind width, p2.x
+              bind height, p2.y
+        firm c, area-score(make shape.empty)
+        firm total, add(add(a, b), c)
+        back 'shape={total}'
+
+  want
+    check-full-fidelity
+      bind source
+      bind case-name, 'records-variants-sift'
+      bind expected-output, 'shape=119'
+
+test 'fidelity: higher-order functions and closures capturing outer bindings'
+  firm source
+    role fate
+      task apply-twice
+        take transform
+          like task
+            take value, like number
+            like number
+        take initial, like number
+        like number
+        back transform(transform(initial))
+
+      task run
+        like text
+        firm step, 7
+        firm bump
+          task
+            take x, like number
+            like number
+            back add(multiply(x, 2), step)
+        firm out
+          apply-twice
+            bind transform, bump
+            bind initial, 3
+        back 'hof={out}'
+
+  want
+    check-full-fidelity
+      bind source
+      bind case-name, 'higher-order'
+      bind expected-output, 'hof=33'
+
+test 'fidelity: lists, maybe, and result agree across Core IR, WHNF, Node, and Rust'
+  firm source
+    role fate
+      load @fate/base/list
+        find list
+      load @fate/base/maybe
+        find maybe
+      load @fate/base/result
+        find result
+
+      task safe-pick
+        take items, like list, like number
+        take idx, like number
+        like maybe, like number
+        case and(is-minimum(idx, 0), is-below(idx, items.length))
+          back make some, items.get(idx)
+        back make none
+
+      task checked-div
+        take top, like number
+        take bottom, like number
+        like result
+          like number
+          like text
+        case is-same(bottom, 0)
+          back make error, 'zero'
+        back make okay, divide(top, bottom)
+
+      task run
+        like text
+        flex nums, like list, like number
+          make list
+        nums.push(10)
+        nums.push(20)
+        nums.push(30)
+        flex total, 0
+        walk nums
+          take v
+          save total, add(total, v)
+        flex picked, 0
+        sift safe-pick(nums, 1)
+          case some
+            take v
+            save picked, v
+          case none
+            save picked, -1
+        flex divided, 0
+        sift checked-div(total, 3)
+          case okay
+            take v
+            save divided, v
+          case error
+            save divided, -1
+        back 'col={total}:{picked}:{divided}'
+
+  want
+    check-full-fidelity
+      bind source
+      bind case-name, 'lists-maybe-result'
+      bind expected-output, 'col=60:20:20'
+
+# ---- 2. 6-Stage / 8-Boundary `--verify-ir` Pipeline Verification ----
+
+test 'verify-ir: 8-boundary full pipeline passes clean program and catches inter-pass arity drift'
+  firm source
+    role fate
+      task bounded-double
+        take n, like number
+        like number
+        case and(is-minimum(n, 0), is-maximum(n, 1000))
+          back add(n, n)
+        back 0
+
+  firm compiled, compile-fixture(source)
+  firm report
+    verify-ir-full-pipeline
+      bind program, compiled.program
+      bind proofs-verified, true
+
+  want report.ok
+  want report.enabled
+  want is-same(report.stages-checked, 8)
+  want is-same(report.failed-stages, 0)
+  want audit-core-ir-self-contract().passed
+
+  # Disabled fast-path when force-verify is false and env flag unset.
+  flex snaps, like list, like pipeline-stage-snapshot
+    make list
+  snaps.push
+    make pipeline-stage-snapshot
+      bind pass-stage, make pipeline-pass-stage.core-desugar
+      bind program, compiled.program
+  firm idle-report
+    verify-ir-pipeline-boundaries
+      bind snapshots, snaps
+      bind proofs-verified, true
+      bind force-verify, false
+  want idle-report.ok
+
+  # Negative control: inter-pass public task arity change is caught.
+  firm altered-source
+    role fate
+      task bounded-double
+        take n, like number
+        take extra, like number
+        like number
+        back add(n, extra)
+  firm altered, compile-fixture(altered-source)
+  flex bad-snaps, like list, like pipeline-stage-snapshot
+    make list
+  bad-snaps.push
+    make pipeline-stage-snapshot
+      bind pass-stage, make pipeline-pass-stage.core-desugar
+      bind program, compiled.program
+  bad-snaps.push
+    make pipeline-stage-snapshot
+      bind pass-stage, make pipeline-pass-stage.simplifying
+      bind program, altered.program
+  firm drift-report
+    verify-ir-pipeline-boundaries
+      bind snapshots, bad-snaps
+      bind proofs-verified, true
+      bind force-verify, true
+  want not(drift-report.ok)
+  want is-same(drift-report.failed-stages, 1)
+
+# ---- 3. `proof-elide` Layered/COW, Wave 1 Fail-Closed, and `int64-checked` Gate ----
+
+test 'proof-elide: layered COW flow-env preserves elisions, Wave 1 proofs-verified gate, and u64 rejection'
+  firm source
+    role fate
+      task guarded-chain
+        take a, like number
+        take b, like number
+        have is-minimum(a, 0)
+        have is-maximum(a, 100)
+        have is-minimum(b, 0)
+        have is-maximum(b, 100)
+        like number
+        firm v1, add(a, 1)
+        firm v2, add(v1, 1)
+        firm v3, add(v2, 1)
+        firm v4, add(v3, b)
+        case is-above(a, 50)
+          back add(v4, 10)
+        back add(v4, 20)
+
+      task wrapping-u64-add
+        take x, like u64
+        take y, like u64
+        like u64
+        case and(is-maximum(x, 100), is-maximum(y, 100))
+          back add(x, y)
+        back x
+
+  firm compiled, compile-fixture(source)
+  flex empty-ctx, like list, like statement
+    make list
+
+  firm verified-facts
+    compute-elision-facts-with-verification
+      bind program, compiled.program
+      bind context-program, empty-ctx
+      bind proofs-verified, true
+  want is-above(verified-facts.elided-arith-count, 0)
+
+  firm core-verified
+    desugar-program-to-core
+      bind program, compiled.program
+      bind proofs-verified, true
+  firm contract-ok, verify-core-elision-contract(core-verified, verified-facts)
+  want contract-ok.ok
+
+  # Wave 1 fail-closed: when proofs-verified is false, `have` preconditions
+  # must NOT be trusted to elide `guarded-chain`.
+  firm unverified-facts
+    compute-elision-facts-with-verification
+      bind program, compiled.program
+      bind context-program, empty-ctx
+      bind proofs-verified, false
+  want is-below(unverified-facts.elided-arith-count, verified-facts.elided-arith-count)
+
+  # Separate u64-only program must have ZERO arithmetic elisions even
+  # when narrowed, because `u64` is `uint64-wrap` rather than `int64-checked`.
+  firm u64-only-source
+    role fate
+      task u64-add
+        take x, like u64
+        take y, like u64
+        like u64
+        case and(is-maximum(x, 100), is-maximum(y, 100))
+          back add(x, y)
+        back x
+  firm u64-compiled, compile-fixture(u64-only-source)
+  firm u64-facts
+    compute-elision-facts-with-verification
+      bind program, u64-compiled.program
+      bind context-program, empty-ctx
+      bind proofs-verified, true
+  want is-same(u64-facts.elided-arith-count, 0)
+
+# ---- 4. Paired Negative Controls for Core IR `verify.fate` ----
+
+test 'negative control: Core IR verifier rejects arithmetic kind mixing and proof arithmetic in runtime'
+  firm loc, test-span(10, 1)
+  flex mixed-ops, like list, like core-expression
+    make list
+  mixed-ops.push
+    make core-expression.expr-integer
+      bind value, 4
+      bind digits, '4'
+      bind arithmetic, make core-arithmetic-kind.int64-checked
+      bind value-type, core-int64-checked-type()
+      bind span, loc
+  mixed-ops.push
+    make core-expression.expr-integer
+      bind value, 5
+      bind digits, '5'
+      bind arithmetic, make core-arithmetic-kind.uint64-wrap
+      bind value-type, core-uint64-wrap-type()
+      bind span, loc
+  flex mixed-stmts, like list, like core-statement
+    make list
+  mixed-stmts.push
+    make core-statement.stmt-evaluate
+      bind value
+        make core-expression.expr-arithmetic-binary
+          bind operator, make core-arithmetic-operator.add
+          bind arithmetic, make core-arithmetic-kind.int64-checked
+          bind operands, mixed-ops
+          bind value-type, core-int64-checked-type()
+          bind span, loc
+      bind span, loc
+  firm mixed-prog
+    make core-program
+      bind statements, mixed-stmts
+      bind form-variants, make hash
+      bind proofs-verified, true
+  firm mixed-report, verify-core-program(mixed-prog)
+  want not(mixed-report.ok)
+  want has-violation-code(mixed-report.violations, 'arithmetic-kind-mismatch')
+
+  # Proof arithmetic (`proof-nat`) inside a runtime task + unary negation on `proof-nat`.
+  flex nat-ops, like list, like core-expression
+    make list
+  nat-ops.push
+    make core-expression.expr-integer
+      bind value, 3
+      bind digits, '3'
+      bind arithmetic, make core-arithmetic-kind.proof-nat
+      bind value-type, core-proof-nat-type()
+      bind span, loc
+  flex rt-body, like list, like core-statement
+    make list
+  rt-body.push
+    make core-statement.stmt-evaluate
+      bind value
+        make core-expression.expr-arithmetic-unary
+          bind operator, make core-arithmetic-operator.negate
+          bind arithmetic, make core-arithmetic-kind.proof-nat
+          bind operands, nat-ops
+          bind value-type, core-proof-nat-type()
+          bind span, loc
+      bind span, loc
+  flex empty-params, like list, like core-parameter
+    make list
+  flex rt-stmts, like list, like core-statement
+    make list
+  rt-stmts.push
+    make core-statement.stmt-task
+      bind name, 'bad-runtime'
+      bind parameters, empty-params
+      bind result-type, make core-type.core-unit
+      bind contracts, make list
+      bind body, rt-body
+      bind is-pure, true
+      bind is-async, false
+      bind is-private, false
+      bind is-lace, false
+      bind is-proof-only, false
+      bind span, loc
+  firm rt-prog
+    make core-program
+      bind statements, rt-stmts
+      bind form-variants, make hash
+      bind proofs-verified, true
+  firm rt-report, verify-core-program(rt-prog)
+  want not(rt-report.ok)
+  want has-violation-code(rt-report.violations, 'proof-arithmetic-in-runtime')
+  want has-violation-code(rt-report.violations, 'proof-nat-negation')
+
+test 'negative control: Core IR verifier rejects dangling bindings and non-exhaustive decision trees'
+  firm loc, test-span(20, 1)
+  flex dangling-stmts, like list, like core-statement
+    make list
+  dangling-stmts.push
+    make core-statement.stmt-bind
+      bind name, 'self-ref'
+      bind mutable, false
+      bind value-type, core-int64-checked-type()
+      bind initializer
+        make core-expression.expr-variable
+          bind name, 'self-ref'
+          bind value-type, core-int64-checked-type()
+          bind span, loc
+      bind span, loc
+  firm dangling-prog
+    make core-program
+      bind statements, dangling-stmts
+      bind form-variants, make hash
+      bind proofs-verified, true
+  firm dangling-report, verify-core-program(dangling-prog)
+  want not(dangling-report.ok)
+  want has-violation-code(dangling-report.violations, 'dangling-variable')
+
+  # Non-exhaustive decision tree over `maybe`: covers `some` only, misses `none`.
+  flex empty-type-args, like list, like core-type
+    make list
+  firm maybe-type
+    make core-type.core-named
+      bind name, 'maybe'
+      bind arguments, empty-type-args
+  flex form-variants
+    like hash
+      like text
+      like list, like text
+    make hash
+  flex maybe-tags, like list, like text
+    make list
+  maybe-tags.push('some')
+  maybe-tags.push('none')
+  form-variants.set('maybe', maybe-tags)
+
+  flex some-next, like list, like core-decision-tree
+    make list
+  some-next.push
+    make core-decision-tree.decision-leaf
+      bind body, make list
+      bind span, loc
+  flex branches, like list, like core-decision-branch
+    make list
+  branches.push
+    make core-decision-branch
+      bind tag, 'some'
+      bind bindings, make list
+      bind next-nodes, some-next
+      bind span, loc
+  flex empty-defaults, like list, like core-decision-tree
+    make list
+  firm bad-tree
+    make core-decision-tree.decision-switch
+      bind subject-type, maybe-type
+      bind branches
+      bind defaults, empty-defaults
+      bind span, loc
+
+  flex match-body, like list, like core-statement
+    make list
+  match-body.push
+    make core-statement.stmt-decision
+      bind subject
+        make core-expression.expr-variable
+          bind name, 'opt'
+          bind value-type, maybe-type
+          bind span, loc
+      bind tree, bad-tree
+      bind span, loc
+  flex match-params, like list, like core-parameter
+    make list
+  match-params.push
+    make core-parameter
+      bind name, 'opt'
+      bind value-type, maybe-type
+      bind is-rest, false
+      bind has-fallback, false
+  flex match-stmts, like list, like core-statement
+    make list
+  match-stmts.push
+    make core-statement.stmt-task
+      bind name, 'bad-match'
+      bind parameters, match-params
+      bind result-type, make core-type.core-unit
+      bind contracts, make list
+      bind body, match-body
+      bind is-pure, true
+      bind is-async, false
+      bind is-private, false
+      bind is-lace, false
+      bind is-proof-only, false
+      bind span, loc
+  firm match-prog
+    make core-program
+      bind statements, match-stmts
+      bind form-variants
+      bind proofs-verified, true
+  firm match-report, verify-core-program(match-prog)
+  want not(match-report.ok)
+  want has-violation-code(match-report.violations, 'missing-decision-variant')
+
+test 'negative control: Core IR elision contract rejects unverified proofs and non-int64-checked elision'
+  firm loc, test-span(30, 5)
+  flex wrap-ops, like list, like core-expression
+    make list
+  wrap-ops.push
+    make core-expression.expr-integer
+      bind value, 1
+      bind digits, '1'
+      bind arithmetic, make core-arithmetic-kind.uint64-wrap
+      bind value-type, core-uint64-wrap-type()
+      bind span, loc
+  wrap-ops.push
+    make core-expression.expr-integer
+      bind value, 2
+      bind digits, '2'
+      bind arithmetic, make core-arithmetic-kind.uint64-wrap
+      bind value-type, core-uint64-wrap-type()
+      bind span, loc
+  flex wrap-stmts, like list, like core-statement
+    make list
+  wrap-stmts.push
+    make core-statement.stmt-evaluate
+      bind value
+        make core-expression.expr-arithmetic-binary
+          bind operator, make core-arithmetic-operator.add
+          bind arithmetic, make core-arithmetic-kind.uint64-wrap
+          bind operands, wrap-ops
+          bind value-type, core-uint64-wrap-type()
+          bind span, loc
+      bind span, loc
+
+  flex forged-arith
+    like hash
+      like text
+      like boolean
+    make hash
+  forged-arith.set(span-key-of(loc), true)
+  firm forged-facts
+    make elision-facts
+      bind safe-arith-keys, forged-arith
+      bind safe-index-keys, make hash
+      bind safe-div-keys, make hash
+      bind elided-arith-count, 1
+      bind elided-index-count, 0
+      bind elided-div-count, 0
+      bind proven-functions, make hash
+      bind bit-and-lowerings, make hash
+      bind elided-bit-and-count, 0
+      bind missed-arith-keys, make list
+      bind missed-index-keys, make list
+      bind missed-div-keys, make list
+
+  # Case A: proofs-verified == false with non-zero elision claims -> rejected.
+  firm unverified-prog
+    make core-program
+      bind statements, wrap-stmts
+      bind form-variants, make hash
+      bind proofs-verified, false
+  firm unverified-report, verify-core-elision-contract(unverified-prog, forged-facts)
+  want not(unverified-report.ok)
+  want has-violation-code(unverified-report.violations, 'elision-without-verified-proofs')
+
+  # Case B: proofs-verified == true claiming elision on uint64-wrap -> rejected.
+  firm verified-wrap-prog
+    make core-program
+      bind statements, wrap-stmts
+      bind form-variants, make hash
+      bind proofs-verified, true
+  firm wrap-report, verify-core-elision-contract(verified-wrap-prog, forged-facts)
+  want not(wrap-report.ok)
+  want has-violation-code(wrap-report.violations, 'elision-non-int64-checked')

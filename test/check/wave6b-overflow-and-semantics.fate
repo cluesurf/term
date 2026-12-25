@@ -1,0 +1,681 @@
+# Paired positive and negative-control regression suite for:
+# - A-H9: Overflow- and ULP-absorption-guarded `Z` proof lifting
+#   across bounded fixed-width integers (`u8..u64`, `i8..i64`),
+#   IEEE-754 `number`/`float`, and `ring-equal` / `ring-equal-guarded`.
+# - B-H5: Unified Unicode scalar `string-slice` / `rune-slice` and
+#   `string-repeat` semantics across all 5 backends.
+# - B-H4 / B-M1: Unified checked `i64` division/overflow (`INT64_MIN / -1`),
+#   elided JS `-0` normalization, and IEEE-754 structural `[NaN]`
+#   equality across TypeScript, Rust, Swift, Kotlin, and WASM.
+# - Seeded 1,000-case 5-backend differential fuzzer determinism and
+#   7-category semantic coverage.
+
+load ../support/compiling
+  find compile-text
+  find compile-choice
+  find compile-outcome
+  find emit-text
+
+load @fate/base/bit
+  find unsigned-shift-right
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/integer/big
+  find big-from-number
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains, name text-contains
+  find rune-count
+  find rune-slice
+
+load @fate/base/text/string
+  find slice, name string-slice
+  find repeat, name string-repeat
+
+load @fate/base/text/unicode
+  find from-runes
+
+load @fate/compiler/check/cert-tcb
+  find parse-exact-big-integer
+
+load @fate/compiler/check/numeric-semantics
+  find exact-value-interval
+  find empty-exact-interval
+  find exact-point-interval
+  find width-to-numeric-domain
+  find exact-bounds-of-domain
+  find check-overflow-freedom-for-op
+  find check-ulp-absorption-freedom
+
+load @fate/compiler/check/ring
+  find ring-equal
+  find ring-equal-guarded
+  find has-bounded-width-expression
+
+load @fate/compiler/compile/node
+  find binary-op
+  find boolean-type
+  find expression
+  find float-type
+  find function-param
+  find number-type
+  find statement
+  find type
+
+load @fate/compiler/compile/hvm
+  find fragment-gap
+
+load @fate/compiler/compile/wasm
+  find emit-wasm-wat
+
+load @fate/compiler/parser/diagnostic
+  find position
+  find span
+
+load ../../task/check/cross-backend-oracle
+  find generate-fuzz-corpus
+  find oracle-corpus-programs
+  find parse-backend-list
+  find run-mutation-self-test
+
+form float-box
+  link value, like float
+
+task compile-lean-check, mark private
+  take source, like text
+  like compile-outcome
+
+  back
+    compile-text source
+      make compile-choice
+        bind file, 'overflow-semantics-check.fate'
+        bind lean, true
+        bind stdlib, 'node'
+
+task exact-big, mark private
+  take decimal-text, like text
+  like big-integer
+
+  sift parse-exact-big-integer(decimal-text)
+    case some
+      take parsed
+      back parsed
+    case none
+      back big-from-number(0)
+
+task bounded-interval, mark private
+  take low-text, like text
+  take high-text, like text
+  like exact-value-interval
+
+  back
+    make exact-value-interval
+      bind has-low, true
+      bind low, exact-big(low-text)
+      bind has-high, true
+      bind high, exact-big(high-text)
+
+task dummy-span, mark private
+  like span
+
+  firm start-pos
+    make position
+      bind line, 1
+      bind column, 1
+      bind offset, 0
+
+  back
+    make span
+      bind start, start-pos
+      bind end, start-pos
+
+task make-bounded-variable, mark private
+  take variable-name, like text
+  take width, like text
+  like expression
+
+  firm width-type
+    make type.number
+      bind width, width
+
+  back
+    make expression.variable
+      bind name, variable-name
+      bind span, dummy-span()
+      bind type, make some, width-type
+
+task make-bounded-add, mark private
+  take left-expr, like expression
+  take right-expr, like expression
+  take width, like text
+  like expression
+
+  firm width-type
+    make type.number
+      bind width, width
+
+  back
+    make expression.binary
+      bind op, make binary-op.plus
+      bind left, left-expr
+      bind right, right-expr
+      bind span, dummy-span()
+      bind type, make some, width-type
+
+task decomposed-e-acute-text, mark private
+  like text
+
+  firm scalars
+    make list
+      101
+      769
+      97
+
+  back from-runes(scalars)
+
+task zwj-family-text, mark private
+  like text
+
+  firm scalars
+    make list
+      128104
+      8205
+      128105
+      8205
+      128103
+      8205
+      128102
+
+  back from-runes(scalars)
+
+# ---- 1. A-H9: numeric-semantics exact overflow & ULP unit controls ----
+
+test 'A-H9: exact domain overflow guard rejects unguarded i64/u64/negate/divide and passes guarded intervals'
+  sift width-to-numeric-domain('i64')
+    case none
+      want false
+    case some
+      take domain-i64
+      firm bounds-i64, exact-bounds-of-domain(domain-i64)
+      firm full-i64, bounded-interval('-9223372036854775808', '9223372036854775807')
+      firm guarded-i64, bounded-interval('-9223372036854775808', '9223372036854775806')
+      firm one-interval, exact-point-interval(big-from-number(1))
+
+      firm unguarded-add
+        check-overflow-freedom-for-op
+          bind domain-bounds, bounds-i64
+          bind operation, 'add'
+          bind left, full-i64
+          bind right, one-interval
+
+      want not(unguarded-add.overflow-free)
+      want text-contains(unguarded-add.counterexample, '9223372036854775807')
+
+      firm guarded-add
+        check-overflow-freedom-for-op
+          bind domain-bounds, bounds-i64
+          bind operation, 'add'
+          bind left, guarded-i64
+          bind right, one-interval
+
+      want guarded-add.overflow-free
+
+      firm unguarded-negate
+        check-overflow-freedom-for-op
+          bind domain-bounds, bounds-i64
+          bind operation, 'negate'
+          bind left, full-i64
+          bind right, empty-exact-interval()
+
+      want not(unguarded-negate.overflow-free)
+      want text-contains(unguarded-negate.counterexample, '-9223372036854775808')
+
+      firm guarded-negate
+        check-overflow-freedom-for-op
+          bind domain-bounds, bounds-i64
+          bind operation, 'negate'
+          bind left, bounded-interval('-9223372036854775807', '9223372036854775807')
+          bind right, empty-exact-interval()
+
+      want guarded-negate.overflow-free
+
+      firm unguarded-divide
+        check-overflow-freedom-for-op
+          bind domain-bounds, bounds-i64
+          bind operation, 'divide'
+          bind left, full-i64
+          bind right, bounded-interval('-1', '10')
+
+      want not(unguarded-divide.overflow-free)
+
+      firm guarded-divide
+        check-overflow-freedom-for-op
+          bind domain-bounds, bounds-i64
+          bind operation, 'divide'
+          bind left, full-i64
+          bind right, bounded-interval('1', '10')
+
+      want guarded-divide.overflow-free
+
+  firm ulp-unguarded
+    check-ulp-absorption-freedom
+      bind operation, 'add'
+      bind left, empty-exact-interval()
+      bind right, exact-point-interval(big-from-number(1))
+
+  want not(ulp-unguarded.overflow-free)
+  want text-contains(ulp-unguarded.counterexample, '9007199254740992')
+
+  firm ulp-guarded
+    check-ulp-absorption-freedom
+      bind operation, 'add'
+      bind left, bounded-interval('-9007199254740990', '9007199254740990')
+      bind right, exact-point-interval(big-from-number(1))
+
+  want ulp-guarded.overflow-free
+
+# ---- 2. A-H9: end-to-end prover negative & positive controls ----
+
+test 'A-H9: unguarded x + 1 > x on i64 is rejected while guarded x < INT64_MAX passes'
+  firm unguarded-source
+    role fate
+      task bad-i64-succ
+        take x, like i64
+        like i64
+
+        hold is-above(add(x, 1), x)
+        back x
+
+  firm unguarded-result, compile-lean-check(unguarded-source)
+
+  want not(unguarded-result.ok)
+
+  firm guarded-source
+    role fate
+      task good-i64-succ
+        take x, like i64
+        lead is-below(x, 9223372036854775807)
+        like i64
+
+        hold is-above(add(x, 1), x)
+        back x
+
+  firm guarded-result, compile-lean-check(guarded-source)
+
+  want guarded-result.ok
+
+test 'A-H9: unguarded x + 1 > x on u64 and a + b >= a on u8 are rejected while guarded bounds pass'
+  firm unguarded-u64
+    role fate
+      task bad-u64-succ
+        take x, like u64
+        like u64
+
+        hold is-above(add(x, 1), x)
+        back x
+
+  want not(compile-lean-check(unguarded-u64).ok)
+
+  firm guarded-u64
+    role fate
+      task good-u64-succ
+        take x, like u64
+        lead is-below(x, 18446744073709551615)
+        like u64
+
+        hold is-above(add(x, 1), x)
+        back x
+
+  want compile-lean-check(guarded-u64).ok
+
+  firm unguarded-u8-sum
+    role fate
+      task bad-u8-sum
+        take a, like u8
+        take b, like u8
+        like u8
+
+        hold is-minimum(add(a, b), a)
+        back a
+
+  want not(compile-lean-check(unguarded-u8-sum).ok)
+
+  firm guarded-u8-sum
+    role fate
+      task good-u8-sum
+        take a, like u8
+        take b, like u8
+        lead is-maximum(a, 127)
+        lead is-maximum(b, 127)
+        like u8
+
+        hold is-minimum(add(a, b), a)
+        back a
+
+  want compile-lean-check(guarded-u8-sum).ok
+
+  firm relational-u8-sum
+    role fate
+      task good-u8-relational
+        take a, like u8
+        take b, like u8
+        lead is-maximum(add(a, b), 255)
+        like u8
+
+        hold is-minimum(add(a, b), a)
+        back a
+
+  want compile-lean-check(relational-u8-sum).ok
+
+test 'A-H9: unguarded INT64_MIN negation and i32 square overflow are rejected while guarded bounds pass'
+  firm unguarded-neg
+    role fate
+      task bad-i64-neg
+        take x, like i64
+        lead is-below(x, 0)
+        like i64
+
+        hold is-above(subtract(0, x), 0)
+        back x
+
+  want not(compile-lean-check(unguarded-neg).ok)
+
+  firm guarded-neg
+    role fate
+      task good-i64-neg
+        take x, like i64
+        lead is-above(x, -9223372036854775808)
+        lead is-below(x, 0)
+        like i64
+
+        hold is-above(subtract(0, x), 0)
+        back x
+
+  want compile-lean-check(guarded-neg).ok
+
+  firm unguarded-square
+    role fate
+      task bad-i32-square
+        take x, like i32
+        like i32
+
+        hold is-minimum(multiply(x, x), 0)
+        back x
+
+  want not(compile-lean-check(unguarded-square).ok)
+
+  firm guarded-square
+    role fate
+      task good-i32-square
+        take x, like i32
+        lead is-minimum(x, -46340)
+        lead is-maximum(x, 46340)
+        like i32
+
+        hold is-minimum(multiply(x, x), 0)
+        back x
+
+  want compile-lean-check(guarded-square).ok
+
+test 'A-H9: unguarded IEEE-754 number/float holds are rejected while |x| < 2^53 and pure mathematical rules pass'
+  firm unguarded-number
+    role fate
+      task bad-number-ulp
+        take x, like number
+        like number
+
+        hold is-above(add(x, 1), x)
+        back x
+
+  want not(compile-lean-check(unguarded-number).ok)
+
+  firm guarded-number
+    role fate
+      task good-number-ulp
+        take x, like number
+        lead is-minimum(x, -9007199254740990)
+        lead is-maximum(x, 9007199254740990)
+        like number
+
+        hold is-above(add(x, 1), x)
+        back x
+
+  want compile-lean-check(guarded-number).ok
+
+  firm unguarded-float
+    role fate
+      task bad-float-succ
+        take x, like float
+        like float
+
+        hold is-above(add(x, 1.0), x)
+        back x
+
+  want not(compile-lean-check(unguarded-float).ok)
+
+  firm math-rule
+    role fate
+      rule unbounded-integer-succ
+        seat x, like integer
+        show hold, is-above(add(x, 1), x)
+        calm hold
+
+  want compile-lean-check(math-rule).ok
+
+test 'A-H9: ring-equal declines unguarded fixed-width polynomials and ring-equal-guarded passes only when overflow-free'
+  firm var-x, make-bounded-variable('x', 'u8')
+  firm var-y, make-bounded-variable('y', 'u8')
+  firm lhs
+    make-bounded-add
+      bind left-expr, var-x
+      bind right-expr, var-y
+      bind width, 'u8'
+  firm rhs
+    make-bounded-add
+      bind left-expr, var-y
+      bind right-expr, var-x
+      bind width, 'u8'
+
+  want has-bounded-width-expression(lhs)
+  want not(ring-equal(lhs, rhs))
+
+  flex wide-bounds, make hash
+  wide-bounds.set('x', bounded-interval('0', '255'))
+  wide-bounds.set('y', bounded-interval('0', '255'))
+
+  want not(ring-equal-guarded(lhs, rhs, wide-bounds))
+
+  flex safe-bounds, make hash
+  safe-bounds.set('x', bounded-interval('0', '100'))
+  safe-bounds.set('y', bounded-interval('0', '100'))
+
+  want ring-equal-guarded(lhs, rhs, safe-bounds)
+
+# ---- 3. B-H5: Unified Unicode scalar string-slice & string-repeat ----
+
+test 'B-H5: string-slice and rune-slice use Unicode scalars with uniform clamping and no swapping or negative-end indexing'
+  firm ascii, 'abcdef'
+
+  want is-same(string-slice(ascii, 1, 4), 'bcd')
+  want is-same(string-slice(ascii, -5, 2), 'ab')
+  want is-same(string-slice(ascii, 2, 999), 'cdef')
+  want is-same(string-slice(ascii, 4, 1), '')
+  want is-same(string-slice(ascii, 2, 2), '')
+  want is-same(string-slice(ascii, 0, -1), '')
+  want is-same(rune-slice(ascii, 4, 1), '')
+  want is-same(rune-slice(ascii, -5, 3), 'abc')
+  want is-same(ascii.slice(4, 1), '')
+
+  firm astral, 'a😀b🚀c'
+
+  want is-same(string-slice(astral, 0, 2), 'a😀')
+  want is-same(string-slice(astral, 1, 2), '😀')
+  want is-same(string-slice(astral, 1, 4), '😀b🚀')
+  want is-same(string-slice(astral, 3, 1), '')
+  want is-same(astral.slice(1, 2), '😀')
+
+  firm nfd, decomposed-e-acute-text()
+
+  want is-same(rune-count(nfd), 3)
+  want is-same(string-slice(nfd, 0, 1), 'e')
+  want is-same(rune-count(string-slice(nfd, 1, 2)), 1)
+  want is-same(string-slice(nfd, 2, 3), 'a')
+
+  firm family, zwj-family-text()
+
+  want is-same(rune-count(family), 7)
+  want is-same(rune-count(string-slice(family, 0, 1)), 1)
+  want is-same(string-slice(family, 0, 7), family)
+  want is-same(string-slice(family, 5, 2), '')
+
+  want is-same(string-repeat('😀', 3), '😀😀😀')
+  want is-same(string-repeat('😀', 0), '')
+  want is-same(string-repeat('😀', -4), '')
+  want is-same(string-repeat('', 5), '')
+
+# ---- 4. B-H4 & B-M1: Unified i64 & structural [NaN] equality ----
+
+test 'B-H4: IEEE-754 structural equality rejects [NaN] == [NaN] including aliased references while preserving 0.0 == -0.0 and NaN map keys'
+  firm nan-value, divide(0.0, 0.0)
+  firm negative-zero, multiply(-1.0, 0.0)
+  firm first-nan-list
+    make list
+      nan-value
+  firm second-nan-list
+    make list
+      nan-value
+  firm positive-zero-list
+    make list
+      0.0
+  firm negative-zero-list
+    make list
+      negative-zero
+  firm boxed-nan
+    make float-box
+      bind value, nan-value
+
+  want not(is-equal(nan-value, nan-value))
+  want is-unequal(nan-value, nan-value)
+  want is-equal(0.0, negative-zero)
+  want not(is-equal(first-nan-list, second-nan-list))
+  want not(is-equal(first-nan-list, first-nan-list))
+  want is-equal(positive-zero-list, negative-zero-list)
+  want not(is-equal(boxed-nan, boxed-nan))
+  want is-same(unsigned-shift-right(-1, 0), -1)
+
+  flex nan-key-map, make hash
+  nan-key-map.set(nan-value, 1)
+  nan-key-map.set(nan-value, 2)
+
+  want is-same(nan-key-map.keys().length, 1)
+  want is-same(nan-key-map.get(nan-value), 2)
+
+test 'B-H4: division by variable proven non-zero still guards INT64_MIN / -1 across TS, Rust, Swift, and Kotlin'
+  firm div-source
+    role fate
+      task guarded-nonzero-div
+        take dividend, like i64
+        take divisor, like i64
+        lead is-unequal(divisor, 0)
+        like i64
+
+        back divide(dividend, divisor)
+
+  firm built, compile-lean-check(div-source)
+
+  want built.ok
+
+  firm ts-code, emit-text(built, 'typescript')
+  firm rust-code, emit-text(built, 'rust')
+  firm swift-code, emit-text(built, 'swift')
+  firm kotlin-code, emit-text(built, 'kotlin')
+
+  want text-contains(ts-code, '__termDiv')
+  want text-contains(rust-code, 'checked_div')
+  want text-contains(swift-code, 'termDivide')
+  want text-contains(kotlin-code, 'termDivide')
+
+test 'B-H4: WASM emits structural __term_array_eq_f64 with IEEE f64.ne for float array equality'
+  firm float-array-type
+    make type.array
+      bind element, float-type()
+  firm array-param
+    make function-param
+      bind name, 'xs'
+      bind type, float-array-type
+      bind span, dummy-span()
+  firm xs-ref
+    make expression.variable
+      bind name, 'xs'
+      bind span, dummy-span()
+      bind type, make some, float-array-type
+  firm eq-expr
+    make expression.binary
+      bind op, make binary-op.equal
+      bind left, xs-ref
+      bind right, xs-ref
+      bind span, dummy-span()
+      bind type, make some, boolean-type()
+  firm return-stmt
+    make statement.return
+      bind value, make some, eq-expr
+      bind span, dummy-span()
+  firm fn-stmt
+    make statement.function
+      bind name, 'same-float-list'
+      bind params, make list, array-param
+      bind result, make some, boolean-type()
+      bind body, make list, return-stmt
+      bind span, dummy-span()
+  firm program, make list, fn-stmt
+  flex gaps, like list, like fragment-gap
+    make list
+  firm wat, emit-wasm-wat(program, gaps)
+
+  want is-same(gaps.length, 0)
+  want text-contains(wat, '$__term_array_eq_f64')
+  want text-contains(wat, 'f64.ne')
+
+# ---- 5. Seeded 1,000-case 5-backend differential fuzzer ----
+
+test 'seeded 1,000-case differential fuzzer is deterministic and covers all 7 semantic families and 5 backends'
+  firm backends, parse-backend-list('node,rust,swift,kotlin,wasm')
+
+  want is-same(backends.length, 5)
+
+  firm first-run, generate-fuzz-corpus(42, 1000)
+  firm second-run, generate-fuzz-corpus(42, 1000)
+  firm different-seed, generate-fuzz-corpus(99, 1000)
+
+  want is-same(first-run.length, 1000)
+  want is-same(second-run.length, 1000)
+  want is-same(first-run.get(0).source, second-run.get(0).source)
+  want is-same(first-run.get(999).source, second-run.get(999).source)
+  want is-different(first-run.get(0).source, different-seed.get(0).source)
+
+  flex categories, make hash
+
+  walk first-run
+    take item
+    categories.set(item.category, true)
+
+  want categories.has('i64-boundaries')
+  want categories.has('unicode-scalar-slicing')
+  want categories.has('nan-structural-equality')
+  want categories.has('sift-exhaustiveness')
+  want categories.has('risk-hook-halt')
+  want categories.has('closures-higher-order')
+  want categories.has('sole-linear-moves')
+
+  firm self-test-report, run-mutation-self-test(42, oracle-corpus-programs())
+
+  want self-test-report.passed
+  want is-same(self-test-report.escaped-mutations, 0)

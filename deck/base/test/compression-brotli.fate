@@ -1,0 +1,256 @@
+# Tests for `@fate/base/compression/brotli` and the unified
+# `@fate/base/compression/base` facade (`gzip`, `zstd`, `brotli`) including
+# quality bounds, decompression bomb `maximum-bytes` guards, and corrupt-input
+# fail-closed behavior.
+mark stable
+
+load @fate/base/bytes
+  find bytes
+  find equals, name bytes-equal
+  find from-byte-list
+  find from-text
+  find length, name bytes-length
+  find to-text
+
+load @fate/base/compression/base
+  find brotli
+  find compress
+  find compression-algorithm
+  find compression-error
+  find decompress
+  find describe-compression-error
+  find gunzip
+  find gzip
+  find is-supported
+  find unbrotli
+  find unzstd
+  find zstd
+
+load @fate/base/compression/brotli
+  find compress, name brotli-compress
+  find decompress, name brotli-decompress
+  find is-supported, name brotli-is-supported
+
+load @fate/base/list
+  find list
+
+task make-repeated-bytes, mark private
+  take count, like number
+  like bytes
+
+  flex octets, like list, like number
+    make list
+  flex index, 0
+
+  walk case, is-below(index, count)
+    octets.push(65)
+    save index, add(index, 1)
+
+  back from-byte-list(octets)
+
+test 'compression facade round-trips gzip and zstd with bomb-limit guards'
+  want is-supported(make compression-algorithm.gzip)
+  want is-supported(make compression-algorithm.zstd)
+
+  firm payload, from-text('fate compression facade deterministic payload 0123456789')
+
+  sift gzip(payload)
+    case error
+      want false
+    case okay
+      take value, name packed
+      sift gunzip(packed, 1024)
+        case error
+          want false
+        case okay
+          take value, name restored
+          want bytes-equal(restored, payload)
+
+  sift zstd(payload)
+    case error
+      want false
+    case okay
+      take value, name packed
+      sift unzstd(packed, 1024)
+        case error
+          want false
+        case okay
+          take value, name restored
+          want bytes-equal(restored, payload)
+
+  # Decompression bomb guard on repetitive 4096-byte payload with 128-byte cap
+  firm big-payload, make-repeated-bytes(4096)
+
+  sift
+    compress
+      bind algorithm, make compression-algorithm.gzip
+      bind data, big-payload
+      bind level, 6
+    case error
+      want false
+    case okay
+      take value, name packed-gzip
+      sift
+        decompress
+          bind algorithm, make compression-algorithm.gzip
+          bind data, packed-gzip
+          bind maximum-bytes, 128
+        case okay
+          want false
+        case error
+          take value, name problem
+          sift problem
+            case limit-exceeded
+              take limit
+              want is-equal(limit, 128)
+            miss
+              want false
+
+  sift
+    compress
+      bind algorithm, make compression-algorithm.zstd
+      bind data, big-payload
+      bind level, 3
+    case error
+      want false
+    case okay
+      take value, name packed-zstd
+      sift
+        decompress
+          bind algorithm, make compression-algorithm.zstd
+          bind data, packed-zstd
+          bind maximum-bytes, 128
+        case okay
+          want false
+        case error
+          take value, name problem
+          sift problem
+            case limit-exceeded
+              take limit
+              want is-equal(limit, 128)
+            miss
+              want false
+
+test 'brotli validates quality bounds and negative maximum-bytes on all targets'
+  firm sample, from-text('hello brotli')
+
+  sift brotli-compress(sample, -1)
+    case okay
+      want false
+    case error
+      take value, name problem
+      sift problem
+        case invalid-level
+          take level
+          want is-equal(level, -1)
+        miss
+          want false
+
+  sift brotli-compress(sample, 12)
+    case okay
+      want false
+    case error
+      take value, name problem
+      sift problem
+        case invalid-level
+          take level
+          want is-equal(level, 12)
+        miss
+          want false
+
+  sift brotli-decompress(sample, -5)
+    case okay
+      want false
+    case error
+      take value, name problem
+      sift problem
+        case invalid-data
+          want true
+        miss
+          want false
+
+test 'brotli round-trips when supported and fails closed with unsupported otherwise'
+  firm sample, from-text('brotli codec verification payload repeated repeated repeated')
+
+  fork
+    case brotli-is-supported()
+      sift brotli(sample, 4)
+        case error
+          want false
+        case okay
+          take value, name packed
+          want is-above(bytes-length(packed), 0)
+
+          sift unbrotli(packed, 4096)
+            case error
+              want false
+            case okay
+              take value, name restored
+              want is-same(to-text(restored), to-text(sample))
+
+      # Empty payload round-trip
+      firm empty, from-text('')
+
+      sift brotli-compress(empty, 0)
+        case error
+          want false
+        case okay
+          take value, name packed-empty
+          sift brotli-decompress(packed-empty, 64)
+            case error
+              want false
+            case okay
+              take value, name restored-empty
+              want is-equal(bytes-length(restored-empty), 0)
+
+      # Bomb limit guard on 4096 bytes with 64-byte maximum-bytes
+      firm repeated, make-repeated-bytes(4096)
+
+      sift brotli-compress(repeated, 6)
+        case error
+          want false
+        case okay
+          take value, name packed-repeated
+          want is-below(bytes-length(packed-repeated), 128)
+
+          sift brotli-decompress(packed-repeated, 64)
+            case okay
+              want false
+            case error
+              take value, name problem
+              sift problem
+                case limit-exceeded
+                  take limit
+                  want is-equal(limit, 64)
+                miss
+                  want false
+
+      # Corrupt bytes rejected cleanly as invalid-data
+      flex garbage-octets, like list, like number
+        make list
+      garbage-octets.push(255)
+      garbage-octets.push(254)
+      garbage-octets.push(253)
+      garbage-octets.push(252)
+
+      sift brotli-decompress(from-byte-list(garbage-octets), 1024)
+        case okay
+          want false
+        case error
+          take value, name problem
+          sift problem
+            case invalid-data
+              want is-present(describe-compression-error(problem))
+            miss
+              want false
+    miss
+      sift brotli(sample, 4)
+        case okay
+          want false
+        case error
+          take value, name problem
+          sift problem
+            case unsupported
+              want is-present(describe-compression-error(problem))
+            miss
+              want false

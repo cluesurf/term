@@ -63,6 +63,16 @@ load ./certificate
   find ring-ideal-step
   find ring-certificate
   find verify-ring-certificate-against
+
+load ./numeric-semantics
+  find exact-domain-bounds
+  find exact-value-interval
+  find empty-exact-interval
+  find exact-point-interval
+  find width-to-numeric-domain
+  find exact-bounds-of-domain
+  find propagate-exact-interval
+  find check-overflow-freedom-for-op
   find gram
   find gram-key
   find check-gram
@@ -513,12 +523,139 @@ task is-float-expression, mark private
       back true
     miss back false
 
+# Return the fixed-width numeric tag (`u8..u64`, `i8..i64`) of an
+# expression when its inferred type is bounded machine arithmetic, or
+# `''` for unbounded mathematical integers.
+task bounded-width-of-expression
+  take candidate, like expression
+  like text
+
+  sift expression-type(candidate)
+    case some
+      take known
+
+      sift known
+        case number
+          take width
+
+          case is-present(width)
+            back width
+        miss
+          flex idle, 0
+    case none
+      flex idle, 0
+
+  back ''
+
+# Whether `candidate` or any arithmetic subexpression has a bounded
+# fixed-width integer type (`u8..u64`, `i8..i64`) that cannot be
+# lifted blindly to unbounded mathematical `Z`.
+task has-bounded-width-expression
+  take candidate, like expression
+  like boolean
+
+  case is-present(bounded-width-of-expression(candidate))
+    back true
+
+  sift candidate
+    case binary
+      take left
+      take right
+
+      back
+        or
+          has-bounded-width-expression(left)
+          has-bounded-width-expression(right)
+    case unary
+      take operand
+      back has-bounded-width-expression(operand)
+    miss
+      back false
+
+task to-poly-unchecked, mark private
+  take cache, like ring-cache
+  take e, like expression
+  like poly-found
+
+  case is-float-expression(e)
+    back no-poly()
+
+  sift e
+    case integer
+      # a literal beyond the safe range carries its digits, and
+      # its `value` is rounded: decline it rather than read a
+      # different number
+      case
+        or
+          is-present(digits)
+          is-above(value, safe-limit)
+          is-below(value, subtract(0, safe-limit))
+
+        back no-poly()
+
+      flex terms, make hash
+      firm constant-key, ''
+
+      case is-unequal(value, 0)
+        save terms.{constant-key}, value
+
+      back poly-of(terms)
+
+    case variable
+      flex terms, make hash
+      save terms.{name}, 1
+
+      back poly-of(terms)
+
+    case binary
+      flex l
+        to-poly-unchecked
+          bind cache, cache
+          bind e, left
+          halt kink
+      flex r
+        to-poly-unchecked
+          bind cache, cache
+          bind e, right
+          halt kink
+
+      case or(not(l.found), not(r.found))
+        back no-poly()
+
+      sift op
+        case plus
+          back poly-of(add-poly(l.terms, r.terms))
+        case minus
+          firm negated
+            scale-poly
+              bind a, r.terms
+              bind k, -1
+              halt kink
+          back poly-of(add-poly(l.terms, negated))
+        case times
+          firm multiplied
+            mul-poly
+              bind cache, cache
+              bind a, l.terms
+              bind b, r.terms
+              halt kink
+          back poly-of(multiplied)
+        miss back no-poly()
+
+    miss back no-poly()
+
 task to-poly, mark private
   take cache, like ring-cache
   take e, like expression
   like poly-found
 
   case is-float-expression(e)
+    back no-poly()
+
+  # Fixed-width machine types (`u8..u64`, `i8..i64`) cannot be lifted
+  # blindly to `Z` without an explicit overflow-freedom proof via
+  # `ring-equal-guarded`.
+  case is-present(bounded-width-of-expression(e))
     back no-poly()
 
   sift e
@@ -572,6 +709,251 @@ task to-poly, mark private
         miss back no-poly()
 
     miss back no-poly()
+
+task ring-expr-interval, mark private
+  take expr, like expression
+  take variable-bounds
+    like hash
+      like text
+      like exact-value-interval
+  like exact-value-interval
+
+  sift expr
+    case integer
+      take value, name literal-value
+      back exact-point-interval(big-from-number(literal-value))
+
+    case variable
+      take name, name variable-name
+
+      case variable-bounds.has(variable-name)
+        back variable-bounds.get(variable-name)
+
+      back empty-exact-interval()
+
+    case unary
+      take op
+      take operand
+
+      sift op
+        case negate
+          firm operand-interval, ring-expr-interval(operand, variable-bounds)
+          back
+            propagate-exact-interval
+              bind operation, 'negate'
+              bind left, operand-interval
+              bind right, empty-exact-interval()
+        miss
+          back empty-exact-interval()
+
+    case binary
+      take op
+      take left
+      take right
+      firm left-interval, ring-expr-interval(left, variable-bounds)
+      firm right-interval, ring-expr-interval(right, variable-bounds)
+
+      sift op
+        case plus
+          back
+            propagate-exact-interval
+              bind operation, 'add'
+              bind left, left-interval
+              bind right, right-interval
+        case minus
+          back
+            propagate-exact-interval
+              bind operation, 'subtract'
+              bind left, left-interval
+              bind right, right-interval
+        case times
+          back
+            propagate-exact-interval
+              bind operation, 'multiply'
+              bind left, left-interval
+              bind right, right-interval
+        miss
+          back empty-exact-interval()
+
+    miss
+      back empty-exact-interval()
+
+task ring-expr-overflow-free, mark private
+  take expr, like expression
+  take domain-bounds, like exact-domain-bounds
+  take variable-bounds
+    like hash
+      like text
+      like exact-value-interval
+  like boolean
+
+  sift expr
+    case unary
+      take op
+      take operand
+
+      firm operand-safe
+        ring-expr-overflow-free
+          bind expr, operand
+          bind domain-bounds, domain-bounds
+          bind variable-bounds, variable-bounds
+
+      case not(operand-safe)
+        back false
+
+      sift op
+        case negate
+          firm operand-interval, ring-expr-interval(operand, variable-bounds)
+          firm verdict
+            check-overflow-freedom-for-op
+              bind domain-bounds, domain-bounds
+              bind operation, 'negate'
+              bind left, operand-interval
+              bind right, empty-exact-interval()
+          back verdict.overflow-free
+        miss
+          back true
+
+    case binary
+      take op
+      take left
+      take right
+
+      firm left-safe
+        ring-expr-overflow-free
+          bind expr, left
+          bind domain-bounds, domain-bounds
+          bind variable-bounds, variable-bounds
+
+      case not(left-safe)
+        back false
+
+      firm right-safe
+        ring-expr-overflow-free
+          bind expr, right
+          bind domain-bounds, domain-bounds
+          bind variable-bounds, variable-bounds
+
+      case not(right-safe)
+        back false
+
+      flex op-name, ''
+
+      sift op
+        case plus
+          save op-name, 'add'
+        case minus
+          save op-name, 'subtract'
+        case times
+          save op-name, 'multiply'
+        miss
+          back true
+
+      firm left-interval, ring-expr-interval(left, variable-bounds)
+      firm right-interval, ring-expr-interval(right, variable-bounds)
+      firm verdict
+        check-overflow-freedom-for-op
+          bind domain-bounds, domain-bounds
+          bind operation, op-name
+          bind left, left-interval
+          bind right, right-interval
+
+      back verdict.overflow-free
+
+    miss
+      back true
+
+# Decide `left == right` as a commutative-ring identity after proving
+# every bounded fixed-width subexpression is overflow-free under
+# `variable-bounds`. Unbounded mathematical expressions delegate to
+# `ring-equal`.
+task ring-equal-guarded
+  take left, like expression
+  take right, like expression
+  take variable-bounds
+    like hash
+      like text
+      like exact-value-interval
+  like boolean
+
+  firm left-width, bounded-width-of-expression(left)
+  firm right-width, bounded-width-of-expression(right)
+  flex active-width, left-width
+
+  case is-absent(active-width)
+    save active-width, right-width
+
+  case and(is-absent(active-width), not(or(has-bounded-width-expression(left), has-bounded-width-expression(right))))
+    back ring-equal(left, right)
+
+  case is-absent(active-width)
+    back false
+
+  sift width-to-numeric-domain(active-width)
+    case none
+      back false
+    case some
+      take domain
+      firm bounds, exact-bounds-of-domain(domain)
+      firm left-safe
+        ring-expr-overflow-free
+          bind expr, left
+          bind domain-bounds, bounds
+          bind variable-bounds, variable-bounds
+
+      case not(left-safe)
+        back false
+
+      firm right-safe
+        ring-expr-overflow-free
+          bind expr, right
+          bind domain-bounds, bounds
+          bind variable-bounds, variable-bounds
+
+      case not(right-safe)
+        back false
+
+  fork
+    mark unsafe
+    firm cache, new-cache()
+    firm l
+      to-poly-unchecked
+        bind cache, cache
+        bind e, left
+        halt kink
+    firm r
+      to-poly-unchecked
+        bind cache, cache
+        bind e, right
+        halt kink
+
+    case or(not(l.found), not(r.found))
+      back false
+
+    firm negated
+      scale-poly
+        bind a, r.terms
+        bind k, -1
+        halt kink
+    firm difference
+      add-poly
+        bind a, l.terms
+        bind b, negated
+        halt kink
+
+    back is-zero-poly(difference)
+
+  halt take
+    take error
+
+    sift error
+      case excess
+        back false
+      case number-mismatch
+        back false
+      miss back false
+
+  back false
 
 # decide L == R as a commutative-ring identity: true iff L - R
 # normalizes to the zero polynomial. False means either they are

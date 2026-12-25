@@ -21,10 +21,9 @@ mod strings {
     pub fn lower(s: impl AsRef<str>) -> String { s.as_ref().to_lowercase() }
     pub fn trim(s: impl AsRef<str>) -> String { s.as_ref().trim().to_string() }
     pub fn repeated(s: impl AsRef<str>, n: i64) -> String {
-        if n <= 0 {
-            return String::new();
-        }
-        s.as_ref().repeat(n as usize)
+        let h = s.as_ref();
+        if n <= 0 || h.is_empty() { return String::new(); }
+        h.repeat(n as usize)
     }
     pub fn contains(s: impl AsRef<str>, part: impl AsRef<str>) -> bool { s.as_ref().contains(part.as_ref()) }
     pub fn starts_with(s: impl AsRef<str>, prefix: impl AsRef<str>) -> bool { s.as_ref().starts_with(prefix.as_ref()) }
@@ -33,17 +32,12 @@ mod strings {
         s.as_ref().replace(from.as_ref(), to.as_ref())
     }
     pub fn slice(s: impl AsRef<str>, start: i64, end: i64) -> String {
+        if end <= 0 || start >= end { return String::new(); }
         let h = s.as_ref();
-        let begin = start.max(0) as usize;
-        let finish = end.max(0) as usize;
-        if finish <= begin {
-            return String::new();
-        }
-        if h.is_ascii() {
-            let to = finish.min(h.len());
-            let from = begin.min(to);
-            return h[from..to].to_string();
-        }
+        let begin = (start.max(0) as u64).min(usize::MAX as u64) as usize;
+        let finish = (end as u64).min(usize::MAX as u64) as usize;
+        if finish <= begin { return String::new(); }
+        if h.is_ascii() { return h[begin.min(finish.min(h.len()))..finish.min(h.len())].to_string(); }
         h.chars().skip(begin).take(finish - begin).collect()
     }
 }

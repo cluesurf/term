@@ -1,20 +1,45 @@
-# Process: platform info and lifecycle. Platform implementation
-# is selected at build time and hidden behind this API.
+# Process: platform info, lifecycle, and structured subprocess
+# execution. Platform implementation is selected at build time
+# and hidden behind this API.
 mark stable
+
+load @fate/base/environment
+  find variables
 
 load @fate/base/native/{platform}/process
   find get-platform
   find exit-with
 
+load @fate/base/native/{platform}/process/child
+  find child-close
+  find child-refusal
+  find child-rest
+  find child-start
+  find child-wait
+  find child-write
+
 load @fate/base/process/run-wait
   find run-wait
+
+load @fate/base/terminal
+  find write-output
 
 load ./bytes
   find bytes
   find decode-utf8
+  find from-text
+  find to-text
 
 load ./duration
   find duration
+
+load ./hash
+  find get-or
+  find hash
+
+load ./list
+  find get
+  find list
 
 load ./maybe
   find maybe
@@ -22,11 +47,8 @@ load ./maybe
 load ./result
   find result
 
-load ./list
-  find list
-
-load ./hash
-  find hash
+load ./text
+  find contains
 
 task platform
   like text
@@ -35,7 +57,6 @@ task platform
 
 task exit
   take code, like number
-  like void
 
   exit-with(read code)
 
@@ -57,11 +78,12 @@ form child
   link limit, like number
     fall 0
 
-# ---- Canonical 3.10+ 1-options process execution surface ----
+# ---- Canonical 4.0+ 1-options process execution surface ----
 form stdio-mode
   case inherit
   case pipe
   case null
+  case ignore
 
 form stop-signal
   case interrupt
@@ -72,12 +94,31 @@ form process-error
   case not-found
     link command, like text
     link message, like text
+  case timed-out
+    link command, like text
+    link timeout-milliseconds, like number
   case failed
     link command, like text
     link message, like text
 
+  task describe
+    take self
+    like text
+
+    sift self
+      case not-found
+        back 'command not found: {self.command} ({self.message})'
+      case timed-out
+        back 'command timed out after {self.timeout-milliseconds}ms: {self.command}'
+      case failed
+        back 'command failed: {self.command} ({self.message})'
+
 form process-options
   link directory
+    like maybe
+      like text
+    fall make none
+  link working-directory
     like maybe
       like text
     fall make none
@@ -93,12 +134,28 @@ form process-options
     like maybe
       like duration
     fall make none
+  link timeout-milliseconds, like number
+    fall 0
   link standard-input, like stdio-mode
     fall make null
   link standard-output, like stdio-mode
     fall make pipe
   link standard-error, like stdio-mode
     fall make pipe
+  link stdin
+    like maybe
+      like stdio-mode
+    fall make none
+  link stdout
+    like maybe
+      like stdio-mode
+    fall make none
+  link stderr
+    like maybe
+      like stdio-mode
+    fall make none
+  link input, like text
+    fall ''
 
 form process-output
   link exit-code, like number
@@ -121,56 +178,462 @@ form process-output
     sift decoded
       case some
         take value, name out-text
-        back make okay, bind value, out-text
+        back
+          make okay
+            bind value, out-text
       case none
-        back make error, bind value, 'process output is not valid UTF-8'
+        back
+          make error
+            bind value, 'process output is not valid UTF-8'
 
+task resolve-working-directory, mark private
+  take options, like process-options
+  like text
+
+  sift options.working-directory
+    case some
+      take value, name explicit-directory
+      back explicit-directory
+    case none
+      sift options.directory
+        case some
+          take value, name chosen-directory
+          back chosen-directory
+        case none
+          back ''
+
+task resolve-environment, mark private
+  take options, like process-options
+  like hash
+    like text
+    like text
+
+  sift options.environment
+    case some
+      take value, name provided-environment
+      back provided-environment
+    case none
+      back make hash
+
+task resolve-timeout-milliseconds, mark private
+  take options, like process-options
+  like number
+
+  case is-above(options.timeout-milliseconds, 0)
+    back options.timeout-milliseconds
+
+  sift options.timeout
+    case some
+      take value, name span
+      firm milliseconds, span.to-milliseconds()
+
+      case is-above(milliseconds, 0)
+        back milliseconds
+
+      back 0
+    case none
+      back 0
+
+task resolve-stdio-mode, mark private
+  take override-mode
+    like maybe
+      like stdio-mode
+  take default-mode, like stdio-mode
+  like stdio-mode
+
+  sift override-mode
+    case some
+      take value, name chosen-mode
+      back chosen-mode
+    case none
+      back default-mode
+
+task is-discarded-stdio, mark private
+  take mode, like stdio-mode
+  like boolean
+
+  sift mode
+    case null
+      back true
+    case ignore
+      back true
+    miss
+      back false
+
+task is-inherited-stdio, mark private
+  take mode, like stdio-mode
+  like boolean
+
+  sift mode
+    case inherit
+      back true
+    miss
+      back false
+
+task is-unix-host, mark private
+  like boolean
+
+  firm host-platform, platform()
+
+  back
+    or
+      is-equal(host-platform, 'darwin')
+      is-equal(host-platform, 'linux')
+      is-equal(host-platform, 'freebsd')
+
+task format-timeout-seconds, mark private
+  take milliseconds, like number
+  like text
+
+  firm remainder, modulo(milliseconds, 1000)
+  firm whole-seconds, divide(subtract(milliseconds, remainder), 1000)
+
+  fork
+    case is-below(remainder, 10)
+      back '{whole-seconds}.00{remainder}'
+    case is-below(remainder, 100)
+      back '{whole-seconds}.0{remainder}'
+    miss
+      back '{whole-seconds}.{remainder}'
+
+task looks-like-not-found, mark private
+  take message, like text
+  like boolean
+
+  back
+    or
+      contains(message, 'ENOENT')
+      contains(message, 'No such file or directory')
+      contains(message, 'not found')
+
+# Run `command` synchronously with full `process-options`
+# enforcement (working directory, environment, clear-environment,
+# timeout, and stdin/stdout/stderr handling).
 task run
   take command, like text
-  take arguments, like list, like text, fall make list
-  take options, like process-options, fall make process-options
+  take arguments, like list, like text
+    fall make list
+  take options, like process-options
+    fall make process-options
   like result
     like process-output
     like process-error
 
-  flex working-dir, ''
-  sift options.directory
-    case some
-      take value, name chosen-dir
-      save working-dir, chosen-dir
-    case none
-      save working-dir, ''
+  firm working-directory, resolve-working-directory(options)
+  firm environment-map, resolve-environment(options)
+  firm timeout-milliseconds, resolve-timeout-milliseconds(options)
+  firm stdin-mode, resolve-stdio-mode(options.stdin, options.standard-input)
+  firm stdout-mode, resolve-stdio-mode(options.stdout, options.standard-output)
+  firm stderr-mode, resolve-stdio-mode(options.stderr, options.standard-error)
 
-  flex env-map, make hash
-  sift options.environment
-    case some
-      take value, name provided-env
-      save env-map, provided-env
-    case none
-      save env-map, env-map
+  flex stdin-payload, ''
+
+  sift stdin-mode
+    case pipe
+      save stdin-payload, options.input
+    miss
+      save stdin-payload, ''
+
+  flex spawn-command, command
+  flex spawn-arguments, like list, like text
+    make list
+
+  walk arguments
+    take item
+    spawn-arguments.push(item)
+
+  flex spawn-environment
+    like hash
+      like text
+      like text
+    environment-map
+
+  case and(options.clear-environment, is-unix-host())
+    flex env-arguments, like list, like text
+      make list
+
+    env-arguments.push('-i')
+
+    firm env-keys, environment-map.keys()
+
+    walk env-keys
+      take entry-key
+      firm entry-value, environment-map.get-or(entry-key, '')
+
+      env-arguments.push('{entry-key}={entry-value}')
+
+    env-arguments.push(spawn-command)
+
+    walk spawn-arguments
+      take item
+      env-arguments.push(item)
+
+    save spawn-command, '/usr/bin/env'
+    save spawn-arguments, env-arguments
+    save spawn-environment, make hash
+
+  case and(is-above(timeout-milliseconds, 0), is-unix-host())
+    firm timeout-script
+      't="$1"; shift; timed=0; trap \'timed=1; kill -TERM "$pid" 2>/dev/null\' USR1; "$@" & pid=$!; ( sleep "$t" & sp=$!; trap \'kill "$sp" 2>/dev/null; exit 0\' TERM; wait "$sp"; kill -USR1 $$ 2>/dev/null ) >/dev/null 2>&1 & wd=$!; wait "$pid"; rc=$?; kill "$wd" 2>/dev/null; wait "$wd" 2>/dev/null; if [ "$timed" -eq 1 ]; then kill -KILL "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; exit 124; fi; exit "$rc"'
+    flex wrapped-arguments, like list, like text
+      make list
+
+    wrapped-arguments.push('-c')
+    wrapped-arguments.push(timeout-script)
+    wrapped-arguments.push('fate-timeout')
+    wrapped-arguments.push(format-timeout-seconds(timeout-milliseconds))
+    wrapped-arguments.push(spawn-command)
+
+    walk spawn-arguments
+      take item
+      wrapped-arguments.push(item)
+
+    save spawn-command, '/bin/sh'
+    save spawn-arguments, wrapped-arguments
 
   fork
     mark unsafe
-    firm raw, run-wait(command, arguments, '', working-dir, env-map)
+    firm raw
+      run-wait
+        bind command, spawn-command
+        bind argument-list, spawn-arguments
+        bind input, stdin-payload
+        bind directory, working-directory
+        bind environment, spawn-environment
+
+    case and(is-above(timeout-milliseconds, 0), is-equal(raw.code, 124))
+      back
+        make error
+          bind value
+            make timed-out
+              bind command, command
+              bind timeout-milliseconds, timeout-milliseconds
+
+    case is-equal(raw.code, 127)
+      firm error-text, to-text(raw.error)
+
+      case looks-like-not-found(error-text)
+        back
+          make error
+            bind value
+              make not-found
+                bind command, command
+                bind message, error-text
+
+    flex final-output, raw.output
+    flex final-error, raw.error
+
+    case is-discarded-stdio(stdout-mode)
+      save final-output, from-text('')
+
+    case is-inherited-stdio(stdout-mode)
+      write-output(to-text(raw.output))
+
+      save final-output, from-text('')
+
+    case is-discarded-stdio(stderr-mode)
+      save final-error, from-text('')
+
     firm built
       make process-output
         bind exit-code, raw.code
-        bind standard-output, raw.output
-        bind standard-error, raw.error
-    back make okay, bind value, built
+        bind standard-output, final-output
+        bind standard-error, final-error
+
+    back
+      make okay
+        bind value, built
 
   halt take
     take problem
     fork
-      case problem.note.includes('ENOENT')
+      case looks-like-not-found(problem.note)
         firm err-not-found
           make not-found
             bind command, command
             bind message, problem.note
-        back make error, bind value, err-not-found
+
+        back
+          make error
+            bind value, err-not-found
       miss
         firm err-failed
           make failed
             bind command, command
             bind message, problem.note
-        back make error, bind value, err-failed
+
+        back
+          make error
+            bind value, err-failed
+
+# Spawn `command` asynchronously using the native child-process
+# handle with full `process-options` support (`clear-environment`,
+# `timeout`, `working-directory`, and stdio modes).
+task start, mark async
+  take command, like text
+  take arguments, like list, like text
+    fall make list
+  take options, like process-options
+    fall make process-options
+  like result
+    like child
+    like process-error
+
+  firm working-directory, resolve-working-directory(options)
+  firm environment-map, resolve-environment(options)
+  firm timeout-milliseconds, resolve-timeout-milliseconds(options)
+  firm stdin-mode, resolve-stdio-mode(options.stdin, options.standard-input)
+  firm stdout-mode, resolve-stdio-mode(options.stdout, options.standard-output)
+  firm stderr-mode, resolve-stdio-mode(options.stderr, options.standard-error)
+
+  flex dropped-keys, like list, like text
+    make list
+
+  case options.clear-environment
+    firm inherited, variables()
+    firm keys, inherited.keys()
+
+    walk keys
+      take key-name
+      dropped-keys.push(key-name)
+
+  firm attach-all
+    and
+      is-inherited-stdio(stdin-mode)
+      is-inherited-stdio(stdout-mode)
+      is-inherited-stdio(stderr-mode)
+  firm keep-input
+    and
+      not(attach-all)
+      is-inherited-stdio(stdin-mode)
+
+  firm handle
+    child-start
+      bind command, command
+      bind argument-list, arguments
+      bind directory, working-directory
+      bind environment, environment-map
+      bind limit, timeout-milliseconds
+      bind group, false
+      bind attached, attach-all
+      bind without, dropped-keys
+      bind keep-input, keep-input
+      wait true
+
+  firm refusal, child-refusal(handle)
+
+  case is-unequal(refusal, '')
+    fork
+      case looks-like-not-found(refusal)
+        back
+          make error
+            bind value
+              make not-found
+                bind command, command
+                bind message, refusal
+      miss
+        back
+          make error
+            bind value
+              make failed
+                bind command, command
+                bind message, refusal
+
+  back
+    make okay
+      bind value
+        make child
+          bind dock, handle
+          bind handle, handle
+          bind command, command
+          bind limit, timeout-milliseconds
+
+# Run `command` asynchronously over the native child-process
+# runner with native timeout, cleared environment, and stdio
+# handling.
+task run-async, mark async
+  take command, like text
+  take arguments, like list, like text
+    fall make list
+  take options, like process-options
+    fall make process-options
+  like result
+    like process-output
+    like process-error
+
+  firm started
+    start
+      bind command, command
+      bind arguments, arguments
+      bind options, options
+      wait true
+
+  sift started
+    case error
+      take value, name start-error
+      back
+        make error
+          bind value, start-error
+    case okay
+      take value, name spawned
+      firm stdin-mode, resolve-stdio-mode(options.stdin, options.standard-input)
+      firm stdout-mode, resolve-stdio-mode(options.stdout, options.standard-output)
+      firm stderr-mode, resolve-stdio-mode(options.stderr, options.standard-error)
+
+      sift stdin-mode
+        case pipe
+          case is-unequal(options.input, '')
+            child-write spawned.handle, options.input, wait true
+
+          child-close(spawned.handle)
+        case inherit
+          firm inherited-input, true
+        miss
+          child-close(spawned.handle)
+
+      firm stdout-text
+        child-rest
+          bind handle, spawned.handle
+          bind error, false
+          wait true
+      firm stderr-text
+        child-rest
+          bind handle, spawned.handle
+          bind error, true
+          wait true
+      firm exit-code, child-wait(spawned.handle, wait true)
+
+      case is-equal(exit-code, -2)
+        back
+          make error
+            bind value
+              make timed-out
+                bind command, command
+                bind timeout-milliseconds, spawned.limit
+
+      case is-equal(exit-code, -1)
+        firm refusal, child-refusal(spawned.handle)
+
+        back
+          make error
+            bind value
+              make failed
+                bind command, command
+                bind message, refusal
+
+      flex final-output, from-text(stdout-text)
+      flex final-error, from-text(stderr-text)
+
+      case is-discarded-stdio(stdout-mode)
+        save final-output, from-text('')
+
+      case is-discarded-stdio(stderr-mode)
+        save final-error, from-text('')
+
+      back
+        make okay
+          bind value
+            make process-output
+              bind exit-code, exit-code
+              bind standard-output, final-output
+              bind standard-error, final-error

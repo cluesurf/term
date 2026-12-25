@@ -1,0 +1,439 @@
+# Core IR Lowering for `lace` Declarations (`deck/compiler/code/core/lace.fate`).
+#
+# Lowers `lace-expression` and `lace-step` trees from
+# `@fate/compiler/compile/lace/form` into canonical Core IR nodes.
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/compiler/parser/diagnostic
+  find span
+
+load @fate/compiler/compile/lace/form
+  find lace-mode
+  find lace-step
+  find lace-expression
+  find lace-template-part
+
+load ./ir
+  find core-arithmetic-kind
+  find core-assign-operator
+  find core-type
+  find core-field-bind
+  find core-value-branch
+  find core-contract
+  find core-expression
+  find core-statement
+  find core-int64-checked-type
+  find core-float64-type
+  find core-list-of
+
+task lace-single-expr
+  mark private
+  take item, like core-expression
+  like list, like core-expression
+
+  flex items, like list, like core-expression
+    make list
+  items.push(item)
+  back items
+
+task lace-empty-exprs
+  mark private
+  like list, like core-expression
+
+  flex items, like list, like core-expression
+    make list
+  back items
+
+task lace-mode-is-binary
+  take mode, like lace-mode
+  like boolean
+
+  sift mode
+    case text
+      back false
+    case bytes
+      back true
+
+# roam-reason: bounded by structural depth of finite lace-expression tree
+task desugar-lace-expression
+  mark roam
+  take node, like lace-expression
+  take location, like span
+  like core-expression
+
+  sift node
+    case text-literal
+      take content
+      back
+        make core-expression.expr-text
+          bind value, content
+          bind span, location
+    case number-literal
+      take value
+      back
+        make core-expression.expr-integer
+          bind value
+          bind digits, ''
+          bind arithmetic, make core-arithmetic-kind.int64-checked
+          bind value-type, core-int64-checked-type()
+          bind span, location
+    case float-literal
+      take value
+      back
+        make core-expression.expr-float
+          bind value
+          bind value-type, core-float64-type()
+          bind span, location
+    case boolean-literal
+      take value
+      back
+        make core-expression.expr-boolean
+          bind value
+          bind span, location
+    case variable-read
+      take name
+      back
+        make core-expression.expr-variable
+          bind name
+          bind value-type, make core-type.core-unknown
+          bind span, location
+    case field-read
+      take owner
+      take path
+      flex current
+        make core-expression.expr-variable
+          bind name, owner
+          bind value-type, make core-type.core-unknown
+          bind span, location
+      walk path
+        take segment
+        save current
+          make core-expression.expr-field
+            bind targets, lace-single-expr(current)
+            bind field-name, segment
+            bind indices, lace-empty-exprs()
+            bind value-type, make core-type.core-unknown
+            bind span, location
+      back current
+    case sink-offset
+      back
+        make core-expression.expr-variable
+          bind name, 'lace-sink-offset'
+          bind value-type, core-int64-checked-type()
+          bind span, location
+    case call-expression
+      take callee
+      take arguments
+      flex lowered, like list, like core-expression
+        make list
+      flex names, like list, like text
+        make list
+      walk arguments
+        take item
+        lowered.push(desugar-lace-expression(item, location))
+        names.push('')
+      firm callee-node
+        make core-expression.expr-variable
+          bind name, callee
+          bind value-type, make core-type.core-unknown
+          bind span, location
+      back
+        make core-expression.expr-call
+          bind callees, lace-single-expr(callee-node)
+          bind arguments, lowered
+          bind argument-names, names
+          bind value-type, make core-type.core-unknown
+          bind propagate, false
+          bind span, location
+    case binary-expression
+      take operator
+      take operands
+      flex lowered, like list, like core-expression
+        make list
+      flex names, like list, like text
+        make list
+      walk operands
+        take item
+        lowered.push(desugar-lace-expression(item, location))
+        names.push('')
+      firm callee-node
+        make core-expression.expr-variable
+          bind name, operator
+          bind value-type, make core-type.core-unknown
+          bind span, location
+      back
+        make core-expression.expr-call
+          bind callees, lace-single-expr(callee-node)
+          bind arguments, lowered
+          bind argument-names, names
+          bind value-type, make core-type.core-unknown
+          bind propagate, false
+          bind span, location
+    case record-literal
+      take type-name
+      take field-names
+      take field-values
+      flex fields, like list, like core-field-bind
+        make list
+      flex index, 0
+      walk case, and(is-below(index, field-names.length), is-below(index, field-values.length))
+        fields.push
+          make core-field-bind
+            bind name, field-names.get(index)
+            bind value, desugar-lace-expression(field-values.get(index), location)
+        save index, add(index, 1)
+      flex empty-args, like list, like core-type
+        make list
+      back
+        make core-expression.expr-record
+          bind form-name, type-name
+          bind variant-name, ''
+          bind fields
+          bind base-values, lace-empty-exprs()
+          bind value-type
+            make core-type.core-named
+              bind name, type-name
+              bind arguments, empty-args
+          bind span, location
+    case list-literal
+      take items
+      flex lowered, like list, like core-expression
+        make list
+      walk items
+        take item
+        lowered.push(desugar-lace-expression(item, location))
+      back
+        make core-expression.expr-list
+          bind items, lowered
+          bind value-type, core-list-of(make core-type.core-unknown)
+          bind span, location
+    case template-expression
+      take parts
+      flex arguments, like list, like core-expression
+        make list
+      flex names, like list, like text
+        make list
+      walk parts
+        take part
+        sift part
+          case literal-part
+            take content
+            arguments.push
+              make core-expression.expr-text
+                bind value, content
+                bind span, location
+            names.push('')
+          case expression-part
+            take value
+            arguments.push(desugar-lace-expression(value, location))
+            names.push('')
+      firm callee-node
+        make core-expression.expr-variable
+          bind name, 'text-concat'
+          bind value-type, make core-type.core-text
+          bind span, location
+      back
+        make core-expression.expr-call
+          bind callees, lace-single-expr(callee-node)
+          bind arguments
+          bind argument-names, names
+          bind value-type, make core-type.core-text
+          bind propagate, false
+          bind span, location
+    case conditional-expression
+      take branches
+      flex lowered-branches, like list, like core-value-branch
+        make list
+      flex fallbacks, like list, like core-expression
+        make list
+      case is-minimum(branches.length, 3)
+        lowered-branches.push
+          make core-value-branch
+            bind condition, desugar-lace-expression(branches.get(0), location)
+            bind value, desugar-lace-expression(branches.get(1), location)
+        fallbacks.push(desugar-lace-expression(branches.get(2), location))
+      back
+        make core-expression.expr-branch-value
+          bind branches, lowered-branches
+          bind fallbacks
+          bind value-type, make core-type.core-unknown
+          bind span, location
+
+task make-lace-emit-stmt
+  mark private
+  take template-name, like text
+  take is-binary, like boolean
+  take arguments, like list, like core-expression
+  take location, like span
+  like core-statement
+
+  back
+    make core-statement.stmt-evaluate
+      bind value
+        make core-expression.expr-lace-emit
+          bind template-name
+          bind is-binary
+          bind arguments
+          bind writers, lace-empty-exprs()
+          bind value-type, make core-type.core-unit
+          bind span, location
+      bind span, location
+
+# roam-reason: bounded by structural depth of finite lace-step list
+task desugar-lace-steps
+  mark roam
+  take steps, like list, like lace-step
+  take is-binary, like boolean
+  take location, like span
+  like list, like core-statement
+
+  flex output, like list, like core-statement
+    make list
+
+  walk steps
+    take step
+
+    sift step
+      case emit-literal
+        take content
+        firm lit
+          make core-expression.expr-text
+            bind value, content
+            bind span, location
+        output.push
+          make-lace-emit-stmt
+            bind template-name, 'lace-literal'
+            bind is-binary
+            bind arguments, lace-single-expr(lit)
+            bind location
+      case emit-expression
+        take value
+        firm lowered, desugar-lace-expression(value, location)
+        output.push
+          make-lace-emit-stmt
+            bind template-name, 'lace-value'
+            bind is-binary
+            bind arguments, lace-single-expr(lowered)
+            bind location
+      case bind-local
+        take name
+        take mutable
+        take value
+        output.push
+          make core-statement.stmt-bind
+            bind name
+            bind is-mutable, mutable
+            bind declared-type, make core-type.core-unknown
+            bind initializer, desugar-lace-expression(value, location)
+            bind span, location
+      case save-local
+        take name
+        take value
+        output.push
+          make core-statement.stmt-assign
+            bind target
+              make core-expression.expr-variable
+                bind name
+                bind value-type, make core-type.core-unknown
+                bind span, location
+            bind operator, make core-assign-operator.assign-set
+            bind value, desugar-lace-expression(value, location)
+            bind span, location
+      case fork-step
+        take condition
+        take hold-body
+        take miss-body
+        output.push
+          make core-statement.stmt-branch
+            bind condition, desugar-lace-expression(condition, location)
+            bind then-body
+              desugar-lace-steps
+                bind steps, hold-body
+                bind is-binary
+                bind location
+            bind else-body
+              desugar-lace-steps
+                bind steps, miss-body
+                bind is-binary
+                bind location
+            bind span, location
+      case walk-step
+        take collection
+        take item-name
+        take body
+        flex empty-invariants, like list, like core-contract
+          make list
+        output.push
+          make core-statement.stmt-for-each
+            bind item-name
+            bind index-name, ''
+            bind iterable, desugar-lace-expression(collection, location)
+            bind invariants, empty-invariants
+            bind body
+              desugar-lace-steps
+                bind steps, body
+                bind is-binary
+                bind location
+            bind label, ''
+            bind span, location
+      case emit-indent
+        take body
+        walk
+          desugar-lace-steps
+            bind steps, body
+            bind is-binary
+            bind location
+          take nested
+          output.push(nested)
+      case emit-group
+        take body
+        walk
+          desugar-lace-steps
+            bind steps, body
+            bind is-binary
+            bind location
+          take nested
+          output.push(nested)
+      case emit-span
+        take body
+        walk
+          desugar-lace-steps
+            bind steps, body
+            bind is-binary
+            bind location
+          take nested
+          output.push(nested)
+      case return-step
+        firm no-return, like maybe, like core-expression
+          make none
+        output.push
+          make core-statement.stmt-return
+            bind value, no-return
+            bind span, location
+      case halt-step
+        take label
+        output.push
+          make core-statement.stmt-break
+            bind label
+            bind span, location
+      case continue-step
+        take label
+        output.push
+          make core-statement.stmt-continue
+            bind label
+            bind span, location
+      # miss-safe: remaining lace emit primitives lower uniformly as pure sink writes
+      miss
+        output.push
+          make-lace-emit-stmt
+            bind template-name, 'lace-primitive'
+            bind is-binary
+            bind arguments, lace-empty-exprs()
+            bind location
+
+  back output

@@ -1,0 +1,934 @@
+# Injectable deterministic simulation testing (DST) ports unifying
+# `@fate/test/simulate/{base,filesystem,network}` and `@fate/base/test/mock`
+# behind clean `clock-port`, `filesystem-port`, and `http-port` masks plus
+# `install-simulated-world` / `with-simulated-world` ambient world wiring.
+mark stable
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/result
+  find result
+
+load @fate/base/test/mock
+  find http-mock-server
+  find make-http-mock-server
+
+load @fate/base/text
+  find trim
+
+load ./base
+  find advance-milliseconds
+  find advance-to-next-timer
+  find cancel-timer
+  find check-fault
+  find collect-due-timers
+  find fault-clock-skew
+  find fault-mask
+  find make-empty-fault-mask
+  find make-simulation-scheduler
+  find next-range
+  find now-milliseconds, name virtual-now-milliseconds
+  find record-trace
+  find schedule-timer
+  find simulation-scheduler
+
+load ./filesystem
+  find append-file
+  find crash-and-reboot
+  find delete-file
+  find file-exists
+  find file-operation-result
+  find list-file-paths
+  find make-simulated-filesystem
+  find maybe-crash-and-reboot
+  find read-file
+  find rename-atomic
+  find simulated-filesystem
+  find sync-file
+  find write-file
+
+load ./network
+  find deliver-due-packets
+  find is-partitioned
+  find make-simulated-network
+  find next-packet-delivery-milliseconds
+  find receive-packet
+  find register-node
+  find send-packet
+  find simulated-network
+
+# ---- Typed port requests, responses, and errors ----
+
+form port-filesystem-error
+  case not-found
+    link path, like text
+  case io-error
+    link path, like text
+    link detail, like text
+  case torn-write
+    link path, like text
+    link bytes-written, like number
+  case fsync-loss
+    link path, like text
+
+form port-http-request
+  link method, like text
+  link url, like text
+  link headers
+    like hash
+      like text
+      like text
+  link body, like text
+    fall ''
+  link client-node, like text
+    fall ''
+  link target-node, like text
+    fall ''
+
+form port-http-response
+  link status, like number
+  link headers
+    like hash
+      like text
+      like text
+  link body, like text
+  link latency-milliseconds, like number
+
+form port-http-error
+  case partitioned
+    link source-node, like text
+    link target-node, like text
+  case dropped
+    link url, like text
+  case timeout
+    link url, like text
+    link waited-milliseconds, like number
+  case invalid-request
+    link message, like text
+
+task make-port-http-request
+  take method, like text
+  take url, like text
+  take body, like text
+    fall ''
+  take headers
+    like hash
+      like text
+      like text
+    fall make hash
+  take client-node, like text
+    fall ''
+  take target-node, like text
+    fall ''
+  like port-http-request
+
+  back
+    make port-http-request
+      bind method, method
+      bind url, url
+      bind headers, headers
+      bind body, body
+      bind client-node, client-node
+      bind target-node, target-node
+
+task describe-filesystem-error
+  take problem, like port-filesystem-error
+  like text
+
+  sift problem
+    case not-found
+      take path
+      back 'filesystem path not found: {path}'
+    case io-error
+      take path
+      take detail
+      back 'filesystem I/O error at {path}: {detail}'
+    case torn-write
+      take path
+      take bytes-written
+      back 'filesystem torn write at {path} after {bytes-written} bytes'
+    case fsync-loss
+      take path
+      back 'filesystem fsync durability loss at {path}'
+
+task describe-http-error
+  take problem, like port-http-error
+  like text
+
+  sift problem
+    case partitioned
+      take source-node
+      take target-node
+      back 'network partitioned between {source-node} and {target-node}'
+    case dropped
+      take url
+      back 'network dropped HTTP request to {url}'
+    case timeout
+      take url
+      take waited-milliseconds
+      back 'HTTP request to {url} timed out after {waited-milliseconds}ms'
+    case invalid-request
+      take message
+      back 'invalid HTTP request: {message}'
+
+# ---- Injectable DST capability masks ----
+
+mask clock-port
+  task now-milliseconds
+    take self
+    like number
+
+  task advance-milliseconds
+    take self
+    take delta-milliseconds, like number
+    like number
+
+  task schedule-timer
+    take self
+    take delay-milliseconds, like number
+    take label, like text
+    like number
+
+  task cancel-timer
+    take self
+    take timer-identifier, like number
+    like boolean
+
+  task collect-due-timer-labels
+    take self
+    like list, like text
+
+mask filesystem-port
+  task read-text
+    take self
+    take path, like text
+    like result
+      like text
+      like port-filesystem-error
+
+  task write-text
+    take self
+    take path, like text
+    take content, like text
+    like result
+      like number
+      like port-filesystem-error
+
+  task append-text
+    take self
+    take path, like text
+    take suffix, like text
+    like result
+      like number
+      like port-filesystem-error
+
+  task sync-path
+    take self
+    take path, like text
+    like result
+      like boolean
+      like port-filesystem-error
+
+  task rename-path
+    take self
+    take source-path, like text
+    take target-path, like text
+    like result
+      like boolean
+      like port-filesystem-error
+
+  task remove-path
+    take self
+    take path, like text
+    like result
+      like boolean
+      like port-filesystem-error
+
+  task exists
+    take self
+    take path, like text
+    like boolean
+
+  task list-paths
+    take self
+    like list, like text
+
+mask http-port
+  task send
+    take self
+    take request, like port-http-request
+    like result
+      like port-http-response
+      like port-http-error
+
+# ---- Simulated clock driver wearing `clock-port` ----
+
+form simulated-clock-port, mark shared
+  link scheduler, like simulation-scheduler
+  link actor-name, like text
+  link skew-offset-milliseconds, like number
+  link skew-fault-count, like number
+
+  task raw-milliseconds
+    take self
+    like number
+
+    back virtual-now-milliseconds(self.scheduler.clock)
+
+  task advance-next-timer
+    take self
+    like number
+
+    back advance-to-next-timer(self.scheduler.clock)
+
+  wear clock-port
+    task now-milliseconds
+      take self
+      like number
+
+      case
+        check-fault
+          bind scheduler, self.scheduler
+          bind category, fault-clock-skew
+          bind actor, self.actor-name
+          bind detail, 'clock-read'
+
+        firm delta-raw
+          next-range
+            bind generator, self.scheduler.random
+            bind minimum-value, 0
+            bind maximum-value, 1000
+        firm signed-skew, subtract(delta-raw, 500)
+        save self.skew-offset-milliseconds
+          add(self.skew-offset-milliseconds, signed-skew)
+        save self.skew-fault-count, add(self.skew-fault-count, 1)
+        record-trace
+          bind scheduler, self.scheduler
+          bind kind, 'clock-skew'
+          bind actor, self.actor-name
+          bind detail, 'offset={self.skew-offset-milliseconds}ms'
+
+      firm adjusted
+        add(virtual-now-milliseconds(self.scheduler.clock), self.skew-offset-milliseconds)
+
+      case is-below(adjusted, 0)
+        back 0
+
+      back adjusted
+
+    task advance-milliseconds
+      take self
+      take delta-milliseconds, like number
+      like number
+
+      back advance-milliseconds(self.scheduler.clock, delta-milliseconds)
+
+    task schedule-timer
+      take self
+      take delay-milliseconds, like number
+      take label, like text
+      like number
+
+      back
+        schedule-timer
+          bind clock, self.scheduler.clock
+          bind delay-milliseconds, delay-milliseconds
+          bind label, label
+
+    task cancel-timer
+      take self
+      take timer-identifier, like number
+      like boolean
+
+      back cancel-timer(self.scheduler.clock, timer-identifier)
+
+    task collect-due-timer-labels
+      take self
+      like list, like text
+
+      firm timers, collect-due-timers(self.scheduler.clock)
+      flex labels, like list, like text
+        make list
+
+      walk timers
+        take timer
+        labels.push(timer.label)
+
+      back labels
+
+task make-simulated-clock-port
+  take scheduler, like simulation-scheduler
+  take actor-name, like text
+    fall 'clock-0'
+  like simulated-clock-port
+
+  back
+    make simulated-clock-port
+      bind scheduler, scheduler
+      bind actor-name, actor-name
+      bind skew-offset-milliseconds, 0
+      bind skew-fault-count, 0
+
+# ---- Simulated filesystem driver wearing `filesystem-port` ----
+
+task map-file-error, mark private
+  take path, like text
+  take outcome, like file-operation-result
+  like port-filesystem-error
+
+  case is-same(outcome.error-kind, 'not-found')
+    back
+      make port-filesystem-error.not-found
+        bind path, path
+
+  case is-same(outcome.error-kind, 'torn-write')
+    back
+      make port-filesystem-error.torn-write
+        bind path, path
+        bind bytes-written, outcome.bytes-written
+
+  case is-same(outcome.error-kind, 'fsync-loss')
+    back
+      make port-filesystem-error.fsync-loss
+        bind path, path
+
+  back
+    make port-filesystem-error.io-error
+      bind path, path
+      bind detail, outcome.error-kind
+
+form simulated-filesystem-port, mark shared
+  link filesystem, like simulated-filesystem
+
+  task crash-and-reboot
+    take self
+    like number
+
+    back crash-and-reboot(self.filesystem)
+
+  task maybe-crash-and-reboot
+    take self
+    take detail, like text
+      fall 'checkpoint'
+    like boolean
+
+    back maybe-crash-and-reboot(self.filesystem, detail)
+
+  wear filesystem-port
+    task read-text
+      take self
+      take path, like text
+      like result
+        like text
+        like port-filesystem-error
+
+      firm outcome, read-file(self.filesystem, path)
+
+      case outcome.ok
+        back
+          make okay
+            bind value, outcome.value
+
+      back
+        make error
+          bind value, map-file-error(path, outcome)
+
+    task write-text
+      take self
+      take path, like text
+      take content, like text
+      like result
+        like number
+        like port-filesystem-error
+
+      firm outcome
+        write-file
+          bind filesystem, self.filesystem
+          bind path, path
+          bind content, content
+
+      case outcome.ok
+        back
+          make okay
+            bind value, outcome.bytes-written
+
+      back
+        make error
+          bind value, map-file-error(path, outcome)
+
+    task append-text
+      take self
+      take path, like text
+      take suffix, like text
+      like result
+        like number
+        like port-filesystem-error
+
+      firm outcome
+        append-file
+          bind filesystem, self.filesystem
+          bind path, path
+          bind suffix, suffix
+
+      case outcome.ok
+        back
+          make okay
+            bind value, outcome.bytes-written
+
+      back
+        make error
+          bind value, map-file-error(path, outcome)
+
+    task sync-path
+      take self
+      take path, like text
+      like result
+        like boolean
+        like port-filesystem-error
+
+      firm outcome, sync-file(self.filesystem, path)
+
+      case outcome.ok
+        back
+          make okay
+            bind value, true
+
+      back
+        make error
+          bind value, map-file-error(path, outcome)
+
+    task rename-path
+      take self
+      take source-path, like text
+      take target-path, like text
+      like result
+        like boolean
+        like port-filesystem-error
+
+      firm outcome
+        rename-atomic
+          bind filesystem, self.filesystem
+          bind source-path, source-path
+          bind target-path, target-path
+
+      case outcome.ok
+        back
+          make okay
+            bind value, true
+
+      back
+        make error
+          bind value, map-file-error(source-path, outcome)
+
+    task remove-path
+      take self
+      take path, like text
+      like result
+        like boolean
+        like port-filesystem-error
+
+      firm outcome, delete-file(self.filesystem, path)
+
+      case outcome.ok
+        back
+          make okay
+            bind value, true
+
+      back
+        make error
+          bind value, map-file-error(path, outcome)
+
+    task exists
+      take self
+      take path, like text
+      like boolean
+
+      back file-exists(self.filesystem, path)
+
+    task list-paths
+      take self
+      like list, like text
+
+      back list-file-paths(self.filesystem)
+
+task make-simulated-filesystem-port
+  take filesystem, like simulated-filesystem
+  like simulated-filesystem-port
+
+  back
+    make simulated-filesystem-port
+      bind filesystem, filesystem
+
+# ---- Simulated HTTP driver wearing `http-port` ----
+
+form simulated-http-port, mark shared
+  link network, like simulated-network
+  link server, like http-mock-server
+  link default-client-node, like text
+  link default-target-node, like text
+  link timeout-milliseconds, like number
+
+  wear http-port
+    task send
+      take self
+      take request, like port-http-request
+      like result
+        like port-http-response
+        like port-http-error
+
+      case or(is-absent(trim(request.method)), is-absent(trim(request.url)))
+        back
+          make error
+            bind value
+              make port-http-error.invalid-request
+                bind message, 'HTTP request requires non-empty method and url'
+
+      flex sender-node, request.client-node
+
+      case is-absent(sender-node)
+        save sender-node, self.default-client-node
+
+      flex target-node, request.target-node
+
+      case is-absent(target-node)
+        save target-node, self.default-target-node
+
+      firm start-time, virtual-now-milliseconds(self.network.scheduler.clock)
+      firm blocked-before, self.network.statistics.partition-blocked-count
+      firm dropped-before, self.network.statistics.dropped-count
+
+      firm entered-flight
+        send-packet
+          bind network, self.network
+          bind sender, sender-node
+          bind receiver, target-node
+          bind topic, 'http:{request.method}'
+          bind payload, request.url
+
+      case not(entered-flight)
+        case is-above(self.network.statistics.partition-blocked-count, blocked-before)
+          back
+            make error
+              bind value
+                make port-http-error.partitioned
+                  bind source-node, sender-node
+                  bind target-node, target-node
+
+        case is-above(self.network.statistics.dropped-count, dropped-before)
+          back
+            make error
+              bind value
+                make port-http-error.dropped
+                  bind url, request.url
+
+        back
+          make error
+            bind value
+              make port-http-error.dropped
+                bind url, request.url
+
+      firm deliver-at, next-packet-delivery-milliseconds(self.network)
+      flex wait-duration, 0
+
+      case is-above(deliver-at, start-time)
+        save wait-duration, subtract(deliver-at, start-time)
+
+      case
+        and
+          is-above(self.timeout-milliseconds, 0)
+          is-above(wait-duration, self.timeout-milliseconds)
+        advance-milliseconds(self.network.scheduler.clock, self.timeout-milliseconds)
+        deliver-due-packets(self.network)
+        back
+          make error
+            bind value
+              make port-http-error.timeout
+                bind url, request.url
+                bind waited-milliseconds, self.timeout-milliseconds
+
+      case is-above(wait-duration, 0)
+        advance-milliseconds(self.network.scheduler.clock, wait-duration)
+
+      deliver-due-packets(self.network)
+
+      firm delivered-packet, receive-packet(self.network, target-node)
+
+      sift delivered-packet
+        case none
+          case
+            is-partitioned
+              bind network, self.network
+              bind first-node, sender-node
+              bind second-node, target-node
+            back
+              make error
+                bind value
+                  make port-http-error.partitioned
+                    bind source-node, sender-node
+                    bind target-node, target-node
+
+          back
+            make error
+              bind value
+                make port-http-error.dropped
+                  bind url, request.url
+        case some
+          firm mock-reply
+            self.server.dispatch
+              bind method, request.method
+              bind url, request.url
+              bind headers, request.headers
+              bind body, request.body
+
+          back
+            make okay
+              bind value
+                make port-http-response
+                  bind status, mock-reply.status
+                  bind headers, mock-reply.headers
+                  bind body, mock-reply.body
+                  bind latency-milliseconds, wait-duration
+
+task make-simulated-http-port
+  take network, like simulated-network
+  take server, like http-mock-server
+  take default-client-node, like text
+    fall 'client-0'
+  take default-target-node, like text
+    fall 'server-0'
+  take timeout-milliseconds, like number
+    fall 5000
+  like simulated-http-port
+
+  register-node(network, default-client-node)
+  register-node(network, default-target-node)
+
+  back
+    make simulated-http-port
+      bind network, network
+      bind server, server
+      bind default-client-node, default-client-node
+      bind default-target-node, default-target-node
+      bind timeout-milliseconds, timeout-milliseconds
+
+# ---- Unified simulated world & ambient installation ----
+
+form simulated-world, mark shared
+  link scheduler, like simulation-scheduler
+  link clock, like simulated-clock-port
+  link filesystem, like simulated-filesystem-port
+  link network, like simulated-network
+  link http-server, like http-mock-server
+  link http, like simulated-http-port
+  link active, like boolean
+
+task make-simulated-world
+  take seed, like number
+  take mask, like fault-mask
+    fall make-empty-fault-mask()
+  take node-name, like text
+    fall 'node-0'
+  take base-latency-milliseconds, like number
+    fall 10
+  take jitter-milliseconds, like number
+    fall 5
+  take maximum-steps, like number
+    fall 10000
+  like simulated-world
+
+  firm scheduler
+    make-simulation-scheduler
+      bind seed, seed
+      bind mask, mask
+      bind maximum-steps, maximum-steps
+  firm clock-driver, make-simulated-clock-port(scheduler, node-name)
+  firm raw-filesystem, make-simulated-filesystem(scheduler, node-name)
+  firm filesystem-driver, make-simulated-filesystem-port(raw-filesystem)
+  firm network
+    make-simulated-network
+      bind scheduler, scheduler
+      bind base-latency-milliseconds, base-latency-milliseconds
+      bind jitter-milliseconds, jitter-milliseconds
+  firm mock-server, make-http-mock-server()
+  firm http-driver
+    make-simulated-http-port
+      bind network, network
+      bind server, mock-server
+      bind default-client-node, node-name
+      bind default-target-node, 'http-origin'
+      bind timeout-milliseconds, 5000
+
+  back
+    make simulated-world
+      bind scheduler, scheduler
+      bind clock, clock-driver
+      bind filesystem, filesystem-driver
+      bind network, network
+      bind http-server, mock-server
+      bind http, http-driver
+      bind active, false
+
+form simulated-world-slot, mark shared
+  link current, like maybe, like simulated-world
+
+firm active-world-slot
+  make simulated-world-slot
+    bind current, make none
+
+# Install `world` as the active ambient DST world and mark it active.
+task install-simulated-world
+  take world, like simulated-world
+  like simulated-world
+
+  sift active-world-slot.current
+    case some
+      take value, name previous
+      save previous.active, false
+    case none
+      void
+
+  save world.active, true
+  save active-world-slot.current
+    make some
+      bind value, world
+
+  back world
+
+# Read the currently installed DST world, if any.
+task current-simulated-world
+  like maybe, like simulated-world
+
+  back active-world-slot.current
+
+# Uninstall any active ambient DST world.
+task reset-simulated-world
+  sift active-world-slot.current
+    case some
+      take value, name previous
+      save previous.active, false
+    case none
+      void
+
+  save active-world-slot.current, make none
+
+# Run `work` with `world` installed as the active DST world, restoring the
+# previous world cleanly even when `work` halts with an exception.
+task with-simulated-world
+  suit t
+  take world, like simulated-world
+  take work
+    like task
+      like t
+  like t
+
+  firm previous, active-world-slot.current
+  install-simulated-world(world)
+
+  fork
+    mark unsafe
+    firm output, work()
+    save world.active, false
+    save active-world-slot.current, previous
+
+    sift previous
+      case some
+        take value, name restored
+        save restored.active, true
+      case none
+        void
+
+    back output
+
+  halt take
+    take problem
+    save world.active, false
+    save active-world-slot.current, previous
+
+    sift previous
+      case some
+        take value, name restored
+        save restored.active, true
+      case none
+        void
+
+    halt kink, read problem
+
+# ---- Generic mask-polymorphic port helpers ----
+
+# Read current milliseconds from any `clock-port` implementation.
+task read-port-clock
+  suit c
+    need clock-port
+  take clock, like c
+  like number
+
+  back clock.now-milliseconds()
+
+# Write `content` and immediately fsync `path` through any `filesystem-port`.
+task persist-port-text
+  suit f
+    need filesystem-port
+  take filesystem, like f
+  take path, like text
+  take content, like text
+  like result
+    like number
+    like port-filesystem-error
+
+  firm written, filesystem.write-text(path, content)
+
+  sift written
+    case error
+      take value, name problem
+      back
+        make error
+          bind value, problem
+    case okay
+      take value, name byte-count
+      firm synced, filesystem.sync-path(path)
+
+      sift synced
+        case error
+          take value, name problem
+          back
+            make error
+              bind value, problem
+        case okay
+          back
+            make okay
+              bind value, byte-count
+
+# Send a GET request through any `http-port` and return its response body.
+task fetch-port-text
+  suit h
+    need http-port
+  take transport, like h
+  take url, like text
+  like result
+    like text
+    like port-http-error
+
+  firm request
+    make-port-http-request
+      bind method, 'GET'
+      bind url, url
+  firm response, transport.send(request)
+
+  sift response
+    case error
+      take value, name problem
+      back
+        make error
+          bind value, problem
+    case okay
+      take value, name reply
+      back
+        make okay
+          bind value, reply.body

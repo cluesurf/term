@@ -26,6 +26,10 @@
 load @fate/base/bytes
   find bytes
 
+load @fate/base/environment
+  find has-variable
+  find variable
+
 load @fate/base/hash
   find hash
 
@@ -90,6 +94,23 @@ load @fate/compiler/check/kernel/independent-verifier
   find independent-audit-report
   find independently-verify-proof-artifact
 
+load @fate/compiler/compile/proof-elide
+  find compute-elision-facts-with-verification
+
+load @fate/compiler/core
+  find core-arithmetic-kind
+  find core-arithmetic-operator
+  find core-type
+  find core-expression
+  find core-statement
+  find core-program
+  find core-verification-report
+  find core-int64-checked-type
+  find core-uint64-wrap-type
+  find desugar-program-to-core
+  find verify-core-program
+  find verify-core-elision-contract
+
 # ---- 1. Public verifier data types ----
 
 form ir-stage, mark text
@@ -120,6 +141,46 @@ form ir-verification-report
   link checked-statements, like number
   link checked-expressions, like number
   link violations, like list, like ir-violation
+
+# 6-stage / 8-boundary optimization and lowering pipeline passes
+# checked between passes under `--verify-ir` (`FATE_VERIFY_IR=1`).
+form pipeline-pass-stage, mark text
+  case core-desugar
+    'core-desugar'
+  case proof-elide
+    'proof-elide'
+  case inline-statements
+    'inline-statements'
+  case simplifying
+    'simplifying'
+  case fusion
+    'fusion'
+  case cross-fusion
+    'cross-fusion'
+  case reuse
+    'reuse'
+  case mir-lower
+    'mir-lower'
+
+form pipeline-stage-snapshot
+  link pass-stage, like pipeline-pass-stage
+  link program, like list, like statement
+
+form pipeline-stage-result
+  link pass-stage, like pipeline-pass-stage
+  link ok, like boolean
+  link ir-report, like ir-verification-report
+  link core-report, like maybe, like core-verification-report
+  link elision-report, like maybe, like core-verification-report
+  link boundary-violations, like list, like text
+
+form pipeline-verification-report
+  link ok, like boolean
+  link enabled, like boolean
+  link stages-checked, like number
+  link failed-stages, like number
+  link results, like list, like pipeline-stage-result
+  link summary, like text
 
 form optimization-rewrite-check
   link pass-kind, like optimization-pass-kind
@@ -1764,7 +1825,11 @@ task verify-match-exhaustiveness, mark private
 
             walk arms
               take arm
-              covered.set(arm.label, true)
+              sift arm.guard
+                case none
+                  covered.set(arm.label, true)
+                case some
+                  void
 
             walk declared-variants
               take variant-name
@@ -3897,6 +3962,308 @@ task verify-ir-all-stages, mark roam
 
   back reports
 
+task is-truthy-verify-flag
+  mark private
+  take raw, like text
+  like boolean
+
+  firm trimmed, raw.trim()
+  back
+    or
+      is-same(trimmed, '1')
+      is-same(trimmed, 'true')
+      is-same(trimmed, 'TRUE')
+      is-same(trimmed, 'yes')
+      is-same(trimmed, 'on')
+
+task is-verify-ir-enabled
+  like boolean
+
+  case has-variable('FATE_VERIFY_IR')
+    case is-truthy-verify-flag(variable('FATE_VERIFY_IR'))
+      back true
+  case has-variable('TERM_VERIFY_IR')
+    case is-truthy-verify-flag(variable('TERM_VERIFY_IR'))
+      back true
+  back false
+
+task pipeline-pass-rank
+  mark private
+  take pass-stage, like pipeline-pass-stage
+  like number
+
+  sift pass-stage
+    case core-desugar
+      back 1
+    case proof-elide
+      back 2
+    case inline-statements
+      back 3
+    case simplifying
+      back 4
+    case fusion
+      back 5
+    case cross-fusion
+      back 6
+    case reuse
+      back 7
+    case mir-lower
+      back 8
+
+task pipeline-pass-name
+  mark private
+  take pass-stage, like pipeline-pass-stage
+  like text
+
+  sift pass-stage
+    case core-desugar
+      back 'core-desugar'
+    case proof-elide
+      back 'proof-elide'
+    case inline-statements
+      back 'inline-statements'
+    case simplifying
+      back 'simplifying'
+    case fusion
+      back 'fusion'
+    case cross-fusion
+      back 'cross-fusion'
+    case reuse
+      back 'reuse'
+    case mir-lower
+      back 'mir-lower'
+
+task collect-public-task-arities
+  mark private
+  take program, like list, like statement
+  like hash
+    like text
+    like number
+
+  flex arities
+    like hash
+      like text
+      like number
+    make hash
+  walk program
+    take stmt
+    sift stmt
+      case function
+        take name
+        take params
+        take private
+        take claim
+        take theorem
+        take axiom
+        case and(not(private), not(claim), not(theorem), not(axiom))
+          arities.set(name, params.length)
+      miss void
+  back arities
+
+task verify-ir-at-pipeline-stage
+  take program, like list, like statement
+  take pass-stage, like pipeline-pass-stage
+  take proofs-verified, like boolean
+    fall true
+  like pipeline-stage-result
+
+  flex boundary-violations, like list, like text
+    make list
+  flex ir-stage-target, make ir-stage.post-optimization
+  sift pass-stage
+    case core-desugar
+      save ir-stage-target, make ir-stage.post-typecheck
+    case proof-elide
+      save ir-stage-target, make ir-stage.post-typecheck
+    case mir-lower
+      save ir-stage-target, make ir-stage.pre-emit
+    miss void
+
+  firm ir-report, verify-ir-at-stage(program, ir-stage-target)
+  firm core-prog
+    desugar-program-to-core
+      bind program
+      bind proofs-verified
+  firm core-checked, verify-core-program(core-prog)
+  firm core-report, like maybe, like core-verification-report
+    make some, core-checked
+
+  flex elision-report, like maybe, like core-verification-report
+    make none
+  flex elision-ok, true
+
+  sift pass-stage
+    case proof-elide
+      flex empty-context, like list, like statement
+        make list
+      firm facts
+        compute-elision-facts-with-verification
+          bind program
+          bind context-program, empty-context
+          bind proofs-verified
+      firm elide-checked, verify-core-elision-contract(core-prog, facts)
+      save elision-report, make some, elide-checked
+      save elision-ok, elide-checked.ok
+    case mir-lower
+      firm erasure-report, verify-ir-at-stage(program, make ir-stage.post-erasure)
+      case not(erasure-report.ok)
+        boundary-violations.push('mir-lower stage failed post-erasure non-interference check')
+    miss void
+
+  firm stage-ok
+    and
+      ir-report.ok
+      core-checked.ok
+      elision-ok
+      is-equal(boundary-violations.length, 0)
+
+  back
+    make pipeline-stage-result
+      bind pass-stage
+      bind ok, stage-ok
+      bind ir-report
+      bind core-report
+      bind elision-report
+      bind boundary-violations
+
+task verify-ir-pipeline-boundaries
+  take snapshots, like list, like pipeline-stage-snapshot
+  take proofs-verified, like boolean
+    fall true
+  take force-verify, like boolean
+    fall false
+  like pipeline-verification-report
+
+  firm active, or(force-verify, is-verify-ir-enabled())
+  flex results, like list, like pipeline-stage-result
+    make list
+  case not(active)
+    back
+      make pipeline-verification-report
+        bind ok, true
+        bind enabled, false
+        bind stages-checked, 0
+        bind failed-stages, 0
+        bind results
+        bind summary, 'verify-ir disabled'
+
+  flex failed-stages, 0
+  flex prev-rank, 0
+  flex has-baseline, false
+  flex baseline-arities
+    like hash
+      like text
+      like number
+    make hash
+
+  walk snapshots
+    take snap
+    firm stage-rank, pipeline-pass-rank(snap.pass-stage)
+    firm stage-label, pipeline-pass-name(snap.pass-stage)
+    firm checked
+      verify-ir-at-pipeline-stage
+        bind program, snap.program
+        bind pass-stage, snap.pass-stage
+        bind proofs-verified
+
+    flex extra-violations, like list, like text
+      make list
+    walk checked.boundary-violations
+      take msg
+      extra-violations.push(msg)
+
+    case is-below(stage-rank, prev-rank)
+      extra-violations.push('pipeline stage "{stage-label}" appeared out of pass order')
+    save prev-rank, stage-rank
+
+    firm current-arities, collect-public-task-arities(snap.program)
+    fork
+      case not(has-baseline)
+        save baseline-arities, current-arities
+        save has-baseline, true
+      miss
+        walk baseline-arities.keys()
+          take fn-name
+          fork
+            case not(current-arities.has(fn-name))
+              extra-violations.push('stage "{stage-label}" dropped public task "{fn-name}"')
+            miss
+              firm before-arity, baseline-arities.get(fn-name)
+              firm after-arity, current-arities.get(fn-name)
+              case is-unequal(before-arity, after-arity)
+                extra-violations.push('stage "{stage-label}" changed arity of "{fn-name}" from {before-arity} to {after-arity}')
+
+    firm merged-ok, and(checked.ok, is-equal(extra-violations.length, 0))
+    case not(merged-ok)
+      save failed-stages, add(failed-stages, 1)
+
+    results.push
+      make pipeline-stage-result
+        bind pass-stage, checked.pass-stage
+        bind ok, merged-ok
+        bind ir-report, checked.ir-report
+        bind core-report, checked.core-report
+        bind elision-report, checked.elision-report
+        bind boundary-violations, extra-violations
+
+  firm all-ok, is-equal(failed-stages, 0)
+  firm total, results.length
+  back
+    make pipeline-verification-report
+      bind ok, all-ok
+      bind enabled, true
+      bind stages-checked, total
+      bind failed-stages
+      bind results
+      bind summary, 'verify-ir checked {total} pipeline stages ({failed-stages} failed)'
+
+task verify-ir-full-pipeline
+  take program, like list, like statement
+  take proofs-verified, like boolean
+    fall true
+  like pipeline-verification-report
+
+  flex snapshots, like list, like pipeline-stage-snapshot
+    make list
+  snapshots.push
+    make pipeline-stage-snapshot
+      bind pass-stage, make pipeline-pass-stage.core-desugar
+      bind program
+  snapshots.push
+    make pipeline-stage-snapshot
+      bind pass-stage, make pipeline-pass-stage.proof-elide
+      bind program
+  snapshots.push
+    make pipeline-stage-snapshot
+      bind pass-stage, make pipeline-pass-stage.inline-statements
+      bind program
+  snapshots.push
+    make pipeline-stage-snapshot
+      bind pass-stage, make pipeline-pass-stage.simplifying
+      bind program
+  snapshots.push
+    make pipeline-stage-snapshot
+      bind pass-stage, make pipeline-pass-stage.fusion
+      bind program
+  snapshots.push
+    make pipeline-stage-snapshot
+      bind pass-stage, make pipeline-pass-stage.cross-fusion
+      bind program
+  snapshots.push
+    make pipeline-stage-snapshot
+      bind pass-stage, make pipeline-pass-stage.reuse
+      bind program
+  snapshots.push
+    make pipeline-stage-snapshot
+      bind pass-stage, make pipeline-pass-stage.mir-lower
+      bind program
+
+  back
+    verify-ir-pipeline-boundaries
+      bind snapshots
+      bind proofs-verified
+      bind force-verify, true
+
 task verify-optimization-passes, mark roam
   take program, like list, like statement
   take rewrites, like list, like optimization-rewrite-check
@@ -4135,3 +4502,86 @@ task audit-compiler-self-contracts, mark roam
       bind passed-count, passed-count
       bind failed-count, failed-count
       bind checks, checks
+
+task audit-core-ir-self-contract
+  like compiler-contract-check
+
+  firm synthetic-span, make-empty-span()
+  flex mixed-operands, like list, like core-expression
+    make list
+  mixed-operands.push
+    make core-expression.expr-integer
+      bind value, 1
+      bind digits, ''
+      bind arithmetic, make core-arithmetic-kind.int64-checked
+      bind value-type, core-int64-checked-type()
+      bind span, synthetic-span
+  mixed-operands.push
+    make core-expression.expr-integer
+      bind value, 2
+      bind digits, ''
+      bind arithmetic, make core-arithmetic-kind.uint64-wrap
+      bind value-type, core-uint64-wrap-type()
+      bind span, synthetic-span
+  flex bad-core-stmts, like list, like core-statement
+    make list
+  bad-core-stmts.push
+    make core-statement.stmt-evaluate
+      bind value
+        make core-expression.expr-arithmetic-binary
+          bind operator, make core-arithmetic-operator.add
+          bind arithmetic, make core-arithmetic-kind.int64-checked
+          bind operands, mixed-operands
+          bind value-type, core-int64-checked-type()
+          bind span, synthetic-span
+      bind span, synthetic-span
+  firm bad-core-prog
+    make core-program
+      bind statements, bad-core-stmts
+      bind form-variants, make hash
+      bind proofs-verified, true
+  firm bad-core-report, verify-core-program(bad-core-prog)
+
+  flex clean-operands, like list, like core-expression
+    make list
+  clean-operands.push
+    make core-expression.expr-integer
+      bind value, 1
+      bind digits, ''
+      bind arithmetic, make core-arithmetic-kind.int64-checked
+      bind value-type, core-int64-checked-type()
+      bind span, synthetic-span
+  clean-operands.push
+    make core-expression.expr-integer
+      bind value, 2
+      bind digits, ''
+      bind arithmetic, make core-arithmetic-kind.int64-checked
+      bind value-type, core-int64-checked-type()
+      bind span, synthetic-span
+  flex good-core-stmts, like list, like core-statement
+    make list
+  good-core-stmts.push
+    make core-statement.stmt-evaluate
+      bind value
+        make core-expression.expr-arithmetic-binary
+          bind operator, make core-arithmetic-operator.add
+          bind arithmetic, make core-arithmetic-kind.int64-checked
+          bind operands, clean-operands
+          bind value-type, core-int64-checked-type()
+          bind span, synthetic-span
+      bind span, synthetic-span
+  firm good-core-prog
+    make core-program
+      bind statements, good-core-stmts
+      bind form-variants, make hash
+      bind proofs-verified, true
+  firm good-core-report, verify-core-program(good-core-prog)
+  firm core-ir-ok, and(not(bad-core-report.ok), good-core-report.ok)
+
+  back
+    make compiler-contract-check
+      bind module-name, 'core/verify.fate'
+      bind invariant-name, 'core-ir-arithmetic-kind-separation'
+      bind passed, core-ir-ok
+      bind detail
+        'Core IR verifier rejects mixed int64-checked/uint64-wrap arithmetic and accepts clean Core IR'

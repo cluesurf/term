@@ -1,0 +1,620 @@
+# Paired positive and negative-control tests for:
+# 1. Canonical IPv4/IPv6/IPv4-mapped/CGNAT/ULA/NAT64/6to4/metadata/
+#    hex-IPv4/octal-IPv4/decimal-IPv4 SSRF rejection
+# 2. DNS-pinned native HTTP clients (`fetch-pinned`, `request-pinned`,
+#    `open-exchange-pinned`) failing closed on private/loopback by
+#    default and allowing explicit opt-in loopback while still
+#    blocking metadata/IPv4-mapped/obfuscated targets and unsafe hops
+# 3. Host-side WASI-HTTP allowlist proxy (`start-wasi-http-proxy`,
+#    `stop-wasi-http-proxy`, `sandbox.fate`, `runner.fate`) enforcing
+#    ephemeral bearer tokens, exact host/port/scheme allowlists,
+#    SSRF blocking, cross-host redirect refusal, and deterministic
+#    teardown
+
+load @fate/base/boolean
+  find not
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find contains, name test-text-contains
+  find starts-with, name test-text-starts-with
+
+load @fate/base/exception
+  find outage
+  find refusal
+  find timeout
+
+load @fate/base/network/http
+  find fetch-pinned
+  find request-pinned
+
+load @fate/base/network/http/safety
+  find is-blocked-http-host
+  find is-loopback-http-host
+  find validate-pinned-http-url
+
+load @fate/base/network/server
+  find start, name start-test-server
+  find stop, name stop-test-server
+
+load @fate/base/network/server/request
+  find request, name server-request
+
+load @fate/base/network/server/response
+  find make-ok
+  find make-status
+  find response, name server-response
+  find with-header
+
+load @fate/base/network/tcp
+  find connect, name test-tcp-connect
+
+load @fate/command/work/sandbox/wasm/http-proxy
+  find make-wasi-proxy-configuration
+  find start-wasi-http-proxy
+  find stop-wasi-http-proxy
+  find validate-wasi-proxy-target
+  find wasi-proxy-allow-entry
+
+load @fate/command/work/sandbox/wasm/sandbox
+  find build-wasm-sandbox-command
+  find build-wasm-sandbox-command-with-proxy
+  find grant-wasm-network
+  find make-wasm-sandbox-policy
+
+load @fate/command/work/sandbox/wasm/runner
+  find build-wasmtime-args-with-proxy
+  find default-wasm-policy
+  find is-safe-wasm-host-spec
+  find wasm-policy-with-hosts
+
+# ---- Test Helpers ----
+
+task list-has-exact
+  take items, like list, like text
+  take wanted, like text
+  like boolean
+
+  walk items
+    take item
+
+    case is-equal(item, wanted)
+      back true
+
+  back false
+
+task list-has-substring
+  take items, like list, like text
+  take needle, like text
+  like boolean
+
+  walk items
+    take item
+
+    case test-text-contains(item, needle)
+      back true
+
+  back false
+
+task pinned-fetch-outcome, mark async
+  take target-url, like text
+  take allow-loopback, like boolean
+  like text
+
+  fork
+    mark unsafe
+    firm answered
+      fetch-pinned
+        bind url, target-url
+        bind timeout, 5000
+        bind allow-loopback, allow-loopback
+        wait true
+    back 'ok:{answered.status}:{answered.body}'
+
+  halt take
+    take problem
+
+    sift problem
+      case refusal
+        back 'refusal'
+      case timeout
+        back 'timeout'
+      case outage
+        back 'outage'
+      miss
+        back 'other'
+
+task proxy-call-status-and-error, mark async
+  take proxy-url, like text
+  take target-url, like text
+  take proxy-token, like text
+  like text
+
+  flex headers
+    like hash
+      like text
+      like text
+    make hash
+
+  headers.set('x-fate-proxy-target', target-url)
+
+  case is-present(proxy-token)
+    headers.set('x-fate-proxy-token', proxy-token)
+
+  firm answered
+    request-pinned
+      bind method, 'GET'
+      bind url, '{proxy-url}/'
+      bind body, ''
+      bind header, headers
+      bind timeout, 5000
+      bind allow-loopback, true
+      wait true
+  flex error-code, 'none'
+
+  case answered.headers.has('x-fate-proxy-error')
+    save error-code, answered.headers.get('x-fate-proxy-error')
+
+  back '{answered.status}:{error-code}:{answered.body}'
+
+task proxy-call-via-auth-header, mark async
+  take proxy-url, like text
+  take target-url, like text
+  take bearer-token, like text
+  like text
+
+  flex headers
+    like hash
+      like text
+      like text
+    make hash
+
+  headers.set('x-fate-proxy-target', target-url)
+  headers.set('authorization', 'Bearer {bearer-token}')
+
+  firm answered
+    request-pinned
+      bind method, 'GET'
+      bind url, '{proxy-url}/'
+      bind body, ''
+      bind header, headers
+      bind timeout, 5000
+      bind allow-loopback, true
+      wait true
+
+  back '{answered.status}:{answered.body}'
+
+task upstream-route-handler
+  take asked, like server-request
+  like server-response
+
+  case is-equal(asked.path, '/ok')
+    back make-ok('pinned-ok')
+  case is-equal(asked.path, '/echo-auth')
+    case asked.headers.has('authorization')
+      back make-ok('leaked:{asked.headers.get('authorization')}')
+
+    back make-ok('no-auth')
+  case is-equal(asked.path, '/redirect-ok')
+    back
+      with-header
+        bind response, make-status(302)
+        bind name, 'location'
+        bind value, '/ok'
+  case is-equal(asked.path, '/redirect-metadata')
+    back
+      with-header
+        bind response, make-status(302)
+        bind name, 'location'
+        bind value, 'http://169.254.169.254/latest/meta-data/'
+  case is-equal(asked.path, '/redirect-v4mapped')
+    back
+      with-header
+        bind response, make-status(302)
+        bind name, 'location'
+        bind value, 'http://[::ffff:127.0.0.1]/ok'
+  case is-equal(asked.path, '/redirect-evil')
+    back
+      with-header
+        bind response, make-status(302)
+        bind name, 'location'
+        bind value, 'https://evil.example.com/steal'
+
+  back make-status(404)
+
+# ---- 1. Canonical SSRF IP/Host/URL Validation ----
+
+test 'canonical SSRF validator rejects IPv4 private, CGNAT, metadata, IPv6 ULA, IPv4-mapped, NAT64, 6to4, and obfuscated IPv4'
+  # Positive controls: public hosts and public IP literals pass.
+  want not(is-blocked-http-host('api.example.com', false))
+  want not(is-blocked-http-host('93.184.216.34', false))
+  want not(is-blocked-http-host('2606:2800:220:1:248:1893:25c8:1946', false))
+
+  firm valid-check, validate-pinned-http-url('https://api.example.com/v1/items', false)
+  want valid-check.okay
+  want is-equal(valid-check.scheme, 'https')
+  want is-equal(valid-check.host, 'api.example.com')
+  want is-equal(valid-check.port, 443)
+
+  # Negative controls: private, loopback, CGNAT, link-local, metadata, multicast, reserved IPv4.
+  want is-blocked-http-host('0.0.0.0', false)
+  want is-blocked-http-host('10.0.0.1', false)
+  want is-blocked-http-host('100.64.0.1', false)
+  want is-blocked-http-host('127.0.0.1', false)
+  want is-blocked-http-host('169.254.169.254', false)
+  want is-blocked-http-host('172.16.0.1', false)
+  want is-blocked-http-host('192.168.1.1', false)
+  want is-blocked-http-host('198.18.0.1', false)
+  want is-blocked-http-host('224.0.0.1', false)
+  want is-blocked-http-host('255.255.255.255', false)
+
+  # Negative controls: obfuscated IPv4 (hex, octal, integer, short form).
+  want is-blocked-http-host('0x7f000001', false)
+  want is-blocked-http-host('0x7f.0.0.1', false)
+  want is-blocked-http-host('2130706433', false)
+  want is-blocked-http-host('0177.0.0.1', false)
+  want is-blocked-http-host('127.1', false)
+  want is-blocked-http-host('0xa9fea9fe', false)
+  want is-blocked-http-host('2852039166', false)
+
+  # Negative controls: IPv6 unspecified, loopback, IPv4-mapped, ULA, link-local, multicast, NAT64, 6to4.
+  want is-blocked-http-host('::', false)
+  want is-blocked-http-host('::1', false)
+  want is-blocked-http-host('[::ffff:127.0.0.1]', false)
+  want is-blocked-http-host('[::ffff:169.254.169.254]', false)
+  want is-blocked-http-host('[::ffff:7f00:1]', false)
+  want is-blocked-http-host('[fc00::1]', false)
+  want is-blocked-http-host('[fd12:3456::1]', false)
+  want is-blocked-http-host('[fe80::1]', false)
+  want is-blocked-http-host('[fe80::1%eth0]', false)
+  want is-blocked-http-host('[ff02::1]', false)
+  want is-blocked-http-host('[64:ff9b::169.254.169.254]', false)
+  want is-blocked-http-host('[2002:7f00:1::]', false)
+
+  # Negative controls: localhost and cloud metadata hostnames.
+  want is-blocked-http-host('localhost', false)
+  want is-blocked-http-host('localhost.', false)
+  want is-blocked-http-host('api.localhost', false)
+  want is-blocked-http-host('metadata.google.internal', false)
+  want is-blocked-http-host('metadata.goog', false)
+  want is-blocked-http-host('printer.local', false)
+
+  # Negative controls: disallowed schemes and embedded credentials.
+  want not(validate-pinned-http-url('file:///etc/passwd', false).okay)
+  want not(validate-pinned-http-url('data:text/plain,secret', false).okay)
+  want not(validate-pinned-http-url('https://user:pass@api.example.com/', false).okay)
+  want not(validate-pinned-http-url('http://0x7f000001/', false).okay)
+  want not(validate-pinned-http-url('http://[::ffff:127.0.0.1]/', false).okay)
+
+  # Opt-in loopback allows canonical loopback ONLY, never metadata, RFC1918, IPv4-mapped, or hex IPv4.
+  want is-loopback-http-host('127.0.0.1')
+  want is-loopback-http-host('::1')
+  want is-loopback-http-host('localhost')
+  want not(is-loopback-http-host('0x7f000001'))
+  want not(is-loopback-http-host('[::ffff:127.0.0.1]'))
+
+  want not(is-blocked-http-host('127.0.0.1', true))
+  want not(is-blocked-http-host('::1', true))
+  want not(is-blocked-http-host('localhost', true))
+  want is-blocked-http-host('169.254.169.254', true)
+  want is-blocked-http-host('10.0.0.1', true)
+  want is-blocked-http-host('100.64.0.1', true)
+  want is-blocked-http-host('[::ffff:127.0.0.1]', true)
+  want is-blocked-http-host('[fc00::1]', true)
+  want is-blocked-http-host('0x7f000001', true)
+  want is-blocked-http-host('2130706433', true)
+  want is-blocked-http-host('0177.0.0.1', true)
+  want is-blocked-http-host('metadata.google.internal', true)
+
+# ---- 2. Live DNS-Pinned Client Enforcement ----
+
+test 'DNS-pinned HTTP client rejects loopback and private targets by default and permits explicit opt-in loopback'
+  firm upstream
+    start-test-server
+      bind port, 0
+      bind host, '127.0.0.1'
+      bind handler, upstream-route-handler
+      wait true
+  firm upstream-port, upstream.port
+
+  # Default mode (`allow-loopback = false`) rejects loopback, localhost, metadata, IPv4-mapped, and hex IPv4.
+  want is-equal(pinned-fetch-outcome('http://127.0.0.1:{upstream-port}/ok', false, wait true), 'refusal')
+  want is-equal(pinned-fetch-outcome('http://localhost:{upstream-port}/ok', false, wait true), 'refusal')
+  want is-equal(pinned-fetch-outcome('http://169.254.169.254/latest/meta-data/', false, wait true), 'refusal')
+  want is-equal(pinned-fetch-outcome('http://[::ffff:127.0.0.1]:{upstream-port}/ok', false, wait true), 'refusal')
+  want is-equal(pinned-fetch-outcome('http://0x7f000001:{upstream-port}/ok', false, wait true), 'refusal')
+
+  # Explicit opt-in loopback permits canonical 127.0.0.1 and same-host redirect.
+  want is-equal(pinned-fetch-outcome('http://127.0.0.1:{upstream-port}/ok', true, wait true), 'ok:200:pinned-ok')
+  want is-equal(pinned-fetch-outcome('http://127.0.0.1:{upstream-port}/redirect-ok', true, wait true), 'ok:200:pinned-ok')
+
+  # Even with explicit opt-in loopback, metadata, IPv4-mapped, hex IPv4, and unsafe redirects are STILL blocked!
+  want is-equal(pinned-fetch-outcome('http://169.254.169.254/latest/meta-data/', true, wait true), 'refusal')
+  want is-equal(pinned-fetch-outcome('http://[::ffff:127.0.0.1]:{upstream-port}/ok', true, wait true), 'refusal')
+  want is-equal(pinned-fetch-outcome('http://0x7f000001:{upstream-port}/ok', true, wait true), 'refusal')
+  want is-equal(pinned-fetch-outcome('http://127.0.0.1:{upstream-port}/redirect-metadata', true, wait true), 'refusal')
+  want is-equal(pinned-fetch-outcome('http://127.0.0.1:{upstream-port}/redirect-v4mapped', true, wait true), 'refusal')
+
+  stop-test-server upstream, wait true
+
+# ---- 3. Live Host-Side WASI-HTTP Allowlist Proxy ----
+
+test 'host-side WASI-HTTP proxy enforces ephemeral bearer token, host allowlist, SSRF blocking, and redirect checks'
+  # Production default (`allow-loopback = false`) refuses loopback or metadata entries at proxy startup.
+  flex unsafe-entries, like list, like wasi-proxy-allow-entry
+    make list
+  unsafe-entries.push
+    make wasi-proxy-allow-entry
+      bind host, '169.254.169.254'
+      bind port, 80
+      bind protocol, 'http'
+  firm unsafe-configuration
+    make-wasi-proxy-configuration
+      bind allowed-entries, unsafe-entries
+      bind maximum-body-bytes, 65536
+      bind timeout-milliseconds, 5000
+      bind maximum-redirects, 3
+      bind allow-loopback, false
+  firm rejected-startup, start-wasi-http-proxy(unsafe-configuration, wait true)
+  want not(rejected-startup.okay)
+  want is-equal(rejected-startup.code, 'sandbox/proxy-unsafe-allowlist')
+
+  # Start a local upstream server and a loopback-enabled test proxy allowlisting ONLY that upstream port.
+  firm upstream
+    start-test-server
+      bind port, 0
+      bind host, '127.0.0.1'
+      bind handler, upstream-route-handler
+      wait true
+  firm upstream-port, upstream.port
+
+  flex allowed-entries, like list, like wasi-proxy-allow-entry
+    make list
+  allowed-entries.push
+    make wasi-proxy-allow-entry
+      bind host, '127.0.0.1'
+      bind port, upstream-port
+      bind protocol, 'http'
+
+  firm proxy-configuration
+    make-wasi-proxy-configuration
+      bind allowed-entries, allowed-entries
+      bind maximum-body-bytes, 65536
+      bind timeout-milliseconds, 5000
+      bind maximum-redirects, 3
+      bind allow-loopback, true
+  firm proxy, start-wasi-http-proxy(proxy-configuration, wait true)
+
+  want proxy.okay
+  want is-equal(proxy.bind-host, '127.0.0.1')
+  want is-above(proxy.port, 0)
+  want is-equal(proxy.token.length, 64)
+  want test-text-starts-with(proxy.proxy-url, 'http://127.0.0.1:')
+
+  # Unit target checks on the allowlist configuration.
+  want validate-wasi-proxy-target(proxy-configuration, 'http://127.0.0.1:{upstream-port}/ok').okay
+  want not(validate-wasi-proxy-target(proxy-configuration, 'https://evil.example.com/').okay)
+  want not(validate-wasi-proxy-target(proxy-configuration, 'http://169.254.169.254/latest/meta-data/').okay)
+  want not(validate-wasi-proxy-target(proxy-configuration, 'http://[::ffff:127.0.0.1]:{upstream-port}/ok').okay)
+
+  # Positive control: allowlisted host with valid ephemeral token succeeds.
+  firm allowed-reply
+    proxy-call-status-and-error
+      bind proxy-url, proxy.proxy-url
+      bind target-url, 'http://127.0.0.1:{upstream-port}/ok'
+      bind proxy-token, proxy.token
+      wait true
+  want is-equal(allowed-reply, '200:none:pinned-ok')
+
+  # Positive control: same-host allowlisted redirect succeeds.
+  firm same-host-redirect-reply
+    proxy-call-status-and-error
+      bind proxy-url, proxy.proxy-url
+      bind target-url, 'http://127.0.0.1:{upstream-port}/redirect-ok'
+      bind proxy-token, proxy.token
+      wait true
+  want is-equal(same-host-redirect-reply, '200:none:pinned-ok')
+
+  # Security invariant: ephemeral proxy bearer token passed via Authorization NEVER leaks upstream.
+  firm auth-strip-reply
+    proxy-call-via-auth-header
+      bind proxy-url, proxy.proxy-url
+      bind target-url, 'http://127.0.0.1:{upstream-port}/echo-auth'
+      bind bearer-token, proxy.token
+      wait true
+  want is-equal(auth-strip-reply, '200:no-auth')
+
+  # Negative controls: missing or invalid bearer token rejected with 407.
+  firm missing-token-reply
+    proxy-call-status-and-error
+      bind proxy-url, proxy.proxy-url
+      bind target-url, 'http://127.0.0.1:{upstream-port}/ok'
+      bind proxy-token, ''
+      wait true
+  want test-text-starts-with(missing-token-reply, '407:sandbox/proxy-auth-required:')
+
+  firm wrong-token-reply
+    proxy-call-status-and-error
+      bind proxy-url, proxy.proxy-url
+      bind target-url, 'http://127.0.0.1:{upstream-port}/ok'
+      bind proxy-token, '0000000000000000000000000000000000000000000000000000000000000000'
+      wait true
+  want test-text-starts-with(wrong-token-reply, '407:sandbox/proxy-auth-required:')
+
+  # Negative control: unlisted host rejected with 403.
+  firm unlisted-reply
+    proxy-call-status-and-error
+      bind proxy-url, proxy.proxy-url
+      bind target-url, 'https://evil.example.com/steal'
+      bind proxy-token, proxy.token
+      wait true
+  want test-text-starts-with(unlisted-reply, '403:sandbox/proxy-host-denied:')
+
+  # Negative control: AWS/GCP/Azure cloud metadata rejected with 403.
+  firm metadata-reply
+    proxy-call-status-and-error
+      bind proxy-url, proxy.proxy-url
+      bind target-url, 'http://169.254.169.254/latest/meta-data/'
+      bind proxy-token, proxy.token
+      wait true
+  want test-text-starts-with(metadata-reply, '403:sandbox/proxy-ssrf-blocked:')
+
+  # Negative control: IPv4-mapped IPv6 bypass rejected with 403.
+  firm mapped-reply
+    proxy-call-status-and-error
+      bind proxy-url, proxy.proxy-url
+      bind target-url, 'http://[::ffff:127.0.0.1]:{upstream-port}/ok'
+      bind proxy-token, proxy.token
+      wait true
+  want test-text-starts-with(mapped-reply, '403:sandbox/proxy-ssrf-blocked:')
+
+  # Negative control: hex IPv4 bypass rejected with 403.
+  firm hex-reply
+    proxy-call-status-and-error
+      bind proxy-url, proxy.proxy-url
+      bind target-url, 'http://0x7f000001:{upstream-port}/ok'
+      bind proxy-token, proxy.token
+      wait true
+  want test-text-starts-with(hex-reply, '403:sandbox/proxy-ssrf-blocked:')
+
+  # Negative controls: cross-host redirect and metadata redirect rejected with 403.
+  firm cross-host-redirect-reply
+    proxy-call-status-and-error
+      bind proxy-url, proxy.proxy-url
+      bind target-url, 'http://127.0.0.1:{upstream-port}/redirect-evil'
+      bind proxy-token, proxy.token
+      wait true
+  want test-text-starts-with(cross-host-redirect-reply, '403:sandbox/proxy-redirect-denied:')
+
+  firm metadata-redirect-reply
+    proxy-call-status-and-error
+      bind proxy-url, proxy.proxy-url
+      bind target-url, 'http://127.0.0.1:{upstream-port}/redirect-metadata'
+      bind proxy-token, proxy.token
+      wait true
+  want test-text-starts-with(metadata-redirect-reply, '403:sandbox/proxy-redirect-denied:')
+
+  # Negative control: CONNECT tunnel request over raw TCP is denied with 405.
+  firm raw-peer
+    test-tcp-connect
+      bind host, '127.0.0.1'
+      bind port, proxy.port
+      bind secure, false
+      wait true
+  raw-peer.write('CONNECT api.example.com:443 HTTP/1.1\r\nHost: api.example.com:443\r\n\r\n', wait true)
+  firm connect-reply, raw-peer.read(wait true)
+  raw-peer.close(wait true)
+  want test-text-contains(connect-reply, '405 Method Not Allowed')
+
+  # Deterministic teardown on exit.
+  stop-wasi-http-proxy proxy, wait true
+  want proxy.state.closed
+  stop-test-server upstream, wait true
+
+# ---- 4. WASI Sandbox & Runner Proxy Command Wiring ----
+
+test 'WASI sandbox and runner wire loopback proxy env vars without ever emitting unrestricted http=y'
+  flex empty-arguments, like list, like text
+    make list
+
+  firm base-stage4, make-wasm-sandbox-policy(4)
+  firm with-https-grant
+    grant-wasm-network
+      bind policy, base-stage4
+      bind host, 'api.example.com'
+      bind port, 443
+      bind protocol, 'https'
+
+  # Without a host-side proxy, `build-wasm-sandbox-command` continues to fail closed.
+  firm static-command
+    build-wasm-sandbox-command
+      bind module-path, 'plugin.wasm'
+      bind policy, with-https-grant
+      bind program-arguments, empty-arguments
+      bind runtime-path, '/usr/local/bin/wasmtime'
+  want not(static-command.okay)
+  want is-equal(static-command.code, 'sandbox/network-allowlist-unsupported')
+
+  # With a valid loopback proxy and token, `build-wasm-sandbox-command-with-proxy` succeeds
+  # and never emits unrestricted `-S http=y`, `--inherit-network`, or `--inherit-env`.
+  firm proxied-command
+    build-wasm-sandbox-command-with-proxy
+      bind module-path, 'plugin.wasm'
+      bind policy, with-https-grant
+      bind program-arguments, empty-arguments
+      bind runtime-path, '/usr/local/bin/wasmtime'
+      bind proxy-url, 'http://127.0.0.1:41234'
+      bind proxy-token, 'abcdef0123456789'
+  want proxied-command.okay
+  want list-has-exact(proxied-command.arguments, 'FATE_WASI_HTTP_PROXY=http://127.0.0.1:41234')
+  want list-has-exact(proxied-command.arguments, 'FATE_WASI_HTTP_PROXY_TOKEN=abcdef0123456789')
+  want not(list-has-substring(proxied-command.arguments, 'http=y'))
+  want not(list-has-exact(proxied-command.arguments, '--inherit-network'))
+  want not(list-has-exact(proxied-command.arguments, '--inherit-env'))
+
+  # Negative control: non-loopback proxy endpoint fails closed.
+  firm bad-proxy-command
+    build-wasm-sandbox-command-with-proxy
+      bind module-path, 'plugin.wasm'
+      bind policy, with-https-grant
+      bind program-arguments, empty-arguments
+      bind runtime-path, '/usr/local/bin/wasmtime'
+      bind proxy-url, 'http://evil.example.com:8080'
+      bind proxy-token, 'abcdef0123456789'
+  want not(bad-proxy-command.okay)
+  want is-equal(bad-proxy-command.code, 'sandbox/network-proxy-required')
+
+  # Negative control: non-HTTP(S) protocol grant fails closed.
+  firm with-tcp-grant
+    grant-wasm-network
+      bind policy, base-stage4
+      bind host, 'api.example.com'
+      bind port, 9000
+      bind protocol, 'tcp'
+  firm tcp-command
+    build-wasm-sandbox-command-with-proxy
+      bind module-path, 'plugin.wasm'
+      bind policy, with-tcp-grant
+      bind program-arguments, empty-arguments
+      bind runtime-path, '/usr/local/bin/wasmtime'
+      bind proxy-url, 'http://127.0.0.1:41234'
+      bind proxy-token, 'abcdef0123456789'
+  want not(tcp-command.okay)
+  want is-equal(tcp-command.code, 'sandbox/network-protocol-unsupported')
+
+  # Runner policy host allowlist wiring: `pure` ignores hosts, `plugin` validates & passes proxy env.
+  want is-safe-wasm-host-spec('api.example.com')
+  want is-safe-wasm-host-spec('https://api.example.com:8443')
+  want not(is-safe-wasm-host-spec('169.254.169.254'))
+  want not(is-safe-wasm-host-spec('[::ffff:127.0.0.1]'))
+  want not(is-safe-wasm-host-spec('127.0.0.1'))
+  want not(is-safe-wasm-host-spec('0x7f000001'))
+  want not(is-safe-wasm-host-spec('--inherit-network'))
+
+  flex host-list, like list, like text
+    make list
+  host-list.push('https://api.example.com:443')
+
+  firm pure-policy, wasm-policy-with-hosts(default-wasm-policy('pure'), host-list)
+  want is-equal(pure-policy.allow-hosts.length, 0)
+
+  firm plugin-policy, wasm-policy-with-hosts(default-wasm-policy('plugin'), host-list)
+  want is-equal(plugin-policy.allow-hosts.length, 1)
+
+  firm runner-argv
+    build-wasmtime-args-with-proxy
+      bind wasm-path, 'plugin.wasm'
+      bind policy, plugin-policy
+      bind program-args, empty-arguments
+      bind proxy-url, 'http://127.0.0.1:41234'
+      bind proxy-token, 'abcdef0123456789'
+  want list-has-exact(runner-argv, 'FATE_WASI_HTTP_PROXY=http://127.0.0.1:41234')
+  want list-has-exact(runner-argv, 'FATE_WASI_HTTP_PROXY_TOKEN=abcdef0123456789')
+  want not(list-has-substring(runner-argv, 'http=y'))
+  want not(list-has-exact(runner-argv, '--inherit-network'))
+  want not(list-has-exact(runner-argv, '--inherit-env'))

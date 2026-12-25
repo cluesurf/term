@@ -1,0 +1,552 @@
+# Core IR Type Lowering & Operator Helpers
+# (`deck/compiler/code/core/types.fate`).
+#
+# Lowers surface `type` declarations with explicit separation between
+# machine arithmetic (`int64-checked`, `uint64-wrap`, `float64`) and
+# unbounded mathematical proof arithmetic (`proof-nat`, `proof-int`),
+# plus DRY constructors for Core IR expressions and form metadata.
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/compiler/parser/diagnostic
+  find span
+
+load @fate/compiler/compile/node/base
+  find type
+  find expression
+  find binary-op
+  find assign-op
+  find param
+  find form-field
+  find form-variant
+  find expression-span
+
+load ./ir
+  find core-arithmetic-kind
+  find core-arithmetic-operator
+  find core-compare-operator
+  find core-logic-operator
+  find core-assign-operator
+  find core-type
+  find core-parameter
+  find core-field-spec
+  find core-variant-spec
+  find core-contract-kind
+  find core-contract
+  find core-expression
+  find core-statement
+  find core-uint64-wrap-type
+  find core-float64-type
+  find core-proof-nat-type
+  find core-proof-int-type
+  find core-list-of
+  find core-hash-of
+  find core-type-arithmetic-kind
+  find core-expression-type
+
+task arithmetic-kind-for-width
+  take width, like text
+  like core-arithmetic-kind
+
+  sift width
+    case 'u64'
+      back make core-arithmetic-kind.uint64-wrap
+    case 'f32'
+    case 'f64'
+      back make core-arithmetic-kind.float64
+    case 'nat'
+      back make core-arithmetic-kind.proof-nat
+    case 'int'
+      back make core-arithmetic-kind.proof-int
+    miss back make core-arithmetic-kind.int64-checked
+
+# roam-reason: bounded by structural depth of finite surface type AST
+task desugar-type
+  mark roam
+  take surface-type, like type
+  like core-type
+
+  sift surface-type
+    case number
+      take width
+      back
+        make core-type.core-number
+          bind arithmetic, arithmetic-kind-for-width(width)
+          bind width
+    case float
+      back core-float64-type()
+    case boolean
+      back make core-type.core-boolean
+    case string
+      back make core-type.core-text
+    case unit
+      back make core-type.core-unit
+    case bytes
+      back make core-type.core-bytes
+    case unknown
+      back make core-type.core-unknown
+    case dynamic
+      back make core-type.core-unknown
+    case variable
+      back make core-type.core-unknown
+    case error
+      take diagnostic-id
+      back
+        make core-type.core-error
+          bind diagnostic-id
+    case array
+      take element
+      back core-list-of(desugar-type(element))
+    case map
+      take key
+      take value
+      back core-hash-of(desugar-type(key), desugar-type(value))
+    case named
+      take name
+      take args
+      case or(is-same(name, 'nat'), is-same(name, 'natural'))
+        back core-proof-nat-type()
+      case or(is-same(name, 'int'), is-same(name, 'integer'), is-same(name, 'math-int'))
+        back core-proof-int-type()
+      case is-same(name, 'u64')
+        back core-uint64-wrap-type()
+      case is-same(name, 'f64')
+        back core-float64-type()
+      flex lowered, like list, like core-type
+        make list
+      walk args
+        take item
+        lowered.push(desugar-type(item))
+      back
+        make core-type.core-named
+          bind name
+          bind arguments, lowered
+    case function
+      take params
+      take result
+      take effects
+      flex lowered-params, like list, like core-type
+        make list
+      walk params
+        take item
+        lowered-params.push(desugar-type(item))
+      flex lowered-results, like list, like core-type
+        make list
+      lowered-results.push(desugar-type(result))
+      back
+        make core-type.core-function
+          bind parameters, lowered-params
+          bind results, lowered-results
+          bind effects
+
+task desugar-maybe-type
+  take surface-type, like maybe, like type
+  take fallback, like core-type
+  like core-type
+
+  sift surface-type
+    case some
+      take inner
+      back desugar-type(inner)
+    case none
+      back fallback
+
+task resolve-arithmetic-kind
+  take result-type, like core-type
+  take left-type, like core-type
+  take right-type, like core-type
+  like core-arithmetic-kind
+
+  sift core-type-arithmetic-kind(result-type)
+    case some
+      take found
+      back found
+    case none
+      sift core-type-arithmetic-kind(left-type)
+        case some
+          take found
+          back found
+        case none
+          sift core-type-arithmetic-kind(right-type)
+            case some
+              take found
+              back found
+            case none
+              back make core-arithmetic-kind.int64-checked
+
+task desugar-assign-operator
+  take operator, like assign-op
+  like core-assign-operator
+
+  sift operator
+    case set
+      back make core-assign-operator.assign-set
+    case add
+      back make core-assign-operator.assign-add
+    case subtract
+      back make core-assign-operator.assign-subtract
+    case multiply
+      back make core-assign-operator.assign-multiply
+    case divide
+      back make core-assign-operator.assign-divide
+
+task single-expr
+  take item, like core-expression
+  like list, like core-expression
+
+  flex items, like list, like core-expression
+    make list
+  items.push(item)
+  back items
+
+task pair-expr
+  take first, like core-expression
+  take second, like core-expression
+  like list, like core-expression
+
+  flex items, like list, like core-expression
+    make list
+  items.push(first)
+  items.push(second)
+  back items
+
+task build-binary-core
+  take operator, like binary-op
+  take left-core, like core-expression
+  take right-core, like core-expression
+  take surface-type, like maybe, like type
+  take location, like span
+  like core-expression
+
+  firm operands, pair-expr(left-core, right-core)
+  firm left-type, core-expression-type(left-core)
+  firm right-type, core-expression-type(right-core)
+  firm result-type, desugar-maybe-type(surface-type, left-type)
+
+  sift operator
+    case plus
+    case minus
+    case times
+    case divide
+    case remainder
+      flex arith-op, make core-arithmetic-operator.add
+      sift operator
+        case minus
+          save arith-op, make core-arithmetic-operator.subtract
+        case times
+          save arith-op, make core-arithmetic-operator.multiply
+        case divide
+          save arith-op, make core-arithmetic-operator.divide
+        case remainder
+          save arith-op, make core-arithmetic-operator.remainder
+        miss void
+      firm kind
+        resolve-arithmetic-kind
+          bind result-type
+          bind left-type
+          bind right-type
+      back
+        make core-expression.expr-arithmetic-binary
+          bind operator, arith-op
+          bind arithmetic, kind
+          bind operands
+          bind value-type, result-type
+          bind span, location
+
+    case equal
+    case unequal
+    case below
+    case at-most
+    case above
+    case at-least
+      flex cmp-op, make core-compare-operator.equal
+      sift operator
+        case unequal
+          save cmp-op, make core-compare-operator.unequal
+        case below
+          save cmp-op, make core-compare-operator.below
+        case at-most
+          save cmp-op, make core-compare-operator.at-most
+        case above
+          save cmp-op, make core-compare-operator.above
+        case at-least
+          save cmp-op, make core-compare-operator.at-least
+        miss void
+      back
+        make core-expression.expr-compare
+          bind operator, cmp-op
+          bind arithmetic, core-type-arithmetic-kind(left-type)
+          bind operands
+          bind span, location
+
+    case both
+      back
+        make core-expression.expr-logic
+          bind operator, make core-logic-operator.logic-and
+          bind operands
+          bind span, location
+    case either
+      back
+        make core-expression.expr-logic
+          bind operator, make core-logic-operator.logic-or
+          bind operands
+          bind span, location
+
+task lower-form-fields
+  take fields, like list, like form-field
+  like list, like core-field-spec
+
+  flex lowered, like list, like core-field-spec
+    make list
+  walk fields
+    take item
+    lowered.push
+      make core-field-spec
+        bind name, item.name
+        bind value-type, desugar-type(item.type)
+        bind is-mutable, item.mutable
+  back lowered
+
+task lower-form-variants
+  take variants, like list, like form-variant
+  like list, like core-variant-spec
+
+  flex lowered, like list, like core-variant-spec
+    make list
+  walk variants
+    take variant-item
+    flex vfields, like list, like core-field-spec
+      make list
+    walk variant-item.fields
+      take vf
+      vfields.push
+        make core-field-spec
+          bind name, vf.name
+          bind value-type, desugar-type(vf.type)
+          bind is-mutable, false
+    lowered.push
+      make core-variant-spec
+        bind name, variant-item.name
+        bind fields, vfields
+  back lowered
+
+task build-core-contracts
+  take preconditions, like list, like core-expression
+  take postconditions, like list, like core-expression
+  take decrease, like maybe, like core-expression
+  like list, like core-contract
+
+  flex contracts, like list, like core-contract
+    make list
+  walk preconditions
+    take expr
+    contracts.push
+      make core-contract
+        bind kind, make core-contract-kind.contract-precondition
+        bind name, 'lead'
+        bind predicate, expr
+        bind span, expression-span-of-core(expr)
+  walk postconditions
+    take expr
+    contracts.push
+      make core-contract
+        bind kind, make core-contract-kind.contract-postcondition
+        bind name, 'land'
+        bind predicate, expr
+        bind span, expression-span-of-core(expr)
+  sift decrease
+    case some
+      take measure
+      contracts.push
+        make core-contract
+          bind kind, make core-contract-kind.contract-decrease
+          bind name, 'fall'
+          bind predicate, measure
+          bind span, expression-span-of-core(measure)
+    case none
+      void
+  back contracts
+
+task expression-span-of-core
+  mark private
+  take node, like core-expression
+  like span
+
+  sift node
+    case expr-integer
+      take span
+      back span
+    case expr-float
+      take span
+      back span
+    case expr-boolean
+      take span
+      back span
+    case expr-text
+      take span
+      back span
+    case expr-unit
+      take span
+      back span
+    case expr-variable
+      take span
+      back span
+    case expr-arithmetic-binary
+      take span
+      back span
+    case expr-arithmetic-unary
+      take span
+      back span
+    case expr-compare
+      take span
+      back span
+    case expr-logic
+      take span
+      back span
+    case expr-call
+      take span
+      back span
+    case expr-record
+      take span
+      back span
+    case expr-field
+      take span
+      back span
+    case expr-list
+      take span
+      back span
+    case expr-hash
+      take span
+      back span
+    case expr-closure
+      take span
+      back span
+    case expr-branch-value
+      take span
+      back span
+    case expr-lace-emit
+      take span
+      back span
+    case expr-await
+      take span
+      back span
+
+task lower-task-parameters
+  take params, like list, like param
+  like list, like core-parameter
+
+  flex lowered, like list, like core-parameter
+    make list
+  walk params
+    take entry
+    flex param-type, desugar-maybe-type(entry.type, make core-type.core-unknown)
+    case is-present(entry.width)
+      save param-type
+        make core-type.core-number
+          bind arithmetic, arithmetic-kind-for-width(entry.width)
+          bind width, entry.width
+    flex has-fallback, false
+    sift entry.fallback
+      case some
+        save has-fallback, true
+      case none
+        void
+    lowered.push
+      make core-parameter
+        bind name, entry.name
+        bind value-type, param-type
+        bind is-rest, entry.rest
+        bind has-fallback
+  back lowered
+
+task extract-catch-form-name
+  take maybe-type, like maybe, like type
+  like text
+
+  sift maybe-type
+    case some
+      take catch-type
+      sift catch-type
+        case named
+          take name
+          back name
+        miss back ''
+    case none
+      back ''
+
+task build-template-concat
+  take arguments, like list, like core-expression
+  take location, like span
+  like core-expression
+
+  case is-same(arguments.length, 0)
+    back
+      make core-expression.expr-text
+        bind value, ''
+        bind span, location
+  case is-same(arguments.length, 1)
+    back arguments.get(0)
+
+  flex names, like list, like text
+    make list
+  walk arguments
+    take ignored
+    names.push('')
+  firm callee
+    make core-expression.expr-variable
+      bind name, 'text-concat'
+      bind value-type, make core-type.core-text
+      bind span, location
+  back
+    make core-expression.expr-call
+      bind callees, single-expr(callee)
+      bind arguments
+      bind argument-names, names
+      bind value-type, make core-type.core-text
+      bind propagate, false
+      bind span, location
+
+task build-form-variant-index
+  take statements, like list, like core-statement
+  like hash
+    like text
+    like list, like text
+
+  flex form-variants
+    like hash
+      like text
+      like list, like text
+    make hash
+  flex maybe-tags, like list, like text
+    make list
+  maybe-tags.push('some')
+  maybe-tags.push('none')
+  form-variants.set('maybe', maybe-tags)
+  flex result-tags, like list, like text
+    make list
+  result-tags.push('okay')
+  result-tags.push('error')
+  form-variants.set('result', result-tags)
+
+  walk statements
+    take stmt
+    sift stmt
+      case stmt-form
+        take name
+        take variants
+        case is-above(variants.length, 0)
+          flex tags, like list, like text
+            make list
+          walk variants
+            take variant-item
+            tags.push(variant-item.name)
+          form-variants.set(name, tags)
+      miss void
+  back form-variants

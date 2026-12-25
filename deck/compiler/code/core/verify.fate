@@ -1,0 +1,947 @@
+# Closed-World Core IR Well-Formedness & Invariant Verifier
+# (`deck/compiler/code/core/verify.fate`).
+#
+# Fail-closed verifier over `core-program` checking scope dominance,
+# exhaustive `sift` decision trees (with guarded-arm soundness),
+# strict arithmetic kind consistency, type/span invariants, and
+# `proof-elide` precondition contracts.
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/compiler/parser/diagnostic
+  find span
+
+load ./ir
+  find core-decision-tree
+  find core-expression
+  find core-statement
+  find core-program
+  find core-arithmetic-kind-name
+  find is-proof-arithmetic
+  find core-type-arithmetic-kind
+  find core-expression-type
+  find core-expression-span
+  find core-statement-span
+
+load ./scope
+  bear core-violation
+  bear core-verification-report
+  find core-verifier-state
+  find make-verifier-state
+  find add-violation
+  find span-valid
+  find copy-scope
+  find is-core-builtin
+  find index-core-globals
+  find check-type-clean
+  find check-operand-kind
+  find check-result-kind
+
+load ./elision
+  find audit-core-elision-findings
+
+# roam-reason: bounded by structural depth of finite expression list
+task verify-expr-list
+  mark private
+  mark roam
+  take state, like core-verifier-state
+  take items, like list, like core-expression
+  take locals
+    like hash
+      like text
+      like boolean
+  take allow-proof, like boolean
+
+  walk items
+    take item
+    verify-core-expression
+      bind state
+      bind node, item
+      bind locals
+      bind allow-proof
+
+# roam-reason: bounded by structural depth of finite core-expression AST
+task verify-core-expression
+  mark private
+  mark roam
+  take state, like core-verifier-state
+  take node, like core-expression
+  take locals
+    like hash
+      like text
+      like boolean
+  take allow-proof, like boolean
+
+  save state.checked-expressions, add(state.checked-expressions, 1)
+  firm location, core-expression-span(node)
+  firm node-type, core-expression-type(node)
+
+  case not(span-valid(location))
+    add-violation
+      bind state
+      bind code, 'core-invalid-span'
+      bind node-kind, 'expression'
+      bind symbol-name, ''
+      bind message, 'Core expression carries an invalid source span'
+      bind location
+
+  check-type-clean
+    bind state
+    bind given, node-type
+    bind node-kind, 'expression'
+    bind symbol-name, ''
+    bind location
+
+  sift node
+    case expr-integer
+      take arithmetic
+      take value-type
+      check-result-kind
+        bind state
+        bind expected, arithmetic
+        bind value-type
+        bind node-kind, 'expr-integer'
+        bind location
+      case and(not(allow-proof), is-proof-arithmetic(arithmetic))
+        add-violation
+          bind state
+          bind code, 'core-proof-arithmetic-in-runtime'
+          bind node-kind, 'expr-integer'
+          bind symbol-name, core-arithmetic-kind-name(arithmetic)
+          bind message, 'Unbounded proof arithmetic literal is forbidden in runtime code'
+          bind location
+    case expr-float
+      void
+    case expr-boolean
+      void
+    case expr-text
+      void
+    case expr-unit
+      void
+
+    case expr-variable
+      take name
+      case is-absent(name)
+        add-violation
+          bind state
+          bind code, 'core-empty-name'
+          bind node-kind, 'expr-variable'
+          bind symbol-name, ''
+          bind message, 'Core variable expression has an empty identifier'
+          bind location
+        back
+      firm bound-here
+        or
+          locals.has(name)
+          state.globals.has(name)
+          is-core-builtin(name)
+      case not(bound-here)
+        add-violation
+          bind state
+          bind code, 'core-dangling-variable'
+          bind node-kind, 'expr-variable'
+          bind symbol-name, name
+          bind message, 'Dangling variable "{name}" has no dominating binding in Core IR'
+          bind location
+
+    case expr-arithmetic-binary
+      take arithmetic
+      take operands
+      take value-type
+      case not(is-same(operands.length, 2))
+        add-violation
+          bind state
+          bind code, 'core-malformed-arity'
+          bind node-kind, 'expr-arithmetic-binary'
+          bind symbol-name, core-arithmetic-kind-name(arithmetic)
+          bind message, 'Binary arithmetic expression must have exactly 2 operands'
+          bind location
+      case and(not(allow-proof), is-proof-arithmetic(arithmetic))
+        add-violation
+          bind state
+          bind code, 'core-proof-arithmetic-in-runtime'
+          bind node-kind, 'expr-arithmetic-binary'
+          bind symbol-name, core-arithmetic-kind-name(arithmetic)
+          bind message, 'Unbounded proof arithmetic operation is forbidden in runtime code'
+          bind location
+      check-result-kind
+        bind state
+        bind expected, arithmetic
+        bind value-type
+        bind node-kind, 'expr-arithmetic-binary'
+        bind location
+      verify-expr-list
+        bind state
+        bind items, operands
+        bind locals
+        bind allow-proof
+      walk operands
+        take item
+        check-operand-kind
+          bind state
+          bind expected, arithmetic
+          bind operand, item
+          bind location
+
+    case expr-arithmetic-unary
+      take operator
+      take arithmetic
+      take operands
+      take value-type
+      case not(is-same(operands.length, 1))
+        add-violation
+          bind state
+          bind code, 'core-malformed-arity'
+          bind node-kind, 'expr-arithmetic-unary'
+          bind symbol-name, core-arithmetic-kind-name(arithmetic)
+          bind message, 'Unary arithmetic expression must have exactly 1 operand'
+          bind location
+      case and(not(allow-proof), is-proof-arithmetic(arithmetic))
+        add-violation
+          bind state
+          bind code, 'core-proof-arithmetic-in-runtime'
+          bind node-kind, 'expr-arithmetic-unary'
+          bind symbol-name, core-arithmetic-kind-name(arithmetic)
+          bind message, 'Unbounded proof arithmetic unary op is forbidden in runtime code'
+          bind location
+      sift arithmetic
+        case proof-nat
+          sift operator
+            case negate
+              add-violation
+                bind state
+                bind code, 'core-proof-nat-negation'
+                bind node-kind, 'expr-arithmetic-unary'
+                bind symbol-name, 'proof-nat'
+                bind message, 'Unary negation is invalid on non-negative proof-nat'
+                bind location
+            miss void
+        miss void
+      check-result-kind
+        bind state
+        bind expected, arithmetic
+        bind value-type
+        bind node-kind, 'expr-arithmetic-unary'
+        bind location
+      verify-expr-list
+        bind state
+        bind items, operands
+        bind locals
+        bind allow-proof
+      walk operands
+        take item
+        check-operand-kind
+          bind state
+          bind expected, arithmetic
+          bind operand, item
+          bind location
+
+    case expr-compare
+      take operands
+      case not(is-same(operands.length, 2))
+        add-violation
+          bind state
+          bind code, 'core-malformed-arity'
+          bind node-kind, 'expr-compare'
+          bind symbol-name, ''
+          bind message, 'Comparison expression must have exactly 2 operands'
+          bind location
+      verify-expr-list
+        bind state
+        bind items, operands
+        bind locals
+        bind allow-proof
+      case is-same(operands.length, 2)
+        sift core-type-arithmetic-kind(core-expression-type(operands.get(0)))
+          case some
+            take lk
+            check-operand-kind
+              bind state
+              bind expected, lk
+              bind operand, operands.get(1)
+              bind location
+          case none
+            void
+
+    case expr-logic
+      take operands
+      verify-expr-list
+        bind state
+        bind items, operands
+        bind locals
+        bind allow-proof
+
+    case expr-call
+      take callees
+      take arguments
+      take argument-names
+      case not(is-same(callees.length, 1))
+        add-violation
+          bind state
+          bind code, 'core-malformed-arity'
+          bind node-kind, 'expr-call'
+          bind symbol-name, ''
+          bind message, 'Core call must carry exactly 1 callee expression'
+          bind location
+      case and(is-above(argument-names.length, 0), is-different(argument-names.length, arguments.length))
+        add-violation
+          bind state
+          bind code, 'core-malformed-call-names'
+          bind node-kind, 'expr-call'
+          bind symbol-name, ''
+          bind message, 'Core call argument-names length disagrees with arguments length'
+          bind location
+      verify-expr-list
+        bind state
+        bind items, callees
+        bind locals
+        bind allow-proof
+      verify-expr-list
+        bind state
+        bind items, arguments
+        bind locals
+        bind allow-proof
+
+    case expr-record
+      take form-name
+      take fields
+      take base-values
+      case is-absent(form-name)
+        add-violation
+          bind state
+          bind code, 'core-empty-name'
+          bind node-kind, 'expr-record'
+          bind symbol-name, ''
+          bind message, 'Core record construction has an empty form name'
+          bind location
+      walk fields
+        take entry
+        verify-core-expression
+          bind state
+          bind node, entry.value
+          bind locals
+          bind allow-proof
+      verify-expr-list
+        bind state
+        bind items, base-values
+        bind locals
+        bind allow-proof
+
+    case expr-field
+      take targets
+      take indices
+      case not(is-same(targets.length, 1))
+        add-violation
+          bind state
+          bind code, 'core-malformed-arity'
+          bind node-kind, 'expr-field'
+          bind symbol-name, ''
+          bind message, 'Core field access must carry exactly 1 target'
+          bind location
+      verify-expr-list
+        bind state
+        bind items, targets
+        bind locals
+        bind allow-proof
+      verify-expr-list
+        bind state
+        bind items, indices
+        bind locals
+        bind allow-proof
+
+    case expr-list
+      take items
+      verify-expr-list
+        bind state
+        bind items
+        bind locals
+        bind allow-proof
+
+    case expr-hash
+      take entries
+      walk entries
+        take entry
+        verify-core-expression
+          bind state
+          bind node, entry.key
+          bind locals
+          bind allow-proof
+        verify-core-expression
+          bind state
+          bind node, entry.value
+          bind locals
+          bind allow-proof
+
+    case expr-closure
+      take parameters
+      take body
+      firm closure-locals, copy-scope(locals)
+      walk parameters
+        take param
+        closure-locals.set(param.name, true)
+      verify-core-block
+        bind state
+        bind statements, body
+        bind incoming-locals, closure-locals
+        bind allow-proof
+
+    case expr-branch-value
+      take branches
+      take fallbacks
+      walk branches
+        take br
+        verify-core-expression
+          bind state
+          bind node, br.condition
+          bind locals
+          bind allow-proof
+        verify-core-expression
+          bind state
+          bind node, br.value
+          bind locals
+          bind allow-proof
+      verify-expr-list
+        bind state
+        bind items, fallbacks
+        bind locals
+        bind allow-proof
+
+    case expr-lace-emit
+      take arguments
+      take writers
+      verify-expr-list
+        bind state
+        bind items, arguments
+        bind locals
+        bind allow-proof
+      verify-expr-list
+        bind state
+        bind items, writers
+        bind locals
+        bind allow-proof
+
+    case expr-await
+      take inners
+      verify-expr-list
+        bind state
+        bind items, inners
+        bind locals
+        bind allow-proof
+
+# roam-reason: bounded by structural depth of finite decision tree
+task verify-decision-tree
+  mark private
+  mark roam
+  take state, like core-verifier-state
+  take tree, like core-decision-tree
+  take locals
+    like hash
+      like text
+      like boolean
+  take allow-proof, like boolean
+
+  save state.checked-decisions, add(state.checked-decisions, 1)
+
+  sift tree
+    case decision-leaf
+      take body
+      verify-core-block
+        bind state
+        bind statements, body
+        bind incoming-locals, locals
+        bind allow-proof
+
+    case decision-fail
+      take reason
+      take span
+      add-violation
+        bind state
+        bind code, 'core-non-exhaustive-decision'
+        bind node-kind, 'decision-fail'
+        bind symbol-name, ''
+        bind message, reason
+        bind location, span
+
+    case decision-guard
+      take condition
+      take on-true
+      take on-false
+      take span
+      verify-core-expression
+        bind state
+        bind node, condition
+        bind locals
+        bind allow-proof
+      case or(is-same(on-true.length, 0), is-same(on-false.length, 0))
+        add-violation
+          bind state
+          bind code, 'core-incomplete-guard-tree'
+          bind node-kind, 'decision-guard'
+          bind symbol-name, ''
+          bind message, 'Decision guard node must have both true and false continuations'
+          bind location, span
+      walk on-true
+        take next-tree
+        verify-decision-tree
+          bind state
+          bind tree, next-tree
+          bind locals
+          bind allow-proof
+      walk on-false
+        take next-tree
+        verify-decision-tree
+          bind state
+          bind tree, next-tree
+          bind locals
+          bind allow-proof
+
+    case decision-switch
+      take subject-type
+      take branches
+      take defaults
+      take exhaustive
+      take span
+
+      case is-same(defaults.length, 0)
+        case is-same(branches.length, 0)
+          add-violation
+            bind state
+            bind code, 'core-non-exhaustive-decision'
+            bind node-kind, 'decision-switch'
+            bind symbol-name, ''
+            bind message, 'Core sift decision switch has zero arms and no fallback'
+            bind location, span
+        flex checked-form, false
+        sift subject-type
+          case core-named
+            take name, name form-name
+            case state.form-variants.has(form-name)
+              save checked-form, true
+              flex covered
+                like hash
+                  like text
+                  like boolean
+                make hash
+              walk branches
+                take br
+                # Guarded arms never count as unconditional variant coverage.
+                case not(br.is-guarded)
+                  covered.set(br.tag, true)
+              walk state.form-variants.get(form-name)
+                take variant-name
+                case not(covered.has(variant-name))
+                  add-violation
+                    bind state
+                    bind code, 'core-non-exhaustive-decision'
+                    bind node-kind, 'decision-switch'
+                    bind symbol-name, variant-name
+                    bind message, 'Core sift on "{form-name}" misses unconditional arm "{variant-name}"'
+                    bind location, span
+          miss void
+        case and(not(checked-form), not(exhaustive))
+          add-violation
+            bind state
+            bind code, 'core-non-exhaustive-decision'
+            bind node-kind, 'decision-switch'
+            bind symbol-name, ''
+            bind message, 'Core sift decision switch is not exhaustive and lacks fallback'
+            bind location, span
+
+      walk branches
+        take br
+        firm arm-locals, copy-scope(locals)
+        walk br.bindings
+          take item
+          case is-present(item.local-name)
+            arm-locals.set(item.local-name, true)
+        walk br.next-nodes
+          take next-tree
+          verify-decision-tree
+            bind state
+            bind tree, next-tree
+            bind locals, arm-locals
+            bind allow-proof
+
+      walk defaults
+        take default-tree
+        verify-decision-tree
+          bind state
+          bind tree, default-tree
+          bind locals
+          bind allow-proof
+
+# roam-reason: bounded by structural depth of finite core-statement list
+task verify-core-block
+  mark private
+  mark roam
+  take state, like core-verifier-state
+  take statements, like list, like core-statement
+  take incoming-locals
+    like hash
+      like text
+      like boolean
+  take allow-proof, like boolean
+
+  firm locals, copy-scope(incoming-locals)
+
+  walk statements
+    take stmt
+    save state.checked-statements, add(state.checked-statements, 1)
+    firm location, core-statement-span(stmt)
+
+    case not(span-valid(location))
+      add-violation
+        bind state
+        bind code, 'core-invalid-span'
+        bind node-kind, 'statement'
+        bind symbol-name, ''
+        bind message, 'Core statement carries an invalid source span'
+        bind location
+
+    sift stmt
+      case stmt-bind
+        take name
+        take declared-type
+        take initializer
+        case is-absent(name)
+          add-violation
+            bind state
+            bind code, 'core-empty-name'
+            bind node-kind, 'stmt-bind'
+            bind symbol-name, ''
+            bind message, 'Core binding has an empty name'
+            bind location
+        check-type-clean
+          bind state
+          bind given, declared-type
+          bind node-kind, 'stmt-bind'
+          bind symbol-name, name
+          bind location
+        verify-core-expression
+          bind state
+          bind node, initializer
+          bind locals
+          bind allow-proof
+        case is-present(name)
+          locals.set(name, true)
+
+      case stmt-assign
+        take target
+        take value
+        verify-core-expression
+          bind state
+          bind node, target
+          bind locals
+          bind allow-proof
+        verify-core-expression
+          bind state
+          bind node, value
+          bind locals
+          bind allow-proof
+
+      case stmt-evaluate
+        take value
+        verify-core-expression
+          bind state
+          bind node, value
+          bind locals
+          bind allow-proof
+
+      case stmt-branch
+        take condition
+        take then-body
+        take else-body
+        verify-core-expression
+          bind state
+          bind node, condition
+          bind locals
+          bind allow-proof
+        verify-core-block
+          bind state
+          bind statements, then-body
+          bind incoming-locals, locals
+          bind allow-proof
+        verify-core-block
+          bind state
+          bind statements, else-body
+          bind incoming-locals, locals
+          bind allow-proof
+
+      case stmt-decision
+        take subject
+        take tree
+        verify-core-expression
+          bind state
+          bind node, subject
+          bind locals
+          bind allow-proof
+        verify-decision-tree
+          bind state
+          bind tree
+          bind locals
+          bind allow-proof
+
+      case stmt-while
+        take condition
+        take invariants
+        take decrease
+        take body
+        verify-core-expression
+          bind state
+          bind node, condition
+          bind locals
+          bind allow-proof
+        walk invariants
+          take contract-item
+          verify-core-expression
+            bind state
+            bind node, contract-item.predicate
+            bind locals
+            bind allow-proof, true
+        sift decrease
+          case some
+            take dec-expr
+            verify-core-expression
+              bind state
+              bind node, dec-expr
+              bind locals
+              bind allow-proof, true
+          case none
+            void
+        verify-core-block
+          bind state
+          bind statements, body
+          bind incoming-locals, locals
+          bind allow-proof
+
+      case stmt-for-each
+        take item-name
+        take index-name
+        take iterable
+        take invariants
+        take body
+        verify-core-expression
+          bind state
+          bind node, iterable
+          bind locals
+          bind allow-proof
+        firm loop-locals, copy-scope(locals)
+        case is-present(item-name)
+          loop-locals.set(item-name, true)
+        case is-present(index-name)
+          loop-locals.set(index-name, true)
+        walk invariants
+          take contract-item
+          verify-core-expression
+            bind state
+            bind node, contract-item.predicate
+            bind locals, loop-locals
+            bind allow-proof, true
+        verify-core-block
+          bind state
+          bind statements, body
+          bind incoming-locals, loop-locals
+          bind allow-proof
+
+      case stmt-risk
+        take body
+        take handlers
+        take end-body
+        verify-core-block
+          bind state
+          bind statements, body
+          bind incoming-locals, locals
+          bind allow-proof
+        walk handlers
+          take handler
+          firm handler-locals, copy-scope(locals)
+          case is-present(handler.binding-name)
+            handler-locals.set(handler.binding-name, true)
+          verify-core-block
+            bind state
+            bind statements, handler.body
+            bind incoming-locals, handler-locals
+            bind allow-proof
+        verify-core-block
+          bind state
+          bind statements, end-body
+          bind incoming-locals, locals
+          bind allow-proof
+
+      case stmt-halt
+        take value
+        verify-core-expression
+          bind state
+          bind node, value
+          bind locals
+          bind allow-proof
+
+      case stmt-return
+        take value
+        sift value
+          case some
+            take inner
+            verify-core-expression
+              bind state
+              bind node, inner
+              bind locals
+              bind allow-proof
+          case none
+            void
+
+      case stmt-break
+        void
+      case stmt-continue
+        void
+
+      case stmt-hold
+        take contract
+        verify-core-expression
+          bind state
+          bind node, contract.predicate
+          bind locals
+          bind allow-proof, true
+
+      case stmt-task
+        take name
+        take parameters
+        take result-type
+        take contracts
+        take body
+        take is-proof-only
+        case is-absent(name)
+          add-violation
+            bind state
+            bind code, 'core-empty-name'
+            bind node-kind, 'stmt-task'
+            bind symbol-name, ''
+            bind message, 'Core task declaration has an empty name'
+            bind location
+        check-type-clean
+          bind state
+          bind given, result-type
+          bind node-kind, 'stmt-task'
+          bind symbol-name, name
+          bind location
+        firm task-locals, copy-scope(locals)
+        walk parameters
+          take param
+          check-type-clean
+            bind state
+            bind given, param.value-type
+            bind node-kind, 'core-parameter'
+            bind symbol-name, param.name
+            bind location
+          case is-present(param.name)
+            task-locals.set(param.name, true)
+        walk contracts
+          take contract-item
+          verify-core-expression
+            bind state
+            bind node, contract-item.predicate
+            bind locals, task-locals
+            bind allow-proof, true
+        verify-core-block
+          bind state
+          bind statements, body
+          bind incoming-locals, task-locals
+          bind allow-proof, is-proof-only
+
+      case stmt-form
+        take name
+        take fields
+        take invariants
+        case is-absent(name)
+          add-violation
+            bind state
+            bind code, 'core-empty-name'
+            bind node-kind, 'stmt-form'
+            bind symbol-name, ''
+            bind message, 'Core form declaration has an empty name'
+            bind location
+        firm inv-locals, copy-scope(locals)
+        inv-locals.set('self', true)
+        walk fields
+          take field-item
+          check-type-clean
+            bind state
+            bind given, field-item.value-type
+            bind node-kind, 'core-field-spec'
+            bind symbol-name, field-item.name
+            bind location
+          inv-locals.set(field-item.name, true)
+        walk invariants
+          take inv-expr
+          verify-core-expression
+            bind state
+            bind node, inv-expr
+            bind locals, inv-locals
+            bind allow-proof, true
+
+task verify-core-program
+  take program, like core-program
+  like core-verification-report
+
+  firm state, make-verifier-state(program.form-variants)
+  index-core-globals(state, program.statements)
+  flex empty-locals
+    like hash
+      like text
+      like boolean
+    make hash
+
+  verify-core-block
+    bind state
+    bind statements, program.statements
+    bind incoming-locals, empty-locals
+    bind allow-proof, false
+
+  back
+    make core-verification-report
+      bind ok, is-same(state.violations.length, 0)
+      bind checked-statements, state.checked-statements
+      bind checked-expressions, state.checked-expressions
+      bind checked-decisions, state.checked-decisions
+      bind violations, state.violations
+
+task verify-core-elision-contract
+  take program, like core-program
+  take elided-arith-keys
+    like hash
+      like text
+      like boolean
+  like core-verification-report
+
+  firm report, verify-core-program(program)
+  firm findings
+    audit-core-elision-findings
+      bind statements, program.statements
+      bind elided-keys, elided-arith-keys
+      bind proofs-verified, program.proofs-verified
+
+  flex all-violations, like list, like core-violation
+    make list
+  walk report.violations
+    take item
+    all-violations.push(item)
+  walk findings
+    take found
+    all-violations.push
+      make core-violation
+        bind code, found.code
+        bind node-kind, found.node-kind
+        bind symbol-name, found.symbol-name
+        bind message, found.message
+        bind span, found.span
+
+  back
+    make core-verification-report
+      bind ok, is-same(all-violations.length, 0)
+      bind checked-statements, report.checked-statements
+      bind checked-expressions, report.checked-expressions
+      bind checked-decisions, report.checked-decisions
+      bind violations, all-violations

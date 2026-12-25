@@ -1,13 +1,16 @@
+// minimal-shim-ok: thin JDK AES-256-GCM wrapper with explicit key/nonce/ciphertext length guards
 // AES-256-GCM over javax.crypto (built into the JDK, no extra dependency). Key, nonce, plaintext, ciphertext and the
 // additional authenticated data are raw bytes (ByteArray). doFinal on encrypt appends the 128-bit (16-byte)
 // authentication tag, so the output is ciphertext || tag, matching the other platforms. Fully qualified (no top-level
 // imports) so the file can be prepended as a runtime prelude. Reached only through the public cipher API.
-//
-// `extra` is covered by the tag and is not part of the ciphertext, so a sealed value carries the context it was sealed
-// in. Empty authenticates nothing, which is GCM's own default, and `updateAAD` is skipped in that case because it is a
-// no-op that some providers have historically rejected.
 object cipher {
     fun encrypt(key: ByteArray, nonce: ByteArray, plain: ByteArray, extra: ByteArray): ByteArray {
+        if (key.size != 32) {
+            throw IllegalArgumentException("AES-256-GCM key must be 32 bytes")
+        }
+        if (nonce.size != 12) {
+            throw IllegalArgumentException("AES-256-GCM nonce must be 12 bytes")
+        }
         val instance = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
         instance.init(
             javax.crypto.Cipher.ENCRYPT_MODE,
@@ -20,6 +23,15 @@ object cipher {
         return instance.doFinal(plain)
     }
     fun decrypt(key: ByteArray, nonce: ByteArray, sealed: ByteArray, extra: ByteArray): ByteArray {
+        if (key.size != 32) {
+            throw IllegalArgumentException("AES-256-GCM key must be 32 bytes")
+        }
+        if (nonce.size != 12) {
+            throw IllegalArgumentException("AES-256-GCM nonce must be 12 bytes")
+        }
+        if (sealed.size < 16) {
+            throw IllegalArgumentException("AES-256-GCM ciphertext too short")
+        }
         val instance = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
         instance.init(
             javax.crypto.Cipher.DECRYPT_MODE,

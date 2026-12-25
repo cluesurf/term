@@ -1,0 +1,274 @@
+# CLI surface and dynamic registered-verb sweep running under a
+# strictly zero-Node PATH (`/usr/bin:/bin`).
+#
+# Verifies `--version`, `-V`, `--help`, `help`, an unknown-verb
+# negative control, and parses the live `fate --help` table to
+# sweep `<verb> --help` for every non-passthrough verb registered
+# in the binary (zero hardcoded verb drift).
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find contains, name text-contains
+  find split
+  find starts-with
+  find trim
+
+load ./environment
+  find e2e-workspace
+  find run-fate
+  find strip-ansi
+  find tail-lines
+
+load ./report
+  find e2e-suite-report
+  find begin-phase
+  find end-phase
+  find record-check
+
+task is-passthrough-verb, mark private
+  take verb-name, like text
+  like boolean
+
+  case is-equal(verb-name, 'wrap')
+    back true
+  case is-equal(verb-name, 'env')
+    back true
+  case is-equal(verb-name, 'help')
+    back true
+
+  back false
+
+task first-word, mark private
+  take line, like text
+  like text
+
+  firm parts, split(trim(line), ' ')
+
+  case is-equal(parts.length, 0)
+    back ''
+
+  back trim(parts.get(0))
+
+task parse-registered-verbs
+  take help-output, like text
+  like list, like text
+
+  firm clean, strip-ansi(help-output).replace-all('\r\n', '\n')
+  flex verbs, make list
+  flex seen, make hash
+  flex in-options, false
+  flex in-section, false
+
+  walk split(clean, '\n')
+    take line
+
+    case is-absent(trim(line))
+      turn next
+
+    # Top-level section headers are indented by 2 spaces (`  Start`, `  Options`)
+    firm is-two-space-header
+      and
+        starts-with(line, '  ')
+        not(starts-with(line, '   '))
+
+    case is-two-space-header
+      firm heading, trim(line)
+
+      fork
+        case or(is-equal(heading, 'Options'), is-equal(heading, 'Global Options'))
+          save in-options, true
+          save in-section, false
+        case starts-with(heading, 'Run ')
+          save in-options, false
+          save in-section, false
+        miss
+          save in-options, false
+          save in-section, true
+
+      turn next
+
+    # Command rows are indented by exactly 4 spaces (`    build [file]   ...`)
+    firm is-four-space-entry
+      and
+        starts-with(line, '    ')
+        not(starts-with(line, '     '))
+
+    case and(in-section, not(in-options), is-four-space-entry)
+      firm candidate, first-word(line)
+      firm valid-verb
+        and
+          is-present(candidate)
+          not(starts-with(candidate, '-'))
+          not(starts-with(candidate, '<'))
+          not(starts-with(candidate, '['))
+
+      case and(valid-verb, not(seen.has(candidate)))
+        seen.set(candidate, true)
+        verbs.push(candidate)
+
+  back verbs
+
+task run-cli-surface-checks, mark async
+  take workspace, like e2e-workspace
+  take report, like e2e-suite-report
+
+  begin-phase(report, 'cli-surface')
+
+  # 1. --version under zero-Node PATH
+  flex version-arguments, make list
+  version-arguments.push('--version')
+  firm version-run
+    run-fate
+      bind workspace, workspace
+      bind arguments, version-arguments
+      bind working-directory, workspace.work-directory
+      bind path-mode, 'zero-node'
+      bind record-label, 'fate --version'
+  firm version-text, trim(strip-ansi(version-run.output))
+
+  case and(is-absent(report.version), is-present(version-text))
+    save report.version, version-text
+
+  record-check
+    bind report, report
+    bind name, 'fate --version succeeds under zero-Node PATH'
+    bind passed, and(is-equal(version-run.status, 0), is-present(version-text))
+    bind detail, tail-lines(version-run.combined, 2)
+
+  # 2. -V matches --version
+  flex short-version-arguments, make list
+  short-version-arguments.push('-V')
+  firm short-version-run
+    run-fate
+      bind workspace, workspace
+      bind arguments, short-version-arguments
+      bind working-directory, workspace.work-directory
+      bind path-mode, 'zero-node'
+      bind record-label, 'fate -V'
+  firm short-version-text, trim(strip-ansi(short-version-run.output))
+
+  record-check
+    bind report, report
+    bind name, 'fate -V matches --version'
+    bind passed, and(is-equal(short-version-run.status, 0), is-equal(short-version-text, version-text))
+    bind detail, 'got {short-version-text}'
+
+  # 3. --help lists commands cleanly
+  flex help-arguments, make list
+  help-arguments.push('--help')
+  firm help-run
+    run-fate
+      bind workspace, workspace
+      bind arguments, help-arguments
+      bind working-directory, workspace.work-directory
+      bind path-mode, 'zero-node'
+      bind record-label, 'fate --help'
+  firm help-ok
+    and
+      is-equal(help-run.status, 0)
+      text-contains(help-run.combined, 'build')
+      text-contains(help-run.combined, 'check')
+      not(text-contains(help-run.combined, 'panicked at'))
+
+  record-check
+    bind report, report
+    bind name, 'fate --help lists core verbs with zero panic'
+    bind passed, help-ok
+    bind detail, tail-lines(help-run.combined, 2)
+
+  # 4. `fate help` subcommand
+  flex help-verb-arguments, make list
+  help-verb-arguments.push('help')
+  firm help-verb-run
+    run-fate
+      bind workspace, workspace
+      bind arguments, help-verb-arguments
+      bind working-directory, workspace.work-directory
+      bind path-mode, 'zero-node'
+
+  record-check
+    bind report, report
+    bind name, 'fate help exits 0 cleanly'
+    bind passed, and(is-equal(help-verb-run.status, 0), is-present(trim(help-verb-run.combined)))
+    bind detail, tail-lines(help-verb-run.combined, 2)
+
+  # 5. Negative control: unknown verb fails non-zero without panicking
+  flex unknown-arguments, make list
+  unknown-arguments.push('not-a-real-fate-verb-xyz')
+  firm unknown-run
+    run-fate
+      bind workspace, workspace
+      bind arguments, unknown-arguments
+      bind working-directory, workspace.work-directory
+      bind path-mode, 'zero-node'
+      bind record-label, 'fate unknown-verb'
+  firm unknown-ok
+    and
+      is-unequal(unknown-run.status, 0)
+      not(unknown-run.timed-out)
+      not(text-contains(unknown-run.combined, 'panicked at'))
+      not(text-contains(unknown-run.combined, 'stack backtrace'))
+
+  record-check
+    bind report, report
+    bind name, 'unknown verb exits non-zero cleanly (negative control)'
+    bind passed, unknown-ok
+    bind detail, 'status={unknown-run.status} {tail-lines(unknown-run.combined, 2)}'
+
+  # 6. Dynamic registered-verb sweep: parse `fate --help` and test
+  #    `<verb> --help` for every non-passthrough command.
+  firm registered-verbs, parse-registered-verbs(help-run.output)
+
+  record-check
+    bind report, report
+    bind name, 'fate --help registered verb parser discovered CLI surface'
+    bind passed, is-minimum(registered-verbs.length, 10)
+    bind detail, '{registered-verbs.length} verbs discovered'
+
+  flex failed-verbs, make list
+  flex swept-count, 0
+
+  walk registered-verbs
+    take verb
+
+    case is-passthrough-verb(verb)
+      turn next
+
+    flex verb-arguments, make list
+    verb-arguments.push(verb)
+    verb-arguments.push('--help')
+
+    firm verb-run
+      run-fate
+        bind workspace, workspace
+        bind arguments, verb-arguments
+        bind working-directory, workspace.work-directory
+        bind path-mode, 'zero-node'
+        bind timeout-seconds, 30
+
+    save swept-count, add(swept-count, 1)
+
+    firm verb-ok
+      and
+        is-equal(verb-run.status, 0)
+        not(verb-run.timed-out)
+        not(text-contains(verb-run.combined, 'panicked at'))
+        is-present(trim(verb-run.combined))
+
+    case not(verb-ok)
+      failed-verbs.push('{verb}(status={verb-run.status})')
+
+  firm joined-failures, failed-verbs.join(', ')
+
+  record-check
+    bind report, report
+    bind name, 'every registered non-passthrough verb accepts --help cleanly'
+    bind passed, is-equal(failed-verbs.length, 0)
+    bind detail, 'swept {swept-count} verbs; failures: {joined-failures}'
+
+  end-phase(report)

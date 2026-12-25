@@ -21,12 +21,28 @@
 # listening. Held by test/compile/concurrency.ts.
 mark stable
 
+load @fate/base/atomic
+  find atomic
+  find make-atomic
+
 load @fate/base/boolean
   find not
+
+load @fate/base/clock
+  find sleep, name clock-sleep
+
+load @fate/base/duration
+  find duration
 
 load @fate/base/exception
   find outage
   find timeout
+
+load @fate/base/list
+  find list
+
+load @fate/base/result
+  find result
 
 load @fate/base/native/{platform}/job
   find job-spawn
@@ -235,3 +251,197 @@ task wait-all, mark async
     results.push call wait, started, wait true
 
   back results
+
+# ---- Canonical 4.0+ unified `@fate/base/task` concurrency surface ----
+
+# Cooperative cancellation token safe across all targets
+# (including Browser and Cloudflare where promises cannot be
+# preemptively killed).
+form stop-token
+  link flag, like atomic
+
+  task is-stopped
+    take self
+    like boolean
+
+    back is-equal(self.flag.load(), 1)
+
+  task stop
+    take self
+
+    self.flag.store(1)
+
+  task reset
+    take self
+
+    self.flag.store(0)
+
+# Create a fresh non-stopped cooperative cancellation token.
+task make-stop-token
+  like stop-token
+
+  back
+    make stop-token
+      bind flag, make-atomic(0)
+
+# Structured error variants returned by `task/timeout`.
+form timeout-error
+  case timed-out
+    link waited-milliseconds, like number
+  case cancelled
+  case failed
+    link message, like text
+
+  task describe
+    take self
+    like text
+
+    sift self
+      case timed-out
+        back 'task timed out after {self.waited-milliseconds}ms'
+      case cancelled
+        back 'task was cancelled'
+      case failed
+        back 'task failed: {self.message}'
+
+# Suspend the current async task for `milliseconds`.
+task sleep, mark async
+  take milliseconds, like number
+
+  clock-sleep milliseconds, wait true
+
+# Suspend the current async task for `span`.
+task sleep, mark async
+  take span, like duration
+
+  clock-sleep span.to-milliseconds(), wait true
+
+# Yield execution to allow other ready tasks to run.
+task yield, mark async
+  clock-sleep 0, wait true
+
+# Run `work` with a bounded deadline of `milliseconds`.
+# Cancels `work` and returns `timeout-error.timed-out` if it
+# does not finish before the deadline.
+task timeout, mark async
+  suit r
+  take milliseconds, like number
+  take work
+    like task
+      mark async
+      like r
+  like result
+    like r
+    like timeout-error
+
+  firm started, spawn(work)
+  firm settled
+    job-settle-within
+      bind dock, started.dock
+      bind milliseconds, milliseconds
+      wait true
+
+  case not(settled)
+    job-cancel(started.dock)
+    back
+      make error
+        bind value
+          make timeout-error.timed-out
+            bind waited-milliseconds, milliseconds
+
+  firm state, job-state(started.dock)
+
+  case is-equal(state, 'cancelled')
+    back
+      make error
+        bind value, make timeout-error.cancelled
+
+  case is-equal(state, 'failed')
+    fork
+      mark unsafe
+      firm unused, job-rethrow(started.dock)
+      back
+        make okay
+          bind value, unused
+
+    halt take
+      take problem
+      back
+        make error
+          bind value
+            make timeout-error.failed
+              bind message, problem.note
+
+  back
+    make okay
+      bind value, job-result(started.dock)
+
+# Structured concurrency scope that tracks every spawned child
+# and guarantees cancellation and settlement before exit.
+form task-scope
+  link children, like list, like job-handle
+
+  task spawn
+    suit r
+    take self
+    take work
+      like task
+        mark async
+        like r
+    like handle r
+
+    firm started, spawn(work)
+
+    self.children.push(started.dock)
+
+    back started
+
+  task cancel-all
+    take self
+
+    walk self.children
+      take dock
+      job-cancel(dock)
+
+  task close-all, mark async
+    take self
+
+    walk self.children
+      take dock
+      job-cancel(dock)
+
+    walk self.children
+      take dock
+      job-settle dock, wait true
+
+# Open a structured concurrency scope, run `action(scope)`, and
+# cancel and await every child spawned inside `scope` before
+# returning or re-raising.
+task scope, mark async
+  suit r
+  take action
+    like task
+      mark async
+      take current-scope, like task-scope
+      like r
+  like r
+
+  flex tracked, like list, like job-handle
+    make list
+  firm current-scope
+    make task-scope
+      bind children, tracked
+
+  fork
+    mark unsafe
+    firm output, action(current-scope, wait true)
+
+    call current-scope.close-all, wait true
+
+    back output
+
+  halt take
+    take problem
+    call current-scope.close-all, wait true
+    halt outage
+      bind thing, problem.note

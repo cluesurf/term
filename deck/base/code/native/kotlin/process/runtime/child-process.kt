@@ -1,3 +1,4 @@
+// minimal-shim-ok: irreducible OS pipe byte-chunk read with wall-clock deadline
 // Child processes over the JDK's Foreign Function & Memory API (java.lang.foreign), calling posix_spawnp and waitpid
 // of the C library as the run-wait runner (wait-runner.kt) does and for its reason: the JVM's own Process folds a
 // signal death into 128 plus the number and can start no process group. Held by number, with the rules of the rust
@@ -423,6 +424,32 @@ object childProcess {
         return String(bytes, Charsets.UTF_8)
     }
 
+    // up to `maxBytes` (or all buffered bytes when <= 0) from the stream, keeping line marks aligned
+    fun takeChunk(stream: Stream, done: Boolean, maxBytes: Long): ByteArray? {
+        val bytes = stream.bytes.toByteArray()
+        if (bytes.isNotEmpty()) {
+            val count = if (maxBytes > 0L && maxBytes < bytes.size.toLong()) maxBytes.toInt() else bytes.size
+            val taken = bytes.copyOfRange(0, count)
+            stream.bytes.reset()
+            if (count < bytes.size) {
+                stream.bytes.write(bytes, count, bytes.size - count)
+            }
+            for (index in 0 until count) {
+                if (taken[index] == 10.toByte()) {
+                    stream.marks.pollFirst()
+                }
+            }
+            if (stream.bytes.size() == 0 && (stream.ended || done)) {
+                stream.marks.clear()
+            }
+            return taken
+        }
+        if (stream.ended || done) {
+            return ByteArray(0)
+        }
+        return null
+    }
+
     suspend fun start(command: String, argumentList: List<String>, directory: String, environment: Map<String, String>, limit: Long, group: Boolean, attached: Boolean, without: List<String>, keepInput: Boolean): Long {
         val one = Held()
         one.group = group
@@ -577,6 +604,33 @@ object childProcess {
                 return got
             }
             termSleep(2L)
+        }
+    }
+
+    suspend fun readChunk(handle: Long, error: Boolean, maximumBytes: Long, timeoutMilliseconds: Long): ByteArray {
+        val one = held[handle] ?: return ByteArray(0)
+        val deadline = if (timeoutMilliseconds > 0L) System.nanoTime() + timeoutMilliseconds * 1_000_000L else -1L
+        while (true) {
+            val got = kotlin.synchronized(one) {
+                poll(one)
+                takeChunk(if (error) one.err else one.out, over(one), maximumBytes)
+            }
+            if (got != null) {
+                return got
+            }
+            if (deadline >= 0L && System.nanoTime() >= deadline) {
+                return ByteArray(0)
+            }
+            termSleep(2L)
+        }
+    }
+
+    fun streamEnded(handle: Long, error: Boolean): Boolean {
+        val one = held[handle] ?: return true
+        return kotlin.synchronized(one) {
+            poll(one)
+            val stream = if (error) one.err else one.out
+            stream.bytes.size() == 0 && (stream.ended || over(one))
         }
     }
 

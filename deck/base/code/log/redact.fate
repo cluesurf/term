@@ -1,22 +1,31 @@
-# Automatic secret and personal-data redaction for logging
-# events, fields, values, and error diagnostics. Runs before any
-# renderer or sink receives an event so secrets never leave the
-# process boundary.
+# Canonical O(N) secret and personal-data redaction for logging events,
+# structured fields, HTTP headers, values, and error diagnostics. Serves as
+# the single redaction implementation shared by `@fate/base/log`,
+# `@tool/security`, and `@tool/secret`.
 mark stable
 
+load @fate/base/bytes
+  find bytes
+  find byte-at-or
+  find from-text
+  find length, name bytes-length
+  find slice, name bytes-slice
+  find to-text
+
+load @fate/base/hash
+  find hash
+
 load @fate/base/list
+  find join, name list-join
   find list
 
 load @fate/base/maybe
   find maybe
 
 load @fate/base/text
-  find rune-code-at, name text-rune-code
   find contains
-  find index-of
   find replace-all
   find starts-with
-  find substring
   find to-lower-case
   find trim
 
@@ -32,19 +41,29 @@ load @fate/base/log/event
 
 firm redacted-marker, '[redacted]'
 
-# Normalize a field key for case-insensitive and
+firm maximum-redaction-bytes, 1048576
+
+# Normalize a field or header key for case-insensitive and
 # separator-insensitive matching.
 task normalize-key, mark private
   take key, like text
   like text
 
   firm lowered, to-lower-case(trim(key))
-  firm underscored, replace-all(lowered, '-', '_')
+  firm underscored
+    replace-all
+      bind value, lowered
+      bind search, '-'
+      bind replacement, '_'
 
-  back replace-all(underscored, ' ', '_')
+  back
+    replace-all
+      bind value, underscored
+      bind search, ' '
+      bind replacement, '_'
 
-# True when a field key names credentials, tokens, passwords, or
-# secrets.
+# True when a field or HTTP header key names credentials, tokens, passwords,
+# cookies, payment details, or secrets.
 task is-sensitive-key
   take key, like text
   like boolean
@@ -81,16 +100,789 @@ task is-sensitive-key
     back true
   case contains(normalized, 'credit_card')
     back true
+  case contains(normalized, 'card_number')
+    back true
+  case contains(normalized, 'cvv')
+    back true
+  case contains(normalized, 'access_key')
+    back true
+  case contains(normalized, 'signing_key')
+    back true
 
   back false
 
-# True when a standalone text value carries a well-known
-# credential prefix.
+# ---- O(N) ASCII byte classification helpers ----
+
+task ascii-lower-byte, mark private
+  take octet, like number
+  like number
+
+  case and(is-minimum(octet, 65), is-maximum(octet, 90))
+    back add(octet, 32)
+
+  back octet
+
+task is-ascii-digit, mark private
+  take octet, like number
+  like boolean
+
+  back and(is-minimum(octet, 48), is-maximum(octet, 57))
+
+task is-ascii-upper, mark private
+  take octet, like number
+  like boolean
+
+  back and(is-minimum(octet, 65), is-maximum(octet, 90))
+
+task is-ascii-word-byte, mark private
+  take octet, like number
+  like boolean
+
+  case is-ascii-digit(octet)
+    back true
+  case is-ascii-upper(octet)
+    back true
+  case and(is-minimum(octet, 97), is-maximum(octet, 122))
+    back true
+  case is-equal(octet, 95)
+    back true
+
+  back false
+
+task is-base64url-byte, mark private
+  take octet, like number
+  like boolean
+
+  case is-ascii-word-byte(octet)
+    back true
+  case is-equal(octet, 45)
+    back true
+
+  back false
+
+task is-token-delimiter, mark private
+  take octet, like number
+  like boolean
+
+  # space, tab, LF, CR, ", ', ;, ,, &, ), ], }
+  case
+    or
+      is-equal(octet, 32)
+      is-equal(octet, 9)
+      is-equal(octet, 10)
+      is-equal(octet, 13)
+    back true
+
+  case
+    or
+      is-equal(octet, 34)
+      is-equal(octet, 39)
+      is-equal(octet, 59)
+      is-equal(octet, 44)
+      is-equal(octet, 38)
+    back true
+
+  case
+    or
+      is-equal(octet, 41)
+      is-equal(octet, 93)
+      is-equal(octet, 125)
+    back true
+
+  back false
+
+task is-line-break-byte, mark private
+  take octet, like number
+  like boolean
+
+  back or(is-equal(octet, 10), is-equal(octet, 13))
+
+task bytes-match-at, mark private
+  take source, like bytes
+  take source-length, like number
+  take offset, like number
+  take needle, like bytes
+  take needle-length, like number
+  take case-sensitive, like boolean
+  like boolean
+
+  case is-above(add(offset, needle-length), source-length)
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, needle-length)
+    firm source-octet
+      byte-at-or
+        bind value, source
+        bind index, add(offset, index)
+        bind fallback, -1
+    firm needle-octet
+      byte-at-or
+        bind value, needle
+        bind index, index
+        bind fallback, -2
+
+    fork
+      case case-sensitive
+        case is-unequal(source-octet, needle-octet)
+          back false
+      miss
+        case is-unequal(ascii-lower-byte(source-octet), ascii-lower-byte(needle-octet))
+          back false
+
+    save index, add(index, 1)
+
+  back true
+
+task slice-utf8, mark private
+  take source, like bytes
+  take start, like number
+  take end, like number
+  like text
+
+  case is-minimum(start, end)
+    back ''
+
+  back
+    to-text
+      bytes-slice
+        bind value, source
+        bind start, start
+        bind end, end
+
+# ---- O(N) PEM private key block redaction ----
+
+task find-bytes-from, mark private
+  take source, like bytes
+  take source-length, like number
+  take start, like number
+  take needle, like bytes
+  take needle-length, like number
+  like number
+
+  flex cursor, start
+
+  walk case, is-maximum(add(cursor, needle-length), source-length)
+    case
+      bytes-match-at
+        bind source, source
+        bind source-length, source-length
+        bind offset, cursor
+        bind needle, needle
+        bind needle-length, needle-length
+        bind case-sensitive, true
+      back cursor
+
+    save cursor, add(cursor, 1)
+
+  back -1
+
+task scrub-pem-blocks, mark private
+  take input, like text
+  like text
+
+  case not(contains(input, '-----BEGIN '))
+    back input
+
+  firm source, from-text(input)
+  firm total, bytes-length(source)
+  firm begin-marker, from-text('-----BEGIN ')
+  firm begin-length, bytes-length(begin-marker)
+  firm key-marker, from-text('PRIVATE KEY-----')
+  firm key-length, bytes-length(key-marker)
+  firm end-marker, from-text('-----END ')
+  firm end-length, bytes-length(end-marker)
+  firm tail-marker, from-text('-----')
+  firm tail-length, bytes-length(tail-marker)
+
+  flex parts, like list, like text
+    make list
+  flex copied-until, 0
+  flex cursor, 0
+  flex modified, false
+
+  walk case, is-below(cursor, total)
+    firm found-begin
+      find-bytes-from
+        bind source, source
+        bind source-length, total
+        bind start, cursor
+        bind needle, begin-marker
+        bind needle-length, begin-length
+
+    case is-below(found-begin, 0)
+      halt
+
+    firm header-end
+      find-bytes-from
+        bind source, source
+        bind source-length, total
+        bind start, add(found-begin, begin-length)
+        bind needle, key-marker
+        bind needle-length, key-length
+
+    # Require `PRIVATE KEY-----` on the same header line (within 48 bytes).
+    firm is-private-pem
+      and
+        is-minimum(header-end, 0)
+        is-maximum(subtract(header-end, found-begin), 48)
+
+    fork
+      case is-private-pem
+        firm body-start, add(header-end, key-length)
+        firm found-end
+          find-bytes-from
+            bind source, source
+            bind source-length, total
+            bind start, body-start
+            bind needle, end-marker
+            bind needle-length, end-length
+
+        flex block-end, total
+
+        case is-minimum(found-end, 0)
+          firm closing-dashes
+            find-bytes-from
+              bind source, source
+              bind source-length, total
+              bind start, add(found-end, end-length)
+              bind needle, tail-marker
+              bind needle-length, tail-length
+
+          case is-minimum(closing-dashes, 0)
+            save block-end, add(closing-dashes, tail-length)
+
+        parts.push
+          slice-utf8
+            bind source, source
+            bind start, copied-until
+            bind end, found-begin
+        parts.push(redacted-marker)
+        save copied-until, block-end
+        save cursor, block-end
+        save modified, true
+      miss
+        save cursor, add(found-begin, begin-length)
+
+  case not(modified)
+    back input
+
+  parts.push
+    slice-utf8
+      bind source, source
+      bind start, copied-until
+      bind end, total
+  back list-join(parts, '')
+
+# ---- O(N) JWT redaction (`eyJ<b64url>.<b64url>.<b64url>`) ----
+
+task scan-jwt-end, mark private
+  take source, like bytes
+  take total, like number
+  take start, like number
+  like number
+
+  # Must start with `eyJ` (base64url of `{"`) and have a non-word left boundary.
+  case is-above(start, 0)
+    firm before
+      byte-at-or
+        bind value, source
+        bind index, subtract(start, 1)
+        bind fallback, 0
+
+    case is-base64url-byte(before)
+      back -1
+
+  firm b0
+    byte-at-or
+      bind value, source
+      bind index, start
+      bind fallback, 0
+  firm b1
+    byte-at-or
+      bind value, source
+      bind index, add(start, 1)
+      bind fallback, 0
+  firm b2
+    byte-at-or
+      bind value, source
+      bind index, add(start, 2)
+      bind fallback, 0
+
+  case or(is-unequal(b0, 101), is-unequal(b1, 121), is-unequal(b2, 74))
+    back -1
+
+  flex cursor, start
+  flex dot-count, 0
+  flex segment-length, 0
+  flex first-length, 0
+  flex second-length, 0
+
+  walk case, is-below(cursor, total)
+    firm octet
+      byte-at-or
+        bind value, source
+        bind index, cursor
+        bind fallback, 0
+
+    fork
+      case is-base64url-byte(octet)
+        save segment-length, add(segment-length, 1)
+        save cursor, add(cursor, 1)
+      case and(is-equal(octet, 46), is-below(dot-count, 2), is-minimum(segment-length, 4))
+        fork
+          case is-equal(dot-count, 0)
+            save first-length, segment-length
+          miss
+            save second-length, segment-length
+
+        save dot-count, add(dot-count, 1)
+        save segment-length, 0
+        save cursor, add(cursor, 1)
+      miss
+        halt
+
+  case
+    and
+      is-equal(dot-count, 2)
+      is-minimum(first-length, 4)
+      is-minimum(second-length, 4)
+      is-minimum(segment-length, 4)
+    back cursor
+
+  back -1
+
+task scrub-jwt-tokens, mark private
+  take input, like text
+  like text
+
+  case not(contains(input, 'eyJ'))
+    back input
+
+  firm source, from-text(input)
+  firm total, bytes-length(source)
+  flex parts, like list, like text
+    make list
+  flex copied-until, 0
+  flex cursor, 0
+  flex modified, false
+
+  walk case, is-below(add(cursor, 13), total)
+    firm octet
+      byte-at-or
+        bind value, source
+        bind index, cursor
+        bind fallback, 0
+
+    fork
+      case is-equal(octet, 101)
+        firm jwt-end
+          scan-jwt-end
+            bind source, source
+            bind total, total
+            bind start, cursor
+
+        fork
+          case is-above(jwt-end, cursor)
+            parts.push
+              slice-utf8
+                bind source, source
+                bind start, copied-until
+                bind end, cursor
+            parts.push(redacted-marker)
+            save copied-until, jwt-end
+            save cursor, jwt-end
+            save modified, true
+          miss
+            save cursor, add(cursor, 1)
+      miss
+        save cursor, add(cursor, 1)
+
+  case not(modified)
+    back input
+
+  parts.push
+    slice-utf8
+      bind source, source
+      bind start, copied-until
+      bind end, total
+  back list-join(parts, '')
+
+# ---- O(N) AWS Access Key ID redaction (`AKIA`/`ASIA` + 16 uppercase alnum) ----
+
+task is-aws-key-body-byte, mark private
+  take octet, like number
+  like boolean
+
+  back or(is-ascii-upper(octet), is-ascii-digit(octet))
+
+task scrub-aws-access-keys, mark private
+  take input, like text
+  like text
+
+  case and(not(contains(input, 'AKIA')), not(contains(input, 'ASIA')))
+    back input
+
+  firm source, from-text(input)
+  firm total, bytes-length(source)
+  firm akia-bytes, from-text('AKIA')
+  firm asia-bytes, from-text('ASIA')
+  flex parts, like list, like text
+    make list
+  flex copied-until, 0
+  flex cursor, 0
+  flex modified, false
+
+  walk case, is-maximum(add(cursor, 20), total)
+    firm matches-prefix
+      or
+        bytes-match-at
+          bind source, source
+          bind source-length, total
+          bind offset, cursor
+          bind needle, akia-bytes
+          bind needle-length, 4
+          bind case-sensitive, true
+        bytes-match-at
+          bind source, source
+          bind source-length, total
+          bind offset, cursor
+          bind needle, asia-bytes
+          bind needle-length, 4
+          bind case-sensitive, true
+
+    flex matched-key, false
+
+    case matches-prefix
+      flex left-ok, true
+
+      case is-above(cursor, 0)
+        firm before
+          byte-at-or
+            bind value, source
+            bind index, subtract(cursor, 1)
+            bind fallback, 0
+
+        case is-ascii-word-byte(before)
+          save left-ok, false
+
+      case left-ok
+        flex body-ok, true
+        flex offset, 4
+
+        walk case, is-below(offset, 20)
+          firm body-byte
+            byte-at-or
+              bind value, source
+              bind index, add(cursor, offset)
+              bind fallback, 0
+
+          case not(is-aws-key-body-byte(body-byte))
+            save body-ok, false
+            halt
+
+          save offset, add(offset, 1)
+
+        case body-ok
+          flex right-ok, true
+
+          case is-below(add(cursor, 20), total)
+            firm after
+              byte-at-or
+                bind value, source
+                bind index, add(cursor, 20)
+                bind fallback, 0
+
+            case is-ascii-word-byte(after)
+              save right-ok, false
+
+          case right-ok
+            save matched-key, true
+
+    fork
+      case matched-key
+        parts.push
+          slice-utf8
+            bind source, source
+            bind start, copied-until
+            bind end, cursor
+        parts.push(redacted-marker)
+        save copied-until, add(cursor, 20)
+        save cursor, add(cursor, 20)
+        save modified, true
+      miss
+        save cursor, add(cursor, 1)
+
+  case not(modified)
+    back input
+
+  parts.push
+    slice-utf8
+      bind source, source
+      bind start, copied-until
+      bind end, total
+  back list-join(parts, '')
+
+# ---- O(N) Luhn-verified credit card number redaction (13..19 digits) ----
+
+task is-valid-luhn, mark private
+  take digits, like list, like number
+  like boolean
+
+  firm count, digits.length
+
+  case or(is-below(count, 13), is-above(count, 19))
+    back false
+
+  flex sum, 0
+  flex double-next, false
+  flex index, subtract(count, 1)
+
+  walk case, is-minimum(index, 0)
+    flex value, digits.get(index)
+
+    case double-next
+      save value, multiply(value, 2)
+
+      case is-above(value, 9)
+        save value, subtract(value, 9)
+
+    save sum, add(sum, value)
+    save double-next, not(double-next)
+    save index, subtract(index, 1)
+
+  back is-equal(modulo(sum, 10), 0)
+
+task scrub-credit-cards, mark private
+  take input, like text
+  like text
+
+  firm source, from-text(input)
+  firm total, bytes-length(source)
+
+  case is-below(total, 13)
+    back input
+
+  flex parts, like list, like text
+    make list
+  flex copied-until, 0
+  flex cursor, 0
+  flex modified, false
+
+  walk case, is-below(cursor, total)
+    firm octet
+      byte-at-or
+        bind value, source
+        bind index, cursor
+        bind fallback, 0
+
+    flex found-end, -1
+
+    case is-ascii-digit(octet)
+      flex left-ok, true
+
+      case is-above(cursor, 0)
+        firm before
+          byte-at-or
+            bind value, source
+            bind index, subtract(cursor, 1)
+            bind fallback, 0
+
+        case is-ascii-word-byte(before)
+          save left-ok, false
+
+      case left-ok
+        flex digits, like list, like number
+          make list
+        flex scan, cursor
+        flex last-was-separator, false
+        flex last-digit-end, cursor
+
+        walk case, and(is-below(scan, total), is-below(digits.length, 20))
+          firm current
+            byte-at-or
+              bind value, source
+              bind index, scan
+              bind fallback, 0
+
+          fork
+            case is-ascii-digit(current)
+              digits.push(subtract(current, 48))
+              save last-was-separator, false
+              save last-digit-end, add(scan, 1)
+              save scan, add(scan, 1)
+            case
+              and
+                or(is-equal(current, 32), is-equal(current, 45))
+                not(last-was-separator)
+              save last-was-separator, true
+              save scan, add(scan, 1)
+            miss
+              halt
+
+        flex right-ok, true
+
+        case is-below(last-digit-end, total)
+          firm after
+            byte-at-or
+              bind value, source
+              bind index, last-digit-end
+              bind fallback, 0
+
+          case is-ascii-word-byte(after)
+            save right-ok, false
+
+        case and(right-ok, is-valid-luhn(digits))
+          save found-end, last-digit-end
+
+    fork
+      case is-above(found-end, cursor)
+        parts.push
+          slice-utf8
+            bind source, source
+            bind start, copied-until
+            bind end, cursor
+        parts.push(redacted-marker)
+        save copied-until, found-end
+        save cursor, found-end
+        save modified, true
+      miss
+        save cursor, add(cursor, 1)
+
+  case not(modified)
+    back input
+
+  parts.push
+    slice-utf8
+      bind source, source
+      bind start, copied-until
+      bind end, total
+  back list-join(parts, '')
+
+# ---- O(N) Prefix & inline key=value / header scanner ----
+
+# Scrub every inline occurrence of `prefix` followed by a token (or full line
+# when `until-line-end` is true). Strictly O(N) over UTF-8 bytes with zero
+# repeated string concatenation.
+task scrub-inline-prefix, mark private
+  take input, like text
+  take prefix, like text
+  take keep-prefix, like boolean
+  take case-sensitive, like boolean
+  take until-line-end, like boolean
+  like text
+
+  firm needle, from-text(prefix)
+  firm needle-length, bytes-length(needle)
+
+  case is-maximum(needle-length, 0)
+    back input
+
+  firm source, from-text(input)
+  firm total, bytes-length(source)
+
+  case is-below(total, needle-length)
+    back input
+
+  flex parts, like list, like text
+    make list
+  flex copied-until, 0
+  flex cursor, 0
+  flex modified, false
+
+  walk case, is-maximum(add(cursor, needle-length), total)
+    firm matches
+      bytes-match-at
+        bind source, source
+        bind source-length, total
+        bind offset, cursor
+        bind needle, needle
+        bind needle-length, needle-length
+        bind case-sensitive, case-sensitive
+
+    flex boundary-ok, false
+
+    case matches
+      save boundary-ok, true
+
+      case is-above(cursor, 0)
+        firm before
+          byte-at-or
+            bind value, source
+            bind index, subtract(cursor, 1)
+            bind fallback, 0
+
+        case is-ascii-word-byte(before)
+          save boundary-ok, false
+
+    fork
+      case boundary-ok
+        firm token-start, add(cursor, needle-length)
+        flex token-end, token-start
+
+        walk case, is-below(token-end, total)
+          firm current
+            byte-at-or
+              bind value, source
+              bind index, token-end
+              bind fallback, 0
+
+          fork
+            case until-line-end
+              case is-line-break-byte(current)
+                halt
+            miss
+              case is-token-delimiter(current)
+                halt
+
+          save token-end, add(token-end, 1)
+
+        fork
+          case is-above(token-end, token-start)
+            parts.push
+              slice-utf8
+                bind source, source
+                bind start, copied-until
+                bind end, cursor
+
+            case keep-prefix
+              parts.push
+                slice-utf8
+                  bind source, source
+                  bind start, cursor
+                  bind end, token-start
+
+            parts.push(redacted-marker)
+            save copied-until, token-end
+            save cursor, token-end
+            save modified, true
+          miss
+            save cursor, token-start
+      miss
+        save cursor, add(cursor, 1)
+
+  case not(modified)
+    back input
+
+  parts.push
+    slice-utf8
+      bind source, source
+      bind start, copied-until
+      bind end, total
+  back list-join(parts, '')
+
+# True when a standalone text value carries a well-known credential prefix,
+# PEM private key block, JWT token, or Luhn-valid payment card number.
 task is-sensitive-value
   take value, like text
   like boolean
 
-  flex cleaned, trim(value)
+  firm cleaned, trim(value)
+
+  case is-absent(cleaned)
+    back false
+
   firm lowered, to-lower-case(cleaned)
 
   case starts-with(lowered, 'bearer ')
@@ -103,130 +895,347 @@ task is-sensitive-value
     back true
   case starts-with(cleaned, 'sk_test_')
     back true
+  case starts-with(cleaned, 'rk_live_')
+    back true
+  case starts-with(cleaned, 'rk_test_')
+    back true
+  case starts-with(cleaned, 'whsec_')
+    back true
   case starts-with(cleaned, 'ghp_')
     back true
   case starts-with(cleaned, 'gho_')
     back true
+  case starts-with(cleaned, 'ghu_')
+    back true
+  case starts-with(cleaned, 'ghs_')
+    back true
+  case starts-with(cleaned, 'ghr_')
+    back true
   case starts-with(cleaned, 'github_pat_')
     back true
-
-  back false
-
-task is-token-delimiter, mark private
-  take rune-code, like number
-  like boolean
-
-  # space, tab, LF, CR, ", ', ;, ,, ), ], }
-  case
-    or
-      is-equal(rune-code, 32)
-      is-equal(rune-code, 9)
-      is-equal(rune-code, 10)
-      is-equal(rune-code, 13)
-
+  case starts-with(cleaned, 'xoxb-')
     back true
-  case
-    or
-      is-equal(rune-code, 34)
-      is-equal(rune-code, 39)
-      is-equal(rune-code, 59)
-      is-equal(rune-code, 44)
-
+  case starts-with(cleaned, 'xoxp-')
     back true
-  case
-    or
-      is-equal(rune-code, 41)
-      is-equal(rune-code, 93)
-      is-equal(rune-code, 125)
+  case starts-with(cleaned, 'xoxa-')
+    back true
+  case starts-with(cleaned, 'AIza')
+    back true
+  case and(starts-with(cleaned, '-----BEGIN '), contains(cleaned, 'PRIVATE KEY-----'))
+    back true
 
+  firm cleaned-bytes, from-text(cleaned)
+  firm cleaned-length, bytes-length(cleaned-bytes)
+
+  case starts-with(cleaned, 'eyJ')
+    firm jwt-end
+      scan-jwt-end
+        bind source, cleaned-bytes
+        bind total, cleaned-length
+        bind start, 0
+
+    case is-equal(jwt-end, cleaned-length)
+      back true
+
+  case
+    and
+      is-equal(cleaned-length, 20)
+      or(starts-with(cleaned, 'AKIA'), starts-with(cleaned, 'ASIA'))
     back true
 
   back false
 
-# Scrub every inline occurrence of `prefix` followed by a
-# non-delimiter token. When `keep-prefix` is true, keeps the
-# prefix (`password=[redacted]`); when false, replaces prefix
-# and token together (`[redacted]`).
-task scrub-inline-prefix, mark private
-  take input, like text
-  take prefix, like text
-  take keep-prefix, like boolean
-  like text
-
-  firm lowered, to-lower-case(input)
-  firm needle, to-lower-case(prefix)
-  firm needle-length, needle.length
-  firm input-length, input.length
-
-  case is-maximum(needle-length, 0)
-    back input
-
-  flex cursor, 0
-  flex output, ''
-
-  walk size
-    bind base, 0
-    bind head, input-length
-    hook next
-      case is-minimum(cursor, input-length)
-        halt
-
-      firm found, index-of(lowered, needle, cursor)
-
-      case is-below(found, 0)
-        firm tail, substring(input, cursor, input-length)
-        save output, '{output}{tail}'
-        save cursor, input-length
-
-        halt
-
-      firm before, substring(input, cursor, found)
-      firm token-start, add(found, needle-length)
-      flex token-end, token-start
-
-      walk size
-        bind base, token-start
-        bind head, input-length
-        hook next
-          case is-token-delimiter(text-rune-code(input, token-end))
-            halt
-
-          save token-end, add(token-end, 1)
-
-      fork
-        case keep-prefix
-          firm kept-prefix, substring(input, found, token-start)
-          save output, '{output}{before}{kept-prefix}{redacted-marker}'
-        miss
-          save output, '{output}{before}{redacted-marker}'
-
-      save cursor, token-end
-
-  back output
-
-# Redact standalone secret strings and inline tokens inside
-# free-form text.
+# Redact standalone secrets, PEM private keys, JWTs, API keys (AWS, Stripe,
+# GitHub, OpenAI/Anthropic, Slack, Google), Bearer/Basic credentials, inline
+# key=value secrets, sensitive header lines, and Luhn-valid credit cards in
+# strictly O(N) time.
 task redact-text
   take input, like text
   like text
 
   case is-absent(input)
     back input
+
   case is-sensitive-value(input)
     back redacted-marker
 
-  flex cleaned, scrub-inline-prefix(input, 'Bearer ', false)
-  save cleaned, scrub-inline-prefix(cleaned, 'Basic ', false)
-  save cleaned, scrub-inline-prefix(cleaned, 'sk-', false)
-  save cleaned, scrub-inline-prefix(cleaned, 'sk_live_', false)
-  save cleaned, scrub-inline-prefix(cleaned, 'sk_test_', false)
-  save cleaned, scrub-inline-prefix(cleaned, 'ghp_', false)
-  save cleaned, scrub-inline-prefix(cleaned, 'password=', true)
-  save cleaned, scrub-inline-prefix(cleaned, 'passwd=', true)
-  save cleaned, scrub-inline-prefix(cleaned, 'token=', true)
-  save cleaned, scrub-inline-prefix(cleaned, 'secret=', true)
-  save cleaned, scrub-inline-prefix(cleaned, 'api_key=', true)
-  save cleaned, scrub-inline-prefix(cleaned, 'apikey=', true)
+  firm raw-bytes, from-text(input)
+
+  case is-above(bytes-length(raw-bytes), maximum-redaction-bytes)
+    back redacted-marker
+
+  flex cleaned, scrub-pem-blocks(input)
+  save cleaned, scrub-jwt-tokens(cleaned)
+  save cleaned, scrub-aws-access-keys(cleaned)
+  save cleaned
+    scrub-inline-prefix
+      bind input, cleaned
+      bind prefix, 'Bearer '
+      bind keep-prefix, false
+      bind case-sensitive, false
+      bind until-line-end, false
+  save cleaned
+    scrub-inline-prefix
+      bind input, cleaned
+      bind prefix, 'Basic '
+      bind keep-prefix, false
+      bind case-sensitive, false
+      bind until-line-end, false
+  save cleaned
+    scrub-inline-prefix
+      bind input, cleaned
+      bind prefix, 'sk-ant-'
+      bind keep-prefix, false
+      bind case-sensitive, true
+      bind until-line-end, false
+  save cleaned
+    scrub-inline-prefix
+      bind input, cleaned
+      bind prefix, 'sk-'
+      bind keep-prefix, false
+      bind case-sensitive, true
+      bind until-line-end, false
+  save cleaned
+    scrub-inline-prefix
+      bind input, cleaned
+      bind prefix, 'sk_live_'
+      bind keep-prefix, false
+      bind case-sensitive, true
+      bind until-line-end, false
+  save cleaned
+    scrub-inline-prefix
+      bind input, cleaned
+      bind prefix, 'sk_test_'
+      bind keep-prefix, false
+      bind case-sensitive, true
+      bind until-line-end, false
+  save cleaned
+    scrub-inline-prefix
+      bind input, cleaned
+      bind prefix, 'rk_live_'
+      bind keep-prefix, false
+      bind case-sensitive, true
+      bind until-line-end, false
+  save cleaned
+    scrub-inline-prefix
+      bind input, cleaned
+      bind prefix, 'rk_test_'
+      bind keep-prefix, false
+      bind case-sensitive, true
+      bind until-line-end, false
+  save cleaned
+    scrub-inline-prefix
+      bind input, cleaned
+      bind prefix, 'whsec_'
+      bind keep-prefix, false
+      bind case-sensitive, true
+      bind until-line-end, false
+  save cleaned
+    scrub-inline-prefix
+      bind input, cleaned
+      bind prefix, 'ghp_'
+      bind keep-prefix, false
+      bind case-sensitive, true
+      bind until-line-end, false
+  save cleaned
+    scrub-inline-prefix
+      bind input, cleaned
+      bind prefix, 'gho_'
+      bind keep-prefix, false
+      bind case-sensitive, true
+      bind until-line-end, false
+  save cleaned
+    scrub-inline-prefix
+      bind input, cleaned
+      bind prefix, 'ghu_'
+      bind keep-prefix, false
+      bind case-sensitive, true
+      bind until-line-end, false
+  save cleaned
+    scrub-inline-prefix
+      bind input, cleaned
+      bind prefix, 'ghs_'
+      bind keep-prefix, false
+      bind case-sensitive, true
+      bind until-line-end, false
+  save cleaned
+    scrub-inline-prefix
+      bind input, cleaned
+      bind prefix, 'ghr_'
+      bind keep-prefix, false
+      bind case-sensitive, true
+      bind until-line-end, false
+  save cleaned
+    scrub-inline-prefix
+      bind input, cleaned
+      bind prefix, 'github_pat_'
+      bind keep-prefix, false
+      bind case-sensitive, true
+      bind until-line-end, false
+  save cleaned
+    scrub-inline-prefix
+      bind input, cleaned
+      bind prefix, 'xoxb-'
+      bind keep-prefix, false
+      bind case-sensitive, true
+      bind until-line-end, false
+  save cleaned
+    scrub-inline-prefix
+      bind input, cleaned
+      bind prefix, 'xoxp-'
+      bind keep-prefix, false
+      bind case-sensitive, true
+      bind until-line-end, false
+  save cleaned
+    scrub-inline-prefix
+      bind input, cleaned
+      bind prefix, 'xoxa-'
+      bind keep-prefix, false
+      bind case-sensitive, true
+      bind until-line-end, false
+  save cleaned
+    scrub-inline-prefix
+      bind input, cleaned
+      bind prefix, 'AIza'
+      bind keep-prefix, false
+      bind case-sensitive, true
+      bind until-line-end, false
+  save cleaned
+    scrub-inline-prefix
+      bind input, cleaned
+      bind prefix, 'password='
+      bind keep-prefix, true
+      bind case-sensitive, false
+      bind until-line-end, false
+  save cleaned
+    scrub-inline-prefix
+      bind input, cleaned
+      bind prefix, 'passwd='
+      bind keep-prefix, true
+      bind case-sensitive, false
+      bind until-line-end, false
+  save cleaned
+    scrub-inline-prefix
+      bind input, cleaned
+      bind prefix, 'token='
+      bind keep-prefix, true
+      bind case-sensitive, false
+      bind until-line-end, false
+  save cleaned
+    scrub-inline-prefix
+      bind input, cleaned
+      bind prefix, 'access_token='
+      bind keep-prefix, true
+      bind case-sensitive, false
+      bind until-line-end, false
+  save cleaned
+    scrub-inline-prefix
+      bind input, cleaned
+      bind prefix, 'refresh_token='
+      bind keep-prefix, true
+      bind case-sensitive, false
+      bind until-line-end, false
+  save cleaned
+    scrub-inline-prefix
+      bind input, cleaned
+      bind prefix, 'secret='
+      bind keep-prefix, true
+      bind case-sensitive, false
+      bind until-line-end, false
+  save cleaned
+    scrub-inline-prefix
+      bind input, cleaned
+      bind prefix, 'client_secret='
+      bind keep-prefix, true
+      bind case-sensitive, false
+      bind until-line-end, false
+  save cleaned
+    scrub-inline-prefix
+      bind input, cleaned
+      bind prefix, 'api_key='
+      bind keep-prefix, true
+      bind case-sensitive, false
+      bind until-line-end, false
+  save cleaned
+    scrub-inline-prefix
+      bind input, cleaned
+      bind prefix, 'apikey='
+      bind keep-prefix, true
+      bind case-sensitive, false
+      bind until-line-end, false
+  save cleaned
+    scrub-inline-prefix
+      bind input, cleaned
+      bind prefix, 'private_key='
+      bind keep-prefix, true
+      bind case-sensitive, false
+      bind until-line-end, false
+  save cleaned
+    scrub-inline-prefix
+      bind input, cleaned
+      bind prefix, 'Authorization: '
+      bind keep-prefix, true
+      bind case-sensitive, false
+      bind until-line-end, true
+  save cleaned
+    scrub-inline-prefix
+      bind input, cleaned
+      bind prefix, 'Proxy-Authorization: '
+      bind keep-prefix, true
+      bind case-sensitive, false
+      bind until-line-end, true
+  save cleaned
+    scrub-inline-prefix
+      bind input, cleaned
+      bind prefix, 'Cookie: '
+      bind keep-prefix, true
+      bind case-sensitive, false
+      bind until-line-end, true
+  save cleaned
+    scrub-inline-prefix
+      bind input, cleaned
+      bind prefix, 'Set-Cookie: '
+      bind keep-prefix, true
+      bind case-sensitive, false
+      bind until-line-end, true
+  save cleaned
+    scrub-inline-prefix
+      bind input, cleaned
+      bind prefix, 'X-API-Key: '
+      bind keep-prefix, true
+      bind case-sensitive, false
+      bind until-line-end, true
+  save cleaned, scrub-credit-cards(cleaned)
+
+  back cleaned
+
+# Redact an HTTP header map by scrubbing all sensitive header names
+# (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`,
+# `X-API-Key`, etc.) and running `redact-text` over non-sensitive values.
+task redact-headers
+  take headers
+    like hash
+      like text
+      like text
+  like hash
+    like text
+    like text
+
+  flex cleaned
+    like hash
+      like text
+      like text
+    make hash
+
+  walk headers.keys()
+    take header-name
+    firm raw-value, headers.get-or(header-name, '')
+
+    fork
+      case is-sensitive-key(header-name)
+        cleaned.set(header-name, redacted-marker)
+      miss
+        cleaned.set(header-name, redact-text(raw-value))
 
   back cleaned
 
@@ -240,38 +1249,34 @@ task is-protected-value, mark private
     case personal
       back true
     case text
-      take inner
+      take value, name inner
       back is-sensitive-value(inner)
-    miss back false
+    miss
+      back false
 
 # Redact a structured `log-value` recursively.
 task redact-value
-  take value, like log-value
+  take input, like log-value
   like log-value
 
-  sift value
+  sift input
     case text
-      take inner
+      take value, name inner
 
       case is-sensitive-value(inner)
         back log-text(redacted-marker)
 
       back log-text(redact-text(inner))
     case number
-      take inner
-      back value
+      back input
     case boolean
-      take inner
-      back value
+      back input
     case none
-      back value
+      back input
     case secret
-      take inner
       back log-text(redacted-marker)
     case personal
-      take inner
       back log-text(redacted-marker)
-
     case list
       take items
       flex output, like list, like log-value
@@ -282,13 +1287,11 @@ task redact-value
         output.push(redact-value(element))
 
       back log-list(output)
-
     case map
       take entries
       back log-map(redact-fields(entries))
 
-# Redact one `log-field` based on explicit marker, key name, or
-# value content.
+# Redact one `log-field` based on explicit marker, key name, or value content.
 task redact-field
   take entry, like log-field
   like log-field
@@ -349,15 +1352,16 @@ task redact-one-error, mark private
       bind frames, cleaned-frames
       bind cause, next-cause
 
-# Redact a `log-error` and its nested cause chain iteratively
-# (up to depth 32).
+# Redact a `log-error` and its nested cause chain iteratively (up to depth 32).
 task redact-error
   take failure, like log-error
   like log-error
 
   flex chain, like list, like log-error
     make list
-  flex current, make some, bind value, failure
+  flex current, like maybe, like log-error
+    make some
+      bind value, failure
 
   walk size
     bind base, 0
@@ -365,9 +1369,8 @@ task redact-error
     hook next
       sift current
         case some
-          take item
+          take value, name item
           chain.push(item)
-
           save current, item.cause
         case none
           halt
@@ -382,13 +1385,15 @@ task redact-error
     hook next
       firm position, subtract(subtract(count, 1), offset)
       firm item, chain.get(position)
-      flex cleaned, redact-one-error(item, built)
-      save built, make some, bind value, cleaned
+      firm cleaned, redact-one-error(item, built)
+      save built
+        make some
+          bind value, cleaned
 
   sift built
     case some
-      take root
-      back root
+      take value, name root-error
+      back root-error
     case none
       back redact-one-error(failure, no-log-error())
 
@@ -401,8 +1406,10 @@ task redact-event
 
   sift event.error
     case some
-      take failure
-      save next-error, make some, bind value, redact-error(failure)
+      take value, name failure
+      save next-error
+        make some
+          bind value, redact-error(failure)
     case none
       save next-error, no-log-error()
 

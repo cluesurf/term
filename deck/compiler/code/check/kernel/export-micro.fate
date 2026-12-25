@@ -1,0 +1,835 @@
+# Untrusted container + fording exporter lowering `arena.fate` and
+# `tproof-module` declarations into canonical `.tproof-min` bytes sealed
+# with a 32-byte SHA-256 trailer and the frozen `KERNEL.lock` digest.
+# kernel-audit: untrusted container and fording exporter to canonical .tproof-min
+
+load @fate/base/bit
+  find bitwise-and
+  find unsigned-shift-right
+
+load @fate/base/byte-builder
+  find byte-builder
+  find make-byte-builder
+
+load @fate/base/bytes
+  find bytes
+  find byte-at-or, name export-micro-byte-at
+  find from-hex, name export-micro-from-hex
+  find from-text, name export-micro-from-text
+  find length, name export-micro-bytes-length
+
+load @fate/base/cryptography/digest
+  find digest-sha256-bytes-text
+  find digest-sha256-text
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/proof/kernel/ast
+  find append-term
+  find import-seal, name micro-import-seal
+  find kernel-declaration, name micro-declaration
+  find kernel-expression, name micro-expression
+  find kernel-module, name micro-module
+  find make-named
+  find make-node
+  find make-one
+  find make-variable
+  find pair-terms
+
+load @fate/proof/kernel/reduce
+  find shift-up
+
+load ./arena
+  find declaration-kind
+  find kernel-arena
+  find kernel-declaration, name arena-declaration
+  find kernel-environment, name arena-environment
+  find kernel-node
+  find level-node
+  find quantity
+  find universe-constraint
+
+load ./tproof
+  find tproof-declaration
+  find tproof-import-seal
+  find tproof-module
+
+# Canonical SHA-256 digest of `deck/proof/code/kernel/KERNEL.lock`.
+task frozen-kernel-lock-digest
+  like text
+
+  back '8a82cd1231058e417c0733db737cca514936b8227256090736097384dd4f2305'
+
+form micro-export-result
+  link ok, like boolean
+    fall false
+  link module, like micro-module
+    fall make micro-module
+  link raw-bytes, like bytes
+    fall export-micro-from-text('')
+  link error-code, like text
+    fall ''
+  link error-message, like text
+    fall ''
+
+form micro-wire-encoder, mark private
+  mark shared
+  link strings, like list text
+    fall make list
+  link string-ids, like hash text, number
+    fall make hash
+  link levels-builder, like byte-builder
+    fall make-byte-builder()
+  link level-count, like number
+    fall 0
+  link constraints-builder, like byte-builder
+    fall make-byte-builder()
+  link constraint-count, like number
+    fall 0
+  link terms-builder, like byte-builder
+    fall make-byte-builder()
+  link term-count, like number
+    fall 0
+  link declarations-builder, like byte-builder
+    fall make-byte-builder()
+  link declaration-count, like number
+    fall 0
+
+  task intern-text
+    take self
+    take content, like text
+    like number
+
+    case self.string-ids.has(content)
+      back self.string-ids.get-or(content, 0)
+    firm identifier, self.strings.length
+    self.strings.push(content)
+    self.string-ids.set(content, identifier)
+    back identifier
+
+task write-u32-little, mark private
+  take builder, like byte-builder
+  take value, like number
+
+  builder.append-byte(bitwise-and(value, 255))
+  builder.append-byte(bitwise-and(unsigned-shift-right(value, 8), 255))
+  builder.append-byte(bitwise-and(unsigned-shift-right(value, 16), 255))
+  builder.append-byte(bitwise-and(unsigned-shift-right(value, 24), 255))
+
+task write-i32-little, mark private
+  take builder, like byte-builder
+  take value, like number
+
+  flex encoded, value
+  case is-below(encoded, 0)
+    save encoded, add(encoded, 4294967296)
+  write-u32-little(builder, encoded)
+
+task write-hex-32, mark private
+  take builder, like byte-builder
+  take hex-digest, like text
+
+  flex normalized, hex-digest
+  case is-absent(normalized)
+    save normalized, frozen-kernel-lock-digest()
+  case is-different(normalized.length, 64)
+    save normalized, digest-sha256-text(normalized)
+  firm raw-digest, export-micro-from-hex(normalized)
+  flex index, 0
+  walk case, is-below(index, 32)
+    firm octet
+      export-micro-byte-at
+        bind value, raw-digest
+        bind index
+        bind fallback, 0
+    builder.append-byte(octet)
+    save index, add(index, 1)
+
+task write-utf8-chunk, mark private
+  take builder, like byte-builder
+  take content, like text
+
+  firm encoded, export-micro-from-text(content)
+  write-u32-little(builder, export-micro-bytes-length(encoded))
+  builder.append(encoded)
+
+# Post-order level emission guarantees child_id < id (acyclic level DAG).
+# roam-reason: bounded by structural depth of finite universe expression
+task emit-level-node, mark private
+  mark roam
+  take encoder, like micro-wire-encoder
+  take level, like micro-expression
+  like number
+
+  firm tag, level.tag
+  case is-same(tag, 30)
+    firm identifier, encoder.level-count
+    encoder.levels-builder.append-byte(0)
+    save encoder.level-count, add(identifier, 1)
+    back identifier
+  case is-same(tag, 31)
+    firm inner-id, emit-level-node(encoder, level.children.get(0))
+    firm identifier, encoder.level-count
+    encoder.levels-builder.append-byte(1)
+    write-u32-little(encoder.levels-builder, inner-id)
+    save encoder.level-count, add(identifier, 1)
+    back identifier
+  case or(is-same(tag, 32), is-same(tag, 33))
+    firm left-id, emit-level-node(encoder, level.children.get(0))
+    firm right-id, emit-level-node(encoder, level.children.get(1))
+    firm identifier, encoder.level-count
+    encoder.levels-builder.append-byte(subtract(tag, 30))
+    write-u32-little(encoder.levels-builder, left-id)
+    write-u32-little(encoder.levels-builder, right-id)
+    save encoder.level-count, add(identifier, 1)
+    back identifier
+  firm name-id, encoder.intern-text(level.name)
+  firm identifier, encoder.level-count
+  encoder.levels-builder.append-byte(4)
+  write-u32-little(encoder.levels-builder, name-id)
+  save encoder.level-count, add(identifier, 1)
+  back identifier
+
+# Post-order term emission guarantees child_id < id (acyclic expression DAG).
+# roam-reason: bounded by structural depth of finite micro-kernel term
+task emit-term-node, mark private
+  mark roam
+  take encoder, like micro-wire-encoder
+  take term, like micro-expression
+  like number
+
+  firm tag, term.tag
+  case is-same(tag, 0)
+    firm identifier, encoder.term-count
+    encoder.terms-builder.append-byte(0)
+    write-u32-little(encoder.terms-builder, term.data)
+    save encoder.term-count, add(identifier, 1)
+    back identifier
+  case is-same(tag, 1)
+    firm name-id, encoder.intern-text(term.name)
+    firm identifier, encoder.term-count
+    encoder.terms-builder.append-byte(1)
+    write-u32-little(encoder.terms-builder, name-id)
+    save encoder.term-count, add(identifier, 1)
+    back identifier
+  case is-same(tag, 2)
+    firm level-id, emit-level-node(encoder, term.children.get(0))
+    firm identifier, encoder.term-count
+    encoder.terms-builder.append-byte(2)
+    write-u32-little(encoder.terms-builder, level-id)
+    save encoder.term-count, add(identifier, 1)
+    back identifier
+  flex child-ids, like list number
+    make list
+  walk term.children
+    take child
+    child-ids.push(emit-term-node(encoder, child))
+  firm identifier, encoder.term-count
+  encoder.terms-builder.append-byte(tag)
+  case or(is-same(tag, 3), is-same(tag, 4))
+    encoder.terms-builder.append-byte(term.data)
+  walk child-ids
+    take child-id
+    write-u32-little(encoder.terms-builder, child-id)
+  save encoder.term-count, add(identifier, 1)
+  back identifier
+
+task write-text-id-section, mark private
+  take builder, like byte-builder
+  take identifiers, like list number
+
+  write-u32-little(builder, identifiers.length)
+  walk identifiers
+    take identifier
+    write-u32-little(builder, identifier)
+
+# Serialize a micro-kernel module into canonical `.tproof-min` binary bytes
+# sealed with `lock-digest` and a trailing 32-byte SHA-256 digest.
+task serialize-micro-module
+  take module, like micro-module
+  take lock-digest, like text
+  like bytes
+
+  firm encoder, make micro-wire-encoder
+  walk module.constraints
+    take constraint
+    case is-same(constraint.tag, 35)
+      firm from-id, encoder.intern-text(constraint.children.get(0).name)
+      firm to-id, encoder.intern-text(constraint.children.get(1).name)
+      encoder.constraints-builder.append-byte(0)
+      write-u32-little(encoder.constraints-builder, from-id)
+      write-u32-little(encoder.constraints-builder, to-id)
+      write-i32-little(encoder.constraints-builder, constraint.data)
+      save encoder.constraint-count, add(encoder.constraint-count, 1)
+    case is-same(constraint.tag, 36)
+      firm left-id, emit-level-node(encoder, constraint.children.get(0))
+      firm right-id, emit-level-node(encoder, constraint.children.get(1))
+      firm target-id, emit-level-node(encoder, constraint.children.get(2))
+      encoder.constraints-builder.append-byte(1)
+      write-u32-little(encoder.constraints-builder, left-id)
+      write-u32-little(encoder.constraints-builder, right-id)
+      write-u32-little(encoder.constraints-builder, target-id)
+      save encoder.constraint-count, add(encoder.constraint-count, 1)
+
+  walk module.declarations
+    take declaration
+    firm name-id, encoder.intern-text(declaration.name)
+    firm type-id, emit-term-node(encoder, declaration.expected-type)
+    flex has-value, false
+    flex value-id, 0
+    case is-different(declaration.value.tag, -1)
+      save has-value, true
+      save value-id, emit-term-node(encoder, declaration.value)
+    encoder.declarations-builder.append-byte(declaration.kind)
+    write-u32-little(encoder.declarations-builder, name-id)
+    write-u32-little(encoder.declarations-builder, 0)
+    write-u32-little(encoder.declarations-builder, type-id)
+    fork
+      case has-value
+        encoder.declarations-builder.append-byte(1)
+        write-u32-little(encoder.declarations-builder, value-id)
+      miss
+        encoder.declarations-builder.append-byte(0)
+    write-u32-little(encoder.declarations-builder, declaration.axiom-flags)
+    save encoder.declaration-count, add(encoder.declaration-count, 1)
+
+  flex axiom-ids, like list number
+    make list
+  walk module.declared-axioms
+    take axiom-name
+    axiom-ids.push(encoder.intern-text(axiom-name))
+  flex open-ids, like list number
+    make list
+  walk module.declared-open-claims
+    take open-name
+    open-ids.push(encoder.intern-text(open-name))
+  flex oracle-ids, like list number
+    make list
+  walk module.declared-oracles
+    take oracle-name
+    oracle-ids.push(encoder.intern-text(oracle-name))
+  flex seal-path-ids, like list number
+    make list
+  walk module.import-seals
+    take seal
+    seal-path-ids.push(encoder.intern-text(seal.module-path))
+
+  firm output, make-byte-builder()
+  output.append-byte(84)
+  output.append-byte(80)
+  output.append-byte(77)
+  output.append-byte(78)
+  write-u32-little(output, 1)
+  write-hex-32(output, lock-digest)
+  write-u32-little(output, encoder.strings.length)
+  walk encoder.strings
+    take entry
+    write-utf8-chunk(output, entry)
+  write-u32-little(output, encoder.level-count)
+  output.append(encoder.levels-builder.finish())
+  write-u32-little(output, encoder.constraint-count)
+  output.append(encoder.constraints-builder.finish())
+  write-u32-little(output, encoder.term-count)
+  output.append(encoder.terms-builder.finish())
+  write-u32-little(output, encoder.declaration-count)
+  output.append(encoder.declarations-builder.finish())
+  write-text-id-section(output, axiom-ids)
+  write-text-id-section(output, open-ids)
+  write-text-id-section(output, oracle-ids)
+  write-u32-little(output, module.import-seals.length)
+  flex seal-index, 0
+  walk case, is-below(seal-index, module.import-seals.length)
+    write-u32-little(output, seal-path-ids.get(seal-index))
+    write-hex-32(output, module.import-seals.get(seal-index).digest)
+    save seal-index, add(seal-index, 1)
+
+  firm payload-bytes, output.finish()
+  firm trailer-bytes, export-micro-from-hex(digest-sha256-bytes-text(payload-bytes))
+  output.append(trailer-bytes)
+  back output.finish()
+
+# ---- Untrusted container + fording constructors (W + Sigma + Bit + Id) ----
+
+# Encode an inductive data container as `W(shape-type, position-family)`.
+task encode-inductive-container
+  take shape-type, like micro-expression
+  take position-family, like micro-expression
+  like micro-expression
+
+  back make-node(19, pair-terms(shape-type, position-family))
+
+# Encode a binary disjoint sum `left + right` via `Sigma(Bit, bit-elim)`.
+task encode-finite-sum-shape
+  take left-type, like micro-expression
+  take right-type, like micro-expression
+  like micro-expression
+
+  firm bit-type, make-node(15, make list)
+  firm type-one, make-one(2, make-one(31, make-node(30, make list)))
+  firm motive, make-node(4, pair-terms(bit-type, type-one))
+  firm branch-family
+    make-node
+      18
+      append-term
+        append-term(pair-terms(motive, left-type), right-type)
+        make-variable(0)
+  back make-node(6, pair-terms(bit-type, branch-family))
+
+# Encode an indexed family via Henry Ford equality:
+# `{ element : base-container | Id index-type (index-projection element) target-index }`.
+task encode-indexed-fording
+  take base-container, like micro-expression
+  take index-type, like micro-expression
+  take index-projection, like micro-expression
+  take target-index, like micro-expression
+  like micro-expression
+
+  firm lifted-index, shift-up(index-type, 1)
+  firm projected, shift-up(index-projection, 1).apply(make-variable(0))
+  firm equality
+    make-node
+      22
+      append-term(pair-terms(lifted-index, projected), shift-up(target-index, 1))
+  back make-node(6, pair-terms(base-container, equality))
+
+# ---- Untrusted lowering from `tproof-module` / `kernel-arena` ----
+
+form lowering-state, mark private
+  mark shared
+  link strings, like list text
+  link levels, like list level-node
+  link nodes, like list kernel-node
+  link error-code, like text
+    fall ''
+  link error-message, like text
+    fall ''
+
+  task fail
+    take self
+    take code, like text
+    take message, like text
+
+    case is-absent(self.error-code)
+      save self.error-code, code
+      save self.error-message, message
+
+task lower-quantity, mark private
+  take value, like quantity
+  like number
+
+  sift value
+    case zero
+      back 0
+    case one
+      back 1
+    case many
+      back 2
+
+task lookup-string, mark private
+  take state, like lowering-state
+  take identifier, like number
+  like text
+
+  case or(is-below(identifier, 0), is-minimum(identifier, state.strings.length))
+    state.fail('invalid-string-reference', 'String id {identifier} out of bounds')
+    back ''
+  back state.strings.get(identifier)
+
+# roam-reason: bounded by explicit fuel parameter (fails closed at <= 0)
+task lower-level-by-id, mark private
+  mark roam
+  take state, like lowering-state
+  take identifier, like number
+  take fuel, like number
+  like micro-expression
+
+  firm zero-level, make-node(30, make list)
+  case is-maximum(fuel, 0)
+    state.fail('lowering-depth-exceeded', 'Level lowering exceeded fuel limit')
+    back zero-level
+  case or(is-below(identifier, 0), is-minimum(identifier, state.levels.length))
+    state.fail('invalid-level-reference', 'Level id {identifier} out of bounds')
+    back zero-level
+  firm next-fuel, subtract(fuel, 1)
+  sift state.levels.get(identifier)
+    case level-zero
+      back zero-level
+    case level-successor
+      back
+        make-one
+          31
+          lower-level-by-id
+            bind state
+            bind identifier, inner-id
+            bind fuel, next-fuel
+    case level-maximum
+      firm left
+        lower-level-by-id
+          bind state
+          bind identifier, left-id
+          bind fuel, next-fuel
+      firm right
+        lower-level-by-id
+          bind state
+          bind identifier, right-id
+          bind fuel, next-fuel
+      back make-node(32, pair-terms(left, right))
+    case level-imax
+      firm left
+        lower-level-by-id
+          bind state
+          bind identifier, left-id
+          bind fuel, next-fuel
+      firm right
+        lower-level-by-id
+          bind state
+          bind identifier, right-id
+          bind fuel, next-fuel
+      back make-node(33, pair-terms(left, right))
+    case level-parameter
+      back make-named(34, lookup-string(state, name-id))
+
+# roam-reason: bounded by explicit fuel parameter (fails closed at <= 0)
+task lower-node-by-id, mark private
+  mark roam
+  take state, like lowering-state
+  take identifier, like number
+  take fuel, like number
+  like micro-expression
+
+  firm fallback, make-node(10, make list)
+  case is-maximum(fuel, 0)
+    state.fail('lowering-depth-exceeded', 'Term lowering exceeded fuel limit')
+    back fallback
+  case or(is-below(identifier, 0), is-minimum(identifier, state.nodes.length))
+    state.fail('invalid-node-reference', 'Node id {identifier} out of bounds')
+    back fallback
+  firm next-fuel, subtract(fuel, 1)
+  sift state.nodes.get(identifier)
+    case sort
+      firm level
+        lower-level-by-id
+          bind state
+          bind identifier, level-id
+          bind fuel, next-fuel
+      back make-one(2, level)
+    case bound
+      back make-variable(index)
+    case free
+      state.fail('free-variable-in-export', 'Unsubstituted free variable {free-id} cannot be exported')
+      back fallback
+    case constant
+      back make-named(1, lookup-string(state, name-id))
+    case application
+      firm function-term
+        lower-node-by-id
+          bind state
+          bind identifier, function-id
+          bind fuel, next-fuel
+      firm argument-term
+        lower-node-by-id
+          bind state
+          bind identifier, argument-id
+          bind fuel, next-fuel
+      back function-term.apply(argument-term)
+    case lambda
+      firm domain-term
+        lower-node-by-id
+          bind state
+          bind identifier, domain-id
+          bind fuel, next-fuel
+      firm body-term
+        lower-node-by-id
+          bind state
+          bind identifier, body-id
+          bind fuel, next-fuel
+      back make-node(4, pair-terms(domain-term, body-term)).with-data(lower-quantity(binder-quantity))
+    case pi
+      firm domain-term
+        lower-node-by-id
+          bind state
+          bind identifier, domain-id
+          bind fuel, next-fuel
+      firm body-term
+        lower-node-by-id
+          bind state
+          bind identifier, body-id
+          bind fuel, next-fuel
+      back make-node(3, pair-terms(domain-term, body-term)).with-data(lower-quantity(binder-quantity))
+    case let-bind
+      firm type-term
+        lower-node-by-id
+          bind state
+          bind identifier, type-id
+          bind fuel, next-fuel
+      firm value-term
+        lower-node-by-id
+          bind state
+          bind identifier, value-id
+          bind fuel, next-fuel
+      firm body-term
+        lower-node-by-id
+          bind state
+          bind identifier, body-id
+          bind fuel, next-fuel
+      firm abstraction, make-node(4, pair-terms(type-term, body-term)).with-data(2)
+      back abstraction.apply(value-term)
+    case literal-number
+      state.fail('unsupported-literal-node', 'Raw numeric literal must be lowered to W-type Nat before micro-kernel export')
+      back fallback
+    case literal-text
+      state.fail('unsupported-literal-node', 'Raw text literal must be lowered to W-type List before micro-kernel export')
+      back fallback
+    case projection
+      firm structure-term
+        lower-node-by-id
+          bind state
+          bind identifier, structure-id
+          bind fuel, next-fuel
+      case is-same(field-index, 0)
+        back make-one(8, structure-term)
+      case is-same(field-index, 1)
+        back make-one(9, structure-term)
+      state.fail('unsupported-projection-index', 'Projection field index {field-index} requires Sigma lowering')
+      back fallback
+    case metavariable
+      state.fail('unsolved-metavariable', 'Unsolved metavariable {meta-id} cannot enter micro-kernel')
+      back fallback
+    case quotient-type
+      firm carrier-term
+        lower-node-by-id
+          bind state
+          bind identifier, carrier-id
+          bind fuel, next-fuel
+      firm relation-term
+        lower-node-by-id
+          bind state
+          bind identifier, relation-id
+          bind fuel, next-fuel
+      back make-node(25, pair-terms(carrier-term, relation-term))
+    case quotient-mk
+      firm quotient-term
+        lower-node-by-id
+          bind state
+          bind identifier, quotient-type-id
+          bind fuel, next-fuel
+      firm value-term
+        lower-node-by-id
+          bind state
+          bind identifier, value-id
+          bind fuel, next-fuel
+      back make-node(26, pair-terms(quotient-term, value-term))
+    case quotient-lift
+      firm function-term
+        lower-node-by-id
+          bind state
+          bind identifier, function-id
+          bind fuel, next-fuel
+      firm respect-term
+        lower-node-by-id
+          bind state
+          bind identifier, respect-proof-id
+          bind fuel, next-fuel
+      firm target-term
+        lower-node-by-id
+          bind state
+          bind identifier, target-id
+          bind fuel, next-fuel
+      back make-node(27, append-term(pair-terms(function-term, respect-term), target-term))
+    case quotient-sound
+      firm quotient-term
+        lower-node-by-id
+          bind state
+          bind identifier, quotient-type-id
+          bind fuel, next-fuel
+      firm left-term
+        lower-node-by-id
+          bind state
+          bind identifier, left-id
+          bind fuel, next-fuel
+      firm right-term
+        lower-node-by-id
+          bind state
+          bind identifier, right-id
+          bind fuel, next-fuel
+      firm relation-proof-term
+        lower-node-by-id
+          bind state
+          bind identifier, relation-proof-id
+          bind fuel, next-fuel
+      back
+        make-node
+          28
+          append-term(append-term(pair-terms(quotient-term, left-term), right-term), relation-proof-term)
+
+task lower-declaration-kind, mark private
+  take state, like lowering-state
+  take kind, like declaration-kind
+  like number
+
+  sift kind
+    case definition-declaration
+      back 0
+    case theorem-declaration
+      back 1
+    case axiom-declaration
+      back 2
+    case inductive-declaration
+      state.fail('unlowered-inductive-declaration', 'Inductive declaration must be lowered to W-container before micro-kernel export')
+      back -1
+    case constructor-declaration
+      state.fail('unlowered-constructor-declaration', 'Constructor declaration must be lowered to sup before micro-kernel export')
+      back -1
+
+task make-failed-export, mark private
+  take code, like text
+  take message, like text
+  like micro-export-result
+
+  back
+    make micro-export-result
+      bind ok, false
+      bind error-code, code
+      bind error-message, message
+
+# Lower a decoded legacy `tproof-module` into canonical `.tproof-min` bytes.
+task lower-tproof-module-to-micro
+  take source-module, like tproof-module
+  take lock-digest, like text
+  like micro-export-result
+
+  flex effective-lock, lock-digest
+  case is-absent(effective-lock)
+    save effective-lock, frozen-kernel-lock-digest()
+  firm state
+    make lowering-state
+      bind strings, source-module.strings
+      bind levels, source-module.levels
+      bind nodes, source-module.nodes
+  firm target-module
+    make micro-module
+      bind lock-digest, effective-lock
+
+  walk source-module.import-seals
+    take seal
+    target-module.import-seals.push
+      make micro-import-seal
+        bind module-path, seal.module-path
+        bind digest, seal.signature-seal
+
+  walk source-module.declarations
+    take declaration
+    case is-absent(state.error-code)
+      firm name, lookup-string(state, declaration.name-id)
+      firm kind-code, lower-declaration-kind(state, declaration.kind)
+      firm expected-type
+        lower-node-by-id
+          bind state
+          bind identifier, declaration.type-id
+          bind fuel, 4096
+      flex value-term, make micro-expression
+      sift declaration.value-id
+        case none
+          case is-same(kind-code, 1)
+            state.fail('erased-theorem-proof-body', 'Theorem "{name}" has no proof body for micro-kernel verification')
+        case some
+          take value, name value-node-id
+          save value-term
+            lower-node-by-id
+              bind state
+              bind identifier, value-node-id
+              bind fuel, 4096
+      case is-absent(state.error-code)
+        target-module.declarations.push
+          make micro-declaration
+            bind kind, kind-code
+            bind name
+            bind expected-type
+            bind value, value-term
+            bind axiom-flags, declaration.axiom-bitmask
+
+  case is-present(state.error-code)
+    back make-failed-export(state.error-code, state.error-message)
+  firm raw-bytes, serialize-micro-module(target-module, effective-lock)
+  back
+    make micro-export-result
+      bind ok, true
+      bind module, target-module
+      bind raw-bytes
+
+# Lower a live `kernel-arena` and `kernel-environment` directly into
+# canonical `.tproof-min` bytes (including universe constraints and open claims).
+task export-arena-to-tproof-min
+  take arena, like kernel-arena
+  take environment, like arena-environment
+  take lock-digest, like text
+  like micro-export-result
+
+  flex effective-lock, lock-digest
+  case is-absent(effective-lock)
+    save effective-lock, frozen-kernel-lock-digest()
+  firm state
+    make lowering-state
+      bind strings, arena.strings
+      bind levels, arena.levels
+      bind nodes, arena.nodes
+  firm target-module
+    make micro-module
+      bind lock-digest, effective-lock
+
+  walk environment.universe-constraints
+    take edge
+    target-module.constraints.push
+      make-node(35, pair-terms(make-named(34, edge.from-level), make-named(34, edge.to-level))).with-data(edge.weight)
+
+  walk environment.open-declarations.keys()
+    take open-name
+    case environment.open-declarations.get-or(open-name, false)
+      target-module.declared-open-claims.push(open-name)
+
+  walk environment.declaration-order
+    take declaration-name
+    case and(is-absent(state.error-code), environment.declarations.has(declaration-name))
+      firm declaration, environment.declarations.get(declaration-name)
+      firm kind-code, lower-declaration-kind(state, declaration.kind)
+      firm expected-type
+        lower-node-by-id
+          bind state
+          bind identifier, declaration.type-id
+          bind fuel, 4096
+      flex value-term, make micro-expression
+      sift declaration.value-id
+        case none
+          case is-same(kind-code, 1)
+            state.fail('erased-theorem-proof-body', 'Theorem "{declaration.name}" has no proof body for micro-kernel verification')
+        case some
+          take value, name value-node-id
+          save value-term
+            lower-node-by-id
+              bind state
+              bind identifier, value-node-id
+              bind fuel, 4096
+      case is-absent(state.error-code)
+        target-module.declarations.push
+          make micro-declaration
+            bind kind, kind-code
+            bind name, declaration.name
+            bind expected-type
+            bind value, value-term
+            bind axiom-flags, declaration.axiom-bitmask
+
+  case is-present(state.error-code)
+    back make-failed-export(state.error-code, state.error-message)
+  firm raw-bytes, serialize-micro-module(target-module, effective-lock)
+  back
+    make micro-export-result
+      bind ok, true
+      bind module, target-module
+      bind raw-bytes

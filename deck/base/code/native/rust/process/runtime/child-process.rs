@@ -1,3 +1,4 @@
+// minimal-shim-ok: irreducible OS pipe byte-chunk read with wall-clock deadline
 // Child processes over std::process::Command, held by number. `start` spawns the command with all three streams piped,
 // or with `keep_input` the input passed through to this process's own and the other two piped (nothing to write to),
 // or with `attached` all three passed through to this process's own (nothing to read, so both streams have ended at
@@ -314,6 +315,30 @@ mod child_process {
         None
     }
 
+    // up to `max_bytes` (or all buffered bytes when <= 0) from the stream, keeping line marks aligned
+    fn take_chunk(held: &mut Stream, done: bool, max_bytes: i64) -> Option<Vec<u8>> {
+        if !held.bytes.is_empty() {
+            let count = if max_bytes > 0 {
+                (max_bytes as usize).min(held.bytes.len())
+            } else {
+                held.bytes.len()
+            };
+            let taken: Vec<u8> = held.bytes.drain(..count).collect();
+            let newlines = taken.iter().filter(|byte| **byte == b'\n').count();
+            for _ in 0..newlines {
+                held.marks.pop_front();
+            }
+            if held.bytes.is_empty() && (held.ended || done) {
+                held.marks.clear();
+            }
+            return Some(taken);
+        }
+        if held.ended || done {
+            return Some(Vec::new());
+        }
+        None
+    }
+
     pub async fn start(
         command: String,
         argument_list: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
@@ -580,6 +605,45 @@ mod child_process {
             }
             super::__term_sleep(2).await;
         }
+    }
+
+    pub async fn read_chunk(handle: i64, error: bool, maximum_bytes: i64, timeout_milliseconds: i64) -> Vec<u8> {
+        let deadline = if timeout_milliseconds > 0 {
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(timeout_milliseconds as u64))
+        } else {
+            None
+        };
+        loop {
+            let (out, err, done) = match looked(handle) {
+                Some(found) => found,
+                None => return Vec::new(),
+            };
+            let stream = if error { err } else { out };
+            if let Ok(mut held) = stream.lock() {
+                if let Some(chunk) = take_chunk(&mut held, done, maximum_bytes) {
+                    return chunk;
+                }
+            }
+            if let Some(limit) = deadline {
+                if std::time::Instant::now() >= limit {
+                    return Vec::new();
+                }
+            }
+            super::__term_sleep(2).await;
+        }
+    }
+
+    pub fn stream_ended(handle: i64, error: bool) -> bool {
+        let (out, err, done) = match looked(handle) {
+            Some(found) => found,
+            None => return true,
+        };
+        let stream = if error { err } else { out };
+        let answer = match stream.lock() {
+            Ok(held) => held.bytes.is_empty() && (held.ended || done),
+            Err(_) => true,
+        };
+        answer
     }
 
     // write to stdin on the runtime worker pool so a full pipe buffer never stalls the executor thread

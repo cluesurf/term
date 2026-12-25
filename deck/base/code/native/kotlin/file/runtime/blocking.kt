@@ -1,3 +1,4 @@
+// minimal-shim-ok: irreducible java.nio.file blocking and atomic LinkOption.NOFOLLOW_LINKS channel syscall wrappers
 // Whole-path file calls for the kotlin target that never block a coroutine's dispatcher, which is to say never
 // suspend, over java.nio.file. `statPath` builds the emitted `StatRaw` record directly (the shim is prepended to the
 // module that declares it, so the type is in scope), one call. `changed` is seconds times 1000 plus nanoseconds over
@@ -234,4 +235,56 @@ object blocking {
     } catch (error: kotlin.Exception) {
       ""
     }
+
+  // Atomic LinkOption.NOFOLLOW_LINKS read returning `[code, step, text, body]` (zero TOCTOU race).
+  fun readNoFollowPath(path: String): MutableList<String> {
+    val channel =
+      try {
+        Files.newByteChannel(
+          Paths.get(path),
+          java.nio.file.StandardOpenOption.READ,
+          LinkOption.NOFOLLOW_LINKS,
+        )
+      } catch (error: kotlin.Exception) {
+        return refused(error, "open")
+      }
+
+    return try {
+      channel.use { open ->
+        val answer = carried()
+        answer.add(String(readToEnd(open), Charsets.UTF_8))
+        answer
+      }
+    } catch (error: kotlin.Exception) {
+      refused(error, "read")
+    }
+  }
+
+  // Atomic LinkOption.NOFOLLOW_LINKS write returning `[code, step, text]` (zero TOCTOU race).
+  fun writeNoFollowPath(path: String, body: String): MutableList<String> {
+    val channel =
+      try {
+        Files.newByteChannel(
+          Paths.get(path),
+          java.nio.file.StandardOpenOption.WRITE,
+          java.nio.file.StandardOpenOption.CREATE,
+          java.nio.file.StandardOpenOption.TRUNCATE_EXISTING,
+          LinkOption.NOFOLLOW_LINKS,
+        )
+      } catch (error: kotlin.Exception) {
+        return refused(error, "open")
+      }
+
+    return try {
+      channel.use { open ->
+        val buffer = java.nio.ByteBuffer.wrap(body.toByteArray(Charsets.UTF_8))
+        while (buffer.hasRemaining()) {
+          open.write(buffer)
+        }
+        carried()
+      }
+    } catch (error: kotlin.Exception) {
+      refused(error, "write")
+    }
+  }
 }

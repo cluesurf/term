@@ -28,18 +28,17 @@ object strings {
         while (b > a) { val c = s.codePointBefore(b); if (!white(c)) break; b -= Character.charCount(c) }
         return s.substring(a, b)
     }
-    fun repeated(s: String, n: Long): String = if (n > 0) s.repeat(n.toInt()) else ""
+    fun repeated(s: String, n: Long): String = if (n <= 0L || s.isEmpty()) "" else s.repeat(Math.toIntExact(n))
     fun contains(s: String, part: String): Boolean = s.contains(part)
     fun startsWith(s: String, prefix: String): Boolean = s.startsWith(prefix)
     fun endsWith(s: String, suffix: String): Boolean = s.endsWith(suffix)
     fun replace(s: String, from: String, to: String): String = s.replace(from, to)
-    // both bounds clamped to the text, and a start after the end swapped with it, as TermText.substring does
+    // Unicode scalar value slice `[start, end)`: clamp `< 0` to `0`, `> len` to `len`, `start >= end` -> `""`
     fun slice(s: String, start: Long, end: Long): String {
-        var x = kotlin.comparisons.maxOf(start, 0L)
-        var y = kotlin.comparisons.maxOf(end, 0L)
-        if (x > y) { val t = x; x = y; y = t }
+        if (end <= 0L || start >= end) return ""
+        val x = kotlin.comparisons.maxOf(start, 0L)
         val a = unit(s, x)
-        val b = a + unit(s.substring(a), y - x)
+        val b = a + unit(s.substring(a), end - x)
         return s.substring(a, b)
     }
     fun sliceFrom(s: String, start: Long): String = s.substring(unit(s, kotlin.comparisons.maxOf(start, 0L)))

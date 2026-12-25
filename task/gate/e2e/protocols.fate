@@ -1,0 +1,541 @@
+# Live Content-Length JSON-RPC 2.0 stdio protocol handshakes in
+# 100% pure Fate over `@fate/base/process/child` with bounded
+# wall-clock deadlines (zero Node on PATH):
+# - `fate serve language` (LSP: `initialize` -> `initialized` ->
+#   `textDocument/didOpen` -> `shutdown` -> `exit`)
+# - `fate serve mcp` (MCP: `initialize` -> `notifications/initialized`
+#   -> `tools/list` -> `ping` -> `exit` / stdin EOF).
+
+load @fate/base/bytes
+  find byte-at-or
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+  find to-text, name bytes-to-text
+
+load @fate/base/clock
+  find read-nanoseconds
+
+load @fate/base/file/blocking
+  find read, name read-file-text
+
+load @fate/base/json
+  find parse, name json-parse
+  find field-number
+  find get-field
+  find is-object
+  find is-array
+
+load @fate/base/json/check
+  find check-json
+
+load @fate/base/list
+  find list
+
+load @fate/base/path
+  find join, name path-join
+
+load @fate/base/process
+  find child
+
+load @fate/base/process/child
+  find start
+  find write
+  find close
+  find stop
+  find wait, name wait-child
+  find read-stdout-exact
+
+load @fate/base/process/current
+  find read, name read-current-process
+
+load @fate/base/text
+  find contains, name text-contains
+  find split
+  find starts-with
+  find to-lower-case
+  find trim
+
+load @fate/base/text/number
+  find parse-integer
+
+load ./environment
+  find e2e-workspace
+  find build-isolated-environment
+  find collect-stripped-variables
+
+load ./report
+  find e2e-suite-report
+  find begin-phase
+  find end-phase
+  find escape-json-text
+  find record-check
+
+form json-rpc-frame
+  link ok, like boolean
+  link body, like text
+  link timed-out, like boolean
+  link ended, like boolean
+  link reason, like text
+
+task file-uri-of, mark private
+  take absolute-path, like text
+  like text
+
+  firm forward, absolute-path.replace-all('\\', '/')
+
+  case starts-with(forward, '/')
+    back 'file://{forward}'
+
+  back 'file:///{forward}'
+
+task send-json-rpc-frame
+  mark private
+  mark async
+  take process-child, like child
+  take json-body, like text
+
+  firm byte-count, bytes-length(bytes-from-text(json-body))
+  firm framed, 'Content-Length: {byte-count}\r\n\r\n{json-body}'
+
+  write(process-child, framed)
+
+task remaining-budget-milliseconds, mark private
+  take start-nanoseconds, like number
+  take timeout-milliseconds, like number
+  like number
+
+  firm elapsed-milliseconds, divide(subtract(read-nanoseconds(), start-nanoseconds), 1000000)
+
+  back subtract(timeout-milliseconds, elapsed-milliseconds)
+
+task read-json-rpc-frame
+  mark private
+  mark async
+  take process-child, like child
+  take timeout-milliseconds, like number
+  like json-rpc-frame
+
+  firm started, read-nanoseconds()
+  flex header-parts, make list
+  flex separator-state, 0
+  flex header-bytes-read, 0
+
+  # Scan Content-Length header bytes until `\r\n\r\n` (capped at 16 KiB)
+  walk case, and(is-below(separator-state, 4), is-below(header-bytes-read, 16384))
+    firm left-milliseconds, remaining-budget-milliseconds(started, timeout-milliseconds)
+
+    case is-maximum(left-milliseconds, 0)
+      back
+        make json-rpc-frame
+          bind ok, false
+          bind body, ''
+          bind timed-out, true
+          bind ended, false
+          bind reason, 'timed out waiting for Content-Length header'
+
+    firm byte-chunk
+      read-stdout-exact
+        bind child, process-child
+        bind count, 1
+        bind timeout-milliseconds, left-milliseconds
+
+    case byte-chunk.timed-out
+      back
+        make json-rpc-frame
+          bind ok, false
+          bind body, ''
+          bind timed-out, true
+          bind ended, false
+          bind reason, 'timed out reading header byte'
+
+    case byte-chunk.ended
+      back
+        make json-rpc-frame
+          bind ok, false
+          bind body, ''
+          bind timed-out, false
+          bind ended, true
+          bind reason, 'server closed stdout before header completed'
+
+    firm octet
+      byte-at-or
+        bind value, byte-chunk.data
+        bind index, 0
+        bind fallback, 0
+    header-parts.push(bytes-to-text(byte-chunk.data))
+    save header-bytes-read, add(header-bytes-read, 1)
+
+    fork
+      case and(is-equal(separator-state, 0), is-equal(octet, 13))
+        save separator-state, 1
+      case and(is-equal(separator-state, 1), is-equal(octet, 10))
+        save separator-state, 2
+      case and(is-equal(separator-state, 2), is-equal(octet, 13))
+        save separator-state, 3
+      case and(is-equal(separator-state, 3), is-equal(octet, 10))
+        save separator-state, 4
+      case is-equal(octet, 13)
+        save separator-state, 1
+      miss
+        save separator-state, 0
+
+  case is-unequal(separator-state, 4)
+    back
+      make json-rpc-frame
+        bind ok, false
+        bind body, ''
+        bind timed-out, false
+        bind ended, false
+        bind reason, 'header exceeded 16 KiB without terminator'
+
+  firm header-text, header-parts.join('')
+  flex content-length, -1
+
+  walk split(header-text.replace-all('\r\n', '\n'), '\n')
+    take raw-line
+    firm lowered, to-lower-case(trim(raw-line))
+
+    case starts-with(lowered, 'content-length:')
+      firm digits, trim(lowered.substring(15))
+
+      fork
+        mark unsafe
+        save content-length, parse-integer(digits)
+      halt take
+        take problem
+        firm ignored, problem
+
+  case is-below(content-length, 0)
+    back
+      make json-rpc-frame
+        bind ok, false
+        bind body, ''
+        bind timed-out, false
+        bind ended, false
+        bind reason, 'missing or invalid Content-Length header'
+
+  firm body-budget, remaining-budget-milliseconds(started, timeout-milliseconds)
+
+  case is-maximum(body-budget, 0)
+    back
+      make json-rpc-frame
+        bind ok, false
+        bind body, ''
+        bind timed-out, true
+        bind ended, false
+        bind reason, 'timed out before body read'
+
+  firm body-chunk
+    read-stdout-exact
+      bind child, process-child
+      bind count, content-length
+      bind timeout-milliseconds, body-budget
+
+  case body-chunk.timed-out
+    back
+      make json-rpc-frame
+        bind ok, false
+        bind body, ''
+        bind timed-out, true
+        bind ended, false
+        bind reason, 'timed out reading {content-length}-byte JSON-RPC body'
+
+  case body-chunk.ended
+    back
+      make json-rpc-frame
+        bind ok, false
+        bind body, ''
+        bind timed-out, false
+        bind ended, true
+        bind reason, 'EOF before {content-length}-byte JSON-RPC body completed'
+
+  back
+    make json-rpc-frame
+      bind ok, true
+      bind body, bytes-to-text(body-chunk.data)
+      bind timed-out, false
+      bind ended, false
+      bind reason, ''
+
+task response-matches-id, mark private
+  take body-text, like text
+  take wanted-id, like number
+  like boolean
+
+  fork
+    mark unsafe
+    check-json(body-text)
+    firm document, json-parse(body-text)
+    firm raw-id, field-number(document, 'id')
+    back is-equal(raw-id, wanted-id)
+  halt take
+    take problem
+    back false
+
+task wait-for-json-rpc-id
+  mark private
+  mark async
+  take process-child, like child
+  take wanted-id, like number
+  take timeout-milliseconds, like number
+  like json-rpc-frame
+
+  firm started, read-nanoseconds()
+  flex attempts, 0
+
+  # Skip unsolicited notifications (e.g. publishDiagnostics) until matching id arrives
+  walk case, is-below(attempts, 32)
+    firm left-milliseconds, remaining-budget-milliseconds(started, timeout-milliseconds)
+
+    case is-maximum(left-milliseconds, 0)
+      back
+        make json-rpc-frame
+          bind ok, false
+          bind body, ''
+          bind timed-out, true
+          bind ended, false
+          bind reason, 'timed out waiting for response id {wanted-id}'
+
+    firm frame, read-json-rpc-frame(process-child, left-milliseconds)
+
+    case not(frame.ok)
+      back frame
+
+    case response-matches-id(frame.body, wanted-id)
+      back frame
+
+    save attempts, add(attempts, 1)
+
+  back
+    make json-rpc-frame
+      bind ok, false
+      bind body, ''
+      bind timed-out, false
+      bind ended, false
+      bind reason, 'exceeded notification skip limit waiting for id {wanted-id}'
+
+lace render-lsp-initialize
+  mark braces, 2
+  take process-id, like number
+  take root-uri, like text
+
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":{{process-id}},"rootUri":"{{escape-json-text(root-uri)}}","capabilities":{}}}'
+
+lace render-lsp-did-open
+  mark braces, 2
+  take document-uri, like text
+  take source-text, like text
+
+  '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"{{escape-json-text(document-uri)}}","languageId":"fate","version":1,"text":"{{escape-json-text(source-text)}}"}}}'
+
+lace render-mcp-initialize
+  mark braces, 2
+
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"fate-e2e","version":"1.0.0"}}}'
+
+task verify-lsp-capabilities, mark private
+  take response-body, like text
+  like boolean
+
+  fork
+    mark unsafe
+    check-json(response-body)
+    firm document, json-parse(response-body)
+    firm result-field, get-field(document, 'result')
+    firm capabilities-field, get-field(result-field, 'capabilities')
+    back and(is-object(result-field), is-object(capabilities-field))
+  halt take
+    take problem
+    back false
+
+task verify-mcp-tools-list, mark private
+  take response-body, like text
+  like boolean
+
+  fork
+    mark unsafe
+    check-json(response-body)
+    firm document, json-parse(response-body)
+    firm result-field, get-field(document, 'result')
+    firm tools-field, get-field(result-field, 'tools')
+    back and(is-object(result-field), is-array(tools-field))
+  halt take
+    take problem
+    back false
+
+task verify-mcp-initialize-result, mark private
+  take response-body, like text
+  like boolean
+
+  fork
+    mark unsafe
+    check-json(response-body)
+    firm document, json-parse(response-body)
+    firm result-field, get-field(document, 'result')
+    back is-object(result-field)
+  halt take
+    take problem
+    back false
+
+task run-lsp-handshake
+  mark private
+  mark async
+  take workspace, like e2e-workspace
+  take project-directory, like text
+  take report, like e2e-suite-report
+
+  firm environment-map, build-isolated-environment(workspace, 'zero-node')
+  firm stripped, collect-stripped-variables()
+
+  flex arguments, make list
+  arguments.push('serve')
+  arguments.push('language')
+
+  fork
+    mark unsafe
+    firm server
+      start
+        bind command, workspace.binary-path
+        bind argument-list, arguments
+        bind directory, project-directory
+        bind environment, environment-map
+        bind limit, 20000
+        bind group, true
+        bind without, stripped
+
+    firm process-id, read-current-process().id
+    firm root-uri, file-uri-of(project-directory)
+    firm initialize-body, lace render-lsp-initialize(process-id, root-uri)
+    send-json-rpc-frame(server, initialize-body)
+
+    firm initialize-reply
+      wait-for-json-rpc-id
+        bind process-child, server
+        bind wanted-id, 1
+        bind timeout-milliseconds, 10000
+    firm initialized-ok, and(initialize-reply.ok, verify-lsp-capabilities(initialize-reply.body))
+
+    send-json-rpc-frame(server, '{"jsonrpc":"2.0","method":"initialized","params":{}}')
+
+    firm math-path, path-join(path-join(project-directory, 'code'), 'math.fate')
+    firm math-text, read-file-text(math-path)
+    firm did-open-body, lace render-lsp-did-open(file-uri-of(math-path), math-text)
+    send-json-rpc-frame(server, did-open-body)
+
+    send-json-rpc-frame(server, '{"jsonrpc":"2.0","id":2,"method":"shutdown","params":null}')
+    firm shutdown-reply
+      wait-for-json-rpc-id
+        bind process-child, server
+        bind wanted-id, 2
+        bind timeout-milliseconds, 10000
+
+    send-json-rpc-frame(server, '{"jsonrpc":"2.0","method":"exit","params":null}')
+    close(server)
+
+    firm settled, wait-child(server)
+    firm clean-exit, and(is-equal(settled.code, 0), not(text-contains(settled.error, 'panicked at')))
+
+    record-check
+      bind report, report
+      bind name, 'fate serve language completes live Content-Length LSP handshake with zero Node'
+      bind passed, and(initialized-ok, shutdown-reply.ok, clean-exit)
+      bind detail, 'init={initialized-ok} shutdown={shutdown-reply.ok} exit={settled.code} {initialize-reply.reason} {shutdown-reply.reason}'
+
+  halt take
+    take problem
+    record-check
+      bind report, report
+      bind name, 'fate serve language completes live Content-Length LSP handshake with zero Node'
+      bind passed, false
+      bind detail, 'LSP handshake aborted by exception or timeout'
+
+task run-mcp-handshake
+  mark private
+  mark async
+  take workspace, like e2e-workspace
+  take project-directory, like text
+  take report, like e2e-suite-report
+
+  firm environment-map, build-isolated-environment(workspace, 'zero-node')
+  firm stripped, collect-stripped-variables()
+
+  flex arguments, make list
+  arguments.push('serve')
+  arguments.push('mcp')
+
+  fork
+    mark unsafe
+    firm server
+      start
+        bind command, workspace.binary-path
+        bind argument-list, arguments
+        bind directory, project-directory
+        bind environment, environment-map
+        bind limit, 20000
+        bind group, true
+        bind without, stripped
+
+    firm initialize-body, lace render-mcp-initialize()
+    send-json-rpc-frame(server, initialize-body)
+
+    firm initialize-reply
+      wait-for-json-rpc-id
+        bind process-child, server
+        bind wanted-id, 1
+        bind timeout-milliseconds, 10000
+    firm initialized-ok, and(initialize-reply.ok, verify-mcp-initialize-result(initialize-reply.body))
+
+    send-json-rpc-frame(server, '{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}')
+    send-json-rpc-frame(server, '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}')
+
+    firm tools-reply
+      wait-for-json-rpc-id
+        bind process-child, server
+        bind wanted-id, 2
+        bind timeout-milliseconds, 10000
+    firm tools-ok, and(tools-reply.ok, verify-mcp-tools-list(tools-reply.body))
+
+    send-json-rpc-frame(server, '{"jsonrpc":"2.0","id":3,"method":"ping","params":{}}')
+    firm ping-reply
+      wait-for-json-rpc-id
+        bind process-child, server
+        bind wanted-id, 3
+        bind timeout-milliseconds, 10000
+
+    send-json-rpc-frame(server, '{"jsonrpc":"2.0","method":"exit","params":null}')
+    close(server)
+
+    firm settled, wait-child(server)
+    firm clean-exit, and(is-equal(settled.code, 0), not(text-contains(settled.error, 'panicked at')))
+
+    record-check
+      bind report, report
+      bind name, 'fate serve mcp completes live Content-Length MCP handshake with zero Node'
+      bind passed, and(initialized-ok, tools-ok, ping-reply.ok, clean-exit)
+      bind detail, 'init={initialized-ok} tools={tools-ok} ping={ping-reply.ok} exit={settled.code} {initialize-reply.reason} {tools-reply.reason}'
+
+  halt take
+    take problem
+    record-check
+      bind report, report
+      bind name, 'fate serve mcp completes live Content-Length MCP handshake with zero Node'
+      bind passed, false
+      bind detail, 'MCP handshake aborted by exception or timeout'
+
+task run-protocol-checks, mark async
+  take workspace, like e2e-workspace
+  take project-directory, like text
+  take report, like e2e-suite-report
+
+  begin-phase(report, 'protocols')
+
+  run-lsp-handshake
+    bind workspace, workspace
+    bind project-directory, project-directory
+    bind report, report
+  run-mcp-handshake
+    bind workspace, workspace
+    bind project-directory, project-directory
+    bind report, report
+
+  end-phase(report)

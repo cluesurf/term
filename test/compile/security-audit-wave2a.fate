@@ -12,9 +12,75 @@
 #   WAT identifier sanitizing, and checked `i64` overflow/div traps
 # - B-M2: SQL identifier/comment/boolean rewriting and CSS escaping
 # - B-M3: JSON `__proto__` prototype-pollution immunity
+# - B-H7: `system-ipc.rs` forged fd & socket validation,
+#   `system-lock.rs` `O_NOFOLLOW` & opaque handle table
+# - B-H8: `cask.rs` `%2e%2e` URI traversal & invalid `data_path`
+# - B-M4: `aio.rs` temporary `prefix`/`suffix` traversal guards
+# - B-M5: `signal-sender.rs` `pid <= 0` & invalid signal number
 
 load @fate/base/bit
   find unsigned-shift-right
+
+load @fate/base/bytes
+  find from-text, name bytes-from-text
+
+load @fate/base/environment
+  find current-directory
+
+load @fate/base/environment/path
+  find known-directory
+
+load @fate/base/file/blocking
+  find exists, name path-exists
+  find make-folder-link
+  find read, name read-file-text
+  find write-path
+
+load @fate/base/file/create
+  find make-folder
+
+load @fate/base/file/remove
+  find remove-all
+
+load @fate/base/file/temporary
+  find make, name make-temporary
+
+load @fate/base/machine
+  find read-runtime
+
+load @fate/base/path
+  find directory, name path-directory
+  find join, name path-join
+
+load @fate/base/process/signal
+  find send-signal
+
+load @fate/base/result
+  find result
+
+load @fate/base/system/ipc
+  find ipc-accept
+  find ipc-close-connection
+  find ipc-close-server
+  find ipc-connection
+  find ipc-listen
+  find ipc-send-frame
+  find ipc-server
+  find make-ipc-frame-decoder
+  find make-named-pipe-address
+  find make-unix-socket-address
+  find validate-ipc-address
+
+load @fate/base/system/lock
+  find current-lock-process-id
+  find file-lock
+  find is-lock-process-alive
+  find lock-mode
+  find release-file-lock
+  find try-acquire-file-lock
+
+load @fate/base/uuid
+  find version4
 
 load @fate/base/float
   find natural-logarithm
@@ -744,3 +810,280 @@ test 'B-M2: SQL identifier validation, comment newline stripping, quote-safe SQL
   want not(text-contains(escaped-css, '\n'))
   want not(text-contains(escaped-css, '\r'))
   want not(text-contains(escaped-css, form-feed))
+
+# ---- 9. B-H7, B-H8, B-M4, B-M5: Rust runtime shim security guards ----
+
+task find-repository-root, mark private
+  like text
+
+  flex cursor, current-directory()
+  flex depth, 0
+
+  walk case, is-below(depth, 10)
+    case path-exists(path-join(cursor, 'deck/base/deck.fate'))
+      back cursor
+
+    firm parent, path-directory(cursor)
+
+    case is-same(parent, cursor)
+      back cursor
+
+    save cursor, parent
+    save depth, add(depth, 1)
+
+  back current-directory()
+
+task is-result-okay, mark private
+  suit value
+  suit problem
+  take outcome
+    like result
+      like value
+      like problem
+  like boolean
+
+  sift outcome
+    case okay
+      back true
+    case error
+      back false
+
+test 'B-H7: system-ipc rejects invalid socket addresses and forged handles and system-lock enforces O_NOFOLLOW'
+  # Positive control: valid Unix domain socket path passes validation.
+  firm valid-socket, make-unix-socket-address('/tmp/fate-ipc-ok.sock')
+
+  want is-result-okay(validate-ipc-address(valid-socket))
+
+  # Negative controls: empty path, >104-byte POSIX sun_path, embedded NUL,
+  # and named pipe containing path separators are all refused.
+  firm empty-socket, make-unix-socket-address('')
+  firm overlong-socket
+    make-unix-socket-address
+      '/tmp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.sock'
+  firm nul-socket, make-unix-socket-address('/tmp/bad{rune-to-text(0)}sock')
+  firm bad-pipe, make-named-pipe-address('bad/pipe\\name')
+
+  want not(is-result-okay(validate-ipc-address(empty-socket)))
+  want not(is-result-okay(validate-ipc-address(overlong-socket)))
+  want not(is-result-okay(validate-ipc-address(nul-socket)))
+  want not(is-result-okay(validate-ipc-address(bad-pipe)))
+
+  # Forged server and connection IDs (including stdout fd 1 and negative IDs)
+  # must fail closed without closing or writing unrelated descriptors.
+  firm forged-server
+    make ipc-server
+      bind server-id, 1
+      bind address, valid-socket
+      bind closed, false
+      bind maximum-frame-bytes, 4096
+  firm forged-accept
+    ipc-accept
+      bind server, forged-server
+      bind timeout-milliseconds, 5
+      wait true
+
+  want not(is-result-okay(forged-accept))
+  want not(ipc-close-server(forged-server, wait true))
+
+  firm forged-connection
+    make ipc-connection
+      bind connection-id, 1
+      bind address, valid-socket
+      bind decoder, make-ipc-frame-decoder(4096)
+      bind closed, false
+  firm forged-send
+    ipc-send-frame
+      bind connection, forged-connection
+      bind payload, bytes-from-text('forged')
+      wait true
+
+  want not(is-result-okay(forged-send))
+  want not(ipc-close-connection(forged-connection, wait true))
+
+  # System lock: positive live acquire/release and negative forged handle /
+  # invalid process ID checks.
+  firm scratch-root
+    path-join(known-directory('temp'), 'fate-wave2a-lock-{version4()}')
+
+  make-folder(scratch-root)
+
+  firm real-lock-path, path-join(scratch-root, 'real.lock')
+  firm acquired, try-acquire-file-lock(real-lock-path, make lock-mode.exclusive)
+
+  want is-result-okay(acquired)
+
+  sift acquired
+    case okay
+      take value, name held-lock
+      want is-result-okay(release-file-lock(held-lock))
+      want not(is-result-okay(release-file-lock(held-lock)))
+    case error
+      want false
+
+  firm forged-lock
+    make file-lock
+      bind handle-id, 1
+      bind path, real-lock-path
+      bind mode, make lock-mode.exclusive
+      bind process-id, 1
+      bind acquired-at-milliseconds, 0
+      bind released, false
+
+  want not(is-result-okay(release-file-lock(forged-lock)))
+  want is-lock-process-alive(current-lock-process-id())
+  want not(is-lock-process-alive(0))
+  want not(is-lock-process-alive(-1))
+  want not(is-lock-process-alive(2147483648))
+
+  # On native Rust, also verify live non-socket refusal in system-ipc and
+  # live O_NOFOLLOW symlink refusal in system-lock.
+  case is-same(read-runtime(), 'rust')
+    firm regular-file, path-join(scratch-root, 'not-a-socket.txt')
+
+    want write-path(regular-file, 'keep-me')
+
+    firm listen-on-file
+      ipc-listen
+        bind address, make-unix-socket-address(regular-file)
+        bind maximum-frame-bytes, 4096
+        wait true
+
+    want not(is-result-okay(listen-on-file))
+    want path-exists(regular-file)
+    want is-same(read-file-text(regular-file), 'keep-me')
+
+    firm symlink-lock, path-join(scratch-root, 'symlink.lock')
+
+    want make-folder-link(regular-file, symlink-lock)
+    want not(is-result-okay(try-acquire-file-lock(symlink-lock, make lock-mode.exclusive)))
+
+  remove-all(scratch-root)
+
+  # Verify the Rust runtime shims preserve opaque handle tables, socket-only
+  # unlink checks, and O_NOFOLLOW lock opens.
+  firm repository-root, find-repository-root()
+  firm ipc-shim
+    read-file-text(path-join(repository-root, 'deck/base/code/native/rust/runtime/system-ipc.rs'))
+  firm lock-shim
+    read-file-text(path-join(repository-root, 'deck/base/code/native/rust/runtime/system-lock.rs'))
+
+  want text-contains(ipc-shim, 'meta.file_type().is_socket()')
+  want text-contains(ipc-shim, 'SERVERS')
+  want text-contains(ipc-shim, 'CONNECTIONS')
+  want text-contains(ipc-shim, 'if server_id <= 0')
+  want text-contains(ipc-shim, 'if connection_id <= 0')
+  want not(text-contains(ipc-shim, 'from_raw_fd'))
+
+  want text-contains(lock-shim, 'libc::O_NOFOLLOW')
+  want text-contains(lock-shim, 'LOCKS')
+  want text-contains(lock-shim, 'if handle_id <= 0')
+  want text-contains(lock-shim, 'process_id <= 0 || process_id > i32::MAX as i64')
+  want text-contains(lock-shim, 'symlink_metadata')
+
+test 'B-H8: cask Rust runtime rejects percent-encoded traversal URIs and invalid data-path app names'
+  firm repository-root, find-repository-root()
+  firm cask-shim
+    read-file-text(path-join(repository-root, 'deck/native/code/cask/rust/runtime/cask.rs'))
+
+  # URI decoding must percent-decode `%2e%2e` before checking ParentDir and
+  # must canonicalize both target and root before prefix confinement.
+  want text-contains(cask-shim, 'fn percent_decode_bytes(')
+  want text-contains(cask-shim, 'if decoded == 0')
+  want text-contains(cask-shim, 'fn file_uri_to_path(')
+  want text-contains(cask-shim, 'std::path::Component::ParentDir')
+  want text-contains(cask-shim, 'std::fs::canonicalize(&target_path)')
+  want text-contains(cask-shim, 'canonical_target.starts_with(&canonical_root)')
+
+  # `data_path` must reject empty, `.`, `..`, and non-alphanumeric traversal
+  # names and fail closed with an empty string.
+  want text-contains(cask-shim, 'fn is_valid_app_name(')
+  want text-contains(cask-shim, '!name.contains("..")')
+  want text-contains(cask-shim, 'if !is_valid_app_name(&name)')
+  want text-contains(cask-shim, 'authority.contains(\'@\')')
+
+test 'B-M4: temporary file creation rejects traversal affixes in prefix and suffix'
+  # Positive control: clean prefix and suffix create a real temp file.
+  firm safe-temporary
+    make-temporary
+      bind kind, 'file'
+      bind prefix, 'fate-safe-'
+      bind suffix, '.txt'
+      wait true
+
+  want is-present(safe-temporary)
+  want path-exists(safe-temporary)
+  remove-all(safe-temporary)
+
+  # Negative controls on native Rust: path separators and `..` in prefix or
+  # suffix must fail closed with an empty path.
+  case is-same(read-runtime(), 'rust')
+    firm escaped-prefix
+      make-temporary
+        bind kind, 'file'
+        bind prefix, '../escape-'
+        bind suffix, ''
+        wait true
+    firm slash-prefix
+      make-temporary
+        bind kind, 'file'
+        bind prefix, 'sub/dir-'
+        bind suffix, ''
+        wait true
+    firm backslash-prefix
+      make-temporary
+        bind kind, 'file'
+        bind prefix, 'sub\\dir-'
+        bind suffix, ''
+        wait true
+    firm slash-suffix
+      make-temporary
+        bind kind, 'file'
+        bind prefix, 'ok-'
+        bind suffix, '/../evil'
+        wait true
+    firm parent-suffix
+      make-temporary
+        bind kind, 'directory'
+        bind prefix, 'ok-'
+        bind suffix, '..'
+        wait true
+
+    want is-absent(escaped-prefix)
+    want is-absent(slash-prefix)
+    want is-absent(backslash-prefix)
+    want is-absent(slash-suffix)
+    want is-absent(parent-suffix)
+
+  # Verify the Rust aio shim keeps the affix validator and exclusive 0o600/0o700
+  # permissions.
+  firm repository-root, find-repository-root()
+  firm aio-shim
+    read-file-text(path-join(repository-root, 'deck/base/code/native/rust/file/runtime/aio.rs'))
+
+  want text-contains(aio-shim, 'fn is_safe_temp_affix(')
+  want text-contains(aio-shim, '!is_safe_temp_affix(&prefix) || !is_safe_temp_affix(&suffix)')
+  want text-contains(aio-shim, 'create_new(true)')
+  want text-contains(aio-shim, '0o600')
+  want text-contains(aio-shim, '0o700')
+
+test 'B-M5: send-signal rejects non-positive PIDs, out-of-range PIDs, and unknown signal names'
+  firm own-process-id, current-lock-process-id()
+
+  # Negative controls: PID 0 (process group), -1 (all processes), negative PID,
+  # >i32::MAX PID, and unknown/empty signal names must all return false.
+  want not(send-signal(0, 'terminate'))
+  want not(send-signal(-1, 'terminate'))
+  want not(send-signal(-42, 'kill'))
+  want not(send-signal(2147483648, 'terminate'))
+  want not(send-signal(own-process-id, 'not-a-signal'))
+  want not(send-signal(own-process-id, ''))
+  want not(send-signal(999999999, 'terminate'))
+
+  # Verify the Rust signal-sender shim enforces the same PID and signal bounds
+  # directly before invoking `kill(2)`.
+  firm repository-root, find-repository-root()
+  firm signal-shim
+    read-file-text
+      path-join(repository-root, 'deck/base/code/native/rust/process/runtime/signal-sender.rs')
+
+  want text-contains(signal-shim, 'if id < 1 || id > i32::MAX as i64 || number < 1 || number > 64')

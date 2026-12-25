@@ -1,0 +1,350 @@
+# Micro-Kernel WHNF Normalization Bridge
+# (`deck/compiler/code/core/whnf.fate`).
+#
+# Translates Core IR values into closed terms inside the compiler's
+# hash-consed kernel arena (`@fate/compiler/check/kernel/arena`),
+# exercises beta/zeta Weak-Head Normal Form (`weak-head-normal-form`)
+# and definitional equality (`is-definitionally-equal`), and decodes
+# the normalized kernel term back to canonical structural text so the
+# elaboration-fidelity oracle can prove agreement between Core IR
+# evaluation and the proof kernel normalizer.
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find starts-with
+  find substring
+
+load @fate/compiler/check/kernel/arena
+  find kernel-arena
+  find kernel-environment
+  find quantity
+  find transparency-mode
+  find make-kernel-arena
+  find make-kernel-environment
+  find level-zero-id
+  find make-sort-node
+  find make-bound-node
+  find make-simple-constant
+  find make-application-node
+  find make-application-spine
+  find make-lambda-node
+  find make-let-node
+  find make-text-node
+  find weak-head-normal-form
+  find is-definitionally-equal
+  find get-node
+  find get-string
+
+load ./values
+  find core-value
+  find core-value-field
+  find core-value-canonical-text
+
+form core-whnf-check-result
+  link agrees, like boolean
+  link direct-text, like text
+  link whnf-text, like text
+  link defeq-ok, like boolean
+  link term-id, like number
+  link normalized-id, like number
+
+# roam-reason: bounded by finite structural depth of core-value
+task core-value-to-kernel-term
+  mark roam
+  take arena, like kernel-arena
+  take given, like core-value
+  like number
+
+  sift given
+    case val-int
+      take value
+      take digits
+      case is-present(digits)
+        firm head, make-simple-constant(arena, 'core.int')
+        firm payload, make-text-node(arena, digits)
+        back
+          make-application-node
+            bind arena
+            bind function-id, head
+            bind argument-id, payload
+      firm head, make-simple-constant(arena, 'core.int')
+      firm payload, make-text-node(arena, '{value}')
+      back
+        make-application-node
+          bind arena
+          bind function-id, head
+          bind argument-id, payload
+
+    case val-float
+      take value
+      firm head, make-simple-constant(arena, 'core.float')
+      firm payload, make-text-node(arena, '{value}')
+      back
+        make-application-node
+          bind arena
+          bind function-id, head
+          bind argument-id, payload
+
+    case val-bool
+      take value
+      case value
+        back make-simple-constant(arena, 'core.bool.true')
+      back make-simple-constant(arena, 'core.bool.false')
+
+    case val-text
+      take value
+      firm head, make-simple-constant(arena, 'core.text')
+      firm payload, make-text-node(arena, value)
+      back
+        make-application-node
+          bind arena
+          bind function-id, head
+          bind argument-id, payload
+
+    case val-unit
+      back make-simple-constant(arena, 'core.unit')
+
+    case val-list
+      take items
+      firm head, make-simple-constant(arena, 'core.list')
+      flex arg-ids, like list, like number
+        make list
+      walk items
+        take item
+        arg-ids.push(core-value-to-kernel-term(arena, item))
+      back
+        make-application-spine
+          bind arena
+          bind head-id, head
+          bind arguments, arg-ids
+
+    case val-record
+      take form-name
+      take fields
+      firm head, make-simple-constant(arena, 'core.record:{form-name}')
+      flex arg-ids, like list, like number
+        make list
+      walk fields
+        take entry
+        firm field-head, make-simple-constant(arena, 'core.field:{entry.name}')
+        firm field-val, core-value-to-kernel-term(arena, entry.value)
+        arg-ids.push
+          make-application-node
+            bind arena
+            bind function-id, field-head
+            bind argument-id, field-val
+      back
+        make-application-spine
+          bind arena
+          bind head-id, head
+          bind arguments, arg-ids
+
+    case val-variant
+      take tag
+      take fields
+      firm head, make-simple-constant(arena, 'core.variant:{tag}')
+      flex arg-ids, like list, like number
+        make list
+      walk fields
+        take entry
+        firm field-head, make-simple-constant(arena, 'core.field:{entry.name}')
+        firm field-val, core-value-to-kernel-term(arena, entry.value)
+        arg-ids.push
+          make-application-node
+            bind arena
+            bind function-id, field-head
+            bind argument-id, field-val
+      back
+        make-application-spine
+          bind arena
+          bind head-id, head
+          bind arguments, arg-ids
+
+    case val-closure
+      back make-simple-constant(arena, 'core.closure')
+
+# roam-reason: bounded by finite application spine depth in kernel-arena
+task collect-app-spine
+  mark private
+  mark roam
+  take arena, like kernel-arena
+  take term-id, like number
+  take args-out, like list, like number
+  like number
+
+  sift get-node(arena, term-id)
+    case application
+      take function-id
+      take argument-id
+      firm head-id
+        collect-app-spine
+          bind arena
+          bind term-id, function-id
+          bind args-out
+      args-out.push(argument-id)
+      back head-id
+    miss back term-id
+
+task kernel-node-text-literal
+  mark private
+  take arena, like kernel-arena
+  take term-id, like number
+  like text
+
+  sift get-node(arena, term-id)
+    case literal-text
+      take text-id
+      back get-string(arena, text-id)
+    case literal-number
+      take value
+      back '{value}'
+    miss back ''
+
+# roam-reason: bounded by finite structural depth of normalized kernel term
+task kernel-term-to-canonical-text
+  mark roam
+  take arena, like kernel-arena
+  take term-id, like number
+  like text
+
+  flex args, like list, like number
+    make list
+  firm head-id
+    collect-app-spine
+      bind arena
+      bind term-id
+      bind args-out, args
+
+  sift get-node(arena, head-id)
+    case constant
+      take name-id
+      firm head-name, get-string(arena, name-id)
+
+      case is-same(head-name, 'core.int')
+        case is-same(args.length, 1)
+          firm digits, kernel-node-text-literal(arena, args.get(0))
+          back 'int:{digits}'
+      case is-same(head-name, 'core.float')
+        case is-same(args.length, 1)
+          firm raw, kernel-node-text-literal(arena, args.get(0))
+          back 'float:{raw}'
+      case is-same(head-name, 'core.bool.true')
+        back 'bool:true'
+      case is-same(head-name, 'core.bool.false')
+        back 'bool:false'
+      case is-same(head-name, 'core.text')
+        case is-same(args.length, 1)
+          firm raw, kernel-node-text-literal(arena, args.get(0))
+          back 'text:{raw}'
+      case is-same(head-name, 'core.unit')
+        back 'unit'
+      case is-same(head-name, 'core.closure')
+        back 'closure'
+      case is-same(head-name, 'core.list')
+        flex parts, like list, like text
+          make list
+        walk args
+          take arg-id
+          parts.push(kernel-term-to-canonical-text(arena, arg-id))
+        firm joined, parts.join(',')
+        back 'list:[{joined}]'
+      case starts-with(head-name, 'core.record:')
+        firm form-name, substring(head-name, 12)
+        flex parts, like list, like text
+          make list
+        walk args
+          take arg-id
+          parts.push(kernel-term-to-canonical-text(arena, arg-id))
+        firm joined, parts.join(',')
+        back 'record:{form-name}({joined})'
+      case starts-with(head-name, 'core.variant:')
+        firm tag-name, substring(head-name, 13)
+        case is-same(args.length, 0)
+          back 'variant:{tag-name}'
+        flex parts, like list, like text
+          make list
+        walk args
+          take arg-id
+          parts.push(kernel-term-to-canonical-text(arena, arg-id))
+        firm joined, parts.join(',')
+        back 'variant:{tag-name}({joined})'
+      case starts-with(head-name, 'core.field:')
+        firm field-name, substring(head-name, 11)
+        case is-same(args.length, 1)
+          firm rendered, kernel-term-to-canonical-text(arena, args.get(0))
+          back '{field-name}={rendered}'
+      back head-name
+
+    case literal-number
+      take value
+      back 'int:{value}'
+    case literal-text
+      take text-id
+      firm raw, get-string(arena, text-id)
+      back 'text:{raw}'
+    miss back 'kernel-term:{term-id}'
+
+task verify-core-value-whnf-fidelity
+  take given, like core-value
+  like core-whnf-check-result
+
+  firm arena, make-kernel-arena()
+  firm env, make-kernel-environment(true)
+  firm direct-id, core-value-to-kernel-term(arena, given)
+  firm direct-text, core-value-canonical-text(given)
+
+  # Wrap inside both zeta (`let x = direct in x`) and beta
+  # (`(\y. y) (let x = direct in x)`) redexes and normalize through
+  # the sealed kernel arena WHNF reducer.
+  firm sort-id, make-sort-node(arena, level-zero-id(arena))
+  firm bound-zero, make-bound-node(arena, 0)
+  firm zeta-id
+    make-let-node
+      bind arena
+      bind binder-text, 'core_val'
+      bind type-id, sort-id
+      bind value-id, direct-id
+      bind body-id, bound-zero
+  firm id-lambda
+    make-lambda-node
+      bind arena
+      bind binder-text, 'x'
+      bind domain-id, sort-id
+      bind body-id, bound-zero
+      bind binder-quantity, make quantity.many
+  firm redex-id
+    make-application-node
+      bind arena
+      bind function-id, id-lambda
+      bind argument-id, zeta-id
+
+  firm normalized-id
+    weak-head-normal-form
+      bind environment, env
+      bind arena
+      bind term-id, redex-id
+      bind mode, make transparency-mode.semireducible
+      bind fuel, 4096
+
+  firm defeq-ok
+    is-definitionally-equal
+      bind environment, env
+      bind arena
+      bind left-id, direct-id
+      bind right-id, redex-id
+      bind mode, make transparency-mode.semireducible
+      bind fuel, 4096
+
+  firm whnf-text, kernel-term-to-canonical-text(arena, normalized-id)
+  firm agrees, and(is-same(direct-text, whnf-text), defeq-ok)
+
+  back
+    make core-whnf-check-result
+      bind agrees
+      bind direct-text
+      bind whnf-text
+      bind defeq-ok
+      bind term-id, direct-id
+      bind normalized-id

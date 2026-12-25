@@ -1,3 +1,4 @@
+// minimal-shim-ok: thin JDK java.security/javax.crypto digest, HMAC, PBKDF2, HKDF, and CSPRNG bindings
 // Digests, HMAC, and secure random over java.security / javax.crypto (built into the JDK). All inputs and outputs are
 // raw bytes (ByteArray). Fully qualified (no top-level imports) so the file can be prepended as a runtime prelude.
 // Reached only through the public digest / hmac / random APIs.
@@ -5,12 +6,12 @@ object crypto {
     private fun digestBytes(algorithm: String, input: ByteArray): ByteArray =
         java.security.MessageDigest.getInstance(algorithm).digest(input)
     fun sha256(input: ByteArray): ByteArray = digestBytes("SHA-256", input)
+    fun sha384(input: ByteArray): ByteArray = digestBytes("SHA-384", input)
     fun sha512(input: ByteArray): ByteArray = digestBytes("SHA-512", input)
     fun md5(input: ByteArray): ByteArray = digestBytes("MD5", input)
     // SHA-256 of a text's UTF-8 bytes as 64 lowercase hex digits. A Kotlin String is UTF-16 and may hold a lone
     // surrogate, which WHATWG UTF-8 encodes as U+FFFD (EF BF BD), as TextEncoder and node do: String.toByteArray would
-    // write `?`, so the encoder replaces malformed input with those three bytes. Held to the Term reference by
-    // test/compile/digest-text-native.ts
+    // write `?`, so the encoder replaces malformed input with those three bytes.
     fun sha256Text(input: String): String {
         val encoder = Charsets.UTF_8.newEncoder()
             .onMalformedInput(java.nio.charset.CodingErrorAction.REPLACE)
@@ -21,7 +22,7 @@ object crypto {
         encoded.get(bytes)
         return sha256BytesText(bytes)
     }
-    // SHA-256 of bytes as 64 lowercase hex digits. Held to the Term reference by deck/base/test/sha256-bytes.tree
+    // SHA-256 of bytes as 64 lowercase hex digits.
     fun sha256BytesText(input: ByteArray): String {
         val digest = digestBytes("SHA-256", input)
         val hex = "0123456789abcdef"
@@ -34,14 +35,20 @@ object crypto {
         return out.toString()
     }
     private fun mac(algorithm: String, key: ByteArray, data: ByteArray): ByteArray {
+        val keyBytes = if (key.isEmpty()) ByteArray(1) else key
         val instance = javax.crypto.Mac.getInstance(algorithm)
-        instance.init(javax.crypto.spec.SecretKeySpec(key, algorithm))
+        instance.init(javax.crypto.spec.SecretKeySpec(keyBytes, algorithm))
         return instance.doFinal(data)
     }
     fun hmacSha256(key: ByteArray, data: ByteArray): ByteArray = mac("HmacSHA256", key, data)
+    fun hmacSha384(key: ByteArray, data: ByteArray): ByteArray = mac("HmacSHA384", key, data)
     fun hmacSha512(key: ByteArray, data: ByteArray): ByteArray = mac("HmacSHA512", key, data)
     fun randomBytes(size: Long): ByteArray {
-        val bytes = ByteArray(size.toInt())
+        val count = size.toInt()
+        if (count <= 0) {
+            return ByteArray(0)
+        }
+        val bytes = ByteArray(count)
         java.security.SecureRandom().nextBytes(bytes)
         return bytes
     }
@@ -61,8 +68,14 @@ object crypto {
     // PBKDF2 over HMAC-SHA256 via standard JDK SecretKeyFactory ("PBKDF2WithHmacSHA256").
     // Fails closed if password bytes are not valid UTF-8, since PBEKeySpec accepts CharArray.
     fun pbkdf2Sha256(password: ByteArray, salt: ByteArray, iterations: Long, length: Long): ByteArray {
+        if (iterations < 1L || iterations > Int.MAX_VALUE.toLong()) {
+            throw IllegalArgumentException("PBKDF2-SHA256 iterations must be between 1 and 2^31 - 1")
+        }
+        if (length < 0L) {
+            throw IllegalArgumentException("PBKDF2-SHA256 output length must be non-negative")
+        }
         val outLen = length.toInt()
-        if (outLen <= 0) {
+        if (outLen == 0) {
             return ByteArray(0)
         }
         val decoder = Charsets.UTF_8.newDecoder()
@@ -78,7 +91,7 @@ object crypto {
         }
         val chars = CharArray(decoded.remaining())
         decoded.get(chars)
-        val rounds = kotlin.comparisons.maxOf(iterations, 1L).toInt()
+        val rounds = iterations.toInt()
         val spec = javax.crypto.spec.PBEKeySpec(chars, salt, rounds, outLen * 8)
         try {
             val factory = javax.crypto.SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
@@ -92,11 +105,11 @@ object crypto {
     // HKDF over HMAC-SHA256 (RFC 5869) delegating to JDK javax.crypto.Mac (JDK 21 has no javax.crypto.KDF)
     fun hkdfSha256(key: ByteArray, salt: ByteArray, info: ByteArray, length: Long): ByteArray {
         val outLen = length.toInt()
-        if (outLen <= 0) {
-            return ByteArray(0)
-        }
-        if (outLen > 255 * 32) {
+        if (length < 0L || outLen > 255 * 32) {
             throw IllegalArgumentException("HKDF output length out of RFC 5869 bounds")
+        }
+        if (outLen == 0) {
+            return ByteArray(0)
         }
         val prk = hmac256(if (salt.isEmpty()) ByteArray(32) else salt, key)
         val out = java.io.ByteArrayOutputStream()

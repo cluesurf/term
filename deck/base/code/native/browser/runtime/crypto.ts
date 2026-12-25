@@ -1,3 +1,4 @@
+// minimal-shim-ok: thin Web Crypto (globalThis.crypto.subtle) wrapper for digest, HMAC, KDF, CSPRNG, and constant-time compare
 const crypto = (() => {
   // digest / hmac take and return raw bytes (Uint8Array), the crypto currency
   const digest = async (algorithm, input) =>
@@ -5,9 +6,10 @@ const crypto = (() => {
       await globalThis.crypto.subtle.digest(algorithm, input),
     )
   const mac = async (algorithm, key, data) => {
+    const effectiveKey = key.length > 0 ? key : new Uint8Array(1)
     const cryptoKey = await globalThis.crypto.subtle.importKey(
       'raw',
-      key,
+      effectiveKey,
       { name: 'HMAC', hash: algorithm },
       false,
       ['sign'],
@@ -18,6 +20,7 @@ const crypto = (() => {
   }
   return {
     sha256: input => digest('SHA-256', input),
+    sha384: input => digest('SHA-384', input),
     sha512: input => digest('SHA-512', input),
     md5: () => {
       throw new Error(
@@ -33,17 +36,22 @@ const crypto = (() => {
       return globalThis.crypto.subtle
     },
     hmacSha256: (key, data) => mac('SHA-256', key, data),
+    hmacSha384: (key, data) => mac('SHA-384', key, data),
     hmacSha512: (key, data) => mac('SHA-512', key, data),
     // Web Crypto fills at most 65,536 bytes per call, so a larger draw is filled in chunks: the same size works here
     // as on every other backend
     randomBytes: size => {
-      const out = new Uint8Array(size)
-      for (let at = 0; at < size; at += 65536) {
+      const total = Math.max(0, Math.trunc(size))
+      const out = new Uint8Array(total)
+      for (let at = 0; at < total; at += 65536) {
         globalThis.crypto.getRandomValues(
-          out.subarray(at, Math.min(at + 65536, size)),
+          out.subarray(at, Math.min(at + 65536, total)),
         )
       }
       return out
+    },
+    zeroizeBytes: target => {
+      target.fill(0)
     },
     // PBKDF2 and HKDF over HMAC-SHA256, through Web Crypto's deriveBits (asynchronous, as every Web Crypto call is)
     pbkdf2Sha256: async (password, salt, iterations, length) => {

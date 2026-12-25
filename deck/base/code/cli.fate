@@ -1,0 +1,478 @@
+# Unified CLI specification, parsing, validation, and help
+# formatting (`@fate/base/cli`). Pure Fate across all targets
+# (Node, Browser, Cloudflare, Rust, Swift, Kotlin).
+#
+# Supports nested subcommands, long flags (`--name=value`,
+# `--name value`, `--flag`, `--no-flag`), short and bundled
+# boolean flags (`-v`, `-vn 3`, `-abc`), `--` end-of-flags
+# termination, typed flag validation, defaults, required checks,
+# and human-readable `format-help`.
+mark stable
+
+load @fate/base/bytes
+  find byte-at-or
+  find from-byte-list
+  find from-text
+  find length, name bytes-length
+  find to-text
+
+load @fate/base/command/validate
+  find argument-spec
+  find cli-error
+  find command-spec
+  find flag-kind
+  find flag-spec
+  find validate-command-spec
+  find validate-flag-value
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find get
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find index-of
+  find starts-with
+  find substring
+
+bear @fate/base/command/validate
+bear @fate/base/command/help
+
+# Structured outcome of parsing CLI arguments against a
+# `command-spec`.
+form parsed-command
+  link path, like list, like text
+  link flags
+    like hash
+      like text
+      like text
+  link arguments, like list, like text
+
+task find-flag-index, mark private
+  take specification, like command-spec
+  take target-name, like text
+  take use-short, like boolean
+  like number
+
+  flex index, 0
+
+  walk specification.flags
+    take entry
+
+    fork
+      case use-short
+        sift entry.short
+          case some
+            take value, name short-name
+
+            case is-equal(short-name, target-name)
+              back index
+          case none
+            firm no-short, true
+      miss
+        case is-equal(entry.name, target-name)
+          back index
+
+    save index, add(index, 1)
+
+  back subtract(0, 1)
+
+task find-subcommand, mark private
+  take specification, like command-spec
+  take token, like text
+  like maybe
+    like command-spec
+
+  walk specification.subcommands
+    take child
+
+    case is-equal(child.name, token)
+      back
+        make some
+          bind value, child
+
+  back make none
+
+task is-boolean-flag, mark private
+  take entry, like flag-spec
+  like boolean
+
+  firm value-kind, entry.kind
+
+  sift value-kind
+    case boolean
+      back true
+    miss
+      back false
+
+task byte-at, mark private
+  take raw, like bytes
+  take index, like number
+  like number
+
+  back
+    byte-at-or
+      bind value, raw
+      bind index, index
+      bind fallback, 0
+
+task split-utf8-runes, mark private
+  take value, like text
+  like list, like text
+
+  firm raw, from-text(value)
+  firm total, bytes-length(raw)
+
+  flex parts, like list, like text
+    make list
+  flex cursor, 0
+
+  walk case, is-below(cursor, total)
+    firm lead, byte-at(raw, cursor)
+    flex step, 1
+
+    fork
+      case is-below(lead, 128)
+        save step, 1
+      case is-below(lead, 224)
+        save step, 2
+      case is-below(lead, 240)
+        save step, 3
+      miss
+        save step, 4
+
+    flex rune-bytes, like list, like number
+      make list
+    flex inner, 0
+
+    walk case
+      and
+        is-below(inner, step)
+        is-below(add(cursor, inner), total)
+
+      rune-bytes.push(byte-at(raw, add(cursor, inner)))
+
+      save inner, add(inner, 1)
+
+    parts.push(to-text(from-byte-list(rune-bytes)))
+
+    save cursor, add(cursor, step)
+
+  back parts
+
+# Parse `arguments` against `specification`, descending into
+# matching subcommands, validating flags and defaults, and
+# binding positional arguments in declaration order.
+task parse
+  take specification, like command-spec
+  take arguments, like list, like text
+  like result
+    like parsed-command
+    like cli-error
+
+  sift validate-command-spec(specification)
+    case error
+      take value, name spec-problem
+      back
+        make error
+          bind value, spec-problem
+    case okay
+      firm valid-spec, true
+
+  flex active, specification
+  flex path, like list, like text
+    make list
+
+  path.push(specification.name)
+
+  flex index, 0
+  firm total, arguments.length
+
+  # Descend into declared subcommands before flag parsing.
+  walk case
+    and
+      is-below(index, total)
+      is-above(active.subcommands.length, 0)
+
+    firm token, get(arguments, index)
+
+    case starts-with(token, '-')
+      halt
+
+    sift find-subcommand(active, token)
+      case some
+        take value, name matched-child
+
+        path.push(matched-child.name)
+
+        save active, matched-child
+        save index, add(index, 1)
+      case none
+        case is-equal(active.arguments.length, 0)
+          back
+            make error
+              bind value
+                make cli-error.unknown-command
+                  bind name, token
+
+        halt
+
+  flex flags
+    like hash
+      like text
+      like text
+    make hash
+  flex positional, like list, like text
+    make list
+  flex after-terminator, false
+
+  walk case
+    and
+      is-below(index, total)
+      is-below(index, arguments.length)
+
+    firm token, get(arguments, index)
+
+    save index, add(index, 1)
+
+    fork
+      case
+        or
+          after-terminator
+          not(starts-with(token, '-'))
+          is-equal(token, '-')
+
+        positional.push(token)
+      case is-equal(token, '--')
+        save after-terminator, true
+      case starts-with(token, '--')
+        firm body, substring(token, 2)
+        firm equals-index, index-of(body, '=')
+        flex flag-name, body
+        flex inline-value, ''
+        flex has-inline, false
+
+        case is-minimum(equals-index, 0)
+          save flag-name
+            substring
+              bind value, body
+              bind start-index, 0
+              bind end-index, equals-index
+          save inline-value, substring(body, add(equals-index, 1))
+          save has-inline, true
+
+        flex found-at
+          find-flag-index
+            bind specification, active
+            bind target-name, flag-name
+            bind use-short, false
+        flex negated, false
+
+        case
+          and
+            is-below(found-at, 0)
+            starts-with(flag-name, 'no-')
+
+          save found-at
+            find-flag-index
+              bind specification, active
+              bind target-name, substring(flag-name, 3)
+              bind use-short, false
+          save negated, true
+
+        case
+          or
+            is-below(found-at, 0)
+            is-maximum(active.flags.length, found-at)
+
+          back
+            make error
+              bind value
+                make cli-error.unknown-flag
+                  bind name, '--{flag-name}'
+
+        firm entry, get(active.flags, found-at)
+
+        fork
+          case is-boolean-flag(entry)
+            flex chosen-value, 'true'
+
+            case negated
+              save chosen-value, 'false'
+
+            case has-inline
+              save chosen-value, inline-value
+
+            sift validate-flag-value(entry, chosen-value)
+              case error
+                take value, name problem
+                back
+                  make error
+                    bind value, problem
+              case okay
+                take value, name valid-value
+                flags.set(entry.name, valid-value)
+          miss
+            case negated
+              back
+                make error
+                  bind value
+                    make cli-error.unknown-flag
+                      bind name, '--{flag-name}'
+
+            flex raw-value, ''
+
+            fork
+              case has-inline
+                save raw-value, inline-value
+              case is-below(index, arguments.length)
+                save raw-value, get(arguments, index)
+                save index, add(index, 1)
+              miss
+                back
+                  make error
+                    bind value
+                      make cli-error.missing-argument
+                        bind name, '--{entry.name}'
+
+            sift validate-flag-value(entry, raw-value)
+              case error
+                take value, name problem
+                back
+                  make error
+                    bind value, problem
+              case okay
+                take value, name valid-value
+                flags.set(entry.name, valid-value)
+      miss
+        firm letters, split-utf8-runes(substring(token, 1))
+        firm letter-count, letters.length
+        flex letter-index, 0
+
+        walk case, is-below(letter-index, letter-count)
+          firm letter, get(letters, letter-index)
+
+          save letter-index, add(letter-index, 1)
+
+          firm found-at
+            find-flag-index
+              bind specification, active
+              bind target-name, letter
+              bind use-short, true
+
+          case
+            or
+              is-below(found-at, 0)
+              is-maximum(active.flags.length, found-at)
+
+            back
+              make error
+                bind value
+                  make cli-error.unknown-flag
+                    bind name, '-{letter}'
+
+          firm entry, get(active.flags, found-at)
+
+          fork
+            case is-boolean-flag(entry)
+              flags.set(entry.name, 'true')
+            miss
+              case
+                or
+                  is-unequal(letter-index, letter-count)
+                  not(is-below(index, arguments.length))
+
+                back
+                  make error
+                    bind value
+                      make cli-error.missing-argument
+                        bind name, '-{letter}'
+
+              firm raw-value, get(arguments, index)
+
+              save index, add(index, 1)
+
+              sift validate-flag-value(entry, raw-value)
+                case error
+                  take value, name problem
+                  back
+                    make error
+                      bind value, problem
+                case okay
+                  take value, name valid-value
+                  flags.set(entry.name, valid-value)
+
+  # Apply defaults and check required flags.
+  walk active.flags
+    take entry
+
+    case not(flags.has(entry.name))
+      fork
+        case entry.required
+          back
+            make error
+              bind value
+                make cli-error.missing-argument
+                  bind name, '--{entry.name}'
+        miss
+          sift entry.fallback
+            case some
+              take value, name fallback-value
+              flags.set(entry.name, fallback-value)
+            case none
+              case is-boolean-flag(entry)
+                flags.set(entry.name, 'false')
+
+  # Bind positional arguments in order and reject missing or
+  # excess values.
+  flex bound-arguments, like list, like text
+    make list
+  flex taken, 0
+
+  walk active.arguments
+    take entry
+
+    fork
+      case is-below(taken, positional.length)
+        bound-arguments.push(get(positional, taken))
+
+        save taken, add(taken, 1)
+      case entry.required
+        back
+          make error
+            bind value
+              make cli-error.missing-argument
+                bind name, entry.name
+      miss
+        sift entry.fallback
+          case some
+            take value, name fallback-value
+            bound-arguments.push(fallback-value)
+          case none
+            firm omitted-optional, true
+
+  case is-below(taken, positional.length)
+    firm extra-token, get(positional, taken)
+
+    back
+      make error
+        bind value
+          make cli-error.invalid-value
+            bind name, active.name
+            bind reason, 'unexpected positional argument "{extra-token}"'
+
+  back
+    make okay
+      bind value
+        make parsed-command
+          bind path, path
+          bind flags, flags
+          bind arguments, bound-arguments

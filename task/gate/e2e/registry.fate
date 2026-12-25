@@ -1,0 +1,351 @@
+# Live installer (`fate.surf/load` or local `--installer`),
+# `--installed` binary discovery, GHCR `fate verify`, and
+# `@tool/*` external deck installation + check + run verification.
+
+load @fate/base/environment/path
+  find known-directory
+
+load @fate/base/file/blocking
+  find exists, name path-exists
+  find read, name read-file-text
+  find resolve-real
+  find write-path
+
+load @fate/base/file/create
+  find make-folder
+
+load @fate/base/list
+  find list
+
+load @fate/base/path
+  find join, name path-join
+
+load @fate/base/process/child
+  find start
+  find write
+  find close
+  find wait, name wait-child
+
+load @fate/base/process/run
+  find command-absence
+  find command-timeout
+
+load @fate/base/text
+  find contains, name text-contains
+  find trim
+
+load ./environment
+  find e2e-workspace
+  find build-isolated-environment
+  find collect-stripped-variables
+  find find-installed-tool
+  find native-binary-name
+  find run-fate
+  find run-isolated-command
+  find tail-lines
+
+load ./payload
+  find inspect-binary-magic
+
+load ./report
+  find e2e-suite-report
+  find begin-phase
+  find end-phase
+  find record-check
+  find record-skip
+
+lace render-deck-probe-manifest
+  'deck @e2e/deck-probe'
+  indent
+    line
+    'mark \'0.1.0\''
+  line
+
+lace render-deck-probe-main
+  'load @fate/base/console'
+  indent
+    line
+    'find log'
+  line
+  line
+  'task main'
+  indent
+    line
+    'log(\'DECK-PROBE-OK\')'
+  line
+
+task run-shell-installer
+  mark private
+  mark async
+  take workspace, like e2e-workspace
+  take installer-script, like text
+  take live-version, like text
+  take registry-url, like text
+  take report, like e2e-suite-report
+  like boolean
+
+  firm environment-map, build-isolated-environment(workspace, 'zero-node')
+  environment-map.set('FATE_LOAD_PATH', '0')
+
+  case is-present(live-version)
+    environment-map.set('FATE_LOAD_VERSION', live-version)
+
+  case is-present(registry-url)
+    environment-map.set('FATE_LOAD_REGISTRY', registry-url)
+
+  firm stripped, collect-stripped-variables()
+
+  flex shell-arguments, make list
+  shell-arguments.push('-s')
+
+  firm run-directory, path-join(workspace.work-directory, 'live-install')
+  make-folder(run-directory)
+
+  fork
+    mark unsafe
+    firm installer-child
+      start
+        bind command, '/bin/sh'
+        bind argument-list, shell-arguments
+        bind directory, run-directory
+        bind environment, environment-map
+        bind limit, 180000
+        bind group, true
+        bind without, stripped
+
+    write(installer-child, installer-script)
+    close(installer-child)
+    firm settled, wait-child(installer-child)
+    firm combined, '{settled.output}{settled.error}'
+
+    firm expected-binary
+      path-join
+        path-join(path-join(path-join(workspace.home-directory, '.base'), '@fate'), 'code')
+        path-join('call', native-binary-name())
+    firm magic, inspect-binary-magic(expected-binary)
+    firm installed-ok, and(is-equal(settled.code, 0), magic.valid)
+
+    record-check
+      bind report, report
+      bind name, 'live installer installs verified native fate binary with zero Node'
+      bind passed, installed-ok
+      bind detail, 'status={settled.code} format={magic.format-label} {tail-lines(combined, 4)}'
+
+    case installed-ok
+      save workspace.binary-path, expected-binary
+      save report.binary-path, expected-binary
+
+    back installed-ok
+
+  halt take
+    take problem
+    record-check
+      bind report, report
+      bind name, 'live installer installs verified native fate binary with zero Node'
+      bind passed, false
+      bind detail, 'installer process failed or timed out'
+    back false
+
+task run-live-install, mark async
+  take workspace, like e2e-workspace
+  take installer-source, like text
+  take live-version, like text
+  take registry-url, like text
+  take report, like e2e-suite-report
+  like boolean
+
+  begin-phase(report, 'live-install')
+
+  flex effective-source, trim(installer-source)
+
+  case is-absent(effective-source)
+    save effective-source, 'https://fate.surf/load'
+
+  flex script-body, ''
+
+  fork
+    case path-exists(effective-source)
+      save script-body, read-file-text(effective-source)
+      record-check
+        bind report, report
+        bind name, 'loaded local installer script'
+        bind passed, text-contains(script-body, '#!/bin/sh')
+        bind detail, effective-source
+    miss
+      flex curl-arguments, make list
+      curl-arguments.push('-fsSL')
+      curl-arguments.push(effective-source)
+
+      firm fetched
+        run-isolated-command
+          bind workspace, workspace
+          bind command, 'curl'
+          bind arguments, curl-arguments
+          bind working-directory, workspace.work-directory
+          bind path-mode, 'zero-node'
+          bind timeout-seconds, 60
+
+      firm downloaded-ok, and(is-equal(fetched.status, 0), text-contains(fetched.output, '#!/bin/sh'))
+      record-check
+        bind report, report
+        bind name, 'downloaded live installer from {effective-source}'
+        bind passed, downloaded-ok
+        bind detail, tail-lines(fetched.combined, 3)
+
+      case not(downloaded-ok)
+        end-phase(report)
+        back false
+
+      save script-body, fetched.output
+
+  firm ok
+    run-shell-installer
+      bind workspace, workspace
+      bind installer-script, script-body
+      bind live-version, live-version
+      bind registry-url, registry-url
+      bind report, report
+
+  end-phase(report)
+  back ok
+
+task run-installed-discovery, mark async
+  take workspace, like e2e-workspace
+  take report, like e2e-suite-report
+  like boolean
+
+  begin-phase(report, 'installed-discovery')
+
+  firm user-home, known-directory('home')
+  firm default-binary
+    path-join
+      path-join(path-join(path-join(user-home, '.base'), '@fate'), 'code')
+      path-join('call', native-binary-name())
+
+  flex candidate, ''
+
+  fork
+    case path-exists(default-binary)
+      save candidate, default-binary
+    miss
+      save candidate, find-installed-tool('fate')
+
+  firm magic, inspect-binary-magic(candidate)
+
+  record-check
+    bind report, report
+    bind name, 'installed fate binary located and has valid native magic'
+    bind passed, magic.valid
+    bind detail, '{candidate} ({magic.format-label} {magic.size-bytes} bytes) {magic.reason}'
+
+  case magic.valid
+    firm real-binary, resolve-real(candidate)
+    save workspace.binary-path, real-binary
+    save report.binary-path, real-binary
+
+  end-phase(report)
+  back magic.valid
+
+task run-registry-and-verify-checks, mark async
+  take workspace, like e2e-workspace
+  take deck-name, like text
+  take report, like e2e-suite-report
+
+  begin-phase(report, 'registry')
+
+  # 1. `fate verify` against GHCR
+  flex verify-arguments, make list
+  verify-arguments.push('verify')
+  firm verify-run
+    run-fate
+      bind workspace, workspace
+      bind arguments, verify-arguments
+      bind working-directory, workspace.work-directory
+      bind path-mode, 'zero-node'
+      bind timeout-seconds, 120
+      bind record-label, 'fate verify'
+
+  record-check
+    bind report, report
+    bind name, 'fate verify succeeds against GHCR with zero Node'
+    bind passed, and(is-equal(verify-run.status, 0), not(text-contains(verify-run.combined, 'panicked at')))
+    bind detail, 'status={verify-run.status} {tail-lines(verify-run.combined, 3)}'
+
+  # 2. Install published `@tool/*` deck into isolated external project, check & run
+  flex target-deck, trim(deck-name)
+
+  case is-absent(target-deck)
+    save target-deck, '@tool/json'
+
+  firm probe-directory, path-join(workspace.work-directory, 'deck-probe')
+  firm probe-code, path-join(probe-directory, 'code')
+  make-folder(probe-code)
+
+  firm probe-manifest, lace render-deck-probe-manifest()
+  firm probe-main, lace render-deck-probe-main()
+  write-path(path-join(probe-directory, 'deck.fate'), probe-manifest)
+  write-path(path-join(probe-code, 'base.fate'), probe-main)
+
+  flex install-arguments, make list
+  install-arguments.push('install')
+  install-arguments.push(target-deck)
+  firm install-run
+    run-fate
+      bind workspace, workspace
+      bind arguments, install-arguments
+      bind working-directory, probe-directory
+      bind path-mode, 'zero-node'
+      bind timeout-seconds, 120
+      bind record-label, 'fate install {target-deck}'
+
+  record-check
+    bind report, report
+    bind name, 'fate install {target-deck} fetches published deck into isolated project'
+    bind passed, and(is-equal(install-run.status, 0), not(text-contains(install-run.combined, 'panicked at')))
+    bind detail, 'status={install-run.status} {tail-lines(install-run.combined, 3)}'
+
+  flex check-arguments, make list
+  check-arguments.push('check')
+  firm check-run
+    run-fate
+      bind workspace, workspace
+      bind arguments, check-arguments
+      bind working-directory, probe-directory
+      bind path-mode, 'zero-node'
+      bind record-label, 'fate check deck-probe'
+
+  record-check
+    bind report, report
+    bind name, 'fate check succeeds on isolated project with {target-deck} installed'
+    bind passed, is-equal(check-run.status, 0)
+    bind detail, tail-lines(check-run.combined, 3)
+
+  firm node-binary, find-installed-tool('node')
+
+  fork
+    case is-present(node-binary)
+      flex run-arguments, make list
+      run-arguments.push('run')
+      run-arguments.push('--environment')
+      run-arguments.push('node')
+      run-arguments.push('code/base.fate')
+      firm run-result
+        run-fate
+          bind workspace, workspace
+          bind arguments, run-arguments
+          bind working-directory, probe-directory
+          bind path-mode, 'with-tools'
+          bind record-label, 'fate run deck-probe'
+
+      record-check
+        bind report, report
+        bind name, 'fate run executes isolated deck-probe project cleanly'
+        bind passed, and(is-equal(run-result.status, 0), text-contains(run-result.combined, 'DECK-PROBE-OK'))
+        bind detail, tail-lines(run-result.combined, 3)
+    miss
+      record-skip
+        bind report, report
+        bind name, 'fate run on deck-probe project'
+        bind reason, 'node runtime not installed on host'
+
+  end-phase(report)

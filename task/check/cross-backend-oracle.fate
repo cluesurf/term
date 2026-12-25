@@ -1,18 +1,22 @@
-# Pure-Term Cross-Backend Execution-Trace Oracle and
-# Seeded-Mutation Self-Test.
+# Pure-Term Cross-Backend Execution-Trace Oracle, Seeded
+# 1,000-Case 5-Backend Differential Fuzzer, and Seeded-Mutation
+# Self-Test.
 #
-# Compiles and executes a canonical 8-program corpus across
-# requested backends (`node`, `rust`, `swift`, `kotlin`),
-# captures deterministic stdout, exit code, and SHA-256 trace
-# digest, and fails closed (exit 1) on any cross-backend
-# divergence. Also runs a deterministic seeded-mutation
-# self-test proving that 4 distinct semantic mutations are
-# caught 100% of the time.
+# Compiles and executes the canonical 8-program corpus (plus an
+# optional `--cases N` seeded deterministic fuzz corpus covering
+# `i64` boundaries, Unicode scalar slicing, `[NaN]` structural
+# equality, `sift` exhaustiveness, `risk`/`hook halt`, closures,
+# and `mark sole` moves) across all 5 backends (`node`, `rust`,
+# `swift`, `kotlin`, `wasm`), captures deterministic stdout, exit
+# code, and SHA-256 trace digest, and fails closed (exit 1) on any
+# cross-backend divergence. Also runs a deterministic
+# seeded-mutation self-test proving semantic mutations are caught
+# 100% of the time.
 #
 # Run via:
-#   sh task/run.sh task/check/cross-backend-oracle.term -- cross-backend-oracle
-#   sh task/run.sh task/check/cross-backend-oracle.term -- cross-backend-oracle --backends node,rust,swift,kotlin --require-all
-#   sh task/run.sh task/check/cross-backend-oracle.term -- cross-backend-oracle --self-test --seed 42
+#   sh task/run.sh task/check/cross-backend-oracle.fate -- cross-backend-oracle
+#   sh task/run.sh task/check/cross-backend-oracle.fate -- cross-backend-oracle --backends node,rust,swift,kotlin,wasm --require-all --seed 42 --cases 1000
+#   sh task/run.sh task/check/cross-backend-oracle.fate -- cross-backend-oracle --self-test --seed 42
 
 load @fate/base/console
   find log
@@ -624,6 +628,517 @@ task oracle-corpus-programs
 
   back programs
 
+# ---- seeded 7-category 5-backend differential fuzzer ----
+
+firm fuzz-template-i64
+  role fate
+    load @fate/base/console
+      find log
+    load @fate/base/bit
+      find unsigned-shift-right
+
+    task run
+      firm a, __SAFE_EDGE__
+      firm b, add(a, __OFFSET__)
+      firm c, subtract(b, __OFFSET__)
+      firm neg-zero, multiply(__NEG_FACTOR__, 0)
+      firm quot, divide(subtract(0, __DIVIDEND__), subtract(0, __DIVISOR__))
+      firm rem-neg, modulo(-9223372036854775807, -1)
+      firm ushr, unsigned-shift-right(-1, __SHIFT__)
+      log 'i64={b}|{c}|{neg-zero}|{quot}|{rem-neg}|{ushr}'
+
+firm fuzz-template-unicode
+  role fate
+    load @fate/base/console
+      find log
+    load @fate/base/text
+      find rune-slice
+      find rune-count
+    load @fate/base/text/string
+      find slice, name string-slice
+      find repeat, name string-repeat
+    load @fate/base/text/unicode
+      find from-runes
+
+    task run
+      firm astral, 'a😀b🚀c'
+      firm nfd-codes, make list, 101, 769, 97
+      firm nfd, from-runes(nfd-codes)
+      firm s1, string-slice(astral, __START_A__, __END_A__)
+      firm s2, rune-slice(astral, __START_INV__, __END_INV__)
+      firm s3, string-slice(nfd, 0, 1)
+      firm s4, string-slice(nfd, 1, 2)
+      firm r1, string-repeat('😀', __REP__)
+      log 'uni={s1}|{s2}|{s3}|{rune-count(s4)}|{r1}'
+
+firm fuzz-template-nan
+  role fate
+    load @fate/base/console
+      find log
+    load @fate/base/list
+      find list
+
+    form float-pair
+      link first, like float
+      link second, like float
+
+    task run
+      firm nan-val, divide(0.0, 0.0)
+      firm neg-zero, multiply(-1.0, 0.0)
+      firm xs, make list, nan-val, __V1__.0
+      firm ys, make list, nan-val, __V1__.0
+      firm zs, make list, 0.0, __V2__.0
+      firm ws, make list, neg-zero, __V2__.0
+      firm box
+        make float-pair
+          bind first, nan-val
+          bind second, __V1__.0
+      firm eq-scalar, is-equal(nan-val, nan-val)
+      firm eq-list, is-equal(xs, ys)
+      firm eq-alias, is-equal(xs, xs)
+      firm eq-zero, is-equal(zs, ws)
+      firm eq-box, is-equal(box, box)
+      log 'nan={eq-scalar}|{eq-list}|{eq-alias}|{eq-zero}|{eq-box}'
+
+firm fuzz-template-sift
+  role fate
+    load @fate/base/console
+      find log
+
+    form packet
+      case ping
+        link code, like number
+      case pair
+        link left, like number
+        link right, like number
+      case flag
+        link active, like boolean
+      case empty
+
+    task score-packet
+      take item, like packet
+      like number
+
+      sift item
+        case ping
+          take code
+          back add(multiply(code, 3), 1)
+        case pair
+          take left
+          take right
+          back add(left, multiply(right, 2))
+        case flag
+          take active
+          case active
+            back 7
+          back 2
+        case empty
+          back 0
+
+    task run
+      firm p0, make packet.ping, bind code, __PAYLOAD_A__
+      firm p1
+        make packet.pair
+          bind left, __PAYLOAD_A__
+          bind right, __PAYLOAD_B__
+      firm p2, make packet.flag, bind active, __FLAG_BOOL__
+      firm p3, make packet.empty
+      log 'sift={score-packet(p0)}|{score-packet(p1)}|{score-packet(p2)}|{score-packet(p3)}'
+
+firm fuzz-template-risk
+  role fate
+    load @fate/base/console
+      find log
+
+    form limit-error
+      link amount, like number
+
+    task checked-step
+      take value, like number
+      like number
+      risk limit-error
+
+      case is-above(value, __THRESHOLD__)
+        halt kink, make limit-error, bind amount, value
+
+      back add(multiply(value, 2), 1)
+
+    task safe-probe
+      take value, like number
+      like number
+
+      flex cleanup-count, 0
+      flex result, -1
+
+      fork
+        mark unsafe
+        save result, checked-step(value)
+      halt take
+        take caught
+        save result, subtract(0, caught.amount)
+      hook end
+        save cleanup-count, add(cleanup-count, 1)
+
+      back add(result, cleanup-count)
+
+    task run
+      firm ok-out, safe-probe(__SAMPLE_OK__)
+      firm bad-out, safe-probe(__SAMPLE_BAD__)
+      log 'risk={ok-out}|{bad-out}'
+
+firm fuzz-template-closures
+  role fate
+    load @fate/base/console
+      find log
+
+    task apply-twice
+      take transform
+        like task
+          take input, like number
+          like number
+      take seed-value, like number
+      like number
+
+      back transform(transform(seed-value))
+
+    task run
+      firm multiplier, __FACTOR__
+      firm adder, __BIAS__
+      firm affine
+        task
+          take x, like number
+          like number
+          back add(multiply(x, multiplier), adder)
+      flex total, 0
+      flex index, 0
+      walk case, is-below(index, __LIMIT__)
+        save total, add(total, apply-twice(affine, index))
+        save index, add(index, 1)
+      log 'closure={total}'
+
+firm fuzz-template-sole
+  role fate
+    load @fate/base/console
+      find log
+
+    form owned-token, mark sole
+      link weight, like number
+
+    task advance-token
+      take token, like owned-token
+      take delta, like number
+      like owned-token
+
+      firm next-weight, add(token.weight, delta)
+      back
+        make owned-token
+          bind weight, next-weight
+
+    task consume-token
+      take token, like owned-token
+      like number
+
+      back multiply(token.weight, 3)
+
+    task run
+      firm first, make owned-token, bind weight, __INIT_A__
+      firm second, advance-token(first, __DELTA_B__)
+      firm final-score, consume-token(second)
+      log 'sole={final-score}'
+
+task pad-case-number, mark private
+  take value, like number
+  like text
+
+  case is-below(value, 10)
+    back '000{value}'
+  case is-below(value, 100)
+    back '00{value}'
+  case is-below(value, 1000)
+    back '0{value}'
+
+  back '{value}'
+
+task subst-token, mark private
+  take template, like text
+  take marker, like text
+  take replacement, like text
+  like text
+
+  back
+    replace-all
+      bind value, template
+      bind search, marker
+      bind replacement, replacement
+
+task build-fuzz-i64-boundaries, mark private
+  take state, like list, like number
+  like text
+
+  firm shift-amount, add(next-seeded-index(state, 15), 1)
+  firm divisor, add(next-seeded-index(state, 7), 2)
+  firm offset, add(next-seeded-index(state, 97), 3)
+  firm neg-factor, subtract(0, add(next-seeded-index(state, 19), 1))
+  firm safe-edge, subtract(9007199254740991, offset)
+  firm dividend, add(multiply(divisor, 1000), offset)
+
+  flex source, fuzz-template-i64
+  save source
+    subst-token
+      bind template, source
+      bind marker, '__SAFE_EDGE__'
+      bind replacement, '{safe-edge}'
+  save source
+    subst-token
+      bind template, source
+      bind marker, '__OFFSET__'
+      bind replacement, '{offset}'
+  save source
+    subst-token
+      bind template, source
+      bind marker, '__NEG_FACTOR__'
+      bind replacement, '{neg-factor}'
+  save source
+    subst-token
+      bind template, source
+      bind marker, '__DIVIDEND__'
+      bind replacement, '{dividend}'
+  save source
+    subst-token
+      bind template, source
+      bind marker, '__DIVISOR__'
+      bind replacement, '{divisor}'
+  save source
+    subst-token
+      bind template, source
+      bind marker, '__SHIFT__'
+      bind replacement, '{shift-amount}'
+
+  back source
+
+task build-fuzz-unicode-slicing, mark private
+  take state, like list, like number
+  like text
+
+  firm start-a, subtract(next-seeded-index(state, 9), 3)
+  firm end-a, add(next-seeded-index(state, 12), 1)
+  firm start-inv, add(next-seeded-index(state, 5), 3)
+  firm end-inv, next-seeded-index(state, 3)
+  firm rep-count, subtract(next-seeded-index(state, 5), 2)
+
+  flex source, fuzz-template-unicode
+  save source
+    subst-token
+      bind template, source
+      bind marker, '__START_A__'
+      bind replacement, '{start-a}'
+  save source
+    subst-token
+      bind template, source
+      bind marker, '__END_A__'
+      bind replacement, '{end-a}'
+  save source
+    subst-token
+      bind template, source
+      bind marker, '__START_INV__'
+      bind replacement, '{start-inv}'
+  save source
+    subst-token
+      bind template, source
+      bind marker, '__END_INV__'
+      bind replacement, '{end-inv}'
+  save source
+    subst-token
+      bind template, source
+      bind marker, '__REP__'
+      bind replacement, '{rep-count}'
+
+  back source
+
+task build-fuzz-nan-equality, mark private
+  take state, like list, like number
+  like text
+
+  firm v1, add(next-seeded-index(state, 40), 1)
+  firm v2, add(next-seeded-index(state, 40), 1)
+
+  flex source, fuzz-template-nan
+  save source
+    subst-token
+      bind template, source
+      bind marker, '__V1__'
+      bind replacement, '{v1}'
+  save source
+    subst-token
+      bind template, source
+      bind marker, '__V2__'
+      bind replacement, '{v2}'
+
+  back source
+
+task build-fuzz-sift-exhaustiveness, mark private
+  take state, like list, like number
+  like text
+
+  firm tag-pick, next-seeded-index(state, 4)
+  firm payload-a, add(next-seeded-index(state, 50), 1)
+  firm payload-b, add(next-seeded-index(state, 50), 1)
+  flex flag-text, 'false'
+
+  case is-equal(modulo(tag-pick, 2), 0)
+    save flag-text, 'true'
+
+  flex source, fuzz-template-sift
+  save source
+    subst-token
+      bind template, source
+      bind marker, '__PAYLOAD_A__'
+      bind replacement, '{payload-a}'
+  save source
+    subst-token
+      bind template, source
+      bind marker, '__PAYLOAD_B__'
+      bind replacement, '{payload-b}'
+  save source
+    subst-token
+      bind template, source
+      bind marker, '__FLAG_BOOL__'
+      bind replacement, flag-text
+
+  back source
+
+task build-fuzz-risk-hook-halt, mark private
+  take state, like list, like number
+  like text
+
+  firm threshold, add(next-seeded-index(state, 20), 5)
+  firm sample-ok, next-seeded-index(state, threshold)
+  firm sample-bad, add(threshold, add(next-seeded-index(state, 10), 1))
+
+  flex source, fuzz-template-risk
+  save source
+    subst-token
+      bind template, source
+      bind marker, '__THRESHOLD__'
+      bind replacement, '{threshold}'
+  save source
+    subst-token
+      bind template, source
+      bind marker, '__SAMPLE_OK__'
+      bind replacement, '{sample-ok}'
+  save source
+    subst-token
+      bind template, source
+      bind marker, '__SAMPLE_BAD__'
+      bind replacement, '{sample-bad}'
+
+  back source
+
+task build-fuzz-closures, mark private
+  take state, like list, like number
+  like text
+
+  firm factor, add(next-seeded-index(state, 9), 2)
+  firm bias, add(next-seeded-index(state, 15), 1)
+  firm limit, add(next-seeded-index(state, 6), 3)
+
+  flex source, fuzz-template-closures
+  save source
+    subst-token
+      bind template, source
+      bind marker, '__FACTOR__'
+      bind replacement, '{factor}'
+  save source
+    subst-token
+      bind template, source
+      bind marker, '__BIAS__'
+      bind replacement, '{bias}'
+  save source
+    subst-token
+      bind template, source
+      bind marker, '__LIMIT__'
+      bind replacement, '{limit}'
+
+  back source
+
+task build-fuzz-sole-moves, mark private
+  take state, like list, like number
+  like text
+
+  firm initial-a, add(next-seeded-index(state, 100), 1)
+  firm delta-b, add(next-seeded-index(state, 50), 1)
+
+  flex source, fuzz-template-sole
+  save source
+    subst-token
+      bind template, source
+      bind marker, '__INIT_A__'
+      bind replacement, '{initial-a}'
+  save source
+    subst-token
+      bind template, source
+      bind marker, '__DELTA_B__'
+      bind replacement, '{delta-b}'
+
+  back source
+
+# Generate `count` deterministic well-typed Fate programs from `seed`
+# cycling uniformly across all 7 semantic fuzz families:
+# `i64-boundaries`, `unicode-scalar-slicing`, `nan-structural-equality`,
+# `sift-exhaustiveness`, `risk-hook-halt`, `closures-higher-order`,
+# and `sole-linear-moves`.
+task generate-fuzz-corpus
+  take seed, like number
+  take count, like number
+  like list, like oracle-program
+
+  flex generated, make list
+
+  case is-maximum(count, 0)
+    back generated
+
+  firm rng, create-seeded-state(seed)
+  flex index, 0
+
+  walk case, is-below(index, count)
+    firm family-index, modulo(index, 7)
+    firm padded, pad-case-number(index)
+    flex category, ''
+    flex source-text, ''
+
+    sift family-index
+      case 0
+        save category, 'i64-boundaries'
+        save source-text, build-fuzz-i64-boundaries(rng)
+      case 1
+        save category, 'unicode-scalar-slicing'
+        save source-text, build-fuzz-unicode-slicing(rng)
+      case 2
+        save category, 'nan-structural-equality'
+        save source-text, build-fuzz-nan-equality(rng)
+      case 3
+        save category, 'sift-exhaustiveness'
+        save source-text, build-fuzz-sift-exhaustiveness(rng)
+      case 4
+        save category, 'risk-hook-halt'
+        save source-text, build-fuzz-risk-hook-halt(rng)
+      case 5
+        save category, 'closures-higher-order'
+        save source-text, build-fuzz-closures(rng)
+      miss
+        save category, 'sole-linear-moves'
+        save source-text, build-fuzz-sole-moves(rng)
+
+    generated.push
+      make oracle-program
+        bind name, 'fuzz-{padded}-{category}'
+        bind category, category
+        bind source, source-text
+
+    save index, add(index, 1)
+
+  back generated
+
 # ---- pure deterministic helpers ----
 
 task line-break, mark private
@@ -944,6 +1459,7 @@ task run-mutation-self-test
   all-backends.push('rust')
   all-backends.push('swift')
   all-backends.push('kotlin')
+  all-backends.push('wasm')
 
   flex mutation-kinds, make list
 
@@ -967,8 +1483,9 @@ task run-mutation-self-test
   shuffled-backends.push('rust')
   shuffled-backends.push('swift')
   shuffled-backends.push('kotlin')
+  shuffled-backends.push('wasm')
 
-  flex shuffle-at, 3
+  flex shuffle-at, 4
 
   walk test
     hook test, is-above(shuffle-at, 0)
@@ -994,7 +1511,7 @@ task run-mutation-self-test
       firm program-name, list-get(target-programs, case-index)
       firm program-item, find-program-by-name(programs, program-name)
       firm baseline-output, expected-baseline-for-mutation(program-name)
-      firm target-backend, list-get(shuffled-backends, modulo(case-index, 4))
+      firm target-backend, list-get(shuffled-backends, modulo(case-index, 5))
       firm case-seed, add(multiply(seed, 31), add(case-index, 7))
 
       # Verify unmutated traces match cleanly before injection.
@@ -1137,6 +1654,12 @@ task backend-missing-tools
 
       back missing
 
+  case or(is-equal(backend, 'wasm'), is-equal(backend, 'machine'))
+    case and(not(has-command-on-path('wasmtime')), not(has-command-on-path('node')))
+      missing.push('wasmtime-or-node')
+
+    back missing
+
   missing.push('unsupported-backend:{backend}')
   back missing
 
@@ -1145,16 +1668,18 @@ task parse-backend-list
   like list, like text
 
   flex parsed, make list
+  flex seen, make hash
 
   walk split(raw-backends, ',')
     take segment
-    firm cleaned, to-lower-case(trim(segment))
-    fork test
-      and
-        is-unequal(cleaned, '')
-        not(list-contains(parsed, cleaned))
-      hold
-        parsed.push(cleaned)
+    flex cleaned, to-lower-case(trim(segment))
+
+    case is-equal(cleaned, 'machine')
+      save cleaned, 'wasm'
+
+    case and(is-unequal(cleaned, ''), not(seen.has(cleaned)))
+      seen.set(cleaned, true)
+      parsed.push(cleaned)
 
   back parsed
 
@@ -1307,10 +1832,16 @@ task cross-backend-oracle-command
   take require-all, like boolean
   take self-test, like boolean
   take seed, like number
+  take cases, like number
   take json, like boolean
-  like void
 
-  firm programs, oracle-corpus-programs()
+  flex programs, oracle-corpus-programs()
+
+  case is-above(cases, 0)
+    walk generate-fuzz-corpus(seed, cases)
+      take generated-item
+      programs.push(generated-item)
+
   firm mutation-report, run-mutation-self-test(seed, programs)
 
   fork test, self-test
@@ -1518,13 +2049,13 @@ task cross-backend-oracle-command
     hold
       exit 1
 
-# Run the cross-backend execution-trace oracle and
-# seeded-mutation self-test
+# Run the cross-backend execution-trace oracle, optional seeded
+# differential fuzzer (`--cases 1000`), and seeded-mutation self-test
 hook cross-backend-oracle
-  # Comma-separated backends to compare (node,rust,swift,kotlin)
+  # Comma-separated backends to compare (node,rust,swift,kotlin,wasm)
   take backends
     like text
-    bind 'node,rust,swift,kotlin'
+    bind 'node,rust,swift,kotlin,wasm'
 
   # Fail closed if any requested backend toolchain is missing
   take require-all
@@ -1536,10 +2067,15 @@ hook cross-backend-oracle
     like boolean
     bind code false
 
-  # Deterministic seed for seeded-mutation self-test
+  # Deterministic seed for differential fuzzer and mutation self-test
   take seed
     like number
     bind code 42
+
+  # Number of seeded differential fuzz programs to generate and compare (e.g. 1000)
+  take cases
+    like number
+    bind code 0
 
   # Emit JSON report instead of plain text
   take json

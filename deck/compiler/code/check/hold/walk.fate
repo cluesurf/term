@@ -210,6 +210,7 @@ load @fate/compiler/check/inequality
   find goal-verdict
   find linearly-provable
   find field-provable
+  find expression-overflow-safe
   find theorem-parts
   find written-alike
   find element-width-of
@@ -255,6 +256,17 @@ load ./state
   find record-replay-artifact
   find record-witness-entry
   find witness-memo-telemetry
+  find exact-bounds-table
+  find clone-exact-bounds
+  find forget-exact-bounds
+
+load ./overflow-guard
+  find exact-integer-literal-of
+  find record-exact-bounds-from-condition
+  find expression-bounded-width
+
+load @fate/compiler/check/numeric-semantics
+  find exact-point-interval
 
 load ./facts
   find forget
@@ -1924,6 +1936,16 @@ task decide-goal-for-walk
   take record-artifacts, like boolean
   like goal-verdict
 
+  firm walk-overflow-safe
+    expression-overflow-safe
+      bind state, state
+      bind calls, calls
+      bind expr, expr
+      bind available, given
+
+  case not(walk-overflow-safe)
+    back make goal-verdict.unproven
+
   firm memo-proved
     try-prove-linear-with-witness-memo
       bind state, state
@@ -2180,6 +2202,17 @@ task check-hold
           save general, make some, made
 
       flex verdict, make goal-verdict.outside
+      flex direct-user-hold, not(theorem)
+
+      sift origin
+        case some
+          save direct-user-hold, false
+        case none
+          flex idle, 0
+
+      firm previous-direct-hold, state.checking-direct-hold
+      save state.checking-direct-hold, direct-user-hold
+      save state.last-overflow-counterexample, ''
 
       case not(impure)
         fork
@@ -2262,6 +2295,8 @@ task check-hold
 
       case theorem
         profile-end(calls, began, rule-name, verdict-text(verdict))
+
+      save state.checking-direct-hold, previous-direct-hold
 
       # whether the search stopped at the budget, read before
       # the classification below opens its own
@@ -2396,6 +2431,9 @@ task check-hold
 
             case and(ce-found.found, ce-found.verified)
               save ce-text, ce-found.printed
+
+            case and(is-absent(ce-text), is-present(state.last-overflow-counterexample))
+              save ce-text, state.last-overflow-counterexample
 
           sift verdict
             case outside
@@ -2664,8 +2702,13 @@ task walk-holds
 
     sift statement
       case hold
+        take expr, name hold-expr
         fork
           case is-given(statement)
+            record-exact-bounds-from-condition
+              bind table, state.exact-bounds
+              bind cond, hold-expr
+              bind negated, false
             save current
               both-facts(current, given-facts(state, calls, statement, walk))
           miss
@@ -2675,6 +2718,19 @@ task walk-holds
         take name, name let-name
         take init
         save current, forget(current, one-name(let-name))
+        save state.exact-bounds, forget-exact-bounds(state.exact-bounds, one-name(let-name))
+        firm init-width, expression-bounded-width(state, init)
+
+        case is-present(init-width)
+          save state.param-widths.{let-name}, init-width
+
+        sift exact-integer-literal-of(init)
+          case some
+            take init-constant
+            state.exact-bounds.set(let-name, exact-point-interval(init-constant))
+          case none
+            flex idle, 0
+
         flex defining, defining-equalities(state, calls, let-name, init, walk)
         flex aliased, binding-aliases(current, let-name, init, walk)
         save current, both-facts(both-facts(current, defining), aliased)
@@ -2691,6 +2747,7 @@ task walk-holds
           case some
             take known-root
             save root, known-root
+            save state.exact-bounds, forget-exact-bounds(state.exact-bounds, one-name(known-root))
           case none
             flex nothing, 0
 
@@ -2864,6 +2921,8 @@ task walk-holds
 
         flex negations, facts()
         flex ends, path-list()
+        firm saved-exact-bounds, clone-exact-bounds(state.exact-bounds)
+        flex negated-exact-bounds, clone-exact-bounds(saved-exact-bounds)
 
         walk branches
           take branch
@@ -2877,6 +2936,12 @@ task walk-holds
               walk
               both-facts(current, negations)
 
+          save state.exact-bounds, clone-exact-bounds(negated-exact-bounds)
+          record-exact-bounds-from-condition
+            bind table, state.exact-bounds
+            bind cond, branch.cond
+            bind negated, false
+
           sift
             walk-holds state
               calls
@@ -2888,6 +2953,11 @@ task walk-holds
               ends.push(end)
             case none
               flex nothing, 0
+
+          record-exact-bounds-from-condition
+            bind table, negated-exact-bounds
+            bind cond, branch.cond
+            bind negated, true
 
           walk
             walk-conditions state
@@ -2904,6 +2974,8 @@ task walk-holds
           case some
             take else-body
 
+            save state.exact-bounds, clone-exact-bounds(negated-exact-bounds)
+
             sift
               walk-holds(state, calls, else-body, both-facts(current, negations), walk)
               case some
@@ -2917,6 +2989,7 @@ task walk-holds
             # the join with every condition false
             ends.push(both-facts(current, negations))
 
+        save state.exact-bounds, saved-exact-bounds
         save current, merge-branch-ends(state, calls, statement, current, ends, walk)
 
       case while
@@ -2963,6 +3036,15 @@ task walk-holds
             state.list-pushes
         flex side, facts()
         flex conditions, walk-conditions(state, calls, cond, false, side, walk, facts())
+        firm saved-loop-exact, clone-exact-bounds(state.exact-bounds)
+        firm saved-loop-invariant, state.in-loop-invariant
+        firm loop-written, written-in-block(loop-body)
+        save state.exact-bounds, forget-exact-bounds(saved-loop-exact, loop-written)
+        record-exact-bounds-from-condition
+          bind table, state.exact-bounds
+          bind cond, cond
+          bind negated, false
+        save state.in-loop-invariant, true
 
         walk-holds state
           calls
@@ -2970,11 +3052,18 @@ task walk-holds
           both-facts(both-facts(cond-base, side), conditions)
           walk
 
+        save state.in-loop-invariant, saved-loop-invariant
+        save state.exact-bounds, forget-exact-bounds(saved-loop-exact, loop-written)
+
         # a walk that never leaves a turn early ends only when
         # its condition is false
         flex ended, facts()
 
         case not(exits-early(loop-body))
+          record-exact-bounds-from-condition
+            bind table, state.exact-bounds
+            bind cond, cond
+            bind negated, true
           save ended
             walk-conditions(state, calls, cond, true, facts(), walk, facts())
 
@@ -6245,6 +6334,21 @@ task check-task
       take body, name fn-body
       take result, name fn-result
       flex theorem, is-theorem(statement)
+      flex widths-table, make hash
+
+      walk fn-params
+        take p
+        firm declared-width, param-width(p)
+
+        case is-present(declared-width)
+          save widths-table.{p.name}, declared-width
+
+      save state.param-widths, widths-table
+      save state.exact-bounds, exact-bounds-table()
+      save state.in-executable-task, not(theorem)
+      save state.in-loop-invariant, false
+      save state.checking-direct-hold, false
+      save state.last-overflow-counterexample, ''
 
       # base assumptions from parameter refinements, widths, and
       # the constant tables a parameter does not shadow

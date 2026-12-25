@@ -1,0 +1,889 @@
+# Canonical SSRF, IPv4/IPv6, host, and URL safety validation
+# for DNS-pinned HTTP clients and host-side WASI-HTTP proxies.
+#
+# Written once in pure Fate over O(N) byte scanning so every
+# platform and proxy shares identical canonical IPv4 (dotted,
+# decimal, hexadecimal, octal, short forms), IPv6 (full,
+# compressed, zone-stripped, IPv4-mapped, IPv4-compatible,
+# NAT64, 6to4, ULA, link-local, site-local, multicast), scheme,
+# credential, and redirect-hop rules.
+mark stable
+
+load @fate/base/boolean
+  find not
+
+load @fate/base/bytes
+  find byte-at-or
+  find from-text, name safety-bytes-from-text
+  find length, name safety-bytes-length
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find contains, name safety-text-contains
+  find ends-with
+  find index-of
+  find split
+  find starts-with
+  find to-lower-case
+  find trim
+
+load @fate/base/url
+  find href, name safety-url-href
+  find make-url
+  find origin, name safety-url-origin
+  find url-valid
+
+# Outcome of validating a candidate HTTP(S) target URL under
+# canonical SSRF and scheme rules.
+form http-url-check
+  link okay, like boolean
+  link url, like text
+  link scheme, like text
+  link host, like text
+  link port, like number
+  link origin, like text
+  link is-loopback, like boolean
+  link code, like text
+  link error, like text
+
+task octet-at, mark private
+  take data, like bytes
+  take index, like number
+  like number
+
+  back
+    byte-at-or
+      bind value, data
+      bind index, index
+      bind fallback, -1
+
+task integer-quotient, mark private
+  take dividend, like number
+  take divisor, like number
+  like number
+
+  back divide(subtract(dividend, modulo(dividend, divisor)), divisor)
+
+task hex-digit-value, mark private
+  take octet, like number
+  like number
+
+  case and(is-minimum(octet, 48), is-maximum(octet, 57))
+    back subtract(octet, 48)
+  case and(is-minimum(octet, 97), is-maximum(octet, 102))
+    back add(subtract(octet, 97), 10)
+  case and(is-minimum(octet, 65), is-maximum(octet, 70))
+    back add(subtract(octet, 65), 10)
+
+  back -1
+
+task has-control-octet, mark private
+  take raw-value, like text
+  like boolean
+
+  firm raw-bytes, safety-bytes-from-text(raw-value)
+  firm total, safety-bytes-length(raw-bytes)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet, octet-at(raw-bytes, index)
+
+    case or(is-below(octet, 32), is-equal(octet, 127))
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+task parse-decimal-octet, mark private
+  take piece, like text
+  like number
+
+  firm raw-bytes, safety-bytes-from-text(piece)
+  firm total, safety-bytes-length(raw-bytes)
+
+  case or(is-equal(total, 0), is-above(total, 3))
+    back -1
+
+  # Reject leading zeros (`0177`, `00`) for strict canonical dotted IPv4.
+  case and(is-above(total, 1), is-equal(octet-at(raw-bytes, 0), 48))
+    back -1
+
+  flex accumulator, 0
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet, octet-at(raw-bytes, index)
+
+    case or(is-below(octet, 48), is-above(octet, 57))
+      back -1
+
+    save accumulator, add(multiply(accumulator, 10), subtract(octet, 48))
+    save index, add(index, 1)
+
+  case is-above(accumulator, 255)
+    back -1
+
+  back accumulator
+
+task parse-strict-dotted-ipv4, mark private
+  take host-value, like text
+  like list, like number
+
+  flex empty, like list, like number
+    make list
+  firm parts, split(host-value, '.')
+
+  case is-unequal(parts.length, 4)
+    back empty
+
+  flex octets, like list, like number
+    make list
+
+  walk parts
+    take piece
+    firm parsed, parse-decimal-octet(piece)
+
+    case is-below(parsed, 0)
+      back empty
+
+    octets.push(parsed)
+
+  back octets
+
+task parse-ipv4-component, mark private
+  take component, like text
+  like number
+
+  firm raw-bytes, safety-bytes-from-text(component)
+  firm total, safety-bytes-length(raw-bytes)
+
+  case is-equal(total, 0)
+    back -1
+
+  flex radix, 10
+  flex start-index, 0
+  firm first-octet, octet-at(raw-bytes, 0)
+  firm second-octet, octet-at(raw-bytes, 1)
+
+  case and(is-above(total, 2), is-equal(first-octet, 48), or(is-equal(second-octet, 120), is-equal(second-octet, 88)))
+    save radix, 16
+    save start-index, 2
+
+  case and(is-equal(radix, 10), is-above(total, 1), is-equal(first-octet, 48))
+    save radix, 8
+    save start-index, 1
+
+  case is-minimum(start-index, total)
+    back -1
+
+  flex accumulator, 0
+  flex index, start-index
+
+  walk case, is-below(index, total)
+    firm digit, hex-digit-value(octet-at(raw-bytes, index))
+
+    case or(is-below(digit, 0), is-minimum(digit, radix))
+      back -1
+
+    save accumulator, add(multiply(accumulator, radix), digit)
+
+    case is-above(accumulator, 4294967295)
+      back -1
+
+    save index, add(index, 1)
+
+  back accumulator
+
+# Normalize a hostname or IP literal to lowercase with outer
+# IPv6 brackets and trailing DNS root dots removed. Returns
+# empty text on empty or unmatched bracket input.
+task normalize-http-host
+  take raw-host, like text
+  like text
+
+  flex cleaned, to-lower-case(trim(raw-host))
+
+  case is-absent(cleaned)
+    back ''
+
+  case starts-with(cleaned, '[')
+    case not(ends-with(cleaned, ']'))
+      back ''
+
+    save cleaned, cleaned.substring(1, subtract(cleaned.length, 1))
+
+  walk case, and(is-above(cleaned.length, 0), ends-with(cleaned, '.'))
+    save cleaned, cleaned.substring(0, subtract(cleaned.length, 1))
+
+  back cleaned
+
+# Parse any IPv4 representation (canonical dotted-quad,
+# 1/2/3-part shorthand, decimal integer, hexadecimal, or octal)
+# into four canonical octets `[a, b, c, d]`, or an empty list if
+# `host-value` is not a numeric IPv4 literal.
+task parse-canonical-ipv4
+  take host-value, like text
+  like list, like number
+
+  flex empty, like list, like number
+    make list
+
+  case is-absent(host-value)
+    back empty
+
+  firm parts, split(host-value, '.')
+  firm part-count, parts.length
+
+  case or(is-below(part-count, 1), is-above(part-count, 4))
+    back empty
+
+  flex parsed-parts, like list, like number
+    make list
+
+  walk parts
+    take piece
+    firm parsed, parse-ipv4-component(piece)
+
+    case is-below(parsed, 0)
+      back empty
+
+    parsed-parts.push(parsed)
+
+  flex packed, 0
+
+  sift part-count
+    case 1
+      save packed, parsed-parts.get(0)
+    case 2
+      firm first, parsed-parts.get(0)
+      firm second, parsed-parts.get(1)
+
+      case or(is-above(first, 255), is-above(second, 16777215))
+        back empty
+
+      save packed, add(multiply(first, 16777216), second)
+    case 3
+      firm first, parsed-parts.get(0)
+      firm second, parsed-parts.get(1)
+      firm third, parsed-parts.get(2)
+
+      case or(is-above(first, 255), is-above(second, 255), is-above(third, 65535))
+        back empty
+
+      save packed, add(add(multiply(first, 16777216), multiply(second, 65536)), third)
+    case 4
+      firm first, parsed-parts.get(0)
+      firm second, parsed-parts.get(1)
+      firm third, parsed-parts.get(2)
+      firm fourth, parsed-parts.get(3)
+
+      case or(is-above(first, 255), is-above(second, 255), is-above(third, 255), is-above(fourth, 255))
+        back empty
+
+      save packed
+        add
+          add(add(multiply(first, 16777216), multiply(second, 65536)), multiply(third, 256))
+          fourth
+    miss
+      back empty
+
+  firm octet-four, modulo(packed, 256)
+  firm remainder-one, integer-quotient(packed, 256)
+  firm octet-three, modulo(remainder-one, 256)
+  firm remainder-two, integer-quotient(remainder-one, 256)
+  firm octet-two, modulo(remainder-two, 256)
+  firm octet-one, integer-quotient(remainder-two, 256)
+
+  flex octets, like list, like number
+    make list
+
+  octets.push(octet-one)
+  octets.push(octet-two)
+  octets.push(octet-three)
+  octets.push(octet-four)
+  back octets
+
+task parse-ipv6-hex-group, mark private
+  take group-text, like text
+  like number
+
+  firm raw-bytes, safety-bytes-from-text(group-text)
+  firm total, safety-bytes-length(raw-bytes)
+
+  case or(is-equal(total, 0), is-above(total, 4))
+    back -1
+
+  flex accumulator, 0
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm digit, hex-digit-value(octet-at(raw-bytes, index))
+
+    case is-below(digit, 0)
+      back -1
+
+    save accumulator, add(multiply(accumulator, 16), digit)
+    save index, add(index, 1)
+
+  back accumulator
+
+task parse-ipv6-side-groups, mark private
+  take side-text, like text
+  take allow-trailing-ipv4, like boolean
+  like list, like number
+
+  flex output, like list, like number
+    make list
+
+  case is-absent(side-text)
+    back output
+
+  firm pieces, split(side-text, ':')
+  flex index, 0
+
+  walk case, is-below(index, pieces.length)
+    firm piece, pieces.get(index)
+    firm is-last, is-equal(add(index, 1), pieces.length)
+
+    fork
+      case and(allow-trailing-ipv4, is-last, is-minimum(index-of(piece, '.'), 0))
+        firm octets, parse-canonical-ipv4(piece)
+
+        case is-unequal(octets.length, 4)
+          flex invalid, like list, like number
+            make list
+          invalid.push(-1)
+          back invalid
+
+        output.push(add(multiply(octets.get(0), 256), octets.get(1)))
+        output.push(add(multiply(octets.get(2), 256), octets.get(3)))
+      miss
+        firm parsed, parse-ipv6-hex-group(piece)
+
+        case is-below(parsed, 0)
+          flex invalid, like list, like number
+            make list
+          invalid.push(-1)
+          back invalid
+
+        output.push(parsed)
+
+    save index, add(index, 1)
+
+  back output
+
+# Parse an IPv6 literal (without brackets; `%zone` stripped)
+# into 8 canonical 16-bit groups, or an empty list if invalid.
+task parse-canonical-ipv6
+  take host-value, like text
+  like list, like number
+
+  flex empty, like list, like number
+    make list
+
+  case is-below(index-of(host-value, ':'), 0)
+    back empty
+
+  flex cleaned, host-value
+  firm zone-index, index-of(cleaned, '%')
+
+  case is-minimum(zone-index, 0)
+    save cleaned, cleaned.substring(0, zone-index)
+
+  firm double-colon, index-of(cleaned, '::')
+
+  fork
+    case is-minimum(double-colon, 0)
+      firm left-text, cleaned.substring(0, double-colon)
+      firm right-text, cleaned.substring(add(double-colon, 2), cleaned.length)
+
+      case is-minimum(index-of(right-text, '::'), 0)
+        back empty
+
+      firm left-groups, parse-ipv6-side-groups(left-text, false)
+
+      case and(is-above(left-groups.length, 0), is-below(left-groups.get(0), 0))
+        back empty
+
+      firm right-groups, parse-ipv6-side-groups(right-text, true)
+
+      case and(is-above(right-groups.length, 0), is-below(right-groups.get(0), 0))
+        back empty
+
+      firm missing, subtract(8, add(left-groups.length, right-groups.length))
+
+      case is-below(missing, 1)
+        back empty
+
+      flex groups, like list, like number
+        make list
+
+      walk left-groups
+        take group-value
+        groups.push(group-value)
+
+      flex zero-index, 0
+
+      walk case, is-below(zero-index, missing)
+        groups.push(0)
+        save zero-index, add(zero-index, 1)
+
+      walk right-groups
+        take group-value
+        groups.push(group-value)
+
+      back groups
+    miss
+      firm groups, parse-ipv6-side-groups(cleaned, true)
+
+      case or(is-unequal(groups.length, 8), is-below(groups.get(0), 0))
+        back empty
+
+      back groups
+
+task embedded-ipv4-octets, mark private
+  take high-group, like number
+  take low-group, like number
+  like list, like number
+
+  flex octets, like list, like number
+    make list
+
+  octets.push(integer-quotient(high-group, 256))
+  octets.push(modulo(high-group, 256))
+  octets.push(integer-quotient(low-group, 256))
+  octets.push(modulo(low-group, 256))
+  back octets
+
+# True when IPv4 octets fall in any unspecified, private
+# (RFC1918), CGNAT (`100.64.0.0/10`), loopback (`127.0.0.0/8`,
+# allowed only when `allow-loopback` is true), link-local /
+# cloud-metadata (`169.254.0.0/16`), IETF protocol,
+# benchmarking, multicast, or reserved range.
+task is-blocked-ipv4-octets
+  take octets, like list, like number
+  take allow-loopback, like boolean
+    fall false
+  like boolean
+
+  case is-unequal(octets.length, 4)
+    back true
+
+  firm first, octets.get(0)
+  firm second, octets.get(1)
+  firm third, octets.get(2)
+
+  # 127.0.0.0/8 loopback: permitted ONLY when caller opted in.
+  case is-equal(first, 127)
+    back not(allow-loopback)
+
+  # 0.0.0.0/8, 10.0.0.0/8, 224.0.0.0/4 multicast, 240.0.0.0/4 reserved
+  case or(is-equal(first, 0), is-equal(first, 10), is-minimum(first, 224))
+    back true
+
+  # 100.64.0.0/10 CGNAT / shared address space
+  case and(is-equal(first, 100), is-minimum(second, 64), is-maximum(second, 127))
+    back true
+
+  # 169.254.0.0/16 link-local & cloud metadata
+  case and(is-equal(first, 169), is-equal(second, 254))
+    back true
+
+  # 172.16.0.0/12 RFC1918
+  case and(is-equal(first, 172), is-minimum(second, 16), is-maximum(second, 31))
+    back true
+
+  # 192.168.0.0/16 RFC1918 & 192.0.0.0/24 IETF protocol assignments
+  case and(is-equal(first, 192), or(is-equal(second, 168), and(is-equal(second, 0), is-equal(third, 0))))
+    back true
+
+  # 198.18.0.0/15 benchmarking
+  case and(is-equal(first, 198), or(is-equal(second, 18), is-equal(second, 19)))
+    back true
+
+  back false
+
+# True when IPv6 16-bit groups fall in any unspecified (`::`),
+# loopback (`::1`, allowed only when `allow-loopback` is true),
+# IPv4-mapped (`::ffff:0:0/96`), IPv4-compatible (`::/96`),
+# NAT64 (`64:ff9b::/96` and `64:ff9b:1::/48`), 6to4 (`2002::/16`),
+# discard (`100::/64`), ULA (`fc00::/7`), link-local
+# (`fe80::/10`), site-local (`fec0::/10`), or multicast
+# (`ff00::/8`) range.
+task is-blocked-ipv6-groups
+  take groups, like list, like number
+  take allow-loopback, like boolean
+    fall false
+  like boolean
+
+  case is-unequal(groups.length, 8)
+    back true
+
+  firm group-zero, groups.get(0)
+  firm group-one, groups.get(1)
+  firm group-two, groups.get(2)
+  firm group-three, groups.get(3)
+  firm group-four, groups.get(4)
+  firm group-five, groups.get(5)
+  firm group-six, groups.get(6)
+  firm group-seven, groups.get(7)
+  firm first-five-zero
+    and
+      is-equal(group-zero, 0)
+      is-equal(group-one, 0)
+      is-equal(group-two, 0)
+      is-equal(group-three, 0)
+      is-equal(group-four, 0)
+
+  # Unspecified `::` is always blocked; `::1` allowed only when opted in.
+  case and(first-five-zero, is-equal(group-five, 0), is-equal(group-six, 0), is-equal(group-seven, 0))
+    back true
+  case and(first-five-zero, is-equal(group-five, 0), is-equal(group-six, 0), is-equal(group-seven, 1))
+    back not(allow-loopback)
+
+  # IPv4-compatible `::/96`
+  case and(first-five-zero, is-equal(group-five, 0))
+    back true
+
+  # IPv4-mapped `::ffff:0:0/96` (never bypasses loopback/private checks)
+  case and(first-five-zero, is-equal(group-five, 65535))
+    back is-blocked-ipv4-octets(embedded-ipv4-octets(group-six, group-seven), false)
+
+  # NAT64 local-use `64:ff9b:1::/48`
+  case and(is-equal(group-zero, 100), is-equal(group-one, 65435), is-equal(group-two, 1))
+    back true
+
+  # NAT64 well-known `64:ff9b::/96`
+  firm is-nat64
+    and
+      is-equal(group-zero, 100)
+      is-equal(group-one, 65435)
+      is-equal(group-two, 0)
+      is-equal(group-three, 0)
+      is-equal(group-four, 0)
+      is-equal(group-five, 0)
+
+  case is-nat64
+    back is-blocked-ipv4-octets(embedded-ipv4-octets(group-six, group-seven), false)
+
+  # 6to4 `2002::/16`
+  case is-equal(group-zero, 8194)
+    back is-blocked-ipv4-octets(embedded-ipv4-octets(group-one, group-two), false)
+
+  # Discard-only `100::/64`
+  case and(is-equal(group-zero, 256), is-equal(group-one, 0), is-equal(group-two, 0), is-equal(group-three, 0))
+    back true
+
+  # ULA `fc00::/7`, link-local `fe80::/10`, site-local `fec0::/10`, multicast `ff00::/8`
+  case is-minimum(group-zero, 64512)
+    back true
+
+  back false
+
+# True ONLY for explicit canonical loopback hosts (`localhost`,
+# `*.localhost`, `localhost.localdomain`, `ip6-localhost`,
+# `ip6-loopback`, strict dotted `127.x.y.z`, or `::1`).
+# Obfuscated hex/octal/integer IPv4 and IPv4-mapped IPv6 return
+# false.
+task is-loopback-http-host
+  take raw-host, like text
+  like boolean
+
+  firm normalized, normalize-http-host(raw-host)
+
+  case is-absent(normalized)
+    back false
+
+  firm is-loopback-name
+    or
+      is-equal(normalized, 'localhost')
+      ends-with(normalized, '.localhost')
+      is-equal(normalized, 'localhost.localdomain')
+      is-equal(normalized, 'ip6-localhost')
+      is-equal(normalized, 'ip6-loopback')
+
+  case is-loopback-name
+    back true
+
+  firm strict-v4, parse-strict-dotted-ipv4(normalized)
+
+  case is-equal(strict-v4.length, 4)
+    back is-equal(strict-v4.get(0), 127)
+
+  firm ipv6-groups, parse-canonical-ipv6(normalized)
+
+  case is-equal(ipv6-groups.length, 8)
+    back
+      and
+        is-equal(ipv6-groups.get(0), 0)
+        is-equal(ipv6-groups.get(1), 0)
+        is-equal(ipv6-groups.get(2), 0)
+        is-equal(ipv6-groups.get(3), 0)
+        is-equal(ipv6-groups.get(4), 0)
+        is-equal(ipv6-groups.get(5), 0)
+        is-equal(ipv6-groups.get(6), 0)
+        is-equal(ipv6-groups.get(7), 1)
+
+  back false
+
+# Canonical SSRF host/IP classifier. Blocks private, loopback
+# (unless `allow-loopback` is true and the host is canonical
+# loopback), unspecified, RFC1918, CGNAT, link-local, cloud
+# metadata, ULA, NAT64, 6to4, multicast, IPv4-mapped IPv6,
+# decimal/hex/octal/short IPv4 encodings, and malformed host
+# literals.
+task is-blocked-http-host
+  take raw-host, like text
+  take allow-loopback, like boolean
+    fall false
+  like boolean
+
+  firm trimmed, to-lower-case(trim(raw-host))
+
+  case or(is-absent(trimmed), has-control-octet(trimmed))
+    back true
+
+  firm has-disallowed-punctuation
+    or
+      safety-text-contains(trimmed, '*')
+      safety-text-contains(trimmed, '/')
+      safety-text-contains(trimmed, ' ')
+      safety-text-contains(trimmed, '@')
+      safety-text-contains(trimmed, '?')
+      safety-text-contains(trimmed, '#')
+      safety-text-contains(trimmed, '\\')
+
+  case has-disallowed-punctuation
+    back true
+
+  firm normalized, normalize-http-host(trimmed)
+
+  case is-absent(normalized)
+    back true
+
+  firm has-bracket-or-flag
+    or
+      safety-text-contains(normalized, '[')
+      safety-text-contains(normalized, ']')
+      starts-with(normalized, '-')
+
+  case has-bracket-or-flag
+    back true
+
+  # Always block cloud metadata and private local DNS suffixes.
+  firm is-metadata-name
+    or
+      is-equal(normalized, 'metadata.google.internal')
+      is-equal(normalized, 'metadata.goog')
+      is-equal(normalized, 'metadata')
+      is-equal(normalized, 'instance-data')
+      ends-with(normalized, '.local')
+      ends-with(normalized, '.internal')
+
+  case is-metadata-name
+    back true
+
+  firm is-loopback-name
+    or
+      is-equal(normalized, 'localhost')
+      ends-with(normalized, '.localhost')
+      is-equal(normalized, 'localhost.localdomain')
+      is-equal(normalized, 'ip6-localhost')
+      is-equal(normalized, 'ip6-loopback')
+
+  case is-loopback-name
+    back not(allow-loopback)
+
+  # Obfuscated IPv4 (hex/octal/1..3-part integer) is ALWAYS
+  # blocked, even when `allow-loopback` is true; only canonical
+  # dotted-quad `127.x.y.z` may opt into loopback.
+  firm strict-v4, parse-strict-dotted-ipv4(normalized)
+
+  case is-equal(strict-v4.length, 4)
+    back is-blocked-ipv4-octets(strict-v4, allow-loopback)
+
+  firm any-v4, parse-canonical-ipv4(normalized)
+
+  case is-equal(any-v4.length, 4)
+    back true
+
+  firm ipv6-groups, parse-canonical-ipv6(normalized)
+
+  case is-equal(ipv6-groups.length, 8)
+    back is-blocked-ipv6-groups(ipv6-groups, allow-loopback)
+
+  case is-minimum(index-of(normalized, ':'), 0)
+    back true
+
+  back false
+
+task extract-raw-authority, mark private
+  take raw-url, like text
+  like text
+
+  firm separator, index-of(raw-url, '://')
+
+  case is-below(separator, 0)
+    back ''
+
+  firm after, raw-url.substring(add(separator, 3), raw-url.length)
+  firm slash, index-of(after, '/')
+  firm question, index-of(after, '?')
+  firm fragment, index-of(after, '#')
+  flex end-index, after.length
+
+  case and(is-minimum(slash, 0), is-below(slash, end-index))
+    save end-index, slash
+  case and(is-minimum(question, 0), is-below(question, end-index))
+    save end-index, question
+  case and(is-minimum(fragment, 0), is-below(fragment, end-index))
+    save end-index, fragment
+
+  back after.substring(0, end-index)
+
+task extract-raw-authority-host, mark private
+  take authority, like text
+  like text
+
+  case is-absent(authority)
+    back ''
+
+  case starts-with(authority, '[')
+    firm closing, index-of(authority, ']')
+
+    case is-below(closing, 0)
+      back authority
+
+    back authority.substring(0, add(closing, 1))
+
+  firm colon, index-of(authority, ':')
+
+  case is-minimum(colon, 0)
+    back authority.substring(0, colon)
+
+  back authority
+
+task parse-port-text, mark private
+  take raw-port, like text
+  take default-port, like number
+  like number
+
+  case is-absent(raw-port)
+    back default-port
+
+  firm raw-bytes, safety-bytes-from-text(raw-port)
+  firm total, safety-bytes-length(raw-bytes)
+
+  case or(is-equal(total, 0), is-above(total, 5))
+    back -1
+
+  flex accumulator, 0
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet, octet-at(raw-bytes, index)
+
+    case or(is-below(octet, 48), is-above(octet, 57))
+      back -1
+
+    save accumulator, add(multiply(accumulator, 10), subtract(octet, 48))
+    save index, add(index, 1)
+
+  case or(is-below(accumulator, 1), is-above(accumulator, 65535))
+    back -1
+
+  back accumulator
+
+task rejected-url-check, mark private
+  take code, like text
+  take message, like text
+  like http-url-check
+
+  back
+    make http-url-check
+      bind okay, false
+      bind url, ''
+      bind scheme, ''
+      bind host, ''
+      bind port, 0
+      bind origin, ''
+      bind is-loopback, false
+      bind code, code
+      bind error, message
+
+# Validate a candidate URL for DNS-pinned HTTP execution.
+# Rejects control bytes, invalid syntax, non-`http`/`https`
+# schemes, embedded credentials, obfuscated IPv4 literals, and
+# any private/loopback/metadata host (unless `allow-loopback`
+# is true and the host is canonical loopback).
+task validate-pinned-http-url
+  take raw-url, like text
+  take allow-loopback, like boolean
+    fall false
+  like http-url-check
+
+  firm cleaned, trim(raw-url)
+
+  case or(is-absent(cleaned), has-control-octet(cleaned))
+    back rejected-url-check('http/invalid-url', 'URL is empty or contains control characters')
+
+  firm raw-authority, extract-raw-authority(cleaned)
+
+  case safety-text-contains(raw-authority, '@')
+    back rejected-url-check('http/credentials-disallowed', 'URL credentials are not allowed')
+
+  # Check raw host BEFORE WHATWG normalization so hex/octal/
+  # integer IPv4 bypasses (`0x7f000001`, `2130706433`, `0177.0.0.1`)
+  # are rejected even when `allow-loopback` is true.
+  firm raw-host, extract-raw-authority-host(raw-authority)
+
+  case and(is-present(raw-host), is-blocked-http-host(raw-host, allow-loopback))
+    back rejected-url-check('http/ssrf-blocked', 'target host "{raw-host}" is blocked by SSRF policy')
+
+  case not(url-valid(cleaned))
+    back rejected-url-check('http/invalid-url', 'URL syntax is invalid')
+
+  firm parsed, make-url(cleaned)
+  firm scheme, parsed.scheme
+
+  case and(is-unequal(scheme, 'https'), is-unequal(scheme, 'http'))
+    back rejected-url-check('http/scheme-disallowed', 'URL scheme "{scheme}" is not allowed')
+
+  case or(not(parsed.has-host), is-absent(parsed.host))
+    back rejected-url-check('http/invalid-url', 'URL is missing a host')
+
+  case or(is-present(parsed.username), is-present(parsed.password))
+    back rejected-url-check('http/credentials-disallowed', 'URL credentials are not allowed')
+
+  case is-blocked-http-host(parsed.host, allow-loopback)
+    back rejected-url-check('http/ssrf-blocked', 'target host "{parsed.host}" is blocked by SSRF policy')
+
+  flex default-port, 80
+
+  case is-equal(scheme, 'https')
+    save default-port, 443
+
+  firm resolved-port, parse-port-text(parsed.port, default-port)
+
+  case is-below(resolved-port, 1)
+    back rejected-url-check('http/invalid-port', 'URL port is invalid')
+
+  firm canonical-href, safety-url-href(parsed)
+  firm canonical-origin, safety-url-origin(parsed)
+  firm canonical-host, normalize-http-host(parsed.host)
+  firm loopback-flag, is-loopback-http-host(canonical-host)
+
+  back
+    make http-url-check
+      bind okay, true
+      bind url, canonical-href
+      bind scheme, scheme
+      bind host, canonical-host
+      bind port, resolved-port
+      bind origin, canonical-origin
+      bind is-loopback, loopback-flag
+      bind code, 'okay'
+      bind error, ''

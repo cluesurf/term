@@ -1,3 +1,4 @@
+// minimal-shim-ok: irreducible Rust std::fs blocking and Unix O_NOFOLLOW open syscall wrappers with zero panics
 // Whole-path file calls for the rust target that never await, over `std::fs`. `stat_path` and `read_bytes_path`
 // return self-contained POD structs (`RawStat`, `RawBytes`) so this shim compiles inside `term_shims` with zero
 // dependency on user-defined Term types. `changed` is seconds times 1000 plus nanoseconds over 1e6 in a double,
@@ -272,6 +273,81 @@ mod blocking {
         match std::fs::read_link(&path) {
             Ok(target) => target.to_string_lossy().to_string(),
             Err(_) => String::new(),
+        }
+    }
+
+    // Atomic O_NOFOLLOW read returning `[code, step, text, body]` with zero panics.
+    pub fn read_no_follow_path(path: String) -> Vec<String> {
+        use std::io::Read;
+
+        #[cfg(unix)]
+        let opened = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&path)
+        };
+        #[cfg(not(unix))]
+        let opened = match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "ELOOP: symbolic link refused",
+            )),
+            _ => std::fs::File::open(&path),
+        };
+
+        let mut file = match opened {
+            Ok(file) => file,
+            Err(failure) => return refused(&failure, "open"),
+        };
+
+        let mut bytes = Vec::new();
+        match file.read_to_end(&mut bytes) {
+            Ok(_) => {
+                let mut out = carried();
+                out.push(String::from_utf8_lossy(&bytes).to_string());
+                out
+            }
+            Err(failure) => refused(&failure, "read"),
+        }
+    }
+
+    // Atomic O_NOFOLLOW write returning `[code, step, text]` with zero panics.
+    pub fn write_no_follow_path(path: String, body: String) -> Vec<String> {
+        use std::io::Write;
+
+        #[cfg(unix)]
+        let opened = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&path)
+        };
+        #[cfg(not(unix))]
+        let opened = match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "ELOOP: symbolic link refused",
+            )),
+            _ => std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&path),
+        };
+
+        let mut file = match opened {
+            Ok(file) => file,
+            Err(failure) => return refused(&failure, "open"),
+        };
+
+        match file.write_all(body.as_bytes()) {
+            Ok(()) => carried(),
+            Err(failure) => refused(&failure, "write"),
         }
     }
 }

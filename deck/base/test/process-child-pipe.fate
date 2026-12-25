@@ -1,0 +1,420 @@
+# Paired unit tests for @fate/base/process/child bidirectional
+# pipe byte/chunk reading (`read-chunk`, `read-stdout-chunk`,
+# `read-exact`, `read-stdout-exact`) and wall-clock deadline
+# timeout cancellation.
+#
+# Runs live bidirectional pipe tests on Node, Rust, Swift, and
+# Kotlin, and verifies the expected `command-absence` refusal on
+# Browser where processes are unavailable.
+
+load @fate/base/process/child
+  find start
+  find read-stdout-chunk
+  find read-stdout-exact
+  find write
+  find close
+  find stop
+  find wait
+
+load @fate/base/process/run
+  find command-absence
+  find command-timeout
+
+load @fate/base/bytes
+  find length, name bytes-length
+  find to-text, name bytes-to-text
+  find byte-at-or
+
+load @fate/base/clock
+  find read-nanoseconds
+
+load @fate/base/machine
+  find read-platform
+
+load @fate/base/text
+  find contains, name text-contains
+  find starts-with
+  find split
+  find trim
+
+load @fate/base/text/number
+  find number-mismatch
+  find parse-integer
+
+load @fate/base/list
+  find list
+
+task is-browser-platform
+  mark private
+  take platform, like text
+  like boolean
+
+  back is-equal(platform, 'browser')
+
+task shell-arguments, mark private
+  take script, like text
+  like list, like text
+
+  flex arguments, make list
+  arguments.push('-c')
+  arguments.push(script)
+  back arguments
+
+task browser-refusal-check
+  mark private
+  mark async
+  like text
+
+  fork
+    mark unsafe
+    firm child, start('sh', shell-arguments('true'))
+    stop(child, 'hard')
+    back 'unexpected-start'
+
+  halt take
+    take problem
+
+    sift problem
+      case command-absence
+        back reason
+      case failure
+        back 'failure'
+
+# Bidirectional echo over open stdin/stdout before EOF: send two
+# separate requests, read each reply live while stdin stays open,
+# then close stdin and wait for exit 0.
+task run-bidirectional-echo
+  mark private
+  mark async
+  like text
+
+  case is-browser-platform(read-platform())
+    back browser-refusal-check()
+
+  fork
+    mark unsafe
+    firm script, 'while IFS= read -r line; do printf "reply:%s\n" "$line"; done'
+    firm child
+      start
+        bind command, 'sh'
+        bind argument-list, shell-arguments(script)
+        bind limit, 10000
+    write(child, 'alpha\n')
+    firm first
+      read-stdout-exact
+        bind child, child
+        bind count, 12
+        bind timeout-milliseconds, 5000
+    write(child, 'beta\n')
+    firm second
+      read-stdout-exact
+        bind child, child
+        bind count, 11
+        bind timeout-milliseconds, 5000
+    close(child)
+    firm finished, wait(child)
+    firm first-text, bytes-to-text(first.data)
+    firm second-text, bytes-to-text(second.data)
+    back '{first-text}|{second-text}|{first.timed-out}|{second.timed-out}|{finished.code}'
+
+  halt take
+    take problem
+
+    sift problem
+      case command-absence
+        back 'absent:{reason}'
+      case command-timeout
+        back 'timeout'
+      case failure
+        back 'failure'
+
+# Exact byte boundaries without over-reading past requested count,
+# followed by clean EOF detection on the next chunk read.
+task run-exact-boundary-reads
+  mark private
+  mark async
+  like text
+
+  case is-browser-platform(read-platform())
+    back browser-refusal-check()
+
+  fork
+    mark unsafe
+    firm child
+      start
+        bind command, 'sh'
+        bind argument-list, shell-arguments('printf "abcdefghij"')
+        bind limit, 10000
+    firm part-one
+      read-stdout-exact
+        bind child, child
+        bind count, 4
+        bind timeout-milliseconds, 5000
+    firm part-two
+      read-stdout-exact
+        bind child, child
+        bind count, 3
+        bind timeout-milliseconds, 5000
+    firm part-three
+      read-stdout-exact
+        bind child, child
+        bind count, 3
+        bind timeout-milliseconds, 5000
+    firm zero-part
+      read-stdout-exact
+        bind child, child
+        bind count, 0
+        bind timeout-milliseconds, 5000
+    firm trailing
+      read-stdout-chunk
+        bind child, child
+        bind maximum-bytes, 16
+        bind timeout-milliseconds, 5000
+    firm finished, wait(child)
+    firm text-one, bytes-to-text(part-one.data)
+    firm text-two, bytes-to-text(part-two.data)
+    firm text-three, bytes-to-text(part-three.data)
+    firm zero-size, bytes-length(zero-part.data)
+    back '{text-one}:{text-two}:{text-three}:{zero-size}:{trailing.ended}:{trailing.timed-out}:{finished.code}'
+
+  halt take
+    take problem
+
+    sift problem
+      case command-absence
+        back 'absent:{reason}'
+      case command-timeout
+        back 'timeout'
+      case failure
+        back 'failure'
+
+# Multi-byte UTF-8 exact byte length (a = 1 byte, U+00E9 = 2 bytes,
+# U+1D11E = 4 bytes -> 7 UTF-8 bytes total) plus early EOF short read.
+task run-utf8-and-short-eof
+  mark private
+  mark async
+  like text
+
+  case is-browser-platform(read-platform())
+    back browser-refusal-check()
+
+  fork
+    mark unsafe
+    firm payload, 'aé𝄞'
+    firm child
+      start
+        bind command, 'sh'
+        bind argument-list, shell-arguments('cat')
+        bind limit, 10000
+    write(child, payload)
+    close(child)
+    firm exact
+      read-stdout-exact
+        bind child, child
+        bind count, 7
+        bind timeout-milliseconds, 5000
+    firm exact-size, bytes-length(exact.data)
+    firm exact-text, bytes-to-text(exact.data)
+    firm finished, wait(child)
+
+    firm short-child
+      start
+        bind command, 'sh'
+        bind argument-list, shell-arguments('printf "hi"')
+        bind limit, 10000
+    firm short-read
+      read-stdout-exact
+        bind child, short-child
+        bind count, 10
+        bind timeout-milliseconds, 5000
+    firm short-text, bytes-to-text(short-read.data)
+    firm short-finished, wait(short-child)
+    back '{exact-size}:{exact-text}:{exact.ended}:{finished.code}|{short-text}:{short-read.ended}:{short-read.timed-out}:{short-finished.code}'
+
+  halt take
+    take problem
+
+    sift problem
+      case command-absence
+        back 'absent:{reason}'
+      case command-timeout
+        back 'timeout'
+      case failure
+        back 'failure'
+
+# Negative control: wall-clock deadline cancels a blocked pipe read
+# promptly without hanging on a silent child process.
+task run-wall-clock-timeout-control
+  mark private
+  mark async
+  like text
+
+  case is-browser-platform(read-platform())
+    back browser-refusal-check()
+
+  fork
+    mark unsafe
+    firm child
+      start
+        bind command, 'sh'
+        bind argument-list, shell-arguments('exec sleep 30')
+        bind limit, 10000
+    firm started, read-nanoseconds()
+    firm chunk
+      read-stdout-chunk
+        bind child, child
+        bind maximum-bytes, 64
+        bind timeout-milliseconds, 150
+    firm elapsed-milliseconds, divide(subtract(read-nanoseconds(), started), 1000000)
+    stop(child, 'hard')
+    firm finished, wait(child)
+    firm chunk-size, bytes-length(chunk.data)
+    firm bounded, is-below(elapsed-milliseconds, 3000)
+    back '{chunk-size}:{chunk.ended}:{chunk.timed-out}:{bounded}:{is-above(finished.code, 0)}'
+
+  halt take
+    take problem
+
+    sift problem
+      case command-absence
+        back 'absent:{reason}'
+      case command-timeout
+        back 'timeout'
+      case failure
+        back 'failure'
+
+# Content-Length framed JSON-RPC round-trip over bidirectional pipe
+# using byte-exact header scanning and `read-stdout-exact` body reads.
+task run-content-length-round-trip
+  mark private
+  mark async
+  like text
+
+  case is-browser-platform(read-platform())
+    back browser-refusal-check()
+
+  fork
+    mark unsafe
+    firm body, '{"jsonrpc":"2.0","id":1,"result":{"ok":true}}'
+    firm frame, 'Content-Length: 45\r\n\r\n{body}'
+    firm child
+      start
+        bind command, 'sh'
+        bind argument-list, shell-arguments('cat')
+        bind limit, 10000
+    write(child, frame)
+    flex header-chunks, make list
+    flex matched-state, 0
+    flex timed-out, false
+
+    walk case, and(is-below(matched-state, 4), not(timed-out))
+      firm one
+        read-stdout-exact
+          bind child, child
+          bind count, 1
+          bind timeout-milliseconds, 3000
+
+      case or(one.timed-out, one.ended)
+        save timed-out, true
+        halt
+
+      firm octet
+        byte-at-or
+          bind value, one.data
+          bind index, 0
+          bind fallback, 0
+      header-chunks.push(bytes-to-text(one.data))
+
+      fork
+        case and(is-equal(matched-state, 0), is-equal(octet, 13))
+          save matched-state, 1
+        case and(is-equal(matched-state, 1), is-equal(octet, 10))
+          save matched-state, 2
+        case and(is-equal(matched-state, 2), is-equal(octet, 13))
+          save matched-state, 3
+        case and(is-equal(matched-state, 3), is-equal(octet, 10))
+          save matched-state, 4
+        case is-equal(octet, 13)
+          save matched-state, 1
+        miss
+          save matched-state, 0
+
+    flex content-length, 0
+    firm header-text, header-chunks.join('')
+
+    walk split(header-text, '\r\n')
+      take header-line
+      firm cleaned, trim(header-line)
+
+      case starts-with(cleaned, 'Content-Length:')
+        firm digits, trim(cleaned.substring(15))
+        save content-length, parse-integer(digits)
+
+    firm payload
+      read-stdout-exact
+        bind child, child
+        bind count, content-length
+        bind timeout-milliseconds, 3000
+    close(child)
+    firm finished, wait(child)
+    firm payload-text, bytes-to-text(payload.data)
+    firm matches-body, is-equal(payload-text, body)
+    back '{timed-out}:{content-length}:{matches-body}:{finished.code}'
+
+  halt take
+    take problem
+
+    sift problem
+      case command-absence
+        back 'absent:{reason}'
+      case command-timeout
+        back 'timeout'
+      case number-mismatch
+        back 'bad-number'
+      case failure
+        back 'failure'
+
+test 'bidirectional pipe reads replies before closing stdin'
+  firm actual, run-bidirectional-echo()
+
+  fork
+    case is-browser-platform(read-platform())
+      want text-contains(actual, 'not on this target')
+    miss
+      want is-equal(actual, 'reply:alpha\n|reply:beta\n|false|false|0')
+
+test 'read-stdout-exact honors exact byte boundaries without over-reading'
+  firm actual, run-exact-boundary-reads()
+
+  fork
+    case is-browser-platform(read-platform())
+      want text-contains(actual, 'not on this target')
+    miss
+      want is-equal(actual, 'abcd:efg:hij:0:true:false:0')
+
+test 'read-stdout-exact counts UTF-8 bytes and reports early EOF on short reads'
+  firm actual, run-utf8-and-short-eof()
+
+  fork
+    case is-browser-platform(read-platform())
+      want text-contains(actual, 'not on this target')
+    miss
+      want is-equal(actual, '7:aé𝄞:false:0|hi:true:false:0')
+
+test 'read-stdout-chunk cancels blocked reads at the wall-clock deadline'
+  firm actual, run-wall-clock-timeout-control()
+
+  fork
+    case is-browser-platform(read-platform())
+      want text-contains(actual, 'not on this target')
+    miss
+      want is-equal(actual, '0:false:true:true:true')
+
+test 'Content-Length framed JSON-RPC message round-trips over bidirectional pipe'
+  firm actual, run-content-length-round-trip()
+
+  fork
+    case is-browser-platform(read-platform())
+      want text-contains(actual, 'not on this target')
+    miss
+      want is-equal(actual, 'false:45:true:0')

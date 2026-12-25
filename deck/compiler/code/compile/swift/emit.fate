@@ -2494,6 +2494,44 @@ task requirement-throws
 
   back false
 
+# a requirement is async when the mask declares `mark async`
+# or any conforming task is async
+task requirement-async
+  take mask, like text
+  take method, like text
+  take facts, like swift-facts
+  like boolean
+  mark private
+
+  case is-absent(mask)
+    back false
+
+  flex task-key, '{mask}:{method}'
+
+  case facts.mask-tasks.has(task-key)
+    case facts.mask-tasks.get(task-key).async
+      back true
+
+  case not(facts.instance-targets.has(mask))
+    back false
+
+  walk facts.instance-targets.get(mask)
+    take target
+    flex key, '{target}:{method}'
+    case facts.impl-fn.has(key)
+      flex fn, facts.impl-fn.get(key)
+
+      sift fn
+        case function
+          take name, name fn-name
+          flex fn-async, async
+
+          case or(fn-async, facts.async-tasks.has(fn-name))
+            back true
+        miss flex nothing, 0
+
+  back false
+
 task method-name-of
   take fn, like statement
   like text
@@ -2556,11 +2594,17 @@ task protocol-head
   take fn, like statement
   take target, like text
   take rest, like list, like text
+  take is-async, like boolean
   take throws, like boolean
   take st, like swift-state
   take facts, like swift-facts
   like text
   mark private
+
+  flex async-text, ''
+
+  case is-async
+    save async-text, ' async'
 
   flex throws-text, ''
 
@@ -2573,7 +2617,7 @@ task protocol-head
       take params, name fn-params
       take body, name fn-body
       take result, name fn-result
-      back 'func {camel(method-name-of(fn))}({join-texts(rest, ', ')}){throws-text} -> {swift-type(sub-self(fn-result, target), st, facts)}'
+      back 'func {camel(method-name-of(fn))}({join-texts(rest, ', ')}){async-text}{throws-text} -> {swift-type(sub-self(fn-result, target), st, facts)}'
 
     miss back ''
 
@@ -2592,12 +2636,24 @@ task protocol-method
     case some
       take known
       flex rest, rest-params(known, target, st, facts)
+      flex method-name, method-name-of(known)
+      flex is-async
+        requirement-async
+          bind mask, mask
+          bind method, method-name
+          bind facts, facts
+      flex is-throws
+        requirement-throws
+          bind mask, mask
+          bind method, method-name
+          bind facts, facts
 
       back
         protocol-head known
           target
           rest
-          requirement-throws(mask, method-name-of(known), facts)
+          is-async
+          is-throws
           st
           facts
 
@@ -2651,13 +2707,28 @@ task protocol-method-from-task
 
     save at, add(at, 1)
 
+  flex req-async
+    requirement-async
+      bind mask, mask
+      bind method, mask-entry.name
+      bind facts, facts
+  flex async-text, ''
+
+  case or(mask-entry.async, req-async)
+    save async-text, ' async'
+
+  flex req-throws
+    requirement-throws
+      bind mask, mask
+      bind method, mask-entry.name
+      bind facts, facts
   flex throws-text, ''
 
-  case requirement-throws(mask, mask-entry.name, facts)
+  case req-throws
     save throws-text, ' throws'
 
   flex result-text, swift-type(sub-self-only(mask-entry.signature.result), st, facts)
-  back 'func {camel(mask-entry.name)}({join-texts(rest, ', ')}){throws-text} -> {result-text}'
+  back 'func {camel(mask-entry.name)}({join-texts(rest, ', ')}){async-text}{throws-text} -> {result-text}'
 
 # a conformance method that delegates to the free implementation
 # task
@@ -2680,6 +2751,7 @@ task extension-method
           take params, name fn-params
           take body, name fn-body
           take result, name fn-result
+          flex fn-async, async
           flex rest-names, make list
           flex names, make list
           flex rest, make list
@@ -2707,13 +2779,33 @@ task extension-method
 
             save at, add(at, 1)
 
-          flex throws, requirement-throws(mask, method-name-of(known), facts)
+          flex method-name, method-name-of(known)
+          flex callee-async, or(fn-async, facts.async-tasks.has(fn-name))
+          flex req-async
+            requirement-async
+              bind mask, mask
+              bind method, method-name
+              bind facts, facts
+          flex is-async, or(callee-async, req-async)
+          flex async-text, ''
+
+          case is-async
+            save async-text, ' async'
+
+          flex throws
+            requirement-throws
+              bind mask, mask
+              bind method, method-name
+              bind facts, facts
           flex throws-text, ''
 
           case throws
             save throws-text, ' throws'
 
           flex invoke, '{camel(fn-name)}({join-texts(call-args, ', ')})'
+
+          case callee-async
+            save invoke, 'await {invoke}'
 
           case facts.throwing.has(fn-name)
             flex word, 'try!'
@@ -2724,7 +2816,7 @@ task extension-method
             save invoke, '{word} {invoke}'
 
           flex result-text, swift-type(fn-result, st, facts)
-          back 'func {camel(method-name-of(known))}({join-texts(rest, ', ')}){throws-text} -> {result-text} \{ return {invoke} \}'
+          back 'func {camel(method-name)}({join-texts(rest, ', ')}){async-text}{throws-text} -> {result-text} \{ return {invoke} \}'
 
         miss back ''
 
@@ -3658,11 +3750,12 @@ task emit-binary
       # catchable `defect` inside throws/guard (parity with
       # TS/Kotlin/Rust) or stops cleanly outside, and
       # `Int.min / -1` stops on excess while `Int.min %
-      # -1` yields 0
+      # -1` yields 0. Never bypass on `facts.is-proven(node)`
+      # alone because that proves only `b != 0`, not `b != -1`.
       case
         and
           and or(is-equal(op, '/'), is-equal(op, '%')), and(is-equal(left-kind, 'number'), is-equal(right-kind, 'number'))
-          and and(not(facts.is-proven(node)), not(st.unchecked-ints)), and(not(is-safe-divisor(right)), not(elided-arith))
+          and not(st.unchecked-ints), and(not(is-safe-divisor(right)), not(elided-arith))
 
         mark-need(st, 'stop')
 
@@ -4544,10 +4637,7 @@ task text-call
     case none
       flex nothing, 0
 
-  flex slice
-    or
-      is-equal(resolved-op, 'substring')
-      is-equal(resolved-op, 'slice')
+  flex slice, is-equal(resolved-op, 'substring')
 
   case and(is-present(cursor), slice)
     flex until, 'Int.max'
@@ -4659,6 +4749,21 @@ task string-expr
   mark private
 
   flex name, op
+
+  case is-equal(op, 'slice')
+    case is-equal(rendered.length, 1)
+      back
+        need
+          bind st, st
+          bind helper, 'text'
+          bind code, 'TermText.substring({receiver}, Swift.max(0, {rendered.get(0)}))'
+
+    case is-minimum(rendered.length, 2)
+      back
+        need
+          bind st, st
+          bind helper, 'text'
+          bind code, '(\{ let __a = {rendered.get(0)}; let __e = {rendered.get(1)}; return (__e <= 0 || __a >= __e) ? "" : TermText.substring({receiver}, Swift.max(0, __a), __e) \}())'
 
   case is-equal(op, 'at')
     save name, 'charAt'

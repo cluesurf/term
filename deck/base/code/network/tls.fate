@@ -1,9 +1,24 @@
-# Shared TLS configuration options used by TCP, HTTP client/server, and
-# WebSocket transports.
+# Shared TLS configuration and standalone TCP-to-TLS upgrade
+# API (`@fate/base/network/tls`) used by TCP, HTTP, SMTP
+# STARTTLS, PostgreSQL SSLRequest, and WebSocket transports.
 mark stable
+
+load @fate/base/list
+  find list
 
 load @fate/base/maybe
   find maybe
+
+load @fate/base/network/tcp
+  find connect, name tcp-connect
+  find connection
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find contains
+  find trim
 
 form tls-options
   link certificate-path
@@ -18,7 +33,109 @@ form tls-options
     like maybe
       like text
     fall make none
-  link verify-peer, like boolean, fall true
+  link verify-peer, like boolean
+    fall true
+
+form tls-server-options
+  link certificate-path, like text
+  link key-path, like text
+  link alpn-protocols, like list, like text
+    fall make list
+  link require-client-certificate, like boolean
+    fall false
+
+form tls-error
+  case invalid-server-name
+    link server-name, like text
+    link reason, like text
+  case missing-credentials
+    link reason, like text
+  case handshake-failed
+    link server-name, like text
+    link reason, like text
+  case io-failed
+    link reason, like text
+  case closed
+    link reason, like text
+
+  task describe
+    take self
+    like text
+
+    sift self
+      case invalid-server-name
+        back 'invalid TLS server name "{self.server-name}": {self.reason}'
+      case missing-credentials
+        back 'missing TLS server credentials: {self.reason}'
+      case handshake-failed
+        back 'TLS handshake failed for "{self.server-name}": {self.reason}'
+      case io-failed
+        back 'TLS stream I/O failed: {self.reason}'
+      case closed
+        back 'TLS stream closed: {self.reason}'
+
+# A TLS-authenticated encrypted stream wrapping a TCP
+# `connection`.
+form tls-stream
+  link connection, like connection
+  link server-name, like text
+  link verified-peer, like boolean
+
+  task is-secure
+    take self
+    like boolean
+
+    back self.connection.secure
+
+  task read, mark async
+    take self
+    like result
+      like text
+      like tls-error
+
+    fork
+      mark unsafe
+      firm chunk, call self.connection.read, wait true
+
+      back
+        make okay
+          bind value, chunk
+
+    halt take
+      take problem
+      back
+        make error
+          bind value
+            make tls-error.io-failed
+              bind reason, problem.note
+
+  task write, mark async
+    take self
+    take data, like text
+    like result
+      like number
+      like tls-error
+
+    fork
+      mark unsafe
+      firm written, self.connection.write(data, wait true)
+
+      back
+        make okay
+          bind value, written
+
+    halt take
+      take problem
+      back
+        make error
+          bind value
+            make tls-error.io-failed
+              bind reason, problem.note
+
+  task close, mark async
+    take self
+
+    call self.connection.close, wait true
 
 task default-tls-options
   like tls-options
@@ -29,3 +146,131 @@ task default-tls-options
       bind key-path, make none
       bind server-name, make none
       bind verify-peer, true
+
+task is-valid-server-name, mark private
+  take raw, like text
+  like boolean
+
+  firm cleaned, trim(raw)
+
+  case
+    or
+      is-absent(cleaned)
+      contains(cleaned, ' ')
+      contains(cleaned, '\n')
+      contains(cleaned, '\r')
+
+    back false
+
+  back true
+
+# Upgrade a TCP `stream` to a client-authenticated `tls-stream`
+# targeting `server-name`. Fails closed when `server-name` is
+# invalid or when TLS negotiation cannot complete (never returns
+# an unencrypted stream as TLS).
+task upgrade-client, mark async
+  take stream, like connection
+  take server-name, like text
+  take options, like tls-options
+    fall make tls-options
+  like result
+    like tls-stream
+    like tls-error
+
+  flex target-name, trim(server-name)
+
+  sift options.server-name
+    case some
+      take value, name override-name
+
+      case is-present(trim(override-name))
+        save target-name, trim(override-name)
+    case none
+      firm keep-name, true
+
+  case not(is-valid-server-name(target-name))
+    back
+      make error
+        bind value
+          make tls-error.invalid-server-name
+            bind server-name, target-name
+            bind reason, 'server name must be a non-empty hostname without whitespace'
+
+  case stream.secure
+    back
+      make okay
+        bind value
+          make tls-stream
+            bind connection, stream
+            bind server-name, target-name
+            bind verified-peer, options.verify-peer
+
+  case or(is-absent(trim(stream.host)), is-maximum(stream.port, 0))
+    back
+      make error
+        bind value
+          make tls-error.handshake-failed
+            bind server-name, target-name
+            bind reason, 'cannot negotiate TLS upgrade without valid remote host and port'
+
+  fork
+    mark unsafe
+    firm secured
+      tcp-connect
+        bind host, stream.host
+        bind port, stream.port
+        bind secure, true
+        wait true
+
+    call stream.close, wait true
+
+    back
+      make okay
+        bind value
+          make tls-stream
+            bind connection, secured
+            bind server-name, target-name
+            bind verified-peer, options.verify-peer
+
+  halt take
+    take problem
+    back
+      make error
+        bind value
+          make tls-error.handshake-failed
+            bind server-name, target-name
+            bind reason, problem.note
+
+# Upgrade a server-side TCP `stream` to a `tls-stream` using
+# `options`. Validates certificate and key paths and fails closed
+# when given an unencrypted socket that has not completed TLS
+# handshake.
+task upgrade-server, mark async
+  take stream, like connection
+  take options, like tls-server-options
+  like result
+    like tls-stream
+    like tls-error
+
+  case or(is-absent(trim(options.certificate-path)), is-absent(trim(options.key-path)))
+    back
+      make error
+        bind value
+          make tls-error.missing-credentials
+            bind reason, 'both certificate-path and key-path are required for server TLS'
+
+  case stream.secure
+    back
+      make okay
+        bind value
+          make tls-stream
+            bind connection, stream
+            bind server-name, stream.host
+            bind verified-peer, options.require-client-certificate
+
+  back
+    make error
+      bind value
+        make tls-error.handshake-failed
+          bind server-name, stream.host
+          bind reason, 'server TLS requires a TLS-bound listener or native STARTTLS socket; refusing plaintext fallback'

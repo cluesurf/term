@@ -1,3 +1,4 @@
+// minimal-shim-ok: java.net.http.HttpClient exchange with InetAddress post-DNS SSRF validation and manual safe redirect loop
 // HTTP over java.net.http: whole requests, and exchanges held by number. `request` sends a text body and answers `ok`,
 // the status, the body as text, then each response header as a lower-case name and its value. `open` sends the
 // request, its body as bytes (none when empty), redirects followed only under `follow` (`Redirect.ALWAYS`, as node's
@@ -226,28 +227,132 @@ class HttpExchangeHeld(val body: HttpExchangeBody, val deadline: Long, val timeo
 object httpExchange {
     private val held = java.util.concurrent.ConcurrentHashMap<Long, HttpExchangeHeld>()
     private val next = java.util.concurrent.atomic.AtomicLong(0)
+    private val sensitiveHeaders = setOf("authorization", "proxy-authorization", "cookie", "cookie2")
 
-    private val plainFollowClient: java.net.http.HttpClient by kotlin.lazy {
-        java.net.http.HttpClient.newBuilder()
-            .followRedirects(java.net.http.HttpClient.Redirect.ALWAYS)
-            .version(java.net.http.HttpClient.Version.HTTP_1_1)
-            .build()
-    }
     private val plainNoFollowClient: java.net.http.HttpClient by kotlin.lazy {
         java.net.http.HttpClient.newBuilder()
             .followRedirects(java.net.http.HttpClient.Redirect.NEVER)
             .version(java.net.http.HttpClient.Version.HTTP_1_1)
             .build()
     }
-    private val secureFollowClient: java.net.http.HttpClient by kotlin.lazy {
-        java.net.http.HttpClient.newBuilder()
-            .followRedirects(java.net.http.HttpClient.Redirect.ALWAYS)
-            .build()
-    }
     private val secureNoFollowClient: java.net.http.HttpClient by kotlin.lazy {
         java.net.http.HttpClient.newBuilder()
             .followRedirects(java.net.http.HttpClient.Redirect.NEVER)
             .build()
+    }
+
+    private fun isBlockedIpv4(a: Int, b: Int, c: Int, allowLoopback: Boolean): Boolean {
+        if (a == 127) return !allowLoopback
+        if (a == 0 || a == 10 || a >= 224) return true
+        if (a == 100 && b in 64..127) return true
+        if (a == 169 && b == 254) return true
+        if (a == 172 && b in 16..31) return true
+        if (a == 192 && (b == 168 || (b == 0 && c == 0))) return true
+        if (a == 198 && (b == 18 || b == 19)) return true
+        return false
+    }
+
+    private fun isBlockedAddressBytes(bytes: ByteArray, allowLoopback: Boolean): Boolean {
+        if (bytes.size == 4) {
+            return isBlockedIpv4(bytes[0].toInt() and 0xff, bytes[1].toInt() and 0xff, bytes[2].toInt() and 0xff, allowLoopback)
+        }
+        if (bytes.size != 16) return true
+        val s = IntArray(8) { i -> ((bytes[i * 2].toInt() and 0xff) shl 8) or (bytes[i * 2 + 1].toInt() and 0xff) }
+        val firstFiveZero = s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0
+        if (firstFiveZero && s[5] == 0 && s[6] == 0 && s[7] == 0) return true
+        if (firstFiveZero && s[5] == 0 && s[6] == 0 && s[7] == 1) return !allowLoopback
+        if (firstFiveZero && s[5] == 0) return true
+        if (firstFiveZero && s[5] == 0xffff) {
+            return isBlockedIpv4(bytes[12].toInt() and 0xff, bytes[13].toInt() and 0xff, bytes[14].toInt() and 0xff, false)
+        }
+        if (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001) return true
+        if (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0) {
+            return isBlockedIpv4(bytes[12].toInt() and 0xff, bytes[13].toInt() and 0xff, bytes[14].toInt() and 0xff, false)
+        }
+        if (s[0] == 0x2002) {
+            return isBlockedIpv4(bytes[2].toInt() and 0xff, bytes[3].toInt() and 0xff, bytes[4].toInt() and 0xff, false)
+        }
+        if (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0) return true
+        return s[0] >= 0xfc00
+    }
+
+    private fun normalizeHost(raw: String): String {
+        var host = raw.trim().lowercase()
+        if (host.startsWith("[")) {
+            if (!host.endsWith("]")) return ""
+            host = host.substring(1, host.length - 1)
+        }
+        val pct = host.indexOf('%')
+        if (pct >= 0) host = host.substring(0, pct)
+        while (host.endsWith(".")) host = host.dropLast(1)
+        return host
+    }
+
+    private fun isExplicitLoopback(rawUrl: String): Boolean {
+        return try {
+            val host = normalizeHost(java.net.URI.create(rawUrl.trim()).host ?: return false)
+            if (host == "localhost" || host.endsWith(".localhost") || host == "localhost.localdomain"
+                || host == "ip6-localhost" || host == "ip6-loopback" || host == "::1") {
+                return true
+            }
+            val parts = host.split('.')
+            parts.size == 4 && parts.all { it.isNotEmpty() && !(it.length > 1 && it.startsWith("0")) && it.toIntOrNull() in 0..255 }
+                && parts[0].toInt() == 127
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun validateAndResolve(rawUrl: String, allowLoopback: Boolean): String? {
+        val cleaned = rawUrl.trim()
+        if (cleaned.isEmpty() || cleaned.any { it.code < 32 || it.code == 127 }) {
+            return "SSRF blocked: URL is empty or contains control characters"
+        }
+        val uri = try { java.net.URI.create(cleaned) } catch (_: Throwable) {
+            return "SSRF blocked: invalid URL"
+        }
+        val scheme = uri.scheme?.lowercase() ?: ""
+        if (scheme != "http" && scheme != "https") {
+            return "SSRF blocked: disallowed scheme $scheme"
+        }
+        if (uri.rawUserInfo != null || uri.userInfo != null) {
+            return "SSRF blocked: URL credentials are disallowed"
+        }
+        val rawHost = uri.host ?: return "SSRF blocked: URL has no host"
+        val host = normalizeHost(rawHost)
+        if (host.isEmpty() || host.startsWith("-") || host == "metadata.google.internal"
+            || host == "metadata.goog" || host == "metadata" || host == "instance-data"
+            || host.endsWith(".local") || host.endsWith(".internal")) {
+            return "SSRF blocked: host $rawHost is disallowed"
+        }
+        if ((host == "localhost" || host.endsWith(".localhost") || host == "localhost.localdomain"
+            || host == "ip6-localhost" || host == "ip6-loopback") && !allowLoopback) {
+            return "SSRF blocked: loopback host $rawHost is disallowed"
+        }
+        if (host.contains(":ffff:") || host.startsWith("0x") || host.toLongOrNull() != null) {
+            return "SSRF blocked: IPv4-mapped or obfuscated IP host $rawHost is disallowed"
+        }
+        val dotParts = host.split('.')
+        if (dotParts.size in 2..4 && dotParts.all { it.isNotEmpty() && (it.startsWith("0x") || it.all(Char::isDigit)) }) {
+            val isStrictCanonical = dotParts.size == 4 && dotParts.all { !(it.length > 1 && it.startsWith("0")) && it.toIntOrNull() in 0..255 }
+            if (!isStrictCanonical) {
+                return "SSRF blocked: obfuscated IPv4 host $rawHost is disallowed"
+            }
+        }
+        val resolved = try { java.net.InetAddress.getAllByName(host) } catch (_: Throwable) { return null }
+        for (addr in resolved) {
+            if (isBlockedAddressBytes(addr.address, allowLoopback)) {
+                return "SSRF blocked: $host resolved to disallowed IP ${addr.hostAddress}"
+            }
+        }
+        return null
+    }
+
+    private fun originOf(uri: java.net.URI): String {
+        val scheme = uri.scheme?.lowercase() ?: ""
+        val host = normalizeHost(uri.host ?: "")
+        val port = if (uri.port > 0) uri.port else if (scheme == "https") 443 else 80
+        return "$scheme://$host:$port"
     }
 
     private fun failed(error: Throwable): MutableList<String> {
@@ -262,8 +367,6 @@ object httpExchange {
     private fun latePart(timeout: Long): MutableList<String> =
         kotlin.collections.mutableListOf("timeout-part", "timed out after $timeout ms")
 
-    // the request, its body as `publisher`, and the client, HTTP/1.1 on a plain http:// url as runtime/http.kt asks
-    // (item term-self-host-001-1218)
     private fun made(method: String, url: String, publisher: java.net.http.HttpRequest.BodyPublisher, header: Map<String, String>, wait: java.time.Duration): java.net.http.HttpRequest {
         val builder = java.net.http.HttpRequest.newBuilder().uri(java.net.URI.create(url)).timeout(wait)
         for ((name, value) in header) builder.header(name, value)
@@ -271,17 +374,11 @@ object httpExchange {
         return builder.build()
     }
 
-    private fun client(url: String, follow: Boolean): java.net.http.HttpClient {
+    private fun client(url: String): java.net.http.HttpClient {
         val plain = url.startsWith("http://", ignoreCase = true)
-        return when {
-            plain && follow -> plainFollowClient
-            plain -> plainNoFollowClient
-            follow -> secureFollowClient
-            else -> secureNoFollowClient
-        }
+        return if (plain) plainNoFollowClient else secureNoFollowClient
     }
 
-    // the answer future awaited within `limit` milliseconds, cancelled when it is not done by then
     private suspend fun <T> within(future: java.util.concurrent.CompletableFuture<T>, limit: Long): T {
         return try {
             termLoop.await(future.orTimeout(limit, java.util.concurrent.TimeUnit.MILLISECONDS))
@@ -292,14 +389,27 @@ object httpExchange {
     }
 
     suspend fun request(method: String, url: String, body: String, header: Map<String, String>, timeout: Long): MutableList<String> {
+        val allowLoopback = isExplicitLoopback(url)
+        return requestPinned(method, url, body, header, timeout, allowLoopback)
+    }
+
+    suspend fun requestPinned(
+        method: String,
+        url: String,
+        body: String,
+        header: Map<String, String>,
+        timeout: Long,
+        allowLoopback: Boolean,
+    ): MutableList<String> {
         return try {
+            val refusal = termLoop.handBack { validateAndResolve(url, allowLoopback) }
+            if (refusal != null) return kotlin.collections.mutableListOf("refused", refusal)
             val limit = kotlin.comparisons.maxOf(1L, timeout)
             val wait = java.time.Duration.ofMillis(limit)
             val publisher =
                 if (body.isEmpty()) java.net.http.HttpRequest.BodyPublishers.noBody()
                 else java.net.http.HttpRequest.BodyPublishers.ofString(body)
-            // a redirect answered as runtime/http.kt's client answered it, by the JDK's default (NEVER)
-            val asked = client(url, false).sendAsync(made(method, url, publisher, header, wait), java.net.http.HttpResponse.BodyHandlers.ofString())
+            val asked = client(url).sendAsync(made(method, url, publisher, header, wait), java.net.http.HttpResponse.BodyHandlers.ofString())
             val response = within(asked, limit)
             val out = kotlin.collections.mutableListOf("ok", response.statusCode().toString(), response.body())
             for ((name, values) in response.headers().map()) {
@@ -313,33 +423,85 @@ object httpExchange {
     }
 
     suspend fun open(method: String, url: String, body: ByteArray, header: Map<String, String>, timeout: Long, follow: Boolean): MutableList<String> {
+        val allowLoopback = isExplicitLoopback(url)
+        return openPinned(method, url, body, header, timeout, follow, allowLoopback)
+    }
+
+    suspend fun openPinned(
+        method: String,
+        url: String,
+        body: ByteArray,
+        header: Map<String, String>,
+        timeout: Long,
+        follow: Boolean,
+        allowLoopback: Boolean,
+    ): MutableList<String> {
         return try {
-            send(method, url, body, header, timeout, follow)
+            send(method, url, body, header, timeout, follow, allowLoopback)
         } catch (error: Throwable) {
             failed(error)
         }
     }
 
-    private suspend fun send(method: String, url: String, body: ByteArray, header: Map<String, String>, timeout: Long, follow: Boolean): MutableList<String> {
+    private suspend fun send(
+        method: String,
+        url: String,
+        body: ByteArray,
+        header: Map<String, String>,
+        timeout: Long,
+        follow: Boolean,
+        allowLoopback: Boolean,
+    ): MutableList<String> {
         val limit = kotlin.comparisons.maxOf(1L, timeout)
         val deadline = System.nanoTime() + limit * 1_000_000L
-        val wait = java.time.Duration.ofMillis(limit)
-        val publisher =
-            if (body.isEmpty()) java.net.http.HttpRequest.BodyPublishers.noBody()
-            else java.net.http.HttpRequest.BodyPublishers.ofByteArray(body)
-        val asked = client(url, follow).sendAsync(
-            made(method, url, publisher, header, wait),
-            java.net.http.HttpResponse.BodyHandler { HttpExchangeBody() }
-        )
-        val response = within(asked, limit)
-        val ticket = next.incrementAndGet()
-        held[ticket] = HttpExchangeHeld(response.body(), deadline, limit)
-        val out = kotlin.collections.mutableListOf("ok", ticket.toString(), response.statusCode().toString())
-        for ((name, values) in response.headers().map()) {
-            out.add(name.lowercase())
-            out.add(values.joinToString(", "))
+        var currentUrl = url
+        var currentMethod = method.uppercase()
+        var currentBody = body
+        val outgoing = kotlin.collections.LinkedHashMap<String, String>(header)
+
+        for (hop in 0..10) {
+            val refusal = termLoop.handBack { validateAndResolve(currentUrl, allowLoopback) }
+            if (refusal != null) return kotlin.collections.mutableListOf("refused", refusal)
+            val leftMs = (deadline - System.nanoTime()) / 1_000_000L
+            if (leftMs <= 0L) return late(limit)
+            val wait = java.time.Duration.ofMillis(leftMs)
+            val publisher =
+                if (currentBody.isEmpty()) java.net.http.HttpRequest.BodyPublishers.noBody()
+                else java.net.http.HttpRequest.BodyPublishers.ofByteArray(currentBody)
+            val asked = client(currentUrl).sendAsync(
+                made(currentMethod, currentUrl, publisher, outgoing, wait),
+                java.net.http.HttpResponse.BodyHandler { HttpExchangeBody() }
+            )
+            val response = within(asked, leftMs)
+            val status = response.statusCode()
+            val location = response.headers().firstValue("location").orElse("")
+            val isRedirect = status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+            if (follow && isRedirect && location.isNotEmpty()) {
+                response.body().cancel()
+                if (hop >= 10) return kotlin.collections.mutableListOf("outage", "too many redirects")
+                val prevUri = java.net.URI.create(currentUrl)
+                val nextUri = prevUri.resolve(location)
+                if (originOf(nextUri) != originOf(prevUri)) {
+                    val toStrip = outgoing.keys.filter { sensitiveHeaders.contains(it.lowercase()) }
+                    for (k in toStrip) outgoing.remove(k)
+                }
+                if (status == 303 || ((status == 301 || status == 302) && currentMethod == "POST")) {
+                    currentMethod = "GET"
+                    currentBody = ByteArray(0)
+                }
+                currentUrl = nextUri.toString()
+                continue
+            }
+            val ticket = next.incrementAndGet()
+            held[ticket] = HttpExchangeHeld(response.body(), deadline, limit)
+            val out = kotlin.collections.mutableListOf("ok", ticket.toString(), status.toString())
+            for ((name, values) in response.headers().map()) {
+                out.add(name.lowercase())
+                out.add(values.joinToString(", "))
+            }
+            return out
         }
-        return out
+        return kotlin.collections.mutableListOf("outage", "too many redirects")
     }
 
     suspend fun read(ticket: Long, room: Long): ByteArray {

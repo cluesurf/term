@@ -15,6 +15,7 @@ load @fate/base/list
 load @fate/base/text
   find contains
   find index-of
+  find last-index-of
   find rune-code-at
   find rune-count
   find split
@@ -24,8 +25,13 @@ load @fate/base/text
   find trim
 
 load @fate/base/bytes
+  find byte-at-or, name runner-byte-at-or
   find from-text, name bytes-from-text
   find length, name bytes-length
+
+load @fate/base/network/http/safety
+  find is-blocked-http-host
+  find normalize-http-host
 
 load @fate/base/process/tool
   find find-tool
@@ -35,6 +41,12 @@ load @fate/base/process/run
   find run-result
   find command-absence
   find command-timeout
+
+load @fate/command/work/sandbox/wasm/http-proxy
+  find make-wasi-proxy-configuration
+  find start-wasi-http-proxy
+  find stop-wasi-http-proxy
+  find wasi-proxy-allow-entry
 
 # ---- public forms ----
 # Execution policy for a sandboxed WebAssembly module run via
@@ -49,6 +61,8 @@ form wasm-policy
   link wasi-target, like text
   link max-output-bytes, like number
     fall 1048576
+  link allow-hosts, like list, like text
+    fall make list
 
 # Outcome of executing a WebAssembly module inside `wasmtime`.
 form wasm-run-result
@@ -147,6 +161,8 @@ task default-wasm-policy
 
   flex empty-dirs, make list
   flex empty-env, make list
+  flex empty-hosts, like list, like text
+    make list
 
   case is-equal(profile, 'plugin')
     back
@@ -159,6 +175,7 @@ task default-wasm-policy
         bind allow-env, empty-env
         bind wasi-target, 'wasm32-wasip2'
         bind max-output-bytes, 1048576
+        bind allow-hosts, empty-hosts
 
   back
     make wasm-policy
@@ -170,6 +187,7 @@ task default-wasm-policy
       bind allow-env, empty-env
       bind wasi-target, 'wasm32-unknown-unknown'
       bind max-output-bytes, 1048576
+      bind allow-hosts, empty-hosts
 
 # Return a copy of `policy` with explicitly scoped directory
 # grants (`<guest>::<host>` or `<host>`). Under `pure`,
@@ -194,6 +212,7 @@ task wasm-policy-with-dirs
       bind allow-env, copy-texts(policy.allow-env)
       bind wasi-target, policy.wasi-target
       bind max-output-bytes, policy.max-output-bytes
+      bind allow-hosts, copy-texts(policy.allow-hosts)
 
 # Return a copy of `policy` with explicit scoped environment
 # entries (`KEY=VALUE` or `KEY`). Under `pure`, environment
@@ -218,6 +237,33 @@ task wasm-policy-with-env
       bind allow-env, next-env
       bind wasi-target, policy.wasi-target
       bind max-output-bytes, policy.max-output-bytes
+      bind allow-hosts, copy-texts(policy.allow-hosts)
+
+# Return a copy of `policy` with explicit outbound HTTP(S) host
+# allowlist entries (`[https://|http://]<host>[:<port>]`).
+# Under `pure`, host grants are always ignored (fail-closed).
+task wasm-policy-with-hosts
+  take policy, like wasm-policy
+  take host-entries, like list, like text
+  like wasm-policy
+
+  flex next-hosts, like list, like text
+    make list
+
+  case is-unequal(policy.profile, 'pure')
+    save next-hosts, copy-texts(host-entries)
+
+  back
+    make wasm-policy
+      bind profile, policy.profile
+      bind fuel-limit, policy.fuel-limit
+      bind max-memory-mb, policy.max-memory-mb
+      bind timeout-ms, policy.timeout-ms
+      bind allow-dirs, copy-texts(policy.allow-dirs)
+      bind allow-env, copy-texts(policy.allow-env)
+      bind wasi-target, policy.wasi-target
+      bind max-output-bytes, policy.max-output-bytes
+      bind allow-hosts, next-hosts
 
 # Return a copy of `policy` with updated fuel, memory, and
 # timeout limits.
@@ -238,6 +284,7 @@ task wasm-policy-with-limits
       bind allow-env, copy-texts(policy.allow-env)
       bind wasi-target, policy.wasi-target
       bind max-output-bytes, policy.max-output-bytes
+      bind allow-hosts, copy-texts(policy.allow-hosts)
 
 task has-unsafe-control-rune, mark private
   take value, like text
@@ -374,17 +421,211 @@ task is-safe-wasm-env-spec
 
   back is-valid-wasm-env-key(cleaned)
 
+task runner-has-control-octet, mark private
+  take raw-value, like text
+  like boolean
+
+  firm raw-bytes, bytes-from-text(raw-value)
+  firm total, bytes-length(raw-bytes)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet
+      runner-byte-at-or
+        bind value, raw-bytes
+        bind index, index
+        bind fallback, -1
+
+    case or(is-below(octet, 32), is-equal(octet, 127))
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+task runner-parse-port, mark private
+  take port-text, like text
+  like number
+
+  firm raw-bytes, bytes-from-text(port-text)
+  firm total, bytes-length(raw-bytes)
+
+  case or(is-equal(total, 0), is-above(total, 5))
+    back -1
+
+  flex accumulator, 0
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet
+      runner-byte-at-or
+        bind value, raw-bytes
+        bind index, index
+        bind fallback, -1
+
+    case or(is-below(octet, 48), is-above(octet, 57))
+      back -1
+
+    save accumulator, add(multiply(accumulator, 10), subtract(octet, 48))
+    save index, add(index, 1)
+
+  case or(is-below(accumulator, 1), is-above(accumulator, 65535))
+    back -1
+
+  back accumulator
+
+# Parse `[https://|http://]<host>[:<port>]` into a canonical
+# `wasi-proxy-allow-entry`, returning port `0` when invalid or
+# blocked by canonical SSRF rules.
+task parse-wasm-host-spec
+  take raw-spec, like text
+  like wasi-proxy-allow-entry
+
+  firm cleaned, trim(raw-spec)
+
+  case or(is-absent(cleaned), runner-has-control-octet(cleaned), starts-with(cleaned, '-'))
+    back
+      make wasi-proxy-allow-entry
+        bind host, ''
+        bind port, 0
+        bind protocol, ''
+
+  flex protocol, 'https'
+  flex authority, cleaned
+  firm scheme-separator, index-of(cleaned, '://')
+
+  case is-minimum(scheme-separator, 0)
+    save protocol, to-lower-case(cleaned.substring(0, scheme-separator))
+    save authority, cleaned.substring(add(scheme-separator, 3), cleaned.length)
+
+  case and(is-unequal(protocol, 'https'), is-unequal(protocol, 'http'))
+    back
+      make wasi-proxy-allow-entry
+        bind host, ''
+        bind port, 0
+        bind protocol, ''
+
+  firm has-bad-character
+    or
+      contains(authority, '/')
+      contains(authority, '?')
+      contains(authority, '#')
+      contains(authority, '@')
+      contains(authority, ' ')
+      contains(authority, '*')
+      contains(authority, '\\')
+
+  case or(is-absent(authority), has-bad-character)
+    back
+      make wasi-proxy-allow-entry
+        bind host, ''
+        bind port, 0
+        bind protocol, ''
+
+  flex host-part, authority
+  flex port-number, 443
+
+  case is-equal(protocol, 'http')
+    save port-number, 80
+
+  fork
+    case starts-with(authority, '[')
+      firm closing-bracket, index-of(authority, ']')
+
+      case is-below(closing-bracket, 1)
+        back
+          make wasi-proxy-allow-entry
+            bind host, ''
+            bind port, 0
+            bind protocol, ''
+
+      save host-part, authority.substring(0, add(closing-bracket, 1))
+      firm trailing, authority.substring(add(closing-bracket, 1), authority.length)
+
+      case is-present(trailing)
+        case not(starts-with(trailing, ':'))
+          back
+            make wasi-proxy-allow-entry
+              bind host, ''
+              bind port, 0
+              bind protocol, ''
+
+        save port-number, runner-parse-port(trailing.substring(1, trailing.length))
+    miss
+      firm first-colon, index-of(authority, ':')
+      firm last-colon, last-index-of(authority, ':')
+
+      case is-minimum(first-colon, 0)
+        case is-unequal(first-colon, last-colon)
+          back
+            make wasi-proxy-allow-entry
+              bind host, ''
+              bind port, 0
+              bind protocol, ''
+
+        save host-part, authority.substring(0, first-colon)
+        save port-number, runner-parse-port(authority.substring(add(first-colon, 1), authority.length))
+
+  firm normalized-host, normalize-http-host(host-part)
+
+  case
+    or
+      is-below(port-number, 1)
+      is-absent(normalized-host)
+      is-blocked-http-host(host-part, false)
+      is-blocked-http-host(normalized-host, false)
+
+    back
+      make wasi-proxy-allow-entry
+        bind host, ''
+        bind port, 0
+        bind protocol, ''
+
+  back
+    make wasi-proxy-allow-entry
+      bind host, normalized-host
+      bind port, port-number
+      bind protocol, protocol
+
+# Validate an outbound host allowlist entry against canonical
+# syntax and SSRF rules (rejecting private, loopback, metadata,
+# IPv4-mapped IPv6, and obfuscated IPv4 targets).
+task is-safe-wasm-host-spec
+  take raw-spec, like text
+  like boolean
+
+  firm parsed, parse-wasm-host-spec(raw-spec)
+  back and(is-present(parsed.host), is-above(parsed.port, 0))
+
+task is-valid-runner-proxy-url, mark private
+  take raw-url, like text
+  like boolean
+
+  firm cleaned, trim(raw-url)
+
+  case or(is-absent(cleaned), runner-has-control-octet(cleaned))
+    back false
+
+  case not(starts-with(cleaned, 'http://127.0.0.1:'))
+    back false
+
+  firm port-number, runner-parse-port(cleaned.substring(17, cleaned.length))
+  back is-above(port-number, 0)
+
 # ---- argv builders ----
 # Construct hardened `wasmtime run` CLI arguments enforcing
 # deterministic fuel, linear memory cap (`max-memory-size`),
 # epoch interruption, and explicit scoped grants. Never emits
-# `--inherit-env` or `--inherit-network`, preserves `::ro` on
-# read-only directory grants, defaults bare directory paths to
-# `::ro`, and emits zero `--dir`/`--env` under `pure`.
-task build-wasmtime-args
+# `--inherit-env`, `--inherit-network`, or `-S http=y`,
+# preserves `::ro` on read-only directory grants, defaults bare
+# directory paths to `::ro`, and emits zero `--dir`/`--env`
+# under `pure`.
+task build-wasmtime-args-with-proxy
   take wasm-path, like text
   take policy, like wasm-policy
   take program-args, like list, like text
+  take proxy-url, like text
+  take proxy-token, like text
   like list, like text
 
   flex fuel, policy.fuel-limit
@@ -428,6 +669,33 @@ task build-wasmtime-args
         args.push('--env')
         args.push(cleaned)
 
+    firm cleaned-proxy-url, trim(proxy-url)
+    firm cleaned-proxy-token, trim(proxy-token)
+
+    case
+      and
+        is-above(policy.allow-hosts.length, 0)
+        is-valid-runner-proxy-url(cleaned-proxy-url)
+        is-present(cleaned-proxy-token)
+        not(runner-has-control-octet(cleaned-proxy-token))
+
+      flex allowed-endpoints, like list, like text
+        make list
+
+      walk policy.allow-hosts
+        take host-spec, like text
+        firm entry, parse-wasm-host-spec(host-spec)
+
+        case is-above(entry.port, 0)
+          allowed-endpoints.push('{entry.protocol}://{entry.host}:{entry.port}')
+
+      args.push('--env')
+      args.push('FATE_WASI_HTTP_PROXY={cleaned-proxy-url}')
+      args.push('--env')
+      args.push('FATE_WASI_HTTP_PROXY_TOKEN={cleaned-proxy-token}')
+      args.push('--env')
+      args.push('TERM_SANDBOX_ALLOWED_NETWORK={allowed-endpoints.join(',')}')
+
   args.push(trim(wasm-path))
 
   case is-above(program-args.length, 0)
@@ -438,6 +706,20 @@ task build-wasmtime-args
       args.push(one)
 
   back args
+
+task build-wasmtime-args
+  take wasm-path, like text
+  take policy, like wasm-policy
+  take program-args, like list, like text
+  like list, like text
+
+  back
+    build-wasmtime-args-with-proxy
+      bind wasm-path, wasm-path
+      bind policy, policy
+      bind program-args, program-args
+      bind proxy-url, ''
+      bind proxy-token, ''
 
 # Construct `cargo build --release --target <wasi-target>`
 # arguments for compiling a generated Rust crate to a sandboxed
@@ -464,77 +746,15 @@ task build-cargo-wasm-args
   back args
 
 # ---- runtime execution ----
-# Run a compiled `.wasm` module under `wasmtime` with fuel
-# metering, memory caps, wall-clock timeout
-# (`policy/timeout-ms`), and stdout/stderr byte caps.
-task run-wasm-sandboxed, mark async
-  take wasm-path, like text
-  take policy, like wasm-policy
-  take program-args, like list, like text
+
+task execute-wasmtime-process
+  mark async
+  mark private
+  take tool-path, like text
+  take argv, like list, like text
+  take timeout-ms, like number
+  take out-cap, like number
   like wasm-run-result
-
-  case not(is-safe-wasm-path(wasm-path))
-    back
-      make wasm-run-result
-        bind ok, false
-        bind exit-code, 2
-        bind stdout, ''
-        bind stderr, ''
-        bind truncated, false
-        bind timed-out, false
-        bind code, 'sandbox/wasm-invalid-path'
-        bind error, 'wasm module path is empty, traversing, or starts with a leading hyphen'
-
-  case is-unequal(policy.profile, 'pure')
-    walk policy.allow-dirs
-      take dir-spec, like text
-      case not(is-safe-wasm-dir-spec(dir-spec))
-        back
-          make wasm-run-result
-            bind ok, false
-            bind exit-code, 2
-            bind stdout, ''
-            bind stderr, ''
-            bind truncated, false
-            bind timed-out, false
-            bind code, 'sandbox/wasm-invalid-dir'
-            bind error, 'wasm directory grant "{dir-spec}" is unsafe, traversing, or malformed'
-
-    walk policy.allow-env
-      take env-spec, like text
-      case not(is-safe-wasm-env-spec(env-spec))
-        back
-          make wasm-run-result
-            bind ok, false
-            bind exit-code, 2
-            bind stdout, ''
-            bind stderr, ''
-            bind truncated, false
-            bind timed-out, false
-            bind code, 'sandbox/wasm-invalid-env'
-            bind error, 'wasm environment grant "{env-spec}" is invalid or unsafe'
-
-  firm tool-path, find-tool('wasmtime')
-
-  case is-absent(tool-path)
-    back
-      make wasm-run-result
-        bind ok, false
-        bind exit-code, 127
-        bind stdout, ''
-        bind stderr, ''
-        bind truncated, false
-        bind timed-out, false
-        bind code, 'sandbox/wasmtime-missing'
-        bind error, wasmtime-install-hint()
-
-  firm argv, build-wasmtime-args(wasm-path, policy, program-args)
-  flex timeout-ms, policy.timeout-ms
-
-  case is-below(timeout-ms, 1)
-    save timeout-ms, 5000
-
-  firm out-cap, effective-output-cap(policy.max-output-bytes)
 
   fork
     mark unsafe
@@ -626,3 +846,152 @@ task run-wasm-sandboxed, mark async
             bind timed-out, false
             bind code, 'sandbox/wasm-runtime-error'
             bind error, 'wasmtime execution failed'
+
+# Run a compiled `.wasm` module under `wasmtime` with fuel
+# metering, memory caps, wall-clock timeout
+# (`policy/timeout-ms`), stdout/stderr byte caps, and (when
+# `policy.allow-hosts` is non-empty under a non-`pure`
+# profile) an ephemeral loopback host-side WASI-HTTP allowlist
+# proxy torn down deterministically on exit.
+task run-wasm-sandboxed, mark async
+  take wasm-path, like text
+  take policy, like wasm-policy
+  take program-args, like list, like text
+  like wasm-run-result
+
+  case not(is-safe-wasm-path(wasm-path))
+    back
+      make wasm-run-result
+        bind ok, false
+        bind exit-code, 2
+        bind stdout, ''
+        bind stderr, ''
+        bind truncated, false
+        bind timed-out, false
+        bind code, 'sandbox/wasm-invalid-path'
+        bind error, 'wasm module path is empty, traversing, or starts with a leading hyphen'
+
+  flex proxy-entries, like list, like wasi-proxy-allow-entry
+    make list
+
+  case is-unequal(policy.profile, 'pure')
+    walk policy.allow-dirs
+      take dir-spec, like text
+      case not(is-safe-wasm-dir-spec(dir-spec))
+        back
+          make wasm-run-result
+            bind ok, false
+            bind exit-code, 2
+            bind stdout, ''
+            bind stderr, ''
+            bind truncated, false
+            bind timed-out, false
+            bind code, 'sandbox/wasm-invalid-dir'
+            bind error, 'wasm directory grant "{dir-spec}" is unsafe, traversing, or malformed'
+
+    walk policy.allow-env
+      take env-spec, like text
+      case not(is-safe-wasm-env-spec(env-spec))
+        back
+          make wasm-run-result
+            bind ok, false
+            bind exit-code, 2
+            bind stdout, ''
+            bind stderr, ''
+            bind truncated, false
+            bind timed-out, false
+            bind code, 'sandbox/wasm-invalid-env'
+            bind error, 'wasm environment grant "{env-spec}" is invalid or unsafe'
+
+    walk policy.allow-hosts
+      take host-spec, like text
+      firm parsed-host, parse-wasm-host-spec(host-spec)
+
+      case or(is-absent(parsed-host.host), is-below(parsed-host.port, 1))
+        back
+          make wasm-run-result
+            bind ok, false
+            bind exit-code, 2
+            bind stdout, ''
+            bind stderr, ''
+            bind truncated, false
+            bind timed-out, false
+            bind code, 'sandbox/wasm-invalid-host'
+            bind error, 'wasm host grant "{host-spec}" is blocked by SSRF policy or malformed'
+
+      proxy-entries.push(parsed-host)
+
+  firm tool-path, find-tool('wasmtime')
+
+  case is-absent(tool-path)
+    back
+      make wasm-run-result
+        bind ok, false
+        bind exit-code, 127
+        bind stdout, ''
+        bind stderr, ''
+        bind truncated, false
+        bind timed-out, false
+        bind code, 'sandbox/wasmtime-missing'
+        bind error, wasmtime-install-hint()
+
+  flex timeout-ms, policy.timeout-ms
+
+  case is-below(timeout-ms, 1)
+    save timeout-ms, 5000
+
+  firm out-cap, effective-output-cap(policy.max-output-bytes)
+
+  case is-equal(proxy-entries.length, 0)
+    firm direct-argv
+      build-wasmtime-args
+        bind wasm-path, wasm-path
+        bind policy, policy
+        bind program-args, program-args
+
+    back
+      execute-wasmtime-process
+        bind tool-path, tool-path
+        bind argv, direct-argv
+        bind timeout-ms, timeout-ms
+        bind out-cap, out-cap
+        wait true
+
+  firm proxy-configuration
+    make-wasi-proxy-configuration
+      bind allowed-entries, proxy-entries
+      bind maximum-body-bytes, out-cap
+      bind timeout-milliseconds, timeout-ms
+      bind maximum-redirects, 5
+      bind allow-loopback, false
+  firm proxy-handle, start-wasi-http-proxy(proxy-configuration, wait true)
+
+  case not(proxy-handle.okay)
+    back
+      make wasm-run-result
+        bind ok, false
+        bind exit-code, 2
+        bind stdout, ''
+        bind stderr, ''
+        bind truncated, false
+        bind timed-out, false
+        bind code, proxy-handle.code
+        bind error, proxy-handle.error
+
+  firm proxy-argv
+    build-wasmtime-args-with-proxy
+      bind wasm-path, wasm-path
+      bind policy, policy
+      bind program-args, program-args
+      bind proxy-url, proxy-handle.proxy-url
+      bind proxy-token, proxy-handle.token
+  firm outcome
+    execute-wasmtime-process
+      bind tool-path, tool-path
+      bind argv, proxy-argv
+      bind timeout-ms, timeout-ms
+      bind out-cap, out-cap
+      wait true
+
+  stop-wasi-http-proxy proxy-handle, wait true
+  back outcome

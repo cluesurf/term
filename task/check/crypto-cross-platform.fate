@@ -1,0 +1,912 @@
+# 6-Target Cross-Platform Cryptography Parity Runner (`node`, `rust`,
+# `swift`, `kotlin`, `browser`, `cloudflare`).
+#
+# Compiles and executes `test/suite/cryptography-portable.fate` across
+# all 6 targets, verifies byte-for-byte identical canonical KAT and
+# adversarial negative-control trace digests, proves the emitted
+# browser bundle imports ZERO `node:crypto` modules, verifies bare
+# Cloudflare Workers Web Crypto execution (zero `nodejs_compat`) plus
+# fail-closed sync refusal, prints a per-target PASS/FAIL/SKIP matrix,
+# and exits non-zero on ANY divergence, panic, or trap.
+#
+# Run via:
+#   fate run task/check/crypto-cross-platform.fate -- crypto-cross-platform
+#   fate run task/check/crypto-cross-platform.fate -- crypto-cross-platform --require-all
+
+load @fate/base/bytes
+  find to-text, name bytes-to-text
+
+load @fate/base/console
+  find error
+  find log
+
+load @fate/base/cryptography/digest
+  find digest-sha256-text
+
+load @fate/base/environment
+  find directory
+  find has-variable
+  find variable
+
+load @fate/base/environment/path
+  find known-directory
+
+load @fate/base/file/blocking
+  find exists, name path-exists
+  find read, name read-path
+  find write-path
+
+load @fate/base/file/create
+  find make-folder
+
+load @fate/base/file/remove
+  find remove-all
+
+load @fate/base/json
+  find from-boolean
+  find from-number
+  find from-text
+  find make-array
+  find make-object
+  find push-item
+  find set-field
+
+load @fate/base/json/indent
+  find stringify-indented
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find get, name list-get
+  find join, name list-join
+  find list
+
+load @fate/base/machine
+  find read-platform
+
+load @fate/base/path
+  find directory, name path-directory
+  find join, name path-join
+  find resolve-path
+
+load @fate/base/process
+  find exit
+
+load @fate/base/process/current
+  find read, name read-current-process
+
+load @fate/base/process/run-wait
+  find run-wait
+
+load @fate/base/rune
+  find rune-to-text
+
+load @fate/base/text
+  find contains, name text-contains
+  find rune-count
+  find split
+  find starts-with
+  find substring
+  find to-lower-case
+  find trim
+
+form executable-spec
+  link command, like text
+  link prefix-arguments
+    like list
+      like text
+
+form target-parity-result
+  link target, like text
+  link status, like text
+  link digest, like text
+  link trace, like text
+  link reason, like text
+
+task line-break, mark private
+  like text
+
+  back rune-to-text(10)
+
+task find-repository-root, mark private
+  like text
+
+  case has-variable('FATE_ROOT')
+    firm given, trim(variable('FATE_ROOT'))
+    case is-unequal(given, '')
+      back resolve-path(directory(), given)
+
+  case has-variable('TERM_ROOT')
+    firm given, trim(variable('TERM_ROOT'))
+    case is-unequal(given, '')
+      back resolve-path(directory(), given)
+
+  flex current, directory()
+  flex depth, 0
+
+  walk case, is-below(depth, 64)
+    firm has-suite
+      path-exists(path-join(path-join(path-join(current, 'test'), 'suite'), 'cryptography-portable.fate'))
+
+    case has-suite
+      back current
+
+    firm parent, path-directory(current)
+
+    case or(is-equal(parent, current), is-equal(parent, ''))
+      back directory()
+
+    save current, parent
+    save depth, add(depth, 1)
+
+  back directory()
+
+task has-command, mark private
+  take tool-name, like text
+  like boolean
+
+  flex lookup, 'which'
+
+  case is-equal(read-platform(), 'win32')
+    save lookup, 'where'
+
+  flex arguments
+    like list
+      like text
+    make list
+
+  arguments.push(tool-name)
+
+  flex available, false
+
+  fork
+    mark unsafe
+    firm ran
+      run-wait
+        bind command, lookup
+        bind argument-list, arguments
+        bind input, ''
+        bind directory, ''
+    save available, is-equal(ran.code, 0)
+
+  halt take
+    take ignored-problem
+    save available, false
+
+  back available
+
+task resolve-fate-executable, mark private
+  take repository-root, like text
+  like executable-spec
+
+  flex binary-name, 'fate'
+
+  case is-equal(read-platform(), 'win32')
+    save binary-name, 'fate.exe'
+
+  firm native-binary
+    path-join(path-join(path-join(repository-root, 'host'), 'native'), binary-name)
+
+  case path-exists(native-binary)
+    flex empty-prefix
+      like list
+        like text
+      make list
+    back
+      make executable-spec
+        bind command, native-binary
+        bind prefix-arguments, empty-prefix
+
+  firm node-bundle, path-join(path-join(repository-root, 'host'), 'line.js')
+
+  case and(path-exists(node-bundle), has-command('node'))
+    flex bundle-prefix
+      like list
+        like text
+      make list
+    bundle-prefix.push(node-bundle)
+    back
+      make executable-spec
+        bind command, 'node'
+        bind prefix-arguments, bundle-prefix
+
+  flex fallback-prefix
+    like list
+      like text
+    make list
+
+  back
+    make executable-spec
+      bind command, 'fate'
+      bind prefix-arguments, fallback-prefix
+
+task missing-tools-for-target, mark private
+  take target, like text
+  like list
+    like text
+
+  flex missing
+    like list
+      like text
+    make list
+
+  case or(is-equal(target, 'node'), is-equal(target, 'browser'), is-equal(target, 'cloudflare'))
+    case not(has-command('node'))
+      missing.push('node')
+    back missing
+
+  case is-equal(target, 'rust')
+    case not(has-command('cargo'))
+      missing.push('cargo')
+    case not(has-command('rustc'))
+      missing.push('rustc')
+    back missing
+
+  case is-equal(target, 'swift')
+    case not(has-command('swiftc'))
+      missing.push('swiftc')
+    back missing
+
+  case is-equal(target, 'kotlin')
+    case not(has-command('kotlinc'))
+      missing.push('kotlinc')
+    case not(has-command('java'))
+      missing.push('java')
+    back missing
+
+  missing.push('unknown-target:{target}')
+  back missing
+
+task parse-targets, mark private
+  take raw-targets, like text
+  like list
+    like text
+
+  flex parsed
+    like list
+      like text
+    make list
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk split(raw-targets, ',')
+    take segment
+    firm cleaned, to-lower-case(trim(segment))
+    case and(is-unequal(cleaned, ''), not(seen.has(cleaned)))
+      seen.set(cleaned, true)
+      parsed.push(cleaned)
+
+  back parsed
+
+task extract-trace-line, mark private
+  take raw-stdout, like text
+  like text
+
+  walk split(raw-stdout, line-break())
+    take raw-line
+    firm cleaned, trim(raw-line)
+    case starts-with(cleaned, 'portable-crypto-ok|')
+      back cleaned
+
+  back trim(raw-stdout)
+
+task clip-text, mark private
+  take value, like text
+  take limit, like number
+  like text
+
+  case is-above(rune-count(value), limit)
+    back
+      substring
+        bind value, value
+        bind start-index, 0
+        bind end-index, limit
+
+  back value
+
+task make-result, mark private
+  take target, like text
+  take status, like text
+  take trace, like text
+  take reason, like text
+  like target-parity-result
+
+  flex digest, ''
+
+  case is-unequal(trace, '')
+    save digest, digest-sha256-text(trace)
+
+  back
+    make target-parity-result
+      bind target, target
+      bind status, status
+      bind digest, digest
+      bind trace, trace
+      bind reason, reason
+
+# Build and execute `test/suite/cryptography-portable.fate` on a
+# direct emit target (`node`, `rust`, `swift`, `kotlin`).
+task run-direct-target, mark private
+  take executable, like executable-spec
+  take repository-root, like text
+  take scratch-directory, like text
+  take target, like text
+  like target-parity-result
+
+  firm suite-path
+    path-join(path-join(path-join(repository-root, 'test'), 'suite'), 'cryptography-portable.fate')
+  firm output-directory, path-join(scratch-directory, target)
+
+  make-folder(output-directory)
+
+  flex arguments
+    like list
+      like text
+    make list
+
+  walk executable.prefix-arguments
+    take prefix-item
+    arguments.push(prefix-item)
+
+  arguments.push('--quiet')
+  arguments.push('build')
+  arguments.push(suite-path)
+  arguments.push('--emit')
+  arguments.push(target)
+  arguments.push('--run')
+  arguments.push('--main')
+  arguments.push('run')
+  arguments.push('--output')
+  arguments.push(output-directory)
+
+  flex exit-code, -1
+  flex stdout-text, ''
+  flex stderr-text, ''
+  flex spawn-error, ''
+
+  fork
+    mark unsafe
+    firm ran
+      run-wait
+        bind command, executable.command
+        bind argument-list, arguments
+        bind input, ''
+        bind directory, repository-root
+    save exit-code, ran.code
+    save stdout-text, bytes-to-text(ran.output)
+    save stderr-text, bytes-to-text(ran.error)
+
+  halt take
+    take problem
+    save spawn-error, problem.note
+
+  case is-unequal(spawn-error, '')
+    back
+      make-result
+        bind target, target
+        bind status, 'FAIL'
+        bind trace, ''
+        bind reason, 'spawn failed: {spawn-error}'
+
+  case is-unequal(exit-code, 0)
+    firm detail, clip-text(trim('{stderr-text}{line-break()}{stdout-text}'), 400)
+    back
+      make-result
+        bind target, target
+        bind status, 'FAIL'
+        bind trace, ''
+        bind reason, 'exit {exit-code}: {detail}'
+
+  firm trace, extract-trace-line(stdout-text)
+
+  case not(starts-with(trace, 'portable-crypto-ok|'))
+    back
+      make-result
+        bind target, target
+        bind status, 'FAIL'
+        bind trace, trace
+        bind reason, 'missing portable-crypto-ok marker: {clip-text(trace, 200)}'
+
+  back
+    make-result
+      bind target, target
+      bind status, 'PASS'
+      bind trace, trace
+      bind reason, ''
+
+# Emit a strict browser bundle, verify ZERO `node:crypto` imports,
+# and execute it in a strict WebCrypto sandbox without Node crypto.
+task run-browser-target, mark private
+  take executable, like executable-spec
+  take repository-root, like text
+  take scratch-directory, like text
+  like target-parity-result
+
+  firm suite-path
+    path-join(path-join(path-join(repository-root, 'test'), 'suite'), 'cryptography-portable.fate')
+  firm output-directory, path-join(scratch-directory, 'browser')
+
+  make-folder(output-directory)
+
+  flex build-arguments
+    like list
+      like text
+    make list
+
+  walk executable.prefix-arguments
+    take prefix-item
+    build-arguments.push(prefix-item)
+
+  build-arguments.push('--quiet')
+  build-arguments.push('run')
+  build-arguments.push(suite-path)
+  build-arguments.push('--environment')
+  build-arguments.push('browser')
+  build-arguments.push('--output')
+  build-arguments.push(output-directory)
+
+  flex build-code, -1
+  flex build-stderr, ''
+
+  fork
+    mark unsafe
+    firm built
+      run-wait
+        bind command, executable.command
+        bind argument-list, build-arguments
+        bind input, ''
+        bind directory, repository-root
+    save build-code, built.code
+    save build-stderr, bytes-to-text(built.error)
+
+  halt take
+    take problem
+    save build-stderr, problem.note
+
+  case is-unequal(build-code, 0)
+    back
+      make-result
+        bind target, 'browser'
+        bind status, 'FAIL'
+        bind trace, ''
+        bind reason, 'browser bundle failed (exit {build-code}): {clip-text(trim(build-stderr), 300)}'
+
+  firm app-bundle, path-join(output-directory, 'app.mjs')
+  firm run-bundle, path-join(output-directory, 'run.mjs')
+  flex entry-name, 'app.mjs'
+
+  case and(not(path-exists(app-bundle)), path-exists(run-bundle))
+    save entry-name, 'run.mjs'
+
+  firm bundle-path, path-join(output-directory, entry-name)
+
+  case not(path-exists(bundle-path))
+    back
+      make-result
+        bind target, 'browser'
+        bind status, 'FAIL'
+        bind trace, ''
+        bind reason, 'browser bundle artifact missing in {output-directory}'
+
+  firm bundle-source, read-path(bundle-path)
+
+  case or(text-contains(bundle-source, 'node:crypto'), text-contains(bundle-source, 'require("crypto")'))
+    back
+      make-result
+        bind target, 'browser'
+        bind status, 'FAIL'
+        bind trace, ''
+        bind reason, 'browser bundle leaked node:crypto import'
+
+  firm runner-path, path-join(output-directory, 'webcrypto-sandbox.mjs')
+  firm runner-code
+    'if (globalThis.process && typeof globalThis.process.getBuiltinModule === "function") \{ globalThis.process.getBuiltinModule = () => undefined; \}{line-break()}import * as mod from "./{entry-name}";{line-break()}const fn = mod.run ?? mod.default?.run ?? mod.default;{line-break()}if (typeof fn !== "function") \{ throw new Error("missing exported run()"); \}{line-break()}const out = await fn();{line-break()}if (typeof out === "string") console.log(out);{line-break()}'
+
+  write-path(runner-path, runner-code)
+
+  flex run-arguments
+    like list
+      like text
+    make list
+
+  run-arguments.push(runner-path)
+
+  flex run-code, -1
+  flex run-stdout, ''
+  flex run-stderr, ''
+
+  fork
+    mark unsafe
+    firm ran
+      run-wait
+        bind command, 'node'
+        bind argument-list, run-arguments
+        bind input, ''
+        bind directory, output-directory
+    save run-code, ran.code
+    save run-stdout, bytes-to-text(ran.output)
+    save run-stderr, bytes-to-text(ran.error)
+
+  halt take
+    take problem
+    save run-stderr, problem.note
+
+  case is-unequal(run-code, 0)
+    back
+      make-result
+        bind target, 'browser'
+        bind status, 'FAIL'
+        bind trace, ''
+        bind reason, 'WebCrypto execution failed (exit {run-code}): {clip-text(trim(run-stderr), 300)}'
+
+  firm trace, extract-trace-line(run-stdout)
+
+  case not(starts-with(trace, 'portable-crypto-ok|'))
+    back
+      make-result
+        bind target, 'browser'
+        bind status, 'FAIL'
+        bind trace, trace
+        bind reason, 'missing portable-crypto-ok marker: {clip-text(trace, 200)}'
+
+  back
+    make-result
+      bind target, 'browser'
+      bind status, 'PASS'
+      bind trace, trace
+      bind reason, ''
+
+# Emit a Cloudflare Workers bundle, strip `process.getBuiltinModule`
+# to enforce bare Workers Web Crypto mode (zero `nodejs_compat`),
+# and execute the canonical portable suite identically.
+task run-cloudflare-target, mark private
+  take executable, like executable-spec
+  take repository-root, like text
+  take scratch-directory, like text
+  like target-parity-result
+
+  firm suite-path
+    path-join(path-join(path-join(repository-root, 'test'), 'suite'), 'cryptography-portable.fate')
+  firm output-directory, path-join(scratch-directory, 'cloudflare')
+
+  make-folder(output-directory)
+
+  flex build-arguments
+    like list
+      like text
+    make list
+
+  walk executable.prefix-arguments
+    take prefix-item
+    build-arguments.push(prefix-item)
+
+  build-arguments.push('--quiet')
+  build-arguments.push('run')
+  build-arguments.push(suite-path)
+  build-arguments.push('--environment')
+  build-arguments.push('cloudflare')
+  build-arguments.push('--output')
+  build-arguments.push(output-directory)
+
+  flex build-code, -1
+  flex build-stderr, ''
+
+  fork
+    mark unsafe
+    firm built
+      run-wait
+        bind command, executable.command
+        bind argument-list, build-arguments
+        bind input, ''
+        bind directory, repository-root
+    save build-code, built.code
+    save build-stderr, bytes-to-text(built.error)
+
+  halt take
+    take problem
+    save build-stderr, problem.note
+
+  case is-unequal(build-code, 0)
+    back
+      make-result
+        bind target, 'cloudflare'
+        bind status, 'FAIL'
+        bind trace, ''
+        bind reason, 'cloudflare bundle failed (exit {build-code}): {clip-text(trim(build-stderr), 300)}'
+
+  firm app-bundle, path-join(output-directory, 'app.mjs')
+  firm run-bundle, path-join(output-directory, 'run.mjs')
+  flex entry-name, 'app.mjs'
+
+  case and(not(path-exists(app-bundle)), path-exists(run-bundle))
+    save entry-name, 'run.mjs'
+
+  case not(path-exists(path-join(output-directory, entry-name)))
+    back
+      make-result
+        bind target, 'cloudflare'
+        bind status, 'FAIL'
+        bind trace, ''
+        bind reason, 'cloudflare bundle artifact missing in {output-directory}'
+
+  firm runner-path, path-join(output-directory, 'workers-webcrypto-sandbox.mjs')
+  firm runner-code
+    'if (globalThis.process && typeof globalThis.process.getBuiltinModule === "function") \{ globalThis.process.getBuiltinModule = () => undefined; \}{line-break()}import * as mod from "./{entry-name}";{line-break()}const fn = mod.run ?? mod.default?.run ?? mod.default;{line-break()}if (typeof fn !== "function") \{ throw new Error("missing exported run()"); \}{line-break()}const out = await fn();{line-break()}if (typeof out === "string") console.log(out);{line-break()}'
+
+  write-path(runner-path, runner-code)
+
+  flex run-arguments
+    like list
+      like text
+    make list
+
+  run-arguments.push(runner-path)
+
+  flex run-code, -1
+  flex run-stdout, ''
+  flex run-stderr, ''
+
+  fork
+    mark unsafe
+    firm ran
+      run-wait
+        bind command, 'node'
+        bind argument-list, run-arguments
+        bind input, ''
+        bind directory, output-directory
+    save run-code, ran.code
+    save run-stdout, bytes-to-text(ran.output)
+    save run-stderr, bytes-to-text(ran.error)
+
+  halt take
+    take problem
+    save run-stderr, problem.note
+
+  case is-unequal(run-code, 0)
+    back
+      make-result
+        bind target, 'cloudflare'
+        bind status, 'FAIL'
+        bind trace, ''
+        bind reason, 'Workers WebCrypto execution failed (exit {run-code}): {clip-text(trim(run-stderr), 300)}'
+
+  firm trace, extract-trace-line(run-stdout)
+
+  case not(starts-with(trace, 'portable-crypto-ok|'))
+    back
+      make-result
+        bind target, 'cloudflare'
+        bind status, 'FAIL'
+        bind trace, trace
+        bind reason, 'missing portable-crypto-ok marker: {clip-text(trace, 200)}'
+
+  back
+    make-result
+      bind target, 'cloudflare'
+      bind status, 'PASS'
+      bind trace, trace
+      bind reason, ''
+
+task crypto-cross-platform-command
+  take targets, like text
+  take require-all, like boolean
+  take json, like boolean
+
+  firm repository-root, find-repository-root()
+  firm requested, parse-targets(targets)
+
+  case is-equal(requested.length, 0)
+    error 'crypto-cross-platform: --targets must name at least one target'
+    exit 1
+
+  firm executable, resolve-fate-executable(repository-root)
+  firm process-id, read-current-process().id
+  firm scratch-directory
+    path-join(known-directory('temporary'), 'fate-crypto-parity-{process-id}')
+
+  make-folder(scratch-directory)
+
+  flex outcomes
+    like list
+      like target-parity-result
+    make list
+  flex failed-count, 0
+  flex skipped-count, 0
+  flex reference-target, ''
+  flex reference-digest, ''
+  flex reference-trace, ''
+
+  walk requested
+    take target-name
+    firm missing, missing-tools-for-target(target-name)
+
+    fork
+      case is-above(missing.length, 0)
+        firm missing-list, list-join(missing, ', ')
+        fork
+          case require-all
+            outcomes.push
+              make-result
+                bind target, target-name
+                bind status, 'FAIL'
+                bind trace, ''
+                bind reason, 'missing required toolchain: {missing-list}'
+            save failed-count, add(failed-count, 1)
+          miss
+            outcomes.push
+              make-result
+                bind target, target-name
+                bind status, 'SKIP'
+                bind trace, ''
+                bind reason, 'missing toolchain: {missing-list}'
+            save skipped-count, add(skipped-count, 1)
+
+      miss
+        flex result-item
+          make-result
+            bind target, target-name
+            bind status, 'FAIL'
+            bind trace, ''
+            bind reason, 'unexecuted'
+
+        fork
+          case is-equal(target-name, 'browser')
+            save result-item
+              run-browser-target
+                bind executable, executable
+                bind repository-root, repository-root
+                bind scratch-directory, scratch-directory
+          case is-equal(target-name, 'cloudflare')
+            save result-item
+              run-cloudflare-target
+                bind executable, executable
+                bind repository-root, repository-root
+                bind scratch-directory, scratch-directory
+          miss
+            save result-item
+              run-direct-target
+                bind executable, executable
+                bind repository-root, repository-root
+                bind scratch-directory, scratch-directory
+                bind target, target-name
+
+        fork
+          case is-equal(result-item.status, 'PASS')
+            fork
+              case is-equal(reference-digest, '')
+                save reference-target, result-item.target
+                save reference-digest, result-item.digest
+                save reference-trace, result-item.trace
+              case or(is-unequal(result-item.digest, reference-digest), is-unequal(result-item.trace, reference-trace))
+                save result-item
+                  make-result
+                    bind target, target-name
+                    bind status, 'FAIL'
+                    bind trace, result-item.trace
+                    bind reason, 'digest divergence vs {reference-target}: {result-item.digest} != {reference-digest}'
+                save failed-count, add(failed-count, 1)
+          miss
+            save failed-count, add(failed-count, 1)
+
+        outcomes.push(result-item)
+
+  remove-all(scratch-directory)
+
+  firm passed-count, subtract(subtract(outcomes.length, failed-count), skipped-count)
+  firm all-ok, and(is-equal(failed-count, 0), is-above(passed-count, 0))
+
+  fork
+    case json
+      flex target-array, make-array()
+
+      walk outcomes
+        take item
+        flex entry, make-object()
+
+        save entry
+          set-field
+            bind value, entry
+            bind key, 'target'
+            bind field, from-text(item.target)
+        save entry
+          set-field
+            bind value, entry
+            bind key, 'status'
+            bind field, from-text(item.status)
+        save entry
+          set-field
+            bind value, entry
+            bind key, 'digest'
+            bind field, from-text(item.digest)
+        save entry
+          set-field
+            bind value, entry
+            bind key, 'reason'
+            bind field, from-text(item.reason)
+        save target-array, push-item(target-array, entry)
+
+      flex report, make-object()
+
+      save report
+        set-field
+          bind value, report
+          bind key, 'ok'
+          bind field, from-boolean(all-ok)
+      save report
+        set-field
+          bind value, report
+          bind key, 'referenceTarget'
+          bind field, from-text(reference-target)
+      save report
+        set-field
+          bind value, report
+          bind key, 'referenceDigest'
+          bind field, from-text(reference-digest)
+      save report
+        set-field
+          bind value, report
+          bind key, 'passed'
+          bind field, from-number(passed-count)
+      save report
+        set-field
+          bind value, report
+          bind key, 'failed'
+          bind field, from-number(failed-count)
+      save report
+        set-field
+          bind value, report
+          bind key, 'skipped'
+          bind field, from-number(skipped-count)
+      save report
+        set-field
+          bind value, report
+          bind key, 'targets'
+          bind field, target-array
+
+      log stringify-indented(report, 2)
+
+    miss
+      log 'crypto-cross-platform: 6-target parity matrix'
+
+      walk outcomes
+        take item
+        fork
+          case is-equal(item.status, 'PASS')
+            firm short-digest
+              substring
+                bind value, item.digest
+                bind start-index, 0
+                bind end-index, 16
+            log '  PASS  {item.target}  sha256:{short-digest}'
+          case is-equal(item.status, 'SKIP')
+            log '  SKIP  {item.target}  ({item.reason})'
+          miss
+            error '  FAIL  {item.target}  ({item.reason})'
+
+      log 'crypto-cross-platform: {passed-count} passed, {failed-count} failed, {skipped-count} skipped'
+
+  case not(all-ok)
+    exit 1
+
+# Run the 6-target cross-platform cryptography parity check
+hook crypto-cross-platform
+  # Comma-separated target list (node,rust,swift,kotlin,browser,cloudflare)
+  take targets
+    like text
+    bind 'node,rust,swift,kotlin,browser,cloudflare'
+
+  # Fail closed if any requested target toolchain is unavailable
+  take require-all
+    like boolean
+    bind code false
+
+  # Emit structured JSON report instead of human matrix
+  take json
+    like boolean
+    bind code false
+
+  task crypto-cross-platform-command

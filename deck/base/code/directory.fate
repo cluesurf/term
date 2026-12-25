@@ -1,25 +1,31 @@
 # Canonical `@fate/base/directory` module unifying directory creation,
 # listing, removal, recursive walking, and scoped temporary directories
 # (`with-temporary`) with `result<T, io-error>` error handling.
+# Every operation is genuinely asynchronous across Node, Rust, Swift,
+# Kotlin, and Browser OPFS with zero blocking filesystem calls.
 mark stable
 
 load @fate/base/file/directory
-  find make, name raw-directory-make
-  find remove, name raw-directory-remove
-  find exists, name raw-directory-exists
-  find list, name raw-directory-list
-  find walk, name raw-directory-walk
+  find walk-entry
 
-load @fate/base/file/blocking
-  find list, name blocking-directory-list
-  find path-entry
-  find entry-kind
+load @fate/base/file/directory/asynchronous
+  find list, name async-directory-list
+  find make, name async-directory-make
+  find walk, name async-directory-walk
+
+load @fate/base/file/metadata/asynchronous
+  find read, name read-metadata-async
 
 load @fate/base/file/temporary
   find make, name raw-temporary-make
 
+load @fate/base/native/{platform}/file/asynchronous
+  find file-remove, name async-file-remove
+  find file-test, name async-file-test
+
 load @fate/base/path
-  find join, name path-join
+  find directory, name path-directory
+  find file-name, name path-file-name
 
 load ./file
   find file-kind
@@ -38,42 +44,71 @@ form directory-entry
   link path, like text
   link kind, like file-kind
 
-task map-entry-kind, mark private
-  take raw, like entry-kind
+task map-kind-text, mark private
+  take raw-kind, like text
   like file-kind
 
-  sift raw
-    case file
+  sift raw-kind
+    case 'file'
       back make regular
-    case directory
+    case 'directory'
       back make directory
-    case link
+    case 'link'
       back make symbolic-link
-    case other
+    miss
       back make other
 
 task make-directory, mark async
   take path, like text
-  take recursive, like boolean, fall true
+  take recursive, like boolean
+    fall true
   like result
     like boolean
     like io-error
 
   fork
     mark unsafe
-    case or(recursive, not(raw-directory-exists(path)))
-      raw-directory-make(path)
-    back make okay, bind value, true
+    case not(recursive)
+      firm parent, path-directory(path)
+
+      case and(is-present(parent), is-different(parent, '.'))
+        firm parent-present
+          async-file-test parent, 'directory'
+            wait true
+
+        case not(parent-present)
+          back
+            make error
+              bind value
+                make not-found
+                  bind path, parent
+
+    firm already-directory
+      async-file-test path, 'directory'
+        wait true
+
+    case or(recursive, not(already-directory))
+      async-directory-make(path, wait true)
+
+    back
+      make okay
+        bind value, true
 
   halt take
     take problem
-    back make error, bind value, make failed, bind message, problem.note
+    back
+      make error
+        bind value
+          make failed
+            bind message, problem.note
 
 task exists, mark async
   take path, like text
   like boolean
 
-  back raw-directory-exists(path)
+  back
+    async-file-test path, 'directory'
+      wait true
 
 task list, mark async
   take path, like text
@@ -83,30 +118,69 @@ task list, mark async
 
   fork
     mark unsafe
-    firm entries, blocking-directory-list(path)
-    flex out, make list
+    firm present
+      async-file-test path, ''
+        wait true
+
+    case not(present)
+      back
+        make error
+          bind value
+            make not-found
+              bind path, path
+
+    firm meta
+      read-metadata-async path, true
+        wait true
+
+    case is-different(meta.kind, 'directory')
+      back
+        make error
+          bind value
+            make invalid-input
+              bind message, 'path is not a directory'
+
+    firm entries
+      async-directory-walk path, 1
+        wait true
+
+    flex out
+      like list, like directory-entry
+      make list
 
     walk entries
-      take entry, like path-entry
+      take entry, like walk-entry
+
       out.push
         make directory-entry
-          bind name, entry.name
-          bind path, path-join(path, entry.name)
-          bind kind, map-entry-kind(entry.kind)
+          bind name, path-file-name(entry.path)
+          bind path, entry.path
+          bind kind, map-kind-text(entry.kind)
 
-    back make okay, bind value, out
+    back
+      make okay
+        bind value, out
 
   halt take
     take problem
     fork
       case or(problem.note.includes('ENOENT'), problem.note.includes('Missing'))
-        back make error, bind value, make not-found, bind path, path
+        back
+          make error
+            bind value
+              make not-found
+                bind path, path
       miss
-        back make error, bind value, make failed, bind message, problem.note
+        back
+          make error
+            bind value
+              make failed
+                bind message, problem.note
 
 task remove, mark async
   take path, like text
-  take recursive, like boolean, fall false
+  take recursive, like boolean
+    fall false
   like result
     like boolean
     like io-error
@@ -114,21 +188,38 @@ task remove, mark async
   fork
     mark unsafe
     case not(recursive)
-      firm existing, raw-directory-list(path)
+      firm existing
+        async-directory-list path, false
+          wait true
+
       case is-above(existing.length, 0)
-        back make error, bind value, make invalid-input, bind message, 'directory is not empty'
-    raw-directory-remove(path)
-    back make okay, bind value, true
+        back
+          make error
+            bind value
+              make invalid-input
+                bind message, 'directory is not empty'
+
+    async-file-remove path, recursive
+      wait true
+
+    back
+      make okay
+        bind value, true
 
   halt take
     take problem
-    back make error, bind value, make failed, bind message, problem.note
+    back
+      make error
+        bind value
+          make failed
+            bind message, problem.note
 
 # Create a unique temporary directory, run `action(temp-path)`, and always
 # remove the temporary directory recursively even if `action` halts.
 task with-temporary, mark async
   suit output
-  take prefix, like text, fall 'term-'
+  take prefix, like text
+    fall 'term-'
   take action
     like task
       mark async
@@ -142,22 +233,44 @@ task with-temporary, mark async
 
   fork
     mark unsafe
-    firm temp-path, raw-temporary-make('directory', prefix, '', wait true)
+    firm temp-path
+      raw-temporary-make
+        bind kind, 'directory'
+        bind prefix, prefix
+        bind suffix, ''
+        wait true
+
     save created-path, temp-path
     firm value, action(temp-path, wait true)
-    raw-directory-remove(temp-path)
-    back make okay, bind value, value
+
+    async-file-remove temp-path, true
+      wait true
+
+    back
+      make okay
+        bind value, value
 
   halt take
     take problem
-    case not(is-absent(created-path))
+    case is-present(created-path)
       fork
         mark unsafe
-        raw-directory-remove(created-path)
+        async-file-remove created-path, true
+          wait true
       halt take
         take cleanup-problem
-        back make error, bind value, make failed, bind message, problem.note
-    back make error, bind value, make failed, bind message, problem.note
+        firm ignored, cleanup-problem
+        back
+          make error
+            bind value
+              make failed
+                bind message, problem.note
+
+    back
+      make error
+        bind value
+          make failed
+            bind message, problem.note
 
 task walk-paths, mark async
   take path, like text
@@ -167,8 +280,27 @@ task walk-paths, mark async
 
   fork
     mark unsafe
-    back make okay, bind value, raw-directory-walk(path)
+    firm walked
+      async-directory-walk path, 0
+        wait true
+
+    flex paths
+      like list, like text
+      make list
+
+    walk walked
+      take entry, like walk-entry
+
+      paths.push(entry.path)
+
+    back
+      make okay
+        bind value, paths
 
   halt take
     take problem
-    back make error, bind value, make failed, bind message, problem.note
+    back
+      make error
+        bind value
+          make failed
+            bind message, problem.note

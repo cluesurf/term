@@ -1,3 +1,4 @@
+// minimal-shim-ok: irreducible OS pipe byte-chunk read with wall-clock deadline
 // Child processes over posix_spawnp and waitpid of the C library, held by number, as the rust shim
 // (child-process.rs) holds them and with its rules. `start` spawns the command with all three streams piped, or with
 // `attached` all three passed through to this process's own (nothing to read, so both streams have ended at once), or
@@ -250,6 +251,28 @@ enum childProcess {
             stream.bytes = []
             stream.marks = []
             return String(decoding: rest, as: UTF8.self)
+        }
+        return nil
+    }
+
+    // up to `maxBytes` (or all buffered bytes when <= 0) from the stream, keeping line marks aligned
+    private static func takeChunk(_ stream: Stream, _ done: Bool, _ maxBytes: Int) -> Foundation.Data? {
+        if !stream.bytes.isEmpty {
+            let count = maxBytes > 0 ? min(maxBytes, stream.bytes.count) : stream.bytes.count
+            let taken = Array(stream.bytes[0..<count])
+            stream.bytes.removeSubrange(0..<count)
+            let newlines = taken.reduce(0) { $0 + ($1 == 10 ? 1 : 0) }
+            if newlines > 0 {
+                let dropCount = min(newlines, stream.marks.count)
+                stream.marks.removeSubrange(0..<dropCount)
+            }
+            if stream.bytes.isEmpty && (stream.ended || done) {
+                stream.marks = []
+            }
+            return Foundation.Data(taken)
+        }
+        if stream.ended || done {
+            return Foundation.Data()
         }
         return nil
     }
@@ -511,6 +534,37 @@ enum childProcess {
             }
             await pause(2)
         }
+    }
+
+    static func readChunk(_ handle: Int, _ error: Bool, _ maximumBytes: Int, _ timeoutMilliseconds: Int) async -> Foundation.Data {
+        guard let one = find(handle) else {
+            return Foundation.Data()
+        }
+        let deadline: Double? = timeoutMilliseconds > 0 ? (now() + Double(timeoutMilliseconds) / 1000.0) : nil
+        while true {
+            one.lock.lock()
+            poll(one)
+            let got = takeChunk(error ? one.err : one.out, over(one), maximumBytes)
+            one.lock.unlock()
+            if let chunk = got {
+                return chunk
+            }
+            if let limit = deadline, now() >= limit {
+                return Foundation.Data()
+            }
+            await pause(2)
+        }
+    }
+
+    static func streamEnded(_ handle: Int, _ error: Bool) -> Bool {
+        guard let one = find(handle) else {
+            return true
+        }
+        one.lock.lock()
+        defer { one.lock.unlock() }
+        poll(one)
+        let stream = error ? one.err : one.out
+        return stream.bytes.isEmpty && (stream.ended || over(one))
     }
 
     static func write(_ handle: Int, _ data: String) async {

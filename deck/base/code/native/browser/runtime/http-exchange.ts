@@ -92,6 +92,135 @@ const httpExchangeFailed = (problem: unknown, timedOut = false): string[] => {
   return [kind, String(problem)]
 }
 
+const httpExBrowserBlockedHost = (rawHost: string, allowLoopback: boolean): boolean => {
+  const trimmed = rawHost.trim().toLowerCase()
+  if (trimmed.length === 0) return true
+  let host = trimmed
+  if (host.startsWith('[')) {
+    if (!host.endsWith(']')) return true
+    host = host.slice(1, -1)
+  }
+  const zone = host.indexOf('%')
+  if (zone >= 0) host = host.slice(0, zone)
+  while (host.endsWith('.')) host = host.slice(0, -1)
+  if (host.length === 0 || host.startsWith('-') || host.includes('[') || host.includes(']')) {
+    return true
+  }
+  if (
+    host === 'metadata.google.internal' ||
+    host === 'metadata.goog' ||
+    host === 'metadata' ||
+    host === 'instance-data' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    return true
+  }
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host === 'localhost.localdomain' ||
+    host === 'ip6-localhost' ||
+    host === 'ip6-loopback'
+  ) {
+    return !allowLoopback
+  }
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) {
+    const parts = host.split('.')
+    if (parts.some(p => p.length > 1 && p.startsWith('0'))) return true
+    const octets = parts.map(Number)
+    if (octets.some(o => o < 0 || o > 255)) return true
+    const [a, b, c] = octets as [number, number, number, number]
+    if (a === 127) return !allowLoopback
+    if (a === 0 || a === 10 || a >= 224) return true
+    if (a === 100 && b >= 64 && b <= 127) return true
+    if (a === 169 && b === 254) return true
+    if (a === 172 && b >= 16 && b <= 31) return true
+    if (a === 192 && (b === 168 || (b === 0 && c === 0))) return true
+    if (a === 198 && (b === 18 || b === 19)) return true
+    return false
+  }
+  if (/^(?:0x[0-9a-f]+|0[0-7]+|\d+)(?:\.(?:0x[0-9a-f]+|0[0-7]+|\d+)){0,3}$/.test(host)) {
+    return true
+  }
+  if (host.includes(':')) {
+    if (host === '::1' || host === '0:0:0:0:0:0:0:1') return !allowLoopback
+    if (
+      host === '::' ||
+      host.startsWith('::ffff:') ||
+      host.startsWith('0:0:0:0:0:ffff:') ||
+      host.startsWith('64:ff9b:') ||
+      host.startsWith('2002:') ||
+      host.startsWith('100::') ||
+      host.startsWith('fc') ||
+      host.startsWith('fd') ||
+      host.startsWith('fe8') ||
+      host.startsWith('fe9') ||
+      host.startsWith('fea') ||
+      host.startsWith('feb') ||
+      host.startsWith('fec') ||
+      host.startsWith('fed') ||
+      host.startsWith('fee') ||
+      host.startsWith('fef') ||
+      host.startsWith('ff')
+    ) {
+      return true
+    }
+    return false
+  }
+  return false
+}
+
+const httpExBrowserValidateUrl = (rawUrl: string, allowLoopback: boolean): string | null => {
+  const cleaned = rawUrl.trim()
+  if (cleaned.length === 0) return 'SSRF blocked: URL is empty'
+  for (let i = 0; i < cleaned.length; i += 1) {
+    const c = cleaned.charCodeAt(i)
+    if (c < 32 || c === 127) return 'SSRF blocked: URL contains control characters'
+  }
+  const sep = cleaned.indexOf('://')
+  if (sep > 0) {
+    const after = cleaned.slice(sep + 3)
+    const end = Math.min(
+      ...['/', '?', '#'].map(ch => {
+        const idx = after.indexOf(ch)
+        return idx < 0 ? after.length : idx
+      }),
+    )
+    const authority = after.slice(0, end)
+    if (authority.includes('@')) return 'SSRF blocked: URL credentials are disallowed'
+    const rawHost = authority.startsWith('[')
+      ? authority.slice(0, authority.indexOf(']') + 1 || authority.length)
+      : authority.split(':')[0] ?? ''
+    if (rawHost.length > 0 && httpExBrowserBlockedHost(rawHost, allowLoopback)) {
+      return `SSRF blocked: host ${rawHost} is disallowed`
+    }
+  }
+  let parsed: URL
+  try {
+    parsed = new URL(cleaned)
+  } catch {
+    return 'SSRF blocked: invalid URL'
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return `SSRF blocked: disallowed scheme ${parsed.protocol}`
+  }
+  if (parsed.username.length > 0 || parsed.password.length > 0) {
+    return 'SSRF blocked: URL credentials are disallowed'
+  }
+  if (httpExBrowserBlockedHost(parsed.hostname, allowLoopback)) {
+    return `SSRF blocked: host ${parsed.hostname} is disallowed`
+  }
+  return null
+}
+
+const HTTP_EX_BROWSER_SENSITIVE = new Set([
+  'authorization',
+  'proxy-authorization',
+  'cookie',
+  'cookie2',
+])
+
 const httpExchange = {
   open: async (
     method: string,
@@ -197,6 +326,89 @@ const httpExchange = {
       }
       return httpExchangeFailed(problem, timedOut)
     }
+  },
+
+  openPinned: async (
+    method: string,
+    url: string,
+    body: Uint8Array | ArrayBuffer | Blob | FormData | string,
+    header: Map<string, string> | undefined,
+    timeout: number,
+    follow: boolean,
+    allowLoopback = false,
+    externalSignal?: AbortSignal,
+    credentials: 'include' | 'same-origin' | 'omit' = 'same-origin',
+  ): Promise<string[]> => {
+    const initialErr = httpExBrowserValidateUrl(url, allowLoopback)
+    if (initialErr !== null) {
+      return ['refused', initialErr]
+    }
+    if (!follow) {
+      return httpExchange.open(method, url, body, header, timeout, false, externalSignal, credentials)
+    }
+    let currentUrl = url
+    let currentMethod = method.toUpperCase()
+    let currentBody: Uint8Array | ArrayBuffer | Blob | FormData | string = body
+    const outgoing = new Map<string, string>()
+    if (header !== undefined && header !== null) {
+      for (const [name, value] of header) {
+        outgoing.set(name, value)
+      }
+    }
+    for (let hop = 0; hop <= 10; hop += 1) {
+      const hopErr = httpExBrowserValidateUrl(currentUrl, allowLoopback)
+      if (hopErr !== null) {
+        return ['refused', hopErr]
+      }
+      const opened = await httpExchange.open(
+        currentMethod,
+        currentUrl,
+        currentBody,
+        outgoing,
+        timeout,
+        false,
+        externalSignal,
+        credentials,
+      )
+      if (opened[0] !== 'ok') return opened
+      const ticket = Number(opened[1] ?? 0)
+      const status = Number(opened[2] ?? 0)
+      if (status === 0) {
+        httpExchange.cancel(ticket)
+        return ['refused', 'SSRF blocked: opaque cross-origin redirect cannot be verified']
+      }
+      let loc = ''
+      for (let at = 3; at + 1 < opened.length; at += 2) {
+        if (opened[at] === 'location') {
+          loc = opened[at + 1] ?? ''
+          break
+        }
+      }
+      if (
+        (status === 301 || status === 302 || status === 303 || status === 307 || status === 308) &&
+        loc.length > 0
+      ) {
+        httpExchange.cancel(ticket)
+        if (hop >= 10) return ['outage', 'too many redirects']
+        const prevOrigin = new URL(currentUrl).origin
+        const nextUrl = new URL(loc, currentUrl)
+        if (nextUrl.origin !== prevOrigin) {
+          for (const key of Array.from(outgoing.keys())) {
+            if (HTTP_EX_BROWSER_SENSITIVE.has(key.toLowerCase())) {
+              outgoing.delete(key)
+            }
+          }
+        }
+        if (status === 303 || ((status === 301 || status === 302) && currentMethod === 'POST')) {
+          currentMethod = 'GET'
+          currentBody = new Uint8Array(0)
+        }
+        currentUrl = nextUrl.href
+        continue
+      }
+      return opened
+    }
+    return ['outage', 'too many redirects']
   },
 
   read: async (ticket: number, room: number): Promise<Uint8Array> => {

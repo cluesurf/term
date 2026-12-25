@@ -1,66 +1,34 @@
 # Capability-confined directory handle protecting against CWE-22
-# path traversal and symlink escape attacks.
+# path traversal and CWE-59 symlink escape attacks.
 #
-# Every relative path is validated before any filesystem call:
-# empty paths, NUL bytes, backslashes, absolute paths, Windows
-# drive prefixes, UNC prefixes, and any `..` traversal segment
-# escaping the root are refused fail-closed. Every path component
-# is then inspected without following symbolic links (`lstat` via
-# `try-path-kind-name`), and every existing ancestor and target
-# is canonicalized (`try-resolve-real`) and verified to stay
-# strictly within the canonical root directory.
-#
-# Native runtime note: on POSIX platforms (Linux, macOS, BSD),
-# native file opens under a confined directory correspond to
-# `openat(root_fd, component, O_NOFOLLOW)` walked one segment at
-# a time so symlink races cannot escape the root descriptor.
-# Error messages intentionally omit the host root path so
-# filesystem layout is never leaked to untrusted callers.
+# Thin canonical facade delegating all path validation, symlink
+# checks, and atomic O_NOFOLLOW I/O to `@fate/base/file/confined`.
 mark stable
 
-load @fate/base/bytes
-  find from-text, name bytes-from-text
-  find length, name bytes-length
-
-load @fate/base/environment
-  find directory, name current-directory
-
-load @fate/base/file/blocking
-  find try-list-names, name blocking-try-list-names
-  find try-path-kind-name, name blocking-try-path-kind-name
-  find try-read, name blocking-try-read
-  find try-resolve-real, name blocking-try-resolve-real
-  find write-path, name blocking-write
+load @fate/base/file/confined
+  find canonical-root-or-empty
+  find confined-directory
+  find confined-path-outcome
+  find confined-pop-depth, name inner-confined-pop-depth
+  find confined-push-depth, name inner-confined-push-depth
+  find entry-kind-at
+  find escapes-root, name inner-escapes-root
+  find list-confined
+  find normalize-confined-path, name inner-normalize-confined-path
+  find read-confined-no-follow
+  find resolve-confined-strict
+  find write-confined-no-follow
 
 load @fate/base/list
   find list
 
-load @fate/base/maybe
-  find maybe
-
-load @fate/base/path
-  find directory, name path-directory
-  find file-name, name path-file-name
-  find join, name path-join
-  find resolve-path, name path-resolve
-
-load @fate/base/text
-  find ends-with
-  find replace-all
-  find rune-code-at
-  find rune-count
-  find split
-  find starts-with
-  find substring
-
 load @fate/base/text/unicode
-  find rune-to-text
   find to-runes
 
-# ---- capability and outcome forms ----
+bear confined-directory
+bear confined-path-outcome
 
-form confined-directory
-  link root-path, like text
+# ---- outcome forms ----
 
 form confined-directory-result
   link ok, like boolean
@@ -88,21 +56,12 @@ form confined-write-result
 
 form confined-list-result
   link ok, like boolean
-  link entries, like list, like text
+  link entries
+    like list, like text
   link code, like text
   link message, like text
 
-# Outcome of pure lexical root-confined path normalization.
-form confined-path-outcome
-  link ok, like boolean
-  link escapes-root, like boolean
-  link normalized, like text
-  link depth, like number
-  link reason, like text
-
-# ---- private validation helpers ----
-
-task contains-null-byte, mark private
+task has-null-byte, mark private
   take value, like text
   like boolean
 
@@ -111,332 +70,10 @@ task contains-null-byte, mark private
   walk runes
     take code-point
 
-    case is-equal(code-point, 0)
+    case is-same(code-point, 0)
       back true
 
   back false
-
-task contains-backslash, mark private
-  take value, like text
-  like boolean
-
-  firm runes, to-runes(value)
-
-  walk runes
-    take code-point
-
-    case is-equal(code-point, 92)
-      back true
-
-  back false
-
-task is-ascii-letter-code, mark private
-  take code-point, like number
-  like boolean
-
-  firm upper, and(is-minimum(code-point, 65), is-maximum(code-point, 90))
-  firm lower, and(is-minimum(code-point, 97), is-maximum(code-point, 122))
-
-  back or(upper, lower)
-
-task has-drive-prefix, mark private
-  take value, like text
-  like boolean
-
-  case is-below(rune-count(value), 2)
-    back false
-
-  firm first-code, rune-code-at(value, 0)
-  firm second-code, rune-code-at(value, 1)
-
-  back and(is-ascii-letter-code(first-code), is-equal(second-code, 58))
-
-task strip-trailing-slash, mark private
-  take value, like text
-  like text
-
-  flex output, value
-  flex remaining, rune-count(output)
-
-  case is-below(remaining, 0)
-    save remaining, 0
-
-  walk case
-    and
-      is-above(remaining, 0)
-      is-above(rune-count(output), 1)
-      ends-with(output, '/')
-    hold is-minimum(remaining, 0)
-    fall remaining
-
-    save output, substring(output, 0, subtract(rune-count(output), 1))
-    save remaining, subtract(remaining, 1)
-
-  back output
-
-task canonical-root-prefix, mark private
-  take root, like text
-  like text
-
-  firm raw-segments, split(root, '/')
-  flex clean-segments, like list, like text
-    make list
-
-  walk raw-segments
-    take segment
-
-    case or(is-absent(segment), is-equal(segment, '.'))
-      turn next
-
-    clean-segments.push(segment)
-
-  firm joined, clean-segments.join('/')
-
-  case starts-with(root, '/')
-    case is-absent(joined)
-      back '/'
-
-    back '/{joined}'
-
-  back joined
-
-task path-escape-outcome, mark private
-  take reason, like text
-  like confined-path-outcome
-
-  back
-    make confined-path-outcome
-      bind ok, false
-      bind escapes-root, true
-      bind normalized, ''
-      bind depth, 0
-      bind reason, reason
-
-task resolve-host-absolute, mark private
-  take target, like text
-  like text
-
-  firm normalized, replace-all(target, rune-to-text(92), '/')
-
-  case starts-with(normalized, '/')
-    back strip-trailing-slash(path-resolve('/', normalized))
-
-  firm working-directory, replace-all(current-directory(), rune-to-text(92), '/')
-
-  back strip-trailing-slash(path-resolve(working-directory, normalized))
-
-task real-path-or-empty, mark private
-  take target, like text
-  like text
-
-  firm resolved, blocking-try-resolve-real(target)
-
-  case is-absent(resolved)
-    back ''
-
-  back strip-trailing-slash(replace-all(resolved, rune-to-text(92), '/'))
-
-task entry-kind-name, mark private
-  take target, like text
-  like text
-
-  back blocking-try-path-kind-name(target)
-
-task canonical-path-with-ancestors, mark private
-  take target, like text
-  like text
-
-  firm absolute-target, resolve-host-absolute(target)
-
-  flex current, absolute-target
-  flex suffix, ''
-  flex remaining, 512
-
-  walk case, is-above(remaining, 0)
-    hold is-minimum(remaining, 0)
-    fall remaining
-
-    save remaining, subtract(remaining, 1)
-
-    firm resolved, real-path-or-empty(current)
-
-    case is-present(resolved)
-      case is-absent(suffix)
-        back resolved
-
-      back strip-trailing-slash(path-join(resolved, suffix))
-
-    firm parent, strip-trailing-slash(path-directory(current))
-
-    case is-equal(parent, current)
-      back absolute-target
-
-    firm leaf, path-file-name(current)
-
-    fork
-      case is-absent(suffix)
-        save suffix, leaf
-      miss
-        save suffix, path-join(leaf, suffix)
-
-    save current, parent
-
-  back absolute-target
-
-task is-inside-canonical-root, mark private
-  take candidate, like text
-  take canonical-root, like text
-  like boolean
-
-  firm normalized-candidate, strip-trailing-slash(candidate)
-  firm normalized-root, strip-trailing-slash(canonical-root)
-
-  case is-equal(normalized-candidate, normalized-root)
-    back true
-
-  case is-equal(normalized-root, '/')
-    back starts-with(normalized-candidate, '/')
-
-  back starts-with(normalized-candidate, '{normalized-root}/')
-
-task append-segment, mark private
-  take base, like text
-  take segment, like text
-  like text
-
-  case is-equal(base, '/')
-    back '/{segment}'
-
-  back '{base}/{segment}'
-
-task path-refusal, mark private
-  take code, like text
-  take message, like text
-  like confined-path-result
-
-  back
-    make confined-path-result
-      bind ok, false
-      bind path, ''
-      bind code, code
-      bind message, message
-
-task validate-relative-segments, mark private
-  take relative-path, like text
-  take allow-root-dot, like boolean
-  like confined-path-result
-
-  case is-absent(relative-path)
-    back path-refusal('empty-path', 'Relative path must not be empty')
-
-  case contains-null-byte(relative-path)
-    back path-refusal('null-byte', 'Path must not contain NUL bytes')
-
-  case contains-backslash(relative-path)
-    back
-      path-refusal 'backslash-separator', 'Path must not contain backslash separators'
-
-  case or(starts-with(relative-path, '/'), has-drive-prefix(relative-path))
-    back
-      path-refusal('absolute-path', 'Path must be relative to the confined directory')
-
-  firm segments, split(relative-path, '/')
-  firm segment-count, segments.length
-  flex meaningful-count, 0
-  flex segment-index, 0
-
-  walk case
-    and
-      is-below(segment-index, segment-count)
-      is-below(segment-index, segments.length)
-    hold is-minimum(segment-index, 0)
-    hold is-maximum(segment-index, segment-count)
-    hold is-minimum(meaningful-count, 0)
-    fall subtract(segment-count, segment-index)
-
-    firm segment, segments.get(segment-index)
-
-    save segment-index, add(segment-index, 1)
-
-    case is-equal(segment, '..')
-      back
-        path-refusal 'parent-traversal'
-          'Path must not contain parent traversal segments'
-
-    case and(is-present(segment), is-unequal(segment, '.'))
-      save meaningful-count, confined-push-depth(meaningful-count)
-
-  case and(is-equal(meaningful-count, 0), not(allow-root-dot))
-    back path-refusal('empty-path', 'Relative path must name a file or subdirectory')
-
-  back
-    make confined-path-result
-      bind ok, true
-      bind path, relative-path
-      bind code, ''
-      bind message, ''
-
-task resolve-confined-internal, mark private
-  take directory, like confined-directory
-  take relative-path, like text
-  take allow-root-dot, like boolean
-  like confined-path-result
-
-  firm root-path, directory.root-path
-
-  case is-absent(root-path)
-    back path-refusal('invalid-root', 'Confined directory root is empty')
-
-  firm canonical-root, real-path-or-empty(root-path)
-
-  case is-absent(canonical-root)
-    back path-refusal('missing-root', 'Confined directory root does not exist')
-
-  firm syntax-check, validate-relative-segments(relative-path, allow-root-dot)
-
-  case not(syntax-check.ok)
-    back syntax-check
-
-  firm segments, split(relative-path, '/')
-  flex current, canonical-root
-
-  walk segments
-    take segment
-
-    case or(is-absent(segment), is-equal(segment, '.'))
-      turn next
-
-    firm next-path, append-segment(current, segment)
-    firm kind, entry-kind-name(next-path)
-
-    fork
-      case is-equal(kind, 'link')
-        firm link-real, real-path-or-empty(next-path)
-
-        case is-absent(link-real)
-          back
-            path-refusal 'dangling-symlink'
-              'Symbolic link target is missing or cyclic'
-
-        case not(is-inside-canonical-root(link-real, canonical-root))
-          back
-            path-refusal('symlink-escape', 'Symbolic link escapes confined directory')
-
-        save current, link-real
-      miss
-        save current, next-path
-
-  firm resolved-final, canonical-path-with-ancestors(current)
-
-  case not(is-inside-canonical-root(resolved-final, canonical-root))
-    back path-refusal('escape-root', 'Resolved path escapes confined directory')
-
-  back
-    make confined-path-result
-      bind ok, true
-      bind path, resolved-final
-      bind code, ''
-      bind message, ''
 
 # ---- formally proved lexical confinement helpers ----
 
@@ -445,7 +82,7 @@ task escapes-root
   take outcome, like confined-path-outcome
   like boolean
 
-  back outcome.escapes-root
+  back inner-escapes-root(outcome)
 
 # Verified downward directory-depth transition: descending into a
 # normal child segment strictly increases depth above 0.
@@ -457,7 +94,7 @@ task confined-push-depth
   land is-above(back, 0)
   land is-equal(back, add(depth, 1))
 
-  back add(depth, 1)
+  back inner-confined-push-depth(depth)
 
 # Verified upward directory-depth transition: popping a segment
 # requires strictly positive depth (`depth > 0`) so depth never
@@ -470,91 +107,15 @@ task confined-pop-depth
   land is-minimum(back, 0)
   land is-equal(back, subtract(depth, 1))
 
-  back subtract(depth, 1)
+  back inner-confined-pop-depth(depth)
 
-# Normalize `candidate` lexically beneath `root`. Rejects empty
-# roots, NUL bytes, backslashes, absolute paths, Windows drive
-# prefixes, and any `..` traversal that would ascend above `root`.
-# Every accepted outcome satisfies `not(escapes-root(outcome))`
-# with zero `..` segments remaining in `normalized`.
+# Normalize `candidate` lexically beneath `root`.
 task normalize-confined-path
   take root, like text
   take candidate, like text
   like confined-path-outcome
 
-  case or(is-absent(root), contains-null-byte(root), contains-backslash(root))
-    back path-escape-outcome('invalid-root')
-
-  case or(contains-null-byte(candidate), contains-backslash(candidate))
-    back path-escape-outcome('forbidden-rune')
-
-  case or(starts-with(candidate, '/'), has-drive-prefix(candidate))
-    back path-escape-outcome('absolute-candidate')
-
-  firm root-segments, split(root, '/')
-
-  walk root-segments
-    take root-segment
-
-    case is-equal(root-segment, '..')
-      back path-escape-outcome('parent-in-root')
-
-  firm clean-root, canonical-root-prefix(root)
-
-  case is-absent(clean-root)
-    back path-escape-outcome('empty-root')
-
-  firm candidate-segments, split(candidate, '/')
-  firm segment-count, candidate-segments.length
-  flex resolved-segments, like list, like text
-    make list
-
-  flex segment-index, 0
-  flex depth, 0
-
-  walk case
-    and
-      is-below(segment-index, segment-count)
-      is-below(segment-index, candidate-segments.length)
-    hold is-minimum(segment-index, 0)
-    hold is-maximum(segment-index, segment-count)
-    hold is-minimum(depth, 0)
-    fall subtract(segment-count, segment-index)
-
-    firm segment, candidate-segments.get(segment-index)
-
-    save segment-index, add(segment-index, 1)
-
-    fork
-      case or(is-absent(segment), is-equal(segment, '.'))
-        turn next
-      case is-equal(segment, '..')
-        case is-maximum(depth, 0)
-          back path-escape-outcome('parent-traversal-escapes-root')
-
-        resolved-segments.pop()
-        save depth, confined-pop-depth(depth)
-      miss
-        resolved-segments.push(segment)
-        save depth, confined-push-depth(depth)
-
-  firm relative-joined, resolved-segments.join('/')
-  flex final-path, clean-root
-
-  case is-present(relative-joined)
-    fork
-      case is-equal(clean-root, '/')
-        save final-path, '/{relative-joined}'
-      miss
-        save final-path, '{clean-root}/{relative-joined}'
-
-  back
-    make confined-path-outcome
-      bind ok, true
-      bind escapes-root, false
-      bind normalized, final-path
-      bind depth, depth
-      bind reason, ''
+  back inner-normalize-confined-path(root, candidate)
 
 # ---- public capability API ----
 
@@ -568,6 +129,7 @@ task open-confined-directory
     firm empty-directory
       make confined-directory
         bind root-path, ''
+
     back
       make confined-directory-result
         bind ok, false
@@ -575,10 +137,11 @@ task open-confined-directory
         bind code, 'empty-root'
         bind message, 'Root directory path must not be empty'
 
-  case contains-null-byte(root)
+  case has-null-byte(root)
     firm empty-directory
       make confined-directory
         bind root-path, ''
+
     back
       make confined-directory-result
         bind ok, false
@@ -586,12 +149,13 @@ task open-confined-directory
         bind code, 'null-byte'
         bind message, 'Root directory path must not contain NUL bytes'
 
-  firm canonical-root, real-path-or-empty(root)
+  firm canonical-root, canonical-root-or-empty(root, true)
 
   case is-absent(canonical-root)
     firm empty-directory
       make confined-directory
         bind root-path, ''
+
     back
       make confined-directory-result
         bind ok, false
@@ -599,12 +163,13 @@ task open-confined-directory
         bind code, 'missing-root'
         bind message, 'Root directory does not exist'
 
-  firm kind, entry-kind-name(canonical-root)
+  firm kind, entry-kind-at(canonical-root)
 
-  case is-unequal(kind, 'directory')
+  case is-different(kind, 'directory')
     firm empty-directory
       make confined-directory
         bind root-path, ''
+
     back
       make confined-directory-result
         bind ok, false
@@ -630,123 +195,78 @@ task resolve-confined-path
   take relative-path, like text
   like confined-path-result
 
-  back resolve-confined-internal(directory, relative-path, false)
+  firm checked
+    resolve-confined-strict
+      bind root, directory.root-path
+      bind relative, relative-path
+      bind allow-root-dot, false
+
+  back
+    make confined-path-result
+      bind ok, checked.ok
+      bind path, checked.path
+      bind code, checked.code
+      bind message, checked.message
 
 # Read UTF-8 text from a file strictly inside the confined
-# directory.
+# directory via atomic O_NOFOLLOW open.
 task read-confined-text
   take directory, like confined-directory
   take relative-path, like text
   like confined-text-result
 
-  firm resolved, resolve-confined-internal(directory, relative-path, false)
+  firm outcome
+    read-confined-no-follow
+      bind root, directory.root-path
+      bind relative, relative-path
+      bind allow-interior-parent, false
 
-  case not(resolved.ok)
-    back
-      make confined-text-result
-        bind ok, false
-        bind content, ''
-        bind code, resolved.code
-        bind message, resolved.message
-
-  sift blocking-try-read(resolved.path)
-    case some
-      take value, name content
-
-      back
-        make confined-text-result
-          bind ok, true
-          bind content, content
-          bind code, ''
-          bind message, ''
-    case none
-      back
-        make confined-text-result
-          bind ok, false
-          bind content, ''
-          bind code, 'read-failed'
-          bind message, 'Unable to read file inside confined directory'
+  back
+    make confined-text-result
+      bind ok, outcome.ok
+      bind content, outcome.value
+      bind code, outcome.code
+      bind message, outcome.message
 
 # Write UTF-8 text to a file strictly inside the confined
-# directory. Refuses writing through a symbolic link target
-# (O_NOFOLLOW semantics).
+# directory via atomic O_NOFOLLOW open.
 task write-confined-text
   take directory, like confined-directory
   take relative-path, like text
   take content, like text
   like confined-write-result
 
-  firm resolved, resolve-confined-internal(directory, relative-path, false)
-
-  case not(resolved.ok)
-    back
-      make confined-write-result
-        bind ok, false
-        bind bytes-written, 0
-        bind code, resolved.code
-        bind message, resolved.message
-
-  firm raw-target, append-segment(directory.root-path, relative-path)
-
-  case is-equal(entry-kind-name(raw-target), 'link')
-    back
-      make confined-write-result
-        bind ok, false
-        bind bytes-written, 0
-        bind code, 'symlink-write-refused'
-        bind message, 'Refused writing through a symbolic link target'
-
-  firm wrote, blocking-write(resolved.path, content)
-
-  case not(wrote)
-    back
-      make confined-write-result
-        bind ok, false
-        bind bytes-written, 0
-        bind code, 'write-failed'
-        bind message, 'Unable to write file inside confined directory'
-
-  firm written-count, bytes-length(bytes-from-text(content))
+  firm outcome
+    write-confined-no-follow
+      bind root, directory.root-path
+      bind relative, relative-path
+      bind content, content
+      bind maximum-bytes, directory.maximum-bytes
+      bind allow-interior-parent, false
 
   back
     make confined-write-result
-      bind ok, true
-      bind bytes-written, written-count
-      bind code, ''
-      bind message, ''
+      bind ok, outcome.ok
+      bind bytes-written, outcome.bytes-written
+      bind code, outcome.code
+      bind message, outcome.message
 
 # List entry names in a directory strictly inside the confined
-# directory. Pass '.' to list the confined root directory
-# itself.
+# directory. Pass '.' to list the confined root directory itself.
 task list-confined-entries
   take directory, like confined-directory
   take relative-path, like text
   like confined-list-result
 
-  firm resolved, resolve-confined-internal(directory, relative-path, true)
+  firm outcome
+    list-confined
+      bind root, directory.root-path
+      bind relative, relative-path
+      bind allow-interior-parent, false
 
-  case not(resolved.ok)
-    back
-      make confined-list-result
-        bind ok, false
-        bind entries, make list
-        bind code, resolved.code
-        bind message, resolved.message
-
-  sift blocking-try-list-names(resolved.path)
-    case some
-      take value, name names
-
-      back
-        make confined-list-result
-          bind ok, true
-          bind entries, names
-          bind code, ''
-          bind message, ''
-    case none
-      back
-        make confined-list-result
-          bind ok, false
-          bind entries, make list
-          bind code, 'list-failed'
-          bind message, 'Unable to list directory inside confined directory'
+  back
+    make confined-list-result
+      bind ok, outcome.ok
+      bind entries, outcome.entries
+      bind code, outcome.code
+      bind message, outcome.message

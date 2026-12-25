@@ -1,0 +1,1028 @@
+# Reusable OS-level process confinement (`@fate/base/process/sandbox`).
+#
+# Translates a declarative `sandbox-policy` (read roots, write
+# roots, network permission, environment allowlist, timeout, and
+# working directory) into fail-closed host OS confinement:
+# - macOS (`darwin`): Seatbelt `(version 1) (deny default)` via
+#   `/usr/bin/sandbox-exec -f <profile>`.
+# - Linux (`linux`): Bubblewrap (`bwrap --unshare-all --clearenv
+#   --die-with-parent ...`), failing closed when `bwrap` is absent.
+# - Windows (`win32`) and unsupported platforms: fails closed
+#   unless a verified AppContainer broker is installed (never
+#   silently falls back to unsandboxed execution).
+mark stable
+
+load @fate/base/bytes
+  find byte-at-or
+  find from-text
+  find length, name bytes-length
+
+load @fate/base/environment
+  find has-variable
+  find variable
+
+load @fate/base/file
+  find remove, name remove-file
+
+load @fate/base/file/blocking
+  find exists, name path-exists
+  find remove-empty-folder
+  find resolve-real
+
+load @fate/base/file/create
+  find write-new
+
+load @fate/base/file/temporary
+  find make, name make-temporary
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/machine
+  find read-platform
+
+load @fate/base/path
+  find join, name path-join
+
+load @fate/base/process/run
+  find run, name run-subprocess
+
+load @fate/base/process/tool
+  find find-tool
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find contains
+  find ends-with
+  find index-of
+  find replace-all
+  find rune-count
+  find starts-with
+  find substring
+  find trim
+
+load @fate/base/text-builder
+  find make-text-builder
+
+load @fate/base/uuid
+  find version4
+
+# Selected OS confinement mechanism.
+form sandbox-backend
+  case auto
+  case seatbelt
+  case bubblewrap
+  case windows-app-container
+
+  task label
+    take self
+    like text
+
+    sift self
+      case auto
+        back 'auto'
+      case seatbelt
+        back 'seatbelt'
+      case bubblewrap
+        back 'bubblewrap'
+      case windows-app-container
+        back 'windows-app-container'
+
+# Fail-closed confinement policy for running an untrusted or
+# least-privilege subprocess.
+form sandbox-policy
+  link backend, like sandbox-backend
+    fall make sandbox-backend.auto
+  link read-roots, like list, like text
+    fall make list
+  link write-roots, like list, like text
+    fall make list
+  link allow-network, like boolean
+    fall false
+  link allow-environment, like list, like text
+    fall make list
+  link timeout-milliseconds, like number
+    fall 0
+  link maximum-memory-megabytes, like number
+    fall 256
+  link working-directory, like text
+    fall ''
+  link maximum-output-bytes, like number
+    fall 1048576
+
+# Structured confinement failure variants.
+form sandbox-error
+  case invalid-path
+    link value, like text
+    link reason, like text
+  case invalid-environment
+    link entry, like text
+    link reason, like text
+  case unsupported-platform
+    link platform, like text
+    link reason, like text
+  case missing-tool
+    link tool, like text
+    link reason, like text
+  case timed-out
+    link command, like text
+    link timeout-milliseconds, like number
+  case execution-failed
+    link reason, like text
+
+  task describe
+    take self
+    like text
+
+    sift self
+      case invalid-path
+        back 'invalid sandbox path "{self.value}": {self.reason}'
+      case invalid-environment
+        back 'invalid sandbox environment entry "{self.entry}": {self.reason}'
+      case unsupported-platform
+        back 'sandbox unsupported on {self.platform}: {self.reason}'
+      case missing-tool
+        back 'required sandbox tool missing ({self.tool}): {self.reason}'
+      case timed-out
+        back 'sandboxed command "{self.command}" timed out after {self.timeout-milliseconds}ms'
+      case execution-failed
+        back 'sandbox execution failed: {self.reason}'
+
+# Prepared host command before execution (auditable without
+# spawning a subprocess).
+form sandbox-command
+  link backend, like sandbox-backend
+  link executable, like text
+  link arguments, like list, like text
+  link profile, like text
+  link environment
+    like hash
+      like text
+      like text
+
+# Captured outcome of executing a confined subprocess.
+form sandbox-output
+  link exit-code, like number
+  link standard-output, like text
+  link standard-error, like text
+  link backend, like sandbox-backend
+
+  task is-success
+    take self
+    like boolean
+
+    back is-equal(self.exit-code, 0)
+
+# Build a fail-closed default `sandbox-policy` (zero read/write
+# roots, network denied, scrubbed environment).
+task default-sandbox-policy
+  like sandbox-policy
+
+  back make sandbox-policy
+
+task has-text, mark private
+  take items, like list, like text
+  take wanted, like text
+  like boolean
+
+  walk items
+    take item
+
+    case is-equal(item, wanted)
+      back true
+
+  back false
+
+task append-unique-text, mark private
+  take items, like list, like text
+  take value, like text
+  like list, like text
+
+  flex output, like list, like text
+    make list
+
+  walk items
+    take item
+    output.push(item)
+
+  case and(is-present(value), not(has-text(output, value)))
+    output.push(value)
+
+  back output
+
+task byte-at, mark private
+  take raw, like bytes
+  take index, like number
+  like number
+
+  back
+    byte-at-or
+      bind value, raw
+      bind index, index
+      bind fallback, 0
+
+# Reject control characters (NUL, LF, CR), leading `-` option
+# injection, and `::` delimiter smuggling so paths cannot inject
+# S-expressions or CLI flags.
+task is-safe-path
+  take raw, like text
+  like boolean
+
+  firm cleaned, trim(raw)
+
+  case
+    or
+      is-absent(cleaned)
+      starts-with(cleaned, '-')
+      contains(cleaned, '::')
+
+    back false
+
+  firm raw-bytes, from-text(cleaned)
+  firm total, bytes-length(raw-bytes)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet, byte-at(raw-bytes, index)
+
+    case or(is-below(octet, 32), is-equal(octet, 127))
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+# Validate an allow-environment entry (`KEY` or `KEY=VALUE`) with
+# strict POSIX identifier keys and zero control bytes.
+task is-safe-environment-entry
+  take raw, like text
+  like boolean
+
+  firm cleaned, trim(raw)
+
+  case or(is-absent(cleaned), starts-with(cleaned, '-'))
+    back false
+
+  firm raw-bytes, from-text(cleaned)
+  firm total, bytes-length(raw-bytes)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet, byte-at(raw-bytes, index)
+
+    case or(is-below(octet, 32), is-equal(octet, 127))
+      back false
+
+    save index, add(index, 1)
+
+  firm equals-index, index-of(cleaned, '=')
+
+  case is-equal(equals-index, 0)
+    back false
+
+  flex key-part, cleaned
+
+  case is-above(equals-index, 0)
+    save key-part
+      substring
+        bind value, cleaned
+        bind start-index, 0
+        bind end-index, equals-index
+
+  firm key-bytes, from-text(key-part)
+  firm key-length, bytes-length(key-bytes)
+
+  case is-equal(key-length, 0)
+    back false
+
+  flex key-index, 0
+
+  walk case, is-below(key-index, key-length)
+    firm octet, byte-at(key-bytes, key-index)
+    firm is-upper, and(is-minimum(octet, 65), is-maximum(octet, 90))
+    firm is-lower, and(is-minimum(octet, 97), is-maximum(octet, 122))
+    firm is-digit, and(is-minimum(octet, 48), is-maximum(octet, 57))
+    firm is-underscore, is-equal(octet, 95)
+
+    case is-equal(key-index, 0)
+      case not(or(is-upper, is-lower, is-underscore))
+        back false
+
+    case not(or(is-upper, is-lower, is-digit, is-underscore))
+      back false
+
+    save key-index, add(key-index, 1)
+
+  back true
+
+# Escape a validated path for a macOS Seatbelt S-expression
+# string literal (`\` -> `\\`, `"` -> `\"`).
+task escape-seatbelt-string
+  take raw, like text
+  like text
+
+  firm slash-safe
+    replace-all
+      bind value, raw
+      bind search, '\\'
+      bind replacement, '\\\\'
+
+  back
+    replace-all
+      bind value, slash-safe
+      bind search, '"'
+      bind replacement, '\\"'
+
+task clean-root-path, mark private
+  take raw, like text
+  like text
+
+  firm cleaned, trim(raw)
+  firm count, rune-count(cleaned)
+
+  case and(is-above(count, 1), ends-with(cleaned, '/'))
+    back
+      substring
+        bind value, cleaned
+        bind start-index, 0
+        bind end-index, subtract(count, 1)
+
+  back cleaned
+
+task expand-darwin-paths, mark private
+  take roots, like list, like text
+  like list, like text
+
+  flex output, like list, like text
+    make list
+
+  walk roots
+    take raw
+    firm cleaned, clean-root-path(raw)
+
+    case is-absent(cleaned)
+      turn next
+
+    save output, append-unique-text(output, cleaned)
+
+    case
+      or
+        starts-with(cleaned, '/tmp/')
+        is-equal(cleaned, '/tmp')
+        starts-with(cleaned, '/var/')
+        is-equal(cleaned, '/var')
+
+      save output, append-unique-text(output, '/private{cleaned}')
+
+    case path-exists(cleaned)
+      fork
+        mark unsafe
+        firm real, resolve-real(cleaned)
+
+        case is-safe-path(real)
+          save output, append-unique-text(output, clean-root-path(real))
+
+      halt take
+        take problem
+
+        case is-present(problem.note)
+          save output, output
+
+  back output
+
+# Validate every path and environment entry inside `policy`.
+task validate-policy
+  take policy, like sandbox-policy
+  like result
+    like boolean
+    like sandbox-error
+
+  walk policy.read-roots
+    take root
+
+    case not(is-safe-path(root))
+      back
+        make error
+          bind value
+            make sandbox-error.invalid-path
+              bind value, root
+              bind reason, 'contains control characters, leading dash, or :: delimiter'
+
+  walk policy.write-roots
+    take root
+
+    case not(is-safe-path(root))
+      back
+        make error
+          bind value
+            make sandbox-error.invalid-path
+              bind value, root
+              bind reason, 'contains control characters, leading dash, or :: delimiter'
+
+  case and(is-present(policy.working-directory), not(is-safe-path(policy.working-directory)))
+    back
+      make error
+        bind value
+          make sandbox-error.invalid-path
+            bind value, policy.working-directory
+            bind reason, 'working directory failed path safety checks'
+
+  walk policy.allow-environment
+    take entry
+
+    case not(is-safe-environment-entry(entry))
+      back
+        make error
+          bind value
+            make sandbox-error.invalid-environment
+              bind entry, entry
+              bind reason, 'environment entry must be KEY or KEY=VALUE with safe ASCII key'
+
+  back
+    make okay
+      bind value, true
+
+# Build a scrubbed environment map containing minimal defaults
+# plus only explicitly allowed entries.
+task build-scrubbed-environment
+  take policy, like sandbox-policy
+  like hash
+    like text
+    like text
+
+  flex output
+    like hash
+      like text
+      like text
+    make hash
+  flex default-path, '/usr/bin:/bin'
+
+  case has-variable('PATH')
+    firm host-path, variable('PATH')
+
+    case is-present(host-path)
+      save default-path, host-path
+
+  output.set('PATH', default-path)
+  output.set('LANG', 'C.UTF-8')
+  output.set('TERM', 'dumb')
+
+  walk policy.allow-environment
+    take entry
+    firm cleaned, trim(entry)
+
+    case is-absent(cleaned)
+      turn next
+
+    firm equals-index, index-of(cleaned, '=')
+
+    fork
+      case is-above(equals-index, 0)
+        firm key-name
+          substring
+            bind value, cleaned
+            bind start-index, 0
+            bind end-index, equals-index
+        firm entry-value, substring(cleaned, add(equals-index, 1))
+
+        output.set(key-name, entry-value)
+      miss
+        case has-variable(cleaned)
+          output.set(cleaned, variable(cleaned))
+
+  back output
+
+# Generate a fail-closed macOS Seatbelt (`.sb`) profile for
+# `policy`.
+task build-seatbelt-profile
+  take policy, like sandbox-policy
+  like text
+
+  firm builder, make-text-builder()
+
+  builder.append('(version 1)\n(deny default)\n(allow process-exec)\n(allow process-fork)\n')
+  builder.append('(allow process-info* (target self))\n(allow signal (target self))\n')
+  builder.append('(allow sysctl-read)\n(allow mach-lookup\n')
+  builder.append('  (global-name "com.apple.system.logger")\n')
+  builder.append('  (global-name "com.apple.system.notification_center")\n')
+
+  fork
+    case policy.allow-network
+      builder.append('  (global-name "com.apple.system.opendirectoryd.libinfo")\n')
+      builder.append('  (global-name "com.apple.dnssd.service")\n')
+      builder.append('  (global-name "com.apple.SystemConfiguration.configd"))\n')
+    miss
+      builder.append('  (global-name "com.apple.system.opendirectoryd.libinfo"))\n')
+
+  builder.append('(allow file-read-metadata)\n(allow file-map-executable)\n(allow file-read*\n')
+  builder.append('  (literal "/")\n  (subpath "/usr")\n  (subpath "/bin")\n')
+  builder.append('  (subpath "/System")\n  (subpath "/Library")\n')
+  builder.append('  (subpath "/private/var/db")\n  (literal "/dev/null")\n')
+  builder.append('  (literal "/dev/urandom")\n  (literal "/dev/random")\n')
+  builder.append('  (literal "/dev/dtracehelper"))\n')
+  builder.append('(allow file-write* (literal "/dev/null"))\n')
+
+  flex all-reads, like list, like text
+    make list
+
+  walk policy.read-roots
+    take root
+    save all-reads, append-unique-text(all-reads, root)
+
+  walk policy.write-roots
+    take root
+    save all-reads, append-unique-text(all-reads, root)
+
+  case is-present(trim(policy.working-directory))
+    save all-reads, append-unique-text(all-reads, policy.working-directory)
+
+  firm expanded-reads, expand-darwin-paths(all-reads)
+
+  walk expanded-reads
+    take root
+    firm escaped, escape-seatbelt-string(root)
+
+    builder.append('(allow file-read* (subpath "{escaped}"))\n')
+
+  firm expanded-writes, expand-darwin-paths(policy.write-roots)
+
+  walk expanded-writes
+    take root
+    firm escaped, escape-seatbelt-string(root)
+
+    builder.append('(allow file-write* (subpath "{escaped}"))\n')
+
+  fork
+    case policy.allow-network
+      builder.append('(allow network*)')
+    miss
+      builder.append('(deny network*)')
+
+  back builder.finish()
+
+# Build a strict Linux bubblewrap (`bwrap`) argument vector
+# enforcing namespace isolation, `--clearenv`, read-only system
+# mounts, explicit `--ro-bind` / `--bind` mounts, and default
+# network denial.
+task build-bubblewrap-arguments
+  take executable, like text
+  take program-arguments, like list, like text
+  take policy, like sandbox-policy
+  like list, like text
+
+  flex arguments, like list, like text
+    make list
+
+  arguments.push('--unshare-all')
+
+  case policy.allow-network
+    arguments.push('--share-net')
+
+  arguments.push('--die-with-parent')
+  arguments.push('--new-session')
+  arguments.push('--clearenv')
+  arguments.push('--setenv')
+  arguments.push('PATH')
+  arguments.push('/usr/bin:/bin')
+  arguments.push('--setenv')
+  arguments.push('LANG')
+  arguments.push('C.UTF-8')
+  arguments.push('--setenv')
+  arguments.push('TERM')
+  arguments.push('dumb')
+
+  walk policy.allow-environment
+    take entry
+    firm cleaned, trim(entry)
+
+    case is-absent(cleaned)
+      turn next
+
+    firm equals-index, index-of(cleaned, '=')
+
+    fork
+      case is-above(equals-index, 0)
+        firm key-name
+          substring
+            bind value, cleaned
+            bind start-index, 0
+            bind end-index, equals-index
+        firm entry-value, substring(cleaned, add(equals-index, 1))
+
+        arguments.push('--setenv')
+        arguments.push(key-name)
+        arguments.push(entry-value)
+      miss
+        case has-variable(cleaned)
+          arguments.push('--setenv')
+          arguments.push(cleaned)
+          arguments.push(variable(cleaned))
+
+  arguments.push('--proc')
+  arguments.push('/proc')
+  arguments.push('--dev')
+  arguments.push('/dev')
+  arguments.push('--ro-bind-try')
+  arguments.push('/usr')
+  arguments.push('/usr')
+  arguments.push('--ro-bind-try')
+  arguments.push('/bin')
+  arguments.push('/bin')
+  arguments.push('--ro-bind-try')
+  arguments.push('/lib')
+  arguments.push('/lib')
+  arguments.push('--ro-bind-try')
+  arguments.push('/lib64')
+  arguments.push('/lib64')
+  arguments.push('--ro-bind-try')
+  arguments.push('/etc/ld.so.cache')
+  arguments.push('/etc/ld.so.cache')
+
+  case policy.allow-network
+    arguments.push('--ro-bind-try')
+    arguments.push('/etc/resolv.conf')
+    arguments.push('/etc/resolv.conf')
+
+  walk policy.read-roots
+    take root
+    firm cleaned, clean-root-path(root)
+
+    case is-present(cleaned)
+      arguments.push('--ro-bind')
+      arguments.push(cleaned)
+      arguments.push(cleaned)
+
+  walk policy.write-roots
+    take root
+    firm cleaned, clean-root-path(root)
+
+    case is-present(cleaned)
+      arguments.push('--bind')
+      arguments.push(cleaned)
+      arguments.push(cleaned)
+
+  case is-present(trim(policy.working-directory))
+    firm cleaned-work, clean-root-path(policy.working-directory)
+
+    arguments.push('--chdir')
+    arguments.push(cleaned-work)
+
+  arguments.push('--')
+  arguments.push(executable)
+
+  walk program-arguments
+    take item
+    arguments.push(item)
+
+  back arguments
+
+task resolve-backend-for-platform, mark private
+  take requested, like sandbox-backend
+  take host-platform, like text
+  like result
+    like sandbox-backend
+    like sandbox-error
+
+  sift requested
+    case auto
+      fork
+        case is-equal(host-platform, 'darwin')
+          back
+            make okay
+              bind value, make sandbox-backend.seatbelt
+        case is-equal(host-platform, 'linux')
+          back
+            make okay
+              bind value, make sandbox-backend.bubblewrap
+        case is-equal(host-platform, 'win32')
+          back
+            make error
+              bind value
+                make sandbox-error.unsupported-platform
+                  bind platform, host-platform
+                  bind reason, 'Windows AppContainer confinement requires an installed AppContainer broker; failing closed'
+        miss
+          back
+            make error
+              bind value
+                make sandbox-error.unsupported-platform
+                  bind platform, host-platform
+                  bind reason, 'no verified OS confinement backend is available on this platform'
+
+    case seatbelt
+      case is-unequal(host-platform, 'darwin')
+        back
+          make error
+            bind value
+              make sandbox-error.unsupported-platform
+                bind platform, host-platform
+                bind reason, 'Seatbelt confinement is available only on macOS (darwin)'
+
+      back
+        make okay
+          bind value, make sandbox-backend.seatbelt
+
+    case bubblewrap
+      case is-unequal(host-platform, 'linux')
+        back
+          make error
+            bind value
+              make sandbox-error.unsupported-platform
+                bind platform, host-platform
+                bind reason, 'bubblewrap confinement is available only on Linux'
+
+      back
+        make okay
+          bind value, make sandbox-backend.bubblewrap
+
+    case windows-app-container
+      back
+        make error
+          bind value
+            make sandbox-error.unsupported-platform
+              bind platform, host-platform
+              bind reason, 'Windows AppContainer broker is not configured; failing closed rather than running unconfined'
+
+# Plan the host sandbox command and profile for `executable`
+# under `policy` on `target-platform` without executing it.
+task plan-confined
+  take executable, like text
+  take arguments, like list, like text
+  take policy, like sandbox-policy
+    fall make sandbox-policy
+  take target-platform, like text
+    fall ''
+  like result
+    like sandbox-command
+    like sandbox-error
+
+  case not(is-safe-path(executable))
+    back
+      make error
+        bind value
+          make sandbox-error.invalid-path
+            bind value, executable
+            bind reason, 'executable path failed safety validation'
+
+  sift validate-policy(policy)
+    case error
+      take value, name policy-error
+      back
+        make error
+          bind value, policy-error
+    case okay
+      firm policy-valid, true
+
+  flex resolved-platform, target-platform
+
+  case is-absent(resolved-platform)
+    save resolved-platform, read-platform()
+
+  sift resolve-backend-for-platform(policy.backend, resolved-platform)
+    case error
+      take value, name platform-error
+      back
+        make error
+          bind value, platform-error
+    case okay
+      take value, name chosen-backend
+      firm scrubbed, build-scrubbed-environment(policy)
+
+      sift chosen-backend
+        case seatbelt
+          firm profile, build-seatbelt-profile(policy)
+          flex seatbelt-args, like list, like text
+            make list
+
+          seatbelt-args.push('-f')
+          seatbelt-args.push('<profile>')
+          seatbelt-args.push('--')
+          seatbelt-args.push(executable)
+
+          walk arguments
+            take item
+            seatbelt-args.push(item)
+
+          back
+            make okay
+              bind value
+                make sandbox-command
+                  bind backend, make sandbox-backend.seatbelt
+                  bind executable, '/usr/bin/sandbox-exec'
+                  bind arguments, seatbelt-args
+                  bind profile, profile
+                  bind environment, scrubbed
+
+        case bubblewrap
+          firm bwrap-args
+            build-bubblewrap-arguments
+              bind executable, executable
+              bind program-arguments, arguments
+              bind policy, policy
+
+          back
+            make okay
+              bind value
+                make sandbox-command
+                  bind backend, make sandbox-backend.bubblewrap
+                  bind executable, 'bwrap'
+                  bind arguments, bwrap-args
+                  bind profile, ''
+                  bind environment, scrubbed
+
+        miss
+          back
+            make error
+              bind value
+                make sandbox-error.unsupported-platform
+                  bind platform, resolved-platform
+                  bind reason, 'unsupported sandbox backend; failing closed'
+
+# Execute `executable` under fail-closed OS confinement
+# (`sandbox-exec` on macOS, `bwrap` on Linux, fail-closed
+# elsewhere).
+task run-confined, mark async
+  take executable, like text
+  take arguments, like list, like text
+  take policy, like sandbox-policy
+    fall make sandbox-policy
+  like result
+    like sandbox-output
+    like sandbox-error
+
+  firm planned
+    plan-confined
+      bind executable, executable
+      bind arguments, arguments
+      bind policy, policy
+      bind target-platform, ''
+
+  sift planned
+    case error
+      take value, name plan-error
+      back
+        make error
+          bind value, plan-error
+    case okay
+      take value, name prepared
+
+      sift prepared.backend
+        case seatbelt
+          case not(path-exists('/usr/bin/sandbox-exec'))
+            back
+              make error
+                bind value
+                  make sandbox-error.missing-tool
+                    bind tool, '/usr/bin/sandbox-exec'
+                    bind reason, 'macOS Seatbelt binary is not present'
+
+          firm temporary-folder, make-temporary('fate-sandbox-', wait true)
+          firm profile-path, path-join(temporary-folder, 'policy-{version4()}.sb')
+
+          write-new profile-path, prepared.profile
+
+          flex invoke-arguments, like list, like text
+            make list
+
+          invoke-arguments.push('-f')
+          invoke-arguments.push(profile-path)
+          invoke-arguments.push('--')
+          invoke-arguments.push(executable)
+
+          walk arguments
+            take item
+            invoke-arguments.push(item)
+
+          flex confined-result
+            like result
+              like sandbox-output
+              like sandbox-error
+            make error
+              bind value
+                make sandbox-error.execution-failed
+                  bind reason, 'sandbox execution ended without output'
+
+          fork
+            mark unsafe
+            firm outcome
+              run-subprocess
+                bind command, '/usr/bin/sandbox-exec'
+                bind argument-list, invoke-arguments
+                bind directory, policy.working-directory
+                bind environment, prepared.environment
+                bind limit, policy.timeout-milliseconds
+                bind group, false
+                wait true
+
+            remove-file profile-path, wait true
+            remove-empty-folder(temporary-folder)
+
+            save confined-result
+              make okay
+                bind value
+                  make sandbox-output
+                    bind exit-code, outcome.code
+                    bind standard-output, outcome.output
+                    bind standard-error, outcome.error
+                    bind backend, make sandbox-backend.seatbelt
+
+          halt take
+            take problem
+            fork
+              mark unsafe
+              remove-file profile-path, wait true
+              remove-empty-folder(temporary-folder)
+            halt take
+              take cleanup-problem
+              firm ignored-cleanup, cleanup-problem.note
+
+            fork
+              case contains(problem.note, 'timeout')
+                save confined-result
+                  make error
+                    bind value
+                      make sandbox-error.timed-out
+                        bind command, executable
+                        bind timeout-milliseconds, policy.timeout-milliseconds
+              miss
+                save confined-result
+                  make error
+                    bind value
+                      make sandbox-error.execution-failed
+                        bind reason, problem.note
+
+          back confined-result
+
+        case bubblewrap
+          firm bwrap-path, find-tool('bwrap', wait true)
+
+          case is-absent(bwrap-path)
+            back
+              make error
+                bind value
+                  make sandbox-error.missing-tool
+                    bind tool, 'bwrap'
+                    bind reason, 'install bubblewrap (bwrap) for Linux sandbox confinement'
+
+          flex confined-result
+            like result
+              like sandbox-output
+              like sandbox-error
+            make error
+              bind value
+                make sandbox-error.execution-failed
+                  bind reason, 'sandbox execution ended without output'
+
+          fork
+            mark unsafe
+            firm outcome
+              run-subprocess
+                bind command, bwrap-path
+                bind argument-list, prepared.arguments
+                bind directory, policy.working-directory
+                bind environment, prepared.environment
+                bind limit, policy.timeout-milliseconds
+                bind group, false
+                wait true
+
+            save confined-result
+              make okay
+                bind value
+                  make sandbox-output
+                    bind exit-code, outcome.code
+                    bind standard-output, outcome.output
+                    bind standard-error, outcome.error
+                    bind backend, make sandbox-backend.bubblewrap
+
+          halt take
+            take problem
+
+            fork
+              case contains(problem.note, 'timeout')
+                save confined-result
+                  make error
+                    bind value
+                      make sandbox-error.timed-out
+                        bind command, executable
+                        bind timeout-milliseconds, policy.timeout-milliseconds
+              miss
+                save confined-result
+                  make error
+                    bind value
+                      make sandbox-error.execution-failed
+                        bind reason, problem.note
+
+          back confined-result
+
+        miss
+          back
+            make error
+              bind value
+                make sandbox-error.unsupported-platform
+                  bind platform, read-platform()
+                  bind reason, 'unsupported sandbox backend; failing closed'

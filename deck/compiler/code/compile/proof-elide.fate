@@ -413,21 +413,22 @@ task escape-remark-json, mark private
   take value, like text
   like text
 
-  flex out, ''
+  flex parts, like list, like text
+    make list
   flex at, 0
   walk case, is-below(at, value.length)
     firm ch, substring(value, at, add(at, 1))
     fork
       case is-equal(ch, '\\')
-        save out, '{out}\\\\'
+        parts.push('\\\\')
       miss
         fork
           case is-equal(ch, '"')
-            save out, '{out}\\"'
+            parts.push('\\"')
           miss
-            save out, '{out}{ch}'
+            parts.push(ch)
     save at, add(at, 1)
-  back out
+  back parts.join('')
 
 # Build structured applied and missed optimization remarks from
 # `facts`, exercising `is-div-elided`, `is-function-proven-overflow-free`,
@@ -1137,12 +1138,37 @@ task interval-bit-and
       back make-range(-9007199254740992.0, 9007199254740991.0)
 
 # ---- flow environment and relational bounds ----
-form flow-env, mark shared
-  link reachable, like boolean
-  link intervals
+# Bounded-depth persistent delta layer (`depth <= 12`) plus
+# copy-on-write auxiliary maps so `clone-env` is O(1) with zero
+# full-table copies, `invalidate-list` only touches `@len:` keys,
+# and `join-env` / `widen-env` / `env-equal` visit only the delta
+# keys above the lowest common ancestor layer.
+
+form flow-id-counter, mark shared
+  link next-id, like number
+
+form interval-layer, mark shared
+  link layer-id, like number
+  link depth, like number
+  link frozen, like boolean
+  link parents, like list, like interval-layer
+  link entries
     like hash
       like text
       like interval
+  link deleted
+    like hash
+      like text
+      like boolean
+
+form flow-env, mark shared
+  link reachable, like boolean
+  link intervals, like interval-layer
+  link len-intervals
+    like hash
+      like text
+      like interval
+  link len-intervals-shared, like boolean
   link top-consts
     like hash
       like text
@@ -1155,20 +1181,335 @@ form flow-env, mark shared
     like hash
       like text
       like boolean
+  link shadowed-shared, like boolean
   link below-length
     like hash
       like text
       like number
+  link below-length-shared, like boolean
   link length-aliases
     like hash
       like text
       like text
+  link length-aliases-shared, like boolean
   link offsets, like labeled-union-find
+  link offsets-shared, like boolean
   link user-functions
     like hash
       like text
       like boolean
   link operations, like operation-registry
+  link id-counter, like flow-id-counter
+
+task next-layer-id
+  take counter, like flow-id-counter
+  like number
+  mark private
+
+  firm allocated, counter.next-id
+  save counter.next-id, add(allocated, 1)
+  back allocated
+
+task make-root-interval-layer
+  take counter, like flow-id-counter
+  like interval-layer
+  mark private
+
+  flex parents, like list, like interval-layer
+    make list
+  back
+    make interval-layer
+      bind layer-id, next-layer-id(counter)
+      bind depth, 0
+      bind frozen, false
+      bind parents
+      bind entries, make hash
+      bind deleted, make hash
+
+task flatten-interval-layer
+  take layer, like interval-layer
+  like hash
+    like text
+    like interval
+  mark private
+
+  flex chain, like list, like interval-layer
+    make list
+  flex cur, layer
+  walk case, true
+    chain.push(cur)
+    case is-equal(cur.parents.length, 0)
+      halt
+    save cur, cur.parents.get(0)
+
+  flex flat
+    like hash
+      like text
+      like interval
+    make hash
+  flex idx, subtract(chain.length, 1)
+  walk case, is-minimum(idx, 0)
+    firm node, chain.get(idx)
+    walk node.deleted.keys()
+      take dk
+      flat.delete(dk)
+    walk node.entries.keys()
+      take ek
+      flat.set(ek, node.entries.get(ek))
+    save idx, subtract(idx, 1)
+  back flat
+
+task spawn-child-layer
+  take counter, like flow-id-counter
+  take parent, like interval-layer
+  like interval-layer
+  mark private
+
+  # Compact when chain depth reaches 12 so lookups stay O(1) bounded.
+  case is-minimum(parent.depth, 12)
+    flex empty-parents, like list, like interval-layer
+      make list
+    back
+      make interval-layer
+        bind layer-id, next-layer-id(counter)
+        bind depth, 0
+        bind frozen, false
+        bind parents, empty-parents
+        bind entries, flatten-interval-layer(parent)
+        bind deleted, make hash
+
+  save parent.frozen, true
+  flex parents, like list, like interval-layer
+    make list
+  parents.push(parent)
+  back
+    make interval-layer
+      bind layer-id, next-layer-id(counter)
+      bind depth, add(parent.depth, 1)
+      bind frozen, false
+      bind parents
+      bind entries, make hash
+      bind deleted, make hash
+
+task layer-lookup
+  take layer, like interval-layer
+  take key, like text
+  like maybe, like interval
+  mark private
+
+  flex cur, layer
+  walk case, true
+    case cur.entries.has(key)
+      back make some, cur.entries.get(key)
+    case cur.deleted.has(key)
+      back make none
+    case is-equal(cur.parents.length, 0)
+      back make none
+    save cur, cur.parents.get(0)
+  back make none
+
+task layer-has-key
+  take layer, like interval-layer
+  take key, like text
+  like boolean
+  mark private
+
+  sift layer-lookup(layer, key)
+    case some
+      back true
+    case none
+      back false
+
+task layer-set-key
+  take env, like flow-env
+  take key, like text
+  take iv, like interval
+  mark private
+
+  case env.intervals.frozen
+    save env.intervals, spawn-child-layer(env.id-counter, env.intervals)
+  env.intervals.entries.set(key, iv)
+  case env.intervals.deleted.has(key)
+    env.intervals.deleted.delete(key)
+
+task layer-delete-key
+  take env, like flow-env
+  take key, like text
+  mark private
+
+  case not(layer-has-key(env.intervals, key))
+    back
+  case env.intervals.frozen
+    save env.intervals, spawn-child-layer(env.id-counter, env.intervals)
+  env.intervals.entries.delete(key)
+  case is-above(env.intervals.parents.length, 0)
+    env.intervals.deleted.set(key, true)
+
+task find-common-ancestor
+  take a, like interval-layer
+  take b, like interval-layer
+  like maybe, like interval-layer
+  mark private
+
+  case is-equal(a.layer-id, b.layer-id)
+    back make some, a
+
+  flex a-ids
+    like hash
+      like text
+      like boolean
+    make hash
+  flex cur-a, a
+  walk case, true
+    a-ids.set('{cur-a.layer-id}', true)
+    case is-equal(cur-a.parents.length, 0)
+      halt
+    save cur-a, cur-a.parents.get(0)
+
+  flex cur-b, b
+  walk case, true
+    case a-ids.has('{cur-b.layer-id}')
+      back make some, cur-b
+    case is-equal(cur-b.parents.length, 0)
+      back make none
+    save cur-b, cur-b.parents.get(0)
+  back make none
+
+task collect-delta-keys-until
+  take layer, like interval-layer
+  take stop-id, like number
+  take out
+    like hash
+      like text
+      like boolean
+  mark private
+
+  flex cur, layer
+  walk case, is-unequal(cur.layer-id, stop-id)
+    walk cur.entries.keys()
+      take ek
+      out.set(ek, true)
+    walk cur.deleted.keys()
+      take dk
+      out.set(dk, true)
+    case is-equal(cur.parents.length, 0)
+      halt
+    save cur, cur.parents.get(0)
+
+task ensure-unique-len-intervals
+  take env, like flow-env
+  mark private
+
+  case not(env.len-intervals-shared)
+    back
+  flex copied
+    like hash
+      like text
+      like interval
+    make hash
+  walk env.len-intervals.keys()
+    take k
+    copied.set(k, env.len-intervals.get(k))
+  save env.len-intervals, copied
+  save env.len-intervals-shared, false
+
+task ensure-unique-shadowed
+  take env, like flow-env
+  mark private
+
+  case not(env.shadowed-shared)
+    back
+  flex copied
+    like hash
+      like text
+      like boolean
+    make hash
+  walk env.shadowed.keys()
+    take k
+    copied.set(k, env.shadowed.get(k))
+  save env.shadowed, copied
+  save env.shadowed-shared, false
+
+task ensure-unique-below-length
+  take env, like flow-env
+  mark private
+
+  case not(env.below-length-shared)
+    back
+  flex copied
+    like hash
+      like text
+      like number
+    make hash
+  walk env.below-length.keys()
+    take k
+    copied.set(k, env.below-length.get(k))
+  save env.below-length, copied
+  save env.below-length-shared, false
+
+task ensure-unique-length-aliases
+  take env, like flow-env
+  mark private
+
+  case not(env.length-aliases-shared)
+    back
+  flex copied
+    like hash
+      like text
+      like text
+    make hash
+  walk env.length-aliases.keys()
+    take k
+    copied.set(k, env.length-aliases.get(k))
+  save env.length-aliases, copied
+  save env.length-aliases-shared, false
+
+task ensure-unique-offsets
+  take env, like flow-env
+  mark private
+
+  case not(env.offsets-shared)
+    back
+  save env.offsets, clone-labeled-union-find(env.offsets)
+  save env.offsets-shared, false
+
+task empty-env-with-counter
+  take user-functions
+    like hash
+      like text
+      like boolean
+  take operations, like operation-registry
+  take top-consts
+    like hash
+      like text
+      like interval
+  take readonly-list-keys
+    like hash
+      like text
+      like boolean
+  take id-counter, like flow-id-counter
+  like flow-env
+  mark private
+
+  back
+    make flow-env
+      bind reachable, true
+      bind intervals, make-root-interval-layer(id-counter)
+      bind len-intervals, make hash
+      bind len-intervals-shared, false
+      bind top-consts, top-consts
+      bind readonly-list-keys, readonly-list-keys
+      bind shadowed, make hash
+      bind shadowed-shared, false
+      bind below-length, make hash
+      bind below-length-shared, false
+      bind length-aliases, make hash
+      bind length-aliases-shared, false
+      bind offsets, make-labeled-union-find()
+      bind offsets-shared, false
+      bind user-functions, user-functions
+      bind operations, operations
+      bind id-counter, id-counter
 
 task empty-env-with
   take user-functions
@@ -1187,77 +1528,78 @@ task empty-env-with
   like flow-env
   mark private
 
+  firm fresh-counter
+    make flow-id-counter
+      bind next-id, 1
   back
-    make flow-env
-      bind reachable, true
-      bind intervals, make hash
-      bind top-consts, top-consts
-      bind readonly-list-keys, readonly-list-keys
-      bind shadowed, make hash
-      bind below-length, make hash
-      bind length-aliases, make hash
-      bind offsets, make-labeled-union-find()
-      bind user-functions, user-functions
-      bind operations, operations
+    empty-env-with-counter
+      bind user-functions
+      bind operations
+      bind top-consts
+      bind readonly-list-keys
+      bind id-counter, fresh-counter
 
 task unreachable-env
   like flow-env
   mark private
 
+  firm fresh-counter
+    make flow-id-counter
+      bind next-id, 1
   back
     make flow-env
       bind reachable, false
-      bind intervals, make hash
+      bind intervals, make-root-interval-layer(fresh-counter)
+      bind len-intervals, make hash
+      bind len-intervals-shared, false
       bind top-consts, make hash
       bind readonly-list-keys, make hash
       bind shadowed, make hash
+      bind shadowed-shared, false
       bind below-length, make hash
+      bind below-length-shared, false
       bind length-aliases, make hash
+      bind length-aliases-shared, false
       bind offsets, make-labeled-union-find()
+      bind offsets-shared, false
       bind user-functions, make hash
       bind operations, make-operation-registry()
+      bind id-counter, fresh-counter
 
 task clone-env
   take env, like flow-env
   like flow-env
   mark private
 
-  flex ivs, make hash
-
-  walk env.intervals.keys()
-    take k
-    save ivs.{k}, env.intervals.get(k)
-
-  flex shadowed, make hash
-
-  walk env.shadowed.keys()
-    take k
-    save shadowed.{k}, env.shadowed.get(k)
-
-  flex below, make hash
-
-  walk env.below-length.keys()
-    take k
-    save below.{k}, env.below-length.get(k)
-
-  flex aliases, make hash
-
-  walk env.length-aliases.keys()
-    take k
-    save aliases.{k}, env.length-aliases.get(k)
+  # O(1) structural sharing: freeze the interval layer and mark
+  # auxiliary tables copy-on-write so branching performs zero full
+  # map copies until an actual mutation happens.
+  save env.intervals.frozen, true
+  save env.len-intervals-shared, true
+  save env.shadowed-shared, true
+  save env.below-length-shared, true
+  save env.length-aliases-shared, true
+  save env.offsets-shared, true
 
   back
     make flow-env
       bind reachable, env.reachable
-      bind intervals, ivs
+      bind intervals, env.intervals
+      bind len-intervals, env.len-intervals
+      bind len-intervals-shared, true
       bind top-consts, env.top-consts
       bind readonly-list-keys, env.readonly-list-keys
-      bind shadowed, shadowed
-      bind below-length, below
-      bind length-aliases, aliases
-      bind offsets, clone-labeled-union-find(env.offsets)
+      bind shadowed, env.shadowed
+      bind shadowed-shared, true
+      bind below-length, env.below-length
+      bind below-length-shared, true
+      bind length-aliases, env.length-aliases
+      bind length-aliases-shared, true
+      bind offsets, env.offsets
+      bind offsets-shared, true
       bind user-functions, env.user-functions
       bind operations, env.operations
+      bind id-counter, env.id-counter
 
 task len-key
   take list-key, like text
@@ -1290,8 +1632,23 @@ task lookup-interval
   like interval
   mark private
 
-  case env.intervals.has(key)
-    back env.intervals.get(key)
+  case starts-with(key, '@len:')
+    case env.len-intervals.has(key)
+      back env.len-intervals.get(key)
+    case
+      and
+        not(env.shadowed.has(key))
+        env.top-consts.has(key)
+
+      back env.top-consts.get(key)
+    back nonneg-range()
+
+  sift layer-lookup(env.intervals, key)
+    case some
+      take found
+      back found
+    case none
+      void
 
   case
     and
@@ -1300,7 +1657,7 @@ task lookup-interval
 
     back env.top-consts.get(key)
 
-  back default-interval-for(key)
+  back make unknown
 
 task set-interval
   take env, like flow-env
@@ -1308,23 +1665,38 @@ task set-interval
   take iv, like interval
   mark private
 
+  case starts-with(key, '@len:')
+    ensure-unique-len-intervals(env)
+    sift iv
+      case empty
+        save env.reachable, false
+        env.len-intervals.set(key, iv)
+      case unknown
+        env.len-intervals.set(key, nonneg-range())
+      case range
+        env.len-intervals.set(key, iv)
+    back
+
   sift iv
     case empty
       save env.reachable, false
-      save env.intervals.{key}, iv
+      layer-set-key
+        bind env
+        bind key
+        bind iv
 
     case unknown
-      fork
-        case starts-with(key, '@len:')
-          save env.intervals.{key}, nonneg-range()
-        miss
-          env.intervals.delete(key)
+      layer-delete-key(env, key)
 
-          case env.top-consts.has(key)
-            save env.shadowed.{key}, true
+      case env.top-consts.has(key)
+        ensure-unique-shadowed(env)
+        env.shadowed.set(key, true)
 
     case range
-      save env.intervals.{key}, iv
+      layer-set-key
+        bind env
+        bind key
+        bind iv
 
 task record-below
   take env, like flow-env
@@ -1340,27 +1712,20 @@ task record-below
       flex prev, env.below-length.get(key)
 
       case is-above(margin, prev)
-        save env.below-length.{key}, margin
+        ensure-unique-below-length(env)
+        env.below-length.set(key, margin)
     miss
-      save env.below-length.{key}, margin
+      ensure-unique-below-length(env)
+      env.below-length.set(key, margin)
 
-task invalidate-var
+task drop-var-list-relations
   take env, like flow-env
   take name, like text
   mark private
 
-  env.intervals.delete(name)
-
-  case env.top-consts.has(name)
-    save env.shadowed.{name}, true
-
-  flex shadowed-len, len-key(name)
-
-  case env.top-consts.has(shadowed-len)
-    save env.shadowed.{shadowed-len}, true
-
-  env.length-aliases.delete(name)
-  detach-variable(env.offsets, name)
+  case env.length-aliases.has(name)
+    ensure-unique-length-aliases(env)
+    env.length-aliases.delete(name)
 
   flex prefix, '{name}|'
   flex drop-keys, make list
@@ -1371,9 +1736,36 @@ task invalidate-var
     case starts-with(k, prefix)
       drop-keys.push(k)
 
-  walk drop-keys
-    take k
-    env.below-length.delete(k)
+  case is-above(drop-keys.length, 0)
+    ensure-unique-below-length(env)
+    walk drop-keys
+      take k
+      env.below-length.delete(k)
+
+task invalidate-var
+  take env, like flow-env
+  take name, like text
+  mark private
+
+  layer-delete-key(env, name)
+
+  case env.top-consts.has(name)
+    case not(env.shadowed.has(name))
+      ensure-unique-shadowed(env)
+      env.shadowed.set(name, true)
+
+  flex shadowed-len, len-key(name)
+
+  case env.top-consts.has(shadowed-len)
+    case not(env.shadowed.has(shadowed-len))
+      ensure-unique-shadowed(env)
+      env.shadowed.set(shadowed-len, true)
+
+  case env.offsets.parents.has(name)
+    ensure-unique-offsets(env)
+    detach-variable(env.offsets, name)
+
+  drop-var-list-relations(env, name)
 
 task invalidate-list
   take env, like flow-env
@@ -1387,11 +1779,15 @@ task invalidate-list
   flex len-sub, '{len-prefix}/'
 
   case env.top-consts.has(len-prefix)
-    save env.shadowed.{len-prefix}, true
+    case not(env.shadowed.has(len-prefix))
+      ensure-unique-shadowed(env)
+      env.shadowed.set(len-prefix, true)
 
+  # Scan ONLY `env.len-intervals` (`@len:*` entries), never scalar
+  # variable intervals, eliminating the O(N^2) straight-line `let` scan.
   flex drop-ivs, make list
 
-  walk env.intervals.keys()
+  walk env.len-intervals.keys()
     take k
 
     case
@@ -1401,9 +1797,11 @@ task invalidate-list
 
       drop-ivs.push(k)
 
-  walk drop-ivs
-    take k
-    env.intervals.delete(k)
+  case is-above(drop-ivs.length, 0)
+    ensure-unique-len-intervals(env)
+    walk drop-ivs
+      take k
+      env.len-intervals.delete(k)
 
   flex suffix, '|{list-key}'
   flex sub-mid, '|{list-key}/'
@@ -1419,9 +1817,11 @@ task invalidate-list
 
       drop-below.push(k)
 
-  walk drop-below
-    take k
-    env.below-length.delete(k)
+  case is-above(drop-below.length, 0)
+    ensure-unique-below-length(env)
+    walk drop-below
+      take k
+      env.below-length.delete(k)
 
   flex drop-aliases, make list
   flex sub-list, '{list-key}/'
@@ -1436,9 +1836,11 @@ task invalidate-list
 
       drop-aliases.push(k)
 
-  walk drop-aliases
-    take k
-    env.length-aliases.delete(k)
+  case is-above(drop-aliases.length, 0)
+    ensure-unique-length-aliases(env)
+    walk drop-aliases
+      take k
+      env.length-aliases.delete(k)
 
 # conservatively invalidate every tracked list length,
 # relational below-length proof, and length alias when an
@@ -1448,35 +1850,13 @@ task invalidate-all-lists
   take env, like flow-env
   mark private
 
-  flex drop-intervals, make list
-
-  walk env.intervals.keys()
-    take key
-
-    case starts-with(key, '@len:')
-      drop-intervals.push(key)
-
-  walk drop-intervals
-    take key
-    env.intervals.delete(key)
-
-  flex drop-below, make list
-  walk env.below-length.keys()
-    take key
-    drop-below.push(key)
-
-  walk drop-below
-    take key
-    env.below-length.delete(key)
-
-  flex drop-aliases, make list
-  walk env.length-aliases.keys()
-    take key
-    drop-aliases.push(key)
-
-  walk drop-aliases
-    take key
-    env.length-aliases.delete(key)
+  # O(1) swap to fresh empty maps instead of deleting key-by-key.
+  save env.len-intervals, make hash
+  save env.len-intervals-shared, false
+  save env.below-length, make hash
+  save env.below-length-shared, false
+  save env.length-aliases, make hash
+  save env.length-aliases-shared, false
 
 task shift-below-from
   take env, like flow-env
@@ -1506,6 +1886,112 @@ task shift-below-from
       bind(list-key, list-key)
       bind(margin, copied.get(list-key))
 
+task combine-scalar-layers
+  take out, like flow-env
+  take a, like flow-env
+  take b, like flow-env
+  take widen, like boolean
+  mark private
+
+  # Fast path 1: identical interval layer IDs -> zero scalar work!
+  case is-equal(a.intervals.layer-id, b.intervals.layer-id)
+    save a.intervals.frozen, true
+    save out.intervals, a.intervals
+    back
+
+  # Fast path 2: shared lowest common ancestor -> anchor on LCA and
+  # combine ONLY the delta keys touched strictly above LCA.
+  sift find-common-ancestor(a.intervals, b.intervals)
+    case some
+      take lca
+      save out.intervals, spawn-child-layer(out.id-counter, lca)
+      flex delta-keys
+        like hash
+          like text
+          like boolean
+        make hash
+      collect-delta-keys-until
+        bind layer, a.intervals
+        bind stop-id, lca.layer-id
+        bind out, delta-keys
+      collect-delta-keys-until
+        bind layer, b.intervals
+        bind stop-id, lca.layer-id
+        bind out, delta-keys
+
+      walk delta-keys.keys()
+        take k
+        firm a-iv, lookup-interval(a, k)
+        firm b-iv, lookup-interval(b, k)
+        flex merged, join-interval(a-iv, b-iv)
+        case widen
+          save merged, widen-interval(a-iv, b-iv)
+        set-interval
+          bind env, out
+          bind key, k
+          bind iv, merged
+      back
+
+    case none
+      void
+
+  # Fallback: unrelated interval chains -> flatten both and combine.
+  firm flat-a, flatten-interval-layer(a.intervals)
+  firm flat-b, flatten-interval-layer(b.intervals)
+
+  walk flat-a.keys()
+    take k
+    firm b-iv, lookup-interval(b, k)
+    flex merged, join-interval(flat-a.get(k), b-iv)
+    case widen
+      save merged, widen-interval(flat-a.get(k), b-iv)
+    set-interval
+      bind env, out
+      bind key, k
+      bind iv, merged
+
+  walk flat-b.keys()
+    take k
+    case and(not(flat-a.has(k)), a.top-consts.has(k))
+      firm a-iv, lookup-interval(a, k)
+      flex merged, join-interval(a-iv, flat-b.get(k))
+      case widen
+        save merged, widen-interval(a-iv, flat-b.get(k))
+      set-interval
+        bind env, out
+        bind key, k
+        bind iv, merged
+
+task combine-len-intervals
+  take out, like flow-env
+  take a, like flow-env
+  take b, like flow-env
+  take widen, like boolean
+  mark private
+
+  walk a.len-intervals.keys()
+    take k
+    firm b-iv, lookup-interval(b, k)
+    flex merged, join-interval(a.len-intervals.get(k), b-iv)
+    case widen
+      save merged, widen-interval(a.len-intervals.get(k), b-iv)
+    set-interval
+      bind env, out
+      bind key, k
+      bind iv, merged
+
+  walk b.len-intervals.keys()
+    take k
+    case not(a.len-intervals.has(k))
+      firm a-iv, lookup-interval(a, k)
+      flex merged, join-interval(a-iv, b.len-intervals.get(k))
+      case widen
+        save merged, widen-interval(a-iv, b.len-intervals.get(k))
+      set-interval
+        bind env, out
+        bind key, k
+        bind iv, merged
+
 task join-env
   take a, like flow-env
   take b, like flow-env
@@ -1518,11 +2004,12 @@ task join-env
     back clone-env(a)
 
   flex out
-    empty-env-with
+    empty-env-with-counter
       bind user-functions, a.user-functions
       bind operations, a.operations
       bind top-consts, a.top-consts
       bind readonly-list-keys, a.readonly-list-keys
+      bind id-counter, a.id-counter
 
   walk a.shadowed.keys()
     take k
@@ -1532,32 +2019,16 @@ task join-env
     take k
     save out.shadowed.{k}, true
 
-  walk a.intervals.keys()
-    take k
-    flex b-iv, lookup-interval(b, k)
-    flex joined, join-interval(a.intervals.get(k), b-iv)
-
-    set-interval
-      bind(env, out)
-      bind(key, k)
-      bind(iv, joined)
-
-  walk b.intervals.keys()
-    take k
-
-    case not(a.intervals.has(k))
-      case
-        or
-          a.top-consts.has(k)
-          starts-with(k, '@len:')
-
-        flex a-iv, lookup-interval(a, k)
-        flex joined, join-interval(a-iv, b.intervals.get(k))
-
-        set-interval
-          bind(env, out)
-          bind(key, k)
-          bind(iv, joined)
+  combine-scalar-layers
+    bind out
+    bind a
+    bind b
+    bind widen, false
+  combine-len-intervals
+    bind out
+    bind a
+    bind b
+    bind widen, false
 
   walk a.below-length.keys()
     take k
@@ -1582,7 +2053,8 @@ task join-env
 
       save out.length-aliases.{k}, a.length-aliases.get(k)
 
-  save out.offsets, join-labeled-union-find(a.offsets, b.offsets)
+  case and(is-above(a.offsets.parents.keys().length, 0), is-above(b.offsets.parents.keys().length, 0))
+    save out.offsets, join-labeled-union-find(a.offsets, b.offsets)
   back out
 
 task widen-env
@@ -1597,11 +2069,12 @@ task widen-env
     back clone-env(before)
 
   flex out
-    empty-env-with
+    empty-env-with-counter
       bind user-functions, before.user-functions
       bind operations, before.operations
       bind top-consts, before.top-consts
       bind readonly-list-keys, before.readonly-list-keys
+      bind id-counter, before.id-counter
 
   walk before.shadowed.keys()
     take k
@@ -1611,32 +2084,16 @@ task widen-env
     take k
     save out.shadowed.{k}, true
 
-  walk before.intervals.keys()
-    take k
-    flex after-iv, lookup-interval(after, k)
-    flex widened, widen-interval(before.intervals.get(k), after-iv)
-
-    set-interval
-      bind(env, out)
-      bind(key, k)
-      bind(iv, widened)
-
-  walk after.intervals.keys()
-    take k
-
-    case not(before.intervals.has(k))
-      case
-        or
-          before.top-consts.has(k)
-          starts-with(k, '@len:')
-
-        flex before-iv, lookup-interval(before, k)
-        flex widened, widen-interval(before-iv, after.intervals.get(k))
-
-        set-interval
-          bind(env, out)
-          bind(key, k)
-          bind(iv, widened)
+  combine-scalar-layers
+    bind out
+    bind a, before
+    bind b, after
+    bind widen, true
+  combine-len-intervals
+    bind out
+    bind a, before
+    bind b, after
+    bind widen, true
 
   walk before.below-length.keys()
     take k
@@ -1658,8 +2115,76 @@ task widen-env
 
       save out.length-aliases.{k}, before.length-aliases.get(k)
 
-  save out.offsets, join-labeled-union-find(before.offsets, after.offsets)
+  case and(is-above(before.offsets.parents.keys().length, 0), is-above(after.offsets.parents.keys().length, 0))
+    save out.offsets, join-labeled-union-find(before.offsets, after.offsets)
   back out
+
+task scalar-layers-equal
+  take a, like flow-env
+  take b, like flow-env
+  like boolean
+  mark private
+
+  case is-equal(a.intervals.layer-id, b.intervals.layer-id)
+    back true
+
+  sift find-common-ancestor(a.intervals, b.intervals)
+    case some
+      take lca
+      flex delta-keys
+        like hash
+          like text
+          like boolean
+        make hash
+      collect-delta-keys-until
+        bind layer, a.intervals
+        bind stop-id, lca.layer-id
+        bind out, delta-keys
+      collect-delta-keys-until
+        bind layer, b.intervals
+        bind stop-id, lca.layer-id
+        bind out, delta-keys
+
+      walk delta-keys.keys()
+        take k
+        firm a-opt, layer-lookup(a.intervals, k)
+        firm b-opt, layer-lookup(b.intervals, k)
+        sift a-opt
+          case some
+            take av
+            sift b-opt
+              case some
+                take bv
+                case not(equal-interval(av, bv))
+                  back false
+              case none
+                back false
+          case none
+            sift b-opt
+              case some
+                back false
+              case none
+                void
+      back true
+
+    case none
+      void
+
+  firm flat-a, flatten-interval-layer(a.intervals)
+  firm flat-b, flatten-interval-layer(b.intervals)
+  flex a-iv-keys, flat-a.keys()
+  flex b-iv-keys, flat-b.keys()
+
+  case is-unequal(a-iv-keys.length, b-iv-keys.length)
+    back false
+
+  walk a-iv-keys
+    take k
+    case not(flat-b.has(k))
+      back false
+    case not(equal-interval(flat-a.get(k), flat-b.get(k)))
+      back false
+  back true
 
 task env-equal
   take a, like flow-env
@@ -1670,18 +2195,21 @@ task env-equal
   case is-unequal(a.reachable, b.reachable)
     back false
 
-  flex a-iv-keys, a.intervals.keys()
-  flex b-iv-keys, b.intervals.keys()
-
-  case is-unequal(a-iv-keys.length, b-iv-keys.length)
+  case not(scalar-layers-equal(a, b))
     back false
 
-  walk a-iv-keys
+  flex a-len-keys, a.len-intervals.keys()
+  flex b-len-keys, b.len-intervals.keys()
+
+  case is-unequal(a-len-keys.length, b-len-keys.length)
+    back false
+
+  walk a-len-keys
     take k
 
-    case not(b.intervals.has(k))
+    case not(b.len-intervals.has(k))
       back false
-    case not(equal-interval(a.intervals.get(k), b.intervals.get(k)))
+    case not(equal-interval(a.len-intervals.get(k), b.len-intervals.get(k)))
       back false
 
   flex a-shadowed-keys, a.shadowed.keys()
@@ -1768,6 +2296,41 @@ task is-scalar-array
     case none
       back false
 
+# Exact `int64-checked` gate: `proof-elide` may ONLY elide overflow
+# or bounds checks backed by a checked signed-64-compatible integer
+# type (`number`/`size`/`i8`/`i16`/`i32`/`i64`/`u8`/`u16`/`u32`).
+# Wrapping `u64`, `float`, `unknown`, `dynamic`, `error`, and
+# unbounded mathematical proof types (`nat`/`int`/`big-integer`) are
+# explicitly rejected (fail-closed).
+task is-exact-int64-checked-type
+  take given, like maybe, like type
+  like boolean
+  mark private
+
+  sift given
+    case some
+      take known
+      sift known
+        case number
+          take width
+          case or(is-equal(width, 'u64'), is-equal(width, 'nat'), is-equal(width, 'int'), is-equal(width, 'f32'), is-equal(width, 'f64'))
+            back false
+          back true
+        miss back false
+    case none
+      back false
+
+task is-non-int64-type
+  take given, like maybe, like type
+  like boolean
+  mark private
+
+  sift given
+    case some
+      back not(is-exact-int64-checked-type(given))
+    case none
+      back false
+
 task is-int-arith
   take node, like expression
   like boolean
@@ -1783,33 +2346,17 @@ task is-int-arith
 
         back false
 
-      flex node-kind, expr-kind(node)
-      flex left-kind, expr-kind(left)
-      flex right-kind, expr-kind(right)
+      firm node-ty, expression-type(node)
+      firm left-ty, expression-type(left)
+      firm right-ty, expression-type(right)
 
-      case
-        or
-          is-equal(node-kind, 'float')
-          or(is-equal(left-kind, 'float'), is-equal(right-kind, 'float'))
-
+      case or(is-non-int64-type(node-ty), is-non-int64-type(left-ty), is-non-int64-type(right-ty))
         back false
-      case
-        or
-          is-equal(node-kind, 'string')
-          or(is-equal(left-kind, 'string'), is-equal(right-kind, 'string'))
 
-        back false
-      case
-        or
-          is-equal(node-kind, 'number')
-          and is-equal(left-kind, 'number'), is-equal(right-kind, 'number')
-
+      case is-exact-int64-checked-type(node-ty)
         back true
 
-      back
-        and
-          is-absent(node-kind)
-          and is-unequal(left-kind, 'float'), is-unequal(right-kind, 'float')
+      back and(is-exact-int64-checked-type(left-ty), is-exact-int64-checked-type(right-ty))
 
     miss back false
 
@@ -1823,20 +2370,13 @@ task is-int-unary
       case is-unequal(to-text(op), '-')
         back false
 
-      flex node-kind, expr-kind(node)
-      flex op-kind, expr-kind(operand)
+      firm node-ty, expression-type(node)
+      firm op-ty, expression-type(operand)
 
-      case
-        or
-          is-equal(node-kind, 'float')
-          is-equal(op-kind, 'float')
-
+      case or(is-non-int64-type(node-ty), is-non-int64-type(op-ty))
         back false
 
-      back
-        or
-          is-equal(node-kind, 'number')
-          or(is-equal(op-kind, 'number'), is-absent(node-kind))
+      back or(is-exact-int64-checked-type(node-ty), is-exact-int64-checked-type(op-ty))
 
     miss back false
 
@@ -4059,6 +4599,7 @@ task bind-value-facts
         bind(delta, lv.offset)
 
       case is-unequal(lv.name, name)
+        ensure-unique-offsets(env)
         flex union-result
           union-offset
             bind(table, env.offsets)
@@ -4101,7 +4642,8 @@ task bind-value-facts
   flex ltarget, length-target-of(env, rhs)
 
   case is-present(ltarget)
-    save env.length-aliases.{name}, ltarget
+    ensure-unique-length-aliases(env)
+    env.length-aliases.set(name, ltarget)
 
     set-interval
       bind(env, env)
@@ -4262,24 +4804,32 @@ task walk-statement
             bind(op, arith-op)
             bind(a, cur-iv)
             bind(b, rhs-iv)
+        firm target-ty, expression-type(target)
+        firm value-ty, expression-type(value)
+        firm compound-int64-ok
+          and
+            not(is-non-int64-type(target-ty))
+            not(is-non-int64-type(value-ty))
+            or(is-exact-int64-checked-type(target-ty), is-exact-int64-checked-type(value-ty))
 
-        fork
-          case is-equal(arith-op, '/')
-            flex div-safe, excludes-zero(rhs-iv)
+        case compound-int64-ok
+          fork
+            case is-equal(arith-op, '/')
+              flex div-safe, excludes-zero(rhs-iv)
 
-            record-div
-              bind(col, col)
-              bind(at, span)
-              bind(safe, div-safe)
-            record-arith
-              bind(col, col)
-              bind(at, span)
-              bind(safe, and(div-safe, is-safe-interval(res-iv)))
-          miss
-            record-arith
-              bind(col, col)
-              bind(at, span)
-              bind(safe, is-safe-interval(res-iv))
+              record-div
+                bind(col, col)
+                bind(at, span)
+                bind(safe, div-safe)
+              record-arith
+                bind(col, col)
+                bind(at, span)
+                bind(safe, and(div-safe, is-safe-interval(res-iv)))
+            miss
+              record-arith
+                bind(col, col)
+                bind(at, span)
+                bind(safe, is-safe-interval(res-iv))
 
         # preserve below-length shift for `i += c` / `i -= c`
         sift const-int-of(value)
@@ -4411,20 +4961,7 @@ task walk-statement
 
       walk writes.vars.keys()
         take vk
-        base-entry.length-aliases.delete(vk)
-
-        flex prefix, '{vk}|'
-        flex drop-keys, make list
-
-        walk base-entry.below-length.keys()
-          take bk
-
-          case starts-with(bk, prefix)
-            drop-keys.push(bk)
-
-        walk drop-keys
-          take bk
-          base-entry.below-length.delete(bk)
+        drop-var-list-relations(base-entry, vk)
 
       # fixpoint iteration with widening (recording suppressed)
       flex prev-recording, col.recording
@@ -4608,20 +5145,7 @@ task walk-statement
 
       walk writes.vars.keys()
         take vk
-        base-entry.length-aliases.delete(vk)
-
-        flex prefix, '{vk}|'
-        flex drop-keys, make list
-
-        walk base-entry.below-length.keys()
-          take bk
-
-          case starts-with(bk, prefix)
-            drop-keys.push(bk)
-
-        walk drop-keys
-          take bk
-          base-entry.below-length.delete(bk)
+        drop-var-list-relations(base-entry, vk)
 
       flex prev-recording, col.recording
       flex prev-breaks, col.break-envs
@@ -5559,7 +6083,10 @@ task compute-elision-facts-with-verification
 
           case is-safe-interval(iv)
             save col.top-consts.{name}, iv
-            save const-env.intervals.{name}, iv
+            set-interval
+              bind env, const-env
+              bind key, name
+              bind iv
 
       miss noop()
 

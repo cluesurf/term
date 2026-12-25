@@ -54,6 +54,8 @@ load @fate/base/native/{platform}/process/child
   find child-next-line
   find child-next-any-line
   find child-rest
+  find child-read-chunk
+  find child-stream-ended
   find child-write
   find child-close
   find child-send
@@ -62,6 +64,14 @@ load @fate/base/native/{platform}/process/child
   find child-ended
   find child-code
   find child-ended-signal
+
+load @fate/base/bytes
+  find allocate
+  find join-bytes
+  find length, name bytes-length
+
+load @fate/base/clock
+  find read-nanoseconds
 
 load @fate/base/process
   find child
@@ -84,6 +94,16 @@ form child-line
   link line, like text
   link kind, like text
   link ended, like boolean
+
+# one raw byte chunk read from a child's stream: `data` holds
+# the bytes read (up to the requested limit), `ended` is true
+# when the stream reached EOF before filling the request, and
+# `timed-out` is true when the wall-clock deadline expired before
+# bytes arrived
+form child-chunk
+  link data, like bytes
+  link ended, like boolean
+  link timed-out, like boolean
 
 # whether a child has ended, read without waiting, and once it
 # has its code (128 plus the signal's number for a signal death)
@@ -239,6 +259,175 @@ task read, mark async
   like text
 
   back child-rest(child.handle, is-error-kind(kind))
+
+# read up to `maximum-bytes` raw bytes from `kind`'s stream
+# (<output> or <error>), waiting at most `timeout-milliseconds`
+# (0 or below waits until bytes arrive or the stream ends).
+# Returns partial or empty bytes with `ended` on EOF or
+# `timed-out` when the wall-clock deadline expires.
+task read-chunk, mark async
+  take child, like child
+  take maximum-bytes, like number
+    fall 4096
+  take kind, like text
+    fall text 'output'
+  take timeout-milliseconds, like number
+    fall 0
+  like child-chunk
+
+  firm is-error, is-error-kind(kind)
+  firm chunk
+    child-read-chunk
+      bind handle, child.handle
+      bind error, is-error
+      bind maximum-bytes, maximum-bytes
+      bind timeout-milliseconds, timeout-milliseconds
+  firm chunk-length, bytes-length(chunk)
+
+  case is-above(chunk-length, 0)
+    back
+      make child-chunk
+        bind data, chunk
+        bind ended, false
+        bind timed-out, false
+
+  case child-stream-ended(child.handle, is-error)
+    back
+      make child-chunk
+        bind data, chunk
+        bind ended, true
+        bind timed-out, false
+
+  back
+    make child-chunk
+      bind data, chunk
+      bind ended, false
+      bind timed-out, true
+
+# read up to `maximum-bytes` raw bytes from standard output,
+# waiting at most `timeout-milliseconds` (0 waits without a
+# deadline)
+task read-stdout-chunk, mark async
+  take child, like child
+  take maximum-bytes, like number
+    fall 4096
+  take timeout-milliseconds, like number
+    fall 0
+  like child-chunk
+
+  back
+    read-chunk
+      bind child, child
+      bind maximum-bytes, maximum-bytes
+      bind kind, 'output'
+      bind timeout-milliseconds, timeout-milliseconds
+
+# read exactly `count` raw bytes from `kind`'s stream (<output>
+# or <error>) without over-reading past byte `count`, bounded by
+# a single wall-clock deadline of `timeout-milliseconds` (0 or
+# below waits until filled or EOF). Returns whatever bytes were
+# gathered with `ended` on early EOF or `timed-out` on deadline.
+task read-exact, mark async
+  take child, like child
+  take count, like number
+  take kind, like text
+    fall text 'output'
+  take timeout-milliseconds, like number
+    fall 0
+  like child-chunk
+
+  case is-maximum(count, 0)
+    back
+      make child-chunk
+        bind data, allocate(0)
+        bind ended, false
+        bind timed-out, false
+
+  firm is-error, is-error-kind(kind)
+  firm has-deadline, is-above(timeout-milliseconds, 0)
+  firm start-nanoseconds, read-nanoseconds()
+  firm deadline-nanoseconds, multiply(timeout-milliseconds, 1000000)
+  flex chunks, make list
+  flex collected-bytes, 0
+
+  walk case, is-below(collected-bytes, count)
+    firm remaining-bytes, subtract(count, collected-bytes)
+    flex wait-milliseconds, 0
+
+    case has-deadline
+      firm elapsed-nanoseconds, subtract(read-nanoseconds(), start-nanoseconds)
+      firm remaining-nanoseconds, subtract(deadline-nanoseconds, elapsed-nanoseconds)
+
+      case is-maximum(remaining-nanoseconds, 0)
+        flex partial, allocate(0)
+
+        case is-above(chunks.length, 0)
+          save partial, join-bytes(chunks)
+
+        back
+          make child-chunk
+            bind data, partial
+            bind ended, false
+            bind timed-out, true
+
+      save wait-milliseconds, divide(add(remaining-nanoseconds, 999999), 1000000)
+
+      case is-below(wait-milliseconds, 1)
+        save wait-milliseconds, 1
+
+    firm part
+      child-read-chunk
+        bind handle, child.handle
+        bind error, is-error
+        bind maximum-bytes, remaining-bytes
+        bind timeout-milliseconds, wait-milliseconds
+    firm part-length, bytes-length(part)
+
+    fork
+      case is-above(part-length, 0)
+        chunks.push(part)
+        save collected-bytes, add(collected-bytes, part-length)
+      miss
+        flex partial, allocate(0)
+
+        case is-above(chunks.length, 0)
+          save partial, join-bytes(chunks)
+
+        case child-stream-ended(child.handle, is-error)
+          back
+            make child-chunk
+              bind data, partial
+              bind ended, true
+              bind timed-out, false
+
+        back
+          make child-chunk
+            bind data, partial
+            bind ended, false
+            bind timed-out, true
+
+  back
+    make child-chunk
+      bind data, join-bytes(chunks)
+      bind ended, false
+      bind timed-out, false
+
+# read exactly `count` raw bytes from standard output without
+# over-reading past byte `count`, bounded by
+# `timeout-milliseconds` (0 waits without a deadline)
+task read-stdout-exact, mark async
+  take child, like child
+  take count, like number
+  take timeout-milliseconds, like number
+    fall 0
+  like child-chunk
+
+  back
+    read-exact
+      bind child, child
+      bind count, count
+      bind kind, 'output'
+      bind timeout-milliseconds, timeout-milliseconds
 
 # write `data` to the child's standard input
 task write, mark async

@@ -1,0 +1,278 @@
+# Multi-backend build verification under strictly zero-Node PATH:
+# - Project `fate build` (stdlib units present, zero `..` escapes,
+#   zero `.unit` artifacts)
+# - `fate build --emit` across all 8 backends (`node`, `rust`,
+#   `swift`, `kotlin`, `wat`, `wasm`, `asm`, `machine`) asserting
+#   non-empty valid output artifacts (including `\0asm` magic bytes
+#   on WebAssembly output).
+
+load @fate/base/bytes
+  find byte-at-or
+  find length, name bytes-length
+  find to-text, name bytes-to-text
+
+load @fate/base/file/blocking
+  find exists, name path-exists
+  find list, name list-directory
+  find read-bytes
+
+load @fate/base/file/create
+  find make-folder
+
+load @fate/base/list
+  find list
+
+load @fate/base/path
+  find join, name path-join
+
+load @fate/base/text
+  find contains, name text-contains
+  find starts-with
+
+load ./environment
+  find e2e-workspace
+  find run-fate
+  find tail-lines
+
+load ./report
+  find e2e-suite-report
+  find begin-phase
+  find end-phase
+  find record-check
+
+task verify-wasm-magic, mark private
+  take raw-bytes, like bytes
+  like boolean
+
+  case is-below(bytes-length(raw-bytes), 8)
+    back false
+
+  firm b0
+    byte-at-or
+      bind value, raw-bytes
+      bind index, 0
+      bind fallback, 255
+  firm b1
+    byte-at-or
+      bind value, raw-bytes
+      bind index, 1
+      bind fallback, 255
+  firm b2
+    byte-at-or
+      bind value, raw-bytes
+      bind index, 2
+      bind fallback, 255
+  firm b3
+    byte-at-or
+      bind value, raw-bytes
+      bind index, 3
+      bind fallback, 255
+
+  back
+    and
+      is-equal(b0, 0)
+      is-equal(b1, 97)
+      is-equal(b2, 115)
+      is-equal(b3, 109)
+
+task run-emit-target
+  mark private
+  mark async
+  take workspace, like e2e-workspace
+  take project-directory, like text
+  take source-file, like text
+  take emit-name, like text
+  take target-triple, like text
+  take output-file, like text
+  take expected-needle, like text
+  take minimum-bytes, like number
+  take check-wasm-magic, like boolean
+  take report, like e2e-suite-report
+
+  flex arguments, make list
+  arguments.push('build')
+  arguments.push(source-file)
+  arguments.push('--emit')
+  arguments.push(emit-name)
+
+  case is-present(target-triple)
+    arguments.push('--target')
+    arguments.push(target-triple)
+
+  arguments.push('--output')
+  arguments.push(output-file)
+
+  firm emit-run
+    run-fate
+      bind workspace, workspace
+      bind arguments, arguments
+      bind working-directory, project-directory
+      bind path-mode, 'zero-node'
+      bind record-label, 'fate build --emit {emit-name}'
+
+  flex artifact-ok, false
+  flex artifact-size, 0
+
+  case and(is-equal(emit-run.status, 0), path-exists(output-file))
+    firm content-bytes, read-bytes(output-file)
+    save artifact-size, bytes-length(content-bytes)
+
+    fork
+      case check-wasm-magic
+        save artifact-ok, verify-wasm-magic(content-bytes)
+      case is-present(expected-needle)
+        firm decoded, bytes-to-text(content-bytes)
+        save artifact-ok, and(is-minimum(artifact-size, minimum-bytes), text-contains(decoded, expected-needle))
+      miss
+        save artifact-ok, is-minimum(artifact-size, minimum-bytes)
+
+  record-check
+    bind report, report
+    bind name, 'fate build --emit {emit-name} produces valid artifact with zero Node'
+    bind passed, artifact-ok
+    bind detail, 'status={emit-run.status} bytes={artifact-size} {tail-lines(emit-run.combined, 3)}'
+
+task run-backend-build-checks, mark async
+  take workspace, like e2e-workspace
+  take project-directory, like text
+  take emit-directory, like text
+  take report, like e2e-suite-report
+
+  begin-phase(report, 'backends')
+
+  # 1. Whole-project `fate build`
+  flex build-arguments, make list
+  build-arguments.push('build')
+  firm build-run
+    run-fate
+      bind workspace, workspace
+      bind arguments, build-arguments
+      bind working-directory, project-directory
+      bind path-mode, 'zero-node'
+      bind record-label, 'fate build'
+
+  firm host-directory, path-join(project-directory, 'host')
+  flex climbs-out, false
+
+  case path-exists(host-directory)
+    walk list-directory(host-directory)
+      take entry
+
+      case starts-with(entry.name, '..')
+        save climbs-out, true
+
+  firm stdlib-fate-text, path-join(path-join(path-join(path-join(path-join(host-directory, 'deck'), 'fate'), 'base'), 'code'), 'text.ts')
+  firm stdlib-term-text, path-join(path-join(path-join(path-join(path-join(host-directory, 'deck'), 'term'), 'base'), 'code'), 'text.ts')
+  firm has-stdlib-unit, or(path-exists(stdlib-fate-text), path-exists(stdlib-term-text))
+  firm has-no-unit-file, not(path-exists(path-join(host-directory, '.unit')))
+
+  record-check
+    bind report, report
+    bind name, 'fate build compiles project with stdlib units and zero .. escapes'
+    bind passed, and(is-equal(build-run.status, 0), has-stdlib-unit, not(climbs-out), has-no-unit-file)
+    bind detail, 'status={build-run.status} stdlib={has-stdlib-unit} climbs-out={climbs-out} {tail-lines(build-run.combined, 3)}'
+
+  # 2. Emit all 8 backends under zero-Node PATH
+  make-folder(emit-directory)
+
+  firm compute-file, path-join(path-join(project-directory, 'code'), 'compute.fate')
+  firm math-file, path-join(path-join(project-directory, 'code'), 'math.fate')
+  firm machine-file, path-join(path-join(project-directory, 'code'), 'machine-entry.fate')
+
+  run-emit-target
+    bind workspace, workspace
+    bind project-directory, project-directory
+    bind source-file, compute-file
+    bind emit-name, 'node'
+    bind target-triple, ''
+    bind output-file, path-join(emit-directory, 'compute.ts')
+    bind expected-needle, 'function'
+    bind minimum-bytes, 32
+    bind check-wasm-magic, false
+    bind report, report
+
+  run-emit-target
+    bind workspace, workspace
+    bind project-directory, project-directory
+    bind source-file, compute-file
+    bind emit-name, 'rust'
+    bind target-triple, ''
+    bind output-file, path-join(emit-directory, 'compute.rs')
+    bind expected-needle, 'fn '
+    bind minimum-bytes, 32
+    bind check-wasm-magic, false
+    bind report, report
+
+  run-emit-target
+    bind workspace, workspace
+    bind project-directory, project-directory
+    bind source-file, compute-file
+    bind emit-name, 'swift'
+    bind target-triple, ''
+    bind output-file, path-join(emit-directory, 'compute.swift')
+    bind expected-needle, 'func '
+    bind minimum-bytes, 32
+    bind check-wasm-magic, false
+    bind report, report
+
+  run-emit-target
+    bind workspace, workspace
+    bind project-directory, project-directory
+    bind source-file, compute-file
+    bind emit-name, 'kotlin'
+    bind target-triple, ''
+    bind output-file, path-join(emit-directory, 'compute.kt')
+    bind expected-needle, 'fun '
+    bind minimum-bytes, 32
+    bind check-wasm-magic, false
+    bind report, report
+
+  run-emit-target
+    bind workspace, workspace
+    bind project-directory, project-directory
+    bind source-file, math-file
+    bind emit-name, 'wat'
+    bind target-triple, 'wasm32-core'
+    bind output-file, path-join(emit-directory, 'math.wat')
+    bind expected-needle, '(module'
+    bind minimum-bytes, 16
+    bind check-wasm-magic, false
+    bind report, report
+
+  run-emit-target
+    bind workspace, workspace
+    bind project-directory, project-directory
+    bind source-file, math-file
+    bind emit-name, 'wasm'
+    bind target-triple, 'wasm32-core'
+    bind output-file, path-join(emit-directory, 'math.wasm')
+    bind expected-needle, ''
+    bind minimum-bytes, 8
+    bind check-wasm-magic, true
+    bind report, report
+
+  run-emit-target
+    bind workspace, workspace
+    bind project-directory, project-directory
+    bind source-file, machine-file
+    bind emit-name, 'asm'
+    bind target-triple, ''
+    bind output-file, path-join(emit-directory, 'machine-entry.s')
+    bind expected-needle, ''
+    bind minimum-bytes, 32
+    bind check-wasm-magic, false
+    bind report, report
+
+  run-emit-target
+    bind workspace, workspace
+    bind project-directory, project-directory
+    bind source-file, machine-file
+    bind emit-name, 'machine'
+    bind target-triple, ''
+    bind output-file, path-join(emit-directory, 'machine-entry-bin')
+    bind expected-needle, ''
+    bind minimum-bytes, 64
+    bind check-wasm-magic, false
+    bind report, report
+
+  end-phase(report)

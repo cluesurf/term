@@ -14,11 +14,21 @@ load @fate/base/native/{platform}/file
   find file-exists
   find stat-file
 
+load @fate/base/native/{platform}/file/asynchronous
+  find file-copy, name async-copy-file
+  find file-remove, name async-remove-file
+
+load @fate/base/bit
+  find bitwise-and
+
 load @fate/base/file/stat
   find path-status
 
-load @fate/base/file/directory
-  find make, name directory-make
+load @fate/base/file/directory/asynchronous
+  find make, name directory-make-async
+
+load @fate/base/file/metadata/asynchronous
+  find read, name read-metadata-async
 
 load @fate/base/file/handle
   find file, name file-handle
@@ -28,6 +38,11 @@ load @fate/base/file/handle
 
 load @fate/base/path
   find directory, name path-directory
+
+load @fate/base/system/atomic
+  find atomic-write-options
+  find write-atomic-bytes
+  find write-atomic-text
 
 load @fate/base/exception
   find absence
@@ -43,6 +58,7 @@ load ./maybe
   find maybe
 
 load ./time
+  find from-epoch-milliseconds
   find instant
 
 form file-kind
@@ -64,15 +80,44 @@ form file-metadata
   link is-readonly, like boolean
 
 form open-options
-  link read, like boolean, fall true
-  link write, like boolean, fall false
-  link create, like boolean, fall false
-  link append, like boolean, fall false
-  link truncate, like boolean, fall false
+  link read, like boolean
+    fall true
+
+  link write, like boolean
+    fall false
+
+  link create, like boolean
+    fall false
+
+  link append, like boolean
+    fall false
+
+  link truncate, like boolean
+    fall false
+
+form copy-options
+  link recursive, like boolean
+    fall false
+
+  link overwrite, like boolean
+    fall true
+
+  link preserve-metadata, like boolean
+    fall false
+
+form remove-options
+  link recursive, like boolean
+    fall false
+
+  link force, like boolean
+    fall false
 
 form write-options
-  link create-directories, like boolean, fall false
-  link atomic, like boolean, fall false
+  link create-directories, like boolean
+    fall false
+
+  link atomic, like boolean
+    fall false
 
 # Direct read without pre-checking `file-exists` (eliminates TOCTOU race window).
 # Missing paths raise `absence`, and all other OS refusals propagate cleanly.
@@ -80,63 +125,89 @@ task read, mark async
   take path, like text
   like text
 
-  back read-file(path)
+  back read-file(path, wait true)
 
 task write, mark async
   take path, like text
   take data, like text
 
-  back write-file(path, data)
+  write-file path, data
+    wait true
 
 # Raw byte IO without TOCTOU pre-check.
 task read-bytes, mark async
   take path, like text
   like bytes
 
-  back read-file-bytes(path)
+  back read-file-bytes(path, wait true)
 
 task write-bytes, mark async
   take path, like text
   take data, like bytes
 
-  back write-file-bytes(path, data)
+  write-file-bytes path, data
+    wait true
 
 task append, mark async
   take path, like text
   take data, like text
 
-  back append-file(path, data)
+  append-file path, data
+    wait true
 
 task remove, mark async
   take path, like text
+  take options, like remove-options
+    fall make remove-options
 
-  back remove-file(path)
+  case and(options.force, not(file-exists(path, wait true)))
+    back
+
+  fork
+    case options.recursive
+      async-remove-file path, true
+        wait true
+    miss
+      remove-file(path, wait true)
 
 task copy, mark async
   take from, like text
   take to, like text
+  take options, like copy-options
+    fall make copy-options
 
-  back copy-file(from, to)
+  case and(not(options.overwrite), file-exists(to, wait true))
+    halt failure
+      bind thing, 'destination already exists: {to}'
+
+  fork
+    case options.recursive
+      async-copy-file from, to, true
+        wait true
+    miss
+      copy-file from, to
+        wait true
 
 task move, mark async
   take from, like text
   take to, like text
 
-  back move-file(from, to)
+  move-file from, to
+    wait true
 
 # whether a path exists, a file or a directory
 task exists, mark async
   take path, like text
   like boolean
 
-  back file-exists(path)
+  back file-exists(path, wait true)
 
 # a path's size and whether it is a directory, in one record
 task stat, mark async
   take path, like text
   like path-status
 
-  back stat-file(path)
+  back stat-file(path, wait true)
 
 # Canonical 3.10+ result-returning file operations and scoped `with-file`
 task to-io-error, mark private
@@ -145,14 +216,59 @@ task to-io-error, mark private
   like io-error
 
   fork
-    case or(message.includes('ENOENT'), message.includes('no such file'), message.includes('Missing'))
-      back make not-found, bind path, path
-    case or(message.includes('EACCES'), message.includes('EPERM'), message.includes('permission'))
-      back make permission-denied, bind path, path
-    case or(message.includes('EEXIST'), message.includes('already exists'))
-      back make already-exists, bind path, path
+    case
+      or
+        message.includes('ENOENT')
+        message.includes('no such file')
+        message.includes('Missing')
+      back
+        make not-found
+          bind path, path
+    case
+      or
+        message.includes('EACCES')
+        message.includes('EPERM')
+        message.includes('permission')
+      back
+        make permission-denied
+          bind path, path
+    case
+      or
+        message.includes('EEXIST')
+        message.includes('already exists')
+      back
+        make already-exists
+          bind path, path
     miss
-      back make failed, bind message, message
+      back
+        make failed
+          bind message, message
+
+task map-metadata-kind, mark private
+  take raw-kind, like text
+  like file-kind
+
+  sift raw-kind
+    case 'file'
+      back make regular
+    case 'directory'
+      back make directory
+    case 'link'
+      back make symbolic-link
+    miss
+      back make other
+
+task optional-instant, mark private
+  take epoch-milliseconds, like number
+  like maybe
+    like instant
+
+  case is-above(epoch-milliseconds, 0)
+    back
+      make some
+        bind value, from-epoch-milliseconds(epoch-milliseconds)
+
+  back make none
 
 task read-text, mark async
   take path, like text
@@ -163,40 +279,84 @@ task read-text, mark async
   fork
     mark unsafe
     firm body, read-file(path, wait true)
-    back make okay, bind value, body
+
+    back
+      make okay
+        bind value, body
 
   halt take
     take problem
-    back make error, bind value, to-io-error(path, problem.note)
+    back
+      make error
+        bind value, to-io-error(path, problem.note)
 
 task write-text, mark async
   take path, like text
   take content, like text
-  take options, like write-options, fall make write-options
+  take options, like write-options
+    fall make write-options
   like result
     like boolean
     like io-error
 
   fork
     mark unsafe
-    case options.create-directories
-      firm parent, path-directory(path)
-      case and(not(is-absent(parent)), not(is-equal(parent, '.')))
-        directory-make(parent)
-
     fork
       case options.atomic
-        firm staging, '{path}.tmp'
-        write-file(staging, content, wait true)
-        move-file(staging, path, wait true)
-      miss
-        write-file(path, content, wait true)
+        firm atomic-options
+          make atomic-write-options
+            bind create-parent-directories, options.create-directories
+            bind sync-parent-directory, true
 
-    back make okay, bind value, true
+        firm atomic-outcome
+          write-atomic-text
+            bind target-path, path
+            bind content, content
+            bind options, atomic-options
+
+        sift atomic-outcome
+          case okay
+            back
+              make okay
+                bind value, true
+          case error
+            take value, name atomic-problem
+            firm detail, atomic-problem.describe()
+
+            case detail.includes('not supported in browser')
+              case options.create-directories
+                firm browser-parent, path-directory(path)
+
+                case and(is-present(browser-parent), is-different(browser-parent, '.'))
+                  directory-make-async(browser-parent, wait true)
+
+              write-file path, content
+                wait true
+              back
+                make okay
+                  bind value, true
+
+            back
+              make error
+                bind value, to-io-error(path, detail)
+      miss
+        case options.create-directories
+          firm parent, path-directory(path)
+
+          case and(is-present(parent), is-different(parent, '.'))
+            directory-make-async(parent, wait true)
+
+        write-file path, content
+          wait true
+        back
+          make okay
+            bind value, true
 
   halt take
     take problem
-    back make error, bind value, to-io-error(path, problem.note)
+    back
+      make error
+        bind value, to-io-error(path, problem.note)
 
 task read-result, mark async
   take path, like text
@@ -207,40 +367,84 @@ task read-result, mark async
   fork
     mark unsafe
     firm raw-bytes, read-file-bytes(path, wait true)
-    back make okay, bind value, raw-bytes
+
+    back
+      make okay
+        bind value, raw-bytes
 
   halt take
     take problem
-    back make error, bind value, to-io-error(path, problem.note)
+    back
+      make error
+        bind value, to-io-error(path, problem.note)
 
 task write-result, mark async
   take path, like text
   take data, like bytes
-  take options, like write-options, fall make write-options
+  take options, like write-options
+    fall make write-options
   like result
     like boolean
     like io-error
 
   fork
     mark unsafe
-    case options.create-directories
-      firm parent, path-directory(path)
-      case and(not(is-absent(parent)), not(is-equal(parent, '.')))
-        directory-make(parent)
-
     fork
       case options.atomic
-        firm staging, '{path}.tmp'
-        write-file-bytes(staging, data, wait true)
-        move-file(staging, path, wait true)
-      miss
-        write-file-bytes(path, data, wait true)
+        firm atomic-options
+          make atomic-write-options
+            bind create-parent-directories, options.create-directories
+            bind sync-parent-directory, true
 
-    back make okay, bind value, true
+        firm atomic-outcome
+          write-atomic-bytes
+            bind target-path, path
+            bind payload, data
+            bind options, atomic-options
+
+        sift atomic-outcome
+          case okay
+            back
+              make okay
+                bind value, true
+          case error
+            take value, name atomic-problem
+            firm detail, atomic-problem.describe()
+
+            case detail.includes('not supported in browser')
+              case options.create-directories
+                firm browser-parent, path-directory(path)
+
+                case and(is-present(browser-parent), is-different(browser-parent, '.'))
+                  directory-make-async(browser-parent, wait true)
+
+              write-file-bytes path, data
+                wait true
+              back
+                make okay
+                  bind value, true
+
+            back
+              make error
+                bind value, to-io-error(path, detail)
+      miss
+        case options.create-directories
+          firm parent, path-directory(path)
+
+          case and(is-present(parent), is-different(parent, '.'))
+            directory-make-async(parent, wait true)
+
+        write-file-bytes path, data
+          wait true
+        back
+          make okay
+            bind value, true
 
   halt take
     take problem
-    back make error, bind value, to-io-error(path, problem.note)
+    back
+      make error
+        bind value, to-io-error(path, problem.note)
 
 task metadata, mark async
   take path, like text
@@ -250,30 +454,54 @@ task metadata, mark async
 
   fork
     mark unsafe
-    firm raw, stat-file(path)
-    flex kind, make regular
-    case raw.directory
-      save kind, make directory
+    firm present, file-exists(path, wait true)
+    firm link-raw
+      read-metadata-async path, false
+        wait true
+
+    case and(not(present), not(link-raw.link))
+      back
+        make error
+          bind value
+            make not-found
+              bind path, path
+
+    flex raw, link-raw
+
+    case present
+      save raw
+        read-metadata-async path, true
+          wait true
+
+    firm mode-bits, bitwise-and(raw.mode, 511)
+    firm readonly-flag
+      and
+        is-above(raw.mode, 0)
+        is-same(bitwise-and(mode-bits, 146), 0)
+
     back
       make okay
         bind value
           make file-metadata
-            bind kind, kind
+            bind kind, map-metadata-kind(raw.kind)
             bind size, raw.size
-            bind modified, make none
-            bind created, make none
-            bind permissions, 420
-            bind is-readonly, false
+            bind modified, optional-instant(raw.changed)
+            bind created, optional-instant(raw.made)
+            bind permissions, mode-bits
+            bind is-readonly, readonly-flag
 
   halt take
     take problem
-    back make error, bind value, to-io-error(path, problem.note)
+    back
+      make error
+        bind value, to-io-error(path, problem.note)
 
 # Scoped file handle guard: always closes the handle even when `call` halts.
 task with-file, mark async
   suit output
   take path, like text
-  take options, like open-options, fall make open-options
+  take options, like open-options
+    fall make open-options
   take action
     like task
       mark async
@@ -294,11 +522,20 @@ task with-file, mark async
         bind create, options.create
         bind append, options.append
         bind clear, options.truncate
-    firm handle, open-file-handle(path, mapped-options, wait true)
+
+    firm handle
+      open-file-handle
+        bind path, path
+        bind options, mapped-options
+        wait true
+
     opened-handle.push(handle)
     firm value, action(handle, wait true)
     close-file-handle(handle, wait true)
-    back make okay, bind value, value
+
+    back
+      make okay
+        bind value, value
 
   halt take
     take problem
@@ -308,5 +545,11 @@ task with-file, mark async
         close-file-handle(opened-handle.at(0), wait true)
       halt take
         take close-problem
-        back make error, bind value, to-io-error(path, problem.note)
-    back make error, bind value, to-io-error(path, problem.note)
+        firm ignored, close-problem
+        back
+          make error
+            bind value, to-io-error(path, problem.note)
+
+    back
+      make error
+        bind value, to-io-error(path, problem.note)

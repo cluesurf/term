@@ -1,0 +1,318 @@
+# Core IR `proof-elide` Precondition Contract Auditor
+# (`deck/compiler/code/core/elision.fate`).
+#
+# Verifies that every elided arithmetic check over a `core-program`:
+# 1. Runs strictly under `program.proofs-verified == true`
+# 2. Targets strictly `core-arithmetic-kind.int64-checked` (never
+#    `uint64-wrap`, `float64`, `proof-nat`, or `proof-int`)
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/compiler/parser/diagnostic
+  find span
+
+load ./ir
+  find core-arithmetic-kind
+  find core-decision-tree
+  find core-expression
+  find core-statement
+  find core-arithmetic-kind-name
+  find is-int64-checked-arithmetic
+  find core-expression-span
+
+form core-elision-finding
+  link code, like text
+  link node-kind, like text
+  link symbol-name, like text
+  link message, like text
+  link span, like span
+
+form core-elision-audit-state, mark shared
+  link elided-keys
+    like hash
+      like text
+      like boolean
+  link proofs-verified, like boolean
+  link findings, like list, like core-elision-finding
+
+task elision-span-key
+  mark private
+  take location, like span
+  like text
+
+  flex file-name, ''
+  sift location.file
+    case some
+      take named
+      save file-name, named
+    case none
+      save file-name, ''
+  back '{file-name}:{location.start.line}:{location.start.column}'
+
+task check-elided-arithmetic-node
+  mark private
+  take state, like core-elision-audit-state
+  take node-kind, like text
+  take arithmetic, like core-arithmetic-kind
+  take location, like span
+
+  firm key, elision-span-key(location)
+  case not(state.elided-keys.has(key))
+    back
+
+  case not(state.proofs-verified)
+    state.findings.push
+      make core-elision-finding
+        bind code, 'core-elision-unverified-proofs'
+        bind node-kind
+        bind symbol-name, key
+        bind message, 'Arithmetic check elided while proofs-verified is false'
+        bind span, location
+
+  case not(is-int64-checked-arithmetic(arithmetic))
+    firm kind-name, core-arithmetic-kind-name(arithmetic)
+    state.findings.push
+      make core-elision-finding
+        bind code, 'core-elision-non-int64-checked'
+        bind node-kind
+        bind symbol-name, kind-name
+        bind message, 'proof-elide requires int64-checked arithmetic but found {kind-name}'
+        bind span, location
+
+# roam-reason: bounded by structural depth of finite core-expression list
+task audit-expr-list
+  mark private
+  mark roam
+  take state, like core-elision-audit-state
+  take items, like list, like core-expression
+
+  walk items
+    take item
+    audit-expr(state, item)
+
+# roam-reason: bounded by structural depth of finite core-expression AST
+task audit-expr
+  mark private
+  mark roam
+  take state, like core-elision-audit-state
+  take node, like core-expression
+
+  firm location, core-expression-span(node)
+
+  sift node
+    case expr-arithmetic-binary
+      take arithmetic
+      take operands
+      check-elided-arithmetic-node
+        bind state
+        bind node-kind, 'expr-arithmetic-binary'
+        bind arithmetic
+        bind location
+      audit-expr-list(state, operands)
+    case expr-arithmetic-unary
+      take arithmetic
+      take operands
+      check-elided-arithmetic-node
+        bind state
+        bind node-kind, 'expr-arithmetic-unary'
+        bind arithmetic
+        bind location
+      audit-expr-list(state, operands)
+    case expr-compare
+      take operands
+      audit-expr-list(state, operands)
+    case expr-logic
+      take operands
+      audit-expr-list(state, operands)
+    case expr-call
+      take callees
+      take arguments
+      audit-expr-list(state, callees)
+      audit-expr-list(state, arguments)
+    case expr-record
+      take fields
+      take base-values
+      walk fields
+        take entry
+        audit-expr(state, entry.value)
+      audit-expr-list(state, base-values)
+    case expr-field
+      take targets
+      take indices
+      audit-expr-list(state, targets)
+      audit-expr-list(state, indices)
+    case expr-list
+      take items
+      audit-expr-list(state, items)
+    case expr-hash
+      take entries
+      walk entries
+        take entry
+        audit-expr(state, entry.key)
+        audit-expr(state, entry.value)
+    case expr-closure
+      take body
+      audit-stmts(state, body)
+    case expr-branch-value
+      take branches
+      take fallbacks
+      walk branches
+        take br
+        audit-expr(state, br.condition)
+        audit-expr(state, br.value)
+      audit-expr-list(state, fallbacks)
+    case expr-lace-emit
+      take arguments
+      take writers
+      audit-expr-list(state, arguments)
+      audit-expr-list(state, writers)
+    case expr-await
+      take inners
+      audit-expr-list(state, inners)
+    case expr-integer
+      void
+    case expr-float
+      void
+    case expr-boolean
+      void
+    case expr-text
+      void
+    case expr-unit
+      void
+    case expr-variable
+      void
+
+# roam-reason: bounded by structural depth of finite core-decision-tree
+task audit-decision
+  mark private
+  mark roam
+  take state, like core-elision-audit-state
+  take tree, like core-decision-tree
+
+  sift tree
+    case decision-leaf
+      take body
+      audit-stmts(state, body)
+    case decision-fail
+      void
+    case decision-guard
+      take condition
+      take on-true
+      take on-false
+      audit-expr(state, condition)
+      walk on-true
+        take item
+        audit-decision(state, item)
+      walk on-false
+        take item
+        audit-decision(state, item)
+    case decision-switch
+      take branches
+      take defaults
+      walk branches
+        take br
+        walk br.next-nodes
+          take item
+          audit-decision(state, item)
+      walk defaults
+        take item
+        audit-decision(state, item)
+
+# roam-reason: bounded by structural depth of finite core-statement list
+task audit-stmts
+  mark private
+  mark roam
+  take state, like core-elision-audit-state
+  take statements, like list, like core-statement
+
+  walk statements
+    take stmt
+    sift stmt
+      case stmt-bind
+        take initializer
+        audit-expr(state, initializer)
+      case stmt-assign
+        take target
+        take value
+        audit-expr(state, target)
+        audit-expr(state, value)
+      case stmt-evaluate
+        take value
+        audit-expr(state, value)
+      case stmt-branch
+        take condition
+        take then-body
+        take else-body
+        audit-expr(state, condition)
+        audit-stmts(state, then-body)
+        audit-stmts(state, else-body)
+      case stmt-decision
+        take subject
+        take tree
+        audit-expr(state, subject)
+        audit-decision(state, tree)
+      case stmt-while
+        take condition
+        take body
+        audit-expr(state, condition)
+        audit-stmts(state, body)
+      case stmt-for-each
+        take iterable
+        take body
+        audit-expr(state, iterable)
+        audit-stmts(state, body)
+      case stmt-risk
+        take body
+        take handlers
+        take end-body
+        audit-stmts(state, body)
+        walk handlers
+          take handler
+          audit-stmts(state, handler.body)
+        audit-stmts(state, end-body)
+      case stmt-halt
+        take value
+        audit-expr(state, value)
+      case stmt-return
+        take value
+        sift value
+          case some
+            take inner
+            audit-expr(state, inner)
+          case none
+            void
+      case stmt-task
+        take body
+        audit-stmts(state, body)
+      case stmt-break
+        void
+      case stmt-continue
+        void
+      case stmt-hold
+        void
+      case stmt-form
+        void
+
+task audit-core-elision-findings
+  take statements, like list, like core-statement
+  take elided-keys
+    like hash
+      like text
+      like boolean
+  take proofs-verified, like boolean
+  like list, like core-elision-finding
+
+  flex findings, like list, like core-elision-finding
+    make list
+  firm state
+    make core-elision-audit-state
+      bind elided-keys
+      bind proofs-verified
+      bind findings
+
+  audit-stmts(state, statements)
+  back state.findings

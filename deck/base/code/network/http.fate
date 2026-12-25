@@ -30,11 +30,19 @@ mark stable
 
 load @fate/base/native/{platform}/network/http
   find send-request
+  find send-request-pinned
   find exchange-open
+  find exchange-open-pinned
   find exchange-read
   find exchange-read-part
   find exchange-fault
   find exchange-cancel
+
+load @fate/base/network/http/safety
+  find http-url-check
+  find is-blocked-http-host
+  find is-loopback-http-host
+  find validate-pinned-http-url
 
 load @fate/base/network/response
   find http-response
@@ -151,6 +159,15 @@ task request, mark async
     halt timeout
       bind thing, url
       bind waited, timeout
+  case is-equal(outcome, 'refused')
+    flex reason-text, 'request blocked by SSRF or DNS-pinning policy'
+
+    case is-above(length(got), 1)
+      save reason-text, get(got, 1)
+
+    halt refusal
+      bind thing, url
+      bind reason, reason-text
   case or(is-unequal(outcome, 'ok'), is-below(length(got), 3))
     halt outage, bind thing, url
 
@@ -167,6 +184,102 @@ task request, mark async
       bind status, digits-of(status-text)
       bind body, body
       bind headers, headers
+
+# Send an HTTP(S) request with post-DNS-resolution canonical IP
+# validation and resolved-IP socket pinning so DNS rebinding is
+# structurally impossible. Rejects private, loopback, metadata,
+# CGNAT, ULA, link-local, multicast, IPv4-mapped IPv6, and
+# obfuscated IPv4 targets fail-closed by default; loopback is
+# permitted ONLY when `allow-loopback` is explicitly true.
+task request-pinned, mark async
+  take method, like text
+  take url, like text
+  take body, like text
+  take header
+    like hash
+      like text
+      like text
+    need false
+  take timeout, like number
+    fall 30000
+  take allow-loopback, like boolean
+    fall false
+  like http-response
+
+  firm checked, validate-pinned-http-url(url, allow-loopback)
+
+  case not(checked.okay)
+    halt refusal
+      bind thing, url
+      bind reason, checked.error
+
+  firm got
+    send-request-pinned
+      bind method, method
+      bind url, checked.url
+      bind body, body
+      bind header, header
+      bind timeout, timeout
+      bind allow-loopback, allow-loopback
+      wait true
+  flex outcome, 'outage'
+
+  case is-above(length(got), 0)
+    save outcome, get(got, 0)
+
+  case is-equal(outcome, 'timeout')
+    halt timeout
+      bind thing, url
+      bind waited, timeout
+  case is-equal(outcome, 'refused')
+    flex reason-text, 'request blocked by SSRF or DNS-pinning policy'
+
+    case is-above(length(got), 1)
+      save reason-text, get(got, 1)
+
+    halt refusal
+      bind thing, url
+      bind reason, reason-text
+  case or(is-unequal(outcome, 'ok'), is-below(length(got), 3))
+    halt outage
+      bind thing, url
+
+  firm status-text, get(got, 1)
+  firm response-body, get(got, 2)
+  firm headers, headers-of(got, 3)
+
+  back
+    make http-response
+      bind status, digits-of(status-text)
+      bind body, response-body
+      bind headers, headers
+
+# DNS-pinned GET request failing closed on private, loopback,
+# and metadata targets by default (`allow-loopback` defaults to
+# false).
+task fetch-pinned, mark async
+  take url, like text
+  take header
+    like hash
+      like text
+      like text
+    need false
+  take timeout, like number
+    fall 30000
+  take allow-loopback, like boolean
+    fall false
+  like http-response
+
+  back
+    request-pinned
+      bind method, 'GET'
+      bind url, url
+      bind body, ''
+      bind header, header
+      bind timeout, timeout
+      bind allow-loopback, allow-loopback
+      wait true
+      halt kink
 
 # a GET. Named `fetch`, not `get`: names are package-global, and
 # a top-level `get` shadows list `get` in every build that loads
@@ -374,6 +487,15 @@ task open-exchange, mark async
     halt timeout
       bind thing, url
       bind waited, timeout
+  case is-equal(outcome, 'refused')
+    flex reason-text, 'request blocked by SSRF or DNS-pinning policy'
+
+    case is-above(length(got), 1)
+      save reason-text, get(got, 1)
+
+    halt refusal
+      bind thing, url
+      bind reason, reason-text
   case or(is-unequal(outcome, 'ok'), is-below(length(got), 3))
     halt outage, bind thing, url
 
@@ -386,6 +508,98 @@ task open-exchange, mark async
       bind status, digits-of(status-text)
       bind headers, headers-of(got, 3)
       bind url, url
+      bind timeout, timeout
+      bind ticket, digits-of(ticket-text)
+
+  case and(is-equal(redirect, 'refuse'), is-redirect-status(opened.status))
+    exchange-cancel(opened.ticket)
+
+    halt refusal
+      bind thing, url
+      bind reason, 'redirect {status-text}'
+
+  back opened
+
+# Open a DNS-pinned streaming HTTP(S) exchange with post-DNS
+# canonical IP validation and resolved-IP connection pinning.
+# Fails closed on private, loopback, metadata, CGNAT, ULA,
+# link-local, multicast, IPv4-mapped IPv6, and obfuscated IPv4
+# targets by default; loopback is allowed ONLY when
+# `allow-loopback` is explicitly true.
+task open-exchange-pinned, mark async
+  take method, like text
+  take url, like text
+  take body, like bytes
+  take header
+    like hash
+      like text
+      like text
+    need false
+  take timeout, like number
+    fall 30000
+  take redirect, like text
+    fall text 'follow'
+  take allow-loopback, like boolean
+    fall false
+  like http-exchange
+
+  firm invalid-redirect
+    and
+      is-unequal(redirect, 'follow')
+      is-unequal(redirect, 'manual')
+      is-unequal(redirect, 'refuse')
+
+  case invalid-redirect
+    halt exclusion
+      bind thing, 'redirect'
+      bind value, redirect
+
+  firm checked, validate-pinned-http-url(url, allow-loopback)
+
+  case not(checked.okay)
+    halt refusal
+      bind thing, url
+      bind reason, checked.error
+
+  firm got
+    exchange-open-pinned
+      bind method, method
+      bind url, checked.url
+      bind body, body
+      bind header, header
+      bind timeout, timeout
+      bind follow, is-equal(redirect, 'follow')
+      bind allow-loopback, allow-loopback
+      wait true
+  flex outcome, 'outage'
+
+  case is-above(length(got), 0)
+    save outcome, get(got, 0)
+
+  case is-equal(outcome, 'timeout')
+    halt timeout
+      bind thing, url
+      bind waited, timeout
+  case is-equal(outcome, 'refused')
+    flex reason-text, 'request blocked by SSRF or DNS-pinning policy'
+
+    case is-above(length(got), 1)
+      save reason-text, get(got, 1)
+
+    halt refusal
+      bind thing, url
+      bind reason, reason-text
+  case or(is-unequal(outcome, 'ok'), is-below(length(got), 3))
+    halt outage
+      bind thing, url
+
+  firm ticket-text, get(got, 1)
+  firm status-text, get(got, 2)
+  firm opened
+    make http-exchange
+      bind status, digits-of(status-text)
+      bind headers, headers-of(got, 3)
+      bind url, checked.url
       bind timeout, timeout
       bind ticket, digits-of(ticket-text)
 

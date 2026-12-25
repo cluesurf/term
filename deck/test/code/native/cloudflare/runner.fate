@@ -1,0 +1,360 @@
+# Cloudflare Workers (`workerd` / Workers-compat) test runner completing
+# 6-target parity across `deck/test/code/native/` (`node`, `rust`, `swift`,
+# `kotlin`, `browser`, `cloudflare`).
+mark stable
+
+load @fate/base/list
+  find list
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find contains
+  find rune-count
+  find trim
+
+load @fate/base/text/number
+  find parse-integer
+
+bind cloudflare-runner, name 'global:cloudflare-runner'
+
+# ---- Declarative `lace` renderer for Cap'n Proto `workerd` configuration ----
+
+lace workerd-config-text, mark private
+  take service-name, like text
+  take entry-module, like text
+  take compatibility-date, like text
+  take compatibility-flags, like list, like text
+
+  'using Workerd = import "/workerd/workerd.capnp";'
+  line
+  line
+  'const config :Workerd.Config = ('
+  line
+  indent 2
+    'services = [ (name = "{service-name}", worker = .mainWorker) ],'
+    line
+    'sockets = [ (name = "http", address = "127.0.0.1:0", http = (), service = "{service-name}") ],'
+    line
+  ');'
+  line
+  line
+  'const mainWorker :Workerd.Worker = ('
+  line
+  indent 2
+    'modules = [ (name = "{entry-module}", esModule = embed "{entry-module}") ],'
+    line
+    'compatibilityDate = "{compatibility-date}",'
+    line
+    'compatibilityFlags = ['
+    walk compatibility-flags
+      take flag
+      join ', '
+      '"{flag}"'
+    '],'
+    line
+  ');'
+  line
+
+# ---- Typed runner options, cases, reports, and errors ----
+
+form cloudflare-runner-options
+  link compatibility-date, like text
+    fall '2025-01-01'
+  link compatibility-flags, like list, like text
+  link timeout-milliseconds, like number
+    fall 15000
+  link require-workerd-binary, like boolean
+    fall false
+
+form cloudflare-test-case
+  link name, like text
+  link script, like text
+  link expected-status, like number
+    fall 200
+  link expected-body-contains, like text
+    fall ''
+
+form cloudflare-case-result
+  link name, like text
+  link passed, like boolean
+  link status, like number
+  link output, like text
+  link error-message, like text
+  link duration-milliseconds, like number
+
+form cloudflare-run-report
+  link runtime-kind, like text
+  link passed-count, like number
+  link failed-count, like number
+  link total-duration-milliseconds, like number
+  link results, like list, like cloudflare-case-result
+
+form cloudflare-runner-error
+  case unavailable
+    link reason, like text
+  case invalid-configuration
+    link message, like text
+  case execution-failed
+    link message, like text
+
+task default-cloudflare-runner-options
+  like cloudflare-runner-options
+
+  flex flags, like list, like text
+    make list
+  flags.push('nodejs_compat')
+
+  back
+    make cloudflare-runner-options
+      bind compatibility-date, '2025-01-01'
+      bind compatibility-flags, flags
+      bind timeout-milliseconds, 15000
+      bind require-workerd-binary, false
+
+task make-cloudflare-test-case
+  take name, like text
+  take script, like text
+  take expected-status, like number
+    fall 200
+  take expected-body-contains, like text
+    fall ''
+  like cloudflare-test-case
+
+  back
+    make cloudflare-test-case
+      bind name, name
+      bind script, script
+      bind expected-status, expected-status
+      bind expected-body-contains, expected-body-contains
+
+task describe-cloudflare-runner-error
+  take problem, like cloudflare-runner-error
+  like text
+
+  sift problem
+    case unavailable
+      take reason
+      back 'Cloudflare workerd unavailable: {reason}'
+    case invalid-configuration
+      take message
+      back 'invalid Cloudflare runner configuration: {message}'
+    case execution-failed
+      take message
+      back 'Cloudflare Worker execution failed: {message}'
+
+# True when running inside `workerd` or when the `workerd` CLI is available on PATH.
+task is-workerd-available
+  like boolean
+
+  back cloudflare-runner.is-workerd-available()
+
+# Active Cloudflare test execution engine (`workerd`, `node-workerd`, or `workers-compat`).
+task cloudflare-runtime-kind
+  like text
+
+  back cloudflare-runner.runtime-kind()
+
+task is-valid-compatibility-date, mark private
+  take value, like text
+  like boolean
+
+  case is-unequal(rune-count(value), 10)
+    back false
+
+  back and(contains(value, '-'), is-present(trim(value)))
+
+task parse-non-negative-int, mark private
+  take raw, like text
+  like number
+
+  case is-absent(trim(raw))
+    back 0
+
+  fork
+    mark unsafe
+    firm parsed, parse-integer(raw, 10)
+
+    case is-below(parsed, 0)
+      back 0
+
+    back parsed
+
+  halt take
+    take problem
+    read problem
+    back 0
+
+# Render a validated Cap'n Proto `workerd` configuration file using `lace`.
+task build-workerd-config
+  take service-name, like text
+  take entry-module, like text
+  take options, like cloudflare-runner-options
+    fall default-cloudflare-runner-options()
+  like result
+    like text
+    like cloudflare-runner-error
+
+  case is-absent(trim(service-name))
+    back
+      make error
+        bind value
+          make cloudflare-runner-error.invalid-configuration
+            bind message, 'service-name must not be empty'
+
+  case is-absent(trim(entry-module))
+    back
+      make error
+        bind value
+          make cloudflare-runner-error.invalid-configuration
+            bind message, 'entry-module must not be empty'
+
+  case not(is-valid-compatibility-date(options.compatibility-date))
+    back
+      make error
+        bind value
+          make cloudflare-runner-error.invalid-configuration
+            bind message, 'compatibility-date must use YYYY-MM-DD format'
+
+  firm rendered
+    workerd-config-text
+      bind service-name, service-name
+      bind entry-module, entry-module
+      bind compatibility-date, options.compatibility-date
+      bind compatibility-flags, options.compatibility-flags
+
+  back
+    make okay
+      bind value, rendered
+
+# Execute one Workers-compatible test case with isolated Web Fetch globals.
+task run-worker-script, mark async
+  take test-case, like cloudflare-test-case
+  take options, like cloudflare-runner-options
+    fall default-cloudflare-runner-options()
+  like result
+    like cloudflare-case-result
+    like cloudflare-runner-error
+
+  case is-absent(trim(test-case.name))
+    back
+      make error
+        bind value
+          make cloudflare-runner-error.invalid-configuration
+            bind message, 'test case name must not be empty'
+
+  case is-maximum(options.timeout-milliseconds, 0)
+    back
+      make error
+        bind value
+          make cloudflare-runner-error.invalid-configuration
+            bind message, 'timeout-milliseconds must be positive'
+
+  firm raw
+    cloudflare-runner.run-script
+      bind script, test-case.script
+      bind timeout-milliseconds, options.timeout-milliseconds
+      bind require-workerd-binary, options.require-workerd-binary
+      wait true
+
+  case is-below(raw.length, 5)
+    back
+      make error
+        bind value
+          make cloudflare-runner-error.execution-failed
+            bind message, 'runner returned malformed response envelope'
+
+  firm outcome-tag, raw.get(0)
+  firm status-code, parse-non-negative-int(raw.get(1))
+  firm body-output, raw.get(2)
+  firm error-detail, raw.get(3)
+  firm duration-ms, parse-non-negative-int(raw.get(4))
+
+  case is-same(outcome-tag, 'unavailable')
+    back
+      make error
+        bind value
+          make cloudflare-runner-error.unavailable
+            bind reason, error-detail
+
+  flex passed, false
+  flex reported-error, error-detail
+
+  case is-same(outcome-tag, 'ok')
+    firm status-ok, is-equal(status-code, test-case.expected-status)
+    firm body-ok
+      or
+        is-absent(test-case.expected-body-contains)
+        contains(body-output, test-case.expected-body-contains)
+
+    fork
+      case and(status-ok, body-ok)
+        save passed, true
+      case not(status-ok)
+        save reported-error
+          'expected status {test-case.expected-status}, received {status-code}'
+      miss
+        save reported-error
+          'response body did not contain expected substring'
+
+  back
+    make okay
+      bind value
+        make cloudflare-case-result
+          bind name, test-case.name
+          bind passed, passed
+          bind status, status-code
+          bind output, body-output
+          bind error-message, reported-error
+          bind duration-milliseconds, duration-ms
+
+# Execute a sequence of Workers-compatible test cases and aggregate a report.
+task run-worker-suite, mark async
+  take cases, like list, like cloudflare-test-case
+  take options, like cloudflare-runner-options
+    fall default-cloudflare-runner-options()
+  like result
+    like cloudflare-run-report
+    like cloudflare-runner-error
+
+  flex results, like list, like cloudflare-case-result
+    make list
+  flex passed-count, 0
+  flex failed-count, 0
+  flex total-duration, 0
+
+  walk cases
+    take entry
+    firm outcome
+      run-worker-script
+        bind test-case, entry
+        bind options, options
+        wait true
+
+    sift outcome
+      case error
+        take value, name problem
+        back
+          make error
+            bind value, problem
+      case okay
+        take value, name case-result
+        results.push(case-result)
+        save total-duration, add(total-duration, case-result.duration-milliseconds)
+
+        fork
+          case case-result.passed
+            save passed-count, add(passed-count, 1)
+          miss
+            save failed-count, add(failed-count, 1)
+
+  back
+    make okay
+      bind value
+        make cloudflare-run-report
+          bind runtime-kind, cloudflare-runtime-kind()
+          bind passed-count, passed-count
+          bind failed-count, failed-count
+          bind total-duration-milliseconds, total-duration
+          bind results, results

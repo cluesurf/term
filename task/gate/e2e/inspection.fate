@@ -1,0 +1,411 @@
+# Introspection, documentation, completion, project memory,
+# output leak audit, and clean checks under strictly zero-Node PATH:
+# - `fate show` subcommands (version, tools, diagnostic, grammar,
+#   grammar --format json, capabilities, versions, toolchain, symbol)
+# - `fate list`, `fate inspect`, `fate inspect size`, `fate inspect memory`
+# - `fate audit`, `fate document`, `fate compare`
+# - `fate complete` (bash, zsh, fish)
+# - `fate remember` / `recall` / `forget` round-trip in isolated HOME
+# - Zero-leak audit across build artifacts and recorded command outputs
+# - `fate clean`.
+
+load @fate/base/environment/path
+  find known-directory
+
+load @fate/base/file/blocking
+  find exists, name path-exists
+  find read, name read-file-text
+
+load @fate/base/json/check
+  find check-json
+
+load @fate/base/list
+  find list
+
+load @fate/base/path
+  find join, name path-join
+
+load @fate/base/text
+  find contains, name text-contains
+  find ends-with
+  find to-lower-case
+  find trim
+
+load ./environment
+  find e2e-workspace
+  find collect-directory-entries
+  find run-fate
+  find strip-ansi
+  find tail-lines
+
+load ./report
+  find e2e-suite-report
+  find begin-phase
+  find end-phase
+  find record-check
+
+task run-simple-inspection-command
+  mark private
+  mark async
+  take workspace, like e2e-workspace
+  take project-directory, like text
+  take label, like text
+  take arguments, like list, like text
+  take require-json, like boolean
+  take report, like e2e-suite-report
+
+  firm run-result
+    run-fate
+      bind workspace, workspace
+      bind arguments, arguments
+      bind working-directory, project-directory
+      bind path-mode, 'zero-node'
+      bind record-label, label
+
+  flex passed
+    and
+      is-equal(run-result.status, 0)
+      not(run-result.timed-out)
+      not(text-contains(run-result.combined, 'panicked at'))
+
+  case and(passed, require-json)
+    flex json-ok, false
+
+    fork
+      mark unsafe
+      firm cleaned, trim(strip-ansi(run-result.output))
+
+      case is-present(cleaned)
+        check-json(cleaned)
+        save json-ok, true
+    halt take
+      take problem
+      firm ignored, problem
+
+    save passed, json-ok
+
+  record-check
+    bind report, report
+    bind name, '{label} succeeds with zero Node'
+    bind passed, passed
+    bind detail, 'status={run-result.status} {tail-lines(run-result.combined, 2)}'
+
+task scan-directory-for-leaks, mark private
+  take target-directory, like text
+  take needles, like list, like text
+  take leaks, like list, like text
+
+  case not(path-exists(target-directory))
+    back
+
+  firm entries, collect-directory-entries(target-directory)
+
+  walk entries
+    take relative-entry
+
+    case ends-with(relative-entry, '/')
+      turn next
+
+    firm lowered, to-lower-case(relative-entry)
+    firm scan-file
+      or
+        ends-with(lowered, '.ts')
+        ends-with(lowered, '.js')
+        ends-with(lowered, '.mjs')
+        ends-with(lowered, '.rs')
+        ends-with(lowered, '.swift')
+        ends-with(lowered, '.kt')
+        ends-with(lowered, '.wat')
+        ends-with(lowered, '.s')
+        ends-with(lowered, '.json')
+        ends-with(lowered, '.fate')
+
+    case not(scan-file)
+      turn next
+
+    firm full-path, path-join(target-directory, relative-entry)
+
+    fork
+      mark unsafe
+      firm content, read-file-text(full-path)
+
+      walk needles
+        take needle
+
+        case and(is-present(needle), text-contains(content, needle))
+          leaks.push('{relative-entry} ({needle})')
+    halt take
+      take problem
+      firm ignored, problem
+
+task run-inspection-checks, mark async
+  take workspace, like e2e-workspace
+  take project-directory, like text
+  take emit-directory, like text
+  take bundle-directory, like text
+  take report, like e2e-suite-report
+
+  begin-phase(report, 'inspection')
+
+  # 1. `fate show` subcommands
+  flex show-subcommands, make list
+  show-subcommands.push('version')
+  show-subcommands.push('tools')
+  show-subcommands.push('diagnostic')
+  show-subcommands.push('grammar')
+  show-subcommands.push('capabilities')
+  show-subcommands.push('versions')
+  show-subcommands.push('toolchain')
+
+  walk show-subcommands
+    take subcommand
+    flex arguments, make list
+    arguments.push('show')
+    arguments.push(subcommand)
+
+    run-simple-inspection-command
+      bind workspace, workspace
+      bind project-directory, project-directory
+      bind label, 'fate show {subcommand}'
+      bind arguments, arguments
+      bind require-json, false
+      bind report, report
+
+  flex show-grammar-json, make list
+  show-grammar-json.push('show')
+  show-grammar-json.push('grammar')
+  show-grammar-json.push('--format')
+  show-grammar-json.push('json')
+  run-simple-inspection-command
+    bind workspace, workspace
+    bind project-directory, project-directory
+    bind label, 'fate show grammar --format json'
+    bind arguments, show-grammar-json
+    bind require-json, true
+    bind report, report
+
+  # 2. `list`, `inspect`, `inspect size`, `inspect memory`
+  flex list-arguments, make list
+  list-arguments.push('list')
+  run-simple-inspection-command
+    bind workspace, workspace
+    bind project-directory, project-directory
+    bind label, 'fate list'
+    bind arguments, list-arguments
+    bind require-json, false
+    bind report, report
+
+  flex inspect-arguments, make list
+  inspect-arguments.push('inspect')
+  run-simple-inspection-command
+    bind workspace, workspace
+    bind project-directory, project-directory
+    bind label, 'fate inspect'
+    bind arguments, inspect-arguments
+    bind require-json, false
+    bind report, report
+
+  flex inspect-size-arguments, make list
+  inspect-size-arguments.push('inspect')
+  inspect-size-arguments.push('size')
+  inspect-size-arguments.push(workspace.binary-path)
+  run-simple-inspection-command
+    bind workspace, workspace
+    bind project-directory, project-directory
+    bind label, 'fate inspect size <binary>'
+    bind arguments, inspect-size-arguments
+    bind require-json, false
+    bind report, report
+
+  flex inspect-memory-arguments, make list
+  inspect-memory-arguments.push('inspect')
+  inspect-memory-arguments.push('memory')
+  inspect-memory-arguments.push('code/math.fate')
+  run-simple-inspection-command
+    bind workspace, workspace
+    bind project-directory, project-directory
+    bind label, 'fate inspect memory code/math.fate'
+    bind arguments, inspect-memory-arguments
+    bind require-json, false
+    bind report, report
+
+  # 3. `audit`, `document`, `compare`
+  flex audit-arguments, make list
+  audit-arguments.push('audit')
+  run-simple-inspection-command
+    bind workspace, workspace
+    bind project-directory, project-directory
+    bind label, 'fate audit'
+    bind arguments, audit-arguments
+    bind require-json, false
+    bind report, report
+
+  flex document-arguments, make list
+  document-arguments.push('document')
+  run-simple-inspection-command
+    bind workspace, workspace
+    bind project-directory, project-directory
+    bind label, 'fate document'
+    bind arguments, document-arguments
+    bind require-json, false
+    bind report, report
+
+  flex compare-arguments, make list
+  compare-arguments.push('compare')
+  compare-arguments.push('code/math.fate')
+  compare-arguments.push('code/math.fate')
+  run-simple-inspection-command
+    bind workspace, workspace
+    bind project-directory, project-directory
+    bind label, 'fate compare code/math.fate code/math.fate'
+    bind arguments, compare-arguments
+    bind require-json, false
+    bind report, report
+
+  # 4. Shell completions: bash, zsh, fish
+  flex shells, make list
+  shells.push('bash')
+  shells.push('zsh')
+  shells.push('fish')
+
+  walk shells
+    take shell-name
+    flex complete-arguments, make list
+    complete-arguments.push('complete')
+    complete-arguments.push(shell-name)
+    firm complete-run
+      run-fate
+        bind workspace, workspace
+        bind arguments, complete-arguments
+        bind working-directory, project-directory
+        bind path-mode, 'zero-node'
+        bind record-label, 'fate complete {shell-name}'
+
+    record-check
+      bind report, report
+      bind name, 'fate complete {shell-name} emits non-empty completion script'
+      bind passed, and(is-equal(complete-run.status, 0), is-above(trim(complete-run.output).length, 32))
+      bind detail, 'status={complete-run.status} bytes={complete-run.output.length}'
+
+  # 5. Project memory round-trip: remember -> recall -> forget -> recall absent
+  flex remember-arguments, make list
+  remember-arguments.push('remember')
+  remember-arguments.push('fate-e2e-memory-verified')
+  remember-arguments.push('--name')
+  remember-arguments.push('e2e-note')
+  firm remember-run
+    run-fate
+      bind workspace, workspace
+      bind arguments, remember-arguments
+      bind working-directory, project-directory
+      bind path-mode, 'zero-node'
+      bind record-label, 'fate remember'
+
+  flex recall-arguments, make list
+  recall-arguments.push('recall')
+  recall-arguments.push('e2e-note')
+  firm recall-before-run
+    run-fate
+      bind workspace, workspace
+      bind arguments, recall-arguments
+      bind working-directory, project-directory
+      bind path-mode, 'zero-node'
+      bind record-label, 'fate recall'
+
+  flex forget-arguments, make list
+  forget-arguments.push('forget')
+  forget-arguments.push('e2e-note')
+  firm forget-run
+    run-fate
+      bind workspace, workspace
+      bind arguments, forget-arguments
+      bind working-directory, project-directory
+      bind path-mode, 'zero-node'
+      bind record-label, 'fate forget'
+
+  firm recall-after-run
+    run-fate
+      bind workspace, workspace
+      bind arguments, recall-arguments
+      bind working-directory, project-directory
+      bind path-mode, 'zero-node'
+
+  firm memory-ok
+    and
+      is-equal(remember-run.status, 0)
+      is-equal(recall-before-run.status, 0)
+      text-contains(recall-before-run.combined, 'fate-e2e-memory-verified')
+      is-equal(forget-run.status, 0)
+      not(text-contains(recall-after-run.combined, 'fate-e2e-memory-verified'))
+
+  record-check
+    bind report, report
+    bind name, 'fate remember / recall / forget round-trip cleanly in isolated HOME'
+    bind passed, memory-ok
+    bind detail, 'add={remember-run.status} recall={recall-before-run.status} forget={forget-run.status}'
+
+  # 6. Zero-leak audit across build outputs and recorded command outputs
+  flex leak-needles, make list
+  firm real-home, known-directory('home')
+
+  case is-present(real-home)
+    leak-needles.push(real-home)
+
+  case is-present(workspace.repository-root)
+    leak-needles.push(workspace.repository-root)
+
+  firm host-directory, path-join(project-directory, 'host')
+  flex artifact-leaks, make list
+
+  scan-directory-for-leaks
+    bind target-directory, host-directory
+    bind needles, leak-needles
+    bind leaks, artifact-leaks
+  scan-directory-for-leaks
+    bind target-directory, emit-directory
+    bind needles, leak-needles
+    bind leaks, artifact-leaks
+  scan-directory-for-leaks
+    bind target-directory, bundle-directory
+    bind needles, leak-needles
+    bind leaks, artifact-leaks
+
+  record-check
+    bind report, report
+    bind name, 'zero build-machine or checkout path leaks in build/emit/bundle outputs'
+    bind passed, is-equal(artifact-leaks.length, 0)
+    bind detail, artifact-leaks.join(', ')
+
+  flex output-leaks, make list
+
+  case is-present(workspace.repository-root)
+    walk workspace.recorded-outputs
+      take recorded
+
+      case text-contains(recorded.text, workspace.repository-root)
+        output-leaks.push(recorded.label)
+
+  record-check
+    bind report, report
+    bind name, 'zero recorded CLI outputs leak build checkout path'
+    bind passed, is-equal(output-leaks.length, 0)
+    bind detail, output-leaks.join(', ')
+
+  # 7. `fate clean`
+  flex clean-arguments, make list
+  clean-arguments.push('clean')
+  firm clean-run
+    run-fate
+      bind workspace, workspace
+      bind arguments, clean-arguments
+      bind working-directory, project-directory
+      bind path-mode, 'zero-node'
+      bind record-label, 'fate clean'
+
+  record-check
+    bind report, report
+    bind name, 'fate clean removes host/ build artifacts cleanly'
+    bind passed, and(is-equal(clean-run.status, 0), not(path-exists(host-directory)))
+    bind detail, 'status={clean-run.status} host-exists={path-exists(host-directory)}'
+
+  end-phase(report)

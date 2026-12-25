@@ -1,24 +1,27 @@
+// minimal-shim-ok: reqwest::blocking HTTP client with PinnedSafeDnsResolver and safe redirect policy
 mod http {
-    // The one HTTP primitive over reqwest. Answers a flat list of text: `ok`, the status, the body, then each response
-    // header as a lower-case name and its value; or `timeout` / `outage` and the host's message. The public http
-    // module (base/code/network/http.tree) builds the response from it, so every backend answers alike.
-    //
-    // A single shared blocking Client is initialized once via OnceLock (reusing its connection pool and worker runtime
-    // instead of spinning up a fresh client and thread pool per request), with each request setting its own timeout.
-    // The request is HANDED BACK (`crate::__term_hand_back`, decision 001): it runs on the runtime's pool and the
-    // waiting task resumes on the program's one thread, so the other jobs run while it waits.
-    static CLIENT: ::std::sync::OnceLock<Result<::reqwest::blocking::Client, String>> =
+    // runtime-include: http-dns-pin.rs
+
+    // The one HTTP primitive over reqwest with post-DNS canonical IP validation and resolved-IP pinning.
+    // Answers a flat list of text: `ok`, the status, the body, then each response header as a lower-case name and its
+    // value; or `refused` / `timeout` / `outage` and the host's message.
+    static CLIENT_STRICT: ::std::sync::OnceLock<Result<::reqwest::blocking::Client, String>> =
+        ::std::sync::OnceLock::new();
+    static CLIENT_LOOPBACK: ::std::sync::OnceLock<Result<::reqwest::blocking::Client, String>> =
         ::std::sync::OnceLock::new();
 
-    fn shared_client() -> Result<&'static ::reqwest::blocking::Client, String> {
-        CLIENT
-            .get_or_init(|| {
-                ::reqwest::blocking::Client::builder()
-                    .build()
-                    .map_err(|error| error.to_string())
-            })
-            .as_ref()
-            .map_err(|error| error.clone())
+    fn shared_client(allow_loopback: bool) -> Result<&'static ::reqwest::blocking::Client, String> {
+        let slot = if allow_loopback { &CLIENT_LOOPBACK } else { &CLIENT_STRICT };
+        slot.get_or_init(|| {
+            ::reqwest::blocking::Client::builder()
+                .dns_resolver(::std::sync::Arc::new(PinnedSafeDnsResolver { allow_loopback }))
+                .redirect(safe_redirect_policy(allow_loopback))
+                .no_proxy()
+                .build()
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(|error| error.clone())
     }
 
     pub async fn request(
@@ -28,18 +31,43 @@ mod http {
         header: ::std::rc::Rc<::std::cell::RefCell<crate::TermMap<String, String>>>,
         timeout: i64,
     ) -> Vec<String> {
+        let allow_loopback = default_allow_loopback_for_url(&url);
+        request_pinned(method, url, body, header, timeout, allow_loopback).await
+    }
+
+    pub async fn request_pinned(
+        method: String,
+        url: String,
+        body: String,
+        header: ::std::rc::Rc<::std::cell::RefCell<crate::TermMap<String, String>>>,
+        timeout: i64,
+        allow_loopback: bool,
+    ) -> Vec<String> {
         // the headers read out on this thread: the map is the program's, and never crosses to a worker
         let pairs: Vec<(String, String)> =
             header.borrow().iter().map(|(name, value)| (name.clone(), value.clone())).collect();
 
-        crate::__term_hand_back(move || send(method, url, body, pairs, timeout)).await
+        crate::__term_hand_back(move || send(method, url, body, pairs, timeout, allow_loopback)).await
     }
 
-    fn send(method: String, url: String, body: String, header: Vec<(String, String)>, timeout: i64) -> Vec<String> {
+    fn send(
+        method: String,
+        url: String,
+        body: String,
+        header: Vec<(String, String)>,
+        timeout: i64,
+        allow_loopback: bool,
+    ) -> Vec<String> {
+        if let Err(reason) = validate_url_target(&url, allow_loopback) {
+            return vec!["refused".to_string(), reason];
+        }
         let failed = |error: ::reqwest::Error| -> Vec<String> {
+            if let Some(reason) = is_ssrf_refusal_error(&error) {
+                return vec!["refused".to_string(), reason];
+            }
             vec![if error.is_timeout() { "timeout" } else { "outage" }.to_string(), error.to_string()]
         };
-        let client = match shared_client() {
+        let client = match shared_client(allow_loopback) {
             Ok(client) => client,
             Err(error) => return vec!["outage".to_string(), error],
         };

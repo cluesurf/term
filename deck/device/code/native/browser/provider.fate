@@ -1,0 +1,469 @@
+# Browser native device provider wiring standard Web APIs
+# (Clipboard, Notification, Battery, Geolocation, Permissions,
+# Web Share, Connectivity, Screen, Vibration, window.open) behind
+# `@fate/device/contract` with fail-closed `device-error` decoding.
+mark stable
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find rune-count
+  find split
+  find starts-with
+  find substring
+
+load @fate/base/text/number
+  find parse-float
+  find parse-integer
+
+load @fate/device/contract
+  find appearance-mode
+  find battery-state
+  find battery-status
+  find connectivity-status
+  find coordinates
+  find device-provider
+  find haptic-impact-style
+  find location-options
+  find make-unavailable-device-provider
+  find network-transport
+  find notification-request
+  find permission-kind
+  find permission-kind-label
+  find permission-status
+  find safe-area-insets
+  find screen-metrics
+  find share-payload
+  find thermal-state
+
+load @fate/device/error
+  find device-error
+
+bind browser-device, name 'global:browser-device'
+
+task native-platform-name
+  like text
+
+  back 'browser'
+
+task decode-wire-error, mark private
+  take raw, like text
+  like device-error
+
+  case is-same(raw, 'denied')
+    back make device-error.permission-denied
+  case is-same(raw, 'cancelled')
+    back make device-error.cancelled
+  case is-same(raw, 'unsupported')
+    back make device-error.unsupported
+  case is-same(raw, 'unavailable')
+    back make device-error.unavailable
+  case starts-with(raw, 'failed:')
+    firm detail
+      substring
+        bind value, raw
+        bind start-index, 7
+        bind end-index, rune-count(raw)
+
+    back
+      make device-error.failed
+        bind message, detail
+
+  back
+    make device-error.failed
+      bind message, raw
+
+task parse-float-safe, mark private
+  take source, like text
+  take fallback, like float
+  like float
+
+  fork
+    mark unsafe
+    back parse-float(source)
+
+  halt take
+    take problem
+    problem
+    back fallback
+
+task parse-integer-safe, mark private
+  take source, like text
+  take fallback, like number
+  like number
+
+  fork
+    mark unsafe
+    back parse-integer(source, 10)
+
+  halt take
+    take problem
+    problem
+    back fallback
+
+task unwrap-text-or-empty, mark private
+  take option, like maybe, like text
+  like text
+
+  sift option
+    case some
+      take value
+      back value
+    case none
+      back ''
+
+task make-native-device-provider
+  like device-provider
+
+  firm provider, make-unavailable-device-provider()
+
+  save provider.permission-status-fn
+    task browser-permission-status, mark async
+      take kind, like permission-kind
+      like permission-status
+
+      firm raw
+        browser-device.permission-status(permission-kind-label(kind), wait true)
+
+      sift raw
+        case 'granted'
+          back make permission-status.granted
+        case 'denied'
+          back make permission-status.denied
+        case 'undetermined'
+          back make permission-status.undetermined
+        case 'restricted'
+          back make permission-status.restricted
+        miss
+          back make permission-status.unavailable
+
+  save provider.clipboard-read-fn
+    task browser-clipboard-read, mark async
+      like result
+        like maybe, like text
+        like device-error
+
+      firm raw, browser-device.clipboard-read(wait true)
+
+      case is-same(raw, 'none')
+        firm empty, like maybe, like text
+          make none
+
+        back
+          make okay
+            bind value, empty
+
+      case starts-with(raw, 'value:')
+        firm payload
+          substring
+            bind value, raw
+            bind start-index, 6
+            bind end-index, rune-count(raw)
+        firm found, like maybe, like text
+          make some
+            bind value, payload
+
+        back
+          make okay
+            bind value, found
+
+      back
+        make error
+          bind value, decode-wire-error(raw)
+
+  save provider.clipboard-write-fn
+    task browser-clipboard-write, mark async
+      take value, like text
+      like result
+        like void
+        like device-error
+
+      firm raw, browser-device.clipboard-write(value, wait true)
+
+      case is-same(raw, 'ok')
+        back
+          make okay
+            bind value, void
+
+      back
+        make error
+          bind value, decode-wire-error(raw)
+
+  save provider.notification-send-fn
+    task browser-notification-send, mark async
+      take request, like notification-request
+      like result
+        like text
+        like device-error
+
+      firm raw
+        browser-device.notification-send(request.title, request.body, wait true)
+
+      case starts-with(raw, 'ok:')
+        firm assigned
+          substring
+            bind value, raw
+            bind start-index, 3
+            bind end-index, rune-count(raw)
+
+        back
+          make okay
+            bind value, assigned
+
+      back
+        make error
+          bind value, decode-wire-error(raw)
+
+  save provider.battery-read-fn
+    task browser-battery-read, mark async
+      like result
+        like battery-status
+        like device-error
+
+      firm raw, browser-device.battery-read(wait true)
+
+      case not(starts-with(raw, 'ok:'))
+        back
+          make error
+            bind value, decode-wire-error(raw)
+
+      firm parts, split(raw, ':')
+
+      case is-below(parts.length, 3)
+        back
+          make error
+            bind value, make device-error.unsupported
+
+      firm level, parse-float-safe(parts.get(1), 0.0)
+      firm state-label, parts.get(2)
+      flex state, like battery-state
+        make battery-state.unknown
+
+      sift state-label
+        case 'charging'
+          save state, make battery-state.charging
+        case 'full'
+          save state, make battery-state.full
+        case 'unplugged'
+          save state, make battery-state.unplugged
+        miss
+          save state, make battery-state.unknown
+
+      back
+        make okay
+          bind value
+            make battery-status
+              bind level, level
+              bind state, state
+              bind low-power-mode, false
+              bind thermal, make thermal-state.nominal
+
+  save provider.location-current-fn
+    task browser-location-current, mark async
+      take options, like location-options
+      like result
+        like coordinates
+        like device-error
+
+      firm raw
+        browser-device.location-current
+          bind high-accuracy, options.high-accuracy
+          bind maximum-age, options.maximum-age-milliseconds
+          wait true
+
+      case not(starts-with(raw, 'ok:'))
+        back
+          make error
+            bind value, decode-wire-error(raw)
+
+      firm parts, split(raw, ':')
+
+      case is-below(parts.length, 5)
+        back
+          make error
+            bind value, make device-error.unavailable
+
+      back
+        make okay
+          bind value
+            make coordinates
+              bind latitude, parse-float-safe(parts.get(1), 0.0)
+              bind longitude, parse-float-safe(parts.get(2), 0.0)
+              bind accuracy-meters, parse-float-safe(parts.get(3), 0.0)
+              bind timestamp-milliseconds, parse-integer-safe(parts.get(4), 0)
+
+  save provider.share-content-fn
+    task browser-share-content, mark async
+      take payload, like share-payload
+      like result
+        like void
+        like device-error
+
+      firm raw
+        browser-device.share-content
+          bind title, unwrap-text-or-empty(payload.title)
+          bind text, unwrap-text-or-empty(payload.text)
+          bind url, unwrap-text-or-empty(payload.url)
+          wait true
+
+      case is-same(raw, 'ok')
+        back
+          make okay
+            bind value, void
+
+      back
+        make error
+          bind value, decode-wire-error(raw)
+
+  save provider.connectivity-read-fn
+    task browser-connectivity-read, mark async
+      like result
+        like connectivity-status
+        like device-error
+
+      firm raw, browser-device.connectivity-read()
+
+      case not(starts-with(raw, 'ok:'))
+        back
+          make error
+            bind value, decode-wire-error(raw)
+
+      firm parts, split(raw, ':')
+
+      case is-below(parts.length, 4)
+        back
+          make error
+            bind value, make device-error.unsupported
+
+      firm online, is-same(parts.get(1), 'online')
+      firm transport-label, parts.get(2)
+      flex transport, like network-transport
+        make network-transport.other
+
+      sift transport-label
+        case 'none'
+          save transport, make network-transport.none
+        case 'wifi'
+          save transport, make network-transport.wifi
+        case 'cellular'
+          save transport, make network-transport.cellular
+        case 'ethernet'
+          save transport, make network-transport.ethernet
+        miss
+          save transport, make network-transport.other
+
+      back
+        make okay
+          bind value
+            make connectivity-status
+              bind online, online
+              bind transport, transport
+              bind metered, is-same(parts.get(3), '1')
+              bind constrained, false
+
+  save provider.screen-read-metrics-fn
+    task browser-screen-metrics, mark async
+      like result
+        like screen-metrics
+        like device-error
+
+      firm raw, browser-device.screen-metrics()
+
+      case not(starts-with(raw, 'ok:'))
+        back
+          make error
+            bind value, decode-wire-error(raw)
+
+      firm parts, split(raw, ':')
+
+      case is-below(parts.length, 5)
+        back
+          make error
+            bind value, make device-error.unsupported
+
+      flex mode, like appearance-mode
+        make appearance-mode.light
+
+      case is-same(parts.get(4), 'dark')
+        save mode, make appearance-mode.dark
+
+      firm insets
+        make safe-area-insets
+          bind top, 0.0
+          bind right, 0.0
+          bind bottom, 0.0
+          bind left, 0.0
+
+      back
+        make okay
+          bind value
+            make screen-metrics
+              bind width, parse-float-safe(parts.get(1), 0.0)
+              bind height, parse-float-safe(parts.get(2), 0.0)
+              bind scale, parse-float-safe(parts.get(3), 1.0)
+              bind brightness, 1.0
+              bind appearance, mode
+              bind safe-area, insets
+
+  save provider.haptic-impact-fn
+    task browser-haptic-impact, mark async
+      take style, like haptic-impact-style
+      like result
+        like void
+        like device-error
+
+      flex duration, 15
+
+      sift style
+        case light
+          save duration, 10
+        case medium
+          save duration, 20
+        case heavy
+          save duration, 35
+
+      firm raw, browser-device.vibrate(duration)
+
+      case is-same(raw, 'ok')
+        back
+          make okay
+            bind value, void
+
+      back
+        make error
+          bind value, decode-wire-error(raw)
+
+  save provider.can-open-url-fn
+    task browser-can-open-url, mark async
+      take url, like text
+      like boolean
+
+      url
+      back true
+
+  save provider.open-url-fn
+    task browser-open-url, mark async
+      take url, like text
+      like result
+        like void
+        like device-error
+
+      firm raw, browser-device.open-url(url)
+
+      case is-same(raw, 'ok')
+        back
+          make okay
+            bind value, void
+
+      back
+        make error
+          bind value, decode-wire-error(raw)
+
+  back provider

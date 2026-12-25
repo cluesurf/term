@@ -1,0 +1,357 @@
+# Structured check ledger, per-phase timing, human summary, and
+# declarative `lace` JSON reporting for the pure-Fate
+# post-install E2E harness.
+
+load @fate/base/console
+  find log
+
+load @fate/base/clock
+  find read-nanoseconds
+
+load @fate/base/bytes
+  find from-text, name bytes-from-text
+  find to-text, name bytes-to-text
+  find from-byte-list
+  find length, name bytes-length
+  find byte-at-or
+
+load @fate/base/list
+  find list
+
+form e2e-check-record
+  link phase, like text
+  link name, like text
+  link passed, like boolean
+  link skipped, like boolean
+  link detail, like text
+  link duration-milliseconds, like number
+
+form e2e-phase-record
+  link name, like text
+  link passed, like number
+  link failed, like number
+  link skipped, like number
+  link duration-milliseconds, like number
+
+form e2e-suite-report, mark shared
+  link mode, like text
+  link binary-path, like text
+  link version, like text
+  link platform, like text
+  link json-output, like boolean
+  link verbose, like boolean
+  link strict, like boolean
+  link current-phase, like text
+  link phase-start-nanoseconds, like number
+  link suite-start-nanoseconds, like number
+  link passed-count, like number
+  link failed-count, like number
+  link skipped-count, like number
+  link phase-passed-count, like number
+  link phase-failed-count, like number
+  link phase-skipped-count, like number
+  link checks, like list, like e2e-check-record
+  link phases, like list, like e2e-phase-record
+
+task create-suite-report
+  take mode, like text
+  take platform, like text
+  take strict, like boolean
+  take json-output, like boolean
+  take verbose, like boolean
+  like e2e-suite-report
+
+  firm started, read-nanoseconds()
+  flex checks, make list
+  flex phases, make list
+
+  back
+    make e2e-suite-report
+      bind mode, mode
+      bind binary-path, ''
+      bind version, ''
+      bind platform, platform
+      bind json-output, json-output
+      bind verbose, verbose
+      bind strict, strict
+      bind current-phase, 'startup'
+      bind phase-start-nanoseconds, started
+      bind suite-start-nanoseconds, started
+      bind passed-count, 0
+      bind failed-count, 0
+      bind skipped-count, 0
+      bind phase-passed-count, 0
+      bind phase-failed-count, 0
+      bind phase-skipped-count, 0
+      bind checks, checks
+      bind phases, phases
+
+task elapsed-milliseconds
+  take start-nanoseconds, like number
+  like number
+
+  firm difference, subtract(read-nanoseconds(), start-nanoseconds)
+
+  case is-below(difference, 0)
+    back 0
+
+  back divide(difference, 1000000)
+
+task begin-phase
+  take report, like e2e-suite-report
+  take phase-name, like text
+
+  save report.current-phase, phase-name
+  save report.phase-start-nanoseconds, read-nanoseconds()
+  save report.phase-passed-count, 0
+  save report.phase-failed-count, 0
+  save report.phase-skipped-count, 0
+
+  case not(report.json-output)
+    log ''
+    log '== {phase-name} =='
+
+task end-phase
+  take report, like e2e-suite-report
+
+  firm duration, elapsed-milliseconds(report.phase-start-nanoseconds)
+  firm record
+    make e2e-phase-record
+      bind name, report.current-phase
+      bind passed, report.phase-passed-count
+      bind failed, report.phase-failed-count
+      bind skipped, report.phase-skipped-count
+      bind duration-milliseconds, duration
+
+  report.phases.push(record)
+
+task record-check
+  take report, like e2e-suite-report
+  take name, like text
+  take passed, like boolean
+  take detail, like text
+    fall ''
+
+  firm duration, elapsed-milliseconds(report.phase-start-nanoseconds)
+  firm entry
+    make e2e-check-record
+      bind phase, report.current-phase
+      bind name, name
+      bind passed, passed
+      bind skipped, false
+      bind detail, detail
+      bind duration-milliseconds, duration
+
+  report.checks.push(entry)
+
+  fork
+    case passed
+      save report.passed-count, add(report.passed-count, 1)
+      save report.phase-passed-count, add(report.phase-passed-count, 1)
+
+      case not(report.json-output)
+        flex suffix, ''
+
+        case and(report.verbose, is-present(detail))
+          save suffix, '  ({detail})'
+
+        log 'ok    {name}{suffix}'
+    miss
+      save report.failed-count, add(report.failed-count, 1)
+      save report.phase-failed-count, add(report.phase-failed-count, 1)
+
+      case not(report.json-output)
+        flex suffix, ''
+
+        case is-present(detail)
+          save suffix, '  {detail}'
+
+        log 'FAIL  {name}{suffix}'
+
+task record-skip
+  take report, like e2e-suite-report
+  take name, like text
+  take reason, like text
+
+  firm duration, elapsed-milliseconds(report.phase-start-nanoseconds)
+  firm entry
+    make e2e-check-record
+      bind phase, report.current-phase
+      bind name, name
+      bind passed, true
+      bind skipped, true
+      bind detail, reason
+      bind duration-milliseconds, duration
+
+  report.checks.push(entry)
+  save report.skipped-count, add(report.skipped-count, 1)
+  save report.phase-skipped-count, add(report.phase-skipped-count, 1)
+
+  case not(report.json-output)
+    log 'skip  {name}  ({reason})'
+
+task log-notice
+  take report, like e2e-suite-report
+  take message, like text
+
+  case and(not(report.json-output), report.verbose)
+    log 'note  {message}'
+
+task hex-nibble-byte, mark private
+  take value, like number
+  like number
+
+  case is-below(value, 10)
+    back add(48, value)
+
+  back add(87, value)
+
+task escape-control-bytes, mark private
+  take raw, like text
+  like text
+
+  firm octets, bytes-from-text(raw)
+  firm total, bytes-length(octets)
+  flex has-control, false
+  flex check-index, 0
+
+  walk case, is-below(check-index, total)
+    firm octet
+      byte-at-or
+        bind value, octets
+        bind index, check-index
+        bind fallback, 32
+
+    case is-below(octet, 32)
+      save has-control, true
+      halt
+
+    save check-index, add(check-index, 1)
+
+  case not(has-control)
+    back raw
+
+  flex output-octets, make list
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet
+      byte-at-or
+        bind value, octets
+        bind index, index
+        bind fallback, 32
+
+    fork
+      case is-below(octet, 32)
+        firm high, divide(octet, 16)
+        firm low, subtract(octet, multiply(high, 16))
+        output-octets.push(92)
+        output-octets.push(117)
+        output-octets.push(48)
+        output-octets.push(48)
+        output-octets.push(hex-nibble-byte(high))
+        output-octets.push(hex-nibble-byte(low))
+      miss
+        output-octets.push(octet)
+
+    save index, add(index, 1)
+
+  back bytes-to-text(from-byte-list(output-octets))
+
+task escape-json-text
+  take raw, like text
+  like text
+
+  firm step-one, raw.replace-all('\\', '\\\\')
+  firm step-two, step-one.replace-all('"', '\\"')
+  firm step-three, step-two.replace-all('\r', '\\r')
+  firm step-four, step-three.replace-all('\n', '\\n')
+  firm step-five, step-four.replace-all('\t', '\\t')
+
+  back escape-control-bytes(step-five)
+
+lace format-phase-json
+  mark braces, 2
+  take phase, like e2e-phase-record
+  take include-comma, like boolean
+
+  '{"name":"{{escape-json-text(phase.name)}}","passed":{{phase.passed}},"failed":{{phase.failed}},"skipped":{{phase.skipped}},"duration_milliseconds":{{phase.duration-milliseconds}}'
+  fork
+    case include-comma
+      '},'
+    miss
+      '}'
+
+lace format-check-json
+  mark braces, 2
+  take entry, like e2e-check-record
+  take include-comma, like boolean
+
+  '{"phase":"{{escape-json-text(entry.phase)}}","name":"{{escape-json-text(entry.name)}}","passed":{{entry.passed}},"skipped":{{entry.skipped}},"detail":"{{escape-json-text(entry.detail)}}","duration_milliseconds":{{entry.duration-milliseconds}}'
+  fork
+    case include-comma
+      '},'
+    miss
+      '}'
+
+lace render-json-report
+  mark braces, 2
+  take report, like e2e-suite-report
+  take total-milliseconds, like number
+
+  firm phase-count, report.phases.length
+  firm check-count, report.checks.length
+
+  '{"mode":"{{escape-json-text(report.mode)}}","version":"{{escape-json-text(report.version)}}","platform":"{{escape-json-text(report.platform)}}","binary":"{{escape-json-text(report.binary-path)}}","strict":{{report.strict}},"passed":{{report.passed-count}},"failed":{{report.failed-count}},"skipped":{{report.skipped-count}},"duration_milliseconds":{{total-milliseconds}},"phases":['
+
+  flex phase-index, 0
+
+  walk report.phases
+    take phase
+    firm more-phases, is-below(add(phase-index, 1), phase-count)
+    lace format-phase-json(phase, more-phases)
+    save phase-index, add(phase-index, 1)
+
+  '],"checks":['
+
+  flex check-index, 0
+
+  walk report.checks
+    take entry
+    firm more-checks, is-below(add(check-index, 1), check-count)
+    lace format-check-json(entry, more-checks)
+    save check-index, add(check-index, 1)
+
+  ']}'
+
+task print-final-summary
+  take report, like e2e-suite-report
+
+  firm total-milliseconds, elapsed-milliseconds(report.suite-start-nanoseconds)
+
+  case report.json-output
+    firm rendered, lace render-json-report(report, total-milliseconds)
+    log rendered
+    back
+
+  log ''
+  log 'Phase summary:'
+
+  walk report.phases
+    take phase
+    log '  {phase.name}: {phase.passed} pass, {phase.failed} fail, {phase.skipped} skip ({phase.duration-milliseconds} ms)'
+
+  log ''
+  log 'e2e-install ({report.mode}): {report.passed-count} pass, {report.failed-count} fail, {report.skipped-count} skip ({total-milliseconds} ms)'
+
+task suite-succeeded
+  take report, like e2e-suite-report
+  like boolean
+
+  case is-above(report.failed-count, 0)
+    back false
+
+  case and(report.strict, is-equal(report.passed-count, 0))
+    back false
+
+  back true

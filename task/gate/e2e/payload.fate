@@ -1,0 +1,946 @@
+# Payload extraction, native binary magic verification, SHA-256
+# and `hash.fate` integrity checks, Ed25519 signature verification,
+# `package.json` and `cache/stdlib/` checks, secret/machine-path
+# hygiene scanning, stage0 `host/compile.mjs` checks, and isolated
+# HOME installation.
+
+load @fate/base/bytes
+  find byte-at-or
+  find from-base64, name bytes-from-base64
+  find from-hex, name bytes-from-hex
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+
+load @fate/base/cryptography/digest
+  find digest-sha256-bytes-text
+
+load @fate/base/cryptography/ed25519
+  find verify-signature
+
+load @fate/base/environment/path
+  find known-directory
+
+load @fate/base/file/blocking
+  find exists, name path-exists
+  find read, name read-file-text
+  find read-bytes
+  find resolve-real
+  find make-folder-link
+
+load @fate/base/file/copy
+  find copy-path
+
+load @fate/base/file/create
+  find make-folder
+
+load @fate/base/file/permission
+  find write, name write-permission
+
+load @fate/base/json
+  find parse, name json-parse
+  find field-text
+
+load @fate/base/json/check
+  find check-json
+
+load @fate/base/list
+  find list
+
+load @fate/base/machine
+  find read-platform
+
+load @fate/base/path
+  find file-name
+  find join, name path-join
+  find resolve-path
+
+load @fate/base/text
+  find contains, name text-contains
+  find ends-with
+  find split
+  find starts-with
+  find to-lower-case
+  find trim
+
+load ./environment
+  find e2e-workspace
+  find collect-directory-entries
+  find copy-directory-verbatim
+  find current-platform-name
+  find find-installed-tool
+  find native-binary-name
+  find run-isolated-command
+  find tail-lines
+
+load ./report
+  find e2e-suite-report
+  find begin-phase
+  find end-phase
+  find record-check
+  find record-skip
+
+form binary-magic-result
+  link valid, like boolean
+  link format-label, like text
+  link size-bytes, like number
+  link reason, like text
+
+form hash-manifest-entry
+  link relative-path, like text
+  link expected-sha256, like text
+
+task inspect-binary-magic
+  take binary-path, like text
+  like binary-magic-result
+
+  case not(path-exists(binary-path))
+    back
+      make binary-magic-result
+        bind valid, false
+        bind format-label, 'missing'
+        bind size-bytes, 0
+        bind reason, 'binary not found at {binary-path}'
+
+  firm raw-bytes, read-bytes(binary-path)
+  firm size, bytes-length(raw-bytes)
+
+  case is-below(size, 64)
+    back
+      make binary-magic-result
+        bind valid, false
+        bind format-label, 'too-small'
+        bind size-bytes, size
+        bind reason, 'binary is only {size} bytes'
+
+  firm b0
+    byte-at-or
+      bind value, raw-bytes
+      bind index, 0
+      bind fallback, 0
+  firm b1
+    byte-at-or
+      bind value, raw-bytes
+      bind index, 1
+      bind fallback, 0
+  firm b2
+    byte-at-or
+      bind value, raw-bytes
+      bind index, 2
+      bind fallback, 0
+  firm b3
+    byte-at-or
+      bind value, raw-bytes
+      bind index, 3
+      bind fallback, 0
+
+  # Reject shebang wrappers (`#!` = 0x23 0x21)
+  case and(is-equal(b0, 35), is-equal(b1, 33))
+    back
+      make binary-magic-result
+        bind valid, false
+        bind format-label, 'script'
+        bind size-bytes, size
+        bind reason, 'expected native binary, found #! script wrapper'
+
+  firm platform, read-platform()
+
+  # ELF: 0x7f 'E' 'L' 'F'
+  firm is-elf
+    and
+      is-equal(b0, 127)
+      is-equal(b1, 69)
+      is-equal(b2, 76)
+      is-equal(b3, 70)
+
+  # Mach-O 64-bit little-endian (cf fa ed fe) or big-endian (fe ed fa cf)
+  firm is-macho-64-le
+    and
+      is-equal(b0, 207)
+      is-equal(b1, 250)
+      is-equal(b2, 237)
+      is-equal(b3, 254)
+  firm is-macho-64-be
+    and
+      is-equal(b0, 254)
+      is-equal(b1, 237)
+      is-equal(b2, 250)
+      is-equal(b3, 207)
+  # Mach-O 32-bit or universal fat binary (ca fe ba be / be ba fe ca)
+  firm is-macho-fat
+    or
+      and
+        is-equal(b0, 202)
+        is-equal(b1, 254)
+        is-equal(b2, 186)
+        is-equal(b3, 190)
+      and
+        is-equal(b0, 190)
+        is-equal(b1, 186)
+        is-equal(b2, 254)
+        is-equal(b3, 202)
+
+  # PE/COFF MZ header: 'M' 'Z' (0x4d 0x5a)
+  firm is-pe, and(is-equal(b0, 77), is-equal(b1, 90))
+
+  fork
+    case is-equal(platform, 'darwin')
+      case or(is-macho-64-le, is-macho-64-be, is-macho-fat)
+        back
+          make binary-magic-result
+            bind valid, true
+            bind format-label, 'Mach-O'
+            bind size-bytes, size
+            bind reason, ''
+
+      back
+        make binary-magic-result
+          bind valid, false
+          bind format-label, 'unknown'
+          bind size-bytes, size
+          bind reason, 'expected Mach-O magic on darwin, got bytes {b0} {b1} {b2} {b3}'
+    case is-equal(platform, 'linux')
+      case is-elf
+        back
+          make binary-magic-result
+            bind valid, true
+            bind format-label, 'ELF'
+            bind size-bytes, size
+            bind reason, ''
+
+      back
+        make binary-magic-result
+          bind valid, false
+          bind format-label, 'unknown'
+          bind size-bytes, size
+          bind reason, 'expected ELF magic on linux, got bytes {b0} {b1} {b2} {b3}'
+    case is-equal(platform, 'win32')
+      case is-pe
+        back
+          make binary-magic-result
+            bind valid, true
+            bind format-label, 'PE'
+            bind size-bytes, size
+            bind reason, ''
+
+      back
+        make binary-magic-result
+          bind valid, false
+          bind format-label, 'unknown'
+          bind size-bytes, size
+          bind reason, 'expected PE/MZ magic on win32, got bytes {b0} {b1}'
+    miss
+      case or(is-elf, is-macho-64-le, is-macho-64-be, is-macho-fat, is-pe)
+        back
+          make binary-magic-result
+            bind valid, true
+            bind format-label, 'native'
+            bind size-bytes, size
+            bind reason, ''
+
+      back
+        make binary-magic-result
+          bind valid, false
+          bind format-label, 'unknown'
+          bind size-bytes, size
+          bind reason, 'unrecognized binary header bytes {b0} {b1} {b2} {b3}'
+
+task normalize-sha256-hex, mark private
+  take raw-digest, like text
+  like text
+
+  firm lowered, to-lower-case(trim(raw-digest))
+
+  case starts-with(lowered, 'sha256:')
+    back trim(lowered.substring(7))
+
+  back lowered
+
+task decode-key-or-signature, mark private
+  take raw-text, like text
+  take expected-bytes, like number
+  like bytes
+
+  firm cleaned, trim(raw-text)
+  firm hex-decoded, bytes-from-hex(cleaned)
+  firm hex-length, bytes-length(hex-decoded)
+
+  case is-equal(hex-length, expected-bytes)
+    back hex-decoded
+
+  firm base64-decoded, bytes-from-base64(cleaned)
+  firm base64-length, bytes-length(base64-decoded)
+
+  case is-equal(base64-length, expected-bytes)
+    back base64-decoded
+
+  back bytes-from-hex('')
+
+task verify-archive-cryptography, mark private
+  take archive-path, like text
+  take expected-sha256, like text
+  take signature-text, like text
+  take public-key-text, like text
+  take report, like e2e-suite-report
+
+  firm raw-bytes, read-bytes(archive-path)
+  firm actual-hex, digest-sha256-bytes-text(raw-bytes)
+  firm digest-label, 'sha256:{actual-hex}'
+
+  case is-present(expected-sha256)
+    firm wanted-hex, normalize-sha256-hex(expected-sha256)
+    firm digest-matches, is-equal(actual-hex, wanted-hex)
+    record-check
+      bind report, report
+      bind name, 'payload archive SHA-256 matches expected digest'
+      bind passed, digest-matches
+      bind detail, 'computed {digest-label}'
+
+  case or(is-present(signature-text), is-present(public-key-text))
+    firm key-bytes, decode-key-or-signature(public-key-text, 32)
+    firm signature-bytes, decode-key-or-signature(signature-text, 64)
+    firm key-valid, is-equal(bytes-length(key-bytes), 32)
+    firm signature-valid, is-equal(bytes-length(signature-bytes), 64)
+
+    fork
+      case and(key-valid, signature-valid)
+        firm direct-ok
+          verify-signature
+            bind public-key, key-bytes
+            bind message, raw-bytes
+            bind signature, signature-bytes
+        firm digest-ok
+          verify-signature
+            bind public-key, key-bytes
+            bind message, bytes-from-text(digest-label)
+            bind signature, signature-bytes
+        record-check
+          bind report, report
+          bind name, 'payload archive Ed25519 signature verifies'
+          bind passed, or(direct-ok, digest-ok)
+          bind detail, digest-label
+      miss
+        record-check
+          bind report, report
+          bind name, 'payload archive Ed25519 signature verifies'
+          bind passed, false
+          bind detail, 'requires 32-byte public key and 64-byte signature in hex or base64'
+
+task strip-quotes, mark private
+  take token, like text
+  like text
+
+  firm trimmed, trim(token)
+  firm total, trimmed.length
+
+  case is-below(total, 2)
+    back trimmed
+
+  firm single-quoted, and(starts-with(trimmed, '\''), ends-with(trimmed, '\''))
+  firm double-quoted, and(starts-with(trimmed, '"'), ends-with(trimmed, '"'))
+  firm angle-quoted, and(starts-with(trimmed, '<'), ends-with(trimmed, '>'))
+
+  case or(single-quoted, double-quoted, angle-quoted)
+    back trimmed.substring(1, subtract(total, 1))
+
+  back trimmed
+
+task parse-hash-manifest, mark private
+  take manifest-text, like text
+  like list, like hash-manifest-entry
+
+  flex entries, make list
+  flex current-path, ''
+  firm normalized, manifest-text.replace-all('\r\n', '\n')
+
+  walk split(normalized, '\n')
+    take raw-line
+    firm line, trim(raw-line)
+
+    case or(is-absent(line), starts-with(line, '#'))
+      turn next
+
+    fork
+      case starts-with(line, 'file ')
+        save current-path, strip-quotes(line.substring(5))
+      case starts-with(line, 'hash ')
+        firm digest-hex, normalize-sha256-hex(strip-quotes(line.substring(5)))
+
+        case and(is-present(current-path), is-equal(digest-hex.length, 64))
+          entries.push
+            make hash-manifest-entry
+              bind relative-path, current-path
+              bind expected-sha256, digest-hex
+          save current-path, ''
+      miss
+        firm ignored, line
+
+  back entries
+
+task verify-hash-manifest, mark private
+  take payload-root, like text
+  take report, like e2e-suite-report
+
+  flex manifest-path, path-join(payload-root, 'hash.fate')
+
+  case not(path-exists(manifest-path))
+    save manifest-path, path-join(payload-root, 'hash.term')
+
+  case not(path-exists(manifest-path))
+    record-check
+      bind report, report
+      bind name, 'payload hash.fate manifest present and valid'
+      bind passed, false
+      bind detail, 'missing hash.fate under {payload-root}'
+    back
+
+  firm manifest-text, read-file-text(manifest-path)
+  firm entries, parse-hash-manifest(manifest-text)
+
+  case is-equal(entries.length, 0)
+    record-check
+      bind report, report
+      bind name, 'payload hash.fate manifest present and valid'
+      bind passed, false
+      bind detail, 'hash.fate parsed zero file entries'
+    back
+
+  flex mismatches, make list
+  flex checked-count, 0
+
+  walk entries
+    take entry
+    firm full-path, path-join(payload-root, entry.relative-path)
+
+    fork
+      case not(path-exists(full-path))
+        mismatches.push('missing:{entry.relative-path}')
+      miss
+        firm actual, digest-sha256-bytes-text(read-bytes(full-path))
+        save checked-count, add(checked-count, 1)
+
+        case is-unequal(actual, entry.expected-sha256)
+          mismatches.push('mismatch:{entry.relative-path}')
+
+  firm joined-mismatches, mismatches.join(', ')
+
+  record-check
+    bind report, report
+    bind name, 'payload hash.fate SHA-256 entries all verify'
+    bind passed, is-equal(mismatches.length, 0)
+    bind detail, 'verified {checked-count} files; issues: {joined-mismatches}'
+
+task is-forbidden-entry, mark private
+  take relative-entry, like text
+  like boolean
+
+  firm cleaned, relative-entry.replace-all('\\', '/')
+  firm base-name, to-lower-case(file-name(cleaned))
+
+  case is-equal(base-name, '.env')
+    back true
+  case starts-with(base-name, '.env.')
+    back true
+  case is-equal(base-name, '.npmrc')
+    back true
+  case is-equal(base-name, '.netrc')
+    back true
+  case is-equal(base-name, 'id_rsa')
+    back true
+  case is-equal(base-name, 'id_rsa.pub')
+    back true
+  case is-equal(base-name, 'id_ed25519')
+    back true
+  case is-equal(base-name, 'id_ed25519.pub')
+    back true
+  case ends-with(base-name, '.pem')
+    back true
+  case ends-with(base-name, '.key')
+    back true
+  case ends-with(base-name, '.p12')
+    back true
+  case ends-with(base-name, '.pfx')
+    back true
+  case is-equal(base-name, 'zone.tree')
+    back true
+  case is-equal(base-name, '.ds_store')
+    back true
+  case or(is-equal(cleaned, '.git/'), starts-with(cleaned, '.git/'), text-contains(cleaned, '/.git/'))
+    back true
+  case or(is-equal(cleaned, '.base/'), starts-with(cleaned, '.base/'), text-contains(cleaned, '/.base/'))
+    back true
+  case or(is-equal(cleaned, 'node_modules/'), starts-with(cleaned, 'node_modules/'), text-contains(cleaned, '/node_modules/'))
+    back true
+
+  back false
+
+task is-text-scan-candidate, mark private
+  take relative-entry, like text
+  like boolean
+
+  firm lowered, to-lower-case(relative-entry)
+
+  case ends-with(lowered, '.fate')
+    back true
+  case ends-with(lowered, '.term')
+    back true
+  case ends-with(lowered, '.mjs')
+    back true
+  case ends-with(lowered, '.js')
+    back true
+  case ends-with(lowered, '.json')
+    back true
+  case ends-with(lowered, '.sh')
+    back true
+  case ends-with(lowered, '.md')
+    back true
+  case ends-with(lowered, '.txt')
+    back true
+
+  back false
+
+task find-machine-path-leak, mark private
+  take content, like text
+  take real-home, like text
+  take repository-root, like text
+  like text
+
+  case text-contains(content, '/Users/')
+    back '/Users/'
+  case text-contains(content, '/home/')
+    back '/home/'
+  case text-contains(content, 'C:\\Users\\')
+    back 'C:\\Users\\'
+  case and(is-present(real-home), text-contains(content, real-home))
+    back real-home
+  case and(is-present(repository-root), text-contains(content, repository-root))
+    back repository-root
+
+  back ''
+
+task resolve-payload-root, mark private
+  take extracted-directory, like text
+  like text
+
+  firm fate-subfolder, path-join(extracted-directory, 'fate')
+
+  case path-exists(fate-subfolder)
+    back fate-subfolder
+
+  firm term-subfolder, path-join(extracted-directory, 'term')
+
+  case path-exists(term-subfolder)
+    back term-subfolder
+
+  back extracted-directory
+
+task locate-payload-binary, mark private
+  take payload-root, like text
+  like text
+
+  firm binary-name, native-binary-name()
+  firm call-fate, path-join(path-join(payload-root, 'call'), binary-name)
+
+  case path-exists(call-fate)
+    back call-fate
+
+  firm call-term, path-join(path-join(payload-root, 'call'), 'term')
+
+  case path-exists(call-term)
+    back call-term
+
+  firm bin-fate, path-join(path-join(payload-root, 'bin'), binary-name)
+
+  case path-exists(bin-fate)
+    back bin-fate
+
+  back ''
+
+task extract-tarball-safe
+  mark private
+  mark async
+  take workspace, like e2e-workspace
+  take tarball-path, like text
+  take destination-directory, like text
+  take report, like e2e-suite-report
+  like boolean
+
+  flex list-arguments, make list
+  list-arguments.push('-tzf')
+  list-arguments.push(tarball-path)
+
+  firm listing
+    run-isolated-command
+      bind workspace, workspace
+      bind command, 'tar'
+      bind arguments, list-arguments
+      bind working-directory, workspace.work-directory
+      bind path-mode, 'zero-node'
+      bind timeout-seconds, 60
+
+  case is-unequal(listing.status, 0)
+    record-check
+      bind report, report
+      bind name, 'payload tarball lists cleanly without path traversal'
+      bind passed, false
+      bind detail, 'tar -tzf exited {listing.status}: {tail-lines(listing.combined, 3)}'
+    back false
+
+  flex bad-entries, make list
+  firm normalized, listing.output.replace-all('\r\n', '\n')
+
+  walk split(normalized, '\n')
+    take raw-entry
+    firm entry, trim(raw-entry)
+
+    case is-absent(entry)
+      turn next
+
+    firm has-parent, or(starts-with(entry, '../'), text-contains(entry, '/../'), is-equal(entry, '..'))
+    firm is-absolute, starts-with(entry, '/')
+
+    case or(has-parent, is-absolute)
+      bad-entries.push(entry)
+
+  case is-above(bad-entries.length, 0)
+    firm joined-entries, bad-entries.join(', ')
+
+    record-check
+      bind report, report
+      bind name, 'payload tarball lists cleanly without path traversal'
+      bind passed, false
+      bind detail, 'unsafe archive paths: {joined-entries}'
+    back false
+
+  record-check
+    bind report, report
+    bind name, 'payload tarball lists cleanly without path traversal'
+    bind passed, true
+    bind detail, tarball-path
+
+  make-folder(destination-directory)
+
+  flex extract-arguments, make list
+  extract-arguments.push('-xzf')
+  extract-arguments.push(tarball-path)
+  extract-arguments.push('-C')
+  extract-arguments.push(destination-directory)
+
+  firm extracted
+    run-isolated-command
+      bind workspace, workspace
+      bind command, 'tar'
+      bind arguments, extract-arguments
+      bind working-directory, workspace.work-directory
+      bind path-mode, 'zero-node'
+      bind timeout-seconds, 120
+
+  firm extract-ok, is-equal(extracted.status, 0)
+  record-check
+    bind report, report
+    bind name, 'payload tarball extracts cleanly'
+    bind passed, extract-ok
+    bind detail, tail-lines(extracted.combined, 3)
+
+  back extract-ok
+
+task inspect-stage0-compiler
+  mark private
+  mark async
+  take workspace, like e2e-workspace
+  take payload-root, like text
+  take report, like e2e-suite-report
+
+  firm compile-path, path-join(path-join(payload-root, 'host'), 'compile.mjs')
+
+  case not(path-exists(compile-path))
+    record-check
+      bind report, report
+      bind name, 'payload host/compile.mjs stage0 bundle present'
+      bind passed, false
+      bind detail, 'missing {compile-path}'
+    back
+
+  firm content, read-file-text(compile-path)
+  firm has-export, or(text-contains(content, 'export '), text-contains(content, 'export{'))
+
+  record-check
+    bind report, report
+    bind name, 'payload host/compile.mjs stage0 bundle present with exports'
+    bind passed, and(is-above(content.length, 256), has-export)
+    bind detail, '{content.length} chars'
+
+  firm node-path, find-installed-tool('node')
+
+  case is-absent(node-path)
+    record-skip
+      bind report, report
+      bind name, 'host/compile.mjs runtime export probe'
+      bind reason, 'node not present on host (zero-Node environment)'
+    back
+
+  flex arguments, make list
+  arguments.push('--input-type=module')
+  arguments.push('-e')
+  arguments.push('import * as mod from "file://" + process.argv[1]; const keys = Object.keys(mod); if (keys.length === 0) process.exit(2); console.log(keys.slice(0, 6).join(","));')
+  arguments.push(compile-path)
+
+  firm probe
+    run-isolated-command
+      bind workspace, workspace
+      bind command, node-path
+      bind arguments, arguments
+      bind working-directory, workspace.work-directory
+      bind path-mode, 'with-tools'
+      bind timeout-seconds, 30
+
+  record-check
+    bind report, report
+    bind name, 'host/compile.mjs imports cleanly when node is available'
+    bind passed, and(is-equal(probe.status, 0), is-present(trim(probe.output)))
+    bind detail, tail-lines(probe.combined, 2)
+
+task run-payload-verification, mark async
+  take workspace, like e2e-workspace
+  take from-path, like text
+  take expected-sha256, like text
+  take signature-text, like text
+  take public-key-text, like text
+  take report, like e2e-suite-report
+  like boolean
+
+  begin-phase(report, 'payload')
+
+  firm given, resolve-path(workspace.work-directory, from-path)
+
+  case not(path-exists(given))
+    record-check
+      bind report, report
+      bind name, 'payload source exists'
+      bind passed, false
+      bind detail, 'missing {given}'
+    end-phase(report)
+    back false
+
+  firm unpack-directory, path-join(workspace.work-directory, 'payload-unpacked')
+  make-folder(unpack-directory)
+
+  fork
+    case ends-with(given, '.tar.gz')
+      verify-archive-cryptography
+        bind archive-path, given
+        bind expected-sha256, expected-sha256
+        bind signature-text, signature-text
+        bind public-key-text, public-key-text
+        bind report, report
+
+      firm extracted
+        extract-tarball-safe
+          bind workspace, workspace
+          bind tarball-path, given
+          bind destination-directory, unpack-directory
+          bind report, report
+
+      case not(extracted)
+        end-phase(report)
+        back false
+    miss
+      copy-directory-verbatim(given, unpack-directory)
+      record-check
+        bind report, report
+        bind name, 'payload directory staged verbatim'
+        bind passed, true
+        bind detail, given
+
+  firm payload-root, resolve-payload-root(unpack-directory)
+  firm package-json-path, path-join(payload-root, 'package.json')
+
+  fork
+    case path-exists(package-json-path)
+      firm raw-manifest, read-file-text(package-json-path)
+      flex version-value, ''
+      flex valid-json, false
+
+      fork
+        mark unsafe
+        check-json(raw-manifest)
+        firm parsed, json-parse(raw-manifest)
+        save version-value, field-text(parsed, 'version')
+        save valid-json, is-present(version-value)
+      halt take
+        take problem
+        firm ignored, problem
+
+      save report.version, version-value
+      record-check
+        bind report, report
+        bind name, 'payload package.json has valid JSON and version'
+        bind passed, valid-json
+        bind detail, 'version={version-value}'
+    miss
+      record-check
+        bind report, report
+        bind name, 'payload package.json has valid JSON and version'
+        bind passed, false
+        bind detail, 'missing {package-json-path}'
+
+  verify-hash-manifest(payload-root, report)
+
+  firm stdlib-cache, path-join(path-join(payload-root, 'cache'), 'stdlib')
+  firm stdlib-entries, collect-directory-entries(stdlib-cache)
+
+  record-check
+    bind report, report
+    bind name, 'payload cache/stdlib/ pre-warmed units present'
+    bind passed, and(path-exists(stdlib-cache), is-above(stdlib-entries.length, 0))
+    bind detail, '{stdlib-entries.length} entries under cache/stdlib/'
+
+  flex missing-required, make list
+  flex required-items, make list
+  required-items.push('LICENSE')
+  required-items.push('NOTICE')
+  required-items.push('host/dock.mjs')
+  required-items.push('host/compile.mjs')
+  required-items.push('deck/base/deck.fate')
+
+  walk required-items
+    take required-relative
+
+    case not(path-exists(path-join(payload-root, required-relative)))
+      missing-required.push(required-relative)
+
+  record-check
+    bind report, report
+    bind name, 'payload carries required LICENSE, NOTICE, host, and stdlib files'
+    bind passed, is-equal(missing-required.length, 0)
+    bind detail, missing-required.join(', ')
+
+  firm has-no-line-js, not(path-exists(path-join(path-join(payload-root, 'host'), 'line.js')))
+  firm has-no-node-modules, not(path-exists(path-join(payload-root, 'node_modules')))
+
+  record-check
+    bind report, report
+    bind name, 'payload ships zero host/line.js and zero node_modules'
+    bind passed, and(has-no-line-js, has-no-node-modules)
+    bind detail, 'no-line-js={has-no-line-js} no-node-modules={has-no-node-modules}'
+
+  firm all-entries, collect-directory-entries(payload-root)
+  firm real-home, known-directory('home')
+  flex forbidden-hits, make list
+  flex leak-hits, make list
+
+  walk all-entries
+    take relative-entry
+
+    case is-forbidden-entry(relative-entry)
+      forbidden-hits.push(relative-entry)
+
+    case and(not(ends-with(relative-entry, '/')), is-text-scan-candidate(relative-entry))
+      firm absolute-entry, path-join(payload-root, relative-entry)
+
+      fork
+        mark unsafe
+        firm content, read-file-text(absolute-entry)
+        firm leak-token
+          find-machine-path-leak
+            bind content, content
+            bind real-home, real-home
+            bind repository-root, workspace.repository-root
+
+        case is-present(leak-token)
+          leak-hits.push('{relative-entry} ({leak-token})')
+      halt take
+        take problem
+        firm ignored, problem
+
+  record-check
+    bind report, report
+    bind name, 'payload contains zero forbidden secret or VCS files'
+    bind passed, is-equal(forbidden-hits.length, 0)
+    bind detail, forbidden-hits.join(', ')
+
+  record-check
+    bind report, report
+    bind name, 'payload contains zero leaked machine paths'
+    bind passed, is-equal(leak-hits.length, 0)
+    bind detail, leak-hits.join(', ')
+
+  inspect-stage0-compiler
+    bind workspace, workspace
+    bind payload-root, payload-root
+    bind report, report
+
+  firm payload-binary, locate-payload-binary(payload-root)
+  firm magic, inspect-binary-magic(payload-binary)
+
+  record-check
+    bind report, report
+    bind name, 'payload binary is a real native executable (not a script wrapper)'
+    bind passed, magic.valid
+    bind detail, '{magic.format-label} ({magic.size-bytes} bytes) {magic.reason}'
+
+  # Install into isolated HOME layout:
+  # `~/.base/@fate/code/code/<version>/fate/` plus `~/.base/@fate/code/call/fate`
+  flex install-version, report.version
+
+  case is-absent(install-version)
+    save install-version, '0.4.0'
+
+  firm code-home, path-join(path-join(path-join(workspace.home-directory, '.base'), '@fate'), 'code')
+  firm version-directory, path-join(path-join(path-join(code-home, 'code'), install-version), 'fate')
+  firm call-directory, path-join(code-home, 'call')
+
+  make-folder(version-directory)
+  make-folder(call-directory)
+  copy-directory-verbatim(payload-root, version-directory)
+
+  firm installed-raw-binary, locate-payload-binary(version-directory)
+
+  case path-exists(installed-raw-binary)
+    write-permission(installed-raw-binary, 493)
+
+  firm call-binary, path-join(call-directory, native-binary-name())
+
+  case and(path-exists(installed-raw-binary), not(path-exists(call-binary)))
+    firm linked, make-folder-link(installed-raw-binary, call-binary)
+
+    case not(linked)
+      copy-path(installed-raw-binary, call-binary)
+      write-permission(call-binary, 493)
+
+  save workspace.install-root, version-directory
+  save workspace.binary-path, call-binary
+  save report.binary-path, call-binary
+
+  record-check
+    bind report, report
+    bind name, 'payload installed into isolated HOME/.base/@fate/code/call/fate'
+    bind passed, path-exists(call-binary)
+    bind detail, call-binary
+
+  end-phase(report)
+  back and(magic.valid, path-exists(call-binary))
+
+task run-binary-verification
+  take workspace, like e2e-workspace
+  take binary-path, like text
+  take report, like e2e-suite-report
+  like boolean
+
+  begin-phase(report, 'binary')
+
+  firm resolved, resolve-path(workspace.work-directory, binary-path)
+  firm magic, inspect-binary-magic(resolved)
+
+  record-check
+    bind report, report
+    bind name, 'target binary exists and has valid native executable magic'
+    bind passed, magic.valid
+    bind detail, '{magic.format-label} ({magic.size-bytes} bytes) {magic.reason}'
+
+  case magic.valid
+    firm real-binary, resolve-real(resolved)
+    save workspace.binary-path, real-binary
+    save report.binary-path, real-binary
+
+  end-phase(report)
+  back magic.valid

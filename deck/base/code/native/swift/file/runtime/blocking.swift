@@ -1,3 +1,4 @@
+// minimal-shim-ok: irreducible POSIX open(O_NOFOLLOW) and Foundation blocking file syscall wrappers
 // Whole-path file calls for the swift target that never await, over Foundation and the C library (NIOFileSystem,
 // which the asynchronous side uses, is async only). `statPath` builds the emitted `StatRaw` record directly (the shim
 // is prepended to the module that declares it, so the type is in scope), one call. `changed` is seconds times 1000
@@ -235,5 +236,40 @@ enum blocking {
       }
       size *= 2
     }
+  }
+
+  // Atomic O_NOFOLLOW read returning `[code, step, text, body]` without swallowing errors.
+  static func readNoFollowPath(_ path: String) -> [String] {
+    let descriptor = Foundation.open(path, O_RDONLY | O_NOFOLLOW)
+    guard descriptor >= 0 else { return refused(errno, "open") }
+    defer { Foundation.close(descriptor) }
+
+    let (out, number) = readToEnd(descriptor)
+    if number != 0 { return refused(number, "read") }
+
+    return carried() + [String(decoding: out, as: UTF8.self)]
+  }
+
+  // Atomic O_NOFOLLOW write returning `[code, step, text]` without swallowing errors.
+  static func writeNoFollowPath(_ path: String, _ body: String) -> [String] {
+    let descriptor = Foundation.open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o644)
+    guard descriptor >= 0 else { return refused(errno, "open") }
+    defer { Foundation.close(descriptor) }
+
+    let bytes = Array(body.utf8)
+    var done = 0
+    while done < bytes.count {
+      let count = bytes[done...].withUnsafeBytes { chunk -> Int in
+        Foundation.write(descriptor, chunk.baseAddress, chunk.count)
+      }
+      if count < 0 {
+        if errno == EINTR { continue }
+        return refused(errno, "write")
+      }
+      if count == 0 { return refused(EIO, "write") }
+      done += count
+    }
+
+    return carried()
   }
 }

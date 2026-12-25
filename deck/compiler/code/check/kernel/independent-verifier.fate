@@ -1,44 +1,77 @@
-# Independent Second Kernel Verifier
-# (`check/kernel/independent-verifier.term`).
+# Dual-Kernel Independent Proof Artifact Verifier
+# (`check/kernel/independent-verifier.fate`).
 #
-# Self-contained second-opinion proof artifact checker with ZERO
-# imports from `judging.term`, `live-bridge.term`, or any tactic
-# or elaboration layer. Re-parses serialized `tproof` binary
-# artifacts from raw bytes, checks SHA-256 tamper seals,
-# reconstructs declarations in a fresh isolated
-# arena/environment, re-checks every theorem and attached solver
-# certificate independently, and emits an explicit
-# trust-boundary audit report.
+# ZERO imports from `arena.fate`, `judging.fate`, or any tactic or
+# elaborator layer. Never checks `arena.fate` against itself:
+# 1. Accepts either native canonical `.tproof-min` (`"TPMN"`) bytes or
+#    legacy `.tproof` (`"TPRF"`) envelopes lowered via `export-micro.fate`.
+# 2. Verifies through Checker A: the frozen 8-primitive micro-kernel
+#    (`@fate/proof/kernel/base`).
+# 3. Invokes Checker B: the zero-dependency standalone Rust verifier
+#    (`fate-verify-min` from `deck/verify-rust/`) when available, failing
+#    closed under `--verify-independent` / strict mode or on any verdict
+#    or axiom/open-claim/oracle disagreement.
+# 4. Replays attached solver certificates via `cert-tcb`.
+# kernel-audit: dual-kernel independent verifier backed by frozen micro-kernel and Rust Checker B
 
 load @fate/base/bytes
   find bytes
+  find length, name independent-bytes-length
+  find slice, name independent-bytes-slice
+  find to-hex, name independent-bytes-to-hex
+  find to-text, name independent-bytes-to-text
+
+load @fate/base/environment
+  find has-variable
+  find variable
+
+load @fate/base/float
+  find round-down
+  find to-number
 
 load @fate/base/hash
   find hash
 
+load @fate/base/json
+  find array-item
+  find array-size
+  find as-text, name independent-json-as-text
+  find field-boolean, name independent-json-field-boolean
+  find field-number, name independent-json-field-number
+  find field-text, name independent-json-field-text
+  find get-field, name independent-json-get-field
+  find is-array, name independent-json-is-array
+  find is-object, name independent-json-is-object
+  find is-text, name independent-json-is-text
+  find parse, name independent-json-parse
+
 load @fate/base/list
   find list
+  find sort
 
-load @fate/base/maybe
-  find maybe
+load @fate/base/ordering
+  find from-texts
+
+load @fate/base/process/run-wait
+  find run-wait
 
 load @fate/base/result
   find result
 
-load ./arena
-  find declaration-kind
-  find kernel-arena
-  find kernel-environment
-  find make-kernel-arena
-  find make-kernel-environment
-  find environment-set-axiom-policy
-  find check-universe-acyclicity
-  find kernel-verify
+load @fate/proof/kernel/ast
+  find trust-manifest
+  find verify-policy
+
+load @fate/proof/kernel/base
+  find verify-tproof-min
+
+load ./export-micro
+  find frozen-kernel-lock-digest
+  find lower-tproof-module-to-micro
 
 load ./tproof
-  find tproof-format-version
   find deserialize-tproof
-  find load-tproof-into-arena
+  find tproof-format-version
 
 load @fate/compiler/check/cert-tcb
   find verification-verdict
@@ -71,19 +104,259 @@ form independent-audit-report
   link theorem-audits, like list, like independent-theorem-audit
   link error-message, like text
 
-task append-unique-text, mark private
-  take target, like list, like text
-  take value, like text
+form external-checker-outcome, mark private
+  link invoked, like boolean
+    fall false
+  link manifest, like trust-manifest
+    fall make trust-manifest
+  link failure-reason, like text
+    fall ''
+
+form dual-check-report
+  link ok, like boolean
+    fall false
+  link checker-a-manifest, like trust-manifest
+    fall make trust-manifest
+  link checker-b-invoked, like boolean
+    fall false
+  link checker-b-manifest, like trust-manifest
+    fall make trust-manifest
+  link checkers-agree, like boolean
+    fall false
+  link error-code, like text
+    fall ''
+  link error-message, like text
+    fall ''
+
+task sorted-unique-text-list, mark private
+  take items, like list, like text
   like list, like text
 
-  walk target
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+  flex unique-items, like list, like text
+    make list
+  walk items
     take item
+    case not(seen.has(item))
+      seen.set(item, true)
+      unique-items.push(item)
+  back sort(unique-items, from-texts)
 
-    case is-equal(item, value)
-      back target
+task text-sets-equal, mark private
+  take left, like list, like text
+  take right, like list, like text
+  like boolean
 
-  target.push(value)
-  back target
+  firm left-sorted, sorted-unique-text-list(left)
+  firm right-sorted, sorted-unique-text-list(right)
+  case is-different(left-sorted.length, right-sorted.length)
+    back false
+  flex index, 0
+  walk case, is-below(index, left-sorted.length)
+    case is-different(left-sorted.get(index), right-sorted.get(index))
+      back false
+    save index, add(index, 1)
+  back true
+
+task extract-json-text-list, mark private
+  take container, like unknown
+  take key, like text
+  like list, like text
+
+  flex values, like list, like text
+    make list
+  firm field-value, independent-json-get-field(container, key)
+  case independent-json-is-array(field-value)
+    firm count, array-size(field-value)
+    flex index, 0
+    walk case, is-below(index, count)
+      firm element, array-item(field-value, index)
+      case independent-json-is-text(element)
+        values.push(independent-json-as-text(element))
+      save index, add(index, 1)
+  back values
+
+task invoke-rust-checker-b, mark private
+  take micro-bytes, like bytes
+  take policy, like verify-policy
+  like external-checker-outcome
+
+  flex binary-path, 'fate-verify-min'
+  case has-variable('FATE_VERIFY_MIN_BIN')
+    firm configured, variable('FATE_VERIFY_MIN_BIN')
+    case is-present(configured)
+      save binary-path, configured
+
+  flex argument-list, like list, like text
+    make list
+  argument-list.push('--stdin-hex')
+  argument-list.push('--format')
+  argument-list.push('json')
+  case is-present(policy.expected-lock-digest)
+    argument-list.push('--expected-lock-hash')
+    argument-list.push(policy.expected-lock-digest)
+  case not(policy.enforce-pure-constructive)
+    argument-list.push('--allow-all-axioms')
+  walk policy.allowed-axioms
+    take axiom-name
+    argument-list.push('--allow-axiom')
+    argument-list.push(axiom-name)
+  argument-list.push('--step-limit')
+  argument-list.push('{policy.step-limit}')
+
+  firm hex-payload, independent-bytes-to-hex(micro-bytes)
+  flex invoked, false
+  flex exit-code, -1
+  flex stdout-text, ''
+  flex spawn-error, ''
+
+  fork
+    mark unsafe
+    firm ran
+      run-wait
+        bind command, binary-path
+        bind argument-list
+        bind input, hex-payload
+    save invoked, true
+    save exit-code, ran.code
+    save stdout-text, independent-bytes-to-text(ran.output)
+
+  halt take
+    take problem
+    save invoked, false
+    save spawn-error, 'External Rust checker "{binary-path}" could not be started'
+
+  case not(invoked)
+    back
+      make external-checker-outcome
+        bind invoked, false
+        bind failure-reason, spawn-error
+
+  flex parsed-ok, false
+  flex manifest, make trust-manifest
+  flex parse-error, ''
+
+  fork
+    mark unsafe
+    firm parsed, independent-json-parse(stdout-text)
+    case independent-json-is-object(parsed)
+      firm accepted, independent-json-field-boolean(parsed, 'ok')
+      firm verified-number, independent-json-field-number(parsed, 'verified_count')
+      firm verified-count, to-number(round-down(verified-number))
+      firm error-code, independent-json-field-text(parsed, 'error_code')
+      firm axioms, extract-json-text-list(parsed, 'axioms')
+      firm open-claims, extract-json-text-list(parsed, 'open_claims')
+      firm oracles, extract-json-text-list(parsed, 'oracles')
+      save manifest
+        make trust-manifest
+          bind ok, and(accepted, is-same(exit-code, 0))
+          bind axioms
+          bind open-claims
+          bind oracles
+          bind verified-count
+          bind error-code
+      save parsed-ok, true
+
+  halt take
+    take problem
+    save parsed-ok, false
+    save parse-error, 'External Rust checker emitted malformed JSON manifest'
+
+  case not(parsed-ok)
+    back
+      make external-checker-outcome
+        bind invoked, true
+        bind failure-reason, parse-error
+
+  back
+    make external-checker-outcome
+      bind invoked, true
+      bind manifest
+
+task manifests-agree, mark private
+  take left, like trust-manifest
+  take right, like trust-manifest
+  like boolean
+
+  back
+    and
+      is-same(left.ok, right.ok)
+      is-same(left.verified-count, right.verified-count)
+      text-sets-equal(left.axioms, right.axioms)
+      text-sets-equal(left.open-claims, right.open-claims)
+      text-sets-equal(left.oracles, right.oracles)
+
+# Dual-check canonical `.tproof-min` bytes with Checker A (frozen micro-kernel)
+# and Checker B (standalone zero-dependency Rust `fate-verify-min`).
+task independently-verify-micro-artifact
+  take raw-micro-bytes, like bytes
+  take policy, like verify-policy
+  take require-external-checker, like boolean
+    fall false
+  like dual-check-report
+
+  firm checker-a, verify-tproof-min(raw-micro-bytes, policy)
+  flex strict-external, require-external-checker
+  case has-variable('FATE_VERIFY_INDEPENDENT')
+    case is-same(variable('FATE_VERIFY_INDEPENDENT'), '1')
+      save strict-external, true
+
+  firm external, invoke-rust-checker-b(raw-micro-bytes, policy)
+  case and(not(external.invoked), strict-external)
+    back
+      make dual-check-report
+        bind ok, false
+        bind checker-a-manifest, checker-a
+        bind checker-b-invoked, false
+        bind checkers-agree, false
+        bind error-code, 'external-rust-checker-unavailable'
+        bind error-message, external.failure-reason
+
+  case and(external.invoked, is-present(external.failure-reason))
+    back
+      make dual-check-report
+        bind ok, false
+        bind checker-a-manifest, checker-a
+        bind checker-b-invoked, true
+        bind checkers-agree, false
+        bind error-code, 'external-rust-checker-malformed-output'
+        bind error-message, external.failure-reason
+
+  case external.invoked
+    firm agreed, manifests-agree(checker-a, external.manifest)
+    case not(agreed)
+      back
+        make dual-check-report
+          bind ok, false
+          bind checker-a-manifest, checker-a
+          bind checker-b-invoked, true
+          bind checker-b-manifest, external.manifest
+          bind checkers-agree, false
+          bind error-code, 'dual-checker-disagreement'
+          bind error-message
+            'Checker A ({checker-a.error-code}) and Rust Checker B ({external.manifest.error-code}) disagreed'
+    back
+      make dual-check-report
+        bind ok, and(checker-a.ok, external.manifest.ok)
+        bind checker-a-manifest, checker-a
+        bind checker-b-invoked, true
+        bind checker-b-manifest, external.manifest
+        bind checkers-agree, true
+        bind error-code, checker-a.error-code
+        bind error-message, checker-a.error-code
+
+  back
+    make dual-check-report
+      bind ok, checker-a.ok
+      bind checker-a-manifest, checker-a
+      bind checker-b-invoked, false
+      bind checkers-agree, checker-a.ok
+      bind error-code, checker-a.error-code
+      bind error-message, checker-a.error-code
 
 task make-failed-audit-report, mark private
   take message, like text
@@ -105,6 +378,19 @@ task make-failed-audit-report, mark private
       bind theorem-audits, make list
       bind error-message, message
 
+task is-tproof-min-header, mark private
+  take raw-bytes, like bytes
+  like boolean
+
+  case is-below(independent-bytes-length(raw-bytes), 4)
+    back false
+  firm magic-slice
+    independent-bytes-slice
+      bind value, raw-bytes
+      bind start, 0
+      bind end, 4
+  back is-same(independent-bytes-to-hex(magic-slice), '54504d4e')
+
 task independently-verify-proof-artifact
   take raw-tproof-bytes, like bytes
   take expected-kernel-abi-hash, like text
@@ -113,198 +399,147 @@ task independently-verify-proof-artifact
       like text
       like text
   take certificates, like list, like portable-certificate-bundle
-  take enforce-pure-constructive, like boolean, fall false
-  take allowed-axioms, like list, like text, fall make list
+  take enforce-pure-constructive, like boolean
+    fall false
+  take allowed-axioms, like list, like text
+    fall make list
   like independent-audit-report
 
-  # 1. Independently decode and SHA-256 tamper-verify raw binary artifact.
-  sift deserialize-tproof(raw-tproof-bytes, expected-kernel-abi-hash)
-    case error
-      back
-        make-failed-audit-report
-          bind message, 'Binary tproof integrity/decode failure: {value.message}'
-          bind version, 0
-          bind seal, ''
+  flex micro-bytes, raw-tproof-bytes
+  flex artifact-version, 1
+  flex module-seal, ''
+  flex lock-digest, frozen-kernel-lock-digest()
+  flex theorem-names, like list, like text
+    make list
 
-    case okay
-      take value, name decoded-module
-
-      # 2. Enforce exact format version agreement.
-      firm expected-version, tproof-format-version()
-
-      case is-unequal(decoded-module.format-version, expected-version)
-        back
-          make-failed-audit-report
-            bind message
-              'Unsupported tproof format version {decoded-module.format-version}'
-            bind version, decoded-module.format-version
-            bind seal, decoded-module.signature-seal
-
-      # 3. Reconstruct in a brand-new isolated kernel arena & environment.
-      firm fresh-arena, make-kernel-arena()
-      firm fresh-env, make-kernel-environment()
-
-      case enforce-pure-constructive
-        environment-set-axiom-policy
-          bind environment, fresh-env
-          bind policy-name, 'pure-constructive'
-          bind allowed-axioms, allowed-axioms
-          bind enforce, true
-
-      sift
-        load-tproof-into-arena decoded-module
-          fresh-env
-          fresh-arena
-          expected-import-seals
-
+  fork
+    case is-tproof-min-header(raw-tproof-bytes)
+      case is-same(expected-kernel-abi-hash.length, 64)
+        save lock-digest, expected-kernel-abi-hash
+      save module-seal, lock-digest
+    miss
+      sift deserialize-tproof(raw-tproof-bytes, expected-kernel-abi-hash)
         case error
           back
             make-failed-audit-report
-              bind message
-                'Failed to reload tproof into isolated kernel: {value.message}'
-              bind version, decoded-module.format-version
-              bind seal, decoded-module.signature-seal
+              bind message, 'Binary tproof integrity/decode failure: {value.message}'
+              bind version, 0
+              bind seal, ''
 
         case okay
-          # 4. Independently verify universe acyclicity on reloaded environment.
-          firm univ-check, check-universe-acyclicity(fresh-env)
-
-          case not(univ-check.acyclic)
+          take value, name decoded-module
+          firm expected-version, tproof-format-version()
+          case is-different(decoded-module.format-version, expected-version)
             back
               make-failed-audit-report
-                bind message
-                  'Universe cycle detected in reloaded artifact: {univ-check.message}'
+                bind message, 'Unsupported tproof format version {decoded-module.format-version}'
                 bind version, decoded-module.format-version
                 bind seal, decoded-module.signature-seal
 
-          # 5. Re-verify every theorem declaration inside the fresh kernel.
-          flex audits, like list, like independent-theorem-audit
-            make list
-          flex all-axioms, like list, like text
-            make list
-          flex all-open, like list, like text
-            make list
-          flex theorem-ok-count, 0
-          flex all-theorems-ok, true
-          flex first-err, ''
+          save artifact-version, decoded-module.format-version
+          save module-seal, decoded-module.signature-seal
 
-          walk fresh-env.declaration-order
-            take decl-name
+          walk decoded-module.import-seals
+            take imported
+            case expected-import-seals.has(imported.module-path)
+              firm expected-seal, expected-import-seals.get-or(imported.module-path, '')
+              case is-different(imported.signature-seal, expected-seal)
+                back
+                  make-failed-audit-report
+                    bind message, 'Import seal mismatch for "{imported.module-path}"'
+                    bind version, artifact-version
+                    bind seal, module-seal
 
-            case fresh-env.declarations.has(decl-name)
-              firm decl, fresh-env.declarations.get(decl-name)
+          firm lowered, lower-tproof-module-to-micro(decoded-module, lock-digest)
+          case not(lowered.ok)
+            back
+              make-failed-audit-report
+                bind message, 'Micro-kernel export failure ({lowered.error-code}): {lowered.error-message}'
+                bind version, artifact-version
+                bind seal, module-seal
 
-              sift decl.kind
-                case theorem-declaration
-                  sift decl.value-id
-                    case none
-                      save all-theorems-ok, false
+          save micro-bytes, lowered.raw-bytes
+          walk lowered.module.declarations
+            take declaration
+            case is-same(declaration.kind, 1)
+              theorem-names.push(declaration.name)
 
-                      case is-absent(first-err)
-                        save first-err, 'Theorem "{decl-name}" has no proof body'
+  firm policy
+    make verify-policy
+      bind expected-lock-digest, lock-digest
+      bind expected-import-seals, expected-import-seals
+      bind enforce-pure-constructive, enforce-pure-constructive
+      bind allowed-axioms, allowed-axioms
 
-                      audits.push
-                        make independent-theorem-audit
-                          bind theorem-name, decl-name
-                          bind accepted, false
-                          bind verdict, 'invalid'
-                          bind axiom-names, make list
-                          bind open-dependencies, make list
-                          bind detail, 'Missing proof term body'
+  firm dual
+    independently-verify-micro-artifact
+      bind raw-micro-bytes, micro-bytes
+      bind policy
+      bind require-external-checker, false
+  firm checker-a, dual.checker-a-manifest
+  firm all-axioms, sorted-unique-text-list(checker-a.axioms)
+  firm all-open, sorted-unique-text-list(checker-a.open-claims)
+  firm oracle-count, checker-a.oracles.length
 
-                    case some
-                      take value, name proof-term-id
+  flex all-ok, dual.ok
+  flex first-error, ''
+  case not(all-ok)
+    save first-error, 'Micro-kernel verification failed: {dual.error-message}'
 
-                      sift
-                        kernel-verify fresh-env
-                          fresh-arena
-                          decl-name
-                          proof-term-id
-                          decl.type-id
+  flex certificate-ok-count, 0
+  walk certificates
+    take bundle
+    firm replay-ok
+      verify-certificate-exact
+        bind envelope, bundle.certificate
+        bind expected-interface-digest, bundle.expected-interface-digest
+    fork
+      case replay-ok
+        save certificate-ok-count, add(certificate-ok-count, 1)
+      miss
+        save all-ok, false
+        case is-absent(first-error)
+          save first-error, 'Certificate replay failed for solver "{bundle.solver-name}"'
 
-                        case error
-                          save all-theorems-ok, false
+  flex audits, like list, like independent-theorem-audit
+    make list
+  flex theorem-verdict-text, 'verified'
+  case is-above(all-axioms.length, 0)
+    save theorem-verdict-text, 'axiomatic'
+  case is-above(all-open.length, 0)
+    save theorem-verdict-text, 'open'
+  case not(all-ok)
+    save theorem-verdict-text, 'invalid'
 
-                          case is-absent(first-err)
-                            save first-err
-                              'Kernel rejected "{decl-name}": {value.message}'
+  walk theorem-names
+    take theorem-name
+    audits.push
+      make independent-theorem-audit
+        bind theorem-name
+        bind accepted, all-ok
+        bind verdict, theorem-verdict-text
+        bind axiom-names, all-axioms
+        bind open-dependencies, all-open
+        bind detail, 'Independently checked by frozen micro-kernel'
 
-                          audits.push
-                            make independent-theorem-audit
-                              bind theorem-name, decl-name
-                              bind accepted, false
-                              bind verdict, 'invalid'
-                              bind axiom-names, make list
-                              bind open-dependencies, make list
-                              bind detail, value.message
+  flex final-verdict, make verification-verdict.verified
+  case is-above(all-axioms.length, 0)
+    save final-verdict, make verification-verdict.axiomatic
+  case is-above(all-open.length, 0)
+    save final-verdict, make verification-verdict.open
+  case or(not(all-ok), is-above(oracle-count, 0))
+    save final-verdict, make verification-verdict.invalid
 
-                        case okay
-                          take value, name verified-thm
-                          save theorem-ok-count, add(theorem-ok-count, 1)
-
-                          walk verified-thm.axiom-names
-                            take ax-name
-                            save all-axioms, append-unique-text(all-axioms, ax-name)
-
-                          walk verified-thm.open-dependencies
-                            take op-name
-                            save all-open, append-unique-text(all-open, op-name)
-
-                          audits.push
-                            make independent-theorem-audit
-                              bind theorem-name, decl-name
-                              bind accepted
-                                is-equal(verified-thm.verdict, 'verified')
-                              bind verdict, verified-thm.verdict
-                              bind axiom-names, verified-thm.axiom-names
-                              bind open-dependencies, verified-thm.open-dependencies
-                              bind detail
-                                'Independently re-verified by isolated kernel'
-
-                miss void
-
-          # 6. Replay every attached solver certificate via `cert-tcb`.
-          flex cert-ok-count, 0
-
-          walk certificates
-            take cert-bundle
-            firm replay-ok
-              verify-certificate-exact
-                bind envelope, cert-bundle.certificate
-                bind expected-interface-digest, cert-bundle.expected-interface-digest
-
-            fork
-              case replay-ok
-                save cert-ok-count, add(cert-ok-count, 1)
-              miss
-                save all-theorems-ok, false
-
-                case is-absent(first-err)
-                  save first-err
-                    'Certificate replay failed for solver "{cert-bundle.solver-name}"'
-
-          # 7. Compute final verdict with open-claim tainting & axioms.
-          flex final-verdict, make verification-verdict.verified
-
-          case is-above(all-axioms.length, 0)
-            save final-verdict, make verification-verdict.axiomatic
-
-          case is-above(all-open.length, 0)
-            save final-verdict, make verification-verdict.open
-
-          case not(all-theorems-ok)
-            save final-verdict, make verification-verdict.invalid
-
-          back
-            make independent-audit-report
-              bind kernel-agree, all-theorems-ok
-              bind verdict, final-verdict
-              bind artifact-version, decoded-module.format-version
-              bind module-seal, decoded-module.signature-seal
-              bind verified-theorems, theorem-ok-count
-              bind verified-certificates, cert-ok-count
-              bind axioms, all-axioms
-              bind open-dependencies, all-open
-              bind oracle-count, 0
-              bind theorem-audits, audits
-              bind error-message, first-err
+  back
+    make independent-audit-report
+      bind kernel-agree, all-ok
+      bind verdict, final-verdict
+      bind artifact-version
+      bind module-seal
+      bind verified-theorems, checker-a.verified-count
+      bind verified-certificates, certificate-ok-count
+      bind axioms, all-axioms
+      bind open-dependencies, all-open
+      bind oracle-count
+      bind theorem-audits, audits
+      bind error-message, first-error

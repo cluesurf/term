@@ -1,0 +1,329 @@
+# Deterministic simulation testing (DST) injectable port tests covering
+# `clock-port`, `filesystem-port`, `http-port`, `install-simulated-world`,
+# `with-simulated-world`, fault injection, replay determinism, and
+# deduplicated `@fate/base/test/{mock,snapshot}` delegation.
+mark stable
+
+load @fate/base/test/mock
+  find make-call-spy, name base-make-call-spy
+
+load @fate/base/test/snapshot
+  find compare, name base-compare
+  find format-block, name base-format-block
+  find parse-block, name base-parse-block
+
+load @fate/test/mock
+  find make-call-spy
+  find make-http-mock-response
+
+load @fate/test/snapshot
+  find compare
+  find format-block
+  find parse-block
+
+load @fate/test/simulate/base
+  find fault-bit-index
+  find fault-clock-skew
+  find fault-file-fsync-loss
+  find fault-file-io-error
+  find fault-file-torn-write
+  find fault-network-delay
+  find fault-network-drop
+  find make-empty-fault-mask
+  find set-fault-bit
+
+load @fate/test/simulate/network
+  find heal-partition
+  find partition-nodes
+
+load @fate/test/simulate/ports
+  find current-simulated-world
+  find fetch-port-text
+  find install-simulated-world
+  find make-port-http-request
+  find make-simulated-world
+  find persist-port-text
+  find port-filesystem-error
+  find port-http-error
+  find read-port-clock
+  find reset-simulated-world
+  find with-simulated-world
+
+test '@fate/test mock and snapshot delegate cleanly to canonical @fate/base/test'
+  firm spy-one, base-make-call-spy('base')
+  firm spy-two, make-call-spy('reexport')
+
+  spy-one.record('alpha')
+  spy-two.record('beta')
+
+  want is-equal(spy-one.call-count(), 1)
+  want is-equal(spy-two.call-count(), 1)
+  want spy-two.called-with('beta')
+
+  firm block, base-format-block('demo', 'line-1\n=== literal ===\nline-3')
+  firm same-block, format-block('demo', 'line-1\n=== literal ===\nline-3')
+
+  want is-same(block, same-block)
+
+  sift parse-block(block)
+    case none
+      want false
+    case some
+      take value, name entry
+      want is-same(entry.name, 'demo')
+      want is-same(entry.content, 'line-1\n=== literal ===\nline-3')
+
+  sift base-parse-block(block)
+    case none
+      want false
+    case some
+      take value, name entry
+      want is-same(entry.content, 'line-1\n=== literal ===\nline-3')
+
+  firm verified
+    compare
+      bind name, 'demo'
+      bind expected, 'a\nb'
+      bind actual, 'a\nb'
+  firm base-verified
+    base-compare
+      bind name, 'demo'
+      bind expected, 'a\nb'
+      bind actual, 'a\nb'
+
+  want verified.passed
+  want base-verified.passed
+
+test 'install-simulated-world and with-simulated-world manage ambient DST lifecycle cleanly'
+  reset-simulated-world()
+
+  sift current-simulated-world()
+    case none
+      want true
+    case some
+      want false
+
+  firm world-one, make-simulated-world(42)
+  firm world-two, make-simulated-world(99)
+
+  install-simulated-world(world-one)
+  want world-one.active
+
+  firm inside-seed
+    with-simulated-world
+      bind world, world-two
+      bind work
+        task read-inner-seed
+          like number
+
+          sift current-simulated-world()
+            case none
+              back -1
+            case some
+              take value, name active-world
+              back active-world.scheduler.seed
+
+  want is-equal(inside-seed, 99)
+  want not(world-two.active)
+  want world-one.active
+
+  reset-simulated-world()
+  want not(world-one.active)
+
+test 'simulated clock-port supports timers and deterministic clock-skew replay'
+  firm mask-one, make-empty-fault-mask()
+  set-fault-bit(mask-one, fault-bit-index(fault-clock-skew, 0), true)
+
+  firm mask-two, make-empty-fault-mask()
+  set-fault-bit(mask-two, fault-bit-index(fault-clock-skew, 0), true)
+
+  firm world-one, make-simulated-world(1337, mask-one)
+  firm world-two, make-simulated-world(1337, mask-two)
+
+  world-one.clock.advance-milliseconds(1000)
+  world-two.clock.advance-milliseconds(1000)
+
+  firm reading-one, read-port-clock(world-one.clock)
+  firm reading-two, read-port-clock(world-two.clock)
+
+  # Identical seed + mask yields byte-for-byte identical clock skew replay
+  want is-equal(reading-one, reading-two)
+  want is-equal(world-one.clock.skew-fault-count, 1)
+
+  firm timer-id, world-one.clock.schedule-timer(250, 'heartbeat')
+  want is-above(timer-id, 0)
+
+  world-one.clock.advance-milliseconds(250)
+  firm fired, world-one.clock.collect-due-timer-labels()
+
+  want is-equal(fired.length, 1)
+  want is-same(fired.get(0), 'heartbeat')
+
+test 'simulated filesystem-port models durability, crash recovery, torn writes, and fsync loss'
+  firm world, make-simulated-world(7)
+
+  # Durable write survives crash-and-reboot; unsynced write is lost
+  firm persisted
+    persist-port-text
+      bind filesystem, world.filesystem
+      bind path, '/state/durable.txt'
+      bind content, 'committed'
+
+  sift persisted
+    case error
+      want false
+    case okay
+      take value, name byte-count
+      want is-equal(byte-count, 9)
+
+  sift world.filesystem.write-text('/state/volatile.txt', 'unflushed')
+    case error
+      want false
+    case okay
+      void
+
+  firm lost-files, world.filesystem.crash-and-reboot()
+  want is-equal(lost-files, 1)
+  want world.filesystem.exists('/state/durable.txt')
+  want not(world.filesystem.exists('/state/volatile.txt'))
+
+  # Fault injection: torn write, I/O error, and fsync loss
+  firm fault-mask-fs, make-empty-fault-mask()
+  set-fault-bit(fault-mask-fs, fault-bit-index(fault-file-torn-write, 0), true)
+  set-fault-bit(fault-mask-fs, fault-bit-index(fault-file-io-error, 1), true)
+  set-fault-bit(fault-mask-fs, fault-bit-index(fault-file-fsync-loss, 0), true)
+
+  firm faulty-world, make-simulated-world(55, fault-mask-fs)
+
+  sift faulty-world.filesystem.write-text('/wal/log-0', 'abcdef123456')
+    case okay
+      want false
+    case error
+      take value, name problem
+      sift problem
+        case torn-write
+          want true
+        miss
+          want false
+
+  sift faulty-world.filesystem.write-text('/wal/log-1', 'second-write')
+    case okay
+      want false
+    case error
+      take value, name problem
+      sift problem
+        case io-error
+          want true
+        miss
+          want false
+
+  sift faulty-world.filesystem.sync-path('/wal/log-0')
+    case okay
+      want false
+    case error
+      take value, name problem
+      sift problem
+        case fsync-loss
+          want true
+        miss
+          want false
+
+test 'simulated http-port routes mock server replies and injects partition, drop, and timeout faults'
+  firm world, make-simulated-world(2025)
+
+  world.http-server.on-route
+    bind method, 'GET'
+    bind url-pattern, 'https://api.example/health'
+    bind response
+      make-http-mock-response
+        bind status, 200
+        bind body, 'healthy'
+
+  # Baseline healthy call through generic `http-port`
+  sift fetch-port-text(world.http, 'https://api.example/health')
+    case error
+      want false
+    case okay
+      take value, name body
+      want is-same(body, 'healthy')
+
+  # Network partition blocks HTTP traffic until healed
+  partition-nodes
+    bind network, world.network
+    bind first-node, 'node-0'
+    bind second-node, 'http-origin'
+
+  sift fetch-port-text(world.http, 'https://api.example/health')
+    case okay
+      want false
+    case error
+      take value, name problem
+      sift problem
+        case partitioned
+          want true
+        miss
+          want false
+
+  heal-partition
+    bind network, world.network
+    bind first-node, 'node-0'
+    bind second-node, 'http-origin'
+
+  sift fetch-port-text(world.http, 'https://api.example/health')
+    case error
+      want false
+    case okay
+      take value, name body
+      want is-same(body, 'healthy')
+
+  # Packet drop fault via fault-mask
+  firm drop-mask, make-empty-fault-mask()
+  set-fault-bit(drop-mask, fault-bit-index(fault-network-drop, 0), true)
+
+  firm drop-world, make-simulated-world(77, drop-mask)
+
+  sift fetch-port-text(drop-world.http, 'https://api.example/health')
+    case okay
+      want false
+    case error
+      take value, name problem
+      sift problem
+        case dropped
+          want true
+        miss
+          want false
+
+  # Delay fault exceeding tight timeout triggers `timeout`
+  firm delay-mask, make-empty-fault-mask()
+  set-fault-bit(delay-mask, fault-bit-index(fault-network-delay, 0), true)
+
+  firm delay-world, make-simulated-world(88, delay-mask)
+  save delay-world.http.timeout-milliseconds, 20
+
+  sift fetch-port-text(delay-world.http, 'https://api.example/health')
+    case okay
+      want false
+    case error
+      take value, name problem
+      sift problem
+        case timeout
+          want true
+        miss
+          want false
+
+  # Empty URL rejected fail-closed as invalid-request
+  firm bad-request
+    make-port-http-request
+      bind method, 'GET'
+      bind url, ''
+
+  sift world.http.send(bad-request)
+    case okay
+      want false
+    case error
+      take value, name problem
+      sift problem
+        case invalid-request
+          want true
+        miss
+          want false

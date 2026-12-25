@@ -1,0 +1,379 @@
+# Frozen 8-primitive micro-kernel facade and canonical `.tproof-min` binary verifier.
+# Imports ONLY @fate/base/{bytes,cryptography/digest,list}.
+# kernel-audit: graduate frozen 8-primitive micro-kernel wire decoder and verifier
+
+load @fate/base/bytes
+  find byte-at-or
+  find bytes
+  find decode-utf8
+  find length, name bytes-length
+  find slice, name bytes-slice
+  find to-hex, name bytes-to-hex
+
+load @fate/base/cryptography/digest
+  find digest-sha256-bytes-text
+
+load @fate/base/list
+  find list
+
+load ./ast
+  find import-seal
+  find kernel-declaration
+  find kernel-environment
+  find kernel-expression
+  find kernel-module
+  find make-named
+  find make-node
+  find make-variable
+  find pair-terms
+  find trust-manifest
+  find verify-policy
+
+load ./level
+  find check-universe-acyclicity
+
+load ./reduce
+  find expected-arity
+
+load ./check
+  find check-declaration
+
+form wire-reader, mark private
+  mark shared
+  link buffer, like bytes
+  link position, like number
+  link limit, like number
+  link environment, like kernel-environment
+  link strings, like list text
+    fall make list
+  link levels, like list kernel-expression
+    fall make list
+  link terms, like list kernel-expression
+    fall make list
+
+  task slice
+    take self
+    take count, like number
+    like bytes
+
+    flex start, 0
+    flex finish, 0
+    case and(is-absent(self.environment.error-code), is-minimum(count, 0), is-minimum(subtract(self.limit, self.position), count))
+      save start, self.position
+      save finish, add(start, count)
+      save self.position, finish
+    case is-different(subtract(finish, start), count)
+      self.environment.fail('unexpected-eof')
+    back
+      bytes-slice
+        bind value, self.buffer
+        bind start
+        bind end, finish
+
+  task u8
+    take self
+    like number
+
+    case or(is-present(self.environment.error-code), is-minimum(self.position, self.limit))
+      self.environment.fail('unexpected-eof')
+      back 0
+    firm offset, self.position
+    save self.position, add(offset, 1)
+    back
+      byte-at-or
+        bind value, self.buffer
+        bind index, offset
+        bind fallback, 0
+
+  task u32
+    take self
+    like number
+
+    firm b0, self.u8()
+    firm b1, self.u8()
+    firm b2, self.u8()
+    firm b3, self.u8()
+    firm low, add(b0, multiply(b1, 256))
+    firm high, add(multiply(b2, 65536), multiply(b3, 16777216))
+    back add(low, high)
+
+  task pick-text
+    take self
+    like text
+
+    firm id, self.u32()
+    case or(is-present(self.environment.error-code), is-below(id, 0), is-minimum(id, self.strings.length))
+      self.environment.fail('invalid-string-id')
+      back ''
+    back self.strings.get(id)
+
+  task pick-list
+    take self
+    take from-levels, like boolean
+    take count, like number
+    take upper, like number
+    like list kernel-expression
+
+    flex out, make list
+    flex cursor, 0
+    walk case, and(is-absent(self.environment.error-code), is-below(cursor, count))
+      firm id, self.u32()
+      case or(is-present(self.environment.error-code), is-below(id, 0), is-minimum(id, upper))
+        self.environment.fail('cyclic-dag-index')
+      case is-absent(self.environment.error-code)
+        fork
+          case from-levels
+            out.push(self.levels.get(id))
+          miss
+            out.push(self.terms.get(id))
+      save cursor, add(cursor, 1)
+    back out
+
+  task pick-levels
+    take self
+    take count, like number
+    take upper, like number
+    like list kernel-expression
+
+    back
+      self.pick-list
+        bind from-levels, true
+        bind count
+        bind upper
+
+  task pick-terms
+    take self
+    take count, like number
+    take upper, like number
+    like list kernel-expression
+
+    back
+      self.pick-list
+        bind from-levels, false
+        bind count
+        bind upper
+
+  task pick-term
+    take self
+    like kernel-expression
+
+    firm id, self.u32()
+    case or(is-present(self.environment.error-code), is-below(id, 0), is-minimum(id, self.terms.length))
+      back self.environment.fail-term('cyclic-dag-index')
+    back self.terms.get(id)
+
+  task text-list
+    take self
+    like list text
+
+    firm count, self.u32()
+    flex items, make list
+    flex cursor, 0
+    walk case, and(is-absent(self.environment.error-code), is-below(cursor, count))
+      items.push(self.pick-text())
+      save cursor, add(cursor, 1)
+    back items
+
+task decode-tproof-min
+  take raw-bytes, like bytes
+  take environment, like kernel-environment
+  like kernel-module
+
+  firm module, make kernel-module
+  firm total-length, bytes-length(raw-bytes)
+  case is-below(total-length, 72)
+    environment.fail('truncated-artifact')
+    back module
+  firm payload-length, subtract(total-length, 32)
+  firm reader
+    make wire-reader
+      bind buffer, raw-bytes
+      bind position, 0
+      bind limit, total-length
+      bind environment
+  firm payload-bytes, reader.slice(payload-length)
+  firm trailer-bytes, reader.slice(32)
+  case is-different(digest-sha256-bytes-text(payload-bytes), bytes-to-hex(trailer-bytes))
+    environment.fail('sha256-trailer-mismatch')
+    back module
+  save reader.position, 0
+  save reader.limit, payload-length
+  case is-different(bytes-to-hex(reader.slice(8)), '54504d4e01000000')
+    environment.fail('invalid-header')
+    back module
+  save module.lock-digest, bytes-to-hex(reader.slice(32))
+
+  firm string-count, reader.u32()
+  flex index, 0
+  walk case, and(is-absent(environment.error-code), is-below(index, string-count))
+    firm byte-count, reader.u32()
+    firm segment, reader.slice(byte-count)
+    case is-absent(environment.error-code)
+      sift decode-utf8(segment)
+        case none
+          environment.fail('invalid-utf8')
+        case some
+          take value, name decoded
+          reader.strings.push(decoded)
+    save index, add(index, 1)
+
+  firm level-count, reader.u32()
+  save index, 0
+  walk case, and(is-absent(environment.error-code), is-below(index, level-count))
+    firm tag, reader.u8()
+    case is-above(tag, 4)
+      environment.fail('invalid-level-tag')
+    case is-same(tag, 4)
+      reader.levels.push(make-named(34, reader.pick-text()))
+    case is-below(tag, 4)
+      flex child-count, tag
+      case is-same(tag, 3)
+        save child-count, 2
+      firm level-children, reader.pick-levels(child-count, index)
+      reader.levels.push(make-node(add(tag, 30), level-children))
+    save index, add(index, 1)
+
+  firm constraint-count, reader.u32()
+  save index, 0
+  walk case, and(is-absent(environment.error-code), is-below(index, constraint-count))
+    firm kind, reader.u8()
+    case is-same(kind, 0)
+      firm from-name, reader.pick-text()
+      firm to-name, reader.pick-text()
+      flex weight, reader.u32()
+      case is-minimum(weight, 2147483648)
+        save weight, subtract(weight, 4294967296)
+      module.constraints.push(make-node(35, pair-terms(make-named(34, from-name), make-named(34, to-name))).with-data(weight))
+    case is-same(kind, 1)
+      firm total-levels, reader.levels.length
+      firm imax-children, reader.pick-levels(3, total-levels)
+      module.constraints.push(make-node(36, imax-children))
+    case is-above(kind, 1)
+      environment.fail('unsupported-universe-constraint')
+    save index, add(index, 1)
+
+  firm term-count, reader.u32()
+  save index, 0
+  walk case, and(is-absent(environment.error-code), is-below(index, term-count))
+    firm tag, reader.u8()
+    firm arity, expected-arity(tag)
+    case is-below(arity, 0)
+      environment.fail('invalid-expression-tag')
+    case is-absent(environment.error-code)
+      case is-same(tag, 0)
+        firm var-index, reader.u32()
+        reader.terms.push(make-variable(var-index))
+      case is-same(tag, 1)
+        firm const-name, reader.pick-text()
+        reader.terms.push(make-named(1, const-name))
+      case is-same(tag, 2)
+        firm total-levels, reader.levels.length
+        firm sort-level, reader.pick-levels(1, total-levels)
+        reader.terms.push(make-node(2, sort-level))
+      case is-above(tag, 2)
+        flex quantity, 2
+        case or(is-same(tag, 3), is-same(tag, 4))
+          save quantity, reader.u8()
+          case is-above(quantity, 2)
+            environment.fail('invalid-quantity-tag')
+        firm term-children, reader.pick-terms(arity, index)
+        reader.terms.push(make-node(tag, term-children).with-data(quantity))
+    save index, add(index, 1)
+
+  firm declaration-count, reader.u32()
+  save index, 0
+  walk case, and(is-absent(environment.error-code), is-below(index, declaration-count))
+    firm kind, reader.u8()
+    firm name, reader.pick-text()
+    firm ignored-params, reader.u32()
+    firm expected-type, reader.pick-term()
+    firm has-value-byte, reader.u8()
+    case or(is-above(kind, 2), is-above(has-value-byte, 1))
+      environment.fail('invalid-declaration')
+    flex value-term, make kernel-expression
+    case is-same(has-value-byte, 1)
+      save value-term, reader.pick-term()
+    firm axiom-flags, reader.u32()
+    module.declarations.push
+      make kernel-declaration
+        bind kind
+        bind name
+        bind expected-type
+        bind value, value-term
+        bind axiom-flags
+    save index, add(index, 1)
+
+  save module.declared-axioms, reader.text-list()
+  save module.declared-open-claims, reader.text-list()
+  save module.declared-oracles, reader.text-list()
+  firm seal-count, reader.u32()
+  save index, 0
+  walk case, and(is-absent(environment.error-code), is-below(index, seal-count))
+    firm module-path, reader.pick-text()
+    firm seal-digest, bytes-to-hex(reader.slice(32))
+    module.import-seals.push
+      make import-seal
+        bind module-path
+        bind digest, seal-digest
+    save index, add(index, 1)
+  case and(is-absent(environment.error-code), is-different(reader.position, reader.limit))
+    environment.fail('trailing-bytes')
+  back module
+
+task verify-module
+  take module, like kernel-module
+  take policy, like verify-policy
+  like trust-manifest
+
+  firm environment
+    make kernel-environment
+      bind enforce-pure-constructive, policy.enforce-pure-constructive
+      bind remaining, policy.step-limit
+  walk policy.allowed-axioms
+    take axiom-name
+    environment.allowed-set.set(axiom-name, true)
+  case and(is-present(policy.expected-lock-digest), is-different(module.lock-digest, policy.expected-lock-digest))
+    environment.fail('kernel-lock-digest-mismatch')
+  case is-above(module.declared-open-claims.length, 0)
+    environment.fail('open-claims-forbidden')
+  case is-above(module.declared-oracles.length, 0)
+    environment.fail('oracles-forbidden')
+  walk module.import-seals
+    take seal
+    case and(policy.expected-import-seals.has(seal.module-path), is-different(policy.expected-import-seals.get-or(seal.module-path, ''), seal.digest))
+      environment.fail('import-seal-mismatch')
+  case is-absent(environment.error-code)
+    check-universe-acyclicity(module.constraints, environment)
+  flex verified-count, 0
+  walk module.declarations
+    take declaration
+    case and(is-absent(environment.error-code), check-declaration(environment, declaration), is-same(declaration.kind, 1))
+      save verified-count, add(verified-count, 1)
+  walk module.declared-axioms
+    take axiom-name
+    case and(is-absent(environment.error-code), environment.enforce-pure-constructive, not(environment.allowed-set.has(axiom-name)))
+      environment.fail('axiom-not-allowed')
+    environment.axiom-seen.set(axiom-name, true)
+  case is-present(environment.error-code)
+    back
+      make trust-manifest
+        bind error-code, environment.error-code
+  back
+    make trust-manifest
+      bind ok, true
+      bind axioms, environment.axiom-seen.keys()
+      bind import-seals, module.import-seals
+      bind verified-count
+
+task verify-tproof-min
+  take raw-bytes, like bytes
+  take policy, like verify-policy
+  like trust-manifest
+
+  firm environment, make kernel-environment
+  firm module, decode-tproof-min(raw-bytes, environment)
+  case is-present(environment.error-code)
+    back
+      make trust-manifest
+        bind error-code, environment.error-code
+  back verify-module(module, policy)

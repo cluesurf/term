@@ -1,6 +1,7 @@
+// minimal-shim-ok: thin node:crypto wrapper for extended symmetric, KDF, ECDH, and ECDSA primitives
 // Extended cryptographic primitives over node:crypto (AEAD, interop AES-CBC/CTR,
 // SHA-2/SHA-3/BLAKE2/legacy digests, HMAC, HKDF, PBKDF2, scrypt, zeroize,
-// Ed25519/X25519 public derivation, and NIST ECDH).
+// Ed25519/X25519 public derivation, and NIST ECDH/ECDSA).
 // Reached only through @fate/base/cryptography/*.
 import * as cryptographyNodeCrypto from 'node:crypto'
 
@@ -21,6 +22,12 @@ const cryptography = (() => {
       plainBytes: Uint8Array,
       aadBytes: Uint8Array,
     ): Uint8Array => {
+      if (keyBytes.length !== 16 && keyBytes.length !== 32) {
+        throw new Error('AES-GCM key must be 16 or 32 bytes')
+      }
+      if (nonceBytes.length !== 12) {
+        throw new Error('AES-GCM nonce must be 12 bytes')
+      }
       const algorithm = keyBytes.length === 16 ? 'aes-128-gcm' : 'aes-256-gcm'
       const cipher = cryptographyNodeCrypto.createCipheriv(
         algorithm,
@@ -39,6 +46,12 @@ const cryptography = (() => {
       cipherBytes: Uint8Array,
       aadBytes: Uint8Array,
     ): Uint8Array => {
+      if (keyBytes.length !== 16 && keyBytes.length !== 32) {
+        throw new Error('AES-GCM key must be 16 or 32 bytes')
+      }
+      if (nonceBytes.length !== 12) {
+        throw new Error('AES-GCM nonce must be 12 bytes')
+      }
       if (cipherBytes.length < 16) throw new Error('ciphertext too short')
       const body = cipherBytes.subarray(0, cipherBytes.length - 16)
       const tag = cipherBytes.subarray(cipherBytes.length - 16)
@@ -59,6 +72,12 @@ const cryptography = (() => {
       plainBytes: Uint8Array,
       aadBytes: Uint8Array,
     ): Uint8Array => {
+      if (keyBytes.length !== 32) {
+        throw new Error('ChaCha20-Poly1305 key must be 32 bytes')
+      }
+      if (nonceBytes.length !== 12) {
+        throw new Error('ChaCha20-Poly1305 nonce must be 12 bytes')
+      }
       const cipher = cryptographyNodeCrypto.createCipheriv(
         'chacha20-poly1305',
         keyBytes,
@@ -76,6 +95,12 @@ const cryptography = (() => {
       cipherBytes: Uint8Array,
       aadBytes: Uint8Array,
     ): Uint8Array => {
+      if (keyBytes.length !== 32) {
+        throw new Error('ChaCha20-Poly1305 key must be 32 bytes')
+      }
+      if (nonceBytes.length !== 12) {
+        throw new Error('ChaCha20-Poly1305 nonce must be 12 bytes')
+      }
       if (cipherBytes.length < 16) throw new Error('ciphertext too short')
       const body = cipherBytes.subarray(0, cipherBytes.length - 16)
       const tag = cipherBytes.subarray(cipherBytes.length - 16)
@@ -95,6 +120,12 @@ const cryptography = (() => {
       plainBytes: Uint8Array,
       usePadding: boolean,
     ): Uint8Array => {
+      if (keyBytes.length !== 16 && keyBytes.length !== 32) {
+        throw new Error('AES-CBC key must be 16 or 32 bytes')
+      }
+      if (ivBytes.length !== 16) {
+        throw new Error('AES-CBC IV must be 16 bytes')
+      }
       const algorithm = keyBytes.length === 16 ? 'aes-128-cbc' : 'aes-256-cbc'
       const cipher = cryptographyNodeCrypto.createCipheriv(algorithm, keyBytes, ivBytes)
       cipher.setAutoPadding(usePadding)
@@ -106,6 +137,12 @@ const cryptography = (() => {
       cipherBytes: Uint8Array,
       usePadding: boolean,
     ): Uint8Array => {
+      if (keyBytes.length !== 16 && keyBytes.length !== 32) {
+        throw new Error('AES-CBC key must be 16 or 32 bytes')
+      }
+      if (ivBytes.length !== 16) {
+        throw new Error('AES-CBC IV must be 16 bytes')
+      }
       const algorithm = keyBytes.length === 16 ? 'aes-128-cbc' : 'aes-256-cbc'
       const decipher = cryptographyNodeCrypto.createDecipheriv(algorithm, keyBytes, ivBytes)
       decipher.setAutoPadding(usePadding)
@@ -116,6 +153,12 @@ const cryptography = (() => {
       ivBytes: Uint8Array,
       dataBytes: Uint8Array,
     ): Uint8Array => {
+      if (keyBytes.length !== 32) {
+        throw new Error('AES-256-CTR key must be 32 bytes')
+      }
+      if (ivBytes.length !== 16) {
+        throw new Error('AES-256-CTR IV must be 16 bytes')
+      }
       const cipher = cryptographyNodeCrypto.createCipheriv('aes-256-ctr', keyBytes, ivBytes)
       return new Uint8Array(Buffer.concat([cipher.update(dataBytes), cipher.final()]))
     },
@@ -191,6 +234,9 @@ const cryptography = (() => {
       target.fill(0)
     },
     deriveEd25519PublicKey: (seedBytes: Uint8Array): Uint8Array => {
+      if (seedBytes.length !== 32) {
+        throw new Error('Ed25519 seed must be 32 bytes')
+      }
       const pkcs8 = Buffer.concat([ED25519_PKCS8_PREFIX, Buffer.from(seedBytes)])
       const privateKey = cryptographyNodeCrypto.createPrivateKey({
         key: pkcs8,
@@ -202,6 +248,9 @@ const cryptography = (() => {
       return new Uint8Array(spki.subarray(spki.length - 32))
     },
     deriveX25519PublicKey: (privateBytes: Uint8Array): Uint8Array => {
+      if (privateBytes.length !== 32) {
+        throw new Error('X25519 private key must be 32 bytes')
+      }
       const pkcs8 = Buffer.concat([X25519_PKCS8_PREFIX, Buffer.from(privateBytes)])
       const privateKey = cryptographyNodeCrypto.createPrivateKey({
         key: pkcs8,
@@ -213,6 +262,9 @@ const cryptography = (() => {
       return new Uint8Array(spki.subarray(spki.length - 32))
     },
     ecdhGeneratePrivatePem: (curveName: string): string => {
+      if (curveName !== 'p256' && curveName !== 'p384') {
+        throw new Error(`unsupported ECDH curve: ${curveName}`)
+      }
       const namedCurve = curveName === 'p384' ? 'secp384r1' : 'prime256v1'
       const pair = cryptographyNodeCrypto.generateKeyPairSync('ec', {
         namedCurve,
@@ -220,6 +272,18 @@ const cryptography = (() => {
         publicKeyEncoding: { type: 'spki', format: 'pem' },
       })
       return String(pair.privateKey)
+    },
+    ecdhGenerateKeypairPems: (curveName: string): string[] => {
+      if (curveName !== 'p256' && curveName !== 'p384') {
+        throw new Error(`unsupported ECDH curve: ${curveName}`)
+      }
+      const namedCurve = curveName === 'p384' ? 'secp384r1' : 'prime256v1'
+      const pair = cryptographyNodeCrypto.generateKeyPairSync('ec', {
+        namedCurve,
+        privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+        publicKeyEncoding: { type: 'spki', format: 'pem' },
+      })
+      return [String(pair.privateKey), String(pair.publicKey)]
     },
     ecdhDerivePublicPem: (privateKeyPem: string): string => {
       const publicKey = cryptographyNodeCrypto.createPublicKey(privateKeyPem)
@@ -233,6 +297,24 @@ const cryptography = (() => {
       const publicKey = cryptographyNodeCrypto.createPublicKey(peerPublicKeyPem)
       const secret = cryptographyNodeCrypto.diffieHellman({ privateKey, publicKey })
       return new Uint8Array(secret.buffer, secret.byteOffset, secret.byteLength)
+    },
+    ecdsaGenerateKeypairPems: (curveName: string): string[] => {
+      const curveMap: Record<string, string> = {
+        p256: 'prime256v1',
+        p384: 'secp384r1',
+        p521: 'secp521r1',
+        secp256k1: 'secp256k1',
+      }
+      const namedCurve = curveMap[curveName]
+      if (!namedCurve) {
+        throw new Error(`unsupported ECDSA curve: ${curveName}`)
+      }
+      const pair = cryptographyNodeCrypto.generateKeyPairSync('ec', {
+        namedCurve,
+        privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+        publicKeyEncoding: { type: 'spki', format: 'pem' },
+      })
+      return [String(pair.privateKey), String(pair.publicKey)]
     },
   }
 })()

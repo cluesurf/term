@@ -1,0 +1,1004 @@
+# Deterministic Core IR Evaluator Engine
+# (`deck/compiler/code/core/evaluate.fate`).
+#
+# Fuel-bounded deterministic interpreter for `core-program` delegating
+# exact arithmetic, comparisons, field lookups, and list methods to
+# `./values`.
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load ./ir
+  find core-decision-tree
+  find core-expression
+  find core-statement
+  find core-program
+
+load ./values
+  find core-value-field
+  find core-value
+  find core-eval-outcome
+  find core-task-entry
+  find core-block-signal
+  find make-core-int
+  find make-core-int-digits
+  find make-core-float
+  find make-core-bool
+  find make-core-text
+  find make-core-list
+  find eval-ok-value
+  find eval-error-msg
+  find core-value-canonical-text
+  find eval-compare-values
+  find eval-builtin-call
+  find eval-binary-values
+  find eval-unary-negate-value
+  find eval-compound-assign-values
+  find eval-field-lookup
+  find eval-list-method
+  find outcome-to-signal
+  find signal-to-outcome
+  find index-core-program-tasks
+  find index-core-variant-owners
+  find eval-build-record-value
+  find extract-subject-tag
+  find extract-subject-fields
+  find bind-decision-fields
+  find copy-value-env
+  find build-call-env
+
+form core-eval-state, mark shared
+  link tasks
+    like hash
+      like text
+      like core-task-entry
+  link variant-owners
+    like hash
+      like text
+      like text
+  link steps-remaining, like number
+  link steps-used, like number
+  link call-depth, like number
+
+task consume-step
+  mark private
+  take state, like core-eval-state
+  like boolean
+
+  case is-maximum(state.steps-remaining, 0)
+    back false
+  save state.steps-remaining, subtract(state.steps-remaining, 1)
+  save state.steps-used, add(state.steps-used, 1)
+  back true
+
+# roam-reason: bounded by state.steps-remaining (fails closed at <= 0)
+task eval-expr
+  mark private
+  mark roam
+  take state, like core-eval-state
+  take env
+    like hash
+      like text
+      like core-value
+  take node, like core-expression
+  like core-eval-outcome
+
+  case not(consume-step(state))
+    back
+      eval-error-msg
+        bind code, 'step-budget-exhausted'
+        bind message, 'Core evaluator step budget exhausted'
+        bind steps-used, state.steps-used
+
+  sift node
+    case expr-integer
+      take value
+      take digits
+      take arithmetic
+      firm v
+        make-core-int-digits
+          bind value
+          bind digits
+          bind arithmetic
+      back eval-ok-value(v, state.steps-used)
+    case expr-float
+      take value
+      back eval-ok-value(make-core-float(value), state.steps-used)
+    case expr-boolean
+      take value
+      back eval-ok-value(make-core-bool(value), state.steps-used)
+    case expr-text
+      take value
+      back eval-ok-value(make-core-text(value), state.steps-used)
+    case expr-unit
+      back eval-ok-value(make core-value.val-unit, state.steps-used)
+
+    case expr-variable
+      take name
+      case env.has(name)
+        back eval-ok-value(env.get(name), state.steps-used)
+      case state.tasks.has(name)
+        firm entry, state.tasks.get(name)
+        flex empty-names, like list, like text
+          make list
+        flex empty-vals, like list, like core-value
+          make list
+        firm fn-val
+          make core-value.val-closure
+            bind parameter-names, entry.parameter-names
+            bind body, entry.body
+            bind captured-names, empty-names
+            bind captured-values, empty-vals
+        back eval-ok-value(fn-val, state.steps-used)
+      back
+        eval-error-msg
+          bind code, 'unbound-variable'
+          bind message, 'Unbound variable "{name}" during Core evaluation'
+          bind steps-used, state.steps-used
+
+    case expr-arithmetic-binary
+      take operator
+      take arithmetic
+      take operands
+      firm left-out
+        eval-expr
+          bind state
+          bind env
+          bind node, operands.get(0)
+      sift left-out
+        case eval-ok
+          take value, name left-val
+          firm right-out
+            eval-expr
+              bind state
+              bind env
+              bind node, operands.get(1)
+          sift right-out
+            case eval-ok
+              take value, name right-val
+              back
+                eval-binary-values
+                  bind operator
+                  bind arithmetic
+                  bind left-val
+                  bind right-val
+                  bind steps-used, state.steps-used
+            miss back right-out
+        miss back left-out
+
+    case expr-arithmetic-unary
+      take arithmetic
+      take operands
+      firm inner-out
+        eval-expr
+          bind state
+          bind env
+          bind node, operands.get(0)
+      sift inner-out
+        case eval-ok
+          take value, name inner-val
+          back
+            eval-unary-negate-value
+              bind arithmetic
+              bind inner-val
+              bind steps-used, state.steps-used
+        miss back inner-out
+
+    case expr-compare
+      take operator
+      take operands
+      firm left-out
+        eval-expr
+          bind state
+          bind env
+          bind node, operands.get(0)
+      sift left-out
+        case eval-ok
+          take value, name left-val
+          firm right-out
+            eval-expr
+              bind state
+              bind env
+              bind node, operands.get(1)
+          sift right-out
+            case eval-ok
+              take value, name right-val
+              firm cmp-ok
+                eval-compare-values
+                  bind operator
+                  bind left-val
+                  bind right-val
+              back eval-ok-value(make-core-bool(cmp-ok), state.steps-used)
+            miss back right-out
+        miss back left-out
+
+    case expr-logic
+      take operator
+      take operands
+      firm first-out
+        eval-expr
+          bind state
+          bind env
+          bind node, operands.get(0)
+      sift first-out
+        case eval-ok
+          take value
+          sift value
+            case val-bool
+              take value, name flag
+              sift operator
+                case logic-not
+                  back eval-ok-value(make-core-bool(not(flag)), state.steps-used)
+                case logic-and
+                  case not(flag)
+                    back eval-ok-value(make-core-bool(false), state.steps-used)
+                  back
+                    eval-expr
+                      bind state
+                      bind env
+                      bind node, operands.get(1)
+                case logic-or
+                  case flag
+                    back eval-ok-value(make-core-bool(true), state.steps-used)
+                  back
+                    eval-expr
+                      bind state
+                      bind env
+                      bind node, operands.get(1)
+            miss void
+        miss back first-out
+      back
+        eval-error-msg
+          bind code, 'logic-error'
+          bind message, 'Boolean logic operand was not boolean'
+          bind steps-used, state.steps-used
+
+    case expr-list
+      take items
+      flex values, like list, like core-value
+        make list
+      walk items
+        take item
+        firm out
+          eval-expr
+            bind state
+            bind env
+            bind node, item
+        sift out
+          case eval-ok
+            take value
+            values.push(value)
+          miss back out
+      back eval-ok-value(make-core-list(values), state.steps-used)
+
+    case expr-record
+      take form-name
+      take variant-name
+      take fields
+      take base-values
+      flex eval-fields, like list, like core-value-field
+        make list
+      walk base-values
+        take base-expr
+        firm base-out
+          eval-expr
+            bind state
+            bind env
+            bind node, base-expr
+        sift base-out
+          case eval-ok
+            take value
+            sift value
+              case val-record
+                take fields, name base-fields
+                walk base-fields
+                  take bf
+                  eval-fields.push(bf)
+              miss void
+          miss back base-out
+      walk fields
+        take entry
+        firm out
+          eval-expr
+            bind state
+            bind env
+            bind node, entry.value
+        sift out
+          case eval-ok
+            take value
+            eval-fields.push
+              make core-value-field
+                bind name, entry.name
+                bind value
+          miss back out
+      firm built
+        eval-build-record-value
+          bind form-name
+          bind variant-name
+          bind eval-fields
+          bind variant-owners, state.variant-owners
+      back eval-ok-value(built, state.steps-used)
+
+    case expr-field
+      take targets
+      take field-name
+      take indices
+      firm target-out
+        eval-expr
+          bind state
+          bind env
+          bind node, targets.get(0)
+      sift target-out
+        case eval-ok
+          take value, name target-val
+          case is-above(indices.length, 0)
+            firm idx-out
+              eval-expr
+                bind state
+                bind env
+                bind node, indices.get(0)
+            sift idx-out
+              case eval-ok
+                take value, name idx-val
+                flex single-arg, like list, like core-value
+                  make list
+                single-arg.push(idx-val)
+                back
+                  eval-list-method
+                    bind recv, target-val
+                    bind method-name, 'get'
+                    bind arg-vals, single-arg
+                    bind steps-used, state.steps-used
+              miss back idx-out
+          back
+            eval-field-lookup
+              bind target-val
+              bind field-name
+              bind steps-used, state.steps-used
+        miss back target-out
+
+    case expr-closure
+      take parameters
+      take body
+      flex param-names, like list, like text
+        make list
+      walk parameters
+        take param
+        param-names.push(param.name)
+      flex cap-names, like list, like text
+        make list
+      flex cap-vals, like list, like core-value
+        make list
+      walk env.keys()
+        take k
+        cap-names.push(k)
+        cap-vals.push(env.get(k))
+      firm fn-val
+        make core-value.val-closure
+          bind parameter-names, param-names
+          bind body
+          bind captured-names, cap-names
+          bind captured-values, cap-vals
+      back eval-ok-value(fn-val, state.steps-used)
+
+    case expr-call
+      take callees
+      take arguments
+      flex arg-vals, like list, like core-value
+        make list
+      walk arguments
+        take arg-expr
+        firm out
+          eval-expr
+            bind state
+            bind env
+            bind node, arg-expr
+        sift out
+          case eval-ok
+            take value
+            arg-vals.push(value)
+          miss back out
+
+      firm callee-expr, callees.get(0)
+      sift callee-expr
+        case expr-field
+          take targets
+          take field-name
+          firm recv-out
+            eval-expr
+              bind state
+              bind env
+              bind node, targets.get(0)
+          sift recv-out
+            case eval-ok
+              take value, name recv
+              back
+                eval-list-method
+                  bind recv
+                  bind method-name, field-name
+                  bind arg-vals
+                  bind steps-used, state.steps-used
+            miss back recv-out
+
+        case expr-variable
+          take name, name callee-name
+          case env.has(callee-name)
+            sift env.get(callee-name)
+              case val-closure
+                take parameter-names
+                take body
+                take captured-names
+                take captured-values
+                back
+                  eval-invoke-body
+                    bind state
+                    bind parameter-names
+                    bind body
+                    bind captured-names
+                    bind captured-values
+                    bind arguments, arg-vals
+              miss void
+          case state.tasks.has(callee-name)
+            firm task-entry, state.tasks.get(callee-name)
+            flex empty-names, like list, like text
+              make list
+            flex empty-vals, like list, like core-value
+              make list
+            back
+              eval-invoke-body
+                bind state
+                bind parameter-names, task-entry.parameter-names
+                bind body, task-entry.body
+                bind captured-names, empty-names
+                bind captured-values, empty-vals
+                bind arguments, arg-vals
+          back
+            eval-builtin-call
+              bind name, callee-name
+              bind args, arg-vals
+              bind steps-used, state.steps-used
+        miss void
+
+      firm fn-out
+        eval-expr
+          bind state
+          bind env
+          bind node, callee-expr
+      sift fn-out
+        case eval-ok
+          take value
+          sift value
+            case val-closure
+              take parameter-names
+              take body
+              take captured-names
+              take captured-values
+              back
+                eval-invoke-body
+                  bind state
+                  bind parameter-names
+                  bind body
+                  bind captured-names
+                  bind captured-values
+                  bind arguments, arg-vals
+            miss void
+        miss back fn-out
+
+      back
+        eval-error-msg
+          bind code, 'not-callable'
+          bind message, 'Callee expression did not evaluate to a callable'
+          bind steps-used, state.steps-used
+
+    case expr-branch-value
+      take branches
+      take fallbacks
+      walk branches
+        take br
+        firm cond-out
+          eval-expr
+            bind state
+            bind env
+            bind node, br.condition
+        sift cond-out
+          case eval-ok
+            take value
+            sift value
+              case val-bool
+                take value, name cond-ok
+                case cond-ok
+                  back
+                    eval-expr
+                      bind state
+                      bind env
+                      bind node, br.value
+              miss void
+          miss back cond-out
+      case is-above(fallbacks.length, 0)
+        back
+          eval-expr
+            bind state
+            bind env
+            bind node, fallbacks.get(0)
+      back eval-ok-value(make core-value.val-unit, state.steps-used)
+
+    miss back eval-ok-value(make core-value.val-unit, state.steps-used)
+
+# roam-reason: bounded by state.steps-remaining and call-depth <= 64
+task eval-invoke-body
+  mark private
+  mark roam
+  take state, like core-eval-state
+  take parameter-names, like list, like text
+  take body, like list, like core-statement
+  take captured-names, like list, like text
+  take captured-values, like list, like core-value
+  take arguments, like list, like core-value
+  like core-eval-outcome
+
+  case is-above(state.call-depth, 64)
+    back
+      eval-error-msg
+        bind code, 'call-depth-exhausted'
+        bind message, 'Core evaluator recursion depth exceeded'
+        bind steps-used, state.steps-used
+
+  save state.call-depth, add(state.call-depth, 1)
+  firm call-env
+    build-call-env
+      bind captured-names
+      bind captured-values
+      bind parameter-names
+      bind arguments
+  firm sig
+    eval-block
+      bind state
+      bind env, call-env
+      bind statements, body
+  save state.call-depth, subtract(state.call-depth, 1)
+  back signal-to-outcome(sig, state.steps-used)
+
+# roam-reason: bounded by state.steps-remaining
+task eval-decision
+  mark private
+  mark roam
+  take state, like core-eval-state
+  take env
+    like hash
+      like text
+      like core-value
+  take subject-val, like core-value
+  take tree, like core-decision-tree
+  like core-block-signal
+
+  sift tree
+    case decision-leaf
+      take body
+      back
+        eval-block
+          bind state
+          bind env
+          bind statements, body
+    case decision-fail
+      take reason
+      back
+        make core-block-signal.sig-error
+          bind code, 'non-exhaustive-runtime'
+          bind message, reason
+    case decision-guard
+      take condition
+      take on-true
+      take on-false
+      firm cond-out
+        eval-expr
+          bind state
+          bind env
+          bind node, condition
+      sift cond-out
+        case eval-ok
+          take value
+          sift value
+            case val-bool
+              take value, name ok-flag
+              fork
+                case ok-flag
+                  back
+                    eval-decision
+                      bind state
+                      bind env
+                      bind subject-val
+                      bind tree, on-true.get(0)
+                miss
+                  back
+                    eval-decision
+                      bind state
+                      bind env
+                      bind subject-val
+                      bind tree, on-false.get(0)
+            miss void
+        miss back outcome-to-signal(cond-out)
+      back
+        make core-block-signal.sig-error
+          bind code, 'guard-eval-error'
+          bind message, 'Decision guard did not produce boolean'
+
+    case decision-switch
+      take branches
+      take defaults
+      firm subject-tag, extract-subject-tag(subject-val)
+      firm subject-fields, extract-subject-fields(subject-val)
+      walk branches
+        take br
+        case is-same(br.tag, subject-tag)
+          firm arm-env, copy-value-env(env)
+          bind-decision-fields
+            bind arm-env
+            bind bindings, br.bindings
+            bind subject-fields
+          case is-above(br.next-nodes.length, 0)
+            back
+              eval-decision
+                bind state
+                bind env, arm-env
+                bind subject-val
+                bind tree, br.next-nodes.get(0)
+      case is-above(defaults.length, 0)
+        back
+          eval-decision
+            bind state
+            bind env
+            bind subject-val
+            bind tree, defaults.get(0)
+      back
+        make core-block-signal.sig-error
+          bind code, 'non-exhaustive-runtime'
+          bind message, 'No matching decision arm for tag "{subject-tag}"'
+
+# roam-reason: bounded by state.steps-remaining
+task eval-block
+  mark private
+  mark roam
+  take state, like core-eval-state
+  take env
+    like hash
+      like text
+      like core-value
+  take statements, like list, like core-statement
+  like core-block-signal
+
+  walk statements
+    take stmt
+    sift stmt
+      case stmt-bind
+        take name
+        take initializer
+        firm out
+          eval-expr
+            bind state
+            bind env
+            bind node, initializer
+        sift out
+          case eval-ok
+            take value
+            env.set(name, value)
+          miss back outcome-to-signal(out)
+
+      case stmt-assign
+        take target
+        take operator
+        take value
+        sift target
+          case expr-variable
+            take name
+            firm out
+              eval-expr
+                bind state
+                bind env
+                bind node, value
+            sift out
+              case eval-ok
+                take value, name rhs-val
+                flex cur-val, rhs-val
+                case env.has(name)
+                  save cur-val, env.get(name)
+                firm upd
+                  eval-compound-assign-values
+                    bind operator
+                    bind current-val, cur-val
+                    bind rhs-val
+                    bind steps-used, state.steps-used
+                sift upd
+                  case eval-ok
+                    take value, name next-v
+                    env.set(name, next-v)
+                  miss back outcome-to-signal(upd)
+              miss back outcome-to-signal(out)
+          miss void
+
+      case stmt-evaluate
+        take value
+        firm out
+          eval-expr
+            bind state
+            bind env
+            bind node, value
+        sift out
+          case eval-ok
+            void
+          miss back outcome-to-signal(out)
+
+      case stmt-branch
+        take condition
+        take then-body
+        take else-body
+        firm out
+          eval-expr
+            bind state
+            bind env
+            bind node, condition
+        sift out
+          case eval-ok
+            take value
+            sift value
+              case val-bool
+                take value, name cond-ok
+                flex sig, make core-block-signal.sig-continue-flow
+                fork
+                  case cond-ok
+                    save sig
+                      eval-block
+                        bind state
+                        bind env
+                        bind statements, then-body
+                  miss
+                    save sig
+                      eval-block
+                        bind state
+                        bind env
+                        bind statements, else-body
+                sift sig
+                  case sig-continue-flow
+                    void
+                  miss back sig
+              miss void
+          miss back outcome-to-signal(out)
+
+      case stmt-decision
+        take subject
+        take tree
+        firm out
+          eval-expr
+            bind state
+            bind env
+            bind node, subject
+        sift out
+          case eval-ok
+            take value, name subj-val
+            firm sig
+              eval-decision
+                bind state
+                bind env
+                bind subject-val, subj-val
+                bind tree
+            sift sig
+              case sig-continue-flow
+                void
+              miss back sig
+          miss back outcome-to-signal(out)
+
+      case stmt-while
+        take condition
+        take body
+        walk case, true
+          case not(consume-step(state))
+            back
+              make core-block-signal.sig-error
+                bind code, 'step-budget-exhausted'
+                bind message, 'While loop step budget exhausted'
+          flex keep-going, false
+          firm out
+            eval-expr
+              bind state
+              bind env
+              bind node, condition
+          sift out
+            case eval-ok
+              take value
+              sift value
+                case val-bool
+                  take value, name flag
+                  save keep-going, flag
+                miss void
+            miss back outcome-to-signal(out)
+          case not(keep-going)
+            halt
+          firm sig
+            eval-block
+              bind state
+              bind env
+              bind statements, body
+          sift sig
+            case sig-continue-flow
+              void
+            case sig-continue
+              void
+            case sig-break
+              halt
+            miss back sig
+
+      case stmt-for-each
+        take item-name
+        take index-name
+        take iterable
+        take body
+        firm out
+          eval-expr
+            bind state
+            bind env
+            bind node, iterable
+        sift out
+          case eval-ok
+            take value
+            sift value
+              case val-list
+                take items
+                flex idx, 0
+                walk items
+                  take elem
+                  env.set(item-name, elem)
+                  case is-present(index-name)
+                    env.set(index-name, make-core-int(idx))
+                  firm sig
+                    eval-block
+                      bind state
+                      bind env
+                      bind statements, body
+                  save idx, add(idx, 1)
+                  sift sig
+                    case sig-continue-flow
+                      void
+                    case sig-continue
+                      void
+                    case sig-break
+                      halt
+                    miss back sig
+              miss void
+          miss back outcome-to-signal(out)
+
+      case stmt-risk
+        take body
+        take handlers
+        take end-body
+        flex sig
+          eval-block
+            bind state
+            bind env
+            bind statements, body
+        sift sig
+          case sig-halt
+            take form-name
+            take message
+            walk handlers
+              take handler
+              case or(is-absent(handler.form-name), is-same(handler.form-name, form-name))
+                firm handler-env, copy-value-env(env)
+                case is-present(handler.binding-name)
+                  handler-env.set(handler.binding-name, make-core-text(message))
+                save sig
+                  eval-block
+                    bind state
+                    bind env, handler-env
+                    bind statements, handler.body
+                halt
+          miss void
+        case is-above(end-body.length, 0)
+          eval-block
+            bind state
+            bind env
+            bind statements, end-body
+        sift sig
+          case sig-continue-flow
+            void
+          miss back sig
+
+      case stmt-halt
+        take value
+        take form-name
+        flex msg, ''
+        sift
+          eval-expr
+            bind state
+            bind env
+            bind node, value
+          case eval-ok
+            take value, name raised
+            save msg, core-value-canonical-text(raised)
+          miss void
+        back
+          make core-block-signal.sig-halt
+            bind form-name
+            bind message, msg
+
+      case stmt-return
+        take value
+        sift value
+          case some
+            take inner
+            firm out
+              eval-expr
+                bind state
+                bind env
+                bind node, inner
+            sift out
+              case eval-ok
+                take value, name ret-val
+                back
+                  make core-block-signal.sig-return
+                    bind value, ret-val
+              miss back outcome-to-signal(out)
+          case none
+            back
+              make core-block-signal.sig-return
+                bind value, make core-value.val-unit
+
+      case stmt-break
+        take label
+        back
+          make core-block-signal.sig-break
+            bind label
+      case stmt-continue
+        take label
+        back
+          make core-block-signal.sig-continue
+            bind label
+      case stmt-hold
+        void
+      case stmt-task
+        void
+      case stmt-form
+        void
+
+  back make core-block-signal.sig-continue-flow
+
+task evaluate-core-task
+  take program, like core-program
+  take task-name, like text
+  take arguments, like list, like core-value
+  take step-budget, like number
+    fall 50000
+  like core-eval-outcome
+
+  firm tasks, index-core-program-tasks(program)
+  firm variant-owners, index-core-variant-owners(program)
+
+  case not(tasks.has(task-name))
+    back
+      eval-error-msg
+        bind code, 'missing-task'
+        bind message, 'Task "{task-name}" not found in Core IR program'
+        bind steps-used, 0
+
+  firm state
+    make core-eval-state
+      bind tasks
+      bind variant-owners
+      bind steps-remaining, step-budget
+      bind steps-used, 0
+      bind call-depth, 0
+  firm entry, tasks.get(task-name)
+  flex empty-names, like list, like text
+    make list
+  flex empty-vals, like list, like core-value
+    make list
+
+  back
+    eval-invoke-body
+      bind state
+      bind parameter-names, entry.parameter-names
+      bind body, entry.body
+      bind captured-names, empty-names
+      bind captured-values, empty-vals
+      bind arguments

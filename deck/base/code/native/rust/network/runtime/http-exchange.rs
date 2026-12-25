@@ -1,23 +1,15 @@
+// minimal-shim-ok: reqwest::blocking HTTP exchange with PinnedSafeDnsResolver, safe redirect policy, and monotonic deadlines
 // HTTP over reqwest's blocking client: whole requests, and exchanges held by number on the program's one thread.
 // `request` sends a text body and answers `ok`, the status, the body as text, then each response header as a
 // lower-case name and its value. `open` sends the request, its body as bytes (none when empty), redirects followed
 // only under `follow` (else reqwest's `Policy::none`, which answers the redirect as it is), and answers `ok`, the
-// exchange's number, the status, then each response header the same way. Either answers `timeout` / `outage` and the
-// host's message instead. An exchange's body stays unread: `read` drains up to `room` bytes of it, `read_part` takes
-// the next available bytes as they arrive (at most `room`, waiting at most `piece_timeout` ms when non-negative,
-// answering prior bytes before any drop fault), `fault` says after each read whether it broke off (and lets go of an
-// exchange whose body ended), `cancel` drops it unread. The public http module (base/code/network/http.tree) raises
-// from these, so every backend answers alike.
-//
-// Two shared blocking clients (follow and no-follow) are initialized once via OnceLock so requests reuse their
-// connection pools and worker runtime instead of building a new client per call; each request sets its own timeout
-// on the RequestBuilder alongside the total-answer deadline enforced by `within`.
-//
-// The send and each read are HANDED BACK (`crate::__term_hand_back`, decision 001), as runtime/http.rs's request is:
-// they run on the runtime's pool and the waiting task resumes on the program's thread, so other jobs run meanwhile. A
-// read takes the response out of the table, moves it to the pool and back, and puts it back when the body goes on.
+// exchange's number, the status, then each response header the same way. Either answers `refused` / `timeout` / `outage`
+// and the host's message instead. All connections resolve DNS once through `PinnedSafeDnsResolver` and pin directly to
+// validated SocketAddrs so DNS rebinding is impossible.
 #[allow(dead_code)]
 mod http_exchange {
+    // runtime-include: ../../runtime/http-dns-pin.rs
+
     type Header = ::std::rc::Rc<::std::cell::RefCell<crate::TermMap<String, String>>>;
 
     struct Held {
@@ -28,9 +20,13 @@ mod http_exchange {
         timeout: i64,
     }
 
-    static CLIENT_FOLLOW: ::std::sync::OnceLock<Result<::reqwest::blocking::Client, String>> =
+    static CLIENT_STRICT_FOLLOW: ::std::sync::OnceLock<Result<::reqwest::blocking::Client, String>> =
         ::std::sync::OnceLock::new();
-    static CLIENT_NO_FOLLOW: ::std::sync::OnceLock<Result<::reqwest::blocking::Client, String>> =
+    static CLIENT_STRICT_NO_FOLLOW: ::std::sync::OnceLock<Result<::reqwest::blocking::Client, String>> =
+        ::std::sync::OnceLock::new();
+    static CLIENT_LOOPBACK_FOLLOW: ::std::sync::OnceLock<Result<::reqwest::blocking::Client, String>> =
+        ::std::sync::OnceLock::new();
+    static CLIENT_LOOPBACK_NO_FOLLOW: ::std::sync::OnceLock<Result<::reqwest::blocking::Client, String>> =
         ::std::sync::OnceLock::new();
 
     thread_local! {
@@ -40,6 +36,9 @@ mod http_exchange {
     }
 
     fn failed(error: &::reqwest::Error) -> Vec<String> {
+        if let Some(reason) = is_ssrf_refusal_error(error) {
+            return vec!["refused".to_string(), reason];
+        }
         vec![if error.is_timeout() { "timeout" } else { "outage" }.to_string(), error.to_string()]
     }
 
@@ -84,16 +83,23 @@ mod http_exchange {
         }
     }
 
-    fn shared_client(follow: bool) -> Result<&'static ::reqwest::blocking::Client, Vec<String>> {
-        let slot = if follow { &CLIENT_FOLLOW } else { &CLIENT_NO_FOLLOW };
+    fn shared_client(follow: bool, allow_loopback: bool) -> Result<&'static ::reqwest::blocking::Client, Vec<String>> {
+        let slot = match (follow, allow_loopback) {
+            (true, false) => &CLIENT_STRICT_FOLLOW,
+            (false, false) => &CLIENT_STRICT_NO_FOLLOW,
+            (true, true) => &CLIENT_LOOPBACK_FOLLOW,
+            (false, true) => &CLIENT_LOOPBACK_NO_FOLLOW,
+        };
         slot.get_or_init(|| {
             let policy = if follow {
-                ::reqwest::redirect::Policy::default()
+                safe_redirect_policy(allow_loopback)
             } else {
                 ::reqwest::redirect::Policy::none()
             };
             ::reqwest::blocking::Client::builder()
+                .dns_resolver(::std::sync::Arc::new(PinnedSafeDnsResolver { allow_loopback }))
                 .redirect(policy)
+                .no_proxy()
                 .build()
                 .map_err(|error| error.to_string())
         })
@@ -111,12 +117,27 @@ mod http_exchange {
     }
 
     pub async fn request(method: String, url: String, body: String, header: Header, timeout: i64) -> Vec<String> {
+        let allow_loopback = default_allow_loopback_for_url(&url);
+        request_pinned(method, url, body, header, timeout, allow_loopback).await
+    }
+
+    pub async fn request_pinned(
+        method: String,
+        url: String,
+        body: String,
+        header: Header,
+        timeout: i64,
+        allow_loopback: bool,
+    ) -> Vec<String> {
+        if let Err(reason) = validate_url_target(&url, allow_loopback) {
+            return vec!["refused".to_string(), reason];
+        }
         let deadline = deadline_of(timeout);
         // the headers read out on this thread: the map is the program's, and never crosses to a worker
         let pairs: Vec<(String, String)> =
             header.borrow().iter().map(|(name, value)| (name.clone(), value.clone())).collect();
         crate::__term_hand_back(move || {
-            match within(deadline, move || ask(method, url, body, pairs, timeout)) {
+            match within(deadline, move || ask(method, url, body, pairs, timeout, allow_loopback)) {
                 Ok(out) => out,
                 Err(true) => late(timeout),
                 Err(false) => vec!["outage".to_string(), "the request's thread ended without an answer".to_string()],
@@ -125,10 +146,16 @@ mod http_exchange {
         .await
     }
 
-    // the whole answer to a text request, its body read as text, as runtime/http.rs answered it (the redirects
-    // reqwest's default policy follows)
-    fn ask(method: String, url: String, body: String, header: Vec<(String, String)>, timeout: i64) -> Vec<String> {
-        let client = match shared_client(true) {
+    // the whole answer to a text request, its body read as text, pinned through PinnedSafeDnsResolver
+    fn ask(
+        method: String,
+        url: String,
+        body: String,
+        header: Vec<(String, String)>,
+        timeout: i64,
+        allow_loopback: bool,
+    ) -> Vec<String> {
+        let client = match shared_client(true, allow_loopback) {
             Ok(client) => client,
             Err(out) => return out,
         };
@@ -158,12 +185,28 @@ mod http_exchange {
     }
 
     pub async fn open(method: String, url: String, body: Vec<u8>, header: Header, timeout: i64, follow: bool) -> Vec<String> {
+        let allow_loopback = default_allow_loopback_for_url(&url);
+        open_pinned(method, url, body, header, timeout, follow, allow_loopback).await
+    }
+
+    pub async fn open_pinned(
+        method: String,
+        url: String,
+        body: Vec<u8>,
+        header: Header,
+        timeout: i64,
+        follow: bool,
+        allow_loopback: bool,
+    ) -> Vec<String> {
+        if let Err(reason) = validate_url_target(&url, allow_loopback) {
+            return vec!["refused".to_string(), reason];
+        }
         let deadline = deadline_of(timeout);
         // the headers read out on this thread: the map is the program's, and never crosses to a worker
         let pairs: Vec<(String, String)> =
             header.borrow().iter().map(|(name, value)| (name.clone(), value.clone())).collect();
         let sent = crate::__term_hand_back(move || {
-            match within(deadline, move || send(method, url, body, pairs, timeout, follow)) {
+            match within(deadline, move || send(method, url, body, pairs, timeout, follow, allow_loopback)) {
                 Ok(said) => said,
                 Err(true) => Err(late(timeout)),
                 Err(false) => Err(vec!["outage".to_string(), "the request's thread ended without an answer".to_string()]),
@@ -204,8 +247,9 @@ mod http_exchange {
         header: Vec<(String, String)>,
         timeout: i64,
         follow: bool,
+        allow_loopback: bool,
     ) -> Result<(Vec<String>, ::reqwest::blocking::Response), Vec<String>> {
-        let client = shared_client(follow)?;
+        let client = shared_client(follow, allow_loopback)?;
         let verb = method.parse::<::reqwest::Method>().unwrap_or(::reqwest::Method::GET);
         let mut builder = client
             .request(verb, &url)

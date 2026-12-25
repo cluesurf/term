@@ -1,0 +1,155 @@
+# RFC 7932 Brotli compression and decompression with bounded output protection.
+# Backed by minimal native shims where the host provides Brotli (Node.js
+# `node:zlib`, Cloudflare `nodejs_compat`) and fails closed with
+# `compression-error.unsupported` elsewhere.
+mark stable
+
+bear ./error
+
+load @fate/base/bytes
+  find bytes
+  find length, name bytes-length
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find contains
+  find starts-with
+  find substring
+  find rune-count
+
+load @fate/base/native/{platform}/compression/brotli
+  find brotli-is-supported
+  find brotli-compress-native
+  find brotli-decompress-native
+
+firm default-brotli-level, 4
+
+firm minimum-brotli-level, 0
+
+firm maximum-brotli-level, 11
+
+firm default-maximum-bytes, 16777216
+
+task classify-brotli-failure, mark private
+  take detail, like text
+  take limit, like number
+  like compression-error
+
+  case starts-with(detail, 'unsupported:')
+    firm reason
+      substring
+        bind value, detail
+        bind start-index, 12
+        bind end-index, rune-count(detail)
+    back
+      make compression-error.unsupported
+        bind reason, reason
+
+  case
+    or
+      starts-with(detail, 'limit-exceeded:')
+      contains(detail, 'ERR_BUFFER_TOO_LARGE')
+      contains(detail, 'maxOutputLength')
+      contains(detail, 'Cannot create a Buffer larger than')
+      contains(detail, 'passes the limit')
+    back
+      make compression-error.limit-exceeded
+        bind limit, limit
+
+  back
+    make compression-error.invalid-data
+      bind message, detail
+
+# True when the current target runtime provides synchronous Brotli support.
+task is-supported
+  like boolean
+
+  back brotli-is-supported()
+
+# Compress `data` using Brotli at quality `level` (`0..11`, default `4`).
+task compress
+  take data, like bytes
+  take level, like number
+    fall 4
+  like result
+    like bytes
+    like compression-error
+
+  case
+    or
+      is-below(level, minimum-brotli-level)
+      is-above(level, maximum-brotli-level)
+    back
+      make error
+        bind value
+          make compression-error.invalid-level
+            bind level, level
+            bind minimum, minimum-brotli-level
+            bind maximum, maximum-brotli-level
+
+  case not(brotli-is-supported())
+    back
+      make error
+        bind value
+          make compression-error.unsupported
+            bind reason, 'Brotli is not available on this target runtime'
+
+  fork
+    mark unsafe
+    firm output, brotli-compress-native(data, level)
+    back
+      make okay
+        bind value, output
+
+  halt take
+    take problem
+    back
+      make error
+        bind value, classify-brotli-failure(problem.note, 0)
+
+# Decompress Brotli `data`, failing closed with `limit-exceeded` if the
+# inflated payload would exceed `maximum-bytes` (default 16 MiB).
+task decompress
+  take data, like bytes
+  take maximum-bytes, like number
+    fall 16777216
+  like result
+    like bytes
+    like compression-error
+
+  case is-below(maximum-bytes, 0)
+    back
+      make error
+        bind value
+          make compression-error.invalid-data
+            bind message, 'maximum-bytes must not be negative'
+
+  case not(brotli-is-supported())
+    back
+      make error
+        bind value
+          make compression-error.unsupported
+            bind reason, 'Brotli is not available on this target runtime'
+
+  fork
+    mark unsafe
+    firm output, brotli-decompress-native(data, maximum-bytes)
+
+    case is-above(bytes-length(output), maximum-bytes)
+      back
+        make error
+          bind value
+            make compression-error.limit-exceeded
+              bind limit, maximum-bytes
+
+    back
+      make okay
+        bind value, output
+
+  halt take
+    take problem
+    back
+      make error
+        bind value, classify-brotli-failure(problem.note, maximum-bytes)

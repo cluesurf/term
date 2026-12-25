@@ -124,9 +124,141 @@ const composeHttpSignal = (
 
 const classifyHttpError = (error: unknown, timedOut: boolean): Array<string> => {
   const name = (error as { name?: unknown } | null)?.name
+  if (name === 'HttpBrowserRefusalError') {
+    return ['refused', String(error)]
+  }
   const kind = timedOut || name === 'TimeoutError' || name === 'AbortError' ? 'timeout' : 'outage'
   return [kind, String(error)]
 }
+
+const browserHttpIsBlockedHost = (rawHost: string, allowLoopback: boolean): boolean => {
+  const trimmed = rawHost.trim().toLowerCase()
+  if (trimmed.length === 0) return true
+  let host = trimmed
+  if (host.startsWith('[')) {
+    if (!host.endsWith(']')) return true
+    host = host.slice(1, -1)
+  }
+  const zone = host.indexOf('%')
+  if (zone >= 0) host = host.slice(0, zone)
+  while (host.endsWith('.')) host = host.slice(0, -1)
+  if (host.length === 0 || host.startsWith('-') || host.includes('[') || host.includes(']')) {
+    return true
+  }
+  if (
+    host === 'metadata.google.internal' ||
+    host === 'metadata.goog' ||
+    host === 'metadata' ||
+    host === 'instance-data' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    return true
+  }
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host === 'localhost.localdomain' ||
+    host === 'ip6-localhost' ||
+    host === 'ip6-loopback'
+  ) {
+    return !allowLoopback
+  }
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) {
+    const parts = host.split('.')
+    if (parts.some(p => p.length > 1 && p.startsWith('0'))) return true
+    const octets = parts.map(Number)
+    if (octets.some(o => o < 0 || o > 255)) return true
+    const [a, b, c] = octets as [number, number, number, number]
+    if (a === 127) return !allowLoopback
+    if (a === 0 || a === 10 || a >= 224) return true
+    if (a === 100 && b >= 64 && b <= 127) return true
+    if (a === 169 && b === 254) return true
+    if (a === 172 && b >= 16 && b <= 31) return true
+    if (a === 192 && (b === 168 || (b === 0 && c === 0))) return true
+    if (a === 198 && (b === 18 || b === 19)) return true
+    return false
+  }
+  if (/^(?:0x[0-9a-f]+|0[0-7]+|\d+)(?:\.(?:0x[0-9a-f]+|0[0-7]+|\d+)){0,3}$/.test(host)) {
+    return true
+  }
+  if (host.includes(':')) {
+    if (host === '::1' || host === '0:0:0:0:0:0:0:1') return !allowLoopback
+    if (
+      host === '::' ||
+      host.startsWith('::ffff:') ||
+      host.startsWith('0:0:0:0:0:ffff:') ||
+      host.startsWith('64:ff9b:') ||
+      host.startsWith('2002:') ||
+      host.startsWith('100::') ||
+      host.startsWith('fc') ||
+      host.startsWith('fd') ||
+      host.startsWith('fe8') ||
+      host.startsWith('fe9') ||
+      host.startsWith('fea') ||
+      host.startsWith('feb') ||
+      host.startsWith('fec') ||
+      host.startsWith('fed') ||
+      host.startsWith('fee') ||
+      host.startsWith('fef') ||
+      host.startsWith('ff')
+    ) {
+      return true
+    }
+    return false
+  }
+  return false
+}
+
+const browserHttpValidatePinnedUrl = (rawUrl: string, allowLoopback: boolean): string | null => {
+  const cleaned = rawUrl.trim()
+  if (cleaned.length === 0) return 'SSRF blocked: URL is empty'
+  for (let i = 0; i < cleaned.length; i += 1) {
+    const c = cleaned.charCodeAt(i)
+    if (c < 32 || c === 127) return 'SSRF blocked: URL contains control characters'
+  }
+  const sep = cleaned.indexOf('://')
+  if (sep > 0) {
+    const after = cleaned.slice(sep + 3)
+    const end = Math.min(
+      ...['/', '?', '#'].map(ch => {
+        const idx = after.indexOf(ch)
+        return idx < 0 ? after.length : idx
+      }),
+    )
+    const authority = after.slice(0, end)
+    if (authority.includes('@')) return 'SSRF blocked: URL credentials are disallowed'
+    const rawHost = authority.startsWith('[')
+      ? authority.slice(0, authority.indexOf(']') + 1 || authority.length)
+      : authority.split(':')[0] ?? ''
+    if (rawHost.length > 0 && browserHttpIsBlockedHost(rawHost, allowLoopback)) {
+      return `SSRF blocked: host ${rawHost} is disallowed`
+    }
+  }
+  let parsed: URL
+  try {
+    parsed = new URL(cleaned)
+  } catch {
+    return 'SSRF blocked: invalid URL'
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return `SSRF blocked: disallowed scheme ${parsed.protocol}`
+  }
+  if (parsed.username.length > 0 || parsed.password.length > 0) {
+    return 'SSRF blocked: URL credentials are disallowed'
+  }
+  if (browserHttpIsBlockedHost(parsed.hostname, allowLoopback)) {
+    return `SSRF blocked: host ${parsed.hostname} is disallowed`
+  }
+  return null
+}
+
+const BROWSER_HTTP_SENSITIVE_HEADERS = new Set([
+  'authorization',
+  'proxy-authorization',
+  'cookie',
+  'cookie2',
+])
 
 const http = {
   createAbortController: (): number => {
@@ -180,6 +312,98 @@ const http = {
         out.push(name.toLowerCase(), value)
       })
       return out
+    } catch (error) {
+      return classifyHttpError(error, composed.didTimeout())
+    } finally {
+      composed.cleanup()
+    }
+  },
+
+  requestPinned: async (
+    method: string,
+    url: string,
+    body: HttpRequestBody,
+    header: Map<string, string> | undefined,
+    timeout: number,
+    allowLoopback = false,
+    credentials?: HttpCredentialsPolicy,
+    signal?: AbortSignal | number,
+  ): Promise<Array<string>> => {
+    const initialErr = browserHttpValidatePinnedUrl(url, allowLoopback)
+    if (initialErr !== null) {
+      return ['refused', initialErr]
+    }
+    const composed = composeHttpSignal(timeout, signal)
+    let currentUrl = url
+    let currentMethod = method.toUpperCase()
+    let currentBody: HttpRequestBody | undefined = body
+    const outgoing = new Map<string, string>()
+    if (header !== undefined && header !== null) {
+      for (const [name, value] of header) {
+        outgoing.set(name, value)
+      }
+    }
+
+    try {
+      for (let hop = 0; hop <= 10; hop += 1) {
+        const hopErr = browserHttpValidatePinnedUrl(currentUrl, allowLoopback)
+        if (hopErr !== null) {
+          return ['refused', hopErr]
+        }
+        const prevOrigin = new URL(currentUrl).origin
+        const init: RequestInit = {
+          method: currentMethod,
+          headers: buildHttpHeaders(outgoing),
+          credentials: normalizeHttpCredentials(credentials),
+          signal: composed.signal,
+          redirect: 'manual',
+        }
+        if (currentBody !== undefined) {
+          attachHttpBody(init, currentBody)
+        }
+        const response = await fetch(currentUrl, init)
+        if (response.type === 'opaqueredirect') {
+          return ['refused', 'SSRF blocked: opaque cross-origin redirect cannot be verified']
+        }
+        const loc = response.headers.get('location')
+        if (
+          (response.status === 301 ||
+            response.status === 302 ||
+            response.status === 303 ||
+            response.status === 307 ||
+            response.status === 308) &&
+          loc !== null &&
+          loc.length > 0
+        ) {
+          if (hop >= 10) {
+            return ['outage', 'too many redirects']
+          }
+          const nextUrl = new URL(loc, currentUrl)
+          if (nextUrl.origin !== prevOrigin) {
+            for (const key of Array.from(outgoing.keys())) {
+              if (BROWSER_HTTP_SENSITIVE_HEADERS.has(key.toLowerCase())) {
+                outgoing.delete(key)
+              }
+            }
+          }
+          if (
+            response.status === 303 ||
+            ((response.status === 301 || response.status === 302) && currentMethod === 'POST')
+          ) {
+            currentMethod = 'GET'
+            currentBody = undefined
+          }
+          currentUrl = nextUrl.href
+          continue
+        }
+        const text = await response.text()
+        const out = ['ok', String(response.status), text]
+        response.headers.forEach((value, name) => {
+          out.push(name.toLowerCase(), value)
+        })
+        return out
+      }
+      return ['outage', 'too many redirects']
     } catch (error) {
       return classifyHttpError(error, composed.didTimeout())
     } finally {

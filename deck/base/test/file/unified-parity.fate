@@ -1,0 +1,549 @@
+# Unified cross-platform filesystem parity suite covering:
+# 1. Binary-safe `copy` and `move` (`Uint8Array` / raw bytes)
+# 2. Non-recursive default `remove` and `copy` plus typed `copy-options`
+#    and `remove-options`
+# 3. Crash-safe atomic writes routed through `@fate/base/system/atomic`
+# 4. Async `file.exists`, `file.stat`, real `file.metadata` timestamps
+#    and permissions, and non-blocking async `directory.list`
+# 5. Unified `@fate/base/file/confined` + `confined-directory` +
+#    `capability/folder` positive and adversarial CWE-22 / CWE-59
+#    negative controls (`..`, NUL, drive, backslash, symlink escape,
+#    dangling symlink, symlink write-through, quota attenuation)
+
+load @fate/base/bytes
+  find byte-at-or
+  find from-byte-list
+  find length, name bytes-length
+  find to-text, name bytes-to-text
+
+load @fate/base/capability/folder
+  find folder-read-text
+  find folder-write-text
+  find make-read-folder
+  find make-write-folder
+  find sub-write-folder
+
+load @fate/base/confined-directory
+  find open-confined-directory
+  find read-confined-text
+  find write-confined-text
+
+load @fate/base/directory
+  find directory-entry
+  find list, name directory-list
+  find make-directory
+  find remove, name directory-remove
+  find with-temporary
+
+load @fate/base/file
+  find copy, name file-copy
+  find copy-options
+  find exists, name file-exists
+  find metadata, name file-metadata
+  find move, name file-move
+  find read-bytes
+  find read-text
+  find remove, name file-remove
+  find remove-options
+  find stat, name file-stat
+  find write-bytes
+  find write-options
+  find write-result
+  find write-text
+
+load @fate/base/file/blocking
+  find make-folder-link
+
+load @fate/base/file/confined
+  find open, name open-confined
+
+load @fate/base/list
+  find list
+
+load @fate/base/path
+  find join, name path-join
+
+load @fate/base/text
+  find starts-with
+
+load @fate/base/text/unicode
+  find rune-to-text
+
+task binary-fixture-bytes, mark private
+  like bytes
+
+  flex octets
+    like list, like number
+    make list
+
+  octets.push(0)
+  octets.push(255)
+  octets.push(254)
+  octets.push(128)
+  octets.push(1)
+  octets.push(13)
+  octets.push(10)
+  octets.push(253)
+
+  back from-byte-list(octets)
+
+task octet-at, mark private
+  take data, like bytes
+  take index, like number
+  like number
+
+  back
+    byte-at-or
+      bind value, data
+      bind index, index
+      bind fallback, -1
+
+task has-entry-name, mark private
+  take entries
+    like list, like directory-entry
+  take expected, like text
+  like boolean
+
+  walk entries
+    take entry, like directory-entry
+
+    case is-same(entry.name, expected)
+      back true
+
+  back false
+
+test 'file: binary copy and move preserve arbitrary non-UTF-8 bytes'
+  firm outcome
+    with-temporary 'fate-binary-'
+      task run-binary
+        mark async
+        take root, like text
+        like boolean
+
+        firm source, path-join(root, 'source.bin')
+        firm copied, path-join(root, 'copied.bin')
+        firm moved, path-join(root, 'moved.bin')
+        firm expected, binary-fixture-bytes()
+
+        write-bytes source, expected
+          wait true
+        file-copy source, copied
+          wait true
+        file-move copied, moved
+          wait true
+
+        firm after-move, read-bytes(moved, wait true)
+        firm source-still-there, file-exists(source, wait true)
+        firm copied-still-there, file-exists(copied, wait true)
+        firm bytes-match
+          and
+            is-same(bytes-length(after-move), 8)
+            is-same(octet-at(after-move, 0), 0)
+            is-same(octet-at(after-move, 1), 255)
+            is-same(octet-at(after-move, 2), 254)
+            is-same(octet-at(after-move, 3), 128)
+            is-same(octet-at(after-move, 7), 253)
+
+        back and(bytes-match, source-still-there, not(copied-still-there))
+
+  want outcome.is-okay()
+  want outcome.unwrap()
+
+test 'file: copy and remove default to recursive false with typed options'
+  firm outcome
+    with-temporary 'fate-options-'
+      task run-options
+        mark async
+        take root, like text
+        like boolean
+
+        firm nested-dir, path-join(root, 'nested')
+        firm child-file, path-join(nested-dir, 'item.txt')
+        firm copy-non-rec, path-join(root, 'copy-non-rec')
+        firm copy-rec, path-join(root, 'copy-rec')
+
+        make-directory
+          bind path, nested-dir
+          bind recursive, true
+          wait true
+        write-text
+          bind path, child-file
+          bind content, 'keep-me'
+          bind options, make write-options
+          wait true
+
+        # Default copy (recursive: false) must not copy a directory tree.
+        fork
+          mark unsafe
+          file-copy nested-dir, copy-non-rec
+            wait true
+        halt take
+          take problem
+          firm ignored, problem
+
+        firm blocked-dir-copy
+          not(file-exists(path-join(copy-non-rec, 'item.txt'), wait true))
+
+        # Explicit recursive copy copies directory and child file.
+        firm rec-copy-options
+          make copy-options
+            bind recursive, true
+
+        file-copy
+          bind from, nested-dir
+          bind to, copy-rec
+          bind options, rec-copy-options
+          wait true
+
+        firm copied-child, file-exists(path-join(copy-rec, 'item.txt'), wait true)
+
+        # Default remove (recursive: false) must not wipe a non-empty directory.
+        fork
+          mark unsafe
+          file-remove
+            bind path, copy-rec
+            bind options, make remove-options
+            wait true
+        halt take
+          take problem
+          firm ignored, problem
+
+        firm kept-non-empty, file-exists(path-join(copy-rec, 'item.txt'), wait true)
+
+        # Explicit recursive remove cleans up the directory tree.
+        firm rec-remove-options
+          make remove-options
+            bind recursive, true
+
+        file-remove
+          bind path, copy-rec
+          bind options, rec-remove-options
+          wait true
+        firm removed-tree, not(file-exists(copy-rec, wait true))
+
+        # Force remove on missing path succeeds quietly.
+        firm force-remove-options
+          make remove-options
+            bind force, true
+
+        file-remove
+          bind path, path-join(root, 'never-existed.txt')
+          bind options, force-remove-options
+          wait true
+
+        # overwrite: false refuses overwriting an existing destination.
+        firm file-a, path-join(root, 'a.txt')
+        firm file-b, path-join(root, 'b.txt')
+
+        write-text
+          bind path, file-a
+          bind content, 'alpha'
+          bind options, make write-options
+          wait true
+        write-text
+          bind path, file-b
+          bind content, 'beta'
+          bind options, make write-options
+          wait true
+
+        firm no-overwrite
+          make copy-options
+            bind overwrite, false
+
+        flex refused-overwrite, false
+
+        fork
+          mark unsafe
+          file-copy
+            bind from, file-a
+            bind to, file-b
+            bind options, no-overwrite
+            wait true
+        halt take
+          take problem
+          firm ignored, problem
+          save refused-overwrite, true
+
+        back
+          and
+            blocked-dir-copy
+            copied-child
+            kept-non-empty
+            removed-tree
+            refused-overwrite
+
+  want outcome.is-okay()
+  want outcome.unwrap()
+
+test 'file: atomic writes route through system/atomic with zero leftover staging files'
+  firm outcome
+    with-temporary 'fate-atomic-'
+      task run-atomic
+        mark async
+        take root, like text
+        like boolean
+
+        firm text-target, path-join(root, 'sub/state.txt')
+        firm bytes-target, path-join(root, 'sub/blob.bin')
+        firm atomic-options
+          make write-options
+            bind create-directories, true
+            bind atomic, true
+
+        firm wrote-text
+          write-text
+            bind path, text-target
+            bind content, 'durable-payload'
+            bind options, atomic-options
+            wait true
+
+        firm wrote-bytes
+          write-result
+            bind path, bytes-target
+            bind data, binary-fixture-bytes()
+            bind options, atomic-options
+            wait true
+
+        firm read-back-text, read-text(text-target, wait true)
+        firm read-back-bytes, read-bytes(bytes-target, wait true)
+        firm listed, directory-list(path-join(root, 'sub'), wait true)
+
+        flex leftover-staging, false
+
+        case listed.is-okay()
+          walk listed.unwrap()
+            take entry, like directory-entry
+
+            case or(starts-with(entry.name, '.atomic-'), entry.name.includes('.tmp'))
+              save leftover-staging, true
+
+        back
+          and
+            wrote-text.is-okay()
+            wrote-bytes.is-okay()
+            read-back-text.is-okay()
+            is-same(read-back-text.unwrap(), 'durable-payload')
+            is-same(bytes-length(read-back-bytes), 8)
+            not(leftover-staging)
+
+  want outcome.is-okay()
+  want outcome.unwrap()
+
+test 'file and directory: async stat, exists, real metadata, and non-blocking directory list'
+  firm outcome
+    with-temporary 'fate-meta-'
+      task run-meta
+        mark async
+        take root, like text
+        like boolean
+
+        firm sub-dir, path-join(root, 'folder')
+        firm file-path, path-join(root, 'sample.txt')
+        firm missing-path, path-join(root, 'missing.txt')
+
+        make-directory
+          bind path, sub-dir
+          bind recursive, true
+          wait true
+        write-text
+          bind path, file-path
+          bind content, 'hello metadata'
+          bind options, make write-options
+          wait true
+
+        firm file-here, file-exists(file-path, wait true)
+        firm dir-here, file-exists(sub-dir, wait true)
+        firm ghost-here, file-exists(missing-path, wait true)
+
+        firm file-status, file-stat(file-path, wait true)
+        firm dir-status, file-stat(sub-dir, wait true)
+
+        firm meta-result, file-metadata(file-path, wait true)
+        firm missing-meta, file-metadata(missing-path, wait true)
+        firm listed, directory-list(root, wait true)
+        firm missing-list, directory-list(missing-path, wait true)
+
+        flex real-meta-ok, false
+
+        case meta-result.is-okay()
+          firm meta, meta-result.unwrap()
+          save real-meta-ok
+            and
+              is-same(meta.size, 14)
+              meta.modified.is-some()
+              is-above(meta.permissions, 0)
+              not(meta.is-readonly)
+
+        flex list-ok, false
+
+        case listed.is-okay()
+          firm entries, listed.unwrap()
+          save list-ok
+            and
+              has-entry-name(entries, 'sample.txt')
+              has-entry-name(entries, 'folder')
+
+        firm non-empty-remove-outcome
+          directory-remove
+            bind path, root
+            bind recursive, false
+            wait true
+        firm non-empty-remove-refused, non-empty-remove-outcome.is-error()
+
+        back
+          and
+            file-here
+            dir-here
+            not(ghost-here)
+            is-same(file-status.size, 14)
+            not(file-status.directory)
+            dir-status.directory
+            real-meta-ok
+            missing-meta.is-error()
+            list-ok
+            missing-list.is-error()
+            non-empty-remove-refused
+
+  want outcome.is-okay()
+  want outcome.unwrap()
+
+test 'file/confined: positive controls and CWE-22 / CWE-59 negative controls'
+  firm outcome
+    with-temporary 'fate-confined-'
+      task run-confined
+        mark async
+        take base, like text
+        like boolean
+
+        firm sandbox-root, path-join(base, 'sandbox')
+        firm sub-dir, path-join(sandbox-root, 'sub')
+        firm outside-root, path-join(base, 'outside')
+
+        make-directory
+          bind path, sub-dir
+          bind recursive, true
+          wait true
+        make-directory
+          bind path, outside-root
+          bind recursive, true
+          wait true
+        write-text
+          bind path, path-join(sandbox-root, 'hello.txt')
+          bind content, 'inside-data'
+          bind options, make write-options
+          wait true
+        write-text
+          bind path, path-join(outside-root, 'secret.txt')
+          bind content, 'CANARY_SECRET'
+          bind options, make write-options
+          wait true
+        make-folder-link
+          bind target, path-join(outside-root, 'secret.txt')
+          bind at, path-join(sandbox-root, 'escape-link')
+        make-folder-link
+          bind target, path-join(outside-root, 'missing.txt')
+          bind at, path-join(sandbox-root, 'dangling-link')
+        make-folder-link
+          bind target, '../hello.txt'
+          bind at, path-join(sub-dir, 'inside-link')
+
+        firm opened, open-confined(sandbox-root, 32)
+
+        case opened.is-error()
+          back false
+
+        firm dir, opened.unwrap()
+        firm read-ok, dir.read-text('hello.txt')
+        firm read-bytes-ok, dir.read('hello.txt')
+        firm write-ok, dir.write-text('created.txt', 'safe-write')
+        firm quota-blocked
+          dir.write-text
+            bind relative, 'too-big.txt'
+            bind content, 'this string definitely exceeds thirty two bytes of quota'
+        firm exists-ok, dir.exists('created.txt')
+        firm list-ok, dir.list('.')
+        firm remove-ok, dir.remove('created.txt', make remove-options)
+
+        # Negative controls on unified `@fate/base/file/confined`.
+        firm nul, rune-to-text(0)
+        firm backslash, rune-to-text(92)
+        firm dotdot-blocked, dir.read-text('../outside/secret.txt').is-error()
+        firm nested-dotdot-blocked, dir.read-text('sub/../../outside/secret.txt').is-error()
+        firm absolute-blocked, dir.read-text('/etc/passwd').is-error()
+        firm drive-blocked, dir.read-text('C:/Windows/win.ini').is-error()
+        firm nul-blocked, dir.read-text('hello{nul}.txt').is-error()
+        firm slash-blocked, dir.read-text('sub{backslash}hello.txt').is-error()
+        firm symlink-read-blocked, dir.read-text('escape-link').is-error()
+        firm symlink-write-blocked, dir.write-text('escape-link', 'evil').is-error()
+        firm dangling-write-blocked, dir.write-text('dangling-link', 'evil').is-error()
+        firm inside-symlink-write-blocked, dir.write-text('sub/inside-link', 'evil').is-error()
+
+        # Quota attenuation can never escalate parent quota.
+        firm sub-cap, dir.sub-directory('sub', 9999)
+        firm sub-attenuated
+          and
+            sub-cap.is-okay()
+            is-same(sub-cap.unwrap().maximum-bytes, 32)
+
+        # Facade parity: `@fate/base/confined-directory` and `@fate/base/capability/folder`.
+        firm legacy-open, open-confined-directory(sandbox-root)
+        firm legacy-read, read-confined-text(legacy-open.directory, 'hello.txt')
+        firm legacy-blocked
+          write-confined-text
+            bind directory, legacy-open.directory
+            bind relative-path, 'escape-link'
+            bind content, 'evil'
+
+        firm rcap, make-read-folder(sandbox-root)
+        firm wcap, make-write-folder(sandbox-root, 16)
+        firm cap-read, folder-read-text(rcap, 'hello.txt')
+        firm cap-escape, folder-read-text(rcap, 'escape-link')
+        firm cap-sub
+          sub-write-folder
+            bind cap, wcap
+            bind subdir, 'sub'
+            bind max-bytes, 512
+        firm cap-quota
+          folder-write-text
+            bind cap, cap-sub.folder
+            bind rel, 'big.txt'
+            bind content, 'over sixteen bytes!'
+
+        back
+          and
+            read-ok.is-okay()
+            is-same(read-ok.unwrap(), 'inside-data')
+            read-bytes-ok.is-okay()
+            is-same(bytes-to-text(read-bytes-ok.unwrap()), 'inside-data')
+            write-ok.is-okay()
+            is-same(write-ok.unwrap(), 10)
+            quota-blocked.is-error()
+            exists-ok.is-okay()
+            exists-ok.unwrap()
+            list-ok.is-okay()
+            remove-ok.is-okay()
+            dotdot-blocked
+            nested-dotdot-blocked
+            absolute-blocked
+            drive-blocked
+            nul-blocked
+            slash-blocked
+            symlink-read-blocked
+            symlink-write-blocked
+            dangling-write-blocked
+            inside-symlink-write-blocked
+            sub-attenuated
+            legacy-open.ok
+            legacy-read.ok
+            not(legacy-blocked.ok)
+            cap-read.ok
+            is-same(cap-read.value, 'inside-data')
+            not(cap-escape.ok)
+            is-same(cap-escape.code, 'sandbox/symlink-escape')
+            cap-sub.ok
+            is-same(cap-sub.folder.max-bytes, 16)
+            not(cap-quota.ok)
+            is-same(cap-quota.code, 'sandbox/quota-exceeded')
+
+  want outcome.is-okay()
+  want outcome.unwrap()

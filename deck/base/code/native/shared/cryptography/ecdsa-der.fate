@@ -1,0 +1,371 @@
+# Pure-Fate ASN.1 DER <-> IEEE P1363 ECDSA signature conversion
+# and NIST ECDH curve OID detection over PKCS#8/SPKI DER bytes.
+# Shared by Browser and Cloudflare Web Crypto bindings so ECDSA
+# signatures are ASN.1 DER byte-compatible across all 6 targets.
+mark stable
+
+load @fate/base/byte-builder
+  find make-byte-builder
+
+load @fate/base/list
+  find list
+
+load @fate/base/native/{platform}/bytes
+  find octets-byte-at
+  find octets-from-byte-list
+  find octets-length
+
+task empty-bytes, mark private
+  like bytes
+
+  flex none
+    like list
+      like number
+    make list
+
+  back octets-from-byte-list(none)
+
+# Coordinate width in bytes for NIST ECDSA curves under IEEE P1363.
+task ecdsa-coordinate-length
+  take curve-name, like text
+  like number
+
+  case is-equal(curve-name, 'p384')
+    back 48
+  case is-equal(curve-name, 'p521')
+    back 66
+
+  back 32
+
+# Check whether `der-bytes` contains `pattern` at `offset`.
+task matches-pattern-at, mark private
+  take der-bytes, like bytes
+  take offset, like number
+  take pattern
+    like list
+      like number
+  like boolean
+
+  firm total, octets-length(der-bytes)
+  firm pattern-length, pattern.length
+
+  case is-above(add(offset, pattern-length), total)
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, pattern-length)
+    firm actual, octets-byte-at(der-bytes, add(offset, index))
+    firm expected, pattern.get(index)
+
+    case is-unequal(actual, expected)
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+task contains-oid, mark private
+  take der-bytes, like bytes
+  take pattern
+    like list
+      like number
+  like boolean
+
+  firm total, octets-length(der-bytes)
+  firm pattern-length, pattern.length
+
+  case is-below(total, pattern-length)
+    back false
+
+  firm last-offset, subtract(total, pattern-length)
+  flex offset, 0
+
+  walk case, is-maximum(offset, last-offset)
+    firm matched
+      matches-pattern-at
+        bind der-bytes, der-bytes
+        bind offset, offset
+        bind pattern, pattern
+
+    case matched
+      back true
+
+    save offset, add(offset, 1)
+
+  back false
+
+# Detect Web Crypto named curve ('P-256' or 'P-384') from PKCS#8
+# or SPKI DER bytes via the standard ANSI X9.62 / SEC 2 OID.
+# Returns '' when neither curve OID is present (fail-closed).
+task detect-ecdh-named-curve
+  take der-bytes, like bytes
+  like text
+
+  # secp384r1 OID 1.3.132.0.34: 06 05 2b 81 04 00 22
+  flex oid-p384
+    like list
+      like number
+    make list
+
+  oid-p384.push(6)
+  oid-p384.push(5)
+  oid-p384.push(43)
+  oid-p384.push(129)
+  oid-p384.push(4)
+  oid-p384.push(0)
+  oid-p384.push(34)
+
+  case contains-oid(der-bytes, oid-p384)
+    back 'P-384'
+
+  # prime256v1 OID 1.2.840.10045.3.1.7: 06 08 2a 86 48 ce 3d 03 01 07
+  flex oid-p256
+    like list
+      like number
+    make list
+
+  oid-p256.push(6)
+  oid-p256.push(8)
+  oid-p256.push(42)
+  oid-p256.push(134)
+  oid-p256.push(72)
+  oid-p256.push(206)
+  oid-p256.push(61)
+  oid-p256.push(3)
+  oid-p256.push(1)
+  oid-p256.push(7)
+
+  case contains-oid(der-bytes, oid-p256)
+    back 'P-256'
+
+  back ''
+
+task encode-der-integer, mark private
+  take source, like bytes
+  take start-index, like number
+  take length, like number
+  like bytes
+
+  firm end-index, add(start-index, length)
+  flex first, start-index
+  firm last-byte-index, subtract(end-index, 1)
+
+  walk case, is-below(first, last-byte-index)
+    case is-unequal(octets-byte-at(source, first), 0)
+      back
+        encode-der-integer-from
+          bind source, source
+          bind first, first
+          bind end-index, end-index
+
+    save first, add(first, 1)
+
+  back
+    encode-der-integer-from
+      bind source, source
+      bind first, first
+      bind end-index, end-index
+
+task encode-der-integer-from, mark private
+  take source, like bytes
+  take first, like number
+  take end-index, like number
+  like bytes
+
+  firm body-length, subtract(end-index, first)
+  firm needs-sign-pad, is-minimum(octets-byte-at(source, first), 128)
+  flex value-length, body-length
+
+  case needs-sign-pad
+    save value-length, add(value-length, 1)
+
+  firm builder, make-byte-builder()
+
+  builder.append-byte(2)
+  builder.append-byte(value-length)
+
+  case needs-sign-pad
+    builder.append-byte(0)
+
+  flex cursor, first
+
+  walk case, is-below(cursor, end-index)
+    builder.append-byte(octets-byte-at(source, cursor))
+    save cursor, add(cursor, 1)
+
+  back builder.finish()
+
+# Convert fixed-width IEEE P1363 `(r || s)` ECDSA signature into
+# canonical ASN.1 DER `SEQUENCE { INTEGER r, INTEGER s }`.
+task p1363-to-der
+  take signature, like bytes
+  take coordinate-length, like number
+  like bytes
+
+  firm expected-length, multiply(coordinate-length, 2)
+
+  case is-unequal(octets-length(signature), expected-length)
+    back signature
+
+  firm r-tlv
+    encode-der-integer
+      bind source, signature
+      bind start-index, 0
+      bind length, coordinate-length
+  firm s-tlv
+    encode-der-integer
+      bind source, signature
+      bind start-index, coordinate-length
+      bind length, coordinate-length
+  firm sequence-length, add(octets-length(r-tlv), octets-length(s-tlv))
+  firm builder, make-byte-builder()
+
+  builder.append-byte(48)
+
+  fork
+    case is-below(sequence-length, 128)
+      builder.append-byte(sequence-length)
+    miss
+      builder.append-byte(129)
+      builder.append-byte(sequence-length)
+
+  builder.append(r-tlv)
+  builder.append(s-tlv)
+
+  back builder.finish()
+
+task append-padded-integer, mark private
+  take target
+    like list
+      like number
+  take source, like bytes
+  take start-index, like number
+  take integer-length, like number
+  take coordinate-length, like number
+  like boolean
+
+  case is-maximum(integer-length, 0)
+    back false
+
+  flex effective-start, start-index
+  flex effective-length, integer-length
+
+  case
+    and
+      is-above(effective-length, 1)
+      is-equal(octets-byte-at(source, effective-start), 0)
+
+    save effective-start, add(effective-start, 1)
+    save effective-length, subtract(effective-length, 1)
+
+  case is-above(effective-length, coordinate-length)
+    back false
+
+  firm leading-zeros, subtract(coordinate-length, effective-length)
+  flex pad-index, 0
+
+  walk case, is-below(pad-index, leading-zeros)
+    target.push(0)
+    save pad-index, add(pad-index, 1)
+
+  flex copy-index, 0
+
+  walk case, is-below(copy-index, effective-length)
+    target.push(octets-byte-at(source, add(effective-start, copy-index)))
+    save copy-index, add(copy-index, 1)
+
+  back true
+
+# Convert ASN.1 DER ECDSA signature into fixed-width IEEE P1363
+# `(r || s)` for Web Crypto `SubtleCrypto.verify`. Accepts raw
+# P1363 if already `2 * coordinate-length` and not DER; returns
+# empty bytes on malformed input (so verification returns false).
+task der-to-p1363
+  take signature, like bytes
+  take coordinate-length, like number
+  like bytes
+
+  firm total, octets-length(signature)
+  firm raw-length, multiply(coordinate-length, 2)
+
+  case is-below(total, 6)
+    back empty-bytes()
+
+  case is-unequal(octets-byte-at(signature, 0), 48)
+    case is-equal(total, raw-length)
+      back signature
+    back empty-bytes()
+
+  flex cursor, 1
+  firm length-byte, octets-byte-at(signature, cursor)
+  flex sequence-length, 0
+
+  fork
+    case is-below(length-byte, 128)
+      save sequence-length, length-byte
+      save cursor, 2
+    case is-equal(length-byte, 129)
+      case is-below(total, 4)
+        back empty-bytes()
+      save sequence-length, octets-byte-at(signature, 2)
+      save cursor, 3
+    miss
+      case is-equal(total, raw-length)
+        back signature
+      back empty-bytes()
+
+  case is-unequal(add(cursor, sequence-length), total)
+    case is-equal(total, raw-length)
+      back signature
+    back empty-bytes()
+
+  case is-minimum(add(cursor, 2), total)
+    back empty-bytes()
+  case is-unequal(octets-byte-at(signature, cursor), 2)
+    back empty-bytes()
+
+  firm r-length, octets-byte-at(signature, add(cursor, 1))
+  firm r-start, add(cursor, 2)
+  firm r-end, add(r-start, r-length)
+
+  case or(is-minimum(r-length, 128), is-minimum(add(r-end, 2), total))
+    back empty-bytes()
+  case is-unequal(octets-byte-at(signature, r-end), 2)
+    back empty-bytes()
+
+  firm s-length, octets-byte-at(signature, add(r-end, 1))
+  firm s-start, add(r-end, 2)
+  firm s-end, add(s-start, s-length)
+
+  case or(is-minimum(s-length, 128), is-unequal(s-end, total))
+    back empty-bytes()
+
+  flex out
+    like list
+      like number
+    make list
+
+  firm r-ok
+    append-padded-integer
+      bind target, out
+      bind source, signature
+      bind start-index, r-start
+      bind integer-length, r-length
+      bind coordinate-length, coordinate-length
+
+  case not(r-ok)
+    back empty-bytes()
+
+  firm s-ok
+    append-padded-integer
+      bind target, out
+      bind source, signature
+      bind start-index, s-start
+      bind integer-length, s-length
+      bind coordinate-length, coordinate-length
+
+  case not(s-ok)
+    back empty-bytes()
+
+  back octets-from-byte-list(out)

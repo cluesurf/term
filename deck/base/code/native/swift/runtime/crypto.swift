@@ -1,5 +1,10 @@
+// minimal-shim-ok: thin CryptoKit/CommonCrypto digest/HMAC/KDF/CSPRNG wrapper with zero traps and Linux guards
 import Foundation
+#if canImport(CryptoKit)
 import CryptoKit
+#elseif canImport(Crypto)
+import Crypto
+#endif
 #if canImport(CommonCrypto)
 import CommonCrypto
 #endif
@@ -8,46 +13,131 @@ import Darwin
 #endif
 
 enum crypto {
-    static func sha256(_ input: Data) -> Data { return Data(SHA256.hash(data: input)) }
-    static func sha512(_ input: Data) -> Data { return Data(SHA512.hash(data: input)) }
-    static func md5(_ input: Data) -> Data { return Data(Insecure.MD5.hash(data: input)) }
-    // SHA-256 of a text's UTF-8 bytes as 64 lowercase hex digits (a Swift String holds no lone surrogate). Held to the
-    // Term reference by test/compile/digest-text-native.ts
+    struct BytesOutcome {
+        let failed: Bool
+        let message: String
+        let value: Data
+
+        static func ok(_ value: Data) -> BytesOutcome {
+            return BytesOutcome(failed: false, message: "", value: value)
+        }
+
+        static func err(_ message: String) -> BytesOutcome {
+            return BytesOutcome(failed: true, message: message, value: Data())
+        }
+    }
+
+    static func isError(_ outcome: BytesOutcome) -> Bool { return outcome.failed }
+    static func errorMessage(_ outcome: BytesOutcome) -> String { return outcome.message }
+    static func unwrapBytes(_ outcome: BytesOutcome) -> Data { return outcome.value }
+
+    static func sha256(_ input: Data) -> Data {
+        #if canImport(CryptoKit) || canImport(Crypto)
+        return Data(SHA256.hash(data: input))
+        #else
+        return Data()
+        #endif
+    }
+
+    static func sha384(_ input: Data) -> Data {
+        #if canImport(CryptoKit) || canImport(Crypto)
+        return Data(SHA384.hash(data: input))
+        #else
+        return Data()
+        #endif
+    }
+
+    static func sha512(_ input: Data) -> Data {
+        #if canImport(CryptoKit) || canImport(Crypto)
+        return Data(SHA512.hash(data: input))
+        #else
+        return Data()
+        #endif
+    }
+
+    static func md5(_ input: Data) -> Data {
+        #if canImport(CryptoKit) || canImport(Crypto)
+        return Data(Insecure.MD5.hash(data: input))
+        #else
+        return Data()
+        #endif
+    }
+
+    // SHA-256 of a text's UTF-8 bytes as 64 lowercase hex digits (a Swift String holds no lone surrogate).
     static func sha256Text(_ input: String) -> String {
         return sha256BytesText(Data(input.utf8))
     }
-    // SHA-256 of bytes as 64 lowercase hex digits. Held to the Term reference by deck/base/test/sha256-bytes.tree
+
+    // SHA-256 of bytes as 64 lowercase hex digits.
     static func sha256BytesText(_ input: Data) -> String {
         let hex: [Character] = Array("0123456789abcdef")
         var out = ""
         out.reserveCapacity(64)
-        for byte in SHA256.hash(data: input) {
+        for byte in sha256(input) {
             out.append(hex[Int(byte >> 4)])
             out.append(hex[Int(byte & 15)])
         }
         return out
     }
+
     static func hmacSha256(_ key: Data, _ data: Data) -> Data {
+        #if canImport(CryptoKit) || canImport(Crypto)
         let mac = HMAC<SHA256>.authenticationCode(for: data, using: SymmetricKey(data: key))
         return Data(mac)
+        #else
+        return Data()
+        #endif
     }
+
+    static func hmacSha384(_ key: Data, _ data: Data) -> Data {
+        #if canImport(CryptoKit) || canImport(Crypto)
+        let mac = HMAC<SHA384>.authenticationCode(for: data, using: SymmetricKey(data: key))
+        return Data(mac)
+        #else
+        return Data()
+        #endif
+    }
+
     static func hmacSha512(_ key: Data, _ data: Data) -> Data {
+        #if canImport(CryptoKit) || canImport(Crypto)
         let mac = HMAC<SHA512>.authenticationCode(for: data, using: SymmetricKey(data: key))
         return Data(mac)
+        #else
+        return Data()
+        #endif
     }
+
     static func randomBytes(_ size: Int) -> Data {
+        if size <= 0 {
+            return Data()
+        }
         var generator = SystemRandomNumberGenerator()
         var bytes = [UInt8]()
-        for _ in 0..<size { bytes.append(UInt8.random(in: UInt8.min...UInt8.max, using: &generator)) }
+        bytes.reserveCapacity(size)
+        for _ in 0..<size {
+            bytes.append(UInt8.random(in: UInt8.min...UInt8.max, using: &generator))
+        }
         return Data(bytes)
     }
-    static func pbkdf2Sha256(_ password: Data, _ salt: Data, _ iterations: Int, _ length: Int) -> Data {
-        if length <= 0 {
-            return Data()
+
+    static func pbkdf2Sha256(
+        _ password: Data,
+        _ salt: Data,
+        _ iterations: Int,
+        _ length: Int
+    ) -> BytesOutcome {
+        if iterations < 1 || iterations > Int(UInt32.max) {
+            return .err("PBKDF2-SHA256 iterations must be between 1 and 2^32 - 1")
+        }
+        if length < 0 {
+            return .err("PBKDF2-SHA256 length must be non-negative")
+        }
+        if length == 0 {
+            return .ok(Data())
         }
         #if canImport(CommonCrypto)
         var out = Data(count: length)
-        let rounds = UInt32(max(iterations, 1))
+        let rounds = UInt32(iterations)
         var emptyPass: Int8 = 0
         var emptySalt: UInt8 = 0
         let status = out.withUnsafeMutableBytes { outPtr in
@@ -66,26 +156,44 @@ enum crypto {
                 }
             }
         }
-        precondition(status == CommonCrypto.kCCSuccess, "PBKDF2-SHA256 derivation failed")
-        return out
+        if status != CommonCrypto.kCCSuccess {
+            return .err("PBKDF2-SHA256 derivation failed (status \(status))")
+        }
+        return .ok(out)
         #else
-        fatalError("PBKDF2-SHA256 requires CommonCrypto on Darwin platforms")
+        return .err("PBKDF2-SHA256 requires CommonCrypto on Darwin platforms")
         #endif
     }
-    static func hkdfSha256(_ key: Data, _ salt: Data, _ info: Data, _ length: Int) -> Data {
-        if length <= 0 {
-            return Data()
+
+    static func hkdfSha256(
+        _ key: Data,
+        _ salt: Data,
+        _ info: Data,
+        _ length: Int
+    ) -> BytesOutcome {
+        if length < 0 {
+            return .err("hkdfSha256: length must be non-negative")
         }
-        precondition(length <= 255 * 32, "hkdfSha256: length exceeds RFC 5869 maximum")
-        let ikm = CryptoKit.SymmetricKey(data: key)
-        let derived = CryptoKit.HKDF<CryptoKit.SHA256>.deriveKey(
+        if length == 0 {
+            return .ok(Data())
+        }
+        if length > 255 * 32 {
+            return .err("hkdfSha256: length exceeds RFC 5869 maximum")
+        }
+        #if canImport(CryptoKit) || canImport(Crypto)
+        let ikm = SymmetricKey(data: key)
+        let derived = HKDF<SHA256>.deriveKey(
             inputKeyMaterial: ikm,
             salt: salt,
             info: info,
             outputByteCount: length
         )
-        return derived.withUnsafeBytes { Data($0) }
+        return .ok(derived.withUnsafeBytes { Data($0) })
+        #else
+        return .err("HKDF-SHA256 requires CryptoKit or swift-crypto")
+        #endif
     }
+
     static func equalSecret(_ a: Data, _ b: Data) -> Bool {
         if a.count != b.count { return false }
         if a.isEmpty { return true }

@@ -1,0 +1,594 @@
+# Isolated temporary workspace, stripped environment variables,
+# zero-Node PATH construction, pure-Fate subprocess execution
+# over `@fate/base/process/child`, ANSI stripping, and recursive
+# filesystem helpers for the post-install E2E harness.
+
+load @fate/base/process/child
+  find start
+  find write
+  find close
+  find wait, name wait-child
+
+load @fate/base/process/run
+  find command-absence
+  find command-timeout
+
+load @fate/base/process/current
+  find read, name read-current-process
+
+load @fate/base/process/tool
+  find find-tool
+
+load @fate/base/machine
+  find read-platform
+  find read-architecture
+
+load @fate/base/clock
+  find read-nanoseconds
+
+load @fate/base/environment
+  find directory, name current-directory
+  find variable, name read-environment-variable
+
+load @fate/base/environment/variable
+  find all-variables
+
+load @fate/base/environment/path
+  find known-directory
+
+load @fate/base/path
+  find join, name path-join
+  find directory, name path-directory
+  find relative-path
+  find resolve-path
+
+load @fate/base/file/blocking
+  find exists, name path-exists
+  find list, name list-directory
+  find resolve-real
+  find link-target
+  find make-folder-link
+  find entry-kind
+
+load @fate/base/file/create
+  find make-folder
+
+load @fate/base/file/copy
+  find copy-path
+
+load @fate/base/file/remove
+  find remove-all
+
+load @fate/base/bytes
+  find from-text, name bytes-from-text
+  find to-text, name bytes-to-text
+  find from-byte-list
+  find length, name bytes-length
+  find byte-at-or
+
+load @fate/base/uuid
+  find version4
+
+load @fate/base/text
+  find split
+  find trim
+  find starts-with
+  find ends-with
+  find to-lower-case
+
+load @fate/base/list
+  find list
+  find sort, name list-sort
+
+load @fate/base/ordering
+  find from-texts
+
+load @fate/base/hash
+  find hash
+
+form e2e-command-result
+  link status, like number
+  link output, like text
+  link error, like text
+  link combined, like text
+  link timed-out, like boolean
+  link duration-milliseconds, like number
+
+form e2e-recorded-output
+  link label, like text
+  link text, like text
+
+form e2e-workspace, mark shared
+  link repository-root, like text
+  link work-directory, like text
+  link home-directory, like text
+  link binary-path, like text
+  link install-root, like text
+  link platform-name, like text
+  link keep-temporary, like boolean
+  link timeout-seconds, like number
+  link recorded-outputs, like list, like e2e-recorded-output
+
+task is-windows-platform
+  like boolean
+
+  back is-equal(read-platform(), 'win32')
+
+task native-binary-name
+  like text
+
+  case is-windows-platform()
+    back 'fate.exe'
+
+  back 'fate'
+
+task current-platform-name
+  like text
+
+  firm platform, read-platform()
+  firm architecture, read-architecture()
+
+  back '{platform}-{architecture}'
+
+task find-repository-root
+  like text
+
+  flex cursor, resolve-real(current-directory())
+  flex depth, 0
+
+  walk case, is-below(depth, 16)
+    firm has-manifest, path-exists(path-join(cursor, 'deck.fate'))
+    firm has-command, path-exists(path-join(path-join(cursor, 'deck'), 'command'))
+
+    case and(has-manifest, has-command)
+      back cursor
+
+    firm parent, path-directory(cursor)
+
+    case or(is-absent(parent), is-equal(parent, cursor))
+      halt
+
+    save cursor, parent
+    save depth, add(depth, 1)
+
+  back ''
+
+task workspace-outside-repository
+  take repository-root, like text
+  take work-directory, like text
+  like boolean
+
+  case is-absent(repository-root)
+    back true
+
+  firm relative, relative-path(repository-root, work-directory)
+
+  back starts-with(relative, '..')
+
+task create-isolated-workspace
+  take repository-root, like text
+  take keep-temporary, like boolean
+  take timeout-seconds, like number
+  like e2e-workspace
+
+  firm temporary-root, known-directory('temporary')
+  firm process-id, read-current-process().id
+  firm raw-work, path-join(temporary-root, 'fate-e2e-{process-id}-{version4()}')
+
+  make-folder(raw-work)
+
+  firm work-directory, resolve-real(raw-work)
+  firm home-directory, path-join(work-directory, 'home')
+
+  make-folder(home-directory)
+
+  flex recorded, make list
+
+  back
+    make e2e-workspace
+      bind repository-root, repository-root
+      bind work-directory, work-directory
+      bind home-directory, home-directory
+      bind binary-path, ''
+      bind install-root, ''
+      bind platform-name, current-platform-name()
+      bind keep-temporary, keep-temporary
+      bind timeout-seconds, timeout-seconds
+      bind recorded-outputs, recorded
+
+task cleanup-workspace
+  take workspace, like e2e-workspace
+
+  case workspace.keep-temporary
+    back
+
+  case path-exists(workspace.work-directory)
+    fork
+      mark unsafe
+      remove-all(workspace.work-directory)
+    halt take
+      take problem
+      firm ignored, problem
+
+task should-strip-variable, mark private
+  take variable-name, like text
+  like boolean
+
+  firm lower-name, to-lower-case(variable-name)
+
+  case starts-with(lower-name, 'term_')
+    back true
+  case starts-with(lower-name, 'fate_')
+    back true
+  case starts-with(lower-name, 'node_')
+    back true
+  case starts-with(lower-name, 'npm_')
+    back true
+  case starts-with(lower-name, 'pnpm_')
+    back true
+  case is-equal(variable-name, 'INIT_CWD')
+    back true
+  case is-equal(variable-name, 'PNPM_SCRIPT_SRC_DIR')
+    back true
+
+  back false
+
+task collect-stripped-variables
+  like list, like text
+
+  firm inherited, all-variables()
+  flex stripped, make list
+
+  walk inherited.keys()
+    take key
+
+    case should-strip-variable(key)
+      stripped.push(key)
+
+  back stripped
+
+task minimal-system-path
+  like text
+
+  case is-windows-platform()
+    firm system-root, read-environment-variable('SystemRoot')
+
+    case is-present(system-root)
+      back '{system-root}\\System32;{system-root}'
+
+    back 'C:\\Windows\\System32;C:\\Windows'
+
+  back '/usr/bin:/bin'
+
+task build-isolated-environment
+  take workspace, like e2e-workspace
+  take path-mode, like text
+  like hash
+    like text
+    like text
+
+  flex overrides, make hash
+  firm separator, is-windows-platform()
+  flex path-separator, ':'
+
+  case separator
+    save path-separator, ';'
+
+  overrides.set('HOME', workspace.home-directory)
+  overrides.set('USERPROFILE', workspace.home-directory)
+  overrides.set('FATE_NEED', 'local')
+  overrides.set('TERM_NEED', 'local')
+  overrides.set('NO_COLOR', '1')
+  overrides.set('XDG_CONFIG_HOME', path-join(workspace.home-directory, '.config'))
+  overrides.set('XDG_CACHE_HOME', path-join(workspace.home-directory, '.cache'))
+  overrides.set('XDG_DATA_HOME', path-join(workspace.home-directory, '.local/share'))
+
+  fork
+    case is-equal(path-mode, 'zero-node')
+      overrides.set('PATH', minimal-system-path())
+    case is-equal(path-mode, 'with-binary')
+      firm binary-directory, path-directory(workspace.binary-path)
+      overrides.set('PATH', '{binary-directory}{path-separator}{minimal-system-path()}')
+    case is-equal(path-mode, 'with-tools')
+      firm real-path, read-environment-variable('PATH')
+
+      fork
+        case is-present(real-path)
+          overrides.set('PATH', real-path)
+        miss
+          overrides.set('PATH', minimal-system-path())
+    miss
+      firm real-path, read-environment-variable('PATH')
+
+      case is-present(real-path)
+        overrides.set('PATH', real-path)
+
+  back overrides
+
+task run-isolated-command, mark async
+  take workspace, like e2e-workspace
+  take command, like text
+  take arguments, like list, like text
+  take working-directory, like text
+  take path-mode, like text
+    fall 'zero-node'
+  take stdin-text, like text
+    fall ''
+  take timeout-seconds, like number
+    fall 0
+  take record-label, like text
+    fall ''
+  like e2e-command-result
+
+  flex effective-timeout, timeout-seconds
+
+  case is-maximum(effective-timeout, 0)
+    save effective-timeout, workspace.timeout-seconds
+
+  firm limit-milliseconds, multiply(effective-timeout, 1000)
+  firm environment-map, build-isolated-environment(workspace, path-mode)
+  firm stripped, collect-stripped-variables()
+  firm started, read-nanoseconds()
+
+  fork
+    mark unsafe
+    firm child
+      start
+        bind command, command
+        bind argument-list, arguments
+        bind directory, working-directory
+        bind environment, environment-map
+        bind limit, limit-milliseconds
+        bind group, true
+        bind without, stripped
+
+    case is-present(stdin-text)
+      write(child, stdin-text)
+
+    close(child)
+    firm settled, wait-child(child)
+    firm elapsed, divide(subtract(read-nanoseconds(), started), 1000000)
+    firm combined, '{settled.output}{settled.error}'
+
+    case is-present(record-label)
+      workspace.recorded-outputs.push
+        make e2e-recorded-output
+          bind label, record-label
+          bind text, combined
+
+    back
+      make e2e-command-result
+        bind status, settled.code
+        bind output, settled.output
+        bind error, settled.error
+        bind combined, combined
+        bind timed-out, false
+        bind duration-milliseconds, elapsed
+
+  halt take
+    take problem
+    firm elapsed, divide(subtract(read-nanoseconds(), started), 1000000)
+
+    sift problem
+      case command-absence
+        back
+          make e2e-command-result
+            bind status, -1
+            bind output, ''
+            bind error, reason
+            bind combined, reason
+            bind timed-out, false
+            bind duration-milliseconds, elapsed
+      case command-timeout
+        firm combined, '{output}{error}'
+        back
+          make e2e-command-result
+            bind status, 124
+            bind output, output
+            bind error, error
+            bind combined, combined
+            bind timed-out, true
+            bind duration-milliseconds, elapsed
+      case failure
+        back
+          make e2e-command-result
+            bind status, -1
+            bind output, ''
+            bind error, 'command failure'
+            bind combined, 'command failure'
+            bind timed-out, false
+            bind duration-milliseconds, elapsed
+
+task run-fate, mark async
+  take workspace, like e2e-workspace
+  take arguments, like list, like text
+  take working-directory, like text
+  take path-mode, like text
+    fall 'zero-node'
+  take timeout-seconds, like number
+    fall 0
+  take record-label, like text
+    fall ''
+  like e2e-command-result
+
+  back
+    run-isolated-command
+      bind workspace, workspace
+      bind command, workspace.binary-path
+      bind arguments, arguments
+      bind working-directory, working-directory
+      bind path-mode, path-mode
+      bind stdin-text, ''
+      bind timeout-seconds, timeout-seconds
+      bind record-label, record-label
+
+task find-installed-tool, mark async
+  take tool-name, like text
+  like text
+
+  back find-tool(tool-name)
+
+# Pure byte scanner that strips ANSI CSI escape sequences
+# (`ESC [ ... <final-byte 0x40..0x7e>`) without O(N^2) indexing.
+task strip-ansi
+  take raw-text, like text
+  like text
+
+  firm octets, bytes-from-text(raw-text)
+  firm total, bytes-length(octets)
+  flex cleaned, make list
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet
+      byte-at-or
+        bind value, octets
+        bind index, index
+        bind fallback, 0
+
+    fork
+      case and(is-equal(octet, 27), is-below(add(index, 1), total))
+        firm next-octet
+          byte-at-or
+            bind value, octets
+            bind index, add(index, 1)
+            bind fallback, 0
+
+        fork
+          case is-equal(next-octet, 91)
+            save index, add(index, 2)
+
+            walk case, is-below(index, total)
+              firm inner
+                byte-at-or
+                  bind value, octets
+                  bind index, index
+                  bind fallback, 0
+
+              save index, add(index, 1)
+
+              case and(is-minimum(inner, 64), is-maximum(inner, 126))
+                halt
+          miss
+            save index, add(index, 1)
+      miss
+        cleaned.push(octet)
+        save index, add(index, 1)
+
+  back bytes-to-text(from-byte-list(cleaned))
+
+task tail-lines
+  take raw-text, like text
+  take line-count, like number
+    fall 4
+  like text
+
+  firm normalized, strip-ansi(raw-text).replace-all('\r\n', '\n')
+  flex non-empty, make list
+
+  walk split(normalized, '\n')
+    take line
+    firm trimmed, trim(line)
+
+    case is-present(trimmed)
+      non-empty.push(trimmed)
+
+  firm total, non-empty.length
+
+  case is-equal(total, 0)
+    back '(no output)'
+
+  flex start-index, subtract(total, line-count)
+
+  case is-below(start-index, 0)
+    save start-index, 0
+
+  flex kept, make list
+  flex index, start-index
+
+  walk case, is-below(index, total)
+    kept.push(non-empty.get(index))
+    save index, add(index, 1)
+
+  back kept.join(' | ')
+
+task walk-directory-entries, mark private
+  take current-directory-path, like text
+  take prefix, like text
+  take collected, like list, like text
+
+  fork
+    mark unsafe
+    firm entries, list-directory(current-directory-path)
+
+    walk entries
+      take entry
+      firm entry-name, entry.name
+      firm child-path, path-join(current-directory-path, entry-name)
+      flex relative-name, entry-name
+
+      case is-present(prefix)
+        save relative-name, '{prefix}/{entry-name}'
+
+      firm kind, entry.kind
+
+      sift kind
+        case directory
+          collected.push('{relative-name}/')
+          walk-directory-entries
+            bind current-directory-path, child-path
+            bind prefix, relative-name
+            bind collected, collected
+        case file
+          collected.push(relative-name)
+        case link
+          collected.push(relative-name)
+        case other
+          collected.push(relative-name)
+
+  halt take
+    take problem
+    firm ignored, problem
+
+task collect-directory-entries
+  take root-directory, like text
+  like list, like text
+
+  flex collected, make list
+
+  case not(path-exists(root-directory))
+    back collected
+
+  walk-directory-entries
+    bind current-directory-path, root-directory
+    bind prefix, ''
+    bind collected, collected
+
+  back list-sort(collected, from-texts)
+
+task copy-directory-verbatim
+  take source-directory, like text
+  take target-directory, like text
+
+  make-folder(target-directory)
+
+  firm entries, list-directory(source-directory)
+
+  walk entries
+    take entry
+    firm source-child, path-join(source-directory, entry.name)
+    firm target-child, path-join(target-directory, entry.name)
+    firm kind, entry.kind
+
+    sift kind
+      case directory
+        copy-directory-verbatim(source-child, target-child)
+      case file
+        copy-path(source-child, target-child)
+      case link
+        firm target, link-target(source-child)
+
+        case is-present(target)
+          make-folder-link(target, target-child)
+      case other
+        firm skipped, entry.name

@@ -1817,10 +1817,6 @@ task overload-bounds-satisfied
     firm concrete, resolve-deep(st, bound.variable)
     case is-error-type(concrete)
       turn next
-    sift concrete
-      case dynamic
-        turn next
-      miss flex check-bound, 0
     flex goal-arguments, make list
     goal-arguments.push(concrete)
     walk bound.args
@@ -1869,8 +1865,6 @@ task score-overload-parameter
       sift parameter-resolved
         case unknown
           back 4
-        case dynamic
-          back 1
         case variable
           take variable-id
           case bounded-ids.has(variable-id)
@@ -1878,13 +1872,23 @@ task score-overload-parameter
           back 2
         miss back 0
     case dynamic
-      back 1
+      sift parameter-resolved
+        case dynamic
+          back 4
+        case unknown
+          back 1
+        case variable
+          take variable-id
+          case bounded-ids.has(variable-id)
+            back 3
+          back 2
+        miss back 0
     miss flex concrete-argument-check, 0
   sift parameter-resolved
     case unknown
       back 1
     case dynamic
-      back 1
+      back 0
     case variable
       take variable-id
       case bounded-ids.has(variable-id)
@@ -4218,6 +4222,79 @@ task docked-elsewhere
       back true
   back false
 
+# whether an expression is an explicit host FFI module dock (`bind name, name '...'`)
+# or a member path rooted at one (never shadowed by a local `env` binding)
+task is-dock-root
+  mark private
+  take st, like infer-state
+  take env
+    like hash
+      like text
+      like scheme
+  take node, like expression
+  like boolean
+
+  sift node
+    case variable
+      take name, name variable-name
+      case env.has(variable-name)
+        back false
+      case st.docks-by-file.has(st.current-file)
+        firm docks, st.docks-by-file.get(st.current-file)
+        case docks.has(variable-name)
+          back true
+      back docked-elsewhere(st, variable-name)
+    case member
+      take target, name member-target
+      back
+        is-dock-root
+          bind st, st
+          bind env, env
+          bind node, member-target
+    miss back false
+
+# whether an expression is a direct call, awaited call, or member read on an explicit
+# host FFI module dock (`statement.dock`), distinct from user `dynamic`/`unknown` values
+task is-dock-value
+  mark private
+  take st, like infer-state
+  take env
+    like hash
+      like text
+      like scheme
+  take node, like expression
+  take given, like type
+  like boolean
+
+  firm resolved, resolve-held(st, given)
+  case is-unequal(resolved.kind, 'dynamic')
+    back false
+
+  sift node
+    case await
+      take expr, name awaited
+      back
+        is-dock-value
+          bind st, st
+          bind env, env
+          bind node, awaited
+          bind given, given
+    case call
+      take callee, name call-callee
+      back
+        is-dock-root
+          bind st, st
+          bind env, env
+          bind node, call-callee
+    case member
+      take target, name member-target
+      back
+        is-dock-root
+          bind st, st
+          bind env, env
+          bind node, member-target
+    miss back false
+
 # whether a path names a native backend's own file: `/native/<a-z or ->/` anywhere
 # in it (the original's pattern)
 task is-native-file
@@ -6237,7 +6314,19 @@ task check-let
                     take upcast
                     save node.init, upcast
                   case none
-                    expect(st, init-type, declared, let-span, 'binding')
+                    case
+                      not
+                        is-dock-value
+                          bind st, st
+                          bind env, env
+                          bind node, init-node
+                          bind given, init-type
+                      expect
+                        bind st, st
+                        bind actual, init-type
+                        bind wanted, declared
+                        bind at, let-span
+                        bind what, 'binding'
           save env.{let-name}, plain-scheme(st, declared)
           push-local-key(st, let-name)
           back node
@@ -6328,7 +6417,19 @@ task check-assign
           take upcast
           save node.value, upcast
         case none
-          expect(st, value-found.type, target-found.type, assigned-span, 'assignment')
+          case
+            not
+              is-dock-value
+                bind st, st
+                bind env, env
+                bind node, value-found.node
+                bind given, value-found.type
+            expect
+              bind st, st
+              bind actual, value-found.type
+              bind wanted, target-found.type
+              bind at, assigned-span
+              bind what, 'assignment'
       back node
     miss back node
 
@@ -6373,7 +6474,19 @@ task check-return
                   save node.value, make some, upcast
                 case none
                   save node.value, make some, returned-found.node
-                  expect(st, returned-found.type, result, returned-span, 'return value')
+                  case
+                    not
+                      is-dock-value
+                        bind st, st
+                        bind env, env
+                        bind node, returned-found.node
+                        bind given, returned-found.type
+                    expect
+                      bind st, st
+                      bind actual, returned-found.type
+                      bind wanted, result
+                      bind at, returned-span
+                      bind what, 'return value'
         case none
           flex held-result, resolve-held(st, result)
           case is-error-type(held-result)
@@ -6384,12 +6497,17 @@ task check-return
             case unit
               flex nothing, 0
             case unknown
-              say st
-                make type-mismatch
-                returned-span
-                'return value: expected unknown, found void: a task declared `like unknown` must return a value'
+              say
+                bind st, st
+                bind kind, make type-mismatch
+                bind at, returned-span
+                bind message, 'return value: expected unknown, found void: a task declared `like unknown` must return a value'
             case dynamic
-              flex nothing, 0
+              say
+                bind st, st
+                bind kind, make type-mismatch
+                bind at, returned-span
+                bind message, 'return value: expected dynamic, found void: a task declared `like dynamic` must return a value'
             case error
               flex nothing, 0
             case named
@@ -9850,13 +9968,22 @@ task check-spread-list
         'rest spread'
     case unknown
       flex expected-list, make type.array, bind element, element-type
-      expect st
-        item-type
-        expected-list
-        item-span
-        'rest spread'
+      expect
+        bind st, st
+        bind actual, item-type
+        bind wanted, expected-list
+        bind at, item-span
+        bind what, 'rest spread'
     case dynamic
-      flex dynamic-ok, 0
+      flex expected-dynamic-list
+        make type.array
+          bind element, element-type
+      expect
+        bind st, st
+        bind actual, item-type
+        bind wanted, expected-dynamic-list
+        bind at, item-span
+        bind what, 'rest spread'
     case error
       flex error-ok, 0
     miss
@@ -10836,10 +10963,14 @@ task infer-expression
       flex found-type, unit-type()
       back inferred-of(found-type, with-type(node, found-type))
     case null
-      # the host null literal lives in the dynamic currency, consistent with any
-      # host value
-      flex found-type, dynamic-type()
-      back inferred-of(found-type, with-type(node, found-type))
+      # The host null literal has a strict non-coercible nominal `null` type:
+      # `null -> text`, `null -> number`, `null -> boolean`, and `null -> maybe`
+      # fail closed unconditionally, while `null -> unknown` safely widens.
+      firm null-type
+        make type.named
+          bind name, 'null'
+          bind args, make list
+      back inferred-of(null-type, with-type(node, null-type))
     case hole
       take name, name hole-written
       take span, name hole-span
@@ -12357,7 +12488,19 @@ task infer-construction-with
                         take upcast
                         save field.value, upcast
                       case none
-                        expect(st, value-found.type, seeded, value-span, 'field value')
+                        case
+                          not
+                            is-dock-value
+                              bind st, st
+                              bind env, env
+                              bind node, value-found.node
+                              bind given, value-found.type
+                          expect
+                            bind st, st
+                            bind actual, value-found.type
+                            bind wanted, seeded
+                            bind at, value-span
+                            bind what, 'field value'
                   case none
                     flex seeded
                       substitute-type-value-args
@@ -12368,7 +12511,19 @@ task infer-construction-with
                         take upcast
                         save field.value, upcast
                       case none
-                        expect(st, value-found.type, seeded, value-span, 'field value')
+                        case
+                          not
+                            is-dock-value
+                              bind st, st
+                              bind env, env
+                              bind node, value-found.node
+                              bind given, value-found.type
+                          expect
+                            bind st, st
+                            bind actual, value-found.type
+                            bind wanted, seeded
+                            bind at, value-span
+                            bind what, 'field value'
               miss
                 # A FIELD THE FORM DOES NOT DECLARE: a construction knows its own
                 # fields, so this is decidable here
@@ -12993,14 +13148,30 @@ task infer-member
           flex found-type, error-type()
           back inferred-of(found-type, with-type(node, found-type))
         case dynamic
-          # a member of a host value is a host value. Its key is typed, so an
-          # emitter reads a text key as the field
-          # and a number as the item (`lists/{access}`, term-self-host-001-2163:
-          # left untyped, Swift and Kotlin wrote a
-          # subscript on the host value itself)
-          save node.index, host-key-typed(st, member-index, env)
-          flex found-type, dynamic-type()
-          back inferred-of(found-type, with-type(node, found-type))
+          case
+            is-dock-root
+              bind st, st
+              bind env, env
+              bind node, current-target
+            save node.index
+              host-key-typed
+                bind st, st
+                bind given-index, member-index
+                bind env, env
+            firm dock-member-type, dynamic-type()
+            back inferred-of(dock-member-type, with-type(node, dock-member-type))
+          flex dynamic-member-message
+            'cannot read field "{member-name}" on a dynamic value: narrow it first with `sift` or a typed form'
+          case and(has-index, is-absent(member-name))
+            save dynamic-member-message
+              'cannot index a dynamic value: narrow it first with `sift` or a typed form'
+          say
+            bind st, st
+            bind kind, make type-mismatch
+            bind at, member-span
+            bind message, dynamic-member-message
+          firm dynamic-member-error, error-type()
+          back inferred-of(dynamic-member-error, with-type(node, dynamic-member-error))
         case unknown
           flex unknown-member-message
             'cannot read field "{member-name}" on an unknown value: narrow it first with `sift`'
@@ -13894,25 +14065,25 @@ task infer-load-descriptor-type, mark private
     case 'archive'
       back bytes-type()
     case 'data'
-      back dynamic-type()
+      back unknown-type()
     case 'module'
-      back dynamic-type()
+      back unknown-type()
     case 'stream'
-      back dynamic-type()
+      back unknown-type()
     case 'metadata'
-      back dynamic-type()
+      back unknown-type()
     case 'syntax'
-      back dynamic-type()
+      back unknown-type()
     case 'records'
-      back dynamic-type()
+      back unknown-type()
     case 'rows'
-      back dynamic-type()
+      back unknown-type()
     case 'ast'
-      back dynamic-type()
+      back unknown-type()
     case 'schema'
-      back dynamic-type()
+      back unknown-type()
     case 'compiled'
-      back dynamic-type()
+      back unknown-type()
     miss
       case is-present(descriptor)
         back
@@ -13920,7 +14091,7 @@ task infer-load-descriptor-type, mark private
             bind name, descriptor
             bind args, make list
 
-      back dynamic-type()
+      back unknown-type()
 
 # without one, a native collection
 # method's result, a first-class task, a host function or a mask's task
@@ -14746,11 +14917,19 @@ task infer-call-with
                         save args.{at}, upcast
                         save current, with-arguments(current, args)
                       case none
-                        expect st
-                          arg-type
-                          expected-param
-                          expression-span(args.get(at))
-                          'argument'
+                        case
+                          not
+                            is-dock-value
+                              bind st, st
+                              bind env, env
+                              bind node, args.get(at)
+                              bind given, arg-type
+                          expect
+                            bind st, st
+                            bind actual, arg-type
+                            bind wanted, expected-param
+                            bind at, expression-span(args.get(at))
+                            bind what, 'argument'
               miss
                 say st
                   make type-mismatch
@@ -14959,17 +15138,36 @@ task infer-call-with
               save args.{at}, upcast
               save current, with-arguments(current, args)
             case none
-              expect st
-                arg-type
-                get(fn-params, at)
-                expression-span(get(args, at))
-                'argument'
+              case
+                not
+                  is-dock-value
+                    bind st, st
+                    bind env, env
+                    bind node, get(args, at)
+                    bind given, arg-type
+                expect
+                  bind st, st
+                  bind actual, arg-type
+                  bind wanted, get(fn-params, at)
+                  bind at, expression-span(get(args, at))
+                  bind what, 'argument'
           save at, add(at, 1)
       back inferred-of(fn-result, with-type(current, fn-result))
     case dynamic
-      # a host function: what it returns is the host's too
-      flex found-type, dynamic-type()
-      back inferred-of(found-type, with-type(current, found-type))
+      case
+        is-dock-root
+          bind st, st
+          bind env, env
+          bind node, callee-found.node
+        firm dock-call-type, dynamic-type()
+        back inferred-of(dock-call-type, with-type(current, dock-call-type))
+      say
+        bind st, st
+        bind kind, make type-mismatch
+        bind at, expression-span(callee-found.node)
+        bind message, 'cannot call a dynamic value: narrow it first with `sift` or declare a typed `like task`'
+      firm poisoned-dynamic-callee, error-type()
+      back inferred-of(poisoned-dynamic-callee, with-type(current, poisoned-dynamic-callee))
     case unknown
       case has-any-spread(current)
         flex label, 'this callee'
@@ -15245,8 +15443,6 @@ task verify-trait-bounds
         bind args, goal-args
     sift concrete
       case error
-        turn next
-      case dynamic
         turn next
       case variable
         flex var-outcome, resolve-instance-outcome(st.search-table, goal, locals)

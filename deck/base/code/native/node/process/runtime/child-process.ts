@@ -1,8 +1,9 @@
+// minimal-shim-ok: irreducible OS pipe byte-chunk read with wall-clock deadline
 // Child processes over node:child_process, held by number. `start` spawns the command with all three streams piped, or
 // with `keepInput` the input passed through to this process's own and the other two piped (nothing to write to), or
 // with `attached` all three passed through to this process's own (nothing to read, so both streams have ended at once),
 // and answers the child's number once it started or failed to (`refusal` then holds the reason, the empty text when it
-// started). Each stream decodes through one UTF-8 decoder and gathers into a buffer that `line`, `anyLine` and `rest`
+// started). Each stream gathers raw bytes into a buffer that `line`, `anyLine`, `rest` and `readChunk`
 // take from, and every line it completes takes the next number of the child's count, its mark, so `anyLine` answers
 // the lines of both streams in the order they arrived. A last line with no newline arrives when its stream ends.
 // `limit` (milliseconds, 0 or below none) ends the child at the limit with TERM, then KILL 2000 ms later, and `group`
@@ -17,7 +18,7 @@ import { constants as childProcessConstants } from 'node:os'
 
 // what a stream wrote that nobody took yet, the mark of each line in it (one per newline, and one more for a last line
 // with no newline once the stream ended), and whether it has ended
-type ChildProcessStream = { text: string; marks: number[]; ended: boolean }
+type ChildProcessStream = { bytes: Buffer; marks: number[]; ended: boolean }
 
 type ChildProcessHeld = {
   proc: ReturnType<typeof childProcessSpawn> | undefined
@@ -128,10 +129,11 @@ const childProcessTake = (
 const childProcessGather = (
   held: ChildProcessHeld,
   stream: ChildProcessStream,
-  chunk: string,
+  chunk: Buffer,
 ): void => {
-  stream.text += chunk
-  for (let at = chunk.indexOf('\n'); at >= 0; at = chunk.indexOf('\n', at + 1)) {
+  stream.bytes =
+    stream.bytes.length === 0 ? chunk : Buffer.concat([stream.bytes, chunk])
+  for (let at = chunk.indexOf(10); at >= 0; at = chunk.indexOf(10, at + 1)) {
     held.count += 1
     stream.marks.push(held.count)
   }
@@ -143,7 +145,11 @@ const childProcessEnd = (
   held: ChildProcessHeld,
   stream: ChildProcessStream,
 ): void => {
-  if (!stream.ended && stream.text !== '' && !stream.text.endsWith('\n')) {
+  if (
+    !stream.ended &&
+    stream.bytes.length > 0 &&
+    stream.bytes[stream.bytes.length - 1] !== 10
+  ) {
     held.count += 1
     stream.marks.push(held.count)
   }
@@ -157,21 +163,56 @@ const childProcessLine = (
   held: ChildProcessHeld,
   stream: ChildProcessStream,
 ): string | undefined => {
-  const at = stream.text.indexOf('\n')
+  const at = stream.bytes.indexOf(10)
 
   if (at >= 0) {
-    const line = stream.text.slice(0, at + 1)
+    const line = stream.bytes.subarray(0, at + 1).toString('utf8')
 
-    stream.text = stream.text.slice(at + 1)
+    stream.bytes = stream.bytes.subarray(at + 1)
     stream.marks.shift()
     return line
   }
   if (stream.ended || childProcessOver(held)) {
-    const rest = stream.text
+    const rest = stream.bytes.toString('utf8')
 
-    stream.text = ''
+    stream.bytes = Buffer.alloc(0)
     stream.marks = []
     return rest
+  }
+  return undefined
+}
+
+// up to `maximumBytes` (or all buffered bytes when <= 0) from the stream, keeping line marks aligned. Returns empty
+// Uint8Array once ended/over with no buffered bytes, or undefined while waiting for bytes.
+const childProcessTakeChunk = (
+  held: ChildProcessHeld,
+  stream: ChildProcessStream,
+  maximumBytes: number,
+): Uint8Array | undefined => {
+  if (stream.bytes.length > 0) {
+    const limit =
+      maximumBytes > 0
+        ? Math.min(Math.trunc(maximumBytes), stream.bytes.length)
+        : stream.bytes.length
+    const taken = Uint8Array.from(stream.bytes.subarray(0, limit))
+    let newlines = 0
+
+    for (let index = 0; index < taken.length; index += 1) {
+      if (taken[index] === 10) {
+        newlines += 1
+      }
+    }
+    if (newlines > 0) {
+      stream.marks = stream.marks.slice(newlines)
+    }
+    stream.bytes = stream.bytes.subarray(limit)
+    if (stream.bytes.length === 0 && (stream.ended || childProcessOver(held))) {
+      stream.marks = []
+    }
+    return taken
+  }
+  if (stream.ended || childProcessOver(held)) {
+    return new Uint8Array(0)
   }
   return undefined
 }
@@ -194,8 +235,8 @@ const childProcess = {
       const held: ChildProcessHeld = {
         proc: undefined,
         refusal: '',
-        out: { text: '', marks: [], ended: attached },
-        err: { text: '', marks: [], ended: attached },
+        out: { bytes: Buffer.alloc(0), marks: [], ended: attached },
+        err: { bytes: Buffer.alloc(0), marks: [], ended: attached },
         group,
         limit,
         exited: false,
@@ -235,12 +276,10 @@ const childProcess = {
         })
 
         held.proc = proc
-        proc.stdout?.setEncoding('utf8')
-        proc.stderr?.setEncoding('utf8')
-        proc.stdout?.on('data', (chunk: string) => {
+        proc.stdout?.on('data', (chunk: Buffer) => {
           childProcessGather(held, held.out, chunk)
         })
-        proc.stderr?.on('data', (chunk: string) => {
+        proc.stderr?.on('data', (chunk: Buffer) => {
           childProcessGather(held, held.err, chunk)
         })
         proc.stdout?.on('close', () => {
@@ -340,10 +379,10 @@ const childProcess = {
       for (const error of [false, true]) {
         const stream = childProcessTake(held, error)
 
-        if (stream.text !== '') {
-          const rest = stream.text
+        if (stream.bytes.length > 0) {
+          const rest = stream.bytes.toString('utf8')
 
-          stream.text = ''
+          stream.bytes = Buffer.alloc(0)
           stream.marks = []
           return `${error ? 'e' : 'o'}${rest}`
         }
@@ -363,14 +402,86 @@ const childProcess = {
       const stream = childProcessTake(held, error)
 
       if (stream.ended || childProcessOver(held)) {
-        const rest = stream.text
+        const rest = stream.bytes.toString('utf8')
 
-        stream.text = ''
+        stream.bytes = Buffer.alloc(0)
         stream.marks = []
         return rest
       }
       return undefined
     })
+  },
+
+  // up to `maximumBytes` (or all buffered bytes when <= 0) from the stream, waiting up to `timeoutMilliseconds`
+  // (0 or below waits until bytes arrive or the stream ends). Answers empty Uint8Array on EOF or timeout.
+  readChunk: (
+    handle: number,
+    error: boolean,
+    maximumBytes: number,
+    timeoutMilliseconds: number,
+  ): Promise<Uint8Array> => {
+    const held = childProcessHeld.get(handle)
+
+    if (held === undefined) {
+      return Promise.resolve(new Uint8Array(0))
+    }
+    const stream = childProcessTake(held, error)
+    const immediate = childProcessTakeChunk(held, stream, maximumBytes)
+
+    if (immediate !== undefined) {
+      return Promise.resolve(immediate)
+    }
+    if (timeoutMilliseconds <= 0) {
+      return childProcessWhen(held, () =>
+        childProcessTakeChunk(held, stream, maximumBytes),
+      )
+    }
+    const waitMilliseconds = Math.max(1, Math.trunc(timeoutMilliseconds))
+
+    return new Promise(resolve => {
+      let settled = false
+      let timer: ReturnType<typeof setTimeout> | undefined = undefined
+      const check = (): boolean => {
+        if (settled) {
+          return true
+        }
+        const value = childProcessTakeChunk(held, stream, maximumBytes)
+
+        if (value === undefined) {
+          return false
+        }
+        settled = true
+        if (timer !== undefined) {
+          clearTimeout(timer)
+        }
+        resolve(value)
+        return true
+      }
+
+      if (!check()) {
+        held.waiting.push(check)
+        timer = setTimeout(() => {
+          if (settled) {
+            return
+          }
+          settled = true
+          held.waiting = held.waiting.filter(item => item !== check)
+          resolve(new Uint8Array(0))
+        }, waitMilliseconds)
+      }
+    })
+  },
+
+  // whether the stream has no buffered bytes left and has ended (or the child is over)
+  streamEnded: (handle: number, error: boolean): boolean => {
+    const held = childProcessHeld.get(handle)
+
+    if (held === undefined) {
+      return true
+    }
+    const stream = childProcessTake(held, error)
+
+    return stream.bytes.length === 0 && (stream.ended || childProcessOver(held))
   },
 
   write: (handle: number, data: string): Promise<void> =>

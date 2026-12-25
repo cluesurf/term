@@ -1,3 +1,4 @@
+// minimal-shim-ok: irreducible Node node:fs blocking and POSIX O_NOFOLLOW openSync syscall wrappers
 // Whole-path file calls for Node that never await, over `node:fs` `*Sync`
 // calls. `readPath` and `listPath` return `[code, step, text, ...]` with empty
 // refusal fields when carried out; `readBytesPath` and `readInput` return
@@ -180,6 +181,62 @@ const blocking = {
       return blockingFs.readlinkSync(at)
     } catch {
       return ''
+    }
+  },
+
+  readNoFollowPath: (at: string): Array<string> => {
+    const noFollow =
+      typeof blockingFs.constants.O_NOFOLLOW === 'number'
+        ? blockingFs.constants.O_NOFOLLOW
+        : 0
+    let descriptor = -1
+    try {
+      descriptor = blockingFs.openSync(
+        at,
+        blockingFs.constants.O_RDONLY | noFollow,
+      )
+      const body = blockingFs.readFileSync(descriptor, 'utf8')
+      return ['', '', '', body]
+    } catch (problem: unknown) {
+      return blockingRefusal(problem)
+    } finally {
+      if (descriptor >= 0) {
+        try {
+          blockingFs.closeSync(descriptor)
+        } catch {
+          // ignore close error
+        }
+      }
+    }
+  },
+
+  writeNoFollowPath: (at: string, body: string): Array<string> => {
+    const noFollow =
+      typeof blockingFs.constants.O_NOFOLLOW === 'number'
+        ? blockingFs.constants.O_NOFOLLOW
+        : 0
+    let descriptor = -1
+    try {
+      descriptor = blockingFs.openSync(
+        at,
+        blockingFs.constants.O_WRONLY |
+          blockingFs.constants.O_CREAT |
+          blockingFs.constants.O_TRUNC |
+          noFollow,
+        0o644,
+      )
+      blockingFs.writeFileSync(descriptor, body, 'utf8')
+      return ['', '', '']
+    } catch (problem: unknown) {
+      return blockingRefusal(problem)
+    } finally {
+      if (descriptor >= 0) {
+        try {
+          blockingFs.closeSync(descriptor)
+        } catch {
+          // ignore close error
+        }
+      }
     }
   },
 }

@@ -1,0 +1,368 @@
+# Zero-Node pure-Fate post-install end-to-end verification gate.
+#
+# Replaces the Node-hosted E2E harness with a standalone pure-Fate
+# gate exercising every installed user-facing surface against a
+# real native `fate` binary in an isolated temporary workspace
+# outside the repository with empty `HOME` and stripped `PATH`.
+#
+# Usage:
+#   fate run task/gate/e2e-install.fate -- e2e-install --from <tar.gz-or-dir>
+#   fate run task/gate/e2e-install.fate -- e2e-install --binary <path-to-fate>
+#   fate run task/gate/e2e-install.fate -- e2e-install --live [--installer <url-or-file>]
+#   fate run task/gate/e2e-install.fate -- e2e-install --installed [--strict] [--json]
+
+load @fate/base/console
+  find log
+
+load @fate/base/file/blocking
+  find exists, name path-exists
+  find read, name read-file-text
+
+load @fate/base/json
+  find parse, name json-parse
+  find field-text
+
+load @fate/base/path
+  find join, name path-join
+
+load @fate/base/process
+  find exit
+
+load @fate/base/text
+  find trim
+
+load ./e2e/environment
+  find cleanup-workspace
+  find create-isolated-workspace
+  find current-platform-name
+  find find-repository-root
+  find workspace-outside-repository
+
+load ./e2e/report
+  find create-suite-report
+  find print-final-summary
+  find record-check
+  find record-skip
+  find suite-succeeded
+
+load ./e2e/payload
+  find run-payload-verification
+  find run-binary-verification
+
+load ./e2e/cli-surface
+  find run-cli-surface-checks
+
+load ./e2e/project-lifecycle
+  find run-project-lifecycle-checks
+
+load ./e2e/backends
+  find run-backend-build-checks
+
+load ./e2e/execution
+  find run-execution-checks
+
+load ./e2e/inspection
+  find run-inspection-checks
+
+load ./e2e/protocols
+  find run-protocol-checks
+
+load ./e2e/registry
+  find run-live-install
+  find run-installed-discovery
+  find run-registry-and-verify-checks
+
+task resolve-default-archive, mark private
+  take repository-root, like text
+  like text
+
+  case is-absent(repository-root)
+    back ''
+
+  firm package-json-path, path-join(repository-root, 'package.json')
+
+  case not(path-exists(package-json-path))
+    back ''
+
+  flex version, ''
+
+  fork
+    mark unsafe
+    firm document, json-parse(read-file-text(package-json-path))
+    save version, field-text(document, 'version')
+  halt take
+    take problem
+    firm ignored, problem
+
+  case is-absent(version)
+    back ''
+
+  back
+    path-join
+      path-join(path-join(path-join(repository-root, 'tmp'), 'release'), version)
+      'fate-{current-platform-name()}.tar.gz'
+
+task select-run-mode, mark private
+  take from-path, like text
+  take binary-path, like text
+  take live-mode, like boolean
+  take installed-mode, like boolean
+  like text
+
+  case live-mode
+    back 'live'
+  case installed-mode
+    back 'installed'
+  case is-present(trim(binary-path))
+    back 'binary'
+  case is-present(trim(from-path))
+    back 'from'
+
+  back 'from'
+
+task e2e-install-command, mark async
+  take from, like text
+  take binary, like text
+  take live, like boolean
+  take installed, like boolean
+  take strict, like boolean
+  take json, like boolean
+  take installer, like text
+  take keep-temp, like boolean
+  take version, like text
+  take sha256, like text
+  take signature, like text
+  take public-key, like text
+  take registry, like text
+  take deck, like text
+  take timeout, like number
+  take verbose, like boolean
+
+  firm repository-root, find-repository-root()
+  firm mode
+    select-run-mode
+      bind from-path, from
+      bind binary-path, binary
+      bind live-mode, live
+      bind installed-mode, installed
+  firm platform, current-platform-name()
+
+  flex effective-timeout, timeout
+
+  case is-maximum(effective-timeout, 0)
+    save effective-timeout, 120
+
+  firm report
+    create-suite-report
+      bind mode, mode
+      bind platform, platform
+      bind strict, strict
+      bind json-output, json
+      bind verbose, verbose
+
+  flex effective-from, trim(from)
+
+  case and(is-equal(mode, 'from'), is-absent(effective-from))
+    firm default-archive, resolve-default-archive(repository-root)
+
+    fork
+      case and(is-present(default-archive), path-exists(default-archive))
+        save effective-from, default-archive
+      miss
+        fork
+          case strict
+            record-check
+              bind report, report
+              bind name, 'release payload available (--strict refuses silent skip)'
+              bind passed, false
+              bind detail, 'pass --from <tarball-or-dir>, --binary <path>, --live, or --installed'
+            print-final-summary(report)
+            exit(1)
+          miss
+            record-skip
+              bind report, report
+              bind name, 'release payload verification'
+              bind reason, 'no default release archive found; pass --from, --binary, --live, or --installed'
+            print-final-summary(report)
+            back
+
+  firm workspace
+    create-isolated-workspace
+      bind repository-root, repository-root
+      bind keep-temporary, keep-temp
+      bind timeout-seconds, effective-timeout
+
+  case not(workspace-outside-repository(repository-root, workspace.work-directory))
+    record-check
+      bind report, report
+      bind name, 'temporary workspace strictly outside repository checkout'
+      bind passed, false
+      bind detail, 'workspace {workspace.work-directory} is inside {repository-root}'
+    cleanup-workspace(workspace)
+    print-final-summary(report)
+    exit(1)
+
+  case not(json)
+    log 'e2e-install: mode={mode} platform={platform} workspace={workspace.work-directory}'
+
+  flex binary-ready, false
+
+  fork
+    case is-equal(mode, 'from')
+      save binary-ready
+        run-payload-verification
+          bind workspace, workspace
+          bind from-path, effective-from
+          bind expected-sha256, trim(sha256)
+          bind signature-text, trim(signature)
+          bind public-key-text, trim(public-key)
+          bind report, report
+    case is-equal(mode, 'binary')
+      save binary-ready
+        run-binary-verification
+          bind workspace, workspace
+          bind binary-path, trim(binary)
+          bind report, report
+    case is-equal(mode, 'live')
+      save binary-ready
+        run-live-install
+          bind workspace, workspace
+          bind installer-source, trim(installer)
+          bind live-version, trim(version)
+          bind registry-url, trim(registry)
+          bind report, report
+    miss
+      save binary-ready
+        run-installed-discovery
+          bind workspace, workspace
+          bind report, report
+
+  case binary-ready
+    firm project-directory, path-join(workspace.work-directory, 'project')
+    firm emit-directory, path-join(workspace.work-directory, 'emit-out')
+    firm bundle-directory, path-join(workspace.work-directory, 'bundle-out')
+
+    run-cli-surface-checks(workspace, report)
+    run-project-lifecycle-checks
+      bind workspace, workspace
+      bind project-directory, project-directory
+      bind report, report
+    run-backend-build-checks
+      bind workspace, workspace
+      bind project-directory, project-directory
+      bind emit-directory, emit-directory
+      bind report, report
+    run-execution-checks
+      bind workspace, workspace
+      bind project-directory, project-directory
+      bind bundle-directory, bundle-directory
+      bind report, report
+    run-inspection-checks
+      bind workspace, workspace
+      bind project-directory, project-directory
+      bind emit-directory, emit-directory
+      bind bundle-directory, bundle-directory
+      bind report, report
+    run-protocol-checks
+      bind workspace, workspace
+      bind project-directory, project-directory
+      bind report, report
+
+    case or(is-equal(mode, 'live'), is-equal(mode, 'installed'))
+      run-registry-and-verify-checks
+        bind workspace, workspace
+        bind deck-name, trim(deck)
+        bind report, report
+
+  case and(keep-temp, not(json))
+    log 'e2e-install: kept temporary workspace at {workspace.work-directory}'
+
+  cleanup-workspace(workspace)
+  print-final-summary(report)
+
+  case not(suite-succeeded(report))
+    exit(1)
+
+# Zero-Node pure-Fate post-install end-to-end verification gate
+hook e2e-install
+  # Release tarball (.tar.gz) or unpacked payload directory to verify
+  take from
+    like text
+    fall ''
+
+  # Direct path to an already-built native fate executable
+  take binary
+    like text
+    fall ''
+
+  # Download and run the live installer into a clean isolated HOME
+  take live
+    like boolean
+    fall false
+
+  # Verify the currently installed ~/.base/@fate/code/call/fate binary
+  take installed
+    like boolean
+    fall false
+
+  # Fail closed if no payload is present or zero checks execute
+  take strict
+    like boolean
+    fall false
+
+  # Print machine-readable JSON report to stdout
+  take json
+    like boolean
+    fall false
+
+  # Custom installer URL or local shell script path for --live mode
+  take installer
+    like text
+    fall ''
+
+  # Keep the temporary verification workspace on disk after completion
+  take keep-temp
+    like boolean
+    fall false
+
+  # Expected release version string (optional)
+  take version
+    like text
+    fall ''
+
+  # Expected SHA-256 digest (sha256:<hex> or <hex>) for --from archive
+  take sha256
+    like text
+    fall ''
+
+  # Ed25519 signature (hex or base64) for --from archive verification
+  take signature
+    like text
+    fall ''
+
+  # Ed25519 public key (32 bytes, hex or base64) for --signature
+  take public-key
+    like text
+    fall ''
+
+  # Custom OCI registry override for --live mode
+  take registry
+    like text
+    fall ''
+
+  # Published @tool/* package name to install in --live or --installed mode
+  take deck
+    like text
+    fall ''
+
+  # Per-command wall-clock timeout in seconds (default 120)
+  take timeout
+    like number
+    fall 120
+
+  # Print detailed per-check diagnostics even for passing checks
+  take verbose
+    like boolean
+    fall false
+
+  task e2e-install-command

@@ -1,0 +1,2504 @@
+# RFC 8949 Concise Binary Object Representation (CBOR) pure-Fate codec.
+# Supports all 8 major types (unsigned integer, negative integer, byte string,
+# text string, array, map, semantic tag, simple values and IEEE 754 float16 /
+# float32 / float64), definite and indefinite lengths, RFC 8949 Section 4.2.1
+# canonical bytewise deterministic map-key encoding, and fail-closed bounds
+# against malformed, truncated, overflowing, invalid UTF-8, or deeply nested
+# payloads.
+mark stable
+
+load @fate/base/bit
+  find bitwise-and
+  find unsigned-shift-right
+
+load @fate/base/bytes
+  find bytes
+  find byte-at-or
+  find decode-utf8
+  find equals, name bytes-equal
+  find from-text
+  find join-bytes
+  find length, name bytes-length
+  find slice, name bytes-slice
+
+load @fate/base/float
+  find is-not-a-number
+
+load @fate/base/float/bits
+  find float-from-words
+  find float-high-word
+  find float-low-word
+
+load @fate/base/lace/bytes
+  find byte-sink
+  find finish-bytes
+  find make-byte-sink
+  find write-bytes
+  find write-u8
+  find write-u16-be
+  find write-u32-be
+
+load @fate/base/list
+  find join, name list-join
+  find list
+
+load @fate/base/result
+  find result
+
+load ./base
+  find data
+  find data-entry
+
+firm maximum-safe-integer, 9007199254740991
+
+firm maximum-safe-high-word, 2097151
+
+firm radix-32-bits, 4294967296
+
+firm sign-bit-32, 2147483648
+
+firm canonical-nan-high-word, 2146959360
+
+firm infinity-high-word, 2146435072
+
+firm default-maximum-depth, 64
+
+firm default-maximum-items, 1000000
+
+firm default-maximum-bytes, 67108864
+
+form cbor-entry
+  link key, like cbor-value
+  link value, like cbor-value
+
+form cbor-value
+  case unsigned
+    link value, like number
+  case negative
+    link value, like number
+  case byte-string
+    link value, like bytes
+  case text-string
+    link value, like text
+  case array
+    link items, like list, like cbor-value
+  case map
+    link entries, like list, like cbor-entry
+  case tagged
+    link tag, like number
+    link content, like cbor-value
+  case simple
+    link code, like number
+  case flag
+    link value, like boolean
+  case null
+  case undefined
+  case decimal
+    link value, like float
+
+form cbor-options
+  link maximum-depth, like number
+    fall 64
+  link maximum-items, like number
+    fall 1000000
+  link maximum-bytes, like number
+    fall 67108864
+  link canonical, like boolean
+    fall true
+
+form cbor-error
+  case unexpected-end
+    link offset, like number
+    link message, like text
+  case trailing-bytes
+    link offset, like number
+    link remaining, like number
+  case invalid-additional-info
+    link offset, like number
+    link info, like number
+  case invalid-utf8
+    link offset, like number
+  case invalid-break
+    link offset, like number
+  case invalid-indefinite-chunk
+    link offset, like number
+    link message, like text
+  case depth-exceeded
+    link offset, like number
+    link maximum-depth, like number
+  case integer-overflow
+    link offset, like number
+    link message, like text
+  case invalid-simple-value
+    link offset, like number
+    link code, like number
+  case limit-exceeded
+    link offset, like number
+    link message, like text
+
+# ---- Constructors and error formatting ----
+
+task default-cbor-options
+  like cbor-options
+
+  back
+    make cbor-options
+      bind maximum-depth, default-maximum-depth
+      bind maximum-items, default-maximum-items
+      bind maximum-bytes, default-maximum-bytes
+      bind canonical, true
+
+task cbor-unsigned
+  take value, like number
+  like cbor-value
+
+  back
+    make cbor-value.unsigned
+      bind value, value
+
+task cbor-negative
+  take value, like number
+  like cbor-value
+
+  back
+    make cbor-value.negative
+      bind value, value
+
+task cbor-bytes
+  take value, like bytes
+  like cbor-value
+
+  back
+    make cbor-value.byte-string
+      bind value, value
+
+task cbor-text
+  take value, like text
+  like cbor-value
+
+  back
+    make cbor-value.text-string
+      bind value, value
+
+task cbor-array
+  take items, like list, like cbor-value
+  like cbor-value
+
+  back
+    make cbor-value.array
+      bind items, items
+
+task cbor-map
+  take entries, like list, like cbor-entry
+  like cbor-value
+
+  back
+    make cbor-value.map
+      bind entries, entries
+
+task cbor-pair
+  take key, like cbor-value
+  take value, like cbor-value
+  like cbor-entry
+
+  back
+    make cbor-entry
+      bind key, key
+      bind value, value
+
+task cbor-tagged
+  take tag, like number
+  take content, like cbor-value
+  like cbor-value
+
+  back
+    make cbor-value.tagged
+      bind tag, tag
+      bind content, content
+
+task cbor-simple
+  take code, like number
+  like cbor-value
+
+  back
+    make cbor-value.simple
+      bind code, code
+
+task cbor-flag
+  take value, like boolean
+  like cbor-value
+
+  back
+    make cbor-value.flag
+      bind value, value
+
+task cbor-null
+  like cbor-value
+
+  back make cbor-value.null
+
+task cbor-undefined
+  like cbor-value
+
+  back make cbor-value.undefined
+
+task cbor-decimal
+  take value, like float
+  like cbor-value
+
+  back
+    make cbor-value.decimal
+      bind value, value
+
+task describe-cbor-error
+  take problem, like cbor-error
+  like text
+
+  sift problem
+    case unexpected-end
+      take offset
+      take message
+      back 'unexpected end of CBOR at byte {offset}: {message}'
+    case trailing-bytes
+      take offset
+      take remaining
+      back 'trailing CBOR data at byte {offset} ({remaining} unread bytes)'
+    case invalid-additional-info
+      take offset
+      take info
+      back 'invalid CBOR additional information {info} at byte {offset}'
+    case invalid-utf8
+      take offset
+      back 'invalid UTF-8 in CBOR text string at byte {offset}'
+    case invalid-break
+      take offset
+      back 'unexpected CBOR break code 0xff at byte {offset}'
+    case invalid-indefinite-chunk
+      take offset
+      take message
+      back 'invalid CBOR indefinite chunk at byte {offset}: {message}'
+    case depth-exceeded
+      take offset
+      take maximum-depth
+      back 'CBOR nesting depth exceeded limit {maximum-depth} at byte {offset}'
+    case integer-overflow
+      take offset
+      take message
+      back 'CBOR integer out of safe 53-bit range at byte {offset}: {message}'
+    case invalid-simple-value
+      take offset
+      take code
+      back 'invalid CBOR simple value {code} at byte {offset}'
+    case limit-exceeded
+      take offset
+      take message
+      back 'CBOR limit exceeded at byte {offset}: {message}'
+
+# ---- Canonical bytewise ordering for encoded map keys ----
+
+form encoded-map-entry, mark private
+  link encoded-key, like bytes
+  link encoded-value, like bytes
+
+# RFC 8949 Section 4.2.1 bytewise lexicographic comparison of encoded
+# map keys. Returns negative when `left < right`, 0 when equal, positive
+# when `left > right`.
+task compare-bytes-lexicographic, mark private
+  take left, like bytes
+  take right, like bytes
+  like number
+
+  firm left-length, bytes-length(left)
+  firm right-length, bytes-length(right)
+  flex shared-length, left-length
+
+  case is-below(right-length, shared-length)
+    save shared-length, right-length
+
+  flex index, 0
+
+  walk case, is-below(index, shared-length)
+    firm left-octet
+      byte-at-or
+        bind value, left
+        bind index, index
+        bind fallback, 0
+    firm right-octet
+      byte-at-or
+        bind value, right
+        bind index, index
+        bind fallback, 0
+
+    case is-unequal(left-octet, right-octet)
+      back subtract(left-octet, right-octet)
+
+    save index, add(index, 1)
+
+  back subtract(left-length, right-length)
+
+task merge-encoded-entries, mark private
+  take left, like list, like encoded-map-entry
+  take right, like list, like encoded-map-entry
+  like list, like encoded-map-entry
+
+  flex merged, like list, like encoded-map-entry
+    make list
+  flex left-index, 0
+  flex right-index, 0
+  firm left-total, left.length
+  firm right-total, right.length
+
+  walk case
+    and
+      is-below(left-index, left-total)
+      is-below(right-index, right-total)
+
+    firm left-item, left.get(left-index)
+    firm right-item, right.get(right-index)
+    firm ordering, compare-bytes-lexicographic(left-item.encoded-key, right-item.encoded-key)
+
+    fork
+      case is-maximum(ordering, 0)
+        merged.push(left-item)
+        save left-index, add(left-index, 1)
+      miss
+        merged.push(right-item)
+        save right-index, add(right-index, 1)
+
+  walk case, is-below(left-index, left-total)
+    merged.push(left.get(left-index))
+    save left-index, add(left-index, 1)
+
+  walk case, is-below(right-index, right-total)
+    merged.push(right.get(right-index))
+    save right-index, add(right-index, 1)
+
+  back merged
+
+# Stable O(N log N) bottom-up merge sort for canonical CBOR map entries.
+task sort-encoded-entries, mark private
+  take entries, like list, like encoded-map-entry
+  like list, like encoded-map-entry
+
+  firm total, entries.length
+
+  case is-maximum(total, 1)
+    back entries
+
+  flex current, entries
+  flex width, 1
+
+  walk case, is-below(width, total)
+    flex next-pass, like list, like encoded-map-entry
+      make list
+    flex start, 0
+
+    walk case, is-below(start, total)
+      flex middle, add(start, width)
+
+      case is-above(middle, total)
+        save middle, total
+
+      flex finish, add(start, multiply(width, 2))
+
+      case is-above(finish, total)
+        save finish, total
+
+      flex left-run, like list, like encoded-map-entry
+        make list
+      flex left-cursor, start
+
+      walk case, is-below(left-cursor, middle)
+        left-run.push(current.get(left-cursor))
+        save left-cursor, add(left-cursor, 1)
+
+      flex right-run, like list, like encoded-map-entry
+        make list
+      flex right-cursor, middle
+
+      walk case, is-below(right-cursor, finish)
+        right-run.push(current.get(right-cursor))
+        save right-cursor, add(right-cursor, 1)
+
+      firm combined, merge-encoded-entries(left-run, right-run)
+
+      walk combined
+        take item
+        next-pass.push(item)
+
+      save start, finish
+
+    save current, next-pass
+    save width, multiply(width, 2)
+
+  back current
+
+# ---- Encoder ----
+
+task write-major-argument, mark private
+  take sink, like byte-sink
+  take major-type, like number
+  take argument, like number
+  like result
+    like boolean
+    like cbor-error
+
+  case or(is-below(argument, 0), is-above(argument, maximum-safe-integer))
+    back
+      make error
+        bind value
+          make cbor-error.integer-overflow
+            bind offset, sink.offset
+            bind message, 'integer argument {argument} outside 0..{maximum-safe-integer}'
+
+  firm prefix, multiply(major-type, 32)
+
+  fork
+    case is-below(argument, 24)
+      write-u8(sink, add(prefix, argument))
+    case is-maximum(argument, 255)
+      write-u8(sink, add(prefix, 24))
+      write-u8(sink, argument)
+    case is-maximum(argument, 65535)
+      write-u8(sink, add(prefix, 25))
+      write-u16-be(sink, argument)
+    case is-maximum(argument, 4294967295)
+      write-u8(sink, add(prefix, 26))
+      write-u32-be(sink, argument)
+    miss
+      firm high-word, divide(argument, radix-32-bits)
+      firm low-word, subtract(argument, multiply(high-word, radix-32-bits))
+      write-u8(sink, add(prefix, 27))
+      write-u32-be(sink, high-word)
+      write-u32-be(sink, low-word)
+
+  back
+    make okay
+      bind value, true
+
+task encode-into, mark private
+  take sink, like byte-sink
+  take value, like cbor-value
+  take options, like cbor-options
+  take depth, like number
+  like result
+    like boolean
+    like cbor-error
+
+  case is-above(depth, options.maximum-depth)
+    back
+      make error
+        bind value
+          make cbor-error.depth-exceeded
+            bind offset, sink.offset
+            bind maximum-depth, options.maximum-depth
+
+  sift value
+    case unsigned
+      take value, name number-value
+
+      case is-below(number-value, 0)
+        back
+          make error
+            bind value
+              make cbor-error.integer-overflow
+                bind offset, sink.offset
+                bind message, 'unsigned CBOR value must be non-negative'
+
+      back
+        write-major-argument
+          bind sink, sink
+          bind major-type, 0
+          bind argument, number-value
+
+    case negative
+      take value, name number-value
+
+      case is-minimum(number-value, 0)
+        back
+          make error
+            bind value
+              make cbor-error.integer-overflow
+                bind offset, sink.offset
+                bind message, 'negative CBOR value must be strictly negative'
+
+      firm encoded-argument, subtract(-1, number-value)
+      back
+        write-major-argument
+          bind sink, sink
+          bind major-type, 1
+          bind argument, encoded-argument
+
+    case byte-string
+      take value, name octet-buffer
+      firm header-result
+        write-major-argument
+          bind sink, sink
+          bind major-type, 2
+          bind argument, bytes-length(octet-buffer)
+
+      sift header-result
+        case error
+          take value, name problem
+          back
+            make error
+              bind value, problem
+        case okay
+          write-bytes(sink, octet-buffer)
+          back
+            make okay
+              bind value, true
+
+    case text-string
+      take value, name content
+      firm encoded-utf8, from-text(content)
+      firm header-result
+        write-major-argument
+          bind sink, sink
+          bind major-type, 3
+          bind argument, bytes-length(encoded-utf8)
+
+      sift header-result
+        case error
+          take value, name problem
+          back
+            make error
+              bind value, problem
+        case okay
+          write-bytes(sink, encoded-utf8)
+          back
+            make okay
+              bind value, true
+
+    case array
+      take items
+      firm next-depth, add(depth, 1)
+
+      case is-above(next-depth, options.maximum-depth)
+        back
+          make error
+            bind value
+              make cbor-error.depth-exceeded
+                bind offset, sink.offset
+                bind maximum-depth, options.maximum-depth
+
+      firm header-result
+        write-major-argument
+          bind sink, sink
+          bind major-type, 4
+          bind argument, items.length
+
+      sift header-result
+        case error
+          take value, name problem
+          back
+            make error
+              bind value, problem
+        case okay
+          walk items
+            take item
+            firm item-result
+              encode-into
+                bind sink, sink
+                bind value, item
+                bind options, options
+                bind depth, next-depth
+
+            sift item-result
+              case error
+                take value, name problem
+                back
+                  make error
+                    bind value, problem
+              case okay
+                turn next
+
+          back
+            make okay
+              bind value, true
+
+    case map
+      take entries
+      firm next-depth, add(depth, 1)
+
+      case is-above(next-depth, options.maximum-depth)
+        back
+          make error
+            bind value
+              make cbor-error.depth-exceeded
+                bind offset, sink.offset
+                bind maximum-depth, options.maximum-depth
+
+      firm header-result
+        write-major-argument
+          bind sink, sink
+          bind major-type, 5
+          bind argument, entries.length
+
+      sift header-result
+        case error
+          take value, name problem
+          back
+            make error
+              bind value, problem
+        case okay
+          fork
+            case options.canonical
+              flex encoded-pairs, like list, like encoded-map-entry
+                make list
+
+              walk entries
+                take entry
+                firm key-sink, make-byte-sink()
+                firm key-result
+                  encode-into
+                    bind sink, key-sink
+                    bind value, entry.key
+                    bind options, options
+                    bind depth, next-depth
+
+                sift key-result
+                  case error
+                    take value, name problem
+                    back
+                      make error
+                        bind value, problem
+                  case okay
+                    firm value-sink, make-byte-sink()
+                    firm value-result
+                      encode-into
+                        bind sink, value-sink
+                        bind value, entry.value
+                        bind options, options
+                        bind depth, next-depth
+
+                    sift value-result
+                      case error
+                        take value, name problem
+                        back
+                          make error
+                            bind value, problem
+                      case okay
+                        encoded-pairs.push
+                          make encoded-map-entry
+                            bind encoded-key, finish-bytes(key-sink)
+                            bind encoded-value, finish-bytes(value-sink)
+
+              firm sorted-pairs, sort-encoded-entries(encoded-pairs)
+
+              walk sorted-pairs
+                take pair
+                write-bytes(sink, pair.encoded-key)
+                write-bytes(sink, pair.encoded-value)
+            miss
+              walk entries
+                take entry
+                firm key-result
+                  encode-into
+                    bind sink, sink
+                    bind value, entry.key
+                    bind options, options
+                    bind depth, next-depth
+
+                sift key-result
+                  case error
+                    take value, name problem
+                    back
+                      make error
+                        bind value, problem
+                  case okay
+                    firm value-result
+                      encode-into
+                        bind sink, sink
+                        bind value, entry.value
+                        bind options, options
+                        bind depth, next-depth
+
+                    sift value-result
+                      case error
+                        take value, name problem
+                        back
+                          make error
+                            bind value, problem
+                      case okay
+                        turn next
+
+          back
+            make okay
+              bind value, true
+
+    case tagged
+      take tag
+      take content
+      firm next-depth, add(depth, 1)
+
+      case is-above(next-depth, options.maximum-depth)
+        back
+          make error
+            bind value
+              make cbor-error.depth-exceeded
+                bind offset, sink.offset
+                bind maximum-depth, options.maximum-depth
+
+      firm header-result
+        write-major-argument
+          bind sink, sink
+          bind major-type, 6
+          bind argument, tag
+
+      sift header-result
+        case error
+          take value, name problem
+          back
+            make error
+              bind value, problem
+        case okay
+          back
+            encode-into
+              bind sink, sink
+              bind value, content
+              bind options, options
+              bind depth, next-depth
+
+    case simple
+      take code
+
+      case
+        or
+          is-below(code, 0)
+          is-above(code, 255)
+          and(is-minimum(code, 24), is-maximum(code, 31))
+        back
+          make error
+            bind value
+              make cbor-error.invalid-simple-value
+                bind offset, sink.offset
+                bind code, code
+
+      fork
+        case is-below(code, 24)
+          write-u8(sink, add(224, code))
+        miss
+          write-u8(sink, 248)
+          write-u8(sink, code)
+
+      back
+        make okay
+          bind value, true
+
+    case flag
+      take value, name state
+
+      fork
+        case state
+          write-u8(sink, 245)
+        miss
+          write-u8(sink, 244)
+
+      back
+        make okay
+          bind value, true
+
+    case null
+      write-u8(sink, 246)
+      back
+        make okay
+          bind value, true
+
+    case undefined
+      write-u8(sink, 247)
+      back
+        make okay
+          bind value, true
+
+    case decimal
+      take value, name decimal-value
+      write-u8(sink, 251)
+
+      fork
+        case is-not-a-number(decimal-value)
+          write-u32-be(sink, canonical-nan-high-word)
+          write-u32-be(sink, 0)
+        miss
+          write-u32-be(sink, float-high-word(decimal-value))
+          write-u32-be(sink, float-low-word(decimal-value))
+
+      back
+        make okay
+          bind value, true
+
+# Encode a `cbor-value` using custom `cbor-options`.
+task encode-with
+  take value, like cbor-value
+  take options, like cbor-options
+  like result
+    like bytes
+    like cbor-error
+
+  firm sink, make-byte-sink()
+  firm encoded
+    encode-into
+      bind sink, sink
+      bind value, value
+      bind options, options
+      bind depth, 0
+
+  sift encoded
+    case error
+      take value, name problem
+      back
+        make error
+          bind value, problem
+    case okay
+      firm output, finish-bytes(sink)
+
+      case is-above(bytes-length(output), options.maximum-bytes)
+        back
+          make error
+            bind value
+              make cbor-error.limit-exceeded
+                bind offset, bytes-length(output)
+                bind message, 'encoded CBOR exceeds maximum-bytes {options.maximum-bytes}'
+
+      back
+        make okay
+          bind value, output
+
+# Encode a `cbor-value` with canonical deterministic CBOR defaults.
+task encode
+  take value, like cbor-value
+  like result
+    like bytes
+    like cbor-error
+
+  back encode-with(value, default-cbor-options())
+
+# ---- Decoder ----
+
+form cbor-reader, mark shared
+  link source, like bytes
+  link total-length, like number
+  link offset, like number
+  link item-count, like number
+  link byte-budget-used, like number
+  link options, like cbor-options
+
+task remaining-bytes, mark private
+  take reader, like cbor-reader
+  like number
+
+  back subtract(reader.total-length, reader.offset)
+
+task read-u8, mark private
+  take reader, like cbor-reader
+  like result
+    like number
+    like cbor-error
+
+  case is-minimum(reader.offset, reader.total-length)
+    back
+      make error
+        bind value
+          make cbor-error.unexpected-end
+            bind offset, reader.offset
+            bind message, 'expected 1 byte'
+
+  firm octet
+    byte-at-or
+      bind value, reader.source
+      bind index, reader.offset
+      bind fallback, -1
+
+  save reader.offset, add(reader.offset, 1)
+
+  back
+    make okay
+      bind value, octet
+
+task read-u16-be, mark private
+  take reader, like cbor-reader
+  like result
+    like number
+    like cbor-error
+
+  case is-below(remaining-bytes(reader), 2)
+    back
+      make error
+        bind value
+          make cbor-error.unexpected-end
+            bind offset, reader.offset
+            bind message, 'expected 2-byte big-endian integer'
+
+  firm first
+    byte-at-or
+      bind value, reader.source
+      bind index, reader.offset
+      bind fallback, 0
+  firm second
+    byte-at-or
+      bind value, reader.source
+      bind index, add(reader.offset, 1)
+      bind fallback, 0
+
+  save reader.offset, add(reader.offset, 2)
+
+  back
+    make okay
+      bind value, add(multiply(first, 256), second)
+
+task read-u32-be, mark private
+  take reader, like cbor-reader
+  like result
+    like number
+    like cbor-error
+
+  case is-below(remaining-bytes(reader), 4)
+    back
+      make error
+        bind value
+          make cbor-error.unexpected-end
+            bind offset, reader.offset
+            bind message, 'expected 4-byte big-endian integer'
+
+  firm octet-zero
+    byte-at-or
+      bind value, reader.source
+      bind index, reader.offset
+      bind fallback, 0
+  firm octet-one
+    byte-at-or
+      bind value, reader.source
+      bind index, add(reader.offset, 1)
+      bind fallback, 0
+  firm octet-two
+    byte-at-or
+      bind value, reader.source
+      bind index, add(reader.offset, 2)
+      bind fallback, 0
+  firm octet-three
+    byte-at-or
+      bind value, reader.source
+      bind index, add(reader.offset, 3)
+      bind fallback, 0
+
+  save reader.offset, add(reader.offset, 4)
+
+  firm value
+    add
+      multiply(octet-zero, 16777216)
+      add
+        multiply(octet-one, 65536)
+        add(multiply(octet-two, 256), octet-three)
+
+  back
+    make okay
+      bind value, value
+
+task read-u64-safe, mark private
+  take reader, like cbor-reader
+  take start-offset, like number
+  like result
+    like number
+    like cbor-error
+
+  case is-below(remaining-bytes(reader), 8)
+    back
+      make error
+        bind value
+          make cbor-error.unexpected-end
+            bind offset, reader.offset
+            bind message, 'expected 8-byte big-endian integer'
+
+  firm high-result, read-u32-be(reader)
+
+  sift high-result
+    case error
+      take value, name problem
+      back
+        make error
+          bind value, problem
+    case okay
+      take value, name high-word
+      firm low-result, read-u32-be(reader)
+
+      sift low-result
+        case error
+          take value, name problem
+          back
+            make error
+              bind value, problem
+        case okay
+          take value, name low-word
+
+          case is-above(high-word, maximum-safe-high-word)
+            back
+              make error
+                bind value
+                  make cbor-error.integer-overflow
+                    bind offset, start-offset
+                    bind message, '64-bit integer exceeds 53-bit safe range'
+
+          back
+            make okay
+              bind value, add(multiply(high-word, radix-32-bits), low-word)
+
+task read-argument, mark private
+  take reader, like cbor-reader
+  take additional-info, like number
+  take start-offset, like number
+  like result
+    like number
+    like cbor-error
+
+  case is-below(additional-info, 24)
+    back
+      make okay
+        bind value, additional-info
+
+  case is-equal(additional-info, 24)
+    back read-u8(reader)
+
+  case is-equal(additional-info, 25)
+    back read-u16-be(reader)
+
+  case is-equal(additional-info, 26)
+    back read-u32-be(reader)
+
+  case is-equal(additional-info, 27)
+    back read-u64-safe(reader, start-offset)
+
+  back
+    make error
+      bind value
+        make cbor-error.invalid-additional-info
+          bind offset, start-offset
+          bind info, additional-info
+
+# Exact IEEE 754 binary16 (half precision) to float64 conversion via word bits.
+task decode-float16-bits, mark private
+  take half-bits, like number
+  like float
+
+  firm sign, unsigned-shift-right(half-bits, 15)
+  firm exponent, bitwise-and(unsigned-shift-right(half-bits, 10), 31)
+  firm mantissa, bitwise-and(half-bits, 1023)
+  firm sign-mask, multiply(sign, sign-bit-32)
+
+  case is-equal(exponent, 0)
+    case is-equal(mantissa, 0)
+      back float-from-words(sign-mask, 0)
+
+    flex normalized, mantissa
+    flex exp64, 1009
+
+    walk case, is-below(normalized, 1024)
+      save normalized, multiply(normalized, 2)
+      save exp64, subtract(exp64, 1)
+
+    firm fraction, subtract(normalized, 1024)
+    firm high-word
+      add
+        sign-mask
+        add(multiply(exp64, 1048576), multiply(fraction, 1024))
+
+    back float-from-words(high-word, 0)
+
+  case is-equal(exponent, 31)
+    case is-equal(mantissa, 0)
+      back float-from-words(add(sign-mask, infinity-high-word), 0)
+
+    back float-from-words(canonical-nan-high-word, 0)
+
+  firm exp64, add(exponent, 1008)
+  firm high-word
+    add
+      sign-mask
+      add(multiply(exp64, 1048576), multiply(mantissa, 1024))
+
+  back float-from-words(high-word, 0)
+
+# Exact IEEE 754 binary32 (single precision) to float64 conversion via word bits.
+task decode-float32-bits, mark private
+  take single-bits, like number
+  like float
+
+  firm sign, divide(single-bits, sign-bit-32)
+  firm unsigned-body, subtract(single-bits, multiply(sign, sign-bit-32))
+  firm exponent, divide(unsigned-body, 8388608)
+  firm mantissa, subtract(unsigned-body, multiply(exponent, 8388608))
+  firm sign-mask, multiply(sign, sign-bit-32)
+
+  case is-equal(exponent, 0)
+    case is-equal(mantissa, 0)
+      back float-from-words(sign-mask, 0)
+
+    flex normalized, mantissa
+    flex exp64, 897
+
+    walk case, is-below(normalized, 8388608)
+      save normalized, multiply(normalized, 2)
+      save exp64, subtract(exp64, 1)
+
+    firm fraction, subtract(normalized, 8388608)
+    firm fraction-high, divide(fraction, 8)
+    firm fraction-low, modulo(fraction, 8)
+    firm high-word, add(sign-mask, add(multiply(exp64, 1048576), fraction-high))
+    firm low-word, multiply(fraction-low, 536870912)
+
+    back float-from-words(high-word, low-word)
+
+  case is-equal(exponent, 255)
+    case is-equal(mantissa, 0)
+      back float-from-words(add(sign-mask, infinity-high-word), 0)
+
+    back float-from-words(canonical-nan-high-word, 0)
+
+  firm exp64, add(exponent, 896)
+  firm fraction-high, divide(mantissa, 8)
+  firm fraction-low, modulo(mantissa, 8)
+  firm high-word, add(sign-mask, add(multiply(exp64, 1048576), fraction-high))
+  firm low-word, multiply(fraction-low, 536870912)
+
+  back float-from-words(high-word, low-word)
+
+task reserve-byte-budget, mark private
+  take reader, like cbor-reader
+  take count, like number
+  take start-offset, like number
+  like result
+    like boolean
+    like cbor-error
+
+  case is-above(count, remaining-bytes(reader))
+    back
+      make error
+        bind value
+          make cbor-error.unexpected-end
+            bind offset, start-offset
+            bind message, 'declared length {count} exceeds remaining input'
+
+  firm next-used, add(reader.byte-budget-used, count)
+
+  case is-above(next-used, reader.options.maximum-bytes)
+    back
+      make error
+        bind value
+          make cbor-error.limit-exceeded
+            bind offset, start-offset
+            bind message, 'decoded byte payload exceeds maximum-bytes {reader.options.maximum-bytes}'
+
+  save reader.byte-budget-used, next-used
+
+  back
+    make okay
+      bind value, true
+
+task read-definite-bytes, mark private
+  take reader, like cbor-reader
+  take count, like number
+  take start-offset, like number
+  like result
+    like bytes
+    like cbor-error
+
+  firm budget-check
+    reserve-byte-budget
+      bind reader, reader
+      bind count, count
+      bind start-offset, start-offset
+
+  sift budget-check
+    case error
+      take value, name problem
+      back
+        make error
+          bind value, problem
+    case okay
+      firm start-position, reader.offset
+      firm end-position, add(start-position, count)
+      save reader.offset, end-position
+
+      firm chunk
+        bytes-slice
+          bind value, reader.source
+          bind start, start-position
+          bind end, end-position
+
+      back
+        make okay
+          bind value, chunk
+
+task read-definite-text, mark private
+  take reader, like cbor-reader
+  take count, like number
+  take start-offset, like number
+  like result
+    like text
+    like cbor-error
+
+  firm slice-result
+    read-definite-bytes
+      bind reader, reader
+      bind count, count
+      bind start-offset, start-offset
+
+  sift slice-result
+    case error
+      take value, name problem
+      back
+        make error
+          bind value, problem
+    case okay
+      take value, name raw-bytes
+      firm decoded, decode-utf8(raw-bytes)
+
+      sift decoded
+        case some
+          take value, name valid-text
+          back
+            make okay
+              bind value, valid-text
+        case none
+          back
+            make error
+              bind value
+                make cbor-error.invalid-utf8
+                  bind offset, start-offset
+
+task read-indefinite-bytes, mark private
+  take reader, like cbor-reader
+  take start-offset, like number
+  like result
+    like bytes
+    like cbor-error
+
+  flex chunks, like list, like bytes
+    make list
+
+  walk case, true
+    case is-minimum(reader.offset, reader.total-length)
+      back
+        make error
+          bind value
+            make cbor-error.unexpected-end
+              bind offset, reader.offset
+              bind message, 'unterminated indefinite byte string'
+
+    firm chunk-offset, reader.offset
+    firm head-result, read-u8(reader)
+
+    sift head-result
+      case error
+        take value, name problem
+        back
+          make error
+            bind value, problem
+      case okay
+        take value, name head-byte
+
+        case is-equal(head-byte, 255)
+          back
+            make okay
+              bind value, join-bytes(chunks)
+
+        firm chunk-major, unsigned-shift-right(head-byte, 5)
+        firm chunk-info, bitwise-and(head-byte, 31)
+
+        case or(is-unequal(chunk-major, 2), is-equal(chunk-info, 31))
+          back
+            make error
+              bind value
+                make cbor-error.invalid-indefinite-chunk
+                  bind offset, chunk-offset
+                  bind message, 'indefinite byte string requires definite byte string chunks'
+
+        firm length-result
+          read-argument
+            bind reader, reader
+            bind additional-info, chunk-info
+            bind start-offset, chunk-offset
+
+        sift length-result
+          case error
+            take value, name problem
+            back
+              make error
+                bind value, problem
+          case okay
+            take value, name chunk-length
+            firm chunk-result
+              read-definite-bytes
+                bind reader, reader
+                bind count, chunk-length
+                bind start-offset, chunk-offset
+
+            sift chunk-result
+              case error
+                take value, name problem
+                back
+                  make error
+                    bind value, problem
+              case okay
+                take value, name chunk
+                chunks.push(chunk)
+
+  back
+    make error
+      bind value
+        make cbor-error.unexpected-end
+          bind offset, start-offset
+          bind message, 'unterminated indefinite byte string'
+
+task read-indefinite-text, mark private
+  take reader, like cbor-reader
+  take start-offset, like number
+  like result
+    like text
+    like cbor-error
+
+  flex chunks, like list, like text
+    make list
+
+  walk case, true
+    case is-minimum(reader.offset, reader.total-length)
+      back
+        make error
+          bind value
+            make cbor-error.unexpected-end
+              bind offset, reader.offset
+              bind message, 'unterminated indefinite text string'
+
+    firm chunk-offset, reader.offset
+    firm head-result, read-u8(reader)
+
+    sift head-result
+      case error
+        take value, name problem
+        back
+          make error
+            bind value, problem
+      case okay
+        take value, name head-byte
+
+        case is-equal(head-byte, 255)
+          back
+            make okay
+              bind value, list-join(chunks, '')
+
+        firm chunk-major, unsigned-shift-right(head-byte, 5)
+        firm chunk-info, bitwise-and(head-byte, 31)
+
+        case or(is-unequal(chunk-major, 3), is-equal(chunk-info, 31))
+          back
+            make error
+              bind value
+                make cbor-error.invalid-indefinite-chunk
+                  bind offset, chunk-offset
+                  bind message, 'indefinite text string requires definite text string chunks'
+
+        firm length-result
+          read-argument
+            bind reader, reader
+            bind additional-info, chunk-info
+            bind start-offset, chunk-offset
+
+        sift length-result
+          case error
+            take value, name problem
+            back
+              make error
+                bind value, problem
+          case okay
+            take value, name chunk-length
+            firm chunk-result
+              read-definite-text
+                bind reader, reader
+                bind count, chunk-length
+                bind start-offset, chunk-offset
+
+            sift chunk-result
+              case error
+                take value, name problem
+                back
+                  make error
+                    bind value, problem
+              case okay
+                take value, name chunk
+                chunks.push(chunk)
+
+  back
+    make error
+      bind value
+        make cbor-error.unexpected-end
+          bind offset, start-offset
+          bind message, 'unterminated indefinite text string'
+
+task peek-is-break, mark private
+  take reader, like cbor-reader
+  like boolean
+
+  case is-minimum(reader.offset, reader.total-length)
+    back false
+
+  firm next-byte
+    byte-at-or
+      bind value, reader.source
+      bind index, reader.offset
+      bind fallback, -1
+
+  back is-equal(next-byte, 255)
+
+task decode-item, mark private
+  take reader, like cbor-reader
+  take depth, like number
+  like result
+    like cbor-value
+    like cbor-error
+
+  case is-above(depth, reader.options.maximum-depth)
+    back
+      make error
+        bind value
+          make cbor-error.depth-exceeded
+            bind offset, reader.offset
+            bind maximum-depth, reader.options.maximum-depth
+
+  save reader.item-count, add(reader.item-count, 1)
+
+  case is-above(reader.item-count, reader.options.maximum-items)
+    back
+      make error
+        bind value
+          make cbor-error.limit-exceeded
+            bind offset, reader.offset
+            bind message, 'decoded item count exceeded maximum-items {reader.options.maximum-items}'
+
+  firm start-offset, reader.offset
+  firm head-result, read-u8(reader)
+
+  sift head-result
+    case error
+      take value, name problem
+      back
+        make error
+          bind value, problem
+    case okay
+      take value, name initial-byte
+      firm major-type, unsigned-shift-right(initial-byte, 5)
+      firm additional-info, bitwise-and(initial-byte, 31)
+
+      # Major type 0: unsigned integer
+      case is-equal(major-type, 0)
+        firm argument-result
+          read-argument
+            bind reader, reader
+            bind additional-info, additional-info
+            bind start-offset, start-offset
+
+        sift argument-result
+          case error
+            take value, name problem
+            back
+              make error
+                bind value, problem
+          case okay
+            take value, name number-value
+            back
+              make okay
+                bind value
+                  make cbor-value.unsigned
+                    bind value, number-value
+
+      # Major type 1: negative integer (-1 - argument)
+      case is-equal(major-type, 1)
+        firm argument-result
+          read-argument
+            bind reader, reader
+            bind additional-info, additional-info
+            bind start-offset, start-offset
+
+        sift argument-result
+          case error
+            take value, name problem
+            back
+              make error
+                bind value, problem
+          case okay
+            take value, name argument
+
+            case is-minimum(argument, maximum-safe-integer)
+              back
+                make error
+                  bind value
+                    make cbor-error.integer-overflow
+                      bind offset, start-offset
+                      bind message, 'negative integer exceeds 53-bit safe range'
+
+            back
+              make okay
+                bind value
+                  make cbor-value.negative
+                    bind value, subtract(-1, argument)
+
+      # Major type 2: byte string (definite or indefinite)
+      case is-equal(major-type, 2)
+        case is-equal(additional-info, 31)
+          firm indefinite-result, read-indefinite-bytes(reader, start-offset)
+
+          sift indefinite-result
+            case error
+              take value, name problem
+              back
+                make error
+                  bind value, problem
+            case okay
+              take value, name joined
+              back
+                make okay
+                  bind value
+                    make cbor-value.byte-string
+                      bind value, joined
+
+        firm length-result
+          read-argument
+            bind reader, reader
+            bind additional-info, additional-info
+            bind start-offset, start-offset
+
+        sift length-result
+          case error
+            take value, name problem
+            back
+              make error
+                bind value, problem
+          case okay
+            take value, name byte-count
+            firm data-result
+              read-definite-bytes
+                bind reader, reader
+                bind count, byte-count
+                bind start-offset, start-offset
+
+            sift data-result
+              case error
+                take value, name problem
+                back
+                  make error
+                    bind value, problem
+              case okay
+                take value, name raw-bytes
+                back
+                  make okay
+                    bind value
+                      make cbor-value.byte-string
+                        bind value, raw-bytes
+
+      # Major type 3: UTF-8 text string (definite or indefinite)
+      case is-equal(major-type, 3)
+        case is-equal(additional-info, 31)
+          firm indefinite-result, read-indefinite-text(reader, start-offset)
+
+          sift indefinite-result
+            case error
+              take value, name problem
+              back
+                make error
+                  bind value, problem
+            case okay
+              take value, name joined
+              back
+                make okay
+                  bind value
+                    make cbor-value.text-string
+                      bind value, joined
+
+        firm length-result
+          read-argument
+            bind reader, reader
+            bind additional-info, additional-info
+            bind start-offset, start-offset
+
+        sift length-result
+          case error
+            take value, name problem
+            back
+              make error
+                bind value, problem
+          case okay
+            take value, name byte-count
+            firm text-result
+              read-definite-text
+                bind reader, reader
+                bind count, byte-count
+                bind start-offset, start-offset
+
+            sift text-result
+              case error
+                take value, name problem
+                back
+                  make error
+                    bind value, problem
+              case okay
+                take value, name valid-text
+                back
+                  make okay
+                    bind value
+                      make cbor-value.text-string
+                        bind value, valid-text
+
+      # Major type 4: array (definite or indefinite)
+      case is-equal(major-type, 4)
+        firm next-depth, add(depth, 1)
+
+        case is-above(next-depth, reader.options.maximum-depth)
+          back
+            make error
+              bind value
+                make cbor-error.depth-exceeded
+                  bind offset, start-offset
+                  bind maximum-depth, reader.options.maximum-depth
+
+        flex items, like list, like cbor-value
+          make list
+
+        case is-equal(additional-info, 31)
+          walk case, true
+            case is-minimum(reader.offset, reader.total-length)
+              back
+                make error
+                  bind value
+                    make cbor-error.unexpected-end
+                      bind offset, reader.offset
+                      bind message, 'unterminated indefinite array'
+
+            case peek-is-break(reader)
+              save reader.offset, add(reader.offset, 1)
+              back
+                make okay
+                  bind value
+                    make cbor-value.array
+                      bind items, items
+
+            firm element-result, decode-item(reader, next-depth)
+
+            sift element-result
+              case error
+                take value, name problem
+                back
+                  make error
+                    bind value, problem
+              case okay
+                take value, name element
+                items.push(element)
+
+        firm count-result
+          read-argument
+            bind reader, reader
+            bind additional-info, additional-info
+            bind start-offset, start-offset
+
+        sift count-result
+          case error
+            take value, name problem
+            back
+              make error
+                bind value, problem
+          case okay
+            take value, name element-count
+
+            case is-above(element-count, remaining-bytes(reader))
+              back
+                make error
+                  bind value
+                    make cbor-error.unexpected-end
+                      bind offset, start-offset
+                      bind message, 'array length {element-count} exceeds remaining bytes'
+
+            case is-above(add(reader.item-count, element-count), reader.options.maximum-items)
+              back
+                make error
+                  bind value
+                    make cbor-error.limit-exceeded
+                      bind offset, start-offset
+                      bind message, 'array length {element-count} exceeds maximum-items'
+
+            flex index, 0
+
+            walk case, is-below(index, element-count)
+              firm element-result, decode-item(reader, next-depth)
+
+              sift element-result
+                case error
+                  take value, name problem
+                  back
+                    make error
+                      bind value, problem
+                case okay
+                  take value, name element
+                  items.push(element)
+
+              save index, add(index, 1)
+
+            back
+              make okay
+                bind value
+                  make cbor-value.array
+                    bind items, items
+
+      # Major type 5: map (definite or indefinite)
+      case is-equal(major-type, 5)
+        firm next-depth, add(depth, 1)
+
+        case is-above(next-depth, reader.options.maximum-depth)
+          back
+            make error
+              bind value
+                make cbor-error.depth-exceeded
+                  bind offset, start-offset
+                  bind maximum-depth, reader.options.maximum-depth
+
+        flex entries, like list, like cbor-entry
+          make list
+
+        case is-equal(additional-info, 31)
+          walk case, true
+            case is-minimum(reader.offset, reader.total-length)
+              back
+                make error
+                  bind value
+                    make cbor-error.unexpected-end
+                      bind offset, reader.offset
+                      bind message, 'unterminated indefinite map'
+
+            case peek-is-break(reader)
+              save reader.offset, add(reader.offset, 1)
+              back
+                make okay
+                  bind value
+                    make cbor-value.map
+                      bind entries, entries
+
+            firm key-result, decode-item(reader, next-depth)
+
+            sift key-result
+              case error
+                take value, name problem
+                back
+                  make error
+                    bind value, problem
+              case okay
+                take value, name decoded-key
+
+                case peek-is-break(reader)
+                  back
+                    make error
+                      bind value
+                        make cbor-error.invalid-break
+                          bind offset, reader.offset
+
+                firm value-result, decode-item(reader, next-depth)
+
+                sift value-result
+                  case error
+                    take value, name problem
+                    back
+                      make error
+                        bind value, problem
+                  case okay
+                    take value, name decoded-value
+                    entries.push
+                      make cbor-entry
+                        bind key, decoded-key
+                        bind value, decoded-value
+
+        firm count-result
+          read-argument
+            bind reader, reader
+            bind additional-info, additional-info
+            bind start-offset, start-offset
+
+        sift count-result
+          case error
+            take value, name problem
+            back
+              make error
+                bind value, problem
+          case okay
+            take value, name pair-count
+
+            case is-above(multiply(pair-count, 2), remaining-bytes(reader))
+              back
+                make error
+                  bind value
+                    make cbor-error.unexpected-end
+                      bind offset, start-offset
+                      bind message, 'map pair count {pair-count} exceeds remaining bytes'
+
+            case is-above(add(reader.item-count, pair-count), reader.options.maximum-items)
+              back
+                make error
+                  bind value
+                    make cbor-error.limit-exceeded
+                      bind offset, start-offset
+                      bind message, 'map pair count {pair-count} exceeds maximum-items'
+
+            flex index, 0
+
+            walk case, is-below(index, pair-count)
+              firm key-result, decode-item(reader, next-depth)
+
+              sift key-result
+                case error
+                  take value, name problem
+                  back
+                    make error
+                      bind value, problem
+                case okay
+                  take value, name decoded-key
+                  firm value-result, decode-item(reader, next-depth)
+
+                  sift value-result
+                    case error
+                      take value, name problem
+                      back
+                        make error
+                          bind value, problem
+                    case okay
+                      take value, name decoded-value
+                      entries.push
+                        make cbor-entry
+                          bind key, decoded-key
+                          bind value, decoded-value
+
+              save index, add(index, 1)
+
+            back
+              make okay
+                bind value
+                  make cbor-value.map
+                    bind entries, entries
+
+      # Major type 6: semantic tag
+      case is-equal(major-type, 6)
+        firm next-depth, add(depth, 1)
+
+        case is-above(next-depth, reader.options.maximum-depth)
+          back
+            make error
+              bind value
+                make cbor-error.depth-exceeded
+                  bind offset, start-offset
+                  bind maximum-depth, reader.options.maximum-depth
+
+        firm tag-result
+          read-argument
+            bind reader, reader
+            bind additional-info, additional-info
+            bind start-offset, start-offset
+
+        sift tag-result
+          case error
+            take value, name problem
+            back
+              make error
+                bind value, problem
+          case okay
+            take value, name tag-number
+            firm inner-result, decode-item(reader, next-depth)
+
+            sift inner-result
+              case error
+                take value, name problem
+                back
+                  make error
+                    bind value, problem
+              case okay
+                take value, name inner-value
+                back
+                  make okay
+                    bind value
+                      make cbor-value.tagged
+                        bind tag, tag-number
+                        bind content, inner-value
+
+      # Major type 7: simple values, booleans, null, undefined, IEEE 754 floats
+      case is-below(additional-info, 20)
+        back
+          make okay
+            bind value
+              make cbor-value.simple
+                bind code, additional-info
+
+      case is-equal(additional-info, 20)
+        back
+          make okay
+            bind value
+              make cbor-value.flag
+                bind value, false
+
+      case is-equal(additional-info, 21)
+        back
+          make okay
+            bind value
+              make cbor-value.flag
+                bind value, true
+
+      case is-equal(additional-info, 22)
+        back
+          make okay
+            bind value, make cbor-value.null
+
+      case is-equal(additional-info, 23)
+        back
+          make okay
+            bind value, make cbor-value.undefined
+
+      case is-equal(additional-info, 24)
+        firm code-result, read-u8(reader)
+
+        sift code-result
+          case error
+            take value, name problem
+            back
+              make error
+                bind value, problem
+          case okay
+            take value, name code
+
+            case is-below(code, 32)
+              back
+                make error
+                  bind value
+                    make cbor-error.invalid-simple-value
+                      bind offset, start-offset
+                      bind code, code
+
+            back
+              make okay
+                bind value
+                  make cbor-value.simple
+                    bind code, code
+
+      case is-equal(additional-info, 25)
+        firm half-result, read-u16-be(reader)
+
+        sift half-result
+          case error
+            take value, name problem
+            back
+              make error
+                bind value, problem
+          case okay
+            take value, name half-bits
+            back
+              make okay
+                bind value
+                  make cbor-value.decimal
+                    bind value, decode-float16-bits(half-bits)
+
+      case is-equal(additional-info, 26)
+        firm single-result, read-u32-be(reader)
+
+        sift single-result
+          case error
+            take value, name problem
+            back
+              make error
+                bind value, problem
+          case okay
+            take value, name single-bits
+            back
+              make okay
+                bind value
+                  make cbor-value.decimal
+                    bind value, decode-float32-bits(single-bits)
+
+      case is-equal(additional-info, 27)
+        case is-below(remaining-bytes(reader), 8)
+          back
+            make error
+              bind value
+                make cbor-error.unexpected-end
+                  bind offset, reader.offset
+                  bind message, 'expected 8-byte IEEE 754 binary64 float'
+
+        firm high-result, read-u32-be(reader)
+
+        sift high-result
+          case error
+            take value, name problem
+            back
+              make error
+                bind value, problem
+          case okay
+            take value, name high-word
+            firm low-result, read-u32-be(reader)
+
+            sift low-result
+              case error
+                take value, name problem
+                back
+                  make error
+                    bind value, problem
+              case okay
+                take value, name low-word
+                back
+                  make okay
+                    bind value
+                      make cbor-value.decimal
+                        bind value, float-from-words(high-word, low-word)
+
+      case is-equal(additional-info, 31)
+        back
+          make error
+            bind value
+              make cbor-error.invalid-break
+                bind offset, start-offset
+
+      back
+        make error
+          bind value
+            make cbor-error.invalid-additional-info
+              bind offset, start-offset
+              bind info, additional-info
+
+# Decode a complete RFC 8949 CBOR item with custom `cbor-options`, failing
+# closed on truncated input, invalid UTF-8, invalid simple values, excessive
+# nesting depth, integer overflow, or trailing unread bytes.
+task decode-with
+  take input, like bytes
+  take options, like cbor-options
+  like result
+    like cbor-value
+    like cbor-error
+
+  firm total, bytes-length(input)
+
+  case is-equal(total, 0)
+    back
+      make error
+        bind value
+          make cbor-error.unexpected-end
+            bind offset, 0
+            bind message, 'empty CBOR input'
+
+  case is-above(total, options.maximum-bytes)
+    back
+      make error
+        bind value
+          make cbor-error.limit-exceeded
+            bind offset, 0
+            bind message, 'CBOR input length {total} exceeds maximum-bytes {options.maximum-bytes}'
+
+  firm reader
+    make cbor-reader
+      bind source, input
+      bind total-length, total
+      bind offset, 0
+      bind item-count, 0
+      bind byte-budget-used, 0
+      bind options, options
+
+  firm decoded, decode-item(reader, 0)
+
+  sift decoded
+    case error
+      take value, name problem
+      back
+        make error
+          bind value, problem
+    case okay
+      take value, name decoded-value
+
+      case is-below(reader.offset, reader.total-length)
+        back
+          make error
+            bind value
+              make cbor-error.trailing-bytes
+                bind offset, reader.offset
+                bind remaining, subtract(reader.total-length, reader.offset)
+
+      back
+        make okay
+          bind value, decoded-value
+
+# Decode a complete RFC 8949 CBOR item with default bounds (max depth 64).
+task decode
+  take input, like bytes
+  like result
+    like cbor-value
+    like cbor-error
+
+  back decode-with(input, default-cbor-options())
+
+# ---- Structural equality and `@fate/data` interoperability ----
+
+task cbor-equals
+  take left, like cbor-value
+  take right, like cbor-value
+  like boolean
+
+  sift left
+    case unsigned
+      take value, name left-number
+      sift right
+        case unsigned
+          take value, name right-number
+          back is-equal(left-number, right-number)
+        miss
+          back false
+    case negative
+      take value, name left-number
+      sift right
+        case negative
+          take value, name right-number
+          back is-equal(left-number, right-number)
+        miss
+          back false
+    case byte-string
+      take value, name left-bytes
+      sift right
+        case byte-string
+          take value, name right-bytes
+          back bytes-equal(left-bytes, right-bytes)
+        miss
+          back false
+    case text-string
+      take value, name left-text
+      sift right
+        case text-string
+          take value, name right-text
+          back is-same(left-text, right-text)
+        miss
+          back false
+    case array
+      take items, name left-items
+      sift right
+        case array
+          take items, name right-items
+
+          case is-unequal(left-items.length, right-items.length)
+            back false
+
+          flex index, 0
+
+          walk case, is-below(index, left-items.length)
+            case not(cbor-equals(left-items.get(index), right-items.get(index)))
+              back false
+
+            save index, add(index, 1)
+
+          back true
+        miss
+          back false
+    case map
+      take entries, name left-entries
+      sift right
+        case map
+          take entries, name right-entries
+
+          case is-unequal(left-entries.length, right-entries.length)
+            back false
+
+          flex index, 0
+
+          walk case, is-below(index, left-entries.length)
+            firm left-pair, left-entries.get(index)
+            firm right-pair, right-entries.get(index)
+
+            case
+              or
+                not(cbor-equals(left-pair.key, right-pair.key))
+                not(cbor-equals(left-pair.value, right-pair.value))
+              back false
+
+            save index, add(index, 1)
+
+          back true
+        miss
+          back false
+    case tagged
+      take tag, name left-tag
+      take content, name left-content
+      sift right
+        case tagged
+          take tag, name right-tag
+          take content, name right-content
+          back
+            and
+              is-equal(left-tag, right-tag)
+              cbor-equals(left-content, right-content)
+        miss
+          back false
+    case simple
+      take code, name left-code
+      sift right
+        case simple
+          take code, name right-code
+          back is-equal(left-code, right-code)
+        miss
+          back false
+    case flag
+      take value, name left-flag
+      sift right
+        case flag
+          take value, name right-flag
+          back is-equal(left-flag, right-flag)
+        miss
+          back false
+    case null
+      sift right
+        case null
+          back true
+        miss
+          back false
+    case undefined
+      sift right
+        case undefined
+          back true
+        miss
+          back false
+    case decimal
+      take value, name left-float
+      sift right
+        case decimal
+          take value, name right-float
+
+          case and(is-not-a-number(left-float), is-not-a-number(right-float))
+            back true
+
+          back
+            and
+              is-equal(float-high-word(left-float), float-high-word(right-float))
+              is-equal(float-low-word(left-float), float-low-word(right-float))
+        miss
+          back false
+
+# Convert a `@fate/data` value into a `cbor-value`.
+task from-data
+  take value, like data
+  like cbor-value
+
+  sift value
+    case hash
+      take list, name entries
+      flex mapped, like list, like cbor-entry
+        make list
+
+      walk entries
+        take entry
+        mapped.push
+          make cbor-entry
+            bind key, cbor-text(entry.name)
+            bind value, from-data(entry.base)
+
+      back cbor-map(mapped)
+    case array
+      take list, name items
+      flex mapped, like list, like cbor-value
+        make list
+
+      walk items
+        take item
+        mapped.push(from-data(item))
+
+      back cbor-array(mapped)
+    case text
+      take value, name content
+      back cbor-text(content)
+    case number
+      take value, name whole
+
+      fork
+        case is-below(whole, 0)
+          back cbor-negative(whole)
+        miss
+          back cbor-unsigned(whole)
+    case decimal
+      take value, name decimal-value
+      back cbor-decimal(decimal-value)
+    case flag
+      take value, name state
+      back cbor-flag(state)
+    case blank
+      back cbor-null()
+    case graft
+      take name
+      back cbor-text(name)
+
+# Convert a `cbor-value` into a `@fate/data` value (text-keyed maps, arrays,
+# primitives, unwrapping semantic tags).
+task to-data
+  take value, like cbor-value
+  like result
+    like data
+    like cbor-error
+
+  sift value
+    case unsigned
+      take value, name whole
+      back
+        make okay
+          bind value
+            make data.number
+              bind value, whole
+    case negative
+      take value, name whole
+      back
+        make okay
+          bind value
+            make data.number
+              bind value, whole
+    case text-string
+      take value, name content
+      back
+        make okay
+          bind value
+            make data.text
+              bind value, content
+    case flag
+      take value, name state
+      back
+        make okay
+          bind value
+            make data.flag
+              bind value, state
+    case null
+      back
+        make okay
+          bind value, make data.blank
+    case undefined
+      back
+        make okay
+          bind value, make data.blank
+    case decimal
+      take value, name decimal-value
+      back
+        make okay
+          bind value
+            make data.decimal
+              bind value, decimal-value
+    case array
+      take items
+      flex mapped, like list, like data
+        make list
+
+      walk items
+        take item
+        firm converted, to-data(item)
+
+        sift converted
+          case error
+            take value, name problem
+            back
+              make error
+                bind value, problem
+          case okay
+            take value, name inner
+            mapped.push(inner)
+
+      back
+        make okay
+          bind value
+            make data.array
+              bind list, mapped
+    case map
+      take entries
+      flex mapped, like list, like data-entry
+        make list
+
+      walk entries
+        take entry
+        firm entry-key, entry.key
+
+        sift entry-key
+          case text-string
+            take value, name key-name
+            firm converted, to-data(entry.value)
+
+            sift converted
+              case error
+                take value, name problem
+                back
+                  make error
+                    bind value, problem
+              case okay
+                take value, name inner
+                mapped.push
+                  make data-entry
+                    bind name, key-name
+                    bind base, inner
+          miss
+            back
+              make error
+                bind value
+                  make cbor-error.limit-exceeded
+                    bind offset, 0
+                    bind message, 'cannot convert non-text CBOR map key into @fate/data hash'
+
+      back
+        make okay
+          bind value
+            make data.hash
+              bind list, mapped
+    case tagged
+      take content
+      back to-data(content)
+    case byte-string
+      take value, name octet-buffer
+      flex mapped, like list, like data
+        make list
+      flex index, 0
+      firm total, bytes-length(octet-buffer)
+
+      walk case, is-below(index, total)
+        firm octet
+          byte-at-or
+            bind value, octet-buffer
+            bind index, index
+            bind fallback, 0
+        mapped.push
+          make data.number
+            bind value, octet
+        save index, add(index, 1)
+
+      back
+        make okay
+          bind value
+            make data.array
+              bind list, mapped
+    case simple
+      take code
+      back
+        make okay
+          bind value
+            make data.number
+              bind value, code
+
+# Encode a `@fate/data` value directly to canonical CBOR bytes.
+task encode-data
+  take value, like data
+  like result
+    like bytes
+    like cbor-error
+
+  back encode(from-data(value))
+
+# Decode canonical or general CBOR bytes directly into `@fate/data`.
+task decode-data
+  take input, like bytes
+  like result
+    like data
+    like cbor-error
+
+  firm decoded, decode(input)
+
+  sift decoded
+    case error
+      take value, name problem
+      back
+        make error
+          bind value, problem
+    case okay
+      take value, name decoded-value
+      back to-data(decoded-value)

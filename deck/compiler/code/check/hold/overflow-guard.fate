@@ -1,0 +1,1022 @@
+# Overflow- and ULP-absorption-guarded lifting from machine arithmetic
+# (`u8..u64`, `i8..i64`, IEEE-754 `number`) into unbounded `Z`.
+#
+# Tracks exact arbitrary-precision `big-integer` intervals learned
+# from 64-bit decimal literal guards (without passing through f64)
+# and verifies every arithmetic operation stays within its domain
+# bounds before any linear, relational, nonlinear, or ring prover
+# discharges the goal in mathematical `Z`.
+
+load @fate/base/list
+  find list
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/float
+  find is-finite
+  find truncate
+  find to-number
+
+load @fate/base/integer/big
+  find big-integer
+  find big-from-number
+  find big-add
+  find big-subtract
+  find big-negate
+  find big-compare
+
+load @fate/compiler/compile/node
+  find expression
+  find type
+  find expression-type
+  find binary-op
+
+load @fate/compiler/check/certificate
+  find inequality
+
+load @fate/compiler/check/cert-tcb
+  find parse-exact-big-integer
+
+load @fate/compiler/check/numeric-semantics
+  find exact-domain-bounds
+  find exact-value-interval
+  find overflow-guard-verdict
+  find empty-exact-interval
+  find exact-point-interval
+  find intersect-exact-intervals
+  find width-to-numeric-domain
+  find exact-bounds-of-domain
+  find exact-ieee-safe-bounds
+  find propagate-exact-interval
+  find check-overflow-freedom-for-op
+  find check-ulp-absorption-freedom
+
+load ./state
+  find hold-state
+
+# Extract an exact arbitrary-precision `big-integer` from an integer
+# literal or negated integer literal (preserving full 64-bit precision
+# for bounds like `9223372036854775807`, `-9223372036854775808`, and
+# `18446744073709551615`).
+task exact-integer-literal-of
+  take expr, like expression
+  like maybe, like big-integer
+
+  sift expr
+    case integer
+      take value, name literal-value
+      take digits
+
+      case is-present(digits)
+        sift parse-exact-big-integer(digits)
+          case some
+            take parsed
+            back make some, parsed
+          case none
+            flex idle, 0
+
+      back make some, big-from-number(literal-value)
+
+    case unary
+      take op
+      take operand
+
+      sift op
+        case negate
+          sift exact-integer-literal-of(operand)
+            case some
+              take inner
+              back make some, big-negate(inner)
+            case none
+              back make none
+        miss
+          back make none
+
+    miss
+      back make none
+
+# Record an exact `big-integer` upper or lower bound for `name` into
+# `table`, intersecting with any prior bound.
+task tighten-exact-bound, mark private
+  take table
+    like hash
+      like text
+      like exact-value-interval
+  take name, like text
+  take bound-interval, like exact-value-interval
+
+  fork
+    case table.has(name)
+      firm prior, table.get(name)
+      table.set(name, intersect-exact-intervals(prior, bound-interval))
+    miss
+      table.set(name, bound-interval)
+
+task apply-variable-bound, mark private
+  take table
+    like hash
+      like text
+      like exact-value-interval
+  take variable-name, like text
+  take op, like binary-op
+  take constant, like big-integer
+  take negated, like boolean
+
+  firm one, big-from-number(1)
+  firm zero, big-from-number(0)
+
+  sift op
+    case below
+      fork
+        case negated
+          tighten-exact-bound
+            bind table, table
+            bind name, variable-name
+            bind bound-interval
+              make exact-value-interval
+                bind has-low, true
+                bind low, constant
+                bind has-high, false
+                bind high, zero
+        miss
+          tighten-exact-bound
+            bind table, table
+            bind name, variable-name
+            bind bound-interval
+              make exact-value-interval
+                bind has-low, false
+                bind low, zero
+                bind has-high, true
+                bind high, big-subtract(constant, one)
+
+    case at-most
+      fork
+        case negated
+          tighten-exact-bound
+            bind table, table
+            bind name, variable-name
+            bind bound-interval
+              make exact-value-interval
+                bind has-low, true
+                bind low, big-add(constant, one)
+                bind has-high, false
+                bind high, zero
+        miss
+          tighten-exact-bound
+            bind table, table
+            bind name, variable-name
+            bind bound-interval
+              make exact-value-interval
+                bind has-low, false
+                bind low, zero
+                bind has-high, true
+                bind high, constant
+
+    case above
+      fork
+        case negated
+          tighten-exact-bound
+            bind table, table
+            bind name, variable-name
+            bind bound-interval
+              make exact-value-interval
+                bind has-low, false
+                bind low, zero
+                bind has-high, true
+                bind high, constant
+        miss
+          tighten-exact-bound
+            bind table, table
+            bind name, variable-name
+            bind bound-interval
+              make exact-value-interval
+                bind has-low, true
+                bind low, big-add(constant, one)
+                bind has-high, false
+                bind high, zero
+
+    case at-least
+      fork
+        case negated
+          tighten-exact-bound
+            bind table, table
+            bind name, variable-name
+            bind bound-interval
+              make exact-value-interval
+                bind has-low, false
+                bind low, zero
+                bind has-high, true
+                bind high, big-subtract(constant, one)
+        miss
+          tighten-exact-bound
+            bind table, table
+            bind name, variable-name
+            bind bound-interval
+              make exact-value-interval
+                bind has-low, true
+                bind low, constant
+                bind has-high, false
+                bind high, zero
+
+    case equal
+      case not(negated)
+        tighten-exact-bound
+          bind table, table
+          bind name, variable-name
+          bind bound-interval, exact-point-interval(constant)
+
+    miss
+      flex idle, 0
+
+task flip-comparison-op, mark private
+  take op, like binary-op
+  like binary-op
+
+  sift op
+    case below
+      back make binary-op.above
+    case at-most
+      back make binary-op.at-least
+    case above
+      back make binary-op.below
+    case at-least
+      back make binary-op.at-most
+    miss
+      back op
+
+# Extract exact `big-integer` variable bounds from a guard condition
+# (`lead`, `have`, `if`, `while`) into `table`.
+task record-exact-bounds-from-condition
+  take table
+    like hash
+      like text
+      like exact-value-interval
+  take cond, like expression
+  take negated, like boolean
+
+  sift cond
+    case unary
+      take op
+      take operand
+
+      sift op
+        case not
+          record-exact-bounds-from-condition
+            bind table, table
+            bind cond, operand
+            bind negated, not(negated)
+        miss
+          flex idle, 0
+
+    case binary
+      take op
+      take left
+      take right
+
+      sift op
+        case both
+          case not(negated)
+            record-exact-bounds-from-condition
+              bind table, table
+              bind cond, left
+              bind negated, false
+            record-exact-bounds-from-condition
+              bind table, table
+              bind cond, right
+              bind negated, false
+          back
+
+        case either
+          case negated
+            record-exact-bounds-from-condition
+              bind table, table
+              bind cond, left
+              bind negated, true
+            record-exact-bounds-from-condition
+              bind table, table
+              bind cond, right
+              bind negated, true
+          back
+
+        miss
+          sift left
+            case variable
+              take name, name left-variable
+
+              sift exact-integer-literal-of(right)
+                case some
+                  take right-constant
+                  apply-variable-bound
+                    bind table, table
+                    bind variable-name, left-variable
+                    bind op, op
+                    bind constant, right-constant
+                    bind negated, negated
+                  back
+                case none
+                  flex idle, 0
+            miss
+              flex idle, 0
+
+          sift right
+            case variable
+              take name, name right-variable
+
+              sift exact-integer-literal-of(left)
+                case some
+                  take left-constant
+                  apply-variable-bound
+                    bind table, table
+                    bind variable-name, right-variable
+                    bind op, flip-comparison-op(op)
+                    bind constant, left-constant
+                    bind negated, negated
+                  back
+                case none
+                  flex idle, 0
+            miss
+              flex idle, 0
+
+    miss
+      flex idle, 0
+
+# Determine the fixed-width numeric tag (`u8..u64`, `i8..i64`) of an
+# expression from its inferred type, parameter widths, or operands.
+task expression-bounded-width
+  take state, like hold-state
+  take expr, like expression
+  like text
+
+  sift expression-type(expr)
+    case some
+      take known
+
+      sift known
+        case number
+          take width
+
+          case is-present(width)
+            back width
+        miss
+          flex idle, 0
+    case none
+      flex idle, 0
+
+  sift expr
+    case variable
+      take name, name variable-name
+
+      case state.param-widths.has(variable-name)
+        back state.param-widths.get(variable-name)
+
+    case unary
+      take operand
+      back expression-bounded-width(state, operand)
+
+    case binary
+      take left
+      take right
+      firm left-width, expression-bounded-width(state, left)
+
+      case is-present(left-width)
+        back left-width
+
+      back expression-bounded-width(state, right)
+
+    miss
+      flex idle, 0
+
+  back ''
+
+task safe-integer-float, mark private
+  take value, like float
+  like boolean
+
+  case not(is-finite(value))
+    back false
+
+  case is-unequal(truncate(value), value)
+    back false
+
+  back
+    and
+      is-minimum(value, -9007199254740991.0)
+      is-maximum(value, 9007199254740991.0)
+
+# Extract exact single-variable bounds for `variable-name` from linear
+# inequalities in `available` (`c * x + k <= 0` or `< 0`).
+task interval-from-available, mark private
+  take variable-name, like text
+  take available, like list, like inequality
+  like exact-value-interval
+
+  flex result, empty-exact-interval()
+  firm zero, big-from-number(0)
+
+  walk available
+    take item
+    firm keys, item.linear.terms.keys()
+
+    case is-unequal(keys.length, 1)
+      turn next
+
+    firm key, keys.get(0)
+
+    case is-unequal(key, variable-name)
+      turn next
+
+    firm coefficient, item.linear.terms.get(key)
+    firm constant, item.linear.constant
+
+    case not(safe-integer-float(constant))
+      turn next
+
+    case is-equal(coefficient, 1.0)
+      flex upper-value, subtract(0, to-number(constant))
+
+      case item.strict
+        save upper-value, subtract(upper-value, 1)
+
+      save result
+        intersect-exact-intervals
+          bind first, result
+          bind second
+            make exact-value-interval
+              bind has-low, false
+              bind low, zero
+              bind has-high, true
+              bind high, big-from-number(upper-value)
+      turn next
+
+    case is-equal(coefficient, -1.0)
+      flex lower-value, to-number(constant)
+
+      case item.strict
+        save lower-value, add(lower-value, 1)
+
+      save result
+        intersect-exact-intervals
+          bind first, result
+          bind second
+            make exact-value-interval
+              bind has-low, true
+              bind low, big-from-number(lower-value)
+              bind has-high, false
+              bind high, zero
+
+  back result
+
+# Infer the tightest sound `big-integer` interval for `expr` from
+# literal values, fixed-width domain ranges, flow-sensitive 64-bit
+# `state.exact-bounds`, and `available` linear inequalities.
+task infer-exact-interval
+  take state, like hold-state
+  take expr, like expression
+  take available, like list, like inequality
+  take width-hint, like text
+  like exact-value-interval
+
+  sift exact-integer-literal-of(expr)
+    case some
+      take literal-big
+      back exact-point-interval(literal-big)
+    case none
+      flex idle, 0
+
+  sift expr
+    case variable
+      take name, name variable-name
+      flex interval, empty-exact-interval()
+      flex active-width, width-hint
+
+      case state.param-widths.has(variable-name)
+        save active-width, state.param-widths.get(variable-name)
+
+      case is-present(active-width)
+        sift width-to-numeric-domain(active-width)
+          case some
+            take domain
+            firm domain-bounds, exact-bounds-of-domain(domain)
+
+            case domain-bounds.is-bounded
+              save interval
+                intersect-exact-intervals
+                  bind first, interval
+                  bind second
+                    make exact-value-interval
+                      bind has-low, true
+                      bind low, domain-bounds.minimum-value
+                      bind has-high, true
+                      bind high, domain-bounds.maximum-value
+          case none
+            flex idle, 0
+
+      case state.exact-bounds.has(variable-name)
+        save interval
+          intersect-exact-intervals(interval, state.exact-bounds.get(variable-name))
+
+      firm linear-interval, interval-from-available(variable-name, available)
+      back intersect-exact-intervals(interval, linear-interval)
+
+    case unary
+      take op
+      take operand
+
+      sift op
+        case negate
+          firm operand-interval
+            infer-exact-interval
+              bind state, state
+              bind expr, operand
+              bind available, available
+              bind width-hint, width-hint
+          back
+            propagate-exact-interval
+              bind operation, 'negate'
+              bind left, operand-interval
+              bind right, empty-exact-interval()
+        miss
+          back empty-exact-interval()
+
+    case binary
+      take op
+      take left
+      take right
+      firm left-interval
+        infer-exact-interval
+          bind state, state
+          bind expr, left
+          bind available, available
+          bind width-hint, width-hint
+      firm right-interval
+        infer-exact-interval
+          bind state, state
+          bind expr, right
+          bind available, available
+          bind width-hint, width-hint
+
+      sift op
+        case plus
+          back
+            propagate-exact-interval
+              bind operation, 'add'
+              bind left, left-interval
+              bind right, right-interval
+        case minus
+          back
+            propagate-exact-interval
+              bind operation, 'subtract'
+              bind left, left-interval
+              bind right, right-interval
+        case times
+          back
+            propagate-exact-interval
+              bind operation, 'multiply'
+              bind left, left-interval
+              bind right, right-interval
+        miss
+          back empty-exact-interval()
+
+    miss
+      back empty-exact-interval()
+
+# Structural AST equality (ignoring spans) so purely reflexive
+# equalities like `lift(x) == add(x, 2)` after unfolding remain valid
+# without requiring `< 2^53` bounds.
+task optional-digits-text, mark private
+  take raw, like text
+  like text
+
+  case is-present(raw)
+    back raw
+
+  back ''
+
+task same-expression-shape
+  take first, like expression
+  take second, like expression
+  like boolean
+
+  sift first
+    case integer
+      take value, name first-value
+      take digits, name first-digits
+
+      sift second
+        case integer
+          take value, name second-value
+          take digits, name second-digits
+          back
+            and
+              is-equal(first-value, second-value)
+              is-equal(optional-digits-text(first-digits), optional-digits-text(second-digits))
+        miss
+          back false
+
+    case variable
+      take name, name first-name
+
+      sift second
+        case variable
+          take name, name second-name
+          back is-equal(first-name, second-name)
+        miss
+          back false
+
+    case unary
+      take op, name first-op
+      take operand, name first-operand
+
+      sift second
+        case unary
+          take op, name second-op
+          take operand, name second-operand
+          back
+            and
+              is-equal(to-text(first-op), to-text(second-op))
+              same-expression-shape(first-operand, second-operand)
+        miss
+          back false
+
+    case binary
+      take op, name first-op
+      take left, name first-left
+      take right, name first-right
+
+      sift second
+        case binary
+          take op, name second-op
+          take left, name second-left
+          take right, name second-right
+          back
+            and
+              is-equal(to-text(first-op), to-text(second-op))
+              same-expression-shape(first-left, second-left)
+              same-expression-shape(first-right, second-right)
+        miss
+          back false
+
+    miss
+      back false
+
+task is-reflexive-equality-goal, mark private
+  take expr, like expression
+  like boolean
+
+  sift expr
+    case binary
+      take op
+      take left
+      take right
+
+      sift op
+        case equal
+          back same-expression-shape(left, right)
+        miss
+          back false
+    miss
+      back false
+
+task narrow-domain-f64-bounds, mark private
+  take width, like text
+  like maybe, like list, like float
+
+  sift width
+    case 'u8'
+      flex bounds, make list
+      bounds.push(0.0)
+      bounds.push(255.0)
+      back make some, bounds
+    case 'u16'
+      flex bounds, make list
+      bounds.push(0.0)
+      bounds.push(65535.0)
+      back make some, bounds
+    case 'u32'
+      flex bounds, make list
+      bounds.push(0.0)
+      bounds.push(4294967295.0)
+      back make some, bounds
+    case 'i8'
+      flex bounds, make list
+      bounds.push(-128.0)
+      bounds.push(127.0)
+      back make some, bounds
+    case 'i16'
+      flex bounds, make list
+      bounds.push(-32768.0)
+      bounds.push(32767.0)
+      back make some, bounds
+    case 'i32'
+      flex bounds, make list
+      bounds.push(-2147483648.0)
+      bounds.push(2147483647.0)
+      back make some, bounds
+    miss
+      back make none
+
+task verify-subexpression-overflow-free, mark private
+  take state, like hold-state
+  take expr, like expression
+  take available, like list, like inequality
+  take enforce-ieee-number, like boolean
+  take check-linear-bounds
+    like task
+      take target, like expression
+      take minimum-bound, like float
+      take maximum-bound, like float
+      like boolean
+  like boolean
+
+  sift exact-integer-literal-of(expr)
+    case some
+      back true
+    case none
+      flex idle, 0
+
+  sift expr
+    case unary
+      take op
+      take operand
+
+      case
+        not
+          verify-subexpression-overflow-free
+            bind state, state
+            bind expr, operand
+            bind available, available
+            bind enforce-ieee-number, enforce-ieee-number
+            bind check-linear-bounds, check-linear-bounds
+        back false
+
+      sift op
+        case negate
+          firm width, expression-bounded-width(state, expr)
+
+          case is-present(width)
+            sift width-to-numeric-domain(width)
+              case some
+                take domain
+                firm bounds, exact-bounds-of-domain(domain)
+                firm operand-interval
+                  infer-exact-interval
+                    bind state, state
+                    bind expr, operand
+                    bind available, available
+                    bind width-hint, width
+                firm verdict
+                  check-overflow-freedom-for-op
+                    bind domain-bounds, bounds
+                    bind operation, 'negate'
+                    bind left, operand-interval
+                    bind right, empty-exact-interval()
+
+                case verdict.overflow-free
+                  back true
+
+                sift narrow-domain-f64-bounds(width)
+                  case some
+                    take f64-pair
+                    firm linear-ok
+                      check-linear-bounds
+                        bind target, expr
+                        bind minimum-bound, f64-pair.get(0)
+                        bind maximum-bound, f64-pair.get(1)
+                    case linear-ok
+                      back true
+                  case none
+                    flex idle, 0
+
+                save state.last-overflow-counterexample, verdict.counterexample
+                back false
+              case none
+                flex idle, 0
+
+          case enforce-ieee-number
+            firm operand-interval
+              infer-exact-interval
+                bind state, state
+                bind expr, operand
+                bind available, available
+                bind width-hint, ''
+            firm verdict
+              check-ulp-absorption-freedom
+                bind operation, 'negate'
+                bind left, operand-interval
+                bind right, empty-exact-interval()
+
+            case verdict.overflow-free
+              back true
+
+            firm linear-ieee-ok
+              check-linear-bounds
+                bind target, expr
+                bind minimum-bound, -9007199254740991.0
+                bind maximum-bound, 9007199254740991.0
+
+            case linear-ieee-ok
+              back true
+
+            save state.last-overflow-counterexample, verdict.counterexample
+            back false
+
+          back true
+
+        miss
+          back true
+
+    case binary
+      take op
+      take left
+      take right
+
+      case
+        not
+          verify-subexpression-overflow-free
+            bind state, state
+            bind expr, left
+            bind available, available
+            bind enforce-ieee-number, enforce-ieee-number
+            bind check-linear-bounds, check-linear-bounds
+        back false
+
+      case
+        not
+          verify-subexpression-overflow-free
+            bind state, state
+            bind expr, right
+            bind available, available
+            bind enforce-ieee-number, enforce-ieee-number
+            bind check-linear-bounds, check-linear-bounds
+        back false
+
+      flex operation-name, ''
+
+      sift op
+        case plus
+          save operation-name, 'add'
+        case minus
+          save operation-name, 'subtract'
+        case times
+          save operation-name, 'multiply'
+        case divide
+          save operation-name, 'divide'
+        miss
+          back true
+
+      firm width, expression-bounded-width(state, expr)
+
+      case is-present(width)
+        sift width-to-numeric-domain(width)
+          case some
+            take domain
+            firm bounds, exact-bounds-of-domain(domain)
+            firm left-interval
+              infer-exact-interval
+                bind state, state
+                bind expr, left
+                bind available, available
+                bind width-hint, width
+            firm right-interval
+              infer-exact-interval
+                bind state, state
+                bind expr, right
+                bind available, available
+                bind width-hint, width
+            firm verdict
+              check-overflow-freedom-for-op
+                bind domain-bounds, bounds
+                bind operation, operation-name
+                bind left, left-interval
+                bind right, right-interval
+
+            case verdict.overflow-free
+              back true
+
+            case is-unequal(operation-name, 'divide')
+              sift narrow-domain-f64-bounds(width)
+                case some
+                  take f64-pair
+                  firm narrow-linear-ok
+                    check-linear-bounds
+                      bind target, expr
+                      bind minimum-bound, f64-pair.get(0)
+                      bind maximum-bound, f64-pair.get(1)
+                  case narrow-linear-ok
+                    back true
+                case none
+                  flex idle, 0
+
+            save state.last-overflow-counterexample, verdict.counterexample
+            back false
+          case none
+            flex idle, 0
+
+      case enforce-ieee-number
+        firm left-interval
+          infer-exact-interval
+            bind state, state
+            bind expr, left
+            bind available, available
+            bind width-hint, ''
+        firm right-interval
+          infer-exact-interval
+            bind state, state
+            bind expr, right
+            bind available, available
+            bind width-hint, ''
+        firm verdict
+          check-ulp-absorption-freedom
+            bind operation, operation-name
+            bind left, left-interval
+            bind right, right-interval
+
+        case verdict.overflow-free
+          back true
+
+        case is-unequal(operation-name, 'divide')
+          firm left-linear-ok
+            check-linear-bounds
+              bind target, left
+              bind minimum-bound, -9007199254740991.0
+              bind maximum-bound, 9007199254740991.0
+          firm right-linear-ok
+            check-linear-bounds
+              bind target, right
+              bind minimum-bound, -9007199254740991.0
+              bind maximum-bound, 9007199254740991.0
+          firm result-linear-ok
+            check-linear-bounds
+              bind target, expr
+              bind minimum-bound, -9007199254740991.0
+              bind maximum-bound, 9007199254740991.0
+          case and(left-linear-ok, right-linear-ok, result-linear-ok)
+            back true
+
+        save state.last-overflow-counterexample, verdict.counterexample
+        back false
+
+      back true
+
+    case call
+      take args
+
+      walk args
+        take argument
+
+        case
+          not
+            verify-subexpression-overflow-free
+              bind state, state
+              bind expr, argument
+              bind available, available
+              bind enforce-ieee-number, enforce-ieee-number
+              bind check-linear-bounds, check-linear-bounds
+          back false
+
+      back true
+
+    miss
+      back true
+
+# Gate any proof goal before lifting machine arithmetic into
+# unbounded mathematical `Z`:
+# - Fixed-width types (`u8..u64`, `i8..i64`) ALWAYS require proved
+#   overflow freedom across all goals.
+# - Direct user `hold` assertions inside executable `task`s on
+#   IEEE-754 `number` require proved ULP-absorption freedom
+#   (`|val| <= 2^53 - 1`), excluding pure reflexive equalities.
+# - Pure mathematical `rule`s over unbounded `integer`/`natural` pass
+#   directly into `Z`.
+task verify-expression-overflow-free
+  take state, like hold-state
+  take expr, like expression
+  take available, like list, like inequality
+  take check-linear-bounds
+    like task
+      take target, like expression
+      take minimum-bound, like float
+      take maximum-bound, like float
+      like boolean
+  like boolean
+
+  case is-reflexive-equality-goal(expr)
+    back true
+
+  firm enforce-ieee-number
+    and
+      state.in-executable-task
+      state.checking-direct-hold
+      not(state.in-loop-invariant)
+
+  back
+    verify-subexpression-overflow-free
+      bind state, state
+      bind expr, expr
+      bind available, available
+      bind enforce-ieee-number, enforce-ieee-number
+      bind check-linear-bounds, check-linear-bounds
