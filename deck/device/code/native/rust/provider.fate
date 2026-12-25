@@ -1,17 +1,23 @@
 # Rust native device provider wiring desktop clipboard and external URL
-# opening while failing closed with `unsupported` for mobile-only hardware.
+# opening in pure Fate over `@fate/base/process/run` and `@fate/base/machine`
+# while failing closed with `unsupported` for mobile-only hardware.
 mark stable
+
+load @fate/base/list
+  find list
+
+load @fate/base/machine
+  find read-platform
 
 load @fate/base/maybe
   find maybe
 
+load @fate/base/process/run
+  find run
+  find run-with-input
+
 load @fate/base/result
   find result
-
-load @fate/base/text
-  find rune-count
-  find starts-with
-  find substring
 
 load @fate/device/contract
   find device-provider
@@ -20,33 +26,82 @@ load @fate/device/contract
 load @fate/device/error
   find device-error
 
-bind rust-device, name 'global:rust-device'
-
 task native-platform-name
   like text
 
   back 'rust'
 
-task decode-rust-error, mark private
-  take raw, like text
-  like device-error
+task try-run-capture
+  mark private
+  mark async
+  take command, like text
+  take arguments, like list, like text
+  like maybe, like text
 
-  case is-same(raw, 'unsupported')
-    back make device-error.unsupported
-  case is-same(raw, 'unavailable')
-    back make device-error.unavailable
-  case starts-with(raw, 'failed:')
-    firm detail
-      substring
-        bind value, raw
-        bind start-index, 7
-        bind end-index, rune-count(raw)
+  fork
+    mark unsafe
+    firm outcome
+      run
+        bind command, command
+        bind argument-list, arguments
+        wait true
 
-    back
-      make device-error.failed
-        bind message, detail
+    case is-equal(outcome.code, 0)
+      back
+        make some
+          bind value, outcome.output
 
-  back make device-error.unavailable
+  halt take
+    take problem
+    read problem
+
+  back make none
+
+task try-run-with-stdin
+  mark private
+  mark async
+  take command, like text
+  take arguments, like list, like text
+  take payload, like text
+  like boolean
+
+  fork
+    mark unsafe
+    firm outcome
+      run-with-input
+        bind command, command
+        bind argument-list, arguments
+        bind input, payload
+        wait true
+
+    back is-equal(outcome.code, 0)
+
+  halt take
+    take problem
+    read problem
+    back false
+
+task try-run-status
+  mark private
+  mark async
+  take command, like text
+  take arguments, like list, like text
+  like boolean
+
+  fork
+    mark unsafe
+    firm outcome
+      run
+        bind command, command
+        bind argument-list, arguments
+        wait true
+
+    back is-equal(outcome.code, 0)
+
+  halt take
+    take problem
+    read problem
+    back false
 
 task make-native-device-provider
   like device-provider
@@ -59,33 +114,106 @@ task make-native-device-provider
         like maybe, like text
         like device-error
 
-      firm raw, rust-device.clipboard-read()
+      firm host, read-platform()
 
-      case is-same(raw, 'none')
-        firm empty, like maybe, like text
-          make none
+      case is-same(host, 'darwin')
+        flex args, like list, like text
+          make list
+        firm captured
+          try-run-capture
+            bind command, 'pbpaste'
+            bind arguments, args
+            wait true
 
-        back
-          make okay
-            bind value, empty
+        sift captured
+          case some
+            take value
+            case is-absent(value)
+              firm empty, like maybe, like text
+                make none
 
-      case starts-with(raw, 'value:')
-        firm payload
-          substring
-            bind value, raw
-            bind start-index, 6
-            bind end-index, rune-count(raw)
-        firm found, like maybe, like text
-          make some
-            bind value, payload
+              back
+                make okay
+                  bind value, empty
 
-        back
-          make okay
-            bind value, found
+            firm found, like maybe, like text
+              make some
+                bind value, value
+
+            back
+              make okay
+                bind value, found
+          case none
+            back
+              make error
+                bind value, make device-error.unavailable
+
+      case is-same(host, 'linux')
+        flex wl-args, like list, like text
+          make list
+        wl-args.push('--no-newline')
+        firm wl-captured
+          try-run-capture
+            bind command, 'wl-paste'
+            bind arguments, wl-args
+            wait true
+
+        sift wl-captured
+          case some
+            take value
+            case is-absent(value)
+              firm empty, like maybe, like text
+                make none
+
+              back
+                make okay
+                  bind value, empty
+
+            firm found, like maybe, like text
+              make some
+                bind value, value
+
+            back
+              make okay
+                bind value, found
+          case none
+            flex xclip-args, like list, like text
+              make list
+            xclip-args.push('-o')
+            xclip-args.push('-selection')
+            xclip-args.push('clipboard')
+            firm xclip-captured
+              try-run-capture
+                bind command, 'xclip'
+                bind arguments, xclip-args
+                wait true
+
+            sift xclip-captured
+              case some
+                take value
+                case is-absent(value)
+                  firm empty, like maybe, like text
+                    make none
+
+                  back
+                    make okay
+                      bind value, empty
+
+                firm found, like maybe, like text
+                  make some
+                    bind value, value
+
+                back
+                  make okay
+                    bind value, found
+              case none
+                back
+                  make error
+                    bind value, make device-error.unavailable
 
       back
         make error
-          bind value, decode-rust-error(raw)
+          bind value, make device-error.unavailable
 
   save provider.clipboard-write-fn
     task rust-clipboard-write, mark async
@@ -94,23 +222,73 @@ task make-native-device-provider
         like void
         like device-error
 
-      firm raw, rust-device.clipboard-write(value)
+      firm host, read-platform()
 
-      case is-same(raw, 'ok')
+      case is-same(host, 'darwin')
+        flex args, like list, like text
+          make list
+        firm wrote
+          try-run-with-stdin
+            bind command, 'pbcopy'
+            bind arguments, args
+            bind payload, value
+            wait true
+
+        case wrote
+          back
+            make okay
+              bind value, void
+
         back
-          make okay
-            bind value, void
+          make error
+            bind value, make device-error.unavailable
+
+      case is-same(host, 'linux')
+        flex wl-args, like list, like text
+          make list
+        firm wl-wrote
+          try-run-with-stdin
+            bind command, 'wl-copy'
+            bind arguments, wl-args
+            bind payload, value
+            wait true
+
+        case wl-wrote
+          back
+            make okay
+              bind value, void
+
+        flex xclip-args, like list, like text
+          make list
+        xclip-args.push('-i')
+        xclip-args.push('-selection')
+        xclip-args.push('clipboard')
+        firm xclip-wrote
+          try-run-with-stdin
+            bind command, 'xclip'
+            bind arguments, xclip-args
+            bind payload, value
+            wait true
+
+        case xclip-wrote
+          back
+            make okay
+              bind value, void
+
+        back
+          make error
+            bind value, make device-error.unavailable
 
       back
         make error
-          bind value, decode-rust-error(raw)
+          bind value, make device-error.unavailable
 
   save provider.can-open-url-fn
     task rust-can-open-url, mark async
       take url, like text
       like boolean
 
-      url
+      read url
       back true
 
   save provider.open-url-fn
@@ -120,15 +298,70 @@ task make-native-device-provider
         like void
         like device-error
 
-      firm raw, rust-device.open-url(url)
+      firm host, read-platform()
 
-      case is-same(raw, 'ok')
+      case is-same(host, 'darwin')
+        flex args, like list, like text
+          make list
+        args.push(url)
+        firm opened
+          try-run-status
+            bind command, 'open'
+            bind arguments, args
+            wait true
+
+        case opened
+          back
+            make okay
+              bind value, void
+
         back
-          make okay
-            bind value, void
+          make error
+            bind value, make device-error.unsupported
+
+      case is-same(host, 'linux')
+        flex args, like list, like text
+          make list
+        args.push(url)
+        firm opened
+          try-run-status
+            bind command, 'xdg-open'
+            bind arguments, args
+            wait true
+
+        case opened
+          back
+            make okay
+              bind value, void
+
+        back
+          make error
+            bind value, make device-error.unsupported
+
+      case is-same(host, 'win32')
+        flex args, like list, like text
+          make list
+        args.push('/C')
+        args.push('start')
+        args.push('')
+        args.push(url)
+        firm opened
+          try-run-status
+            bind command, 'cmd'
+            bind arguments, args
+            wait true
+
+        case opened
+          back
+            make okay
+              bind value, void
+
+        back
+          make error
+            bind value, make device-error.unsupported
 
       back
         make error
-          bind value, decode-rust-error(raw)
+          bind value, make device-error.unsupported
 
   back provider
