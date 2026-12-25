@@ -484,8 +484,8 @@ const cloudflareCryptography = (() => {
       )
     },
 
-    zeroizeBytes: (target: Uint8Array): void => {
-      target.fill(0)
+    zeroizeBytes: (target: Uint8Array): Uint8Array => {
+      target.fill(0); return target
     },
 
     deriveEd25519PublicKey: (seedBytes: Uint8Array): Uint8Array => {

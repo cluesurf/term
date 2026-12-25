@@ -110,8 +110,8 @@ const cryptography = (() => {
       return diff === 0
     },
 
-    zeroizeBytes: (target: Uint8Array): void => {
-      target.fill(0)
+    zeroizeBytes: (target: Uint8Array): Uint8Array => {
+      target.fill(0); return target
     },
 
     digestByName: async (

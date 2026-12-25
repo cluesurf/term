@@ -384,9 +384,9 @@ mod cryptography {
         Ok(out)
     }
 
-    pub fn zeroize_bytes(mut buffer: Vec<u8>) {
+    pub fn zeroize_bytes(mut buffer: Vec<u8>) -> Vec<u8> {
         use zeroize::Zeroize as _;
-        buffer.zeroize();
+        buffer.zeroize(); buffer
     }
 
     pub fn derive_ed25519_public_key(seed: Vec<u8>) -> Result<Vec<u8>, String> {

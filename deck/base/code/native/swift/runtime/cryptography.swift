@@ -481,11 +481,10 @@ enum cryptography {
         return .err("scrypt is not provided by Apple CryptoKit/CommonCrypto; use PBKDF2 or link libscrypt")
     }
 
-    static func zeroizeBytes(_ buffer: Data) {
+    static func zeroizeBytes(_ buffer: Data) -> Data {
         var target = buffer
-        if !target.isEmpty {
-            target.resetBytes(in: 0..<target.count)
-        }
+        if !target.isEmpty { target.resetBytes(in: 0..<target.count) }
+        return target
     }
 
     static func deriveEd25519PublicKey(_ seed: Data) -> BytesOutcome {

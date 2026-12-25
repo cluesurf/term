@@ -230,8 +230,8 @@ const cryptography = (() => {
       )
       return new Uint8Array(derived.buffer, derived.byteOffset, derived.byteLength)
     },
-    zeroizeBytes: (target: Uint8Array): void => {
-      target.fill(0)
+    zeroizeBytes: (target: Uint8Array): Uint8Array => {
+      target.fill(0); return target
     },
     deriveEd25519PublicKey: (seedBytes: Uint8Array): Uint8Array => {
       if (seedBytes.length !== 32) {

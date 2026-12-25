@@ -323,8 +323,8 @@ object cryptography {
         )
     }
 
-    fun zeroizeBytes(buffer: ByteArray) {
-        java.util.Arrays.fill(buffer, 0.toByte())
+    fun zeroizeBytes(buffer: ByteArray): ByteArray {
+        java.util.Arrays.fill(buffer, 0.toByte()); return buffer
     }
 
     fun deriveEd25519PublicKey(seed: ByteArray): ByteArray {

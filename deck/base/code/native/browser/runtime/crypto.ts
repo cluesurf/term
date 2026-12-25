@@ -51,7 +51,7 @@ const crypto = (() => {
       return out
     },
     zeroizeBytes: target => {
-      target.fill(0)
+      target.fill(0); return target
     },
     // PBKDF2 and HKDF over HMAC-SHA256, through Web Crypto's deriveBits (asynchronous, as every Web Crypto call is)
     pbkdf2Sha256: async (password, salt, iterations, length) => {
