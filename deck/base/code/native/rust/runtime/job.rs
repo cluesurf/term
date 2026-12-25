@@ -338,12 +338,12 @@ mod job {
         job.0.borrow().state.to_string()
     }
 
-    pub fn result(job: SeedJob) -> Rc<dyn Any> {
-        job.0.borrow().result.clone().unwrap_or_else(|| Rc::new(()))
+    pub fn result<R: Clone + 'static>(job: SeedJob) -> R {
+        let boxed = job.0.borrow().result.clone().unwrap_or_else(|| Rc::new(()));
+        boxed.downcast_ref::<R>().or_else(|| (&boxed as &dyn Any).downcast_ref::<R>()).cloned().unwrap_or_else(|| panic!("job result type mismatch"))
     }
 
-    // what a failed job raised, unchanged, so a typed exception reaches its waiter as itself. native/rust/job.term
-    // raises it
+    // Re-raises a failed job's typed exception unchanged via native/rust/job.fate.
     pub fn raised(job: SeedJob) -> Option<super::TermException> {
         job.0.borrow().raised.clone()
     }

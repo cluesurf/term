@@ -84,7 +84,7 @@ mod certificate {
             .unwrap_or(false)
     }
 
-    pub fn subject_alternative_names(pem_text: String) -> std::rc::Rc<std::cell::RefCell<Vec<String>>> {
+    pub fn subject_alternative_names(pem_text: String) -> Vec<String> {
         let mut names: Vec<String> = Vec::new();
         if let Ok((_, parsed)) = x509_parser::pem::parse_x509_pem(pem_text.as_bytes()) {
             if let Ok(cert) = parsed.parse_x509() {
@@ -95,7 +95,7 @@ mod certificate {
                 }
             }
         }
-        std::rc::Rc::new(std::cell::RefCell::new(names))
+        names
     }
 
     pub fn raw_der(pem_text: String) -> Vec<u8> {
