@@ -1,19 +1,33 @@
-# Unix domain socket (UDS) server loop and fail-open local
-# client wrapper for the resident compiler daemon.
+# Unix domain socket (UDS) server loop, continuous OS file
+# watcher (`@fate/base/file/watch`), and fail-open local client
+# wrapper for the resident compiler daemon.
 #
 # Built 100% in pure Fate over `@fate/base/system/ipc` (Unix
 # domain sockets + deterministic in-memory duplex channels for
-# tests). Every client entry point is strictly fail-open: when
-# `FATE_NO_DAEMON=1`, the socket file is absent, the daemon is
+# tests) and `@fate/base/file/watch` (40 ms debounced recursive
+# watching ignoring generated/dependency folders). Every client
+# entry point is strictly fail-open: when `FATE_NO_DAEMON=1` or
+# `TERM_NO_DAEMON=1`, the socket file is absent, the daemon is
 # stopped, or any IPC error occurs, the client seamlessly falls
 # back to direct in-process compilation with zero user-visible
 # failure.
 mark stable
 
+load @fate/base/atomic
+  find atomic
+  find make-atomic
+
 load @fate/base/bytes
   find from-text, name daemon-ipc-bytes-from-text
   find length, name daemon-ipc-bytes-length
   find to-text, name daemon-ipc-bytes-to-text
+
+load @fate/base/channel
+  find channel
+  find make-channel
+
+load @fate/base/clock
+  find sleep, name daemon-ipc-sleep
 
 load @fate/base/cryptography/digest
   find digest-sha256-text, name daemon-ipc-sha256-text
@@ -28,12 +42,29 @@ load @fate/base/file/blocking
 load @fate/base/file/create
   find make-folder, name daemon-ipc-make-folder
 
+load @fate/base/file/remove
+  find remove-all, name daemon-ipc-remove-all
+
+load @fate/base/file/watch
+  find close, name daemon-ipc-close-watch
+  find next, name daemon-ipc-next-change
+  find watch, name daemon-ipc-open-watch
+  find watcher, name daemon-ipc-watcher
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
 load @fate/base/maybe
   find maybe
 
 load @fate/base/path
   find directory, name daemon-ipc-path-directory
   find join, name daemon-ipc-path-join
+  find relative-path, name daemon-ipc-relative-path
+  find resolve-path, name daemon-ipc-resolve-path
 
 load @fate/base/result
   find result
@@ -50,12 +81,23 @@ load @fate/base/system/ipc
   find make-unix-socket-address
   find memory-ipc-endpoint
 
+load @fate/base/task
+  find handle
+  find spawn
+
 load @fate/base/text
+  find contains, name daemon-ipc-contains
+  find ends-with, name daemon-ipc-ends-with
+  find starts-with, name daemon-ipc-starts-with
   find substring, name daemon-ipc-substring
   find to-lower-case, name daemon-ipc-to-lower-case
   find trim, name daemon-ipc-trim
 
+load @fate/base/time
+  find now-instant, name daemon-ipc-now-instant
+
 load ./base
+  find daemon-handle-watch-event
   find resident-daemon-state
 
 load ./protocol
@@ -66,6 +108,10 @@ load ./protocol
 # Maximum POSIX `sun_path` safe byte budget for Unix domain
 # sockets.
 firm daemon-socket-path-byte-limit, 100
+
+# Default coalescing debounce window for OS file watcher events
+# (40 milliseconds).
+firm daemon-watch-debounce-milliseconds, 40
 
 # Client connection settings for talking to the local UDS
 # compiler daemon.
@@ -91,6 +137,14 @@ form daemon-socket-server, mark shared
   link server, like ipc-server
   link socket-path, like text
   link running, like boolean
+
+  link last-activity-milliseconds, like number
+    fall 0
+
+# Handle to a running background OS file watcher attached to a
+# resident daemon.
+form daemon-file-watcher-handle
+  link close, like task, like void
 
 # Compute a POSIX-safe Unix domain socket path for
 # `project-root`. Uses `<project-root>/.base/@fate/daemon.sock`
@@ -162,8 +216,315 @@ task daemon-transport-disabled
 
   back false
 
+# ---- Continuous OS file watcher (40 ms debounce) ----
+
+# True when `relative-file` is a watched `.fate` / `.term` /
+# `.tree` path outside `.git/`, `.base/`, `host/`, `tmp/`,
+# `target/`, and `node_modules/`.
+task is-daemon-watched-path
+  take relative-file, like text
+  like boolean
+
+  case
+    not
+      or
+        daemon-ipc-ends-with(relative-file, '.fate')
+        daemon-ipc-ends-with(relative-file, '.term')
+        daemon-ipc-ends-with(relative-file, '.tree')
+
+    back false
+
+  case
+    or
+      daemon-ipc-starts-with(relative-file, '.git/')
+      daemon-ipc-contains(relative-file, '/.git/')
+      daemon-ipc-starts-with(relative-file, '.base/')
+      daemon-ipc-contains(relative-file, '/.base/')
+      daemon-ipc-starts-with(relative-file, 'host/')
+      daemon-ipc-contains(relative-file, '/host/')
+      daemon-ipc-starts-with(relative-file, 'tmp/')
+      daemon-ipc-contains(relative-file, '/tmp/')
+      daemon-ipc-starts-with(relative-file, 'target/')
+      daemon-ipc-contains(relative-file, '/target/')
+      daemon-ipc-starts-with(relative-file, 'node_modules/')
+      daemon-ipc-contains(relative-file, '/node_modules/')
+
+    back false
+
+  back true
+
+task send-daemon-watch-stop
+  mark async
+  mark private
+  take stop-channel, like channel boolean
+
+  fork
+    mark unsafe
+    stop-channel.send(true)
+
+  halt take
+    take ignored-problem
+
+    firm dropped, ignored-problem
+
+task close-daemon-watch-on-stop
+  mark async
+  mark private
+  take stop-channel, like channel boolean
+  take eye, like daemon-ipc-watcher
+
+  fork
+    mark unsafe
+    firm signal, stop-channel.receive()
+
+    daemon-ipc-close-watch(eye)
+
+  halt take
+    take ignored-problem
+
+    firm dropped, ignored-problem
+
+task open-daemon-watch-safe
+  mark async
+  mark private
+  take root, like text
+  like maybe daemon-ipc-watcher
+
+  flex opened, like maybe daemon-ipc-watcher
+    make none
+
+  fork
+    mark unsafe
+    firm watched-root, daemon-ipc-open-watch(root, true)
+    save opened, make some, watched-root
+
+  halt take
+    take ignored-root
+
+    fork
+      mark unsafe
+      firm code-directory, daemon-ipc-path-join(root, 'code')
+      firm watched-code, daemon-ipc-open-watch(code-directory, true)
+      save opened, make some, watched-code
+
+    halt take
+      take ignored-code
+
+      firm dropped, ignored-code
+
+  back opened
+
+task daemon-watch-pump
+  mark async
+  mark private
+  # roam-reason: long-lived background OS file-watcher pump until stop-channel closes
+  mark roam
+  take stop-channel, like channel boolean
+  take closed-flag, like atomic
+  take state, like resident-daemon-state
+  take on-event
+    like task
+      take event-kind, like text
+      take changed-path, like text
+      like void
+  take debounce-milliseconds, like number
+
+  sift open-daemon-watch-safe(state.project-root)
+    case none
+      save state.watching, false
+      back
+
+    case some
+      take eye
+
+      case is-same(closed-flag.load(), 1)
+        daemon-ipc-close-watch(eye)
+
+        save state.watching, false
+        back
+
+      save state.watching, true
+
+      tick close-daemon-watch-on-stop(stop-channel, eye)
+
+      flex ask, tick daemon-ipc-next-change(eye)
+
+      flex pending, like hash text, text
+        make hash
+
+      flex has-pending, false
+
+      walk case
+        and
+          is-same(closed-flag.load(), 0)
+          not(state.shutdown-requested)
+
+        case not(has-pending)
+          firm change, ask.wait()
+
+          case is-absent(change.kind)
+            save state.watching, false
+            back
+
+          save ask, tick daemon-ipc-next-change(eye)
+
+          firm relative-name
+            daemon-ipc-relative-path(state.project-root, change.path)
+
+          case not(is-daemon-watched-path(relative-name))
+            turn next
+
+          firm absolute-path
+            daemon-ipc-resolve-path(state.project-root, relative-name)
+
+          pending.set(absolute-path, change.kind)
+
+          save has-pending, true
+
+        flex quiet, false
+
+        walk case, not(quiet)
+          daemon-ipc-sleep(debounce-milliseconds)
+
+          fork
+            case ask.alive()
+              save quiet, true
+            miss
+              flex more, true
+
+              walk case, more
+                firm change, ask.wait()
+
+                case is-absent(change.kind)
+                  save state.watching, false
+                  back
+
+                firm relative-name
+                  daemon-ipc-relative-path(state.project-root, change.path)
+
+                case is-daemon-watched-path(relative-name)
+                  firm absolute-path
+                    daemon-ipc-resolve-path(state.project-root, relative-name)
+
+                  pending.set(absolute-path, change.kind)
+
+                save ask, tick daemon-ipc-next-change(eye)
+
+                daemon-ipc-sleep(1)
+
+                save more, not(ask.alive())
+
+        firm batch-paths, pending.keys()
+
+        flex batch-kinds, like hash text, text
+          make hash
+
+        walk batch-paths
+          take item-path
+
+          batch-kinds.set(item-path, pending.get(item-path))
+
+        pending.clear()
+
+        save has-pending, false
+
+        walk batch-paths
+          take changed-file
+
+          firm event-kind, batch-kinds.get(changed-file)
+
+          fork
+            mark unsafe
+            daemon-handle-watch-event
+              bind state
+              bind event-kind
+              bind changed-path, changed-file
+
+            on-event(event-kind, changed-file)
+
+          halt take
+            take ignored-problem
+
+            firm dropped, ignored-problem
+
+        flex after, not(ask.alive())
+
+        walk case, after
+          firm change, ask.wait()
+
+          case is-absent(change.kind)
+            save state.watching, false
+            back
+
+          firm relative-name
+            daemon-ipc-relative-path(state.project-root, change.path)
+
+          case is-daemon-watched-path(relative-name)
+            firm absolute-path
+              daemon-ipc-resolve-path(state.project-root, relative-name)
+
+            pending.set(absolute-path, change.kind)
+
+            save has-pending, true
+
+          save ask, tick daemon-ipc-next-change(eye)
+
+          daemon-ipc-sleep(1)
+
+          save after, not(ask.alive())
+
+      save state.watching, false
+
+# Start a continuous background OS file watcher on
+# `state.project-root` with 40 ms coalescing debounce that keeps
+# `state` and its live diagnostic ledger warm on every save.
+task start-daemon-file-watcher
+  take state, like resident-daemon-state
+  take on-event
+    like task
+      take event-kind, like text
+      take changed-path, like text
+      like void
+  take debounce-milliseconds, like number
+    fall daemon-watch-debounce-milliseconds
+  like daemon-file-watcher-handle
+
+  firm stop-channel, like channel boolean
+    make-channel()
+
+  firm closed-flag, make-atomic(0)
+  flex effective-debounce, debounce-milliseconds
+
+  case is-maximum(effective-debounce, 0)
+    save effective-debounce, daemon-watch-debounce-milliseconds
+
+  tick daemon-watch-pump
+    bind stop-channel
+    bind closed-flag
+    bind state
+    bind on-event
+    bind debounce-milliseconds, effective-debounce
+
+  firm close-action
+    task
+      like void
+
+      case is-same(closed-flag.load(), 0)
+        closed-flag.store(1)
+
+        save state.watching, false
+
+        tick send-daemon-watch-stop(stop-channel)
+
+  back
+    make daemon-file-watcher-handle
+      bind close, close-action
+
+# ---- Unix domain socket listener & accept loop ----
+
 # Bind and start listening on the Unix domain socket in
-# `state.socket-path`.
+# `state.socket-path`. Removes any dead/stale socket file before
+# binding.
 task start-daemon-socket-server, mark async
   take state, like resident-daemon-state
   like result daemon-socket-server, text
@@ -179,6 +540,31 @@ task start-daemon-socket-server, mark async
     take problem
 
   firm address, make-unix-socket-address(socket-path)
+
+  case daemon-ipc-file-exists(socket-path)
+    firm probe
+      ipc-connect
+        bind address
+        bind timeout-milliseconds, 100
+        wait true
+
+    sift probe
+      case okay
+        take value, name active-connection
+
+        ipc-close-connection(active-connection, wait true)
+        back make error, 'daemon socket already active at {socket-path}'
+
+      case error
+        fork
+          mark unsafe
+          daemon-ipc-remove-all(socket-path)
+
+        halt take
+          take ignored-problem
+
+          firm dropped, ignored-problem
+
   firm listened, ipc-listen(address, wait true)
 
   sift listened
@@ -191,12 +577,15 @@ task start-daemon-socket-server, mark async
     case okay
       take value, name server-handle
 
+      firm now-ms, daemon-ipc-now-instant().to-epoch-milliseconds()
+
       firm started
         make daemon-socket-server
           bind state
           bind server, server-handle
           bind socket-path
           bind running, true
+          bind last-activity-milliseconds, now-ms
 
       back make okay, started
 
@@ -228,6 +617,9 @@ task serve-one-daemon-connection, mark async
 
     case okay
       take value, name connection
+
+      save socket-server.last-activity-milliseconds
+        daemon-ipc-now-instant().to-epoch-milliseconds()
 
       firm received
         ipc-receive-frame
@@ -266,6 +658,43 @@ task serve-one-daemon-connection, mark async
               back true
             case error
               back false
+
+# Continuously accept and serve UDS requests until shutdown or
+# `idle-milliseconds` inactivity elapses.
+task run-daemon-socket-server-loop
+  mark async
+  # roam-reason: continuous UDS accept server loop until shutdown or idle timeout
+  mark roam
+  take socket-server, like daemon-socket-server
+  take idle-milliseconds, like number
+    fall 600000
+  take poll-milliseconds, like number
+    fall 500
+
+  flex effective-poll, poll-milliseconds
+
+  case is-maximum(effective-poll, 0)
+    save effective-poll, 500
+
+  walk case
+    and
+      socket-server.running
+      not(socket-server.state.shutdown-requested)
+
+    serve-one-daemon-connection
+      bind socket-server
+      bind timeout-milliseconds, effective-poll
+      wait true
+
+    case is-above(idle-milliseconds, 0)
+      firm now-ms, daemon-ipc-now-instant().to-epoch-milliseconds()
+      firm elapsed, subtract(now-ms, socket-server.last-activity-milliseconds)
+
+      case is-minimum(elapsed, idle-milliseconds)
+        save socket-server.state.shutdown-requested, true
+        save socket-server.running, false
+
+  stop-daemon-socket-server(socket-server, wait true)
 
 # Stop the listening UDS server cleanly.
 task stop-daemon-socket-server, mark async

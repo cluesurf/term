@@ -55,6 +55,12 @@ load ./form
   find tir-terminator-uses
   find tir-type
 
+load ./alias-noalias
+  find noalias-analyze-tir-function
+  find noalias-are-disjoint
+  find noalias-function-analysis
+  find noalias-param-mode
+
 load ./loop-opt
   find basic-induction-variable
   find find-basic-induction-variables
@@ -198,6 +204,94 @@ form vector-op-counts
   link simd-masked-store-count, like number
     fall 0
 
+# Per-loop vectorization outcome category for structured
+# vectorization diagnostics (`vectorization-report`).
+form vectorization-decision
+  mark tag, name kind
+  case vectorized
+  case versioned-runtime-alias
+  case rejected
+
+# Widening plan for a recognized canonical byte-predicate
+# counting loop (`if buf[i] == target { count += 1 }`).
+form byte-predicate-count-plan
+  link loop-header-block-id, like number
+  link loop-body-block-id, like number
+  link base-pointer-id, like number
+  link target-byte-id, like number
+  link predicate, like text
+  link lane-bytes, like number
+  link unroll-factor, like number
+  link max-chunk-iterations, like number
+  link compare-op, like text
+  link accumulate-op, like text
+  link widen-op, like text
+  link plan-summary, like text
+
+# Per-loop diagnostic entry explaining why a loop was
+# vectorized, guarded with a runtime alias check, or rejected.
+form vectorization-loop-entry
+  link loop-header-block-id, like number
+  link loop-body-block-id, like number
+  link decision, like vectorization-decision
+  link idiom, like text
+  link lane-width, like number
+  link reason, like text
+
+  link alias-guard-emitted, like boolean
+    fall false
+
+  link epilogue-elided, like boolean
+    fall false
+
+# Structured function-level vectorization explanation report.
+form vectorization-report
+  link function-name, like text
+  link target-name, like text
+  link lane-width, like number
+
+  link allow-approximate, like boolean
+    fall false
+
+  link entries, like list, like vectorization-loop-entry
+    fall make list
+
+  link byte-predicate-plans, like list, like byte-predicate-count-plan
+    fall make list
+
+  link vectorized-count, like number
+    fall 0
+
+  link versioned-runtime-alias-count, like number
+    fall 0
+
+  link rejected-count, like number
+    fall 0
+
+  link byte-predicate-count-loops, like number
+    fall 0
+
+# Explicit vectorization pipeline options. Keeps
+# `allow-approximate` strictly `false` by default (zero silent
+# FMA contraction) and enables sound static `noalias` + optional
+# runtime disjointness versioning for contiguous `may-alias`
+# slices.
+form vectorize-options
+  link allow-approximate, like boolean
+    fall false
+
+  link enforce-alias-safety, like boolean
+    fall true
+
+  link allow-runtime-alias-versioning, like boolean
+    fall true
+
+  link param-modes
+    like hash
+      like text
+      like noalias-param-mode
+    fall make hash
+
 form vectorize-result
   link function, like vector-tir-function
   link vectorized, like boolean
@@ -215,6 +309,15 @@ form vectorize-result
     fall false
 
   link skipped-reason, like text
+
+  link report, like maybe, like vectorization-report
+    fall make none
+
+  link runtime-alias-guards-emitted, like number
+    fall 0
+
+  link byte-predicate-count-loops, like number
+    fall 0
 
 # ---- Unified Element-Coherent Evaluator Types ----
 
@@ -270,6 +373,29 @@ form loop-vectorize-outcome, mark hide
   link vectorized, like boolean
   link function, like vector-tir-function
   link epilogue-elided, like boolean
+  link alias-guard-emitted, like boolean
+  link entry, like vectorization-loop-entry
+  link byte-predicate-plan, like maybe, like byte-predicate-count-plan
+
+form alias-base-pair, mark hide
+  link write-base-id, like number
+  link other-base-id, like number
+
+form byte-predicate-count-match, mark hide
+  link plan, like byte-predicate-count-plan
+  link iv-param-index, like number
+  link count-param-index, like number
+  link iv-id, like number
+  link iv-init-id, like number
+  link count-id, like number
+  link count-type, like tir-type
+  link limit-id, like number
+  link exit-block-id, like number
+  link exit-arguments, like list, like number
+  link is-unsigned, like boolean
+  link byte-type, like tir-type
+  link target-is-const-in-body, like boolean
+  link target-const-value, like number
 
 form slp-store-entry, mark hide
   link inst-index, like number
@@ -430,6 +556,40 @@ task vector-config-with-approximate
       bind scalar-op-cost, configuration.scalar-op-cost
       bind loop-overhead-cost, configuration.loop-overhead-cost
 
+# Build default vectorization options: strict IEEE-754
+# (`allow-approximate = false`, zero silent FMA contraction),
+# static `noalias` analysis enabled, and runtime pointer
+# disjointness versioning enabled for contiguous `may-alias`
+# loops.
+task vectorize-default-options
+  like vectorize-options
+
+  back
+    make vectorize-options
+      bind allow-approximate, false
+      bind enforce-alias-safety, true
+      bind allow-runtime-alias-versioning, true
+      bind param-modes, make hash
+
+# Build vectorization options with explicit per-parameter
+# `noalias` ownership modes, runtime versioning toggle, and
+# approximate-math toggle.
+task vectorize-options-with-alias
+  take param-modes
+    like hash
+      like text
+      like noalias-param-mode
+  take allow-runtime-alias-versioning, like boolean
+  take allow-approximate, like boolean
+  like vectorize-options
+
+  back
+    make vectorize-options
+      bind allow-approximate, allow-approximate
+      bind enforce-alias-safety, true
+      bind allow-runtime-alias-versioning, allow-runtime-alias-versioning
+      bind param-modes, param-modes
+
 # Scalar-only profile for retro 8/16-bit and FPU/SIMD-less
 # targets.
 task vector-config-scalar
@@ -575,12 +735,54 @@ task elem-types-match, mark private
       and is-f64-type(left), is-f64-type(right)
       and is-i32-type(left), is-i32-type(right)
 
+task is-u8-type, mark private
+  take given, like tir-type
+  like boolean
+
+  sift given
+    case u8
+      back true
+    miss back false
+
+task is-i8-type, mark private
+  take given, like tir-type
+  like boolean
+
+  sift given
+    case i8
+      back true
+    miss back false
+
+task is-byte-elem-type, mark private
+  take given, like tir-type
+  like boolean
+
+  back or(is-u8-type(given), is-i8-type(given))
+
+task is-integer-count-type, mark private
+  take given, like tir-type
+  like boolean
+
+  sift given
+    case i32
+      back true
+    case i64
+      back true
+    case u32
+      back true
+    case u64
+      back true
+    miss back false
+
 task element-byte-stride, mark private
   take given, like tir-type
   like number
 
   case is-f64-type(given)
     back 8
+
+  case is-byte-elem-type(given)
+    back 1
 
   back 4
 
@@ -1094,25 +1296,1483 @@ task match-vectorizable-loop, mark private
 
         miss back make none
 
+task make-rejected-loop-outcome, mark private
+  take current-vfn, like vector-tir-function
+  take loop-header-id, like number
+  take loop-body-id, like number
+  take reason, like text
+  like loop-vectorize-outcome
+
+  firm no-plan, like maybe, like byte-predicate-count-plan
+    make none
+
+  back
+    make loop-vectorize-outcome
+      bind vectorized, false
+      bind function, current-vfn
+      bind epilogue-elided, false
+      bind alias-guard-emitted, false
+      bind entry
+        make vectorization-loop-entry
+          bind loop-header-block-id, loop-header-id
+          bind loop-body-block-id, loop-body-id
+          bind decision, make vectorization-decision.rejected
+          bind idiom, 'none'
+          bind lane-width, 1
+          bind reason, reason
+          bind alias-guard-emitted, false
+          bind epilogue-elided, false
+      bind byte-predicate-plan, no-plan
+
+# Build the target-specific byte-predicate counting widening plan
+# (`vpcmpeqb` + `vpsubb` + `vpsadbw` on x86-64 AVX2, or target
+# equivalent on SSE2/NEON/RVV/Wasm).
+task build-byte-predicate-plan, mark private
+  take config, like vector-target-config
+  take header-block-id, like number
+  take body-block-id, like number
+  take base-pointer-id, like number
+  take target-byte-id, like number
+  take predicate, like text
+  like byte-predicate-count-plan
+
+  flex lane-bytes, 16
+  flex unroll-factor, 4
+  flex compare-op, 'pcmpeqb'
+  flex accumulate-op, 'psubb'
+  flex widen-op, 'psadbw'
+
+  sift config.isa-kind
+    case avx2-f32x8
+      save lane-bytes, 32
+      save compare-op, 'vpcmpeqb'
+      save accumulate-op, 'vpsubb'
+      save widen-op, 'vpsadbw'
+    case strict-f64x4
+      save lane-bytes, 32
+      save compare-op, 'vpcmpeqb'
+      save accumulate-op, 'vpsubb'
+      save widen-op, 'vpsadbw'
+    case neon-f32x4
+      save lane-bytes, 16
+      save compare-op, 'cmeq.16b'
+      save accumulate-op, 'sub.16b'
+      save widen-op, 'uaddlv.16b'
+    case rvv-f32x4
+      save lane-bytes, 16
+      save compare-op, 'vmseq.vv'
+      save accumulate-op, 'vsub.vv'
+      save widen-op, 'vwredsumu.vs'
+    case wasm-v128
+      save lane-bytes, 16
+      save compare-op, 'i8x16.eq'
+      save accumulate-op, 'i8x16.sub'
+      save widen-op, 'i16x8.extadd_pairwise_i8x16_u'
+    miss
+      save lane-bytes, 16
+      save compare-op, 'pcmpeqb'
+      save accumulate-op, 'psubb'
+      save widen-op, 'psadbw'
+
+  firm summary
+    '{compare-op} + {accumulate-op} ({unroll-factor}x{lane-bytes}B, chunk<=255) + {widen-op}'
+
+  back
+    make byte-predicate-count-plan
+      bind loop-header-block-id, header-block-id
+      bind loop-body-block-id, body-block-id
+      bind base-pointer-id, base-pointer-id
+      bind target-byte-id, target-byte-id
+      bind predicate, predicate
+      bind lane-bytes, lane-bytes
+      bind unroll-factor, unroll-factor
+      bind max-chunk-iterations, 255
+      bind compare-op, compare-op
+      bind accumulate-op, accumulate-op
+      bind widen-op, widen-op
+      bind plan-summary, summary
+
+task invert-eq-predicate, mark private
+  take predicate, like text
+  like text
+
+  case is-equal(predicate, 'eq')
+    back 'ne'
+
+  back 'eq'
+
+# Match a canonical byte-predicate counting loop of either form:
+#
+# 1. Diamond branch: `if buf[i] == target { count += 1 }`
+# 2. Branchless: `count += zext(buf[i] == target)`
+#
+# Requires unit induction step `+1`, contiguous `stride == 1`
+# `u8`/`i8` load, loop-invariant base and target byte, and zero
+# memory stores or calls inside the loop.
+task match-byte-predicate-count-loop, mark private
+  take function, like tir-function
+  take loop, like natural-loop
+  take config, like vector-target-config
+  like maybe, like byte-predicate-count-match
+
+  case
+    or
+      not(config.has-simd)
+      is-maximum(config.lane-width, 1)
+      not(loop.is-innermost)
+      not(loop.has-preheader)
+      is-unequal(loop.latches.length, 1)
+
+    back make none
+
+  firm body-count, loop.body-blocks.length
+
+  case
+    or
+      is-below(body-count, 2)
+      is-above(body-count, 4)
+
+    back make none
+
+  firm bivs, find-basic-induction-variables(function, loop)
+
+  case is-unequal(bivs.length, 1)
+    back make none
+
+  firm biv, bivs.get(0)
+
+  case
+    or
+      not(biv.step-is-constant)
+      biv.is-subtract
+      is-unequal(biv.step-constant, 1)
+
+    back make none
+
+  sift tir-find-block(function, loop.header)
+    case none
+      back make none
+    case some
+      take value, name header-block
+
+      case is-unequal(header-block.parameters.length, 2)
+        back make none
+
+      firm iv-param-index, biv.header-param-index
+
+      firm count-param-index
+        fork
+          case is-equal(iv-param-index, 0)
+            1
+          miss
+            0
+
+      firm count-param, header-block.parameters.get(count-param-index)
+
+      case not(is-integer-count-type(count-param.param-type))
+        back make none
+
+      sift header-block.terminator
+        case branch
+          take condition
+          take then-target
+          take then-arguments
+          take else-target
+          take else-arguments
+
+          case is-above(then-arguments.length, 0)
+            back make none
+
+          flex guard-matched, false
+          flex limit-id, subtract(0, 1)
+          flex is-unsigned, false
+
+          walk header-block.instructions
+            take inst
+
+            case is-equal(inst.result, condition)
+              sift inst.op
+                case cmp-lt
+                  take left
+                  take right
+
+                  case is-equal(left, biv.value-id)
+                    save guard-matched, true
+                    save limit-id, right
+                    save is-unsigned, false
+
+                case cmp-ult
+                  take left
+                  take right
+
+                  case is-equal(left, biv.value-id)
+                    save guard-matched, true
+                    save limit-id, right
+                    save is-unsigned, true
+
+                miss save guard-matched, false
+
+          case not(guard-matched)
+            back make none
+
+          # Collect every SSA value defined inside the loop so we
+          # can prove base pointer and target byte are invariant.
+          flex defined-in-loop
+            like hash
+              like number
+              like boolean
+            make hash
+
+          flex in-loop-blocks
+            like hash
+              like number
+              like boolean
+            make hash
+
+          walk loop.body-blocks
+            take bid
+
+            in-loop-blocks.set(bid, true)
+
+            sift tir-find-block(function, bid)
+              case some
+                take value, name lb
+
+                walk lb.parameters
+                  take bp
+
+                  defined-in-loop.set(bp.value-id, true)
+
+                walk lb.instructions
+                  take linst
+
+                  case is-minimum(linst.result, 0)
+                    defined-in-loop.set(linst.result, true)
+
+              case none
+                save guard-matched, guard-matched
+
+          sift tir-find-block(function, then-target)
+            case none
+              back make none
+            case some
+              take value, name body-block
+
+              # Scan `body-block` for contiguous byte load +
+              # predicate comparison with zero side effects.
+              flex body-safe, true
+              flex gep-base-map
+                like hash
+                  like number
+                  like number
+                make hash
+
+              flex byte-load-vals
+                like hash
+                  like number
+                  like boolean
+                make hash
+
+              flex byte-load-base
+                like hash
+                  like number
+                  like number
+                make hash
+
+              flex byte-load-type
+                like hash
+                  like number
+                  like tir-type
+                make hash
+
+              flex body-consts
+                like hash
+                  like number
+                  like number
+                make hash
+
+              flex cmp-pred-map
+                like hash
+                  like number
+                  like text
+                make hash
+
+              flex cmp-base-map
+                like hash
+                  like number
+                  like number
+                make hash
+
+              flex cmp-target-map
+                like hash
+                  like number
+                  like number
+                make hash
+
+              flex cmp-type-map
+                like hash
+                  like number
+                  like tir-type
+                make hash
+
+              flex zext-from-cmp
+                like hash
+                  like number
+                  like number
+                make hash
+
+              flex branchless-count-next, subtract(0, 1)
+              flex branchless-cmp-id, subtract(0, 1)
+
+              walk body-block.instructions
+                take inst
+
+                case and(body-safe, is-unequal(inst.result, biv.next-value-id))
+                  sift inst.op
+                    case const-int
+                      take value
+                      body-consts.set(inst.result, value)
+
+                    case gep
+                      take base
+                      take index
+                      take stride
+                      take field-offset
+
+                      fork
+                        case
+                          and
+                            not(defined-in-loop.has(base))
+                            is-equal(index, biv.value-id)
+                            is-equal(stride, 1)
+                            is-equal(field-offset, 0)
+
+                          gep-base-map.set(inst.result, base)
+                        miss
+                          save body-safe, false
+
+                    case load
+                      take address
+                      take value-type
+
+                      fork
+                        case
+                          and
+                            gep-base-map.has(address)
+                            is-byte-elem-type(value-type)
+
+                          byte-load-vals.set(inst.result, true)
+                          byte-load-base.set(inst.result, gep-base-map.get-or(address, 0))
+                          byte-load-type.set(inst.result, value-type)
+                        miss
+                          save body-safe, false
+
+                    case zext
+                      take operand
+
+                      fork
+                        case byte-load-vals.has(operand)
+                          byte-load-vals.set(inst.result, true)
+                          byte-load-base.set(inst.result, byte-load-base.get-or(operand, 0))
+                          byte-load-type.set(inst.result, byte-load-type.get-or(operand, make tir-type.u8))
+                        case cmp-pred-map.has(operand)
+                          zext-from-cmp.set(inst.result, operand)
+                        miss
+                          save body-safe, false
+
+                    case sext
+                      take operand
+
+                      fork
+                        case byte-load-vals.has(operand)
+                          byte-load-vals.set(inst.result, true)
+                          byte-load-base.set(inst.result, byte-load-base.get-or(operand, 0))
+                          byte-load-type.set(inst.result, byte-load-type.get-or(operand, make tir-type.i8))
+                        miss
+                          save body-safe, false
+
+                    case cmp-eq
+                      take left
+                      take right
+
+                      fork
+                        case
+                          and
+                            byte-load-vals.has(left)
+                            or(not(defined-in-loop.has(right)), body-consts.has(right))
+
+                          cmp-pred-map.set(inst.result, 'eq')
+                          cmp-base-map.set(inst.result, byte-load-base.get-or(left, 0))
+                          cmp-target-map.set(inst.result, right)
+                          cmp-type-map.set(inst.result, byte-load-type.get-or(left, make tir-type.u8))
+                        case
+                          and
+                            byte-load-vals.has(right)
+                            or(not(defined-in-loop.has(left)), body-consts.has(left))
+
+                          cmp-pred-map.set(inst.result, 'eq')
+                          cmp-base-map.set(inst.result, byte-load-base.get-or(right, 0))
+                          cmp-target-map.set(inst.result, left)
+                          cmp-type-map.set(inst.result, byte-load-type.get-or(right, make tir-type.u8))
+                        miss
+                          save body-safe, false
+
+                    case cmp-ne
+                      take left
+                      take right
+
+                      fork
+                        case
+                          and
+                            byte-load-vals.has(left)
+                            or(not(defined-in-loop.has(right)), body-consts.has(right))
+
+                          cmp-pred-map.set(inst.result, 'ne')
+                          cmp-base-map.set(inst.result, byte-load-base.get-or(left, 0))
+                          cmp-target-map.set(inst.result, right)
+                          cmp-type-map.set(inst.result, byte-load-type.get-or(left, make tir-type.u8))
+                        case
+                          and
+                            byte-load-vals.has(right)
+                            or(not(defined-in-loop.has(left)), body-consts.has(left))
+
+                          cmp-pred-map.set(inst.result, 'ne')
+                          cmp-base-map.set(inst.result, byte-load-base.get-or(right, 0))
+                          cmp-target-map.set(inst.result, left)
+                          cmp-type-map.set(inst.result, byte-load-type.get-or(right, make tir-type.u8))
+                        miss
+                          save body-safe, false
+
+                    case add-unchecked
+                      take left
+                      take right
+
+                      fork
+                        case and(is-equal(left, count-param.value-id), zext-from-cmp.has(right))
+                          save branchless-count-next, inst.result
+                          save branchless-cmp-id, zext-from-cmp.get-or(right, subtract(0, 1))
+                        case and(is-equal(right, count-param.value-id), zext-from-cmp.has(left))
+                          save branchless-count-next, inst.result
+                          save branchless-cmp-id, zext-from-cmp.get-or(left, subtract(0, 1))
+                        miss
+                          save body-safe, false
+
+                    case add-checked
+                      take left
+                      take right
+
+                      fork
+                        case and(is-equal(left, count-param.value-id), zext-from-cmp.has(right))
+                          save branchless-count-next, inst.result
+                          save branchless-cmp-id, zext-from-cmp.get-or(right, subtract(0, 1))
+                        case and(is-equal(right, count-param.value-id), zext-from-cmp.has(left))
+                          save branchless-count-next, inst.result
+                          save branchless-cmp-id, zext-from-cmp.get-or(left, subtract(0, 1))
+                        miss
+                          save body-safe, false
+
+                    miss
+                      save body-safe, false
+
+              case not(body-safe)
+                back make none
+
+              # Pattern 1: Single-block branchless `count += zext(buf[i] == target)`.
+              sift body-block.terminator
+                case jump
+                  take target, name back-target
+                  take arguments, name back-args
+
+                  case
+                    and
+                      is-equal(back-target, loop.header)
+                      is-equal(back-args.length, 2)
+                      is-minimum(branchless-count-next, 0)
+                      is-equal(back-args.get(iv-param-index), biv.next-value-id)
+                      is-equal(back-args.get(count-param-index), branchless-count-next)
+                      cmp-pred-map.has(branchless-cmp-id)
+
+                    firm base-id, cmp-base-map.get-or(branchless-cmp-id, 0)
+                    firm tgt-id, cmp-target-map.get-or(branchless-cmp-id, 0)
+                    firm pred, cmp-pred-map.get-or(branchless-cmp-id, 'eq')
+                    firm btype, cmp-type-map.get-or(branchless-cmp-id, make tir-type.u8)
+                    firm is-body-const, body-consts.has(tgt-id)
+                    firm const-val, body-consts.get-or(tgt-id, 0)
+
+                    firm plan
+                      build-byte-predicate-plan
+                        bind config, config
+                        bind header-block-id, loop.header
+                        bind body-block-id, body-block.id
+                        bind base-pointer-id, base-id
+                        bind target-byte-id, tgt-id
+                        bind predicate, pred
+
+                    back
+                      make some
+                        bind value
+                          make byte-predicate-count-match
+                            bind plan, plan
+                            bind iv-param-index, iv-param-index
+                            bind count-param-index, count-param-index
+                            bind iv-id, biv.value-id
+                            bind iv-init-id, biv.init-value-id
+                            bind count-id, count-param.value-id
+                            bind count-type, count-param.param-type
+                            bind limit-id, limit-id
+                            bind exit-block-id, else-target
+                            bind exit-arguments, else-arguments
+                            bind is-unsigned, is-unsigned
+                            bind byte-type, btype
+                            bind target-is-const-in-body, is-body-const
+                            bind target-const-value, const-val
+
+                  back make none
+
+                # Pattern 2: Diamond branch `if buf[i] == target { count += 1 }`.
+                case branch
+                  take condition, name body-cond
+                  take then-target, name b-then
+                  take then-arguments, name b-then-args
+                  take else-target, name b-else
+                  take else-arguments, name b-else-args
+
+                  case not(cmp-pred-map.has(body-cond))
+                    back make none
+
+                  flex inc-block-id, subtract(0, 1)
+                  flex merge-block-id, subtract(0, 1)
+                  flex invert-pred, false
+
+                  fork
+                    case
+                      and
+                        is-equal(b-then-args.length, 0)
+                        is-equal(b-else-args.length, 1)
+                        is-equal(b-else-args.get(0), count-param.value-id)
+                        in-loop-blocks.has(b-then)
+                        in-loop-blocks.has(b-else)
+
+                      save inc-block-id, b-then
+                      save merge-block-id, b-else
+                      save invert-pred, false
+                    case
+                      and
+                        is-equal(b-else-args.length, 0)
+                        is-equal(b-then-args.length, 1)
+                        is-equal(b-then-args.get(0), count-param.value-id)
+                        in-loop-blocks.has(b-then)
+                        in-loop-blocks.has(b-else)
+
+                      save inc-block-id, b-else
+                      save merge-block-id, b-then
+                      save invert-pred, true
+                    miss
+                      back make none
+
+                  # Verify `inc-block` computes `count + 1` with no side
+                  # effects and jumps to `merge-block(inc-val)`.
+                  flex inc-valid, false
+
+                  sift tir-find-block(function, inc-block-id)
+                    case some
+                      take value, name inc-blk
+
+                      flex inc-consts
+                        like hash
+                          like number
+                          like number
+                        make hash
+
+                      flex inc-val-id, subtract(0, 1)
+                      flex inc-safe, true
+
+                      walk inc-blk.instructions
+                        take i-inst
+
+                        case inc-safe
+                          sift i-inst.op
+                            case const-int
+                              take value
+                              inc-consts.set(i-inst.result, value)
+                            case add-unchecked
+                              take left
+                              take right
+
+                              fork
+                                case
+                                  and
+                                    is-equal(left, count-param.value-id)
+                                    is-equal(inc-consts.get-or(right, 0), 1)
+
+                                  save inc-val-id, i-inst.result
+                                case
+                                  and
+                                    is-equal(right, count-param.value-id)
+                                    is-equal(inc-consts.get-or(left, 0), 1)
+
+                                  save inc-val-id, i-inst.result
+                                miss
+                                  save inc-safe, false
+                            case add-checked
+                              take left
+                              take right
+
+                              fork
+                                case
+                                  and
+                                    is-equal(left, count-param.value-id)
+                                    is-equal(inc-consts.get-or(right, 0), 1)
+
+                                  save inc-val-id, i-inst.result
+                                case
+                                  and
+                                    is-equal(right, count-param.value-id)
+                                    is-equal(inc-consts.get-or(left, 0), 1)
+
+                                  save inc-val-id, i-inst.result
+                                miss
+                                  save inc-safe, false
+                            miss
+                              save inc-safe, false
+
+                      sift inc-blk.terminator
+                        case jump
+                          take target, name jt
+                          take arguments, name ja
+
+                          case
+                            and
+                              inc-safe
+                              is-minimum(inc-val-id, 0)
+                              is-equal(jt, merge-block-id)
+                              is-equal(ja.length, 1)
+                              is-equal(ja.get(0), inc-val-id)
+
+                            save inc-valid, true
+                        miss
+                          save inc-valid, false
+                    case none
+                      save inc-valid, false
+
+                  case not(inc-valid)
+                    back make none
+
+                  # Verify `merge-block` carries the merged count and
+                  # jumps back to `loop.header(next-iv, merged-count)`.
+                  flex merge-valid, false
+
+                  sift tir-find-block(function, merge-block-id)
+                    case some
+                      take value, name m-blk
+
+                      case is-equal(m-blk.parameters.length, 1)
+                        firm merged-count-id, m-blk.parameters.get(0).value-id
+                        flex merge-safe, true
+
+                        walk m-blk.instructions
+                          take m-inst
+
+                          case and(merge-safe, is-unequal(m-inst.result, biv.next-value-id))
+                            sift m-inst.op
+                              case const-int
+                                save merge-safe, merge-safe
+                              miss
+                                save merge-safe, false
+
+                        sift m-blk.terminator
+                          case jump
+                            take target, name back-target
+                            take arguments, name back-args
+
+                            case
+                              and
+                                merge-safe
+                                is-equal(back-target, loop.header)
+                                is-equal(back-args.length, 2)
+                                is-equal(back-args.get(iv-param-index), biv.next-value-id)
+                                is-equal(back-args.get(count-param-index), merged-count-id)
+
+                              save merge-valid, true
+                          miss
+                            save merge-valid, false
+                    case none
+                      save merge-valid, false
+
+                  case not(merge-valid)
+                    back make none
+
+                  firm base-id, cmp-base-map.get-or(body-cond, 0)
+                  firm tgt-id, cmp-target-map.get-or(body-cond, 0)
+                  firm raw-pred, cmp-pred-map.get-or(body-cond, 'eq')
+
+                  firm final-pred
+                    fork
+                      case invert-pred
+                        invert-eq-predicate(raw-pred)
+                      miss
+                        raw-pred
+
+                  firm btype, cmp-type-map.get-or(body-cond, make tir-type.u8)
+                  firm is-body-const, body-consts.has(tgt-id)
+                  firm const-val, body-consts.get-or(tgt-id, 0)
+
+                  firm plan
+                    build-byte-predicate-plan
+                      bind config, config
+                      bind header-block-id, loop.header
+                      bind body-block-id, body-block.id
+                      bind base-pointer-id, base-id
+                      bind target-byte-id, tgt-id
+                      bind predicate, final-pred
+
+                  back
+                    make some
+                      bind value
+                        make byte-predicate-count-match
+                          bind plan, plan
+                          bind iv-param-index, iv-param-index
+                          bind count-param-index, count-param-index
+                          bind iv-id, biv.value-id
+                          bind iv-init-id, biv.init-value-id
+                          bind count-id, count-param.value-id
+                          bind count-type, count-param.param-type
+                          bind limit-id, limit-id
+                          bind exit-block-id, else-target
+                          bind exit-arguments, else-arguments
+                          bind is-unsigned, is-unsigned
+                          bind byte-type, btype
+                          bind target-is-const-in-body, is-body-const
+                          bind target-const-value, const-val
+
+                miss
+                  back make none
+
+        miss back make none
+
+# Lower a matched canonical byte-predicate counting loop into
+# widened SIMD `vpcmpeqb` + `vpsubb` + `vpsadbw` Vector TIR plus
+# an exact scalar remainder epilogue (elided when `N mod
+# lane-bytes == 0`).
+task lower-byte-predicate-count-loop, mark private
+  take orig-function, like tir-function
+  take current-vfn, like vector-tir-function
+  take loop, like natural-loop
+  take matched, like byte-predicate-count-match
+  like loop-vectorize-outcome
+
+  firm plan, matched.plan
+  firm lane-bytes, plan.lane-bytes
+  firm btype, matched.byte-type
+  flex next-val, max-vfn-value-id(current-vfn)
+  firm next-blk, add(max-vfn-block-id(current-vfn), 1)
+  firm vec-header-id, next-blk
+  firm vec-body-id, add(next-blk, 1)
+
+  firm v-iv-id, next-val
+  save next-val, add(next-val, 1)
+  firm v-count-id, next-val
+  save next-val, add(next-val, 1)
+
+  # Preheader splats: target byte, zero byte vector, and -1 mask
+  # vector (representing `0xFF` lane matches for `vpsubb`).
+  flex preheader-insts, like list, like vector-tir-inst
+    make list
+
+  flex target-scalar-id, plan.target-byte-id
+
+  case matched.target-is-const-in-body
+    firm hoisted-tgt-id, next-val
+    save next-val, add(next-val, 1)
+
+    preheader-insts.push
+      make vector-tir-inst
+        bind result, hoisted-tgt-id
+        bind result-type, btype
+        bind op
+          make vector-tir-op.scalar
+            bind op
+              make tir-op.const-int
+                bind value, matched.target-const-value
+                bind result-type, btype
+        bind lanes, 1
+        bind source-label, 'bpc-hoist-target'
+
+    save target-scalar-id, hoisted-tgt-id
+
+  firm target-splat-id, next-val
+  save next-val, add(next-val, 1)
+
+  preheader-insts.push
+    make vector-tir-inst
+      bind result, target-splat-id
+      bind result-type, btype
+      bind op
+        make vector-tir-op.simd-splat
+          bind scalar-id, target-scalar-id
+          bind lanes, lane-bytes
+          bind element-type, btype
+      bind lanes, lane-bytes
+      bind source-label, 'bpc-splat-target-w{lane-bytes}'
+
+  firm zero-scalar-id, next-val
+  save next-val, add(next-val, 1)
+
+  preheader-insts.push
+    make vector-tir-inst
+      bind result, zero-scalar-id
+      bind result-type, btype
+      bind op
+        make vector-tir-op.scalar
+          bind op
+            make tir-op.const-int
+              bind value, 0
+              bind result-type, btype
+      bind lanes, 1
+      bind source-label, 'bpc-zero-scalar'
+
+  firm zero-splat-id, next-val
+  save next-val, add(next-val, 1)
+
+  preheader-insts.push
+    make vector-tir-inst
+      bind result, zero-splat-id
+      bind result-type, btype
+      bind op
+        make vector-tir-op.simd-splat
+          bind scalar-id, zero-scalar-id
+          bind lanes, lane-bytes
+          bind element-type, btype
+      bind lanes, lane-bytes
+      bind source-label, 'bpc-splat-zero-w{lane-bytes}'
+
+  firm neg-one-scalar-id, next-val
+  save next-val, add(next-val, 1)
+
+  preheader-insts.push
+    make vector-tir-inst
+      bind result, neg-one-scalar-id
+      bind result-type, btype
+      bind op
+        make vector-tir-op.scalar
+          bind op
+            make tir-op.const-int
+              bind value, subtract(0, 1)
+              bind result-type, btype
+      bind lanes, 1
+      bind source-label, 'bpc-neg-one-scalar'
+
+  firm neg-one-splat-id, next-val
+  save next-val, add(next-val, 1)
+
+  preheader-insts.push
+    make vector-tir-inst
+      bind result, neg-one-splat-id
+      bind result-type, btype
+      bind op
+        make vector-tir-op.simd-splat
+          bind scalar-id, neg-one-scalar-id
+          bind lanes, lane-bytes
+          bind element-type, btype
+      bind lanes, lane-bytes
+      bind source-label, 'bpc-splat-neg-one-w{lane-bytes}'
+
+  # Build `vec-header` matching the exact parameter order of
+  # `loop.header` (`iv-param-index` and `count-param-index`).
+  flex vh-params, like list, like tir-block-param
+    make list
+
+  fork
+    case is-equal(matched.iv-param-index, 0)
+      vh-params.push
+        make tir-block-param
+          bind value-id, v-iv-id
+          bind param-type, make tir-type.i64
+          bind name, 'bpc-vec-iv'
+
+      vh-params.push
+        make tir-block-param
+          bind value-id, v-count-id
+          bind param-type, matched.count-type
+          bind name, 'bpc-vec-count'
+    miss
+      vh-params.push
+        make tir-block-param
+          bind value-id, v-count-id
+          bind param-type, matched.count-type
+          bind name, 'bpc-vec-count'
+
+      vh-params.push
+        make tir-block-param
+          bind value-id, v-iv-id
+          bind param-type, make tir-type.i64
+          bind name, 'bpc-vec-iv'
+
+  firm guard-delta-id, next-val
+  save next-val, add(next-val, 1)
+  firm guard-end-id, next-val
+  save next-val, add(next-val, 1)
+  firm guard-cond-id, next-val
+  save next-val, add(next-val, 1)
+
+  flex vh-insts, like list, like vector-tir-inst
+    make list
+
+  vh-insts.push
+    make vector-tir-inst
+      bind result, guard-delta-id
+      bind result-type, make tir-type.i64
+      bind op
+        make vector-tir-op.scalar
+          bind op
+            make tir-op.const-int
+              bind value, subtract(lane-bytes, 1)
+              bind result-type, make tir-type.i64
+      bind lanes, 1
+      bind source-label, 'bpc-width-minus-1'
+
+  vh-insts.push
+    make vector-tir-inst
+      bind result, guard-end-id
+      bind result-type, make tir-type.i64
+      bind op
+        make vector-tir-op.scalar
+          bind op
+            make tir-op.add-unchecked
+              bind left, v-iv-id
+              bind right, guard-delta-id
+      bind lanes, 1
+      bind source-label, 'bpc-end-lane'
+
+  firm guard-cmp-op
+    fork
+      case matched.is-unsigned
+        make tir-op.cmp-ult
+          bind left, guard-end-id
+          bind right, matched.limit-id
+      miss
+        make tir-op.cmp-lt
+          bind left, guard-end-id
+          bind right, matched.limit-id
+
+  vh-insts.push
+    make vector-tir-inst
+      bind result, guard-cond-id
+      bind result-type, make tir-type.bool
+      bind op
+        make vector-tir-op.scalar
+          bind op, guard-cmp-op
+      bind lanes, 1
+      bind source-label, 'bpc-guard'
+
+  firm elide-scalar-epilogue
+    prove-trip-count-congruent-zero
+      bind function, orig-function
+      bind init-id, matched.iv-init-id
+      bind limit-id, matched.limit-id
+      bind vector-width, lane-bytes
+
+  flex epilogue-args, like list, like number
+    make list
+
+  flex vec-exit-target, loop.header
+
+  fork
+    case elide-scalar-epilogue
+      save vec-exit-target, matched.exit-block-id
+
+      walk matched.exit-arguments
+        take exit-arg
+
+        fork
+          case is-equal(exit-arg, matched.iv-id)
+            epilogue-args.push(v-iv-id)
+          case is-equal(exit-arg, matched.count-id)
+            epilogue-args.push(v-count-id)
+          miss
+            epilogue-args.push(exit-arg)
+    miss
+      fork
+        case is-equal(matched.iv-param-index, 0)
+          epilogue-args.push(v-iv-id)
+          epilogue-args.push(v-count-id)
+        miss
+          epilogue-args.push(v-count-id)
+          epilogue-args.push(v-iv-id)
+
+  firm vec-header-block
+    make vector-tir-block
+      bind id, vec-header-id
+      bind label, 'bpc-vec-header-w{lane-bytes}'
+      bind parameters, vh-params
+      bind instructions, vh-insts
+      bind terminator
+        make tir-terminator.branch
+          bind condition, guard-cond-id
+          bind then-target, vec-body-id
+          bind then-arguments, make list
+          bind else-target, vec-exit-target
+          bind else-arguments, epilogue-args
+
+  # Build `vec-body`: `simd-load` -> `simd-mask-cmp` (`vpcmpeqb`)
+  # -> `simd-blend` -> `simd-sub` (`vpsubb`) -> widening sum
+  # (`vpsadbw`) -> accumulate into `v-count` and advance `v-iv`.
+  flex vb-insts, like list, like vector-tir-inst
+    make list
+
+  firm v-ptr-id, next-val
+  save next-val, add(next-val, 1)
+  firm v-load-id, next-val
+  save next-val, add(next-val, 1)
+  firm v-mask-id, next-val
+  save next-val, add(next-val, 1)
+  firm v-neg-match-id, next-val
+  save next-val, add(next-val, 1)
+  firm v-lane-counts-id, next-val
+  save next-val, add(next-val, 1)
+  firm chunk-sum-id, next-val
+  save next-val, add(next-val, 1)
+  firm v-count-next-id, next-val
+  save next-val, add(next-val, 1)
+  firm step-const-id, next-val
+  save next-val, add(next-val, 1)
+  firm v-iv-next-id, next-val
+  save next-val, add(next-val, 1)
+
+  vb-insts.push
+    make vector-tir-inst
+      bind result, v-ptr-id
+      bind result-type
+        make tir-type.ptr
+          bind pointee
+            make some
+              bind value, btype
+      bind op
+        make vector-tir-op.scalar
+          bind op
+            make tir-op.gep
+              bind base, plan.base-pointer-id
+              bind index, v-iv-id
+              bind stride, 1
+              bind field-offset, 0
+              bind field-name, ''
+      bind lanes, 1
+      bind source-label, 'bpc-vec-gep'
+
+  vb-insts.push
+    make vector-tir-inst
+      bind result, v-load-id
+      bind result-type, btype
+      bind op
+        make vector-tir-op.simd-load
+          bind address, v-ptr-id
+          bind lanes, lane-bytes
+          bind element-type, btype
+      bind lanes, lane-bytes
+      bind source-label, 'bpc-load-w{lane-bytes}'
+
+  vb-insts.push
+    make vector-tir-inst
+      bind result, v-mask-id
+      bind result-type, make tir-type.bool
+      bind op
+        make vector-tir-op.simd-mask-cmp
+          bind predicate, plan.predicate
+          bind left, v-load-id
+          bind right, target-splat-id
+          bind lanes, lane-bytes
+          bind element-type, btype
+      bind lanes, lane-bytes
+      bind source-label, 'bpc-{plan.compare-op}'
+
+  vb-insts.push
+    make vector-tir-inst
+      bind result, v-neg-match-id
+      bind result-type, btype
+      bind op
+        make vector-tir-op.simd-blend
+          bind mask, v-mask-id
+          bind when-true, neg-one-splat-id
+          bind when-false, zero-splat-id
+          bind lanes, lane-bytes
+          bind element-type, btype
+          bind isa-op, plan.compare-op
+      bind lanes, lane-bytes
+      bind source-label, 'bpc-mask-to-ff'
+
+  vb-insts.push
+    make vector-tir-inst
+      bind result, v-lane-counts-id
+      bind result-type, btype
+      bind op
+        make vector-tir-op.simd-sub
+          bind left, zero-splat-id
+          bind right, v-neg-match-id
+          bind lanes, lane-bytes
+          bind element-type, btype
+      bind lanes, lane-bytes
+      bind source-label, 'bpc-{plan.accumulate-op}'
+
+  flex sad-args, like list, like number
+    make list
+
+  sad-args.push(v-lane-counts-id)
+
+  vb-insts.push
+    make vector-tir-inst
+      bind result, chunk-sum-id
+      bind result-type, matched.count-type
+      bind op
+        make vector-tir-op.scalar
+          bind op
+            make tir-op.call
+              bind callee, '__fate_simd_sad_u8_sum'
+              bind arguments, sad-args
+      bind lanes, 1
+      bind source-label, 'bpc-{plan.widen-op}'
+
+  vb-insts.push
+    make vector-tir-inst
+      bind result, v-count-next-id
+      bind result-type, matched.count-type
+      bind op
+        make vector-tir-op.scalar
+          bind op
+            make tir-op.add-unchecked
+              bind left, v-count-id
+              bind right, chunk-sum-id
+      bind lanes, 1
+      bind source-label, 'bpc-count-next'
+
+  vb-insts.push
+    make vector-tir-inst
+      bind result, step-const-id
+      bind result-type, make tir-type.i64
+      bind op
+        make vector-tir-op.scalar
+          bind op
+            make tir-op.const-int
+              bind value, lane-bytes
+              bind result-type, make tir-type.i64
+      bind lanes, 1
+      bind source-label, 'bpc-step'
+
+  vb-insts.push
+    make vector-tir-inst
+      bind result, v-iv-next-id
+      bind result-type, make tir-type.i64
+      bind op
+        make vector-tir-op.scalar
+          bind op
+            make tir-op.add-unchecked
+              bind left, v-iv-id
+              bind right, step-const-id
+      bind lanes, 1
+      bind source-label, 'bpc-iv-next'
+
+  flex back-args, like list, like number
+    make list
+
+  fork
+    case is-equal(matched.iv-param-index, 0)
+      back-args.push(v-iv-next-id)
+      back-args.push(v-count-next-id)
+    miss
+      back-args.push(v-count-next-id)
+      back-args.push(v-iv-next-id)
+
+  firm vec-body-block
+    make vector-tir-block
+      bind id, vec-body-id
+      bind label, 'bpc-vec-body-w{lane-bytes}'
+      bind parameters, make list
+      bind instructions, vb-insts
+      bind terminator
+        make tir-terminator.jump
+          bind target, vec-header-id
+          bind arguments, back-args
+
+  flex loop-block-set
+    like hash
+      like number
+      like boolean
+    make hash
+
+  walk loop.body-blocks
+    take bid
+
+    loop-block-set.set(bid, true)
+
+  flex updated-blocks, like list, like vector-tir-block
+    make list
+
+  walk current-vfn.blocks
+    take block
+
+    case is-equal(block.id, loop.header)
+      updated-blocks.push(vec-header-block)
+      updated-blocks.push(vec-body-block)
+
+    firm skip-epilogue-block
+      and
+        elide-scalar-epilogue
+        loop-block-set.has(block.id)
+
+    case not(skip-epilogue-block)
+      fork
+        case is-equal(block.id, loop.preheader)
+          flex extended, like list, like vector-tir-inst
+            make list
+
+          walk block.instructions
+            take existing
+
+            extended.push(existing)
+
+          walk preheader-insts
+            take sp-inst
+
+            extended.push(sp-inst)
+
+          updated-blocks.push
+            make vector-tir-block
+              bind id, block.id
+              bind label, block.label
+              bind parameters, block.parameters
+              bind instructions, extended
+              bind terminator
+                retarget-vfn-terminator
+                  bind terminator, block.terminator
+                  bind old-target, loop.header
+                  bind new-target, vec-header-id
+        miss
+          updated-blocks.push(block)
+
+  back
+    make loop-vectorize-outcome
+      bind vectorized, true
+      bind function
+        make vector-tir-function
+          bind name, current-vfn.name
+          bind parameters, current-vfn.parameters
+          bind return-type, current-vfn.return-type
+          bind blocks, updated-blocks
+          bind next-value-id, next-val
+      bind epilogue-elided, elide-scalar-epilogue
+      bind alias-guard-emitted, false
+      bind entry
+        make vectorization-loop-entry
+          bind loop-header-block-id, loop.header
+          bind loop-body-block-id, plan.loop-body-block-id
+          bind decision, make vectorization-decision.vectorized
+          bind idiom, 'byte-predicate-count'
+          bind lane-width, lane-bytes
+          bind reason, 'byte-predicate-count widened via {plan.plan-summary}'
+          bind alias-guard-emitted, false
+          bind epilogue-elided, elide-scalar-epilogue
+      bind byte-predicate-plan
+        make some
+          bind value, plan
+
+# Produce a clear plain-English rejection reason whenever a
+# natural loop does not match the data-parallel countable loop
+# kernel.
+task diagnose-loop-rejection, mark private
+  take function, like tir-function
+  take loop, like natural-loop
+  take config, like vector-target-config
+  like text
+
+  case not(loop.is-innermost)
+    back 'loop is not innermost'
+
+  case not(loop.has-preheader)
+    back 'loop has no single preheader block'
+
+  case is-unequal(loop.latches.length, 1)
+    back 'loop has multiple back-edge latches'
+
+  firm bivs, find-basic-induction-variables(function, loop)
+
+  sift tir-find-block(function, loop.header)
+    case some
+      take value, name header-block
+
+      case is-above(header-block.parameters.length, 1)
+        flex has-float-carried, false
+
+        walk header-block.parameters
+          take hp
+
+          case is-float-elem-type(hp.param-type)
+            save has-float-carried, true
+
+        case has-float-carried
+          case not(config.allow-approximate)
+            back 'float reduction requires approximate-math'
+
+          back 'float reduction requires horizontal lane reduction'
+
+        back 'loop carries a scalar recurrence dependency'
+
+      case is-unequal(bivs.length, 1)
+        back 'loop lacks a single basic induction variable'
+
+      firm biv, bivs.get(0)
+
+      case
+        or
+          not(biv.step-is-constant)
+          biv.is-subtract
+          is-unequal(biv.step-constant, 1)
+
+        back 'non-unit stride'
+
+      case is-unequal(loop.body-blocks.length, 2)
+        back 'loop control flow is not a single-body countable loop'
+
+      back 'loop exit guard is not a canonical upper-bound comparison'
+    case none
+      back 'missing loop header block'
+
+# Collect distinct `(write-base, other-base)` pairs inside the
+# loop body that static `noalias` cannot prove disjoint.
+# Same-base same-IV distance-0 accesses (`y[i] = f(y[i])`) have
+# zero cross-lane dependence and are excluded.
+task collect-may-alias-base-pairs
+  mark private
+  # roam-reason: bounded write-bases^2 loop invoking mark-roam noalias-are-disjoint helper
+  mark roam
+  take analysis, like noalias-function-analysis
+  take read-bases, like list, like number
+  take write-bases, like list, like number
+  like list, like alias-base-pair
+
+  flex pairs, like list, like alias-base-pair
+    make list
+
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  firm write-count, write-bases.length
+  flex write-idx, 0
+
+  walk case, is-below(write-idx, write-count)
+    firm write-base, write-bases.get(write-idx)
+
+    # Distinct write-write pairs.
+    flex other-idx, add(write-idx, 1)
+
+    walk case, is-below(other-idx, write-count)
+      firm other-write, write-bases.get(other-idx)
+
+      case
+        and
+          is-unequal(write-base, other-write)
+          not
+            noalias-are-disjoint
+              bind analysis, analysis
+              bind left-value-id, write-base
+              bind right-value-id, other-write
+
+        firm key, '{write-base}:{other-write}'
+
+        case not(seen.has(key))
+          seen.set(key, true)
+
+          pairs.push
+            make alias-base-pair
+              bind write-base-id, write-base
+              bind other-base-id, other-write
+
+      save other-idx, add(other-idx, 1)
+
+    # Distinct write-read pairs.
+    walk read-bases
+      take read-base
+
+      case
+        and
+          is-unequal(write-base, read-base)
+          not
+            noalias-are-disjoint
+              bind analysis, analysis
+              bind left-value-id, write-base
+              bind right-value-id, read-base
+
+        firm key, '{write-base}:{read-base}'
+
+        case not(seen.has(key))
+          seen.set(key, true)
+
+          pairs.push
+            make alias-base-pair
+              bind write-base-id, write-base
+              bind other-base-id, read-base
+
+    save write-idx, add(write-idx, 1)
+
+  back pairs
+
 # Verify every instruction inside `body-block` is a contiguous
-# data-parallel `f32`/`f64`/`i32` load-compute-store kernel and
-# emit the widened vector loop plus scalar remainder epilogue
-# (eliding the epilogue cleanly when
-# `prove-trip-count-congruent-zero` proves `N mod width == 0`).
-task try-vectorize-single-loop, mark private
+# data-parallel `f32`/`f64`/`i32` load-compute-store kernel (or
+# canonical `byte-predicate-count` idiom), check static `noalias`
+# with optional runtime disjointness versioning, and emit the
+# widened vector loop plus scalar remainder epilogue (eliding the
+# epilogue cleanly when `prove-trip-count-congruent-zero` proves
+# `N mod width == 0` and no runtime alias fallback is needed).
+task try-vectorize-single-loop
+  mark private
+  # roam-reason: bounded per-loop vectorization invoking mark-roam TIR/noalias helpers
+  mark roam
   take orig-function, like tir-function
   take current-vfn, like vector-tir-function
   take loop, like natural-loop
   take config, like vector-target-config
+  take enforce-alias-safety, like boolean
+  take allow-runtime-alias-versioning, like boolean
+  take alias-analysis, like noalias-function-analysis
   like loop-vectorize-outcome
+
+  # First attempt canonical byte-predicate counting recognition
+  # (`if buf[i] == target { count += 1 }`).
+  firm bpc-candidate
+    match-byte-predicate-count-loop
+      bind function, orig-function
+      bind loop, loop
+      bind config, config
+
+  sift bpc-candidate
+    case some
+      take value, name bpc-match
+
+      back
+        lower-byte-predicate-count-loop
+          bind orig-function, orig-function
+          bind current-vfn, current-vfn
+          bind loop, loop
+          bind matched, bpc-match
+
+    case none
+      save current-vfn, current-vfn
 
   sift match-vectorizable-loop(orig-function, loop)
     case none
+      firm reject-reason
+        diagnose-loop-rejection
+          bind function, orig-function
+          bind loop, loop
+          bind config, config
+
       back
-        make loop-vectorize-outcome
-          bind vectorized, false
-          bind function, current-vfn
-          bind epilogue-elided, false
+        make-rejected-loop-outcome
+          bind current-vfn, current-vfn
+          bind loop-header-id, loop.header
+          bind loop-body-id, loop.latch
+          bind reason, reject-reason
 
     case some
       take value, name info
@@ -1120,10 +2780,11 @@ task try-vectorize-single-loop, mark private
       sift tir-find-block(orig-function, info.body-block-id)
         case none
           back
-            make loop-vectorize-outcome
-              bind vectorized, false
-              bind function, current-vfn
-              bind epilogue-elided, false
+            make-rejected-loop-outcome
+              bind current-vfn, current-vfn
+              bind loop-header-id, loop.header
+              bind loop-body-id, info.body-block-id
+              bind reason, 'missing loop body block'
 
         case some
           take value, name body-block
@@ -1145,12 +2806,25 @@ task try-vectorize-single-loop, mark private
               defined-in-loop.set(inst.result, true)
 
           # Validate body instructions and classify contiguous
-          # GEPs, vector values, and invariant constants.
+          # GEPs, vector values, read/write bases, and invariant
+          # constants.
           flex gep-bases
             like hash
               like number
               like number
             make hash
+
+          flex gep-strides
+            like hash
+              like number
+              like number
+            make hash
+
+          flex read-bases, like list, like number
+            make list
+
+          flex write-bases, like list, like number
+            make list
 
           flex is-vector-val
             like hash
@@ -1187,6 +2861,7 @@ task try-vectorize-single-loop, mark private
           flex has-elem-type, false
           flex elem-type, make tir-type.f32
           flex body-valid, true
+          flex invalid-reason, ''
 
           walk body-block.instructions
             take inst
@@ -1209,16 +2884,20 @@ task try-vectorize-single-loop, mark private
                   take field-offset
 
                   fork
-                    case
-                      and
-                        not(defined-in-loop.has(base))
-                        is-equal(index, info.iv-id)
-                        or(is-equal(stride, 4), is-equal(stride, 8))
-                        is-equal(field-offset, 0)
-
-                      gep-bases.set(inst.result, base)
-                    miss
+                    case defined-in-loop.has(base)
                       save body-valid, false
+                      save invalid-reason, 'memory base pointer is not loop-invariant'
+                    case
+                      or
+                        is-unequal(index, info.iv-id)
+                        not(or(is-equal(stride, 4), is-equal(stride, 8)))
+                        is-unequal(field-offset, 0)
+
+                      save body-valid, false
+                      save invalid-reason, 'non-unit stride'
+                    miss
+                      gep-bases.set(inst.result, base)
+                      gep-strides.set(inst.result, stride)
 
                 case load
                   take address
@@ -1230,19 +2909,30 @@ task try-vectorize-single-loop, mark private
                         gep-bases.has(address)
                         is-vectorizable-elem-type(value-type)
 
+                      firm expected-stride, element-byte-stride(value-type)
+                      firm actual-stride, gep-strides.get-or(address, 0)
+
                       fork
-                        case not(has-elem-type)
-                          save has-elem-type, true
-                          save elem-type, value-type
+                        case is-unequal(actual-stride, expected-stride)
+                          save body-valid, false
+                          save invalid-reason, 'non-unit stride'
                         miss
-                          case not(elem-types-match(elem-type, value-type))
-                            save body-valid, false
+                          fork
+                            case not(has-elem-type)
+                              save has-elem-type, true
+                              save elem-type, value-type
+                            miss
+                              case not(elem-types-match(elem-type, value-type))
+                                save body-valid, false
+                                save invalid-reason, 'unsupported or mixed lane element type'
 
-                      is-vector-val.set(inst.result, true)
+                          read-bases.push(gep-bases.get-or(address, 0))
+                          is-vector-val.set(inst.result, true)
 
-                      save load-count, add(load-count, 1)
+                          save load-count, add(load-count, 1)
                     miss
                       save body-valid, false
+                      save invalid-reason, 'non-unit stride'
 
                 case store
                   take address
@@ -1258,16 +2948,27 @@ task try-vectorize-single-loop, mark private
                           is-vector-val.has(value)
                           not(defined-in-loop.has(value))
 
-                      case
-                        and
-                          has-elem-type
-                          not(elem-types-match(elem-type, value-type))
+                      firm expected-stride, element-byte-stride(value-type)
+                      firm actual-stride, gep-strides.get-or(address, 0)
 
-                        save body-valid, false
+                      fork
+                        case is-unequal(actual-stride, expected-stride)
+                          save body-valid, false
+                          save invalid-reason, 'non-unit stride'
+                        case
+                          and
+                            has-elem-type
+                            not(elem-types-match(elem-type, value-type))
 
-                      save store-count, add(store-count, 1)
+                          save body-valid, false
+                          save invalid-reason, 'unsupported or mixed lane element type'
+                        miss
+                          write-bases.push(gep-bases.get-or(address, 0))
+
+                          save store-count, add(store-count, 1)
                     miss
                       save body-valid, false
+                      save invalid-reason, 'non-unit stride'
 
                 case fadd
                   is-vector-val.set(inst.result, true)
@@ -1299,7 +3000,9 @@ task try-vectorize-single-loop, mark private
 
                   save arith-count, add(arith-count, 1)
 
-                miss save body-valid, false
+                miss
+                  save body-valid, false
+                  save invalid-reason, 'unsupported operation inside loop body'
 
           case
             or
@@ -1307,11 +3010,19 @@ task try-vectorize-single-loop, mark private
               is-below(load-count, 1)
               is-below(store-count, 1)
 
+            firm final-invalid-reason
+              fork
+                case is-present(invalid-reason)
+                  invalid-reason
+                miss
+                  'loop has no contiguous load-compute-store memory kernel'
+
             back
-              make loop-vectorize-outcome
-                bind vectorized, false
-                bind function, current-vfn
-                bind epilogue-elided, false
+              make-rejected-loop-outcome
+                bind current-vfn, current-vfn
+                bind loop-header-id, loop.header
+                bind loop-body-id, info.body-block-id
+                bind reason, final-invalid-reason
 
           firm ops-per-iter, add(load-count, add(store-count, arith-count))
 
@@ -1319,10 +3030,44 @@ task try-vectorize-single-loop, mark private
             not(should-vectorize-for-target(config, ops-per-iter, subtract(0, 1)))
 
             back
-              make loop-vectorize-outcome
-                bind vectorized, false
-                bind function, current-vfn
-                bind epilogue-elided, false
+              make-rejected-loop-outcome
+                bind current-vfn, current-vfn
+                bind loop-header-id, loop.header
+                bind loop-body-id, info.body-block-id
+                bind reason, 'target cost model estimates scalar loop is cheaper than vector loop'
+
+          # Check static `noalias` disjointness and decide whether
+          # to take the zero-overhead static fast path, emit a
+          # versioned runtime disjointness guard, or reject.
+          flex alias-pairs, like list, like alias-base-pair
+            make list
+
+          flex emit-alias-guard, false
+
+          case enforce-alias-safety
+            save alias-pairs
+              collect-may-alias-base-pairs
+                bind analysis, alias-analysis
+                bind read-bases, read-bases
+                bind write-bases, write-bases
+
+            case is-above(alias-pairs.length, 0)
+              firm can-version-runtime
+                and
+                  allow-runtime-alias-versioning
+                  is-minimum(info.iv-init-id, 0)
+                  is-minimum(info.limit-id, 0)
+                  is-maximum(alias-pairs.length, 8)
+
+              case not(can-version-runtime)
+                back
+                  make-rejected-loop-outcome
+                    bind current-vfn, current-vfn
+                    bind loop-header-id, loop.header
+                    bind loop-body-id, info.body-block-id
+                    bind reason, 'may-alias without contiguous bounds'
+
+              save emit-alias-guard, true
 
           # Identify FMA contraction pairs (`fmul` -> single-use
           # `fadd`) ONLY when hardware FMA is available AND
@@ -1545,21 +3290,25 @@ task try-vectorize-single-loop, mark private
             make vector-tir-inst
               bind result, guard-cond-id
               bind result-type, make tir-type.bool
-              bind op, make vector-tir-op.scalar, bind op, guard-cmp-op
+              bind op
+                make vector-tir-op.scalar
+                  bind op, guard-cmp-op
               bind lanes, 1
               bind source-label, 'vec-guard'
 
           # Congruence Zero-Epilogue Check: when
           # `prove-trip-count-congruent-zero` proves
-          # `N mod width == 0`, jump directly from `vec-header`
-          # to `info.exit-block-id` and omit the scalar epilogue
-          # loop.
+          # `N mod width == 0` AND no runtime alias fallback is
+          # needed, jump directly from `vec-header` to
+          # `info.exit-block-id` and omit the scalar epilogue loop.
           firm elide-scalar-epilogue
-            prove-trip-count-congruent-zero
-              bind function, orig-function
-              bind init-id, info.iv-init-id
-              bind limit-id, info.limit-id
-              bind vector-width, width
+            and
+              not(emit-alias-guard)
+              prove-trip-count-congruent-zero
+                bind function, orig-function
+                bind init-id, info.iv-init-id
+                bind limit-id, info.limit-id
+                bind vector-width, width
 
           flex epilogue-args, like list, like number
             make list
@@ -2332,11 +4081,327 @@ task try-vectorize-single-loop, mark private
                   bind target, vec-header-id
                   bind arguments, back-args
 
-          # Splice `preheader-splats`, `vec-header`, and
-          # `vec-body` right before `loop.header`. When
-          # `elide-scalar-epilogue` is proven, omit the dead
-          # scalar `loop.header` and `info.body-block-id` blocks
-          # completely.
+          # Optional runtime pointer-disjointness guard block when
+          # static `noalias` returned `may-alias` on contiguous
+          # buffers (`write-end <= read-start || read-end <=
+          # write-start`). Branches to `vec-header` if disjoint or
+          # falls back cleanly to the untouched scalar `loop.header`.
+          firm alias-guard-id, add(next-blk, 2)
+          firm splat-entry-id, add(next-blk, 3)
+          flex preheader-entry-target, vec-header-id
+
+          flex maybe-alias-guard-block, like maybe, like vector-tir-block
+            make none
+
+          flex maybe-splat-entry-block, like maybe, like vector-tir-block
+            make none
+
+          case emit-alias-guard
+            save preheader-entry-target, alias-guard-id
+            firm guard-iv-id, next-val
+            save next-val, add(next-val, 1)
+            firm elem-stride, element-byte-stride(elem-type)
+            firm stride-const-id, next-val
+            save next-val, add(next-val, 1)
+            firm start-off-id, next-val
+            save next-val, add(next-val, 1)
+            firm end-off-id, next-val
+            save next-val, add(next-val, 1)
+            firm has-work-id, next-val
+            save next-val, add(next-val, 1)
+
+            flex ag-params, like list, like tir-block-param
+              make list
+
+            ag-params.push
+              make tir-block-param
+                bind value-id, guard-iv-id
+                bind param-type, make tir-type.i64
+                bind name, 'alias-guard-iv'
+
+            flex ag-insts, like list, like vector-tir-inst
+              make list
+
+            firm work-cmp-op
+              fork
+                case info.is-unsigned
+                  make tir-op.cmp-ult
+                    bind left, guard-iv-id
+                    bind right, info.limit-id
+                miss
+                  make tir-op.cmp-lt
+                    bind left, guard-iv-id
+                    bind right, info.limit-id
+
+            ag-insts.push
+              make vector-tir-inst
+                bind result, has-work-id
+                bind result-type, make tir-type.bool
+                bind op
+                  make vector-tir-op.scalar
+                    bind op, work-cmp-op
+                bind lanes, 1
+                bind source-label, 'alias-guard-has-work'
+
+            ag-insts.push
+              make vector-tir-inst
+                bind result, stride-const-id
+                bind result-type, make tir-type.i64
+                bind op
+                  make vector-tir-op.scalar
+                    bind op
+                      make tir-op.const-int
+                        bind value, elem-stride
+                        bind result-type, make tir-type.i64
+                bind lanes, 1
+                bind source-label, 'alias-guard-stride'
+
+            ag-insts.push
+              make vector-tir-inst
+                bind result, start-off-id
+                bind result-type, make tir-type.i64
+                bind op
+                  make vector-tir-op.scalar
+                    bind op
+                      make tir-op.mul-unchecked
+                        bind left, guard-iv-id
+                        bind right, stride-const-id
+                bind lanes, 1
+                bind source-label, 'alias-guard-start-off'
+
+            ag-insts.push
+              make vector-tir-inst
+                bind result, end-off-id
+                bind result-type, make tir-type.i64
+                bind op
+                  make vector-tir-op.scalar
+                    bind op
+                      make tir-op.mul-unchecked
+                        bind left, info.limit-id
+                        bind right, stride-const-id
+                bind lanes, 1
+                bind source-label, 'alias-guard-end-off'
+
+            flex combined-cond-id, has-work-id
+
+            walk alias-pairs
+              take pair
+
+              firm w-int-id, next-val
+              save next-val, add(next-val, 1)
+              firm r-int-id, next-val
+              save next-val, add(next-val, 1)
+              firm w-start-id, next-val
+              save next-val, add(next-val, 1)
+              firm w-end-id, next-val
+              save next-val, add(next-val, 1)
+              firm r-start-id, next-val
+              save next-val, add(next-val, 1)
+              firm r-end-id, next-val
+              save next-val, add(next-val, 1)
+              firm w-le-r-id, next-val
+              save next-val, add(next-val, 1)
+              firm r-le-w-id, next-val
+              save next-val, add(next-val, 1)
+              firm pair-ok-id, next-val
+              save next-val, add(next-val, 1)
+              firm next-combined-id, next-val
+              save next-val, add(next-val, 1)
+
+              ag-insts.push
+                make vector-tir-inst
+                  bind result, w-int-id
+                  bind result-type, make tir-type.i64
+                  bind op
+                    make vector-tir-op.scalar
+                      bind op
+                        make tir-op.ptr-to-int
+                          bind operand, pair.write-base-id
+                  bind lanes, 1
+                  bind source-label, 'alias-write-base'
+
+              ag-insts.push
+                make vector-tir-inst
+                  bind result, r-int-id
+                  bind result-type, make tir-type.i64
+                  bind op
+                    make vector-tir-op.scalar
+                      bind op
+                        make tir-op.ptr-to-int
+                          bind operand, pair.other-base-id
+                  bind lanes, 1
+                  bind source-label, 'alias-read-base'
+
+              ag-insts.push
+                make vector-tir-inst
+                  bind result, w-start-id
+                  bind result-type, make tir-type.i64
+                  bind op
+                    make vector-tir-op.scalar
+                      bind op
+                        make tir-op.add-unchecked
+                          bind left, w-int-id
+                          bind right, start-off-id
+                  bind lanes, 1
+                  bind source-label, 'alias-write-start'
+
+              ag-insts.push
+                make vector-tir-inst
+                  bind result, w-end-id
+                  bind result-type, make tir-type.i64
+                  bind op
+                    make vector-tir-op.scalar
+                      bind op
+                        make tir-op.add-unchecked
+                          bind left, w-int-id
+                          bind right, end-off-id
+                  bind lanes, 1
+                  bind source-label, 'alias-write-end'
+
+              ag-insts.push
+                make vector-tir-inst
+                  bind result, r-start-id
+                  bind result-type, make tir-type.i64
+                  bind op
+                    make vector-tir-op.scalar
+                      bind op
+                        make tir-op.add-unchecked
+                          bind left, r-int-id
+                          bind right, start-off-id
+                  bind lanes, 1
+                  bind source-label, 'alias-read-start'
+
+              ag-insts.push
+                make vector-tir-inst
+                  bind result, r-end-id
+                  bind result-type, make tir-type.i64
+                  bind op
+                    make vector-tir-op.scalar
+                      bind op
+                        make tir-op.add-unchecked
+                          bind left, r-int-id
+                          bind right, end-off-id
+                  bind lanes, 1
+                  bind source-label, 'alias-read-end'
+
+              ag-insts.push
+                make vector-tir-inst
+                  bind result, w-le-r-id
+                  bind result-type, make tir-type.bool
+                  bind op
+                    make vector-tir-op.scalar
+                      bind op
+                        make tir-op.cmp-ule
+                          bind left, w-end-id
+                          bind right, r-start-id
+                  bind lanes, 1
+                  bind source-label, 'alias-write-before-read'
+
+              ag-insts.push
+                make vector-tir-inst
+                  bind result, r-le-w-id
+                  bind result-type, make tir-type.bool
+                  bind op
+                    make vector-tir-op.scalar
+                      bind op
+                        make tir-op.cmp-ule
+                          bind left, r-end-id
+                          bind right, w-start-id
+                  bind lanes, 1
+                  bind source-label, 'alias-read-before-write'
+
+              ag-insts.push
+                make vector-tir-inst
+                  bind result, pair-ok-id
+                  bind result-type, make tir-type.bool
+                  bind op
+                    make vector-tir-op.scalar
+                      bind op
+                        make tir-op.bool-or
+                          bind left, w-le-r-id
+                          bind right, r-le-w-id
+                  bind lanes, 1
+                  bind source-label, 'alias-pair-disjoint'
+
+              ag-insts.push
+                make vector-tir-inst
+                  bind result, next-combined-id
+                  bind result-type, make tir-type.bool
+                  bind op
+                    make vector-tir-op.scalar
+                      bind op
+                        make tir-op.bool-and
+                          bind left, combined-cond-id
+                          bind right, pair-ok-id
+                  bind lanes, 1
+                  bind source-label, 'alias-all-disjoint'
+
+              save combined-cond-id, next-combined-id
+
+            flex guard-pass-args, like list, like number
+              make list
+
+            guard-pass-args.push(guard-iv-id)
+
+            firm guard-then-target
+              fork
+                case is-above(preheader-splats.length, 0)
+                  splat-entry-id
+                miss
+                  vec-header-id
+
+            case is-above(preheader-splats.length, 0)
+              firm splat-iv-id, next-val
+              save next-val, add(next-val, 1)
+
+              flex splat-params, like list, like tir-block-param
+                make list
+
+              splat-params.push
+                make tir-block-param
+                  bind value-id, splat-iv-id
+                  bind param-type, make tir-type.i64
+                  bind name, 'vec-splat-iv'
+
+              flex splat-jump-args, like list, like number
+                make list
+
+              splat-jump-args.push(splat-iv-id)
+
+              save maybe-splat-entry-block
+                make some
+                  bind value
+                    make vector-tir-block
+                      bind id, splat-entry-id
+                      bind label, 'vec-splat-entry-w{width}'
+                      bind parameters, splat-params
+                      bind instructions, preheader-splats
+                      bind terminator
+                        make tir-terminator.jump
+                          bind target, vec-header-id
+                          bind arguments, splat-jump-args
+
+            save maybe-alias-guard-block
+              make some
+                bind value
+                  make vector-tir-block
+                    bind id, alias-guard-id
+                    bind label, 'vec-alias-guard-w{width}'
+                    bind parameters, ag-params
+                    bind instructions, ag-insts
+                    bind terminator
+                      make tir-terminator.branch
+                        bind condition, combined-cond-id
+                        bind then-target, guard-then-target
+                        bind then-arguments, guard-pass-args
+                        bind else-target, loop.header
+                        bind else-arguments, guard-pass-args
+
+          # Splice `preheader-splats`, optional `alias-guard`,
+          # `vec-header`, and `vec-body` right before
+          # `loop.header`. When `elide-scalar-epilogue` is proven,
+          # omit the dead scalar `loop.header` and
+          # `info.body-block-id` blocks completely.
           flex updated-blocks, like list, like vector-tir-block
             make list
 
@@ -2344,6 +4409,22 @@ task try-vectorize-single-loop, mark private
             take block
 
             case is-equal(block.id, loop.header)
+              sift maybe-alias-guard-block
+                case some
+                  take value, name ag-block
+
+                  updated-blocks.push(ag-block)
+                case none
+                  save emit-alias-guard, emit-alias-guard
+
+              sift maybe-splat-entry-block
+                case some
+                  take value, name sp-block
+
+                  updated-blocks.push(sp-block)
+                case none
+                  save emit-alias-guard, emit-alias-guard
+
               updated-blocks.push(vec-header-block)
               updated-blocks.push(vec-body-block)
 
@@ -2365,10 +4446,11 @@ task try-vectorize-single-loop, mark private
 
                     extended.push(existing)
 
-                  walk preheader-splats
-                    take sp-inst
+                  case not(emit-alias-guard)
+                    walk preheader-splats
+                      take sp-inst
 
-                    extended.push(sp-inst)
+                      extended.push(sp-inst)
 
                   updated-blocks.push
                     make vector-tir-block
@@ -2377,11 +4459,31 @@ task try-vectorize-single-loop, mark private
                       bind parameters, block.parameters
                       bind instructions, extended
                       bind terminator
-                        retarget-vfn-terminator block.terminator
-                          loop.header
-                          vec-header-id
+                        retarget-vfn-terminator
+                          bind terminator, block.terminator
+                          bind old-target, loop.header
+                          bind new-target, preheader-entry-target
                 miss
                   updated-blocks.push(block)
+
+          firm loop-decision
+            fork
+              case emit-alias-guard
+                make vectorization-decision.versioned-runtime-alias
+              miss
+                make vectorization-decision.vectorized
+
+          firm loop-reason
+            fork
+              case emit-alias-guard
+                'runtime disjointness guard emitted for may-alias contiguous buffers'
+              case enforce-alias-safety
+                'static noalias proven disjoint'
+              miss
+                'contiguous data-parallel loop vectorized'
+
+          firm no-bpc-plan, like maybe, like byte-predicate-count-plan
+            make none
 
           back
             make loop-vectorize-outcome
@@ -2394,6 +4496,18 @@ task try-vectorize-single-loop, mark private
                   bind blocks, updated-blocks
                   bind next-value-id, next-val
               bind epilogue-elided, elide-scalar-epilogue
+              bind alias-guard-emitted, emit-alias-guard
+              bind entry
+                make vectorization-loop-entry
+                  bind loop-header-block-id, loop.header
+                  bind loop-body-block-id, info.body-block-id
+                  bind decision, loop-decision
+                  bind idiom, 'data-parallel-loop'
+                  bind lane-width, width
+                  bind reason, loop-reason
+                  bind alias-guard-emitted, emit-alias-guard
+                  bind epilogue-elided, elide-scalar-epilogue
+              bind byte-predicate-plan, no-bpc-plan
 
 # ---- Straight-Line Superword-Level Parallelism (SLP) Vectorizer ----
 
@@ -3317,56 +5431,136 @@ task slp-vectorize-block, mark private
 
 # ---- Public Auto-SIMD Loop & SLP Vectorization Entry Point ----
 
-# Run target-gated auto-SIMD loop vectorization and
-# straight-line SLP packing over `function`, emitting explicit
-# vector TIR ops plus an exact scalar remainder epilogue
-# (`n % width`).
-task pass-vectorize-function
+task run-vectorize-function-pipeline, mark private
+  # roam-reason: bounded per-function loop pass invoking mark-roam find-natural-loops and SLP passes
+  mark roam
   take function, like tir-function
-  take config, like vector-target-config
+  take effective-config, like vector-target-config
+  take enforce-alias-safety, like boolean
+  take allow-runtime-alias-versioning, like boolean
+  take param-modes
+    like hash
+      like text
+      like noalias-param-mode
   like vectorize-result
 
   firm lifted, lift-tir-to-vector-function(function)
+  firm loops, find-natural-loops(function)
 
-  case not(should-vectorize-for-target(config, 4, subtract(0, 1)))
+  case not(should-vectorize-for-target(effective-config, 4, subtract(0, 1)))
+    flex scalar-entries, like list, like vectorization-loop-entry
+      make list
+
+    walk loops
+      take loop
+
+      scalar-entries.push
+        make vectorization-loop-entry
+          bind loop-header-block-id, loop.header
+          bind loop-body-block-id, loop.latch
+          bind decision, make vectorization-decision.rejected
+          bind idiom, 'none'
+          bind lane-width, 1
+          bind reason, 'target cost model forbids SIMD vectorization'
+          bind alias-guard-emitted, false
+          bind epilogue-elided, false
+
+    firm scalar-report
+      make vectorization-report
+        bind function-name, function.name
+        bind target-name, effective-config.target-name
+        bind lane-width, effective-config.lane-width
+        bind allow-approximate, effective-config.allow-approximate
+        bind entries, scalar-entries
+        bind byte-predicate-plans, make list
+        bind vectorized-count, 0
+        bind versioned-runtime-alias-count, 0
+        bind rejected-count, scalar-entries.length
+        bind byte-predicate-count-loops, 0
+
     back
       make vectorize-result
         bind function, lifted
         bind vectorized, false
-        bind lane-width, config.lane-width
+        bind lane-width, effective-config.lane-width
         bind loops-vectorized, 0
         bind slp-packs-formed, 0
         bind simd-ops-emitted, 0
         bind fma-ops-emitted, 0
         bind has-scalar-epilogue, false
         bind epilogues-elided, 0
-        bind strict-ieee-non-contracting, not(config.allow-approximate)
+        bind strict-ieee-non-contracting, not(effective-config.allow-approximate)
         bind skipped-reason, 'target-cost-model-scalar'
+        bind report
+          make some
+            bind value, scalar-report
+        bind runtime-alias-guards-emitted, 0
+        bind byte-predicate-count-loops, 0
+
+  firm alias-analysis, noalias-analyze-tir-function(function, param-modes)
 
   flex current-vfn, lifted
   flex loops-vectorized, 0
   flex epilogues-elided, 0
   flex scalar-epilogues-kept, 0
+  flex runtime-alias-guards, 0
+  flex byte-predicate-loops, 0
+  flex pure-vectorized-count, 0
+  flex rejected-count, 0
+
+  flex report-entries, like list, like vectorization-loop-entry
+    make list
+
+  flex bpc-plans, like list, like byte-predicate-count-plan
+    make list
 
   # Step 1: Loop Auto-Vectorization on countable data-parallel
-  # loops (with congruence zero-epilogue check).
-  firm loops, find-natural-loops(function)
-
+  # and byte-predicate counting loops (with static `noalias`,
+  # optional runtime disjointness versioning, and congruence
+  # zero-epilogue check).
   walk loops
     take loop
 
     firm loop-outcome
-      try-vectorize-single-loop(function, current-vfn, loop, config)
+      try-vectorize-single-loop
+        bind orig-function, function
+        bind current-vfn, current-vfn
+        bind loop, loop
+        bind config, effective-config
+        bind enforce-alias-safety, enforce-alias-safety
+        bind allow-runtime-alias-versioning, allow-runtime-alias-versioning
+        bind alias-analysis, alias-analysis
 
-    case loop-outcome.vectorized
-      save current-vfn, loop-outcome.function
-      save loops-vectorized, add(loops-vectorized, 1)
+    report-entries.push(loop-outcome.entry)
 
-      fork
-        case loop-outcome.epilogue-elided
-          save epilogues-elided, add(epilogues-elided, 1)
-        miss
-          save scalar-epilogues-kept, add(scalar-epilogues-kept, 1)
+    sift loop-outcome.byte-predicate-plan
+      case some
+        take value, name bpc-plan
+
+        bpc-plans.push(bpc-plan)
+
+        save byte-predicate-loops, add(byte-predicate-loops, 1)
+      case none
+        save byte-predicate-loops, byte-predicate-loops
+
+    fork
+      case loop-outcome.vectorized
+        save current-vfn, loop-outcome.function
+        save loops-vectorized, add(loops-vectorized, 1)
+
+        fork
+          case loop-outcome.alias-guard-emitted
+            save runtime-alias-guards, add(runtime-alias-guards, 1)
+          miss
+            save pure-vectorized-count, add(pure-vectorized-count, 1)
+
+        fork
+          case loop-outcome.epilogue-elided
+            save epilogues-elided, add(epilogues-elided, 1)
+          miss
+            save scalar-epilogues-kept, add(scalar-epilogues-kept, 1)
+      miss
+        save rejected-count, add(rejected-count, 1)
 
   # Step 2: Straight-line SLP packing across basic blocks.
   flex slp-packs, 0
@@ -3378,7 +5572,11 @@ task pass-vectorize-function
   walk current-vfn.blocks
     take block
 
-    firm slp-out, slp-vectorize-block(block, config, slp-next-val)
+    firm slp-out
+      slp-vectorize-block
+        bind block, block
+        bind config, effective-config
+        bind start-value-id, slp-next-val
 
     slp-blocks.push(slp-out.block)
 
@@ -3404,22 +5602,87 @@ task pass-vectorize-function
     fork
       case did-vectorize
         ''
+      case is-above(report-entries.length, 0)
+        report-entries.get(0).reason
       miss
         'no-vectorizable-loop-or-slp-pack'
+
+  firm report
+    make vectorization-report
+      bind function-name, function.name
+      bind target-name, effective-config.target-name
+      bind lane-width, effective-config.lane-width
+      bind allow-approximate, effective-config.allow-approximate
+      bind entries, report-entries
+      bind byte-predicate-plans, bpc-plans
+      bind vectorized-count, pure-vectorized-count
+      bind versioned-runtime-alias-count, runtime-alias-guards
+      bind rejected-count, rejected-count
+      bind byte-predicate-count-loops, byte-predicate-loops
 
   back
     make vectorize-result
       bind function, final-vfn
       bind vectorized, did-vectorize
-      bind lane-width, config.lane-width
+      bind lane-width, effective-config.lane-width
       bind loops-vectorized, loops-vectorized
       bind slp-packs-formed, slp-packs
       bind simd-ops-emitted, counts.total-simd-ops
       bind fma-ops-emitted, counts.simd-fma-count
       bind has-scalar-epilogue, is-above(scalar-epilogues-kept, 0)
       bind epilogues-elided, epilogues-elided
-      bind strict-ieee-non-contracting, not(config.allow-approximate)
+      bind strict-ieee-non-contracting, not(effective-config.allow-approximate)
       bind skipped-reason, reason
+      bind report
+        make some
+          bind value, report
+      bind runtime-alias-guards-emitted, runtime-alias-guards
+      bind byte-predicate-count-loops, byte-predicate-loops
+
+# Run auto-SIMD loop, byte-predicate counting, and SLP
+# vectorization with explicit `vectorize-options` (strict
+# IEEE-754 non-contracting `allow-approximate = false` by
+# default, static `noalias`, runtime disjointness versioning,
+# and structured per-loop `vectorization-report`).
+task pass-vectorize-function-with-options, mark roam
+  take function, like tir-function
+  take config, like vector-target-config
+  take options, like vectorize-options
+  like vectorize-result
+
+  firm effective-config
+    vector-config-with-approximate(config, options.allow-approximate)
+
+  back
+    run-vectorize-function-pipeline
+      bind function, function
+      bind effective-config, effective-config
+      bind enforce-alias-safety, options.enforce-alias-safety
+      bind allow-runtime-alias-versioning, options.allow-runtime-alias-versioning
+      bind param-modes, options.param-modes
+
+# Run target-gated auto-SIMD loop vectorization and
+# straight-line SLP packing over `function`, emitting explicit
+# vector TIR ops plus an exact scalar remainder epilogue
+# (`n % width`).
+task pass-vectorize-function, mark roam
+  take function, like tir-function
+  take config, like vector-target-config
+  like vectorize-result
+
+  flex empty-modes
+    like hash
+      like text
+      like noalias-param-mode
+    make hash
+
+  back
+    run-vectorize-function-pipeline
+      bind function, function
+      bind effective-config, config
+      bind enforce-alias-safety, false
+      bind allow-runtime-alias-versioning, false
+      bind param-modes, empty-modes
 
 # ---- Unified Element-Coherent Reference Evaluator ----
 
@@ -3929,6 +6192,152 @@ task eval-vector-tir-function, mark roam
 
                       regs.set inst.result
                         make vector-runtime-value.r-bool, bind value, is-maximum(lv, rv)
+
+                    case cmp-ule
+                      take left
+                      take right
+
+                      firm lv
+                        vval-as-int(regs.get-or(left, make vector-runtime-value.r-void))
+
+                      firm rv
+                        vval-as-int regs.get-or(right, make vector-runtime-value.r-void)
+
+                      regs.set inst.result
+                        make vector-runtime-value.r-bool
+                          bind value, is-maximum(lv, rv)
+
+                    case cmp-uge
+                      take left
+                      take right
+
+                      firm lv
+                        vval-as-int(regs.get-or(left, make vector-runtime-value.r-void))
+
+                      firm rv
+                        vval-as-int regs.get-or(right, make vector-runtime-value.r-void)
+
+                      regs.set inst.result
+                        make vector-runtime-value.r-bool
+                          bind value, is-minimum(lv, rv)
+
+                    case cmp-ugt
+                      take left
+                      take right
+
+                      firm lv
+                        vval-as-int(regs.get-or(left, make vector-runtime-value.r-void))
+
+                      firm rv
+                        vval-as-int regs.get-or(right, make vector-runtime-value.r-void)
+
+                      regs.set inst.result
+                        make vector-runtime-value.r-bool
+                          bind value, is-above(lv, rv)
+
+                    case bool-and
+                      take left
+                      take right
+
+                      firm lb
+                        vval-as-bool(regs.get-or(left, make vector-runtime-value.r-void))
+
+                      firm rb
+                        vval-as-bool(regs.get-or(right, make vector-runtime-value.r-void))
+
+                      regs.set inst.result
+                        make vector-runtime-value.r-bool
+                          bind value, and(lb, rb)
+
+                    case bool-or
+                      take left
+                      take right
+
+                      firm lb
+                        vval-as-bool(regs.get-or(left, make vector-runtime-value.r-void))
+
+                      firm rb
+                        vval-as-bool(regs.get-or(right, make vector-runtime-value.r-void))
+
+                      regs.set inst.result
+                        make vector-runtime-value.r-bool
+                          bind value, or(lb, rb)
+
+                    case bool-not
+                      take operand
+
+                      firm ob
+                        vval-as-bool(regs.get-or(operand, make vector-runtime-value.r-void))
+
+                      regs.set inst.result
+                        make vector-runtime-value.r-bool
+                          bind value, not(ob)
+
+                    case zext
+                      take operand
+
+                      firm iv
+                        vval-as-int(regs.get-or(operand, make vector-runtime-value.r-void))
+
+                      regs.set inst.result
+                        make vector-runtime-value.r-int
+                          bind value, iv
+
+                    case sext
+                      take operand
+
+                      firm iv
+                        vval-as-int(regs.get-or(operand, make vector-runtime-value.r-void))
+
+                      regs.set inst.result
+                        make vector-runtime-value.r-int
+                          bind value, iv
+
+                    case ptr-to-int
+                      take operand
+
+                      firm addr-int
+                        vval-as-int(regs.get-or(operand, make vector-runtime-value.r-void))
+
+                      regs.set inst.result
+                        make vector-runtime-value.r-int
+                          bind value, addr-int
+
+                    case int-to-ptr
+                      take operand
+
+                      firm addr-int
+                        vval-as-int(regs.get-or(operand, make vector-runtime-value.r-void))
+
+                      regs.set inst.result
+                        make vector-runtime-value.r-ptr
+                          bind address, addr-int
+
+                    case call
+                      take callee
+                      take arguments
+
+                      fork
+                        case and(is-equal(callee, '__fate_simd_sad_u8_sum'), is-above(arguments.length, 0))
+                          save simd-steps, add(simd-steps, 1)
+
+                          firm lane-vals
+                            vval-as-int-lanes
+                              regs.get-or(arguments.get(0), make vector-runtime-value.r-void)
+
+                          flex sum, 0
+
+                          walk lane-vals
+                            take lv
+
+                            save sum, add(sum, lv)
+
+                          regs.set inst.result
+                            make vector-runtime-value.r-int
+                              bind value, sum
+                        miss
+                          save ok-flag, false
+                          save err-msg, 'unsupported-scalar-call'
 
                     case cmp-eq
                       take left

@@ -1,0 +1,2230 @@
+# Focused Verification Suite for `@fate/machine` Upgrades:
+#
+# 1. Per-pass TIR bisect switches (`skip-passes`,
+#    `tir-bisect-skip-list`, `optimize-tir-module-with-options`).
+# 2. Structured `vectorization-report` explanations
+#    (`float reduction requires approximate-math`,
+#    `non-unit stride`, `may-alias without contiguous bounds`)
+#    with strict `allow-approximate = false` default.
+# 3. Static `noalias` zero-overhead fast path vs runtime pointer
+#    disjointness versioning (`write-end <= read-start ||
+#    read-end <= write-start`) verified on both disjoint and
+#    overlapping buffers.
+# 4. Canonical `byte-predicate-count` idiom recognition
+#    (`vpcmpeqb` + `vpsubb` + `vpsadbw`) and bit-exact execution
+#    across boundary lengths `0..130`.
+# 5. Win64 4 KB `__chkstk` pre-`SUB` guard-page stack probe and
+#    Zero-VEX startup `CPUID`/`XGETBV` AVX2/FMA3 guard.
+# 6. `0..130` SIMD boundary-length sweep with strict IEEE-754
+#    non-contracting parity and deterministic delta-shrinking.
+
+load @fate/base/bytes
+  find byte-at-or
+  find length, name bytes-length
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains, name text-contains
+  find index-of
+
+load @fate/machine/driver/emit-aarch64
+  find allocated-lir-function
+
+load @fate/machine/driver/emit-x86-64
+  find emit-x64-avx2-fma-startup-guard
+  find emit-x64-function
+  find emit-x64-module
+  find emit-x64-module-from-emitted
+  find emit-x64-module-with-options
+  find emit-x64-win64-chkstk-helper
+  find emitted-x64-function
+  find x64-function-uses-avx2-or-fma
+  find x64-module-options
+  find x64-os-kind
+
+load @fate/machine/isa/x86-64/encode
+  find encode-x64-function
+
+load @fate/machine/isa/x86-64/form
+  find x64-inst
+  find x64-reg
+  find x64-vex-ps-op
+
+load @fate/machine/isa/x86-64/print
+  find print-x64-function
+
+load @fate/machine/lir/form
+  find lir-block
+  find lir-function
+  find lir-inst
+  find lir-op
+  find make-inst
+  find operand
+  find reg-class
+  find target-x86-64-linux
+  find target-x86-64-windows
+  find vreg
+
+load @fate/machine/tir/alias-noalias
+  find noalias-param-mode
+
+load @fate/machine/tir/eval
+  find eval-tir-module
+  find tir-runtime-value
+  find tir-runtime-value-equal
+
+load @fate/machine/tir/form
+  find tir-block
+  find tir-block-param
+  find tir-calling-convention
+  find tir-function
+  find tir-instruction
+  find tir-module
+  find tir-op
+  find tir-proof-fact
+  find tir-ptr-type
+  find tir-terminator
+  find tir-type
+
+load @fate/machine/tir/pass
+  find optimize-tir-module-with-options
+  find optimize-tir-module-with-report
+  find tir-bisect-skip-list
+  find tir-canonical-pass-names
+  find tir-default-pass-options
+  find tir-pass-options-skipping
+
+load @fate/machine/tir/vectorize
+  find eval-vector-tir-function
+  find f32-arrays-bit-equal
+  find f64-arrays-bit-equal
+  find lift-tir-to-vector-function
+  find pass-vectorize-function-with-options
+  find vector-config-aarch64-neon
+  find vector-config-strict-f64x2
+  find vector-config-strict-f64x4
+  find vector-config-x86-64-avx2
+  find vector-config-x86-64-sse2
+  find vector-runtime-value
+  find vectorization-decision
+  find vectorize-default-options
+  find vectorize-options-with-alias
+
+# ---- Shared TIR builder helpers ----
+
+task make-tir-inst, mark private
+  take result, like number
+  take result-type, like tir-type
+  take op, like tir-op
+  take label, like text
+  like tir-instruction
+
+  back
+    make tir-instruction
+      bind result, result
+      bind result-type, result-type
+      bind op, op
+      bind proof-proven-safe, false
+      bind source-label, label
+
+task wrap-module, mark private
+  take name, like text
+  take func, like tir-function
+  like tir-module
+
+  flex functions, like list, like tir-function
+    make list
+
+  functions.push(func)
+
+  back
+    make tir-module
+      bind name, name
+      bind rodata, make list
+      bind globals, make list
+      bind records, make list
+      bind functions, functions
+      bind fragment-gaps, make list
+      bind elided-checks, 0
+
+# Build a TIR function exercising SCCP (constant folding),
+# proof-guided overflow elision, GVN (duplicate pure ops), and
+# DCE (dead arithmetic).
+task build-bisect-sample-function, mark private
+  like tir-function
+
+  flex params, like list, like tir-block-param
+    make list
+
+  params.push
+    make tir-block-param
+      bind value-id, 0
+      bind param-type, make tir-type.i64
+      bind name, 'x'
+
+  flex insts, like list, like tir-instruction
+    make list
+
+  # Constant foldable expression: 10 + 32 = 42
+  insts.push
+    make-tir-inst
+      bind result, 1
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 10
+          bind result-type, make tir-type.i64
+      bind label, 'c10'
+
+  insts.push
+    make-tir-inst
+      bind result, 2
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 32
+          bind result-type, make tir-type.i64
+      bind label, 'c32'
+
+  insts.push
+    make-tir-inst
+      bind result, 3
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.add-unchecked
+          bind left, 1
+          bind right, 2
+      bind label, 'fold-42'
+
+  # Proof-elidable checked add: `x` in [0, 1000] + 42
+  insts.push
+    make-tir-inst
+      bind result, 4
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.add-checked
+          bind left, 0
+          bind right, 3
+      bind label, 'checked-sum'
+
+  # Duplicate pure expression for GVN: `x + 42` again
+  insts.push
+    make-tir-inst
+      bind result, 5
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.add-unchecked
+          bind left, 0
+          bind right, 3
+      bind label, 'dup-a'
+
+  insts.push
+    make-tir-inst
+      bind result, 6
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.add-unchecked
+          bind left, 0
+          bind right, 3
+      bind label, 'dup-b'
+
+  # Dead pure instruction for DCE
+  insts.push
+    make-tir-inst
+      bind result, 7
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.mul-unchecked
+          bind left, 5
+          bind right, 2
+      bind label, 'dead-mul'
+
+  insts.push
+    make-tir-inst
+      bind result, 8
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.add-unchecked
+          bind left, 4
+          bind right, 6
+      bind label, 'final-sum'
+
+  flex blocks, like list, like tir-block
+    make list
+
+  blocks.push
+    make tir-block
+      bind id, 0
+      bind label, 'entry'
+      bind parameters, make list
+      bind instructions, insts
+      bind terminator
+        make tir-terminator.ret
+          bind has-value, true
+          bind value, 8
+
+  flex facts, like list, like tir-proof-fact
+    make list
+
+  facts.push
+    make tir-proof-fact
+      bind value-id, 0
+      bind has-minimum, true
+      bind minimum-value, 0
+      bind has-maximum, true
+      bind maximum-value, 1000
+      bind non-zero, false
+      bind non-negative, true
+      bind bounded-by-value, subtract(0, 1)
+      bind has-walk-relation, false
+      bind walk-partner-value, subtract(0, 1)
+      bind walk-length-value, subtract(0, 1)
+      bind walk-offset-constant, 0
+
+  back
+    make tir-function
+      bind name, 'bisect-sample'
+      bind parameters, params
+      bind return-type, make tir-type.i64
+      bind blocks, blocks
+      bind next-value-id, 9
+      bind alloc-zero, true
+      bind leaf, true
+      bind calling-convention, make tir-calling-convention.term-fast
+      bind proof-facts, facts
+      bind is-exported, true
+
+# Build `for i in 0..n: out[i] = alpha * in[i] + bias` (`f32` or
+# `f64`, configurable GEP byte stride for negative stride tests).
+task build-affine-loop-function, mark private
+  take elem-type, like tir-type
+  take gep-stride, like number
+  like tir-function
+
+  flex params, like list, like tir-block-param
+    make list
+
+  params.push
+    make tir-block-param
+      bind value-id, 0
+      bind param-type, tir-ptr-type()
+      bind name, 'in'
+
+  params.push
+    make tir-block-param
+      bind value-id, 1
+      bind param-type, tir-ptr-type()
+      bind name, 'out'
+
+  params.push
+    make tir-block-param
+      bind value-id, 2
+      bind param-type, make tir-type.i64
+      bind name, 'n'
+
+  params.push
+    make tir-block-param
+      bind value-id, 3
+      bind param-type, elem-type
+      bind name, 'alpha'
+
+  params.push
+    make tir-block-param
+      bind value-id, 4
+      bind param-type, elem-type
+      bind name, 'bias'
+
+  # Block 0 (preheader): init iv = 0 -> jump header(0)
+  flex b0-insts, like list, like tir-instruction
+    make list
+
+  b0-insts.push
+    make-tir-inst
+      bind result, 5
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 0
+          bind result-type, make tir-type.i64
+      bind label, 'iv-zero'
+
+  flex b0-args, like list, like number
+    make list
+
+  b0-args.push(5)
+
+  # Block 1 (header): param iv=6; cond = cmp-lt(6, n=2)
+  flex b1-params, like list, like tir-block-param
+    make list
+
+  b1-params.push
+    make tir-block-param
+      bind value-id, 6
+      bind param-type, make tir-type.i64
+      bind name, 'iv'
+
+  flex b1-insts, like list, like tir-instruction
+    make list
+
+  b1-insts.push
+    make-tir-inst
+      bind result, 7
+      bind result-type, make tir-type.bool
+      bind op
+        make tir-op.cmp-lt
+          bind left, 6
+          bind right, 2
+      bind label, 'loop-cond'
+
+  # Block 2 (body): out[iv] = alpha * in[iv] + bias
+  flex b2-insts, like list, like tir-instruction
+    make list
+
+  b2-insts.push
+    make-tir-inst
+      bind result, 8
+      bind result-type, tir-ptr-type()
+      bind op
+        make tir-op.gep
+          bind base, 0
+          bind index, 6
+          bind stride, gep-stride
+          bind field-offset, 0
+          bind field-name, ''
+      bind label, 'in-gep'
+
+  b2-insts.push
+    make-tir-inst
+      bind result, 9
+      bind result-type, elem-type
+      bind op
+        make tir-op.load
+          bind address, 8
+          bind value-type, elem-type
+          bind alignment, gep-stride
+      bind label, 'in-load'
+
+  b2-insts.push
+    make-tir-inst
+      bind result, 10
+      bind result-type, elem-type
+      bind op
+        make tir-op.fmul
+          bind left, 9
+          bind right, 3
+      bind label, 'prod'
+
+  b2-insts.push
+    make-tir-inst
+      bind result, 11
+      bind result-type, elem-type
+      bind op
+        make tir-op.fadd
+          bind left, 10
+          bind right, 4
+      bind label, 'sum'
+
+  b2-insts.push
+    make-tir-inst
+      bind result, 12
+      bind result-type, tir-ptr-type()
+      bind op
+        make tir-op.gep
+          bind base, 1
+          bind index, 6
+          bind stride, gep-stride
+          bind field-offset, 0
+          bind field-name, ''
+      bind label, 'out-gep'
+
+  b2-insts.push
+    make-tir-inst
+      bind result, subtract(0, 1)
+      bind result-type, make tir-type.void
+      bind op
+        make tir-op.store
+          bind address, 12
+          bind value, 11
+          bind value-type, elem-type
+          bind alignment, gep-stride
+      bind label, 'out-store'
+
+  b2-insts.push
+    make-tir-inst
+      bind result, 13
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 1
+          bind result-type, make tir-type.i64
+      bind label, 'step-one'
+
+  b2-insts.push
+    make-tir-inst
+      bind result, 14
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.add-unchecked
+          bind left, 6
+          bind right, 13
+      bind label, 'iv-next'
+
+  flex b2-args, like list, like number
+    make list
+
+  b2-args.push(14)
+
+  # Block 3 (exit): ret void
+  flex blocks, like list, like tir-block
+    make list
+
+  blocks.push
+    make tir-block
+      bind id, 0
+      bind label, 'preheader'
+      bind parameters, make list
+      bind instructions, b0-insts
+      bind terminator
+        make tir-terminator.jump
+          bind target, 1
+          bind arguments, b0-args
+
+  blocks.push
+    make tir-block
+      bind id, 1
+      bind label, 'header'
+      bind parameters, b1-params
+      bind instructions, b1-insts
+      bind terminator
+        make tir-terminator.branch
+          bind condition, 7
+          bind then-target, 2
+          bind then-arguments, make list
+          bind else-target, 3
+          bind else-arguments, make list
+
+  blocks.push
+    make tir-block
+      bind id, 2
+      bind label, 'body'
+      bind parameters, make list
+      bind instructions, b2-insts
+      bind terminator
+        make tir-terminator.jump
+          bind target, 1
+          bind arguments, b2-args
+
+  blocks.push
+    make tir-block
+      bind id, 3
+      bind label, 'exit'
+      bind parameters, make list
+      bind instructions, make list
+      bind terminator
+        make tir-terminator.ret
+          bind has-value, false
+          bind value, subtract(0, 1)
+
+  back
+    make tir-function
+      bind name, 'affine-loop'
+      bind parameters, params
+      bind return-type, make tir-type.void
+      bind blocks, blocks
+      bind next-value-id, 15
+      bind alloc-zero, true
+      bind leaf, true
+      bind calling-convention, make tir-calling-convention.term-fast
+      bind proof-facts, make list
+      bind is-exported, true
+
+# Build a float reduction loop `sum = 0.0; for i in 0..n: sum += a[i]`
+# to test structured rejection `float reduction requires approximate-math`.
+task build-float-reduction-loop, mark private
+  like tir-function
+
+  flex params, like list, like tir-block-param
+    make list
+
+  params.push
+    make tir-block-param
+      bind value-id, 0
+      bind param-type, tir-ptr-type()
+      bind name, 'a'
+
+  params.push
+    make tir-block-param
+      bind value-id, 1
+      bind param-type, make tir-type.i64
+      bind name, 'n'
+
+  flex b0-insts, like list, like tir-instruction
+    make list
+
+  b0-insts.push
+    make-tir-inst
+      bind result, 2
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 0
+          bind result-type, make tir-type.i64
+      bind label, 'iv-zero'
+
+  b0-insts.push
+    make-tir-inst
+      bind result, 3
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.const-float
+          bind value, 0.0
+          bind result-type, make tir-type.f64
+      bind label, 'sum-zero'
+
+  flex b0-args, like list, like number
+    make list
+
+  b0-args.push(2)
+  b0-args.push(3)
+
+  flex b1-params, like list, like tir-block-param
+    make list
+
+  b1-params.push
+    make tir-block-param
+      bind value-id, 4
+      bind param-type, make tir-type.i64
+      bind name, 'iv'
+
+  b1-params.push
+    make tir-block-param
+      bind value-id, 5
+      bind param-type, make tir-type.f64
+      bind name, 'sum'
+
+  flex b1-insts, like list, like tir-instruction
+    make list
+
+  b1-insts.push
+    make-tir-inst
+      bind result, 6
+      bind result-type, make tir-type.bool
+      bind op
+        make tir-op.cmp-lt
+          bind left, 4
+          bind right, 1
+      bind label, 'cond'
+
+  flex b1-exit-args, like list, like number
+    make list
+
+  b1-exit-args.push(5)
+
+  flex b2-insts, like list, like tir-instruction
+    make list
+
+  b2-insts.push
+    make-tir-inst
+      bind result, 7
+      bind result-type, tir-ptr-type()
+      bind op
+        make tir-op.gep
+          bind base, 0
+          bind index, 4
+          bind stride, 8
+          bind field-offset, 0
+          bind field-name, ''
+      bind label, 'a-gep'
+
+  b2-insts.push
+    make-tir-inst
+      bind result, 8
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.load
+          bind address, 7
+          bind value-type, make tir-type.f64
+          bind alignment, 8
+      bind label, 'a-load'
+
+  b2-insts.push
+    make-tir-inst
+      bind result, 9
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.fadd
+          bind left, 5
+          bind right, 8
+      bind label, 'sum-next'
+
+  b2-insts.push
+    make-tir-inst
+      bind result, 10
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 1
+          bind result-type, make tir-type.i64
+      bind label, 'one'
+
+  b2-insts.push
+    make-tir-inst
+      bind result, 11
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.add-unchecked
+          bind left, 4
+          bind right, 10
+      bind label, 'iv-next'
+
+  flex b2-args, like list, like number
+    make list
+
+  b2-args.push(11)
+  b2-args.push(9)
+
+  flex b3-params, like list, like tir-block-param
+    make list
+
+  b3-params.push
+    make tir-block-param
+      bind value-id, 12
+      bind param-type, make tir-type.f64
+      bind name, 'final-sum'
+
+  flex blocks, like list, like tir-block
+    make list
+
+  blocks.push
+    make tir-block
+      bind id, 0
+      bind label, 'preheader'
+      bind parameters, make list
+      bind instructions, b0-insts
+      bind terminator
+        make tir-terminator.jump
+          bind target, 1
+          bind arguments, b0-args
+
+  blocks.push
+    make tir-block
+      bind id, 1
+      bind label, 'header'
+      bind parameters, b1-params
+      bind instructions, b1-insts
+      bind terminator
+        make tir-terminator.branch
+          bind condition, 6
+          bind then-target, 2
+          bind then-arguments, make list
+          bind else-target, 3
+          bind else-arguments, b1-exit-args
+
+  blocks.push
+    make tir-block
+      bind id, 2
+      bind label, 'body'
+      bind parameters, make list
+      bind instructions, b2-insts
+      bind terminator
+        make tir-terminator.jump
+          bind target, 1
+          bind arguments, b2-args
+
+  blocks.push
+    make tir-block
+      bind id, 3
+      bind label, 'exit'
+      bind parameters, b3-params
+      bind instructions, make list
+      bind terminator
+        make tir-terminator.ret
+          bind has-value, true
+          bind value, 12
+
+  back
+    make tir-function
+      bind name, 'float-reduce'
+      bind parameters, params
+      bind return-type, make tir-type.f64
+      bind blocks, blocks
+      bind next-value-id, 13
+      bind alloc-zero, true
+      bind leaf, true
+      bind calling-convention, make tir-calling-convention.term-fast
+      bind proof-facts, make list
+      bind is-exported, true
+
+# Build canonical diamond byte-predicate counting loop:
+# `count = 0; for i in 0..n: if buf[i] == target { count += 1 }`.
+task build-byte-predicate-diamond-loop, mark private
+  like tir-function
+
+  flex params, like list, like tir-block-param
+    make list
+
+  params.push
+    make tir-block-param
+      bind value-id, 0
+      bind param-type, tir-ptr-type()
+      bind name, 'buf'
+
+  params.push
+    make tir-block-param
+      bind value-id, 1
+      bind param-type, make tir-type.i64
+      bind name, 'n'
+
+  params.push
+    make tir-block-param
+      bind value-id, 2
+      bind param-type, make tir-type.u8
+      bind name, 'target'
+
+  # Block 0 (preheader): jump header(0, 0)
+  flex b0-insts, like list, like tir-instruction
+    make list
+
+  b0-insts.push
+    make-tir-inst
+      bind result, 3
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 0
+          bind result-type, make tir-type.i64
+      bind label, 'iv-zero'
+
+  b0-insts.push
+    make-tir-inst
+      bind result, 4
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 0
+          bind result-type, make tir-type.i64
+      bind label, 'count-zero'
+
+  flex b0-args, like list, like number
+    make list
+
+  b0-args.push(3)
+  b0-args.push(4)
+
+  # Block 1 (header): params (iv=5, count=6)
+  flex b1-params, like list, like tir-block-param
+    make list
+
+  b1-params.push
+    make tir-block-param
+      bind value-id, 5
+      bind param-type, make tir-type.i64
+      bind name, 'iv'
+
+  b1-params.push
+    make tir-block-param
+      bind value-id, 6
+      bind param-type, make tir-type.i64
+      bind name, 'count'
+
+  flex b1-insts, like list, like tir-instruction
+    make list
+
+  b1-insts.push
+    make-tir-inst
+      bind result, 7
+      bind result-type, make tir-type.bool
+      bind op
+        make tir-op.cmp-lt
+          bind left, 5
+          bind right, 1
+      bind label, 'loop-cond'
+
+  flex exit-args, like list, like number
+    make list
+
+  exit-args.push(6)
+
+  # Block 2 (body): ptr = &buf[iv]; b = *ptr; eq = (b == target)
+  flex b2-insts, like list, like tir-instruction
+    make list
+
+  b2-insts.push
+    make-tir-inst
+      bind result, 8
+      bind result-type, tir-ptr-type()
+      bind op
+        make tir-op.gep
+          bind base, 0
+          bind index, 5
+          bind stride, 1
+          bind field-offset, 0
+          bind field-name, ''
+      bind label, 'byte-gep'
+
+  b2-insts.push
+    make-tir-inst
+      bind result, 9
+      bind result-type, make tir-type.u8
+      bind op
+        make tir-op.load
+          bind address, 8
+          bind value-type, make tir-type.u8
+          bind alignment, 1
+      bind label, 'byte-load'
+
+  b2-insts.push
+    make-tir-inst
+      bind result, 10
+      bind result-type, make tir-type.bool
+      bind op
+        make tir-op.cmp-eq
+          bind left, 9
+          bind right, 2
+      bind label, 'byte-eq'
+
+  flex else-merge-args, like list, like number
+    make list
+
+  else-merge-args.push(6)
+
+  # Block 3 (inc): count + 1 -> merge(count + 1)
+  flex b3-insts, like list, like tir-instruction
+    make list
+
+  b3-insts.push
+    make-tir-inst
+      bind result, 11
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 1
+          bind result-type, make tir-type.i64
+      bind label, 'inc-one'
+
+  b3-insts.push
+    make-tir-inst
+      bind result, 12
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.add-unchecked
+          bind left, 6
+          bind right, 11
+      bind label, 'count-plus'
+
+  flex inc-merge-args, like list, like number
+    make list
+
+  inc-merge-args.push(12)
+
+  # Block 4 (merge): param next-count=13; next-iv = iv + 1 -> header
+  flex b4-params, like list, like tir-block-param
+    make list
+
+  b4-params.push
+    make tir-block-param
+      bind value-id, 13
+      bind param-type, make tir-type.i64
+      bind name, 'next-count'
+
+  flex b4-insts, like list, like tir-instruction
+    make list
+
+  b4-insts.push
+    make-tir-inst
+      bind result, 14
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 1
+          bind result-type, make tir-type.i64
+      bind label, 'step-one'
+
+  b4-insts.push
+    make-tir-inst
+      bind result, 15
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.add-unchecked
+          bind left, 5
+          bind right, 14
+      bind label, 'iv-next'
+
+  flex back-args, like list, like number
+    make list
+
+  back-args.push(15)
+  back-args.push(13)
+
+  # Block 5 (exit): param final-count=16 -> ret 16
+  flex b5-params, like list, like tir-block-param
+    make list
+
+  b5-params.push
+    make tir-block-param
+      bind value-id, 16
+      bind param-type, make tir-type.i64
+      bind name, 'final-count'
+
+  flex blocks, like list, like tir-block
+    make list
+
+  blocks.push
+    make tir-block
+      bind id, 0
+      bind label, 'preheader'
+      bind parameters, make list
+      bind instructions, b0-insts
+      bind terminator
+        make tir-terminator.jump
+          bind target, 1
+          bind arguments, b0-args
+
+  blocks.push
+    make tir-block
+      bind id, 1
+      bind label, 'header'
+      bind parameters, b1-params
+      bind instructions, b1-insts
+      bind terminator
+        make tir-terminator.branch
+          bind condition, 7
+          bind then-target, 2
+          bind then-arguments, make list
+          bind else-target, 5
+          bind else-arguments, exit-args
+
+  blocks.push
+    make tir-block
+      bind id, 2
+      bind label, 'body'
+      bind parameters, make list
+      bind instructions, b2-insts
+      bind terminator
+        make tir-terminator.branch
+          bind condition, 10
+          bind then-target, 3
+          bind then-arguments, make list
+          bind else-target, 4
+          bind else-arguments, else-merge-args
+
+  blocks.push
+    make tir-block
+      bind id, 3
+      bind label, 'inc'
+      bind parameters, make list
+      bind instructions, b3-insts
+      bind terminator
+        make tir-terminator.jump
+          bind target, 4
+          bind arguments, inc-merge-args
+
+  blocks.push
+    make tir-block
+      bind id, 4
+      bind label, 'merge'
+      bind parameters, b4-params
+      bind instructions, b4-insts
+      bind terminator
+        make tir-terminator.jump
+          bind target, 1
+          bind arguments, back-args
+
+  blocks.push
+    make tir-block
+      bind id, 5
+      bind label, 'exit'
+      bind parameters, b5-params
+      bind instructions, make list
+      bind terminator
+        make tir-terminator.ret
+          bind has-value, true
+          bind value, 16
+
+  back
+    make tir-function
+      bind name, 'count-bytes-diamond'
+      bind parameters, params
+      bind return-type, make tir-type.i64
+      bind blocks, blocks
+      bind next-value-id, 17
+      bind alloc-zero, true
+      bind leaf, true
+      bind calling-convention, make tir-calling-convention.term-fast
+      bind proof-facts, make list
+      bind is-exported, true
+
+task build-stack-frame-lir, mark private
+  take name, like text
+  take alloca-bytes, like number
+  like allocated-lir-function
+
+  firm rax-v
+    make vreg
+      bind id, 0
+      bind reg-class, make reg-class.gpr
+      bind width, 64
+      bind fixed-preg
+        make some
+          bind value, 0
+      bind remat-imm, make none
+
+  flex insts, like list, like lir-inst
+    make list
+
+  insts.push
+    make-inst
+      bind id, 0
+      bind op, make lir-op.frame-setup
+      bind defs, make list
+      bind uses, make list
+      bind operands, make list
+      bind width, 64
+
+  flex lea-defs, like list, like vreg
+    make list
+
+  lea-defs.push(rax-v)
+
+  flex lea-ops, like list, like operand
+    make list
+
+  lea-ops.push
+    make operand.stack-slot
+      bind index, subtract(0, 1)
+      bind offset, 0
+      bind width, alloca-bytes
+
+  insts.push
+    make-inst
+      bind id, 1
+      bind op, make lir-op.lea
+      bind defs, lea-defs
+      bind uses, make list
+      bind operands, lea-ops
+      bind width, 64
+
+  insts.push
+    make-inst
+      bind id, 2
+      bind op, make lir-op.frame-teardown
+      bind defs, make list
+      bind uses, make list
+      bind operands, make list
+      bind width, 64
+
+  flex ret-uses, like list, like vreg
+    make list
+
+  ret-uses.push(rax-v)
+
+  insts.push
+    make-inst
+      bind id, 3
+      bind op, make lir-op.ret
+      bind defs, make list
+      bind uses, ret-uses
+      bind operands, make list
+      bind width, 64
+
+  flex blocks, like list, like lir-block
+    make list
+
+  blocks.push
+    make lir-block
+      bind id, 0
+      bind label, 'entry'
+      bind insts, insts
+      bind predecessors, make list
+      bind successors, make list
+      bind loop-depth, 0
+      bind is-cold, false
+
+  firm lir-fn
+    make lir-function
+      bind name, name
+      bind params, make list
+      bind return-width, 64
+      bind return-is-float, false
+      bind blocks, blocks
+      bind next-vreg-id, 1
+      bind next-inst-id, 4
+      bind is-leaf, true
+      bind stack-slots, 0
+      bind frame-size, 0
+      bind zero-page-bytes, 0
+
+  back
+    make allocated-lir-function
+      bind function, lir-fn
+      bind used-callee-saved, make list
+      bind spill-slot-count, 0
+
+task runtime-vec-int-value, mark private
+  take value, like vector-runtime-value
+  like number
+
+  sift value
+    case r-int
+      take value, name n
+      back n
+    miss back subtract(0, 1)
+
+task decision-is-rejected, mark private
+  take decision, like vectorization-decision
+  like boolean
+
+  sift decision
+    case rejected
+      back true
+    miss back false
+
+task decision-is-vectorized, mark private
+  take decision, like vectorization-decision
+  like boolean
+
+  sift decision
+    case vectorized
+      back true
+    miss back false
+
+task decision-is-versioned, mark private
+  take decision, like vectorization-decision
+  like boolean
+
+  sift decision
+    case versioned-runtime-alias
+      back true
+    miss back false
+
+# Deterministic delta-shrinker for SIMD boundary length failures:
+# shrinks any failing length `failing-length` to the smallest
+# non-negative integer length where `predicate(length)` fails.
+task shrink-failing-length, mark private
+  take failing-length, like number
+  take threshold, like number
+  like number
+
+  flex low, 0
+  flex high, failing-length
+  flex step, 0
+
+  walk case, is-below(step, 32)
+    case is-below(low, high)
+      firm mid, divide(add(low, high), 2)
+
+      fork
+        case is-minimum(mid, threshold)
+          save high, mid
+        miss
+          save low, add(mid, 1)
+
+    save step, add(step, 1)
+
+  back low
+
+# ---- TEST 1: Per-pass TIR bisect switches ----
+
+test 'skip-passes bisects individual TIR passes while keeping default pipeline unchanged'
+  firm raw-mod, wrap-module('bisect', build-bisect-sample-function())
+  firm default-res, optimize-tir-module-with-report(raw-mod)
+  firm empty-opt-res
+    optimize-tir-module-with-options(raw-mod, tir-default-pass-options())
+
+  want is-equal(default-res.report.skipped-passes.length, 0)
+  want is-equal(empty-opt-res.report.skipped-passes.length, 0)
+  want
+    is-equal
+      default-res.report.constants-folded
+      empty-opt-res.report.constants-folded
+  want
+    is-equal
+      default-res.report.overflow-checks-elided
+      empty-opt-res.report.overflow-checks-elided
+  want
+    is-equal
+      default-res.report.dce-removed-instructions
+      empty-opt-res.report.dce-removed-instructions
+  want is-above(default-res.report.constants-folded, 0)
+  want is-above(default-res.report.overflow-checks-elided, 0)
+  want is-above(default-res.report.dce-removed-instructions, 0)
+
+  # Skipping `sccp` disables constant folding without breaking
+  # semantics.
+  flex skip-sccp, like list, like text
+    make list
+
+  skip-sccp.push('sccp')
+
+  firm no-sccp-res
+    optimize-tir-module-with-options
+      bind module, raw-mod
+      bind options, tir-pass-options-skipping(skip-sccp)
+
+  want is-equal(no-sccp-res.report.constants-folded, 0)
+  want is-equal(no-sccp-res.report.skipped-passes.length, 2)
+
+  # Skipping `proof-elide` keeps checked overflow instructions.
+  flex skip-proof, like list, like text
+    make list
+
+  skip-proof.push('proof-elide')
+
+  firm no-proof-res
+    optimize-tir-module-with-options
+      bind module, raw-mod
+      bind options, tir-pass-options-skipping(skip-proof)
+
+  want is-equal(no-proof-res.report.overflow-checks-elided, 0)
+  want is-equal(no-proof-res.report.skipped-passes.length, 2)
+
+  # Skipping `dce` leaves dead instructions intact.
+  flex skip-dce, like list, like text
+    make list
+
+  skip-dce.push('dce')
+
+  firm no-dce-res
+    optimize-tir-module-with-options
+      bind module, raw-mod
+      bind options, tir-pass-options-skipping(skip-dce)
+
+  want is-equal(no-dce-res.report.dce-removed-instructions, 0)
+  want is-equal(no-dce-res.report.skipped-passes.length, 1)
+
+  # Skipping `all` disables every stage cleanly.
+  flex skip-all, like list, like text
+    make list
+
+  skip-all.push('all')
+
+  firm no-opt-res
+    optimize-tir-module-with-options
+      bind module, raw-mod
+      bind options, tir-pass-options-skipping(skip-all)
+
+  want is-equal(no-opt-res.report.skipped-passes.length, tir-canonical-pass-names().length)
+  want is-equal(no-opt-res.report.constants-folded, 0)
+  want is-equal(no-opt-res.report.overflow-checks-elided, 0)
+  want is-equal(no-opt-res.report.dce-removed-instructions, 0)
+
+  # Verify bisect slicing partitions all canonical stages cleanly.
+  firm first-half, tir-bisect-skip-list(0, 5)
+  firm second-half, tir-bisect-skip-list(5, 10)
+
+  want is-equal(first-half.length, 5)
+  want is-equal(second-half.length, 5)
+
+  # Verify exact runtime equivalence across default, skipped, and
+  # unoptimized modules.
+  flex args, like list, like tir-runtime-value
+    make list
+
+  args.push
+    make tir-runtime-value.val-int
+      bind value, 17
+
+  firm eval-raw
+    eval-tir-module
+      bind module, raw-mod
+      bind entry-function, 'bisect-sample'
+      bind call-arguments, args
+
+  firm eval-def
+    eval-tir-module
+      bind module, default-res.module
+      bind entry-function, 'bisect-sample'
+      bind call-arguments, args
+
+  firm eval-no-sccp
+    eval-tir-module
+      bind module, no-sccp-res.module
+      bind entry-function, 'bisect-sample'
+      bind call-arguments, args
+
+  firm eval-no-opt
+    eval-tir-module
+      bind module, no-opt-res.module
+      bind entry-function, 'bisect-sample'
+      bind call-arguments, args
+
+  want eval-raw.ok
+  want eval-def.ok
+  want eval-no-sccp.ok
+  want eval-no-opt.ok
+  want tir-runtime-value-equal(eval-raw.value, eval-def.value)
+  want tir-runtime-value-equal(eval-raw.value, eval-no-sccp.value)
+  want tir-runtime-value-equal(eval-raw.value, eval-no-opt.value)
+
+# ---- TEST 2: Structured vectorization report & rejection reasons ----
+
+test 'vectorization-report explains float reduction, non-unit stride, may-alias, and strict FMA default'
+  firm avx2-cfg, vector-config-x86-64-avx2()
+  firm strict-opts, vectorize-default-options()
+
+  want not(strict-opts.allow-approximate)
+
+  # 1. Float reduction rejected cleanly with exact explanation.
+  firm red-fn, build-float-reduction-loop()
+  firm red-res
+    pass-vectorize-function-with-options
+      bind function, red-fn
+      bind config, avx2-cfg
+      bind options, strict-opts
+
+  want not(red-res.vectorized)
+  want red-res.strict-ieee-non-contracting
+
+  sift red-res.report
+    case some
+      take value, name rep
+
+      want not(rep.allow-approximate)
+      want is-equal(rep.rejected-count, 1)
+      want is-equal(rep.entries.length, 1)
+      want decision-is-rejected(rep.entries.get(0).decision)
+      want
+        is-equal
+          rep.entries.get(0).reason
+          'float reduction requires approximate-math'
+    case none
+      want false
+
+  # 2. Non-unit stride (`f32` with stride 8 instead of 4).
+  firm strided-fn
+    build-affine-loop-function
+      bind elem-type, make tir-type.f32
+      bind gep-stride, 8
+  firm strided-res
+    pass-vectorize-function-with-options
+      bind function, strided-fn
+      bind config, avx2-cfg
+      bind options, strict-opts
+
+  want not(strided-res.vectorized)
+
+  sift strided-res.report
+    case some
+      take value, name rep
+
+      want is-equal(rep.rejected-count, 1)
+      want decision-is-rejected(rep.entries.get(0).decision)
+      want is-equal(rep.entries.get(0).reason, 'non-unit stride')
+    case none
+      want false
+
+  # 3. `may-alias` rejected cleanly when runtime versioning is off.
+  firm unit-fn
+    build-affine-loop-function
+      bind elem-type, make tir-type.f32
+      bind gep-stride, 4
+
+  flex empty-modes
+    like hash
+      like text
+      like noalias-param-mode
+    make hash
+
+  firm no-version-opts
+    vectorize-options-with-alias
+      bind param-modes, empty-modes
+      bind allow-runtime-alias-versioning, false
+      bind allow-approximate, false
+
+  firm no-version-res
+    pass-vectorize-function-with-options
+      bind function, unit-fn
+      bind config, avx2-cfg
+      bind options, no-version-opts
+
+  want not(no-version-res.vectorized)
+
+  sift no-version-res.report
+    case some
+      take value, name rep
+
+      want is-equal(rep.rejected-count, 1)
+      want decision-is-rejected(rep.entries.get(0).decision)
+      want is-equal(rep.entries.get(0).reason, 'may-alias without contiguous bounds')
+    case none
+      want false
+
+  # 4. Strict default `allow-approximate = false` forbids silent
+  # FMA contraction even when passed `vector-config-x86-64-avx2()`.
+  flex sole-modes
+    like hash
+      like text
+      like noalias-param-mode
+    make hash
+
+  sole-modes.set('in', make noalias-param-mode.loan-readonly)
+  sole-modes.set('out', make noalias-param-mode.sole-exclusive)
+
+  firm static-strict-opts
+    vectorize-options-with-alias
+      bind param-modes, sole-modes
+      bind allow-runtime-alias-versioning, true
+      bind allow-approximate, false
+
+  firm static-res
+    pass-vectorize-function-with-options
+      bind function, unit-fn
+      bind config, avx2-cfg
+      bind options, static-strict-opts
+
+  want static-res.vectorized
+  want static-res.strict-ieee-non-contracting
+  want is-equal(static-res.fma-ops-emitted, 0)
+  want is-equal(static-res.runtime-alias-guards-emitted, 0)
+
+# ---- TEST 3: Static noalias fast path vs runtime disjointness guard ----
+
+test 'static noalias stays zero-overhead while may-alias emits runtime disjointness guard safe on overlapping buffers'
+  firm unit-fn
+    build-affine-loop-function
+      bind elem-type, make tir-type.f32
+      bind gep-stride, 4
+  firm sse2-cfg, vector-config-x86-64-sse2()
+
+  # A. Static `mark sole` -> zero runtime alias guard emitted.
+  flex sole-modes
+    like hash
+      like text
+      like noalias-param-mode
+    make hash
+
+  sole-modes.set('in', make noalias-param-mode.loan-readonly)
+  sole-modes.set('out', make noalias-param-mode.sole-exclusive)
+
+  firm static-res
+    pass-vectorize-function-with-options
+      bind function, unit-fn
+      bind config, sse2-cfg
+      bind options
+        vectorize-options-with-alias
+          bind param-modes, sole-modes
+          bind allow-runtime-alias-versioning, true
+          bind allow-approximate, false
+
+  want static-res.vectorized
+  want is-equal(static-res.runtime-alias-guards-emitted, 0)
+
+  sift static-res.report
+    case some
+      take value, name rep
+
+      want is-equal(rep.vectorized-count, 1)
+      want is-equal(rep.versioned-runtime-alias-count, 0)
+      want decision-is-vectorized(rep.entries.get(0).decision)
+      want not(rep.entries.get(0).alias-guard-emitted)
+    case none
+      want false
+
+  # B. Unannotated `may-alias` -> versioned runtime disjointness
+  # guard emitted.
+  firm versioned-res
+    pass-vectorize-function-with-options
+      bind function, unit-fn
+      bind config, sse2-cfg
+      bind options, vectorize-default-options()
+
+  want versioned-res.vectorized
+  want is-equal(versioned-res.runtime-alias-guards-emitted, 1)
+
+  sift versioned-res.report
+    case some
+      take value, name rep
+
+      want is-equal(rep.vectorized-count, 0)
+      want is-equal(rep.versioned-runtime-alias-count, 1)
+      want decision-is-versioned(rep.entries.get(0).decision)
+      want rep.entries.get(0).alias-guard-emitted
+    case none
+      want false
+
+  firm scalar-vfn, lift-tir-to-vector-function(unit-fn)
+
+  flex empty-i32
+    like hash
+      like number
+      like number
+    make hash
+
+  # Runtime check 1: Disjoint buffers (`in = 1024`, `out = 4096`)
+  # take the SIMD fast path with bit-exact results.
+  flex disjoint-mem
+    like hash
+      like number
+      like float
+    make hash
+
+  flex idx, 0
+
+  walk case, is-below(idx, 16)
+    disjoint-mem.set(add(1024, multiply(idx, 4)), add(multiply(idx, 0.5), 1.0))
+    disjoint-mem.set(add(4096, multiply(idx, 4)), 0.0)
+    save idx, add(idx, 1)
+
+  flex disjoint-args, like list, like vector-runtime-value
+    make list
+
+  disjoint-args.push
+    make vector-runtime-value.r-ptr
+      bind address, 1024
+
+  disjoint-args.push
+    make vector-runtime-value.r-ptr
+      bind address, 4096
+
+  disjoint-args.push
+    make vector-runtime-value.r-int
+      bind value, 16
+
+  disjoint-args.push
+    make vector-runtime-value.r-float
+      bind value, 2.0
+
+  disjoint-args.push
+    make vector-runtime-value.r-float
+      bind value, 1.5
+
+  firm ev-disjoint-scalar
+    eval-vector-tir-function
+      bind vfn, scalar-vfn
+      bind call-arguments, disjoint-args
+      bind initial-f32-memory, disjoint-mem
+      bind initial-i32-memory, empty-i32
+      bind step-limit, 20000
+
+  firm ev-disjoint-vec
+    eval-vector-tir-function
+      bind vfn, versioned-res.function
+      bind call-arguments, disjoint-args
+      bind initial-f32-memory, disjoint-mem
+      bind initial-i32-memory, empty-i32
+      bind step-limit, 20000
+
+  want ev-disjoint-scalar.ok
+  want ev-disjoint-vec.ok
+  want is-above(ev-disjoint-vec.simd-instructions-executed, 0)
+  want
+    f32-arrays-bit-equal
+      bind base-address, 4096
+      bind count, 16
+      bind left-memory, ev-disjoint-scalar.f32-memory
+      bind right-memory, ev-disjoint-vec.f32-memory
+
+  # Runtime check 2: Overlapping forward-dependent buffers
+  # (`in = 1024`, `out = 1028`, so `out[i]` overwrites `in[i + 1]`)
+  # branch safely to scalar fallback with bit-exact parity!
+  flex overlap-mem
+    like hash
+      like number
+      like float
+    make hash
+
+  save idx, 0
+
+  walk case, is-below(idx, 20)
+    overlap-mem.set(add(1024, multiply(idx, 4)), add(multiply(idx, 0.25), 1.0))
+    save idx, add(idx, 1)
+
+  flex overlap-args, like list, like vector-runtime-value
+    make list
+
+  overlap-args.push
+    make vector-runtime-value.r-ptr
+      bind address, 1024
+
+  overlap-args.push
+    make vector-runtime-value.r-ptr
+      bind address, 1028
+
+  overlap-args.push
+    make vector-runtime-value.r-int
+      bind value, 16
+
+  overlap-args.push
+    make vector-runtime-value.r-float
+      bind value, 1.0
+
+  overlap-args.push
+    make vector-runtime-value.r-float
+      bind value, 1.0
+
+  firm ev-overlap-scalar
+    eval-vector-tir-function
+      bind vfn, scalar-vfn
+      bind call-arguments, overlap-args
+      bind initial-f32-memory, overlap-mem
+      bind initial-i32-memory, empty-i32
+      bind step-limit, 20000
+
+  firm ev-overlap-vec
+    eval-vector-tir-function
+      bind vfn, versioned-res.function
+      bind call-arguments, overlap-args
+      bind initial-f32-memory, overlap-mem
+      bind initial-i32-memory, empty-i32
+      bind step-limit, 20000
+
+  want ev-overlap-scalar.ok
+  want ev-overlap-vec.ok
+  want is-equal(ev-overlap-vec.simd-instructions-executed, 0)
+  want
+    f32-arrays-bit-equal
+      bind base-address, 1028
+      bind count, 16
+      bind left-memory, ev-overlap-scalar.f32-memory
+      bind right-memory, ev-overlap-vec.f32-memory
+
+# ---- TEST 4: Canonical byte-predicate counting across 0..130 ----
+
+test 'canonical byte-predicate-count lowers vpcmpeqb+vpsubb+vpsadbw with exact parity across 0..130 boundaries'
+  firm bpc-fn, build-byte-predicate-diamond-loop()
+  firm avx2-cfg, vector-config-x86-64-avx2()
+  firm neon-cfg, vector-config-aarch64-neon()
+  firm strict-opts, vectorize-default-options()
+
+  firm bpc-avx2
+    pass-vectorize-function-with-options
+      bind function, bpc-fn
+      bind config, avx2-cfg
+      bind options, strict-opts
+
+  firm bpc-neon
+    pass-vectorize-function-with-options
+      bind function, bpc-fn
+      bind config, neon-cfg
+      bind options, strict-opts
+
+  want bpc-avx2.vectorized
+  want is-equal(bpc-avx2.byte-predicate-count-loops, 1)
+  want bpc-neon.vectorized
+  want is-equal(bpc-neon.byte-predicate-count-loops, 1)
+
+  sift bpc-avx2.report
+    case some
+      take value, name rep
+
+      want is-equal(rep.byte-predicate-count-loops, 1)
+      want is-equal(rep.byte-predicate-plans.length, 1)
+
+      firm plan, rep.byte-predicate-plans.get(0)
+
+      want is-equal(plan.lane-bytes, 32)
+      want is-equal(plan.unroll-factor, 4)
+      want is-equal(plan.max-chunk-iterations, 255)
+      want is-equal(plan.compare-op, 'vpcmpeqb')
+      want is-equal(plan.accumulate-op, 'vpsubb')
+      want is-equal(plan.widen-op, 'vpsadbw')
+      want is-equal(rep.entries.get(0).idiom, 'byte-predicate-count')
+    case none
+      want false
+
+  firm scalar-vfn, lift-tir-to-vector-function(bpc-fn)
+
+  firm lengths
+    make list
+      0
+      1
+      3
+      4
+      7
+      8
+      15
+      16
+      31
+      32
+      33
+      63
+      64
+      127
+      128
+      129
+      130
+
+  flex empty-f32
+    like hash
+      like number
+      like float
+    make hash
+
+  walk lengths
+    take length-value
+
+    flex byte-mem
+      like hash
+        like number
+        like number
+      make hash
+
+    flex expected-matches, 0
+    flex idx, 0
+
+    walk case, is-below(idx, length-value)
+      firm byte-val
+        fork
+          case is-equal(modulo(idx, 5), 0)
+            10
+          case is-equal(modulo(idx, 17), 3)
+            10
+          miss
+            65
+
+      byte-mem.set(add(2048, idx), byte-val)
+
+      case is-equal(byte-val, 10)
+        save expected-matches, add(expected-matches, 1)
+
+      save idx, add(idx, 1)
+
+    flex call-args, like list, like vector-runtime-value
+      make list
+
+    call-args.push
+      make vector-runtime-value.r-ptr
+        bind address, 2048
+
+    call-args.push
+      make vector-runtime-value.r-int
+        bind value, length-value
+
+    call-args.push
+      make vector-runtime-value.r-int
+        bind value, 10
+
+    firm ev-scalar
+      eval-vector-tir-function
+        bind vfn, scalar-vfn
+        bind call-arguments, call-args
+        bind initial-f32-memory, empty-f32
+        bind initial-i32-memory, byte-mem
+        bind step-limit, 50000
+
+    firm ev-avx2
+      eval-vector-tir-function
+        bind vfn, bpc-avx2.function
+        bind call-arguments, call-args
+        bind initial-f32-memory, empty-f32
+        bind initial-i32-memory, byte-mem
+        bind step-limit, 50000
+
+    firm ev-neon
+      eval-vector-tir-function
+        bind vfn, bpc-neon.function
+        bind call-arguments, call-args
+        bind initial-f32-memory, empty-f32
+        bind initial-i32-memory, byte-mem
+        bind step-limit, 50000
+
+    want ev-scalar.ok
+    want ev-avx2.ok
+    want ev-neon.ok
+    want is-equal(runtime-vec-int-value(ev-scalar.value), expected-matches)
+    want is-equal(runtime-vec-int-value(ev-avx2.value), expected-matches)
+    want is-equal(runtime-vec-int-value(ev-neon.value), expected-matches)
+
+    case is-minimum(length-value, 32)
+      want is-above(ev-avx2.simd-instructions-executed, 0)
+
+    case is-minimum(length-value, 16)
+      want is-above(ev-neon.simd-instructions-executed, 0)
+
+# ---- TEST 5: Win64 4 KB __chkstk & Zero-VEX AVX2/FMA3 guard ----
+
+test 'Win64 >=4KB frames emit pre-SUB __chkstk probe and AVX2/FMA3 modules emit zero-VEX CPUID/XGETBV startup guard'
+  firm win-target, target-x86-64-windows()
+  firm linux-target, target-x86-64-linux()
+
+  # A. Win64 >= 4096-byte frame calls `__chkstk` BEFORE `sub rsp, rax`.
+  firm big-win-alloc, build-stack-frame-lir('big-frame', 8192)
+  firm big-win-fn, emit-x64-function(big-win-alloc, win-target)
+
+  want text-contains(big-win-fn.assembly, 'call __chkstk')
+  want text-contains(big-win-fn.assembly, 'sub rsp, rax')
+
+  firm call-pos, index-of(big-win-fn.assembly, 'call __chkstk')
+  firm sub-pos, index-of(big-win-fn.assembly, 'sub rsp, rax')
+
+  want is-minimum(call-pos, 0)
+  want is-above(sub-pos, call-pos)
+
+  # Small Win64 frame (< 4096) and Linux large frame omit `__chkstk`.
+  firm small-win-fn
+    emit-x64-function(build-stack-frame-lir('small-frame', 64), win-target)
+
+  firm big-linux-fn
+    emit-x64-function(build-stack-frame-lir('big-linux', 8192), linux-target)
+
+  want not(text-contains(small-win-fn.assembly, '__chkstk'))
+  want not(text-contains(big-linux-fn.assembly, '__chkstk'))
+
+  # Full Win64 module links `__chkstk` internally with 0 unresolved
+  # relocations and probes downward by 4096 bytes.
+  flex win-fns, like list, like allocated-lir-function
+    make list
+
+  win-fns.push(big-win-alloc)
+
+  firm win-mod
+    emit-x64-module
+      bind functions, win-fns
+      bind target, win-target
+      bind entry-name, 'big-frame'
+      bind os-kind, make x64-os-kind.windows
+      bind hot-patch-slots, false
+      bind emit-asm, true
+
+  want win-mod.has-win64-chkstk
+  want not(win-mod.has-avx2-fma-guard)
+  want is-equal(win-mod.relocations.length, 0)
+  want text-contains(win-mod.assembly, '__chkstk:')
+  want text-contains(win-mod.assembly, 'sub rcx, 4096')
+  want text-contains(win-mod.assembly, 'test dword ptr [rcx], eax')
+  want text-contains(win-mod.assembly, 'test dword ptr [r11], eax')
+
+  firm standalone-chkstk, emit-x64-win64-chkstk-helper()
+
+  want is-above(bytes-length(standalone-chkstk.code), 20)
+
+  # B. Zero-VEX startup `CPUID` + `XGETBV` AVX2/FMA3 guard.
+  flex avx-insts, like list, like x64-inst
+    make list
+
+  avx-insts.push
+    make x64-inst.label
+      bind name, '__term_fn_fma_kernel'
+
+  avx-insts.push
+    make x64-inst.vex-ps-rrr
+      bind operation, make x64-vex-ps-op.op-vfmadd213ps
+      bind destination, make x64-reg.ymm0
+      bind source-first, make x64-reg.ymm1
+      bind source-second, make x64-reg.ymm2
+
+  avx-insts.push make x64-inst.ret
+
+  firm avx-encoded, encode-x64-function(avx-insts)
+
+  firm avx-emitted
+    make emitted-x64-function
+      bind name, 'fma_kernel'
+      bind symbol-name, '__term_fn_fma_kernel'
+      bind instructions, avx-insts
+      bind code, avx-encoded.bytes
+      bind relocations, avx-encoded.relocations
+      bind assembly, print-x64-function(avx-insts)
+
+  want x64-function-uses-avx2-or-fma(avx-emitted)
+  want not(x64-function-uses-avx2-or-fma(small-win-fn))
+
+  flex avx-list, like list, like emitted-x64-function
+    make list
+
+  avx-list.push(avx-emitted)
+
+  firm mod-opts
+    make x64-module-options
+      bind hot-patch-slots, false
+      bind emit-asm, true
+      bind require-avx2-fma-guard, false
+
+  firm linux-avx-mod
+    emit-x64-module-from-emitted
+      bind emitted-functions, avx-list
+      bind entry-name, 'fma_kernel'
+      bind os-kind, make x64-os-kind.linux
+      bind options, mod-opts
+
+  want linux-avx-mod.has-avx2-fma-guard
+  want is-equal(linux-avx-mod.relocations.length, 0)
+  want text-contains(linux-avx-mod.assembly, '__fate_x64_require_avx2_fma:')
+  want text-contains(linux-avx-mod.assembly, 'cpuid')
+  want text-contains(linux-avx-mod.assembly, '0x18001000')
+  want text-contains(linux-avx-mod.assembly, 'xgetbv')
+  want text-contains(linux-avx-mod.assembly, 'test bl, 0x20')
+
+  firm guard-call-pos
+    index-of(linux-avx-mod.assembly, 'call __fate_x64_require_avx2_fma')
+
+  firm entry-call-pos
+    index-of(linux-avx-mod.assembly, 'call __term_fn_fma_kernel')
+
+  want is-minimum(guard-call-pos, 0)
+  want is-above(entry-call-pos, guard-call-pos)
+
+  # Verify ZERO VEX (0xC4=196, 0xC5=197) or EVEX (0x62=98) bytes
+  # anywhere in the executable instruction bytes of the startup
+  # guard across Linux, macOS, and Windows.
+  firm linux-guard, emit-x64-avx2-fma-startup-guard(make x64-os-kind.linux)
+  firm macos-guard, emit-x64-avx2-fma-startup-guard(make x64-os-kind.macos)
+  firm win-guard, emit-x64-avx2-fma-startup-guard(make x64-os-kind.windows)
+
+  want is-equal(bytes-length(linux-guard.code), 144)
+  want is-equal(bytes-length(macos-guard.code), 144)
+  want is-equal(bytes-length(win-guard.code), 126)
+
+  flex byte-index, 0
+
+  walk case, is-below(byte-index, 100)
+    firm lb
+      byte-at-or
+        bind value, linux-guard.code
+        bind index, byte-index
+        bind fallback, 0
+
+    firm mb
+      byte-at-or
+        bind value, macos-guard.code
+        bind index, byte-index
+        bind fallback, 0
+
+    want is-unequal(lb, 196)
+    want is-unequal(lb, 197)
+    want is-unequal(lb, 98)
+    want is-unequal(mb, 196)
+    want is-unequal(mb, 197)
+    want is-unequal(mb, 98)
+    save byte-index, add(byte-index, 1)
+
+  save byte-index, 0
+
+  walk case, is-below(byte-index, 82)
+    firm wb
+      byte-at-or
+        bind value, win-guard.code
+        bind index, byte-index
+        bind fallback, 0
+
+    want is-unequal(wb, 196)
+    want is-unequal(wb, 197)
+    want is-unequal(wb, 98)
+    save byte-index, add(byte-index, 1)
+
+  # Explicit option `require-avx2-fma-guard: true` also works on
+  # scalar LIR modules.
+  firm forced-mod
+    emit-x64-module-with-options
+      bind functions, win-fns
+      bind target, win-target
+      bind entry-name, 'big-frame'
+      bind os-kind, make x64-os-kind.windows
+      bind options
+        make x64-module-options
+          bind hot-patch-slots, false
+          bind emit-asm, true
+          bind require-avx2-fma-guard, true
+
+  want forced-mod.has-win64-chkstk
+  want forced-mod.has-avx2-fma-guard
+  want is-equal(forced-mod.relocations.length, 0)
+
+# ---- TEST 6: 0..130 SIMD boundary-length sweep (strict IEEE-754) ----
+
+test '0..130 SIMD boundary-length sweep enforces bit-exact strict IEEE-754 parity and deterministic shrinking'
+  firm f64-fn
+    build-affine-loop-function
+      bind elem-type, make tir-type.f64
+      bind gep-stride, 8
+
+  firm f32-fn
+    build-affine-loop-function
+      bind elem-type, make tir-type.f32
+      bind gep-stride, 4
+
+  flex sole-modes
+    like hash
+      like text
+      like noalias-param-mode
+    make hash
+
+  sole-modes.set('in', make noalias-param-mode.loan-readonly)
+  sole-modes.set('out', make noalias-param-mode.sole-exclusive)
+
+  firm strict-opts
+    vectorize-options-with-alias
+      bind param-modes, sole-modes
+      bind allow-runtime-alias-versioning, true
+      bind allow-approximate, false
+
+  firm vec-f64x2
+    pass-vectorize-function-with-options
+      bind function, f64-fn
+      bind config, vector-config-strict-f64x2()
+      bind options, strict-opts
+
+  firm vec-f64x4
+    pass-vectorize-function-with-options
+      bind function, f64-fn
+      bind config, vector-config-strict-f64x4()
+      bind options, strict-opts
+
+  firm vec-f32x8
+    pass-vectorize-function-with-options
+      bind function, f32-fn
+      bind config, vector-config-x86-64-avx2()
+      bind options, strict-opts
+
+  want vec-f64x2.vectorized
+  want vec-f64x4.vectorized
+  want vec-f32x8.vectorized
+  want is-equal(vec-f64x2.fma-ops-emitted, 0)
+  want is-equal(vec-f64x4.fma-ops-emitted, 0)
+  want is-equal(vec-f32x8.fma-ops-emitted, 0)
+
+  firm scalar-f64, lift-tir-to-vector-function(f64-fn)
+  firm scalar-f32, lift-tir-to-vector-function(f32-fn)
+
+  firm boundary-lengths
+    make list
+      0
+      1
+      3
+      4
+      7
+      8
+      15
+      16
+      31
+      32
+      33
+      63
+      64
+      127
+      128
+      129
+      130
+
+  flex empty-i32
+    like hash
+      like number
+      like number
+    make hash
+
+  walk boundary-lengths
+    take n-val
+
+    flex mem-f64
+      like hash
+        like number
+        like float
+      make hash
+
+    flex mem-f32
+      like hash
+        like number
+        like float
+      make hash
+
+    flex i, 0
+
+    walk case, is-below(i, n-val)
+      firm v, add(multiply(i, 0.3125), 0.125)
+
+      mem-f64.set(add(1024, multiply(i, 8)), v)
+      mem-f64.set(add(4096, multiply(i, 8)), 0.0)
+      mem-f32.set(add(1024, multiply(i, 4)), v)
+      mem-f32.set(add(4096, multiply(i, 4)), 0.0)
+      save i, add(i, 1)
+
+    flex args, like list, like vector-runtime-value
+      make list
+
+    args.push
+      make vector-runtime-value.r-ptr
+        bind address, 1024
+
+    args.push
+      make vector-runtime-value.r-ptr
+        bind address, 4096
+
+    args.push
+      make vector-runtime-value.r-int
+        bind value, n-val
+
+    args.push
+      make vector-runtime-value.r-float
+        bind value, 1.375
+
+    args.push
+      make vector-runtime-value.r-float
+        bind value, 0.0625
+
+    firm s64
+      eval-vector-tir-function
+        bind vfn, scalar-f64
+        bind call-arguments, args
+        bind initial-f32-memory, mem-f64
+        bind initial-i32-memory, empty-i32
+        bind step-limit, 50000
+
+    firm v64-2
+      eval-vector-tir-function
+        bind vfn, vec-f64x2.function
+        bind call-arguments, args
+        bind initial-f32-memory, mem-f64
+        bind initial-i32-memory, empty-i32
+        bind step-limit, 50000
+
+    firm v64-4
+      eval-vector-tir-function
+        bind vfn, vec-f64x4.function
+        bind call-arguments, args
+        bind initial-f32-memory, mem-f64
+        bind initial-i32-memory, empty-i32
+        bind step-limit, 50000
+
+    firm s32
+      eval-vector-tir-function
+        bind vfn, scalar-f32
+        bind call-arguments, args
+        bind initial-f32-memory, mem-f32
+        bind initial-i32-memory, empty-i32
+        bind step-limit, 50000
+
+    firm v32-8
+      eval-vector-tir-function
+        bind vfn, vec-f32x8.function
+        bind call-arguments, args
+        bind initial-f32-memory, mem-f32
+        bind initial-i32-memory, empty-i32
+        bind step-limit, 50000
+
+    want s64.ok
+    want v64-2.ok
+    want v64-4.ok
+    want s32.ok
+    want v32-8.ok
+    want
+      f64-arrays-bit-equal
+        bind base-address, 4096
+        bind count, n-val
+        bind left-memory, s64.f32-memory
+        bind right-memory, v64-2.f32-memory
+    want
+      f64-arrays-bit-equal
+        bind base-address, 4096
+        bind count, n-val
+        bind left-memory, s64.f32-memory
+        bind right-memory, v64-4.f32-memory
+    want
+      f32-arrays-bit-equal
+        bind base-address, 4096
+        bind count, n-val
+        bind left-memory, s32.f32-memory
+        bind right-memory, v32-8.f32-memory
+
+  # Verify deterministic delta-shrinker converges to the minimal
+  # failing length in O(log N) steps.
+  want is-equal(shrink-failing-length(129, 33), 33)
+  want is-equal(shrink-failing-length(130, 1), 1)
+  want is-equal(shrink-failing-length(64, 0), 0)

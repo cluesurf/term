@@ -1,0 +1,857 @@
+# Pure-Fate Rust panic, backtrace, and `rustc` diagnostic
+# symbolizer.
+#
+# Resolves generated `.rs` line and column locations back to
+# original `.fate` source spans using ECMA-426 v3 `.rs.map`
+# files first, falling back to inline
+# `// @fate <file>:<line>[:<col>]` comments when no source map
+# file is present.
+load @fate/base/list
+  find list
+  find join
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/text
+  find split
+  find starts-with
+  find ends-with
+  find contains
+  find replace-all
+
+load @fate/base/text/unicode
+  find to-runes
+  find from-runes
+
+load @fate/base/path
+  find file-name, name rust-symbolize-file-name
+  find normalize-path, name rust-symbolize-normalize-path
+
+load @fate/base/file/blocking
+  find exists, name rust-symbolize-path-exists
+  find read, name rust-symbolize-read-file
+
+load @fate/compiler/compile/typescript/source-map
+  find source-map-v3
+  find source-mapping
+  find source-position
+  find parse-source-map-json
+  find resolve-position
+  find decode-source-mappings
+  find serialize-source-map-json
+
+load @fate/compiler/compile/rust/source-map
+  find fate-marker
+  find parse-fate-marker-line
+
+# Resolved original `.fate` source location for a generated Rust
+# line and column.
+form symbolized-location
+  link file, like text
+  link line, like number
+  link column, like number
+  link symbol, like text
+  link found, like boolean
+
+form rust-marker-line, mark private
+  link generated-line, like number
+  link file, like text
+  link line, like number
+  link column, like number
+  link symbol, like text
+
+form rust-location-match, mark private
+  link found, like boolean
+  link rust-path, like text
+  link line, like number
+  link column, like number
+  link end-rune, like number
+
+task not-found-location, mark private
+  like symbolized-location
+
+  back
+    make symbolized-location
+      bind file, ''
+      bind line, 0
+      bind column, 0
+      bind symbol, ''
+      bind found, false
+
+task unwrap-symbol-name, mark private
+  take maybe-name, like maybe text
+  like text
+
+  sift maybe-name
+    case some
+      take symbol-name
+      back symbol-name
+    case none
+      back ''
+
+task is-ascii-digit, mark private
+  take rune-code, like number
+  like boolean
+
+  back
+    and
+      is-minimum(rune-code, 48)
+      is-maximum(rune-code, 57)
+
+task slice-runes, mark private
+  take runes, like list number
+  take start, like number
+  take end, like number
+  like list number
+
+  flex result, like list number
+    make list
+
+  flex index, start
+
+  walk case
+    and
+      is-below(index, end)
+      is-below(index, runes.length)
+
+    result.push(runes.get(index))
+
+    save index, add(index, 1)
+
+  back result
+
+task parse-rune-integer, mark private
+  take runes, like list number
+  take start, like number
+  take end, like number
+  like number
+
+  case not(is-below(start, end))
+    back -1
+
+  flex value, 0
+  flex index, start
+
+  walk case, is-below(index, end)
+    firm code, runes.get(index)
+
+    case not(is-ascii-digit(code))
+      back -1
+    case is-above(value, 900719925474098)
+      back -1
+
+    save value, add(multiply(value, 10), subtract(code, 48))
+    save index, add(index, 1)
+
+  back value
+
+task collect-rust-markers, mark private
+  take rust-source, like text
+  like list rust-marker-line
+
+  flex markers, like list rust-marker-line
+    make list
+
+  case
+    or
+      is-absent(rust-source)
+      not(contains(rust-source, '@fate '))
+
+    back markers
+
+  firm lines, split(rust-source, '\n')
+  flex line-index, 0
+
+  walk lines
+    take raw-line
+
+    case contains(raw-line, '@fate ')
+      sift parse-fate-marker-line(raw-line)
+        case some
+          take parsed
+
+          markers.push
+            make rust-marker-line
+              bind generated-line, add(line-index, 1)
+              bind file, parsed.file
+              bind line, parsed.line
+              bind column, parsed.column
+              bind symbol, parsed.symbol
+
+        case none
+          void
+
+    save line-index, add(line-index, 1)
+
+  back markers
+
+task lookup-nearest-rust-marker, mark private
+  take markers, like list rust-marker-line
+  take target-line, like number
+  like symbolized-location
+
+  case
+    or
+      is-same(markers.length, 0)
+      not(is-above(target-line, 0))
+
+    back not-found-location()
+
+  flex low, 0
+  flex high, subtract(markers.length, 1)
+  flex matched-index, -1
+
+  walk case, is-maximum(low, high)
+    firm width, subtract(high, low)
+    firm half, divide(subtract(width, modulo(width, 2)), 2)
+    firm middle, add(low, half)
+    firm candidate, markers.get(middle)
+
+    fork
+      case is-maximum(candidate.generated-line, target-line)
+        save matched-index, middle
+        save low, add(middle, 1)
+      miss
+        save high, subtract(middle, 1)
+
+  case is-below(matched-index, 0)
+    back not-found-location()
+
+  firm winner, markers.get(matched-index)
+
+  back
+    make symbolized-location
+      bind file, winner.file
+      bind line, winner.line
+      bind column, winner.column
+      bind symbol, winner.symbol
+      bind found, true
+
+task index-mappings-by-line, mark private
+  take map, like source-map-v3
+  like hash number, list(source-mapping)
+
+  flex table, like hash number, list(source-mapping)
+    make hash
+
+  firm entries, decode-source-mappings(map)
+
+  walk entries
+    take entry
+
+    firm key, entry.generated-line
+
+    fork
+      case table.has(key)
+        firm bucket, table.get(key)
+
+        bucket.push(entry)
+      miss
+        flex bucket, like list source-mapping
+          make list
+
+        bucket.push(entry)
+        table.set(key, bucket)
+
+  back table
+
+task resolve-from-line-table, mark private
+  take line-table, like hash number, list(source-mapping)
+  take line, like number
+  take column, like number
+  like symbolized-location
+
+  case not(is-above(line, 0))
+    back not-found-location()
+
+  firm zero-line, subtract(line, 1)
+
+  case not(line-table.has(zero-line))
+    back not-found-location()
+
+  firm entries, line-table.get(zero-line)
+
+  case is-same(entries.length, 0)
+    back not-found-location()
+
+  flex zero-column, subtract(column, 1)
+
+  case is-below(zero-column, 0)
+    save zero-column, 0
+
+  flex low, 0
+  flex high, subtract(entries.length, 1)
+  flex matched-index, -1
+
+  walk case, is-maximum(low, high)
+    firm width, subtract(high, low)
+    firm half, divide(subtract(width, modulo(width, 2)), 2)
+    firm middle, add(low, half)
+    firm candidate, entries.get(middle)
+
+    fork
+      case is-maximum(candidate.generated-column, zero-column)
+        save matched-index, middle
+        save low, add(middle, 1)
+      miss
+        save high, subtract(middle, 1)
+
+  case is-below(matched-index, 0)
+    save matched-index, 0
+
+  firm winner, entries.get(matched-index)
+
+  back
+    make symbolized-location
+      bind file, winner.source-file
+      bind line, add(winner.source-line, 1)
+      bind column, add(winner.source-column, 1)
+      bind symbol, unwrap-symbol-name(winner.name)
+      bind found, true
+
+# Shift ECMA-426 v3 source map generated lines forward by
+# `extra-lines` when a runtime prelude is prepended to `.rs`.
+task shift-rust-source-map-lines
+  take map-json, like text
+  take extra-lines, like number
+  like text
+
+  case
+    or
+      is-absent(map-json)
+      not(is-above(extra-lines, 0))
+
+    back map-json
+
+  sift parse-source-map-json(map-json)
+    case some
+      take parsed
+
+      flex prefix-parts, like list text
+        make list
+
+      flex index, 0
+
+      walk case, is-below(index, extra-lines)
+        prefix-parts.push(';')
+
+        save index, add(index, 1)
+
+      firm shifted-mappings, '{join(prefix-parts, '')}{parsed.mappings}'
+
+      firm updated
+        make source-map-v3
+          bind version, parsed.version
+          bind file, parsed.file
+          bind source-root, parsed.source-root
+          bind sources, parsed.sources
+          bind sources-content, parsed.sources-content
+          bind names, parsed.names
+          bind mappings, shifted-mappings
+
+      back serialize-source-map-json(updated)
+
+    case none
+      back map-json
+
+# Resolve a 1-based generated Rust `(line, column)` back to its
+# original `.fate` location, checking v3 `.rs.map` JSON first
+# and falling back to the nearest preceding `// @fate` comment.
+task resolve-rust-location
+  take rust-path, like text
+  take line, like number
+  take column, like number
+  take source-map-json, like text
+  take rust-source, like text
+  like symbolized-location
+
+  case not(is-above(line, 0))
+    back not-found-location()
+
+  case is-present(source-map-json)
+    sift parse-source-map-json(source-map-json)
+      case some
+        take map
+
+        firm zero-line, subtract(line, 1)
+        flex zero-column, subtract(column, 1)
+
+        case is-below(zero-column, 0)
+          save zero-column, 0
+
+        flex resolved
+          resolve-position
+            bind map
+            bind target-line, zero-line
+            bind target-column, zero-column
+
+        sift resolved
+          case some
+            take position
+
+            back
+              make symbolized-location
+                bind file, position.source-file
+                bind line, add(position.original-line, 1)
+                bind column, add(position.original-column, 1)
+                bind symbol, unwrap-symbol-name(position.name)
+                bind found, true
+
+          case none
+            sift
+              resolve-position
+                bind map
+                bind target-line, zero-line
+                bind target-column, 1000000
+
+              case some
+                take fallback-position
+
+                back
+                  make symbolized-location
+                    bind file, fallback-position.source-file
+                    bind line, add(fallback-position.original-line, 1)
+                    bind column, add(fallback-position.original-column, 1)
+                    bind symbol, unwrap-symbol-name(fallback-position.name)
+                    bind found, true
+
+              case none
+                void
+
+      case none
+        void
+
+  case is-present(rust-source)
+    firm markers, collect-rust-markers(rust-source)
+    back lookup-nearest-rust-marker(markers, line)
+
+  back not-found-location()
+
+task normalize-rust-path-text, mark private
+  take raw-path, like text
+  like text
+
+  firm slashed
+    replace-all
+      bind value, raw-path
+      bind search, '\\'
+      bind replacement, '/'
+
+  flex normalized, rust-symbolize-normalize-path(slashed)
+
+  case starts-with(normalized, './')
+    firm runes, to-runes(normalized)
+
+    firm sliced
+      slice-runes
+        bind runes
+        bind start, 2
+        bind end, runes.length
+
+    save normalized, from-runes(sliced)
+
+  back normalized
+
+task rust-paths-match, mark private
+  take found-path, like text
+  take expected-path, like text
+  like boolean
+
+  case is-absent(found-path)
+    back false
+
+  firm normalized-found, normalize-rust-path-text(found-path)
+
+  case contains(normalized-found, '/rustc/')
+    back false
+  case is-absent(expected-path)
+    back true
+
+  firm normalized-expected, normalize-rust-path-text(expected-path)
+
+  case is-same(normalized-found, normalized-expected)
+    back true
+  case ends-with(normalized-found, '/{normalized-expected}')
+    back true
+  case ends-with(normalized-expected, '/{normalized-found}')
+    back true
+
+  firm found-base, rust-symbolize-file-name(normalized-found)
+  firm expected-base, rust-symbolize-file-name(normalized-expected)
+
+  back is-same(found-base, expected-base)
+
+task is-path-boundary-rune, mark private
+  take code, like number
+  like boolean
+
+  back
+    or
+      is-same(code, 32)
+      is-same(code, 9)
+      is-same(code, 34)
+      is-same(code, 39)
+      is-same(code, 44)
+      is-same(code, 40)
+      is-same(code, 60)
+
+task empty-location-match, mark private
+  like rust-location-match
+
+  back
+    make rust-location-match
+      bind found, false
+      bind rust-path, ''
+      bind line, 0
+      bind column, 0
+      bind end-rune, 0
+
+task extract-rust-location-in-runes, mark private
+  take runes, like list number
+  like rust-location-match
+
+  firm total, runes.length
+  firm scan-limit, subtract(total, 4)
+  flex cursor, 0
+
+  walk case, is-below(cursor, scan-limit)
+    firm is-dot-rs-colon
+      and
+        is-same(runes.get(cursor), 46)
+        is-same(runes.get(add(cursor, 1)), 114)
+        is-same(runes.get(add(cursor, 2)), 115)
+        is-same(runes.get(add(cursor, 3)), 58)
+
+    case is-dot-rs-colon
+      firm line-start, add(cursor, 4)
+      flex line-end, line-start
+
+      walk case
+        and
+          is-below(line-end, total)
+          is-ascii-digit(runes.get(line-end))
+
+        save line-end, add(line-end, 1)
+
+      case is-above(line-end, line-start)
+        firm parsed-line
+          parse-rune-integer
+            bind runes
+            bind start, line-start
+            bind end, line-end
+
+        case is-above(parsed-line, 0)
+          flex match-end, line-end
+          flex parsed-column, 1
+
+          case
+            and
+              is-below(add(line-end, 1), total)
+              is-same(runes.get(line-end), 58)
+              is-ascii-digit(runes.get(add(line-end, 1)))
+
+            firm column-start, add(line-end, 1)
+            flex column-end, column-start
+
+            walk case
+              and
+                is-below(column-end, total)
+                is-ascii-digit(runes.get(column-end))
+
+              save column-end, add(column-end, 1)
+
+            firm maybe-column
+              parse-rune-integer
+                bind runes
+                bind start, column-start
+                bind end, column-end
+
+            case is-above(maybe-column, 0)
+              save parsed-column, maybe-column
+              save match-end, column-end
+
+          flex path-start, cursor
+
+          walk case, is-above(path-start, 0)
+            case is-path-boundary-rune(runes.get(subtract(path-start, 1)))
+              halt
+
+            save path-start, subtract(path-start, 1)
+
+          firm path-slice
+            slice-runes
+              bind runes
+              bind start, path-start
+              bind end, add(cursor, 3)
+
+          firm matched-path, from-runes(path-slice)
+
+          case is-present(matched-path)
+            back
+              make rust-location-match
+                bind found, true
+                bind rust-path, matched-path
+                bind line, parsed-line
+                bind column, parsed-column
+                bind end-rune, match-end
+
+    save cursor, add(cursor, 1)
+
+  back empty-location-match()
+
+task is-rust-location-context, mark private
+  take raw-line, like text
+  like boolean
+
+  firm trimmed, raw-line.trim()
+
+  back
+    or
+      contains(trimmed, 'panicked at ')
+      starts-with(trimmed, 'at ')
+      starts-with(trimmed, '--> ')
+
+task format-fate-annotation, mark private
+  take resolved, like symbolized-location
+  like text
+
+  case is-above(resolved.column, 1)
+    back '(fate: {resolved.file}:{resolved.line}:{resolved.column})'
+
+  back '(fate: {resolved.file}:{resolved.line})'
+
+task symbolize-single-rust-line, mark private
+  take raw-line, like text
+  take expected-rust-path, like text
+  take has-map, like boolean
+  take line-table, like hash number, list(source-mapping)
+  take markers, like list rust-marker-line
+  like text
+
+  case
+    or
+      not(contains(raw-line, '.rs:'))
+      contains(raw-line, '(fate: ')
+
+    back raw-line
+
+  case not(is-rust-location-context(raw-line))
+    back raw-line
+
+  firm runes, to-runes(raw-line)
+  firm matched, extract-rust-location-in-runes(runes)
+
+  case not(matched.found)
+    back raw-line
+  case not(rust-paths-match(matched.rust-path, expected-rust-path))
+    back raw-line
+
+  flex resolved, not-found-location()
+
+  case has-map
+    save resolved
+      resolve-from-line-table
+        bind line-table
+        bind line, matched.line
+        bind column, matched.column
+
+  case
+    and
+      not(resolved.found)
+      is-above(markers.length, 0)
+
+    save resolved, lookup-nearest-rust-marker(markers, matched.line)
+
+  case not(resolved.found)
+    back raw-line
+
+  firm annotation, format-fate-annotation(resolved)
+
+  firm prefix-slice
+    slice-runes
+      bind runes
+      bind start, 0
+      bind end, matched.end-rune
+
+  firm suffix-slice
+    slice-runes
+      bind runes
+      bind start, matched.end-rune
+      bind end, runes.length
+
+  firm prefix, from-runes(prefix-slice)
+  firm suffix, from-runes(suffix-slice)
+
+  back '{prefix} {annotation}{suffix}'
+
+# Translate Rust panic, `RUST_BACKTRACE=1`, and `rustc`
+# diagnostic location lines in O(N) time, appending
+# `(fate: <file>:<line>[:<column>])` beside each matched Rust
+# location while preserving the original Rust coordinates.
+task symbolize-rust-output
+  take output, like text
+  take rust-path, like text
+  take source-map-json, like text
+  take rust-source, like text
+  like text
+
+  case
+    or
+      is-absent(output)
+      not(contains(output, '.rs:'))
+
+    back output
+
+  case
+    and
+      is-absent(source-map-json)
+      is-absent(rust-source)
+
+    back output
+
+  flex has-map, false
+  flex map-generated-file, ''
+
+  flex line-table, like hash number, list(source-mapping)
+    make hash
+
+  case is-present(source-map-json)
+    sift parse-source-map-json(source-map-json)
+      case some
+        take map
+
+        save has-map, true
+        save map-generated-file, map.file
+        save line-table, index-mappings-by-line(map)
+
+      case none
+        save has-map, false
+
+  firm markers, collect-rust-markers(rust-source)
+
+  case and(not(has-map), is-same(markers.length, 0))
+    back output
+
+  flex expected-path, rust-path
+
+  case
+    and
+      is-absent(expected-path)
+      is-present(map-generated-file)
+
+    save expected-path, map-generated-file
+
+  firm lines, split(output, '\n')
+
+  flex rewritten, like list text
+    make list
+
+  walk lines
+    take raw-line
+
+    rewritten.push
+      symbolize-single-rust-line
+        bind raw-line
+        bind expected-rust-path, expected-path
+        bind has-map
+        bind line-table
+        bind markers
+
+  back join(rewritten, '\n')
+
+task safe-read-text-file, mark private
+  take file-path, like text
+  like text
+
+  case
+    or
+      is-absent(file-path)
+      not(rust-symbolize-path-exists(file-path))
+
+    back ''
+
+  flex contents, ''
+
+  fork
+    mark unsafe
+    save contents, rust-symbolize-read-file(file-path)
+
+  halt take
+    take problem
+
+    save contents, ''
+
+  back contents
+
+task first-existing-rust-path-in-output, mark private
+  take output, like text
+  like text
+
+  firm lines, split(output, '\n')
+
+  walk lines
+    take raw-line
+
+    case
+      and
+        contains(raw-line, '.rs:')
+        is-rust-location-context(raw-line)
+
+      firm matched, extract-rust-location-in-runes(to-runes(raw-line))
+
+      case matched.found
+        firm candidate, matched.rust-path
+
+        case
+          or
+            rust-symbolize-path-exists('{candidate}.map')
+            rust-symbolize-path-exists(candidate)
+
+          back candidate
+
+  back ''
+
+# Read sibling `<rust-path>.map` and `<rust-path>` from disk
+# (failing open when missing or unreadable) and symbolize Rust
+# panic, backtrace, and `rustc` diagnostic lines.
+task symbolize-rust-output-from-disk
+  take output, like text
+  take rust-path, like text
+  like text
+
+  case
+    or
+      is-absent(output)
+      not(contains(output, '.rs:'))
+
+    back output
+
+  flex chosen-path, rust-path
+  flex map-json, ''
+  flex rust-source, ''
+
+  case is-present(chosen-path)
+    save map-json, safe-read-text-file('{chosen-path}.map')
+    save rust-source, safe-read-text-file(chosen-path)
+
+  case and(is-absent(map-json), is-absent(rust-source))
+    firm discovered, first-existing-rust-path-in-output(output)
+
+    case is-present(discovered)
+      save chosen-path, discovered
+      save map-json, safe-read-text-file('{discovered}.map')
+      save rust-source, safe-read-text-file(discovered)
+
+  case and(is-absent(map-json), is-absent(rust-source))
+    back output
+
+  back
+    symbolize-rust-output
+      bind output
+      bind rust-path, chosen-path
+      bind source-map-json, map-json
+      bind rust-source

@@ -122,40 +122,40 @@ mod tcp {
         }
     }
 
-    // load PEM CA certificates from environment override or standard system trust bundles
+    // load trusted root CAs from custom pin, bundled Mozilla roots, or OS trust store
     fn load_root_certs() -> Result<tokio_rustls::rustls::RootCertStore, String> {
         let mut store = tokio_rustls::rustls::RootCertStore::empty();
-        let mut candidates: Vec<String> = Vec::new();
-        for env_name in ["TERM_TLS_CA_CERT", "SSL_CERT_FILE"] {
+        for env_name in ["FATE_TLS_CA_CERT", "TERM_TLS_CA_CERT", "SSL_CERT_FILE"] {
             if let Ok(path) = std::env::var(env_name) {
                 let trimmed = path.trim();
                 if !trimmed.is_empty() {
-                    candidates.push(trimmed.to_string());
-                }
-            }
-        }
-        for default_path in [
-            "/etc/ssl/certs/ca-certificates.crt",
-            "/etc/pki/tls/certs/ca-bundle.crt",
-            "/etc/ssl/cert.pem",
-            "/etc/ssl/ca-bundle.pem",
-        ] {
-            candidates.push(default_path.to_string());
-        }
-        for path in candidates {
-            if let Ok(bytes) = std::fs::read(&path) {
-                let certs: Vec<_> = rustls_pemfile::certs(&mut bytes.as_slice())
-                    .filter_map(|res| res.ok())
-                    .collect();
-                if !certs.is_empty() {
-                    let (added, _) = store.add_parsable_certificates(certs);
-                    if added > 0 {
+                    let bytes = std::fs::read(trimmed)
+                        .map_err(|error| format!("connect tls: {} ({}): {}", env_name, trimmed, error))?;
+                    let certs: Vec<_> = rustls_pemfile::certs(&mut bytes.as_slice())
+                        .filter_map(|res| res.ok())
+                        .collect();
+                    if !certs.is_empty() {
+                        store.add_parsable_certificates(certs);
+                    } else if !bytes.is_empty() {
+                        let _ = store.add(tokio_rustls::rustls::pki_types::CertificateDer::from(bytes));
+                    }
+                    if !store.is_empty() {
                         return Ok(store);
                     }
+                    return Err(format!("connect tls: no valid certificates in {}", trimmed));
                 }
             }
         }
-        Err("connect tls: no trusted root certificates found (set SSL_CERT_FILE or TERM_TLS_CA_CERT)".to_string())
+        let bundled = std::env::var("FATE_TLS_ROOTS")
+            .map(|value| value.trim().eq_ignore_ascii_case("bundled"))
+            .unwrap_or(false);
+        if !bundled {
+            store.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+        }
+        if store.is_empty() {
+            store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        }
+        Ok(store)
     }
 
     fn build_server_tls(certificate: &str, key: &str) -> Result<Arc<tokio_rustls::rustls::ServerConfig>, String> {

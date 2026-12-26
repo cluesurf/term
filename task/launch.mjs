@@ -546,7 +546,9 @@ function runCompiledTask(programPath, timingState, nativeDriverPath) {
     TERM_TASK_PROGRAM: programPath,
   }
   if (name === 'port-build') {
-    if (forceNodeWorkers || forceNode) {
+    // `--node` / `FATE_LAUNCH_ENGINE=node` selects the Node coordinator only;
+    // keep `FATE_NATIVE_DRIVER` intact unless `--node-workers` or `FATE_NODE_WORKERS=1` is explicitly requested.
+    if (forceNodeWorkers) {
       childEnvironment.FATE_NODE_WORKERS = '1'
       delete childEnvironment.FATE_NATIVE_DRIVER
       delete childEnvironment.TERM_NATIVE_DRIVER
@@ -758,7 +760,7 @@ if (!forceNode && preferNative && name !== 'port-build') {
   }
 }
 const portBuildNativeDriver =
-  name === 'port-build' && !forceNode && !forceNodeWorkers ? resolveNativeFateDriver(pin)?.binary ?? '' : ''
+  name === 'port-build' && !forceNodeWorkers ? resolveNativeFateDriver(pin)?.binary ?? '' : ''
 const stage0CheckMs = Math.round((performance.now() - stage0CheckStartMs) * 10) / 10
 
 const fateBundle = join(homedir(), '.base', '@fate', 'code', 'stage0', jsId, 'compile.mjs')
@@ -867,12 +869,18 @@ const result = stage0.compile(
 const compileMs = Math.round((performance.now() - compileStartMs) * 10) / 10
 
 if (!result.ok) {
+  const diagnostics = Array.isArray(result.diagnostics) ? result.diagnostics : []
+  const maximumDiagnostics = 50
   console.error(`launch: ${file.startsWith(ROOT) ? file.slice(ROOT.length + 1) : file} does not compile (stage0.compile=${compileMs}ms)`)
 
-  for (const d of result.diagnostics.slice(0, 5)) {
+  for (const d of diagnostics.slice(0, maximumDiagnostics)) {
     const at = d.file ? ` (${d.file.startsWith(ROOT) ? d.file.slice(ROOT.length + 1) : d.file}${d.span ? `:${d.span.start.line + 1}` : ''})` : ''
 
     console.error(`  ${d.name}${at}: ${d.message}`)
+  }
+
+  if (diagnostics.length > maximumDiagnostics) {
+    console.error(`  ... showing first ${maximumDiagnostics} of ${diagnostics.length} diagnostics`)
   }
 
   process.exit(1)

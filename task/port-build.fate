@@ -126,6 +126,8 @@ load @fate/base/text
   find split
   find rune-count
   find rune-code-at
+  find trim, name port-trim
+  find to-lower-case, name port-to-lower-case
 
 load @fate/base/ordering
   find ordering
@@ -1271,6 +1273,187 @@ task scope-mode
 
   raise-text('port-build: --scope takes release or all, not {raw}')
   back 'all'
+
+# whether unbounded diagnostic printing is requested
+# (`--all-errors`, `--all`, `FATE_ALL_ERRORS=1`, or
+# `FATE_SHOW_ALL_ERRORS=1`)
+task all-diagnostics-enabled
+  mark private
+  like boolean
+
+  case or(flag('--all-errors'), flag('--all'))
+    back true
+
+  firm all-raw, read-bridge-variable('FATE_ALL_ERRORS', 'TERM_ALL_ERRORS')
+  firm all-normalized, port-to-lower-case(port-trim(all-raw))
+
+  case or(is-equal(all-normalized, '1'), is-equal(all-normalized, 'true'))
+    back true
+
+  firm show-raw, read-bridge-variable('FATE_SHOW_ALL_ERRORS', 'TERM_SHOW_ALL_ERRORS')
+  firm show-normalized, port-to-lower-case(port-trim(show-raw))
+
+  back or(is-equal(show-normalized, '1'), is-equal(show-normalized, 'true'))
+
+# per-entry diagnostic display budget: 0 means unbounded
+# (`FATE_ALL_ERRORS=1`), otherwise `--maximum-errors` /
+# `FATE_MAXIMUM_ERRORS`, defaulting to 50
+task diagnostic-display-limit
+  mark private
+  like number
+
+  case all-diagnostics-enabled()
+    back 0
+
+  firm option-value, flag-option-value('--maximum-errors')
+
+  sift option-value
+    case text
+      firm cleaned-option, port-trim(option-value)
+
+      case whole-number(cleaned-option)
+        back maximum(1, as-number(cleaned-option))
+    miss
+      firm no-option, 0
+
+  firm variable-raw, read-bridge-variable('FATE_MAXIMUM_ERRORS', 'TERM_MAXIMUM_ERRORS')
+  firm cleaned-variable, port-trim(variable-raw)
+
+  case and(is-unequal(cleaned-variable, ''), whole-number(cleaned-variable))
+    back maximum(1, as-number(cleaned-variable))
+
+  back 50
+
+task diagnostic-file-of
+  mark private
+  take diagnostic, like unknown
+  like text
+
+  firm direct-file, narrow-text(member(diagnostic, 'file'))
+
+  case is-unequal(direct-file, '')
+    back direct-file
+
+  firm span-value, member(diagnostic, 'span')
+
+  back narrow-text(member(span-value, 'file'))
+
+task diagnostic-position-text
+  mark private
+  take diagnostic, like unknown
+  like text
+
+  firm span-value, member(diagnostic, 'span')
+  firm start-value, member(span-value, 'start')
+  firm line-value, narrow-number(member(start-value, 'line'), -1)
+
+  case is-below(line-value, 0)
+    back ''
+
+  firm one-based-line, add(line-value, 1)
+  firm column-value, narrow-number(member(start-value, 'column'), -1)
+
+  case is-minimum(column-value, 0)
+    back '{one-based-line}:{add(column-value, 1)}'
+
+  back '{one-based-line}'
+
+# format up to `diagnostic-display-limit()` unique diagnostics
+# cleanly grouped by file (or all diagnostics when
+# `FATE_ALL_ERRORS=1`)
+task append-port-diagnostics
+  mark private
+  take report-messages, like list, like text
+  take raw-diagnostics, like unknown
+  take indent, like text
+
+  firm items, list-or-none(raw-diagnostics)
+  firm limit, diagnostic-display-limit()
+  flex file-order, like list, like text
+    make list
+  flex entries-by-file
+    like hash
+      like text
+      like list, like text
+    make hash
+  flex seen-keys
+    like hash
+      like text
+      like boolean
+    make hash
+  flex total-unique, 0
+
+  walk items
+    take diagnostic
+
+    firm diagnostic-file, diagnostic-file-of(diagnostic)
+    firm position-text, diagnostic-position-text(diagnostic)
+    firm diagnostic-name, value-text(member(diagnostic, 'name'))
+    firm diagnostic-message, value-text(member(diagnostic, 'message'))
+    firm dedupe-key, '{diagnostic-file}:{position-text}:{diagnostic-name}:{diagnostic-message}'
+
+    case seen-keys.has(dedupe-key)
+      turn next
+
+    seen-keys.set(dedupe-key, true)
+    save total-unique, add(total-unique, 1)
+
+    flex detail, '{diagnostic-name}: {diagnostic-message}'
+
+    case is-unequal(position-text, '')
+      save detail, '{position-text} {diagnostic-name}: {diagnostic-message}'
+
+    fork
+      case entries-by-file.has(diagnostic-file)
+        flex existing, entries-by-file.get(diagnostic-file)
+
+        existing.push(detail)
+        entries-by-file.set(diagnostic-file, existing)
+      miss
+        file-order.push(diagnostic-file)
+
+        flex bucket, like list, like text
+          make list
+
+        bucket.push(detail)
+        entries-by-file.set(diagnostic-file, bucket)
+
+  firm multi-file, is-above(file-order.length, 1)
+  flex shown-count, 0
+
+  walk file-order
+    take file-key
+
+    case and(is-above(limit, 0), is-minimum(shown-count, limit))
+      halt
+
+    case multi-file
+      fork
+        case is-unequal(file-key, '')
+          report-messages.push('{indent}{file-key}:')
+        miss
+          report-messages.push('{indent}(unspecified file):')
+
+    walk entries-by-file.get(file-key)
+      take detail
+
+      case and(is-above(limit, 0), is-minimum(shown-count, limit))
+        halt
+
+      fork
+        case multi-file
+          report-messages.push('{indent}  {detail}')
+        case is-unequal(file-key, '')
+          report-messages.push('{indent}{file-key}:{detail}')
+        miss
+          report-messages.push('{indent}{detail}')
+
+      save shown-count, add(shown-count, 1)
+
+  case is-below(shown-count, total-unique)
+    firm hidden-count, subtract(total-unique, shown-count)
+
+    report-messages.push('{indent}... ({hidden-count} more diagnostics hidden; set FATE_ALL_ERRORS=1 to show all)')
 
 # whether `--trust-fresh-ports` is enabled (`--trust-fresh-ports`,
 # `FATE_TRUST_FRESH_PORTS=1`, or `TERM_TRUST_FRESH_PORTS=1`)
@@ -4925,21 +5108,10 @@ task compile-turn
     firm keys, end-module()
 
     report-messages.push('  FAIL  {name}')
-
-    firm raw-diagnostics, list-or-none(member(result, 'diagnostics'))
-    flex diag-index, 0
-
-    walk raw-diagnostics
-      take diagnostic
-
-      case is-minimum(diag-index, 3)
-        halt
-
-      firm diag-name, value-text(member(diagnostic, 'name'))
-      firm diag-message, value-text(member(diagnostic, 'message'))
-
-      report-messages.push('        {diag-name}: {diag-message}')
-      save diag-index, add(diag-index, 1)
+    append-port-diagnostics
+      bind report-messages, report-messages
+      bind raw-diagnostics, member(result, 'diagnostics')
+      bind indent, '        '
 
     back failed-turn(report-messages, keys)
 
@@ -6944,11 +7116,12 @@ task stage-turn
           bind walked, walked
 
   case not(truthy(result.ok))
-    firm first, member(result.diagnostics, 0)
-    firm first-name, value-text(member(first, 'name'))
-    firm first-message, value-text(member(first, 'message'))
+    report-messages.push('  FAIL   {name}  (stage1 cannot compile it)')
+    append-port-diagnostics
+      bind report-messages, report-messages
+      bind raw-diagnostics, result.diagnostics
+      bind indent, '         '
 
-    report-messages.push '  FAIL   {name}  (stage1 cannot compile it: {first-name} {first-message})'
     back stage-turn-of('failed', report-messages)
 
   firm content
@@ -8406,20 +8579,10 @@ task units-turn
 
   case not(truthy(member(result, 'ok')))
     report-messages.push('  FAIL  {name}')
-
-    flex diag-index, 0
-
-    walk list-or-none(member(result, 'diagnostics'))
-      take diagnostic
-
-      case is-minimum(diag-index, 3)
-        halt
-
-      firm diag-name, value-text(member(diagnostic, 'name'))
-      firm diag-message, value-text(member(diagnostic, 'message'))
-
-      report-messages.push('        {diag-name}: {diag-message}')
-      save diag-index, add(diag-index, 1)
+    append-port-diagnostics
+      bind report-messages, report-messages
+      bind raw-diagnostics, member(result, 'diagnostics')
+      bind indent, '        '
 
     back
       units-left-turn
@@ -12502,13 +12665,15 @@ task stage-units-turn
   firm edges, pair-second(compiled)
 
   case not(truthy(member(result, 'ok')))
-    firm first, member(member(result, 'diagnostics'), 0)
-    firm first-name, value-text(member(first, 'name'))
-    firm first-message, value-text(member(first, 'message'))
     flex report-messages, like list, like text
       make list
 
-    report-messages.push '  FAIL   {name}  (stage1 cannot compile it: {first-name} {first-message})'
+    report-messages.push('  FAIL   {name}  (stage1 cannot compile it)')
+    append-port-diagnostics
+      bind report-messages, report-messages
+      bind raw-diagnostics, member(result, 'diagnostics')
+      bind indent, '         '
+
     back
       stage-units-answer
         bind tally, 'failed'

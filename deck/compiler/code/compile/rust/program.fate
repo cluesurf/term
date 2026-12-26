@@ -257,6 +257,10 @@ load ./c-abi
   find combine-rust-module-with-c-abi
   find emit-c-abi-bundle
 
+load ./source-map
+  find rust-source-map-output
+  find build-rust-source-map
+
 load @fate/compiler/compile/unit/split
   find mark-unit
   find unmarked
@@ -2924,7 +2928,73 @@ task raise-codec-text
   lines.push('\}')
   back join-with(lines, '\n')
 
+# Original kebab-case declaration name for a top-level statement,
+# used as the optional symbol field on `// @fate` source markers.
+task top-level-symbol-name
+  mark private
+  take node, like statement
+  like text
+
+  sift node
+    case function
+      take name, name function-name
+      back function-name
+    case record-type
+      take name, name form-name
+      back form-name
+    case let
+      take name, name binding-name
+      back binding-name
+    case view
+      take name, name view-name
+      back view-name
+    case mask
+      take name, name mask-name
+      back mask-name
+    miss back ''
+
+# Format an opt-in `// @fate <file>:<line>:<column>[ <symbol>]`
+# marker for a top-level emitted item when its span carries a
+# non-empty source location.
+task top-level-source-marker
+  mark private
+  take node, like statement
+  take statement-file, like text
+  like text
+
+  case is-absent(statement-file)
+    back ''
+
+  firm location, statement-span-of(node)
+
+  case is-below(location.start.line, 0)
+    back ''
+
+  firm is-zero-span
+    and
+      is-same(location.start.line, 0)
+      is-same(location.start.column, 0)
+      is-same(location.end.line, 0)
+      is-same(location.end.column, 0)
+
+  case is-zero-span
+    back ''
+
+  firm line-number, add(location.start.line, 1)
+  flex column-number, add(location.start.column, 1)
+
+  case is-below(column-number, 1)
+    save column-number, 1
+
+  firm symbol-name, top-level-symbol-name(node)
+
+  case is-present(symbol-name)
+    back '// @fate {statement-file}:{line-number}:{column-number} {symbol-name}'
+
+  back '// @fate {statement-file}:{line-number}:{column-number}'
+
 task emit-rust-pass
+  mark private
   take handed, like list, like statement
   take wake, like list, like wake-group
   take boxed-forms
@@ -2940,8 +3010,9 @@ task emit-rust-pass
       take reason, like text
       like boolean
       halt failure
+  take emit-source-markers, like boolean
+    fall false
   like text
-  mark private
 
   flex program, handed
 
@@ -4402,6 +4473,8 @@ task emit-rust-pass
       bind is-tail-return, is-tail-return
   flex st, new-rust-state()
 
+  save st.emit-source-markers, emit-source-markers
+
   sift pass-cache.elision
     case some
       take cached-elision
@@ -4456,6 +4529,17 @@ task emit-rust-pass
 
       miss flex idle, 0
 
+    flex top-marker, ''
+
+    case st.emit-source-markers
+      save top-marker, top-level-source-marker(kept, statement-file)
+      save st.last-marker-file, statement-file
+      save st.last-marker-line, 0
+
+      case is-present(top-marker)
+        firm kept-span, statement-span-of(kept)
+        save st.last-marker-line, add(kept-span.start.line, 1)
+
     firm turns-before, st.parallel-turns.length
     flex text, ''
 
@@ -4472,7 +4556,12 @@ task emit-rust-pass
       save turn-index, add(turn-index, 1)
 
     case is-present(text)
-      body.push(text)
+      fork
+        case is-present(top-marker)
+          body.push('{top-marker}\n{text}')
+        miss
+          body.push(text)
+
       body-files.push(statement-file)
 
   # each task a guarded loop calls unchecked, once more with
@@ -4495,9 +4584,30 @@ task emit-rust-pass
             save fast-copy.name, '{fast-name}-fast'
           miss flex idle, 0
 
-        firm fast-turns-before, st.parallel-turns.length
+        flex fast-marker, ''
 
-        body.push(emit-unchecked(fast-copy, st, facts))
+        case st.emit-source-markers
+          save fast-marker, top-level-source-marker(fast-fn, fast-file)
+          save st.last-marker-file, fast-file
+          save st.last-marker-line, 0
+
+          case is-present(fast-marker)
+            firm fast-span, statement-span-of(fast-fn)
+            save st.last-marker-line, add(fast-span.start.line, 1)
+
+        firm fast-turns-before, st.parallel-turns.length
+        firm fast-text
+          emit-unchecked
+            bind fn, fast-copy
+            bind st
+            bind facts
+
+        fork
+          case and(is-present(fast-text), is-present(fast-marker))
+            body.push('{fast-marker}\n{fast-text}')
+          miss
+            body.push(fast-text)
+
         body-files.push(fast-file)
 
         flex fast-turn-index, fast-turns-before
@@ -4549,9 +4659,31 @@ task emit-rust-pass
 
           miss flex idle, 0
 
-        firm raising-turns-before, st.parallel-turns.length
+        flex raising-marker, ''
 
-        body.push(emit-statement(instance-copy, 0, st, facts))
+        case st.emit-source-markers
+          save raising-marker, top-level-source-marker(raising-fn, raising-file)
+          save st.last-marker-file, raising-file
+          save st.last-marker-line, 0
+
+          case is-present(raising-marker)
+            firm raising-span, statement-span-of(raising-fn)
+            save st.last-marker-line, add(raising-span.start.line, 1)
+
+        firm raising-turns-before, st.parallel-turns.length
+        firm raising-text
+          emit-statement
+            bind node, instance-copy
+            bind depth, 0
+            bind st
+            bind facts
+
+        fork
+          case and(is-present(raising-text), is-present(raising-marker))
+            body.push('{raising-marker}\n{raising-text}')
+          miss
+            body.push(raising-text)
+
         body-files.push(raising-file)
 
         flex raising-turn-index, raising-turns-before
@@ -5948,6 +6080,145 @@ task rust-unformatted-flag-enabled, mark private
 
   back true
 
+# Shared Rust emission pipeline parameterized by opt-in
+# `emit-source-markers`, ensuring `emit-rust` stays byte-identical
+# when markers are disabled while `emit-rust-with-source-map` runs
+# the exact same formatting and assembly steps.
+task emit-rust-source
+  mark private
+  take handed, like list, like statement
+  take wake, like list, like wake-group
+  take units, like boolean
+  take fail
+    like task
+      take reason, like text
+      like boolean
+      halt failure
+  take format-output, like boolean
+  take emit-source-markers, like boolean
+  like text
+
+  # every fact and the emission of both passes read one STAMPED
+  # copy, each place a node of its own (D011 rule 4)
+  flex program, stamp-places(handed)
+  flex context, new-context()
+  flex ast-reuse, analyze-ast-reuse(program)
+  flex sharing, analyze-form-sharing(program)
+  flex generic-forms, generic-instantiated-forms(program)
+  flex pass-cache, new-rust-pass-cache()
+
+  # Seed initial-boxed from static form-sharing analysis AND
+  # generic-instantiated-forms upfront (with unshared forms kept
+  # boxable) so programs with generic clones converge on pass 1
+  # whenever pass 1 discovers zero newly cloned forms beyond the
+  # static sharing prediction.
+  flex initial-boxed
+    flags-of
+      target-boxable-forms-with-generics
+        bind program
+        bind ast-reusable, ast-reuse.reusable
+        bind sharing-unshared, sharing.unshared
+        bind cloned, sharing.hot-shared
+        bind generic-forms
+        bind record-generic, is-above(generic-forms.length, 0)
+  flex record
+    make rust-clone-record
+      bind forms, make hash
+      bind generic, false
+  flex first
+    emit-rust-pass
+      bind handed, program
+      bind wake
+      bind boxed-forms, initial-boxed
+      bind sharing
+      bind record
+      bind context
+      bind pass-cache
+      bind fail
+      bind emit-source-markers
+  flex text, first
+
+  case not(rust-single-pass-flag-enabled())
+    flex cloned, keys-of(record.forms)
+    flex target-boxed
+      flags-of
+        target-boxable-forms-with-generics
+          bind program
+          bind ast-reusable, ast-reuse.reusable
+          bind sharing-unshared, sharing.unshared
+          bind cloned
+          bind generic-forms
+          bind record-generic, record.generic
+    firm all-boxed-safe, is-flag-subset(initial-boxed, target-boxed)
+    firm skip-extra-boxing-pass
+      and
+        all-boxed-safe
+        or(units, is-above(program.length, 250))
+    firm needs-second-pass
+      and
+        not(same-flag-sets(initial-boxed, target-boxed))
+        not(skip-extra-boxing-pass)
+
+    case needs-second-pass
+      flex again
+        make rust-clone-record
+          bind forms, make hash
+          bind generic, false
+      save text
+        emit-rust-pass
+          bind handed, program
+          bind wake
+          bind boxed-forms, target-boxed
+          bind sharing
+          bind record, again
+          bind context
+          bind pass-cache
+          bind fail
+          bind emit-source-markers
+
+  firm skip-format, or(not(format-output), rust-unformatted-flag-enabled())
+
+  case units
+    case skip-format
+      back text
+
+    flex marked-formatted
+      format-unit-marked-code
+        bind code, text
+        bind max-width, 96
+        bind single-quotes-strings, false
+        bind indent-width, 4
+    firm rendered-marked
+      render-document-file
+        bind node, verbatim-document(marked-formatted)
+        bind line-width, 96
+        bind indent-step, 4
+    back rendered-marked.text
+
+  case skip-format
+    back unmarked(text)
+
+  flex plan
+    make-emission-plan
+      bind owner-module, 'rust'
+      bind target, rust-target()
+      bind line-width, 96
+  flex chunks, make list
+
+  chunks.push(make-legacy-chunk(unmarked(text), false))
+
+  flex empty-footer, like list, like text
+    make list
+
+  firm assembled
+    assemble-emission-file
+      bind plan
+      bind legacy-chunks, chunks
+      bind include-inline-helpers, false
+      bind footer-lines, empty-footer
+
+  back assembled.text
+
 # ---- the entries ----
 # a whole program as one Rust module. `units` keeps each
 # module's statements marked, for the caller to write one file
@@ -5967,85 +6238,49 @@ task emit-rust
     fall true
   like text
 
-  # every fact and the emission of both passes read one STAMPED
-  # copy, each place a node of its own (D011 rule 4)
-  flex program, stamp-places(handed)
-  flex context, new-context()
-  flex ast-reuse, analyze-ast-reuse(program)
-  flex sharing, analyze-form-sharing(program)
-  flex generic-forms, generic-instantiated-forms(program)
-  flex pass-cache, new-rust-pass-cache()
+  back
+    emit-rust-source
+      bind handed
+      bind wake
+      bind units
+      bind fail
+      bind format-output
+      bind emit-source-markers, false
 
-  # Seed initial-boxed from static form-sharing analysis AND
-  # generic-instantiated-forms upfront (with unshared forms kept
-  # boxable) so programs with generic clones converge on pass 1
-  # whenever pass 1 discovers zero newly cloned forms beyond the
-  # static sharing prediction.
-  flex initial-boxed
-    flags-of
-      target-boxable-forms-with-generics program
-        ast-reuse.reusable
-        sharing.unshared
-        sharing.hot-shared
-        generic-forms
-        is-above(generic-forms.length, 0)
-  flex record
-    make rust-clone-record
-      bind forms, make hash
-      bind generic, false
-  flex first
-    emit-rust-pass(program, wake, initial-boxed, sharing, record, context, pass-cache, fail)
-  flex text, first
+# Emit a whole program as Rust source paired with its ECMA-426 v3
+# `.rs.map` JSON source map built on the final post-formatted Rust
+# text so generated line numbers match rustc/panic locations
+# exactly.
+task emit-rust-with-source-map
+  take handed, like list, like statement
+  take wake, like list, like wake-group
+  take units, like boolean
+  take fail
+    like task
+      take reason, like text
+      like boolean
+      halt failure
+  take generated-file, like text
+  take strip-markers, like boolean
+    fall true
+  take format-output, like boolean
+    fall true
+  like rust-source-map-output
 
-  case not(rust-single-pass-flag-enabled())
-    flex cloned, keys-of(record.forms)
-    flex target-boxed
-      flags-of
-        target-boxable-forms-with-generics program
-          ast-reuse.reusable
-          sharing.unshared
-          cloned
-          generic-forms
-          record.generic
-    firm all-boxed-safe, is-flag-subset(initial-boxed, target-boxed)
-    firm skip-extra-boxing-pass
-      and
-        all-boxed-safe
-        or(units, is-above(program.length, 250))
-    firm needs-second-pass
-      and
-        not(same-flag-sets(initial-boxed, target-boxed))
-        not(skip-extra-boxing-pass)
+  firm emitted-rust
+    emit-rust-source
+      bind handed
+      bind wake
+      bind units
+      bind fail
+      bind format-output
+      bind emit-source-markers, true
 
-    case needs-second-pass
-      flex again
-        make rust-clone-record
-          bind forms, make hash
-          bind generic, false
-      save text
-        emit-rust-pass(program, wake, target-boxed, sharing, again, context, pass-cache, fail)
-
-  firm skip-format, or(not(format-output), rust-unformatted-flag-enabled())
-
-  case units
-    case skip-format
-      back text
-
-    flex marked-formatted, format-unit-marked-code(text, 96, false, 4)
-    back render-document-file(verbatim-document(marked-formatted), 96, 4).text
-
-  case skip-format
-    back unmarked(text)
-
-  flex plan, make-emission-plan('rust', rust-target(), 96)
-  flex chunks, make list
-
-  chunks.push(make-legacy-chunk(unmarked(text), false))
-
-  flex empty-footer, like list, like text
-    make list
-
-  back assemble-emission-file(plan, chunks, false, empty-footer).text
+  back
+    build-rust-source-map
+      bind rust-code, emitted-rust
+      bind generated-file
+      bind strip-markers
 
 # Complete C ABI Rust library and C99 header emission outcome.
 form rust-library-emission

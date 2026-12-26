@@ -1,0 +1,391 @@
+# Rust ECMA-426 Source Map v3 (`.rs.map`) parser and builder.
+#
+# Scans `// @fate <file>:<line>[:<column>][ <symbol>]` source
+# markers emitted alongside generated Rust items and statements,
+# optionally strips the marker comments, and builds a standard
+# ECMA-426 v3 JSON source map with exact post-strip 0-based
+# generated line and column coordinates.
+
+load @fate/base/list
+  find list
+  find join
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find split
+  find starts-with
+  find strip-prefix
+  find substring
+  find trim
+  find trim-end
+
+load @fate/base/text/unicode
+  find to-runes
+
+load @fate/compiler/compile/typescript/source-map
+  find make-source-map-builder
+  find add-mapping
+  find build-source-map
+  find serialize-source-map-json
+
+# Parsed `// @fate <file>:<line>[:<column>][ <symbol>]` source
+# location marker with 1-based line and column coordinates.
+form fate-marker
+  link file, like text
+  link line, like number
+  link column, like number
+  link symbol, like text
+
+# Final Rust source code paired with its serialized ECMA-426 v3
+# JSON source map and total emitted mapping count.
+form rust-source-map-output
+  link code, like text
+  link source-map-json, like text
+  link mapping-count, like number
+
+# Marker comment prefix recognized by `parse-fate-marker-line`.
+firm fate-marker-prefix, '// @fate '
+
+# Clamp a negative coordinate to zero for 0-based source map
+# output.
+task clamp-zero, mark private
+  take value, like number
+  like number
+
+  case is-below(value, 0)
+    back 0
+
+  back value
+
+# Count leading ASCII space and tab columns on a generated Rust
+# line in a single O(K) pass over runes.
+task leading-whitespace-count, mark private
+  take line, like text
+  like number
+
+  firm runes, to-runes(line)
+  flex offset, 0
+
+  walk runes
+    take code
+
+    fork
+      case or(is-same(code, 32), is-same(code, 9))
+        save offset, add(offset, 1)
+      miss halt
+
+  back offset
+
+# Parse a strict positive decimal integer from
+# `runes[start..end]`, returning -1 on empty, non-digit, zero,
+# or oversized spans.
+task parse-positive-integer, mark private
+  take runes, like list number
+  take start-index, like number
+  take end-index, like number
+  like number
+
+  case is-minimum(start-index, end-index)
+    back -1
+
+  firm width, subtract(end-index, start-index)
+
+  case is-above(width, 12)
+    back -1
+
+  flex cursor, start-index
+  flex total, 0
+
+  walk case, is-below(cursor, end-index)
+    firm code, runes.get(cursor)
+
+    case not(and(is-minimum(code, 48), is-maximum(code, 57)))
+      back -1
+
+    save total, add(multiply(total, 10), subtract(code, 48))
+    save cursor, add(cursor, 1)
+
+  case is-maximum(total, 0)
+    back -1
+
+  back total
+
+# Find the rightmost index of `target-code` in
+# `runes[0..limit]`, or -1 when absent.
+task last-rune-index-before, mark private
+  take runes, like list number
+  take limit, like number
+  take target-code, like number
+  like number
+
+  flex cursor, subtract(limit, 1)
+
+  walk case, is-minimum(cursor, 0)
+    case is-same(runes.get(cursor), target-code)
+      back cursor
+
+    save cursor, subtract(cursor, 1)
+
+  back -1
+
+# True when `runes[start..end]` contains `/` or `\`, indicating
+# an earlier colon belongs to a directory or drive prefix rather
+# than a malformed `:<line>:<column>` pair.
+task has-path-separator, mark private
+  take runes, like list number
+  take start-index, like number
+  take end-index, like number
+  like boolean
+
+  flex cursor, start-index
+
+  walk case, is-below(cursor, end-index)
+    firm code, runes.get(cursor)
+
+    case or(is-same(code, 47), is-same(code, 92))
+      back true
+
+    save cursor, add(cursor, 1)
+
+  back false
+
+# Parse `<file>:<line>[:<column>]` from the right so Windows
+# drive colons (`C:\...`) and Unix paths containing colons or
+# spaces parse unambiguously.
+task parse-location-part, mark private
+  take location, like text
+  take symbol, like text
+  like maybe fate-marker
+
+  firm runes, to-runes(location)
+  firm total-length, runes.length
+
+  case is-maximum(total-length, 2)
+    back make none
+
+  firm last-colon
+    last-rune-index-before
+      bind runes
+      bind limit, total-length
+      bind target-code, 58
+
+  case is-maximum(last-colon, 0)
+    back make none
+
+  firm last-number
+    parse-positive-integer
+      bind runes
+      bind start-index, add(last-colon, 1)
+      bind end-index, total-length
+
+  case is-below(last-number, 1)
+    back make none
+
+  firm previous-colon
+    last-rune-index-before
+      bind runes
+      bind limit, last-colon
+      bind target-code, 58
+
+  flex file-end, last-colon
+  flex line-number, last-number
+  flex column-number, 1
+
+  case is-minimum(previous-colon, 0)
+    firm maybe-line
+      parse-positive-integer
+        bind runes
+        bind start-index, add(previous-colon, 1)
+        bind end-index, last-colon
+
+    fork
+      case is-minimum(maybe-line, 1)
+        save file-end, previous-colon
+        save line-number, maybe-line
+        save column-number, last-number
+      case not(has-path-separator(runes, add(previous-colon, 1), last-colon))
+        back make none
+      miss
+        void
+
+  firm file-path
+    substring
+      bind value, location
+      bind start-index, 0
+      bind end-index, file-end
+
+  case is-absent(trim(file-path))
+    back make none
+
+  back
+    make some
+      make fate-marker
+        bind file, file-path
+        bind line, line-number
+        bind column, column-number
+        bind symbol
+
+# Parse a single Rust comment line of the form
+# `// @fate <file>:<line>[:<column>][ <symbol>]`, returning
+# `none` for non-marker or malformed lines.
+task parse-fate-marker-line
+  take line, like text
+  like maybe fate-marker
+
+  firm trimmed, trim(line)
+
+  case not(starts-with(trimmed, fate-marker-prefix))
+    back make none
+
+  firm body, trim(strip-prefix(trimmed, fate-marker-prefix))
+
+  case is-absent(body)
+    back make none
+
+  # First try parsing the full body as
+  # `<file>:<line>[:<column>]` with no trailing symbol so paths
+  # containing spaces parse directly without splitting on path
+  # spaces.
+  sift parse-location-part(body, '')
+    case some
+      take direct-marker
+      back make some, direct-marker
+
+    case none
+      firm body-runes, to-runes(body)
+
+      firm last-space
+        last-rune-index-before
+          bind runes, body-runes
+          bind limit, body-runes.length
+          bind target-code, 32
+
+      case is-maximum(last-space, 0)
+        back make none
+
+      firm location-raw
+        substring
+          bind value, body
+          bind start-index, 0
+          bind end-index, last-space
+
+      firm symbol-text
+        substring
+          bind value, body
+          bind start-index, add(last-space, 1)
+          bind end-index, body-runes.length
+
+      case is-absent(symbol-text)
+        back make none
+
+      back parse-location-part(trim-end(location-raw), symbol-text)
+
+# True when `raw-line` closes a top-level Rust item at column 0
+# so following unannotated runtime helpers never inherit the
+# preceding function's last `.fate` marker.
+task is-top-level-closing-line, mark private
+  take raw-line, like text
+  like boolean
+
+  back
+    or
+      is-same(raw-line, '\}')
+      is-same(raw-line, '\};')
+
+# Scan emitted Rust source in a single O(N) pass over lines,
+# resolving every non-empty generated Rust line under its active
+# `// @fate` marker and encoding a standard ECMA-426 v3 JSON
+# source map. When `strip-markers` is `true`, marker comments
+# are removed from `code` and generated line numbers match the
+# stripped output exactly.
+task build-rust-source-map
+  take rust-code, like text
+  take generated-file, like text
+  take strip-markers, like boolean
+  like rust-source-map-output
+
+  firm builder, make-source-map-builder(generated-file)
+
+  case is-absent(rust-code)
+    firm empty-map, build-source-map(builder)
+
+    back
+      make rust-source-map-output
+        bind code, ''
+        bind source-map-json, serialize-source-map-json(empty-map)
+        bind mapping-count, 0
+
+  firm input-lines, split(rust-code, '\n')
+
+  flex output-lines, like list text
+    make list
+
+  flex active-marker, like maybe fate-marker
+    make none
+
+  flex output-line-index, 0
+  flex mapping-count, 0
+
+  walk input-lines
+    take raw-line
+
+    sift parse-fate-marker-line(raw-line)
+      case some
+        take marker
+
+        save active-marker, make some, marker
+
+        case not(strip-markers)
+          output-lines.push(raw-line)
+
+          save output-line-index, add(output-line-index, 1)
+
+      case none
+        output-lines.push(raw-line)
+
+        firm trimmed, trim(raw-line)
+
+        fork
+          case is-absent(trimmed)
+            save active-marker, make none
+          miss
+            sift active-marker
+              case some
+                take current
+
+                flex symbol-name, like maybe text
+                  make none
+
+                case is-present(current.symbol)
+                  save symbol-name, make some, current.symbol
+
+                add-mapping
+                  bind builder
+                  bind generated-line, output-line-index
+                  bind generated-column, leading-whitespace-count(raw-line)
+                  bind source-file, current.file
+                  bind source-line, clamp-zero(subtract(current.line, 1))
+                  bind source-column, clamp-zero(subtract(current.column, 1))
+                  bind name, symbol-name
+
+                save mapping-count, add(mapping-count, 1)
+
+              case none
+                void
+
+            case is-top-level-closing-line(raw-line)
+              save active-marker, make none
+
+        save output-line-index, add(output-line-index, 1)
+
+  firm built-map, build-source-map(builder)
+  firm source-map-json, serialize-source-map-json(built-map)
+  firm final-code, join(output-lines, '\n')
+
+  back
+    make rust-source-map-output
+      bind code, final-code
+      bind source-map-json
+      bind mapping-count

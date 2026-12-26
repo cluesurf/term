@@ -73,6 +73,9 @@ load @fate/base/text
   find last-index-of
   find substring
   find replace-all
+  find trim, name driver-trim
+  find to-lower-case, name driver-to-lower-case
+  find contains, name driver-text-contains
 
 load @fate/base/ordering
   find from-texts
@@ -931,8 +934,68 @@ task defer-driver-diagnostics, mark private
 
   back make none
 
-# THE FIVE PHASES IN ORDER, each answering early with a refusal
-# (or the fast roll), or handing the run on
+task driver-fail-fast-enabled
+  mark private
+  like boolean
+
+  flex raw, ''
+
+  fork
+    case has-variable('FATE_FAIL_FAST')
+      save raw, variable('FATE_FAIL_FAST')
+    case has-variable('TERM_FAIL_FAST')
+      save raw, variable('TERM_FAIL_FAST')
+    miss
+      back false
+
+  firm lowered, driver-to-lower-case(driver-trim(raw))
+
+  back or(is-same(lowered, '1'), is-same(lowered, 'true'))
+
+task driver-diagnostic-key
+  mark private
+  take item, like diagnostic
+  like text
+
+  back '{item.file}:{item.span.start.line}:{item.span.start.column}:{item.name}:{item.message}'
+
+task driver-is-poisoned-diagnostic
+  mark private
+  take item, like diagnostic
+  like boolean
+
+  firm lowered, driver-to-lower-case(item.message)
+
+  back
+    or
+      driver-text-contains(lowered, '<error>')
+      driver-text-contains(lowered, 'error-type')
+      driver-text-contains(lowered, 'poisoned type')
+
+task push-unique-diagnostics
+  mark private
+  take target, like list, like diagnostic
+  take seen
+    like hash
+      like text
+      like boolean
+  take items, like list, like diagnostic
+  take filter-poisoned, like boolean
+
+  walk items
+    take item
+
+    case and(filter-poisoned, driver-is-poisoned-diagnostic(item))
+      turn next
+
+    firm key, driver-diagnostic-key(item)
+
+    case not(seen.has(key))
+      seen.set(key, true)
+      target.push(item)
+
+# THE FIVE PHASES IN ORDER, each answering early under fail-fast
+# (or the fast roll), or accumulating independent phase errors
 task run-program
   take input, like program-input
   take given, like driver-given
@@ -940,6 +1003,14 @@ task run-program
 
   firm run, start-run(input, given)
   firm deck-of, given.deck-of
+  firm fail-fast, driver-fail-fast-enabled()
+  flex phase-errors, like list, like diagnostic
+    make list
+  flex seen-phase-errors
+    like hash
+      like text
+      like boolean
+    make hash
 
   # the gate. check/overload.ts's tables are written as the
   # binding left them, once it ran, refused or not
@@ -976,15 +1047,23 @@ task run-program
         bind mark, mark-of(input.file)
         bind target-environment, input.env
 
-    case is-above(lowered.refusals.length, 0)
-      back driver-refusal(run, lowered.refusals)
+    fork
+      case is-above(lowered.refusals.length, 0)
+        push-unique-diagnostics
+          bind target, phase-errors
+          bind seen, seen-phase-errors
+          bind items, lowered.refusals
+          bind filter-poisoned, false
 
-    save run.program, lowered.program
+        case fail-fast
+          back driver-refusal(run, phase-errors)
+      miss
+        save run.program, lowered.program
 
-    # the run is a root only of a program that was given one
-    case and(lowered.lowered, input.has-roots)
-      firm root-name, 'run'
-      save run.roots.{root-name}, true
+        # the run is a root only of a program that was given one
+        case and(lowered.lowered, input.has-roots)
+          firm root-name, 'run'
+          save run.roots.{root-name}, true
 
   # On non-Rust CLI builds that import `@fate/base/log`, keep
   # `configure-from-cli` as an exported root so the generated
@@ -1023,7 +1102,17 @@ task run-program
   sift gated.refused
     case some
       take found
-      back driver-refusal(run, found)
+
+      case is-same(phase-errors.length, 0)
+        back driver-refusal(run, found)
+
+      push-unique-diagnostics
+        bind target, phase-errors
+        bind seen, seen-phase-errors
+        bind items, found
+        bind filter-poisoned, true
+
+      back driver-refusal(run, phase-errors)
     case none
       firm nothing, 0
 
@@ -1047,27 +1136,72 @@ task run-program
       bind switches, given.switches
       bind proofs, proofs-in
   firm typed, program-types(run, types-in)
+  flex types-failed, false
 
   sift typed.refused
     case some
       take found
-      back driver-refusal(run, found)
+
+      save types-failed, true
+
+      firm had-prior-before-types, is-above(phase-errors.length, 0)
+
+      push-unique-diagnostics
+        bind target, phase-errors
+        bind seen, seen-phase-errors
+        bind items, found
+        bind filter-poisoned, had-prior-before-types
+
+      case fail-fast
+        back driver-refusal(run, phase-errors)
     case none
       firm nothing, 0
 
-  sift typed.roll
-    case some
-      take fast
-      back
-        make driver-answer
-          bind refused, make none
-          bind roll, make some, fast
-          bind pending, make none
-          bind run, run
-          bind uncertified, 0
+  case and(not(types-failed), is-same(phase-errors.length, 0))
+    sift typed.roll
+      case some
+        take fast
+        back
+          make driver-answer
+            bind refused, make none
+            bind roll, make some, fast
+            bind pending, make none
+            bind run, run
+            bind uncertified, 0
 
-    case none
-      firm nothing, 0
+      case none
+        firm nothing, 0
+
+  case types-failed
+    case not(input.draft)
+      fork
+        mark unsafe
+
+        firm after-types-warnings-in
+          make warnings-given
+            bind deck-of, deck-of
+            bind same-node, given.same-node
+            bind scoped, false
+        firm after-types-warned, program-warnings(run, after-types-warnings-in)
+
+        sift after-types-warned.refused
+          case some
+            take found
+
+            push-unique-diagnostics
+              bind target, phase-errors
+              bind seen, seen-phase-errors
+              bind items, found
+              bind filter-poisoned, true
+          case none
+            firm nothing, 0
+
+      halt take
+        take ignored-warning-error
+        firm recovered-warning, ignored-warning-error
+
+    set-emit-proofs-verified(true)
+    back driver-refusal(run, phase-errors)
 
   # the proofs
   set-emit-proofs-verified(true)
@@ -1082,13 +1216,32 @@ task run-program
           sift defer-driver-diagnostics(run, found)
             case some
               take safety-errors
-              set-emit-proofs-verified(true)
-              back driver-refusal(run, safety-errors)
+
+              firm had-prior-draft-proof, is-above(phase-errors.length, 0)
+
+              push-unique-diagnostics
+                bind target, phase-errors
+                bind seen, seen-phase-errors
+                bind items, safety-errors
+                bind filter-poisoned, had-prior-draft-proof
+
+              case fail-fast
+                set-emit-proofs-verified(true)
+                back driver-refusal(run, phase-errors)
             case none
               firm ignored-draft-proof-errors, 0
         miss
-          set-emit-proofs-verified(true)
-          back driver-refusal(run, found)
+          firm had-prior-proof, is-above(phase-errors.length, 0)
+
+          push-unique-diagnostics
+            bind target, phase-errors
+            bind seen, seen-phase-errors
+            bind items, found
+            bind filter-poisoned, had-prior-proof
+
+          case fail-fast
+            set-emit-proofs-verified(true)
+            back driver-refusal(run, phase-errors)
     case none
       firm nothing, 0
 
@@ -1097,7 +1250,7 @@ task run-program
     make warnings-given
       bind deck-of, deck-of
       bind same-node, given.same-node
-      bind scoped, input.scoped
+      bind scoped, and(input.scoped, is-same(phase-errors.length, 0))
   firm warned, program-warnings(run, warnings-in)
 
   sift warned.refused
@@ -1109,15 +1262,30 @@ task run-program
           sift defer-driver-diagnostics(run, found)
             case some
               take safety-errors
-              set-emit-proofs-verified(true)
-              back driver-refusal(run, safety-errors)
+
+              firm had-prior-draft-warn, is-above(phase-errors.length, 0)
+
+              push-unique-diagnostics
+                bind target, phase-errors
+                bind seen, seen-phase-errors
+                bind items, safety-errors
+                bind filter-poisoned, had-prior-draft-warn
             case none
               firm ignored-draft-warning-errors, 0
         miss
-          set-emit-proofs-verified(true)
-          back driver-refusal(run, found)
+          firm had-prior-warn, is-above(phase-errors.length, 0)
+
+          push-unique-diagnostics
+            bind target, phase-errors
+            bind seen, seen-phase-errors
+            bind items, found
+            bind filter-poisoned, had-prior-warn
     case none
       firm nothing, 0
+
+  case is-above(phase-errors.length, 0)
+    set-emit-proofs-verified(true)
+    back driver-refusal(run, phase-errors)
 
   # the emit
   flex root-names, make list
@@ -1557,24 +1725,66 @@ task build-graph
     take point
     save point-table.{point}, true
 
+  firm fail-fast, driver-fail-fast-enabled()
   flex no-warnings, make list
+  flex mill-errors, like list, like diagnostic
+    make list
+  flex seen-mill-errors
+    like hash
+      like text
+      like boolean
+    make hash
+  flex had-mill-failure, false
 
   walk graph.sources
     take unit
     firm one-milled, milled(unit, template-set.templates, template-set.template-key)
+
     case not(one-milled.ok)
       # read, never written: the mill cache holds this answer
-      flex mill-errors, make list
-      walk one-milled.diagnostics
-        take mill-error
-        mill-errors.push(mill-error)
+      save had-mill-failure, true
 
-      back
-        make graph-built
-          bind refused, make some, mill-errors
-          bind answer, make none
-          bind warnings, no-warnings
-          bind twins, make none
+      push-unique-diagnostics
+        bind target, mill-errors
+        bind seen, seen-mill-errors
+        bind items, one-milled.diagnostics
+        bind filter-poisoned, false
+
+      case is-unequal(unit.file, source.file)
+        sift reading.parse-memo
+          case some
+            take memo
+            release-one-shot-file(memo, unit.file)
+          case none
+            firm ignored-failed-release, 0
+
+      case fail-fast
+        sift reading.parse-memo
+          case some
+            take memo
+            release-one-shot-parses(memo, source.file)
+          case none
+            firm ignored-fast-release, 0
+
+        back
+          make graph-built
+            bind refused, make some, mill-errors
+            bind answer, make none
+            bind warnings, no-warnings
+            bind twins, make none
+
+      turn next
+
+    case had-mill-failure
+      case is-unequal(unit.file, source.file)
+        sift reading.parse-memo
+          case some
+            take memo
+            release-one-shot-file(memo, unit.file)
+          case none
+            firm ignored-post-fail-release, 0
+
+      turn next
 
     # the entry module's own top-level functions are the
     # compiled unit's public surface; under tree-shaking its
@@ -1641,6 +1851,14 @@ task build-graph
       release-one-shot-parses(memo, source.file)
     case none
       firm nothing, 0
+
+  case or(had-mill-failure, is-above(mill-errors.length, 0))
+    back
+      make graph-built
+        bind refused, make some, mill-errors
+        bind answer, make none
+        bind warnings, no-warnings
+        bind twins, make none
 
   # pre-typecheck AST generation for `mark twin`, `mark ext`,
   # `mark simp` (checked in full by the kernel)

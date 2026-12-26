@@ -1,0 +1,972 @@
+# Sealed `@fate/base` prefix store builder for workspace and
+# install caches.
+#
+# Walks `<workspace-root>/deck/base/code/**/*.fate`, computes
+# the deterministic `stdlib-merkle-root`, sweeps portable
+# `@fate/base` entries from `<cache-dir>/unit/<unit-slug>` and
+# `<cache-dir>/mill/<mill-slug>`, rejects any entry containing
+# machine-local or non-stdlib paths, writes `base-store.beam`
+# and `base-store.pin.json` atomically, and round-trip verifies
+# the sealed archive before returning.
+
+load @fate/base/bytes
+  find byte-at-or, name seal-byte-at-or
+  find from-text, name seal-bytes-from-text
+  find length, name seal-bytes-length
+
+load @fate/base/cryptography/digest
+  find digest-sha256-text, name seal-sha256-text
+
+load @fate/base/file/blocking
+  find exists, name seal-path-exists
+  find list, name seal-list-entries
+  find path-entry
+  find read, name seal-read-file
+  find rename-path, name seal-rename-path
+  find stat, name seal-stat-path
+  find write-path, name seal-write-path
+
+load @fate/base/file/create
+  find make-folder, name seal-make-folder
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/json
+  find array-item, name seal-json-array-item
+  find array-size, name seal-json-array-size
+  find as-text, name seal-json-as-text
+  find field-text, name seal-json-field-text
+  find from-number, name seal-json-from-number
+  find from-text, name seal-json-from-text
+  find get-field, name seal-json-get-field
+  find is-array, name seal-json-is-array
+  find is-object, name seal-json-is-object
+  find is-text, name seal-json-is-text
+  find make-object, name seal-json-make-object
+  find parse, name seal-json-parse
+  find set-field, name seal-json-set-field
+
+load @fate/base/json/indent
+  find stringify-indented, name seal-stringify-indented
+
+load @fate/base/list
+  find list
+  find sort, name seal-list-sort
+
+load @fate/base/ordering
+  find from-texts, name seal-compare-texts
+  find ordering
+
+load @fate/base/path
+  find join, name seal-path-join
+
+load @fate/base/process/current
+  find read, name seal-read-process
+
+load @fate/base/text
+  find contains, name seal-text-contains
+  find ends-with, name seal-ends-with
+  find rune-count, name seal-rune-count
+  find split, name seal-text-split
+  find starts-with, name seal-starts-with
+  find substring, name seal-substring
+
+load @fate/command/work/cache/compile-store
+  find cache-home
+  find compiler-version
+
+load @fate/command/work/cache/entry-layout
+  find is-entry-name
+  find key-of-name
+  find version-slug
+
+load @fate/compiler/compile/cache/base-store
+  find build-sealed-base-store
+  find compute-stdlib-merkle-root
+  find make-sealed-base-store-entry
+  find make-sealed-base-store-pin
+  find mount-sealed-base-store-file
+  find sealed-base-store-entry
+  find sealed-base-store-entry-count
+  find sealed-base-store-schema-version
+  find write-sealed-base-store-file
+
+load @fate/compiler/compile/cache/store
+  find hash-fields
+
+load @fate/compiler/term/hash
+  find hash-key
+
+# Portable deck-root delimiter used inside separate-unit
+# entries.
+firm seal-root-mark, '␞'
+
+# Canonical prefix for portable `@fate/base` source paths.
+firm seal-base-code-prefix, '␞@fate/base␞/code/'
+
+# Outcome of building and round-trip verifying a sealed
+# `@fate/base` workspace store.
+form sealed-base-store-summary
+  link ok, like boolean
+  link entry-count, like number
+  link module-count, like number
+  link bytes, like number
+  link beam-path, like text
+  link pin-path, like text
+  link compiler-digest, like text
+  link stdlib-merkle-root, like text
+  link message, like text
+
+# Classification outcome for one candidate cache entry.
+form classified-cache-entry, mark private
+  link accepted, like boolean
+  link module-key, like text
+
+task make-seal-failure, mark private
+  take beam-path, like text
+  take pin-path, like text
+  take compiler-digest, like text
+  take stdlib-merkle-root, like text
+  take module-count, like number
+  take message, like text
+  like sealed-base-store-summary
+
+  back
+    make sealed-base-store-summary
+      bind ok, false
+      bind entry-count, 0
+      bind module-count
+      bind bytes, 0
+      bind beam-path
+      bind pin-path
+      bind compiler-digest
+      bind stdlib-merkle-root
+      bind message
+
+task compare-path-entries, mark private
+  take left, like path-entry
+  take right, like path-entry
+  like ordering
+
+  back seal-compare-texts(left.name, right.name)
+
+task strip-source-extension, mark private
+  take file-name, like text
+  like text
+
+  firm total, seal-rune-count(file-name)
+
+  firm is-five-char-extension
+    or
+      seal-ends-with(file-name, '.fate')
+      seal-ends-with(file-name, '.term')
+      seal-ends-with(file-name, '.tree')
+
+  case is-five-char-extension
+    back
+      seal-substring
+        bind value, file-name
+        bind start-index, 0
+        bind end-index, subtract(total, 5)
+
+  back file-name
+
+task register-stdlib-mill-keys, mark private
+  take known-mill-keys, like hash text, text
+  take mill-version, like text
+  take full-path, like text
+  take module-key, like text
+  take content-digest, like text
+
+  firm scan-full-key
+    hash-fields
+      make list
+        mill-version
+        'scan'
+        full-path
+        content-digest
+
+  firm lean-full-key
+    hash-fields
+      make list
+        mill-version
+        'lean:{full-path}\0\0'
+        content-digest
+
+  firm plain-full-key
+    hash-fields
+      make list
+        mill-version
+        '{full-path}\0\0'
+        content-digest
+
+  firm scan-portable-key
+    hash-fields
+      make list
+        mill-version
+        'scan'
+        module-key
+        content-digest
+
+  firm lean-portable-key
+    hash-fields
+      make list
+        mill-version
+        'lean:{module-key}\0\0'
+        content-digest
+
+  known-mill-keys.set(scan-full-key, module-key)
+  known-mill-keys.set(lean-full-key, module-key)
+  known-mill-keys.set(plain-full-key, module-key)
+  known-mill-keys.set(scan-portable-key, module-key)
+  known-mill-keys.set(lean-portable-key, module-key)
+
+task walk-stdlib-sources, mark private
+  take current-directory, like text
+  take relative-prefix, like text
+  take mill-version, like text
+  take module-digests, like hash text, text
+  take known-mill-keys, like hash text, text
+
+  flex entries, like list path-entry
+    make list
+
+  fork
+    mark unsafe
+    save entries
+      seal-list-sort seal-list-entries(current-directory)
+        compare-path-entries
+
+  halt take
+    take problem
+
+    back
+
+  walk entries
+    take entry
+
+    firm full-path, seal-path-join(current-directory, entry.name)
+
+    sift entry.kind
+      case directory
+        flex next-prefix, entry.name
+
+        case is-present(relative-prefix)
+          save next-prefix, '{relative-prefix}/{entry.name}'
+
+        walk-stdlib-sources
+          bind current-directory, full-path
+          bind relative-prefix, next-prefix
+          bind mill-version
+          bind module-digests
+          bind known-mill-keys
+
+      case file
+        case seal-ends-with(entry.name, '.fate')
+          firm stem, strip-source-extension(entry.name)
+          flex relative-module, stem
+
+          case is-present(relative-prefix)
+            save relative-module, '{relative-prefix}/{stem}'
+
+          firm module-key, '@fate/base/{relative-module}'
+
+          fork
+            mark unsafe
+            firm source-text, seal-read-file(full-path)
+            firm source-digest, seal-sha256-text(source-text)
+            firm content-digest, hash-key(source-text)
+
+            module-digests.set(module-key, source-digest)
+
+            register-stdlib-mill-keys
+              bind known-mill-keys
+              bind mill-version
+              bind full-path
+              bind module-key
+              bind content-digest
+
+          halt take
+            take read-problem
+
+            turn next
+
+      case link
+        turn next
+      case other
+        turn next
+
+task has-machine-local-path, mark private
+  take payload-text, like text
+  like boolean
+
+  back
+    or
+      seal-text-contains(payload-text, '/Users/')
+      seal-text-contains(payload-text, '/home/')
+      seal-text-contains(payload-text, '/Volumes/')
+      seal-text-contains(payload-text, 'C:\\')
+      seal-text-contains(payload-text, 'c:\\')
+      seal-text-contains(payload-text, 'C:/')
+      seal-text-contains(payload-text, 'c:/')
+      seal-text-contains(payload-text, '/private/var/')
+      seal-text-contains(payload-text, '/var/folders/')
+      seal-text-contains(payload-text, '~/')
+      seal-text-contains(payload-text, '@warm/seed')
+      seal-text-contains(payload-text, 'untrusted:')
+
+task has-non-base-root-mark, mark private
+  take value, like text
+  like boolean
+
+  case not(seal-text-contains(value, seal-root-mark))
+    back false
+
+  firm segments, seal-text-split(value, seal-root-mark)
+  firm limit, subtract(segments.length, 1)
+  flex position, 1
+
+  walk case, is-below(position, limit)
+    firm deck-name, segments.get(position)
+
+    case is-different(deck-name, '@fate/base')
+      back true
+
+    save position, add(position, 2)
+
+  back false
+
+task has-non-base-deck-path, mark private
+  take value, like text
+  like boolean
+
+  back
+    or
+      seal-text-contains(value, '@fate/compiler')
+      seal-text-contains(value, '@fate/command')
+      seal-text-contains(value, '@fate/machine')
+      seal-text-contains(value, '@fate/package')
+      seal-text-contains(value, '@fate/grammar')
+      seal-text-contains(value, '@fate/language-server')
+      seal-text-contains(value, '@fate/runtime')
+      seal-text-contains(value, '@fate/platform')
+      seal-text-contains(value, '@fate/native')
+      seal-text-contains(value, '@fate/audit')
+      seal-text-contains(value, '@fate/benchmark')
+      seal-text-contains(value, '@fate/data')
+      seal-text-contains(value, '@fate/device')
+      seal-text-contains(value, '@fate/math')
+      seal-text-contains(value, '@fate/proof')
+      seal-text-contains(value, '@fate/test')
+      seal-text-contains(value, '@term/')
+
+task is-lower-hex-32, mark private
+  take value, like text
+  like boolean
+
+  firm octets, seal-bytes-from-text(value)
+
+  case is-different(seal-bytes-length(octets), 32)
+    back false
+
+  flex position, 0
+
+  walk case, is-below(position, 32)
+    firm octet
+      seal-byte-at-or
+        bind value, octets
+        bind index, position
+        bind fallback, 0
+
+    firm is-digit, and(is-minimum(octet, 48), is-maximum(octet, 57))
+
+    firm is-lower-hex
+      and
+        is-minimum(octet, 97)
+        is-maximum(octet, 102)
+
+    case not(or(is-digit, is-lower-hex))
+      back false
+
+    save position, add(position, 1)
+
+  back true
+
+task canonical-base-module-from-portable-path, mark private
+  take portable-path, like text
+  like text
+
+  case not(seal-starts-with(portable-path, seal-base-code-prefix))
+    back ''
+
+  firm prefix-length, seal-rune-count(seal-base-code-prefix)
+  firm total-length, seal-rune-count(portable-path)
+
+  case is-maximum(total-length, prefix-length)
+    back ''
+
+  firm relative-file
+    seal-substring
+      bind value, portable-path
+      bind start-index, prefix-length
+      bind end-index, total-length
+
+  firm relative-module, strip-source-extension(relative-file)
+
+  case is-absent(relative-module)
+    back ''
+
+  back '@fate/base/{relative-module}'
+
+task reject-cache-entry, mark private
+  like classified-cache-entry
+
+  back
+    make classified-cache-entry
+      bind accepted, false
+      bind module-key, ''
+
+task accept-cache-entry, mark private
+  take module-key, like text
+  like classified-cache-entry
+
+  back
+    make classified-cache-entry
+      bind accepted, true
+      bind module-key
+
+task classify-portable-value, mark private
+  take portable-value, like text
+  like classified-cache-entry
+
+  case is-absent(portable-value)
+    back reject-cache-entry()
+
+  case seal-starts-with(portable-value, 'trace:')
+    case is-same(portable-value, 'trace:')
+      back accept-cache-entry('')
+    case has-non-base-root-mark(portable-value)
+      back reject-cache-entry()
+
+    firm tail
+      seal-substring
+        bind value, portable-value
+        bind start-index, 6
+        bind end-index, seal-rune-count(portable-value)
+
+    walk seal-text-split(tail, '\n')
+      take trace-line
+
+      case is-absent(trace-line)
+        turn next
+      case not(seal-starts-with(trace-line, '␞@fate/base␞/'))
+        back reject-cache-entry()
+
+    back accept-cache-entry('')
+
+  case is-lower-hex-32(portable-value)
+    back accept-cache-entry('')
+  case has-non-base-root-mark(portable-value)
+    back reject-cache-entry()
+
+  case seal-starts-with(portable-value, '{')
+    fork
+      mark unsafe
+      firm inner, seal-json-parse(portable-value)
+
+      case seal-json-is-object(inner)
+        firm files-field, seal-json-get-field(inner, 'files')
+
+        case seal-json-is-array(files-field)
+          firm file-count, seal-json-array-size(files-field)
+
+          case is-same(file-count, 0)
+            back reject-cache-entry()
+
+          flex single-module, ''
+          flex file-index, 0
+
+          walk case, is-below(file-index, file-count)
+            firm file-pair, seal-json-array-item(files-field, file-index)
+
+            case not(seal-json-is-array(file-pair))
+              back reject-cache-entry()
+            case is-below(seal-json-array-size(file-pair), 1)
+              back reject-cache-entry()
+
+            firm path-node, seal-json-array-item(file-pair, 0)
+
+            case not(seal-json-is-text(path-node))
+              back reject-cache-entry()
+
+            firm portable-path, seal-json-as-text(path-node)
+
+            firm canonical-module
+              canonical-base-module-from-portable-path(portable-path)
+
+            case is-absent(canonical-module)
+              back reject-cache-entry()
+
+            case is-same(file-count, 1)
+              save single-module, canonical-module
+
+            save file-index, add(file-index, 1)
+
+          back accept-cache-entry(single-module)
+
+        case has-non-base-deck-path(portable-value)
+          back reject-cache-entry()
+
+        firm explicit-module, seal-json-field-text(inner, 'module')
+
+        case seal-starts-with(explicit-module, '@fate/base/')
+          back accept-cache-entry(explicit-module)
+
+    halt take
+      take parse-problem
+
+      firm _ignored-inner, true
+
+  case has-non-base-deck-path(portable-value)
+    back reject-cache-entry()
+
+  firm mentions-base
+    or
+      seal-text-contains(portable-value, '␞@fate/base␞')
+      seal-text-contains(portable-value, '@fate/base/')
+
+  case not(mentions-base)
+    back reject-cache-entry()
+
+  firm direct-canonical
+    canonical-base-module-from-portable-path(portable-value)
+
+  case is-present(direct-canonical)
+    back accept-cache-entry(direct-canonical)
+
+  firm is-direct-module-token
+    and
+      seal-starts-with(portable-value, '@fate/base/')
+      not(seal-text-contains(portable-value, ' '))
+      not(seal-text-contains(portable-value, '\n'))
+
+  case is-direct-module-token
+    back accept-cache-entry(portable-value)
+
+  back accept-cache-entry('')
+
+task classify-cache-payload, mark private
+  take kind, like text
+  take content-key, like text
+  take payload-text, like text
+  take known-mill-keys, like hash text, text
+  like classified-cache-entry
+
+  case has-machine-local-path(payload-text)
+    back reject-cache-entry()
+
+  fork
+    mark unsafe
+    firm parsed, seal-json-parse(payload-text)
+
+    case not(seal-json-is-object(parsed))
+      back reject-cache-entry()
+
+    firm portable-field, seal-json-get-field(parsed, 'portable')
+
+    case seal-json-is-text(portable-field)
+      back classify-portable-value(seal-json-as-text(portable-field))
+
+    firm matches-known-mill
+      and
+        is-same(kind, 'mill')
+        known-mill-keys.has(content-key)
+
+    case matches-known-mill
+      firm matched-module, known-mill-keys.get-or(content-key, '')
+      back accept-cache-entry(matched-module)
+
+    back reject-cache-entry()
+
+  halt take
+    take problem
+
+    back reject-cache-entry()
+
+task collect-sealed-entries-for-kind, mark private
+  take cache-root, like text
+  take kind, like text
+  take slug, like text
+  take known-mill-keys, like hash text, text
+  take collected, like list sealed-base-store-entry
+
+  firm slug-directory
+    seal-path-join(seal-path-join(cache-root, kind), slug)
+
+  case not(seal-path-exists(slug-directory))
+    back
+
+  flex shards, like list path-entry
+    make list
+
+  fork
+    mark unsafe
+    save shards
+      seal-list-sort(seal-list-entries(slug-directory), compare-path-entries)
+
+  halt take
+    take problem
+
+    back
+
+  walk shards
+    take shard
+
+    sift shard.kind
+      case directory
+        firm shard-directory, seal-path-join(slug-directory, shard.name)
+
+        flex files, like list path-entry
+          make list
+
+        fork
+          mark unsafe
+          save files
+            seal-list-sort(seal-list-entries(shard-directory), compare-path-entries)
+
+        halt take
+          take shard-problem
+
+          turn next
+
+        walk files
+          take file-entry
+
+          sift file-entry.kind
+            case file
+              case not(is-entry-name(file-entry.name))
+                turn next
+
+              firm content-key, key-of-name(file-entry.name)
+              firm entry-file, seal-path-join(shard-directory, file-entry.name)
+
+              fork
+                mark unsafe
+                firm payload-text, seal-read-file(entry-file)
+
+                firm verdict
+                  classify-cache-payload
+                    bind kind
+                    bind content-key
+                    bind payload-text
+                    bind known-mill-keys
+
+                case verdict.accepted
+                  firm sealed-entry
+                    make-sealed-base-store-entry
+                      bind kind
+                      bind content-key
+                      bind module-key, verdict.module-key
+                      bind payload-text
+
+                  collected.push(sealed-entry)
+
+              halt take
+                take read-problem
+
+                turn next
+
+            case directory
+              turn next
+            case link
+              turn next
+            case other
+              turn next
+
+      case file
+        turn next
+      case link
+        turn next
+      case other
+        turn next
+
+task format-pin-json, mark private
+  take compiler-digest, like text
+  take stdlib-merkle-root, like text
+  take entry-count, like number
+  take entries-merkle-root, like text
+  take manifest-sha256, like text
+  like text
+
+  flex record, seal-json-make-object()
+
+  save record
+    seal-json-set-field
+      bind value, record
+      bind key, 'schema_version'
+      bind field, seal-json-from-number(sealed-base-store-schema-version)
+
+  save record
+    seal-json-set-field
+      bind value, record
+      bind key, 'compiler_digest'
+      bind field, seal-json-from-text(compiler-digest)
+
+  save record
+    seal-json-set-field
+      bind value, record
+      bind key, 'stdlib_merkle_root'
+      bind field, seal-json-from-text(stdlib-merkle-root)
+
+  save record
+    seal-json-set-field
+      bind value, record
+      bind key, 'entry_count'
+      bind field, seal-json-from-number(entry-count)
+
+  save record
+    seal-json-set-field
+      bind value, record
+      bind key, 'entries_merkle_root'
+      bind field, seal-json-from-text(entries-merkle-root)
+
+  save record
+    seal-json-set-field
+      bind value, record
+      bind key, 'manifest_sha256'
+      bind field, seal-json-from-text(manifest-sha256)
+
+  back '{seal-stringify-indented(record, 2)}\n'
+
+# Build, atomically persist, and round-trip verify a sealed
+# `@fate/base` prefix store (`base-store.beam` and
+# `base-store.pin.json`) for `workspace-root`.
+task seal-workspace-base-store, mark async
+  take workspace-root, like text
+  take cache-dir, like text
+    fall ''
+  take out-dir, like text
+    fall ''
+  like sealed-base-store-summary
+
+  flex resolved-cache-directory, cache-dir
+
+  case is-absent(resolved-cache-directory)
+    save resolved-cache-directory, cache-home()
+
+  flex resolved-output-directory, out-dir
+
+  case is-absent(resolved-output-directory)
+    save resolved-output-directory
+      seal-path-join
+        seal-path-join(seal-path-join(workspace-root, '.base'), '@fate')
+        'code'
+
+  firm beam-path
+    seal-path-join(resolved-output-directory, 'base-store.beam')
+
+  firm pin-path
+    seal-path-join(resolved-output-directory, 'base-store.pin.json')
+
+  firm compiler-digest, compiler-version('unit')
+  firm mill-version, compiler-version('mill')
+  firm unit-slug, version-slug(compiler-digest)
+  firm mill-slug, version-slug(mill-version)
+
+  firm stdlib-code-directory
+    seal-path-join
+      seal-path-join(seal-path-join(workspace-root, 'deck'), 'base')
+      'code'
+
+  case not(seal-path-exists(stdlib-code-directory))
+    back
+      make-seal-failure
+        bind beam-path
+        bind pin-path
+        bind compiler-digest
+        bind stdlib-merkle-root, ''
+        bind module-count, 0
+        bind message
+          'stdlib source directory not found at {stdlib-code-directory}'
+
+  flex module-digests, like hash text, text
+    make hash
+
+  flex known-mill-keys, like hash text, text
+    make hash
+
+  walk-stdlib-sources
+    bind current-directory, stdlib-code-directory
+    bind relative-prefix, ''
+    bind mill-version
+    bind module-digests
+    bind known-mill-keys
+
+  firm module-count, module-digests.length
+
+  case is-same(module-count, 0)
+    back
+      make-seal-failure
+        bind beam-path
+        bind pin-path
+        bind compiler-digest
+        bind stdlib-merkle-root, ''
+        bind module-count, 0
+        bind message
+          'no @fate/base .fate modules found under {stdlib-code-directory}'
+
+  firm stdlib-root, compute-stdlib-merkle-root(module-digests)
+
+  flex entries, like list sealed-base-store-entry
+    make list
+
+  collect-sealed-entries-for-kind
+    bind cache-root, resolved-cache-directory
+    bind kind, 'unit'
+    bind slug, unit-slug
+    bind known-mill-keys
+    bind collected, entries
+
+  collect-sealed-entries-for-kind
+    bind cache-root, resolved-cache-directory
+    bind kind, 'mill'
+    bind slug, mill-slug
+    bind known-mill-keys
+    bind collected, entries
+
+  case is-same(entries.length, 0)
+    back
+      make-seal-failure
+        bind beam-path
+        bind pin-path
+        bind compiler-digest
+        bind stdlib-merkle-root, stdlib-root
+        bind module-count
+        bind message
+          'no portable @fate/base cache entries found under {resolved-cache-directory}'
+
+  firm expected-pin
+    make-sealed-base-store-pin
+      bind compiler-digest
+      bind stdlib-merkle-root, stdlib-root
+      bind schema-version, sealed-base-store-schema-version
+
+  firm built-store, build-sealed-base-store(expected-pin, entries)
+  firm manifest, built-store.manifest
+  firm current-process, seal-read-process()
+  firm process-identifier, current-process.id
+  firm temporary-beam-path, '{beam-path}.tmp.{process-identifier}'
+  firm temporary-pin-path, '{pin-path}.tmp.{process-identifier}'
+
+  fork
+    mark unsafe
+    seal-make-folder(resolved-output-directory)
+
+  halt take
+    take folder-problem
+
+    back
+      make-seal-failure
+        bind beam-path
+        bind pin-path
+        bind compiler-digest
+        bind stdlib-merkle-root, stdlib-root
+        bind module-count
+        bind message
+          'failed to create output directory {resolved-output-directory}: {folder-problem.note}'
+
+  firm wrote-beam
+    write-sealed-base-store-file
+      bind store, built-store
+      bind file-path, temporary-beam-path
+      wait true
+
+  case not(wrote-beam)
+    back
+      make-seal-failure
+        bind beam-path
+        bind pin-path
+        bind compiler-digest
+        bind stdlib-merkle-root, stdlib-root
+        bind module-count
+        bind message
+          'failed to encode or write temporary sealed store at {temporary-beam-path}'
+
+  case not(seal-rename-path(temporary-beam-path, beam-path))
+    back
+      make-seal-failure
+        bind beam-path
+        bind pin-path
+        bind compiler-digest
+        bind stdlib-merkle-root, stdlib-root
+        bind module-count
+        bind message, 'failed to atomically install sealed store at {beam-path}'
+
+  firm pin-body
+    format-pin-json
+      bind compiler-digest
+      bind stdlib-merkle-root, stdlib-root
+      bind entry-count, manifest.entry-count
+      bind entries-merkle-root, manifest.entries-merkle-root
+      bind manifest-sha256, manifest.manifest-sha256
+
+  case not(seal-write-path(temporary-pin-path, pin-body))
+    back
+      make-seal-failure
+        bind beam-path
+        bind pin-path
+        bind compiler-digest
+        bind stdlib-merkle-root, stdlib-root
+        bind module-count
+        bind message
+          'failed to write temporary pin sidecar at {temporary-pin-path}'
+
+  case not(seal-rename-path(temporary-pin-path, pin-path))
+    back
+      make-seal-failure
+        bind beam-path
+        bind pin-path
+        bind compiler-digest
+        bind stdlib-merkle-root, stdlib-root
+        bind module-count
+        bind message, 'failed to atomically install pin sidecar at {pin-path}'
+
+  flex beam-bytes, 0
+
+  fork
+    mark unsafe
+    firm beam-stat, seal-stat-path(beam-path)
+    save beam-bytes, beam-stat.size
+
+  halt take
+    take stat-problem
+
+    save beam-bytes, 0
+
+  firm verified, mount-sealed-base-store-file(beam-path, expected-pin)
+
+  case not(verified.mounted)
+    back
+      make-seal-failure
+        bind beam-path
+        bind pin-path
+        bind compiler-digest
+        bind stdlib-merkle-root, stdlib-root
+        bind module-count
+        bind message, 'round-trip verification failed: {verified.reason}'
+
+  firm verified-count, sealed-base-store-entry-count(verified.store)
+
+  back
+    make sealed-base-store-summary
+      bind ok, true
+      bind entry-count, verified-count
+      bind module-count
+      bind bytes, beam-bytes
+      bind beam-path
+      bind pin-path
+      bind compiler-digest
+      bind stdlib-merkle-root, stdlib-root
+      bind message
+        'sealed {verified-count} entries across {module-count} stdlib modules ({beam-bytes} bytes)'

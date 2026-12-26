@@ -1,0 +1,639 @@
+# Rust ECMA-426 Source Map v3 (`.rs.map`) tests covering:
+#
+# 1. `parse-fate-marker-line` on Unix paths, paths with spaces
+#    and colons, Windows drive paths, optional columns and
+#    symbols, and malformed negative controls.
+# 2. `build-rust-source-map` with `strip-markers = false` and
+#    `strip-markers = true`, round-tripping through
+#    `parse-source-map-json` and `resolve-position` across
+#    multi-line Rust expansions and post-strip line shifts.
+# 3. End-to-end compilation of a `.fate` program through
+#    `emit-rust-with-source-map` vs default `emit-rust`.
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains
+  find split
+
+load @fate/base/text/unicode
+  find to-runes
+
+load @fate/compiler/compile/program/entry
+  find text-request
+  find compile-text
+
+load @fate/compiler/compile/program/warnings
+  find wake-group
+
+load @fate/compiler/compile/rust/program
+  find emit-rust
+  find emit-rust-with-source-map
+
+load @fate/compiler/compile/rust/source-map
+  find fate-marker
+  find rust-source-map-output
+  find parse-fate-marker-line
+  find build-rust-source-map
+
+load @fate/compiler/compile/typescript/source-map
+  find source-map-v3
+  find parse-source-map-json
+  find resolve-position
+
+task fail-emit-callback, mark private
+  take reason, like text
+  like boolean
+
+  back false
+
+task find-line-containing, mark private
+  take code, like text
+  take needle, like text
+  like number
+
+  firm lines, split(code, '\n')
+  flex line-index, 0
+
+  walk lines
+    take line-text
+
+    case contains(line-text, needle)
+      back line-index
+
+    save line-index, add(line-index, 1)
+
+  back -1
+
+task first-non-whitespace-column, mark private
+  take line-text, like text
+  like number
+
+  firm runes, to-runes(line-text)
+  flex column, 0
+
+  walk runes
+    take code
+
+    fork
+      case or(is-same(code, 32), is-same(code, 9))
+        save column, add(column, 1)
+      miss halt
+
+  back column
+
+task matches-resolved-position, mark private
+  take map, like source-map-v3
+  take generated-line, like number
+  take generated-column, like number
+  take expected-file, like text
+  take expected-line, like number
+  take expected-column, like number
+  take expected-symbol, like text
+  like boolean
+
+  firm resolved
+    resolve-position
+      bind map
+      bind target-line, generated-line
+      bind target-column, generated-column
+
+  sift resolved
+    case none
+      back false
+
+    case some
+      take found
+
+      case is-different(found.source-file, expected-file)
+        back false
+      case is-different(found.original-line, expected-line)
+        back false
+
+      case
+        and
+          is-minimum(expected-column, 0)
+          is-different(found.original-column, expected-column)
+
+        back false
+
+      case is-present(expected-symbol)
+        sift found.name
+          case some
+            take actual-name
+            back is-same(actual-name, expected-symbol)
+          case none
+            back false
+
+      back true
+
+task sample-fate-program, mark private
+  like text
+
+  firm source
+    role fate
+      form ledger-entry
+        link amount, like number
+        link bonus, like number
+
+      task compute-total
+        take left, like number
+        take right, like number
+        like number
+
+        firm doubled, multiply(left, 2)
+        firm adjusted, add(doubled, right)
+        firm total, add(adjusted, doubled)
+        back total
+
+      task score-entry
+        take item, like ledger-entry
+        like number
+
+        back compute-total(item.amount, item.bonus)
+
+  back '{source}\n'
+
+# ---- 1. Marker line parser unit & negative-control tests ----
+
+test 'parse-fate-marker-line parses unix, spaced, colon, and windows paths with optional column and symbol'
+  sift
+    parse-fate-marker-line('// @fate code/ledger.fate:12:4 compute-total')
+
+    case some
+      take marker
+
+      want is-same(marker.file, 'code/ledger.fate')
+      want is-same(marker.line, 12)
+      want is-same(marker.column, 4)
+      want is-same(marker.symbol, 'compute-total')
+
+    case none
+      want false
+
+  sift parse-fate-marker-line('    // @fate code/ledger.fate:18:5')
+    case some
+      take marker
+
+      want is-same(marker.file, 'code/ledger.fate')
+      want is-same(marker.line, 18)
+      want is-same(marker.column, 5)
+      want is-absent(marker.symbol)
+
+    case none
+      want false
+
+  sift parse-fate-marker-line('// @fate code/ledger.fate:7 run-main')
+    case some
+      take marker
+
+      want is-same(marker.file, 'code/ledger.fate')
+      want is-same(marker.line, 7)
+      want is-same(marker.column, 1)
+      want is-same(marker.symbol, 'run-main')
+
+    case none
+      want false
+
+  sift parse-fate-marker-line('// @fate code/ledger.fate:7')
+    case some
+      take marker
+
+      want is-same(marker.file, 'code/ledger.fate')
+      want is-same(marker.line, 7)
+      want is-same(marker.column, 1)
+      want is-absent(marker.symbol)
+
+    case none
+      want false
+
+  sift
+    parse-fate-marker-line '// @fate /workspace/my project/v1:2/main.fate:42:9 run-task'
+
+    case some
+      take marker
+
+      want is-same(marker.file, '/workspace/my project/v1:2/main.fate')
+      want is-same(marker.line, 42)
+      want is-same(marker.column, 9)
+      want is-same(marker.symbol, 'run-task')
+
+    case none
+      want false
+
+  sift
+    parse-fate-marker-line '// @fate /workspace/my project/v1:2/main.fate:42:9'
+
+    case some
+      take marker
+
+      want is-same(marker.file, '/workspace/my project/v1:2/main.fate')
+      want is-same(marker.line, 42)
+      want is-same(marker.column, 9)
+      want is-absent(marker.symbol)
+
+    case none
+      want false
+
+  sift
+    parse-fate-marker-line '// @fate C:\\projects\\my app\\main.fate:15:3 handle-input'
+
+    case some
+      take marker
+
+      want is-same(marker.file, 'C:\\projects\\my app\\main.fate')
+      want is-same(marker.line, 15)
+      want is-same(marker.column, 3)
+      want is-same(marker.symbol, 'handle-input')
+
+    case none
+      want false
+
+  sift
+    parse-fate-marker-line('// @fate C:\\projects\\my app\\main.fate:15:3')
+
+    case some
+      take marker
+
+      want is-same(marker.file, 'C:\\projects\\my app\\main.fate')
+      want is-same(marker.line, 15)
+      want is-same(marker.column, 3)
+      want is-absent(marker.symbol)
+
+    case none
+      want false
+
+test 'parse-fate-marker-line rejects malformed and non-marker lines'
+  firm invalid-lines
+    make list
+      ''
+      '// plain rust comment'
+      '// @fate'
+      '// @fate   '
+      '// @fate code/app.fate'
+      '// @fate :10:2'
+      '// @fate    :10:2'
+      '// @fate code/app.fate:0:1'
+      '// @fate code/app.fate:-5:1'
+      '// @fate code/app.fate:10:0'
+      '// @fate code/app.fate:abc:1'
+      '// @fate code/app.fate:10:abc'
+      '// @fate code/app.fate:10:2 extra tokens'
+      'let note = "// @fate code/app.fate:1:1";'
+
+  walk invalid-lines
+    take bad-line
+
+    sift parse-fate-marker-line(bad-line)
+      case some
+        want false
+      case none
+        want true
+
+# ---- 2. Builder round-trip & strip-markers line shift tests ----
+
+test 'build-rust-source-map maps multi-line expansions and shifts lines accurately when stripping markers'
+  firm sample-rust
+    text
+      // @fate code/math.fate:4:1 compute-total
+      fn compute_total(left: i64, right: i64) -> i64 \{
+          // @fate code/math.fate:8:5
+          let expanded =
+              left
+                  + right;
+          // @fate code/math.fate:11:5
+          expanded
+      \}
+
+      fn runtime_helper() -> i64 \{
+          0
+      \}
+
+  firm unstripped
+    build-rust-source-map
+      bind rust-code, sample-rust
+      bind generated-file, 'target/math.rs'
+      bind strip-markers, false
+
+  want is-same(unstripped.code, sample-rust)
+  want
+    contains(unstripped.code, '// @fate code/math.fate:4:1 compute-total')
+  want is-above(unstripped.mapping-count, 0)
+  want contains(unstripped.source-map-json, '"version":3')
+
+  sift parse-source-map-json(unstripped.source-map-json)
+    case none
+      want false
+
+    case some
+      take parsed-unstripped
+
+      want is-same(parsed-unstripped.version, 3)
+      want is-same(parsed-unstripped.file, 'target/math.rs')
+
+      # Line 1: `fn compute_total(...)` -> code/math.fate
+      # 0-based (3, 0)
+      want
+        matches-resolved-position
+          bind map, parsed-unstripped
+          bind generated-line, 1
+          bind generated-column, 0
+          bind expected-file, 'code/math.fate'
+          bind expected-line, 3
+          bind expected-column, 0
+          bind expected-symbol, 'compute-total'
+
+      # Lines 3, 4, 5: multi-line expansion -> code/math.fate
+      # 0-based (7, 4)
+      want
+        matches-resolved-position
+          bind map, parsed-unstripped
+          bind generated-line, 3
+          bind generated-column, 4
+          bind expected-file, 'code/math.fate'
+          bind expected-line, 7
+          bind expected-column, 4
+          bind expected-symbol, ''
+      want
+        matches-resolved-position
+          bind map, parsed-unstripped
+          bind generated-line, 4
+          bind generated-column, 8
+          bind expected-file, 'code/math.fate'
+          bind expected-line, 7
+          bind expected-column, 4
+          bind expected-symbol, ''
+      want
+        matches-resolved-position
+          bind map, parsed-unstripped
+          bind generated-line, 5
+          bind generated-column, 12
+          bind expected-file, 'code/math.fate'
+          bind expected-line, 7
+          bind expected-column, 4
+          bind expected-symbol, ''
+
+      # Line 7: `expanded` -> code/math.fate 0-based (10, 4)
+      want
+        matches-resolved-position
+          bind map, parsed-unstripped
+          bind generated-line, 7
+          bind generated-column, 4
+          bind expected-file, 'code/math.fate'
+          bind expected-line, 10
+          bind expected-column, 4
+          bind expected-symbol, ''
+
+      # Negative control: unannotated helper after top-level `}`
+      # must not inherit a marker.
+      firm helper-line
+        find-line-containing(unstripped.code, 'fn runtime_helper')
+
+      want is-minimum(helper-line, 0)
+
+      firm helper-resolved
+        resolve-position
+          bind map, parsed-unstripped
+          bind target-line, helper-line
+          bind target-column, 0
+
+      sift helper-resolved
+        case some
+          want false
+        case none
+          want true
+
+  firm stripped
+    build-rust-source-map
+      bind rust-code, sample-rust
+      bind generated-file, 'target/math.rs'
+      bind strip-markers, true
+
+  want not(contains(stripped.code, '// @fate'))
+  want is-same(stripped.mapping-count, unstripped.mapping-count)
+
+  sift parse-source-map-json(stripped.source-map-json)
+    case none
+      want false
+
+    case some
+      take parsed-stripped
+
+      # Line 0 (was 1): `fn compute_total(...)`
+      want
+        matches-resolved-position
+          bind map, parsed-stripped
+          bind generated-line, 0
+          bind generated-column, 0
+          bind expected-file, 'code/math.fate'
+          bind expected-line, 3
+          bind expected-column, 0
+          bind expected-symbol, 'compute-total'
+
+      # Lines 1, 2, 3 (were 3, 4, 5): all 3 lines of multi-line
+      # expansion shifted by 2!
+      want
+        matches-resolved-position
+          bind map, parsed-stripped
+          bind generated-line, 1
+          bind generated-column, 4
+          bind expected-file, 'code/math.fate'
+          bind expected-line, 7
+          bind expected-column, 4
+          bind expected-symbol, ''
+      want
+        matches-resolved-position
+          bind map, parsed-stripped
+          bind generated-line, 2
+          bind generated-column, 8
+          bind expected-file, 'code/math.fate'
+          bind expected-line, 7
+          bind expected-column, 4
+          bind expected-symbol, ''
+      want
+        matches-resolved-position
+          bind map, parsed-stripped
+          bind generated-line, 3
+          bind generated-column, 12
+          bind expected-file, 'code/math.fate'
+          bind expected-line, 7
+          bind expected-column, 4
+          bind expected-symbol, ''
+
+      # Line 4 (was 7): `expanded` shifted by 3!
+      want
+        matches-resolved-position
+          bind map, parsed-stripped
+          bind generated-line, 4
+          bind generated-column, 4
+          bind expected-file, 'code/math.fate'
+          bind expected-line, 10
+          bind expected-column, 4
+          bind expected-symbol, ''
+
+      firm stripped-helper-line
+        find-line-containing(stripped.code, 'fn runtime_helper')
+
+      want is-minimum(stripped-helper-line, 0)
+
+      firm stripped-helper-resolved
+        resolve-position
+          bind map, parsed-stripped
+          bind target-line, stripped-helper-line
+          bind target-column, 0
+
+      sift stripped-helper-resolved
+        case some
+          want false
+        case none
+          want true
+
+  firm empty-output
+    build-rust-source-map
+      bind rust-code, ''
+      bind generated-file, 'target/empty.rs'
+      bind strip-markers, true
+
+  want is-absent(empty-output.code)
+  want is-same(empty-output.mapping-count, 0)
+  want contains(empty-output.source-map-json, '"version":3')
+
+# ---- 3. End-to-end Rust emission with source map tests ----
+
+test 'emit-rust-with-source-map emits valid v3 .rs.map and default emit-rust emits zero markers'
+  firm source-text, sample-fate-program()
+
+  firm compiled
+    compile-text(text-request('code/ledger.fate', source-text))
+
+  want compiled.ok
+
+  flex no-wake, like list wake-group
+    make list
+
+  firm default-rust
+    emit-rust
+      bind handed, compiled.program
+      bind wake, no-wake
+      bind units, false
+      bind fail, fail-emit-callback
+      bind format-output, true
+
+  want contains(default-rust, 'fn compute_total')
+  want not(contains(default-rust, '// @fate'))
+
+  firm mapped
+    emit-rust-with-source-map
+      bind handed, compiled.program
+      bind wake, no-wake
+      bind units, false
+      bind fail, fail-emit-callback
+      bind generated-file, 'target/ledger.rs'
+      bind strip-markers, true
+      bind format-output, true
+
+  want is-above(mapped.mapping-count, 0)
+  want not(contains(mapped.code, '// @fate'))
+  want contains(mapped.source-map-json, '"version":3')
+
+  sift parse-source-map-json(mapped.source-map-json)
+    case none
+      want false
+
+    case some
+      take parsed-map
+
+      want is-same(parsed-map.version, 3)
+      want is-same(parsed-map.file, 'target/ledger.rs')
+
+      firm compute-line, find-line-containing(mapped.code, 'fn compute_total')
+      firm doubled-line, find-line-containing(mapped.code, 'let doubled')
+      firm adjusted-line, find-line-containing(mapped.code, 'let adjusted')
+      firm score-line, find-line-containing(mapped.code, 'fn score_entry')
+      firm code-lines, split(mapped.code, '\n')
+
+      want is-minimum(compute-line, 0)
+      want is-above(doubled-line, compute-line)
+      want is-above(adjusted-line, doubled-line)
+      want is-above(score-line, adjusted-line)
+      want
+        matches-resolved-position
+          bind map, parsed-map
+          bind generated-line, compute-line
+          bind generated-column
+            first-non-whitespace-column(code-lines.get(compute-line))
+          bind expected-file, 'code/ledger.fate'
+          bind expected-line, 4
+          bind expected-column, -1
+          bind expected-symbol, 'compute-total'
+      want
+        matches-resolved-position
+          bind map, parsed-map
+          bind generated-line, doubled-line
+          bind generated-column
+            first-non-whitespace-column(code-lines.get(doubled-line))
+          bind expected-file, 'code/ledger.fate'
+          bind expected-line, 9
+          bind expected-column, -1
+          bind expected-symbol, ''
+      want
+        matches-resolved-position
+          bind map, parsed-map
+          bind generated-line, adjusted-line
+          bind generated-column
+            first-non-whitespace-column(code-lines.get(adjusted-line))
+          bind expected-file, 'code/ledger.fate'
+          bind expected-line, 10
+          bind expected-column, -1
+          bind expected-symbol, ''
+      want
+        matches-resolved-position
+          bind map, parsed-map
+          bind generated-line, score-line
+          bind generated-column
+            first-non-whitespace-column(code-lines.get(score-line))
+          bind expected-file, 'code/ledger.fate'
+          bind expected-line, 14
+          bind expected-column, -1
+          bind expected-symbol, 'score-entry'
+
+  firm preserved
+    emit-rust-with-source-map
+      bind handed, compiled.program
+      bind wake, no-wake
+      bind units, false
+      bind fail, fail-emit-callback
+      bind generated-file, 'target/ledger.rs'
+      bind strip-markers, false
+      bind format-output, true
+
+  want contains(preserved.code, '// @fate code/ledger.fate:')
+  want is-same(preserved.mapping-count, mapped.mapping-count)
+
+  sift parse-source-map-json(preserved.source-map-json)
+    case none
+      want false
+
+    case some
+      take parsed-preserved
+
+      firm preserved-doubled-line
+        find-line-containing(preserved.code, 'let doubled')
+
+      firm preserved-lines, split(preserved.code, '\n')
+
+      want is-minimum(preserved-doubled-line, 0)
+      want
+        matches-resolved-position
+          bind map, parsed-preserved
+          bind generated-line, preserved-doubled-line
+          bind generated-column
+            first-non-whitespace-column(preserved-lines.get(preserved-doubled-line))
+          bind expected-file, 'code/ledger.fate'
+          bind expected-line, 9
+          bind expected-column, -1
+          bind expected-symbol, ''

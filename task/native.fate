@@ -146,6 +146,7 @@ load ./native/cargo-config
   find build-cargo-config-toml
   find cargo-release-tuning
   find ensure-cargo-release-profile
+  find ensure-local-cargo-profile
 
 load ./native/emit-cache
   find compute-compiler-emit-digest
@@ -250,40 +251,35 @@ form native-builder
 # ---- basic helpers ----
 task fail-native
   take message, like text
-  like void
 
   error 'make:native: {message}'
   exit 1
 
 # Write `body` to `path` only when `path` is absent or its UTF-8
-# content differs, preserving mtime for Cargo incremental
-# caches. Fails via `fail-native` only when an actual write
-# error occurs.
+# content differs, preserving mtime for Cargo incremental caches
+# and writing atomically via a fresh inode so hardlinked
+# emit-cache objects are never mutated in place. Fails via
+# `fail-native` only when an actual write error occurs.
 task write-text-if-changed-or-fail
   take path, like text
   take body, like text
-  like void
 
-  fork test, path-exists(path)
-    hold
-      flex same, false
+  case path-exists(path)
+    flex same, false
 
-      fork
-        mark unsafe
-        save same, is-equal(read-file(path), body)
+    fork
+      mark unsafe
+      save same, is-same(read-file(path), body)
 
-      halt take
-        take _err
-        save same, false
+    halt take
+      take ignored-problem
 
-      fork test, same
-        hold back
+      save same, false
 
-  flex ok, write-path(path, body)
+    case same
+      back
 
-  fork test, not(ok)
-    hold
-      fail-native 'could not write {path}'
+  write-atomic-text-or-fail(path, body)
 
 task copy-text-if-changed-or-fail
   take from, like text
@@ -1250,30 +1246,6 @@ task can-run-target-on-host
   back false
 
 # ---- cargo config and JSON helpers ----
-task toml-basic
-  take value, like text
-  like text
-
-  firm bs, rune-to-text(92)
-  firm step1, replace-all(value, bs, '{bs}{bs}')
-
-  back replace-all(step1, '"', '{bs}"')
-
-task toml-path
-  take value, like text
-  like text
-
-  firm bs, rune-to-text(92)
-  firm unc, '{bs}{bs}?{bs}'
-  flex stripped, value
-
-  fork test, starts-with(stripped, unc)
-    hold
-      save stripped, substring(stripped, 4)
-
-  firm slashed, replace-all(stripped, bs, '/')
-  back replace-all(slashed, '"', '{bs}"')
-
 task write-cargo-config
   take crate-dir, like text
 
@@ -2091,45 +2063,54 @@ task scan-emitted-rust-workspace
 task copy-directory-without-target, mark private
   take source-directory, like text
   take destination-directory, like text
-  like void
 
   make-folder destination-directory
 
-  flex source-stack, like list, like text
+  flex source-stack, like list text
     make list
-  flex destination-stack, like list, like text
+
+  flex destination-stack, like list text
     make list
 
   source-stack.push source-directory
   destination-stack.push destination-directory
 
-  walk test
-    hook test, is-above(source-stack.length, 0)
-    hook hold
-      firm current-source, source-stack.pop()
-      firm current-destination, destination-stack.pop()
+  walk case, is-present(source-stack)
+    firm current-source, source-stack.pop()
+    firm current-destination, destination-stack.pop()
 
-      make-folder current-destination
+    make-folder current-destination
 
-      walk list-dir(current-source)
-        take entry
+    walk list-dir(current-source)
+      take entry
 
-        fork test, is-equal(entry.name, 'target')
-          hold turn next
+      case is-same(entry.name, 'target')
+        turn next
 
-        firm from-path, path-join(current-source, entry.name)
-        firm to-path, path-join(current-destination, entry.name)
+      firm from-path, path-join(current-source, entry.name)
+      firm to-path, path-join(current-destination, entry.name)
 
-        sift entry.kind
-          case directory
-            source-stack.push from-path
-            destination-stack.push to-path
-          case file
-            copy-path from-path, to-path
-          case link
-            copy-path from-path, to-path
-          case other
-            copy-path from-path, to-path
+      sift entry.kind
+        case directory
+          source-stack.push(from-path)
+          destination-stack.push(to-path)
+
+        case file
+          fork
+            case
+              or
+                ends-with(entry.name, '.rs')
+                ends-with(entry.name, '.toml')
+                ends-with(entry.name, '.lock')
+
+              copy-text-if-changed-or-fail(from-path, to-path)
+            miss
+              copy-path(from-path, to-path)
+
+        case link
+          copy-path(from-path, to-path)
+        case other
+          copy-path(from-path, to-path)
 
 # Copy an entire emitted Cargo workspace (manifests, `src/`,
 # optional `term_runtime/`, optional `term_shims/`, and optional
@@ -2139,84 +2120,92 @@ task export-rust-workspace
   take output-directory, like text
   like exported-workspace
 
-  make-folder output-directory
+  make-folder(output-directory)
 
   firm cargo-manifest, path-join(staged-directory, 'Cargo.toml')
 
-  fork test, not(path-exists(cargo-manifest))
-    hold
-      fail-native 'expected Cargo.toml in emitted workspace {staged-directory}'
+  case not(path-exists(cargo-manifest))
+    fail-native 'expected Cargo.toml in emitted workspace {staged-directory}'
 
-  copy-path cargo-manifest, path-join(output-directory, 'Cargo.toml')
+  copy-text-if-changed-or-fail cargo-manifest
+    path-join(output-directory, 'Cargo.toml')
 
   firm staged-lock, path-join(staged-directory, 'Cargo.lock')
 
-  fork test, not(path-exists(staged-lock))
-    hold
-      fail-native 'expected Cargo.lock in emitted crate {staged-directory}'
+  case not(path-exists(staged-lock))
+    fail-native('expected Cargo.lock in emitted crate {staged-directory}')
 
-  copy-path staged-lock, path-join(output-directory, 'Cargo.lock')
+  copy-text-if-changed-or-fail staged-lock
+    path-join(output-directory, 'Cargo.lock')
 
-  firm staged-toolchain, path-join(staged-directory, 'rust-toolchain.toml')
+  firm staged-toolchain
+    path-join(staged-directory, 'rust-toolchain.toml')
 
-  fork test, path-exists(staged-toolchain)
-    hold
-      copy-path staged-toolchain, path-join(output-directory, 'rust-toolchain.toml')
+  case path-exists(staged-toolchain)
+    copy-text-if-changed-or-fail staged-toolchain
+      path-join(output-directory, 'rust-toolchain.toml')
+
+  firm staged-build-script, path-join(staged-directory, 'build.rs')
+
+  case path-exists(staged-build-script)
+    copy-text-if-changed-or-fail staged-build-script
+      path-join(output-directory, 'build.rs')
 
   firm staged-source, path-join(staged-directory, 'src')
 
-  fork test, not(path-exists(staged-source))
-    hold
-      fail-native 'expected src/ directory in emitted crate {staged-directory}'
+  case not(path-exists(staged-source))
+    fail-native 'expected src/ directory in emitted crate {staged-directory}'
 
-  copy-directory-without-target staged-source, path-join(output-directory, 'src')
+  copy-directory-without-target staged-source
+    path-join(output-directory, 'src')
 
-  flex workspace-members, like list, like text
+  flex workspace-members, like list text
     make list
+
   firm staged-runtime, path-join(staged-directory, 'term_runtime')
 
-  fork test, is-directory-path(staged-runtime)
-    hold
-      firm output-runtime, path-join(output-directory, 'term_runtime')
+  case is-directory-path(staged-runtime)
+    firm output-runtime, path-join(output-directory, 'term_runtime')
 
-      copy-directory-without-target staged-runtime, output-runtime
+    copy-directory-without-target staged-runtime, output-runtime
 
-      fork test, path-exists(path-join(output-runtime, 'Cargo.toml'))
-        hold
-          workspace-members.push 'term_runtime'
+    case path-exists(path-join(output-runtime, 'Cargo.toml'))
+      workspace-members.push('term_runtime')
 
   firm staged-shims, path-join(staged-directory, 'term_shims')
 
-  fork test, is-directory-path(staged-shims)
-    hold
-      firm output-shims, path-join(output-directory, 'term_shims')
+  case is-directory-path(staged-shims)
+    firm output-shims, path-join(output-directory, 'term_shims')
 
-      copy-directory-without-target staged-shims, output-shims
+    copy-directory-without-target staged-shims, output-shims
 
-      fork test, path-exists(path-join(output-shims, 'Cargo.toml'))
-        hold
-          workspace-members.push 'term_shims'
+    case path-exists(path-join(output-shims, 'Cargo.toml'))
+      workspace-members.push('term_shims')
 
   firm staged-crates, path-join(staged-directory, 'crates')
 
-  fork test, is-directory-path(staged-crates)
-    hold
-      firm output-crates, path-join(output-directory, 'crates')
+  case is-directory-path(staged-crates)
+    firm output-crates, path-join(output-directory, 'crates')
 
-      copy-directory-without-target staged-crates, output-crates
+    copy-directory-without-target staged-crates, output-crates
 
-      walk list-dir(output-crates)
-        take entry
-        firm member-directory, path-join(output-crates, entry.name)
-        fork test
-          and
-            is-directory-path(member-directory)
-            path-exists(path-join(member-directory, 'Cargo.toml'))
-          hold
-            workspace-members.push 'crates/{entry.name}'
+    walk list-dir(output-crates)
+      take entry
+
+      firm member-directory, path-join(output-crates, entry.name)
+
+      case
+        and
+          is-directory-path(member-directory)
+          path-exists(path-join(member-directory, 'Cargo.toml'))
+
+        workspace-members.push('crates/{entry.name}')
 
   firm sorted-members, list-sort(workspace-members, from-texts)
-  back make exported-workspace, bind workspace-members, sorted-members
+
+  back
+    make exported-workspace
+      bind workspace-members, sorted-members
 
 # Verify `Cargo.lock` exists, is non-empty, and contains valid
 # lockfile package entries (`[[package]]` and `version =`).
@@ -3019,6 +3008,111 @@ task resolve-native-builder
       bind is-native, false
       bind artifact-hash, sha256-of-file(line-path)
 
+# Emits a staged Rust workspace into a fresh `tmp/native-emit/`
+# folder, partitions flat units when requested, verifies
+# workspace DAG acyclicity, and returns the staged crate
+# directory path.
+task emit-staged-rust-workspace
+  mark private
+  mark async
+  take root, like text
+  take call-dir, like text
+  take entry, like text
+  take builder, like native-builder
+  take emit-environment, like hash text, text
+  take profile, like text
+  take emit-units, like boolean
+  take use-workspace, like boolean
+  take release-profile, like release-cargo-profile
+  like text
+  firm emit-stage
+    make-emit-stage-directory
+      path-join(path-join(root, 'tmp'), 'native-emit')
+  flex args, like list text
+    make list
+  walk builder.prefix-arguments
+    take prefix-argument
+    args.push(prefix-argument)
+  args.push('build')
+  args.push(entry)
+  args.push('--emit')
+  args.push('rust')
+  case emit-units
+    args.push('--units')
+
+  fork
+    case is-same(profile, 'dev')
+      args.push('--dev')
+    case is-same(profile, 'release')
+      args.push('--release')
+  args.push('--compile')
+  args.push('--output')
+  args.push(emit-stage)
+  args.push('--color')
+  args.push('never')
+  args.push('--no-progress')
+  firm code
+    run-attached
+      bind command, builder.executable
+      bind argument-list, args
+      bind directory, call-dir
+      bind environment, emit-environment
+  case is-different(code, 0)
+    fail-native('term build --emit rust exited {code}')
+  flex staged-crates, like list text
+    make list
+
+  firm stage-entries, list-dir(emit-stage)
+  walk stage-entries
+    take entry-item
+    case ends-with(entry-item.name, '-cargo')
+      firm full, path-join(emit-stage, entry-item.name)
+      case
+        and
+          path-exists(path-join(full, 'Cargo.toml'))
+          path-exists(path-join(full, 'src/main.rs'))
+        staged-crates.push(full)
+  case is-different(staged-crates.length, 1)
+    fail-native 'expected one emitted cargo crate under {emit-stage}, found {staged-crates.length}'
+  firm staged, staged-crates.get(0)
+  case
+    and
+      use-workspace
+      not(path-exists(path-join(staged, 'crates')))
+    firm binary-stem, parse-package-name(path-join(staged, 'Cargo.toml'))
+    firm release-tuning
+      make cargo-release-tuning
+        bind lto, release-profile.lto
+        bind optimization-level, release-profile.opt-level
+        bind codegen-units, release-profile.codegen-units
+        bind strip, release-profile.strip
+        bind panic-mode, 'abort'
+
+    firm partitioned
+      partition-flat-units-to-workspace
+        bind crate-directory, staged
+        bind binary-name, binary-stem
+        bind tuning, release-tuning
+    case partitioned.partitioned
+      log 'make:native: partitioned flat units into {partitioned.crate-count} acyclic workspace crates ({partitioned.scc-count} SCCs)'
+      ensure-local-cargo-profile(path-join(staged, 'Cargo.toml'), profile)
+  case use-workspace
+    firm dag-check, verify-emitted-workspace-dag(staged)
+    case not(dag-check.ok)
+      fail-native 'emitted Rust workspace DAG cycle check failed: {dag-check.reason}'
+  case
+    or
+      is-absent(profile)
+      is-same(profile, 'release')
+    ensure-cargo-release-profile
+      bind cargo-manifest-path, path-join(staged, 'Cargo.toml')
+      bind optimization-level, release-profile.opt-level
+      bind lto, release-profile.lto
+      bind codegen-units, release-profile.codegen-units
+      bind strip, release-profile.strip
+
+  back staged
+
 task emit-crate-only, mark async
   take root, like text
   take out-arg, like text
@@ -3033,76 +3127,70 @@ task emit-crate-only, mark async
     fall true
   take single-crate-flag, like boolean
     fall false
-
   ensure-generated
-    bind root, root
+    bind root
     bind commit, true
     bind force, false
-
   firm strict-freshness
     bridge-flag-enabled('FATE_VERIFY_STRICT', 'TERM_VERIFY_STRICT')
+
   firm builder
     resolve-native-builder
-      bind root, root
+      bind root
       bind strict, strict-freshness
       bind self-replacing, false
   flex artifact-hash, builder.artifact-hash
-
   case not(builder.is-native)
     firm freshness, verify-host-line-freshness(root, strict-freshness)
-
     case not(freshness.ok)
       fail-native(freshness.reason)
-
     save artifact-hash, freshness.artifact-hash
-
   firm call-dir, path-join(root, 'deck/command')
   firm entry, cli-line-entry(call-dir)
   firm entry-absolute, path-join(call-dir, entry)
   firm work-dir, path-join(workspace-cache-directory(root), 'native')
   firm out-dir, resolve-path(caller-cwd(), out-arg)
-
   make-folder(work-dir)
   clean-parent-term-vars()
-
   firm monolith-mode
     bridge-flag-enabled('FATE_RELEASE_MONOLITH', 'TERM_RELEASE_MONOLITH')
+
   firm env-single-crate
     bridge-flag-enabled('FATE_RUST_SINGLE_CRATE', 'TERM_RUST_SINGLE_CRATE')
-  firm use-single-crate, or(single-crate-flag, env-single-crate, monolith-mode)
+  firm use-single-crate
+    or(single-crate-flag, env-single-crate, monolith-mode)
   firm use-workspace, and(workspace-flag, not(use-single-crate))
   firm effective-jobs, resolve-emit-jobs(jobs-arg)
-  firm crate-target, read-bridge-variable('FATE_RUST_CRATE_TARGET', 'TERM_RUST_CRATE_TARGET')
+  firm crate-target
+    read-bridge-variable('FATE_RUST_CRATE_TARGET', 'TERM_RUST_CRATE_TARGET')
   firm release-profile, resolve-release-cargo-profile(true)
   firm cache-configuration
     resolve-emit-cache-configuration
       bind repository-root, root
       bind caller-directory, caller-cwd()
       bind requested-directory, emit-cache-arg
-      bind no-emit-cache, no-emit-cache
-
+      bind no-emit-cache
   flex workspace-mode-label, 'workspace'
-
   case not(use-workspace)
     save workspace-mode-label, 'single-crate'
-
   firm target-flags
     'mode={workspace-mode-label};toolchain={trim(toolchain)};crate-target={crate-target};opt={release-profile.opt-level};lto={release-profile.lto};cgu={release-profile.codegen-units};strip={release-profile.strip}'
+
   firm compiler-digest
     compute-compiler-emit-digest
       bind repository-root, root
       bind builder-artifact-hash, artifact-hash
-      bind toolchain, toolchain
+      bind toolchain
   firm started, now-instant().to-epoch-milliseconds()
   firm closure-fingerprint
     scan-fate-module-closure
       bind repository-root, root
-      bind entry-absolute, entry-absolute
-      bind compiler-digest, compiler-digest
-      bind target-flags, target-flags
-
-  # Fast path: content-addressed emit cache hit skips Rust lowering/codegen
-  # completely and materializes cached `.rs` and Cargo files in milliseconds.
+      bind entry-absolute
+      bind compiler-digest
+      bind target-flags
+  # Fast path: content-addressed emit cache hit skips Rust
+  # lowering/codegen completely and materializes cached `.rs`
+  # and Cargo files in milliseconds.
   case cache-configuration.enabled
     firm cached-probe
       probe-and-materialize-emit-cache
@@ -3113,9 +3201,7 @@ task emit-crate-only, mark async
 
     case cached-probe.hit
       write-cargo-config(out-dir)
-
       flex cached-rec, make-object()
-
       save cached-rec
         set-field
           bind value, cached-rec
@@ -3136,6 +3222,7 @@ task emit-crate-only, mark async
           bind value, cached-rec
           bind key, 'forwardedTasks'
           bind field, to-json-string-array(cached-probe.forwarded-tasks)
+
       save cached-rec
         set-field
           bind value, cached-rec
@@ -3156,6 +3243,7 @@ task emit-crate-only, mark async
           bind value, cached-rec
           bind key, 'workspace_mode'
           bind field, from-text(workspace-mode-label)
+
       save cached-rec
         set-field
           bind value, cached-rec
@@ -3171,158 +3259,65 @@ task emit-crate-only, mark async
           bind value, cached-rec
           bind key, 'jobs'
           bind field, from-number(effective-jobs)
-
       write-text-if-changed-or-fail
         bind path, path-join(out-dir, 'emit.json')
         bind body, '{stringify-indented(cached-rec, 2)}\n'
       log 'make:native: emit cache: {cached-probe.hits} hits, 0 misses ({cache-configuration.directory})'
       log 'make:native: materialized cached crate at {out-dir} in {elapsed-seconds(started)} s'
       log 'make:native: {cached-probe.native-tasks.length} native verbs, {cached-probe.forwarded.length} forwarded routes, {cached-probe.workspace-members.length} workspace crates'
-      back
 
-  firm emit-stage
-    make-emit-stage-directory(path-join(path-join(root, 'tmp'), 'native-emit'))
+      back
   flex env
     make-node-heap-env
       bind emit-only, true
-      bind toolchain, toolchain
+      bind toolchain
       bind profile, ''
       bind multi-crate, use-workspace
       bind single-crate, use-single-crate
       bind jobs, effective-jobs
-
   case builder.is-native
     env.set('FATE_NEED', 'local')
     env.set('TERM_NEED', 'local')
-
   flex units-mode-label, ' --units'
-
   case use-single-crate
     save units-mode-label, ''
-
   log 'make:native: emitting pinned Rust {workspace-mode-label} ({entry}{units-mode-label}, jobs={effective-jobs}) via {builder.label} into {out-dir}'
-
-  flex args, like list, like text
-    make list
-
-  walk builder.prefix-arguments
-    take prefix-argument
-    args.push(prefix-argument)
-
-  args.push('build')
-  args.push(entry)
-  args.push('--emit')
-  args.push('rust')
-
-  case not(use-single-crate)
-    args.push('--units')
-
-  args.push('--compile')
-  args.push('--output')
-  args.push(emit-stage)
-  args.push('--color')
-  args.push('never')
-  args.push('--no-progress')
-
-  firm code
-    run-attached
-      bind command, builder.executable
-      bind argument-list, args
-      bind directory, call-dir
-      bind environment, env
-
-  case is-different(code, 0)
-    fail-native('term build --emit rust exited {code}')
-
-  flex staged-crates, like list, like text
-    make list
-  firm stage-entries, list-dir(emit-stage)
-
-  walk stage-entries
-    take ent
-
-    case ends-with(ent.name, '-cargo')
-      firm full, path-join(emit-stage, ent.name)
-
-      case and(path-exists(path-join(full, 'Cargo.toml')), path-exists(path-join(full, 'src/main.rs')))
-        staged-crates.push(full)
-
-  case is-different(staged-crates.length, 1)
-    fail-native('expected one emitted cargo crate under {emit-stage}, found {staged-crates.length}')
-
-  firm staged, staged-crates.get(0)
-
-  # When --workspace is active and the compiler emitted flat `src/*.rs` units
-  # without `crates/`, partition them via iterative O(V+E) Tarjan SCC into
-  # acyclic layered workspace crates.
-  case and(use-workspace, not(path-exists(path-join(staged, 'crates'))))
-    firm binary-stem, parse-package-name(path-join(staged, 'Cargo.toml'))
-    firm release-tuning
-      make cargo-release-tuning
-        bind lto, release-profile.lto
-        bind optimization-level, release-profile.opt-level
-        bind codegen-units, release-profile.codegen-units
-        bind strip, release-profile.strip
-        bind panic-mode, 'abort'
-    firm partitioned
-      partition-flat-units-to-workspace
-        bind crate-directory, staged
-        bind binary-name, binary-stem
-        bind tuning, release-tuning
-
-    case partitioned.partitioned
-      log 'make:native: partitioned flat units into {partitioned.crate-count} acyclic workspace crates ({partitioned.scc-count} SCCs)'
-
-  case use-workspace
-    firm dag-check, verify-emitted-workspace-dag(staged)
-
-    case not(dag-check.ok)
-      fail-native('emitted Rust workspace DAG cycle check failed: {dag-check.reason}')
-
-  ensure-cargo-release-profile
-    bind cargo-manifest-path, path-join(staged, 'Cargo.toml')
-    bind optimization-level, release-profile.opt-level
-    bind lto, release-profile.lto
-    bind codegen-units, release-profile.codegen-units
-    bind strip, release-profile.strip
+  firm staged
+    emit-staged-rust-workspace
+      bind root
+      bind call-dir
+      bind entry
+      bind builder
+      bind emit-environment, env
+      bind profile, ''
+      bind emit-units, not(use-single-crate)
+      bind use-workspace
+      bind release-profile
 
   firm scanned
     scan-emitted-rust-workspace
       bind crate-directory, staged
       bind term-base, root
       bind home-directory, known-directory('home')
-
   case not(scanned.forwarded-found)
     fail-native('the console-forwarded record does not read')
-
   case not(scanned.arms-found)
     fail-native('the console-call match does not read')
-
-  case is-different(scanned.forwarded.length, 0)
-    fail-native('CONSOLE_FORWARDED is not empty ({scanned.forwarded.length} forwarded routes: {list-join(scanned.forwarded, ', ')})')
-
-  case is-different(scanned.forwarded-tasks.length, 0)
-    fail-native('console_call still forwards {scanned.forwarded-tasks.length} tasks ({list-join(scanned.forwarded-tasks, ', ')})')
-
-  case is-different(scanned.path-leaks.length, 0)
+  case is-present(scanned.forwarded)
+    fail-native 'CONSOLE_FORWARDED is not empty ({scanned.forwarded.length} forwarded routes: {list-join(scanned.forwarded, ', ')})'
+  case is-present(scanned.forwarded-tasks)
+    fail-native 'console_call still forwards {scanned.forwarded-tasks.length} tasks ({list-join(scanned.forwarded-tasks, ', ')})'
+  case is-present(scanned.path-leaks)
     firm first-leak, scanned.path-leaks.get(0)
-    fail-native('emitted Rust workspace leaks host paths ({scanned.path-leaks.length}): {first-leak.file} ({first-leak.match})')
-
+    fail-native 'emitted Rust workspace leaks host paths ({scanned.path-leaks.length}): {first-leak.file} ({first-leak.match})'
   firm exported, export-rust-workspace(staged, out-dir)
-
   write-cargo-config(out-dir)
-
-  flex meta-args, like list, like text
-    make list
-
-  meta-args.push('metadata')
-  meta-args.push('--format-version')
-  meta-args.push('1')
+  firm meta-args, like list text
+    make list, 'metadata', '--format-version', '1'
 
   flex meta-ok, true
   flex meta-code, 0
   flex meta-err, ''
-
   fork
     mark unsafe
     firm meta
@@ -3334,28 +3329,24 @@ task emit-crate-only, mark async
         bind environment, env
     save meta-code, meta.code
     save meta-err, trim(to-text(meta.error))
-
   halt take
     take _err
     save meta-ok, false
-
   case not(meta-ok)
     fail-native('could not run cargo metadata to lock Cargo.lock')
-
   case is-different(meta-code, 0)
     fail-native('cargo metadata exited {meta-code}: {meta-err}')
 
   firm lock-check, verify-cargo-lock-file(out-dir)
-
   case not(lock-check.ok)
     fail-native(lock-check.reason)
-
-  case and(use-workspace, is-maximum(exported.workspace-members.length, 1))
-    fail-native('make:native: TERM_RUST_MULTI_CRATE=1 expected multi-crate workspace, got only {exported.workspace-members.length} workspace crate(s)')
-
+  case
+    and
+      use-workspace
+      is-maximum(exported.workspace-members.length, 1)
+    fail-native 'make:native: TERM_RUST_MULTI_CRATE=1 expected multi-crate workspace, got only {exported.workspace-members.length} workspace crate(s)'
   flex cache-hits, 0
   flex cache-misses, 0
-
   case cache-configuration.enabled
     firm populated
       populate-emit-cache-closure
@@ -3370,9 +3361,7 @@ task emit-crate-only, mark async
     save cache-hits, populated.hits
     save cache-misses, populated.misses
     log 'make:native: emit cache: {cache-hits} hits, {cache-misses} misses ({cache-configuration.directory})'
-
   flex rec, make-object()
-
   save rec
     set-field
       bind value, rec
@@ -3393,6 +3382,7 @@ task emit-crate-only, mark async
       bind value, rec
       bind key, 'forwardedTasks'
       bind field, to-json-string-array(scanned.forwarded-tasks)
+
   save rec
     set-field
       bind value, rec
@@ -3413,6 +3403,7 @@ task emit-crate-only, mark async
       bind value, rec
       bind key, 'workspace_mode'
       bind field, from-text(workspace-mode-label)
+
   save rec
     set-field
       bind value, rec
@@ -3428,7 +3419,6 @@ task emit-crate-only, mark async
       bind value, rec
       bind key, 'jobs'
       bind field, from-number(effective-jobs)
-
   write-text-if-changed-or-fail
     bind path, path-join(out-dir, 'emit.json')
     bind body, '{stringify-indented(rec, 2)}\n'
@@ -3443,49 +3433,38 @@ task build-from-crate, mark async
   take record-arg, like text
   take jobs-arg, like number
     fall 0
-
   firm work-dir, path-join(workspace-cache-directory(root), 'native')
   firm crate-dir, resolve-crate-dir(crate-arg)
   firm out-bin, resolve-path(caller-cwd(), out-bin-arg)
   firm cargo-toml, path-join(crate-dir, 'Cargo.toml')
   firm lock-check, verify-cargo-lock-file(crate-dir)
-
   case not(lock-check.ok)
-    fail-native('{lock-check.reason}: emit the crate with --emit-only first')
-
+    fail-native '{lock-check.reason}: emit the crate with --emit-only first'
   clean-parent-term-vars()
   write-cargo-config(crate-dir)
-
   firm effective-jobs, resolve-emit-jobs(jobs-arg)
   firm started, now-instant().to-epoch-milliseconds()
-
   log 'make:native: cargo build --release --locked --target {triple} --jobs {effective-jobs} ({crate-dir})'
 
-  flex args, like list, like text
+  firm args, like list text
     make list
-
-  args.push('build')
-  args.push('--release')
-  args.push('--locked')
-  args.push('--target')
-  args.push(triple)
-  args.push('--jobs')
-  args.push('{effective-jobs}')
-
+      'build'
+      '--release'
+      '--locked'
+      '--target'
+      triple
+      '--jobs'
+      '{effective-jobs}'
   firm release-profile, resolve-release-cargo-profile(true)
-  flex cargo-environment
-    like hash
-      like text
-      like text
+  flex cargo-environment, like hash text, text
     make hash
-
-  save cargo-environment, apply-release-cargo-profile(cargo-environment, release-profile)
+  save cargo-environment
+    apply-release-cargo-profile(cargo-environment, release-profile)
   save cargo-environment
     apply-cargo-accelerator-environment
       bind environment, cargo-environment
       bind jobs, effective-jobs
       bind incremental-preferred, false
-
   firm code
     run-attached
       bind command, 'cargo'
@@ -3495,13 +3474,10 @@ task build-from-crate, mark async
 
   case is-different(code, 0)
     fail-native('cargo build --target {triple} exited {code}')
-
   firm pkg-name, parse-package-name(cargo-toml)
   flex cargo-target-directory, ''
-
   case has-variable('CARGO_TARGET_DIR')
     save cargo-target-directory, trim(variable('CARGO_TARGET_DIR'))
-
   firm built-bin
     discover-built-binary
       make binary-discovery-request
@@ -3509,35 +3485,32 @@ task build-from-crate, mark async
         bind package-name, pkg-name
         bind target, triple
         bind profile-directory, 'release'
-        bind cargo-target-directory, cargo-target-directory
-
+        bind cargo-target-directory
   case is-absent(built-bin)
-    fail-native('expected release binary for {pkg-name} ({triple}) under {crate-dir}')
-
+    fail-native 'expected release binary for {pkg-name} ({triple}) under {crate-dir}'
   firm arch-info, binary-arches(built-bin)
   firm expected-arch, expected-arch-for-target(triple)
-
   case not(arch-info.recognized)
-    fail-native('unrecognized binary format at {built-bin} for target {triple}')
+    fail-native 'unrecognized binary format at {built-bin} for target {triple}'
 
-  case and(is-present(expected-arch), not(list-contains(arch-info.arches, expected-arch)))
-    fail-native('cargo built {built-bin} for {list-join(arch-info.arches, ', ')}, expected {expected-arch} for target {triple}')
-
+  case
+    and
+      is-present(expected-arch)
+      not(list-contains(arch-info.arches, expected-arch))
+    fail-native 'cargo built {built-bin} for {list-join(arch-info.arches, ', ')}, expected {expected-arch} for target {triple}'
   install-binary-atomic
     bind from, built-bin
     bind dest, out-bin
-    bind sign-darwin, is-same(expected-platform-for-target(triple), 'darwin')
+    bind sign-darwin
+      is-same(expected-platform-for-target(triple), 'darwin')
     bind is-windows, is-windows-target(triple)
-
   flex version, ''
-
   case can-run-target-on-host(triple)
     save version
       probe-binary-version
         bind binary, out-bin
-        bind work-dir, work-dir
+        bind work-dir
         bind must-succeed, true
-
   firm st, path-stat-of(out-bin)
   firm bytes, st.size
 
@@ -3545,22 +3518,24 @@ task build-from-crate, mark async
     firm record-path, resolve-path(caller-cwd(), record-arg)
     firm meta, read-emit-metadata(crate-dir)
     flex rec, make-object()
-
     save rec, set-field(rec, 'entry', from-text(meta.entry))
     save rec, set-field(rec, 'bytes', from-number(bytes))
-    save rec, set-field(rec, 'forwarded', to-json-string-array(meta.forwarded))
-    save rec, set-field(rec, 'nativeTasks', to-json-string-array(meta.native-tasks))
-    save rec, set-field(rec, 'forwardedTasks', to-json-string-array(meta.forwarded-tasks))
+    save rec
+      set-field(rec, 'forwarded', to-json-string-array(meta.forwarded))
+    save rec
+      set-field(rec, 'nativeTasks', to-json-string-array(meta.native-tasks))
+    save rec
+      set-field rec
+        'forwardedTasks'
+        to-json-string-array(meta.forwarded-tasks)
     save rec, set-field(rec, 'version', from-text(version))
     save rec, set-field(rec, 'target', from-text(triple))
-
     make-folder(path-directory(record-path))
     write-text-if-changed-or-fail
       bind path, record-path
       bind body, '{stringify-indented(rec, 2)}\n'
 
   log 'make:native: {out-bin} ({triple}, {list-join(arch-info.arches, ', ')}), {bytes} bytes, in {elapsed-seconds(started)} s'
-
   fork
     case is-present(version)
       log 'make:native: --version prints {version}'
@@ -3579,9 +3554,12 @@ task build-local-default, mark async
     fall true
   take single-crate-flag, like boolean
     fall false
-
+  take emit-cache-arg, like text
+    fall ''
+  take no-emit-cache, like boolean
+    fall false
   ensure-generated
-    bind root, root
+    bind root
     bind commit, true
     bind force, false
 
@@ -3590,215 +3568,299 @@ task build-local-default, mark async
   firm line, path-join(root, 'host/line.js')
   firm call-dir, path-join(root, 'deck/command')
   firm entry, cli-line-entry(call-dir)
+  firm entry-absolute, path-join(call-dir, entry)
   firm work-dir, path-join(workspace-cache-directory(root), 'native')
   firm build-dir, path-join(work-dir, 'build')
+  firm crate-dir, path-join(build-dir, 'base-cargo')
   firm host-dir, path-join(root, 'host/native')
   firm host-plat, read-platform()
   flex exe-suffix, ''
-
   case is-same(host-plat, 'win32')
     save exe-suffix, '.exe'
-
   firm binary-stem, native-binary-stem(root)
   firm binary, path-join(host-dir, '{binary-stem}{exe-suffix}')
   firm record-file, path-join(host-dir, 'build.json')
-  firm artifact-manifest-file, path-join(host-dir, 'artifact-manifest.json')
+  firm artifact-manifest-file
+    path-join(host-dir, 'artifact-manifest.json')
   firm strict-freshness
     bridge-flag-enabled('FATE_VERIFY_STRICT', 'TERM_VERIFY_STRICT')
+
   firm builder
     resolve-native-builder
-      bind root, root
+      bind root
       bind strict, strict-freshness
       bind self-replacing, true
-
-  case and(not(builder.is-native), not(path-exists(line)))
-    fail-native('there is no native binary or node build at {line}: run pnpm run make:cli first')
-
+  case
+    and
+      not(builder.is-native)
+      not(path-exists(line))
+    fail-native 'there is no native binary or node build at {line}: run pnpm run make:cli first'
   make-folder(work-dir)
-
-  firm keep-profile, is-present(trim(profile-requested))
-
+  make-folder(build-dir)
+  firm keep-profile, is-present(profile-requested.trim())
   clean-parent-term-vars(keep-profile)
-
   firm monolith-mode
     bridge-flag-enabled('FATE_RELEASE_MONOLITH', 'TERM_RELEASE_MONOLITH')
   firm env-single-crate
     bridge-flag-enabled('FATE_RUST_SINGLE_CRATE', 'TERM_RUST_SINGLE_CRATE')
-  firm use-single-crate, or(single-crate-flag, env-single-crate, monolith-mode)
-  firm effective-units, and(use-units, workspace-flag, not(use-single-crate))
+  firm use-single-crate
+    or(single-crate-flag, env-single-crate, monolith-mode)
+
+  firm effective-units
+    and
+      use-units
+      workspace-flag
+      not(use-single-crate)
   firm effective-jobs, resolve-emit-jobs(jobs-arg)
-  flex env
-    make-node-heap-env
-      bind emit-only, false
+  firm crate-target
+    read-bridge-variable('FATE_RUST_CRATE_TARGET', 'TERM_RUST_CRATE_TARGET')
+  firm local-release-profile, resolve-release-cargo-profile(false)
+  firm cache-configuration
+    resolve-emit-cache-configuration
+      bind repository-root, root
+      bind caller-directory, caller-cwd()
+      bind requested-directory, emit-cache-arg
+      bind no-emit-cache
+  flex workspace-mode-label, 'workspace'
+  case not(effective-units)
+    save workspace-mode-label, 'single-crate'
+  flex target-flags
+    'local-profile={profile};mode={workspace-mode-label};crate-target={crate-target}'
+
+  case is-same(profile, 'release')
+    save target-flags
+      'local-profile=release;mode={workspace-mode-label};crate-target={crate-target};opt={local-release-profile.opt-level};lto={local-release-profile.lto};cgu={local-release-profile.codegen-units};strip={local-release-profile.strip}'
+  firm compiler-digest
+    compute-compiler-emit-digest
+      bind repository-root, root
+      bind builder-artifact-hash, builder.artifact-hash
       bind toolchain, ''
-      bind profile, profile
-      bind multi-crate, effective-units
-      bind single-crate, use-single-crate
-      bind jobs, effective-jobs
+  firm started, now-instant().to-epoch-milliseconds()
+  firm closure-fingerprint
+    scan-fate-module-closure
+      bind repository-root, root
+      bind entry-absolute
+      bind compiler-digest
+      bind target-flags
+  flex units-note, ''
+  case effective-units
+    save units-note, ' --units'
+  flex emit-cache-hit, false
+  flex native-tasks, like list text
+    make list
 
-  case builder.is-native
-    env.set('FATE_NEED', 'local')
-    env.set('TERM_NEED', 'local')
+  flex forwarded-tasks, like list text
+    make list
+  flex forwarded-routes, like list text
+    make list
+  case cache-configuration.enabled
+    firm cached-probe
+      probe-and-materialize-emit-cache
+        bind cache-directory, cache-configuration.directory
+        bind fingerprint, closure-fingerprint
+        bind output-directory, crate-dir
+        wait true
+    case cached-probe.hit
+      save emit-cache-hit, true
+      save native-tasks, cached-probe.native-tasks
+      save forwarded-tasks, cached-probe.forwarded-tasks
+      save forwarded-routes, cached-probe.forwarded
+      log 'make:native: emit cache hit: {cached-probe.hits} files materialized at {crate-dir} ({cache-configuration.directory})'
+  case not(emit-cache-hit)
+    flex emit-env
+      make-node-heap-env
+        bind emit-only, true
+        bind toolchain, ''
+        bind profile
+        bind multi-crate, effective-units
+        bind single-crate, use-single-crate
+        bind jobs, effective-jobs
 
+    case builder.is-native
+      emit-env.set('FATE_NEED', 'local')
+      emit-env.set('TERM_NEED', 'local')
+    log 'make:native: emitting local Rust {workspace-mode-label} ({entry}{units-note}, profile={profile}, jobs={effective-jobs}) via {builder.label}'
+    firm staged
+      emit-staged-rust-workspace
+        bind root
+        bind call-dir
+        bind entry
+        bind builder
+        bind emit-environment, emit-env
+        bind profile
+        bind emit-units, effective-units
+        bind use-workspace, effective-units
+        bind release-profile, local-release-profile
+    firm exported, export-rust-workspace(staged, crate-dir)
+    firm scanned
+      scan-emitted-rust-workspace
+        bind crate-directory, crate-dir
+        bind term-base, root
+        bind home-directory, known-directory('home')
+
+    case not(scanned.forwarded-found)
+      fail-native('the console-forwarded record does not read')
+    case not(scanned.arms-found)
+      fail-native('the console-call match does not read')
+    save native-tasks, scanned.native-tasks
+    save forwarded-tasks, scanned.forwarded-tasks
+    save forwarded-routes, scanned.forwarded
+    case cache-configuration.enabled
+      firm populated
+        populate-emit-cache-closure
+          bind cache-directory, cache-configuration.directory
+          bind fingerprint, closure-fingerprint
+          bind output-directory, crate-dir
+          bind native-tasks, scanned.native-tasks
+          bind forwarded-tasks, scanned.forwarded-tasks
+          bind forwarded, scanned.forwarded
+          bind workspace-members, exported.workspace-members
+      log 'make:native: emit cache: {populated.hits} hits, {populated.misses} misses ({cache-configuration.directory})'
+  case is-absent(native-tasks)
+    firm fallback-scan
+      scan-emitted-rust-workspace
+        bind crate-directory, crate-dir
+        bind term-base, root
+        bind home-directory, known-directory('home')
+
+    case not(fallback-scan.forwarded-found)
+      fail-native('the console-forwarded record does not read')
+    case not(fallback-scan.arms-found)
+      fail-native('the console-call match does not read')
+    save native-tasks, fallback-scan.native-tasks
+    save forwarded-tasks, fallback-scan.forwarded-tasks
+    save forwarded-routes, fallback-scan.forwarded
+  write-cargo-config(crate-dir)
+  flex cargo-args, like list text
+    make list
+  cargo-args.push('build')
   fork
     case is-same(profile, 'release')
-      firm local-release-profile, resolve-release-cargo-profile(false)
+      cargo-args.push('--release')
+    case is-same(profile, 'standard')
+      cargo-args.push('--profile')
+      cargo-args.push('standard')
+  case bridge-flag-enabled('FATE_CARGO_LOCKED', 'TERM_CARGO_LOCKED')
+    cargo-args.push('--locked')
+  cargo-args.push('--jobs')
+  cargo-args.push('{effective-jobs}')
 
-      save env, apply-release-cargo-profile(env, local-release-profile)
-      save env
+  flex cargo-environment, like hash text, text
+    make hash
+  fork
+    case is-same(profile, 'release')
+      save cargo-environment
+        apply-release-cargo-profile(cargo-environment, local-release-profile)
+      save cargo-environment
         apply-cargo-accelerator-environment
-          bind environment, env
+          bind environment, cargo-environment
           bind jobs, effective-jobs
           bind incremental-preferred, false
     miss
-      save env
+      save cargo-environment
         apply-cargo-accelerator-environment
-          bind environment, env
+          bind environment, cargo-environment
           bind jobs, effective-jobs
           bind incremental-preferred, true
-
-  firm started, now-instant().to-epoch-milliseconds()
-  flex units-note, ''
-
-  case effective-units
-    save units-note, ' --units'
-
-  log 'make:native: term build {entry} --emit rust{units-note} --compile --profile {profile} (jobs={effective-jobs}) via {builder.label} (deck/command)'
-
-  flex args, like list, like text
-    make list
-
-  walk builder.prefix-arguments
-    take prefix-argument
-    args.push(prefix-argument)
-
-  args.push('build')
-  args.push(entry)
-  args.push('--emit')
-  args.push('rust')
-
-  case effective-units
-    args.push('--units')
-
-  fork
-    case is-same(profile, 'dev')
-      args.push('--dev')
-    case is-same(profile, 'release')
-      args.push('--release')
-
-  args.push('--compile')
-  args.push('--output')
-  args.push(build-dir)
-  args.push('--color')
-  args.push('never')
-  args.push('--no-progress')
-
-  firm code
+  log 'make:native: cargo build ({profile}{units-note}, jobs={effective-jobs}) in {crate-dir}'
+  firm cargo-code
     run-attached
-      bind command, builder.executable
-      bind argument-list, args
-      bind directory, call-dir
-      bind environment, env
+      bind command, 'cargo'
+      bind argument-list, cargo-args
+      bind directory, crate-dir
+      bind environment, cargo-environment
 
-  case is-different(code, 0)
-    fail-native('term build exited {code}')
-
-  firm files, files-under-no-target(build-dir)
-  flex binaries, like list, like text
-    make list
-  firm build-entries, list-dir(build-dir)
-
-  walk build-entries
-    take ent
-
-    case ends-with(ent.name, '-cargo')
-      firm stem, substring(ent.name, 0, subtract(rune-count(ent.name), 6))
-      firm cand
-        path-join(build-dir, '{ent.name}/target/{profile-folder}/{stem}{exe-suffix}')
-
-      fork
-        case is-file-path(cand)
-          binaries.push(cand)
-        miss
-          firm local-cand, path-join(build-dir, '{stem}{exe-suffix}')
-
-          case is-file-path(local-cand)
-            binaries.push(local-cand)
-
-  case is-different(binaries.length, 1)
-    fail-native('expected one {profile} binary under {build-dir}, found {binaries.length}')
-
-  firm built-bin, binaries.get(0)
+  case is-different(cargo-code, 0)
+    fail-native('cargo build ({profile}) exited {cargo-code}')
+  firm cargo-toml, path-join(crate-dir, 'Cargo.toml')
+  firm pkg-name, parse-package-name(cargo-toml)
+  flex cargo-target-directory, ''
+  case has-variable('CARGO_TARGET_DIR')
+    save cargo-target-directory, variable('CARGO_TARGET_DIR').trim()
+  firm built-bin
+    discover-built-binary
+      make binary-discovery-request
+        bind crate-directory, crate-dir
+        bind package-name, pkg-name
+        bind target, ''
+        bind profile-directory, profile-folder
+        bind cargo-target-directory
+  case is-absent(built-bin)
+    fail-native 'expected one {profile} binary for {pkg-name} under {crate-dir}'
   firm arch-info, binary-arches(built-bin)
   firm host-arch, read-architecture()
+  case
+    and
+      arch-info.recognized
+      not(list-contains(arch-info.arches, host-arch))
 
-  case and(arch-info.recognized, not(list-contains(arch-info.arches, host-arch)))
-    fail-native('cargo built {built-bin} for {list-join(arch-info.arches, ', ')}, and this machine is {host-arch}: make the {host-arch} toolchain cargo\'s default (rustup default stable) and run term run native again')
-
-  flex sources, like list, like text
-    make list
-
-  walk files
-    take f
-
-    case ends-with(f, '.rs')
-      case is-minimum(find-console-forwarded(read-file(f)), 0)
-        sources.push(f)
-
-  case is-same(sources.length, 0)
-    fail-native('no emitted Rust under {build-dir} holds console-forwarded: the console was not lowered')
-
-  firm rust, read-file(sources.get(0))
-  firm fwd, forwarded-of(rust)
-  firm arms, arms-of(rust)
-
-  case not(fwd.ok)
-    fail-native('the console-forwarded record does not read')
-
-  case not(arms.ok)
-    fail-native('the console-call match does not read')
-
+    fail-native 'cargo built {built-bin} for {list-join(arch-info.arches, ', ')}, and this machine is {host-arch}: make the {host-arch} toolchain cargo\'s default (rustup default stable) and run term run native again'
   install-binary-atomic
     bind from, built-bin
     bind dest, binary
     bind sign-darwin, is-same(host-plat, 'darwin')
     bind is-windows, is-same(host-plat, 'win32')
-
   firm version
     probe-binary-version
-      bind binary, binary
-      bind work-dir, work-dir
+      bind binary
+      bind work-dir
       bind must-succeed, false
   firm st, path-stat-of(binary)
   firm bytes, st.size
-
   flex rec, make-object()
-
   save rec, set-field(rec, 'entry', from-text('deck/command/{entry}'))
   save rec, set-field(rec, 'profile', from-text(profile))
   save rec, set-field(rec, 'units', from-boolean(effective-units))
   save rec, set-field(rec, 'bytes', from-number(bytes))
-  save rec, set-field(rec, 'forwarded', to-json-string-array(fwd.routes))
-  save rec, set-field(rec, 'nativeTasks', to-json-string-array(arms.native))
-  save rec, set-field(rec, 'forwardedTasks', to-json-string-array(arms.forwarded))
-  save rec, set-field(rec, 'version', from-text(version))
+  save rec
+    set-field(rec, 'forwarded', to-json-string-array(forwarded-routes))
 
+  save rec
+    set-field(rec, 'nativeTasks', to-json-string-array(native-tasks))
+  save rec
+    set-field(rec, 'forwardedTasks', to-json-string-array(forwarded-tasks))
+  save rec, set-field(rec, 'version', from-text(version))
   write-text-if-changed-or-fail
     bind path, record-file
     bind body, '{stringify-indented(rec, 2)}\n'
-
   firm artifact-manifest
     build-native-artifact-manifest
-      bind root, root
+      bind root
       bind binary-path, binary
       bind entry-relative, 'deck/command/{entry}'
-      bind profile, profile
+      bind profile
       bind use-units, effective-units
-
   write-atomic-text-or-fail(artifact-manifest-file, artifact-manifest)
   log 'make:native: host/native/{binary-stem} ({profile}{units-note}), {bytes} bytes, in {elapsed-seconds(started)} s'
-  log 'make:native: {arms.native.length} native verbs and --help, --version; {fwd.routes.length} forwarded routes'
+  log 'make:native: {native-tasks.length} native verbs and --help, --version; {forwarded-routes.length} forwarded routes'
   log 'make:native: --version prints {version}'
+  refresh-sealed-base-store(binary, root)
+
+task refresh-sealed-base-store, mark private
+  take binary, like text
+  take root, like text
+  firm seal-script, path-join(root, 'task/seal-base-store.fate')
+  case not(path-exists(seal-script))
+    back
+  firm seal-arguments
+    make list
+      'run'
+      seal-script
+      '--'
+      'seal-base-store'
+  fork
+    mark unsafe
+    firm sealed-run
+      run-wait
+        bind command, binary
+        bind argument-list, seal-arguments
+        bind directory, root
+    case is-different(sealed-run.code, 0)
+      log 'make:native: warning: base-store.beam refresh skipped (exit {sealed-run.code})'
+
+  halt take
+    take seal-problem
+    log 'make:native: warning: base-store.beam refresh skipped ({seal-problem.note})'
 
 # ---- main command ----
 task native-command, mark async
@@ -3816,7 +3878,6 @@ task native-command, mark async
   take jobs, like number
   take workspace, like boolean
   take single-crate, like boolean
-
   firm root, term-root()
   firm has-crate-flags
     or
@@ -3825,45 +3886,56 @@ task native-command, mark async
       is-present(out-bin)
       is-present(record)
 
-  case and(not(emit-only), is-absent(out), is-absent(toolchain), not(has-crate-flags))
+  case
+    and
+      not(emit-only)
+      is-absent(out)
+      is-absent(toolchain)
+      not(has-crate-flags)
     build-local-default
-      bind root, root
+      bind root
       bind profile-requested, profile
       bind use-units, units
       bind jobs-arg, jobs
       bind workspace-flag, workspace
       bind single-crate-flag, single-crate
+      bind emit-cache-arg, emit-cache
+      bind no-emit-cache
       wait true
     back
-
   case emit-only
     case is-absent(out)
       fail-native('--emit-only requires --out <dir>')
 
-    case or(is-present(crate), is-present(target), is-present(out-bin))
-      fail-native('--emit-only cannot be combined with --crate, --target, or --out-bin')
-
+    case
+      or
+        is-present(crate)
+        is-present(target)
+        is-present(out-bin)
+      fail-native '--emit-only cannot be combined with --crate, --target, or --out-bin'
     emit-crate-only
-      bind root, root
+      bind root
       bind out-arg, out
-      bind toolchain, toolchain
+      bind toolchain
       bind emit-cache-arg, emit-cache
-      bind no-emit-cache, no-emit-cache
+      bind no-emit-cache
       bind jobs-arg, jobs
       bind workspace-flag, workspace
       bind single-crate-flag, single-crate
       wait true
     back
-
   case has-crate-flags
-    case or(is-absent(crate), is-absent(target), is-absent(out-bin))
-      fail-native('--crate <dir> --target <triple> --out-bin <file> are all required together')
+    case
+      or
+        is-absent(crate)
+        is-absent(target)
+        is-absent(out-bin)
 
+      fail-native '--crate <dir> --target <triple> --out-bin <file> are all required together'
     case is-present(out)
       fail-native('--out cannot be combined with --crate (use --out-bin)')
-
     build-from-crate
-      bind root, root
+      bind root
       bind crate-arg, crate
       bind triple, target
       bind out-bin-arg, out-bin
@@ -3871,7 +3943,6 @@ task native-command, mark async
       bind jobs-arg, jobs
       wait true
     back
-
   fail-native('unrecognized flag combination')
 
 # Emit and build the native Rust term binary (default:
@@ -3882,17 +3953,14 @@ hook native
   take emit-only
     like boolean
     bind code false
-
   # Output folder for --emit-only
   take out
     like text
     bind ''
-
   # Optional Rust toolchain channel for --emit-only
   take toolchain
     like text
     bind ''
-
   # Emitted Rust crate folder for --crate build mode
   take crate
     like text
@@ -3902,23 +3970,19 @@ hook native
   take target
     like text
     bind ''
-
   # Output binary path for --crate build mode
   take out-bin
     like text
     bind ''
-
   # Optional build.json output path for --crate build mode
   take record
     like text
     bind ''
-
   # Cargo build profile for local builds (dev, standard, or
   # release)
   take profile
     like text
     bind ''
-
   # Emit per-module units and multi-crate workspace for fast
   # incremental builds
   take units
@@ -3929,23 +3993,22 @@ hook native
   take emit-cache
     like text
     bind ''
-
   # Disable content-addressed per-module Rust emit caching
   take no-emit-cache
     like boolean
     bind code false
-
-  # Parallelism for Rust emission and Cargo builds (0 = auto logical cores)
+  # Parallelism for Rust emission and Cargo builds (0 = auto
+  # logical cores)
   take jobs
     like number
     bind code 0
-
-  # Emit a Tarjan-SCC partitioned multi-crate Cargo workspace (default true)
+  # Emit a Tarjan-SCC partitioned multi-crate Cargo workspace
+  # (default true)
   take workspace
     like boolean
     bind code true
-
-  # Fall back to single-crate Rust emission instead of a Cargo workspace
+  # Fall back to single-crate Rust emission instead of a Cargo
+  # workspace
   take single-crate
     like boolean
     bind code false

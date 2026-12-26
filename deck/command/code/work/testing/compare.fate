@@ -1,0 +1,677 @@
+# Cross-target Rust-vs-Node/TypeScript divergence classifier and
+# formatter for `fate test --compare` / `--environment compare`.
+#
+# Compares a native Rust `test-run` against a Node/TypeScript
+# `test-run` for the same `.fate` test file in O(N) time using a
+# hash index keyed by `name + NUL + label`, classifying build
+# failures, single-target failures, missing cases, mismatched
+# failure lines or normalized error messages, and differing
+# stdout.
+
+load @fate/base/list
+  find join, name compare-list-join
+  find list
+
+load @fate/base/text
+  find contains, name compare-text-contains
+  find index-of, name compare-text-index-of
+  find replace-all, name compare-text-replace-all
+  find starts-with, name compare-text-starts-with
+  find substring, name compare-text-substring
+  find to-lower-case, name compare-text-to-lower-case
+  find trim, name compare-text-trim
+  find trim-end, name compare-text-trim-end
+
+load @fate/base/text/unicode
+  find rune-to-text, name compare-rune-to-text
+
+load @fate/base/truth
+  find is-truthy
+
+load @fate/command/work/output/agent-report
+  find strip-ansi-escapes
+
+load ./running
+  find test-result
+  find test-run
+
+# Structured classification of a cross-target test divergence.
+form divergence-kind
+  case rust-only-fail
+  case node-only-fail
+  case compile-divergence
+  case error-mismatch
+  case stdout-mismatch
+  case missing-case
+
+# One divergence discovered between Rust and Node/TypeScript
+# runs.
+form case-divergence
+  link name, like text
+  link label, like text
+  link kind, like text
+  link line, like number
+  link rust-summary, like text
+  link node-summary, like text
+  link detail, like text
+
+# Per-file cross-target comparison report.
+form file-compare-report
+  link file, like text
+  link matched-count, like number
+  link diverged, like boolean
+  link divergences, like list case-divergence
+  link rust-ok, like boolean
+  link node-ok, like boolean
+
+# Canonical kebab-case string tag for a `divergence-kind`.
+task divergence-kind-tag
+  take kind, like divergence-kind
+  like text
+
+  sift kind
+    case rust-only-fail
+      back 'rust-only-fail'
+    case node-only-fail
+      back 'node-only-fail'
+    case compile-divergence
+      back 'compile-divergence'
+    case error-mismatch
+      back 'error-mismatch'
+    case stdout-mismatch
+      back 'stdout-mismatch'
+    case missing-case
+      back 'missing-case'
+
+# True when `environment-value` requests Rust-vs-Node
+# comparison.
+task is-compare-environment
+  take environment-value, like text
+  like boolean
+
+  firm safe-value, safe-text(environment-value)
+
+  firm normalized
+    compare-text-to-lower-case(compare-text-trim(safe-value))
+
+  back
+    or
+      is-same(normalized, 'compare')
+      is-same(normalized, 'rust,node')
+      is-same(normalized, 'node,rust')
+      is-same(normalized, 'rust,typescript')
+      is-same(normalized, 'typescript,rust')
+
+task safe-text, mark private
+  take raw-value, like text
+  like text
+
+  case not(is-truthy(raw-value))
+    back ''
+
+  back raw-value
+
+task safe-lines, mark private
+  take raw-lines, like list text
+  like list text
+
+  case not(is-truthy(raw-lines))
+    back make list
+
+  back raw-lines
+
+task case-lookup-key, mark private
+  take case-name, like text
+  take case-label, like text
+  like text
+
+  firm separator, compare-rune-to-text(0)
+  back '{case-name}{separator}{case-label}'
+
+task normalize-raw-text, mark private
+  take raw-value, like text
+  like text
+
+  firm safe-value, safe-text(raw-value)
+
+  case is-absent(safe-value)
+    back ''
+
+  firm plain, strip-ansi-escapes(safe-value)
+
+  firm without-crlf
+    compare-text-replace-all
+      bind value, plain
+      bind search, '\r\n'
+      bind replacement, '\n'
+
+  firm without-cr
+    compare-text-replace-all
+      bind value, without-crlf
+      bind search, '\r'
+      bind replacement, '\n'
+
+  back compare-text-trim(without-cr)
+
+task strip-prefix-if-present, mark private
+  take value, like text
+  take prefix, like text
+  take prefix-length, like number
+  like text
+
+  case compare-text-starts-with(value, prefix)
+    firm sliced
+      compare-text-substring
+        bind value
+        bind start-index, prefix-length
+        bind end-index, 9007199254740991
+
+    back compare-text-trim(sliced)
+
+  back value
+
+task normalize-error-message, mark private
+  take raw-value, like text
+  like text
+
+  flex cleaned, normalize-raw-text(raw-value)
+
+  case is-absent(cleaned)
+    back ''
+
+  save cleaned
+    compare-text-replace-all
+      bind value, cleaned
+      bind search, ' did not hold on rust:'
+      bind replacement, ' did not hold:'
+
+  save cleaned
+    compare-text-replace-all
+      bind value, cleaned
+      bind search, ' did not hold on node:'
+      bind replacement, ' did not hold:'
+
+  save cleaned
+    compare-text-replace-all
+      bind value, cleaned
+      bind search, ' did not hold on typescript:'
+      bind replacement, ' did not hold:'
+
+  save cleaned
+    strip-prefix-if-present
+      bind value, cleaned
+      bind prefix, 'it raised on rust: '
+      bind prefix-length, 19
+
+  save cleaned
+    strip-prefix-if-present
+      bind value, cleaned
+      bind prefix, 'it raised on node: '
+      bind prefix-length, 19
+
+  save cleaned
+    strip-prefix-if-present
+      bind value, cleaned
+      bind prefix, 'it raised on typescript: '
+      bind prefix-length, 25
+
+  firm bare-raise
+    or
+      is-same(cleaned, 'it raised on rust')
+      is-same(cleaned, 'it raised on node')
+      is-same(cleaned, 'it raised on typescript')
+
+  case bare-raise
+    back 'it raised'
+
+  # Strip Node-only `, left X, right Y` value suffix when both
+  # targets report the same `line N did not hold: ...` failure.
+  firm is-want-line
+    and
+      compare-text-starts-with(cleaned, 'line ')
+      compare-text-contains(cleaned, ' did not hold')
+      compare-text-contains(cleaned, ', left ')
+
+  case is-want-line
+    firm left-at, compare-text-index-of(cleaned, ', left ')
+
+    case is-above(left-at, 0)
+      firm trimmed-want
+        compare-text-substring
+          bind value, cleaned
+          bind start-index, 0
+          bind end-index, left-at
+
+      save cleaned, compare-text-trim(trimmed-want)
+
+  back cleaned
+
+task normalize-printed-output, mark private
+  take raw-lines, like list text
+  like text
+
+  firm source-lines, safe-lines(raw-lines)
+
+  flex cleaned, like list text
+    make list
+
+  walk source-lines
+    take raw-line
+
+    firm plain, strip-ansi-escapes(safe-text(raw-line))
+
+    firm without-cr
+      compare-text-replace-all
+        bind value, plain
+        bind search, '\r'
+        bind replacement, ''
+
+    cleaned.push(compare-text-trim-end(without-cr))
+
+  walk case, is-present(cleaned)
+    firm last-index, subtract(cleaned.length, 1)
+    firm last-line, cleaned.get(last-index)
+
+    case is-present(last-line)
+      halt
+
+    cleaned.pop()
+
+  case is-absent(cleaned)
+    back ''
+
+  back compare-list-join(cleaned, '\n')
+
+task single-line-preview, mark private
+  take value, like text
+  like text
+
+  firm compact, normalize-raw-text(value)
+
+  case is-absent(compact)
+    back '(empty)'
+
+  back
+    compare-text-replace-all
+      bind value, compact
+      bind search, '\n'
+      bind replacement, ' \\n '
+
+task summarize-test-result, mark private
+  take entry, like test-result
+  like text
+
+  case entry.held
+    back 'pass'
+
+  case entry.skipped
+    firm skip-text, normalize-raw-text(entry.reason)
+
+    case is-present(skip-text)
+      back 'skip: {single-line-preview(skip-text)}'
+
+    back 'skip'
+
+  firm error-text, normalize-raw-text(entry.error)
+  flex line-tag, ''
+
+  case is-above(entry.line, 0)
+    save line-tag, ' (line {entry.line})'
+
+  case is-present(error-text)
+    back 'fail{line-tag}: {single-line-preview(error-text)}'
+
+  back 'fail{line-tag}'
+
+task preferred-line, mark private
+  take primary, like number
+  take fallback, like number
+  like number
+
+  case is-above(primary, 0)
+    back primary
+
+  back fallback
+
+task compare-matched-pair, mark private
+  take rust-entry, like test-result
+  take node-entry, like test-result
+  take divergences, like list case-divergence
+  like boolean
+
+  firm rust-failed
+    and
+      not(rust-entry.held)
+      not(rust-entry.skipped)
+
+  firm node-failed
+    and
+      not(node-entry.held)
+      not(node-entry.skipped)
+
+  case and(rust-entry.held, node-entry.held)
+    back true
+  case and(rust-entry.skipped, node-entry.skipped)
+    back true
+
+  firm rust-summary, summarize-test-result(rust-entry)
+  firm node-summary, summarize-test-result(node-entry)
+
+  case and(rust-failed, not(node-failed))
+    firm fail-line, preferred-line(rust-entry.line, node-entry.line)
+    flex detail-text, 'Failed on Rust only while Node passed'
+
+    case node-entry.skipped
+      save detail-text, 'Failed on Rust while Node skipped'
+
+    divergences.push
+      make case-divergence
+        bind name, node-entry.name
+        bind label, node-entry.label
+        bind kind, 'rust-only-fail'
+        bind line, fail-line
+        bind rust-summary
+        bind node-summary
+        bind detail, detail-text
+
+    back false
+
+  case and(node-failed, not(rust-failed))
+    firm fail-line, preferred-line(node-entry.line, rust-entry.line)
+    flex detail-text, 'Failed on Node only while Rust passed'
+
+    case rust-entry.skipped
+      save detail-text, 'Failed on Node while Rust skipped'
+
+    divergences.push
+      make case-divergence
+        bind name, node-entry.name
+        bind label, node-entry.label
+        bind kind, 'node-only-fail'
+        bind line, fail-line
+        bind rust-summary
+        bind node-summary
+        bind detail, detail-text
+
+    back false
+
+  case and(rust-failed, node-failed)
+    firm rust-error, normalize-error-message(rust-entry.error)
+    firm node-error, normalize-error-message(node-entry.error)
+    firm lines-differ, is-different(rust-entry.line, node-entry.line)
+    firm errors-differ, is-different(rust-error, node-error)
+
+    case and(not(lines-differ), not(errors-differ))
+      back true
+
+    firm rust-line, rust-entry.line
+    firm node-line, node-entry.line
+    firm fail-line, preferred-line(rust-line, node-line)
+    flex detail-text, 'Rust and Node failed with different error messages'
+
+    fork
+      case and(lines-differ, errors-differ)
+        save detail-text
+          'Rust line {rust-line} vs Node line {node-line} with different errors'
+      case lines-differ
+        save detail-text
+          'Rust failed at line {rust-line} while Node failed at line {node-line}'
+      case is-above(fail-line, 0)
+        save detail-text
+          'Rust and Node failed at line {fail-line} with different error messages'
+
+    divergences.push
+      make case-divergence
+        bind name, node-entry.name
+        bind label, node-entry.label
+        bind kind, 'error-mismatch'
+        bind line, fail-line
+        bind rust-summary
+        bind node-summary
+        bind detail, detail-text
+
+    back false
+
+  # One target passed while the other skipped.
+  firm mixed-line, preferred-line(rust-entry.line, node-entry.line)
+
+  divergences.push
+    make case-divergence
+      bind name, node-entry.name
+      bind label, node-entry.label
+      bind kind, 'error-mismatch'
+      bind line, mixed-line
+      bind rust-summary
+      bind node-summary
+      bind detail, 'Rust and Node produced different skip/pass outcomes'
+
+  back false
+
+# Compare a Rust `test-run` and a Node/TypeScript `test-run` for
+# the same `.fate` test file in linear O(N) time.
+task compare-file-runs
+  take file, like text
+  take rust-run, like test-run
+  take node-run, like test-run
+  like file-compare-report
+
+  firm rust-failure, normalize-error-message(rust-run.failure)
+  firm node-failure, normalize-error-message(node-run.failure)
+  firm rust-failed-build, is-present(rust-failure)
+  firm node-failed-build, is-present(node-failure)
+  firm rust-ok, and(rust-run.ok, not(rust-failed-build))
+  firm node-ok, and(node-run.ok, not(node-failed-build))
+
+  flex divergences, like list case-divergence
+    make list
+
+  case or(rust-failed-build, node-failed-build)
+    case and(rust-failed-build, node-failed-build)
+      case is-same(rust-failure, node-failure)
+        back
+          make file-compare-report
+            bind file
+            bind matched-count, 0
+            bind diverged, false
+            bind divergences
+            bind rust-ok, false
+            bind node-ok, false
+
+    flex rust-build-summary, 'compiled ok ({rust-run.results.length} cases)'
+    flex node-build-summary, 'compiled ok ({node-run.results.length} cases)'
+
+    flex build-detail
+      'Rust and Node failed to compile/load with different errors'
+
+    case rust-failed-build
+      save rust-build-summary
+        'compile error: {single-line-preview(rust-failure)}'
+
+    case node-failed-build
+      save node-build-summary
+        'compile error: {single-line-preview(node-failure)}'
+
+    fork
+      case and(rust-failed-build, not(node-failed-build))
+        save build-detail, 'Rust failed to compile/load while Node succeeded'
+      case and(node-failed-build, not(rust-failed-build))
+        save build-detail, 'Node failed to compile/load while Rust succeeded'
+      miss
+        save build-detail
+          'Rust and Node failed to compile/load with different errors'
+
+    divergences.push
+      make case-divergence
+        bind name, 'compile'
+        bind label, 'compile/load'
+        bind kind, 'compile-divergence'
+        bind line, 0
+        bind rust-summary, rust-build-summary
+        bind node-summary, node-build-summary
+        bind detail, build-detail
+
+    back
+      make file-compare-report
+        bind file
+        bind matched-count, 0
+        bind diverged, true
+        bind divergences
+        bind rust-ok
+        bind node-ok
+
+  flex rust-by-key, like hash text, test-result
+    make hash
+
+  flex rust-keys, like list text
+    make list
+
+  walk rust-run.results
+    take entry
+
+    firm key, case-lookup-key(entry.name, entry.label)
+
+    case not(rust-by-key.has(key))
+      rust-by-key.set(key, entry)
+      rust-keys.push(key)
+
+  flex node-by-key, like hash text, test-result
+    make hash
+
+  flex node-keys, like list text
+    make list
+
+  walk node-run.results
+    take entry
+
+    firm key, case-lookup-key(entry.name, entry.label)
+
+    case not(node-by-key.has(key))
+      node-by-key.set(key, entry)
+      node-keys.push(key)
+
+  flex matched-count, 0
+
+  walk node-keys
+    take key
+
+    firm node-entry, node-by-key.get(key)
+
+    fork
+      case rust-by-key.has(key)
+        firm rust-entry, rust-by-key.get(key)
+
+        firm matched
+          compare-matched-pair
+            bind rust-entry
+            bind node-entry
+            bind divergences
+
+        case matched
+          save matched-count, add(matched-count, 1)
+      miss
+        firm node-summary, summarize-test-result(node-entry)
+
+        divergences.push
+          make case-divergence
+            bind name, node-entry.name
+            bind label, node-entry.label
+            bind kind, 'missing-case'
+            bind line, node-entry.line
+            bind rust-summary, 'missing'
+            bind node-summary
+            bind detail, 'Case ran on Node but was missing from Rust results'
+
+  walk rust-keys
+    take key
+
+    case not(node-by-key.has(key))
+      firm rust-entry, rust-by-key.get(key)
+      firm rust-summary, summarize-test-result(rust-entry)
+
+      divergences.push
+        make case-divergence
+          bind name, rust-entry.name
+          bind label, rust-entry.label
+          bind kind, 'missing-case'
+          bind line, rust-entry.line
+          bind rust-summary
+          bind node-summary, 'missing'
+          bind detail, 'Case ran on Rust but was missing from Node results'
+
+  case and(rust-ok, node-ok)
+    firm rust-stdout, normalize-printed-output(rust-run.printed)
+    firm node-stdout, normalize-printed-output(node-run.printed)
+
+    case is-different(rust-stdout, node-stdout)
+      firm rust-preview, single-line-preview(rust-stdout)
+      firm node-preview, single-line-preview(node-stdout)
+
+      divergences.push
+        make case-divergence
+          bind name, 'stdout'
+          bind label, 'stdout'
+          bind kind, 'stdout-mismatch'
+          bind line, 0
+          bind rust-summary, rust-preview
+          bind node-summary, node-preview
+          bind detail
+            'Rust and Node passed all cases but produced different stdout'
+
+  back
+    make file-compare-report
+      bind file
+      bind matched-count
+      bind diverged, is-present(divergences)
+      bind divergences
+      bind rust-ok
+      bind node-ok
+
+task format-case-heading, mark private
+  take entry, like case-divergence
+  like text
+
+  firm has-label, is-present(entry.label)
+  firm has-name, is-present(entry.name)
+
+  case
+    and
+      has-label
+      has-name
+      is-different(entry.label, entry.name)
+
+    back '{entry.label} ({entry.name})'
+
+  case has-label
+    back entry.label
+
+  back entry.name
+
+# Render crisp side-by-side human-readable lines showing the
+# exact `.fate` file:line, case name, Rust result, and Node/TS
+# result.
+task render-divergence-lines
+  take report, like file-compare-report
+  like list text
+
+  flex output, like list text
+    make list
+
+  walk report.divergences
+    take entry
+
+    flex place, report.file
+
+    case is-above(entry.line, 0)
+      save place, '{report.file}:{entry.line}'
+
+    firm heading, format-case-heading(entry)
+    firm rust-text, single-line-preview(entry.rust-summary)
+    firm node-text, single-line-preview(entry.node-summary)
+
+    output.push('[{entry.kind}] {place} | {heading}')
+    output.push('  rust: {rust-text} | node: {node-text}')
+
+    case is-present(entry.detail)
+      output.push('  detail: {entry.detail}')
+
+  back output

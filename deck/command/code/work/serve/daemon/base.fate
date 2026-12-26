@@ -1,19 +1,35 @@
-# Resident compiler daemon state manager and 3-step resident
+# Resident compiler daemon state manager, real incremental unit
+# checker, continuous diagnostic ledger, and 3-step resident
 # memory eviction ladder (`soft-evict-bodies` ->
 # `evict-cold-modules` -> `retain-sealed-base-only`).
 #
-# Combines the definition-addressed semantic Merkle cache,
-# negative- dependency lookup buckets, and the read-only sealed
-# `@fate/base` prefix store inside a single long-lived process
-# state.
+# Combines the persistent `compile-cache`, 4-facet
+# definition-addressed semantic Merkle cache,
+# negative-dependency lookup buckets, module reverse-dependent
+# graph, and read-only sealed `@fate/base` prefix store
+# (`base-store.beam`) inside a single long-lived process state.
 mark stable
 
 load @fate/base/bytes
   find from-text, name daemon-state-bytes-from-text
   find length, name daemon-state-bytes-length
 
+load @fate/base/environment
+  find has-variable, name daemon-state-has-variable
+  find remove-variable, name daemon-state-remove-variable
+  find set-variable, name daemon-state-set-variable
+  find variable, name daemon-state-variable
+
+load @fate/base/file/blocking
+  find exists, name daemon-state-file-exists
+  find read, name daemon-state-read-file
+
 load @fate/base/hash
   find hash
+
+load @fate/base/json
+  find field-text, name daemon-state-json-field-text
+  find parse, name daemon-state-json-parse
 
 load @fate/base/list
   find list
@@ -27,19 +43,116 @@ load @fate/base/ordering
   find from-texts, name daemon-state-compare-texts
   find ordering
 
+load @fate/base/path
+  find directory, name daemon-state-path-directory
+  find file-name, name daemon-state-path-file-name
+  find join, name daemon-state-path-join
+  find resolve-path, name daemon-state-resolve-path
+
+load @fate/base/text
+  find ends-with, name daemon-state-ends-with
+  find rune-count, name daemon-state-rune-count
+  find split, name daemon-state-split
+  find starts-with, name daemon-state-starts-with
+  find substring, name daemon-state-substring
+
 load @fate/compiler/compile/cache/base-store
+  find make-sealed-base-store-pin
   find make-unmounted-base-store
+  find mount-sealed-base-store-file
   find sealed-base-store-entry-count
   find sealed-base-store-is-mounted
+  find sealed-base-store-schema-version
   find sealed-base-store-state
 
+load @fate/compiler/compile/cache/negative-deps
+  find clear-definition-negative-lookups
+  find make-absent-presence
+  find make-candidate-bucket
+  find negative-bucket-kind
+
 load @fate/compiler/compile/cache/semantic-merkle
+  find cache-publish-bucket-absent
+  find cache-publish-bucket-present
+  find cache-record-negative-lookup
   find make-semantic-merkle-cache
   find query-definition-facet
   find remove-semantic-merkle-module
   find semantic-merkle-cache
   find semantic-module-merkle
   find update-semantic-merkle-module
+
+load @fate/compiler/compile/cache/store
+  find compile-cache
+  find default-mill-cap
+  find entry-store
+  find make-compile-cache
+  find make-text-hashes
+  find read-only-store
+  find store-cache-io-with-sealed-base
+
+load @fate/compiler/compile/loading
+  find scan-imports
+  find source, name daemon-state-module-source
+
+load @fate/compiler/compile/loading-parses
+  find fresh-parse-memo
+  find parse-memo
+  find parse-remembered
+
+load @fate/compiler/compile/memory-sources
+  find memory-source
+
+load @fate/compiler/compile/program/entry
+  find compile-request
+  find compile-text
+  find text-request
+
+load @fate/compiler/parser/diagnostic
+  find diagnostic
+  find severity
+
+load @fate/compiler/parser/diagnostic-batch
+  find budget-and-suppress-diagnostics
+  find diagnostic-batch-options
+
+load @fate/command/work/build/deck-finding
+  find deck-finder
+  find enrich-standalone-diagnostic
+  find make-deck-finder
+  find standalone-root-for
+
+load @fate/command/work/build/input
+  find buildable
+  find place-problem
+
+load @fate/command/work/build/project/compiling
+  find memo-hands
+  find project-request
+
+load @fate/command/work/build/project/resolving
+  find make-project-resolver
+  find project-resolver
+
+load @fate/command/work/build/role-reading
+  find make-role-reader
+  find role-of
+  find role-reader
+
+load @fate/command/work/cache/compile-store
+  find process-cache
+  find sealed-base-store-path
+  find sealed-base-store-pin-path
+
+load @fate/command/work/cache/node-compile-cache
+  find compile-cache-clean
+  find compile-cache-state
+
+load @fate/command/work/need/running-install
+  find find-install-root
+
+load @fate/command/work/output/agent-report
+  find diagnostic-code-text
 
 # Three-step resident memory eviction ladder applied by the
 # daemon.
@@ -57,6 +170,17 @@ form daemon-memory-budget
   link sealed-only-bytes, like number
   link cold-module-age-revisions, like number
 
+# One structured per-file diagnostic retained in the daemon's
+# live diagnostic ledger and returned over UDS / HTTP / RPC.
+form daemon-diagnostic-item
+  link file, like text
+  link line, like number
+  link column, like number
+  link code, like text
+  link severity, like text
+  link message, like text
+  link hint, like text
+
 # One module tracked inside the resident compiler daemon.
 form daemon-resident-module
   link module-key, like text
@@ -68,6 +192,21 @@ form daemon-resident-module
   link last-revision, like number
   link is-sealed-base, like boolean
   link merkle, like semantic-module-merkle
+
+  link dependencies, like list text
+    fall make list
+
+  link checked-ok, like boolean
+    fall true
+
+  link checked-valid, like boolean
+    fall false
+
+  link diagnostics, like list daemon-diagnostic-item
+    fall make list
+
+  link raw-diagnostics, like list diagnostic
+    fall make list
 
 # Deterministic audit report produced by each eviction pass.
 form daemon-eviction-report
@@ -96,6 +235,15 @@ form daemon-status-snapshot
   link eviction-count, like number
   link shutdown-requested, like boolean
 
+  link watching, like boolean
+    fall false
+
+  link error-count, like number
+    fall 0
+
+  link warning-count, like number
+    fall 0
+
 # Incremental check summary returned by the `check` verb.
 form daemon-check-summary
   link module-key, like text
@@ -107,6 +255,42 @@ form daemon-check-summary
   link revision, like number
   link source-hash, like text
   link module-merkle-root, like text
+
+  link cache-hit, like boolean
+    fall false
+
+  link diagnostics, like list daemon-diagnostic-item
+    fall make list
+
+  link raw-diagnostics, like list diagnostic
+    fall make list
+
+# Batched check summary returned by `check-file` and
+# `check-changed`.
+form daemon-batch-check-summary
+  link ok, like boolean
+  link cache-hit, like boolean
+  link revision, like number
+  link checked-files, like list text
+  link invalidated-callers, like list text
+  link diagnostics, like list daemon-diagnostic-item
+  link raw-diagnostics, like list diagnostic
+  link shown-count, like number
+  link root-cause-count, like number
+  link file-count, like number
+  link suppressed-cascade-count, like number
+  link truncated, like boolean
+  link footer, like text
+
+# Instant RAM diagnostic snapshot returned by `diagnostics`.
+form daemon-diagnostics-snapshot
+  link ok, like boolean
+  link revision, like number
+  link file, like text
+  link diagnostics, like list daemon-diagnostic-item
+  link raw-diagnostics, like list diagnostic
+  link error-count, like number
+  link warning-count, like number
 
 # Facet query answer returned by the `query-facet` verb.
 form daemon-facet-answer
@@ -135,6 +319,22 @@ form resident-daemon-state, mark shared
   link estimated-resident-bytes, like number
   link eviction-count, like number
   link shutdown-requested, like boolean
+  link parse-cache, like parse-memo
+  link compile-cache, like compile-cache
+
+  link compile-cache-clean
+    like task
+      take file, like text
+      like boolean
+
+  link cached-resolver, like maybe project-resolver
+  link cached-reader, like maybe role-reader
+  link cached-finder, like deck-finder
+  link install-root, like text
+  link reverse-dependents, like hash text, list(text)
+  link diagnostics-by-file, like hash text, list(daemon-diagnostic-item)
+  link raw-diagnostics-by-file, like hash text, list(diagnostic)
+  link watching, like boolean
 
 # Default 3-step memory thresholds (256 MiB / 512 MiB / 768 MiB,
 # 8 revisions).
@@ -193,6 +393,152 @@ task parse-eviction-tier
       back make daemon-eviction-tier.retain-sealed-base-only
     miss back make daemon-eviction-tier.none
 
+# Try mounting a verified sealed `base-store.beam` from
+# `<project-root>/.base/@fate/code/base-store.beam` or
+# `<install-root>/cache/base-store.beam`, failing closed cleanly
+# to an unmounted fallback when absent or mismatched.
+task daemon-mount-workspace-base-store
+  take project-root, like text
+  take compiler-digest, like text
+  like sealed-base-store-state
+
+  firm workspace-store
+    daemon-state-path-join(project-root, '.base/@fate/code/base-store.beam')
+
+  firm workspace-pin
+    daemon-state-path-join project-root
+      '.base/@fate/code/base-store.pin.json'
+
+  case
+    and
+      daemon-state-file-exists(workspace-store)
+      daemon-state-file-exists(workspace-pin)
+
+    firm mounted-workspace
+      try-mount-base-store-pair
+        bind store-file, workspace-store
+        bind pin-file, workspace-pin
+        bind compiler-digest
+
+    case sealed-base-store-is-mounted(mounted-workspace)
+      back mounted-workspace
+
+  firm install-root, find-install-root()
+
+  case is-present(install-root)
+    firm install-store, sealed-base-store-path(install-root)
+    firm install-pin, sealed-base-store-pin-path(install-root)
+
+    case
+      and
+        daemon-state-file-exists(install-store)
+        daemon-state-file-exists(install-pin)
+
+      firm mounted-install
+        try-mount-base-store-pair
+          bind store-file, install-store
+          bind pin-file, install-pin
+          bind compiler-digest
+
+      case sealed-base-store-is-mounted(mounted-install)
+        back mounted-install
+
+  back make-unmounted-base-store('no-sealed-base-store')
+
+task try-mount-base-store-pair, mark private
+  take store-file, like text
+  take pin-file, like text
+  take compiler-digest, like text
+  like sealed-base-store-state
+
+  fork
+    mark unsafe
+    firm raw-pin, daemon-state-read-file(pin-file)
+    firm parsed-pin, daemon-state-json-parse(raw-pin)
+
+    firm stdlib-root
+      daemon-state-json-field-text(parsed-pin, 'stdlib_merkle_root')
+
+    firm pin-compiler
+      daemon-state-json-field-text(parsed-pin, 'compiler_digest')
+
+    case is-absent(stdlib-root)
+      back make-unmounted-base-store('missing-stdlib-merkle-root')
+
+    flex effective-compiler, compiler-digest
+
+    case is-present(pin-compiler)
+      save effective-compiler, pin-compiler
+
+    firm expected-pin
+      make-sealed-base-store-pin
+        bind compiler-digest, effective-compiler
+        bind stdlib-merkle-root, stdlib-root
+        bind schema-version, sealed-base-store-schema-version
+
+    firm outcome, mount-sealed-base-store-file(store-file, expected-pin)
+    back outcome.store
+
+  halt take
+    take problem
+
+    back make-unmounted-base-store(problem.note)
+
+task make-in-memory-compile-cache, mark private
+  take compiler-digest, like text
+  take base-store, like sealed-base-store-state
+  like compile-cache
+
+  firm version-of
+    task
+      take kind, like text
+      like text
+
+      case is-present(compiler-digest)
+        back compiler-digest
+
+      back 'resident-daemon'
+
+  firm no-read
+    task
+      take kind, like text
+      take key, like text
+      like maybe text
+
+      back make none
+
+  firm no-write
+    task
+      take kind, like text
+      take key, like text
+      take value, like text
+      like boolean
+
+      back false
+
+  firm empty-store
+    make entry-store
+      bind present, false
+      bind read, no-read
+      bind write, no-write
+
+  flex empty-fallbacks, like list read-only-store
+    make list
+
+  firm io
+    store-cache-io-with-sealed-base
+      bind version-of
+      bind store, empty-store
+      bind fallbacks, empty-fallbacks
+      bind base-store
+
+  back
+    make-compile-cache
+      bind io
+      bind mill-cap, default-mill-cap
+      bind output-cap, 64
+      bind hashes, make-text-hashes()
+
 # Create a fresh resident compiler daemon state.
 task make-resident-daemon-state
   take project-root, like text
@@ -204,8 +550,69 @@ task make-resident-daemon-state
     fall default-daemon-memory-budget()
   like resident-daemon-state
 
+  firm disk-root-present
+    and
+      is-present(project-root)
+      daemon-state-file-exists(project-root)
+
+  flex active-base-store, base-store
+
+  case
+    and
+      disk-root-present
+      not(sealed-base-store-is-mounted(active-base-store))
+
+    firm mounted-store
+      daemon-mount-workspace-base-store(project-root, compiler-digest)
+
+    case sealed-base-store-is-mounted(mounted-store)
+      save active-base-store, mounted-store
+
+  firm always-clean
+    task
+      take file, like text
+      like boolean
+
+      back true
+
+  flex active-compile-cache
+    make-in-memory-compile-cache(compiler-digest, active-base-store)
+
+  flex active-clean, always-clean
+
+  case
+    and
+      disk-root-present
+      not(sealed-base-store-is-mounted(base-store))
+
+    fork
+      mark unsafe
+      firm host-cache, process-cache(project-root)
+      save active-compile-cache, compile-cache-state(host-cache)
+      save active-clean, compile-cache-clean(host-cache)
+
+    halt take
+      take ignored-problem
+
+      firm kept-cache, active-compile-cache
+
   flex empty-modules, like hash text, daemon-resident-module
     make hash
+
+  flex empty-reverse, like hash text, list(text)
+    make hash
+
+  flex empty-diagnostics, like hash text, list(daemon-diagnostic-item)
+    make hash
+
+  flex empty-raw-diagnostics, like hash text, list(diagnostic)
+    make hash
+
+  flex empty-resolver, like maybe project-resolver
+    make none
+
+  flex empty-reader, like maybe role-reader
+    make none
 
   back
     make resident-daemon-state
@@ -214,12 +621,23 @@ task make-resident-daemon-state
       bind socket-path
       bind revision, 0
       bind merkle-cache, make-semantic-merkle-cache()
-      bind base-store
+      bind base-store, active-base-store
       bind modules, empty-modules
       bind budget
       bind estimated-resident-bytes, 0
       bind eviction-count, 0
       bind shutdown-requested, false
+      bind parse-cache, fresh-parse-memo(256)
+      bind compile-cache, active-compile-cache
+      bind compile-cache-clean, active-clean
+      bind cached-resolver, empty-resolver
+      bind cached-reader, empty-reader
+      bind cached-finder, make-deck-finder()
+      bind install-root, find-install-root()
+      bind reverse-dependents, empty-reverse
+      bind diagnostics-by-file, empty-diagnostics
+      bind raw-diagnostics-by-file, empty-raw-diagnostics
+      bind watching, false
 
 task recalculate-resident-bytes, mark private
   take state, like resident-daemon-state
@@ -286,7 +704,7 @@ task select-eviction-tier
 
 # Apply Step 1 (`soft-evict-bodies`): drop cached source/body
 # payloads from non-sealed modules while keeping compact facet
-# digests warm.
+# digests and diagnostics warm.
 task run-soft-evict-bodies, mark private
   take state, like resident-daemon-state
   like number
@@ -316,6 +734,11 @@ task run-soft-evict-bodies, mark private
             bind last-revision, entry.last-revision
             bind is-sealed-base, false
             bind merkle, entry.merkle
+            bind dependencies, entry.dependencies
+            bind checked-ok, entry.checked-ok
+            bind checked-valid, entry.checked-valid
+            bind diagnostics, entry.diagnostics
+            bind raw-diagnostics, entry.raw-diagnostics
 
         state.modules.set(module-key, trimmed)
 
@@ -391,6 +814,8 @@ task daemon-apply-eviction-tier
 
         case should-evict
           state.modules.remove(candidate.module-key)
+          state.diagnostics-by-file.remove(candidate.module-key)
+          state.raw-diagnostics-by-file.remove(candidate.module-key)
           remove-semantic-merkle-module(state.merkle-cache, candidate.module-key)
 
           save evicted-modules, add(evicted-modules, 1)
@@ -417,6 +842,8 @@ task daemon-apply-eviction-tier
             save evicted-bodies, add(evicted-bodies, 1)
 
         state.modules.remove(drop-key)
+        state.diagnostics-by-file.remove(drop-key)
+        state.raw-diagnostics-by-file.remove(drop-key)
         remove-semantic-merkle-module(state.merkle-cache, drop-key)
 
         save evicted-modules, add(evicted-modules, 1)
@@ -456,8 +883,713 @@ task daemon-enforce-memory-budget
       bind tier
       bind observed-resident-bytes, measured
 
+# ---- Real unit checking, negative-deps, & reverse-dep graph ----
+
+task resident-severity-text, mark private
+  take level, like severity
+  like text
+
+  sift level
+    case error
+      back 'error'
+    case warning
+      back 'warning'
+    case info
+      back 'info'
+
+task diagnostic-to-daemon-item, mark private
+  take fallback-file, like text
+  take item, like diagnostic
+  like daemon-diagnostic-item
+
+  flex reported-file, item.file
+
+  case is-absent(reported-file)
+    save reported-file, fallback-file
+
+  back
+    make daemon-diagnostic-item
+      bind file, reported-file
+      bind line, add(item.span.start.line, 1)
+      bind column, add(item.span.start.column, 1)
+      bind code, diagnostic-code-text(item.code, item.name)
+      bind severity, resident-severity-text(item.severity)
+      bind message, item.message
+      bind hint, item.hint
+
+task diagnostics-to-daemon-items, mark private
+  take fallback-file, like text
+  take diagnostics, like list diagnostic
+  like list daemon-diagnostic-item
+
+  flex items, like list daemon-diagnostic-item
+    make list
+
+  walk diagnostics
+    take item
+
+    items.push(diagnostic-to-daemon-item(fallback-file, item))
+
+  back items
+
+task resident-unique-sorted-texts, mark private
+  take items, like list text
+  like list text
+
+  case is-maximum(items.length, 1)
+    back items
+
+  firm ordered, daemon-state-sort(items, daemon-state-compare-texts)
+
+  flex result, like list text
+    make list
+
+  flex previous, ''
+  flex has-previous, false
+
+  walk ordered
+    take item
+
+    flex include-item, true
+
+    case and(has-previous, is-same(item, previous))
+      save include-item, false
+
+    case include-item
+      result.push(item)
+
+      save previous, item
+      save has-previous, true
+
+  back result
+
+task resident-text-lists-equal, mark private
+  take left, like list text
+  take right, like list text
+  like boolean
+
+  case is-different(left.length, right.length)
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, left.length)
+    case is-different(left.get(index), right.get(index))
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+task resident-strip-extension, mark private
+  take name, like text
+  like text
+
+  case daemon-state-ends-with(name, '.fate')
+    back
+      daemon-state-substring
+        bind value, name
+        bind start-index, 0
+        bind end-index, subtract(daemon-state-rune-count(name), 5)
+
+  case daemon-state-ends-with(name, '.term')
+    back
+      daemon-state-substring
+        bind value, name
+        bind start-index, 0
+        bind end-index, subtract(daemon-state-rune-count(name), 5)
+
+  case daemon-state-ends-with(name, '.tree')
+    back
+      daemon-state-substring
+        bind value, name
+        bind start-index, 0
+        bind end-index, subtract(daemon-state-rune-count(name), 5)
+
+  back name
+
+task resolve-resident-dependency-key, mark private
+  take state, like resident-daemon-state
+  take from-module, like text
+  take raw-path, like text
+  like text
+
+  case state.modules.has(raw-path)
+    back raw-path
+
+  firm is-relative
+    or
+      daemon-state-starts-with(raw-path, './')
+      daemon-state-starts-with(raw-path, '../')
+
+  case is-relative
+    firm folder, daemon-state-path-directory(from-module)
+    firm resolved, daemon-state-resolve-path(folder, raw-path)
+
+    case
+      or
+        state.modules.has(resolved)
+        daemon-state-file-exists(resolved)
+
+      back resolved
+
+    firm with-fate, '{resolved}.fate'
+
+    case
+      or
+        state.modules.has(with-fate)
+        daemon-state-file-exists(with-fate)
+
+      back with-fate
+
+    firm with-fate-base, '{resolved}/base.fate'
+
+    case
+      or
+        state.modules.has(with-fate-base)
+        daemon-state-file-exists(with-fate-base)
+
+      back with-fate-base
+
+    firm with-term, '{resolved}.term'
+
+    case
+      or
+        state.modules.has(with-term)
+        daemon-state-file-exists(with-term)
+
+      back with-term
+
+    firm with-term-base, '{resolved}/base.term'
+
+    case
+      or
+        state.modules.has(with-term-base)
+        daemon-state-file-exists(with-term-base)
+
+      back with-term-base
+
+    firm with-tree, '{resolved}.tree'
+
+    case
+      or
+        state.modules.has(with-tree)
+        daemon-state-file-exists(with-tree)
+
+      back with-tree
+
+    firm with-tree-base, '{resolved}/base.tree'
+
+    case
+      or
+        state.modules.has(with-tree-base)
+        daemon-state-file-exists(with-tree-base)
+
+      back with-tree-base
+
+    case daemon-state-ends-with(from-module, '.term')
+      back with-term
+    case daemon-state-ends-with(from-module, '.tree')
+      back with-tree
+
+    back with-fate
+
+  back raw-path
+
+task update-resident-reverse-dependents, mark private
+  take state, like resident-daemon-state
+  take module-key, like text
+  take previous-dependencies, like list text
+  take next-dependencies, like list text
+
+  walk previous-dependencies
+    take old-dependency
+
+    case state.reverse-dependents.has(old-dependency)
+      firm current, state.reverse-dependents.get(old-dependency)
+
+      flex filtered, like list text
+        make list
+
+      walk current
+        take dependent
+
+        case is-different(dependent, module-key)
+          filtered.push(dependent)
+
+      state.reverse-dependents.set(old-dependency, filtered)
+
+  walk next-dependencies
+    take next-dependency
+
+    flex dependents, like list text
+      make list
+
+    case state.reverse-dependents.has(next-dependency)
+      save dependents, state.reverse-dependents.get(next-dependency)
+
+    flex seen, false
+
+    walk dependents
+      take existing
+
+      case is-same(existing, module-key)
+        save seen, true
+
+    case not(seen)
+      dependents.push(module-key)
+      state.reverse-dependents.set(next-dependency, dependents)
+
+task mark-resident-module-invalid, mark private
+  take state, like resident-daemon-state
+  take module-key, like text
+
+  case state.modules.has(module-key)
+    firm current, state.modules.get(module-key)
+
+    firm invalidated
+      make daemon-resident-module
+        bind module-key, current.module-key
+        bind raw-source, current.raw-source
+        bind source-bytes, current.source-bytes
+        bind body-bytes, current.body-bytes
+        bind facet-bytes, current.facet-bytes
+        bind body-evicted, current.body-evicted
+        bind last-revision, current.last-revision
+        bind is-sealed-base, current.is-sealed-base
+        bind merkle, current.merkle
+        bind dependencies, current.dependencies
+        bind checked-ok, current.checked-ok
+        bind checked-valid, false
+        bind diagnostics, current.diagnostics
+        bind raw-diagnostics, current.raw-diagnostics
+
+    state.modules.set(module-key, invalidated)
+
+task module-key-from-definition-id, mark private
+  take definition-id, like text
+  like text
+
+  firm parts, daemon-state-split(definition-id, '::')
+
+  case is-above(parts.length, 0)
+    back parts.get(0)
+
+  back definition-id
+
+task collect-resident-reverse-dependents, mark private
+  take state, like resident-daemon-state
+  take seed-module, like text
+  like list text
+
+  flex collected, like list text
+    make list
+
+  flex visited, like hash text, boolean
+    make hash
+
+  flex queue, like list text
+    make list
+
+  visited.set(seed-module, true)
+  queue.push(seed-module)
+
+  flex cursor, 0
+
+  walk case, is-below(cursor, queue.length)
+    firm current-module, queue.get(cursor)
+    save cursor, add(cursor, 1)
+
+    case state.reverse-dependents.has(current-module)
+      firm dependents, state.reverse-dependents.get(current-module)
+
+      walk dependents
+        take dependent
+
+        case not(visited.has(dependent))
+          visited.set(dependent, true)
+          mark-resident-module-invalid(state, dependent)
+          collected.push(dependent)
+          queue.push(dependent)
+
+  back resident-unique-sorted-texts(collected)
+
+task module-exports-public-symbol, mark private
+  take merkle, like semantic-module-merkle
+  take symbol-name, like text
+  like boolean
+
+  walk merkle.ordered-definition-ids
+    take definition-id
+
+    case merkle.definitions.has(definition-id)
+      firm facets, merkle.definitions.get(definition-id)
+
+      case
+        and
+          not(facets.is-private)
+          is-same(facets.name, symbol-name)
+
+        back true
+
+  back false
+
+task publish-module-negative-buckets, mark private
+  take state, like resident-daemon-state
+  take module-key, like text
+  take had-previous, like boolean
+  take previous-merkle, like maybe semantic-module-merkle
+  take next-merkle, like semantic-module-merkle
+  like list text
+
+  flex woken, like list text
+    make list
+
+  sift previous-merkle
+    case some
+      take prior
+
+      walk prior.ordered-definition-ids
+        take old-id
+
+        case not(next-merkle.definitions.has(old-id))
+          case prior.definitions.has(old-id)
+            firm old-facets, prior.definitions.get(old-id)
+
+            case not(old-facets.is-private)
+              firm removed-bucket
+                make-candidate-bucket
+                  bind kind, make negative-bucket-kind.public-export
+                  bind scope-key, module-key
+                  bind member-name, old-facets.name
+
+              firm invalidation
+                cache-publish-bucket-absent(state.merkle-cache, removed-bucket)
+
+              walk invalidation.woken-definitions
+                take caller-id
+
+                woken.push(caller-id)
+
+    case none
+      firm no-prior, had-previous
+
+  walk next-merkle.ordered-definition-ids
+    take next-id
+
+    case next-merkle.definitions.has(next-id)
+      firm next-facets, next-merkle.definitions.get(next-id)
+
+      firm bucket
+        make-candidate-bucket
+          bind kind, make negative-bucket-kind.public-export
+          bind scope-key, module-key
+          bind member-name, next-facets.name
+
+      fork
+        case next-facets.is-private
+          firm invalidation
+            cache-publish-bucket-absent(state.merkle-cache, bucket)
+
+          walk invalidation.woken-definitions
+            take caller-id
+
+            woken.push(caller-id)
+        miss
+          firm invalidation
+            cache-publish-bucket-present
+              bind cache, state.merkle-cache
+              bind bucket
+              bind digest, next-facets.signature-facet
+
+          walk invalidation.woken-definitions
+            take caller-id
+
+            woken.push(caller-id)
+
+  back resident-unique-sorted-texts(woken)
+
+task build-resident-overlays, mark private
+  take state, like resident-daemon-state
+  take target-file, like text
+  like list memory-source
+
+  flex overlays, like list memory-source
+    make list
+
+  firm target-directory, daemon-state-path-directory(target-file)
+
+  walk state.modules.values()
+    take entry
+
+    case
+      or
+        entry.body-evicted
+        is-absent(entry.raw-source)
+
+      turn next
+
+    firm key-file, entry.module-key
+    firm key-text, entry.raw-source
+
+    overlays.push
+      make memory-source
+        bind file, key-file
+        bind text, key-text
+        bind answer, key-file
+
+    firm entry-directory, daemon-state-path-directory(key-file)
+
+    case is-same(entry-directory, target-directory)
+      firm base-name, daemon-state-path-file-name(key-file)
+      firm stem, resident-strip-extension(base-name)
+
+      overlays.push
+        make memory-source
+          bind file, './{stem}'
+          bind text, key-text
+          bind answer, key-file
+
+      overlays.push
+        make memory-source
+          bind file, './{base-name}'
+          bind text, key-text
+          bind answer, key-file
+
+  back overlays
+
+task resident-resolver-for, mark private
+  take state, like resident-daemon-state
+  take resolver-root, like text
+  like project-resolver
+
+  sift state.cached-resolver
+    case some
+      take existing
+      back existing
+
+    case none
+      flex fallback-root, state.install-root
+
+      case is-absent(fallback-root)
+        save fallback-root, resolver-root
+
+      firm created
+        make-project-resolver
+          bind root, resolver-root
+          bind env, 'node'
+          bind fallback-link-root, fallback-root
+
+      save state.cached-resolver, make some, created
+      back created
+
+task resident-reader-for, mark private
+  take state, like resident-daemon-state
+  like role-reader
+
+  sift state.cached-reader
+    case some
+      take existing
+      back existing
+
+    case none
+      firm created, make-role-reader(state.project-root)
+      save state.cached-reader, make some, created
+
+      back created
+
+task clear-resident-resolver-reads, mark private
+  take state, like resident-daemon-state
+
+  sift state.cached-resolver
+    case some
+      take resolver
+      resolver.reads.clear()
+    case none
+      firm nothing-to-clear, 0
+
+form resident-unit-check-result, mark private
+  link ok, like boolean
+  link raw-diagnostics, like list diagnostic
+  link diagnostics, like list daemon-diagnostic-item
+
+task run-real-unit-check, mark private
+  take state, like resident-daemon-state
+  take module-key, like text
+  take raw-source, like text
+  take fail-fast, like boolean
+    fall false
+  like resident-unit-check-result
+
+  firm disk-root-present
+    and
+      is-present(state.project-root)
+      daemon-state-file-exists(state.project-root)
+
+  firm overlays, build-resident-overlays(state, module-key)
+  firm had-fate-fail-fast, daemon-state-has-variable('FATE_FAIL_FAST')
+  flex prior-fate-fail-fast, ''
+
+  case had-fate-fail-fast
+    save prior-fate-fail-fast, daemon-state-variable('FATE_FAIL_FAST')
+
+  firm had-term-fail-fast, daemon-state-has-variable('TERM_FAIL_FAST')
+  flex prior-term-fail-fast, ''
+
+  case had-term-fail-fast
+    save prior-term-fail-fast, daemon-state-variable('TERM_FAIL_FAST')
+
+  fork
+    case fail-fast
+      daemon-state-set-variable('FATE_FAIL_FAST', '1')
+      daemon-state-set-variable('TERM_FAIL_FAST', '1')
+    miss
+      daemon-state-remove-variable('FATE_FAIL_FAST')
+      daemon-state-remove-variable('TERM_FAIL_FAST')
+
+  flex check-ok, true
+
+  flex collected-raw, like list diagnostic
+    make list
+
+  flex fallback-error, ''
+
+  fork
+    mark unsafe
+    fork
+      case disk-root-present
+        firm reader, resident-reader-for(state)
+        flex role, ''
+
+        sift role-of(reader, module-key)
+          case some
+            take found-role
+            save role, found-role
+          case none
+            save role, ''
+
+        flex unit-text, raw-source
+
+        firm built
+          buildable
+            bind file, module-key
+            bind source, raw-source
+            bind role
+
+        sift built
+          case refused
+            save unit-text, raw-source
+          case readable
+            take text, name built-text
+            save unit-text, built-text
+
+        firm resolver-root
+          standalone-root-for
+            bind finder, state.cached-finder
+            bind working-root, state.project-root
+            bind target-file, module-key
+
+        firm resolver, resident-resolver-for(state, resolver-root)
+
+        firm request
+          project-request
+            bind file, module-key
+            bind text, unit-text
+            bind resolver
+            bind reader
+
+        firm hands, memo-hands(resolver, state.parse-cache)
+        save hands.clean, state.compile-cache-clean
+        save request.hands, make some, hands
+        save request.cache, make some, state.compile-cache
+        save request.optimize, false
+        save request.sources, overlays
+        firm compiled, compile-text(request)
+        save check-ok, compiled.ok
+        flex raw-list, compiled.diagnostics
+
+        case compiled.ok
+          save raw-list, compiled.warnings
+
+        walk raw-list
+          take item
+
+          fork
+            case
+              or
+                is-same(item.file, module-key)
+                is-absent(item.file)
+
+              firm placed, place-problem(built, item).diagnostic
+
+              collected-raw.push
+                enrich-standalone-diagnostic(placed, state.cached-finder)
+            miss
+              collected-raw.push
+                enrich-standalone-diagnostic(item, state.cached-finder)
+      miss
+        firm direct, text-request(module-key, raw-source)
+        save direct.optimize, false
+        save direct.sources, overlays
+        save direct.cache, make some, state.compile-cache
+        firm compiled, compile-text(direct)
+        save check-ok, compiled.ok
+        flex raw-list, compiled.diagnostics
+
+        case compiled.ok
+          save raw-list, compiled.warnings
+
+        walk raw-list
+          take item
+
+          collected-raw.push(item)
+
+  halt take
+    take problem
+
+    save check-ok, false
+    save fallback-error, problem.note
+
+  fork
+    case had-fate-fail-fast
+      daemon-state-set-variable('FATE_FAIL_FAST', prior-fate-fail-fast)
+    miss
+      daemon-state-remove-variable('FATE_FAIL_FAST')
+
+  fork
+    case had-term-fail-fast
+      daemon-state-set-variable('TERM_FAIL_FAST', prior-term-fail-fast)
+    miss
+      daemon-state-remove-variable('TERM_FAIL_FAST')
+
+  flex items, diagnostics-to-daemon-items(module-key, collected-raw)
+
+  case
+    and
+      is-present(fallback-error)
+      is-same(items.length, 0)
+
+    items.push
+      make daemon-diagnostic-item
+        bind file, module-key
+        bind line, 1
+        bind column, 1
+        bind code, 'daemon/internal'
+        bind severity, 'error'
+        bind message, fallback-error
+        bind hint, ''
+
+  back
+    make resident-unit-check-result
+      bind ok, check-ok
+      bind raw-diagnostics, collected-raw
+      bind diagnostics, items
+
 # Register or update a module in the resident daemon, run
-# incremental semantic Merkle cutoff, and enforce the memory
+# 4-facet semantic Merkle early cutoff, publish
+# negative-dependency buckets, perform real cached unit checking
+# (skipping re-check on trivia-only edits), update the
+# continuous diagnostic ledger, and enforce the 3-step memory
 # budget.
 task daemon-register-module
   take state, like resident-daemon-state
@@ -468,6 +1600,37 @@ task daemon-register-module
   like daemon-check-summary
 
   save state.revision, add(state.revision, 1)
+
+  clear-resident-resolver-reads(state)
+
+  firm had-previous-module, state.modules.has(module-key)
+
+  flex previous-merkle, like maybe semantic-module-merkle
+    make none
+
+  flex previous-dependencies, like list text
+    make list
+
+  flex previous-checked-valid, false
+  flex previous-checked-ok, true
+
+  flex previous-diagnostics, like list daemon-diagnostic-item
+    make list
+
+  flex previous-raw-diagnostics, like list diagnostic
+    make list
+
+  case state.merkle-cache.modules.has(module-key)
+    save previous-merkle
+      make some, state.merkle-cache.modules.get(module-key)
+
+  case had-previous-module
+    firm prior-entry, state.modules.get(module-key)
+    save previous-dependencies, prior-entry.dependencies
+    save previous-checked-valid, prior-entry.checked-valid
+    save previous-checked-ok, prior-entry.checked-ok
+    save previous-diagnostics, prior-entry.diagnostics
+    save previous-raw-diagnostics, prior-entry.raw-diagnostics
 
   firm report
     update-semantic-merkle-module
@@ -481,16 +1644,146 @@ task daemon-register-module
   flex facet-count, 0
   flex source-hash, ''
   flex module-merkle-root, ''
+  flex next-dependencies, previous-dependencies
+
+  flex negative-wakeups, like list text
+    make list
 
   case state.merkle-cache.modules.has(module-key)
     firm merkle, state.merkle-cache.modules.get(module-key)
     save facet-count, merkle.ordered-definition-ids.length
     save source-hash, merkle.canonical-source-hash
     save module-merkle-root, merkle.module-merkle-root
+
+    case not(report.trivia-only-edit)
+      save negative-wakeups
+        publish-module-negative-buckets
+          bind state
+          bind module-key
+          bind had-previous, had-previous-module
+          bind previous-merkle
+          bind next-merkle, merkle
+
+      firm import-definition-id, '{module-key}::module::imports'
+
+      clear-definition-negative-lookups state.merkle-cache.negative-index
+        import-definition-id
+
+      firm parsed
+        parse-remembered
+          bind memo, state.parse-cache
+          bind given
+            make daemon-state-module-source
+              bind file, module-key
+              bind text, raw-source
+
+      firm scanned, scan-imports(parsed.tree)
+
+      flex raw-deps, like list text
+        make list
+
+      walk scanned.paths
+        take load-path
+
+        raw-deps.push
+          resolve-resident-dependency-key
+            bind state
+            bind from-module, module-key
+            bind raw-path, load-path
+
+      save next-dependencies, resident-unique-sorted-texts(raw-deps)
+
+      update-resident-reverse-dependents
+        bind state
+        bind module-key
+        bind previous-dependencies
+        bind next-dependencies
+
+      walk scanned.finds
+        take import-entry
+
+        firm dep-key
+          resolve-resident-dependency-key
+            bind state
+            bind from-module, module-key
+            bind raw-path, import-entry.path
+
+        walk import-entry.names
+          take wanted-symbol
+
+          flex present-now, false
+
+          case state.merkle-cache.modules.has(dep-key)
+            save present-now
+              module-exports-public-symbol state.merkle-cache.modules.get(dep-key)
+                wanted-symbol
+
+          case not(present-now)
+            firm absent-bucket
+              make-candidate-bucket
+                bind kind, make negative-bucket-kind.public-export
+                bind scope-key, dep-key
+                bind member-name, wanted-symbol
+
+            cache-record-negative-lookup
+              bind cache, state.merkle-cache
+              bind definition-id, import-definition-id
+              bind bucket, absent-bucket
+              bind observed-state, make-absent-presence()
+
+  firm dependencies-changed
+    not(resident-text-lists-equal(previous-dependencies, next-dependencies))
+
+  firm interface-changed
+    or
+      is-above(report.interface-changed-definitions.length, 0)
+      is-above(report.removed-definitions.length, 0)
+      is-above(report.added-definitions.length, 0)
+      is-above(negative-wakeups.length, 0)
+      dependencies-changed
+
+  flex all-invalidated, like list text
+    make list
+
+  walk report.invalidated-callers
+    take caller-id
+
+    all-invalidated.push(caller-id)
+
+    mark-resident-module-invalid state
+      module-key-from-definition-id(caller-id)
+
+  walk negative-wakeups
+    take woken-id
+
+    all-invalidated.push(woken-id)
+
+    mark-resident-module-invalid state
+      module-key-from-definition-id(woken-id)
+
+  case
+    and
+      not(report.trivia-only-edit)
+      interface-changed
+
+    firm reverse-modules
+      collect-resident-reverse-dependents(state, module-key)
+
+    walk reverse-modules
+      take dependent-module
+
+      all-invalidated.push(dependent-module)
+
+  firm unique-invalidated, resident-unique-sorted-texts(all-invalidated)
+
+  # Store updated source first so overlays see the latest buffer
+  # during real unit checking.
+  case state.merkle-cache.modules.has(module-key)
+    firm merkle, state.merkle-cache.modules.get(module-key)
     firm estimated-facet-bytes, add(128, multiply(facet-count, 256))
     firm estimated-body-bytes, add(source-bytes, multiply(facet-count, 512))
 
-    firm entry
+    firm pre-entry
       make daemon-resident-module
         bind module-key
         bind raw-source
@@ -501,9 +1794,60 @@ task daemon-register-module
         bind last-revision, state.revision
         bind is-sealed-base
         bind merkle
+        bind dependencies, next-dependencies
+        bind checked-ok, previous-checked-ok
+        bind checked-valid, previous-checked-valid
+        bind diagnostics, previous-diagnostics
+        bind raw-diagnostics, previous-raw-diagnostics
 
-    state.modules.set(module-key, entry)
+    state.modules.set(module-key, pre-entry)
 
+  firm can-reuse-check
+    and report.trivia-only-edit, had-previous-module, previous-checked-valid
+
+  flex checked-ok, previous-checked-ok
+  flex checked-items, previous-diagnostics
+  flex checked-raw, previous-raw-diagnostics
+  flex cache-hit, can-reuse-check
+
+  case not(can-reuse-check)
+    firm checked
+      run-real-unit-check
+        bind state
+        bind module-key
+        bind raw-source
+        bind fail-fast, false
+
+    save checked-ok, checked.ok
+    save checked-items, checked.diagnostics
+    save checked-raw, checked.raw-diagnostics
+
+  case state.merkle-cache.modules.has(module-key)
+    firm merkle, state.merkle-cache.modules.get(module-key)
+    firm estimated-facet-bytes, add(128, multiply(facet-count, 256))
+    firm estimated-body-bytes, add(source-bytes, multiply(facet-count, 512))
+
+    firm final-entry
+      make daemon-resident-module
+        bind module-key
+        bind raw-source
+        bind source-bytes
+        bind body-bytes, estimated-body-bytes
+        bind facet-bytes, estimated-facet-bytes
+        bind body-evicted, false
+        bind last-revision, state.revision
+        bind is-sealed-base
+        bind merkle
+        bind dependencies, next-dependencies
+        bind checked-ok
+        bind checked-valid, true
+        bind diagnostics, checked-items
+        bind raw-diagnostics, checked-raw
+
+    state.modules.set(module-key, final-entry)
+
+  state.diagnostics-by-file.set(module-key, checked-items)
+  state.raw-diagnostics-by-file.set(module-key, checked-raw)
   recalculate-resident-bytes(state)
   daemon-enforce-memory-budget(state, -1)
 
@@ -511,19 +1855,579 @@ task daemon-register-module
     and
       not(report.trivia-only-edit)
       is-above(report.body-only-definitions.length, 0)
-      is-same(report.invalidated-callers.length, 0)
+      is-same(unique-invalidated.length, 0)
 
   back
     make daemon-check-summary
       bind module-key
-      bind ok, true
+      bind ok, checked-ok
       bind trivia-only-edit, report.trivia-only-edit
       bind early-cutoff
-      bind invalidated-callers, report.invalidated-callers
+      bind invalidated-callers, unique-invalidated
       bind facet-count
       bind revision, state.revision
       bind source-hash
       bind module-merkle-root
+      bind cache-hit
+      bind diagnostics, checked-items
+      bind raw-diagnostics, checked-raw
+
+# Record externally checked diagnostics for `module-key` inside
+# `state` so HTTP and UDS queries share one live ledger.
+task daemon-record-checked-diagnostics
+  take state, like resident-daemon-state
+  take module-key, like text
+  take ok, like boolean
+  take raw-diagnostics, like list diagnostic
+
+  firm items, diagnostics-to-daemon-items(module-key, raw-diagnostics)
+
+  state.diagnostics-by-file.set(module-key, items)
+  state.raw-diagnostics-by-file.set(module-key, raw-diagnostics)
+
+  case state.modules.has(module-key)
+    firm current, state.modules.get(module-key)
+
+    firm updated
+      make daemon-resident-module
+        bind module-key, current.module-key
+        bind raw-source, current.raw-source
+        bind source-bytes, current.source-bytes
+        bind body-bytes, current.body-bytes
+        bind facet-bytes, current.facet-bytes
+        bind body-evicted, current.body-evicted
+        bind last-revision, state.revision
+        bind is-sealed-base, current.is-sealed-base
+        bind merkle, current.merkle
+        bind dependencies, current.dependencies
+        bind checked-ok, ok
+        bind checked-valid, true
+        bind diagnostics, items
+        bind raw-diagnostics
+
+    state.modules.set(module-key, updated)
+
+task resolve-resident-file-path, mark private
+  take state, like resident-daemon-state
+  take file-path, like text
+  like text
+
+  case
+    and
+      is-present(state.project-root)
+      not(daemon-state-starts-with(file-path, '/'))
+
+    back daemon-state-resolve-path(state.project-root, file-path)
+
+  back file-path
+
+task recheck-invalidated-dependents, mark private
+  take state, like resident-daemon-state
+  take invalidated-callers, like list text
+  like list text
+
+  flex rechecked, like list text
+    make list
+
+  flex seen, like hash text, boolean
+    make hash
+
+  walk invalidated-callers
+    take caller-entry
+
+    firm dep-key, module-key-from-definition-id(caller-entry)
+
+    case seen.has(dep-key)
+      turn next
+
+    seen.set(dep-key, true)
+
+    flex dep-source, ''
+
+    case state.modules.has(dep-key)
+      firm existing, state.modules.get(dep-key)
+
+      case
+        and
+          not(existing.body-evicted)
+          is-present(existing.raw-source)
+
+        save dep-source, existing.raw-source
+
+    case
+      and
+        is-absent(dep-source)
+        daemon-state-file-exists(dep-key)
+
+      fork
+        mark unsafe
+        save dep-source, daemon-state-read-file(dep-key)
+
+      halt take
+        take ignored-problem
+
+        save dep-source, ''
+
+    case is-present(dep-source)
+      firm checked
+        run-real-unit-check
+          bind state
+          bind module-key, dep-key
+          bind raw-source, dep-source
+          bind fail-fast, false
+
+      daemon-record-checked-diagnostics
+        bind state
+        bind module-key, dep-key
+        bind ok, checked.ok
+        bind raw-diagnostics, checked.raw-diagnostics
+
+      rechecked.push(dep-key)
+
+  back rechecked
+
+task default-resident-batch-options, mark private
+  take maximum-errors, like number
+  take show-all, like boolean
+  take group-by, like text
+  like diagnostic-batch-options
+
+  flex cap, maximum-errors
+
+  case is-maximum(cap, 0)
+    save cap, 50
+
+  flex mode, group-by
+
+  case is-absent(mode)
+    save mode, 'location'
+
+  back
+    make diagnostic-batch-options
+      bind maximum-errors, cap
+      bind show-all
+      bind maximum-parse-per-file, 5
+      bind group-by, mode
+      bind suppress-cascades, true
+
+# Check one file on disk (or supplied `override-source`) through
+# the resident daemon, optionally re-checking invalidated
+# reverse dependents and returning a batched diagnostic summary.
+task daemon-check-file-on-disk
+  take state, like resident-daemon-state
+  take file-path, like text
+  take override-source, like maybe text
+    fall make none
+  take include-reverse-dependents, like boolean
+    fall true
+  take maximum-errors, like number
+    fall 50
+  take show-all, like boolean
+    fall false
+  take fail-fast, like boolean
+    fall false
+  take group-by, like text
+    fall 'location'
+  like daemon-batch-check-summary
+
+  firm resolved-file, resolve-resident-file-path(state, file-path)
+
+  flex source-text, ''
+  flex has-source, false
+
+  sift override-source
+    case some
+      take provided
+
+      save source-text, provided
+      save has-source, true
+
+    case none
+      case daemon-state-file-exists(resolved-file)
+        fork
+          mark unsafe
+          save source-text, daemon-state-read-file(resolved-file)
+          save has-source, true
+
+        halt take
+          take problem
+
+          save has-source, false
+
+  case not(has-source)
+    flex empty-files, like list text
+      make list
+
+    flex empty-callers, like list text
+      make list
+
+    flex missing-items, like list daemon-diagnostic-item
+      make list
+
+    missing-items.push
+      make daemon-diagnostic-item
+        bind file, resolved-file
+        bind line, 1
+        bind column, 1
+        bind code, 'not-found'
+        bind severity, 'error'
+        bind message, 'file not found: {resolved-file}'
+        bind hint, ''
+
+    flex empty-raw, like list diagnostic
+      make list
+
+    back
+      make daemon-batch-check-summary
+        bind ok, false
+        bind cache-hit, false
+        bind revision, state.revision
+        bind checked-files, empty-files
+        bind invalidated-callers, empty-callers
+        bind diagnostics, missing-items
+        bind raw-diagnostics, empty-raw
+        bind shown-count, 1
+        bind root-cause-count, 1
+        bind file-count, 1
+        bind suppressed-cascade-count, 0
+        bind truncated, false
+        bind footer, ''
+
+  firm summary
+    daemon-register-module
+      bind state
+      bind module-key, resolved-file
+      bind raw-source, source-text
+      bind is-sealed-base, false
+
+  flex checked-files, like list text
+    make list
+
+  checked-files.push(resolved-file)
+
+  flex overall-ok, summary.ok
+
+  flex all-raw, like list diagnostic
+    make list
+
+  walk summary.raw-diagnostics
+    take item
+
+    all-raw.push(item)
+
+  case
+    and
+      include-reverse-dependents
+      is-above(summary.invalidated-callers.length, 0)
+
+    firm rechecked-deps
+      recheck-invalidated-dependents(state, summary.invalidated-callers)
+
+    walk rechecked-deps
+      take dep-file
+
+      checked-files.push(dep-file)
+
+      case state.modules.has(dep-file)
+        firm dep-entry, state.modules.get(dep-file)
+
+        case not(dep-entry.checked-ok)
+          save overall-ok, false
+
+        walk dep-entry.raw-diagnostics
+          take dep-diag
+
+          all-raw.push(dep-diag)
+
+  firm batch-options
+    default-resident-batch-options
+      bind maximum-errors
+      bind show-all
+      bind group-by
+
+  firm batched, budget-and-suppress-diagnostics(all-raw, batch-options)
+
+  firm rendered-items
+    diagnostics-to-daemon-items(resolved-file, batched.diagnostics)
+
+  back
+    make daemon-batch-check-summary
+      bind ok, overall-ok
+      bind cache-hit, summary.cache-hit
+      bind revision, state.revision
+      bind checked-files, resident-unique-sorted-texts(checked-files)
+      bind invalidated-callers, summary.invalidated-callers
+      bind diagnostics, rendered-items
+      bind raw-diagnostics, batched.diagnostics
+      bind shown-count, batched.shown-count
+      bind root-cause-count, batched.root-cause-count
+      bind file-count, batched.file-count
+      bind suppressed-cascade-count, batched.suppressed-cascade-count
+      bind truncated, batched.truncated
+      bind footer, batched.footer
+
+# Check a set of changed files plus their invalidated reverse
+# dependents in one batched pass through the resident daemon.
+task daemon-check-changed-files
+  take state, like resident-daemon-state
+  take file-paths, like list text
+  take include-reverse-dependents, like boolean
+    fall true
+  take maximum-errors, like number
+    fall 50
+  take show-all, like boolean
+    fall false
+  take fail-fast, like boolean
+    fall false
+  take group-by, like text
+    fall 'location'
+  like daemon-batch-check-summary
+
+  flex checked-files, like list text
+    make list
+
+  flex checked-set, like hash text, boolean
+    make hash
+
+  flex all-invalidated, like list text
+    make list
+
+  flex all-raw, like list diagnostic
+    make list
+
+  flex overall-ok, true
+  flex all-cache-hits, true
+
+  walk file-paths
+    take raw-file
+
+    firm resolved, resolve-resident-file-path(state, raw-file)
+
+    case checked-set.has(resolved)
+      turn next
+
+    checked-set.set(resolved, true)
+
+    case not(daemon-state-file-exists(resolved))
+      daemon-invalidate-module(state, resolved)
+      turn next
+
+    flex source-text, ''
+    flex loaded, false
+
+    fork
+      mark unsafe
+      save source-text, daemon-state-read-file(resolved)
+      save loaded, true
+
+    halt take
+      take problem
+
+      save loaded, false
+
+    case not(loaded)
+      turn next
+
+    firm summary
+      daemon-register-module
+        bind state
+        bind module-key, resolved
+        bind raw-source, source-text
+        bind is-sealed-base, false
+
+    checked-files.push(resolved)
+
+    case not(summary.ok)
+      save overall-ok, false
+
+    case not(summary.cache-hit)
+      save all-cache-hits, false
+
+    walk summary.raw-diagnostics
+      take item
+
+      all-raw.push(item)
+
+    walk summary.invalidated-callers
+      take caller
+
+      all-invalidated.push(caller)
+
+  firm unique-invalidated, resident-unique-sorted-texts(all-invalidated)
+
+  case
+    and
+      include-reverse-dependents
+      is-above(unique-invalidated.length, 0)
+
+    flex pending-deps, like list text
+      make list
+
+    walk unique-invalidated
+      take caller
+
+      firm dep-key, module-key-from-definition-id(caller)
+
+      case not(checked-set.has(dep-key))
+        pending-deps.push(dep-key)
+
+    firm rechecked-deps, recheck-invalidated-dependents(state, pending-deps)
+
+    walk rechecked-deps
+      take dep-file
+
+      checked-files.push(dep-file)
+      checked-set.set(dep-file, true)
+
+      case state.modules.has(dep-file)
+        firm dep-entry, state.modules.get(dep-file)
+
+        case not(dep-entry.checked-ok)
+          save overall-ok, false
+
+        walk dep-entry.raw-diagnostics
+          take dep-diag
+
+          all-raw.push(dep-diag)
+
+  firm batch-options
+    default-resident-batch-options
+      bind maximum-errors
+      bind show-all
+      bind group-by
+
+  firm batched, budget-and-suppress-diagnostics(all-raw, batch-options)
+
+  firm rendered-items
+    diagnostics-to-daemon-items('', batched.diagnostics)
+
+  back
+    make daemon-batch-check-summary
+      bind ok, overall-ok
+      bind cache-hit
+        and
+          all-cache-hits
+          is-above(checked-files.length, 0)
+      bind revision, state.revision
+      bind checked-files, resident-unique-sorted-texts(checked-files)
+      bind invalidated-callers, unique-invalidated
+      bind diagnostics, rendered-items
+      bind raw-diagnostics, batched.diagnostics
+      bind shown-count, batched.shown-count
+      bind root-cause-count, batched.root-cause-count
+      bind file-count, batched.file-count
+      bind suppressed-cascade-count, batched.suppressed-cascade-count
+      bind truncated, batched.truncated
+      bind footer, batched.footer
+
+# Read an instant RAM snapshot of all cached diagnostics (or one
+# file's diagnostics when `target-file` is non-empty).
+task daemon-collect-diagnostics
+  take state, like resident-daemon-state
+  take target-file, like text
+    fall ''
+  like daemon-diagnostics-snapshot
+
+  flex items, like list daemon-diagnostic-item
+    make list
+
+  flex raw-items, like list diagnostic
+    make list
+
+  flex error-count, 0
+  flex warning-count, 0
+
+  fork
+    case is-present(target-file)
+      firm resolved, resolve-resident-file-path(state, target-file)
+
+      case state.diagnostics-by-file.has(resolved)
+        walk state.diagnostics-by-file.get(resolved)
+          take one
+
+          items.push(one)
+
+          fork
+            case is-same(one.severity, 'error')
+              save error-count, add(error-count, 1)
+            miss
+              save warning-count, add(warning-count, 1)
+
+      case state.raw-diagnostics-by-file.has(resolved)
+        walk state.raw-diagnostics-by-file.get(resolved)
+          take one
+
+          raw-items.push(one)
+    miss
+      firm sorted-files
+        daemon-state-sort state.diagnostics-by-file.keys()
+          daemon-state-compare-texts
+
+      walk sorted-files
+        take file-key
+
+        case state.diagnostics-by-file.has(file-key)
+          walk state.diagnostics-by-file.get(file-key)
+            take one
+
+            items.push(one)
+
+            fork
+              case is-same(one.severity, 'error')
+                save error-count, add(error-count, 1)
+              miss
+                save warning-count, add(warning-count, 1)
+
+        case state.raw-diagnostics-by-file.has(file-key)
+          walk state.raw-diagnostics-by-file.get(file-key)
+            take one
+
+            raw-items.push(one)
+
+  back
+    make daemon-diagnostics-snapshot
+      bind ok, is-same(error-count, 0)
+      bind revision, state.revision
+      bind file, target-file
+      bind diagnostics, items
+      bind raw-diagnostics, raw-items
+      bind error-count
+      bind warning-count
+
+# Apply one debounced OS file watcher event (`create`, `change`,
+# `remove`) to `state`, re-checking only the changed module plus
+# any interface-invalidated reverse dependents in the
+# background.
+task daemon-handle-watch-event
+  take state, like resident-daemon-state
+  take event-kind, like text
+  take changed-path, like text
+  like boolean
+
+  firm resolved, resolve-resident-file-path(state, changed-path)
+
+  case
+    or
+      is-same(event-kind, 'remove')
+      not(daemon-state-file-exists(resolved))
+
+    firm invalidated, daemon-invalidate-module(state, resolved)
+
+    recheck-invalidated-dependents(state, invalidated.invalidated-callers)
+    back true
+
+  firm outcome
+    daemon-check-file-on-disk
+      bind state
+      bind file-path, resolved
+      bind override-source, make none
+      bind include-reverse-dependents, true
+      bind maximum-errors, 50
+      bind show-all, false
+      bind fail-fast, false
+      bind group-by, 'location'
+
+  back outcome.ok
 
 # Query one split facet digest for a resident `definition-id`.
 task daemon-query-facet
@@ -564,12 +2468,48 @@ task daemon-invalidate-module
   like daemon-invalidation-answer
 
   save state.revision, add(state.revision, 1)
+
+  clear-resident-resolver-reads(state)
+
   firm existed, state.modules.has(module-key)
 
-  state.modules.remove(module-key)
+  flex reverse-modules, like list text
+    make list
 
-  firm callers
+  case existed
+    firm prior, state.modules.get(module-key)
+
+    flex no-deps, like list text
+      make list
+
+    update-resident-reverse-dependents
+      bind state
+      bind module-key
+      bind previous-dependencies, prior.dependencies
+      bind next-dependencies, no-deps
+
+    save reverse-modules
+      collect-resident-reverse-dependents(state, module-key)
+
+  state.modules.remove(module-key)
+  state.diagnostics-by-file.remove(module-key)
+  state.raw-diagnostics-by-file.remove(module-key)
+
+  firm merkle-callers
     remove-semantic-merkle-module(state.merkle-cache, module-key)
+
+  flex combined, like list text
+    make list
+
+  walk merkle-callers
+    take caller
+
+    combined.push(caller)
+
+  walk reverse-modules
+    take dep-module
+
+    combined.push(dep-module)
 
   recalculate-resident-bytes(state)
 
@@ -577,7 +2517,7 @@ task daemon-invalidate-module
     make daemon-invalidation-answer
       bind module-key
       bind removed, existed
-      bind invalidated-callers, callers
+      bind invalidated-callers, resident-unique-sorted-texts(combined)
       bind revision, state.revision
 
 # Read a live `daemon-status-snapshot` of the resident daemon.
@@ -592,6 +2532,8 @@ task daemon-status
 
     case not(entry.body-evicted)
       save hot-bodies, add(hot-bodies, 1)
+
+  firm diag-snapshot, daemon-collect-diagnostics(state, '')
 
   back
     make daemon-status-snapshot
@@ -610,6 +2552,9 @@ task daemon-status
       bind early-cutoffs, state.merkle-cache.early-cutoffs
       bind eviction-count, state.eviction-count
       bind shutdown-requested, state.shutdown-requested
+      bind watching, state.watching
+      bind error-count, diag-snapshot.error-count
+      bind warning-count, diag-snapshot.warning-count
 
 # Request clean daemon shutdown.
 task daemon-request-shutdown

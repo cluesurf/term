@@ -1,9 +1,8 @@
-# Single-source pure-Term RFC 7468 PEM / DER armor codec built
-# over `@fate/base/encoding/base64` and `@fate/base/byte-builder`.
-# Strips `-----BEGIN ...-----` / `-----END ...-----` headers and
-# whitespace on decode, and wraps base64 lines at 64 characters
-# on encode. Identical across Node, Browser, Rust, Swift, and
-# Kotlin.
+# Single-source pure-Fate RFC 7468 PEM / DER armor codec and
+# X.690 Section 10.1 canonical DER outer SEQUENCE validator
+# built over `@fate/base/encoding/base64` and
+# `@fate/base/byte-builder`. Identical across Node, Browser,
+# Rust, Swift, and Kotlin.
 mark stable
 
 load @fate/base/byte-builder
@@ -14,6 +13,12 @@ load @fate/base/encoding/base64
   find encode, name encode-base64
   find parse, name parse-base64
 
+load @fate/base/encoding/octets
+  find octets-slice
+
+load @fate/base/list
+  find list
+
 load @fate/base/maybe
   find maybe
 
@@ -22,6 +27,810 @@ load @fate/base/native/{platform}/bytes
   find octets-from-text
   find octets-length
   find octets-to-text
+
+load @fate/base/result
+  find result
+
+# Bounded fail-closed limits for RFC 7468 PEM parsing.
+firm maximum-pem-bytes, 16777216
+
+firm maximum-pem-blocks, 1024
+
+form pem-block
+  link label, like text
+  link data, like bytes
+
+form pem-error
+  case empty-input
+    link message, like text
+  case invalid-label
+    link message, like text
+  case malformed-boundary
+    link message, like text
+  case nested-begin
+    link message, like text
+  case mismatched-end
+    link message, like text
+  case unterminated-block
+    link message, like text
+  case empty-body
+    link message, like text
+  case invalid-base64
+    link message, like text
+  case trailing-garbage
+    link message, like text
+
+# Extract the diagnostic message from any `pem-error` variant.
+task pem-error-message
+  take problem, like pem-error
+  like text
+
+  sift problem
+    case empty-input
+      take message
+      back message
+    case invalid-label
+      take message
+      back message
+    case malformed-boundary
+      take message
+      back message
+    case nested-begin
+      take message
+      back message
+    case mismatched-end
+      take message
+      back message
+    case unterminated-block
+      take message
+      back message
+    case empty-body
+      take message
+      back message
+    case invalid-base64
+      take message
+      back message
+    case trailing-garbage
+      take message
+      back message
+
+task matches-ascii-slice, mark private
+  take source, like bytes
+  take offset, like number
+  take limit, like number
+  take prefix, like bytes
+  like boolean
+
+  firm prefix-length, octets-length(prefix)
+
+  case is-above(add(offset, prefix-length), limit)
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, prefix-length)
+    firm source-byte, octets-byte-at(source, add(offset, index))
+    firm prefix-byte, octets-byte-at(prefix, index)
+
+    case is-unequal(source-byte, prefix-byte)
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+task contains-ascii-slice, mark private
+  take source, like bytes
+  take start, like number
+  take limit, like number
+  take needle, like bytes
+  like boolean
+
+  firm needle-length, octets-length(needle)
+
+  case
+    or
+      is-equal(needle-length, 0)
+      is-above(add(start, needle-length), limit)
+
+    back false
+
+  firm last-start, subtract(limit, needle-length)
+  flex cursor, start
+
+  walk case, is-maximum(cursor, last-start)
+    firm matched
+      matches-ascii-slice
+        bind source
+        bind offset, cursor
+        bind limit
+        bind prefix, needle
+
+    case matched
+      back true
+
+    save cursor, add(cursor, 1)
+
+  back false
+
+task is-rfc7468-label-octet, mark private
+  take octet, like number
+  like boolean
+
+  back
+    and
+      is-minimum(octet, 33)
+      is-maximum(octet, 126)
+      is-unequal(octet, 45)
+
+task is-strict-base64-octet, mark private
+  take octet, like number
+  like boolean
+
+  back
+    or
+      and is-minimum(octet, 65), is-maximum(octet, 90)
+      and
+        is-minimum(octet, 97)
+        is-maximum(octet, 122)
+      and is-minimum(octet, 48), is-maximum(octet, 57)
+      is-equal(octet, 43)
+      is-equal(octet, 47)
+      is-equal(octet, 61)
+
+task is-private-key-label, mark private
+  take label, like text
+  like boolean
+
+  sift label
+    case 'PRIVATE KEY'
+      back true
+    case 'RSA PRIVATE KEY'
+      back true
+    case 'EC PRIVATE KEY'
+      back true
+    case 'ENCRYPTED PRIVATE KEY'
+      back true
+    miss back false
+
+# Verify X.690 Section 10.1 canonical definite DER framing for
+# an outer ASN.1 SEQUENCE (tag 0x30) covering the exact buffer
+# with zero trailing garbage bytes.
+task validate-canonical-der-sequence, mark private
+  take der, like bytes
+  like maybe pem-error
+
+  firm total, octets-length(der)
+
+  case is-below(total, 2)
+    back
+      make some
+        bind value
+          make malformed-boundary
+            bind message, 'truncated ASN.1 DER outer SEQUENCE header'
+
+  firm tag, octets-byte-at(der, 0)
+
+  case is-unequal(tag, 48)
+    back
+      make some
+        bind value
+          make malformed-boundary
+            bind message, 'ASN.1 DER outer tag must be SEQUENCE (0x30)'
+
+  firm first-length, octets-byte-at(der, 1)
+
+  flex content-length, 0
+  flex value-start, 2
+
+  fork
+    case is-below(first-length, 128)
+      save content-length, first-length
+    miss
+      firm octet-count, subtract(first-length, 128)
+
+      case is-equal(octet-count, 0)
+        back
+          make some
+            bind value
+              make malformed-boundary
+                bind message, 'ASN.1 DER indefinite length (0x80) is forbidden by X.690'
+
+      case is-above(octet-count, 4)
+        back
+          make some
+            bind value
+              make malformed-boundary
+                bind message, 'ASN.1 DER length field exceeds 4 octets'
+
+      case is-above(add(value-start, octet-count), total)
+        back
+          make some
+            bind value
+              make malformed-boundary
+                bind message, 'truncated ASN.1 DER long-form length field'
+
+      case is-equal(octets-byte-at(der, value-start), 0)
+        back
+          make some
+            bind value
+              make malformed-boundary
+                bind message, 'non-canonical ASN.1 DER length with leading zero octet'
+
+      flex index, 0
+
+      walk case, is-below(index, octet-count)
+        firm next-octet, octets-byte-at(der, add(value-start, index))
+        save content-length, add(multiply(content-length, 256), next-octet)
+        save index, add(index, 1)
+
+      case is-below(content-length, 128)
+        back
+          make some
+            bind value
+              make malformed-boundary
+                bind message, 'non-canonical ASN.1 DER long-form length below 128'
+
+      save value-start, add(value-start, octet-count)
+
+  firm value-end, add(value-start, content-length)
+
+  case is-above(value-end, total)
+    back
+      make some
+        bind value
+          make malformed-boundary
+            bind message, 'truncated ASN.1 DER outer SEQUENCE payload'
+
+  case is-below(value-end, total)
+    back
+      make some
+        bind value
+          make trailing-garbage
+            bind message, 'trailing garbage bytes after outer ASN.1 DER SEQUENCE'
+
+  back make none
+
+# Validate an RFC 7468 Section 2 encapsulation label: non-empty
+# printable ASCII (`0x21..0x7E` excluding `-`) with optional
+# single internal space (`0x20`) or hyphen (`-`), no leading or
+# trailing space or hyphen, and no consecutive spaces or
+# hyphens.
+task is-valid-rfc7468-label
+  take label, like text
+  like boolean
+
+  firm raw, octets-from-text(label)
+  firm total, octets-length(raw)
+
+  case is-equal(total, 0)
+    back false
+
+  flex previous-was-separator, true
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet, octets-byte-at(raw, index)
+    firm is-separator, or(is-equal(octet, 32), is-equal(octet, 45))
+
+    fork
+      case is-separator
+        case previous-was-separator
+          back false
+
+        save previous-was-separator, true
+      miss
+        case not(is-rfc7468-label-octet(octet))
+          back false
+
+        save previous-was-separator, false
+
+    save index, add(index, 1)
+
+  back not(previous-was-separator)
+
+# Parse one or more strict RFC 7468 PEM blocks from `source`,
+# normalizing CRLF and LF line endings, enforcing line-exact
+# encapsulation boundaries, validating RFC 7468 labels,
+# rejecting non-base64 body characters and non-canonical
+# padding, and enforcing bounded input and block limits.
+task parse-pem-blocks
+  take source, like text
+  like result list(pem-block), pem-error
+
+  firm raw, octets-from-text(source)
+  firm total, octets-length(raw)
+
+  case is-equal(total, 0)
+    back
+      make error
+        bind value
+          make empty-input
+            bind message, 'PEM input is empty'
+
+  case is-above(total, maximum-pem-bytes)
+    back
+      make error
+        bind value
+          make malformed-boundary
+            bind message, 'PEM input exceeds maximum allowed byte length'
+
+  firm begin-prefix, octets-from-text('-----BEGIN ')
+  firm end-prefix, octets-from-text('-----END ')
+  firm five-dashes, octets-from-text('-----')
+  firm partial-begin, octets-from-text('---BEGIN')
+  firm partial-end, octets-from-text('---END')
+  firm body-builder, make-byte-builder()
+
+  flex blocks, like list pem-block
+    make list
+
+  flex inside-block, false
+  flex current-label, ''
+  flex saw-blank-in-body, false
+  flex cursor, 0
+  flex step, 0
+
+  walk case, is-below(step, total)
+    case is-minimum(cursor, total)
+      halt
+
+    firm line-start, cursor
+    flex scan, cursor
+
+    walk case, is-below(scan, total)
+      case is-equal(octets-byte-at(raw, scan), 10)
+        halt
+
+      save scan, add(scan, 1)
+
+    firm has-newline, is-below(scan, total)
+    flex line-end, scan
+
+    fork
+      case has-newline
+        save cursor, add(scan, 1)
+      miss
+        save cursor, scan
+
+    case
+      and
+        has-newline
+        is-above(line-end, line-start)
+        is-equal(octets-byte-at(raw, subtract(line-end, 1)), 13)
+
+      save line-end, subtract(line-end, 1)
+
+    firm line-length, subtract(line-end, line-start)
+
+    firm has-begin-prefix
+      matches-ascii-slice
+        bind source, raw
+        bind offset, line-start
+        bind limit, line-end
+        bind prefix, begin-prefix
+
+    firm has-end-prefix
+      matches-ascii-slice
+        bind source, raw
+        bind offset, line-start
+        bind limit, line-end
+        bind prefix, end-prefix
+
+    firm has-close-dashes
+      and
+        is-minimum(line-length, 5)
+        matches-ascii-slice
+          bind source, raw
+          bind offset, subtract(line-end, 5)
+          bind limit, line-end
+          bind prefix, five-dashes
+
+    firm is-begin-frame
+      and
+        has-begin-prefix
+        has-close-dashes
+        is-minimum(line-length, 16)
+
+    firm is-end-frame
+      and
+        has-end-prefix
+        has-close-dashes
+        is-minimum(line-length, 14)
+
+    fork
+      case is-begin-frame
+        firm has-inner-dashes
+          contains-ascii-slice
+            bind source, raw
+            bind start, add(line-start, 11)
+            bind limit, subtract(line-end, 5)
+            bind needle, five-dashes
+
+        case has-inner-dashes
+          back
+            make error
+              bind value
+                make malformed-boundary
+                  bind message, 'malformed PEM BEGIN boundary line'
+
+        case inside-block
+          back
+            make error
+              bind value
+                make nested-begin
+                  bind message, 'nested PEM BEGIN boundary inside active block'
+
+        firm label-bytes
+          octets-slice
+            bind value, raw
+            bind start, add(line-start, 11)
+            bind end, subtract(line-end, 5)
+
+        firm label, octets-to-text(label-bytes)
+
+        case not(is-valid-rfc7468-label(label))
+          back
+            make error
+              bind value
+                make invalid-label
+                  bind message, 'invalid RFC 7468 PEM label'
+
+        case is-minimum(blocks.length, maximum-pem-blocks)
+          back
+            make error
+              bind value
+                make malformed-boundary
+                  bind message, 'PEM input exceeds maximum allowed block count'
+
+        save inside-block, true
+        save current-label, label
+        save saw-blank-in-body, false
+
+        body-builder.clear()
+      case is-end-frame
+        firm has-inner-dashes
+          contains-ascii-slice
+            bind source, raw
+            bind start, add(line-start, 9)
+            bind limit, subtract(line-end, 5)
+            bind needle, five-dashes
+
+        case has-inner-dashes
+          back
+            make error
+              bind value
+                make malformed-boundary
+                  bind message, 'malformed PEM END boundary line'
+
+        case not(inside-block)
+          back
+            make error
+              bind value
+                make mismatched-end
+                  bind message, 'unexpected PEM END boundary without matching BEGIN'
+
+        firm end-label-bytes
+          octets-slice
+            bind value, raw
+            bind start, add(line-start, 9)
+            bind end, subtract(line-end, 5)
+
+        firm end-label, octets-to-text(end-label-bytes)
+
+        case is-unequal(end-label, current-label)
+          back
+            make error
+              bind value
+                make mismatched-end
+                  bind message, 'PEM END label does not match BEGIN label'
+
+        case is-equal(body-builder.length(), 0)
+          back
+            make error
+              bind value
+                make empty-body
+                  bind message, 'PEM block has empty base64 body'
+
+        case saw-blank-in-body
+          back
+            make error
+              bind value
+                make invalid-base64
+                  bind message, 'blank line inside PEM base64 body'
+
+        firm encoded-body, octets-to-text(body-builder.finish())
+        firm decoded-body, parse-base64(encoded-body)
+
+        sift decoded-body
+          case none
+            back
+              make error
+                bind value
+                  make invalid-base64
+                    bind message, 'invalid or non-canonical base64 payload in PEM block'
+
+          case some
+            take value, name decoded-bytes
+
+            blocks.push
+              make pem-block
+                bind label, current-label
+                bind data, decoded-bytes
+
+        save inside-block, false
+        save current-label, ''
+        save saw-blank-in-body, false
+
+        body-builder.clear()
+      miss
+        firm looks-malformed
+          or
+            contains-ascii-slice
+              bind source, raw
+              bind start, line-start
+              bind limit, line-end
+              bind needle, partial-begin
+            contains-ascii-slice
+              bind source, raw
+              bind start, line-start
+              bind limit, line-end
+              bind needle, partial-end
+
+        case looks-malformed
+          back
+            make error
+              bind value
+                make malformed-boundary
+                  bind message, 'malformed PEM encapsulation boundary line'
+
+        case inside-block
+          fork
+            case is-equal(line-length, 0)
+              save saw-blank-in-body, true
+            miss
+              case saw-blank-in-body
+                back
+                  make error
+                    bind value
+                      make invalid-base64
+                        bind message, 'blank line inside PEM base64 body'
+
+              flex body-cursor, line-start
+
+              walk case, is-below(body-cursor, line-end)
+                firm octet, octets-byte-at(raw, body-cursor)
+
+                case not(is-strict-base64-octet(octet))
+                  back
+                    make error
+                      bind value
+                        make invalid-base64
+                          bind message, 'non-base64 character inside PEM block body'
+
+                body-builder.append-byte(octet)
+
+                save body-cursor, add(body-cursor, 1)
+
+    save step, add(step, 1)
+
+  case inside-block
+    back
+      make error
+        bind value
+          make unterminated-block
+            bind message, 'unterminated PEM block missing END boundary'
+
+  case is-equal(blocks.length, 0)
+    back
+      make error
+        bind value
+          make empty-input
+            bind message, 'no PEM blocks found in input'
+
+  back
+    make okay
+      bind value, blocks
+
+# Parse exactly one strict RFC 7468 PEM block from `source`,
+# matching `expected-label` when non-empty.
+task parse-pem-block
+  take source, like text
+  take expected-label, like text
+  like result pem-block, pem-error
+
+  case
+    and
+      is-present(expected-label)
+      not(is-valid-rfc7468-label(expected-label))
+
+    back
+      make error
+        bind value
+          make invalid-label
+            bind message, 'expected PEM label is not a valid RFC 7468 label'
+
+  firm parsed, parse-pem-blocks(source)
+
+  sift parsed
+    case error
+      take value, name problem
+
+      back
+        make error
+          bind value, problem
+
+    case okay
+      take value, name blocks
+
+      case is-above(blocks.length, 1)
+        back
+          make error
+            bind value
+              make trailing-garbage
+                bind message, 'expected exactly one PEM block, found multiple blocks'
+
+      firm block, blocks.get(0)
+
+      case
+        and
+          is-present(expected-label)
+          is-unequal(block.label, expected-label)
+
+        back
+          make error
+            bind value
+              make invalid-label
+                bind message, 'PEM block label does not match expected label'
+
+      back
+        make okay
+          bind value, block
+
+# Parse one or more RFC 7468 `CERTIFICATE` blocks into canonical
+# DER byte buffers, verifying every block label is `CERTIFICATE`
+# and every payload has canonical X.690 Section 10.1 definite
+# outer SEQUENCE (0x30) framing with zero trailing garbage
+# bytes.
+task parse-pem-certificates-der
+  take source, like text
+  like result list(bytes), pem-error
+
+  firm parsed, parse-pem-blocks(source)
+
+  sift parsed
+    case error
+      take value, name problem
+
+      back
+        make error
+          bind value, problem
+
+    case okay
+      take value, name blocks
+
+      flex certificates, like list bytes
+        make list
+
+      walk blocks
+        take block
+
+        case is-unequal(block.label, 'CERTIFICATE')
+          back
+            make error
+              bind value
+                make invalid-label
+                  bind message, 'expected CERTIFICATE PEM block label'
+
+        firm der-check, validate-canonical-der-sequence(block.data)
+
+        sift der-check
+          case some
+            take value, name der-problem
+
+            back
+              make error
+                bind value, der-problem
+
+          case none
+            certificates.push(block.data)
+
+      back
+        make okay
+          bind value, certificates
+
+# Parse exactly one RFC 7468 private key block (`PRIVATE KEY`,
+# `RSA PRIVATE KEY`, `EC PRIVATE KEY`, or
+# `ENCRYPTED PRIVATE KEY`) and verify canonical X.690 Section
+# 10.1 definite outer SEQUENCE (0x30) framing with zero trailing
+# bytes.
+task parse-pem-private-key-der
+  take source, like text
+  like result pem-block, pem-error
+
+  firm parsed, parse-pem-blocks(source)
+
+  sift parsed
+    case error
+      take value, name problem
+
+      back
+        make error
+          bind value, problem
+
+    case okay
+      take value, name blocks
+
+      case is-above(blocks.length, 1)
+        back
+          make error
+            bind value
+              make trailing-garbage
+                bind message, 'expected exactly one private key PEM block'
+
+      firm block, blocks.get(0)
+
+      case not(is-private-key-label(block.label))
+        back
+          make error
+            bind value
+              make invalid-label
+                bind message, 'unexpected PEM label for private key block'
+
+      firm der-check, validate-canonical-der-sequence(block.data)
+
+      sift der-check
+        case some
+          take value, name der-problem
+
+          back
+            make error
+              bind value, der-problem
+
+        case none
+          back
+            make okay
+              bind value, block
+
+# Encode raw bytes into canonical RFC 7468 PEM text wrapped at
+# 64 base64 characters per line.
+task encode-pem-block
+  take label, like text
+  take data, like bytes
+  like text
+
+  firm header, octets-from-text('-----BEGIN {label}-----\n')
+  firm footer, octets-from-text('-----END {label}-----\n')
+  firm encoded-text, encode-base64(data)
+  firm encoded, octets-from-text(encoded-text)
+  firm encoded-length, octets-length(encoded)
+  firm builder, make-byte-builder()
+
+  builder.reserve
+    add add(octets-length(header), octets-length(footer))
+      add(encoded-length, add(divide(encoded-length, 64), 1))
+
+  builder.append(header)
+
+  flex index, 0
+
+  walk case, is-below(index, encoded-length)
+    case
+      and
+        is-above(index, 0)
+        is-equal(modulo(index, 64), 0)
+
+      builder.append-byte(10)
+
+    builder.append-byte(octets-byte-at(encoded, index))
+
+    save index, add(index, 1)
+
+  case is-above(encoded-length, 0)
+    builder.append-byte(10)
+
+  builder.append(footer)
+  back octets-to-text(builder.finish())
 
 task matches-ascii-prefix, mark private
   take source, like bytes
@@ -38,7 +847,10 @@ task matches-ascii-prefix, mark private
   flex index, 0
 
   walk case, is-below(index, prefix-length)
-    case is-unequal(octets-byte-at(source, add(offset, index)), octets-byte-at(prefix, index))
+    case
+      is-unequal octets-byte-at(source, add(offset, index))
+        octets-byte-at(prefix, index)
+
       back false
 
     save index, add(index, 1)
@@ -73,7 +885,6 @@ task skip-pem-marker-tail, mark private
     case is-equal(octets-byte-at(source, cursor), 45)
       case is-equal(cursor, label-start)
         back -1
-
       case is-above(add(cursor, 5), total)
         back -1
 
@@ -92,8 +903,9 @@ task skip-pem-marker-tail, mark private
 
   back -1
 
-# Strip `-----BEGIN ...-----`, `-----END ...-----`, and all ASCII
-# whitespace from `pem-text`, leaving the contiguous base64 body.
+# Strip `-----BEGIN ...-----`, `-----END ...-----`, and all
+# ASCII whitespace from `pem-text`, leaving the contiguous
+# base64 body.
 task strip-pem-armor
   take pem-text, like text
   like text
@@ -123,14 +935,26 @@ task strip-pem-armor
       firm octet, octets-byte-at(raw, cursor)
 
       case is-equal(octet, 45)
-        case matches-ascii-prefix(raw, cursor, begin-prefix)
+        firm matched-begin
+          matches-ascii-prefix
+            bind source, raw
+            bind offset, cursor
+            bind prefix, begin-prefix
+
+        case matched-begin
           firm after-begin, skip-pem-marker-tail(raw, add(cursor, 11))
 
           case is-above(after-begin, cursor)
             save skip-until, after-begin
             save emit, false
 
-        case and(emit, matches-ascii-prefix(raw, cursor, end-prefix))
+        firm matched-end
+          matches-ascii-prefix
+            bind source, raw
+            bind offset, cursor
+            bind prefix, end-prefix
+
+        case and(emit, matched-end)
           firm after-end, skip-pem-marker-tail(raw, add(cursor, 9))
 
           case is-above(after-end, cursor)
@@ -151,20 +975,20 @@ task strip-pem-armor
 # invalid base64 payload.
 task parse-pem-to-der
   take pem-text, like text
-  like maybe, like bytes
+  like maybe bytes
 
   back parse-base64(strip-pem-armor(pem-text))
 
-# Decode PEM-armored text into raw DER bytes (returns empty bytes
-# on invalid base64 input).
+# Decode PEM-armored text into raw DER bytes (returns empty
+# bytes on invalid base64 input).
 task decode-pem-to-der
   take pem-text, like text
   like bytes
 
   back decode-base64(strip-pem-armor(pem-text))
 
-# Encode raw DER bytes as RFC 7468 PEM text with the given header
-# `label` and 64-character base64 line wrapping.
+# Encode raw DER bytes as RFC 7468 PEM text with the given
+# header `label` and 64-character base64 line wrapping.
 task encode-der-to-pem
   take label, like text
   take der, like bytes
@@ -176,14 +1000,19 @@ task encode-der-to-pem
   firm encoded-length, octets-length(encoded)
   firm builder, make-byte-builder()
 
-  builder.reserve(add(add(octets-length(header), octets-length(footer)), add(encoded-length, divide(encoded-length, 64))))
+  builder.reserve
+    add(add(octets-length(header), octets-length(footer)), add(encoded-length, divide(encoded-length, 64)))
 
   builder.append(header)
 
   flex index, 0
 
   walk case, is-below(index, encoded-length)
-    case and(is-above(index, 0), is-equal(modulo(index, 64), 0))
+    case
+      and
+        is-above(index, 0)
+        is-equal(modulo(index, 64), 0)
+
       builder.append-byte(10)
 
     builder.append-byte(octets-byte-at(encoded, index))
@@ -191,5 +1020,4 @@ task encode-der-to-pem
     save index, add(index, 1)
 
   builder.append(footer)
-
   back octets-to-text(builder.finish())

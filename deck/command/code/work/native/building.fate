@@ -716,6 +716,95 @@ task run-tool, mark private
 
   back ''
 
+# Resolves RUSTC_WRAPPER from process environment or Fate/Term
+# bridge variables.
+task resolve-rustc-wrapper, mark private
+  like text
+
+  case has-variable('RUSTC_WRAPPER')
+    firm current, variable('RUSTC_WRAPPER').trim()
+
+    case is-present(current)
+      back current
+
+  back variable-or('TERM_RUSTC_WRAPPER', '').trim()
+
+# Returns true when RUSTC_WRAPPER points to sccache.
+task is-sccache-wrapper-active, mark private
+  like boolean
+
+  firm wrapper, resolve-rustc-wrapper().to-lower-case()
+  back text-holds(wrapper, 'sccache')
+
+# Returns true when shared Cargo caching or sccache is active so
+# per-directory path remapping flags are stripped for cache hits.
+task cargo-shared-cache-mode, mark private
+  like boolean
+
+  case cargo-flag-enabled('TERM_CARGO_SHARED_CACHE')
+    back true
+
+  back is-sccache-wrapper-active()
+
+# Runs `cargo` with RUSTC_WRAPPER and sccache-safe
+# CARGO_INCREMENTAL=0 when configured, falling back cleanly to
+# `run-tool` when no wrapper override is active.
+task run-cargo-tool, mark private
+  take argument-list, like list text
+  take working-directory, like text
+  like text
+
+  firm wrapper, resolve-rustc-wrapper()
+  firm sccache-active, text-holds(wrapper.to-lower-case(), 'sccache')
+
+  case and(is-absent(wrapper), not(sccache-active))
+    back
+      run-tool
+        bind command, 'cargo'
+        bind args, argument-list
+        bind cwd, working-directory
+
+  flex environment, like hash text, text
+    make hash
+
+  case is-present(wrapper)
+    environment.set('RUSTC_WRAPPER', wrapper)
+
+  case sccache-active
+    environment.set('CARGO_INCREMENTAL', '0')
+
+  fork
+    mark unsafe
+    firm ran
+      run-wait
+        bind command, 'cargo'
+        bind argument-list
+        bind input, ''
+        bind directory, working-directory
+        bind environment
+
+    case is-same(ran.code, 0)
+      back ''
+
+    firm error-text, bytes-to-text(ran.error)
+
+    case is-present(error-text)
+      back errors-of(error-text)
+
+    firm output-text, bytes-to-text(ran.output)
+
+    case is-present(output-text)
+      back errors-of(output-text)
+
+    back 'cargo exited with status {ran.code}'
+
+  halt take
+    take problem
+
+    back errors-of(raised-message(problem))
+
+  back ''
+
 # the entry `--main` names, as main-entry.term asks for it
 task named-entry, mark private
   take entry, like text
@@ -1231,33 +1320,115 @@ task finish-wasm-build
 
   back built-ok(command, module)
 
+# Probes whether a binary exits cleanly on `--version`.
+task probe-tool-version, mark private
+  take binary, like text
+  like boolean
+
+  flex arguments, like list text
+    make list
+
+  arguments.push('--version')
+
+  fork
+    mark unsafe
+    firm ran, run-wait(binary, arguments)
+    back is-same(ran.code, 0)
+
+  halt take
+    take ignored-problem
+
+    back false
+
+  back false
+
+# Probes standard Homebrew LLVM and lld directories on macOS for
+# `ld64.lld` when installed keg-only outside PATH.
+task darwin-lld-directory, mark private
+  like text
+
+  firm candidate-directories, like list text
+    make list
+      '/opt/homebrew/bin'
+      '/usr/local/bin'
+      '/opt/homebrew/opt/llvm/bin'
+      '/usr/local/opt/llvm/bin'
+      '/opt/homebrew/opt/lld/bin'
+      '/usr/local/opt/lld/bin'
+
+  walk candidate-directories
+    take candidate-directory
+
+    firm lld-binary, path-join(candidate-directory, 'ld64.lld')
+
+    case
+      and
+        path-exists(lld-binary)
+        probe-tool-version(lld-binary)
+
+      back candidate-directory
+
+  back ''
+
+# Formats macOS rustflags entries for `ld64.lld`, adding `-B<dir>`
+# when `ld64.lld` lives in a keg-only Homebrew LLVM directory.
+task format-darwin-lld-flags, mark private
+  take darwin-linker-directory-toml, like text
+  like text
+
+  case is-present(darwin-linker-directory-toml)
+    back '"-C", "link-arg=-B{darwin-linker-directory-toml}", "-C", "link-arg=-fuse-ld=lld"'
+
+  back '"-C", "link-arg=-fuse-ld=lld"'
+
 # detect a fast native linker on the current host without
 # failing when absent: `mold` (with clang) or `lld` on Linux,
-# Apple `ld` on macOS, or empty text when falling back to the
-# platform default
+# `lld` (`ld64.lld`) or Apple `ld` on macOS, or empty text when
+# opted out (`FATE_CARGO_LINKER=default|system|none`) or absent
 task detect-fast-linker
   like text
 
+  firm override-raw, variable-or('TERM_CARGO_LINKER', '').trim().to-lower-case()
+
+  case
+    or
+      is-same(override-raw, 'default')
+      is-same(override-raw, 'system')
+      is-same(override-raw, 'none')
+
+    back ''
+
   firm platform, read-platform()
 
-  case is-equal(platform, 'linux')
+  case is-same(platform, 'linux')
     case
       and
+        or(is-absent(override-raw), is-same(override-raw, 'mold'))
         have('clang')
         have('mold')
 
       back 'mold'
+
     case
-      or
-        have('lld')
-        have('ld.lld')
+      and
+        or(is-absent(override-raw), is-same(override-raw, 'lld'))
+        or(have('lld'), have('ld.lld'))
 
       back 'lld'
 
     back ''
 
-  case is-equal(platform, 'darwin')
-    case have 'ld'
+  case is-same(platform, 'darwin')
+    case
+      or
+        is-absent(override-raw)
+        is-same(override-raw, 'lld')
+        is-same(override-raw, 'ld64.lld')
+
+      case or(have('ld64.lld'), is-present(darwin-lld-directory()))
+        back 'lld'
+
+    case have('ld')
       back 'apple-ld'
 
     back ''
@@ -1265,9 +1436,10 @@ task detect-fast-linker
   back ''
 
 # `.cargo/config.toml` for a generated Cargo project:
-# deterministic path remapping, macOS ld64 `-oso_prefix` (Apple
-# ld), optional Linux fast linker (`mold` or `lld`) under
-# cfg(target_os = "linux"), and reproducible timestamps
+# deterministic path remapping (omitted when `shared-cache-mode`
+# or sccache is active so cache keys stay path-independent),
+# macOS `ld64.lld` and `-oso_prefix`, optional Linux fast linker
+# (`mold` or `lld`), and reproducible timestamps
 task cargo-config-text
   take home-toml, like text
   take cargo-home-toml, like text
@@ -1275,21 +1447,38 @@ task cargo-config-text
   take epoch-toml, like text
   take fast-linker, like text
     fall ''
+  take shared-cache-mode, like boolean
+    fall false
+  take darwin-linker-directory-toml, like text
+    fall ''
   like text
 
-  firm remaps
+  flex base-flags
     '"--remap-path-prefix={home-toml}=/home", "--remap-path-prefix={cargo-home-toml}=/cargo", "--remap-path-prefix={real-toml}=/build"'
+
+  case shared-cache-mode
+    save base-flags, '"-Awarnings"'
+
+  flex macos-flags, base-flags
+
+  case is-same(fast-linker, 'lld')
+    firm darwin-lld-flags, format-darwin-lld-flags(darwin-linker-directory-toml)
+    save macos-flags, '{macos-flags}, {darwin-lld-flags}'
+
+  case not(shared-cache-mode)
+    save macos-flags, '{macos-flags}, "-C", "link-arg=-Wl,-oso_prefix,{real-toml}/"'
+
   flex linux-section, ''
 
-  case is-equal(fast-linker, 'mold')
+  case is-same(fast-linker, 'mold')
     save linux-section
-      '\n[target.\'cfg(target_os = "linux")\']\nlinker = "clang"\nrustflags = [{remaps}, "-C", "link-arg=-fuse-ld=mold"]\n'
+      '\n[target.\'cfg(target_os = "linux")\']\nlinker = "clang"\nrustflags = [{base-flags}, "-C", "link-arg=-fuse-ld=mold"]\n'
 
-  case is-equal(fast-linker, 'lld')
+  case is-same(fast-linker, 'lld')
     save linux-section
-      '\n[target.\'cfg(target_os = "linux")\']\nrustflags = [{remaps}, "-C", "link-arg=-fuse-ld=lld"]\n'
+      '\n[target.\'cfg(target_os = "linux")\']\nrustflags = [{base-flags}, "-C", "link-arg=-fuse-ld=lld"]\n'
 
-  back '[build]\nrustflags = [{remaps}]\n\n[target.\'cfg(target_os = "macos")\']\nrustflags = [{remaps}, "-C", "link-arg=-Wl,-oso_prefix,{real-toml}/"]\n{linux-section}\n[env]\nSOURCE_DATE_EPOCH = \{ value = "{epoch-toml}", force = false \}\nZERO_AR_DATE = \{ value = "1", force = false \}\n'
+  back '[build]\nrustflags = [{base-flags}]\n\n[target.\'cfg(target_os = "macos")\']\nrustflags = [{macos-flags}]\n{linux-section}\n[env]\nSOURCE_DATE_EPOCH = \{ value = "{epoch-toml}", force = false \}\nZERO_AR_DATE = \{ value = "1", force = false \}\n'
 
 # `.cargo/config.toml` for fast incremental `dev` builds: omits
 # per-project `--remap-path-prefix` and `-oso_prefix` flags so
@@ -1299,12 +1488,16 @@ task cargo-config-text
 task cargo-dev-config-text
   take fast-linker, like text
     fall ''
+  take darwin-linker-directory-toml, like text
+    fall ''
   like text
 
-  case is-equal(fast-linker, 'mold')
+  case is-same(fast-linker, 'mold')
     back '[target.\'cfg(target_os = "linux")\']\nlinker = "clang"\nrustflags = ["-C", "link-arg=-fuse-ld=mold"]\n'
-  case is-equal(fast-linker, 'lld')
-    back '[target.\'cfg(target_os = "linux")\']\nrustflags = ["-C", "link-arg=-fuse-ld=lld"]\n'
+
+  case is-same(fast-linker, 'lld')
+    firm darwin-lld-flags, format-darwin-lld-flags(darwin-linker-directory-toml)
+    back '[target.\'cfg(target_os = "linux")\']\nrustflags = ["-C", "link-arg=-fuse-ld=lld"]\n\n[target.\'cfg(target_os = "macos")\']\nrustflags = [{darwin-lld-flags}]\n'
 
   back '# dev build: omit per-project rustflags so shared CARGO_TARGET_DIR caches hit\n'
 
@@ -1313,24 +1506,27 @@ task cargo-dev-config-text
 # `--remap-path-prefix={real-toml}` and `-oso_prefix,{real-toml}/`
 # flags from global `RUSTFLAGS` so Cargo reuses 100% of compiled
 # dependency crates across projects while preserving reproducible
-# timestamp env defaults and optional fast Linux linkers.
+# timestamp env defaults and optional fast Linux/macOS linkers.
 task cargo-release-config-text
   take epoch-toml, like text
   take fast-linker, like text
     fall ''
+  take darwin-linker-directory-toml, like text
+    fall ''
   like text
 
-  flex linux-section, ''
+  flex linker-sections, ''
 
-  case is-equal(fast-linker, 'mold')
-    save linux-section
+  case is-same(fast-linker, 'mold')
+    save linker-sections
       '\n[target.\'cfg(target_os = "linux")\']\nlinker = "clang"\nrustflags = ["-C", "link-arg=-fuse-ld=mold"]\n'
 
-  case is-equal(fast-linker, 'lld')
-    save linux-section
-      '\n[target.\'cfg(target_os = "linux")\']\nlinker = "clang"\nrustflags = ["-C", "link-arg=-fuse-ld=lld"]\n'
+  case is-same(fast-linker, 'lld')
+    firm darwin-lld-flags, format-darwin-lld-flags(darwin-linker-directory-toml)
+    save linker-sections
+      '\n[target.\'cfg(target_os = "linux")\']\nlinker = "clang"\nrustflags = ["-C", "link-arg=-fuse-ld=lld"]\n\n[target.\'cfg(target_os = "macos")\']\nrustflags = [{darwin-lld-flags}]\n'
 
-  back '# release build: omit per-project rustflags so shared CARGO_TARGET_DIR dependency caches stay hot\n{linux-section}\n[env]\nSOURCE_DATE_EPOCH = \{ value = "{epoch-toml}", force = false \}\nZERO_AR_DATE = \{ value = "1", force = false \}\n'
+  back '# release build: omit per-project rustflags so shared CARGO_TARGET_DIR dependency caches stay hot\n{linker-sections}\n[env]\nSOURCE_DATE_EPOCH = \{ value = "{epoch-toml}", force = false \}\nZERO_AR_DATE = \{ value = "1", force = false \}\n'
 
 # shared target directory for Cargo crate builds: respects
 # `CARGO_TARGET_DIR` when set, else a shared temp cache dir
@@ -1503,10 +1699,20 @@ task pin-cargo-project, mark private
     write-text-if-changed path-join(project, 'rust-toolchain.toml')
       '[toolchain]\nchannel = "{channel-toml}"\n'
 
-  flex fast-linker, ''
+  firm fast-linker, detect-fast-linker()
+  firm shared-cache-mode, cargo-shared-cache-mode()
+  flex darwin-linker-directory-toml, ''
 
-  case is-unequal(trim(variable-or('TERM_CARGO_LINKER', '')), 'default')
-    save fast-linker, detect-fast-linker()
+  case
+    and
+      is-same(fast-linker, 'lld')
+      is-same(read-platform(), 'darwin')
+      not(have('ld64.lld'))
+
+    firm detected-directory, darwin-lld-directory()
+
+    case is-present(detected-directory)
+      save darwin-linker-directory-toml, toml-path(detected-directory)
 
   firm config, path-join(project, '.cargo')
 
@@ -1519,7 +1725,7 @@ task pin-cargo-project, mark private
       is-equal(profile, 'standard')
 
     write-text-if-changed path-join(config, 'config.toml')
-      cargo-dev-config-text(fast-linker)
+      cargo-dev-config-text(fast-linker, darwin-linker-directory-toml)
 
     back
 
@@ -1528,7 +1734,10 @@ task pin-cargo-project, mark private
 
   case is-equal(profile, 'release')
     write-text-if-changed path-join(config, 'config.toml')
-      cargo-release-config-text(epoch-toml, fast-linker)
+      cargo-release-config-text
+        bind epoch-toml
+        bind fast-linker
+        bind darwin-linker-directory-toml
 
     back
 
@@ -1547,7 +1756,14 @@ task pin-cargo-project, mark private
   # TOML basic strings so Windows backslashes and POSIX
   # apostrophes both parse cleanly.
   write-text-if-changed path-join(config, 'config.toml')
-    cargo-config-text(home-toml, cargo-home-toml, real-toml, epoch-toml, fast-linker)
+    cargo-config-text
+      bind home-toml
+      bind cargo-home-toml
+      bind real-toml
+      bind epoch-toml
+      bind fast-linker
+      bind shared-cache-mode
+      bind darwin-linker-directory-toml
 
 # Materialize the stable `term_runtime` workspace library crate
 # via write-if-changed (atomically when placed in a shared
@@ -4924,7 +5140,7 @@ task build-native-typed
 
           cargo-args.push('--quiet')
 
-          firm failed, run-tool('cargo', cargo-args, project)
+          firm failed, run-cargo-tool(cargo-args, project)
 
           fork test, is-unequal(failed, '')
             hold back refused-build(failed)
@@ -5836,7 +6052,7 @@ task build-through-rust-typed, mark async
 
       wasm-args.push('--quiet')
 
-      firm failed, run-tool('cargo', wasm-args, project)
+      firm failed, run-cargo-tool(wasm-args, project)
 
       case is-present(failed)
         back refused-build(failed)
@@ -5887,7 +6103,7 @@ task build-through-rust-typed, mark async
     llvm-args.push('warnings')
     llvm-args.push('--emit=llvm-ir,link')
 
-    firm emitted, run-tool('cargo', llvm-args, project)
+    firm emitted, run-cargo-tool(llvm-args, project)
 
     case is-present(emitted)
       back refused-build(emitted)

@@ -1,74 +1,51 @@
-// X.509 certificate inspection and chain verification over node:crypto.X509Certificate.
+// X.509 DER certificate inspection and chain verification over node:crypto.X509Certificate.
 // Reached only through @fate/base/cryptography/certificate.
 import * as certificateNodeCrypto from 'node:crypto'
 
-const certificate = {
-  isValidPem: (pemText: string): boolean => {
+const certificate = (() => {
+  const parseCertificate = (der: Uint8Array): certificateNodeCrypto.X509Certificate | null => {
+    if (der.byteLength === 0 || der[0] !== 0x30) return null
     try {
-      new certificateNodeCrypto.X509Certificate(pemText)
-      return true
+      return new certificateNodeCrypto.X509Certificate(Buffer.from(der.buffer, der.byteOffset, der.byteLength))
     } catch {
-      return false
+      return null
     }
-  },
-  subject: (pemText: string): string => {
-    const parsed = new certificateNodeCrypto.X509Certificate(pemText)
-    return String(parsed.subject ?? '')
-  },
-  issuer: (pemText: string): string => {
-    const parsed = new certificateNodeCrypto.X509Certificate(pemText)
-    return String(parsed.issuer ?? '')
-  },
-  serialNumber: (pemText: string): string => {
-    const parsed = new certificateNodeCrypto.X509Certificate(pemText)
-    return String(parsed.serialNumber ?? '')
-  },
-  validFromMilliseconds: (pemText: string): number => {
-    const parsed = new certificateNodeCrypto.X509Certificate(pemText)
-    const timestamp = Date.parse(parsed.validFrom)
-    return Number.isFinite(timestamp) ? timestamp : 0
-  },
-  validToMilliseconds: (pemText: string): number => {
-    const parsed = new certificateNodeCrypto.X509Certificate(pemText)
-    const timestamp = Date.parse(parsed.validTo)
-    return Number.isFinite(timestamp) ? timestamp : 0
-  },
-  validFromText: (pemText: string): string => {
-    const parsed = new certificateNodeCrypto.X509Certificate(pemText)
-    return String(parsed.validFrom ?? '')
-  },
-  validToText: (pemText: string): string => {
-    const parsed = new certificateNodeCrypto.X509Certificate(pemText)
-    return String(parsed.validTo ?? '')
-  },
-  isCertificateAuthority: (pemText: string): boolean => {
-    const parsed = new certificateNodeCrypto.X509Certificate(pemText)
-    return Boolean(parsed.ca)
-  },
-  subjectAlternativeNames: (pemText: string): Array<string> => {
-    const parsed = new certificateNodeCrypto.X509Certificate(pemText)
-    const altName = parsed.subjectAltName
-    if (!altName || typeof altName !== 'string') return []
-    return altName
-      .split(',')
-      .map(entry => entry.trim())
-      .filter(entry => entry.length > 0)
-  },
-  rawDer: (pemText: string): Uint8Array => {
-    const parsed = new certificateNodeCrypto.X509Certificate(pemText)
-    const raw = parsed.raw
-    return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
-  },
-  verifyIssuedBy: (subjectPem: string, issuerPem: string): boolean => {
-    try {
-      const subjectCert = new certificateNodeCrypto.X509Certificate(subjectPem)
-      const issuerCert = new certificateNodeCrypto.X509Certificate(issuerPem)
-      if (!subjectCert.checkIssued(issuerCert)) {
+  }
+  return {
+    isValidDer: (der: Uint8Array): boolean => parseCertificate(der) !== null,
+    subject: (der: Uint8Array): string => String(parseCertificate(der)?.subject ?? ''),
+    issuer: (der: Uint8Array): string => String(parseCertificate(der)?.issuer ?? ''),
+    serialNumber: (der: Uint8Array): string => String(parseCertificate(der)?.serialNumber ?? ''),
+    validFromMilliseconds: (der: Uint8Array): number => {
+      const parsed = parseCertificate(der)
+      const timestamp = parsed ? Date.parse(parsed.validFrom) : Number.NaN
+      return Number.isFinite(timestamp) ? timestamp : 0
+    },
+    validToMilliseconds: (der: Uint8Array): number => {
+      const parsed = parseCertificate(der)
+      const timestamp = parsed ? Date.parse(parsed.validTo) : Number.NaN
+      return Number.isFinite(timestamp) ? timestamp : 0
+    },
+    validFromText: (der: Uint8Array): string => String(parseCertificate(der)?.validFrom ?? ''),
+    validToText: (der: Uint8Array): string => String(parseCertificate(der)?.validTo ?? ''),
+    isCertificateAuthority: (der: Uint8Array): boolean => Boolean(parseCertificate(der)?.ca),
+    subjectAlternativeNames: (der: Uint8Array): Array<string> => {
+      const altName = parseCertificate(der)?.subjectAltName
+      if (!altName || typeof altName !== 'string') return []
+      return altName
+        .split(',')
+        .map(entry => entry.trim())
+        .filter(entry => entry.length > 0)
+    },
+    verifyIssuedBy: (subjectDer: Uint8Array, issuerDer: Uint8Array): boolean => {
+      const subjectCert = parseCertificate(subjectDer)
+      const issuerCert = parseCertificate(issuerDer)
+      if (!subjectCert || !issuerCert || !subjectCert.checkIssued(issuerCert)) return false
+      try {
+        return Boolean(subjectCert.verify(issuerCert.publicKey))
+      } catch {
         return false
       }
-      return Boolean(subjectCert.verify(issuerCert.publicKey))
-    } catch {
-      return false
-    }
-  },
-}
+    },
+  }
+})()

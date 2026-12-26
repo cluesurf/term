@@ -1,6 +1,7 @@
 # Newline-delimited JSON (NDJSON) request/response protocol for
-# the resident compiler daemon (`check`, `query-facet`,
-# `invalidate`, `status`, `evict`, `shutdown`).
+# the resident compiler daemon (`check`, `check-file`,
+# `check-changed`, `diagnostics`, `query-facet`, `invalidate`,
+# `status`, `evict`, `shutdown`).
 mark stable
 
 load @fate/base/float
@@ -8,6 +9,8 @@ load @fate/base/float
   find to-number, name daemon-protocol-to-number
 
 load @fate/base/json
+  find array-item, name daemon-protocol-json-array-item
+  find array-size, name daemon-protocol-json-array-size
   find as-boolean, name daemon-protocol-json-as-boolean
   find as-number, name daemon-protocol-json-as-number
   find as-text, name daemon-protocol-json-as-text
@@ -16,6 +19,7 @@ load @fate/base/json
   find from-number, name daemon-protocol-json-from-number
   find from-text, name daemon-protocol-json-from-text
   find get-field, name daemon-protocol-json-field
+  find is-array, name daemon-protocol-json-is-array
   find is-boolean, name daemon-protocol-json-is-boolean
   find is-object, name daemon-protocol-json-is-object
   find is-text, name daemon-protocol-json-is-text
@@ -29,12 +33,24 @@ load @fate/base/json
 load @fate/base/list
   find list
 
+load @fate/base/maybe
+  find maybe
+
 load @fate/base/text
   find split, name daemon-protocol-split
   find trim, name daemon-protocol-trim
 
+load @fate/command/work/workers/worker-codec
+  find encode-diagnostics
+    name daemon-protocol-encode-compiler-diagnostics
+
 load ./base
   find daemon-apply-eviction-tier
+  find daemon-batch-check-summary
+  find daemon-check-changed-files
+  find daemon-check-file-on-disk
+  find daemon-collect-diagnostics
+  find daemon-diagnostic-item
   find daemon-enforce-memory-budget
   find daemon-invalidate-module
   find daemon-query-facet
@@ -53,6 +69,26 @@ form daemon-ndjson-request
     link module-key, like text
     link raw-source, like text
     link is-sealed-base, like boolean
+  case check-file-request
+    link request-id, like text
+    link file, like text
+    link raw-source, like maybe text
+    link include-reverse-dependents, like boolean
+    link maximum-errors, like number
+    link show-all, like boolean
+    link fail-fast, like boolean
+    link group-by, like text
+  case check-changed-request
+    link request-id, like text
+    link files, like list text
+    link include-reverse-dependents, like boolean
+    link maximum-errors, like number
+    link show-all, like boolean
+    link fail-fast, like boolean
+    link group-by, like text
+  case diagnostics-request
+    link request-id, like text
+    link file, like text
   case query-facet-request
     link request-id, like text
     link definition-id, like text
@@ -122,6 +158,32 @@ task read-json-number-or, mark private
 
   back fallback
 
+task read-json-text-array, mark private
+  take object, like unknown
+  take key, like text
+  like list text
+
+  flex output, like list text
+    make list
+
+  firm raw, daemon-protocol-json-field(object, key)
+
+  case not(daemon-protocol-json-is-array(raw))
+    back output
+
+  firm total, daemon-protocol-json-array-size(raw)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm item, daemon-protocol-json-array-item(raw, index)
+
+    case daemon-protocol-json-is-text(item)
+      output.push(daemon-protocol-json-as-text(item))
+
+    save index, add(index, 1)
+
+  back output
+
 task encode-json-text-array, mark private
   take items, like list text
   like unknown
@@ -134,6 +196,63 @@ task encode-json-text-array, mark private
     save array
       daemon-protocol-json-push-item array
         daemon-protocol-json-from-text(item)
+
+  back array
+
+task encode-daemon-diagnostic-items, mark private
+  take items, like list daemon-diagnostic-item
+  like unknown
+
+  flex array, daemon-protocol-json-make-array()
+
+  walk items
+    take item
+
+    flex entry, daemon-protocol-json-make-object()
+
+    save entry
+      put-text-field
+        bind object, entry
+        bind key, 'file'
+        bind value, item.file
+
+    save entry
+      put-number-field
+        bind object, entry
+        bind key, 'line'
+        bind value, item.line
+
+    save entry
+      put-number-field
+        bind object, entry
+        bind key, 'column'
+        bind value, item.column
+
+    save entry
+      put-text-field
+        bind object, entry
+        bind key, 'code'
+        bind value, item.code
+
+    save entry
+      put-text-field
+        bind object, entry
+        bind key, 'severity'
+        bind value, item.severity
+
+    save entry
+      put-text-field
+        bind object, entry
+        bind key, 'message'
+        bind value, item.message
+
+    save entry
+      put-text-field
+        bind object, entry
+        bind key, 'hint'
+        bind value, item.hint
+
+    save array, daemon-protocol-json-push-item(array, entry)
 
   back array
 
@@ -228,6 +347,191 @@ task encode-check-request-line
       bind object
       bind key, 'sealed_base'
       bind value, is-sealed-base
+
+  firm line, daemon-protocol-json-stringify(object)
+  back '{line}\n'
+
+# Encode a `check-file` NDJSON request line.
+task encode-check-file-request-line
+  take request-id, like text
+  take file, like text
+  take raw-source, like maybe text
+    fall make none
+  take include-reverse-dependents, like boolean
+    fall true
+  take maximum-errors, like number
+    fall 50
+  take show-all, like boolean
+    fall false
+  take fail-fast, like boolean
+    fall false
+  take group-by, like text
+    fall 'location'
+  like text
+
+  flex object, daemon-protocol-json-make-object()
+
+  save object
+    put-text-field
+      bind object
+      bind key, 'id'
+      bind value, request-id
+
+  save object
+    put-text-field
+      bind object
+      bind key, 'action'
+      bind value, 'check-file'
+
+  save object
+    put-text-field
+      bind object
+      bind key, 'file'
+      bind value, file
+
+  sift raw-source
+    case some
+      take provided-source
+
+      save object
+        put-text-field
+          bind object
+          bind key, 'source'
+          bind value, provided-source
+
+    case none
+      firm no-source, 0
+
+  save object
+    put-boolean-field
+      bind object
+      bind key, 'include_reverse_dependents'
+      bind value, include-reverse-dependents
+
+  save object
+    put-number-field
+      bind object
+      bind key, 'maximum_errors'
+      bind value, maximum-errors
+
+  save object
+    put-boolean-field
+      bind object
+      bind key, 'show_all'
+      bind value, show-all
+
+  save object
+    put-boolean-field
+      bind object
+      bind key, 'fail_fast'
+      bind value, fail-fast
+
+  save object
+    put-text-field
+      bind object
+      bind key, 'group_by'
+      bind value, group-by
+
+  firm line, daemon-protocol-json-stringify(object)
+  back '{line}\n'
+
+# Encode a `check-changed` NDJSON request line.
+task encode-check-changed-request-line
+  take request-id, like text
+  take files, like list text
+  take include-reverse-dependents, like boolean
+    fall true
+  take maximum-errors, like number
+    fall 50
+  take show-all, like boolean
+    fall false
+  take fail-fast, like boolean
+    fall false
+  take group-by, like text
+    fall 'location'
+  like text
+
+  flex object, daemon-protocol-json-make-object()
+
+  save object
+    put-text-field
+      bind object
+      bind key, 'id'
+      bind value, request-id
+
+  save object
+    put-text-field
+      bind object
+      bind key, 'action'
+      bind value, 'check-changed'
+
+  save object
+    put-raw-field
+      bind object
+      bind key, 'files'
+      bind value, encode-json-text-array(files)
+
+  save object
+    put-boolean-field
+      bind object
+      bind key, 'include_reverse_dependents'
+      bind value, include-reverse-dependents
+
+  save object
+    put-number-field
+      bind object
+      bind key, 'maximum_errors'
+      bind value, maximum-errors
+
+  save object
+    put-boolean-field
+      bind object
+      bind key, 'show_all'
+      bind value, show-all
+
+  save object
+    put-boolean-field
+      bind object
+      bind key, 'fail_fast'
+      bind value, fail-fast
+
+  save object
+    put-text-field
+      bind object
+      bind key, 'group_by'
+      bind value, group-by
+
+  firm line, daemon-protocol-json-stringify(object)
+  back '{line}\n'
+
+# Encode a `diagnostics` NDJSON request line (`file` empty
+# queries all resident workspace diagnostics).
+task encode-diagnostics-request-line
+  take request-id, like text
+  take file, like text
+    fall ''
+  like text
+
+  flex object, daemon-protocol-json-make-object()
+
+  save object
+    put-text-field
+      bind object
+      bind key, 'id'
+      bind value, request-id
+
+  save object
+    put-text-field
+      bind object
+      bind key, 'action'
+      bind value, 'diagnostics'
+
+  case is-present(file)
+    save object
+      put-text-field
+        bind object
+        bind key, 'file'
+        bind value, file
 
   firm line, daemon-protocol-json-stringify(object)
   back '{line}\n'
@@ -452,6 +756,124 @@ task parse-daemon-ndjson-line
             bind raw-source
             bind is-sealed-base, sealed-flag
 
+      case 'check-file'
+        firm file
+          read-json-text-or
+            bind object, parsed
+            bind key, 'file'
+            bind fallback, ''
+
+        case is-absent(file)
+          back
+            make daemon-ndjson-request.malformed-request
+              bind request-id
+              bind reason, 'check-file request requires non-empty file'
+
+        firm raw-source-field, daemon-protocol-json-field(parsed, 'source')
+
+        flex raw-source, like maybe text
+          make none
+
+        case daemon-protocol-json-is-text(raw-source-field)
+          firm provided-source, daemon-protocol-json-as-text(raw-source-field)
+          save raw-source, make some, provided-source
+
+        firm include-reverse-dependents
+          read-json-boolean-or
+            bind object, parsed
+            bind key, 'include_reverse_dependents'
+            bind fallback, true
+
+        firm maximum-errors
+          read-json-number-or
+            bind object, parsed
+            bind key, 'maximum_errors'
+            bind fallback, 50
+
+        firm show-all
+          read-json-boolean-or
+            bind object, parsed
+            bind key, 'show_all'
+            bind fallback, false
+
+        firm fail-fast
+          read-json-boolean-or
+            bind object, parsed
+            bind key, 'fail_fast'
+            bind fallback, false
+
+        firm group-by
+          read-json-text-or
+            bind object, parsed
+            bind key, 'group_by'
+            bind fallback, 'location'
+
+        back
+          make daemon-ndjson-request.check-file-request
+            bind request-id
+            bind file
+            bind raw-source
+            bind include-reverse-dependents
+            bind maximum-errors
+            bind show-all
+            bind fail-fast
+            bind group-by
+
+      case 'check-changed'
+        firm files, read-json-text-array(parsed, 'files')
+
+        firm include-reverse-dependents
+          read-json-boolean-or
+            bind object, parsed
+            bind key, 'include_reverse_dependents'
+            bind fallback, true
+
+        firm maximum-errors
+          read-json-number-or
+            bind object, parsed
+            bind key, 'maximum_errors'
+            bind fallback, 50
+
+        firm show-all
+          read-json-boolean-or
+            bind object, parsed
+            bind key, 'show_all'
+            bind fallback, false
+
+        firm fail-fast
+          read-json-boolean-or
+            bind object, parsed
+            bind key, 'fail_fast'
+            bind fallback, false
+
+        firm group-by
+          read-json-text-or
+            bind object, parsed
+            bind key, 'group_by'
+            bind fallback, 'location'
+
+        back
+          make daemon-ndjson-request.check-changed-request
+            bind request-id
+            bind files
+            bind include-reverse-dependents
+            bind maximum-errors
+            bind show-all
+            bind fail-fast
+            bind group-by
+
+      case 'diagnostics'
+        firm file
+          read-json-text-or
+            bind object, parsed
+            bind key, 'file'
+            bind fallback, ''
+
+        back
+          make daemon-ndjson-request.diagnostics-request
+            bind request-id
+            bind file
+
       case 'query-facet'
         firm definition-id
           read-json-text-or
@@ -539,6 +961,118 @@ task parse-daemon-ndjson-line
       make daemon-ndjson-request.malformed-request
         bind request-id, ''
         bind reason, 'invalid JSON: {detail}'
+
+# Encode a `daemon-batch-check-summary` into a single-line
+# NDJSON response shared by `check-file` and `check-changed`.
+task encode-batch-check-response, mark private
+  take request-id, like text
+  take action-name, like text
+  take primary-file, like text
+  take summary, like daemon-batch-check-summary
+  like text
+
+  flex out, daemon-protocol-json-make-object()
+
+  save out
+    put-text-field
+      bind object, out
+      bind key, 'id'
+      bind value, request-id
+
+  save out
+    put-boolean-field
+      bind object, out
+      bind key, 'ok'
+      bind value, summary.ok
+
+  save out
+    put-text-field
+      bind object, out
+      bind key, 'action'
+      bind value, action-name
+
+  case is-present(primary-file)
+    save out
+      put-text-field
+        bind object, out
+        bind key, 'file'
+        bind value, primary-file
+
+  save out
+    put-boolean-field
+      bind object, out
+      bind key, 'cache_hit'
+      bind value, summary.cache-hit
+
+  save out
+    put-number-field
+      bind object, out
+      bind key, 'revision'
+      bind value, summary.revision
+
+  save out
+    put-raw-field
+      bind object, out
+      bind key, 'checked_files'
+      bind value, encode-json-text-array(summary.checked-files)
+
+  save out
+    put-raw-field
+      bind object, out
+      bind key, 'invalidated_callers'
+      bind value, encode-json-text-array(summary.invalidated-callers)
+
+  save out
+    put-raw-field
+      bind object, out
+      bind key, 'diagnostics'
+      bind value, encode-daemon-diagnostic-items(summary.diagnostics)
+
+  save out
+    put-raw-field
+      bind object, out
+      bind key, 'compiler_diagnostics'
+      bind value
+        daemon-protocol-encode-compiler-diagnostics(summary.raw-diagnostics)
+
+  save out
+    put-number-field
+      bind object, out
+      bind key, 'shown_count'
+      bind value, summary.shown-count
+
+  save out
+    put-number-field
+      bind object, out
+      bind key, 'root_cause_count'
+      bind value, summary.root-cause-count
+
+  save out
+    put-number-field
+      bind object, out
+      bind key, 'file_count'
+      bind value, summary.file-count
+
+  save out
+    put-number-field
+      bind object, out
+      bind key, 'suppressed_cascade_count'
+      bind value, summary.suppressed-cascade-count
+
+  save out
+    put-boolean-field
+      bind object, out
+      bind key, 'truncated'
+      bind value, summary.truncated
+
+  save out
+    put-text-field
+      bind object, out
+      bind key, 'footer'
+      bind value, summary.footer
+
+  firm rendered, daemon-protocol-json-stringify(out)
+  back '{rendered}\n'
 
 # Dispatch one NDJSON request line against `state` and return a
 # single-line NDJSON response terminated by `\n`.
@@ -630,6 +1164,144 @@ task dispatch-daemon-ndjson-line
           bind object, out
           bind key, 'module_merkle_root'
           bind value, summary.module-merkle-root
+
+      save out
+        put-boolean-field
+          bind object, out
+          bind key, 'cache_hit'
+          bind value, summary.cache-hit
+
+      save out
+        put-raw-field
+          bind object, out
+          bind key, 'diagnostics'
+          bind value, encode-daemon-diagnostic-items(summary.diagnostics)
+
+      save out
+        put-raw-field
+          bind object, out
+          bind key, 'compiler_diagnostics'
+          bind value
+            daemon-protocol-encode-compiler-diagnostics(summary.raw-diagnostics)
+
+      firm rendered, daemon-protocol-json-stringify(out)
+      back '{rendered}\n'
+
+    case check-file-request
+      take request-id
+      take file
+      take raw-source
+      take include-reverse-dependents
+      take maximum-errors
+      take show-all
+      take fail-fast
+      take group-by
+
+      firm summary
+        daemon-check-file-on-disk
+          bind state
+          bind file-path, file
+          bind override-source, raw-source
+          bind include-reverse-dependents
+          bind maximum-errors
+          bind show-all
+          bind fail-fast
+          bind group-by
+
+      back
+        encode-batch-check-response
+          bind request-id
+          bind action-name, 'check-file'
+          bind primary-file, file
+          bind summary
+
+    case check-changed-request
+      take request-id
+      take files
+      take include-reverse-dependents
+      take maximum-errors
+      take show-all
+      take fail-fast
+      take group-by
+
+      firm summary
+        daemon-check-changed-files
+          bind state
+          bind file-paths, files
+          bind include-reverse-dependents
+          bind maximum-errors
+          bind show-all
+          bind fail-fast
+          bind group-by
+
+      back
+        encode-batch-check-response
+          bind request-id
+          bind action-name, 'check-changed'
+          bind primary-file, ''
+          bind summary
+
+    case diagnostics-request
+      take request-id
+      take file
+
+      firm snapshot, daemon-collect-diagnostics(state, file)
+      flex out, daemon-protocol-json-make-object()
+
+      save out
+        put-text-field
+          bind object, out
+          bind key, 'id'
+          bind value, request-id
+
+      save out
+        put-boolean-field
+          bind object, out
+          bind key, 'ok'
+          bind value, snapshot.ok
+
+      save out
+        put-text-field
+          bind object, out
+          bind key, 'action'
+          bind value, 'diagnostics'
+
+      save out
+        put-number-field
+          bind object, out
+          bind key, 'revision'
+          bind value, snapshot.revision
+
+      save out
+        put-text-field
+          bind object, out
+          bind key, 'file'
+          bind value, snapshot.file
+
+      save out
+        put-number-field
+          bind object, out
+          bind key, 'error_count'
+          bind value, snapshot.error-count
+
+      save out
+        put-number-field
+          bind object, out
+          bind key, 'warning_count'
+          bind value, snapshot.warning-count
+
+      save out
+        put-raw-field
+          bind object, out
+          bind key, 'diagnostics'
+          bind value, encode-daemon-diagnostic-items(snapshot.diagnostics)
+
+      save out
+        put-raw-field
+          bind object, out
+          bind key, 'compiler_diagnostics'
+          bind value
+            daemon-protocol-encode-compiler-diagnostics(snapshot.raw-diagnostics)
 
       firm rendered, daemon-protocol-json-stringify(out)
       back '{rendered}\n'
@@ -845,6 +1517,24 @@ task dispatch-daemon-ndjson-line
           bind object, out
           bind key, 'shutdown_requested'
           bind value, snapshot.shutdown-requested
+
+      save out
+        put-boolean-field
+          bind object, out
+          bind key, 'watching'
+          bind value, snapshot.watching
+
+      save out
+        put-number-field
+          bind object, out
+          bind key, 'error_count'
+          bind value, snapshot.error-count
+
+      save out
+        put-number-field
+          bind object, out
+          bind key, 'warning_count'
+          bind value, snapshot.warning-count
 
       firm rendered, daemon-protocol-json-stringify(out)
       back '{rendered}\n'

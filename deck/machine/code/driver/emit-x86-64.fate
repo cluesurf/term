@@ -33,6 +33,7 @@ load @fate/base/lace/bytes
   find write-bytes
   find write-u32-le
   find write-u8
+  find write-utf8
 
 load @fate/base/lace/sink
   find finish-text
@@ -129,6 +130,28 @@ form emitted-x64-relocation
   link symbol, like text
   link addend, like number
 
+# Options controlling x86-64 module emission, hot-patch slot
+# padding, assembly printing, and startup ISA feature guards.
+form x64-module-options
+  link hot-patch-slots, like boolean
+    fall false
+
+  link emit-asm, like boolean
+    fall false
+
+  link require-avx2-fma-guard, like boolean
+    fall false
+
+# Build default x86-64 module emission options.
+task x64-default-module-options
+  like x64-module-options
+
+  back
+    make x64-module-options
+      bind hot-patch-slots, false
+      bind emit-asm, false
+      bind require-avx2-fma-guard, false
+
 # Complete emitted x86-64 `.text` image ready for ELF64, Mach-O,
 # or PE32+ container wrapping.
 form emitted-x64-module
@@ -141,6 +164,12 @@ form emitted-x64-module
 
   link slot-table, like maybe, like slot-table
     fall make none
+
+  link has-win64-chkstk, like boolean
+    fall false
+
+  link has-avx2-fma-guard, like boolean
+    fall false
 
 # Per-function physical stack layout for x86-64 frame setup and
 # teardown.
@@ -945,6 +974,7 @@ task compute-x64-frame-layout, mark private
 task emit-x64-prologue, mark private
   take out, like list, like x64-inst
   take layout, like x64-frame-layout
+  take is-windows, like boolean
   like list, like x64-inst
 
   case not(layout.needs-frame)
@@ -964,12 +994,40 @@ task emit-x64-prologue, mark private
     out.push make x64-inst.push-r, bind register, x64-gpr-from-id(preg-id)
 
   case is-above(layout.alloc-bytes, 0)
-    out.push
-      make x64-inst.alu-ri
-        bind operation, make x64-alu-op.op-sub
-        bind width, make x64-width.w64
-        bind destination, make x64-reg.rsp
-        bind immediate, layout.alloc-bytes
+    fork
+      case and(is-windows, is-minimum(layout.alloc-bytes, 4096))
+        # Win64 PE32+ frames `>= 4096` bytes must probe every
+        # 4 KB guard page downward BEFORE committing `sub rsp, rax`
+        # so async SEH/APC handlers never observe an unprobed RSP.
+        firm rax-reg, make x64-reg.rax
+
+        fork
+          case fits-signed-32(layout.alloc-bytes)
+            out.push
+              make x64-inst.mov-ri
+                bind width, make x64-width.w64
+                bind destination, rax-reg
+                bind immediate, layout.alloc-bytes
+          miss
+            out.push make-movabs-64(rax-reg, layout.alloc-bytes)
+
+        out.push
+          make x64-inst.call-label
+            bind target, '__chkstk'
+
+        out.push
+          make x64-inst.alu-rr
+            bind operation, make x64-alu-op.op-sub
+            bind width, make x64-width.w64
+            bind destination, make x64-reg.rsp
+            bind source, rax-reg
+      miss
+        out.push
+          make x64-inst.alu-ri
+            bind operation, make x64-alu-op.op-sub
+            bind width, make x64-width.w64
+            bind destination, make x64-reg.rsp
+            bind immediate, layout.alloc-bytes
 
   firm rsp-reg, make x64-reg.rsp
   flex save-offset, layout.fpr-save-offset
@@ -1223,7 +1281,11 @@ task emit-x64-function
 
       sift inst.op
         case frame-setup
-          save out, emit-x64-prologue(out, layout)
+          save out
+            emit-x64-prologue
+              bind out, out
+              bind layout, layout
+              bind is-windows, is-windows
         case frame-teardown
           save out, emit-x64-epilogue(out, layout)
         case nop
@@ -2471,13 +2533,458 @@ task emit-x64-function
       bind relocations, encoded.relocations
       bind assembly, asm-text
 
+# ---- Win64 4 KB stack-probe helper & Zero-VEX AVX2/FMA3 guard ----
+
+# Return true when `inst` uses AVX2 or FMA3 VEX encodings.
+task x64-inst-uses-avx2-or-fma, mark private
+  take inst, like x64-inst
+  like boolean
+
+  sift inst
+    case vex-ps-rrr
+      back true
+    case vex-ps-rrm
+      back true
+    miss back false
+
+# Return true when `emitted` contains any AVX2 or FMA3
+# instructions requiring a zero-VEX startup CPU feature guard.
+task x64-function-uses-avx2-or-fma
+  take emitted, like emitted-x64-function
+  like boolean
+
+  walk emitted.instructions
+    take inst
+
+    case x64-inst-uses-avx2-or-fma(inst)
+      back true
+
+  back false
+
+# Return true when any function in `functions` contains AVX2 or
+# FMA3 instructions.
+task x64-module-uses-avx2-or-fma
+  take functions, like list, like emitted-x64-function
+  like boolean
+
+  walk functions
+    take emitted
+
+    case x64-function-uses-avx2-or-fma(emitted)
+      back true
+
+  back false
+
+task x64-function-calls-symbol, mark private
+  take emitted, like emitted-x64-function
+  take symbol, like text
+  like boolean
+
+  walk emitted.relocations
+    take rel
+
+    case is-equal(rel.symbol, symbol)
+      back true
+
+  back false
+
+# Build the shared Win64 x86-64 downward 4 KB guard-page stack
+# probe helper (`__chkstk`). Preserves `rax` (frame size in
+# bytes), `rcx`, `r11`, and all incoming Win64 argument and
+# callee-saved registers, probing every 4 KB page downward
+# *before* the caller executes `sub rsp, rax` (safe under async
+# SEH/APC delivery).
+task emit-x64-win64-chkstk-helper
+  like emitted-x64-function
+
+  firm rax-reg, make x64-reg.rax
+  firm rcx-reg, make x64-reg.rcx
+  firm rsp-reg, make x64-reg.rsp
+  firm r11-reg, make x64-reg.r11
+
+  flex insts, like list, like x64-inst
+    make list
+
+  insts.push
+    make x64-inst.label
+      bind name, '__chkstk'
+
+  insts.push
+    make x64-inst.push-r
+      bind register, rcx-reg
+
+  insts.push
+    make x64-inst.push-r
+      bind register, r11-reg
+
+  insts.push
+    make x64-inst.lea
+      bind destination, rcx-reg
+      bind memory, mem-base-disp(rsp-reg, 24)
+
+  insts.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, r11-reg
+      bind source, rcx-reg
+
+  insts.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-sub
+      bind width, make x64-width.w64
+      bind destination, r11-reg
+      bind source, rax-reg
+
+  insts.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.b
+      bind target, '.L_chkstk_clamp'
+
+  insts.push
+    make x64-inst.jmp-label
+      bind target, '.L_chkstk_loop'
+
+  insts.push
+    make x64-inst.label
+      bind name, '.L_chkstk_clamp'
+
+  insts.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-xor
+      bind width, make x64-width.w32
+      bind destination, r11-reg
+      bind source, r11-reg
+
+  insts.push
+    make x64-inst.label
+      bind name, '.L_chkstk_loop'
+
+  insts.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-sub
+      bind width, make x64-width.w64
+      bind destination, rcx-reg
+      bind immediate, 4096
+
+  insts.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-cmp
+      bind width, make x64-width.w64
+      bind destination, rcx-reg
+      bind source, r11-reg
+
+  insts.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.be
+      bind target, '.L_chkstk_done'
+
+  insts.push
+    make x64-inst.test-mr
+      bind width, make x64-width.w32
+      bind memory, mem-base-disp(rcx-reg, 0)
+      bind right, rax-reg
+
+  insts.push
+    make x64-inst.jmp-label
+      bind target, '.L_chkstk_loop'
+
+  insts.push
+    make x64-inst.label
+      bind name, '.L_chkstk_done'
+
+  insts.push
+    make x64-inst.test-mr
+      bind width, make x64-width.w32
+      bind memory, mem-base-disp(r11-reg, 0)
+      bind right, rax-reg
+
+  insts.push
+    make x64-inst.pop-r
+      bind register, r11-reg
+
+  insts.push
+    make x64-inst.pop-r
+      bind register, rcx-reg
+
+  insts.push make x64-inst.ret
+
+  firm encoded, encode-x64-function(insts)
+  firm asm-text, print-x64-function(insts)
+
+  back
+    make emitted-x64-function
+      bind name, '__chkstk'
+      bind symbol-name, '__chkstk'
+      bind instructions, insts
+      bind code, encoded.bytes
+      bind relocations, encoded.relocations
+      bind assembly, asm-text
+
+# Build the scalar-only (zero-VEX) startup `CPUID` + `XGETBV`
+# AVX2/FMA3 feature guard (`__fate_x64_require_avx2_fma`).
+# Verifies:
+#
+# - `CPUID(0)` maximum leaf `>= 7`
+# - `CPUID(1)` `ECX` has `OSXSAVE` (bit 27), `AVX` (bit 28), and
+#   `FMA` (bit 12) (`0x18001000`)
+# - `XGETBV(0)` `EAX` has OS-enabled XMM + YMM state (`0x06`)
+# - `CPUID(7, 0)` `EBX` has `AVX2` (bit 5, `0x20`)
+#
+# On unsupported CPUs, prints a diagnostic to stderr and exits
+# with status 1 on Linux/macOS (or returns 1 with message
+# pointer/length in `rdx`/`r8d` on Windows) without executing
+# any VEX/AVX instruction.
+task emit-x64-avx2-fma-startup-guard
+  take os-kind, like x64-os-kind
+  like emitted-x64-function
+
+  firm message, 'error: CPU lacks required AVX2/FMA3 support\n'
+  firm message-length, 44
+  firm sink, make-byte-sink()
+
+  # Scalar-only feature check sequence (0x00..0x3D, 62 bytes,
+  # zero 0xC4/0xC5 VEX or 0x62 EVEX prefixes).
+  # 0x00: push rbx
+  write-u8(sink, 83)
+  # 0x01: xor eax, eax
+  write-u8(sink, 49)
+  write-u8(sink, 192)
+  # 0x03: cpuid (leaf 0 -> max leaf in eax)
+  write-u8(sink, 15)
+  write-u8(sink, 162)
+  # 0x05: cmp eax, 7
+  write-u8(sink, 131)
+  write-u8(sink, 248)
+  write-u8(sink, 7)
+  # 0x08: jb .L_avx2_unsupported (0x3E - 0x0A = 0x34 = 52)
+  write-u8(sink, 114)
+  write-u8(sink, 52)
+  # 0x0A: mov eax, 1
+  write-u8(sink, 184)
+  write-u32-le(sink, 1)
+  # 0x0F: cpuid (leaf 1 -> ecx features)
+  write-u8(sink, 15)
+  write-u8(sink, 162)
+  # 0x11: and ecx, 0x18001000 (OSXSAVE | AVX | FMA)
+  write-u8(sink, 129)
+  write-u8(sink, 225)
+  write-u32-le(sink, 402657280)
+  # 0x17: cmp ecx, 0x18001000
+  write-u8(sink, 129)
+  write-u8(sink, 249)
+  write-u32-le(sink, 402657280)
+  # 0x1D: jne .L_avx2_unsupported (0x3E - 0x1F = 0x1F = 31)
+  write-u8(sink, 117)
+  write-u8(sink, 31)
+  # 0x1F: xor ecx, ecx
+  write-u8(sink, 49)
+  write-u8(sink, 201)
+  # 0x21: xgetbv (XCR0 -> edx:eax)
+  write-u8(sink, 15)
+  write-u8(sink, 1)
+  write-u8(sink, 208)
+  # 0x24: and eax, 6 (XMM + YMM OS state)
+  write-u8(sink, 131)
+  write-u8(sink, 224)
+  write-u8(sink, 6)
+  # 0x27: cmp eax, 6
+  write-u8(sink, 131)
+  write-u8(sink, 248)
+  write-u8(sink, 6)
+  # 0x2A: jne .L_avx2_unsupported (0x3E - 0x2C = 0x12 = 18)
+  write-u8(sink, 117)
+  write-u8(sink, 18)
+  # 0x2C: mov eax, 7
+  write-u8(sink, 184)
+  write-u32-le(sink, 7)
+  # 0x31: xor ecx, ecx
+  write-u8(sink, 49)
+  write-u8(sink, 201)
+  # 0x33: cpuid (leaf 7, subleaf 0 -> ebx features)
+  write-u8(sink, 15)
+  write-u8(sink, 162)
+  # 0x35: test bl, 0x20 (AVX2 bit 5)
+  write-u8(sink, 246)
+  write-u8(sink, 195)
+  write-u8(sink, 32)
+  # 0x38: jz .L_avx2_unsupported (0x3E - 0x3A = 0x04 = 4)
+  write-u8(sink, 116)
+  write-u8(sink, 4)
+  # 0x3A: xor eax, eax
+  write-u8(sink, 49)
+  write-u8(sink, 192)
+  # 0x3C: pop rbx
+  write-u8(sink, 91)
+  # 0x3D: ret
+  write-u8(sink, 195)
+
+  firm asm, make-text-sink()
+
+  write-text(asm, '__fate_x64_require_avx2_fma:\n')
+  write-text(asm, '  push rbx\n')
+  write-text(asm, '  xor eax, eax\n')
+  write-text(asm, '  cpuid\n')
+  write-text(asm, '  cmp eax, 7\n')
+  write-text(asm, '  jb .L_avx2_unsupported\n')
+  write-text(asm, '  mov eax, 1\n')
+  write-text(asm, '  cpuid\n')
+  write-text(asm, '  and ecx, 0x18001000\n')
+  write-text(asm, '  cmp ecx, 0x18001000\n')
+  write-text(asm, '  jne .L_avx2_unsupported\n')
+  write-text(asm, '  xor ecx, ecx\n')
+  write-text(asm, '  xgetbv\n')
+  write-text(asm, '  and eax, 6\n')
+  write-text(asm, '  cmp eax, 6\n')
+  write-text(asm, '  jne .L_avx2_unsupported\n')
+  write-text(asm, '  mov eax, 7\n')
+  write-text(asm, '  xor ecx, ecx\n')
+  write-text(asm, '  cpuid\n')
+  write-text(asm, '  test bl, 0x20\n')
+  write-text(asm, '  jz .L_avx2_unsupported\n')
+  write-text(asm, '  xor eax, eax\n')
+  write-text(asm, '  pop rbx\n')
+  write-text(asm, '  ret\n')
+  write-text(asm, '.L_avx2_unsupported:\n')
+
+  # 0x3E: OS-specific stderr diagnostic and exit code 1.
+  sift os-kind
+    case linux
+      # 0x3E: lea rsi, [rip + 31] -> 0x64 (.L_avx2_msg)
+      write-u8(sink, 72)
+      write-u8(sink, 141)
+      write-u8(sink, 53)
+      write-u32-le(sink, 31)
+      # 0x45: mov edi, 2 (STDERR_FILENO)
+      write-u8(sink, 191)
+      write-u32-le(sink, 2)
+      # 0x4A: mov edx, 44
+      write-u8(sink, 186)
+      write-u32-le(sink, message-length)
+      # 0x4F: mov eax, 1 (Linux SYS_write)
+      write-u8(sink, 184)
+      write-u32-le(sink, 1)
+      # 0x54: syscall
+      write-u8(sink, 15)
+      write-u8(sink, 5)
+      # 0x56: mov edi, 1 (exit status 1)
+      write-u8(sink, 191)
+      write-u32-le(sink, 1)
+      # 0x5B: mov eax, 60 (Linux SYS_exit)
+      write-u8(sink, 184)
+      write-u32-le(sink, 60)
+      # 0x60: syscall
+      write-u8(sink, 15)
+      write-u8(sink, 5)
+      # 0x62: ud2
+      write-u8(sink, 15)
+      write-u8(sink, 11)
+      # 0x64: embedded diagnostic bytes
+      write-utf8(sink, message)
+
+      write-text(asm, '  lea rsi, [rip + .L_avx2_msg]\n')
+      write-text(asm, '  mov edi, 2\n')
+      write-text(asm, '  mov edx, 44\n')
+      write-text(asm, '  mov eax, 1\n')
+      write-text(asm, '  syscall\n')
+      write-text(asm, '  mov edi, 1\n')
+      write-text(asm, '  mov eax, 60\n')
+      write-text(asm, '  syscall\n')
+      write-text(asm, '  ud2\n')
+      write-text(asm, '.L_avx2_msg:\n')
+      write-text(asm, '  .ascii "error: CPU lacks required AVX2/FMA3 support\\n"\n')
+
+    case macos
+      # 0x3E: lea rsi, [rip + 31] -> 0x64 (.L_avx2_msg)
+      write-u8(sink, 72)
+      write-u8(sink, 141)
+      write-u8(sink, 53)
+      write-u32-le(sink, 31)
+      # 0x45: mov edi, 2 (STDERR_FILENO)
+      write-u8(sink, 191)
+      write-u32-le(sink, 2)
+      # 0x4A: mov edx, 44
+      write-u8(sink, 186)
+      write-u32-le(sink, message-length)
+      # 0x4F: mov eax, 0x02000004 (Darwin SYS_write = 33554436)
+      write-u8(sink, 184)
+      write-u32-le(sink, 33554436)
+      # 0x54: syscall
+      write-u8(sink, 15)
+      write-u8(sink, 5)
+      # 0x56: mov edi, 1 (exit status 1)
+      write-u8(sink, 191)
+      write-u32-le(sink, 1)
+      # 0x5B: mov eax, 0x02000001 (Darwin SYS_exit = 33554433)
+      write-u8(sink, 184)
+      write-u32-le(sink, 33554433)
+      # 0x60: syscall
+      write-u8(sink, 15)
+      write-u8(sink, 5)
+      # 0x62: ud2
+      write-u8(sink, 15)
+      write-u8(sink, 11)
+      # 0x64: embedded diagnostic bytes
+      write-utf8(sink, message)
+
+      write-text(asm, '  lea rsi, [rip + .L_avx2_msg]\n')
+      write-text(asm, '  mov edi, 2\n')
+      write-text(asm, '  mov edx, 44\n')
+      write-text(asm, '  mov eax, 33554436\n')
+      write-text(asm, '  syscall\n')
+      write-text(asm, '  mov edi, 1\n')
+      write-text(asm, '  mov eax, 33554433\n')
+      write-text(asm, '  syscall\n')
+      write-text(asm, '  ud2\n')
+      write-text(asm, '.L_avx2_msg:\n')
+      write-text(asm, '  .ascii "error: CPU lacks required AVX2/FMA3 support\\n"\n')
+
+    case windows
+      # 0x3E: lea rdx, [rip + 13] -> 0x52 (.L_avx2_msg)
+      write-u8(sink, 72)
+      write-u8(sink, 141)
+      write-u8(sink, 21)
+      write-u32-le(sink, 13)
+      # 0x45: mov r8d, 44
+      write-u8(sink, 65)
+      write-u8(sink, 184)
+      write-u32-le(sink, message-length)
+      # 0x4B: mov eax, 1 (exit status 1)
+      write-u8(sink, 184)
+      write-u32-le(sink, 1)
+      # 0x50: pop rbx
+      write-u8(sink, 91)
+      # 0x51: ret
+      write-u8(sink, 195)
+      # 0x52: embedded diagnostic bytes
+      write-utf8(sink, message)
+
+      write-text(asm, '  lea rdx, [rip + .L_avx2_msg]\n')
+      write-text(asm, '  mov r8d, 44\n')
+      write-text(asm, '  mov eax, 1\n')
+      write-text(asm, '  pop rbx\n')
+      write-text(asm, '  ret\n')
+      write-text(asm, '.L_avx2_msg:\n')
+      write-text(asm, '  .ascii "error: CPU lacks required AVX2/FMA3 support\\n"\n')
+
+  back
+    make emitted-x64-function
+      bind name, '__fate_x64_require_avx2_fma'
+      bind symbol-name, '__fate_x64_require_avx2_fma'
+      bind instructions, make list
+      bind code, finish-bytes(sink)
+      bind relocations, make list
+      bind assembly, finish-text(asm)
+
 # ---- standalone entry wrappers & module linking ----
 
 # Build the OS-specific x86-64 entry wrapper (`_start` on Linux,
-# `_main` on macOS, `mainCRTStartup` on Windows).
+# `_main` on macOS, `mainCRTStartup` on Windows), optionally
+# invoking the zero-VEX AVX2/FMA3 startup guard before entering
+# `entry-fn-symbol`.
 task emit-x64-entry-wrapper, mark private
   take entry-fn-symbol, like text
   take os-kind, like x64-os-kind
+  take include-avx2-guard, like boolean
   like emitted-x64-function
 
   flex insts, like list, like x64-inst
@@ -2490,6 +2997,12 @@ task emit-x64-entry-wrapper, mark private
       save wrapper-sym, '_start'
 
       insts.push make x64-inst.label, bind name, '_start'
+
+      case include-avx2-guard
+        insts.push
+          make x64-inst.call-label
+            bind target, '__fate_x64_require_avx2_fma'
+
       insts.push make x64-inst.call-label, bind target, entry-fn-symbol
 
       insts.push
@@ -2517,6 +3030,11 @@ task emit-x64-entry-wrapper, mark private
           bind width, make x64-width.w64
           bind destination, make x64-reg.rbp
           bind source, make x64-reg.rsp
+
+      case include-avx2-guard
+        insts.push
+          make x64-inst.call-label
+            bind target, '__fate_x64_require_avx2_fma'
 
       insts.push make x64-inst.call-label, bind target, entry-fn-symbol
 
@@ -2547,6 +3065,22 @@ task emit-x64-entry-wrapper, mark private
           bind destination, make x64-reg.rsp
           bind immediate, 40
 
+      case include-avx2-guard
+        insts.push
+          make x64-inst.call-label
+            bind target, '__fate_x64_require_avx2_fma'
+
+        insts.push
+          make x64-inst.test-rr
+            bind width, make x64-width.w32
+            bind left, make x64-reg.rax
+            bind right, make x64-reg.rax
+
+        insts.push
+          make x64-inst.jcc-label
+            bind condition, make x64-cond.ne
+            bind target, '.L_win_avx2_unsupported'
+
       insts.push make x64-inst.call-label, bind target, entry-fn-symbol
 
       insts.push
@@ -2557,6 +3091,26 @@ task emit-x64-entry-wrapper, mark private
           bind immediate, 40
 
       insts.push make x64-inst.ret
+
+      case include-avx2-guard
+        insts.push
+          make x64-inst.label
+            bind name, '.L_win_avx2_unsupported'
+
+        insts.push
+          make x64-inst.mov-ri
+            bind width, make x64-width.w32
+            bind destination, make x64-reg.rax
+            bind immediate, 1
+
+        insts.push
+          make x64-inst.alu-ri
+            bind operation, make x64-alu-op.op-add
+            bind width, make x64-width.w64
+            bind destination, make x64-reg.rsp
+            bind immediate, 40
+
+        insts.push make x64-inst.ret
 
   firm encoded, encode-x64-function(insts)
   firm asm-text, print-x64-function(insts)
@@ -2626,31 +3180,55 @@ task patch-x64-internal-rel32
 
   back finish-bytes(sink)
 
-# Emit an entire x86-64 module (OS entry wrapper + all compiled
-# functions) with optional fixed-capacity trap-padded hot-patch
-# slots (`int3`), combined `.text` bytes, symbol table, adjusted
-# relocations, and combined Intel `.s` assembly.
-task emit-x64-module
-  take functions, like list, like allocated-lir-function
-  take target, like target-spec
+# Link a list of already-emitted x86-64 functions into one
+# combined `.text` image, automatically synthesizing the shared
+# Win64 `__chkstk` helper when any function probes a `>= 4096`
+# byte frame and the zero-VEX `CPUID`/`XGETBV` AVX2/FMA3 guard
+# whenever any function uses AVX2/FMA3 instructions or
+# `options.require-avx2-fma-guard` is set.
+task emit-x64-module-from-emitted
+  take emitted-functions, like list, like emitted-x64-function
   take entry-name, like text
   take os-kind, like x64-os-kind
-  take hot-patch-slots, like boolean
-  take emit-asm, like boolean
+  take options, like x64-module-options
   like emitted-x64-module
 
+  flex needs-chkstk, false
+
+  walk emitted-functions
+    take emitted
+
+    case x64-function-calls-symbol(emitted, '__chkstk')
+      save needs-chkstk, true
+
+  firm needs-avx2-guard
+    or
+      options.require-avx2-fma-guard
+      x64-module-uses-avx2-or-fma(emitted-functions)
+
   firm entry-fn-sym, x64-function-symbol(entry-name)
-  firm wrapper, emit-x64-entry-wrapper(entry-fn-sym, os-kind)
+
+  firm wrapper
+    emit-x64-entry-wrapper
+      bind entry-fn-symbol, entry-fn-sym
+      bind os-kind, os-kind
+      bind include-avx2-guard, needs-avx2-guard
 
   flex all-emitted, like list, like emitted-x64-function
     make list
 
   all-emitted.push(wrapper)
 
-  walk functions
-    take alloc-fn
+  walk emitted-functions
+    take emitted
 
-    all-emitted.push(emit-x64-function(alloc-fn, target))
+    all-emitted.push(emitted)
+
+  case needs-chkstk
+    all-emitted.push(emit-x64-win64-chkstk-helper())
+
+  case needs-avx2-guard
+    all-emitted.push(emit-x64-avx2-fma-startup-guard(os-kind))
 
   flex symbols, like list, like emitted-x64-symbol
     make list
@@ -2664,7 +3242,7 @@ task emit-x64-module
     make none
 
   fork
-    case hot-patch-slots
+    case options.hot-patch-slots
       firm slot-arch, make slot-architecture.x86-64
 
       flex slot-inputs, like list, like slot-function-input
@@ -2804,7 +3382,7 @@ task emit-x64-module
 
   flex assembly-text, ''
 
-  case emit-asm
+  case options.emit-asm
     firm asm-sink, make-text-sink()
     flex idx, 0
     firm count, all-emitted.length
@@ -2827,3 +3405,56 @@ task emit-x64-module
       bind relocations, remaining-relocations
       bind assembly, assembly-text
       bind slot-table, maybe-slot-table
+      bind has-win64-chkstk, needs-chkstk
+      bind has-avx2-fma-guard, needs-avx2-guard
+
+# Emit an entire x86-64 module with explicit `options`.
+task emit-x64-module-with-options
+  take functions, like list, like allocated-lir-function
+  take target, like target-spec
+  take entry-name, like text
+  take os-kind, like x64-os-kind
+  take options, like x64-module-options
+  like emitted-x64-module
+
+  flex emitted-functions, like list, like emitted-x64-function
+    make list
+
+  walk functions
+    take alloc-fn
+
+    emitted-functions.push(emit-x64-function(alloc-fn, target))
+
+  back
+    emit-x64-module-from-emitted
+      bind emitted-functions, emitted-functions
+      bind entry-name, entry-name
+      bind os-kind, os-kind
+      bind options, options
+
+# Emit an entire x86-64 module (OS entry wrapper + all compiled
+# functions) with optional fixed-capacity trap-padded hot-patch
+# slots (`int3`), combined `.text` bytes, symbol table, adjusted
+# relocations, and combined Intel `.s` assembly.
+task emit-x64-module
+  take functions, like list, like allocated-lir-function
+  take target, like target-spec
+  take entry-name, like text
+  take os-kind, like x64-os-kind
+  take hot-patch-slots, like boolean
+  take emit-asm, like boolean
+  like emitted-x64-module
+
+  firm options
+    make x64-module-options
+      bind hot-patch-slots, hot-patch-slots
+      bind emit-asm, emit-asm
+      bind require-avx2-fma-guard, false
+
+  back
+    emit-x64-module-with-options
+      bind functions, functions
+      bind target, target
+      bind entry-name, entry-name
+      bind os-kind, os-kind
+      bind options, options

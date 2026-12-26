@@ -92,6 +92,9 @@ load @fate/base/text
   find substring
   find starts-with
   find ends-with
+  find trim, name types-trim
+  find to-lower-case, name types-to-lower-case
+  find contains, name types-text-contains
 
 load @fate/compiler/parser/diagnostic
   find diagnostic
@@ -947,6 +950,133 @@ task types-dual-flag-enabled, mark private
 
   back types-environment-flag-enabled(term-name)
 
+task types-fail-fast-enabled
+  mark private
+  like boolean
+
+  flex raw, ''
+
+  fork
+    case has-variable('FATE_FAIL_FAST')
+      save raw, variable('FATE_FAIL_FAST')
+    case has-variable('TERM_FAIL_FAST')
+      save raw, variable('TERM_FAIL_FAST')
+    miss
+      back false
+
+  firm lowered, types-to-lower-case(types-trim(raw))
+
+  back or(is-same(lowered, '1'), is-same(lowered, 'true'))
+
+task types-diagnostic-key
+  mark private
+  take item, like diagnostic
+  like text
+
+  back '{item.file}:{item.span.start.line}:{item.span.start.column}:{item.name}:{item.message}'
+
+task types-is-poisoned-diagnostic
+  mark private
+  take item, like diagnostic
+  like boolean
+
+  firm lowered, types-to-lower-case(item.message)
+
+  back
+    or
+      types-text-contains(lowered, '<error>')
+      types-text-contains(lowered, 'error-type')
+      types-text-contains(lowered, 'poisoned type')
+
+task push-types-diagnostics
+  mark private
+  take collected, like list, like diagnostic
+  take seen
+    like hash
+      like text
+      like boolean
+  take items, like list, like diagnostic
+  take filter-poisoned, like boolean
+
+  walk items
+    take item
+
+    case and(filter-poisoned, types-is-poisoned-diagnostic(item))
+      turn next
+
+    firm key, types-diagnostic-key(item)
+
+    case not(seen.has(key))
+      seen.set(key, true)
+      collected.push(item)
+
+task collect-affine-diagnostics
+  mark private
+  take run, like program-run
+  take file, like text
+  take given, like types-given
+  like list, like diagnostic
+
+  # `mark sole` and `mark hide` on a form (affine-kinds decision
+  # 001), held after the checker typed every value and before
+  # any backend: a form holding a sole value is sole itself,
+  # only the declaring file makes a hidden form, and a sole
+  # value is used at most once
+  flex affine, like list, like diagnostic
+    make list
+
+  push-all(affine, check-sole-earned(run.program, file))
+
+  firm homes
+    deck-homes
+      bind program, run.program
+      bind scopes, given.scopes
+      bind file, file
+      bind deck-of, given.deck-of
+
+  # the homes as the hide check reads them, field for field (the
+  # face handed the same records over)
+  flex hide-homes, like list, like hide-home
+    make list
+
+  walk homes
+    take home
+    hide-homes.push
+      make hide-home
+        bind file, home.file
+        bind root, home.root
+
+  firm hidden-errors
+    check-hidden-makes
+      bind program, run.program
+      bind file, file
+      bind decks, hide-homes
+
+  push-all(affine, hidden-errors)
+  push-all(affine, check-sole-generics(run.program, file))
+  push-all(affine, check-sole-uses(run.program, file))
+
+  flex seen-affine
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk affine
+    take existing
+    firm key, '{existing.file}:{existing.span.start.line}:{existing.name}'
+    seen-affine.set(key, true)
+
+  walk check-borrow-lifetimes(run.program, file)
+    take finding
+    firm key, '{finding.file}:{finding.span.start.line}:{finding.name}'
+
+    case not(seen-affine.has(key))
+      seen-affine.set(key, true)
+      affine.push(finding)
+
+  back affine
+
 task types-skip-declared-for-emit, mark private
   like boolean
 
@@ -1134,85 +1264,137 @@ task program-types
 
   save run.check-warnings, warnings
 
+  firm fail-fast, types-fail-fast-enabled()
+  flex collected, like list, like diagnostic
+    make list
+  flex seen-collected
+    like hash
+      like text
+      like boolean
+    make hash
+
   case is-above(errors.length, 0)
     fork
       case run.draft
         sift defer-types-diagnostics(run, errors)
           case some
             take safety-errors
-            back types-refusal(safety-errors)
+
+            push-types-diagnostics
+              bind collected, collected
+              bind seen, seen-collected
+              bind items, safety-errors
+              bind filter-poisoned, false
+
+            case fail-fast
+              back types-refusal(collected)
           case none
             firm ignored-draft-type-errors, 0
       miss
-        back types-refusal(errors)
+        push-types-diagnostics
+          bind collected, collected
+          bind seen, seen-collected
+          bind items, errors
+          bind filter-poisoned, false
 
-  # `mark sole` and `mark hide` on a form (affine-kinds decision
-  # 001), held after the checker typed every value and before
-  # any backend: a form holding a sole value is sole itself,
-  # only the declaring file makes a hidden form, and a sole
-  # value is used at most once
-  flex affine, make list
+        case fail-fast
+          back types-refusal(collected)
 
-  push-all(affine, check-sole-earned(run.program, file))
+  flex affine, like list, like diagnostic
+    make list
 
-  firm homes, deck-homes(run.program, given.scopes, file, given.deck-of)
-
-  # the homes as the hide check reads them, field for field (the
-  # face handed the same records over)
-  flex hide-homes, make list
-
-  walk homes
-    take home
-    hide-homes.push
-      make hide-home
-        bind file, home.file
-        bind root, home.root
-
-  push-all(affine, check-hidden-makes(run.program, file, hide-homes))
-  push-all(affine, check-sole-generics(run.program, file))
-  push-all(affine, check-sole-uses(run.program, file))
-
-  flex seen-affine, make hash
-
-  walk affine
-    take existing
-    firm key, '{existing.file}:{existing.span.start.line}:{existing.name}'
-    seen-affine.set(key, true)
-
-  walk check-borrow-lifetimes(run.program, file)
-    take finding
-    firm key, '{finding.file}:{finding.span.start.line}:{finding.name}'
-
-    case not(seen-affine.has(key))
-      seen-affine.set(key, true)
-      affine.push(finding)
+  fork
+    case is-above(collected.length, 0)
+      fork
+        mark unsafe
+        save affine
+          collect-affine-diagnostics
+            bind run, run
+            bind file, file
+            bind given, given
+      halt take
+        take ignored-affine-error
+        firm recovered-affine, ignored-affine-error
+    miss
+      save affine
+        collect-affine-diagnostics
+          bind run, run
+          bind file, file
+          bind given, given
 
   case is-above(affine.length, 0)
-    back types-refusal(affine)
+    firm filter-affine, is-above(collected.length, 0)
+
+    push-types-diagnostics
+      bind collected, collected
+      bind seen, seen-collected
+      bind items, affine
+      bind filter-poisoned, filter-affine
+
+    case fail-fast
+      back types-refusal(collected)
 
   sift view-copy
     case some
       take copied
-      firm view-errors
-        check-lowered-views copied
-          run.program
-          file
-          run.merged
-          runtime-table(run)
-          groups
-          given.proofs
+      flex view-errors, like list, like diagnostic
+        make list
+
+      fork
+        case is-above(collected.length, 0)
+          fork
+            mark unsafe
+            save view-errors
+              check-lowered-views
+                bind copy, copied
+                bind checked, run.program
+                bind file, file
+                bind merged, run.merged
+                bind runtime, runtime-table(run)
+                bind groups, groups
+                bind proofs, given.proofs
+          halt take
+            take ignored-view-error
+            firm recovered-view, ignored-view-error
+        miss
+          save view-errors
+            check-lowered-views
+              bind copy, copied
+              bind checked, run.program
+              bind file, file
+              bind merged, run.merged
+              bind runtime, runtime-table(run)
+              bind groups, groups
+              bind proofs, given.proofs
 
       case is-above(view-errors.length, 0)
+        firm filter-views, is-above(collected.length, 0)
+
         fork
           case run.draft
             sift defer-types-diagnostics(run, view-errors)
               case some
                 take safety-errors
-                back types-refusal(safety-errors)
+
+                push-types-diagnostics
+                  bind collected, collected
+                  bind seen, seen-collected
+                  bind items, safety-errors
+                  bind filter-poisoned, filter-views
+
+                case fail-fast
+                  back types-refusal(collected)
               case none
                 firm ignored-draft-view-errors, 0
           miss
-            back types-refusal(view-errors)
+            push-types-diagnostics
+              bind collected, collected
+              bind seen, seen-collected
+              bind items, view-errors
+              bind filter-poisoned, filter-views
+
+            case fail-fast
+              back types-refusal(collected)
 
     case none
       firm nothing, 0
@@ -1220,24 +1402,50 @@ task program-types
   # async resolution: which tasks are async, from the call
   # graph, with async calls awaited by default. A task written
   # in place where an async task is taken is async itself
-  save run.program, async-slots(run.program)
-  save run.program, resolve-async(run.program)
+  # plus calls into host modules that answer promises, awaited
+  # by nothing
+  flex missing-waits, like list, like diagnostic
+    make list
 
-  # a call into a host module that answers promises, awaited by
-  # nothing
-  firm missing-waits, check-missing-waits(run.program, file)
+  fork
+    case is-above(collected.length, 0)
+      fork
+        mark unsafe
+        firm async-ready, resolve-async(async-slots(run.program))
+        save missing-waits, check-missing-waits(async-ready, file)
+      halt take
+        take ignored-wait-error
+        firm recovered-wait, ignored-wait-error
+    miss
+      save run.program, async-slots(run.program)
+      save run.program, resolve-async(run.program)
+      save missing-waits, check-missing-waits(run.program, file)
 
   case is-above(missing-waits.length, 0)
+    firm filter-waits, is-above(collected.length, 0)
+
     fork
       case run.draft
         sift defer-types-diagnostics(run, missing-waits)
           case some
             take safety-errors
-            back types-refusal(safety-errors)
+
+            push-types-diagnostics
+              bind collected, collected
+              bind seen, seen-collected
+              bind items, safety-errors
+              bind filter-poisoned, filter-waits
           case none
             firm ignored-draft-wait-errors, 0
       miss
-        back types-refusal(missing-waits)
+        push-types-diagnostics
+          bind collected, collected
+          bind seen, seen-collected
+          bind items, missing-waits
+          bind filter-poisoned, filter-waits
+
+  case is-above(collected.length, 0)
+    back types-refusal(collected)
 
   # THE STAMPS COME AFTER ASYNC RESOLUTION. Each builds the
   # statements it stamps afresh, and a separate build stubs a

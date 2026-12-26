@@ -1,0 +1,903 @@
+# Multi-error collection across module milling, compiler phases,
+# lowered views, and separate-unit compilation waves.
+
+load @fate/base/environment
+  find has-variable, name multi-has-variable
+  find remove-variable, name multi-remove-variable
+  find set-variable, name multi-set-variable
+  find variable, name multi-variable
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains, name multi-text-contains
+
+load @fate/compiler/check/eliminate
+  find fresh-refine-state
+
+load @fate/compiler/compile/build-ledger
+  find ledger-read
+
+load @fate/compiler/compile/cache/store
+  find make-text-hashes
+
+load @fate/compiler/compile/explain
+  find unit-inputs
+
+load @fate/compiler/compile/memory-sources
+  find memory-source
+
+load @fate/compiler/compile/node
+  find statement
+
+load @fate/compiler/compile/program/entry
+  find compile-text
+  find text-request
+
+load @fate/compiler/compile/query-engine
+  find make-query-database
+
+load @fate/compiler/compile/separate-units
+  find compile-separate
+  find portable
+  find portable-read
+  find portable-tasks
+  find portable-write
+  find separate-collected
+  find separate-compiled
+  find separate-given
+  find separate-milled
+  find separate-scope
+  find separate-state
+  find unit-answer
+  find unit-file
+  find unit-job
+
+load @fate/compiler/compile/unit/graph
+  find deck-root
+
+load @fate/compiler/parser/diagnostic
+  find diagnostic
+  find marker
+  find position
+  find severity
+  find span
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse
+  find parse-result
+
+# ---- Helpers ----
+
+task save-fail-fast-state, mark private
+  like text
+
+  case multi-has-variable('FATE_FAIL_FAST')
+    back multi-variable('FATE_FAIL_FAST')
+
+  back '__unset__'
+
+task restore-fail-fast-state, mark private
+  take previous, like text
+
+  fork
+    case is-same(previous, '__unset__')
+      multi-remove-variable('FATE_FAIL_FAST')
+    miss
+      multi-set-variable('FATE_FAIL_FAST', previous)
+
+task has-diagnostic-in-file, mark private
+  take items, like list diagnostic
+  take suffix, like text
+  like boolean
+
+  walk items
+    take item
+
+    case multi-text-contains(item.file, suffix)
+      back true
+
+    sift item.span.file
+      case some
+        take span-file
+
+        case multi-text-contains(span-file, suffix)
+          back true
+
+      case none
+        firm nothing, 0
+
+  back false
+
+task has-diagnostic-named, mark private
+  take items, like list diagnostic
+  take expected-name, like text
+  like boolean
+
+  walk items
+    take item
+
+    case is-same(item.name, expected-name)
+      back true
+
+  back false
+
+task has-diagnostic-at-or-after-line, mark private
+  take items, like list diagnostic
+  take minimum-line, like number
+  like boolean
+
+  walk items
+    take item
+
+    case is-minimum(item.span.start.line, minimum-line)
+      back true
+
+  back false
+
+task list-contains-text, mark private
+  take items, like list text
+  take target, like text
+  like boolean
+
+  walk items
+    take item
+
+    case is-same(item, target)
+      back true
+
+  back false
+
+task make-unit-diagnostic, mark private
+  take file-name, like text
+  take diagnostic-name, like text
+  take message-text, like text
+  like diagnostic
+
+  firm site-span
+    make span
+      bind start
+        make position
+          bind line, 0
+          bind column, 0
+      bind end
+        make position
+          bind line, 0
+          bind column, 4
+      bind file, make some, file-name
+
+  flex markers, like list marker
+    make list
+
+  markers.push
+    make marker
+      bind span, site-span
+
+  back
+    make diagnostic
+      bind code, 100
+      bind rule, make none
+      bind name, diagnostic-name
+      bind message, message-text
+      bind file, file-name
+      bind span, site-span
+      bind markers
+      bind hint, ''
+      bind severity, make severity.error
+      bind fixes, make none
+
+task make-empty-scope, mark private
+  like separate-scope
+
+  flex finds, like hash text, list(text)
+    make hash
+
+  back
+    make separate-scope
+      bind finds
+
+task make-empty-compiled, mark private
+  take ok, like boolean
+  take diagnostics, like list diagnostic
+  like separate-compiled
+
+  flex empty-program, like list statement
+    make list
+
+  flex empty-checked, like list statement
+    make list
+
+  flex empty-modules, like list unit-file
+    make list
+
+  flex empty-warnings, like list diagnostic
+    make list
+
+  flex empty-claims, like list text
+    make list
+
+  flex empty-trace, like list text
+    make list
+
+  firm no-roll, like maybe unknown
+    make none
+
+  firm no-obligations, like maybe unknown
+    make none
+
+  back
+    make separate-compiled
+      bind ok
+      bind diagnostics
+      bind program, empty-program
+      bind checked, empty-checked
+      bind modules, empty-modules
+      bind warnings, empty-warnings
+      bind roll, no-roll
+      bind open-claims, empty-claims
+      bind obligations, no-obligations
+      bind trace, empty-trace
+
+task run-multi-unit-dag, mark private
+  take executed-units, like list text
+  like maybe list(diagnostic)
+
+  firm ok-file, '/virtual/unit-ok.fate'
+  firm fail-a-file, '/virtual/unit-fail-a.fate'
+  firm fail-b-file, '/virtual/unit-fail-b.fate'
+  firm blocked-file, '/virtual/unit-blocked.fate'
+  firm independent-fail-c-file, '/virtual/unit-independent-fail-c.fate'
+  firm entry-file, '/virtual/entry.fate'
+
+  firm ok-text
+    text
+      task ok-leaf
+        like number
+
+        back 1
+
+  firm fail-a-text
+    text
+      task fail-a
+        like number
+
+        back 2
+
+  firm fail-b-text
+    text
+      task fail-b
+        like number
+
+        back 3
+
+  firm blocked-text
+    text
+      task blocked-downstream
+        like number
+
+        back 4
+
+  firm fail-c-text
+    text
+      task independent-fail-c
+        like number
+
+        back 5
+
+  firm entry-text
+    text
+      task entry-root
+        like number
+
+        back 6
+
+  firm ok-source
+    make token-source
+      bind file, ok-file
+      bind text, ok-text
+
+  firm fail-a-source
+    make token-source
+      bind file, fail-a-file
+      bind text, fail-a-text
+
+  firm fail-b-source
+    make token-source
+      bind file, fail-b-file
+      bind text, fail-b-text
+
+  firm blocked-source
+    make token-source
+      bind file, blocked-file
+      bind text, blocked-text
+
+  firm fail-c-source
+    make token-source
+      bind file, independent-fail-c-file
+      bind text, fail-c-text
+
+  firm entry-source
+    make token-source
+      bind file, entry-file
+      bind text, entry-text
+
+  flex sources, like list token-source
+    make list
+
+  sources.push(ok-source)
+  sources.push(fail-a-source)
+  sources.push(fail-b-source)
+  sources.push(blocked-source)
+  sources.push(fail-c-source)
+  sources.push(entry-source)
+
+  flex scope-map, like hash text, separate-scope
+    make hash
+
+  scope-map.set(ok-file, make-empty-scope())
+  scope-map.set(fail-a-file, make-empty-scope())
+  scope-map.set(fail-b-file, make-empty-scope())
+  scope-map.set(blocked-file, make-empty-scope())
+  scope-map.set(independent-fail-c-file, make-empty-scope())
+  scope-map.set(entry-file, make-empty-scope())
+
+  flex blocked-deps, like list text
+    make list
+
+  blocked-deps.push(fail-a-file)
+
+  flex fail-c-deps, like list text
+    make list
+
+  fail-c-deps.push(ok-file)
+
+  flex entry-deps, like list text
+    make list
+
+  entry-deps.push(blocked-file)
+  entry-deps.push(independent-fail-c-file)
+
+  flex edges, like hash text, list(text)
+    make hash
+
+  edges.set(blocked-file, blocked-deps)
+  edges.set(independent-fail-c-file, fail-c-deps)
+  edges.set(entry-file, entry-deps)
+
+  flex no-load-diagnostics, like list diagnostic
+    make list
+
+  firm collected
+    make separate-collected
+      bind sources
+      bind diagnostics, no-load-diagnostics
+      bind scope, scope-map
+      bind edges
+
+  firm collect-fn
+    task
+      like separate-collected
+      back collected
+
+  firm deck-of-fn
+    task
+      take file, like text
+      like maybe deck-root
+
+      back make none
+
+  firm role-of-fn
+    task
+      take file, like text
+      like text
+
+      back ''
+
+  firm lean-of-fn
+    task
+      take file, like text
+      like boolean
+
+      back false
+
+  firm module-of-fn
+    task
+      take file, like text
+      like text
+
+      back file
+
+  firm parsed-fn
+    task
+      take unit, like token-source
+      like parse-result
+
+      back parse(unit)
+
+  firm milled-fn
+    task
+      take unit, like token-source
+      take templates, like hash text, unknown
+      take template-key, like text
+      like separate-milled
+
+      back
+        make separate-milled
+          bind ok, true
+          bind program, make list
+          bind twins, make list
+          bind diagnostics, make list
+
+  firm compile-unit-fn
+    task
+      take program, like list statement
+      take checked-as, like text
+      take scope, like hash text, separate-scope
+      take naming, like text
+      take files, like list text
+      like separate-compiled
+
+      executed-units.push(naming)
+
+      case is-same(naming, fail-a-file)
+        flex diagnostics-a, like list diagnostic
+          make list
+
+        diagnostics-a.push
+          make-unit-diagnostic
+            bind file-name, fail-a-file
+            bind diagnostic-name, 'unit-a-error'
+            bind message-text, 'failure in unit A'
+
+        back make-empty-compiled(false, diagnostics-a)
+
+      case is-same(naming, fail-b-file)
+        flex diagnostics-b, like list diagnostic
+          make list
+
+        diagnostics-b.push
+          make-unit-diagnostic
+            bind file-name, fail-b-file
+            bind diagnostic-name, 'unit-b-error'
+            bind message-text, 'failure in unit B'
+
+        back make-empty-compiled(false, diagnostics-b)
+
+      case is-same(naming, independent-fail-c-file)
+        flex diagnostics-c, like list diagnostic
+          make list
+
+        diagnostics-c.push
+          make-unit-diagnostic
+            bind file-name, independent-fail-c-file
+            bind diagnostic-name, 'unit-c-error'
+            bind message-text, 'failure in independent downstream unit C'
+
+        back make-empty-compiled(false, diagnostics-c)
+
+      flex no-unit-errors, like list diagnostic
+        make list
+
+      back make-empty-compiled(true, no-unit-errors)
+
+  firm has-stub-export-fn
+    task
+      take one, like statement
+      like boolean
+
+      back false
+
+  firm portable-tasks-fn
+    task
+      take held, like portable
+      like portable-tasks
+
+      firm outward
+        task
+          take value, like text
+          like text
+
+          back portable-write(held, value)
+
+      firm inward
+        task
+          take value, like text
+          like text
+
+          back portable-read(held, value)
+
+      back
+        make portable-tasks
+          bind outward
+          bind inward
+
+  firm switch-key-fn
+    task
+      like text
+      back 'multi-error-test'
+
+  firm unit-version-fn
+    task
+      like text
+      back 'multi-error-v1'
+
+  firm cached-read-fn
+    task
+      take slot, like text
+      take key, like text
+      take job, like unit-job
+      like maybe text
+
+      back make none
+
+  firm cached-built-fn
+    task
+      take job, like unit-job
+      like text
+
+      back ''
+
+  firm cached-write-fn
+    task
+      take slot, like text
+      take key, like text
+      take job, like unit-job
+      take value, like text
+      like boolean
+
+      back false
+
+  firm cached-name-key-fn
+    task
+      take key, like text
+      take job, like unit-job
+      like text
+
+      back ''
+
+  firm store-fn
+    task
+      take answer, like unit-answer
+      like text
+
+      back ''
+
+  firm restore-fn
+    task
+      take stored, like text
+      like maybe unit-answer
+
+      back make none
+
+  firm recall-fn
+    task
+      take id, like text
+      like maybe unit-inputs
+
+      back make none
+
+  firm remember-fn
+    task
+      take id, like text
+      take inputs, like unit-inputs
+      like boolean
+
+      back false
+
+  firm give-reasons-fn
+    task
+      take label, like text
+      take reasons, like list text
+      like boolean
+
+      back false
+
+  firm verify-hit-fn
+    task
+      take key, like text
+      like boolean
+
+      back false
+
+  firm ledger-open-fn
+    task
+      like boolean
+      back true
+
+  firm ledger-close-fn
+    task
+      like list ledger-read
+
+      flex empty-reads, like list ledger-read
+        make list
+
+      back empty-reads
+
+  firm proven-rules-fn
+    task
+      like hash text, text
+
+      flex empty-rules, like hash text, text
+        make hash
+
+      back empty-rules
+
+  flex empty-units, like hash text, unit-answer
+    make hash
+
+  firm state
+    make separate-state
+      bind refine, fresh-refine-state()
+      bind hashes, make-text-hashes()
+
+  firm given
+    make separate-given
+      bind collect, collect-fn
+      bind deck-of, deck-of-fn
+      bind role-of, role-of-fn
+      bind lean-of, lean-of-fn
+      bind module-of, module-of-fn
+      bind parsed, parsed-fn
+      bind milled, milled-fn
+      bind compile-unit, compile-unit-fn
+      bind has-stub-export, has-stub-export-fn
+      bind portable-tasks, portable-tasks-fn
+      bind switch-key, switch-key-fn
+      bind env, 'node'
+      bind has-cache, false
+      bind unit-version, unit-version-fn
+      bind cached-read, cached-read-fn
+      bind cached-built, cached-built-fn
+      bind cached-write, cached-write-fn
+      bind cached-name-key, cached-name-key-fn
+      bind store, store-fn
+      bind restore, restore-fn
+      bind has-units, false
+      bind units, empty-units
+      bind has-explain, false
+      bind recall, recall-fn
+      bind remember, remember-fn
+      bind give-reasons, give-reasons-fn
+      bind keep-program, false
+      bind answer-as-import, false
+      bind under-proof-all, false
+      bind verify-hit, verify-hit-fn
+      bind verify-twice, false
+      bind ledger, false
+      bind ledger-open, ledger-open-fn
+      bind ledger-close, ledger-close-fn
+      bind separator, '/'
+      bind state
+      bind proven-rules, proven-rules-fn
+      bind query-database, make some, make-query-database()
+
+  firm answer, compile-separate(entry-source, given)
+  back answer.refused
+
+# ---- Tests ----
+
+test 'driver build-graph collects mill errors across all failing modules in one pass'
+  firm previous-flag, save-fail-fast-state()
+
+  multi-remove-variable('FATE_FAIL_FAST')
+
+  firm alpha-broken
+    text
+      task alpha-fn
+        take value, like number
+        back value
+        bind orphan-alpha, 1
+
+  firm beta-broken
+    text
+      task beta-fn
+        take value, like number
+        back value
+        bind orphan-beta, 2
+
+  firm entry-source
+    text
+      load ./bad-alpha
+        find alpha-fn
+
+      load ./bad-beta
+        find beta-fn
+
+      task main
+        like number
+
+        back add(alpha-fn(1), beta-fn(2))
+
+  flex memory-files, like list memory-source
+    make list
+
+  memory-files.push
+    make memory-source
+      bind file, './bad-alpha'
+      bind text, alpha-broken
+      bind answer, '/virtual/bad-alpha.fate'
+
+  memory-files.push
+    make memory-source
+      bind file, './bad-beta'
+      bind text, beta-broken
+      bind answer, '/virtual/bad-beta.fate'
+
+  firm batched-request, text-request('/virtual/entry.fate', entry-source)
+  save batched-request.sources, memory-files
+  firm batched, compile-text(batched-request)
+
+  multi-set-variable('FATE_FAIL_FAST', '1')
+
+  firm fast-request, text-request('/virtual/entry.fate', entry-source)
+  save fast-request.sources, memory-files
+  firm fast, compile-text(fast-request)
+
+  restore-fail-fast-state(previous-flag)
+
+  want not(batched.ok)
+  want has-diagnostic-in-file(batched.diagnostics, 'bad-alpha.fate')
+  want has-diagnostic-in-file(batched.diagnostics, 'bad-beta.fate')
+  want not(fast.ok)
+  want is-below(fast.diagnostics.length, batched.diagnostics.length)
+
+test 'driver run-program collects type and warning-phase errors together unless fail-fast is set'
+  firm previous-flag, save-fail-fast-state()
+
+  multi-remove-variable('FATE_FAIL_FAST')
+
+  firm combined-source
+    text
+      task mismatched-add
+        like number
+
+        back add('text', 1)
+
+      task missing-return-value
+        take flag, like boolean
+        like number
+
+        case flag
+          back 1
+
+  firm batched
+    compile-text(text-request('/virtual/phases.fate', combined-source))
+
+  multi-set-variable('FATE_FAIL_FAST', '1')
+
+  firm fast
+    compile-text(text-request('/virtual/phases.fate', combined-source))
+
+  restore-fail-fast-state(previous-flag)
+
+  want not(batched.ok)
+  want has-diagnostic-named(batched.diagnostics, 'type-mismatch')
+  want has-diagnostic-named(batched.diagnostics, 'missing-back')
+  want not(fast.ok)
+  want has-diagnostic-named(fast.diagnostics, 'type-mismatch')
+  want not(has-diagnostic-named(fast.diagnostics, 'missing-back'))
+
+test 'separate-units wave commit collects all failing units and continues independent downstream units'
+  firm previous-flag, save-fail-fast-state()
+
+  multi-remove-variable('FATE_FAIL_FAST')
+
+  flex executed-batched, like list text
+    make list
+
+  firm batched-refused, run-multi-unit-dag(executed-batched)
+
+  multi-set-variable('FATE_FAIL_FAST', '1')
+
+  flex executed-fast, like list text
+    make list
+
+  firm fast-refused, run-multi-unit-dag(executed-fast)
+
+  restore-fail-fast-state(previous-flag)
+
+  flex batched-diagnostics, like list diagnostic
+    make list
+
+  sift batched-refused
+    case some
+      take found
+      save batched-diagnostics, found
+    case none
+      firm no-batched, 0
+
+  want has-diagnostic-named(batched-diagnostics, 'unit-a-error')
+  want has-diagnostic-named(batched-diagnostics, 'unit-b-error')
+  want has-diagnostic-named(batched-diagnostics, 'unit-c-error')
+  want list-contains-text(executed-batched, '/virtual/unit-ok.fate')
+  want
+    list-contains-text executed-batched
+      '/virtual/unit-independent-fail-c.fate'
+  want
+    not(list-contains-text(executed-batched, '/virtual/unit-blocked.fate'))
+  want not(list-contains-text(executed-batched, '/virtual/entry.fate'))
+
+  flex fast-diagnostics, like list diagnostic
+    make list
+
+  sift fast-refused
+    case some
+      take found
+      save fast-diagnostics, found
+    case none
+      firm no-fast, 0
+
+  want is-same(fast-diagnostics.length, 1)
+  want
+    not
+      list-contains-text(executed-fast, '/virtual/unit-independent-fail-c.fate')
+
+test 'types phase runs check-lowered-views alongside type errors unless fail-fast is set'
+  firm previous-flag, save-fail-fast-state()
+
+  multi-remove-variable('FATE_FAIL_FAST')
+
+  firm view-and-type-source
+    text
+      form view
+        link id, like number
+
+      task make-element
+        take tag, like text
+        like view
+
+        back
+          make view
+            bind id, 1
+
+      task make-dynamic-text
+        take source
+          like task
+            like text
+        like view
+
+        firm rendered, source()
+
+        back
+          make view
+            bind id, 2
+
+      task append
+        take parent, like view
+        take child, like view
+
+      task bad-math
+        like number
+
+        back add('text', 1)
+
+      view broken-counter
+        take host, like view
+        view div
+          read 42
+
+  firm batched
+    compile-text
+      text-request('/virtual/view-and-type.fate', view-and-type-source)
+
+  multi-set-variable('FATE_FAIL_FAST', '1')
+
+  firm fast
+    compile-text
+      text-request('/virtual/view-and-type.fate', view-and-type-source)
+
+  restore-fail-fast-state(previous-flag)
+
+  want not(batched.ok)
+  want has-diagnostic-named(batched.diagnostics, 'type-mismatch')
+  want has-diagnostic-at-or-after-line(batched.diagnostics, 32)
+  want not(fast.ok)
+  want has-diagnostic-named(fast.diagnostics, 'type-mismatch')
+  want not(has-diagnostic-at-or-after-line(fast.diagnostics, 32))

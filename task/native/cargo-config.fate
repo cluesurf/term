@@ -201,6 +201,34 @@ task detect-bundled-rust-lld-directory, mark private
 
   back ''
 
+# Probes standard Homebrew LLVM and lld directories on macOS for
+# `ld64.lld` when installed keg-only outside PATH.
+task detect-homebrew-darwin-lld-directory, mark private
+  like text
+
+  firm candidate-directories, like list text
+    make list
+      '/opt/homebrew/bin'
+      '/usr/local/bin'
+      '/opt/homebrew/opt/llvm/bin'
+      '/usr/local/opt/llvm/bin'
+      '/opt/homebrew/opt/lld/bin'
+      '/usr/local/opt/lld/bin'
+
+  walk candidate-directories
+    take candidate-directory
+
+    firm lld-binary, path-join(candidate-directory, 'ld64.lld')
+
+    case
+      and
+        path-exists(lld-binary)
+        probe-command-available(lld-binary, '--version')
+
+      back candidate-directory
+
+  back ''
+
 # Detects the fastest available linker on the current host
 # unless overridden by FATE_CARGO_LINKER / TERM_CARGO_LINKER.
 task detect-fast-linker
@@ -210,7 +238,12 @@ task detect-fast-linker
     to-lower-case
       read-cargo-bridge-variable('FATE_CARGO_LINKER', 'TERM_CARGO_LINKER')
 
-  case is-same(override-raw, 'default')
+  case
+    or
+      is-same(override-raw, 'default')
+      is-same(override-raw, 'system')
+      is-same(override-raw, 'none')
+
     back
       make fast-linker-selection
         bind kind, 'default'
@@ -218,68 +251,85 @@ task detect-fast-linker
 
   firm platform, read-platform()
 
-  case is-same(platform, 'linux')
-    case
-      or
-        is-same(override-raw, 'mold')
-        is-absent(override-raw)
+  sift platform
+    case 'linux'
+      case
+        or
+          is-same(override-raw, 'mold')
+          is-absent(override-raw)
 
-      case probe-command-available('mold', '--version')
-        back
-          make fast-linker-selection
-            bind kind, 'mold'
-            bind directory, ''
-
-    case
-      or
-        is-same(override-raw, 'rust-lld')
-        is-absent(override-raw)
-
-      firm bundled-directory, detect-bundled-rust-lld-directory()
-
-      case is-present(bundled-directory)
-        back
-          make fast-linker-selection
-            bind kind, 'rust-lld'
-            bind directory, bundled-directory
-
-    case
-      or
-        is-same(override-raw, 'lld')
-        is-absent(override-raw)
+        case probe-command-available('mold', '--version')
+          back
+            make fast-linker-selection
+              bind kind, 'mold'
+              bind directory, ''
 
       case
         or
-          probe-command-available('ld.lld', '--version')
-          probe-command-available('lld', '--version')
+          is-same(override-raw, 'rust-lld')
+          is-absent(override-raw)
 
-        back
-          make fast-linker-selection
-            bind kind, 'lld'
-            bind directory, ''
+        firm bundled-directory, detect-bundled-rust-lld-directory()
 
-  case is-same(platform, 'win32')
-    case
-      or
-        is-same(override-raw, 'lld-link')
-        is-same(override-raw, 'lld')
-        is-absent(override-raw)
+        case is-present(bundled-directory)
+          back
+            make fast-linker-selection
+              bind kind, 'rust-lld'
+              bind directory, bundled-directory
 
-      case probe-command-available('lld-link', '--version')
-        back
-          make fast-linker-selection
-            bind kind, 'lld-link'
-            bind directory, ''
+      case
+        or
+          is-same(override-raw, 'lld')
+          is-absent(override-raw)
 
-  case
-    and
-      is-same(platform, 'darwin')
-      is-same(override-raw, 'lld')
+        case
+          or
+            probe-command-available('ld.lld', '--version')
+            probe-command-available('lld', '--version')
 
-    case probe-command-available('ld64.lld', '--version')
+          back
+            make fast-linker-selection
+              bind kind, 'lld'
+              bind directory, ''
+
+    case 'win32'
+      case
+        or
+          is-same(override-raw, 'lld-link')
+          is-same(override-raw, 'lld')
+          is-absent(override-raw)
+
+        case probe-command-available('lld-link', '--version')
+          back
+            make fast-linker-selection
+              bind kind, 'lld-link'
+              bind directory, ''
+
+    case 'darwin'
+      case
+        or
+          is-absent(override-raw)
+          is-same(override-raw, 'lld')
+          is-same(override-raw, 'ld64.lld')
+
+        case probe-command-available('ld64.lld', '--version')
+          back
+            make fast-linker-selection
+              bind kind, 'lld-darwin'
+              bind directory, ''
+
+        firm homebrew-directory, detect-homebrew-darwin-lld-directory()
+
+        case is-present(homebrew-directory)
+          back
+            make fast-linker-selection
+              bind kind, 'lld-darwin'
+              bind directory, homebrew-directory
+
+    miss
       back
         make fast-linker-selection
-          bind kind, 'lld-darwin'
+          bind kind, 'default'
           bind directory, ''
 
   back
@@ -471,6 +521,10 @@ task build-cargo-config-toml
     make list
 
   case is-same(linker.kind, 'lld-darwin')
+    case is-present(linker-directory-toml)
+      macos-extra-flags.push('-C')
+      macos-extra-flags.push('link-arg=-B{linker-directory-toml}')
+
     macos-extra-flags.push('-C')
     macos-extra-flags.push('link-arg=-fuse-ld=lld')
 
@@ -652,3 +706,55 @@ task ensure-cargo-release-profile
 
   make-folder(path-join(cargo-manifest-path, '..'))
   back write-path(cargo-manifest-path, updated)
+
+# Ensures `[profile.dev]` or `[profile.standard]` exists in root
+# `Cargo.toml` after fallback flat-unit workspace partitioning.
+task ensure-local-cargo-profile
+  take cargo-manifest-path, like text
+  take profile, like text
+  like boolean
+
+  case not(path-exists(cargo-manifest-path))
+    back false
+
+  firm original, read-file(cargo-manifest-path)
+
+  fork
+    case
+      and
+        is-same(profile, 'dev')
+        not(text-contains(original, '[profile.dev]'))
+
+      firm dev-section
+        text
+          [profile.dev]
+          opt-level = 0
+          lto = false
+          incremental = true
+          codegen-units = 16
+          debug = 0
+          panic = "abort"
+
+      back
+        write-path(cargo-manifest-path, '{original.trim()}\n\n{dev-section}\n')
+    case
+      and
+        is-same(profile, 'standard')
+        not(text-contains(original, '[profile.standard]'))
+
+      firm standard-section
+        text
+          [profile.standard]
+          inherits = "dev"
+          opt-level = 1
+          lto = false
+          incremental = true
+          codegen-units = 16
+          debug = 0
+          panic = "abort"
+
+      back
+        write-path cargo-manifest-path
+          '{original.trim()}\n\n{standard-section}\n'
+
+  back false

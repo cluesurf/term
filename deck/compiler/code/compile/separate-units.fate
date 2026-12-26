@@ -85,6 +85,10 @@ load @fate/base/ordering
   find from-texts
   find from-numbers
 
+load @fate/base/environment
+  find has-variable, name separate-has-variable
+  find variable, name separate-variable
+
 load ./node/rewrite
   find copy-program
 
@@ -993,6 +997,75 @@ task refused-answer
       bind rolls, make list
       bind program, make none
       bind surface, make list
+
+task separate-fail-fast-enabled
+  mark private
+  like boolean
+
+  flex raw, ''
+
+  fork
+    case separate-has-variable('FATE_FAIL_FAST')
+      save raw, separate-variable('FATE_FAIL_FAST')
+    case separate-has-variable('TERM_FAIL_FAST')
+      save raw, separate-variable('TERM_FAIL_FAST')
+    miss
+      back false
+
+  firm lowered, to-lower-case(trim(raw))
+
+  back or(is-same(lowered, '1'), is-same(lowered, 'true'))
+
+task separate-diagnostic-key
+  mark private
+  take item, like diagnostic
+  like text
+
+  back '{item.file}:{item.span.start.line}:{item.span.start.column}:{item.name}:{item.message}'
+
+task push-separate-diagnostics
+  mark private
+  take target, like list, like diagnostic
+  take seen
+    like hash
+      like text
+      like boolean
+  take items, like list, like diagnostic
+
+  walk items
+    take item
+
+    firm key, separate-diagnostic-key(item)
+
+    case not(seen.has(key))
+      seen.set(key, true)
+      target.push(item)
+
+task empty-refused-unit-build
+  mark private
+  like unit-build
+
+  flex empty-files, like list, like unit-file
+    make list
+  flex empty-stubs, like list, like unit-stubs
+    make list
+  flex empty-defs, like list, like name-def
+    make list
+  flex empty-warnings, like list, like diagnostic
+    make list
+
+  back
+    make unit-build
+      bind files, empty-files
+      bind stubs, empty-stubs
+      bind interface-hash, ''
+      bind defs, make some, empty-defs
+      bind docks, make none
+      bind roll, make none
+      bind warnings, empty-warnings
+      bind open-claims, make none
+      bind obligations, make none
+      bind rust-interface, make none
 
 task job-of
   take run, like separate-run
@@ -3286,10 +3359,19 @@ task make-unit
 
     ledger-open()
 
+  firm fail-fast, separate-fail-fast-enabled()
   flex own-statements, like list, like statement
     make list
   flex twins, like list, like twin
     make list
+  flex mill-errors, like list, like diagnostic
+    make list
+  flex seen-mill-errors
+    like hash
+      like text
+      like boolean
+    make hash
+  flex had-mill-failure, false
 
   walk state.files
     take file
@@ -3299,14 +3381,20 @@ task make-unit
 
     case not(one-milled.ok)
       # read, never written: the mill cache holds this answer
-      flex mill-errors, like list, like diagnostic
-        make list
+      save had-mill-failure, true
 
-      walk one-milled.diagnostics
-        take mill-error
-        mill-errors.push(mill-error)
+      push-separate-diagnostics
+        bind target, mill-errors
+        bind seen, seen-mill-errors
+        bind items, one-milled.diagnostics
 
-      back refused-unit(mill-errors)
+      case fail-fast
+        back refused-unit(mill-errors)
+
+      turn next
+
+    case had-mill-failure
+      turn next
 
     walk one-milled.program
       take one
@@ -3319,6 +3407,9 @@ task make-unit
       save one-twin.span.file, make some, unit.file
 
       twins.push(one-twin)
+
+  case or(had-mill-failure, is-above(mill-errors.length, 0))
+    back refused-unit(mill-errors)
 
   # Populate `state.used` directly from the milled own statements
   # so indexed stub lookup never re-mills `state.files`.
@@ -5531,17 +5622,49 @@ task compile-separate
   # unit in a wave depends only on already-committed earlier
   # waves, and wave outputs commit in strict canonical slot
   # order so artifacts, diagnostics, and hashes are 100%
-  # deterministic.
+  # deterministic. Unless `FATE_FAIL_FAST=1`, collect all
+  # failing units across every wave while skipping only
+  # downstream units that depend on a refused unit.
+  firm fail-fast, separate-fail-fast-enabled()
+  flex failed-units
+    like hash
+      like number
+      like boolean
+    make hash
+  flex wave-refusals, like list, like diagnostic
+    make list
+  flex seen-wave-refusals
+    like hash
+      like text
+      like boolean
+    make hash
+  flex had-unit-refusal, false
+
   walk scheduled.waves
     take wave
 
     # Phase A: prepare all independent unit states for this wave
-    # from already-committed upstream waves.
+    # from already-committed upstream waves, skipping any unit
+    # whose direct or transitive dependency failed.
     flex prepared-wave, like list, like wave-unit-prepared
       make list
 
     walk wave.units
       take ui
+
+      flex blocked-by-refusal, false
+
+      walk reach-sorted(run, ui)
+        take dep-unit
+
+        case failed-units.has(dep-unit)
+          save blocked-by-refusal, true
+          halt
+
+      case blocked-by-refusal
+        failed-units.set(ui, true)
+        turn next
+
       flex group, get(order, ui)
       flex label, join(group, '+')
 
@@ -5699,10 +5822,21 @@ task compile-separate
           bind import-reused, import-reused
 
     # Phase C: commit the entire wave strictly in canonical slot
-    # order so outputs, exports, diagnostics, and query-database
-    # backdating remain 100% deterministic.
-    walk executed-wave
-      take done
+    # order so outputs, exports, diagnostics, `run.builds` slot
+    # indices, and query-database backdating remain 100%
+    # deterministic.
+    flex executed-cursor, 0
+
+    walk wave.units
+      take ui
+
+      case failed-units.has(ui)
+        run.builds.push(empty-refused-unit-build())
+        turn next
+
+      firm done, executed-wave.get(executed-cursor)
+      save executed-cursor, add(executed-cursor, 1)
+
       flex prepared, done.prepared
       flex state, prepared.state
       flex label, prepared.label
@@ -5715,12 +5849,28 @@ task compile-separate
       case done.import-reused
         reused.push(label)
 
+      flex unit-refused, false
+
       sift done.cached.refused
         case some
           take found
-          back refused-answer(found)
+
+          save unit-refused, true
+          save had-unit-refusal, true
+          failed-units.set(prepared.at, true)
+          push-separate-diagnostics
+            bind target, wave-refusals
+            bind seen, seen-wave-refusals
+            bind items, found
+
+          case fail-fast
+            back refused-answer(wave-refusals)
         case none
           flex nothing, 0
+
+      case unit-refused
+        run.builds.push(empty-refused-unit-build())
+        turn next
 
       sift done.cached.build
         case some
@@ -5826,7 +5976,11 @@ task compile-separate
                   flex nothing, 0
 
         case none
-          flex nothing, 0
+          failed-units.set(prepared.at, true)
+          run.builds.push(empty-refused-unit-build())
+
+  case or(had-unit-refusal, is-above(wave-refusals.length, 0))
+    back refused-answer(wave-refusals)
 
   # the entry's own spelling, warned about once, for the file
   # the build was asked for

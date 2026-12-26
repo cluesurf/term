@@ -65,6 +65,13 @@ load ./sroa-loop
 
 # ---- optimization report and result forms ----
 
+# Pipeline options supporting per-pass bisect filters (`skip-passes`).
+# When `skip-passes` is empty, the full optimization pipeline runs
+# unchanged.
+form tir-pass-options
+  link skip-passes, like list, like text
+    fall make list
+
 form tir-pass-report
   link constants-folded, like number
   link branches-pruned, like number
@@ -102,6 +109,9 @@ form tir-pass-report
   link demanded-secret-skips, like number
     fall 0
 
+  link skipped-passes, like list, like text
+    fall make list
+
 form tir-optimize-result
   link module, like tir-module
   link report, like tir-pass-report
@@ -128,6 +138,7 @@ form pass-counters
   link demanded-shifts-elided, like number
   link demanded-branches-folded, like number
   link demanded-secret-skips, like number
+  link skipped-passes, like list, like text
 
 task make-pass-counters, mark private
   like pass-counters
@@ -153,6 +164,7 @@ task make-pass-counters, mark private
       bind demanded-shifts-elided, 0
       bind demanded-branches-folded, 0
       bind demanded-secret-skips, 0
+      bind skipped-passes, make list
 
 task counters-to-report, mark private
   take counters, like pass-counters
@@ -179,6 +191,7 @@ task counters-to-report, mark private
       bind demanded-shifts-elided, counters.demanded-shifts-elided
       bind demanded-branches-folded, counters.demanded-branches-folded
       bind demanded-secret-skips, counters.demanded-secret-skips
+      bind skipped-passes, counters.skipped-passes
 
 # ---- shared substitution helper ----
 
@@ -3518,74 +3531,319 @@ task pass-dce-function, mark roam
       bind proof-facts, function.proof-facts
       bind is-exported, function.is-exported
 
-# ---- full optimization pipeline entry points ----
+# ---- full optimization pipeline entry points & bisect helpers ----
+
+# Return the ordered list of all ten canonical TIR pipeline
+# stages for deterministic `O(log P)` miscompile bisection.
+task tir-canonical-pass-names
+  like list, like text
+
+  flex names, like list, like text
+    make list
+
+  names.push('sroa')
+  names.push('sroa-loop')
+  names.push('proof-elide-1')
+  names.push('sccp-1')
+  names.push('demanded-bits')
+  names.push('gvn')
+  names.push('proof-elide-2')
+  names.push('tco')
+  names.push('sccp-2')
+  names.push('dce')
+  back names
+
+# Build default pass options running the full pipeline unchanged.
+task tir-default-pass-options
+  like tir-pass-options
+
+  back
+    make tir-pass-options
+      bind skip-passes, make list
+
+# Build pass options that skip every stage or pass family listed
+# in `skip-passes`.
+task tir-pass-options-skipping
+  take skip-passes, like list, like text
+  like tir-pass-options
+
+  back
+    make tir-pass-options
+      bind skip-passes, skip-passes
+
+# Slice `tir-canonical-pass-names()` over `[start-index,
+# end-index)` to produce a bisect skip list for binary search
+# across optimization passes.
+task tir-bisect-skip-list
+  take start-index, like number
+  take end-index, like number
+  like list, like text
+
+  firm all-names, tir-canonical-pass-names()
+  firm total, all-names.length
+
+  flex clamped-start, start-index
+
+  case is-below(clamped-start, 0)
+    save clamped-start, 0
+
+  flex clamped-end, end-index
+
+  case is-above(clamped-end, total)
+    save clamped-end, total
+
+  flex slice, like list, like text
+    make list
+
+  flex index, clamped-start
+
+  walk case, is-below(index, clamped-end)
+    slice.push(all-names.get(index))
+    save index, add(index, 1)
+
+  back slice
+
+task build-skip-pass-set, mark private
+  take skip-passes, like list, like text
+  like hash
+    like text
+    like boolean
+
+  flex skip-set
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk skip-passes
+    take pass-name
+
+    skip-set.set(pass-name, true)
+
+  back skip-set
+
+task should-skip-pass, mark private
+  take skip-set
+    like hash
+      like text
+      like boolean
+  take stage-name, like text
+  take family-name, like text
+  like boolean
+
+  back
+    or
+      skip-set.has(stage-name)
+      skip-set.has(family-name)
+      skip-set.has('all')
+
+task pass-family-for-stage, mark private
+  take stage-name, like text
+  like text
+
+  sift stage-name
+    case 'proof-elide-1'
+      back 'proof-elide'
+    case 'proof-elide-2'
+      back 'proof-elide'
+    case 'sccp-1'
+      back 'sccp'
+    case 'sccp-2'
+      back 'sccp'
+    miss back stage-name
+
+task record-skipped-passes, mark private
+  take counters, like pass-counters
+  take skip-set
+    like hash
+      like text
+      like boolean
+
+  walk tir-canonical-pass-names()
+    take stage-name
+
+    firm family-name, pass-family-for-stage(stage-name)
+
+    case
+      should-skip-pass
+        bind skip-set, skip-set
+        bind stage-name, stage-name
+        bind family-name, family-name
+
+      counters.skipped-passes.push(stage-name)
+
+task optimize-tir-function-with-options, mark roam
+  take function, like tir-function
+  take counters, like pass-counters
+  take options, like tir-pass-options
+  like tir-function
+
+  firm skip-set, build-skip-pass-set(options.skip-passes)
+  flex current, function
+
+  case
+    not
+      should-skip-pass
+        bind skip-set, skip-set
+        bind stage-name, 'sroa'
+        bind family-name, 'sroa'
+
+    save current, pass-sroa-function(current, counters)
+
+  case
+    not
+      should-skip-pass
+        bind skip-set, skip-set
+        bind stage-name, 'sroa-loop'
+        bind family-name, 'sroa-loop'
+
+    firm loop-sroa-outcome, pass-sroa-loop-and-list-function(current)
+
+    save counters.sroa-loop-carried-structs
+      add counters.sroa-loop-carried-structs
+        loop-sroa-outcome.report.promoted-loop-structs
+
+    save counters.sroa-promoted-small-lists
+      add counters.sroa-promoted-small-lists
+        loop-sroa-outcome.report.promoted-small-lists
+
+    save counters.sroa-promoted-fields
+      add counters.sroa-promoted-fields
+        loop-sroa-outcome.report.promoted-scalar-lanes
+
+    save counters.sroa-unrolled-small-loops
+      add counters.sroa-unrolled-small-loops
+        loop-sroa-outcome.report.unrolled-small-loops
+
+    save counters.sroa-rollbacks
+      add(counters.sroa-rollbacks, loop-sroa-outcome.report.rollbacks)
+
+    save current, loop-sroa-outcome.function
+
+  case
+    not
+      should-skip-pass
+        bind skip-set, skip-set
+        bind stage-name, 'proof-elide-1'
+        bind family-name, 'proof-elide'
+
+    save current, pass-proof-elide-function(current, counters)
+
+  case
+    not
+      should-skip-pass
+        bind skip-set, skip-set
+        bind stage-name, 'sccp-1'
+        bind family-name, 'sccp'
+
+    save current, pass-sccp-function(current, counters)
+
+  case
+    not
+      should-skip-pass
+        bind skip-set, skip-set
+        bind stage-name, 'demanded-bits'
+        bind family-name, 'demanded-bits'
+
+    firm demanded-outcome, pass-demanded-bits-function(current)
+
+    save counters.demanded-masks-elided
+      add counters.demanded-masks-elided, demanded-outcome.report.masks-elided
+
+    save counters.demanded-shifts-elided
+      add counters.demanded-shifts-elided
+        demanded-outcome.report.shifts-elided
+
+    save counters.demanded-branches-folded
+      add counters.demanded-branches-folded
+        demanded-outcome.report.branches-folded
+
+    save counters.demanded-secret-skips
+      add counters.demanded-secret-skips, demanded-outcome.report.secret-skips
+
+    save current, demanded-outcome.function
+
+  case
+    not
+      should-skip-pass
+        bind skip-set, skip-set
+        bind stage-name, 'gvn'
+        bind family-name, 'gvn'
+
+    save current, pass-gvn-function(current, counters)
+
+  case
+    not
+      should-skip-pass
+        bind skip-set, skip-set
+        bind stage-name, 'proof-elide-2'
+        bind family-name, 'proof-elide'
+
+    save current, pass-proof-elide-function(current, counters)
+
+  case
+    not
+      should-skip-pass
+        bind skip-set, skip-set
+        bind stage-name, 'tco'
+        bind family-name, 'tco'
+
+    save current, pass-tco-function(current, counters)
+
+  case
+    not
+      should-skip-pass
+        bind skip-set, skip-set
+        bind stage-name, 'sccp-2'
+        bind family-name, 'sccp'
+
+    save current, pass-sccp-function(current, counters)
+
+  case
+    not
+      should-skip-pass
+        bind skip-set, skip-set
+        bind stage-name, 'dce'
+        bind family-name, 'dce'
+
+    save current, pass-dce-function(current, counters)
+
+  back current
 
 task optimize-tir-function, mark roam
   take function, like tir-function
   take counters, like pass-counters
   like tir-function
 
-  firm after-sroa, pass-sroa-function(function, counters)
-  firm loop-sroa-outcome, pass-sroa-loop-and-list-function(after-sroa)
+  back
+    optimize-tir-function-with-options
+      bind function, function
+      bind counters, counters
+      bind options, tir-default-pass-options()
 
-  save counters.sroa-loop-carried-structs
-    add counters.sroa-loop-carried-structs
-      loop-sroa-outcome.report.promoted-loop-structs
-
-  save counters.sroa-promoted-small-lists
-    add counters.sroa-promoted-small-lists
-      loop-sroa-outcome.report.promoted-small-lists
-
-  save counters.sroa-promoted-fields
-    add counters.sroa-promoted-fields
-      loop-sroa-outcome.report.promoted-scalar-lanes
-
-  save counters.sroa-unrolled-small-loops
-    add counters.sroa-unrolled-small-loops
-      loop-sroa-outcome.report.unrolled-small-loops
-
-  save counters.sroa-rollbacks
-    add(counters.sroa-rollbacks, loop-sroa-outcome.report.rollbacks)
-
-  firm after-proof-1
-    pass-proof-elide-function(loop-sroa-outcome.function, counters)
-
-  firm after-sccp-1, pass-sccp-function(after-proof-1, counters)
-  firm demanded-outcome, pass-demanded-bits-function(after-sccp-1)
-
-  save counters.demanded-masks-elided
-    add counters.demanded-masks-elided, demanded-outcome.report.masks-elided
-
-  save counters.demanded-shifts-elided
-    add counters.demanded-shifts-elided
-      demanded-outcome.report.shifts-elided
-
-  save counters.demanded-branches-folded
-    add counters.demanded-branches-folded
-      demanded-outcome.report.branches-folded
-
-  save counters.demanded-secret-skips
-    add counters.demanded-secret-skips, demanded-outcome.report.secret-skips
-
-  firm after-gvn, pass-gvn-function(demanded-outcome.function, counters)
-  firm after-proof-2, pass-proof-elide-function(after-gvn, counters)
-  firm after-tco, pass-tco-function(after-proof-2, counters)
-  firm after-sccp-2, pass-sccp-function(after-tco, counters)
-
-  back pass-dce-function(after-sccp-2, counters)
-
-# Optimize an entire `tir-module` and return both the optimized
-# module and telemetry report.
-task optimize-tir-module-with-report, mark roam
+# Optimize an entire `tir-module` using explicit `options`
+# (including `skip-passes` bisect filters) and return both the
+# optimized module and telemetry report.
+task optimize-tir-module-with-options, mark roam
   take module, like tir-module
+  take options, like tir-pass-options
   like tir-optimize-result
 
   firm counters, make-pass-counters()
+  firm skip-set, build-skip-pass-set(options.skip-passes)
+
+  record-skipped-passes(counters, skip-set)
+
   flex opt-functions, make list
+
   walk module.functions
     take item
 
-    opt-functions.push(optimize-tir-function(item, counters))
+    opt-functions.push
+      optimize-tir-function-with-options
+        bind function, item
+        bind counters, counters
+        bind options, options
 
   firm total-elided
     add module.elided-checks
@@ -3606,6 +3864,14 @@ task optimize-tir-module-with-report, mark roam
     make tir-optimize-result
       bind module, opt-module
       bind report, counters-to-report(counters)
+
+# Optimize an entire `tir-module` and return both the optimized
+# module and telemetry report.
+task optimize-tir-module-with-report, mark roam
+  take module, like tir-module
+  like tir-optimize-result
+
+  back optimize-tir-module-with-options(module, tir-default-pass-options())
 
 # Optimize a `tir-module`, returning the optimized `tir-module`.
 task optimize-tir-module, mark roam

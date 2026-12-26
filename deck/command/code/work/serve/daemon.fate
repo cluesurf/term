@@ -1,22 +1,29 @@
-# Resident workspace compiler daemon (`term serve daemon`, Layers 1 & 6).
+# Resident workspace compiler daemon (`fate serve daemon`,
+# Layers 1 & 6).
 #
-# Holds a long-lived Salsa-style incremental query database in memory:
-# - Per-unit SHA-256 source hash, exported `interface-hash`, and
-#   `body-hash` computed via `@fate/compiler/compile/interface-cache`.
-# - Early cutoff on body-only edits: modifying a task implementation
-#   without altering exported forms, traits, or task signatures
-#   invalidates ONLY that unit and leaves every dependent unit's
-#   cached diagnostics valid (`0` downstream re-checks).
-# - Bounded RAM memory budget: keeps at most `maximum-hot-trees`
-#   syntax trees in the incremental parse cache and evicts the coldest
-#   CSTs via LRU revision order while preserving compact unit
-#   fingerprints and cached diagnostics.
-# - Dual transport in 100% pure Term:
-#   1. Loopback HTTP (`127.0.0.1:<port>`) with discovery descriptors
-#      written to `<root>/.base/@fate/daemon.sock` and
+# Holds a unified long-lived Salsa-style incremental query
+# database in memory:
+#
+# - Real cached unit checking backed by `compile-cache` +
+#   mounted read-only `base-store.beam` fallback.
+# - 4-facet definition-addressed `semantic-merkle` early cutoff
+#   (`signature`, `fields`, `effects-and-loans`, `body`) plus
+#   `negative-deps` bucket invalidation and reverse-dependent
+#   propagation.
+# - Always-on `@fate/base/file/watch` background watcher (40 ms
+#   coalescing debounce, ignoring `.git/`, `.base/`, `host/`,
+#   `tmp/`, `target/`, `node_modules/`).
+# - Bounded RAM budget: keeps at most `maximum-hot-trees` syntax
+#   trees in the parse cache and enforces the 3-step RSS eviction
+#   ladder on `resident-daemon-state`.
+# - Unified transports in 100% pure Fate:
+#   1. Real Unix domain socket at `<root>/.base/@fate/daemon.sock`
+#      via `@fate/base/system/ipc` (`daemon/transport.fate`).
+#   2. Loopback HTTP (`127.0.0.1:<port>`) with JSON metadata in
 #      `<root>/.base/@fate/code/daemon.json`, serving `/health`,
-#      `/analyze`, `/update`, `/evict`, and `/rpc`.
-#   2. Newline-delimited JSON-RPC 2.0 over stdio (`--stdio`).
+#      `/analyze`, `/check-changed`, `/diagnostics`, `/update`,
+#      `/evict`, and `/rpc`.
+#   3. Newline-delimited JSON-RPC 2.0 over stdio (`--stdio`).
 
 load @fate/base/bytes
   find length, name daemon-byte-count
@@ -133,6 +140,19 @@ load @fate/base/text
 load @fate/base/time
   find now-instant, name daemon-now-instant
 
+load @fate/compiler/compile/cache/base-store
+  find sealed-base-store-entry-count
+  find sealed-base-store-is-mounted
+
+load @fate/compiler/compile/cache/negative-deps
+  find make-candidate-bucket
+  find negative-bucket-kind
+
+load @fate/compiler/compile/cache/semantic-merkle
+  find cache-publish-bucket-absent
+  find cache-publish-bucket-present
+  find update-semantic-merkle-module
+
 load @fate/compiler/compile/interface-cache
   find compute-body-hash
   find compute-interface-hash
@@ -174,12 +194,36 @@ load @fate/command/work/build/project/compiling
 
 load @fate/command/work/build/project/resolving
   find make-project-resolver
+  find project-resolver
 
 load @fate/command/work/build/role-reading
   find make-role-reader
+  find role-reader
 
 load @fate/command/work/need/running-install
   find find-install-root
+
+load @fate/command/work/output/agent-report
+  find diagnostic-code-text
+
+load @fate/command/work/serve/daemon/base
+  find daemon-batch-check-summary
+  find daemon-check-changed-files
+  find daemon-collect-diagnostics
+  find daemon-diagnostic-item
+  find daemon-diagnostics-snapshot
+  find daemon-record-checked-diagnostics
+  find make-resident-daemon-state
+  find resident-daemon-state
+
+load @fate/command/work/serve/daemon/transport
+  find daemon-file-watcher-handle
+  find daemon-socket-server
+  find default-daemon-socket-path
+  find run-daemon-socket-server-loop
+  find start-daemon-file-watcher
+  find start-daemon-socket-server
+  find stop-daemon-socket-server
 
 load @fate/command/work/serve/daemon-client
   find daemon-info-path, name daemon-legacy-info-path
@@ -197,16 +241,17 @@ load @fate/command/work/workers/worker-codec
 
 # ---- Data structures ----
 
-# Cached incremental state for one source unit in the workspace daemon.
+# Cached incremental state for one source unit in the workspace
+# daemon.
 form daemon-unit-record
   link file, like text
   link source-hash, like text
   link interface-hash, like text
   link body-hash, like text
-  link dependencies, like list, like text
-  link milled-program, like list, like statement
+  link dependencies, like list text
+  link milled-program, like list statement
   link milled-ok, like boolean
-  link diagnostics, like list, like diagnostic
+  link diagnostics, like list diagnostic
   link checked-ok, like boolean
   link checked-valid, like boolean
   link last-touched-revision, like number
@@ -219,7 +264,7 @@ form daemon-update-outcome
   link interface-changed, like boolean
   link body-only-edit, like boolean
   link early-cutoff, like boolean
-  link invalidated-files, like list, like text
+  link invalidated-files, like list text
   link evicted-tree-count, like number
   link revision, like number
 
@@ -228,7 +273,7 @@ form daemon-check-outcome
   link file, like text
   link ok, like boolean
   link cache-hit, like boolean
-  link diagnostics, like list, like diagnostic
+  link diagnostics, like list diagnostic
   link shown-count, like number
   link root-cause-count, like number
   link file-count, like number
@@ -237,34 +282,32 @@ form daemon-check-outcome
   link footer, like text
   link revision, like number
 
-# Resident Salsa-style workspace query database with bounded CST memory.
+# Resident Salsa-style workspace query database with bounded CST
+# memory, persistent `compile-cache`, 4-facet `semantic-merkle` +
+# `negative-deps`, and mounted `base-store.beam` fallback.
 form workspace-daemon-database, mark shared
   link root, like text
   link revision, like number
   link maximum-hot-trees, like number
   link parse-cache, like parse-memo
-  link sources
-    like hash
-      like text
-      like text
-  link units
-    like hash
-      like text
-      like daemon-unit-record
-  link reverse-dependents
-    like hash
-      like text
-      like list, like text
+  link sources, like hash text, text
+  link units, like hash text, daemon-unit-record
+  link reverse-dependents, like hash text, list(text)
   link evicted-tree-total, like number
   link cache-hits, like number
   link cache-misses, like number
   link early-cutoffs, like number
+  link resident, like resident-daemon-state
+  link cached-resolver, like maybe project-resolver
+  link cached-reader, like maybe role-reader
 
-# Live HTTP daemon handle returned by `start-workspace-daemon-http`.
+# Live HTTP daemon handle returned by
+# `start-workspace-daemon-http`.
 form workspace-daemon-handle
   link port, like number
   link socket-descriptor-path, like text
   link database, like workspace-daemon-database
+
   link close
     like task
       mark async
@@ -284,15 +327,18 @@ form hot-tree-slot
 
 # ---- Construction & path helpers ----
 
-# Canonical descriptor path: `<root>/.base/@fate/daemon.sock`.
+# Canonical Unix domain socket path:
+# `<root>/.base/@fate/daemon.sock` (or compact POSIX fallback if
+# path exceeds 100 bytes).
 task daemon-socket-descriptor-path
   take root, like text
   like text
 
-  back daemon-client-socket-path(root)
+  back default-daemon-socket-path(root)
 
-# Create a fresh in-memory workspace daemon database with a bounded
-# hot-CST budget (`maximum-hot-trees`, defaulting to 64).
+# Create a fresh in-memory workspace daemon database with a
+# bounded hot-CST budget (`maximum-hot-trees`, defaulting to
+# 64).
 task make-workspace-daemon-database
   take root, like text
   take maximum-hot-trees, like number
@@ -305,25 +351,33 @@ task make-workspace-daemon-database
     save cap, 64
 
   firm memo, fresh-parse-memo(add(cap, 16))
-  flex source-map
-    like hash
-      like text
-      like text
+
+  flex source-map, like hash text, text
     make hash
-  flex unit-map
-    like hash
-      like text
-      like daemon-unit-record
+
+  flex unit-map, like hash text, daemon-unit-record
     make hash
-  flex reverse-map
-    like hash
-      like text
-      like list, like text
+
+  flex reverse-map, like hash text, list(text)
     make hash
+
+  firm socket-path, default-daemon-socket-path(root)
+
+  firm resident
+    make-resident-daemon-state
+      bind project-root, root
+      bind compiler-digest, term-version()
+      bind socket-path
+
+  flex empty-resolver, like maybe project-resolver
+    make none
+
+  flex empty-reader, like maybe role-reader
+    make none
 
   back
     make workspace-daemon-database
-      bind root, root
+      bind root
       bind revision, 0
       bind maximum-hot-trees, cap
       bind parse-cache, memo
@@ -334,6 +388,9 @@ task make-workspace-daemon-database
       bind cache-hits, 0
       bind cache-misses, 0
       bind early-cutoffs, 0
+      bind resident
+      bind cached-resolver, empty-resolver
+      bind cached-reader, empty-reader
 
 # ---- Bounded cold-CST RAM eviction (Layer 6) ----
 
@@ -348,8 +405,7 @@ task compare-hot-tree-slot, mark private
   sift revision-order
     case equal
       back daemon-order-texts(left.file, right.file)
-    miss
-      back revision-order
+    miss back revision-order
 
 # Count syntax trees currently retained hot in the parse cache.
 task daemon-hot-tree-count
@@ -366,13 +422,14 @@ task daemon-hot-tree-count
 
   back count
 
-# Evict the coldest syntax trees above `database.maximum-hot-trees`
-# while preserving compact unit fingerprints and cached diagnostics.
+# Evict the coldest syntax trees above
+# `database.maximum-hot-trees` while preserving compact unit
+# fingerprints and cached diagnostics.
 task evict-cold-csts
   take database, like workspace-daemon-database
   like number
 
-  flex hot-slots, like list, like hot-tree-slot
+  flex hot-slots, like list hot-tree-slot
     make list
 
   walk database.units.values()
@@ -402,6 +459,7 @@ task evict-cold-csts
 
     case database.units.has(slot.file)
       firm existing, database.units.get(slot.file)
+
       firm cooled
         make daemon-unit-record
           bind file, existing.file
@@ -421,18 +479,22 @@ task evict-cold-csts
 
     save evicted, add(evicted, 1)
 
-  save database.evicted-tree-total, add(database.evicted-tree-total, evicted)
+  save database.evicted-tree-total
+    add(database.evicted-tree-total, evicted)
+
   back evicted
 
 # ---- Dependency graph maintenance & Salsa early cutoff ----
 
 task daemon-unique-sorted-texts, mark private
-  take items, like list, like text
-  like list, like text
+  take items, like list text
+  like list text
 
   firm ordered, daemon-sort(items, daemon-order-texts)
-  flex result, like list, like text
+
+  flex result, like list text
     make list
+
   flex previous, ''
   flex has-previous, false
 
@@ -446,14 +508,15 @@ task daemon-unique-sorted-texts, mark private
 
     case include
       result.push(item)
+
       save previous, item
       save has-previous, true
 
   back result
 
 task daemon-text-lists-equal, mark private
-  take left, like list, like text
-  take right, like list, like text
+  take left, like list text
+  take right, like list text
   like boolean
 
   case is-different(left.length, right.length)
@@ -479,6 +542,7 @@ task resolve-dependency-key, mark private
     or
       database.units.has(raw-path)
       database.sources.has(raw-path)
+
     back raw-path
 
   firm is-relative
@@ -494,6 +558,7 @@ task resolve-dependency-key, mark private
       or
         database.units.has(resolved)
         database.sources.has(resolved)
+
       back resolved
 
     firm with-fate, '{resolved}.fate'
@@ -502,6 +567,7 @@ task resolve-dependency-key, mark private
       or
         database.units.has(with-fate)
         database.sources.has(with-fate)
+
       back with-fate
 
     firm with-fate-base, '{resolved}/base.fate'
@@ -510,6 +576,7 @@ task resolve-dependency-key, mark private
       or
         database.units.has(with-fate-base)
         database.sources.has(with-fate-base)
+
       back with-fate-base
 
     firm with-term, '{resolved}.term'
@@ -518,6 +585,7 @@ task resolve-dependency-key, mark private
       or
         database.units.has(with-term)
         database.sources.has(with-term)
+
       back with-term
 
     firm with-base, '{resolved}/base.term'
@@ -526,6 +594,7 @@ task resolve-dependency-key, mark private
       or
         database.units.has(with-base)
         database.sources.has(with-base)
+
       back with-base
 
     firm with-tree, '{resolved}.tree'
@@ -534,6 +603,7 @@ task resolve-dependency-key, mark private
       or
         database.units.has(with-tree)
         database.sources.has(with-tree)
+
       back with-tree
 
     firm with-tree-base, '{resolved}/base.tree'
@@ -542,6 +612,7 @@ task resolve-dependency-key, mark private
       or
         database.units.has(with-tree-base)
         database.sources.has(with-tree-base)
+
       back with-tree-base
 
     case daemon-ends-with(from-file, '.term')
@@ -556,15 +627,16 @@ task resolve-dependency-key, mark private
 task update-reverse-dependents, mark private
   take database, like workspace-daemon-database
   take file, like text
-  take previous-dependencies, like list, like text
-  take next-dependencies, like list, like text
+  take previous-dependencies, like list text
+  take next-dependencies, like list text
 
   walk previous-dependencies
     take old-dependency
 
     case database.reverse-dependents.has(old-dependency)
       firm current, database.reverse-dependents.get(old-dependency)
-      flex filtered, like list, like text
+
+      flex filtered, like list text
         make list
 
       walk current
@@ -578,7 +650,7 @@ task update-reverse-dependents, mark private
   walk next-dependencies
     take next-dependency
 
-    flex dependents, like list, like text
+    flex dependents, like list text
       make list
 
     case database.reverse-dependents.has(next-dependency)
@@ -602,6 +674,7 @@ task mark-unit-invalid, mark private
 
   case database.units.has(target-file)
     firm current, database.units.get(target-file)
+
     firm invalidated
       make daemon-unit-record
         bind file, current.file
@@ -622,16 +695,15 @@ task mark-unit-invalid, mark private
 task invalidate-reverse-dependents, mark private
   take database, like workspace-daemon-database
   take root-file, like text
-  like list, like text
+  like list text
 
-  flex invalidated, like list, like text
+  flex invalidated, like list text
     make list
-  flex visited
-    like hash
-      like text
-      like boolean
+
+  flex visited, like hash text, boolean
     make hash
-  flex queue, like list, like text
+
+  flex queue, like list text
     make list
 
   visited.set(root-file, true)
@@ -642,7 +714,6 @@ task invalidate-reverse-dependents, mark private
 
   walk case, is-below(cursor, queue.length)
     firm current-file, queue.get(cursor)
-
     save cursor, add(cursor, 1)
 
     case database.reverse-dependents.has(current-file)
@@ -659,20 +730,20 @@ task invalidate-reverse-dependents, mark private
 
   back invalidated
 
-# Update one file's in-memory text in the workspace daemon database.
-# Performs incremental parsing, milling, dual-hash fingerprinting,
-# Salsa early cutoff on body-only edits, transitive invalidation on
-# interface edits, and bounded cold-CST eviction.
+# Update one file's in-memory text in the workspace daemon
+# database. Performs incremental parsing, milling, dual-hash
+# fingerprinting, Salsa early cutoff on body-only edits,
+# transitive invalidation on interface edits, and bounded
+# cold-CST eviction.
 task update-daemon-source
   take database, like workspace-daemon-database
   take file, like text
   take text, like text
-  take explicit-dependencies, like list, like text
+  take explicit-dependencies, like list text
     fall make list
   like daemon-update-outcome
 
   firm source-hash, daemon-sha256-text(text)
-
   save database.revision, add(database.revision, 1)
   firm current-revision, database.revision
 
@@ -697,12 +768,12 @@ task update-daemon-source
 
       database.units.set(file, touched)
 
-      flex no-invalidated, like list, like text
+      flex no-invalidated, like list text
         make list
 
       back
         make daemon-update-outcome
-          bind file, file
+          bind file
           bind source-changed, false
           bind interface-changed, false
           bind body-only-edit, false
@@ -713,21 +784,79 @@ task update-daemon-source
 
   database.sources.set(file, text)
 
+  sift database.cached-resolver
+    case some
+      take existing-resolver
+      existing-resolver.reads.clear()
+    case none
+      firm no-resolver, 0
+
+  firm merkle-report
+    update-semantic-merkle-module
+      bind cache, database.resident.merkle-cache
+      bind module-key, file
+      bind raw-source, text
+
+  flex negative-wakeups, like list text
+    make list
+
+  case
+    and
+      not(merkle-report.trivia-only-edit)
+      database.resident.merkle-cache.modules.has(file)
+
+    firm next-merkle, database.resident.merkle-cache.modules.get(file)
+
+    walk next-merkle.ordered-definition-ids
+      take def-id
+
+      case next-merkle.definitions.has(def-id)
+        firm def-facets, next-merkle.definitions.get(def-id)
+
+        firm bucket
+          make-candidate-bucket
+            bind kind, make negative-bucket-kind.public-export
+            bind scope-key, file
+            bind member-name, def-facets.name
+
+        fork
+          case def-facets.is-private
+            firm inv
+              cache-publish-bucket-absent(database.resident.merkle-cache, bucket)
+
+            walk inv.woken-definitions
+              take woken
+
+              negative-wakeups.push(woken)
+          miss
+            firm inv
+              cache-publish-bucket-present
+                bind cache, database.resident.merkle-cache
+                bind bucket
+                bind digest, def-facets.signature-facet
+
+            walk inv.woken-definitions
+              take woken
+
+              negative-wakeups.push(woken)
+
   firm unit-source
     make daemon-module-source
-      bind file, file
+      bind file
       bind text, text
+
   firm parsed
     parse-remembered
       bind memo, database.parse-cache
       bind given, unit-source
 
-  firm no-role, like maybe, like text
+  firm no-role, like maybe text
     make none
+
   firm milled
     mill
       bind tree, parsed.tree
-      bind file, file
+      bind file
       bind role, no-role
       bind lean, true
       bind recover, true
@@ -735,63 +864,82 @@ task update-daemon-source
   flex next-interface-hash, compute-interface-hash(milled.program)
   firm next-body-hash, compute-body-hash(milled.program)
 
-  case and(not(parsed.ok), is-same(milled.program.length, 0))
+  case
+    and
+      not(parsed.ok)
+      is-same(milled.program.length, 0)
+
     save next-interface-hash, 'parse-error:{source-hash}'
 
-  flex raw-dependencies, like list, like text
+  flex raw-dependencies, like list text
     make list
 
   fork
     case is-above(explicit-dependencies.length, 0)
       walk explicit-dependencies
         take entry
+
         raw-dependencies.push(entry)
     miss
       firm scanned, scan-imports(parsed.tree)
 
       walk scanned.paths
         take load-path
+
         raw-dependencies.push
           resolve-dependency-key
-            bind database, database
+            bind database
             bind from-file, file
             bind raw-path, load-path
 
-  firm normalized-dependencies, daemon-unique-sorted-texts(raw-dependencies)
+  firm normalized-dependencies
+    daemon-unique-sorted-texts(raw-dependencies)
 
   flex had-previous, false
   flex previous-interface-hash, ''
-  flex previous-dependencies, like list, like text
+
+  flex previous-dependencies, like list text
     make list
 
   case database.units.has(file)
     firm prior, database.units.get(file)
-
     save had-previous, true
     save previous-interface-hash, prior.interface-hash
     save previous-dependencies, prior.dependencies
 
   update-reverse-dependents
-    bind database, database
-    bind file, file
-    bind previous-dependencies, previous-dependencies
+    bind database
+    bind file
+    bind previous-dependencies
     bind next-dependencies, normalized-dependencies
 
   firm dependencies-changed
-    not(daemon-text-lists-equal(previous-dependencies, normalized-dependencies))
+    not
+      daemon-text-lists-equal(previous-dependencies, normalized-dependencies)
+
+  firm merkle-interface-changed
+    or
+      is-above(merkle-report.interface-changed-definitions.length, 0)
+      is-above(merkle-report.removed-definitions.length, 0)
+      is-above(merkle-report.added-definitions.length, 0)
+      is-above(negative-wakeups.length, 0)
+
   firm interface-changed
     or
       not(had-previous)
       is-different(previous-interface-hash, next-interface-hash)
       dependencies-changed
+      and had-previous, merkle-interface-changed
+
   firm body-only-edit, and(had-previous, not(interface-changed))
 
-  flex empty-diagnostics, like list, like diagnostic
+  flex empty-diagnostics, like list diagnostic
     make list
+
   firm updated-unit
     make daemon-unit-record
-      bind file, file
-      bind source-hash, source-hash
+      bind file
+      bind source-hash
       bind interface-hash, next-interface-hash
       bind body-hash, next-body-hash
       bind dependencies, normalized-dependencies
@@ -805,7 +953,7 @@ task update-daemon-source
 
   database.units.set(file, updated-unit)
 
-  flex invalidated, like list, like text
+  flex invalidated, like list text
     make list
 
   fork
@@ -813,16 +961,17 @@ task update-daemon-source
       save invalidated, invalidate-reverse-dependents(database, file)
     miss
       invalidated.push(file)
+
       save database.early-cutoffs, add(database.early-cutoffs, 1)
 
   firm evicted-count, evict-cold-csts(database)
 
   back
     make daemon-update-outcome
-      bind file, file
+      bind file
       bind source-changed, true
-      bind interface-changed, interface-changed
-      bind body-only-edit, body-only-edit
+      bind interface-changed
+      bind body-only-edit
       bind early-cutoff, body-only-edit
       bind invalidated-files, invalidated
       bind evicted-tree-count, evicted-count
@@ -836,10 +985,8 @@ task strip-term-extension, mark private
 
   case daemon-ends-with(name, '.fate')
     back daemon-substring(name, 0, subtract(daemon-rune-count(name), 5))
-
   case daemon-ends-with(name, '.term')
     back daemon-substring(name, 0, subtract(daemon-rune-count(name), 5))
-
   case daemon-ends-with(name, '.tree')
     back daemon-substring(name, 0, subtract(daemon-rune-count(name), 5))
 
@@ -848,14 +995,16 @@ task strip-term-extension, mark private
 task build-overlay-memory-sources, mark private
   take database, like workspace-daemon-database
   take target-file, like text
-  like list, like memory-source
+  like list memory-source
 
-  flex overlays, like list, like memory-source
+  flex overlays, like list memory-source
     make list
+
   firm target-directory, daemon-path-directory(target-file)
 
   walk database.sources.entries()
     take entry
+
     firm key-file, entry.first
     firm key-text, entry.second
 
@@ -885,6 +1034,45 @@ task build-overlay-memory-sources, mark private
 
   back overlays
 
+task database-resolver-for, mark private
+  take database, like workspace-daemon-database
+  like project-resolver
+
+  sift database.cached-resolver
+    case some
+      take existing
+      back existing
+
+    case none
+      flex fallback-root, find-install-root()
+
+      case is-absent(fallback-root)
+        save fallback-root, database.root
+
+      firm created
+        make-project-resolver
+          bind root, database.root
+          bind env, 'node'
+          bind fallback-link-root, fallback-root
+
+      save database.cached-resolver, make some, created
+      back created
+
+task database-reader-for, mark private
+  take database, like workspace-daemon-database
+  like role-reader
+
+  sift database.cached-reader
+    case some
+      take existing
+      back existing
+
+    case none
+      firm created, make-role-reader(database.root)
+      save database.cached-reader, make some, created
+
+      back created
+
 task build-daemon-compile-request, mark private
   take database, like workspace-daemon-database
   take file, like text
@@ -893,37 +1081,33 @@ task build-daemon-compile-request, mark private
 
   firm overlays, build-overlay-memory-sources(database, file)
   firm disk-root-present, daemon-file-exists(database.root)
-  firm disk-file-present, daemon-file-exists(file)
 
-  case and(disk-root-present, disk-file-present)
-    flex fallback-root, find-install-root()
+  case disk-root-present
+    firm resolver, database-resolver-for(database)
+    firm reader, database-reader-for(database)
 
-    case is-absent(fallback-root)
-      save fallback-root, database.root
-
-    firm resolver
-      make-project-resolver
-        bind root, database.root
-        bind env, 'node'
-        bind fallback-link-root, fallback-root
-    firm reader, make-role-reader(database.root)
     firm request
       project-request
-        bind file, file
+        bind file
         bind text, source-text
-        bind resolver, resolver
-        bind reader, reader
-    firm hands, memo-hands(resolver, database.parse-cache)
+        bind resolver
+        bind reader
 
+    firm hands, memo-hands(resolver, database.parse-cache)
+    save hands.clean, database.resident.compile-cache-clean
     save request.hands, make some, hands
+    save request.cache, make some, database.resident.compile-cache
     save request.optimize, false
     save request.sources, overlays
+
     back request
 
   firm direct, text-request(file, source-text)
 
   save direct.optimize, false
   save direct.sources, overlays
+  save direct.cache, make some, database.resident.compile-cache
+
   back direct
 
 # Check one unit through the workspace daemon, serving cached
@@ -942,8 +1126,8 @@ task check-daemon-unit
       firm disk-text, daemon-read-file(file)
 
       update-daemon-source
-        bind database, database
-        bind file, file
+        bind database
+        bind file
         bind text, disk-text
 
   case database.units.has(file)
@@ -952,11 +1136,12 @@ task check-daemon-unit
     case cached.checked-valid
       save database.cache-hits, add(database.cache-hits, 1)
 
-      firm batched-hit, budget-and-suppress-diagnostics(cached.diagnostics, options)
+      firm batched-hit
+        budget-and-suppress-diagnostics(cached.diagnostics, options)
 
       back
         make daemon-check-outcome
-          bind file, file
+          bind file
           bind ok, cached.checked-ok
           bind cache-hit, true
           bind diagnostics, batched-hit.diagnostics
@@ -969,7 +1154,6 @@ task check-daemon-unit
           bind revision, database.revision
 
   save database.cache-misses, add(database.cache-misses, 1)
-
   flex source-text, ''
 
   fork
@@ -977,9 +1161,10 @@ task check-daemon-unit
       save source-text, database.sources.get(file)
     case daemon-file-exists(file)
       save source-text, daemon-read-file(file)
+
       update-daemon-source
-        bind database, database
-        bind file, file
+        bind database
+        bind file
         bind text, source-text
 
   firm had-prior-fate-fail-fast, daemon-has-variable('FATE_FAIL_FAST')
@@ -1004,9 +1189,10 @@ task check-daemon-unit
 
   firm request
     build-daemon-compile-request
-      bind database, database
-      bind file, file
-      bind source-text, source-text
+      bind database
+      bind file
+      bind source-text
+
   firm compiled, compile-text(request)
 
   fork
@@ -1028,6 +1214,7 @@ task check-daemon-unit
 
   case database.units.has(file)
     firm existing, database.units.get(file)
+
     firm stored
       make daemon-unit-record
         bind file, existing.file
@@ -1045,11 +1232,17 @@ task check-daemon-unit
 
     database.units.set(file, stored)
 
+  daemon-record-checked-diagnostics
+    bind state, database.resident
+    bind module-key, file
+    bind ok, compiled.ok
+    bind raw-diagnostics
+
   firm batched, budget-and-suppress-diagnostics(raw-diagnostics, options)
 
   back
     make daemon-check-outcome
-      bind file, file
+      bind file
       bind ok, compiled.ok
       bind cache-hit, false
       bind diagnostics, batched.diagnostics
@@ -1074,38 +1267,70 @@ task encode-health-object, mark private
   like unknown
 
   flex object, daemon-json-object()
-
   save object, daemon-json-set(object, 'ok', daemon-json-boolean(true))
-  save object, daemon-json-set(object, 'root', daemon-json-text(database.root))
-  save object, daemon-json-set(object, 'version', daemon-json-text(term-version()))
+
   save object
-    daemon-json-set
-      object
+    daemon-json-set(object, 'root', daemon-json-text(database.root))
+
+  save object
+    daemon-json-set(object, 'version', daemon-json-text(term-version()))
+
+  save object
+    daemon-json-set object
       'socket_path'
       daemon-json-text(daemon-socket-descriptor-path(database.root))
-  save object, daemon-json-set(object, 'revision', json-int-field(database.revision))
+
   save object
-    daemon-json-set(object, 'units', json-int-field(database.units.length()))
+    daemon-json-set(object, 'revision', json-int-field(database.revision))
+
   save object
-    daemon-json-set
-      object
+    daemon-json-set object, 'units', json-int-field(database.units.length())
+
+  save object
+    daemon-json-set object
       'hot_trees'
       json-int-field(daemon-hot-tree-count(database))
+
   save object
-    daemon-json-set
-      object
+    daemon-json-set object
       'maximum_hot_trees'
       json-int-field(database.maximum-hot-trees)
+
   save object
-    daemon-json-set
-      object
+    daemon-json-set object
       'evicted_trees'
       json-int-field(database.evicted-tree-total)
-  save object, daemon-json-set(object, 'cache_hits', json-int-field(database.cache-hits))
+
   save object
-    daemon-json-set(object, 'cache_misses', json-int-field(database.cache-misses))
+    daemon-json-set object
+      'cache_hits'
+      json-int-field(database.cache-hits)
+
   save object
-    daemon-json-set(object, 'early_cutoffs', json-int-field(database.early-cutoffs))
+    daemon-json-set object
+      'cache_misses'
+      json-int-field(database.cache-misses)
+
+  save object
+    daemon-json-set object
+      'early_cutoffs'
+      json-int-field(database.early-cutoffs)
+
+  save object
+    daemon-json-set object
+      'sealed_base_mounted'
+      daemon-json-boolean(sealed-base-store-is-mounted(database.resident.base-store))
+
+  save object
+    daemon-json-set object
+      'sealed_base_entries'
+      json-int-field(sealed-base-store-entry-count(database.resident.base-store))
+
+  save object
+    daemon-json-set object
+      'watching'
+      daemon-json-boolean(database.resident.watching)
+
   back object
 
 task encode-update-outcome, mark private
@@ -1114,30 +1339,103 @@ task encode-update-outcome, mark private
 
   flex object, daemon-json-object()
 
-  save object, daemon-json-set(object, 'file', daemon-json-text(outcome.file))
   save object
-    daemon-json-set(object, 'source_changed', daemon-json-boolean(outcome.source-changed))
+    daemon-json-set(object, 'file', daemon-json-text(outcome.file))
+
   save object
-    daemon-json-set
-      object
+    daemon-json-set object
+      'source_changed'
+      daemon-json-boolean(outcome.source-changed)
+
+  save object
+    daemon-json-set object
       'interface_changed'
       daemon-json-boolean(outcome.interface-changed)
+
   save object
-    daemon-json-set(object, 'body_only_edit', daemon-json-boolean(outcome.body-only-edit))
+    daemon-json-set object
+      'body_only_edit'
+      daemon-json-boolean(outcome.body-only-edit)
+
   save object
-    daemon-json-set(object, 'early_cutoff', daemon-json-boolean(outcome.early-cutoff))
+    daemon-json-set object
+      'early_cutoff'
+      daemon-json-boolean(outcome.early-cutoff)
+
   save object
-    daemon-json-set
-      object
+    daemon-json-set object
       'invalidated_files'
       encode-text-list(outcome.invalidated-files)
+
   save object
-    daemon-json-set
-      object
+    daemon-json-set object
       'evicted_tree_count'
       json-int-field(outcome.evicted-tree-count)
-  save object, daemon-json-set(object, 'revision', json-int-field(outcome.revision))
+
+  save object
+    daemon-json-set(object, 'revision', json-int-field(outcome.revision))
+
   back object
+
+task daemon-severity-label, mark private
+  take level, like severity
+  like text
+
+  sift level
+    case error
+      back 'error'
+    case warning
+      back 'warning'
+    case info
+      back 'info'
+
+task encode-structured-diagnostic-items, mark private
+  take fallback-file, like text
+  take diagnostics, like list diagnostic
+  like unknown
+
+  flex array, daemon-json-array()
+
+  walk diagnostics
+    take item
+
+    flex reported-file, item.file
+
+    case is-absent(reported-file)
+      save reported-file, fallback-file
+
+    flex entry, daemon-json-object()
+
+    save entry
+      daemon-json-set(entry, 'file', daemon-json-text(reported-file))
+
+    save entry
+      daemon-json-set entry
+        'line'
+        json-int-field(add(item.span.start.line, 1))
+
+    save entry
+      daemon-json-set entry
+        'column'
+        json-int-field(add(item.span.start.column, 1))
+
+    save entry
+      daemon-json-set entry
+        'code'
+        daemon-json-text(diagnostic-code-text(item.code, item.name))
+
+    save entry
+      daemon-json-set entry
+        'severity'
+        daemon-json-text(daemon-severity-label(item.severity))
+
+    save entry
+      daemon-json-set(entry, 'message', daemon-json-text(item.message))
+
+    save entry, daemon-json-set(entry, 'hint', daemon-json-text(item.hint))
+    save array, daemon-json-push(array, entry)
+
+  back array
 
 task encode-check-outcome, mark private
   take outcome, like daemon-check-outcome
@@ -1145,35 +1443,192 @@ task encode-check-outcome, mark private
 
   flex object, daemon-json-object()
 
-  save object, daemon-json-set(object, 'ok', daemon-json-boolean(outcome.ok))
-  save object, daemon-json-set(object, 'file', daemon-json-text(outcome.file))
   save object
-    daemon-json-set(object, 'cache_hit', daemon-json-boolean(outcome.cache-hit))
+    daemon-json-set(object, 'ok', daemon-json-boolean(outcome.ok))
+
   save object
-    daemon-json-set(object, 'diagnostics', encode-diagnostics(outcome.diagnostics))
+    daemon-json-set(object, 'file', daemon-json-text(outcome.file))
+
   save object
-    daemon-json-set(object, 'shown_count', json-int-field(outcome.shown-count))
+    daemon-json-set object
+      'cache_hit'
+      daemon-json-boolean(outcome.cache-hit)
+
   save object
-    daemon-json-set(object, 'root_cause_count', json-int-field(outcome.root-cause-count))
+    daemon-json-set object
+      'diagnostics'
+      encode-diagnostics(outcome.diagnostics)
+
   save object
-    daemon-json-set(object, 'file_count', json-int-field(outcome.file-count))
+    daemon-json-set object
+      'items'
+      encode-structured-diagnostic-items(outcome.file, outcome.diagnostics)
+
   save object
-    daemon-json-set
-      object
+    daemon-json-set object
+      'shown_count'
+      json-int-field(outcome.shown-count)
+
+  save object
+    daemon-json-set object
+      'root_cause_count'
+      json-int-field(outcome.root-cause-count)
+
+  save object
+    daemon-json-set object, 'file_count', json-int-field(outcome.file-count)
+
+  save object
+    daemon-json-set object
       'suppressed_cascade_count'
       json-int-field(outcome.suppressed-cascade-count)
+
   save object
-    daemon-json-set(object, 'truncated', daemon-json-boolean(outcome.truncated))
-  save object, daemon-json-set(object, 'footer', daemon-json-text(outcome.footer))
-  save object, daemon-json-set(object, 'revision', json-int-field(outcome.revision))
+    daemon-json-set object
+      'truncated'
+      daemon-json-boolean(outcome.truncated)
+
+  save object
+    daemon-json-set(object, 'footer', daemon-json-text(outcome.footer))
+
+  save object
+    daemon-json-set(object, 'revision', json-int-field(outcome.revision))
+
   back object
+
+task encode-batch-summary-object, mark private
+  take summary, like daemon-batch-check-summary
+  like unknown
+
+  flex object, daemon-json-object()
+
+  save object
+    daemon-json-set(object, 'ok', daemon-json-boolean(summary.ok))
+
+  save object
+    daemon-json-set object
+      'cache_hit'
+      daemon-json-boolean(summary.cache-hit)
+
+  save object
+    daemon-json-set(object, 'revision', json-int-field(summary.revision))
+
+  save object
+    daemon-json-set object
+      'checked_files'
+      encode-text-list(summary.checked-files)
+
+  save object
+    daemon-json-set object
+      'invalidated_callers'
+      encode-text-list(summary.invalidated-callers)
+
+  save object
+    daemon-json-set object
+      'diagnostics'
+      encode-diagnostics(summary.raw-diagnostics)
+
+  save object
+    daemon-json-set object
+      'items'
+      encode-structured-diagnostic-items('', summary.raw-diagnostics)
+
+  save object
+    daemon-json-set object
+      'shown_count'
+      json-int-field(summary.shown-count)
+
+  save object
+    daemon-json-set object
+      'root_cause_count'
+      json-int-field(summary.root-cause-count)
+
+  save object
+    daemon-json-set object, 'file_count', json-int-field(summary.file-count)
+
+  save object
+    daemon-json-set object
+      'suppressed_cascade_count'
+      json-int-field(summary.suppressed-cascade-count)
+
+  save object
+    daemon-json-set object
+      'truncated'
+      daemon-json-boolean(summary.truncated)
+
+  save object
+    daemon-json-set(object, 'footer', daemon-json-text(summary.footer))
+
+  back object
+
+task encode-diagnostics-snapshot-object, mark private
+  take snapshot, like daemon-diagnostics-snapshot
+  like unknown
+
+  flex object, daemon-json-object()
+
+  save object
+    daemon-json-set(object, 'ok', daemon-json-boolean(snapshot.ok))
+
+  save object
+    daemon-json-set(object, 'revision', json-int-field(snapshot.revision))
+
+  save object
+    daemon-json-set(object, 'file', daemon-json-text(snapshot.file))
+
+  save object
+    daemon-json-set object
+      'error_count'
+      json-int-field(snapshot.error-count)
+
+  save object
+    daemon-json-set object
+      'warning_count'
+      json-int-field(snapshot.warning-count)
+
+  save object
+    daemon-json-set object
+      'diagnostics'
+      encode-diagnostics(snapshot.raw-diagnostics)
+
+  save object
+    daemon-json-set object
+      'items'
+      encode-structured-diagnostic-items(snapshot.file, snapshot.raw-diagnostics)
+
+  back object
+
+task decode-files-field, mark private
+  take params, like unknown
+  like list text
+
+  flex output, like list text
+    make list
+
+  firm raw, daemon-json-field(params, 'files')
+
+  case not(daemon-json-is-array(raw))
+    back output
+
+  firm count, daemon-json-array-size(raw)
+  flex index, 0
+
+  walk case, is-below(index, count)
+    firm item, daemon-json-array-item(raw, index)
+
+    case daemon-json-is-text(item)
+      output.push(daemon-json-as-text(item))
+
+    save index, add(index, 1)
+
+  back output
 
 task decode-dependencies-field, mark private
   take params, like unknown
-  like list, like text
+  like list text
 
-  flex output, like list, like text
+  flex output, like list text
     make list
+
   firm raw, daemon-json-field(params, 'dependencies')
 
   case not(daemon-json-is-array(raw))
@@ -1201,21 +1656,25 @@ task batch-options-from-json, mark private
       bind obj, params
       bind key, 'maximum_errors'
       bind fallback, 50
+
   firm show-all
     json-bool-or
       bind obj, params
       bind key, 'show_all'
       bind fallback, false
+
   firm parse-cap
     json-int-or
       bind obj, params
       bind key, 'maximum_parse_per_file'
       bind fallback, 5
+
   firm group-by
     json-str-or
       bind obj, params
       bind key, 'group_by'
       bind fallback, 'location'
+
   firm suppress
     json-bool-or
       bind obj, params
@@ -1225,9 +1684,9 @@ task batch-options-from-json, mark private
   back
     make diagnostic-batch-options
       bind maximum-errors, budget
-      bind show-all, show-all
+      bind show-all
       bind maximum-parse-per-file, parse-cap
-      bind group-by, group-by
+      bind group-by
       bind suppress-cascades, suppress
 
 task encode-rpc-result, mark private
@@ -1237,17 +1696,21 @@ task encode-rpc-result, mark private
 
   flex envelope, daemon-json-object()
 
-  save envelope, daemon-json-set(envelope, 'jsonrpc', daemon-json-text('2.0'))
+  save envelope
+    daemon-json-set(envelope, 'jsonrpc', daemon-json-text('2.0'))
+
   save envelope
     daemon-json-set
       bind value, envelope
       bind key, 'id'
       bind field, request-id
+
   save envelope
     daemon-json-set
       bind value, envelope
       bind key, 'result'
       bind field, result-value
+
   back daemon-json-stringify(envelope)
 
 task encode-rpc-error, mark private
@@ -1258,27 +1721,34 @@ task encode-rpc-error, mark private
 
   flex error-object, daemon-json-object()
 
-  save error-object, daemon-json-set(error-object, 'code', json-int-field(error-code))
   save error-object
-    daemon-json-set(error-object, 'message', daemon-json-text(error-message))
+    daemon-json-set(error-object, 'code', json-int-field(error-code))
+
+  save error-object
+    daemon-json-set error-object, 'message', daemon-json-text(error-message)
 
   flex envelope, daemon-json-object()
 
-  save envelope, daemon-json-set(envelope, 'jsonrpc', daemon-json-text('2.0'))
+  save envelope
+    daemon-json-set(envelope, 'jsonrpc', daemon-json-text('2.0'))
+
   save envelope
     daemon-json-set
       bind value, envelope
       bind key, 'id'
       bind field, request-id
+
   save envelope
     daemon-json-set
       bind value, envelope
       bind key, 'error'
       bind field, error-object
+
   back daemon-json-stringify(envelope)
 
-# Process one newline-delimited JSON-RPC 2.0 request line against
-# `database` and return the JSON-RPC 2.0 response string.
+# Process one newline-delimited JSON-RPC 2.0 request line
+# against `database` and return the JSON-RPC 2.0 response
+# string.
 task handle-daemon-rpc-line
   take database, like workspace-daemon-database
   take line, like text
@@ -1288,7 +1758,6 @@ task handle-daemon-rpc-line
 
   fork
     mark unsafe
-
     firm parsed, daemon-json-parse(line)
 
     case not(daemon-json-is-object(parsed))
@@ -1308,6 +1777,7 @@ task handle-daemon-rpc-line
         or
           is-same(id-kind, 'number')
           is-same(id-kind, 'string')
+
         save request-id, raw-id
 
     firm method
@@ -1315,6 +1785,7 @@ task handle-daemon-rpc-line
         bind obj, parsed
         bind key, 'method'
         bind fallback, ''
+
     firm raw-params, daemon-json-field(parsed, 'params')
     flex params, daemon-json-object()
 
@@ -1324,7 +1795,6 @@ task handle-daemon-rpc-line
     fork
       case is-same(method, 'daemon/health')
         back encode-rpc-result(request-id, encode-health-object(database))
-
       case is-same(method, 'daemon/update')
         firm target-file
           json-str-or
@@ -1335,7 +1805,7 @@ task handle-daemon-rpc-line
         case is-absent(target-file)
           back
             encode-rpc-error
-              bind request-id, request-id
+              bind request-id
               bind error-code, -32602
               bind error-message, 'daemon/update requires "file"'
 
@@ -1344,21 +1814,21 @@ task handle-daemon-rpc-line
         case not(daemon-json-is-text(raw-text))
           back
             encode-rpc-error
-              bind request-id, request-id
+              bind request-id
               bind error-code, -32602
               bind error-message, 'daemon/update requires "text"'
 
         firm resolved-file, daemon-resolve-path(database.root, target-file)
         firm dependencies, decode-dependencies-field(params)
+
         firm outcome
           update-daemon-source
-            bind database, database
+            bind database
             bind file, resolved-file
             bind text, daemon-json-as-text(raw-text)
             bind explicit-dependencies, dependencies
 
         back encode-rpc-result(request-id, encode-update-outcome(outcome))
-
       case is-same(method, 'daemon/check')
         firm target-file
           json-str-or
@@ -1369,7 +1839,7 @@ task handle-daemon-rpc-line
         case is-absent(target-file)
           back
             encode-rpc-error
-              bind request-id, request-id
+              bind request-id
               bind error-code, -32602
               bind error-message, 'daemon/check requires "file"'
 
@@ -1379,32 +1849,74 @@ task handle-daemon-rpc-line
         fork
           case daemon-json-is-text(raw-text)
             update-daemon-source
-              bind database, database
+              bind database
               bind file, resolved-file
               bind text, daemon-json-as-text(raw-text)
               bind explicit-dependencies, decode-dependencies-field(params)
           miss
             case daemon-file-exists(resolved-file)
               update-daemon-source
-                bind database, database
+                bind database
                 bind file, resolved-file
                 bind text, daemon-read-file(resolved-file)
 
         firm options, batch-options-from-json(params)
+
         firm fail-fast
           json-bool-or
             bind obj, params
             bind key, 'fail_fast'
             bind fallback, false
+
         firm checked
           check-daemon-unit
-            bind database, database
+            bind database
             bind file, resolved-file
-            bind options, options
-            bind fail-fast, fail-fast
+            bind options
+            bind fail-fast
 
         back encode-rpc-result(request-id, encode-check-outcome(checked))
+      case is-same(method, 'daemon/check-changed')
+        firm changed-files, decode-files-field(params)
 
+        firm include-reverse
+          json-bool-or
+            bind obj, params
+            bind key, 'include_reverse_dependents'
+            bind fallback, true
+
+        firm options, batch-options-from-json(params)
+
+        firm fail-fast
+          json-bool-or
+            bind obj, params
+            bind key, 'fail_fast'
+            bind fallback, false
+
+        firm summary
+          daemon-check-changed-files
+            bind state, database.resident
+            bind file-paths, changed-files
+            bind include-reverse-dependents, include-reverse
+            bind maximum-errors, options.maximum-errors
+            bind show-all, options.show-all
+            bind fail-fast
+            bind group-by, options.group-by
+
+        back encode-rpc-result(request-id, encode-batch-summary-object(summary))
+      case is-same(method, 'daemon/diagnostics')
+        firm target-file
+          json-str-or
+            bind obj, params
+            bind key, 'file'
+            bind fallback, ''
+
+        firm snapshot
+          daemon-collect-diagnostics(database.resident, target-file)
+
+        back
+          encode-rpc-result request-id
+            encode-diagnostics-snapshot-object(snapshot)
       case is-same(method, 'daemon/evict')
         firm requested-cap
           json-int-or
@@ -1418,36 +1930,38 @@ task handle-daemon-rpc-line
         firm evicted, evict-cold-csts(database)
         flex body, daemon-json-object()
 
-        save body, daemon-json-set(body, 'evicted_tree_count', json-int-field(evicted))
         save body
-          daemon-json-set
-            body
+          daemon-json-set(body, 'evicted_tree_count', json-int-field(evicted))
+
+        save body
+          daemon-json-set body
             'hot_trees'
             json-int-field(daemon-hot-tree-count(database))
+
         save body
-          daemon-json-set
-            body
+          daemon-json-set body
             'evicted_trees_total'
             json-int-field(database.evicted-tree-total)
 
         back encode-rpc-result(request-id, body)
-
       case is-same(method, 'daemon/shutdown')
         flex body, daemon-json-object()
-
         save body, daemon-json-set(body, 'ok', daemon-json-boolean(true))
-        save body, daemon-json-set(body, 'shutting_down', daemon-json-boolean(true))
-        back encode-rpc-result(request-id, body)
 
+        save body
+          daemon-json-set(body, 'shutting_down', daemon-json-boolean(true))
+
+        back encode-rpc-result(request-id, body)
       miss
         back
           encode-rpc-error
-            bind request-id, request-id
+            bind request-id
             bind error-code, -32601
             bind error-message, 'unknown daemon method "{method}"'
 
   halt take
     take problem
+
     back
       encode-rpc-error
         bind request-id, null-id
@@ -1464,7 +1978,6 @@ task write-descriptor-file, mark private
 
   fork
     mark unsafe
-
     daemon-make-folder(daemon-path-directory(target-path))
 
     firm temporary-path, '{target-path}.{process-id}.{port}.tmp'
@@ -1479,6 +1992,7 @@ task write-descriptor-file, mark private
 
   halt take
     take ignored-problem
+
     firm dropped, ignored-problem
 
 task remove-descriptor-if-owned, mark private
@@ -1488,7 +2002,6 @@ task remove-descriptor-if-owned, mark private
 
   fork
     mark unsafe
-
     case not(daemon-file-exists(target-path))
       back
 
@@ -1501,17 +2014,23 @@ task remove-descriptor-if-owned, mark private
           bind obj, parsed
           bind key, 'port'
           bind fallback, -1
+
       firm stored-pid
         json-int-or
           bind obj, parsed
           bind key, 'pid'
           bind fallback, -1
 
-      case and(is-same(stored-port, port), is-same(stored-pid, process-id))
+      case
+        and
+          is-same(stored-port, port)
+          is-same(stored-pid, process-id)
+
         daemon-remove-all(target-path)
 
   halt take
     take ignored-problem
+
     firm dropped, ignored-problem
 
 task write-daemon-descriptors, mark private
@@ -1522,27 +2041,36 @@ task write-daemon-descriptors, mark private
 
   firm socket-path, daemon-socket-descriptor-path(root)
   firm legacy-path, daemon-legacy-info-path(root)
-  flex payload, daemon-json-object()
 
+  flex payload, daemon-json-object()
   save payload, daemon-json-set(payload, 'port', json-int-field(port))
-  save payload, daemon-json-set(payload, 'pid', json-int-field(process-id))
-  save payload, daemon-json-set(payload, 'version', daemon-json-text(version))
+
+  save payload
+    daemon-json-set(payload, 'pid', json-int-field(process-id))
+
+  save payload
+    daemon-json-set(payload, 'version', daemon-json-text(version))
+
   save payload, daemon-json-set(payload, 'root', daemon-json-text(root))
-  save payload, daemon-json-set(payload, 'protocol', daemon-json-text('workspace-daemon-v1'))
-  save payload, daemon-json-set(payload, 'socket', daemon-json-text(socket-path))
+
+  save payload
+    daemon-json-set payload
+      'protocol'
+      daemon-json-text('workspace-daemon-v2')
+
+  save payload
+    daemon-json-set(payload, 'socket', daemon-json-text(socket-path))
 
   firm serialized, '{daemon-json-stringify(payload)}\n'
 
-  write-descriptor-file
-    bind target-path, socket-path
-    bind payload-text, serialized
-    bind process-id, process-id
-    bind port, port
+  # Write JSON metadata ONLY to `.base/@fate/code/daemon.json`
+  # so `.base/@fate/daemon.sock` stays reserved exclusively for
+  # the real Unix domain socket.
   write-descriptor-file
     bind target-path, legacy-path
     bind payload-text, serialized
-    bind process-id, process-id
-    bind port, port
+    bind process-id
+    bind port
 
 task remove-daemon-descriptors, mark private
   take root, like text
@@ -1550,13 +2078,9 @@ task remove-daemon-descriptors, mark private
   take process-id, like number
 
   remove-descriptor-if-owned
-    bind target-path, daemon-socket-descriptor-path(root)
-    bind port, port
-    bind process-id, process-id
-  remove-descriptor-if-owned
     bind target-path, daemon-legacy-info-path(root)
-    bind port, port
-    bind process-id, process-id
+    bind port
+    bind process-id
 
 # ---- Loopback HTTP & stdio transports ----
 
@@ -1567,6 +2091,7 @@ task daemon-json-response, mark private
 
   firm serialized, daemon-json-stringify(payload)
   firm base-response, daemon-make-response(status-code, serialized)
+
   firm typed-response
     daemon-with-header
       bind response, base-response
@@ -1588,7 +2113,6 @@ task daemon-parse-http-body, mark private
 
   fork
     mark unsafe
-
     firm parsed, daemon-json-parse(raw-body)
 
     case daemon-json-is-object(parsed)
@@ -1598,6 +2122,7 @@ task daemon-parse-http-body, mark private
 
   halt take
     take ignored-problem
+
     back daemon-json-object()
 
 task answer-daemon-http, mark private
@@ -1607,12 +2132,21 @@ task answer-daemon-http, mark private
 
   save state.last-activity, daemon-now-instant().to-epoch-milliseconds()
 
-  case and(is-same(asked.method, 'GET'), is-same(asked.path, '/health'))
+  case
+    and
+      is-same(asked.method, 'GET')
+      is-same(asked.path, '/health')
+
     back daemon-json-response(encode-health-object(state.database), 200)
 
-  case and(is-same(asked.method, 'POST'), is-same(asked.path, '/rpc'))
+  case
+    and
+      is-same(asked.method, 'POST')
+      is-same(asked.path, '/rpc')
+
     firm response-text, handle-daemon-rpc-line(state.database, asked.body)
     firm base-response, daemon-make-response(200, response-text)
+
     firm typed-response
       daemon-with-header
         bind response, base-response
@@ -1625,23 +2159,38 @@ task answer-daemon-http, mark private
         bind name, 'connection'
         bind value, 'close'
 
-  case and(is-same(asked.method, 'POST'), is-same(asked.path, '/update'))
+  case
+    and
+      is-same(asked.method, 'POST')
+      is-same(asked.path, '/update')
+
     firm body, daemon-parse-http-body(asked.body)
+
     firm target-file
       json-str-or
         bind obj, body
         bind key, 'file'
         bind fallback, ''
+
     firm raw-text, daemon-json-field(body, 'text')
 
-    case or(is-absent(target-file), not(daemon-json-is-text(raw-text)))
+    case
+      or
+        is-absent(target-file)
+        not(daemon-json-is-text(raw-text))
+
       flex bad-request, daemon-json-object()
 
       save bad-request
-        daemon-json-set(bad-request, 'error', daemon-json-text('file and text are required'))
+        daemon-json-set bad-request
+          'error'
+          daemon-json-text('file and text are required')
+
       back daemon-json-response(bad-request, 400)
 
-    firm resolved-file, daemon-resolve-path(state.database.root, target-file)
+    firm resolved-file
+      daemon-resolve-path(state.database.root, target-file)
+
     firm outcome
       update-daemon-source
         bind database, state.database
@@ -1651,20 +2200,88 @@ task answer-daemon-http, mark private
 
     back daemon-json-response(encode-update-outcome(outcome), 200)
 
-  case and(is-same(asked.method, 'POST'), is-same(asked.path, '/evict'))
+  case
+    and
+      is-same(asked.method, 'POST')
+      is-same(asked.path, '/evict')
+
     firm evicted, evict-cold-csts(state.database)
     flex payload, daemon-json-object()
 
-    save payload, daemon-json-set(payload, 'evicted_tree_count', json-int-field(evicted))
     save payload
-      daemon-json-set
-        payload
+      daemon-json-set(payload, 'evicted_tree_count', json-int-field(evicted))
+
+    save payload
+      daemon-json-set payload
         'hot_trees'
         json-int-field(daemon-hot-tree-count(state.database))
+
     back daemon-json-response(payload, 200)
 
-  case and(is-same(asked.method, 'POST'), is-same(asked.path, '/analyze'))
+  case
+    and
+      is-same(asked.method, 'POST')
+      is-same(asked.path, '/check-changed')
+
     firm body, daemon-parse-http-body(asked.body)
+    firm changed-files, decode-files-field(body)
+
+    firm include-reverse
+      json-bool-or
+        bind obj, body
+        bind key, 'include_reverse_dependents'
+        bind fallback, true
+
+    firm options, batch-options-from-json(body)
+
+    firm fail-fast
+      json-bool-or
+        bind obj, body
+        bind key, 'fail_fast'
+        bind fallback, false
+
+    firm summary
+      daemon-check-changed-files
+        bind state, state.database.resident
+        bind file-paths, changed-files
+        bind include-reverse-dependents, include-reverse
+        bind maximum-errors, options.maximum-errors
+        bind show-all, options.show-all
+        bind fail-fast
+        bind group-by, options.group-by
+
+    back daemon-json-response(encode-batch-summary-object(summary), 200)
+
+  case
+    or
+      and
+        is-same(asked.method, 'GET')
+        is-same(asked.path, '/diagnostics')
+      and
+        is-same(asked.method, 'POST')
+        is-same(asked.path, '/diagnostics')
+
+    firm body, daemon-parse-http-body(asked.body)
+
+    firm target-file
+      json-str-or
+        bind obj, body
+        bind key, 'file'
+        bind fallback, ''
+
+    firm snapshot
+      daemon-collect-diagnostics(state.database.resident, target-file)
+
+    back
+      daemon-json-response(encode-diagnostics-snapshot-object(snapshot), 200)
+
+  case
+    and
+      is-same(asked.method, 'POST')
+      is-same(asked.path, '/analyze')
+
+    firm body, daemon-parse-http-body(asked.body)
+
     firm target-file
       json-str-or
         bind obj, body
@@ -1675,10 +2292,15 @@ task answer-daemon-http, mark private
       flex bad-request, daemon-json-object()
 
       save bad-request
-        daemon-json-set(bad-request, 'error', daemon-json-text('file is required'))
+        daemon-json-set bad-request
+          'error'
+          daemon-json-text('file is required')
+
       back daemon-json-response(bad-request, 400)
 
-    firm resolved-file, daemon-resolve-path(state.database.root, target-file)
+    firm resolved-file
+      daemon-resolve-path(state.database.root, target-file)
+
     firm raw-text, daemon-json-field(body, 'text')
 
     fork
@@ -1694,6 +2316,7 @@ task answer-daemon-http, mark private
 
           save missing
             daemon-json-set(missing, 'error', daemon-json-text('file not found'))
+
           back daemon-json-response(missing, 404)
 
         update-daemon-source
@@ -1702,17 +2325,19 @@ task answer-daemon-http, mark private
           bind text, daemon-read-file(resolved-file)
 
     firm options, batch-options-from-json(body)
+
     firm fail-fast
       json-bool-or
         bind obj, body
         bind key, 'fail_fast'
         bind fallback, false
+
     firm outcome
       check-daemon-unit
         bind database, state.database
         bind file, resolved-file
-        bind options, options
-        bind fail-fast, fail-fast
+        bind options
+        bind fail-fast
 
     back daemon-json-response(encode-check-outcome(outcome), 200)
 
@@ -1754,51 +2379,163 @@ task start-workspace-daemon-http, mark async
   like workspace-daemon-handle
 
   firm resolved-root, daemon-resolve-path(root, '')
-  firm database, make-workspace-daemon-database(resolved-root, maximum-hot-trees)
+
+  firm database
+    make-workspace-daemon-database(resolved-root, maximum-hot-trees)
+
   firm version, term-version()
   firm process-id, daemon-read-process().id
+
   firm state
     make daemon-server-state
-      bind database, database
-      bind version, version
-      bind process-id, process-id
+      bind database
+      bind version
+      bind process-id
       bind last-activity, daemon-now-instant().to-epoch-milliseconds()
-      bind idle-milliseconds, idle-milliseconds
+      bind idle-milliseconds
       bind closed, false
 
-  firm running
+  firm request-handler
+    task
+      take asked, like daemon-http-request
+      like daemon-http-response
+
+      fork
+        mark unsafe
+        back answer-daemon-http(asked, state)
+
+      halt take
+        take problem
+
+        flex failure-body, daemon-json-object()
+
+        save failure-body
+          daemon-json-set failure-body
+            'error'
+            daemon-json-text('workspace daemon request failed')
+
+        back daemon-json-response(failure-body, 500)
+
+  flex running
     daemon-start-server
-      bind port, port
-      bind host, host
-      bind handler
-        task
-          take asked, like daemon-http-request
-          like daemon-http-response
+      bind port, 0
+      bind host
+      bind handler, request-handler
 
-          fork
-            mark unsafe
-            back answer-daemon-http(asked, state)
+  case is-different(port, 0)
+    fork
+      mark unsafe
+      firm preferred-server
+        daemon-start-server
+          bind port
+          bind host
+          bind handler, request-handler
 
-          halt take
-            take problem
-            flex failure-body, daemon-json-object()
+      daemon-stop-server(running)
 
-            save failure-body
-              daemon-json-set
-                failure-body
-                'error'
-                daemon-json-text('workspace daemon request failed')
-            back daemon-json-response(failure-body, 500)
+      save running, preferred-server
+
+    halt take
+      take ignored-bind-error
+
+      firm keep-ephemeral, running
 
   firm bound-port, running.port
 
   write-daemon-descriptors
     bind root, resolved-root
     bind port, bound-port
-    bind process-id, process-id
-    bind version, version
+    bind process-id
+    bind version
 
-  flex timers, like list, like daemon-timer
+  firm watcher
+    start-daemon-file-watcher
+      bind state, database.resident
+      bind on-event
+        task
+          take event-kind, like text
+          take changed-path, like text
+          like void
+
+          fork
+            mark unsafe
+            save state.last-activity, daemon-now-instant().to-epoch-milliseconds()
+
+            fork
+              case
+                or
+                  is-same(event-kind, 'remove')
+                  not(daemon-file-exists(changed-path))
+
+                database.sources.remove(changed-path)
+                database.units.remove(changed-path)
+              miss
+                firm fresh-text, daemon-read-file(changed-path)
+
+                firm outcome
+                  update-daemon-source
+                    bind database
+                    bind file, changed-path
+                    bind text, fresh-text
+
+                firm watcher-options
+                  make diagnostic-batch-options
+                    bind maximum-errors, 50
+                    bind show-all, false
+                    bind maximum-parse-per-file, 5
+                    bind group-by, 'location'
+                    bind suppress-cascades, true
+
+                walk outcome.invalidated-files
+                  take affected-file
+
+                  case not(daemon-file-exists(affected-file))
+                    turn next
+
+                  flex synced-from-resident, false
+
+                  case
+                    and
+                      database.units.has(affected-file)
+                      database.resident.modules.has(affected-file)
+
+                    firm resident-entry, database.resident.modules.get(affected-file)
+
+                    case resident-entry.checked-valid
+                      firm existing-unit, database.units.get(affected-file)
+
+                      firm synced-unit
+                        make daemon-unit-record
+                          bind file, existing-unit.file
+                          bind source-hash, existing-unit.source-hash
+                          bind interface-hash, existing-unit.interface-hash
+                          bind body-hash, existing-unit.body-hash
+                          bind dependencies, existing-unit.dependencies
+                          bind milled-program, existing-unit.milled-program
+                          bind milled-ok, existing-unit.milled-ok
+                          bind diagnostics, resident-entry.raw-diagnostics
+                          bind checked-ok, resident-entry.checked-ok
+                          bind checked-valid, true
+                          bind last-touched-revision, database.revision
+                          bind has-hot-tree, existing-unit.has-hot-tree
+
+                      database.units.set(affected-file, synced-unit)
+
+                      save synced-from-resident, true
+
+                  case not(synced-from-resident)
+                    check-daemon-unit
+                      bind database
+                      bind file, affected-file
+                      bind options, watcher-options
+                      bind fail-fast, false
+          halt take
+            take ignored-problem
+
+            firm dropped, ignored-problem
+      bind debounce-milliseconds, 40
+
+  flex timers, like list daemon-timer
     make list
 
   case is-above(idle-milliseconds, 0)
@@ -1811,28 +2548,34 @@ task start-workspace-daemon-http, mark async
 
             fork
               mark unsafe
-
               case state.closed
                 back
 
               firm elapsed
-                subtract(daemon-now-instant().to-epoch-milliseconds(), state.last-activity)
+                subtract daemon-now-instant().to-epoch-milliseconds()
+                  state.last-activity
 
               case is-minimum(elapsed, state.idle-milliseconds)
                 save state.closed, true
+                firm close-watcher, watcher.close
+
+                close-watcher()
 
                 walk timers
                   take pending
+
                   daemon-cancel-timer(pending)
 
                 remove-daemon-descriptors
                   bind root, resolved-root
                   bind port, bound-port
-                  bind process-id, process-id
+                  bind process-id
+
                 tick daemon-stop-server(running)
 
             halt take
               take ignored-problem
+
               back
 
     timers.push(idle-timer)
@@ -1846,6 +2589,16 @@ task start-workspace-daemon-http, mark async
         back
 
       save state.closed, true
+      firm close-watcher, watcher.close
+
+      fork
+        mark unsafe
+        close-watcher()
+
+      halt take
+        take ignored-problem
+
+        firm dropped, ignored-problem
 
       walk timers
         take pending
@@ -1856,6 +2609,7 @@ task start-workspace-daemon-http, mark async
 
         halt take
           take ignored-problem
+
           firm dropped, ignored-problem
 
       fork
@@ -1863,10 +2617,11 @@ task start-workspace-daemon-http, mark async
         remove-daemon-descriptors
           bind root, resolved-root
           bind port, bound-port
-          bind process-id, process-id
+          bind process-id
 
       halt take
         take ignored-problem
+
         firm dropped, ignored-problem
 
       fork
@@ -1875,6 +2630,7 @@ task start-workspace-daemon-http, mark async
 
       halt take
         take ignored-problem
+
         firm dropped, ignored-problem
 
   firm socket-path, daemon-socket-descriptor-path(resolved-root)
@@ -1883,18 +2639,21 @@ task start-workspace-daemon-http, mark async
     make workspace-daemon-handle
       bind port, bound-port
       bind socket-descriptor-path, socket-path
-      bind database, database
+      bind database
       bind close, close-handler
 
-# Serve newline-delimited JSON-RPC 2.0 requests over standard input
-# and standard output until EOF or `daemon/shutdown`.
+# Serve newline-delimited JSON-RPC 2.0 requests over standard
+# input and standard output until EOF or `daemon/shutdown`.
 task run-workspace-daemon-stdio, mark async
   take root, like text
   take maximum-hot-trees, like number
     fall 64
 
   firm resolved-root, daemon-resolve-path(root, '')
-  firm database, make-workspace-daemon-database(resolved-root, maximum-hot-trees)
+
+  firm database
+    make-workspace-daemon-database(resolved-root, maximum-hot-trees)
+
   flex pending-buffer, ''
   flex running, true
 
@@ -1903,15 +2662,14 @@ task run-workspace-daemon-stdio, mark async
 
     case is-same(daemon-byte-count(chunk), 0)
       save running, false
+
       halt
 
     firm incoming, daemon-bytes-to-text(chunk)
     firm combined, '{pending-buffer}{incoming}'
     firm parts, daemon-split(combined, '\n')
     firm last-index, subtract(parts.length, 1)
-
     save pending-buffer, parts.get(last-index)
-
     flex index, 0
 
     walk case, is-below(index, last-index)
@@ -1924,6 +2682,7 @@ task run-workspace-daemon-stdio, mark async
 
         case is-above(daemon-index-of(reply, '"shutting_down":true'), -1)
           save running, false
+
           halt
 
       save index, add(index, 1)
@@ -1935,7 +2694,12 @@ task run-workspace-daemon-stdio, mark async
 
     daemon-write-stdout('{final-reply}\n')
 
-# CLI entry point for `term serve daemon`.
+# CLI entry point for `fate serve daemon`:
+#
+# - `--stdio`: newline-delimited JSON-RPC 2.0 over stdin/stdout.
+# - Default: continuous OS file watcher (40 ms debounce) + real
+#   Unix domain socket `.base/@fate/daemon.sock` + loopback HTTP
+#   compatibility server with metadata in `.base/@fate/code/daemon.json`.
 task run-workspace-daemon, mark async
   take root, like text
   take stdio, like boolean
@@ -1953,11 +2717,31 @@ task run-workspace-daemon, mark async
     miss
       firm handle
         start-workspace-daemon-http
-          bind root, root
-          bind port, port
+          bind root
+          bind port
           bind host, '127.0.0.1'
-          bind idle-milliseconds, idle-milliseconds
-          bind maximum-hot-trees, maximum-hot-trees
+          bind idle-milliseconds
+          bind maximum-hot-trees
 
-      daemon-write-stderr
-        'term workspace daemon listening on 127.0.0.1:{handle.port} (descriptor: {handle.socket-descriptor-path})\n'
+      firm uds-started
+        start-daemon-socket-server(handle.database.resident, wait true)
+
+      sift uds-started
+        case okay
+          take value, name socket-server
+
+          daemon-write-stderr 'fate workspace daemon listening on unix://{socket-server.socket-path} and 127.0.0.1:{handle.port}\n'
+
+          run-daemon-socket-server-loop
+            bind socket-server
+            bind idle-milliseconds
+            bind poll-milliseconds, 500
+            wait true
+
+          firm shutdown-http, handle.close
+
+          shutdown-http(wait true)
+
+        case error
+          take value, name uds-error
+          daemon-write-stderr 'fate workspace daemon listening on 127.0.0.1:{handle.port} (UDS fallback: {uds-error})\n'

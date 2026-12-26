@@ -1,0 +1,383 @@
+# Verification suite for pure-Fate Rust panic/backtrace/rustc
+# symbolization (`@fate/command/work/debug/rust-symbolize`) and
+# DAP `.rs.map` / `// @fate` breakpoint and stack-frame wiring.
+load @fate/base/json
+  find array-item
+  find array-size
+  find as-boolean
+  find as-number
+  find as-text
+  find get-field
+  find is-object
+  find parse
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains
+
+load @fate/compiler/compile/typescript/source-map
+  find add-mapping
+  find build-source-map-json
+  find make-source-map-builder
+
+load @fate/compiler/compile/rust/source-map
+  find parse-fate-marker-line
+
+load @fate/command/work/debug/rust-symbolize
+  find resolve-rust-location
+  find shift-rust-source-map-lines
+  find symbolize-rust-output
+  find symbolize-rust-output-from-disk
+
+load @fate/command/work/debug/dap-server
+  find decode-dap-text
+  find generated-frame
+  find handle-dap-request
+  find make-dap-session
+  find map-generated-to-line-directive
+  find map-line-directive-to-generated
+  find parse-line-directives
+  find register-line-directives
+  find register-source-map-json
+  find set-generated-frames
+
+task sample-rust-source-map-json
+  take generated-file, like text
+  like text
+
+  firm builder, make-source-map-builder(generated-file)
+
+  add-mapping
+    bind builder
+    bind generated-line, 41
+    bind generated-column, 4
+    bind source-file, 'src/app.fate'
+    bind source-line, 17
+    bind source-column, 2
+    bind name, make some, 'compute-total'
+
+  add-mapping
+    bind builder
+    bind generated-line, 64
+    bind generated-column, 0
+    bind source-file, 'src/app.fate'
+    bind source-line, 28
+    bind source-column, 0
+    bind name, make none
+
+  back build-source-map-json(builder)
+
+firm sample-rust-with-fate-comments
+  text
+    fn helper() {
+        // @fate src/app.fate:18:3 compute-total
+        panic!("boom");
+        // @fate src/app.fate:29
+        let value = 42;
+    }
+
+test 'symbolize-rust-output translates panic, backtrace, and rustc lines via .rs.map JSON'
+  firm map-json, sample-rust-source-map-json('src/main.rs')
+
+  firm raw-output
+    text
+      thread 'main' panicked at src/main.rs:42:5:
+      index out of bounds
+      stack backtrace:
+         0: std::panicking::begin_panic_handler
+                   at /rustc/abcdef/library/std/src/panicking.rs:645:5
+         1: app::compute_total
+                   at ./src/main.rs:42:5
+      error[E0308]: mismatched types
+        --> src/main.rs:42:5
+        --> src/main.rs:65:1
+
+  firm symbolized
+    symbolize-rust-output
+      bind output, raw-output
+      bind rust-path, 'src/main.rs'
+      bind source-map-json, map-json
+      bind rust-source, ''
+
+  want
+    contains symbolized
+      'panicked at src/main.rs:42:5 (fate: src/app.fate:18:3):'
+  want
+    contains(symbolized, 'at ./src/main.rs:42:5 (fate: src/app.fate:18:3)')
+  want
+    contains(symbolized, '--> src/main.rs:42:5 (fate: src/app.fate:18:3)')
+  want
+    contains(symbolized, '--> src/main.rs:65:1 (fate: src/app.fate:29)')
+  want
+    contains(symbolized, '/rustc/abcdef/library/std/src/panicking.rs:645:5')
+  want not(contains(symbolized, 'panicking.rs:645:5 (fate:'))
+
+  firm symbolized-again
+    symbolize-rust-output
+      bind output, symbolized
+      bind rust-path, 'src/main.rs'
+      bind source-map-json, map-json
+      bind rust-source, ''
+
+  want is-same(symbolized-again, symbolized)
+
+test 'symbolize-rust-output falls back to inline // @fate comments when .rs.map is absent'
+  firm raw-output
+    text
+      thread 'main' panicked at 'division by zero', src/main.rs:3:9
+         0: app::helper
+                   at ./src/main.rs:3:9
+        --> src/main.rs:5:9
+
+  firm symbolized
+    symbolize-rust-output
+      bind output, raw-output
+      bind rust-path, 'src/main.rs'
+      bind source-map-json, ''
+      bind rust-source, sample-rust-with-fate-comments
+
+  want contains(symbolized, 'src/main.rs:3:9 (fate: src/app.fate:18:3)')
+  want
+    contains(symbolized, 'at ./src/main.rs:3:9 (fate: src/app.fate:18:3)')
+  want contains(symbolized, '--> src/main.rs:5:9 (fate: src/app.fate:29)')
+
+  firm resolved-first
+    resolve-rust-location
+      bind rust-path, 'src/main.rs'
+      bind line, 3
+      bind column, 1
+      bind source-map-json, ''
+      bind rust-source, sample-rust-with-fate-comments
+
+  want resolved-first.found
+  want is-same(resolved-first.file, 'src/app.fate')
+  want is-same(resolved-first.line, 18)
+  want is-same(resolved-first.column, 3)
+  want is-same(resolved-first.symbol, 'compute-total')
+
+test 'symbolize-rust-output negative controls leave unrelated lines intact and fail open safely'
+  firm map-json, sample-rust-source-map-json('src/main.rs')
+
+  firm unrelated-output
+    text
+      plain log line mentioning src/main.rs:42:5 in prose
+      thread 'main' panicked at other/file.rs:42:5:
+        --> src/main.rs:999999:1
+      thread 'main' panicked at src/main.rs:0:0:
+
+  firm unchanged
+    symbolize-rust-output
+      bind output, unrelated-output
+      bind rust-path, 'src/main.rs'
+      bind source-map-json, map-json
+      bind rust-source, ''
+
+  want is-same(unchanged, unrelated-output)
+
+  firm panic-line, 'thread \'main\' panicked at src/main.rs:42:5:'
+
+  firm malformed-json-result
+    symbolize-rust-output
+      bind output, panic-line
+      bind rust-path, 'src/main.rs'
+      bind source-map-json, '\{not valid json'
+      bind rust-source, ''
+
+  want is-same(malformed-json-result, panic-line)
+
+  firm bad-version-result
+    symbolize-rust-output
+      bind output, panic-line
+      bind rust-path, 'src/main.rs'
+      bind source-map-json, '\{"version":2,"sources":[],"mappings":""\}'
+      bind rust-source, ''
+
+  want is-same(bad-version-result, panic-line)
+
+  firm fallback-over-malformed
+    symbolize-rust-output
+      bind output, '  --> src/main.rs:3:9'
+      bind rust-path, 'src/main.rs'
+      bind source-map-json, '\{broken'
+      bind rust-source, sample-rust-with-fate-comments
+
+  want
+    contains fallback-over-malformed
+      '--> src/main.rs:3:9 (fate: src/app.fate:18:3)'
+
+  firm out-of-range
+    resolve-rust-location
+      bind rust-path, 'src/main.rs'
+      bind line, 999999
+      bind column, 1
+      bind source-map-json, map-json
+      bind rust-source, ''
+
+  want not(out-of-range.found)
+
+  firm missing-disk
+    symbolize-rust-output-from-disk
+      bind output, panic-line
+      bind rust-path, '/nonexistent/path/does-not-exist.rs'
+
+  want is-same(missing-disk, panic-line)
+
+  firm shifted-map
+    shift-rust-source-map-lines
+      bind map-json
+      bind extra-lines, 10
+
+  firm shifted-resolved
+    resolve-rust-location
+      bind rust-path, 'src/main.rs'
+      bind line, 52
+      bind column, 5
+      bind source-map-json, shifted-map
+      bind rust-source, ''
+
+  want shifted-resolved.found
+  want is-same(shifted-resolved.file, 'src/app.fate')
+  want is-same(shifted-resolved.line, 18)
+  want is-same(shifted-resolved.column, 3)
+
+test 'DAP parse-line-directives parses // @fate markers and maps Rust frames back to Fate lines'
+  firm directives, parse-line-directives(sample-rust-with-fate-comments)
+
+  want is-same(directives.length, 2)
+  want is-same(directives.get(0).source-file, 'src/app.fate')
+  want is-same(directives.get(0).source-line, 18)
+  want is-same(directives.get(0).generated-line, 3)
+  want is-same(directives.get(1).source-file, 'src/app.fate')
+  want is-same(directives.get(1).source-line, 29)
+  want is-same(directives.get(1).generated-line, 5)
+
+  sift parse-fate-marker-line('  // @fate src/app.fate:18:3')
+    case some
+      take marker
+
+      want is-same(marker.file, 'src/app.fate')
+      want is-same(marker.line, 18)
+      want is-same(marker.column, 3)
+
+    case none
+      want false
+
+  firm session, make-dap-session()
+  save session.target, 'rust'
+
+  want
+    is-same
+      register-line-directives(session, sample-rust-with-fate-comments)
+      2
+
+  firm mapped-generated
+    map-line-directive-to-generated
+      bind session
+      bind source-file, 'src/app.fate'
+      bind source-line, 18
+
+  sift mapped-generated
+    case some
+      take generated-line
+      want is-same(generated-line, 3)
+    case none
+      want false
+
+  sift map-generated-to-line-directive(session, 3)
+    case some
+      take entry
+
+      want is-same(entry.source-file, 'src/app.fate')
+      want is-same(entry.source-line, 18)
+
+    case none
+      want false
+
+  flex frames, like list generated-frame
+    make list
+
+  frames.push
+    make generated-frame
+      bind id, 1
+      bind name, 'helper'
+      bind generated-file, 'host/.debug/app.rs'
+      bind generated-line, 3
+      bind generated-column, 1
+
+  set-generated-frames(session, frames)
+
+  firm stack-request
+    text
+      {"seq":1,"type":"request","command":"stackTrace","arguments":{"threadId":1}}
+
+  firm stack-reply, handle-dap-request(session, stack-request)
+  firm stack-parsed, parse(stack-reply.response)
+
+  firm stack-frames
+    get-field(get-field(stack-parsed, 'body'), 'stackFrames')
+
+  want is-same(array-size(stack-frames), 1)
+
+  firm top-frame, array-item(stack-frames, 0)
+  firm top-source, get-field(top-frame, 'source')
+
+  want is-same(as-text(get-field(top-source, 'path')), 'src/app.fate')
+  want is-same(as-number(get-field(top-frame, 'line')), 18)
+
+test 'DAP setBreakpoints on target rust forwards generated .rs path to lldb-dap'
+  firm session, make-dap-session()
+  save session.target, 'rust'
+  firm map-json, sample-rust-source-map-json('host/.debug/app.rs')
+
+  want register-source-map-json(session, map-json)
+
+  firm breakpoint-request
+    text
+      {"seq":2,"type":"request","command":"setBreakpoints","arguments":{"source":{"path":"src/app.fate"},"breakpoints":[{"line":18}]}}
+
+  firm reply, handle-dap-request(session, breakpoint-request)
+  firm parsed, parse(reply.response)
+
+  want is-object(parsed)
+  want as-boolean(get-field(parsed, 'success'))
+
+  firm breakpoints, get-field(get-field(parsed, 'body'), 'breakpoints')
+
+  want is-same(array-size(breakpoints), 1)
+
+  firm first-breakpoint, array-item(breakpoints, 0)
+
+  want as-boolean(get-field(first-breakpoint, 'verified'))
+  want
+    is-same as-text(get-field(first-breakpoint, 'generatedFile'))
+      'host/.debug/app.rs'
+  want
+    is-same(as-number(get-field(first-breakpoint, 'generatedLine')), 42)
+  want is-above(session.outbound-lldb-frames.length, 0)
+
+  firm last-wire
+    session.outbound-lldb-frames.get
+      subtract(session.outbound-lldb-frames.length, 1)
+
+  firm decoded, decode-dap-text(last-wire)
+
+  want is-same(decoded.frames.length, 1)
+
+  firm lldb-request, parse(decoded.frames.get(0))
+  firm lldb-arguments, get-field(lldb-request, 'arguments')
+  firm lldb-source, get-field(lldb-arguments, 'source')
+  firm lldb-breakpoints, get-field(lldb-arguments, 'breakpoints')
+
+  want
+    is-same(as-text(get-field(lldb-request, 'command')), 'setBreakpoints')
+  want
+    is-same(as-text(get-field(lldb-source, 'path')), 'host/.debug/app.rs')
+  want is-same(array-size(lldb-breakpoints), 1)
+  want
+    is-same as-number(get-field(array-item(lldb-breakpoints, 0), 'line'))
+      42

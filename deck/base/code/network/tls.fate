@@ -1,7 +1,24 @@
-# Shared TLS configuration and standalone TCP-to-TLS upgrade
-# API (`@fate/base/network/tls`) used by TCP, HTTP, SMTP
-# STARTTLS, PostgreSQL SSLRequest, and WebSocket transports.
+# Shared TLS configuration, portable policy planning, PEM-to-DER
+# boundary validation, cross-stack native error normalization,
+# and standalone TCP-to-TLS upgrade API
+# (`@fate/base/network/tls`) used by TCP, HTTP, SMTP STARTTLS,
+# PostgreSQL SSLRequest, and WebSocket transports.
 mark stable
+
+load @fate/base/bit
+  find bitwise-and
+  find shift-left
+
+load @fate/base/bytes
+  find byte-at-or
+  find bytes
+  find from-text
+  find length, name der-byte-count
+
+load @fate/base/encoding/pem
+  find parse-pem-certificates-der
+  find parse-pem-private-key-der
+  find pem-error
 
 load @fate/base/list
   find list
@@ -18,31 +35,98 @@ load @fate/base/result
 
 load @fate/base/text
   find contains
-  find trim
+  find to-lower-case
+
+# Minimum TLS protocol version accepted during handshake.
+form tls-protocol-version
+  case tls-1-2
+  case tls-1-3
+
+# Portable root certificate trust store policy shared across
+# rustls, Node OpenSSL, Apple Security, and JVM JSSE backends.
+form tls-trust-store
+  case platform-roots
+  case bundled-roots
+  case pinned-roots
+    link certificates, like list bytes
+
+# Validated client TLS configuration with canonical DER
+# certificates and keys ready for any native TLS backend.
+form prepared-client-tls-plan
+  link server-name, like text
+  link minimum-version, like tls-protocol-version
+  link trust-store, like tls-trust-store
+  link alpn-protocols, like list text
+  link client-certificates-der, like list bytes
+  link client-key-der, like maybe bytes
+  link verify-peer, like boolean
+
+# Validated server TLS configuration with canonical DER
+# certificate chain, private key, and optional mTLS client trust
+# store ready for any native TLS backend.
+form prepared-server-tls-plan
+  link minimum-version, like tls-protocol-version
+  link certificates-der, like list bytes
+  link key-der, like bytes
+  link alpn-protocols, like list text
+  link require-client-certificate, like boolean
+  link client-trust-store, like maybe tls-trust-store
 
 form tls-options
-  link certificate-path
-    like maybe
-      like text
+  link certificate-path, like maybe text
     fall make none
-  link key-path
-    like maybe
-      like text
+
+  link key-path, like maybe text
     fall make none
-  link server-name
-    like maybe
-      like text
+
+  link server-name, like maybe text
     fall make none
+
   link verify-peer, like boolean
     fall true
 
+  link trust-store, like tls-trust-store
+    fall make tls-trust-store.platform-roots
+
+  link minimum-version, like tls-protocol-version
+    fall make tls-protocol-version.tls-1-2
+
+  link alpn-protocols, like list text
+    fall make list
+
+  link ca-certificates-pem, like maybe text
+    fall make none
+
+  link certificate-pem, like maybe text
+    fall make none
+
+  link key-pem, like maybe text
+    fall make none
+
 form tls-server-options
   link certificate-path, like text
+    fall ''
+
   link key-path, like text
-  link alpn-protocols, like list, like text
+    fall ''
+
+  link alpn-protocols, like list text
     fall make list
+
   link require-client-certificate, like boolean
     fall false
+
+  link minimum-version, like tls-protocol-version
+    fall make tls-protocol-version.tls-1-2
+
+  link certificate-pem, like maybe text
+    fall make none
+
+  link key-pem, like maybe text
+    fall make none
+
+  link client-ca-certificates-pem, like maybe text
+    fall make none
 
 form tls-error
   case invalid-server-name
@@ -56,6 +140,27 @@ form tls-error
   case io-failed
     link reason, like text
   case closed
+    link reason, like text
+  case invalid-pem
+    link reason, like text
+  case invalid-certificate
+    link reason, like text
+  case untrusted-certificate
+    link server-name, like text
+    link reason, like text
+    link native-detail, like text
+  case certificate-expired
+    link server-name, like text
+    link reason, like text
+    link native-detail, like text
+  case hostname-mismatch
+    link server-name, like text
+    link reason, like text
+    link native-detail, like text
+  case unsupported-protocol-version
+    link reason, like text
+    link native-detail, like text
+  case unsupported-platform
     link reason, like text
 
   task describe
@@ -73,6 +178,20 @@ form tls-error
         back 'TLS stream I/O failed: {self.reason}'
       case closed
         back 'TLS stream closed: {self.reason}'
+      case invalid-pem
+        back 'invalid TLS PEM data: {self.reason}'
+      case invalid-certificate
+        back 'invalid TLS certificate: {self.reason}'
+      case untrusted-certificate
+        back 'untrusted TLS certificate for "{self.server-name}": {self.reason}'
+      case certificate-expired
+        back 'expired or not-yet-valid TLS certificate for "{self.server-name}": {self.reason}'
+      case hostname-mismatch
+        back 'TLS certificate hostname mismatch for "{self.server-name}": {self.reason}'
+      case unsupported-protocol-version
+        back 'unsupported TLS protocol version: {self.reason}'
+      case unsupported-platform
+        back 'TLS is unsupported on this platform: {self.reason}'
 
 # A TLS-authenticated encrypted stream wrapping a TCP
 # `connection`.
@@ -89,13 +208,11 @@ form tls-stream
 
   task read, mark async
     take self
-    like result
-      like text
-      like tls-error
+    like result text, tls-error
 
     fork
       mark unsafe
-      firm chunk, call self.connection.read, wait true
+      firm chunk, self.connection.read(wait true)
 
       back
         make okay
@@ -103,6 +220,7 @@ form tls-stream
 
     halt take
       take problem
+
       back
         make error
           bind value
@@ -112,9 +230,7 @@ form tls-stream
   task write, mark async
     take self
     take data, like text
-    like result
-      like number
-      like tls-error
+    like result number, tls-error
 
     fork
       mark unsafe
@@ -126,6 +242,7 @@ form tls-stream
 
     halt take
       take problem
+
       back
         make error
           bind value
@@ -135,7 +252,572 @@ form tls-stream
   task close, mark async
     take self
 
-    call self.connection.close, wait true
+    self.connection.close(wait true)
+
+task read-octet, mark private
+  take raw-bytes, like bytes
+  take index, like number
+  like number
+
+  back
+    byte-at-or
+      bind value, raw-bytes
+      bind index
+      bind fallback, 0
+
+task describe-pem-error, mark private
+  take failure, like pem-error
+  like text
+
+  sift failure
+    case empty-input
+      take message
+      back message
+    case invalid-label
+      take message
+      back message
+    case malformed-boundary
+      take message
+      back message
+    case nested-begin
+      take message
+      back message
+    case mismatched-end
+      take message
+      back message
+    case unterminated-block
+      take message
+      back message
+    case empty-body
+      take message
+      back message
+    case invalid-base64
+      take message
+      back message
+    case trailing-garbage
+      take message
+      back message
+
+task has-non-empty-maybe-text, mark private
+  take candidate, like maybe text
+  like boolean
+
+  sift candidate
+    case some
+      take value, name text-value
+      back is-present(text-value.trim())
+    case none
+      back false
+
+task is-valid-server-name, mark private
+  take raw, like text
+  like boolean
+
+  firm cleaned, raw.trim()
+  firm encoded, from-text(cleaned)
+  firm total, der-byte-count(encoded)
+
+  case or(is-same(total, 0), is-above(total, 255))
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet, read-octet(encoded, index)
+
+    case
+      or
+        is-below(octet, 33)
+        is-above(octet, 126)
+        is-same(octet, 47)
+        is-same(octet, 92)
+        is-same(octet, 63)
+        is-same(octet, 35)
+        is-same(octet, 64)
+
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+task is-valid-alpn-protocol, mark private
+  take protocol, like text
+  like boolean
+
+  firm encoded, from-text(protocol)
+  firm total, der-byte-count(encoded)
+
+  case or(is-same(total, 0), is-above(total, 255))
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet, read-octet(encoded, index)
+
+    case or(is-below(octet, 33), is-above(octet, 126))
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+task validate-alpn-protocols, mark private
+  take server-name, like text
+  take protocols, like list text
+  like result list(text), tls-error
+
+  flex validated, like list text
+    make list
+
+  walk protocols
+    take protocol
+
+    case not(is-valid-alpn-protocol(protocol))
+      back
+        make error
+          bind value
+            make tls-error.handshake-failed
+              bind server-name
+              bind reason
+                'ALPN protocol label must be 1 to 255 printable ASCII bytes'
+
+    validated.push(protocol)
+
+  back
+    make okay
+      bind value, validated
+
+# Validate one canonical ASN.1 DER Tag-Length-Value element
+# within `[offset, limit)` according to ITU-T X.690 §10–§11,
+# enforcing bounded recursion depth and returning the exact next
+# byte offset.
+task validate-der-tlv-range, mark private
+  take raw-bytes, like bytes
+  take offset, like number
+  take limit, like number
+  take remaining-depth, like number
+  like result number, text
+
+  case is-maximum(remaining-depth, 0)
+    back
+      make error
+        bind value, 'ASN.1 DER nesting depth exceeds limit of 32'
+
+  case is-minimum(offset, limit)
+    back
+      make error
+        bind value, 'truncated ASN.1 DER TLV header'
+
+  firm tag, read-octet(raw-bytes, offset)
+  flex cursor, add(offset, 1)
+
+  case is-same(bitwise-and(tag, 31), 31)
+    case is-minimum(cursor, limit)
+      back
+        make error
+          bind value, 'truncated ASN.1 DER high-tag-number field'
+
+    firm first-tag-octet, read-octet(raw-bytes, cursor)
+
+    case is-same(first-tag-octet, 128)
+      back
+        make error
+          bind value, 'non-canonical ASN.1 DER high-tag-number leading zero'
+
+    flex tag-octets, 0
+    flex tag-finished, false
+    flex tag-step, 0
+
+    walk case, is-below(tag-step, 4)
+      case not(tag-finished)
+        case is-minimum(cursor, limit)
+          back
+            make error
+              bind value, 'truncated ASN.1 DER high-tag-number continuation'
+
+        firm next-tag-octet, read-octet(raw-bytes, cursor)
+        save cursor, add(cursor, 1)
+        save tag-octets, add(tag-octets, 1)
+
+        case is-same(bitwise-and(next-tag-octet, 128), 0)
+          save tag-finished, true
+
+      save tag-step, add(tag-step, 1)
+
+    case not(tag-finished)
+      back
+        make error
+          bind value, 'ASN.1 DER high-tag-number exceeds 4 octets'
+
+    case
+      and
+        is-same(tag-octets, 1)
+        is-below(first-tag-octet, 31)
+
+      back
+        make error
+          bind value, 'non-canonical ASN.1 DER high-tag-number below 31'
+
+  case is-minimum(cursor, limit)
+    back
+      make error
+        bind value, 'truncated ASN.1 DER length field'
+
+  firm first-length, read-octet(raw-bytes, cursor)
+
+  save cursor, add(cursor, 1)
+  flex content-length, 0
+
+  fork
+    case is-below(first-length, 128)
+      save content-length, first-length
+    case is-same(first-length, 128)
+      back
+        make error
+          bind value, 'indefinite ASN.1 length is forbidden in DER'
+    case is-same(first-length, 255)
+      back
+        make error
+          bind value, 'reserved ASN.1 length octet 0xFF is invalid'
+    miss
+      firm length-octets, subtract(first-length, 128)
+
+      case
+        or
+          is-above(length-octets, 4)
+          is-above(add(cursor, length-octets), limit)
+
+        back
+          make error
+            bind value, 'invalid or truncated ASN.1 DER long-form length'
+
+      case is-same(read-octet(raw-bytes, cursor), 0)
+        back
+          make error
+            bind value, 'non-canonical ASN.1 DER length with leading zero octet'
+
+      flex length-index, 0
+
+      walk case, is-below(length-index, length-octets)
+        firm next-length-octet, read-octet(raw-bytes, add(cursor, length-index))
+
+        save content-length
+          add(multiply(content-length, 256), next-length-octet)
+
+        save length-index, add(length-index, 1)
+
+      case is-below(content-length, 128)
+        back
+          make error
+            bind value, 'non-canonical ASN.1 DER long-form length below 128'
+
+      save cursor, add(cursor, length-octets)
+
+  firm value-end, add(cursor, content-length)
+
+  case is-above(value-end, limit)
+    back
+      make error
+        bind value, 'ASN.1 DER value extends past buffer end'
+
+  firm is-constructed, is-different(bitwise-and(tag, 32), 0)
+
+  fork
+    case is-constructed
+      flex child-cursor, cursor
+      firm child-budget, subtract(value-end, cursor)
+      flex child-step, 0
+
+      walk case, is-below(child-step, child-budget)
+        case is-minimum(child-cursor, value-end)
+          halt
+
+        firm child-result
+          validate-der-tlv-range
+            bind raw-bytes
+            bind offset, child-cursor
+            bind limit, value-end
+            bind remaining-depth, subtract(remaining-depth, 1)
+
+        sift child-result
+          case error
+            take value, name child-reason
+
+            back
+              make error
+                bind value, child-reason
+
+          case okay
+            take value, name next-child-cursor
+
+            case is-maximum(next-child-cursor, child-cursor)
+              back
+                make error
+                  bind value, 'ASN.1 DER child failed to advance cursor'
+
+            save child-cursor, next-child-cursor
+
+        save child-step, add(child-step, 1)
+
+      case is-different(child-cursor, value-end)
+        back
+          make error
+            bind value, 'ASN.1 DER constructed element has misaligned child bounds'
+    case is-same(tag, 1)
+      case is-different(content-length, 1)
+        back
+          make error
+            bind value, 'ASN.1 DER BOOLEAN must be exactly 1 byte'
+
+      firm boolean-byte, read-octet(raw-bytes, cursor)
+
+      case
+        and
+          is-different(boolean-byte, 0)
+          is-different(boolean-byte, 255)
+
+        back
+          make error
+            bind value, 'non-canonical ASN.1 DER BOOLEAN value'
+    case is-same(tag, 2)
+      case is-same(content-length, 0)
+        back
+          make error
+            bind value, 'ASN.1 DER INTEGER cannot be empty'
+
+      case is-minimum(content-length, 2)
+        firm first-integer-byte, read-octet(raw-bytes, cursor)
+        firm second-integer-byte, read-octet(raw-bytes, add(cursor, 1))
+
+        case
+          or
+            and
+              is-same(first-integer-byte, 0)
+              is-below(second-integer-byte, 128)
+            and
+              is-same(first-integer-byte, 255)
+              is-minimum(second-integer-byte, 128)
+
+          back
+            make error
+              bind value, 'non-canonical ASN.1 DER INTEGER encoding'
+    case is-same(tag, 3)
+      case is-same(content-length, 0)
+        back
+          make error
+            bind value, 'ASN.1 DER BIT STRING cannot be empty'
+
+      firm unused-bits, read-octet(raw-bytes, cursor)
+
+      case is-above(unused-bits, 7)
+        back
+          make error
+            bind value, 'ASN.1 DER BIT STRING unused bits exceed 7'
+
+      case
+        and
+          is-same(content-length, 1)
+          is-different(unused-bits, 0)
+
+        back
+          make error
+            bind value, 'empty ASN.1 DER BIT STRING must have zero unused bits'
+
+      case
+        and
+          is-above(unused-bits, 0)
+          is-above(content-length, 1)
+
+        firm final-octet, read-octet(raw-bytes, subtract(value-end, 1))
+        firm unused-mask, subtract(shift-left(1, unused-bits), 1)
+
+        case is-different(bitwise-and(final-octet, unused-mask), 0)
+          back
+            make error
+              bind value
+                'non-canonical ASN.1 DER BIT STRING has non-zero unused bits'
+    case is-same(tag, 5)
+      case is-different(content-length, 0)
+        back
+          make error
+            bind value, 'ASN.1 DER NULL must have zero length'
+
+  back
+    make okay
+      bind value, value-end
+
+task validate-canonical-der-sequence, mark private
+  take raw-bytes, like bytes
+  take subject-label, like text
+  like result boolean, text
+
+  firm total, der-byte-count(raw-bytes)
+
+  case is-below(total, 2)
+    back
+      make error
+        bind value, '{subject-label} DER payload is empty or truncated'
+
+  case is-different(read-octet(raw-bytes, 0), 48)
+    back
+      make error
+        bind value
+          '{subject-label} DER payload must start with an ASN.1 SEQUENCE (0x30)'
+
+  case
+    and
+      is-same(total, 2)
+      is-same(read-octet(raw-bytes, 1), 0)
+
+    back
+      make error
+        bind value, '{subject-label} DER SEQUENCE cannot be empty'
+
+  firm checked
+    validate-der-tlv-range
+      bind raw-bytes
+      bind offset, 0
+      bind limit, total
+      bind remaining-depth, 32
+
+  sift checked
+    case error
+      take value, name failure-reason
+
+      back
+        make error
+          bind value, '{subject-label} DER is non-canonical: {failure-reason}'
+
+    case okay
+      take value, name consumed
+
+      case is-different(consumed, total)
+        back
+          make error
+            bind value
+              '{subject-label} DER contains trailing bytes after top-level SEQUENCE'
+
+      back
+        make okay
+          bind value, true
+
+task validate-der-certificate-list, mark private
+  take certificates, like list bytes
+  take subject-label, like text
+  like result list(bytes), tls-error
+
+  case is-absent(certificates)
+    back
+      make error
+        bind value
+          make tls-error.invalid-certificate
+            bind reason
+              '{subject-label} list must contain at least one certificate'
+
+  flex validated-count, 0
+
+  walk certificates
+    take certificate-bytes
+
+    firm checked
+      validate-canonical-der-sequence
+        bind raw-bytes, certificate-bytes
+        bind subject-label
+
+    sift checked
+      case error
+        take value, name failure-reason
+
+        back
+          make error
+            bind value
+              make tls-error.invalid-certificate
+                bind reason, failure-reason
+
+      case okay
+        save validated-count, add(validated-count, 1)
+
+  case is-different(validated-count, certificates.length)
+    back
+      make error
+        bind value
+          make tls-error.invalid-certificate
+            bind reason, '{subject-label} validation count mismatch'
+
+  back
+    make okay
+      bind value, certificates
+
+task parse-validated-pem-certificates, mark private
+  take source-pem, like text
+  take subject-label, like text
+  like result list(bytes), tls-error
+
+  firm parsed, parse-pem-certificates-der(source-pem)
+
+  sift parsed
+    case error
+      take value, name pem-failure
+
+      firm pem-reason, describe-pem-error(pem-failure)
+
+      back
+        make error
+          bind value
+            make tls-error.invalid-pem
+              bind reason, pem-reason
+
+    case okay
+      take value, name decoded-list
+
+      back
+        validate-der-certificate-list
+          bind certificates, decoded-list
+          bind subject-label
+
+task parse-validated-pem-private-key, mark private
+  take source-pem, like text
+  take subject-label, like text
+  like result bytes, tls-error
+
+  firm parsed, parse-pem-private-key-der(source-pem)
+
+  sift parsed
+    case error
+      take value, name pem-failure
+
+      firm pem-reason, describe-pem-error(pem-failure)
+
+      back
+        make error
+          bind value
+            make tls-error.invalid-pem
+              bind reason, pem-reason
+
+    case okay
+      take value, name key-block
+
+      firm checked
+        validate-canonical-der-sequence
+          bind raw-bytes, key-block.data
+          bind subject-label
+
+      sift checked
+        case error
+          take value, name der-reason
+
+          back
+            make error
+              bind value
+                make tls-error.invalid-pem
+                  bind reason, der-reason
+
+        case okay
+          back
+            make okay
+              bind value, key-block.data
 
 task default-tls-options
   like tls-options
@@ -146,50 +828,190 @@ task default-tls-options
       bind key-path, make none
       bind server-name, make none
       bind verify-peer, true
+      bind trust-store, make tls-trust-store.platform-roots
+      bind minimum-version, make tls-protocol-version.tls-1-2
+      bind alpn-protocols, make list
+      bind ca-certificates-pem, make none
+      bind certificate-pem, make none
+      bind key-pem, make none
 
-task is-valid-server-name, mark private
-  take raw, like text
+# Build strict client TLS options enforcing TLS 1.3 minimum,
+# peer verification, and consistent bundled WebPKI root CAs
+# across every target backend.
+task strict-tls-options
+  take server-name, like text
+  like tls-options
+
+  firm cleaned, server-name.trim()
+
+  flex resolved-server-name, like maybe text
+    make none
+
+  case is-present(cleaned)
+    save resolved-server-name
+      make some
+        bind value, cleaned
+
+  back
+    make tls-options
+      bind certificate-path, make none
+      bind key-path, make none
+      bind server-name, resolved-server-name
+      bind verify-peer, true
+      bind trust-store, make tls-trust-store.bundled-roots
+      bind minimum-version, make tls-protocol-version.tls-1-3
+      bind alpn-protocols, make list
+      bind ca-certificates-pem, make none
+      bind certificate-pem, make none
+      bind key-pem, make none
+
+# Build client TLS options pinned to one or more canonical DER
+# root CA certificates decoded from `ca-certificates-pem`.
+task pinned-tls-options
+  take server-name, like text
+  take ca-certificates-pem, like text
+  like result tls-options, tls-error
+
+  firm cleaned, server-name.trim()
+
+  case not(is-valid-server-name(cleaned))
+    back
+      make error
+        bind value
+          make tls-error.invalid-server-name
+            bind server-name, cleaned
+            bind reason
+              'server name must be a non-empty ASCII hostname without whitespace'
+
+  firm validated-roots
+    parse-validated-pem-certificates
+      bind source-pem, ca-certificates-pem
+      bind subject-label, 'pinned CA certificate'
+
+  sift validated-roots
+    case error
+      take value, name root-failure
+
+      back
+        make error
+          bind value, root-failure
+
+    case okay
+      take value, name canonical-roots
+
+      back
+        make okay
+          bind value
+            make tls-options
+              bind certificate-path, make none
+              bind key-path, make none
+              bind server-name
+                make some
+                  bind value, cleaned
+              bind verify-peer, true
+              bind trust-store
+                make tls-trust-store.pinned-roots
+                  bind certificates, canonical-roots
+              bind minimum-version, make tls-protocol-version.tls-1-2
+              bind alpn-protocols, make list
+              bind ca-certificates-pem
+                make some
+                  bind value, ca-certificates-pem
+              bind certificate-pem, make none
+              bind key-pem, make none
+
+task is-pinned-trust-store, mark private
+  take store, like tls-trust-store
   like boolean
 
-  firm cleaned, trim(raw)
+  sift store
+    case pinned-roots
+      back true
+    case platform-roots
+      back false
+    case bundled-roots
+      back false
 
-  case
-    or
-      is-absent(cleaned)
-      contains(cleaned, ' ')
-      contains(cleaned, '\n')
-      contains(cleaned, '\r')
-
-    back false
-
-  back true
-
-# Upgrade a TCP `stream` to a client-authenticated `tls-stream`
-# targeting `server-name`. Fails closed when `server-name` is
-# invalid, when caller requests TLS options that `tcp-connect`
-# cannot enforce (`verify-peer: false`, custom client cert/key,
-# or an SNI override differing from `stream.host`), or when TLS
-# negotiation cannot complete (never returns an unencrypted
-# stream as TLS).
-task upgrade-client, mark async
-  take stream, like connection
-  take server-name, like text
+task resolve-client-trust-store, mark private
   take options, like tls-options
-    fall make tls-options
-  like result
-    like tls-stream
-    like tls-error
+  like result tls-trust-store, tls-error
 
-  flex target-name, trim(server-name)
-
-  sift options.server-name
+  sift options.ca-certificates-pem
     case some
-      take value, name override-name
+      take value, name ca-pem-text
 
-      case is-present(trim(override-name))
-        save target-name, trim(override-name)
+      firm validated-ca
+        parse-validated-pem-certificates
+          bind source-pem, ca-pem-text
+          bind subject-label, 'CA certificate'
+
+      sift validated-ca
+        case error
+          take value, name ca-failure
+
+          back
+            make error
+              bind value, ca-failure
+
+        case okay
+          take value, name canonical-ca-roots
+
+          back
+            make okay
+              bind value
+                make tls-trust-store.pinned-roots
+                  bind certificates, canonical-ca-roots
+
     case none
-      firm keep-name, true
+      sift options.trust-store
+        case pinned-roots
+          take certificates, name configured-roots
+
+          firm validated-configured
+            validate-der-certificate-list
+              bind certificates, configured-roots
+              bind subject-label, 'pinned root certificate'
+
+          sift validated-configured
+            case error
+              take value, name configured-failure
+
+              back
+                make error
+                  bind value, configured-failure
+
+            case okay
+              take value, name canonical-configured
+
+              back
+                make okay
+                  bind value
+                    make tls-trust-store.pinned-roots
+                      bind certificates, canonical-configured
+
+        case platform-roots
+          back
+            make okay
+              bind value, make tls-trust-store.platform-roots
+
+        case bundled-roots
+          back
+            make okay
+              bind value, make tls-trust-store.bundled-roots
+
+# Validate client TLS policy and convert any PEM CA bundle or
+# client mTLS certificate and private key into canonical ASN.1
+# DER before crossing into any native TLS backend.
+task prepare-client-tls-plan
+  take fallback-host, like text
+  take options, like tls-options
+  like result prepared-client-tls-plan, tls-error
+
+  flex target-name, fallback-host.trim()
+  firm override-name, options.server-name.unwrap-or('')
+
+  case is-present(override-name.trim())
+    save target-name, override-name.trim()
 
   case not(is-valid-server-name(target-name))
     back
@@ -197,7 +1019,8 @@ task upgrade-client, mark async
         bind value
           make tls-error.invalid-server-name
             bind server-name, target-name
-            bind reason, 'server name must be a non-empty hostname without whitespace'
+            bind reason
+              'server name must be a non-empty ASCII hostname without whitespace'
 
   case not(options.verify-peer)
     back
@@ -205,44 +1028,537 @@ task upgrade-client, mark async
         bind value
           make tls-error.handshake-failed
             bind server-name, target-name
-            bind reason, 'disabling peer certificate verification is not supported; refusing insecure TLS configuration'
+            bind reason
+              'disabling peer certificate verification is not supported; refusing insecure TLS configuration'
 
-  flex has-client-certificate, false
-  sift options.certificate-path
+  firm alpn-checked
+    validate-alpn-protocols
+      bind server-name, target-name
+      bind protocols, options.alpn-protocols
+
+  flex validated-alpn, like list text
+    make list
+
+  sift alpn-checked
+    case error
+      take value, name alpn-failure
+
+      back
+        make error
+          bind value, alpn-failure
+
+    case okay
+      take value, name clean-alpn
+      save validated-alpn, clean-alpn
+
+  flex resolved-trust-store, like tls-trust-store
+    options.trust-store
+
+  firm trust-checked, resolve-client-trust-store(options)
+
+  sift trust-checked
+    case error
+      take value, name trust-failure
+
+      back
+        make error
+          bind value, trust-failure
+
+    case okay
+      take value, name validated-trust-store
+      save resolved-trust-store, validated-trust-store
+
+  firm has-certificate-path
+    has-non-empty-maybe-text(options.certificate-path)
+
+  firm has-key-path, has-non-empty-maybe-text(options.key-path)
+
+  case
+    or
+      and has-certificate-path, not(has-key-path)
+      and not(has-certificate-path), has-key-path
+
+    back
+      make error
+        bind value
+          make tls-error.missing-credentials
+            bind reason
+              'client certificate-path and key-path must both be provided'
+
+  firm has-certificate-pem, options.certificate-pem.is-some()
+  firm has-key-pem, options.key-pem.is-some()
+
+  case and(has-certificate-pem, not(has-key-pem))
+    back
+      make error
+        bind value
+          make tls-error.missing-credentials
+            bind reason, 'client certificate-pem requires matching key-pem'
+
+  case and(not(has-certificate-pem), has-key-pem)
+    back
+      make error
+        bind value
+          make tls-error.missing-credentials
+            bind reason, 'client key-pem requires matching certificate-pem'
+
+  flex resolved-client-certificates, like list bytes
+    make list
+
+  flex resolved-client-key, like maybe bytes
+    make none
+
+  case has-certificate-pem
+    firm validated-client-certificates
+      parse-validated-pem-certificates
+        bind source-pem, options.certificate-pem.unwrap()
+        bind subject-label, 'client certificate'
+
+    sift validated-client-certificates
+      case error
+        take value, name client-certificate-failure
+
+        back
+          make error
+            bind value, client-certificate-failure
+
+      case okay
+        take value, name canonical-client-certificates
+        save resolved-client-certificates, canonical-client-certificates
+
+  case has-key-pem
+    firm validated-client-key
+      parse-validated-pem-private-key
+        bind source-pem, options.key-pem.unwrap()
+        bind subject-label, 'client private key'
+
+    sift validated-client-key
+      case error
+        take value, name client-key-failure
+
+        back
+          make error
+            bind value, client-key-failure
+
+      case okay
+        take value, name canonical-client-key
+
+        save resolved-client-key
+          make some
+            bind value, canonical-client-key
+
+  back
+    make okay
+      bind value
+        make prepared-client-tls-plan
+          bind server-name, target-name
+          bind minimum-version, options.minimum-version
+          bind trust-store, resolved-trust-store
+          bind alpn-protocols, validated-alpn
+          bind client-certificates-der, resolved-client-certificates
+          bind client-key-der, resolved-client-key
+          bind verify-peer, options.verify-peer
+
+# Validate server TLS policy and convert PEM certificate chain,
+# private key, and optional client CA bundle into canonical
+# ASN.1 DER before crossing into any native TLS backend.
+task prepare-server-tls-plan
+  take options, like tls-server-options
+  like result prepared-server-tls-plan, tls-error
+
+  firm alpn-checked
+    validate-alpn-protocols
+      bind server-name, ''
+      bind protocols, options.alpn-protocols
+
+  flex validated-alpn, like list text
+    make list
+
+  sift alpn-checked
+    case error
+      take value, name alpn-failure
+
+      back
+        make error
+          bind value, alpn-failure
+
+    case okay
+      take value, name clean-alpn
+      save validated-alpn, clean-alpn
+
+  firm has-certificate-pem, options.certificate-pem.is-some()
+  firm has-key-pem, options.key-pem.is-some()
+
+  case and(has-certificate-pem, not(has-key-pem))
+    back
+      make error
+        bind value
+          make tls-error.missing-credentials
+            bind reason, 'server certificate-pem requires matching key-pem'
+
+  case and(not(has-certificate-pem), has-key-pem)
+    back
+      make error
+        bind value
+          make tls-error.missing-credentials
+            bind reason, 'server key-pem requires matching certificate-pem'
+
+  case and(not(has-certificate-pem), not(has-key-pem))
+    firm has-certificate-path, is-present(options.certificate-path.trim())
+    firm has-key-path, is-present(options.key-path.trim())
+
+    case or(not(has-certificate-path), not(has-key-path))
+      back
+        make error
+          bind value
+            make tls-error.missing-credentials
+              bind reason
+                'both certificate-pem and key-pem (or certificate-path and key-path) are required for server TLS'
+
+    back
+      make error
+        bind value
+          make tls-error.missing-credentials
+            bind reason
+              'prepare-server-tls-plan requires inline certificate-pem and key-pem; read certificate-path and key-path into PEM text first'
+
+  flex resolved-certificates, like list bytes
+    make list
+
+  sift options.certificate-pem
     case some
-      take value, name certificate-value
-      case is-present(trim(certificate-value))
-        save has-client-certificate, true
-    case none
-      firm no-cert-override, true
+      take value, name server-certificate-pem
 
-  flex has-client-key, false
-  sift options.key-path
+      firm validated-certificates
+        parse-validated-pem-certificates
+          bind source-pem, server-certificate-pem
+          bind subject-label, 'server certificate'
+
+      sift validated-certificates
+        case error
+          take value, name server-certificate-failure
+
+          back
+            make error
+              bind value, server-certificate-failure
+
+        case okay
+          take value, name canonical-certificates
+          save resolved-certificates, canonical-certificates
+
+    case none
+      back
+        make error
+          bind value
+            make tls-error.missing-credentials
+              bind reason, 'server certificate-pem is required'
+
+  flex resolved-key, like bytes
+    from-text('')
+
+  sift options.key-pem
     case some
-      take value, name key-value
-      case is-present(trim(key-value))
-        save has-client-key, true
-    case none
-      firm no-key-override, true
+      take value, name server-key-pem
 
-  case or(has-client-certificate, has-client-key)
+      firm validated-key
+        parse-validated-pem-private-key
+          bind source-pem, server-key-pem
+          bind subject-label, 'server private key'
+
+      sift validated-key
+        case error
+          take value, name server-key-failure
+
+          back
+            make error
+              bind value, server-key-failure
+
+        case okay
+          take value, name canonical-key
+          save resolved-key, canonical-key
+
+    case none
+      back
+        make error
+          bind value
+            make tls-error.missing-credentials
+              bind reason, 'server key-pem is required'
+
+  flex resolved-client-trust, like maybe tls-trust-store
+    make none
+
+  sift options.client-ca-certificates-pem
+    case some
+      take value, name client-ca-pem
+
+      firm validated-client-ca
+        parse-validated-pem-certificates
+          bind source-pem, client-ca-pem
+          bind subject-label, 'client CA certificate'
+
+      sift validated-client-ca
+        case error
+          take value, name client-ca-failure
+
+          back
+            make error
+              bind value, client-ca-failure
+
+        case okay
+          take value, name canonical-client-ca
+
+          save resolved-client-trust
+            make some
+              bind value
+                make tls-trust-store.pinned-roots
+                  bind certificates, canonical-client-ca
+
+    case none
+      case options.require-client-certificate
+        back
+          make error
+            bind value
+              make tls-error.missing-credentials
+                bind reason
+                  'require-client-certificate requires client-ca-certificates-pem trust store'
+
+  back
+    make okay
+      bind value
+        make prepared-server-tls-plan
+          bind minimum-version, options.minimum-version
+          bind certificates-der, resolved-certificates
+          bind key-der, resolved-key
+          bind alpn-protocols, validated-alpn
+          bind require-client-certificate, options.require-client-certificate
+          bind client-trust-store, resolved-client-trust
+
+# Normalize native TLS error strings from rustls, Node OpenSSL,
+# Apple Security / NIOSSL, and JVM JSSE into identical portable
+# `tls-error` variants while preserving `native-detail`.
+task classify-native-tls-error
+  take server-name, like text
+  take raw-message, like text
+  like tls-error
+
+  firm target-name, server-name.trim()
+  firm lowered, to-lower-case(raw-message)
+
+  case
+    or
+      contains(lowered, 'tls_unsupported')
+      contains(lowered, 'tls is not supported')
+      contains(lowered, 'tls unsupported')
+
+    back
+      make tls-error.unsupported-platform
+        bind reason, 'native TLS transport is not supported on this platform'
+
+  case
+    or
+      contains(lowered, 'notvalidforname')
+      contains(lowered, 'err_tls_cert_altname_invalid')
+      contains(lowered, 'hostname/ip does not match')
+      contains(lowered, 'errsslhostnamemismatch')
+      contains(lowered, 'cssmerr_tp_verify_action_failed')
+      contains(lowered, 'no subject alternative')
+      contains(lowered, 'no name matching')
+      contains(lowered, 'https hostname wrong')
+      contains(lowered, 'hostname mismatch')
+
+    back
+      make tls-error.hostname-mismatch
+        bind server-name, target-name
+        bind reason, 'peer certificate does not match requested server name'
+        bind native-detail, raw-message
+
+  case
+    or
+      contains(lowered, 'notvalidyet')
+      contains(lowered, 'cert_has_expired')
+      contains(lowered, 'cert_not_yet_valid')
+      contains(lowered, 'errsslcertexpired')
+      contains(lowered, 'errsslcertnotyetvalid')
+      contains(lowered, 'certificateexpiredexception')
+      contains(lowered, 'certificatenotyetvalidexception')
+      contains(lowered, 'certificate has expired')
+      contains(lowered, 'certificate is not yet valid')
+      contains(lowered, 'expired')
+
+    back
+      make tls-error.certificate-expired
+        bind server-name, target-name
+        bind reason, 'peer certificate is expired or not yet valid'
+        bind native-detail, raw-message
+
+  case
+    or
+      contains(lowered, 'unknownissuer')
+      contains(lowered, 'badsignature')
+      contains(lowered, 'invalidcertificate')
+      contains(lowered, 'unable_to_verify_leaf_signature')
+      contains(lowered, 'depth_zero_self_signed_cert')
+      contains(lowered, 'self_signed_cert_in_chain')
+      contains(lowered, 'unable_to_get_issuer_cert')
+      contains(lowered, 'self-signed certificate')
+      contains(lowered, 'self signed certificate')
+      contains(lowered, 'errsslxcertchaininvalid')
+      contains(lowered, 'errsslunknownrootcert')
+      contains(lowered, 'errsslnorootcert')
+      contains(lowered, 'untrusted')
+      contains(lowered, 'pkix path building failed')
+      contains(lowered, 'certpathvalidatorexception')
+      contains(lowered, 'unable to find valid certification path')
+
+    back
+      make tls-error.untrusted-certificate
+        bind server-name, target-name
+        bind reason
+          'peer certificate chain is not trusted by configured trust store'
+        bind native-detail, raw-message
+
+  case
+    or
+      contains(lowered, 'protocolversion')
+      contains(lowered, 'protocol_version')
+      contains(lowered, 'err_ssl_unsupported_protocol')
+      contains(lowered, 'wrong version number')
+      contains(lowered, 'no protocols available')
+      contains(lowered, 'errsslprotocol')
+      contains(lowered, 'unsupported protocol')
+      contains(lowered, 'no appropriate protocol')
+
+    back
+      make tls-error.unsupported-protocol-version
+        bind reason, 'peer does not support a compatible TLS protocol version'
+        bind native-detail, raw-message
+
+  case
+    or
+      contains(lowered, 'inappropriatehandshakemessage')
+      contains(lowered, 'noapplicationprotocol')
+
+    back
+      make tls-error.handshake-failed
+        bind server-name, target-name
+        bind reason, raw-message
+
+  case
+    or
+      contains(lowered, 'unexpected eof')
+      contains(lowered, 'connection closed')
+      contains(lowered, 'broken pipe')
+      contains(lowered, 'errsslclosedgraceful')
+      contains(lowered, 'errsslclosedabort')
+      contains(lowered, 'close_notify')
+
+    back
+      make tls-error.closed
+        bind reason, raw-message
+
+  case
+    or
+      contains(lowered, 'timed out')
+      contains(lowered, 'timeout')
+      contains(lowered, 'connection refused')
+      contains(lowered, 'econnrefused')
+      contains(lowered, 'connection reset')
+      contains(lowered, 'econnreset')
+      contains(lowered, 'ehostunreach')
+      contains(lowered, 'enetunreach')
+      contains(lowered, 'refused')
+      contains(lowered, 'reset')
+
+    back
+      make tls-error.io-failed
+        bind reason, raw-message
+
+  back
+    make tls-error.handshake-failed
+      bind server-name, target-name
+      bind reason, raw-message
+
+# Upgrade a TCP `stream` to a client-authenticated `tls-stream`
+# targeting `server-name`. Fails closed when `server-name` is
+# invalid, when caller requests TLS options that `tcp-connect`
+# cannot enforce (`verify-peer: false`, custom client cert/key,
+# custom pinned CA roots, or an SNI override differing from
+# `stream.host`), or when TLS negotiation cannot complete (never
+# returns an unencrypted stream as TLS).
+task upgrade-client, mark async
+  take stream, like connection
+  take server-name, like text
+  take options, like tls-options
+    fall make tls-options
+  like result tls-stream, tls-error
+
+  firm planned
+    prepare-client-tls-plan
+      bind fallback-host, server-name
+      bind options
+
+  flex target-name, ''
+  flex has-pinned-roots, false
+  flex has-pem-identity, false
+
+  sift planned
+    case error
+      take value, name plan-failure
+
+      back
+        make error
+          bind value, plan-failure
+
+    case okay
+      take value, name plan
+
+      save target-name, plan.server-name
+
+      case is-present(plan.client-certificates-der)
+        save has-pem-identity, true
+
+      save has-pinned-roots, is-pinned-trust-store(plan.trust-store)
+
+  firm has-client-certificate-path
+    has-non-empty-maybe-text(options.certificate-path)
+
+  firm has-client-key-path, has-non-empty-maybe-text(options.key-path)
+
+  case
+    or(has-client-certificate-path, has-client-key-path, has-pem-identity)
+
     back
       make error
         bind value
           make tls-error.handshake-failed
             bind server-name, target-name
-            bind reason, 'custom client certificate-path and key-path overrides are not supported by TCP transport'
+            bind reason
+              'custom client certificate and key overrides are not supported by TCP transport'
 
-  firm remote-host, trim(stream.host)
+  case has-pinned-roots
+    back
+      make error
+        bind value
+          make tls-error.handshake-failed
+            bind server-name, target-name
+            bind reason
+              'custom pinned CA roots are not supported by bare tcp-connect transport'
+
+  firm remote-host, stream.host.trim()
 
   case stream.secure
-    case or(is-absent(remote-host), is-different(target-name, remote-host))
+    case
+      or
+        is-absent(remote-host)
+        is-different(target-name, remote-host)
+
       back
         make error
           bind value
             make tls-error.handshake-failed
               bind server-name, target-name
-              bind reason, 'existing TLS connection host "{remote-host}" does not match requested server name "{target-name}"'
+              bind reason
+                'existing TLS connection host "{remote-host}" does not match requested server name "{target-name}"'
 
     back
       make okay
@@ -252,13 +1568,18 @@ task upgrade-client, mark async
             bind server-name, remote-host
             bind verified-peer, true
 
-  case or(is-absent(remote-host), is-maximum(stream.port, 0))
+  case
+    or
+      is-absent(remote-host)
+      is-maximum(stream.port, 0)
+
     back
       make error
         bind value
           make tls-error.handshake-failed
             bind server-name, target-name
-            bind reason, 'cannot negotiate TLS upgrade without valid remote host and port'
+            bind reason
+              'cannot negotiate TLS upgrade without valid remote host and port'
 
   case is-different(target-name, remote-host)
     back
@@ -266,7 +1587,8 @@ task upgrade-client, mark async
         bind value
           make tls-error.handshake-failed
             bind server-name, target-name
-            bind reason, 'custom TLS server-name override "{target-name}" differs from remote host "{remote-host}" and cannot be enforced by tcp-connect'
+            bind reason
+              'custom TLS server-name override "{target-name}" differs from remote host "{remote-host}" and cannot be enforced by tcp-connect'
 
   fork
     mark unsafe
@@ -278,15 +1600,17 @@ task upgrade-client, mark async
         wait true
 
     case not(secured.secure)
-      call secured.close, wait true
+      secured.close(wait true)
+
       back
         make error
           bind value
             make tls-error.handshake-failed
               bind server-name, remote-host
-              bind reason, 'underlying TCP transport returned unencrypted socket for TLS upgrade'
+              bind reason
+                'underlying TCP transport returned unencrypted socket for TLS upgrade'
 
-    call stream.close, wait true
+    stream.close(wait true)
 
     back
       make okay
@@ -298,30 +1622,64 @@ task upgrade-client, mark async
 
   halt take
     take problem
+
+    firm classified
+      classify-native-tls-error
+        bind server-name, target-name
+        bind raw-message, problem.note
+
     back
       make error
-        bind value
-          make tls-error.handshake-failed
-            bind server-name, target-name
-            bind reason, problem.note
+        bind value, classified
 
 # Upgrade a server-side TCP `stream` to a `tls-stream` using
-# `options`. Validates certificate and key paths and fails closed
-# when given an unencrypted socket that has not completed TLS
-# handshake.
+# `options`. Validates certificate and key credentials (inline
+# PEM or filesystem paths) and fails closed when given an
+# unencrypted socket that has not completed TLS handshake.
 task upgrade-server, mark async
   take stream, like connection
   take options, like tls-server-options
-  like result
-    like tls-stream
-    like tls-error
+  like result tls-stream, tls-error
 
-  case or(is-absent(trim(options.certificate-path)), is-absent(trim(options.key-path)))
-    back
-      make error
-        bind value
-          make tls-error.missing-credentials
-            bind reason, 'both certificate-path and key-path are required for server TLS'
+  firm has-inline-pem
+    or
+      options.certificate-pem.is-some()
+      options.key-pem.is-some()
+      options.client-ca-certificates-pem.is-some()
+
+  fork
+    case has-inline-pem
+      firm planned, prepare-server-tls-plan(options)
+
+      sift planned
+        case error
+          take value, name plan-failure
+
+          back
+            make error
+              bind value, plan-failure
+
+        case okay
+          take value, name server-plan
+
+          case is-absent(server-plan.certificates-der)
+            back
+              make error
+                bind value
+                  make tls-error.missing-credentials
+                    bind reason, 'server TLS plan contained zero certificates'
+    miss
+      case
+        or
+          is-absent(options.certificate-path.trim())
+          is-absent(options.key-path.trim())
+
+        back
+          make error
+            bind value
+              make tls-error.missing-credentials
+                bind reason
+                  'both certificate-path and key-path are required for server TLS'
 
   case stream.secure
     back
@@ -337,4 +1695,5 @@ task upgrade-server, mark async
       bind value
         make tls-error.handshake-failed
           bind server-name, stream.host
-          bind reason, 'server TLS requires a TLS-bound listener or native STARTTLS socket; refusing plaintext fallback'
+          bind reason
+            'server TLS requires a TLS-bound listener or native STARTTLS socket; refusing plaintext fallback'

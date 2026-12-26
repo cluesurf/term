@@ -23,6 +23,7 @@ if [ -n "${FATE_STDLIB:-}" ]; then
 fi
 
 FORCE_NODE=0
+BOOTSTRAP_NODE=0
 FORCE_NODE_WORKERS=0
 PREFER_NATIVE=0
 NO_CACHE=0
@@ -97,11 +98,12 @@ for task_arg in "$@"; do
 done
 
 # Node-hosted bootstrap tasks (`case node` / `role typescript` binds using stage0 `compile.mjs`, `esbuild`, and `tsx`)
-# must use the JS stage0 launcher even when `task/stage0.json` carries a hybrid `native_platforms` pin.
+# run their coordinator on the JS stage0 launcher even when `task/stage0.json` carries a hybrid `native_platforms` pin,
+# without forcing `--node-workers` or stripping `FATE_NATIVE_DRIVER` for `port-build` workers.
 if [ "$PREFER_NATIVE" != "1" ] && [ "$REQUIRE_NATIVE" != "1" ]; then
   case "$NAME" in
     port-build|stage0|port-trace/probe)
-      FORCE_NODE=1
+      BOOTSTRAP_NODE=1
       ;;
   esac
 fi
@@ -264,7 +266,7 @@ resolve_native_driver() {
   return 1
 }
 
-if [ "$FORCE_NODE" != "1" ]; then
+if [ "$FORCE_NODE" != "1" ] && [ "$BOOTSTRAP_NODE" != "1" ]; then
   # 0. Explicit healthy FATE_NATIVE_DRIVER / TERM_NATIVE_DRIVER (for non-port-build tasks)
   EXPLICIT_DRIVER="${FATE_NATIVE_DRIVER:-${TERM_NATIVE_DRIVER:-}}"
   if [ "$NAME" != "port-build" ] && [ -n "$EXPLICIT_DRIVER" ] && [ -f "$TARGET" ] && probe_native_binary "$EXPLICIT_DRIVER"; then
@@ -313,7 +315,7 @@ if [ "$NAME" = "port-build" ]; then
   if [ "$FORCE_NODE_WORKERS" = "1" ]; then
     export FATE_NODE_WORKERS=1
     unset FATE_NATIVE_DRIVER TERM_NATIVE_DRIVER
-  elif [ "$LAUNCH_ENGINE_OVERRIDE" != "node" ]; then
+  else
     NATIVE_WORKER_DRIVER=""
     if NATIVE_WORKER_DRIVER=$(resolve_native_driver) && [ -n "$NATIVE_WORKER_DRIVER" ]; then
       export FATE_NATIVE_DRIVER="$NATIVE_WORKER_DRIVER"
