@@ -1,23 +1,20 @@
-# A package's metadata and tarball from an npm-style registry, and
-# the versions and links the metadata names. Ported from
+# A package's metadata and tarball from an npm-style registry,
+# and the versions and links the metadata names. Ported from
 # deck/package/code/fetch.ts: makeDefaultFetchConfig,
-# fetchPackageMeta, fetchTarball, getVersionList, getVersionMeta,
-# clearMetaCache.
+# fetchPackageMeta, fetchTarball, getVersionList,
+# getVersionMeta, clearMetaCache.
 #
 # The decisions:
 #
 # - the config is config-shape.term's `fetch-config`, its scope routes a hash, read
 # once into a hash of its own so
 #     that reading an absent one writes nothing back
-# - every request is @fate/base/network/http's, the
-# same on every backend: the metadata a `fetch` with an Accept
-# header, the tarball an exchange read as bytes. On node it is
-# the host's global
-#     `fetch`, read at the call, so a caller that swaps it is heard
-# - Diverges: a refusal names the status, the url and the head of
-# the body, and no reason phrase (`Not Found`): Java's HTTP
-# client gives none and HTTP/2 has none, so no backend could
-# hold it alike
+# - every request uses `@fate/base/network/http`'s DNS-pinned
+#   `open-exchange-pinned` with HTTPS enforcement, manual redirect
+#   handling, anti-downgrade validation, and cross-origin
+#   `Authorization`/`Cookie` header stripping
+# - Diverges: a refusal names the status code and a static safe
+#   reason phrase (never raw upstream response bodies)
 #
 # - the metadata is read once, when it arrives, into `registry-meta`: the versions
 # in the order the registry listed them, and each one's
@@ -45,12 +42,23 @@ load @fate/base/hash
   find hash
 
 load @fate/base/text
-  find substring
+  find contains, name fetching-text-contains
+  find index-of, name fetching-index-of
+  find starts-with, name fetching-starts-with
+  find to-lower-case, name fetching-to-lower-case
+  find trim, name fetching-trim
 
 load @fate/base/bytes
   find to-text, name bytes-to-text
   find from-text, name bytes-from-text
   find to-hex, name bytes-to-hex
+
+load @fate/base/environment
+  find variable, name fetching-environment-variable
+
+load @fate/base/url
+  find make-url, name fetching-make-url
+  find href, name fetching-url-href
 
 load @fate/base/cryptography/digest
   find sha256, name sha256-digest
@@ -86,12 +94,14 @@ load @fate/base/json
   find format, name json-write
 
 load @fate/base/network/http
-  find fetch, name http-get
-  find open-exchange
+  find http-exchange
+  find open-exchange-pinned
   find read-exchange
+  find cancel-exchange
 
-load @fate/base/network/response
-  find http-response
+load @fate/base/network/http/safety
+  find http-url-check
+  find validate-pinned-http-url
 
 load @fate/package/version
   find code
@@ -117,20 +127,14 @@ form version-meta
   link tarball, like text
   link integrity, like text
   link shasum, like text
-  link dependencies
-    like hash
-      like text
-      like text
+  link dependencies, like hash text, text
 
 # a package's metadata as this module reads it: every version
 # the registry lists, in its order, and what it says of each one
 # an object describes
 form registry-meta
-  link versions, like list, like text
-  link found
-    like hash
-      like text
-      like version-meta
+  link versions, like list text
+  link found, like hash text, version-meta
 
 # one cached answer and when it was fetched
 form cached-meta
@@ -144,18 +148,17 @@ firm cache-ttl-ms, 300000
 # the most a tarball may hold: 1 GiB
 firm tarball-limit, 1073741824
 
+# the most a package metadata JSON document may hold: 64 MiB
+firm metadata-limit, 67108864
+
+# maximum redirect hops followed manually per registry fetch
+firm maximum-registry-redirects, 5
+
 # how long one request may take, its whole answer read: 5
 # minutes. Diverges: the original's fetch waited for ever
 firm request-limit-ms, 300000
 
-# the most of a refused answer's body that is read: its head is
-# all a message shows
-firm error-body-limit, 65536
-
-firm meta-cache
-  like hash
-    like text
-    like cached-meta
+firm meta-cache, like hash text, cached-meta
   make hash
 
 task make-default-fetch-config
@@ -168,18 +171,17 @@ task make-default-fetch-config
       bind concurrency, 16
       bind offline, false
 
-# the config's scope routes, an empty hash where it has none, read
-# once
+# the config's scope routes, an empty hash where it has none,
+# read once
 task fetching-routes-of, mark private
   take config, like fetch-config
-  like hash
-    like text
-    like text
+  like hash text, text
 
   flex routes, make hash
 
   walk config.scope-registries.keys()
     take scope
+
     routes.set(scope, config.scope-registries.get-or(scope, ''))
 
   back routes
@@ -190,18 +192,339 @@ task fetching-ok, mark private
   take status, like number
   like boolean
 
-  back and(is-minimum(status, 200), is-maximum(status, 299))
+  back
+    and
+      is-minimum(status, 200)
+      is-maximum(status, 299)
 
-# a refused answer's body, its first 1000 characters, on a line
-# of its own, the empty text for an empty body
-task fetching-body-line, mark private
-  take body, like text
+task is-registry-redirect-status, mark private
+  take status, like number
+  like boolean
+
+  back
+    or
+      is-same(status, 301)
+      is-same(status, 302)
+      is-same(status, 303)
+      is-same(status, 307)
+      is-same(status, 308)
+
+# Safe bounded static reason phrase for an HTTP error status.
+# Raw upstream response bodies are NEVER copied into
+# diagnostics.
+task safe-http-status-reason
+  take status, like number
   like text
 
-  case is-absent(body)
-    back ''
+  sift status
+    case 400
+      back 'bad request'
+    case 401
+      back 'unauthorized'
+    case 403
+      back 'forbidden'
+    case 404
+      back 'not found'
+    case 408
+      back 'request timeout'
+    case 410
+      back 'gone'
+    case 429
+      back 'rate limited'
+    case 500
+      back 'internal server error'
+    case 502
+      back 'bad gateway'
+    case 503
+      back 'service unavailable'
+    case 504
+      back 'gateway timeout'
+    miss back 'unexpected status'
 
-  back '\n  response: {substring(body, 0, 1000)}'
+task rejected-registry-url, mark private
+  take code, like text
+  take message, like text
+  like http-url-check
+
+  back
+    make http-url-check
+      bind okay, false
+      bind url, ''
+      bind scheme, ''
+      bind host, ''
+      bind port, 0
+      bind origin, ''
+      bind is-loopback, false
+      bind code, code
+      bind error, message
+
+# Validate a package registry or tarball URL fail-closed:
+#
+# - Requires `https://` (rejecting `http://`, `file://`, `data:`,
+#   and all other schemes), permitting plain `http://` ONLY on
+#   canonical loopback hosts when `allow-loopback` is explicitly true.
+# - Rejects embedded userinfo (`@`), URL fragments (`#`),
+#   backslashes (`\`), control bytes, and private/metadata/loopback
+#   SSRF targets via `validate-pinned-http-url`.
+task validate-registry-url
+  take raw-url, like text
+  take allow-loopback, like boolean
+    fall false
+  like http-url-check
+
+  firm cleaned, fetching-trim(raw-url)
+
+  case is-absent(cleaned)
+    back rejected-registry-url('http/invalid-url', 'registry URL is empty')
+
+  case is-minimum(fetching-index-of(cleaned, '#'), 0)
+    back
+      rejected-registry-url 'http/fragment-disallowed'
+        'registry URL must not contain a fragment'
+
+  case fetching-text-contains(cleaned, '\\')
+    back
+      rejected-registry-url 'http/invalid-url'
+        'registry URL must not contain backslashes'
+
+  firm checked, validate-pinned-http-url(cleaned, allow-loopback)
+
+  case not(checked.okay)
+    back checked
+
+  case is-different(checked.scheme, 'https')
+    firm allowed-local-http
+      and
+        allow-loopback
+        is-same(checked.scheme, 'http')
+        checked.is-loopback
+
+    case not(allowed-local-http)
+      back
+        rejected-registry-url 'http/https-required'
+          'registry URL must use https://'
+
+  back checked
+
+# Loopback registry traffic is disabled by default (`false`).
+# Permitted ONLY when explicitly enabled for local testing via
+# `FATE_ALLOW_LOOPBACK_REGISTRY=1` (or
+# `TERM_ALLOW_LOOPBACK_REGISTRY=1`) or when
+# `configuration.registry` itself is explicitly configured to a
+# canonical loopback origin.
+task registry-allows-loopback
+  take configuration, like fetch-config
+  like boolean
+
+  firm fate-flag
+    fetching-to-lower-case
+      fetching-trim(fetching-environment-variable('FATE_ALLOW_LOOPBACK_REGISTRY'))
+
+  case
+    or
+      is-same(fate-flag, '1')
+      is-same(fate-flag, 'true')
+
+    back true
+
+  firm legacy-flag
+    fetching-to-lower-case
+      fetching-trim(fetching-environment-variable('TERM_ALLOW_LOOPBACK_REGISTRY'))
+
+  case
+    or
+      is-same(legacy-flag, '1')
+      is-same(legacy-flag, 'true')
+
+    back true
+
+  firm registry-check, validate-registry-url(configuration.registry, true)
+  back and(registry-check.okay, registry-check.is-loopback)
+
+# Strip sensitive credential headers (`Authorization`,
+# `Proxy-Authorization`, `Cookie`, `Cookie2`) whenever a
+# redirect crosses origins.
+task strip-cross-origin-headers
+  take headers, like hash text, text
+  take current-origin, like text
+  take next-origin, like text
+  like hash text, text
+
+  flex sanitized, like hash text, text
+    make hash
+
+  firm same-origin, is-same(current-origin, next-origin)
+
+  walk headers.keys()
+    take name
+
+    firm lowered, fetching-to-lower-case(name)
+
+    firm is-sensitive
+      or
+        is-same(lowered, 'authorization')
+        is-same(lowered, 'proxy-authorization')
+        is-same(lowered, 'cookie')
+        is-same(lowered, 'cookie2')
+
+    case or(same-origin, not(is-sensitive))
+      sanitized.set(name, headers.get-or(name, ''))
+
+  back sanitized
+
+task resolve-registry-redirect-url, mark private
+  take target-label, like text
+  take current-url, like text
+  take raw-location, like text
+  like text
+
+  firm trimmed-location, fetching-trim(raw-location)
+
+  case is-absent(trimmed-location)
+    halt package-registry-failure
+      bind target, target-label
+      bind status, 0
+      bind detail, 'redirect response contained an empty location header'
+
+  case fetching-starts-with(trimmed-location, '//')
+    halt package-registry-failure
+      bind target, target-label
+      bind status, 0
+      bind detail, 'redirect used an ambiguous protocol-relative URL'
+
+  case is-minimum(fetching-index-of(trimmed-location, '#'), 0)
+    halt package-registry-failure
+      bind target, target-label
+      bind status, 0
+      bind detail, 'redirect location must not contain a fragment'
+
+  case fetching-text-contains(trimmed-location, '\\')
+    halt package-registry-failure
+      bind target, target-label
+      bind status, 0
+      bind detail, 'redirect location must not contain backslashes'
+
+  flex resolved-href, ''
+  flex parse-failed, false
+
+  fork
+    mark unsafe
+    firm parsed, fetching-make-url(trimmed-location, current-url)
+    save resolved-href, fetching-url-href(parsed)
+
+  halt take
+    take _problem
+
+    save parse-failed, true
+
+  case or(parse-failed, is-absent(resolved-href))
+    halt package-registry-failure
+      bind target, target-label
+      bind status, 0
+      bind detail, 'redirect location could not be parsed as a valid URL'
+
+  back resolved-href
+
+# Open a validated, DNS-pinned GET exchange with manual redirect
+# handling, HTTPS enforcement, anti-downgrade checks, and
+# cross-origin `Authorization`/`Cookie` header stripping.
+task open-validated-registry-exchange, mark private
+  take target-label, like text
+  take url, like text
+  take initial-headers, like hash text, text
+  take allow-loopback, like boolean
+  like http-exchange
+
+  firm initial-check, validate-registry-url(url, allow-loopback)
+
+  case not(initial-check.okay)
+    halt package-registry-failure
+      bind target, target-label
+      bind status, 0
+      bind detail, initial-check.error
+
+  flex current-url, initial-check.url
+  flex current-origin, initial-check.origin
+  flex current-scheme, initial-check.scheme
+  flex current-headers, initial-headers
+  flex hops, 0
+  firm maximum-attempts, add(maximum-registry-redirects, 1)
+
+  walk case, is-below(hops, maximum-attempts)
+    firm exchange
+      open-exchange-pinned
+        bind method, 'GET'
+        bind url, current-url
+        bind body, bytes-of-nothing()
+        bind header, current-headers
+        bind timeout, request-limit-ms
+        bind redirect, 'manual'
+        bind allow-loopback
+
+    case not(is-registry-redirect-status(exchange.status))
+      back exchange
+
+    firm redirect-status, exchange.status
+    firm has-location, exchange.headers.has('location')
+    flex raw-location, ''
+
+    case has-location
+      save raw-location, exchange.headers.get('location')
+
+    cancel-exchange(exchange)
+
+    case is-minimum(hops, maximum-registry-redirects)
+      halt package-registry-failure
+        bind target, target-label
+        bind status, redirect-status
+        bind detail
+          'redirect limit exceeded ({maximum-registry-redirects} hops)'
+
+    case not(has-location)
+      halt package-registry-failure
+        bind target, target-label
+        bind status, redirect-status
+        bind detail, 'redirect response omitted location header'
+
+    firm next-raw
+      resolve-registry-redirect-url
+        bind target-label
+        bind current-url
+        bind raw-location
+
+    firm next-check, validate-registry-url(next-raw, allow-loopback)
+
+    case not(next-check.okay)
+      halt package-registry-failure
+        bind target, target-label
+        bind status, redirect-status
+        bind detail, 'redirect target rejected: {next-check.error}'
+
+    case
+      and
+        is-same(current-scheme, 'https')
+        is-different(next-check.scheme, 'https')
+
+      halt package-registry-failure
+        bind target, target-label
+        bind status, redirect-status
+        bind detail, 'refused redirect downgrade from https to http'
+
+    save current-headers
+      strip-cross-origin-headers
+        bind headers, current-headers
+        bind current-origin
+        bind next-origin, next-check.origin
+
+    save current-url, next-check.url
+    save current-origin, next-check.origin
+    save current-scheme, next-check.scheme
+    save hops, add(hops, 1)
+
+  halt package-registry-failure
+    bind target, target-label
+    bind status, 0
+    bind detail, 'redirect limit exceeded'
 
 # a JSON value as a text: a text as it is, nothing (null or
 # absent) as the empty text, anything else as its JSON
@@ -240,13 +563,14 @@ task fetching-version-meta, mark private
 
     walk names
       take name
+
       links.set(name, fetching-text-of(json-field(dependencies, name)))
 
   back
     make version-meta
-      bind tarball, tarball
-      bind integrity, integrity
-      bind shasum, shasum
+      bind tarball
+      bind integrity
+      bind shasum
       bind dependencies, links
 
 # the registry's JSON read into `registry-meta`: its `versions`
@@ -266,6 +590,7 @@ task fetching-read-meta, mark private
 
       walk keys
         take version
+
         versions.push(version)
 
         firm entry, json-field(listed, version)
@@ -275,8 +600,8 @@ task fetching-read-meta, mark private
 
   back
     make registry-meta
-      bind versions, versions
-      bind found, found
+      bind versions
+      bind found
 
 task cache-key-for, mark private
   take registry, like text
@@ -294,7 +619,7 @@ task disk-meta-cache-path, mark private
 
 task load-disk-meta-cache, mark private
   take cache-key, like text
-  like maybe, like registry-meta
+  like maybe registry-meta
 
   firm file-path, disk-meta-cache-path(cache-key)
 
@@ -304,10 +629,12 @@ task load-disk-meta-cache, mark private
   fork
     mark unsafe
     firm raw, read-disk-text(file-path)
+
     back make some, fetching-read-meta(parse-json(raw))
 
   halt take
     take unread
+
     back make none
 
 task save-disk-meta-cache, mark private
@@ -318,19 +645,23 @@ task save-disk-meta-cache, mark private
   fork
     mark unsafe
     firm file-path, disk-meta-cache-path(cache-key)
+
     make-folder(path-directory(file-path))
     write-disk-text(file-path, raw-body)
 
   halt take
     take problem
+
     firm ignored, problem
 
 task cached-package-meta-for
   take name, like text
   take config, like fetch-config
-  like maybe, like registry-meta
+  like maybe registry-meta
 
-  firm registry, resolve-registry(name, config.registry, fetching-routes-of(config))
+  firm registry
+    resolve-registry(name, config.registry, fetching-routes-of(config))
+
   firm key, cache-key-for(registry, name)
 
   case meta-cache.has(key)
@@ -350,7 +681,7 @@ task cached-package-meta-for
 
 task cached-package-meta
   take name, like text
-  like maybe, like registry-meta
+  like maybe registry-meta
 
   firm key, cache-key-for(default-registry, name)
 
@@ -380,12 +711,14 @@ task remember-package-meta-for
   take data, like registry-meta
   like void
 
-  firm registry, resolve-registry(name, config.registry, fetching-routes-of(config))
+  firm registry
+    resolve-registry(name, config.registry, fetching-routes-of(config))
+
   firm key, cache-key-for(registry, name)
 
   meta-cache.set key
     make cached-meta
-      bind data, data
+      bind data
       bind time, now-instant().to-epoch-milliseconds()
 
 task remember-package-meta
@@ -395,7 +728,7 @@ task remember-package-meta
 
   firm entry
     make cached-meta
-      bind data, data
+      bind data
       bind time, now-instant().to-epoch-milliseconds()
 
   meta-cache.set(name, entry)
@@ -406,7 +739,9 @@ task fetch-package-meta-uncached
   take config, like fetch-config
   like registry-meta
 
-  firm registry, resolve-registry(name, config.registry, fetching-routes-of(config))
+  firm registry
+    resolve-registry(name, config.registry, fetching-routes-of(config))
+
   firm key, cache-key-for(registry, name)
 
   case config.offline
@@ -425,17 +760,30 @@ task fetch-package-meta-uncached
 
   header.set('accept', 'application/json')
 
-  firm response, http-get(url, header, request-limit-ms)
+  firm allow-loopback, registry-allows-loopback(config)
 
-  case not(fetching-ok(response.status))
+  firm exchange
+    open-validated-registry-exchange
+      bind target-label, name
+      bind url
+      bind initial-headers, header
+      bind allow-loopback
+
+  case not(fetching-ok(exchange.status))
+    firm status-code, exchange.status
+    firm reason, safe-http-status-reason(status-code)
+
+    cancel-exchange(exchange)
+
     halt package-registry-failure
       bind target, name
-      bind status, response.status
-      bind detail, 'GET {url}{fetching-body-line(response.body)}'
+      bind status, status-code
+      bind detail, 'HTTP {status-code} ({reason})'
 
-  firm meta, fetching-read-meta(parse-json(response.body))
+  firm raw-body, bytes-to-text(read-exchange(exchange, metadata-limit))
+  firm meta, fetching-read-meta(parse-json(raw-body))
 
-  save-disk-meta-cache(key, response.body)
+  save-disk-meta-cache(key, raw-body)
   back meta
 
 task fetch-package-meta
@@ -447,6 +795,7 @@ task fetch-package-meta
     case some
       take data
       back data
+
     case none
       case config.offline
         halt package-registry-offline-refusal
@@ -457,8 +806,9 @@ task fetch-package-meta
       remember-package-meta-for(name, config, data)
       back data
 
-task fetch-tarball
+task fetch-tarball-with-headers
   take url, like text
+  take headers, like hash text, text
   take config, like fetch-config
   like bytes
 
@@ -466,31 +816,45 @@ task fetch-tarball
     halt package-registry-offline-refusal
       bind target, url
 
-  flex header, make hash
-  firm exchange, open-exchange('GET', url, bytes-of-nothing(), header, request-limit-ms)
+  firm allow-loopback, registry-allows-loopback(config)
+
+  firm exchange
+    open-validated-registry-exchange
+      bind target-label, url
+      bind url
+      bind initial-headers, headers
+      bind allow-loopback
 
   case not(fetching-ok(exchange.status))
-    flex body, ''
+    firm status-code, exchange.status
+    firm reason, safe-http-status-reason(status-code)
 
-    fork
-      mark unsafe
-      save body, bytes-to-text(read-exchange(exchange, error-body-limit))
-
-    halt take
-      take unread
-      save body, ''
+    cancel-exchange(exchange)
 
     halt package-registry-failure
       bind target, url
-      bind status, exchange.status
-      bind detail, 'GET {url}{fetching-body-line(body)}'
+      bind status, status-code
+      bind detail, 'HTTP {status-code} ({reason})'
 
   back read-exchange(exchange, tarball-limit)
+
+task fetch-tarball
+  take url, like text
+  take config, like fetch-config
+  like bytes
+
+  flex header, like hash text, text
+    make hash
+
+  back
+    fetch-tarball-with-headers
+      bind url
+      bind headers, header
+      bind config
 
 # the empty bytes, a request with no body
 task bytes-of-nothing, mark private
   like bytes
-
   back bytes-from-text('')
 
 task get-version-list
@@ -508,6 +872,7 @@ task get-version-list
 
     halt take
       take problem
+
       firm skipped, problem
 
   back out
@@ -515,7 +880,7 @@ task get-version-list
 task get-version-meta
   take meta, like registry-meta
   take code, like text
-  like maybe, like version-meta
+  like maybe version-meta
 
   case meta.found.has(code)
     back make some, meta.found.get(code)

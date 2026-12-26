@@ -1,13 +1,13 @@
 # Native zero-dependency Model Context Protocol (MCP) server for
-# `term serve mcp`.
+# `fate serve mcp`.
 #
 # Speaks JSON-RPC 2.0 over stdio supporting both
 # newline-delimited JSON frames (standard MCP stdio) and
 # `Content-Length:` LSP-style framing. Diagnostics are written
 # strictly to stderr so stdout remains clean JSON-RPC 2.0 wire
-# traffic. Every tool dispatches in-process to Term's own
-# compiler, inspector, formatter, prover, semantic differ, and
-# test runner.
+# traffic. Every tool enforces fail-closed workspace-root
+# confinement and dispatches to Fate's compiler, inspector,
+# formatter, prover, semantic differ, and OS-sandboxed runners.
 load @fate/base/list
   find list
   find get
@@ -45,13 +45,11 @@ load @fate/base/text/unicode
 
 load @fate/base/path
   find join, name path-join
-  find resolve-path
   find relative-path
 
 load @fate/base/file/blocking
   find exists, name path-exists
   find read, name read-file-text
-  find write-path
   find path-kind
 
 load @fate/base/json
@@ -119,18 +117,6 @@ load @fate/command/work/build/input
 
 load @fate/command/work/build/tree/gathering
   find collect-tree-files
-
-load @fate/command/work/build/host-faces
-  find face-project-resolver
-  find face-role-reader
-  find face-lean-reader
-
-load @fate/command/work/testing/running
-  find run-test-file
-  find run-ask
-  find test-result
-  find case-ask
-  find case-ask-matches
 
 load @fate/command/work/hold/project-hold
   find hold-project
@@ -209,12 +195,26 @@ load @fate/compiler/parser/diagnostic
   find severity
 
 load @fate/compiler/check/sandbox
-  find sandbox-policy
   find sandbox-finding
-  find make-sandbox-policy
-  find parse-sandbox-policy
-  find check-sandbox-unit
   find finding-to-diagnostic
+
+load ./confinement
+  find canonical-mcp-workspace-root
+  find check-mcp-sandbox-graph
+  find confine-mcp-workspace-path
+  find default-mcp-server-policy
+  find is-safe-mcp-git-reference
+  find is-safe-mcp-package-specifier
+  find mcp-confined-path
+  find mcp-server-policy
+  find mcp-server-policy-from-environment
+  find read-mcp-confined-text
+  find resolve-mcp-compile-sandbox-policy
+  find write-mcp-confined-text
+
+load ./sandbox-test
+  find mcp-sandbox-test-failure
+  find run-mcp-sandboxed-test-file
 
 load ./tools
   find mcp-handler-outcome
@@ -243,12 +243,10 @@ form mcp-frame-mode
 
 task line-frame-mode
   like mcp-frame-mode
-
   back make line
 
 task content-length-frame-mode
   like mcp-frame-mode
-
   back make content-length
 
 # One decoded JSON-RPC payload and the framing mode it arrived
@@ -259,7 +257,7 @@ form mcp-frame
 
 # Output of decoding complete frames from a raw byte buffer.
 form mcp-decode-result
-  link frames, like list, like mcp-frame
+  link frames, like list mcp-frame
   link rest, like bytes
 
 # Incremental stdio framing reader keeping partial trailing
@@ -279,40 +277,27 @@ form mcp-tool-outcome
 # Extracted semantic summary of one .term unit for source-level
 # semantic diffs.
 form unit-semantics
-  link task-signatures
-    like hash
-      like text
-      like text
-  link task-raises
-    like hash
-      like text
-      like list, like text
-  link task-async
-    like hash
-      like text
-      like boolean
-  link form-signatures
-    like hash
-      like text
-      like text
-  link capabilities, like list, like text
-  link routes, like list, like text
+  link task-signatures, like hash text, text
+  link task-raises, like hash text, list(text)
+  link task-async, like hash text, boolean
+  link form-signatures, like hash text, text
+  link capabilities, like list text
+  link routes, like list text
 
 firm default-protocol-version, '2025-11-25'
 
 firm default-inspect-budget, 4000
 
-task negotiate-protocol-version
+task negotiate-protocol-version, mark private
   take requested, like text
   like text
-  mark private
 
   case
     or
       is-equal(requested, '2025-11-25')
-      or
-        is-equal(requested, '2025-06-18')
-        or(is-equal(requested, '2025-03-26'), is-equal(requested, '2024-11-05'))
+      is-equal(requested, '2025-06-18')
+      is-equal(requested, '2025-03-26')
+      is-equal(requested, '2024-11-05')
 
     back requested
 
@@ -320,31 +305,28 @@ task negotiate-protocol-version
 
 # ---- 1. Dual Wire Framing (Newline-Delimited JSON + Content-Length) ----
 
-task is-ascii-space
+task is-ascii-space, mark private
   take code, like number
   like boolean
-  mark private
 
   back
     or
       and is-minimum(code, 9), is-maximum(code, 13)
       is-equal(code, 32)
 
-task fold-ascii-lower
+task fold-ascii-lower, mark private
   take code, like number
   like number
-  mark private
 
   case and(is-minimum(code, 65), is-maximum(code, 90))
     back add(code, 32)
 
   back code
 
-task find-header-boundary
-  take byte-codes, like list, like number
+task find-header-boundary, mark private
+  take byte-codes, like list number
   take start, like number
   like number
-  mark private
 
   flex position, start
   flex limit, subtract(byte-codes.length, 3)
@@ -357,8 +339,10 @@ task find-header-boundary
 
     case
       and
-        and is-equal(first, 13), is-equal(second, 10)
-        and is-equal(third, 13), is-equal(fourth, 10)
+        is-equal(first, 13)
+        is-equal(second, 10)
+        is-equal(third, 13)
+        is-equal(fourth, 10)
 
       back position
 
@@ -366,11 +350,10 @@ task find-header-boundary
 
   back -1
 
-task find-lf-header-boundary
-  take byte-codes, like list, like number
+task find-lf-header-boundary, mark private
+  take byte-codes, like list number
   take start, like number
   like number
-  mark private
 
   flex position, start
   flex limit, subtract(byte-codes.length, 1)
@@ -386,11 +369,10 @@ task find-lf-header-boundary
 
   back -1
 
-task find-newline-byte
-  take byte-codes, like list, like number
+task find-newline-byte, mark private
+  take byte-codes, like list number
   take start, like number
   like number
-  mark private
 
   flex position, start
 
@@ -402,11 +384,10 @@ task find-newline-byte
 
   back -1
 
-task match-content-length-prefix
-  take runes, like list, like number
+task match-content-length-prefix, mark private
+  take runes, like list number
   take position, like number
   like boolean
-  mark private
 
   flex target, to-runes('content-length:')
 
@@ -426,10 +407,9 @@ task match-content-length-prefix
 
   back true
 
-task parse-content-length-header
+task parse-content-length-header, mark private
   take header, like text
   like number
-  mark private
 
   flex runes, to-runes(header)
   flex start, 0
@@ -451,7 +431,8 @@ task parse-content-length-header
       walk case
         and
           is-below(position, runes.length)
-          and is-minimum(get(runes, position), 48), is-maximum(get(runes, position), 57)
+          is-minimum(get(runes, position), 48)
+          is-maximum(get(runes, position), 57)
 
         fork
           case is-above(parsed-value, 900719925474098)
@@ -543,6 +524,7 @@ task decode-mcp-frames
                       bind value, buffer
                       bind start, position
                       bind end, line-end
+
                   flex line-text, trim(text-from-bytes(line-bytes))
 
                   case is-present(line-text)
@@ -573,6 +555,7 @@ task decode-mcp-frames
                           bind value, buffer
                           bind start, position
                           bind end, newline-at
+
                       flex candidate-text, trim(text-from-bytes(candidate-bytes))
 
                       fork
@@ -592,6 +575,7 @@ task decode-mcp-frames
                       bind value, buffer
                       bind start, position
                       bind end, header-end
+
                   flex header-text, text-from-bytes(header-bytes)
                   flex body-length, parse-content-length-header(header-text)
                   flex body-start, add(header-end, separator-length)
@@ -601,10 +585,13 @@ task decode-mcp-frames
                       save position, body-start
                     miss
                       fork
-                        case is-below(subtract(byte-codes.length, body-start), body-length)
+                        case
+                          is-below(subtract(byte-codes.length, body-start), body-length)
+
                           save scanning, false
                         miss
                           flex body-end, add(body-start, body-length)
+
                           flex body-bytes
                             cut-bytes
                               bind value, buffer
@@ -626,8 +613,8 @@ task decode-mcp-frames
 
   back
     make mcp-decode-result
-      bind frames, frames
-      bind rest, rest
+      bind frames
+      bind rest
 
 # Create a fresh incremental MCP stdio reader.
 task make-mcp-reader
@@ -643,7 +630,7 @@ task make-mcp-reader
 task feed-mcp-bytes
   take reader, like mcp-reader
   take chunk, like bytes
-  like list, like mcp-frame
+  like list mcp-frame
 
   flex combined, join-bytes(reader.buffer, chunk)
   flex decoded, decode-mcp-frames(combined)
@@ -651,6 +638,7 @@ task feed-mcp-bytes
 
   walk decoded.frames
     take frame
+
     save reader.mode, frame.mode
 
   back decoded.frames
@@ -659,7 +647,7 @@ task feed-mcp-bytes
 # closes without a newline.
 task flush-mcp-reader
   take reader, like mcp-reader
-  like list, like mcp-frame
+  like list mcp-frame
 
   flex trailing, trim(text-from-bytes(reader.buffer))
   save reader.buffer, bytes-from-text('')
@@ -675,22 +663,20 @@ task flush-mcp-reader
 
 # ---- 2. JSON Helpers and JSON-RPC 2.0 Envelopes ----
 
-task json-has-key
+task json-has-key, mark private
   take object, like unknown
   take key, like text
   like boolean
-  mark private
 
   case not(json-is-object(object))
     back false
 
   back contains(json-keys(object), key)
 
-task optional-text-field
+task optional-text-field, mark private
   take object, like unknown
   take key, like text
   like text
-  mark private
 
   case not(json-has-key(object, key))
     back ''
@@ -702,12 +688,11 @@ task optional-text-field
 
   back ''
 
-task optional-boolean-field
+task optional-boolean-field, mark private
   take object, like unknown
   take key, like text
   take fallback, like boolean
   like boolean
-  mark private
 
   case not(json-has-key(object, key))
     back fallback
@@ -719,12 +704,11 @@ task optional-boolean-field
 
   back fallback
 
-task optional-number-field
+task optional-number-field, mark private
   take object, like unknown
   take key, like text
   take fallback, like number
   like number
-  mark private
 
   case not(json-has-key(object, key))
     back fallback
@@ -736,24 +720,23 @@ task optional-number-field
 
   back fallback
 
-task text-list-to-json
-  take items, like list, like text
+task text-list-to-json, mark private
+  take items, like list text
   like unknown
-  mark private
 
   flex array, json-array()
 
   walk items
     take item
+
     save array, json-push(array, json-text(item))
 
   back array
 
-task json-rpc-result
+task json-rpc-result, mark private
   take request-id, like unknown
   take payload, like unknown
   like text
-  mark private
 
   flex response, json-object()
   save response, json-set(response, 'jsonrpc', json-text('2.0'))
@@ -762,15 +745,17 @@ task json-rpc-result
 
   back json-stringify(response)
 
-task json-rpc-error
+task json-rpc-error, mark private
   take request-id, like unknown
   take code, like number
   take message, like text
   like text
-  mark private
 
   flex error-object, json-object()
-  save error-object, json-set(error-object, 'code', json-number(to-decimal(code)))
+
+  save error-object
+    json-set(error-object, 'code', json-number(to-decimal(code)))
+
   save error-object, json-set(error-object, 'message', json-text(message))
   flex response, json-object()
   save response, json-set(response, 'jsonrpc', json-text('2.0'))
@@ -779,15 +764,17 @@ task json-rpc-error
 
   back json-stringify(response)
 
-task wrap-tool-result
+task wrap-tool-result, mark private
   take payload, like unknown
   take is-error, like boolean
   like unknown
-  mark private
 
   flex text-item, json-object()
   save text-item, json-set(text-item, 'type', json-text('text'))
-  save text-item, json-set(text-item, 'text', json-text(json-stringify(payload)))
+
+  save text-item
+    json-set(text-item, 'text', json-text(json-stringify(payload)))
+
   flex content, json-array()
   save content, json-push(content, text-item)
   flex result, json-object()
@@ -799,11 +786,10 @@ task wrap-tool-result
 
 # ---- 3. MCP Tool Schema Definitions ----
 
-task schema-property
+task schema-property, mark private
   take property-type, like text
   take description, like text
   like unknown
-  mark private
 
   flex entry, json-object()
   save entry, json-set(entry, 'type', json-text(property-type))
@@ -811,10 +797,9 @@ task schema-property
 
   back entry
 
-task schema-string-array-property
+task schema-string-array-property, mark private
   take description, like text
   like unknown
-  mark private
 
   flex item-schema, json-object()
   save item-schema, json-set(item-schema, 'type', json-text('string'))
@@ -825,75 +810,90 @@ task schema-string-array-property
 
   back entry
 
-task make-tool-definition
+task make-tool-definition, mark private
   take name, like text
   take description, like text
   take properties, like unknown
-  take required-fields, like list, like text
+  take required-fields, like list text
   like unknown
-  mark private
 
   flex schema, json-object()
   save schema, json-set(schema, 'type', json-text('object'))
   save schema, json-set(schema, 'properties', properties)
-  save schema, json-set(schema, 'additionalProperties', json-boolean(false))
+
+  save schema
+    json-set(schema, 'additionalProperties', json-boolean(false))
 
   case is-above(required-fields.length, 0)
-    save schema, json-set(schema, 'required', text-list-to-json(required-fields))
+    save schema
+      json-set(schema, 'required', text-list-to-json(required-fields))
 
   flex definition, json-object()
   save definition, json-set(definition, 'name', json-text(name))
-  save definition, json-set(definition, 'description', json-text(description))
-  save definition, json-set(definition, 'inputSchema', schema)
+
+  save definition
+    json-set(definition, 'description', json-text(description))
+
+  save definition
+    json-set
+      bind value, definition
+      bind key, 'inputSchema'
+      bind field, schema
 
   back definition
 
-task build-tools-list
+task build-tools-list, mark private
   like unknown
-  mark private
 
   flex tools, json-array()
 
-  # 1. term_check
+  # 1. fate_check
   flex check-properties, json-object()
+
   save check-properties
     json-set
       bind value, check-properties
       bind key, 'path'
       bind field
         schema-property 'string'
-          'Path to a .fate file relative to project root or absolute.'
+          'Path to a .fate file confined inside the workspace root.'
+
   save check-properties
     json-set
       bind value, check-properties
       bind key, 'source'
       bind field
-        schema-property('string', 'Inline .fate source code to type-check in memory.')
+        schema-property 'string'
+          'Inline .fate source code to type-check in memory.'
+
   save check-properties
     json-set
       bind value, check-properties
       bind key, 'sandbox'
       bind field
         schema-property 'string'
-          'Optional sandbox profile (pure, script, plugin, local) or policy file path.'
+          'Optional sandbox profile (pure, script, plugin, local) or workspace-confined policy file path.'
+
   save tools
     json-push tools
       make-tool-definition
-        bind name, 'term_check'
+        bind name, 'fate_check'
         bind description
-          'Type-check a Term file or inline source and return structured diagnostics with spans, codes, and hints.'
+          'Type-check a Fate file or inline source and return structured diagnostics with spans, codes, and hints.'
         bind properties, check-properties
         bind required-fields, make list
 
-  # 2. term_test
+  # 2. fate_test
   flex test-properties, json-object()
+
   save test-properties
     json-set
       bind value, test-properties
       bind key, 'path'
       bind field
         schema-property 'string'
-          'Path to a .fate test file or directory of test files.'
+          'Workspace-confined path to a .fate test file or directory of test files.'
+
   save test-properties
     json-set
       bind value, test-properties
@@ -901,27 +901,38 @@ task build-tools-list
       bind field
         schema-property 'string'
           'Optional substring filter matching a test phrase or task name.'
-  flex test-required, make list
 
+  save test-properties
+    json-set
+      bind value, test-properties
+      bind key, 'environment'
+      bind field
+        schema-property 'string'
+          'Optional execution backend (rust, swift, kotlin, or node; defaults to rust on native binary).'
+
+  flex test-required, make list
   test-required.push('path')
 
   save tools
     json-push tools
       make-tool-definition
-        bind name, 'term_test'
+        bind name, 'fate_test'
         bind description
-          'Compile and execute Term test files in-process and return pass/fail counts and failure details.'
+          'Compile, sandbox-check, and execute Fate test files under OS/WASM confinement and return pass/fail counts and failure details.'
         bind properties, test-properties
         bind required-fields, test-required
 
-  # 3. term_prove
+  # 3. fate_prove
   flex prove-properties, json-object()
+
   save prove-properties
     json-set
       bind value, prove-properties
       bind key, 'path'
       bind field
-        schema-property('string', 'Path to a .fate file or directory to verify.')
+        schema-property 'string'
+          'Workspace-confined path to a .fate file or directory to verify.'
+
   save prove-properties
     json-set
       bind value, prove-properties
@@ -929,28 +940,30 @@ task build-tools-list
       bind field
         schema-property 'boolean'
           'Also export and re-check proof claims in Lean 4 when true.'
-  flex prove-required, make list
 
+  flex prove-required, make list
   prove-required.push('path')
 
   save tools
     json-push tools
       make-tool-definition
-        bind name, 'term_prove'
+        bind name, 'fate_prove'
         bind description
-          'Run Term proof verification (bounds, divisors, termination, contracts, rules, and optional Lean 4 check).'
+          'Run Fate proof verification (bounds, divisors, termination, contracts, rules, and optional Lean 4 check).'
         bind properties, prove-properties
         bind required-fields, prove-required
 
-  # 4. term_inspect
+  # 4. fate_inspect
   flex inspect-properties, json-object()
+
   save inspect-properties
     json-set
       bind value, inspect-properties
       bind key, 'path'
       bind field
         schema-property 'string'
-          'Path to a .fate file or package module path such as @fate/base/list.'
+          'Workspace-confined path to a .fate file or package module path such as @fate/base/list.'
+
   save inspect-properties
     json-set
       bind value, inspect-properties
@@ -958,6 +971,7 @@ task build-tools-list
       bind field
         schema-property 'string'
           'Optional task, form, or mask name to inspect with surrounding context.'
+
   save inspect-properties
     json-set
       bind value, inspect-properties
@@ -965,31 +979,35 @@ task build-tools-list
       bind field
         schema-property 'number'
           'Optional maximum token budget for symbol context inspection (default 4000).'
+
   save tools
     json-push tools
       make-tool-definition
-        bind name, 'term_inspect'
+        bind name, 'fate_inspect'
         bind description
-          'Zero-codegen structured symbol, type, signature, and usage inspection for Term modules or symbols.'
+          'Zero-codegen structured symbol, type, signature, and usage inspection for Fate modules or symbols.'
         bind properties, inspect-properties
         bind required-fields, make list
 
-  # 5. term_diff
+  # 5. fate_diff
   flex diff-properties, json-object()
+
   save diff-properties
     json-set
       bind value, diff-properties
       bind key, 'before'
       bind field
         schema-property 'string'
-          'Earlier .fate file path, inline .fate source, roll .json path, or git ref.'
+          'Earlier workspace-confined .fate file path, inline .fate source, roll .json path, or git ref.'
+
   save diff-properties
     json-set
       bind value, diff-properties
       bind key, 'after'
       bind field
         schema-property 'string'
-          'Later .fate file path, inline .fate source, roll .json path, or working.'
+          'Later workspace-confined .fate file path, inline .fate source, roll .json path, or working.'
+
   flex diff-required, make list
 
   diff-required.push('before')
@@ -998,14 +1016,15 @@ task build-tools-list
   save tools
     json-push tools
       make-tool-definition
-        bind name, 'term_diff'
+        bind name, 'fate_diff'
         bind description
-          'Compute semantic capability, exception raise, signature, and route diffs between two Term snapshots.'
+          'Compute semantic capability, exception raise, signature, and route diffs between two Fate snapshots.'
         bind properties, diff-properties
         bind required-fields, diff-required
 
-  # 6. term_format
+  # 6. fate_format
   flex format-properties, json-object()
+
   save format-properties
     json-set
       bind value, format-properties
@@ -1013,49 +1032,58 @@ task build-tools-list
       bind field
         schema-property 'string'
           'Inline .fate source code to format into canonical layout.'
+
   save format-properties
     json-set
       bind value, format-properties
       bind key, 'path'
-      bind field, schema-property('string', 'Path to a .fate file to format.')
+      bind field
+        schema-property 'string'
+          'Workspace-confined path to a .fate file to format.'
+
   save format-properties
     json-set
       bind value, format-properties
       bind key, 'write'
       bind field
         schema-property 'boolean'
-          'When true and path is provided, write the formatted result back to disk.'
+          'When true and server allows writes, write the formatted result back to disk (default false).'
+
   save tools
     json-push tools
       make-tool-definition
-        bind name, 'term_format'
+        bind name, 'fate_format'
         bind description
           'Format Fate source code or a .fate file into canonical layout without modifying broken files.'
         bind properties, format-properties
         bind required-fields, make list
 
-  # 7. term_fix
+  # 7. fate_fix
   flex fix-properties, json-object()
+
   save fix-properties
     json-set
       bind value, fix-properties
       bind key, 'path'
       bind field
-        schema-property 'string'
-          'Path to a .fate file relative to project root or absolute.'
+        schema-property('string', 'Workspace-confined path to a .fate file.')
+
   save fix-properties
     json-set
       bind value, fix-properties
       bind key, 'source'
       bind field
-        schema-property('string', 'Inline .fate source code to repair in memory.')
+        schema-property 'string'
+          'Inline .fate source code to repair in memory.'
+
   save fix-properties
     json-set
       bind value, fix-properties
       bind key, 'write'
       bind field
         schema-property 'boolean'
-          'When true and path is provided, write the repaired result back to disk (default false).'
+          'When true and server allows writes, write the repaired result back to disk (default false).'
+
   save fix-properties
     json-set
       bind value, fix-properties
@@ -1063,6 +1091,7 @@ task build-tools-list
       bind field
         schema-property 'boolean'
           'Re-check every candidate repair in memory before applying (default true).'
+
   save fix-properties
     json-set
       bind value, fix-properties
@@ -1070,6 +1099,7 @@ task build-tools-list
       bind field
         schema-property 'number'
           'Maximum multi-round fixpoint iterations (default 4, capped at 10).'
+
   save fix-properties
     json-set
       bind value, fix-properties
@@ -1077,6 +1107,7 @@ task build-tools-list
       bind field
         schema-property 'boolean'
           'Also apply fixable lint rules during each round (default false).'
+
   save fix-properties
     json-set
       bind value, fix-properties
@@ -1084,28 +1115,34 @@ task build-tools-list
       bind field
         schema-property 'boolean'
           'Opt in to inserting hole skeletons for non-exhaustive matches and incomplete instances (default false).'
+
   save tools
     json-push tools
       make-tool-definition
-        bind name, 'term_fix'
+        bind name, 'fate_fix'
         bind description
           'Apply verified deterministic compiler fixes in a bounded fixpoint loop without weakening proofs.'
         bind properties, fix-properties
         bind required-fields, make list
 
-  # 8. term_patch
+  # 8. fate_patch
   flex patch-properties, json-object()
+
   save patch-properties
     json-set
       bind value, patch-properties
       bind key, 'path'
       bind field
-        schema-property 'string', 'Path to the .fate file containing the target symbol.'
+        schema-property 'string'
+          'Workspace-confined path to the .fate file containing the target symbol.'
+
   save patch-properties
     json-set
       bind value, patch-properties
       bind key, 'symbol'
-      bind field, schema-property('string', 'Top-level symbol name to replace.')
+      bind field
+        schema-property('string', 'Top-level symbol name to replace.')
+
   save patch-properties
     json-set
       bind value, patch-properties
@@ -1113,13 +1150,15 @@ task build-tools-list
       bind field
         schema-property 'string'
           'Replacement .fate declaration source for the target symbol.'
+
   save patch-properties
     json-set
       bind value, patch-properties
       bind key, 'expected_hash'
       bind field
         schema-property 'string'
-          'Expected SHA-256 hash of the current symbol slice from term_context.'
+          'Expected SHA-256 hash of the current symbol slice from fate_context.'
+
   save patch-properties
     json-set
       bind value, patch-properties
@@ -1127,6 +1166,7 @@ task build-tools-list
       bind field
         schema-property 'string'
           'Optional declaration kind filter such as task, form, mask, rule, or host.'
+
   save patch-properties
     json-set
       bind value, patch-properties
@@ -1134,13 +1174,15 @@ task build-tools-list
       bind field
         schema-property 'boolean'
           'Type-check the patched file in project context after splicing (default true).'
+
   save patch-properties
     json-set
       bind value, patch-properties
       bind key, 'write'
       bind field
         schema-property 'boolean'
-          'Write only if scope and type checks pass (default true). Unchecked previews require write=false.'
+          'Write only if server allows writes and scope and type checks pass (default false dry-run).'
+
   flex patch-required, make list
 
   patch-required.push('path')
@@ -1151,21 +1193,23 @@ task build-tools-list
   save tools
     json-push tools
       make-tool-definition
-        bind name, 'term_patch'
+        bind name, 'fate_patch'
         bind description
-          'Surgically replace one top-level symbol guarded by SHA-256 hash, syntax re-parse, CST sibling scope proof, and project type-check before writing.'
+          'Surgically replace one top-level symbol guarded by SHA-256 hash, syntax re-parse, CST sibling scope proof, and project type-check (dry-run by default).'
         bind properties, patch-properties
         bind required-fields, patch-required
 
-  # 9. term_speculate
+  # 9. fate_speculate
   flex speculate-properties, json-object()
+
   save speculate-properties
     json-set
       bind value, speculate-properties
       bind key, 'path'
       bind field
         schema-property 'string'
-          'Path to the baseline .fate file to speculate against.'
+          'Workspace-confined path to the baseline .fate file to speculate against.'
+
   save speculate-properties
     json-set
       bind value, speculate-properties
@@ -1173,6 +1217,7 @@ task build-tools-list
       bind field
         schema-property 'string'
           'Candidate full .fate source text to compare in memory.'
+
   save speculate-properties
     json-set
       bind value, speculate-properties
@@ -1180,6 +1225,7 @@ task build-tools-list
       bind field
         schema-property 'string'
           'Target symbol name to replace in memory when source is omitted.'
+
   save speculate-properties
     json-set
       bind value, speculate-properties
@@ -1187,6 +1233,7 @@ task build-tools-list
       bind field
         schema-property 'string'
           'Candidate symbol replacement text when source is omitted.'
+
   save speculate-properties
     json-set
       bind value, speculate-properties
@@ -1194,6 +1241,7 @@ task build-tools-list
       bind field
         schema-property 'string'
           'Optional SHA-256 hash guard for in-memory symbol replacement.'
+
   save speculate-properties
     json-set
       bind value, speculate-properties
@@ -1201,28 +1249,30 @@ task build-tools-list
       bind field
         schema-property 'string'
           'Optional declaration kind filter for in-memory symbol replacement.'
+
   save speculate-properties
     json-set
       bind value, speculate-properties
       bind key, 'sandbox'
       bind field
         schema-property 'string'
-          'Optional sandbox profile (pure, script, plugin, local) or policy file path.'
-  flex speculate-required, make list
+          'Optional sandbox profile (pure, script, plugin, local) or workspace-confined policy file path.'
 
+  flex speculate-required, make list
   speculate-required.push('path')
 
   save tools
     json-push tools
       make-tool-definition
-        bind name, 'term_speculate'
+        bind name, 'fate_speculate'
         bind description
           'Speculatively compile a candidate edit in memory with zero disk writes and return diagnostic, proof, capability, and signature deltas.'
         bind properties, speculate-properties
         bind required-fields, speculate-required
 
-  # 10. term_context
+  # 10. fate_context
   flex context-properties, json-object()
+
   save context-properties
     json-set
       bind value, context-properties
@@ -1230,13 +1280,15 @@ task build-tools-list
       bind field
         schema-property 'string'
           'Symbol name to slice with definitions, forms, uses, calls, and ready-to-patch hashes.'
+
   save context-properties
     json-set
       bind value, context-properties
       bind key, 'path'
       bind field
         schema-property 'string'
-          'Path to a .fate file or package module to slice into imports, capabilities, and hashed symbols.'
+          'Workspace-confined path to a .fate file or package module to slice into imports, capabilities, and hashed symbols.'
+
   save context-properties
     json-set
       bind value, context-properties
@@ -1244,74 +1296,87 @@ task build-tools-list
       bind field
         schema-property 'number'
           'Soft token budget estimate (ceil(runes / 4) over serialized output; default 4000).'
+
   save tools
     json-push tools
       make-tool-definition
-        bind name, 'term_context'
+        bind name, 'fate_context'
         bind description
-          'Return token-budgeted symbol or file context enriched with SHA-256 symbol_hash and cst_hash ready for term_patch.'
+          'Return token-budgeted symbol or file context enriched with SHA-256 symbol_hash and cst_hash ready for fate_patch.'
         bind properties, context-properties
         bind required-fields, make list
 
-  # 11. term_run
+  # 11. fate_run
   flex run-properties, json-object()
+
   save run-properties
     json-set
       bind value, run-properties
       bind key, 'path'
       bind field
-        schema-property('string', 'Path to a .fate entry file to compile and execute.')
+        schema-property 'string'
+          'Workspace-confined path to a .fate entry file to compile and execute.'
+
   save run-properties
     json-set
       bind value, run-properties
       bind key, 'source'
       bind field
-        schema-property('string', 'Inline .fate source code to compile and execute.')
+        schema-property 'string'
+          'Inline .fate source code to compile and execute.'
+
   save run-properties
     json-set
       bind value, run-properties
       bind key, 'args'
       bind field
-        schema-string-array-property('Command-line arguments passed to the entry task.')
+        schema-string-array-property 'Command-line arguments passed to the entry task.'
+
   save run-properties
     json-set
       bind value, run-properties
       bind key, 'sandbox'
       bind field
         schema-property 'string'
-          'Compile-time sandbox profile (pure, script, plugin, local) or policy file path (default pure).'
+          'Compile-time sandbox profile (pure, script, plugin, local) or workspace-confined policy file path bounded by server policy (default pure).'
+
   save run-properties
     json-set
       bind value, run-properties
       bind key, 'allow'
       bind field
-        schema-string-array-property 'Additional compile-time capabilities granted beyond the sandbox profile.'
+        schema-string-array-property 'Additional compile-time capabilities bounded by server sandbox policy.'
+
   save run-properties
     json-set
       bind value, run-properties
       bind key, 'allow_read'
       bind field
-        schema-string-array-property 'Additional filesystem read roots granted inside the OS sandbox.'
+        schema-string-array-property 'Workspace-confined filesystem read roots bounded by server sandbox policy.'
+
   save run-properties
     json-set
       bind value, run-properties
       bind key, 'allow_write'
       bind field
-        schema-string-array-property 'Filesystem write roots granted inside the OS sandbox.'
+        schema-string-array-property 'Workspace-confined filesystem write roots bounded by server sandbox policy.'
+
   save run-properties
     json-set
       bind value, run-properties
       bind key, 'allow_net'
       bind field
         schema-property 'boolean'
-          'Allow outbound network access inside the OS sandbox (default false).'
+          'Request outbound network access inside the OS sandbox if allowed by server policy (default false).'
+
   save run-properties
     json-set
       bind value, run-properties
       bind key, 'timeout_ms'
       bind field
         schema-property 'number'
-          'Wall-clock execution timeout in milliseconds (default 10000).'
+          'Wall-clock execution timeout in milliseconds (default 10000, bounded by server policy).'
+
   save run-properties
     json-set
       bind value, run-properties
@@ -1319,6 +1384,7 @@ task build-tools-list
       bind field
         schema-property 'string'
           'Execution backend (rust, swift, kotlin, or node; defaults to rust on native binary).'
+
   save run-properties
     json-set
       bind value, run-properties
@@ -1326,24 +1392,24 @@ task build-tools-list
       bind field
         schema-property 'boolean'
           'Capture deterministic JSONL execution trace and timeline summary (default false).'
+
   save tools
     json-push tools
       make-tool-definition
-        bind name, 'term_run'
+        bind name, 'fate_run'
         bind description
-          'Compile, sandbox-check, and run a Term program under OS confinement with captured stdout, stderr, and optional JSONL execution trace.'
+          'Compile, transitively sandbox-check, and run a Fate program under OS confinement with captured stdout, stderr, and optional JSONL execution trace.'
         bind properties, run-properties
         bind required-fields, make list
-  flex result, json-object()
 
+  flex result, json-object()
   back json-set(result, 'tools', tools)
 
 # ---- 4. Diagnostic, Symbol, and Diff Serializers ----
 
-task severity-label
+task severity-label, mark private
   take level, like severity
   like text
-  mark private
 
   sift level
     case error
@@ -1353,13 +1419,12 @@ task severity-label
     case info
       back 'info'
 
-task diagnostic-to-json
+task diagnostic-to-json, mark private
   take root, like text
   take item, like diagnostic
   take source-text, like text
   take offer-fixes, like boolean
   like unknown
-  mark private
 
   flex file-label, item.file
 
@@ -1375,11 +1440,13 @@ task diagnostic-to-json
     flex finder
       task
         take name, like text
-        like list, like text
+        like list text
 
         flex found, make list
+
         walk modules-exporting(root, name)
           take entry
+
           found.push(entry.import-path)
 
         back found
@@ -1392,62 +1459,41 @@ task diagnostic-to-json
 
   flex record, json-object()
   save record, json-set(record, 'file', json-text(file-label))
-  save record, json-set(record, 'line', json-number(to-decimal(item.span.start.line)))
+
   save record
-    json-set(record, 'column', json-number(to-decimal(item.span.start.column)))
-  save record, json-set(record, 'endLine', json-number(to-decimal(item.span.end.line)))
+    json-set(record, 'line', json-number(to-decimal(item.span.start.line)))
+
   save record
-    json-set(record, 'endColumn', json-number(to-decimal(item.span.end.column)))
-  save record, json-set(record, 'code', json-number(to-decimal(item.code)))
+    json-set record
+      'column'
+      json-number(to-decimal(item.span.start.column))
+
+  save record
+    json-set(record, 'endLine', json-number(to-decimal(item.span.end.line)))
+
+  save record
+    json-set record
+      'endColumn'
+      json-number(to-decimal(item.span.end.column))
+
+  save record
+    json-set(record, 'code', json-number(to-decimal(item.code)))
+
   save record, json-set(record, 'name', json-text(item.name))
-  save record, json-set(record, 'severity', json-text(severity-label(item.severity)))
+
+  save record
+    json-set(record, 'severity', json-text(severity-label(item.severity)))
+
   save record, json-set(record, 'message', json-text(item.message))
   save record, json-set(record, 'hint', json-text(item.hint))
   save record, json-set(record, 'hints', text-list-to-json(hints))
 
   back record
 
-task is-sandbox-profile-name
-  take profile, like text
-  like boolean
-  mark private
-
-  back
-    or
-      is-equal(profile, 'pure')
-      or
-        is-equal(profile, 'script')
-        or(is-equal(profile, 'plugin'), is-equal(profile, 'local'))
-
-task resolve-mcp-sandbox
-  take root, like text
-  take specification, like text
-  like sandbox-policy
-  mark private
-
-  case
-    or
-      is-absent(specification)
-      is-equal(specification, 'true')
-
-    back make-sandbox-policy('pure')
-  case is-sandbox-profile-name(specification)
-    back make-sandbox-policy(specification)
-
-  flex policy-path, resolve-path(root, specification)
-
-  case not(path-exists(policy-path))
-    halt command-resource-absence
-      bind resource, 'sandbox-policy'
-      bind path, specification
-
-  back parse-sandbox-policy(read-file-text(policy-path))
-
-task role-value-for
+task role-value-for, mark private
   take reader, like role-reader
   take file, like text
   like unknown
-  mark private
 
   sift role-of(reader, file)
     case some
@@ -1456,21 +1502,19 @@ task role-value-for
     case none
       back void
 
-task empty-view-catalog
+task empty-view-catalog, mark private
   like unknown
-  mark private
-
   back void
 
-task symbol-fields-to-json
-  take fields, like list, like symbol-field
+task symbol-fields-to-json, mark private
+  take fields, like list symbol-field
   like unknown
-  mark private
 
   flex items, json-array()
 
   walk fields
     take field
+
     flex entry, json-object()
     save entry, json-set(entry, 'name', json-text(field.name))
     save entry, json-set(entry, 'type', json-text(field.type))
@@ -1478,10 +1522,9 @@ task symbol-fields-to-json
 
   back items
 
-task symbol-to-json
+task symbol-to-json, mark private
   take item, like symbol
   like unknown
-  mark private
 
   flex record, json-object()
 
@@ -1493,6 +1536,7 @@ task symbol-to-json
       take fields
       take variants
       take note
+
       save record, json-set(record, 'kind', json-text('form'))
       save record, json-set(record, 'name', json-text(name))
       save record, json-set(record, 'module', json-text(module))
@@ -1510,22 +1554,25 @@ task symbol-to-json
       take result
       take inferred
       take note
+
       save record, json-set(record, 'kind', json-text('task'))
       save record, json-set(record, 'name', json-text(name))
       save record, json-set(record, 'module', json-text(module))
       save record, json-set(record, 'deck', json-text(deck))
       save record, json-set(record, 'signature', json-text(signature(item)))
-      save record, json-set(record, 'parameters', symbol-fields-to-json(params))
+
+      save record
+        json-set(record, 'parameters', symbol-fields-to-json(params))
+
       save record, json-set(record, 'result', json-text(result))
       save record, json-set(record, 'inferred', json-boolean(inferred))
       save record, json-set(record, 'note', json-text(note))
 
   back record
 
-task symbol-name-of
+task symbol-name-of, mark private
   take item, like symbol
   like text
-  mark private
 
   sift item
     case form
@@ -1535,7 +1582,7 @@ task symbol-name-of
       take name
       back name
 
-task shown-item-to-json
+task shown-item-to-json, mark private
   take name, like text
   take kind, like text
   take place, like text
@@ -1543,7 +1590,6 @@ task shown-item-to-json
   take documentation, like text
   take source-text, like text
   like unknown
-  mark private
 
   flex record, json-object()
   save record, json-set(record, 'name', json-text(name))
@@ -1556,21 +1602,19 @@ task shown-item-to-json
 
   back json-set(record, 'text', json-text(source-text))
 
-task delta-to-json
+task delta-to-json, mark private
   take change, like delta
   like unknown
-  mark private
 
   flex record, json-object()
   save record, json-set(record, 'added', text-list-to-json(change.added))
 
   back json-set(record, 'removed', text-list-to-json(change.removed))
 
-task list-delta-to-json
-  take before-items, like list, like text
-  take after-items, like list, like text
+task list-delta-to-json, mark private
+  take before-items, like list text
+  take after-items, like list text
   like unknown
-  mark private
 
   flex added, make list
 
@@ -1593,15 +1637,15 @@ task list-delta-to-json
 
   back json-set(record, 'removed', text-list-to-json(removed))
 
-task roll-diff-to-json
+task roll-diff-to-json, mark private
   take diff, like roll-diff
   like unknown
-  mark private
 
   flex added-tasks, json-array()
 
   walk diff.tasks.added
     take item, like added-task
+
     flex entry, json-object()
     save entry, json-set(entry, 'name', json-text(item.name))
     save entry, json-set(entry, 'site', json-text(item.site))
@@ -1613,6 +1657,7 @@ task roll-diff-to-json
 
   walk diff.tasks.removed
     take item, like removed-task
+
     flex entry, json-object()
     save entry, json-set(entry, 'name', json-text(item.name))
     save entry, json-set(entry, 'site', json-text(item.site))
@@ -1622,6 +1667,7 @@ task roll-diff-to-json
 
   walk diff.tasks.changed
     take item, like changed-task
+
     flex entry, json-object()
     save entry, json-set(entry, 'name', json-text(item.name))
     save entry, json-set(entry, 'site', json-text(item.site))
@@ -1637,35 +1683,55 @@ task roll-diff-to-json
 
   walk diff.routes.changed
     take item, like changed-route
+
     flex entry, json-object()
     save entry, json-set(entry, 'name', json-text(item.name))
     save entry, json-set(entry, 'halt', delta-to-json(item.halt))
     save changed-routes, json-push(changed-routes, entry)
 
   flex routes-record, json-object()
+
   save routes-record
     json-set(routes-record, 'added', text-list-to-json(diff.routes.added))
+
   save routes-record
-    json-set(routes-record, 'removed', text-list-to-json(diff.routes.removed))
+    json-set routes-record
+      'removed'
+      text-list-to-json(diff.routes.removed)
+
   save routes-record, json-set(routes-record, 'changed', changed-routes)
   flex decks, json-array()
 
   walk diff.decks
     take item, like deck-diff
+
     flex task-counts, json-object()
+
     save task-counts
-      json-set(task-counts, 'added', json-number(to-decimal(item.tasks.added)))
+      json-set task-counts, 'added', json-number(to-decimal(item.tasks.added))
+
     save task-counts
-      json-set(task-counts, 'removed', json-number(to-decimal(item.tasks.removed)))
+      json-set task-counts
+        'removed'
+        json-number(to-decimal(item.tasks.removed))
+
     save task-counts
-      json-set(task-counts, 'changed', json-number(to-decimal(item.tasks.changed)))
+      json-set task-counts
+        'changed'
+        json-number(to-decimal(item.tasks.changed))
+
     flex exception-counts, json-object()
+
     save exception-counts
-      json-set exception-counts, 'added', json-number(to-decimal(item.exceptions.added))
+      json-set exception-counts
+        'added'
+        json-number(to-decimal(item.exceptions.added))
+
     save exception-counts
       json-set exception-counts
         'removed'
         json-number(to-decimal(item.exceptions.removed))
+
     flex entry, json-object()
     save entry, json-set(entry, 'host', json-text(item.host))
     save entry, json-set(entry, 'tasks', task-counts)
@@ -1678,7 +1744,10 @@ task roll-diff-to-json
   save record, json-set(record, 'before', json-text(diff.before))
   save record, json-set(record, 'host', json-text(diff.host))
   save record, json-set(record, 'tasks', tasks-record)
-  save record, json-set(record, 'exceptions', delta-to-json(diff.exceptions))
+
+  save record
+    json-set(record, 'exceptions', delta-to-json(diff.exceptions))
+
   save record, json-set(record, 'routes', routes-record)
   save record, json-set(record, 'decks', decks)
 
@@ -1686,11 +1755,11 @@ task roll-diff-to-json
 
 # ---- 5. Tool Implementations (In-Process) ----
 
-task run-tool-check
+task run-tool-check, mark private
   take root, like text
   take arguments, like unknown
+  take server-policy, like mcp-server-policy
   like mcp-tool-outcome
-  mark private
 
   flex given-path, optional-text-field(arguments, 'path')
   flex has-source, json-has-key(arguments, 'source')
@@ -1699,35 +1768,75 @@ task run-tool-check
 
   case and(is-absent(given-path), not(has-source))
     back
-      make invalid-params, bind message, 'term_check requires either path or source'
+      make invalid-params
+        bind message, 'fate_check requires either path or source'
+
   case
     and
       has-source
       not(json-is-text(json-field(arguments, 'source')))
 
-    back make invalid-params, bind message, 'term_check source must be a string'
+    back
+      make invalid-params
+        bind message, 'fate_check source must be a string'
 
   flex target-file, path-join(root, 'code/inline.fate')
 
+  flex confined-target
+    make mcp-confined-path
+      bind ok, false
+      bind path, ''
+      bind relative, ''
+      bind code, ''
+      bind error, ''
+
   case is-present(given-path)
-    save target-file, resolve-path(root, given-path)
+    save confined-target, confine-mcp-workspace-path(root, given-path)
+
+    case not(confined-target.ok)
+      back
+        make invalid-params
+          bind message, confined-target.error
+
+    save target-file, confined-target.path
 
   flex source-text, given-source
 
   case not(has-source)
-    case not(path-exists(target-file))
+    firm read-outcome, read-mcp-confined-text(root, confined-target)
+
+    case not(read-outcome.ok)
+      case not(read-outcome.not-found)
+        back
+          make invalid-params
+            bind message, read-outcome.error
+
       flex missing, json-object()
-      save missing, json-set(missing, 'ok', json-boolean(false))
+
       save missing
-        json-set(missing, 'error', json-text('File not found: {given-path}'))
-      save missing, json-set(missing, 'diagnostics', json-array())
+        json-set
+          bind value, missing
+          bind key, 'ok'
+          bind field, json-boolean(false)
+
+      save missing
+        json-set
+          bind value, missing
+          bind key, 'error'
+          bind field, json-text('File not found: {given-path}')
+
+      save missing
+        json-set
+          bind value, missing
+          bind key, 'diagnostics'
+          bind field, json-array()
 
       back
         make ok
           bind payload, missing
           bind is-error, true
 
-    save source-text, read-file-text(target-file)
+    save source-text, read-outcome.text
 
   flex reader, make-role-reader(root)
   flex role-name, ''
@@ -1750,14 +1859,21 @@ task run-tool-check
       save compiled-text, unit-text
 
   flex resolver, make-project-resolver(root, 'node', root)
-  flex compiled, compile-in-project(target-file, compiled-text, resolver, reader)
+
+  flex compiled
+    compile-in-project
+      bind file, target-file
+      bind text, compiled-text
+      bind resolver
+      bind reader
+
   flex passed, compiled.ok
   flex raw-diagnostics, compiled.diagnostics
 
   case compiled.ok
     save raw-diagnostics, compiled.warnings
 
-  flex all-diagnostics, like list, like diagnostic
+  flex all-diagnostics, like list diagnostic
     make list
 
   walk raw-diagnostics
@@ -1776,18 +1892,34 @@ task run-tool-check
   case
     and
       is-present(sandbox-specification)
-      is-unequal(sandbox-specification, 'false')
+      is-different(sandbox-specification, 'false')
 
-    flex policy, resolve-mcp-sandbox(root, sandbox-specification)
-    flex checked-sandbox
-      check-sandbox-unit
-        bind file, target-file
-        bind source-text, source-text
-        bind policy, policy
-        bind deck, 'root'
+    flex empty-capabilities, like list text
+      make list
+
+    firm policy-check
+      resolve-mcp-compile-sandbox-policy
+        bind workspace-root, root
+        bind specification, sandbox-specification
+        bind extra-capabilities, empty-capabilities
+        bind server-policy
+        bind enforce-ceiling, false
+
+    case not(policy-check.ok)
+      back
+        make invalid-params
+          bind message, policy-check.error
+
+    firm checked-sandbox
+      check-mcp-sandbox-graph
+        bind workspace-root, root
+        bind entry-file, target-file
+        bind entry-source, source-text
+        bind policy, policy-check.policy
 
     walk checked-sandbox.findings
       take finding, like sandbox-finding
+
       all-diagnostics.push(finding-to-diagnostic(finding))
 
     case not(checked-sandbox.ok)
@@ -1798,10 +1930,12 @@ task run-tool-check
 
   walk all-diagnostics
     take item, like diagnostic
+
     flex in-target
       or
         is-equal(item.file, target-file)
         is-absent(item.file)
+
     save diagnostic-array
       json-push diagnostic-array
         diagnostic-to-json(root, item, source-text, and(can-fix, in-target))
@@ -1812,153 +1946,257 @@ task run-tool-check
 
   back
     make ok
-      bind payload, payload
+      bind payload
       bind is-error, false
 
 task run-tool-test
   mark async
+  mark private
   take root, like text
   take arguments, like unknown
+  take server-policy, like mcp-server-policy
   like mcp-tool-outcome
-  mark private
 
   flex given-path, optional-text-field(arguments, 'path')
   flex case-filter, optional-text-field(arguments, 'case')
 
-  case is-absent(given-path)
-    back make invalid-params, bind message, 'term_test requires path'
+  flex requested-environment
+    optional-text-field(arguments, 'environment')
 
-  flex resolved-target, resolve-path(root, given-path)
+  case is-absent(given-path)
+    back
+      make invalid-params
+        bind message, 'fate_test requires path'
+
+  firm confined-target, confine-mcp-workspace-path(root, given-path)
+
+  case not(confined-target.ok)
+    back
+      make invalid-params
+        bind message, confined-target.error
+
+  firm resolved-target, confined-target.path
 
   case not(path-exists(resolved-target))
     flex missing, json-object()
-    save missing, json-set(missing, 'ok', json-boolean(false))
-    save missing, json-set(missing, 'passed', json-number(0))
-    save missing, json-set(missing, 'failed', json-number(0))
-    save missing, json-set(missing, 'failures', json-array())
+
     save missing
-      json-set(missing, 'error', json-text('Path not found: {given-path}'))
+      json-set
+        bind value, missing
+        bind key, 'ok'
+        bind field, json-boolean(false)
+
+    save missing
+      json-set
+        bind value, missing
+        bind key, 'passed'
+        bind field, json-number(0)
+
+    save missing
+      json-set
+        bind value, missing
+        bind key, 'failed'
+        bind field, json-number(0)
+
+    save missing
+      json-set
+        bind value, missing
+        bind key, 'failures'
+        bind field, json-array()
+
+    save missing
+      json-set
+        bind value, missing
+        bind key, 'error'
+        bind field, json-text('Path not found: {given-path}')
 
     back
       make ok
         bind payload, missing
         bind is-error, true
 
-  flex files, make list
+  flex confined-files, like list mcp-confined-path
+    make list
 
   fork
-    case is-equal(path-kind(resolved-target), make directory)
-      flex requested, make list
+    case is-same(path-kind(resolved-target), make directory)
+      flex requested, like list text
+        make list
+
       requested.push(resolved-target)
 
-      save files, collect-tree-files(requested, root)
-    miss
-      files.push(resolved-target)
+      walk collect-tree-files(requested, root)
+        take candidate-file
 
-  flex reader, make-role-reader(root)
-  flex resolver, face-project-resolver(make-project-resolver(root))
-  flex role-face, face-role-reader(reader)
-  flex lean-face, face-lean-reader(reader)
+        firm confined-item, confine-mcp-workspace-path(root, candidate-file)
+
+        case not(confined-item.ok)
+          back
+            make invalid-params
+              bind message, confined-item.error
+
+        confined-files.push(confined-item)
+    miss
+      confined-files.push(confined-target)
+
   flex passed-count, 0
   flex failed-count, 0
   flex skipped-count, 0
+  flex sandbox-backend, 'sandbox'
   flex failure-array, json-array()
 
-  walk files
-    take file
-    flex source-text, read-file-text(file)
-    flex ask
-      make run-ask
-        bind file, file
-        bind source, source-text
-        bind resolve, resolver
-        bind env, 'node'
-        bind read-runtime, json-null()
-        bind role-of, role-face
-        bind lean-of, lean-face
+  walk confined-files
+    take confined-item
 
-    case is-present(case-filter)
-      flex selector
-        task
-          take entry, like case-ask
-          like boolean
+    firm read-outcome, read-mcp-confined-text(root, confined-item)
 
-          back case-ask-matches(case-filter, entry)
-      save ask.select, selector
-      save ask.chosen, case-filter
+    case not(read-outcome.ok)
+      back
+        make invalid-params
+          bind message, read-outcome.error
 
-    flex outcome, run-test-file(ask)
-    flex relative-file, relative-path(root, file)
+    firm outcome
+      run-mcp-sandboxed-test-file
+        bind workspace-root, root
+        bind file, confined-item.path
+        bind source-text, read-outcome.text
+        bind case-filter
+        bind server-policy
+        bind requested-environment
 
-    fork
-      case is-present(outcome.failure)
-        save failed-count, add(failed-count, 1)
-        flex failure-entry, json-object()
-        save failure-entry, json-set(failure-entry, 'file', json-text(relative-file))
-        save failure-entry, json-set(failure-entry, 'name', json-text('compile'))
-        save failure-entry, json-set(failure-entry, 'label', json-text('compile'))
-        save failure-entry, json-set(failure-entry, 'line', json-number(0))
-        save failure-entry, json-set(failure-entry, 'error', json-text(outcome.failure))
-        save failure-array, json-push(failure-array, failure-entry)
-      miss
-        walk outcome.results
-          take item, like test-result
+    save sandbox-backend, outcome.sandbox-backend
+    save passed-count, add(passed-count, outcome.passed)
+    save failed-count, add(failed-count, outcome.failed)
+    save skipped-count, add(skipped-count, outcome.skipped)
 
-          fork
-            case item.skipped
-              save skipped-count, add(skipped-count, 1)
-            miss
-              fork
-                case item.held
-                  save passed-count, add(passed-count, 1)
-                miss
-                  save failed-count, add(failed-count, 1)
-                  flex failure-entry, json-object()
-                  save failure-entry
-                    json-set(failure-entry, 'file', json-text(relative-file))
-                  save failure-entry
-                    json-set(failure-entry, 'name', json-text(item.name))
-                  save failure-entry
-                    json-set(failure-entry, 'label', json-text(item.label))
-                  save failure-entry
-                    json-set(failure-entry, 'line', json-number(to-decimal(item.line)))
-                  save failure-entry
-                    json-set(failure-entry, 'error', json-text(item.error))
-                  save failure-array, json-push(failure-array, failure-entry)
+    walk outcome.failures
+      take failure-item, like mcp-sandbox-test-failure
+
+      flex failure-entry, json-object()
+
+      save failure-entry
+        json-set
+          bind value, failure-entry
+          bind key, 'file'
+          bind field, json-text(confined-item.relative)
+
+      save failure-entry
+        json-set
+          bind value, failure-entry
+          bind key, 'name'
+          bind field, json-text(failure-item.name)
+
+      save failure-entry
+        json-set
+          bind value, failure-entry
+          bind key, 'label'
+          bind field, json-text(failure-item.label)
+
+      save failure-entry
+        json-set
+          bind value, failure-entry
+          bind key, 'line'
+          bind field, json-number(to-decimal(failure-item.line))
+
+      save failure-entry
+        json-set
+          bind value, failure-entry
+          bind key, 'error'
+          bind field, json-text(failure-item.error)
+
+      save failure-array, json-push(failure-array, failure-entry)
 
   flex payload, json-object()
-  save payload, json-set(payload, 'ok', json-boolean(is-equal(failed-count, 0)))
-  save payload, json-set(payload, 'passed', json-number(to-decimal(passed-count)))
-  save payload, json-set(payload, 'failed', json-number(to-decimal(failed-count)))
-  save payload, json-set(payload, 'skipped', json-number(to-decimal(skipped-count)))
-  save payload, json-set(payload, 'failures', failure-array)
+
+  save payload
+    json-set
+      bind value, payload
+      bind key, 'ok'
+      bind field, json-boolean(is-same(failed-count, 0))
+
+  save payload
+    json-set
+      bind value, payload
+      bind key, 'passed'
+      bind field, json-number(to-decimal(passed-count))
+
+  save payload
+    json-set
+      bind value, payload
+      bind key, 'failed'
+      bind field, json-number(to-decimal(failed-count))
+
+  save payload
+    json-set
+      bind value, payload
+      bind key, 'skipped'
+      bind field, json-number(to-decimal(skipped-count))
+
+  save payload
+    json-set
+      bind value, payload
+      bind key, 'sandbox_backend'
+      bind field, json-text(sandbox-backend)
+
+  save payload
+    json-set
+      bind value, payload
+      bind key, 'failures'
+      bind field, failure-array
 
   back
     make ok
-      bind payload, payload
+      bind payload
       bind is-error, false
 
-task run-tool-prove
+task run-tool-prove, mark private
   take root, like text
   take arguments, like unknown
   like mcp-tool-outcome
-  mark private
 
   flex given-path, optional-text-field(arguments, 'path')
   flex run-lean, optional-boolean-field(arguments, 'lean', false)
 
   case is-absent(given-path)
-    back make invalid-params, bind message, 'term_prove requires path'
+    back
+      make invalid-params
+        bind message, 'fate_prove requires path'
 
-  flex resolved-target, resolve-path(root, given-path)
+  firm confined-target, confine-mcp-workspace-path(root, given-path)
+
+  case not(confined-target.ok)
+    back
+      make invalid-params
+        bind message, confined-target.error
+
+  firm resolved-target, confined-target.path
 
   case not(path-exists(resolved-target))
     flex missing, json-object()
-    save missing, json-set(missing, 'ok', json-boolean(false))
+
     save missing
-      json-set(missing, 'error', json-text('Path not found: {given-path}'))
-    save missing, json-set(missing, 'obligations', json-array())
-    save missing, json-set(missing, 'claims', json-array())
+      json-set
+        bind value, missing
+        bind key, 'ok'
+        bind field, json-boolean(false)
+
+    save missing
+      json-set
+        bind value, missing
+        bind key, 'error'
+        bind field, json-text('Path not found: {given-path}')
+
+    save missing
+      json-set
+        bind value, missing
+        bind key, 'obligations'
+        bind field, json-array()
+
+    save missing
+      json-set
+        bind value, missing
+        bind key, 'claims'
+        bind field, json-array()
 
     back
       make ok
@@ -1968,11 +2206,21 @@ task run-tool-prove
   flex files, make list
 
   fork
-    case is-equal(path-kind(resolved-target), make directory)
+    case is-same(path-kind(resolved-target), make directory)
       flex requested, make list
       requested.push(resolved-target)
 
-      save files, collect-tree-files(requested, root)
+      walk collect-tree-files(requested, root)
+        take candidate-file
+
+        firm confined-item, confine-mcp-workspace-path(root, candidate-file)
+
+        case not(confined-item.ok)
+          back
+            make invalid-params
+              bind message, confined-item.error
+
+        files.push(confined-item.path)
     miss
       files.push(resolved-target)
 
@@ -1982,6 +2230,7 @@ task run-tool-prove
 
   walk proof-summary.fresh
     take failure, like hold-failure
+
     flex entry, json-object()
     save entry, json-set(entry, 'key', json-text(failure.key))
     save entry, json-set(entry, 'message', json-text(failure.message))
@@ -1997,9 +2246,13 @@ task run-tool-prove
 
       walk lean-outcome.claims
         take claim, like lean-claim
+
         flex claim-entry, json-object()
         save claim-entry, json-set(claim-entry, 'name', json-text(claim.name))
-        save claim-entry, json-set(claim-entry, 'verdict', json-text(claim.verdict))
+
+        save claim-entry
+          json-set(claim-entry, 'verdict', json-text(claim.verdict))
+
         save claim-entry
           json-set(claim-entry, 'axioms', text-list-to-json(claim.axioms))
 
@@ -2014,40 +2267,61 @@ task run-tool-prove
     miss
       walk proof-summary.open
         take claim-name
+
         flex claim-entry, json-object()
         save claim-entry, json-set(claim-entry, 'name', json-text(claim-name))
         save claim-entry, json-set(claim-entry, 'verdict', json-text('open'))
         save claims, json-push(claims, claim-entry)
 
   flex kernel-object, json-object()
+
   save kernel-object
     json-set kernel-object
       'proven'
       json-number(to-decimal(proof-summary.kernel.proven))
+
   save kernel-object
     json-set kernel-object
       'commands'
       json-number(to-decimal(proof-summary.kernel.commands))
+
   save kernel-object
     json-set kernel-object
       'declined'
       json-number(to-decimal(proof-summary.kernel.declined))
+
   flex ledger-object, json-object()
+
   save ledger-object
-    json-set(ledger-object, 'native', text-list-to-json(proof-summary.ledger.native))
+    json-set ledger-object
+      'native'
+      text-list-to-json(proof-summary.ledger.native)
+
   save ledger-object
-    json-set(ledger-object, 'axioms', text-list-to-json(proof-summary.ledger.axioms))
+    json-set ledger-object
+      'axioms'
+      text-list-to-json(proof-summary.ledger.axioms)
+
   save ledger-object
-    json-set ledger-object, 'unending', text-list-to-json(proof-summary.ledger.unending)
+    json-set ledger-object
+      'unending'
+      text-list-to-json(proof-summary.ledger.unending)
+
   save ledger-object
-    json-set(ledger-object, 'roaming', text-list-to-json(proof-summary.ledger.roaming))
+    json-set ledger-object
+      'roaming'
+      text-list-to-json(proof-summary.ledger.roaming)
+
   flex replayed-count, 0
 
   case is-minimum(proof-summary.proven, proof-summary.uncertified)
-    save replayed-count, subtract(proof-summary.proven, proof-summary.uncertified)
+    save replayed-count
+      subtract(proof-summary.proven, proof-summary.uncertified)
 
   flex accounted-count
-    add(proof-summary.proven, add(proof-summary.baselined, proof-summary.fresh.length))
+    add proof-summary.proven
+      add(proof-summary.baselined, proof-summary.fresh.length)
+
   flex unaccounted-count, 0
 
   case is-above(proof-summary.total, accounted-count)
@@ -2055,55 +2329,91 @@ task run-tool-prove
 
   flex skipped-count, add(unaccounted-count, proof-summary.uncertified)
   flex summary-object, json-object()
+
   save summary-object
-    json-set(summary-object, 'files', json-number(to-decimal(proof-summary.files)))
+    json-set summary-object
+      'files'
+      json-number(to-decimal(proof-summary.files))
+
   save summary-object
-    json-set(summary-object, 'total', json-number(to-decimal(proof-summary.total)))
+    json-set summary-object
+      'total'
+      json-number(to-decimal(proof-summary.total))
+
   save summary-object
-    json-set(summary-object, 'proven', json-number(to-decimal(proof-summary.proven)))
+    json-set summary-object
+      'proven'
+      json-number(to-decimal(proof-summary.proven))
+
   save summary-object
-    json-set(summary-object, 'proved', json-number(to-decimal(proof-summary.proven)))
+    json-set summary-object
+      'proved'
+      json-number(to-decimal(proof-summary.proven))
+
   save summary-object
     json-set summary-object
       'baselined'
       json-number(to-decimal(proof-summary.baselined))
+
   save summary-object
-    json-set(summary-object, 'open', json-number(to-decimal(proof-summary.open.length)))
+    json-set summary-object
+      'open'
+      json-number(to-decimal(proof-summary.open.length))
+
   save summary-object
     json-set summary-object
       'failed'
       json-number(to-decimal(add(proof-summary.failed.length, proof-summary.fresh.length)))
+
   save summary-object
-    json-set(summary-object, 'replayed', json-number(to-decimal(replayed-count)))
+    json-set summary-object
+      'replayed'
+      json-number(to-decimal(replayed-count))
+
   save summary-object
     json-set summary-object
       'assumed'
       json-number(to-decimal(proof-summary.ledger.axioms.length))
+
   save summary-object
-    json-set(summary-object, 'skipped', json-number(to-decimal(skipped-count)))
-  save summary-object, json-set(summary-object, 'target', json-text('node'))
+    json-set summary-object
+      'skipped'
+      json-number(to-decimal(skipped-count))
+
+  save summary-object
+    json-set(summary-object, 'target', json-text('node'))
+
   save summary-object
     json-set summary-object
       'arithmetic_model'
       json-text('checked-overflow-halt (safe-int53 on node/ts, signed-i64 native, truncating-toward-zero division)')
+
   save summary-object
     json-set summary-object
       'uncertified'
       json-number(to-decimal(proof-summary.uncertified))
+
   save summary-object
-    json-set(summary-object, 'failedFiles', text-list-to-json(proof-summary.failed))
+    json-set summary-object
+      'failedFiles'
+      text-list-to-json(proof-summary.failed)
+
   save summary-object
-    json-set(summary-object, 'openClaims', text-list-to-json(proof-summary.open))
+    json-set summary-object
+      'openClaims'
+      text-list-to-json(proof-summary.open)
+
   save summary-object, json-set(summary-object, 'kernel', kernel-object)
   save summary-object, json-set(summary-object, 'ledger', ledger-object)
+
   flex all-held
     and
       is-equal(proof-summary.failed.length, 0)
-      and
-        is-equal(proof-summary.open.length, 0)
-        and
-          is-equal(proof-summary.fresh.length, 0)
-          and is-equal(proof-summary.uncertified, 0), lean-ok
+      is-equal(proof-summary.open.length, 0)
+      is-equal(proof-summary.fresh.length, 0)
+      is-equal(proof-summary.uncertified, 0)
+      lean-ok
+
   flex payload, json-object()
   save payload, json-set(payload, 'ok', json-boolean(all-held))
   save payload, json-set(payload, 'summary', summary-object)
@@ -2112,15 +2422,14 @@ task run-tool-prove
 
   back
     make ok
-      bind payload, payload
+      bind payload
       bind is-error, false
 
-task inspect-module-path
+task inspect-module-path, mark private
   take root, like text
   take target, like text
   take symbol-filter, like text
   like mcp-tool-outcome
-  mark private
 
   flex resolver, make-project-resolver(root, 'node', root)
   flex entry-file, ''
@@ -2128,44 +2437,91 @@ task inspect-module-path
 
   fork
     case starts-with(target, '@')
+      case not(is-safe-mcp-package-specifier(target))
+        back
+          make invalid-params
+            bind message, 'invalid package specifier: {target}'
+
       sift resolve-in-project(resolver, target, root, make none)
         case some
           take found
+
           save entry-file, found.file
           save entry-text, found.text
 
         case none
           flex missing, json-object()
-          save missing, json-set(missing, 'ok', json-boolean(false))
+
           save missing
-            json-set(missing, 'error', json-text('Module not found: {target}'))
-          save missing, json-set(missing, 'symbols', json-array())
+            json-set
+              bind value, missing
+              bind key, 'ok'
+              bind field, json-boolean(false)
+
+          save missing
+            json-set
+              bind value, missing
+              bind key, 'error'
+              bind field, json-text('Module not found: {target}')
+
+          save missing
+            json-set
+              bind value, missing
+              bind key, 'symbols'
+              bind field, json-array()
 
           back
             make ok
               bind payload, missing
               bind is-error, true
     miss
-      flex resolved, resolve-path(root, target)
+      firm confined-target, confine-mcp-workspace-path(root, target)
 
-      case not(path-exists(resolved))
+      case not(confined-target.ok)
+        back
+          make invalid-params
+            bind message, confined-target.error
+
+      firm read-outcome, read-mcp-confined-text(root, confined-target)
+
+      case not(read-outcome.ok)
+        case not(read-outcome.not-found)
+          back
+            make invalid-params
+              bind message, read-outcome.error
+
         flex missing, json-object()
-        save missing, json-set(missing, 'ok', json-boolean(false))
+
         save missing
-          json-set(missing, 'error', json-text('File not found: {target}'))
-        save missing, json-set(missing, 'symbols', json-array())
+          json-set
+            bind value, missing
+            bind key, 'ok'
+            bind field, json-boolean(false)
+
+        save missing
+          json-set
+            bind value, missing
+            bind key, 'error'
+            bind field, json-text('File not found: {target}')
+
+        save missing
+          json-set
+            bind value, missing
+            bind key, 'symbols'
+            bind field, json-array()
 
         back
           make ok
             bind payload, missing
             bind is-error, true
 
-      save entry-file, resolved
-      save entry-text, read-file-text(resolved)
+      save entry-file, confined-target.path
+      save entry-text, read-outcome.text
 
   # Zero-codegen inspection: parse + mill + extract forms,
   # tasks, and doc notes directly.
   flex hands, project-hands(resolver)
+
   flex scan-module
     task
       take given, like module-source
@@ -2173,12 +2529,14 @@ task inspect-module-path
 
       back
         scan-parsed
-          hands.parse(make token-source, bind(file, given.file), bind text, given.text)
-  flex walked
-    like hash
-      like text
-      like walked-module
+          hands.parse
+            make token-source
+              bind file, given.file
+              bind text, given.text
+
+  flex walked, like hash text, walked-module
     make hash
+
   flex collected
     collect-modules
       make module-source
@@ -2188,30 +2546,35 @@ task inspect-module-path
       scan-module
       walked
       false
+
   flex finder, make-deck-finder()
+
   flex bears-of
     task
       take file, like text
-      like list, like text
+      like list text
 
       case collected.scope.has(file)
         back collected.scope.get(file).bears
 
       back make list
+
   flex mill-of
     task
       take tree, like root-node
       take file, like text
-      like maybe, like list, like statement
+      like maybe list(statement)
 
-      flex no-role, like maybe, like text
+      flex no-role, like maybe text
         make none
+
       flex milled, mill(tree, file, no-role, false)
 
       case milled.ok
         back make some, milled.program
 
       back make none
+
   flex deck-of
     task
       take file, like text
@@ -2223,11 +2586,10 @@ task inspect-module-path
           back found.name
         case none
           back deck-from-path(file)
-  flex inferred-results
-    like hash
-      like text
-      like text
+
+  flex inferred-results, like hash text, text
     make hash
+
   flex inspected
     inspect-sources entry-file
       collected.sources
@@ -2235,6 +2597,7 @@ task inspect-module-path
       mill-of
       deck-of
       inferred-results
+
   flex symbols, json-array()
   flex count, 0
 
@@ -2251,21 +2614,23 @@ task inspect-module-path
 
   flex payload, json-object()
   save payload, json-set(payload, 'ok', json-boolean(true))
-  save payload, json-set(payload, 'path', json-text(relative-path(root, entry-file)))
+
+  save payload
+    json-set(payload, 'path', json-text(relative-path(root, entry-file)))
+
   save payload, json-set(payload, 'count', json-number(to-decimal(count)))
   save payload, json-set(payload, 'symbols', symbols)
 
   back
     make ok
-      bind payload, payload
+      bind payload
       bind is-error, false
 
-task inspect-symbol-context
+task inspect-symbol-context, mark private
   take root, like text
   take symbol-name, like text
   take budget, like number
   like mcp-tool-outcome
-  mark private
 
   flex effective-budget, default-inspect-budget
 
@@ -2277,6 +2642,7 @@ task inspect-symbol-context
 
   walk slice.definitions
     take item, like shown-definition
+
     flex entry
       shown-item-to-json item.name
         item.kind
@@ -2284,6 +2650,7 @@ task inspect-symbol-context
         item.line
         item.doc
         item.text
+
     save entry, json-set(entry, 'shown', json-text(item.shown))
     save definitions, json-push(definitions, entry)
 
@@ -2291,6 +2658,7 @@ task inspect-symbol-context
 
   walk slice.forms
     take item, like shown
+
     save forms
       json-push forms
         shown-item-to-json(item.name, item.kind, item.place, item.line, item.doc, item.text)
@@ -2299,6 +2667,7 @@ task inspect-symbol-context
 
   walk slice.uses
     take item, like use
+
     flex entry, json-object()
     save entry, json-set(entry, 'in', json-text(item.in))
     save entry, json-set(entry, 'place', json-text(item.place))
@@ -2309,81 +2678,127 @@ task inspect-symbol-context
 
   walk slice.calls
     take item, like shown
+
     save calls
       json-push calls
         shown-item-to-json(item.name, item.kind, item.place, item.line, item.doc, item.text)
 
   flex omitted, json-object()
-  save omitted, json-set(omitted, 'forms', json-number(to-decimal(slice.omitted.forms)))
-  save omitted, json-set(omitted, 'uses', json-number(to-decimal(slice.omitted.uses)))
-  save omitted, json-set(omitted, 'calls', json-number(to-decimal(slice.omitted.calls)))
+
   save omitted
-    json-set(omitted, 'bodies', json-number(to-decimal(slice.omitted.bodies)))
+    json-set(omitted, 'forms', json-number(to-decimal(slice.omitted.forms)))
+
+  save omitted
+    json-set(omitted, 'uses', json-number(to-decimal(slice.omitted.uses)))
+
+  save omitted
+    json-set(omitted, 'calls', json-number(to-decimal(slice.omitted.calls)))
+
+  save omitted
+    json-set omitted
+      'bodies'
+      json-number(to-decimal(slice.omitted.bodies))
+
   flex payload, json-object()
+
   save payload
-    json-set(payload, 'ok', json-boolean(is-above(slice.definitions.length, 0)))
+    json-set payload
+      'ok'
+      json-boolean(is-above(slice.definitions.length, 0))
+
   save payload, json-set(payload, 'name', json-text(slice.name))
   save payload, json-set(payload, 'budget', json-number(slice.budget))
-  save payload, json-set(payload, 'used', json-number(to-decimal(slice.used)))
+
+  save payload
+    json-set(payload, 'used', json-number(to-decimal(slice.used)))
+
   save payload, json-set(payload, 'definitions', definitions)
   save payload, json-set(payload, 'forms', forms)
   save payload, json-set(payload, 'uses', uses)
   save payload, json-set(payload, 'calls', calls)
-  save payload, json-set(payload, 'unresolved', text-list-to-json(slice.unresolved))
+
+  save payload
+    json-set(payload, 'unresolved', text-list-to-json(slice.unresolved))
+
   save payload, json-set(payload, 'omitted', omitted)
 
   back
     make ok
-      bind payload, payload
+      bind payload
       bind is-error, false
 
-task run-tool-inspect
+task run-tool-inspect, mark private
   take root, like text
   take arguments, like unknown
   like mcp-tool-outcome
-  mark private
 
   flex given-path, optional-text-field(arguments, 'path')
   flex given-symbol, optional-text-field(arguments, 'symbol')
-  flex given-budget, optional-number-field(arguments, 'budget', default-inspect-budget)
+
+  flex given-budget
+    optional-number-field
+      bind object, arguments
+      bind key, 'budget'
+      bind fallback, default-inspect-budget
 
   case
     and
       is-absent(given-path)
       is-absent(given-symbol)
 
-    back make invalid-params, bind message, 'term_inspect requires path or symbol'
+    back
+      make invalid-params
+        bind message, 'fate_inspect requires path or symbol'
+
   case is-present(given-path)
     back inspect-module-path(root, given-path, given-symbol)
 
   back inspect-symbol-context(root, given-symbol, given-budget)
 
-task is-term-file-reference
-  take root, like text
+task is-fate-source-extension, mark private
   take value, like text
   like boolean
-  mark private
 
-  case
-    or
-      text-contains(value, '\n')
-      is-absent(value)
-
-    back false
-  case
+  back
     or
       ends-with(value, '.fate')
       ends-with(value, '.term')
       ends-with(value, '.tree')
 
-    back path-exists(resolve-path(root, value))
+task looks-like-file-path, mark private
+  take value, like text
+  like boolean
+
+  back
+    or
+      is-fate-source-extension(value)
+      ends-with(value, '.json')
+      starts-with(value, '/')
+      starts-with(value, '.')
+      text-contains(value, '..')
+      text-contains(value, '\\')
+
+task is-term-file-reference, mark private
+  take root, like text
+  take value, like text
+  like boolean
+
+  case or(text-contains(value, '\n'), is-absent(value))
+    back false
+
+  case is-fate-source-extension(value)
+    firm confined, confine-mcp-workspace-path(root, value)
+
+    case not(confined.ok)
+      back false
+
+    back path-exists(confined.path)
 
   back false
 
-task is-inline-term-source
+task is-inline-term-source, mark private
   take value, like text
   like boolean
-  mark private
 
   case text-contains(value, '\n')
     back true
@@ -2391,50 +2806,43 @@ task is-inline-term-source
   back
     or
       starts-with(value, 'task ')
-      or
-        starts-with(value, 'form ')
-        or
-          starts-with(value, 'load ')
-          or(starts-with(value, 'hook '), starts-with(value, 'rule '))
+      starts-with(value, 'form ')
+      starts-with(value, 'load ')
+      starts-with(value, 'hook ')
+      starts-with(value, 'rule ')
 
-task extract-unit-semantics
+task extract-unit-semantics, mark private
   take file, like text
   take source-text, like text
   like unit-semantics
-  mark private
 
-  flex task-signatures
-    like hash
-      like text
-      like text
+  flex task-signatures, like hash text, text
     make hash
-  flex task-raises
-    like hash
-      like text
-      like list, like text
+
+  flex task-raises, like hash text, list(text)
     make hash
-  flex task-async
-    like hash
-      like text
-      like boolean
+
+  flex task-async, like hash text, boolean
     make hash
-  flex form-signatures
-    like hash
-      like text
-      like text
+
+  flex form-signatures, like hash text, text
     make hash
+
   flex capabilities, make list
   flex routes, make list
+
   flex parsed
     parse
       make token-source
-        bind file, file
+        bind file
         bind text, source-text
+
   flex milled-symbols, false
 
   case parsed.ok
-    flex no-role, like maybe, like text
+    flex no-role, like maybe text
       make none
+
     flex milled, mill(parsed.tree, file, no-role, false)
 
     case milled.ok
@@ -2443,33 +2851,34 @@ task extract-unit-semantics
 
       single-source.push
         make module-source
-          bind file, file
+          bind file
           bind text, source-text
 
       flex no-bears
         task
           take module-file, like text
-          like list, like text
+          like list text
 
           back make list
+
       flex unit-mill
         task
           take tree, like root-node
           take module-file, like text
-          like maybe, like list, like statement
+          like maybe list(statement)
 
           back make some, milled.program
+
       flex unit-deck
         task
           take module-file, like text
           like text
 
           back '@local'
-      flex no-results
-        like hash
-          like text
-          like text
+
+      flex no-results, like hash text, text
         make hash
+
       flex inspected
         inspect-sources file
           single-source
@@ -2498,7 +2907,9 @@ task extract-unit-semantics
 
   walk lines
     take raw-line
+
     flex trimmed, trim(raw-line)
+
     case starts-with(raw-line, 'load ')
       flex imported, trim(substring(raw-line, 5, raw-line.length))
 
@@ -2562,7 +2973,9 @@ task extract-unit-semantics
             case
               and
                 not(milled-symbols)
-                or(starts-with(raw-line, '  take '), starts-with(raw-line, '  like '))
+                or
+                  starts-with(raw-line, '  take ')
+                  starts-with(raw-line, '  like ')
 
               flex prior-signature, task-signatures.get(current-task)
               save task-signatures.{current-task}, '{prior-signature} | {trimmed}'
@@ -2576,7 +2989,8 @@ task extract-unit-semantics
               case
                 and
                   is-present(raised-target)
-                  and not(starts-with(raised-target, 'take')), is-unequal(raised-target, 'kink')
+                  not(starts-with(raised-target, 'take'))
+                  is-unequal(raised-target, 'kink')
 
                 flex existing, task-raises.get(current-task)
 
@@ -2592,7 +3006,9 @@ task extract-unit-semantics
                 case
                   and
                     not(milled-symbols)
-                    or(starts-with(raw-line, '  link '), starts-with(raw-line, '  case '))
+                    or
+                      starts-with(raw-line, '  link ')
+                      starts-with(raw-line, '  case ')
 
                   flex prior-form, form-signatures.get(current-form)
                   save form-signatures.{current-form}, '{prior-form} | {trimmed}'
@@ -2607,18 +3023,17 @@ task extract-unit-semantics
 
   back
     make unit-semantics
-      bind task-signatures, task-signatures
-      bind task-raises, task-raises
-      bind task-async, task-async
-      bind form-signatures, form-signatures
-      bind capabilities, capabilities
-      bind routes, routes
+      bind task-signatures
+      bind task-raises
+      bind task-async
+      bind form-signatures
+      bind capabilities
+      bind routes
 
-task compare-unit-semantics
+task compare-unit-semantics, mark private
   take before-unit, like unit-semantics
   take after-unit, like unit-semantics
   like unknown
-  mark private
 
   flex added-tasks, json-array()
   flex removed-tasks, json-array()
@@ -2626,7 +3041,9 @@ task compare-unit-semantics
 
   walk after-unit.task-signatures.keys()
     take name
+
     flex after-signature, after-unit.task-signatures.get(name)
+
     fork
       case not(before-unit.task-signatures.has(name))
         flex entry, json-object()
@@ -2678,20 +3095,24 @@ task compare-unit-semantics
             is-above(raises-added.length, 0)
             is-above(raises-removed.length, 0)
 
-        case
-          or
-            signature-changed
-            or(async-changed, raises-changed)
-
+        case or(signature-changed, async-changed, raises-changed)
           flex raises-delta, json-object()
+
           save raises-delta
             json-set(raises-delta, 'added', text-list-to-json(raises-added))
+
           save raises-delta
             json-set(raises-delta, 'removed', text-list-to-json(raises-removed))
+
           flex entry, json-object()
           save entry, json-set(entry, 'name', json-text(name))
-          save entry, json-set(entry, 'beforeSignature', json-text(before-signature))
-          save entry, json-set(entry, 'afterSignature', json-text(after-signature))
+
+          save entry
+            json-set(entry, 'beforeSignature', json-text(before-signature))
+
+          save entry
+            json-set(entry, 'afterSignature', json-text(after-signature))
+
           save entry, json-set(entry, 'raises', raises-delta)
           save entry, json-set(entry, 'asyncBefore', json-boolean(before-async))
           save entry, json-set(entry, 'asyncAfter', json-boolean(after-async))
@@ -2703,8 +3124,12 @@ task compare-unit-semantics
     case not(after-unit.task-signatures.has(name))
       flex entry, json-object()
       save entry, json-set(entry, 'name', json-text(name))
+
       save entry
-        json-set(entry, 'signature', json-text(before-unit.task-signatures.get(name)))
+        json-set entry
+          'signature'
+          json-text(before-unit.task-signatures.get(name))
+
       save removed-tasks, json-push(removed-tasks, entry)
 
   flex tasks-object, json-object()
@@ -2717,7 +3142,9 @@ task compare-unit-semantics
 
   walk after-unit.form-signatures.keys()
     take name
+
     flex after-signature, after-unit.form-signatures.get(name)
+
     fork
       case not(before-unit.form-signatures.has(name))
         flex entry, json-object()
@@ -2730,8 +3157,13 @@ task compare-unit-semantics
         case is-unequal(before-signature, after-signature)
           flex entry, json-object()
           save entry, json-set(entry, 'name', json-text(name))
-          save entry, json-set(entry, 'beforeSignature', json-text(before-signature))
-          save entry, json-set(entry, 'afterSignature', json-text(after-signature))
+
+          save entry
+            json-set(entry, 'beforeSignature', json-text(before-signature))
+
+          save entry
+            json-set(entry, 'afterSignature', json-text(after-signature))
+
           save changed-forms, json-push(changed-forms, entry)
 
   walk before-unit.form-signatures.keys()
@@ -2740,8 +3172,12 @@ task compare-unit-semantics
     case not(after-unit.form-signatures.has(name))
       flex entry, json-object()
       save entry, json-set(entry, 'name', json-text(name))
+
       save entry
-        json-set(entry, 'signature', json-text(before-unit.form-signatures.get(name)))
+        json-set entry
+          'signature'
+          json-text(before-unit.form-signatures.get(name))
+
       save removed-forms, json-push(removed-forms, entry)
 
   flex forms-object, json-object()
@@ -2753,6 +3189,7 @@ task compare-unit-semantics
   save payload, json-set(payload, 'mode', json-text('source'))
   save payload, json-set(payload, 'tasks', tasks-object)
   save payload, json-set(payload, 'forms', forms-object)
+
   save payload
     json-set payload
       'capabilities'
@@ -2763,11 +3200,10 @@ task compare-unit-semantics
       'routes'
       list-delta-to-json(before-unit.routes, after-unit.routes)
 
-task run-tool-diff
+task run-tool-diff, mark private
   take root, like text
   take arguments, like unknown
   like mcp-tool-outcome
-  mark private
 
   flex before-value, optional-text-field(arguments, 'before')
   flex after-value, optional-text-field(arguments, 'after')
@@ -2777,33 +3213,99 @@ task run-tool-diff
       is-absent(before-value)
       is-absent(after-value)
 
-    back make invalid-params, bind message, 'term_diff requires both before and after'
+    back
+      make invalid-params
+        bind message, 'fate_diff requires both before and after'
+
+  firm before-is-inline, is-inline-term-source(before-value)
+  firm after-is-inline, is-inline-term-source(after-value)
+
+  case
+    and
+      not(before-is-inline)
+      looks-like-file-path(before-value)
+
+    firm before-check, confine-mcp-workspace-path(root, before-value)
+
+    case not(before-check.ok)
+      back
+        make invalid-params
+          bind message, before-check.error
+
+  firm after-is-working-alias
+    or
+      is-same(after-value, 'working')
+      is-same(after-value, '.')
+
+  case
+    and
+      not(after-is-inline)
+      not(after-is-working-alias)
+      looks-like-file-path(after-value)
+
+    firm after-check, confine-mcp-workspace-path(root, after-value)
+
+    case not(after-check.ok)
+      back
+        make invalid-params
+          bind message, after-check.error
 
   flex before-is-unit
     or
       is-term-file-reference(root, before-value)
-      is-inline-term-source(before-value)
+      before-is-inline
+
   flex after-is-unit
     or
       is-term-file-reference(root, after-value)
-      is-inline-term-source(after-value)
+      after-is-inline
 
   case and(before-is-unit, after-is-unit)
     flex before-file, path-join(root, 'before.fate')
     flex before-source, before-value
 
     case is-term-file-reference(root, before-value)
-      save before-file, resolve-path(root, before-value)
-      save before-source, read-file-text(before-file)
+      firm confined-before, confine-mcp-workspace-path(root, before-value)
+
+      case not(confined-before.ok)
+        back
+          make invalid-params
+            bind message, confined-before.error
+
+      firm before-read, read-mcp-confined-text(root, confined-before)
+
+      case not(before-read.ok)
+        back
+          make invalid-params
+            bind message, before-read.error
+
+      save before-file, confined-before.path
+      save before-source, before-read.text
 
     flex after-file, path-join(root, 'after.fate')
     flex after-source, after-value
 
     case is-term-file-reference(root, after-value)
-      save after-file, resolve-path(root, after-value)
-      save after-source, read-file-text(after-file)
+      firm confined-after, confine-mcp-workspace-path(root, after-value)
 
-    flex before-semantics, extract-unit-semantics(before-file, before-source)
+      case not(confined-after.ok)
+        back
+          make invalid-params
+            bind message, confined-after.error
+
+      firm after-read, read-mcp-confined-text(root, confined-after)
+
+      case not(after-read.ok)
+        back
+          make invalid-params
+            bind message, after-read.error
+
+      save after-file, confined-after.path
+      save after-source, after-read.text
+
+    flex before-semantics
+      extract-unit-semantics(before-file, before-source)
+
     flex after-semantics, extract-unit-semantics(after-file, after-source)
 
     back
@@ -2811,8 +3313,46 @@ task run-tool-diff
         bind payload, compare-unit-semantics(before-semantics, after-semantics)
         bind is-error, false
 
-  # Roll-level semantic diff over project rolls (.json roll
-  # files or git refs).
+  # Roll-level semantic diff over workspace-confined .json roll
+  # files or validated git refs.
+  flex safe-before, before-value
+
+  fork
+    case looks-like-file-path(before-value)
+      firm confined-before-roll
+        confine-mcp-workspace-path(root, before-value)
+
+      case not(confined-before-roll.ok)
+        back
+          make invalid-params
+            bind message, confined-before-roll.error
+
+      save safe-before, confined-before-roll.path
+    miss
+      case not(is-safe-mcp-git-reference(before-value))
+        back
+          make invalid-params
+            bind message, 'invalid fate_diff git reference: {before-value}'
+
+  flex safe-after, after-value
+
+  case not(after-is-working-alias)
+    fork
+      case looks-like-file-path(after-value)
+        firm confined-after-roll, confine-mcp-workspace-path(root, after-value)
+
+        case not(confined-after-roll.ok)
+          back
+            make invalid-params
+              bind message, confined-after-roll.error
+
+        save safe-after, confined-after-roll.path
+      miss
+        case not(is-safe-mcp-git-reference(after-value))
+          back
+            make invalid-params
+              bind message, 'invalid fate_diff git reference: {after-value}'
+
   flex roll-reader
     task
       take directory, like text
@@ -2820,14 +3360,30 @@ task run-tool-diff
 
       flex rolled, project-roll(directory, json-null())
       back rolled.roll
-  flex earlier, roll-before(root, before-value, roll-reader)
+
+  flex earlier
+    roll-before
+      bind root
+      bind before, safe-before
+      bind roll-at, roll-reader
 
   sift earlier
     case refused
       take error
+
       flex failure, json-object()
-      save failure, json-set(failure, 'ok', json-boolean(false))
-      save failure, json-set(failure, 'error', json-text(error))
+
+      save failure
+        json-set
+          bind value, failure
+          bind key, 'ok'
+          bind field, json-boolean(false)
+
+      save failure
+        json-set
+          bind value, failure
+          bind key, 'error'
+          bind field, json-text(error)
 
       back
         make ok
@@ -2836,27 +3392,39 @@ task run-tool-diff
 
     case found
       take before-roll
+
       flex after-roll, json-null()
 
       fork
-        case
-          or
-            is-equal(after-value, 'working')
-            is-equal(after-value, '.')
-
+        case after-is-working-alias
           flex current, project-roll(root, json-null())
           save after-roll, current.roll
 
           add-reach(after-roll, root)
         miss
-          flex later, roll-before(root, after-value, roll-reader)
+          flex later
+            roll-before
+              bind root
+              bind before, safe-after
+              bind roll-at, roll-reader
 
           sift later
             case refused
               take error
+
               flex failure, json-object()
-              save failure, json-set(failure, 'ok', json-boolean(false))
-              save failure, json-set(failure, 'error', json-text(error))
+
+              save failure
+                json-set
+                  bind value, failure
+                  bind key, 'ok'
+                  bind field, json-boolean(false)
+
+              save failure
+                json-set
+                  bind value, failure
+                  bind key, 'error'
+                  bind field, json-text(error)
 
               back
                 make ok
@@ -2867,18 +3435,23 @@ task run-tool-diff
               take loaded-roll
               save after-roll, loaded-roll
 
-      flex diff, compare-rolls(before-value, before-roll, after-roll, own-host(root))
+      flex diff
+        compare-rolls
+          bind before-name, before-value
+          bind before, before-roll
+          bind after, after-roll
+          bind host, own-host(root)
 
       back
         make ok
           bind payload, roll-diff-to-json(diff)
           bind is-error, false
 
-task run-tool-format
+task run-tool-format, mark private
   take root, like text
   take arguments, like unknown
+  take server-policy, like mcp-server-policy
   like mcp-tool-outcome
-  mark private
 
   flex given-path, optional-text-field(arguments, 'path')
   flex has-source, json-has-key(arguments, 'source')
@@ -2887,43 +3460,100 @@ task run-tool-format
 
   case and(is-absent(given-path), not(has-source))
     back
-      make invalid-params, bind message, 'term_format requires either source or path'
+      make invalid-params
+        bind message, 'fate_format requires either source or path'
+
   case
     and
       has-source
       not(json-is-text(json-field(arguments, 'source')))
 
-    back make invalid-params, bind message, 'term_format source must be a string'
+    back
+      make invalid-params
+        bind message, 'fate_format source must be a string'
+
+  case and(should-write, not(server-policy.allow-write))
+    back
+      make invalid-params
+        bind message
+          'fate_format write=true requires server allow-write policy'
 
   flex target-file, path-join(root, 'code/inline.fate')
   flex display-file, 'code/inline.fate'
 
+  flex confined-target
+    make mcp-confined-path
+      bind ok, false
+      bind path, ''
+      bind relative, ''
+      bind code, ''
+      bind error, ''
+
   case is-present(given-path)
-    save target-file, resolve-path(root, given-path)
-    save display-file, relative-path(root, target-file)
+    save confined-target, confine-mcp-workspace-path(root, given-path)
+
+    case not(confined-target.ok)
+      back
+        make invalid-params
+          bind message, confined-target.error
+
+    save target-file, confined-target.path
+    save display-file, confined-target.relative
 
   flex input-text, given-source
 
   case not(has-source)
-    case not(path-exists(target-file))
+    firm read-outcome, read-mcp-confined-text(root, confined-target)
+
+    case not(read-outcome.ok)
+      case not(read-outcome.not-found)
+        back
+          make invalid-params
+            bind message, read-outcome.error
+
       flex missing, json-object()
-      save missing, json-set(missing, 'ok', json-boolean(false))
-      save missing, json-set(missing, 'changed', json-boolean(false))
-      save missing, json-set(missing, 'written', json-boolean(false))
-      save missing, json-set(missing, 'formatted', json-text(''))
+
       save missing
-        json-set(missing, 'error', json-text('File not found: {given-path}'))
+        json-set
+          bind value, missing
+          bind key, 'ok'
+          bind field, json-boolean(false)
+
+      save missing
+        json-set
+          bind value, missing
+          bind key, 'changed'
+          bind field, json-boolean(false)
+
+      save missing
+        json-set
+          bind value, missing
+          bind key, 'written'
+          bind field, json-boolean(false)
+
+      save missing
+        json-set
+          bind value, missing
+          bind key, 'formatted'
+          bind field, json-text('')
+
+      save missing
+        json-set
+          bind value, missing
+          bind key, 'error'
+          bind field, json-text('File not found: {given-path}')
 
       back
         make ok
           bind payload, missing
           bind is-error, true
 
-    save input-text, read-file-text(target-file)
+    save input-text, read-outcome.text
 
   flex reader, make-role-reader(root)
   flex role-setting, role-value-for(reader, target-file)
   flex lean-setting, lean-of(reader, target-file)
+
   flex analysis
     analyze
       make token-source
@@ -2932,6 +3562,7 @@ task run-tool-format
       role-setting
       lean-setting
       empty-view-catalog()
+
   flex parse-errors, json-array()
   flex error-count, 0
 
@@ -2940,8 +3571,15 @@ task run-tool-format
 
     case is-equal(item.severity, make error)
       save error-count, add(error-count, 1)
-      save parse-errors
-        json-push(parse-errors, diagnostic-to-json(root, item, input-text, false))
+
+      firm encoded-error
+        diagnostic-to-json
+          bind root
+          bind item
+          bind source-text, input-text
+          bind offer-fixes, false
+
+      save parse-errors, json-push(parse-errors, encoded-error)
 
   case is-above(error-count, 0)
     flex broken, json-object()
@@ -2963,10 +3601,18 @@ task run-tool-format
   case
     and
       should-write
-      and is-present(given-path), changed
+      server-policy.allow-write
+      is-present(given-path)
+      changed
+
+    firm write-outcome
+      write-mcp-confined-text
+        bind workspace-root, root
+        bind confined-target
+        bind content, formatted
 
     fork
-      case write-path(target-file, formatted)
+      case write-outcome.ok
         save written, true
       miss
         halt command-file-failure
@@ -2981,85 +3627,131 @@ task run-tool-format
 
   back
     make ok
-      bind payload, payload
+      bind payload
       bind is-error, false
 
 # ---- 6. Pure Testable JSON-RPC 2.0 Request Handler ----
 
-task from-handler-outcome
+task from-handler-outcome, mark private
   take outcome, like mcp-handler-outcome
   like mcp-tool-outcome
-  mark private
 
   sift outcome
     case ok
       take payload
       take is-error
+
       back
         make ok
-          bind payload, payload
-          bind is-error, is-error
+          bind payload
+          bind is-error
 
     case invalid-params
       take message
-      back make invalid-params, bind message, message
+
+      back
+        make invalid-params
+          bind message
 
 task dispatch-tool-call
   mark async
+  mark private
   take root, like text
   take tool-name, like text
   take arguments, like unknown
+  take server-policy, like mcp-server-policy
   like mcp-tool-outcome
-  mark private
 
-  case is-equal(tool-name, 'term_check')
-    back run-tool-check(root, arguments)
-  case is-equal(tool-name, 'term_test')
-    back run-tool-test(root, arguments)
-  case is-equal(tool-name, 'term_prove')
-    back run-tool-prove(root, arguments)
-  case is-equal(tool-name, 'term_inspect')
-    back run-tool-inspect(root, arguments)
-  case is-equal(tool-name, 'term_diff')
-    back run-tool-diff(root, arguments)
-  case is-equal(tool-name, 'term_format')
-    back run-tool-format(root, arguments)
-  case is-equal(tool-name, 'term_fix')
-    back from-handler-outcome(run-tool-fix(root, arguments))
-  case is-equal(tool-name, 'term_patch')
-    back from-handler-outcome(run-tool-patch(root, arguments))
-  case is-equal(tool-name, 'term_speculate')
-    back from-handler-outcome(run-tool-speculate(root, arguments))
-  case is-equal(tool-name, 'term_context')
-    back from-handler-outcome(run-tool-context(root, arguments))
-  case is-equal(tool-name, 'term_run')
-    back from-handler-outcome(run-tool-run(root, arguments))
+  sift tool-name
+    case 'fate_check'
+      back
+        run-tool-check
+          bind root
+          bind arguments
+          bind server-policy
 
-  back make invalid-params, bind message, 'Unknown tool: {tool-name}'
+    case 'fate_test'
+      back
+        run-tool-test
+          bind root
+          bind arguments
+          bind server-policy
 
-task is-bridge-mcp-tool
+    case 'fate_prove'
+      back run-tool-prove(root, arguments)
+    case 'fate_inspect'
+      back run-tool-inspect(root, arguments)
+    case 'fate_diff'
+      back run-tool-diff(root, arguments)
+
+    case 'fate_format'
+      back
+        run-tool-format
+          bind root
+          bind arguments
+          bind server-policy
+
+    case 'fate_fix'
+      back
+        from-handler-outcome
+          run-tool-fix
+            bind root
+            bind arguments
+            bind server-policy
+
+    case 'fate_patch'
+      back
+        from-handler-outcome
+          run-tool-patch
+            bind root
+            bind arguments
+            bind server-policy
+
+    case 'fate_speculate'
+      back
+        from-handler-outcome
+          run-tool-speculate
+            bind root
+            bind arguments
+            bind server-policy
+
+    case 'fate_context'
+      back from-handler-outcome(run-tool-context(root, arguments))
+
+    case 'fate_run'
+      back
+        from-handler-outcome
+          run-tool-run
+            bind root
+            bind arguments
+            bind server-policy
+
+    miss
+      back
+        make invalid-params
+          bind message, 'Unknown tool: {tool-name}'
+
+task is-bridge-mcp-tool, mark private
   take tool-name, like text
   like boolean
-  mark private
 
   back
     or
-      is-equal(tool-name, 'term_check_file')
-      is-equal(tool-name, 'term_list_symbols')
-      is-equal(tool-name, 'term_hover_at')
-      is-equal(tool-name, 'term_complete_at')
-      is-equal(tool-name, 'term_update_buffer')
+      is-same(tool-name, 'fate_check_file')
+      is-same(tool-name, 'fate_list_symbols')
+      is-same(tool-name, 'fate_hover_at')
+      is-same(tool-name, 'fate_complete_at')
+      is-same(tool-name, 'fate_update_buffer')
 
 # Handle one raw JSON-RPC 2.0 MCP message using a session-scoped
-# `@fate/language-server/mcp-bridge` instance for stateful
-# language-server buffer tools (`term_check_file`,
-# `term_list_symbols`, `term_hover_at`, `term_complete_at`,
-# `term_update_buffer`) and in-process handlers for project tools.
-task handle-mcp-request-with-bridge, mark async
+# `@fate/language-server/mcp-bridge` instance and an explicit
+# operator `mcp-server-policy`.
+task handle-mcp-request-with-bridge-and-policy, mark async
   take raw-json, like text
   take workspace-root, like text
   take bridge, like mcp-bridge
-  like maybe, like text
+  take server-policy, like mcp-server-policy
+  like maybe text
 
   flex parsed, json-null()
   flex parse-ok, false
@@ -3071,12 +3763,26 @@ task handle-mcp-request-with-bridge, mark async
 
   halt take
     take problem
+
     save parse-ok, false
 
   case not(parse-ok)
-    back make some, bind value, json-rpc-error(json-null(), -32700, 'Parse error')
+    firm parse-error
+      json-rpc-error
+        bind request-id, json-null()
+        bind code, -32700
+        bind message, 'Parse error'
+
+    back make some, parse-error
+
   case not(json-is-object(parsed))
-    back make some, bind value, json-rpc-error(json-null(), -32600, 'Invalid Request')
+    firm invalid-request
+      json-rpc-error
+        bind request-id, json-null()
+        bind code, -32600
+        bind message, 'Invalid Request'
+
+    back make some, invalid-request
 
   flex has-id, json-has-key(parsed, 'id')
   flex request-id, json-null()
@@ -3089,16 +3795,22 @@ task handle-mcp-request-with-bridge, mark async
 
   case
     or
-      is-unequal(version, '2.0')
+      is-different(version, '2.0')
       is-absent(method)
 
-    back make some, bind value, json-rpc-error(request-id, -32600, 'Invalid Request')
+    firm bad-envelope
+      json-rpc-error
+        bind request-id
+        bind code, -32600
+        bind message, 'Invalid Request'
+
+    back make some, bad-envelope
 
   # Notifications carry no id and never receive a JSON-RPC
   # response.
   case
     or
-      is-equal(method, 'notifications/initialized')
+      is-same(method, 'notifications/initialized')
       not(has-id)
 
     back make none
@@ -3108,12 +3820,17 @@ task handle-mcp-request-with-bridge, mark async
   case is-absent(effective-root)
     save effective-root, project-root()
 
+  firm canonical-root, canonical-mcp-workspace-root(effective-root)
+
+  case is-present(canonical-root)
+    save effective-root, canonical-root
+
   flex response-text, ''
 
   fork
     mark unsafe
     fork
-      case is-equal(method, 'initialize')
+      case is-same(method, 'initialize')
         flex negotiated-version, default-protocol-version
 
         case json-has-key(parsed, 'params')
@@ -3122,54 +3839,90 @@ task handle-mcp-request-with-bridge, mark async
           case json-is-object(parameters)
             flex requested-version
               optional-text-field(parameters, 'protocolVersion')
+
             save negotiated-version, negotiate-protocol-version(requested-version)
 
         flex capabilities, json-object()
-        save capabilities, json-set(capabilities, 'tools', json-object())
+
+        save capabilities
+          json-set
+            bind value, capabilities
+            bind key, 'tools'
+            bind field, json-object()
+
         flex server-notice, json-object()
-        save server-notice, json-set(server-notice, 'name', json-text('term'))
+
         save server-notice
-          json-set(server-notice, 'version', json-text(term-version()))
+          json-set
+            bind value, server-notice
+            bind key, 'name'
+            bind field, json-text('fate')
+
+        save server-notice
+          json-set
+            bind value, server-notice
+            bind key, 'version'
+            bind field, json-text(term-version())
+
         flex result, json-object()
-        save result, json-set(result, 'protocolVersion', json-text(negotiated-version))
-        save result, json-set(result, 'capabilities', capabilities)
-        save result, json-set(result, 'serverInfo', server-notice)
+
+        save result
+          json-set
+            bind value, result
+            bind key, 'protocolVersion'
+            bind field, json-text(negotiated-version)
+
+        save result
+          json-set
+            bind value, result
+            bind key, 'capabilities'
+            bind field, capabilities
+
+        save result
+          json-set
+            bind value, result
+            bind key, 'serverInfo'
+            bind field, server-notice
+
         save response-text, json-rpc-result(request-id, result)
       miss
         fork
-          case is-equal(method, 'ping')
+          case is-same(method, 'ping')
             save response-text, json-rpc-result(request-id, json-object())
           miss
             fork
-              case is-equal(method, 'tools/list')
+              case is-same(method, 'tools/list')
                 save response-text, json-rpc-result(request-id, build-tools-list())
               miss
                 fork
-                  case is-equal(method, 'tools/call')
+                  case is-same(method, 'tools/call')
                     fork
                       case not(json-has-key(parsed, 'params'))
                         save response-text
-                          json-rpc-error request-id
-                            -32602
-                            'Invalid params: missing params object'
+                          json-rpc-error
+                            bind request-id
+                            bind code, -32602
+                            bind message, 'Invalid params: missing params object'
                       miss
                         flex parameters, json-field(parsed, 'params')
 
                         fork
                           case not(json-is-object(parameters))
                             save response-text
-                              json-rpc-error request-id
-                                -32602
-                                'Invalid params: params must be an object'
+                              json-rpc-error
+                                bind request-id
+                                bind code, -32602
+                                bind message, 'Invalid params: params must be an object'
                           miss
                             flex tool-name, optional-text-field(parameters, 'name')
 
                             fork
                               case is-absent(tool-name)
                                 save response-text
-                                  json-rpc-error request-id
-                                    -32602
-                                    'Invalid params: missing tool name'
+                                  json-rpc-error
+                                    bind request-id
+                                    bind code, -32602
+                                    bind message, 'Invalid params: missing tool name'
                               miss
                                 flex tool-arguments, json-object()
                                 flex arguments-valid, true
@@ -3187,9 +3940,11 @@ task handle-mcp-request-with-bridge, mark async
                                 fork
                                   case not(arguments-valid)
                                     save response-text
-                                      json-rpc-error request-id
-                                        -32602
-                                        'Invalid params: arguments must be an object'
+                                      json-rpc-error
+                                        bind request-id
+                                        bind code, -32602
+                                        bind message
+                                          'Invalid params: arguments must be an object'
                                   miss
                                     fork
                                       case is-bridge-mcp-tool(tool-name)
@@ -3197,58 +3952,124 @@ task handle-mcp-request-with-bridge, mark async
                                           bridge-handle-mcp-request(bridge, raw-json)
                                       miss
                                         flex outcome
-                                          dispatch-tool-call effective-root
-                                            tool-name
-                                            tool-arguments
+                                          dispatch-tool-call
+                                            bind root, effective-root
+                                            bind tool-name
+                                            bind arguments, tool-arguments
+                                            bind server-policy
 
                                         sift outcome
                                           case invalid-params
                                             take message
+
                                             save response-text
-                                              json-rpc-error request-id
-                                                -32602
-                                                'Invalid params: {message}'
+                                              json-rpc-error
+                                                bind request-id
+                                                bind code, -32602
+                                                bind message
+                                                  'Invalid params: {message}'
 
                                           case ok
                                             take payload
                                             take is-error
+
                                             save response-text
                                               json-rpc-result request-id
                                                 wrap-tool-result(payload, is-error)
                   miss
                     save response-text
-                      json-rpc-error(request-id, -32601, 'Method not found: {method}')
+                      json-rpc-error
+                        bind request-id
+                        bind code, -32601
+                        bind message, 'Method not found: {method}'
 
   halt take
     take problem
+
     save response-text
-      json-rpc-error(request-id, -32603, 'Internal error: {problem.note}')
+      json-rpc-error
+        bind request-id
+        bind code, -32603
+        bind message, 'Internal error: {problem.note}'
 
   back make some, response-text
 
-# Handle one raw JSON-RPC 2.0 MCP message and return `none` for
-# notifications or `some` serialized JSON-RPC 2.0 response text.
-task handle-mcp-request, mark async
+# Handle one raw JSON-RPC 2.0 MCP message using a session-scoped
+# `@fate/language-server/mcp-bridge` instance and default
+# fail-closed server policy.
+task handle-mcp-request-with-bridge, mark async
   take raw-json, like text
-  take workspace-root, like text, fall ''
-  like maybe, like text
+  take workspace-root, like text
+  take bridge, like mcp-bridge
+  like maybe text
 
   flex effective-root, workspace-root
 
   case is-absent(effective-root)
     save effective-root, project-root()
 
+  firm policy, default-mcp-server-policy(effective-root)
+
+  back
+    handle-mcp-request-with-bridge-and-policy
+      bind raw-json
+      bind workspace-root, effective-root
+      bind bridge
+      bind server-policy, policy
+
+# Handle one raw JSON-RPC 2.0 MCP message under an explicit
+# operator `mcp-server-policy`.
+task handle-mcp-request-with-policy, mark async
+  take raw-json, like text
+  take workspace-root, like text
+  take server-policy, like mcp-server-policy
+  like maybe text
+
+  flex effective-root, workspace-root
+
+  case is-absent(effective-root)
+    save effective-root, project-root()
+
+  firm canonical-root, canonical-mcp-workspace-root(effective-root)
+
+  case is-present(canonical-root)
+    save effective-root, canonical-root
+
   firm bridge, make-mcp-bridge(effective-root)
 
-  back handle-mcp-request-with-bridge(raw-json, effective-root, bridge)
+  back
+    handle-mcp-request-with-bridge-and-policy
+      bind raw-json
+      bind workspace-root, effective-root
+      bind bridge
+      bind server-policy
+
+# Handle one raw JSON-RPC 2.0 MCP message and return `none` for
+# notifications or `some` serialized JSON-RPC 2.0 response text.
+task handle-mcp-request, mark async
+  take raw-json, like text
+  take workspace-root, like text
+    fall ''
+  like maybe text
+
+  flex effective-root, workspace-root
+
+  case is-absent(effective-root)
+    save effective-root, project-root()
+
+  firm policy, default-mcp-server-policy(effective-root)
+
+  back
+    handle-mcp-request-with-policy
+      bind raw-json
+      bind workspace-root, effective-root
+      bind server-policy, policy
 
 # ---- 7. Live Stdio Event Loop ----
 
-task write-mcp-frame
+task write-mcp-frame, mark private
   take body, like text
   take mode, like mcp-frame-mode
-  like void
-  mark private
 
   fork
     mark unsafe
@@ -3256,21 +4077,30 @@ task write-mcp-frame
 
   halt take
     take problem
-    write-stderr('term serve mcp: could not write response: {problem.note}')
 
-# Run the stdio MCP JSON-RPC 2.0 loop for `term serve mcp`.
-task run-mcp-stdio
-  mark async
+    write-stderr('fate serve mcp: could not write response: {problem.note}')
+
+# Run the stdio MCP JSON-RPC 2.0 loop for `fate serve mcp` under
+# an explicit operator `mcp-server-policy`. roam-reason: stdio
+# JSON-RPC server event loop runs until stdin EOF
+task run-mcp-stdio-with-policy
   mark roam
-  take workspace-root, like text, fall ''
-  like void
+  mark async
+  take workspace-root, like text
+  take server-policy, like mcp-server-policy
 
   flex effective-root, workspace-root
 
   case is-absent(effective-root)
     save effective-root, project-root()
 
+  firm canonical-root, canonical-mcp-workspace-root(effective-root)
+
+  case is-present(canonical-root)
+    save effective-root, canonical-root
+
   firm bridge, make-mcp-bridge(effective-root)
+
   flex reader, make-mcp-reader()
   flex running, true
 
@@ -3278,11 +4108,18 @@ task run-mcp-stdio
     flex chunk, read-bytes()
 
     fork
-      case is-equal(byte-count(chunk), 0)
+      case is-same(byte-count(chunk), 0)
         walk flush-mcp-reader(reader)
           take frame
 
-          sift handle-mcp-request-with-bridge(frame.body, effective-root, bridge)
+          firm reply-maybe
+            handle-mcp-request-with-bridge-and-policy
+              bind raw-json, frame.body
+              bind workspace-root, effective-root
+              bind bridge
+              bind server-policy
+
+          sift reply-maybe
             case some
               take reply
               write-mcp-frame(reply, frame.mode)
@@ -3294,27 +4131,58 @@ task run-mcp-stdio
         walk feed-mcp-bytes(reader, chunk)
           take frame
 
-          sift handle-mcp-request-with-bridge(frame.body, effective-root, bridge)
+          firm reply-maybe
+            handle-mcp-request-with-bridge-and-policy
+              bind raw-json, frame.body
+              bind workspace-root, effective-root
+              bind bridge
+              bind server-policy
+
+          sift reply-maybe
             case some
               take reply
               write-mcp-frame(reply, frame.mode)
             case none
               turn next
 
-# Run the dedicated stateful `@fate/language-server/mcp-bridge`
-# JSON-RPC 2.0 stdio loop for `term serve mcp --bridge`.
-task run-mcp-bridge-stdio
-  mark async
+# Run the stdio MCP JSON-RPC 2.0 loop for `fate serve mcp`.
+# roam-reason: stdio JSON-RPC loop runs until stdin EOF
+task run-mcp-stdio
   mark roam
-  take workspace-root, like text, fall ''
-  like void
+  mark async
+  take workspace-root, like text
+    fall ''
 
   flex effective-root, workspace-root
 
   case is-absent(effective-root)
     save effective-root, project-root()
 
+  firm policy, mcp-server-policy-from-environment(effective-root)
+
+  run-mcp-stdio-with-policy(effective-root, policy)
+
+# Run the dedicated stateful `@fate/language-server/mcp-bridge`
+# JSON-RPC 2.0 stdio loop for `fate serve mcp --bridge`.
+# roam-reason: stdio JSON-RPC bridge loop runs until stdin EOF
+task run-mcp-bridge-stdio
+  mark roam
+  mark async
+  take workspace-root, like text
+    fall ''
+
+  flex effective-root, workspace-root
+
+  case is-absent(effective-root)
+    save effective-root, project-root()
+
+  firm canonical-root, canonical-mcp-workspace-root(effective-root)
+
+  case is-present(canonical-root)
+    save effective-root, canonical-root
+
   firm bridge, make-mcp-bridge(effective-root)
+
   flex reader, make-mcp-reader()
   flex running, true
 
@@ -3322,7 +4190,7 @@ task run-mcp-bridge-stdio
     flex chunk, read-bytes()
 
     fork
-      case is-equal(byte-count(chunk), 0)
+      case is-same(byte-count(chunk), 0)
         walk flush-mcp-reader(reader)
           take frame
 

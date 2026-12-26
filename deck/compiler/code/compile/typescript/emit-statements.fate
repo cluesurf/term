@@ -1,0 +1,1030 @@
+# TypeScript emission for blocks, statement lists, let bindings,
+# assignments, and returns.
+
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/compiler/parser/diagnostic
+  find span
+
+load @fate/compiler/compile/node
+  find type
+  find expression
+  find statement
+  find expression-type
+  find expression-span
+
+load ./names
+  find to-camel
+  find to-member
+  find to-pascal
+  find integer-division
+  find guard-start
+
+load @fate/compiler/term/quote
+  find json-quote
+
+load @fate/compiler/compile/proof-elide
+  find is-index-elided
+
+load @fate/compiler/base/collection-helpers
+  find has-text
+  find join-texts
+
+load ./emit-types
+  find dispatch-emit-expression
+  find dispatch-emit-statement
+  find dispatch-statement-lines
+  find emit-state
+  find note-runtime-symbol
+  find tailing
+  find ts-is-erased-maybe-type
+  find typescript-emit-dispatch
+  find typescript-emit-facts
+
+load ./emit-support
+  find copy-of-value
+  find effect-free
+  find first-trimmed-line
+  find is-digits
+  find key-of-list
+  find kind-of
+  find make-statement-span-record
+  find named-of
+  find pad
+  find plain-operand
+  find root-text
+  find tested-in-place
+  find ts-type-of
+  find written-value
+
+# ---- blocks ----
+task emit-block-with
+  take dispatch, like typescript-emit-dispatch
+  take body, like list statement
+  take depth, like number
+  take st, like emit-state
+  take facts, like typescript-emit-facts
+  like text
+
+  case is-equal(body.length, 0)
+    back '\{\}'
+
+  back '\{\n{join-texts(dispatch-statement-lines(dispatch, body, depth, st, facts), '\n')}\n{pad(depth)}\}'
+
+# each statement of a body on its own line, one level in
+task statement-lines-with
+  take dispatch, like typescript-emit-dispatch
+  take body, like list statement
+  take depth, like number
+  take st, like emit-state
+  take facts, like typescript-emit-facts
+  like list text
+
+  flex lines, make list
+
+  walk body
+    take one
+
+    firm should-track, st.track-spans
+    flex record-slot, -1
+
+    case should-track
+      save record-slot, st.span-records.length
+
+      st.span-records.push
+        make-statement-span-record
+          bind node, one
+          bind first-line, ''
+          bind default-source, st.span-default-source
+
+    firm raw-emitted
+      dispatch-emit-statement
+        bind dispatch
+        bind node, one
+        bind depth, add(depth, 1)
+        bind st
+        bind facts
+
+    firm emitted, guard-start(raw-emitted)
+
+    case and(should-track, is-minimum(record-slot, 0))
+      firm records, st.span-records
+
+      firm completed
+        make-statement-span-record
+          bind node, one
+          bind first-line, first-trimmed-line(emitted)
+          bind default-source, st.span-default-source
+
+      save records.{record-slot}, completed
+
+    lines.push('{pad(add(depth, 1))}{emitted}')
+
+  back lines
+
+task emit-let
+  take dispatch, like typescript-emit-dispatch
+  take node, like statement
+  take st, like emit-state
+  take facts, like typescript-emit-facts
+  like text
+
+  sift node
+    case let
+      take name, name let-name
+      take init, name let-init
+      take mutable, name let-mutable
+      take span, name let-span
+      take type, name let-type
+
+      # zero-cost proof erasure: skip dead proof/Prop/mult-0
+      # bindings
+      case
+        or
+          ts-is-erased-maybe-type
+            bind given, let-type
+            bind inspect-forms, facts.inspect-forms
+            bind erased-vars, st.erased-vars
+          ts-is-erased-maybe-type
+            bind given, expression-type(let-init)
+            bind inspect-forms, facts.inspect-forms
+            bind erased-vars, st.erased-vars
+
+        back ''
+
+      # a host global: alias the name to the foreign global, or
+      # nothing when the name already spells it
+      flex foreign, foreign
+
+      case is-present(foreign)
+        flex alias, to-camel(let-name)
+
+        case is-equal(alias, foreign)
+          back ''
+
+        back 'const {alias} = {foreign}'
+
+      # a second declaration of a name the same statement list
+      # declared already is an assignment to it
+      sift st.current-fn
+        case some
+          take fn
+
+          case facts.is-redeclared(fn, node)
+            back '{to-camel(let-name)} = {dispatch-emit-expression(dispatch, let-init, 0, st, facts)}'
+
+        case none
+          flex nothing, 0
+
+      # a carrier at a reuse site holds its kept field alone
+      sift facts.reuse-kept-of(node)
+        case some
+          take kept
+
+          save st.carrier-locals.{let-name}, kept
+          back 'const {to-camel(let-name)} = {dispatch-emit-expression(dispatch, let-init, 0, st, facts)}'
+
+        case none
+          flex nothing, 0
+
+      flex keyword, 'const'
+
+      case st.assigned-set.has(let-name)
+        save keyword, 'let'
+
+      # a provably read-only top-level literal table is emitted
+      # once at module scope as a frozen `readonly` array
+      flex is-top-level-let, false
+
+      sift st.current-fn
+        case none
+          save is-top-level-let, true
+        case some
+          flex nothing, 0
+
+      case
+        and
+          is-top-level-let
+          not(let-mutable)
+          not(st.assigned-set.has(let-name))
+          facts.readonly-literal-lists.has(let-name)
+
+        sift let-init
+          case array
+            take items, name literal-items
+
+            firm list-summary, facts.readonly-literal-lists.get(let-name)
+            flex element-type-text, 'string'
+
+            fork
+              case is-equal(list-summary.element-kind, 'string')
+                save element-type-text, 'string'
+              case
+                or
+                  is-equal(list-summary.element-kind, 'integer')
+                  is-equal(list-summary.element-kind, 'float')
+
+                save element-type-text, 'number'
+              case is-equal(list-summary.element-kind, 'boolean')
+                save element-type-text, 'boolean'
+              miss
+                save element-type-text, ''
+
+            case is-present(element-type-text)
+              flex rendered-items, make list
+
+              walk literal-items
+                take one
+
+                rendered-items.push
+                  dispatch-emit-expression
+                    bind dispatch
+                    bind node, one
+                    bind parent, 0
+                    bind st
+                    bind facts
+
+              back 'const {to-camel(let-name)}: readonly {element-type-text}[] = Object.freeze([{join-texts(rendered-items, ', ')}])'
+
+          miss flex nothing, 0
+
+      # a declared type is spelled on the binding an anonymous
+      # record (a nested `host` table, typed `named ''`) has no
+      # name to spell, so it is left to inference
+      flex declared, ''
+
+      sift let-type
+        case some
+          flex spelled, ts-type-of(let-type, facts)
+
+          case is-present(spelled)
+            save declared, ': {spelled}'
+
+        case none
+          flex nothing, 0
+
+      # a host value given a type here is checked here
+      # (`__fateHost`)
+      flex value, let-init
+
+      sift let-init
+        case await
+          take expr, name awaited
+          save value, awaited
+        miss flex nothing, 0
+
+      flex kind, kind-of(let-type)
+      flex primitive, ''
+
+      case is-equal(kind, 'string')
+        save primitive, 'string'
+
+      case is-equal(kind, 'number')
+        save primitive, 'number'
+
+      case is-equal(kind, 'float')
+        save primitive, 'float'
+
+      case is-equal(kind, 'boolean')
+        save primitive, 'boolean'
+
+      flex host-kind, ''
+
+      case is-present(primitive)
+        sift value
+          case call
+            take callee, name call-callee
+
+            flex root, call-callee
+
+            walk case, is-member(root)
+              save root, member-target-of(root)
+
+            flex docked, false
+
+            sift root
+              case variable
+                take name, name root-name
+                save docked, facts.dock-names.has(root-name)
+              miss flex nothing, 0
+
+            case
+              or
+                is-equal(kind-of(expression-type(value)), 'dynamic')
+                docked
+
+              save host-kind, primitive
+
+          miss flex nothing, 0
+
+      case is-present(host-kind)
+        save st.host-used, true
+
+        note-runtime-symbol(st, '__fateHost')
+
+      flex alias, facts.copy-of-let(node)
+      flex is-alias, false
+
+      sift alias
+        case some
+          save is-alias, true
+        case none
+          flex nothing, 0
+
+      case and(not(is-alias), is-absent(host-kind))
+        firm let-tested
+          tested-in-place
+            bind dispatch
+            bind node, let-init
+            bind st
+            bind facts
+
+        sift let-tested
+          case some
+            take checked
+            back '{checked.lines}; {keyword} {to-camel(let-name)}{declared} = {checked.name}'
+          case none
+            flex nothing, 0
+
+      flex written
+        dispatch-emit-expression
+          bind dispatch
+          bind node, let-init
+          bind parent, 0
+          bind st
+          bind facts
+
+      case is-alias
+        save written
+          copy-of-value
+            bind text, written
+            bind node, let-init
+            bind facts
+
+      flex init, written
+
+      case is-present(host-kind)
+        save init
+          '__fateHost({written}, "{host-kind}", {json-quote(let-name)})'
+
+      back '{keyword} {to-camel(let-name)}{declared} = {init}'
+
+    miss back ''
+
+task is-member, mark private
+  take node, like expression
+  like boolean
+
+  sift node
+    case member
+      back true
+    miss back false
+
+task member-target-of, mark private
+  take node, like expression
+  like expression
+
+  sift node
+    case member
+      back target
+    miss back node
+
+task emit-assign
+  take dispatch, like typescript-emit-dispatch
+  take node, like statement
+  take st, like emit-state
+  take facts, like typescript-emit-facts
+  like text
+
+  sift node
+    case assign
+      take target, name assign-target
+      take op, name assign-op
+      take value, name assign-value
+
+      # the write-back of a reuse site
+      case facts.is-write-back(node)
+        back '// the slot holds the record its task built in place'
+
+      # a record written back to the slot it was read from, its
+      # changed fields assigned on the object already there
+      sift facts.place-of(node)
+        case some
+          take place
+
+          flex local, to-camel(place.local)
+
+          case not(place.temps)
+            flex sets, make list
+
+            walk place.fields
+              take field
+
+              sets.push '{local}.{to-member(field.name)} = {dispatch-emit-expression(dispatch, field.value, 0, st, facts)}'
+
+            back join-texts(sets, '; ')
+
+          flex parts, make list
+          flex at, 0
+
+          walk place.fields
+            take field
+
+            parts.push 'const __place{at} = {dispatch-emit-expression(dispatch, field.value, 0, st, facts)}'
+
+            save at, add(at, 1)
+
+          save at, 0
+
+          walk place.fields
+            take field
+
+            parts.push('{local}.{to-member(field.name)} = __place{at}')
+
+            save at, add(at, 1)
+
+          back ';\{ {join-texts(parts, '; ')} \}'
+
+        case none
+          flex nothing, 0
+
+      flex op, to-text(assign-op)
+
+      sift assign-target
+        case member
+          take target, name slot-target
+          take name, name slot-name
+          take index, name slot-index
+
+          flex holder-kind, kind-of(expression-type(slot-target))
+
+          # a write to a map's slot is the Map's `set`
+          sift slot-index
+            case some
+              take index-node
+
+              case
+                and
+                  is-equal(op, '=')
+                  is-equal(holder-kind, 'map')
+
+                flex map
+                  dispatch-emit-expression
+                    bind dispatch
+                    bind node, slot-target
+                    bind parent, 0
+                    bind st
+                    bind facts
+
+                flex key
+                  dispatch-emit-expression
+                    bind dispatch
+                    bind node, index-node
+                    bind parent, 0
+                    bind st
+                    bind facts
+
+                back '{map}.set({key}, {dispatch-emit-expression(dispatch, assign-value, 0, st, facts)})'
+
+            case none
+              flex nothing, 0
+
+          # a write to a list slot keeps the read's check
+          flex has-index, false
+
+          sift slot-index
+            case some
+              save has-index, true
+            case none
+              flex nothing, 0
+
+          # inside a lifted parallel turn, a slot write records
+          # the value into its per-slot local
+          case
+            and
+              has-index
+              is-equal(op, '=')
+              is-above(st.parallel-slots.size, 0)
+
+            sift slot-target
+              case variable
+                take name, name slot-var
+
+                case st.parallel-slots.has(slot-var)
+                  flex slot-at, st.parallel-slots.get(slot-var)
+                  back '__slot{slot-at} = {dispatch-emit-expression(dispatch, assign-value, 0, st, facts)}; __has{slot-at} = true'
+
+              miss flex nothing, 0
+
+          case
+            and
+              is-equal(holder-kind, 'array')
+              or has-index, is-digits(slot-name)
+
+            save st.list-used, true
+
+            flex list
+              dispatch-emit-expression
+                bind dispatch
+                bind node, slot-target
+                bind parent, 0
+                bind st
+                bind facts
+
+            flex at, slot-name
+            flex index-plain, true
+
+            sift slot-index
+              case some
+                take index-node
+
+                save at
+                  dispatch-emit-expression
+                    bind dispatch
+                    bind node, index-node
+                    bind parent, 0
+                    bind st
+                    bind facts
+
+                save index-plain, plain-operand(index-node)
+
+              case none
+                flex nothing, 0
+
+            case is-equal(op, '=')
+              # inside the guarded copy of a counted loop or
+              # when proof-elide proves bounds, the slot write
+              # is unchecked
+              case
+                or
+                  and
+                    is-above(st.unchecked-lists.length, 0)
+                    has-text(st.unchecked-lists, key-of-list(slot-target))
+                  is-index-elided(st.elision, expression-span(assign-target))
+
+                back '{list}[{at}] = {dispatch-emit-expression(dispatch, assign-value, 0, st, facts)}'
+
+              case
+                and
+                  plain-operand(slot-target)
+                  index-plain
+                  effect-free(assign-value)
+
+                note-runtime-symbol(st, '__fateWritePast')
+                back '{at} >= 0 && {at} < {list}.length ? ({list}[{at}] = {dispatch-emit-expression(dispatch, assign-value, 0, st, facts)}) : __fateWritePast({list}, {at})'
+
+              note-runtime-symbol(st, '__fatePut')
+              back '__fatePut({list}, {at}, {dispatch-emit-expression(dispatch, assign-value, 0, st, facts)})'
+
+            note-runtime-symbol(st, '__fateAt')
+            back '__fateAt({list}, {at}); {list}[{at}] {op} {dispatch-emit-expression(dispatch, assign-value, 0, st, facts)}'
+
+          # a write two or more fields deep rebuilds its path
+          # from its first field (D1)
+          case is-equal(op, '=')
+            flex segments, make list
+            flex base, assign-target
+            flex rebuild, true
+
+            walk case, is-member(base)
+              sift base
+                case member
+                  take target, name base-target
+                  take name, name base-name
+                  take index, name base-index
+
+                  sift base-index
+                    case some
+                      save rebuild, false
+                    case none
+                      flex nothing, 0
+
+                  flex holder, named-of(expression-type(base-target))
+
+                  # a self store rebuilds a union root as well
+                  # (decision 118 step 1)
+                  flex holder-plain, facts.plain-records.has(holder)
+
+                  case
+                    and
+                      facts.plain-unions.has(holder)
+                      facts.is-self-store(node)
+
+                    save holder-plain, true
+
+                  case
+                    or
+                      is-digits(base-name)
+                      is-absent(holder)
+                      not(holder-plain)
+
+                    save rebuild, false
+
+                  save segments, prepend(segments, base-name)
+                  save base, base-target
+
+                miss flex nothing, 0
+
+            # a value that holds its own root rebuilds the root,
+            # so no value holds itself (decision 115 2b)
+            case and(rebuild, facts.is-self-store(node))
+              flex value
+                written-value
+                  bind dispatch
+                  bind target, assign-target
+                  bind value, assign-value
+                  bind st
+                  bind facts
+
+              flex k, subtract(segments.length, 1)
+
+              walk case, is-minimum(k, 1)
+                save value
+                  '\{ ...{path-at(dispatch, base, segments, k, st, facts)}, {to-member(get(segments, k))}: {value} \}'
+
+                save k, subtract(k, 1)
+
+              flex root-text
+                dispatch-emit-expression
+                  bind dispatch
+                  bind node, base
+                  bind parent, 0
+                  bind st
+                  bind facts
+
+              back '{root-text} = \{ ...{root-text}, {to-member(get(segments, 0))}: {value} \}'
+
+            case and(rebuild, is-above(segments.length, 1))
+              flex value
+                written-value
+                  bind dispatch
+                  bind target, assign-target
+                  bind value, assign-value
+                  bind st
+                  bind facts
+
+              flex k, subtract(segments.length, 1)
+
+              walk case, is-minimum(k, 1)
+                save value
+                  '\{ ...{path-at(dispatch, base, segments, k, st, facts)}, {to-member(get(segments, k))}: {value} \}'
+
+                save k, subtract(k, 1)
+
+              back '{path-at(dispatch, base, segments, 1, st, facts)} = {value}'
+
+        miss flex nothing, 0
+
+      save st.writing-target, true
+
+      flex target
+        dispatch-emit-expression
+          bind dispatch
+          bind node, assign-target
+          bind parent, 0
+          bind st
+          bind facts
+
+      save st.writing-target, false
+
+      case is-equal(op, '=')
+        # Emit idiomatic `i += step` / `i -= step` when
+        # `i = i + step` is proven safe
+        sift assign-target
+          case variable
+            take name, name target-variable
+
+            sift assign-value
+              case binary
+                take op, name binary-op
+                take left, name binary-left
+                take right, name binary-right
+
+                flex op-symbol, to-text(binary-op)
+
+                case
+                  and
+                    or
+                      is-equal(op-symbol, '+')
+                      is-equal(op-symbol, '-')
+                    or
+                      not(integer-division(assign-value))
+                      st.unchecked-ints
+                      facts.is-proven(assign-value)
+
+                  sift binary-left
+                    case variable
+                      take name, name left-variable
+
+                      case is-equal(left-variable, target-variable)
+                        sift binary-right
+                          case integer
+                            take value, name step-value
+
+                            case is-minimum(step-value, 0)
+                              back '{target} {op-symbol}= {dispatch-emit-expression(dispatch, binary-right, 0, st, facts)}'
+
+                          miss flex nothing, 0
+
+                    miss flex nothing, 0
+
+              miss flex nothing, 0
+
+          miss flex nothing, 0
+
+        sift assign-target
+          case variable
+            firm assign-tested
+              tested-in-place
+                bind dispatch
+                bind node, assign-value
+                bind st
+                bind facts
+
+            sift assign-tested
+              case some
+                take checked
+                back '{checked.lines}; {target} = {checked.name}'
+              case none
+                flex nothing, 0
+
+          miss flex nothing, 0
+
+        flex value
+          written-value
+            bind dispatch
+            bind target, assign-target
+            bind value, assign-value
+            bind st
+            bind facts
+
+        back '{target} = {value}'
+
+      back '{target} {op} {dispatch-emit-expression(dispatch, assign-value, 0, st, facts)}'
+
+    miss back ''
+
+task prepend, mark private
+  take values, like list text
+  take first, like text
+  like list text
+
+  flex out, make list
+  out.push(first)
+
+  walk values
+    take one
+
+    out.push(one)
+
+  back out
+
+# the record at the first `k` segments of a path
+task path-at, mark private
+  take dispatch, like typescript-emit-dispatch
+  take base, like expression
+  take segments, like list text
+  take k, like number
+  take st, like emit-state
+  take facts, like typescript-emit-facts
+  like text
+
+  flex names, make list
+  flex at, 0
+
+  walk segments
+    take one
+
+    case is-below(at, k)
+      names.push(to-member(one))
+
+    save at, add(at, 1)
+
+  back '{dispatch-emit-expression(dispatch, base, 0, st, facts)}.{join-texts(names, '.')}'
+
+# the build of a reusing task inside a returned value: the value
+# itself, or a field of the carrier it is
+task find-build, mark private
+  take value, like expression
+  take task-name, like text
+  take facts, like typescript-emit-facts
+  like maybe expression
+
+  sift value
+    case record
+      take name, name record-name
+      take fields, name record-fields
+
+      case facts.is-build(task-name, value)
+        back make some, value
+
+      walk record-fields
+        take field
+
+        case facts.is-build(task-name, field.value)
+          flex found, field.value
+          back make some, found
+
+      back make none
+
+    miss back make none
+
+task emit-return
+  take dispatch, like typescript-emit-dispatch
+  take node, like statement
+  take depth, like number
+  take st, like emit-state
+  take facts, like typescript-emit-facts
+  like text
+
+  sift node
+    case return
+      take value, name return-value
+
+      # a tail call of a task that is a loop: the arguments
+      # computed first, then the parameters rebound
+      sift st.tailing
+        case some
+          take tail
+
+          case facts.is-tail-return(tail.task, node)
+            sift return-value
+              case some
+                take returned
+
+                sift returned
+                  case call
+                    take callee, name call-callee
+                    take args, name call-args
+
+                    flex k, st.reuse-count
+                    save st.reuse-count, add(k, 1)
+                    flex parts, make list
+                    flex at, 0
+
+                    walk call-args
+                      take arg
+
+                      parts.push 'const __tail{k}_{at}: {get(tail.types, at)} = {dispatch-emit-expression(dispatch, arg, 0, st, facts)}'
+
+                      save at, add(at, 1)
+
+                    save at, 0
+
+                    walk tail.params
+                      take param
+
+                      fork
+                        case tail.held
+                          parts.push('__next{to-pascal(param)} = __tail{k}_{at}')
+                        miss
+                          parts.push('{to-camel(param)} = __tail{k}_{at}')
+
+                      save at, add(at, 1)
+
+                    parts.push('continue')
+                    back join-texts(parts, '\n{pad(depth)}')
+
+                  miss flex nothing, 0
+
+              case none
+                flex nothing, 0
+
+        case none
+          flex nothing, 0
+
+      # in a reusing copy, the build in the returned value is
+      # made in the object the task was given
+      sift st.reusing
+        case some
+          take reusing
+
+          sift return-value
+            case some
+              take returned
+
+              firm found-build
+                find-build
+                  bind value, returned
+                  bind task-name, reusing.task
+                  bind facts
+
+              sift found-build
+                case some
+                  take build
+
+                  sift build
+                    case record
+                      take name, name build-name
+                      take fields, name build-fields
+                      take base, name build-base
+
+                      flex build-has-base, false
+
+                      sift build-base
+                        case some
+                          save build-has-base, true
+                        case none
+                          save build-has-base, false
+
+                      case not(build-has-base)
+                        flex k, st.reuse-count
+                        save st.reuse-count, add(k, 1)
+                        flex parts, make list
+                        flex at, 0
+
+                        walk build-fields
+                          take field
+
+                          parts.push 'const __reuse{k}_{at} = {dispatch-emit-expression(dispatch, field.value, 0, st, facts)}'
+
+                          save at, add(at, 1)
+
+                        save at, 0
+
+                        walk build-fields
+                          take field
+
+                          parts.push '{to-camel(reusing.param)}.{to-member(field.name)} = __reuse{k}_{at}'
+
+                          save at, add(at, 1)
+
+                        save st.reused, make some, build
+
+                        # the kept field of a carrier alone, the
+                        # record already being in the caller's
+                        # slot
+                        flex shown, returned
+
+                        case
+                          and
+                            is-present(reusing.keep)
+                            facts.is-carrier(reusing.task, returned)
+
+                          sift returned
+                            case record
+                              take name, name carrier-name
+                              take fields, name carrier-fields
+
+                              walk carrier-fields
+                                take field
+
+                                case is-equal(field.name, reusing.keep)
+                                  save shown, field.value
+
+                                  halt
+
+                            miss flex nothing, 0
+
+                        parts.push 'return {dispatch-emit-expression(dispatch, shown, 0, st, facts)}'
+
+                        save st.reused, make none
+                        back join-texts(parts, '\n{pad(depth)}')
+
+                    miss flex nothing, 0
+
+                case none
+                  flex nothing, 0
+
+            case none
+              flex nothing, 0
+
+        case none
+          flex nothing, 0
+
+      sift return-value
+        case some
+          take returned
+
+          firm return-tested
+            tested-in-place
+              bind dispatch
+              bind node, returned
+              bind st
+              bind facts
+
+          sift return-tested
+            case some
+              take checked
+              back '{checked.lines}; return {checked.name}'
+
+            case none
+              flex value
+                dispatch-emit-expression
+                  bind dispatch
+                  bind node, returned
+                  bind parent, 0
+                  bind st
+                  bind facts
+
+              back 'return {value}'
+
+        case none
+          back 'return'
+
+    miss back ''

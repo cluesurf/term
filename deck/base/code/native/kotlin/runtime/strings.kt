@@ -1,10 +1,10 @@
 // Named `strings`, not `text`: a runtime's namespace sits in the program's own, and the render runtime has a task
 // `text` (a text node), so a program reaching both did not build (native-dom-0042).
 //
-// Positions and lengths count CODE POINTS, as the emitter's TermText and every other backend do
+// Positions and lengths count CODE POINTS, as the emitter's FateText and every other backend do
 // (the design notes). They counted UTF-16 units until 2026-10-02, so one program measured a text with an
 // emoji differently depending on which of the two runtimes a module reached. Bounds clamp to the text and never count
-// from the end, and trim strips the same White_Space set as TermText. Each position is found by stepping through the
+// from the end, and trim strips the same White_Space set as FateText. Each position is found by stepping through the
 // string where it lies, so nothing is converted to an array.
 object strings {
     private fun white(c: Int): Boolean = c in 9..13 || c == 32 || c == 133 || c == 160 || c == 5760 || c in 8192..8202 || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288

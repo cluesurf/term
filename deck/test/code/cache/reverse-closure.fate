@@ -1,0 +1,708 @@
+# Typed Reverse-Closure Test Selection & Split Replay Planner
+# for `@fate/test`.
+#
+# Persists typed reverse dependency edges:
+#   - `direct`: direct import/call dependency (always fires on edit)
+#   - `transitive`: propagated transitive dependency (fires on
+#     contract change)
+#   - `contract`: public API / ABI / signature contract edge (fires
+#     on contract change and propagates through downstream nodes)
+#   - `implementation`: private body-only dependency (fires only on
+#     direct edit; stops at clean contract boundaries)
+#   - `absence`: negative resolution dependency (fires when a unit
+#     is added or removed, e.g. module shadowing or glob expansion)
+#
+# Selects affected tests in strict O(V + E) breadth-first
+# traversal, enforces the wide-run safety threshold (`> 500`
+# affected tests requires explicit `--all-reaching`), and splits
+# replay so cached `pure`/`target-pure`/`sandboxed` passes
+# replay immediately while executing only dirty or
+# `host-effectful` tests.
+
+mark stable
+
+load @fate/base/bytes
+  find bytes
+  find from-hex
+  find length, name closure-bytes-length
+  find to-hex
+
+load @fate/base/file/blocking
+  find rename-path
+  find try-read
+  find write-path
+
+load @fate/base/file/directory
+  find make, name make-closure-directory
+
+load @fate/base/format/beam
+  find beam-boolean
+  find beam-boolean-value
+  find beam-list
+  find beam-list-value
+  find beam-map
+  find beam-map-entry
+  find beam-map-value
+  find beam-text
+  find beam-text-value
+  find beam-value
+  find canonical-beam-codec-options
+  find decode-beam-value
+  find encode-beam-canonical
+  find make-beam-table-state
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/path
+  find join, name closure-path-join
+
+load @fate/test/cache/verdict-store
+  find effect-tier-is-cacheable
+  find lookup-cached-pass-verdict
+  find persisted-pass-verdict
+  find persistent-verdict-store
+  find verdict-cache-key-input
+
+# Semantic kind of one persisted reverse dependency edge.
+form dependency-edge-kind
+  case direct
+  case transitive
+  case contract
+  case implementation
+  case absence
+
+# One directed reverse dependency edge from `source-unit` to
+# `dependent-node`.
+form reverse-dependency-edge
+  link source-unit, like text
+  link dependent-node, like text
+  link edge-kind, like dependency-edge-kind
+  link target-is-test, like boolean
+
+# Indexed reverse-closure graph mapping each source unit to its
+# outgoing reverse edges for O(V + E) selection.
+form reverse-closure-graph
+  link edges-by-source, like hash text, list(reverse-dependency-edge)
+  link all-edges, like list reverse-dependency-edge
+  link all-tests, like list text
+
+# Description of one edited, added, or removed unit.
+form change-impact-input
+  link unit-identifier, like text
+  link contract-changed, like boolean
+  link unit-added-or-removed, like boolean
+
+# Request controlling affected-test selection and wide-run
+# guard.
+form test-selection-request
+  link changes, like list change-impact-input
+  link all-reaching, like boolean
+  link wide-run-threshold, like number
+
+# Outcome of O(V + E) reverse-closure test selection.
+form test-selection-outcome
+  link ok, like boolean
+  link requires-all-reaching-flag, like boolean
+  link total-affected-count, like number
+  link selected-tests, like list text
+  link traversed-nodes, like number
+  link traversed-edges, like number
+  link message, like text
+
+# One candidate test and its current cache-key input for split
+# replay planning.
+form test-replay-candidate
+  link test-identifier, like text
+  link key-input, like verdict-cache-key-input
+
+# Split replay plan partitioning tests into immediate cached
+# pass replays versus tests that must execute live.
+form split-replay-plan
+  link ok, like boolean
+  link requires-all-reaching-flag, like boolean
+  link replayed-cached-passes, like list persisted-pass-verdict
+  link tests-to-execute, like list text
+  link host-effectful-forced, like list text
+  link dirty-or-missed, like list text
+  link skipped-unaffected-count, like number
+  link updated-store, like persistent-verdict-store
+  link message, like text
+
+# Internal BFS queue entry tracking propagation mode.
+form closure-visit-item, mark private
+  link node-name, like text
+  link is-root-change, like boolean
+  link contract-changed, like boolean
+  link unit-added-or-removed, like boolean
+
+# ---- Edge Kind Labels & Graph Construction ----
+
+# Canonical text label for one `dependency-edge-kind`.
+task dependency-edge-kind-name
+  take kind, like dependency-edge-kind
+  like text
+
+  sift kind
+    case direct
+      back 'direct'
+    case transitive
+      back 'transitive'
+    case contract
+      back 'contract'
+    case implementation
+      back 'implementation'
+    case absence
+      back 'absence'
+
+# Parse a text label into `dependency-edge-kind`.
+task dependency-edge-kind-from-name
+  take label, like text
+  like dependency-edge-kind
+
+  sift label
+    case 'direct'
+      back make dependency-edge-kind.direct
+    case 'transitive'
+      back make dependency-edge-kind.transitive
+    case 'contract'
+      back make dependency-edge-kind.contract
+    case 'implementation'
+      back make dependency-edge-kind.implementation
+    case 'absence'
+      back make dependency-edge-kind.absence
+    miss back make dependency-edge-kind.direct
+
+# Default wide-run threshold (`500` tests) above which callers
+# must pass `--all-reaching` explicitly.
+firm default-wide-run-threshold, 500
+
+# Build an indexed `reverse-closure-graph` from a flat list of
+# typed reverse dependency edges in O(V + E).
+task build-reverse-closure-graph
+  take edges, like list reverse-dependency-edge
+  like reverse-closure-graph
+
+  flex edges-by-source, like hash text, list(reverse-dependency-edge)
+    make hash
+
+  flex seen-tests, like hash text, boolean
+    make hash
+
+  flex all-tests, like list text
+    make list
+
+  flex empty-edge-list, like list reverse-dependency-edge
+    make list
+
+  walk edges
+    take edge
+
+    flex bucket, like list reverse-dependency-edge
+      make list
+
+    case edges-by-source.has(edge.source-unit)
+      walk edges-by-source.get-or(edge.source-unit, empty-edge-list)
+        take existing
+
+        bucket.push(existing)
+
+    bucket.push(edge)
+    edges-by-source.set(edge.source-unit, bucket)
+
+    case
+      and
+        edge.target-is-test
+        not(seen-tests.has(edge.dependent-node))
+
+      seen-tests.set(edge.dependent-node, true)
+      all-tests.push(edge.dependent-node)
+
+  back
+    make reverse-closure-graph
+      bind edges-by-source
+      bind all-edges, edges
+      bind all-tests
+
+# Construct a `test-selection-request` with the canonical
+# wide-run threshold (`500`).
+task make-test-selection-request
+  take changes, like list change-impact-input
+  take all-reaching, like boolean
+  like test-selection-request
+
+  back
+    make test-selection-request
+      bind changes
+      bind all-reaching
+      bind wide-run-threshold, default-wide-run-threshold
+
+# ---- O(V + E) Reverse-Closure Selection ----
+
+task edge-fires-for-visit, mark private
+  take edge, like reverse-dependency-edge
+  take visit, like closure-visit-item
+  like boolean
+
+  sift edge.edge-kind
+    case direct
+      back true
+    case implementation
+      back visit.is-root-change
+    case contract
+      back visit.contract-changed
+    case transitive
+      back visit.contract-changed
+    case absence
+      back visit.unit-added-or-removed
+
+# Select affected tests in strict O(V + E) BFS over typed
+# reverse dependency edges and enforce the wide-run threshold
+# (`> 500` requires `request.all-reaching == true`).
+task select-affected-tests
+  take graph, like reverse-closure-graph
+  take request, like test-selection-request
+  like test-selection-outcome
+
+  flex queue, like list closure-visit-item
+    make list
+
+  flex visited-state, like hash text, boolean
+    make hash
+
+  flex selected-set, like hash text, boolean
+    make hash
+
+  flex selected-tests, like list text
+    make list
+
+  flex empty-edges, like list reverse-dependency-edge
+    make list
+
+  walk request.changes
+    take change
+
+    firm root-key
+      '{change.unit-identifier}|root|{change.contract-changed}|{change.unit-added-or-removed}'
+
+    case not(visited-state.has(root-key))
+      visited-state.set(root-key, true)
+
+      queue.push
+        make closure-visit-item
+          bind node-name, change.unit-identifier
+          bind is-root-change, true
+          bind contract-changed, change.contract-changed
+          bind unit-added-or-removed, change.unit-added-or-removed
+
+  flex cursor, 0
+  flex traversed-nodes, 0
+  flex traversed-edges, 0
+
+  walk case, is-below(cursor, queue.length)
+    firm current, queue.get(cursor)
+    save cursor, add(cursor, 1)
+    save traversed-nodes, add(traversed-nodes, 1)
+
+    case graph.edges-by-source.has(current.node-name)
+      firm outgoing
+        graph.edges-by-source.get-or(current.node-name, empty-edges)
+
+      walk outgoing
+        take edge
+
+        save traversed-edges, add(traversed-edges, 1)
+
+        case edge-fires-for-visit(edge, current)
+          fork
+            case edge.target-is-test
+              case not(selected-set.has(edge.dependent-node))
+                selected-set.set(edge.dependent-node, true)
+                selected-tests.push(edge.dependent-node)
+            miss
+              # Implementation-only changes stop at clean
+              # contract boundaries; contract/direct/transitive/
+              # absence changes continue propagating downstream.
+              flex propagates, true
+
+              sift edge.edge-kind
+                case implementation
+                  save propagates, false
+                miss save propagates, true
+
+              case propagates
+                firm next-key
+                  '{edge.dependent-node}|prop|{current.contract-changed}|{current.unit-added-or-removed}'
+
+                case not(visited-state.has(next-key))
+                  visited-state.set(next-key, true)
+
+                  queue.push
+                    make closure-visit-item
+                      bind node-name, edge.dependent-node
+                      bind is-root-change, false
+                      bind contract-changed, current.contract-changed
+                      bind unit-added-or-removed, current.unit-added-or-removed
+
+  firm total-affected, selected-tests.length
+
+  firm threshold
+    fork
+      case is-above(request.wide-run-threshold, 0)
+        request.wide-run-threshold
+      miss
+        default-wide-run-threshold
+
+  case
+    and
+      is-above(total-affected, threshold)
+      not(request.all-reaching)
+
+    flex empty-selected, like list text
+      make list
+
+    back
+      make test-selection-outcome
+        bind ok, false
+        bind requires-all-reaching-flag, true
+        bind total-affected-count, total-affected
+        bind selected-tests, empty-selected
+        bind traversed-nodes
+        bind traversed-edges
+        bind message
+          'selection reached {total-affected} tests (threshold {threshold}); pass --all-reaching to confirm wide run'
+
+  back
+    make test-selection-outcome
+      bind ok, true
+      bind requires-all-reaching-flag, false
+      bind total-affected-count, total-affected
+      bind selected-tests
+      bind traversed-nodes
+      bind traversed-edges
+      bind message, ''
+
+# ---- Split Replay Planner ----
+
+# Combine reverse-closure selection with the effect-tiered
+# persistent verdict store:
+#   - Cached passes for `pure`, `target-pure`, and `sandboxed`
+#     tests replay immediately without execution.
+#   - `host-effectful` tests ALWAYS execute live and never replay
+#     from cache.
+#   - Affected tests without a valid matching cached pass execute
+#     live.
+task plan-split-replay
+  take graph, like reverse-closure-graph
+  take selection-request, like test-selection-request
+  take store, like persistent-verdict-store
+  take candidates, like list test-replay-candidate
+  like split-replay-plan
+
+  firm selection, select-affected-tests(graph, selection-request)
+
+  flex replayed, like list persisted-pass-verdict
+    make list
+
+  flex to-execute, like list text
+    make list
+
+  flex host-forced, like list text
+    make list
+
+  flex dirty-missed, like list text
+    make list
+
+  case not(selection.ok)
+    back
+      make split-replay-plan
+        bind ok, false
+        bind requires-all-reaching-flag, selection.requires-all-reaching-flag
+        bind replayed-cached-passes, replayed
+        bind tests-to-execute, to-execute
+        bind host-effectful-forced, host-forced
+        bind dirty-or-missed, dirty-missed
+        bind skipped-unaffected-count, 0
+        bind updated-store, store
+        bind message, selection.message
+
+  flex affected-set, like hash text, boolean
+    make hash
+
+  walk selection.selected-tests
+    take test-name
+
+    affected-set.set(test-name, true)
+
+  flex current-store, store
+  flex skipped-unaffected, 0
+
+  walk candidates
+    take candidate
+
+    firm is-affected, affected-set.has(candidate.test-identifier)
+
+    firm is-cacheable
+      effect-tier-is-cacheable(candidate.key-input.effect-tier)
+
+    fork
+      case not(is-cacheable)
+        # Host-effectful tests are never replayed from cache.
+        firm lookup
+          lookup-cached-pass-verdict(current-store, candidate.key-input)
+
+        save current-store, lookup.store
+
+        case is-affected
+          to-execute.push(candidate.test-identifier)
+          host-forced.push(candidate.test-identifier)
+
+        case not(is-affected)
+          to-execute.push(candidate.test-identifier)
+          host-forced.push(candidate.test-identifier)
+      case is-affected
+        firm lookup
+          lookup-cached-pass-verdict(current-store, candidate.key-input)
+
+        save current-store, lookup.store
+
+        sift lookup.verdict
+          case some
+            take value, name cached-pass
+            replayed.push(cached-pass)
+          case none
+            to-execute.push(candidate.test-identifier)
+            dirty-missed.push(candidate.test-identifier)
+      miss
+        # Unaffected cacheable test: replay immediately if
+        # cached, otherwise count as skipped unaffected.
+        firm lookup
+          lookup-cached-pass-verdict(current-store, candidate.key-input)
+
+        save current-store, lookup.store
+
+        sift lookup.verdict
+          case some
+            take value, name cached-pass
+            replayed.push(cached-pass)
+          case none
+            save skipped-unaffected, add(skipped-unaffected, 1)
+
+  back
+    make split-replay-plan
+      bind ok, true
+      bind requires-all-reaching-flag, false
+      bind replayed-cached-passes, replayed
+      bind tests-to-execute, to-execute
+      bind host-effectful-forced, host-forced
+      bind dirty-or-missed, dirty-missed
+      bind skipped-unaffected-count, skipped-unaffected
+      bind updated-store, current-store
+      bind message, ''
+
+# ---- Canonical `.beam` Persistence of Reverse-Closure Edges ----
+
+task make-closure-field, mark private
+  take name, like text
+  take value, like beam-value
+  like beam-map-entry
+
+  back
+    make beam-map-entry
+      bind key, beam-text-value(name)
+      bind value
+
+task closure-entry-key, mark private
+  take entry, like beam-map-entry
+  like text
+
+  sift entry.key
+    case beam-text
+      take value
+      back value
+    miss back ''
+
+task closure-beam-text, mark private
+  take value, like beam-value
+  like text
+
+  sift value
+    case beam-text
+      take text-value
+      back text-value
+    miss back ''
+
+task closure-beam-bool, mark private
+  take value, like beam-value
+  like boolean
+
+  sift value
+    case beam-boolean
+      take flag
+      back flag
+    miss back false
+
+# Encode all typed edges of `graph` into canonical `.beam`
+# bytes.
+task encode-reverse-closure-beam
+  take graph, like reverse-closure-graph
+  like bytes
+
+  flex encoded-edges, like list beam-value
+    make list
+
+  walk graph.all-edges
+    take edge
+
+    flex fields, like list beam-map-entry
+      make list
+
+    fields.push
+      make-closure-field('dependent-node', beam-text-value(edge.dependent-node))
+
+    fields.push
+      make-closure-field('edge-kind', beam-text-value(dependency-edge-kind-name(edge.edge-kind)))
+
+    fields.push
+      make-closure-field('source-unit', beam-text-value(edge.source-unit))
+
+    fields.push
+      make-closure-field('target-is-test', beam-boolean-value(edge.target-is-test))
+
+    encoded-edges.push(beam-map-value(fields))
+
+  firm encoded, encode-beam-canonical(beam-list-value(encoded-edges))
+
+  case not(encoded.valid)
+    back from-hex('')
+
+  back encoded.encoded
+
+# Decode canonical `.beam` bytes back into an indexed
+# `reverse-closure-graph`.
+task decode-reverse-closure-beam
+  take raw, like bytes
+  like maybe reverse-closure-graph
+
+  firm no-graph, like maybe reverse-closure-graph
+    make none
+
+  firm total, closure-bytes-length(raw)
+
+  case is-same(total, 0)
+    back no-graph
+
+  firm decoded
+    decode-beam-value
+      bind data, raw
+      bind start, 0
+      bind limit, total
+      bind tables, make-beam-table-state()
+      bind options, canonical-beam-codec-options()
+
+  case
+    or
+      not(decoded.valid)
+      is-different(decoded.next-offset, total)
+
+    back no-graph
+
+  sift decoded.value
+    case beam-list
+      take items
+
+      flex edges, like list reverse-dependency-edge
+        make list
+
+      walk items
+        take item
+
+        sift item
+          case beam-map
+            take fields
+
+            flex source-unit, ''
+            flex dependent-node, ''
+            flex kind-name, ''
+            flex target-is-test, false
+
+            walk fields
+              take entry
+
+              firm key, closure-entry-key(entry)
+
+              sift key
+                case 'source-unit'
+                  save source-unit, closure-beam-text(entry.value)
+                case 'dependent-node'
+                  save dependent-node, closure-beam-text(entry.value)
+                case 'edge-kind'
+                  save kind-name, closure-beam-text(entry.value)
+                case 'target-is-test'
+                  save target-is-test, closure-beam-bool(entry.value)
+                miss turn next
+
+            case
+              and
+                is-present(source-unit)
+                is-present(dependent-node)
+
+              edges.push
+                make reverse-dependency-edge
+                  bind source-unit
+                  bind dependent-node
+                  bind edge-kind, dependency-edge-kind-from-name(kind-name)
+                  bind target-is-test
+
+          miss turn next
+
+      back make some, build-reverse-closure-graph(edges)
+
+    miss back no-graph
+
+# Atomically persist a reverse-closure edge graph onto disk at
+# `<root-directory>/reverse-closure.beam`.
+task persist-reverse-closure-on-disk
+  take root-directory, like text
+  take graph, like reverse-closure-graph
+  like boolean
+
+  make-closure-directory(root-directory)
+
+  firm target-path
+    closure-path-join(root-directory, 'reverse-closure.beam')
+
+  firm temporary-path, '{target-path}.tmp'
+  firm hex-body, to-hex(encode-reverse-closure-beam(graph))
+
+  case not(write-path(temporary-path, hex-body))
+    back false
+
+  back rename-path(temporary-path, target-path)
+
+# Reload a persisted `reverse-closure-graph` from
+# `<root-directory>/reverse-closure.beam`.
+task read-reverse-closure-from-disk
+  take root-directory, like text
+  like maybe reverse-closure-graph
+
+  firm no-graph, like maybe reverse-closure-graph
+    make none
+
+  firm target-path
+    closure-path-join(root-directory, 'reverse-closure.beam')
+
+  firm maybe-hex, try-read(target-path)
+
+  sift maybe-hex
+    case none
+      back no-graph
+    case some
+      take value, name hex-body
+      back decode-reverse-closure-beam(from-hex(hex-body))

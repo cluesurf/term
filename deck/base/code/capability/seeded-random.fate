@@ -1,0 +1,268 @@
+# Deterministic pure-Fate PRNG capability layer with splitmix
+# state seeding, xoshiro-family 4-word state transitions,
+# forkable labeled child streams, and snapshot/restore. All
+# state arithmetic stays inside unsigned 32-bit masked words so
+# native Rust and TypeScript produce bit-identical sequences.
+mark stable
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-exclusive-or
+  find bitwise-or
+  find multiply-32
+  find shift-left
+  find unsigned-shift-right
+
+load @fate/base/bytes
+  find byte-at-or
+  find from-text, name random-layer-bytes-from-text
+  find length, name random-layer-bytes-length
+
+load @fate/base/effect
+  find random-effect
+
+load @fate/base/float
+  find to-decimal
+
+# Mask retaining the low 32 unsigned bits identically on every
+# backend.
+firm mask-u32, 4294967295
+
+# Point-in-time snapshot of a `seeded-random-layer`.
+form seeded-random-snapshot
+  link seed, like number
+  link state-zero, like number
+  link state-one, like number
+  link state-two, like number
+  link state-three, like number
+  link draw-count, like number
+  link fork-count, like number
+
+task wrap-u32, mark private
+  take value, like number
+  like number
+
+  back bitwise-and(value, mask-u32)
+
+task rotate-left-32, mark private
+  take value, like number
+  take count, like number
+  like number
+
+  firm masked, wrap-u32(value)
+  firm left, wrap-u32(shift-left(masked, count))
+  firm right, unsigned-shift-right(masked, subtract(32, count))
+
+  back wrap-u32(bitwise-or(left, right))
+
+task splitmix-step, mark private
+  take state, like number
+  like number
+
+  firm next-state, wrap-u32(add(state, 2654435769))
+
+  firm first
+    bitwise-exclusive-or(next-state, unsigned-shift-right(next-state, 16))
+
+  firm second, wrap-u32(multiply-32(first, 2246822507))
+
+  firm third
+    bitwise-exclusive-or(second, unsigned-shift-right(second, 13))
+
+  firm fourth, wrap-u32(multiply-32(third, 3266489909))
+
+  back
+    wrap-u32(bitwise-exclusive-or(fourth, unsigned-shift-right(fourth, 16)))
+
+task mix-label-seed, mark private
+  take base-seed, like number
+  take label, like text
+  like number
+
+  firm encoded, random-layer-bytes-from-text(label)
+  firm count, random-layer-bytes-length(encoded)
+
+  flex mixed, wrap-u32(base-seed)
+  flex index, 0
+
+  walk case, is-below(index, count)
+    firm byte-value
+      byte-at-or
+        bind value, encoded
+        bind index
+        bind fallback, 0
+
+    firm stepped
+      wrap-u32(bitwise-exclusive-or(mixed, add(byte-value, index)))
+
+    save mixed, splitmix-step(stepped)
+    save index, add(index, 1)
+
+  back splitmix-step(mixed)
+
+# Deterministic xoshiro128++ generator seeded via splitmix.
+form seeded-random-layer, mark shared
+  link seed, like number
+  link state-zero, like number
+  link state-one, like number
+  link state-two, like number
+  link state-three, like number
+  link draw-count, like number
+  link fork-count, like number
+
+  # Draw one deterministic unsigned 32-bit integer in
+  # `[0, 2^32 - 1]`.
+  task next-u32
+    take self
+    like number
+
+    firm sum, wrap-u32(add(self.state-zero, self.state-three))
+    firm output, wrap-u32(add(rotate-left-32(sum, 7), self.state-zero))
+    firm shifted, wrap-u32(shift-left(self.state-one, 9))
+
+    flex next-two, bitwise-exclusive-or(self.state-two, self.state-zero)
+    flex next-three, bitwise-exclusive-or(self.state-three, self.state-one)
+    flex next-one, bitwise-exclusive-or(self.state-one, next-two)
+    flex next-zero, bitwise-exclusive-or(self.state-zero, next-three)
+    save next-two, bitwise-exclusive-or(next-two, shifted)
+    save next-three, rotate-left-32(next-three, 11)
+    save self.state-zero, wrap-u32(next-zero)
+    save self.state-one, wrap-u32(next-one)
+    save self.state-two, wrap-u32(next-two)
+    save self.state-three, wrap-u32(next-three)
+    save self.draw-count, add(self.draw-count, 1)
+
+    back output
+
+  # Draw one deterministic boolean.
+  task next-boolean
+    take self
+    like boolean
+
+    back is-same(bitwise-and(self.next-u32(), 1), 1)
+
+  # Fork an independent deterministic child stream derived from
+  # the current generator state, fork sequence, and `label`.
+  task fork-stream
+    take self
+    take label, like text
+    like seeded-random-layer
+
+    firm fork-index, self.fork-count
+    save self.fork-count, add(fork-index, 1)
+
+    firm mixed-word
+      bitwise-exclusive-or
+        bitwise-exclusive-or(self.state-zero, self.state-two)
+        add(self.seed, multiply(fork-index, 2654435769))
+
+    firm child-seed, mix-label-seed(mixed-word, label)
+    back make-seeded-random(child-seed)
+
+  task snapshot
+    take self
+    like seeded-random-snapshot
+
+    back
+      make seeded-random-snapshot
+        bind seed, self.seed
+        bind state-zero, self.state-zero
+        bind state-one, self.state-one
+        bind state-two, self.state-two
+        bind state-three, self.state-three
+        bind draw-count, self.draw-count
+        bind fork-count, self.fork-count
+
+  task restore
+    take self
+    take saved, like seeded-random-snapshot
+
+    save self.seed, saved.seed
+    save self.state-zero, saved.state-zero
+    save self.state-one, saved.state-one
+    save self.state-two, saved.state-two
+    save self.state-three, saved.state-three
+    save self.draw-count, saved.draw-count
+    save self.fork-count, saved.fork-count
+
+  task reset
+    take self
+
+    firm fresh, make-seeded-random(self.seed)
+
+    save self.state-zero, fresh.state-zero
+    save self.state-one, fresh.state-one
+    save self.state-two, fresh.state-two
+    save self.state-three, fresh.state-three
+    save self.draw-count, 0
+    save self.fork-count, 0
+
+  wear random-effect
+    # Draw one deterministic non-negative 53-bit integer exact
+    # on every backend (`[0, 2^53 - 1]`).
+    task next-integer
+      take self
+      like number
+
+      firm high, bitwise-and(self.next-u32(), 2097151)
+      firm low, self.next-u32()
+
+      back add(multiply(high, 4294967296), low)
+    # Draw one deterministic integer in the inclusive range
+    # `[low, high]`. When `high <= low`, returns `low`.
+    task next-in-range
+      take self
+      take low, like number
+      take high, like number
+      like number
+
+      case is-maximum(high, low)
+        back low
+
+      firm span, add(subtract(high, low), 1)
+      firm draw, self.next-integer()
+
+      back add(low, modulo(draw, span))
+    # Draw one deterministic float in `[0.0, 1.0)`.
+    task next-unit-float
+      take self
+      like float
+
+      firm draw, self.next-u32()
+      back divide(to-decimal(draw), 4294967296.0)
+
+# Create a deterministic `seeded-random-layer` initialized by
+# splitmix expansion of `seed`.
+task make-seeded-random
+  take seed, like number
+  like seeded-random-layer
+
+  firm base-seed, wrap-u32(seed)
+  firm first-step, splitmix-step(base-seed)
+  firm second-step, splitmix-step(first-step)
+  firm third-step, splitmix-step(second-step)
+  firm fourth-step, splitmix-step(third-step)
+
+  flex state-zero, first-step
+  flex state-one, second-step
+  flex state-two, third-step
+  flex state-three, fourth-step
+
+  case
+    and
+      is-same(state-zero, 0)
+      is-same(state-one, 0)
+      is-same(state-two, 0)
+      is-same(state-three, 0)
+
+    save state-zero, 2463534242
+
+  back
+    make seeded-random-layer
+      bind seed
+      bind state-zero
+      bind state-one
+      bind state-two
+      bind state-three
+      bind draw-count, 0
+      bind fork-count, 0

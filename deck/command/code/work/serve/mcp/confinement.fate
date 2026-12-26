@@ -1,0 +1,1268 @@
+# Fail-closed workspace path confinement, server sandbox policy,
+# capability-ceiling intersection, transitive import-graph
+# sandbox collection, and atomic O_NOFOLLOW writes for
+# `fate serve mcp`.
+
+load @fate/base/boolean
+  find not
+
+load @fate/base/environment
+  find variable, name mcp-confine-environment-variable
+
+load @fate/base/file/confined
+  find canonical-root-or-empty, name mcp-confine-canonical-root
+  find read-confined-no-follow, name mcp-confine-read-no-follow
+  find resolve-confined-contained, name mcp-confine-resolve-contained
+  find write-confined-no-follow, name mcp-confine-write-no-follow
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/path
+  find join, name mcp-confine-path-join
+
+load @fate/base/text
+  find ends-with
+  find rune-count
+  find split
+  find starts-with
+  find substring
+  find to-lower-case
+  find trim
+
+load @fate/base/text/unicode
+  find to-runes
+
+load @fate/command/work/build/deck-finding
+  find deck-finder
+  find find-deck
+  find make-deck-finder
+
+load @fate/command/work/build/project/compiling
+  find project-hands
+
+load @fate/command/work/build/project/resolving
+  find make-project-resolver
+
+load @fate/command/work/need/running-install
+  find find-install-root
+
+load @fate/compiler/check/sandbox
+  find check-sandbox-graph
+  find make-sandbox-policy
+  find parse-sandbox-policy-checked
+  find policy-with-allow
+  find sandbox-policy
+  find sandbox-result
+  find sandbox-unit
+
+load @fate/compiler/compile/loading
+  find collect-modules
+  find import-scan
+  find load-how, name mcp-confine-load-how
+  find scan-imports
+  find scan-parsed
+  find source, name mcp-confine-module-source
+  find walked-module
+
+load @fate/compiler/compile/scope
+  find expand-scopes
+
+load @fate/compiler/compile/templates
+  find default-maximum-template-expansions
+  find default-maximum-template-nodes
+  find expand-templates-bounded
+  find template-problem
+  find tree-template
+
+load @fate/compiler/parser/token
+  find token-source
+
+# ---- Public Forms ----
+
+# Result of confining an untrusted MCP path argument beneath a
+# canonical workspace root.
+form mcp-confined-path
+  link ok, like boolean
+  link path, like text
+  link relative, like text
+  link code, like text
+  link error, like text
+
+# Operator-configured security ceiling for a `fate serve mcp`
+# server instance. Caller tool arguments can only stay inside or
+# narrow this policy, never escalate past it.
+form mcp-server-policy
+  link allow-write, like boolean
+  link allow-network, like boolean
+  link sandbox-mode, like text
+  link sandbox-profile, like text
+  link allowed-read-roots, like list text
+  link allowed-write-roots, like list text
+  link allowed-capabilities, like list text
+  link maximum-timeout-milliseconds, like number
+
+# Outcome of confining and intersecting caller-requested OS
+# sandbox filesystem roots against the server policy.
+form mcp-sandbox-roots-outcome
+  link ok, like boolean
+  link paths, like list text
+  link error, like text
+
+# Outcome of resolving a compile-time sandbox policy without
+# allowing workspace escape or capability escalation.
+form mcp-compile-policy-outcome
+  link ok, like boolean
+  link policy, like sandbox-policy
+  link error, like text
+
+# Outcome of an atomic O_NOFOLLOW write confined beneath the
+# workspace root.
+form mcp-confined-write-outcome
+  link ok, like boolean
+  link error, like text
+
+# Outcome of an atomic O_NOFOLLOW text read confined beneath the
+# workspace root.
+form mcp-confined-read-outcome
+  link ok, like boolean
+  link text, like text
+  link not-found, like boolean
+  link error, like text
+
+# ---- Private Character & Path Helpers ----
+
+task confined-path-failure, mark private
+  take code, like text
+  take error, like text
+  like mcp-confined-path
+
+  back
+    make mcp-confined-path
+      bind ok, false
+      bind path, ''
+      bind relative, ''
+      bind code, code
+      bind error
+
+task has-control-rune, mark private
+  take value, like text
+  like boolean
+
+  firm runes, to-runes(value)
+
+  walk runes
+    take code-point
+
+    case
+      or
+        is-below(code-point, 32)
+        is-same(code-point, 127)
+
+      back true
+
+  back false
+
+task has-backslash-rune, mark private
+  take value, like text
+  like boolean
+
+  firm runes, to-runes(value)
+
+  walk runes
+    take code-point
+
+    case is-same(code-point, 92)
+      back true
+
+  back false
+
+task has-windows-drive-prefix, mark private
+  take value, like text
+  like boolean
+
+  firm runes, to-runes(value)
+
+  case is-below(runes.length, 2)
+    back false
+
+  firm first-code, runes.get(0)
+  firm second-code, runes.get(1)
+
+  firm upper-letter
+    and
+      is-minimum(first-code, 65)
+      is-maximum(first-code, 90)
+
+  firm lower-letter
+    and
+      is-minimum(first-code, 97)
+      is-maximum(first-code, 122)
+
+  back
+    and
+      or upper-letter, lower-letter
+      is-same(second-code, 58)
+
+task has-parent-traversal-segment, mark private
+  take value, like text
+  like boolean
+
+  walk split(value, '/')
+    take segment
+
+    case is-same(segment, '..')
+      back true
+
+  back false
+
+task normalize-clean-absolute-path, mark private
+  take value, like text
+  like text
+
+  case not(starts-with(value, '/'))
+    back ''
+
+  flex kept, like list text
+    make list
+
+  walk split(value, '/')
+    take segment
+
+    case or(is-absent(segment), is-same(segment, '.'))
+      turn next
+
+    kept.push(segment)
+
+  case is-same(kept.length, 0)
+    back '/'
+
+  firm joined, kept.join('/')
+  back '/{joined}'
+
+task strip-prefix-to-relative, mark private
+  take root, like text
+  take candidate, like text
+  like maybe text
+
+  case is-same(candidate, root)
+    back make some, '.'
+
+  firm prefix, '{root}/'
+
+  case starts-with(candidate, prefix)
+    firm prefix-length, rune-count(prefix)
+
+    firm rest
+      substring
+        bind value, candidate
+        bind start-index, prefix-length
+        bind end-index, rune-count(candidate)
+
+    case is-absent(rest)
+      back make some, '.'
+
+    back make some, rest
+
+  back make none
+
+task copy-text-list, mark private
+  take items, like list text
+  like list text
+
+  flex copied, like list text
+    make list
+
+  walk items
+    take item
+
+    copied.push(item)
+
+  back copied
+
+task text-list-has, mark private
+  take items, like list text
+  take wanted, like text
+  like boolean
+
+  walk items
+    take item
+
+    case is-same(item, wanted)
+      back true
+
+  back false
+
+task is-truthy-environment-flag, mark private
+  take value, like text
+  like boolean
+
+  firm lowered, to-lower-case(trim(value))
+
+  back
+    or
+      is-same(lowered, '1')
+      is-same(lowered, 'true')
+      is-same(lowered, 'yes')
+
+task is-builtin-sandbox-profile, mark private
+  take profile, like text
+  like boolean
+
+  back
+    or
+      is-same(profile, 'pure')
+      is-same(profile, 'script')
+      is-same(profile, 'plugin')
+      is-same(profile, 'local')
+
+task sanitize-sandbox-mode, mark private
+  take value, like text
+  like text
+
+  firm lowered, to-lower-case(trim(value))
+
+  case is-same(lowered, 'seatbelt')
+    back 'seatbelt'
+  case is-same(lowered, 'bwrap')
+    back 'bwrap'
+  case is-same(lowered, 'wasm')
+    back 'wasm'
+
+  back 'auto'
+
+# ---- Public Path Confinement API ----
+
+# Return true when `candidate` is strictly equal to `root` or
+# nested beneath `root/`, rejecting sibling-prefix escapes and
+# filesystem root `/` ceilings.
+task is-within-canonical-prefix
+  take root, like text
+  take candidate, like text
+  like boolean
+
+  case
+    or
+      is-absent(root)
+      is-absent(candidate)
+      is-same(root, '/')
+
+    back false
+
+  case is-same(candidate, root)
+    back true
+
+  back starts-with(candidate, '{root}/')
+
+# Canonicalize a workspace root directory for MCP confinement.
+# Returns empty text when the root is invalid, contains control
+# bytes, contains `..`, or resolves to filesystem root `/`.
+task canonical-mcp-workspace-root
+  take workspace-root, like text
+  like text
+
+  case
+    or
+      is-absent(trim(workspace-root))
+      has-control-rune(workspace-root)
+      has-backslash-rune(workspace-root)
+      has-windows-drive-prefix(workspace-root)
+      has-parent-traversal-segment(workspace-root)
+
+    back ''
+
+  firm canonical, mcp-confine-canonical-root(workspace-root, false)
+
+  case
+    or
+      is-absent(canonical)
+      not(starts-with(canonical, '/'))
+      is-same(canonical, '/')
+
+    back ''
+
+  back canonical
+
+# Confine `requested-path` strictly inside `workspace-root`.
+# Rejects empty or whitespace-only paths, NUL bytes and ASCII
+# control characters, backslashes, drive prefixes, UNC paths,
+# `..` escaping `workspace-root`, absolute paths outside
+# `workspace-root`, sibling-prefix escapes, and symlinks
+# resolving outside canonical `workspace-root`.
+task confine-mcp-workspace-path
+  take workspace-root, like text
+  take requested-path, like text
+  like mcp-confined-path
+
+  case is-absent(trim(workspace-root))
+    back confined-path-failure('invalid-root', 'workspace root is empty')
+
+  case
+    or
+      has-control-rune(workspace-root)
+      has-backslash-rune(workspace-root)
+      has-windows-drive-prefix(workspace-root)
+      has-parent-traversal-segment(workspace-root)
+
+    back
+      confined-path-failure 'invalid-root'
+        'workspace root contains disallowed characters'
+
+  case is-absent(trim(requested-path))
+    back confined-path-failure('empty-path', 'path must not be empty')
+
+  case has-control-rune(requested-path)
+    back
+      confined-path-failure
+        bind code, 'control-character'
+        bind error, 'path contains NUL or control characters'
+
+  case
+    or
+      has-backslash-rune(requested-path)
+      has-windows-drive-prefix(requested-path)
+
+    back
+      confined-path-failure
+        bind code, 'invalid-path'
+        bind error, 'path contains disallowed separators or drive prefixes'
+
+  case starts-with(requested-path, '//')
+    back
+      confined-path-failure('invalid-path', 'path escapes workspace root')
+
+  firm canonical-root, canonical-mcp-workspace-root(workspace-root)
+
+  case is-absent(canonical-root)
+    back
+      confined-path-failure 'invalid-root'
+        'workspace root could not be canonicalized'
+
+  firm lexical-root, normalize-clean-absolute-path(workspace-root)
+  flex relative-candidate, requested-path
+
+  case starts-with(requested-path, '/')
+    case has-parent-traversal-segment(requested-path)
+      back
+        confined-path-failure
+          bind code, 'parent-traversal'
+          bind error, 'path escapes workspace root: {requested-path}'
+
+    firm clean-absolute, normalize-clean-absolute-path(requested-path)
+
+    case is-absent(clean-absolute)
+      back
+        confined-path-failure
+          bind code, 'outside-workspace'
+          bind error, 'path escapes workspace root: {requested-path}'
+
+    firm from-canonical
+      strip-prefix-to-relative(canonical-root, clean-absolute)
+
+    flex matched-relative, ''
+    flex matched-prefix, false
+
+    sift from-canonical
+      case some
+        take suffix
+
+        save matched-relative, suffix
+        save matched-prefix, true
+
+      case none
+        case is-present(lexical-root)
+          firm from-lexical
+            strip-prefix-to-relative(lexical-root, clean-absolute)
+
+          sift from-lexical
+            case some
+              take suffix
+
+              save matched-relative, suffix
+              save matched-prefix, true
+
+            case none
+              save matched-prefix, false
+
+    case not(matched-prefix)
+      back
+        confined-path-failure
+          bind code, 'outside-workspace'
+          bind error, 'path escapes workspace root: {requested-path}'
+
+    save relative-candidate, matched-relative
+
+  firm checked
+    mcp-confine-resolve-contained(canonical-root, relative-candidate)
+
+  case not(checked.ok)
+    back
+      confined-path-failure
+        bind code, checked.code
+        bind error
+          'path escapes workspace root: {requested-path} ({checked.message})'
+
+  case not(is-within-canonical-prefix(canonical-root, checked.path))
+    back
+      confined-path-failure
+        bind code, 'outside-workspace'
+        bind error, 'path escapes workspace root: {requested-path}'
+
+  firm normalized-relative
+    strip-prefix-to-relative(canonical-root, checked.path)
+
+  flex final-relative, '.'
+
+  sift normalized-relative
+    case some
+      take value
+      save final-relative, value
+
+    case none
+      back
+        confined-path-failure
+          bind code, 'outside-workspace'
+          bind error, 'path escapes workspace root: {requested-path}'
+
+  back
+    make mcp-confined-path
+      bind ok, true
+      bind path, checked.path
+      bind relative, final-relative
+      bind code, ''
+      bind error, ''
+
+# Validate an `@`-prefixed package module specifier before
+# project resolution so traversal tricks cannot piggyback on
+# `@`.
+task is-safe-mcp-package-specifier
+  take specifier, like text
+  like boolean
+
+  case
+    or
+      not(starts-with(specifier, '@'))
+      is-below(rune-count(specifier), 3)
+      has-control-rune(specifier)
+      has-backslash-rune(specifier)
+      has-windows-drive-prefix(specifier)
+      has-parent-traversal-segment(specifier)
+
+    back false
+
+  walk split(specifier, '/')
+    take segment
+
+    case
+      or
+        is-absent(segment)
+        is-same(segment, '.')
+        is-same(segment, '..')
+
+      back false
+
+  back true
+
+# Validate a git revision reference passed to `fate_diff` before
+# forwarding to `roll-before` (blocks option injection, path
+# tricks, and control characters).
+task is-safe-mcp-git-reference
+  take reference, like text
+  like boolean
+
+  case
+    or
+      is-absent(reference)
+      starts-with(reference, '-')
+      starts-with(reference, '/')
+      starts-with(reference, '.')
+      has-control-rune(reference)
+      has-backslash-rune(reference)
+      has-parent-traversal-segment(reference)
+
+    back false
+
+  firm runes, to-runes(reference)
+
+  walk runes
+    take code-point
+
+    case
+      or
+        is-same(code-point, 32)
+        is-same(code-point, 58)
+
+      back false
+
+  back true
+
+# ---- Confined Atomic O_NOFOLLOW File I/O ----
+
+# Read a workspace file through `O_NOFOLLOW` confinement.
+task read-mcp-confined-text
+  take workspace-root, like text
+  take confined-target, like mcp-confined-path
+  like mcp-confined-read-outcome
+
+  firm canonical-root, canonical-mcp-workspace-root(workspace-root)
+
+  case
+    or
+      is-absent(canonical-root)
+      not(confined-target.ok)
+      is-same(confined-target.relative, '.')
+
+    back
+      make mcp-confined-read-outcome
+        bind ok, false
+        bind text, ''
+        bind not-found, false
+        bind error, 'path is not a readable file inside workspace root'
+
+  firm outcome
+    mcp-confine-read-no-follow
+      bind root, canonical-root
+      bind relative, confined-target.relative
+      bind allow-interior-parent, false
+
+  case outcome.ok
+    back
+      make mcp-confined-read-outcome
+        bind ok, true
+        bind text, outcome.value
+        bind not-found, false
+        bind error, ''
+
+  back
+    make mcp-confined-read-outcome
+      bind ok, false
+      bind text, ''
+      bind not-found, is-same(outcome.code, 'not-found')
+      bind error, outcome.message
+
+# Write a workspace file through `O_NOFOLLOW` confinement so a
+# post-check symlink swap cannot redirect writes outside root.
+task write-mcp-confined-text
+  take workspace-root, like text
+  take confined-target, like mcp-confined-path
+  take content, like text
+  like mcp-confined-write-outcome
+
+  firm canonical-root, canonical-mcp-workspace-root(workspace-root)
+
+  case
+    or
+      is-absent(canonical-root)
+      not(confined-target.ok)
+      is-same(confined-target.relative, '.')
+
+    back
+      make mcp-confined-write-outcome
+        bind ok, false
+        bind error, 'path is not a writable file inside workspace root'
+
+  firm outcome
+    mcp-confine-write-no-follow
+      bind root, canonical-root
+      bind relative, confined-target.relative
+      bind content
+      bind maximum-bytes, -1
+      bind allow-interior-parent, false
+
+  case outcome.ok
+    back
+      make mcp-confined-write-outcome
+        bind ok, true
+        bind error, ''
+
+  back
+    make mcp-confined-write-outcome
+      bind ok, false
+      bind error, outcome.message
+
+# ---- Server Sandbox Policy Constructors ----
+
+# Fail-closed default server policy: read-only inside canonical
+# workspace root, dry-run writes disabled, network denied,
+# strict OS sandbox (`auto`), and `pure` compile-time profile.
+task default-mcp-server-policy
+  take workspace-root, like text
+  like mcp-server-policy
+
+  firm canonical-root, canonical-mcp-workspace-root(workspace-root)
+
+  flex read-roots, like list text
+    make list
+
+  case is-present(canonical-root)
+    read-roots.push(canonical-root)
+
+  back
+    make mcp-server-policy
+      bind allow-write, false
+      bind allow-network, false
+      bind sandbox-mode, 'auto'
+      bind sandbox-profile, 'pure'
+      bind allowed-read-roots, read-roots
+      bind allowed-write-roots, make list
+      bind allowed-capabilities, make list
+      bind maximum-timeout-milliseconds, 30000
+
+# Construct the operator-level server policy from launch
+# environment flags (still fail-closed by default unless
+# explicitly opted into at server startup).
+task mcp-server-policy-from-environment
+  take workspace-root, like text
+  like mcp-server-policy
+
+  flex policy, default-mcp-server-policy(workspace-root)
+
+  firm write-flag
+    mcp-confine-environment-variable('FATE_MCP_ALLOW_WRITE')
+
+  firm network-flag
+    mcp-confine-environment-variable('FATE_MCP_ALLOW_NET')
+
+  firm mode-flag
+    mcp-confine-environment-variable('FATE_MCP_SANDBOX_MODE')
+
+  firm profile-flag
+    mcp-confine-environment-variable('FATE_MCP_SANDBOX_PROFILE')
+
+  case is-truthy-environment-flag(write-flag)
+    save policy
+      mcp-server-policy-with-write
+        bind policy
+        bind workspace-root
+        bind enabled, true
+
+  case is-truthy-environment-flag(network-flag)
+    save policy, mcp-server-policy-with-network(policy, true)
+
+  case is-present(trim(mode-flag))
+    save policy, mcp-server-policy-with-sandbox-mode(policy, mode-flag)
+
+  case is-builtin-sandbox-profile(to-lower-case(trim(profile-flag)))
+    save policy
+      mcp-server-policy-with-profile policy, to-lower-case(trim(profile-flag))
+
+  back policy
+
+# Return a copy of `policy` with workspace write permission
+# toggled. Enabling writes grants only canonical
+# `workspace-root`.
+task mcp-server-policy-with-write
+  take policy, like mcp-server-policy
+  take workspace-root, like text
+  take enabled, like boolean
+  like mcp-server-policy
+
+  flex write-roots, like list text
+    make list
+
+  case enabled
+    firm canonical-root, canonical-mcp-workspace-root(workspace-root)
+
+    case is-present(canonical-root)
+      write-roots.push(canonical-root)
+
+  back
+    make mcp-server-policy
+      bind allow-write, enabled
+      bind allow-network, policy.allow-network
+      bind sandbox-mode, policy.sandbox-mode
+      bind sandbox-profile, policy.sandbox-profile
+      bind allowed-read-roots, copy-text-list(policy.allowed-read-roots)
+      bind allowed-write-roots, write-roots
+      bind allowed-capabilities, copy-text-list(policy.allowed-capabilities)
+      bind maximum-timeout-milliseconds, policy.maximum-timeout-milliseconds
+
+# Return a copy of `policy` with outbound network permission
+# toggled.
+task mcp-server-policy-with-network
+  take policy, like mcp-server-policy
+  take enabled, like boolean
+  like mcp-server-policy
+
+  back
+    make mcp-server-policy
+      bind allow-write, policy.allow-write
+      bind allow-network, enabled
+      bind sandbox-mode, policy.sandbox-mode
+      bind sandbox-profile, policy.sandbox-profile
+      bind allowed-read-roots, copy-text-list(policy.allowed-read-roots)
+      bind allowed-write-roots, copy-text-list(policy.allowed-write-roots)
+      bind allowed-capabilities, copy-text-list(policy.allowed-capabilities)
+      bind maximum-timeout-milliseconds, policy.maximum-timeout-milliseconds
+
+# Return a copy of `policy` with a sanitized OS sandbox mode
+# (`auto`, `seatbelt`, `bwrap`, or `wasm`; never `off`).
+task mcp-server-policy-with-sandbox-mode
+  take policy, like mcp-server-policy
+  take mode, like text
+  like mcp-server-policy
+
+  back
+    make mcp-server-policy
+      bind allow-write, policy.allow-write
+      bind allow-network, policy.allow-network
+      bind sandbox-mode, sanitize-sandbox-mode(mode)
+      bind sandbox-profile, policy.sandbox-profile
+      bind allowed-read-roots, copy-text-list(policy.allowed-read-roots)
+      bind allowed-write-roots, copy-text-list(policy.allowed-write-roots)
+      bind allowed-capabilities, copy-text-list(policy.allowed-capabilities)
+      bind maximum-timeout-milliseconds, policy.maximum-timeout-milliseconds
+
+# Return a copy of `policy` with a built-in compile-time sandbox
+# profile ceiling.
+task mcp-server-policy-with-profile
+  take policy, like mcp-server-policy
+  take profile, like text
+  like mcp-server-policy
+
+  flex clean-profile, 'pure'
+
+  case is-builtin-sandbox-profile(profile)
+    save clean-profile, profile
+
+  back
+    make mcp-server-policy
+      bind allow-write, policy.allow-write
+      bind allow-network, policy.allow-network
+      bind sandbox-mode, policy.sandbox-mode
+      bind sandbox-profile, clean-profile
+      bind allowed-read-roots, copy-text-list(policy.allowed-read-roots)
+      bind allowed-write-roots, copy-text-list(policy.allowed-write-roots)
+      bind allowed-capabilities, copy-text-list(policy.allowed-capabilities)
+      bind maximum-timeout-milliseconds, policy.maximum-timeout-milliseconds
+
+# Return a copy of `policy` with an explicit compile-time
+# capability allowlist ceiling.
+task mcp-server-policy-with-capabilities
+  take policy, like mcp-server-policy
+  take capabilities, like list text
+  like mcp-server-policy
+
+  back
+    make mcp-server-policy
+      bind allow-write, policy.allow-write
+      bind allow-network, policy.allow-network
+      bind sandbox-mode, policy.sandbox-mode
+      bind sandbox-profile, policy.sandbox-profile
+      bind allowed-read-roots, copy-text-list(policy.allowed-read-roots)
+      bind allowed-write-roots, copy-text-list(policy.allowed-write-roots)
+      bind allowed-capabilities, copy-text-list(capabilities)
+      bind maximum-timeout-milliseconds, policy.maximum-timeout-milliseconds
+
+# ---- Policy Intersection & Ceiling Enforcement ----
+
+task path-allowed-by-roots, mark private
+  take candidate, like text
+  take policy-roots, like list text
+  like boolean
+
+  walk policy-roots
+    take allowed-root
+
+    case is-within-canonical-prefix(allowed-root, candidate)
+      back true
+
+  back false
+
+# Confine and intersect caller-requested filesystem roots
+# (`allow_read` or `allow_write`) against `policy-roots`.
+# Rejects any escape outside `workspace-root` or outside the
+# server policy ceiling.
+task intersect-mcp-sandbox-roots
+  take workspace-root, like text
+  take requested-paths, like list text
+  take policy-roots, like list text
+  take label, like text
+  like mcp-sandbox-roots-outcome
+
+  flex confined-paths, like list text
+    make list
+
+  walk requested-paths
+    take requested
+
+    firm confined, confine-mcp-workspace-path(workspace-root, requested)
+
+    case not(confined.ok)
+      back
+        make mcp-sandbox-roots-outcome
+          bind ok, false
+          bind paths, make list
+          bind error, '{label} path escapes workspace root: {requested}'
+
+    case not(path-allowed-by-roots(confined.path, policy-roots))
+      back
+        make mcp-sandbox-roots-outcome
+          bind ok, false
+          bind paths, make list
+          bind error, '{label} path exceeds server sandbox policy: {requested}'
+
+    case not(text-list-has(confined-paths, confined.path))
+      confined-paths.push(confined.path)
+
+  back
+    make mcp-sandbox-roots-outcome
+      bind ok, true
+      bind paths, confined-paths
+      bind error, ''
+
+task server-ceiling-capabilities, mark private
+  take server-policy, like mcp-server-policy
+  like list text
+
+  firm base-policy, make-sandbox-policy(server-policy.sandbox-profile)
+  flex ceiling, copy-text-list(base-policy.allow)
+
+  walk server-policy.allowed-capabilities
+    take capability
+
+    case not(text-list-has(ceiling, capability))
+      ceiling.push(capability)
+
+  back ceiling
+
+task is-default-trusted-deck, mark private
+  take deck-name, like text
+  like boolean
+
+  back
+    or
+      is-same(deck-name, '@fate/base')
+      is-same(deck-name, '@term/base')
+
+# Resolve a compile-time sandbox specification (profile name or
+# workspace-confined policy file) and, when `enforce-ceiling` is
+# true, refuse any capability or trusted-deck escalation past
+# `server-policy`.
+task resolve-mcp-compile-sandbox-policy
+  take workspace-root, like text
+  take specification, like text
+  take extra-capabilities, like list text
+  take server-policy, like mcp-server-policy
+  take enforce-ceiling, like boolean
+  like mcp-compile-policy-outcome
+
+  flex resolved-policy, make-sandbox-policy('pure')
+
+  fork
+    case
+      or
+        is-absent(specification)
+        is-same(specification, 'true')
+
+      save resolved-policy, make-sandbox-policy('pure')
+    case is-builtin-sandbox-profile(specification)
+      save resolved-policy, make-sandbox-policy(specification)
+    miss
+      firm confined, confine-mcp-workspace-path(workspace-root, specification)
+
+      case not(confined.ok)
+        back
+          make mcp-compile-policy-outcome
+            bind ok, false
+            bind policy, make-sandbox-policy('pure')
+            bind error, 'sandbox policy {confined.error}'
+
+      firm read-outcome, read-mcp-confined-text(workspace-root, confined)
+
+      case not(read-outcome.ok)
+        back
+          make mcp-compile-policy-outcome
+            bind ok, false
+            bind policy, make-sandbox-policy('pure')
+            bind error, 'sandbox policy file could not be read: {specification}'
+
+      firm parsed, parse-sandbox-policy-checked(read-outcome.text)
+
+      case not(parsed.ok)
+        back
+          make mcp-compile-policy-outcome
+            bind ok, false
+            bind policy, make-sandbox-policy('pure')
+            bind error, 'sandbox policy file is invalid: {specification}'
+
+      save resolved-policy, parsed.policy
+
+  case enforce-ceiling
+    firm ceiling, server-ceiling-capabilities(server-policy)
+
+    walk resolved-policy.trusted-decks
+      take trusted-deck
+
+      case not(is-default-trusted-deck(trusted-deck))
+        back
+          make mcp-compile-policy-outcome
+            bind ok, false
+            bind policy, make-sandbox-policy('pure')
+            bind error
+              'sandbox policy trusted deck "{trusted-deck}" exceeds server sandbox policy'
+
+    walk resolved-policy.allow
+      take capability
+
+      case not(text-list-has(ceiling, capability))
+        back
+          make mcp-compile-policy-outcome
+            bind ok, false
+            bind policy, make-sandbox-policy('pure')
+            bind error
+              'sandbox capability "{capability}" exceeds server sandbox policy'
+
+    walk resolved-policy.deck-grants.keys()
+      take deck-name
+
+      walk resolved-policy.deck-grants.get(deck-name)
+        take capability
+
+        case not(text-list-has(ceiling, capability))
+          back
+            make mcp-compile-policy-outcome
+              bind ok, false
+              bind policy, make-sandbox-policy('pure')
+              bind error
+                'sandbox deck grant "{capability}" exceeds server sandbox policy'
+
+    walk extra-capabilities
+      take capability
+
+      case
+        and
+          is-different(capability, 'pure')
+          not(text-list-has(ceiling, capability))
+
+        back
+          make mcp-compile-policy-outcome
+            bind ok, false
+            bind policy, make-sandbox-policy('pure')
+            bind error
+              'allow capability "{capability}" exceeds server sandbox policy'
+
+  case is-above(extra-capabilities.length, 0)
+    save resolved-policy
+      policy-with-allow(resolved-policy, extra-capabilities)
+
+  back
+    make mcp-compile-policy-outcome
+      bind ok, true
+      bind policy, resolved-policy
+      bind error, ''
+
+# ---- Transitive Import-Graph Sandbox Verification ----
+
+task is-mcp-sandbox-capability-boundary, mark private
+  take module-path, like text
+  like boolean
+
+  back
+    or
+      is-same(module-path, '@fate/base')
+      starts-with(module-path, '@fate/base/')
+      is-same(module-path, '@fate/platform')
+      starts-with(module-path, '@fate/platform/')
+      is-same(module-path, '@fate/interface')
+      starts-with(module-path, '@fate/interface/')
+      is-same(module-path, '@term/base')
+      starts-with(module-path, '@term/base/')
+      is-same(module-path, '@term/platform')
+      starts-with(module-path, '@term/platform/')
+      is-same(module-path, '@term/interface')
+      starts-with(module-path, '@term/interface/')
+
+task mcp-sandbox-deck-for-file, mark private
+  take finder, like deck-finder
+  take project-deck-root, like text
+  take file, like text
+  like text
+
+  sift find-deck(finder, file)
+    case some
+      take place
+
+      case
+        and
+          is-present(project-deck-root)
+          is-same(place.root, project-deck-root)
+
+        back 'root'
+
+      case is-present(place.name)
+        back place.name
+
+      back 'root'
+
+    case none
+      back 'root'
+
+# Collect the full transitive module graph rooted at
+# `entry-file` so MCP sandbox checks audit every reachable
+# imported module and dependency deck, never just a single file.
+task collect-mcp-sandbox-units
+  take workspace-root, like text
+  take entry-file, like text
+  take entry-source, like text
+  like list sandbox-unit
+
+  flex fallback-root, find-install-root()
+
+  case is-absent(fallback-root)
+    save fallback-root, workspace-root
+
+  firm resolver
+    make-project-resolver
+      bind root, workspace-root
+      bind env, 'node'
+      bind fallback-link-root, fallback-root
+
+  firm hands, project-hands(resolver)
+  firm finder, make-deck-finder()
+  flex project-deck-root, ''
+
+  firm deck-manifest-path
+    mcp-confine-path-join(workspace-root, 'deck.fate')
+
+  sift find-deck(finder, deck-manifest-path)
+    case some
+      take root-place
+      save project-deck-root, root-place.root
+
+    case none
+      sift find-deck(finder, entry-file)
+        case some
+          take entry-place
+          save project-deck-root, entry-place.root
+        case none
+          save project-deck-root, ''
+
+  firm sandbox-resolve
+    task
+      take path, like text
+      take from, like text
+      take how, like maybe mcp-confine-load-how
+      like maybe mcp-confine-module-source
+
+      case is-mcp-sandbox-capability-boundary(path)
+        back make none
+
+      sift hands.resolve(path, from, how)
+        case some
+          take found
+
+          case is-same(found.file, entry-file)
+            firm overridden
+              make mcp-confine-module-source
+                bind file, entry-file
+                bind text, entry-source
+
+            back make some, overridden
+
+          back make some, found
+
+        case none
+          back make none
+
+  firm sandbox-scan
+    task
+      take given, like mcp-confine-module-source
+      like import-scan
+
+      firm parsed
+        hands.parse
+          make token-source
+            bind file, given.file
+            bind text, given.text
+
+      case not(parsed.ok)
+        back scan-parsed(parsed)
+
+      flex problems, like list template-problem
+        make list
+
+      flex empty-templates, like hash text, tree-template
+        make hash
+
+      flex empty-enums, like hash text, list(text)
+        make hash
+
+      firm expanded
+        expand-templates-bounded
+          bind tree, parsed.tree
+          bind external-templates, empty-templates
+          bind external-enums, empty-enums
+          bind problems
+          bind maximum-nodes, default-maximum-template-nodes()
+          bind maximum-expansions, default-maximum-template-expansions()
+
+      back scan-imports(expand-scopes(expanded, '').tree)
+
+  flex walked, like hash text, walked-module
+    make hash
+
+  flex seen, like hash text, boolean
+    make hash
+
+  flex units, like list sandbox-unit
+    make list
+
+  firm entry-module
+    make mcp-confine-module-source
+      bind file, entry-file
+      bind text, entry-source
+
+  firm collected
+    collect-modules
+      bind entry, entry-module
+      bind resolve, sandbox-resolve
+      bind scan, sandbox-scan
+      bind walked
+      bind keeps, true
+
+  walk collected.sources
+    take loaded
+
+    case seen.has(loaded.file)
+      turn next
+
+    save seen.{loaded.file}, true
+
+    firm unit-deck
+      mcp-sandbox-deck-for-file
+        bind finder
+        bind project-deck-root
+        bind file, loaded.file
+
+    units.push
+      make sandbox-unit
+        bind file, loaded.file
+        bind source, loaded.text
+        bind deck, unit-deck
+        bind module-id, loaded.file
+
+  back units
+
+# Run full transitive import-graph sandbox verification for an
+# MCP entry file and source text.
+task check-mcp-sandbox-graph
+  take workspace-root, like text
+  take entry-file, like text
+  take entry-source, like text
+  take policy, like sandbox-policy
+  like sandbox-result
+
+  firm units
+    collect-mcp-sandbox-units
+      bind workspace-root
+      bind entry-file
+      bind entry-source
+
+  back check-sandbox-graph(units, policy)

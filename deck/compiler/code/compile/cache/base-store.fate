@@ -1,0 +1,840 @@
+# Sealed read-only content-addressed prefix store for
+# `@fate/base`.
+#
+# Pins a pre-compiled `@fate/base` artifact bundle to the exact
+# triple `(compiler-digest, stdlib-merkle-root, schema-version)`
+# and seals every entry with SHA-256 inside deterministic
+# canonical `.beam` bytes.
+#
+# Mounting runs fail-closed integrity checks over the manifest
+# digest, pin triple, entries Merkle root, and every entry
+# payload digest. Any digest mismatch, version mismatch, or
+# corrupted/truncated payload fails closed cleanly
+# (`mounted = false`, `fell-back = true`) so the compiler falls
+# straight through to normal compilation.
+mark stable
+
+load @fate/base/bytes
+  find allocate, name base-store-allocate-bytes
+  find bytes
+  find length, name base-store-bytes-length
+
+load @fate/base/cryptography/digest
+  find digest-sha256-text, name base-store-sha256-text
+
+load @fate/base/file
+  find write-bytes, name base-store-write-bytes-async
+
+load @fate/base/file/blocking
+  find exists, name base-store-file-exists
+  find read-bytes, name base-store-read-bytes-blocking
+
+load @fate/base/file/create
+  find make-folder, name base-store-make-folder
+
+load @fate/base/format/beam
+  find beam-list
+  find beam-list-value
+  find beam-map
+  find beam-map-entry
+  find beam-map-value
+  find beam-signed
+  find beam-signed-value
+  find beam-text
+  find beam-text-value
+  find beam-unsigned
+  find beam-value
+  find canonical-beam-codec-options
+  find decode-beam-value
+  find encode-beam-canonical
+  find make-beam-table-state
+
+load @fate/base/format/common
+  find word-64-to-safe-number
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+  find sort, name base-store-sort
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/ordering
+  find from-texts, name base-store-compare-texts
+  find ordering
+
+load @fate/base/path
+  find directory, name base-store-path-directory
+
+# Current binary schema version for sealed `@fate/base` prefix
+# stores.
+firm sealed-base-store-schema-version, 1
+
+# Magic format header tag sealed into every manifest digest.
+firm sealed-base-store-magic, 'fate-sealed-base-store-v1'
+
+# Pin triple binding a sealed prefix store to one exact compiler
+# and `@fate/base` standard library snapshot.
+form sealed-base-store-pin
+  link compiler-digest, like text
+  link stdlib-merkle-root, like text
+  link schema-version, like number
+
+# One sealed read-only content-addressed entry in the prefix
+# store.
+form sealed-base-store-entry
+  link kind, like text
+  link content-key, like text
+  link module-key, like text
+  link payload-text, like text
+  link payload-sha256, like text
+
+# Cryptographically sealed manifest header for a prefix store
+# archive.
+form sealed-base-store-manifest
+  link pin, like sealed-base-store-pin
+  link entry-count, like number
+  link entries-merkle-root, like text
+  link manifest-sha256, like text
+
+# Mounted read-only in-memory state of a sealed `@fate/base`
+# prefix store.
+form sealed-base-store-state, mark shared
+  link mounted, like boolean
+  link manifest, like sealed-base-store-manifest
+  link entries, like hash text, sealed-base-store-entry
+  link module-entries, like hash text, text
+  link hits, like number
+  link misses, like number
+  link verification-failures, like number
+  link last-error, like text
+
+# Fail-closed outcome of mounting a sealed prefix store from
+# bytes or disk.
+form sealed-base-store-mount-result
+  link mounted, like boolean
+  link fell-back, like boolean
+  link reason, like text
+  link store, like sealed-base-store-state
+
+# Construct a `sealed-base-store-pin` with the current schema
+# version.
+task make-sealed-base-store-pin
+  take compiler-digest, like text
+  take stdlib-merkle-root, like text
+  take schema-version, like number
+    fall sealed-base-store-schema-version
+  like sealed-base-store-pin
+
+  back
+    make sealed-base-store-pin
+      bind compiler-digest
+      bind stdlib-merkle-root
+      bind schema-version
+
+# Construct a sealed prefix store entry with its SHA-256 payload
+# digest.
+task make-sealed-base-store-entry
+  take kind, like text
+  take content-key, like text
+  take module-key, like text
+  take payload-text, like text
+  like sealed-base-store-entry
+
+  firm digest, base-store-sha256-text(payload-text)
+
+  back
+    make sealed-base-store-entry
+      bind kind
+      bind content-key
+      bind module-key
+      bind payload-text
+      bind payload-sha256, digest
+
+# Compute a deterministic `@fate/base` Merkle root from a map of
+# `module-key -> canonical-source-or-merkle-digest`.
+task compute-stdlib-merkle-root
+  take module-digests, like hash text, text
+  like text
+
+  firm sorted-keys
+    base-store-sort(module-digests.keys(), base-store-compare-texts)
+
+  flex lines, like list text
+    make list
+
+  walk sorted-keys
+    take module-key
+
+    firm digest, module-digests.get-or(module-key, '')
+
+    lines.push('{module-key.length}:{module-key}={digest.length}:{digest}')
+
+  firm joined, lines.join('\n')
+  back base-store-sha256-text('stdlib-merkle-v1\n{joined}')
+
+# Composite lookup key separating cache kind from content key.
+task sealed-entry-map-key, mark private
+  take kind, like text
+  take content-key, like text
+  like text
+
+  back '{kind}\0{content-key}'
+
+task compare-sealed-entries, mark private
+  take left, like sealed-base-store-entry
+  take right, like sealed-base-store-entry
+  like ordering
+
+  firm left-key, sealed-entry-map-key(left.kind, left.content-key)
+  firm right-key, sealed-entry-map-key(right.kind, right.content-key)
+
+  back base-store-compare-texts(left-key, right-key)
+
+# Compute the deterministic SHA-256 Merkle root over sorted
+# entries.
+task compute-entries-merkle-root, mark private
+  take sorted-entries, like list sealed-base-store-entry
+  like text
+
+  flex lines, like list text
+    make list
+
+  walk sorted-entries
+    take entry
+
+    firm prefix
+      '{entry.kind.length}:{entry.kind}|{entry.content-key.length}:{entry.content-key}'
+
+    firm suffix
+      '{entry.module-key.length}:{entry.module-key}|{entry.payload-sha256}'
+
+    lines.push('{prefix}|{suffix}')
+
+  firm joined, lines.join('\n')
+  back base-store-sha256-text('base-store-entries-v1\n{joined}')
+
+# Compute the deterministic SHA-256 manifest digest sealing the
+# pin triple and entries Merkle root.
+task compute-manifest-sha256, mark private
+  take pin, like sealed-base-store-pin
+  take entry-count, like number
+  take entries-merkle-root, like text
+  like text
+
+  firm header
+    '{sealed-base-store-magic}|{pin.schema-version}|{pin.compiler-digest.length}:{pin.compiler-digest}'
+
+  firm tail
+    '{pin.stdlib-merkle-root.length}:{pin.stdlib-merkle-root}|{entry-count}|{entries-merkle-root}'
+
+  back base-store-sha256-text('{header}|{tail}')
+
+# Build an empty unmounted `sealed-base-store-state` for
+# fail-closed fallback.
+task make-unmounted-base-store
+  take reason, like text
+    fall ''
+  like sealed-base-store-state
+
+  firm empty-pin
+    make-sealed-base-store-pin
+      bind compiler-digest, ''
+      bind stdlib-merkle-root, ''
+      bind schema-version, sealed-base-store-schema-version
+
+  firm empty-manifest
+    make sealed-base-store-manifest
+      bind pin, empty-pin
+      bind entry-count, 0
+      bind entries-merkle-root, ''
+      bind manifest-sha256, ''
+
+  flex empty-entries, like hash text, sealed-base-store-entry
+    make hash
+
+  flex empty-modules, like hash text, text
+    make hash
+
+  back
+    make sealed-base-store-state
+      bind mounted, false
+      bind manifest, empty-manifest
+      bind entries, empty-entries
+      bind module-entries, empty-modules
+      bind hits, 0
+      bind misses, 0
+      bind verification-failures, 0
+      bind last-error, reason
+
+# Build a verified in-memory sealed prefix store directly from
+# typed entries.
+task build-sealed-base-store
+  take pin, like sealed-base-store-pin
+  take entries, like list sealed-base-store-entry
+  like sealed-base-store-state
+
+  firm sorted-entries, base-store-sort(entries, compare-sealed-entries)
+
+  flex normalized-entries, like list sealed-base-store-entry
+    make list
+
+  flex entry-map, like hash text, sealed-base-store-entry
+    make hash
+
+  flex module-map, like hash text, text
+    make hash
+
+  walk sorted-entries
+    take raw-entry
+
+    firm verified-digest, base-store-sha256-text(raw-entry.payload-text)
+
+    firm clean-entry
+      make sealed-base-store-entry
+        bind kind, raw-entry.kind
+        bind content-key, raw-entry.content-key
+        bind module-key, raw-entry.module-key
+        bind payload-text, raw-entry.payload-text
+        bind payload-sha256, verified-digest
+
+    firm map-key
+      sealed-entry-map-key(clean-entry.kind, clean-entry.content-key)
+
+    normalized-entries.push(clean-entry)
+    entry-map.set(map-key, clean-entry)
+
+    case is-present(clean-entry.module-key)
+      module-map.set(clean-entry.module-key, clean-entry.content-key)
+
+  firm entries-root, compute-entries-merkle-root(normalized-entries)
+
+  firm manifest-digest
+    compute-manifest-sha256
+      bind pin
+      bind entry-count, normalized-entries.length
+      bind entries-merkle-root, entries-root
+
+  firm manifest
+    make sealed-base-store-manifest
+      bind pin
+      bind entry-count, normalized-entries.length
+      bind entries-merkle-root, entries-root
+      bind manifest-sha256, manifest-digest
+
+  back
+    make sealed-base-store-state
+      bind mounted, true
+      bind manifest
+      bind entries, entry-map
+      bind module-entries, module-map
+      bind hits, 0
+      bind misses, 0
+      bind verification-failures, 0
+      bind last-error, ''
+
+# ---- Canonical `.beam` serialization & fail-closed decoding ----
+
+task make-sealed-beam-field, mark private
+  take field-name, like text
+  take field-value, like beam-value
+  like beam-map-entry
+
+  back
+    make beam-map-entry
+      bind key, beam-text-value(field-name)
+      bind value, field-value
+
+task sealed-beam-key-text, mark private
+  take entry, like beam-map-entry
+  like text
+
+  sift entry.key
+    case beam-text
+      take value
+      back value
+    miss back ''
+
+task sealed-beam-as-text, mark private
+  take value, like beam-value
+  like text
+
+  sift value
+    case beam-text
+      take text-value
+      back text-value
+    miss back ''
+
+task sealed-beam-as-number, mark private
+  take value, like beam-value
+  like number
+
+  sift value
+    case beam-signed
+      take signed-value
+      back signed-value
+    case beam-unsigned
+      take unsigned-value
+      back word-64-to-safe-number(unsigned-value)
+    miss back -1
+
+# Encode a `sealed-base-store-state` into canonical
+# deterministic `.beam` bytes.
+task encode-sealed-base-store
+  take store, like sealed-base-store-state
+  like bytes
+
+  firm sorted-entries
+    base-store-sort(store.entries.values(), compare-sealed-entries)
+
+  flex encoded-items, like list beam-value
+    make list
+
+  walk sorted-entries
+    take entry
+
+    flex item-fields, like list beam-map-entry
+      make list
+
+    item-fields.push
+      make-sealed-beam-field('content-key', beam-text-value(entry.content-key))
+
+    item-fields.push
+      make-sealed-beam-field('kind', beam-text-value(entry.kind))
+
+    item-fields.push
+      make-sealed-beam-field('module-key', beam-text-value(entry.module-key))
+
+    item-fields.push
+      make-sealed-beam-field('payload-sha256', beam-text-value(entry.payload-sha256))
+
+    item-fields.push
+      make-sealed-beam-field('payload-text', beam-text-value(entry.payload-text))
+
+    encoded-items.push(beam-map-value(item-fields))
+
+  firm manifest, store.manifest
+  firm pin, manifest.pin
+
+  flex root-fields, like list beam-map-entry
+    make list
+
+  root-fields.push
+    make-sealed-beam-field('compiler-digest', beam-text-value(pin.compiler-digest))
+
+  root-fields.push
+    make-sealed-beam-field('entries', beam-list-value(encoded-items))
+
+  root-fields.push
+    make-sealed-beam-field('entries-merkle-root', beam-text-value(manifest.entries-merkle-root))
+
+  root-fields.push
+    make-sealed-beam-field('entry-count', beam-signed-value(manifest.entry-count))
+
+  root-fields.push
+    make-sealed-beam-field('magic', beam-text-value(sealed-base-store-magic))
+
+  root-fields.push
+    make-sealed-beam-field('manifest-sha256', beam-text-value(manifest.manifest-sha256))
+
+  root-fields.push
+    make-sealed-beam-field('schema-version', beam-signed-value(pin.schema-version))
+
+  root-fields.push
+    make-sealed-beam-field('stdlib-merkle-root', beam-text-value(pin.stdlib-merkle-root))
+
+  firm encoded, encode-beam-canonical(beam-map-value(root-fields))
+
+  case not(encoded.valid)
+    back base-store-allocate-bytes(0)
+
+  back encoded.encoded
+
+task mount-failure, mark private
+  take reason, like text
+  like sealed-base-store-mount-result
+
+  firm fallback-store, make-unmounted-base-store(reason)
+  save fallback-store.verification-failures, 1
+
+  back
+    make sealed-base-store-mount-result
+      bind mounted, false
+      bind fell-back, true
+      bind reason
+      bind store, fallback-store
+
+task decode-sealed-entry-item, mark private
+  take item, like beam-value
+  like maybe sealed-base-store-entry
+
+  sift item
+    case beam-map
+      take fields
+
+      flex kind, ''
+      flex content-key, ''
+      flex module-key, ''
+      flex payload-text, ''
+      flex payload-sha256, ''
+      flex has-kind, false
+      flex has-key, false
+      flex has-sha256, false
+
+      walk fields
+        take field
+
+        firm field-name, sealed-beam-key-text(field)
+
+        sift field-name
+          case 'kind'
+            save kind, sealed-beam-as-text(field.value)
+            save has-kind, true
+          case 'content-key'
+            save content-key, sealed-beam-as-text(field.value)
+            save has-key, true
+          case 'module-key'
+            save module-key, sealed-beam-as-text(field.value)
+          case 'payload-text'
+            save payload-text, sealed-beam-as-text(field.value)
+          case 'payload-sha256'
+            save payload-sha256, sealed-beam-as-text(field.value)
+            save has-sha256, true
+          miss save has-kind, has-kind
+
+      firm missing-required
+        or
+          not(has-kind)
+          not(has-key)
+          not(has-sha256)
+
+      case missing-required
+        back make none
+
+      firm decoded-entry
+        make sealed-base-store-entry
+          bind kind
+          bind content-key
+          bind module-key
+          bind payload-text
+          bind payload-sha256
+
+      back make some, decoded-entry
+
+    miss back make none
+
+# Mount and verify a sealed `@fate/base` prefix store from
+# canonical `.beam` bytes against `expected-pin`. Any tamper,
+# truncation, or pin mismatch fails closed with
+# `mounted = false` and `fell-back = true`.
+task mount-sealed-base-store-bytes
+  take raw-bytes, like bytes
+  take expected-pin, like sealed-base-store-pin
+  like sealed-base-store-mount-result
+
+  firm total-length, base-store-bytes-length(raw-bytes)
+
+  case is-same(total-length, 0)
+    back mount-failure('corrupt-payload: empty sealed base store')
+
+  firm decoded
+    decode-beam-value
+      bind data, raw-bytes
+      bind start, 0
+      bind limit, total-length
+      bind tables, make-beam-table-state()
+      bind options, canonical-beam-codec-options()
+
+  firm bad-decode
+    or
+      not(decoded.valid)
+      is-different(decoded.next-offset, total-length)
+
+  case bad-decode
+    back mount-failure('corrupt-payload: invalid canonical beam encoding')
+
+  sift decoded.value
+    case beam-map
+      take root-fields
+
+      flex magic, ''
+      flex compiler-digest, ''
+      flex stdlib-merkle-root, ''
+      flex schema-version, -1
+      flex entry-count, -1
+      flex entries-merkle-root, ''
+      flex manifest-sha256, ''
+
+      flex raw-items, like list beam-value
+        make list
+
+      flex has-entries, false
+
+      walk root-fields
+        take field
+
+        firm field-name, sealed-beam-key-text(field)
+
+        sift field-name
+          case 'magic'
+            save magic, sealed-beam-as-text(field.value)
+          case 'compiler-digest'
+            save compiler-digest, sealed-beam-as-text(field.value)
+          case 'stdlib-merkle-root'
+            save stdlib-merkle-root, sealed-beam-as-text(field.value)
+          case 'schema-version'
+            save schema-version, sealed-beam-as-number(field.value)
+          case 'entry-count'
+            save entry-count, sealed-beam-as-number(field.value)
+          case 'entries-merkle-root'
+            save entries-merkle-root, sealed-beam-as-text(field.value)
+          case 'manifest-sha256'
+            save manifest-sha256, sealed-beam-as-text(field.value)
+
+          case 'entries'
+            sift field.value
+              case beam-list
+                take items
+
+                save raw-items, items
+                save has-entries, true
+
+              miss save has-entries, false
+
+          miss save has-entries, has-entries
+
+      case is-different(magic, sealed-base-store-magic)
+        back
+          mount-failure('invalid-manifest: unrecognized sealed base store magic')
+      case not(has-entries)
+        back mount-failure('invalid-manifest: missing entries list')
+      case is-different(schema-version, expected-pin.schema-version)
+        back mount-failure('schema-version-mismatch')
+      case is-different(compiler-digest, expected-pin.compiler-digest)
+        back mount-failure('compiler-digest-mismatch')
+      case is-different(stdlib-merkle-root, expected-pin.stdlib-merkle-root)
+        back mount-failure('stdlib-merkle-root-mismatch')
+      case is-different(entry-count, raw-items.length)
+        back mount-failure('invalid-manifest: entry-count mismatch')
+
+      firm recomputed-manifest
+        compute-manifest-sha256
+          bind pin, expected-pin
+          bind entry-count
+          bind entries-merkle-root
+
+      case is-different(recomputed-manifest, manifest-sha256)
+        back mount-failure('manifest-digest-mismatch')
+
+      flex parsed-entries, like list sealed-base-store-entry
+        make list
+
+      flex entry-map, like hash text, sealed-base-store-entry
+        make hash
+
+      flex module-map, like hash text, text
+        make hash
+
+      walk raw-items
+        take raw-item
+
+        sift decode-sealed-entry-item(raw-item)
+          case none
+            back mount-failure('corrupt-payload: malformed entry record')
+
+          case some
+            take entry
+
+            firm actual-payload-digest, base-store-sha256-text(entry.payload-text)
+
+            case is-different(actual-payload-digest, entry.payload-sha256)
+              back
+                mount-failure 'entry-integrity-mismatch: payload SHA-256 verification failed'
+
+            firm map-key, sealed-entry-map-key(entry.kind, entry.content-key)
+
+            parsed-entries.push(entry)
+            entry-map.set(map-key, entry)
+
+            case is-present(entry.module-key)
+              module-map.set(entry.module-key, entry.content-key)
+
+      firm sorted-entries
+        base-store-sort(parsed-entries, compare-sealed-entries)
+
+      firm actual-entries-root, compute-entries-merkle-root(sorted-entries)
+
+      case is-different(actual-entries-root, entries-merkle-root)
+        back mount-failure('entries-merkle-root-mismatch')
+
+      firm verified-manifest
+        make sealed-base-store-manifest
+          bind pin, expected-pin
+          bind entry-count, sorted-entries.length
+          bind entries-merkle-root, actual-entries-root
+          bind manifest-sha256
+
+      firm mounted-store
+        make sealed-base-store-state
+          bind mounted, true
+          bind manifest, verified-manifest
+          bind entries, entry-map
+          bind module-entries, module-map
+          bind hits, 0
+          bind misses, 0
+          bind verification-failures, 0
+          bind last-error, ''
+
+      back
+        make sealed-base-store-mount-result
+          bind mounted, true
+          bind fell-back, false
+          bind reason, ''
+          bind store, mounted-store
+
+    miss
+      back mount-failure('corrupt-payload: root value must be a beam map')
+
+# Persist a sealed `@fate/base` prefix store to `file-path`.
+task write-sealed-base-store-file, mark async
+  take store, like sealed-base-store-state
+  take file-path, like text
+  like boolean
+
+  firm encoded, encode-sealed-base-store(store)
+
+  case is-same(base-store-bytes-length(encoded), 0)
+    back false
+
+  fork
+    mark unsafe
+    base-store-make-folder(base-store-path-directory(file-path))
+
+    base-store-write-bytes-async
+      bind path, file-path
+      bind data, encoded
+      wait true
+
+    back true
+
+  halt take
+    take problem
+
+    back false
+
+# Mount a sealed `@fate/base` prefix store from `file-path` on
+# disk. Missing, unreadable, or corrupt files fail closed
+# cleanly.
+task mount-sealed-base-store-file
+  take file-path, like text
+  take expected-pin, like sealed-base-store-pin
+  like sealed-base-store-mount-result
+
+  case not(base-store-file-exists(file-path))
+    back mount-failure('missing-sealed-base-store')
+
+  fork
+    mark unsafe
+    firm raw-bytes, base-store-read-bytes-blocking(file-path)
+
+    back mount-sealed-base-store-bytes(raw-bytes, expected-pin)
+
+  halt take
+    take problem
+
+    firm detail, problem.note
+    back mount-failure('read-failure: {detail}')
+
+# Report whether `store` is currently mounted and verified.
+task sealed-base-store-is-mounted
+  take store, like sealed-base-store-state
+  like boolean
+
+  back store.mounted
+
+# Report how many entries are mounted in `store`.
+task sealed-base-store-entry-count
+  take store, like sealed-base-store-state
+  like number
+
+  case not(store.mounted)
+    back 0
+
+  back store.entries.length
+
+# Read one content-addressed payload from a mounted sealed
+# prefix store, re-verifying the entry SHA-256 fail-closed on
+# read.
+task sealed-base-store-read
+  take store, like sealed-base-store-state
+  take kind, like text
+  take content-key, like text
+  like maybe text
+
+  case not(store.mounted)
+    save store.misses, add(store.misses, 1)
+    back make none
+
+  firm map-key, sealed-entry-map-key(kind, content-key)
+
+  case not(store.entries.has(map-key))
+    save store.misses, add(store.misses, 1)
+    back make none
+
+  firm entry, store.entries.get(map-key)
+  firm actual-digest, base-store-sha256-text(entry.payload-text)
+
+  case is-different(actual-digest, entry.payload-sha256)
+    save store.verification-failures, add(store.verification-failures, 1)
+    save store.last-error, 'runtime-entry-integrity-mismatch'
+    save store.mounted, false
+
+    back make none
+
+  save store.hits, add(store.hits, 1)
+  back make some, entry.payload-text
+
+# Look up the content key indexed for one `@fate/base` module
+# path.
+task sealed-base-store-module-key
+  take store, like sealed-base-store-state
+  take module-key, like text
+  like maybe text
+
+  case not(store.mounted)
+    back make none
+
+  case store.module-entries.has(module-key)
+    firm found, store.module-entries.get(module-key)
+    back make some, found
+
+  back make none
+
+# Build a read-only reader closure over a
+# `sealed-base-store-state` suitable for wiring into
+# `store.fate` (`read-only-store`). Returns `none` whenever
+# unmounted or on any miss or integrity mismatch.
+task make-sealed-base-reader
+  take base-store, like sealed-base-store-state
+  like task
+    take kind, like text
+    take key, like text
+    like maybe text
+
+  back
+    task
+      take kind, like text
+      take key, like text
+      like maybe text
+
+      case not(sealed-base-store-is-mounted(base-store))
+        back make none
+
+      back
+        sealed-base-store-read
+          bind store, base-store
+          bind kind
+          bind content-key, key

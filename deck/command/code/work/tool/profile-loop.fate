@@ -1,0 +1,1011 @@
+# First-class `fate profile` performance loop: --lines,
+# --allocations, --heap-live, --prove, --assembly, --save <tag>,
+# --compare <tag> (exit 2 on regression beyond threshold),
+# --against <command> (paired interleaved execution with SHA-256
+# stdout parity), and --self-profile (compiler phase timing and
+# peak RSS).
+
+load @fate/base/bytes
+  find to-text, name profile-loop-bytes-to-text
+
+load @fate/base/clock
+  find read-nanoseconds, name profile-loop-read-nanoseconds
+
+load @fate/base/cryptography/digest
+  find digest-sha256-text, name profile-loop-sha256-text
+
+load @fate/base/file/blocking
+  find exists, name profile-loop-path-exists
+  find read, name profile-loop-read-file
+  find write-path, name profile-loop-write-path
+
+load @fate/base/file/directory
+  find exists, name profile-loop-folder-exists
+  find make, name profile-loop-make-folder
+
+load @fate/base/float
+  find to-decimal, name profile-loop-to-decimal
+  find to-number, name profile-loop-to-number
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/json
+  find field-boolean, name profile-loop-json-field-boolean
+  find field-number, name profile-loop-json-field-number
+  find field-text, name profile-loop-json-field-text
+  find format, name profile-loop-json-format
+  find from-boolean, name profile-loop-json-boolean
+  find from-number, name profile-loop-json-number
+  find from-text, name profile-loop-json-text
+  find make-array, name profile-loop-json-array
+  find make-object, name profile-loop-json-object
+  find parse, name profile-loop-json-parse
+  find push-item, name profile-loop-json-push
+  find set-field, name profile-loop-json-set
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/path
+  find join, name profile-loop-path-join
+  find resolve-path, name profile-loop-resolve-path
+
+load @fate/base/process/run-wait
+  find run-wait, name profile-loop-run-wait
+
+load @fate/base/text
+  find split, name profile-loop-text-split
+  find trim, name profile-loop-text-trim
+
+load @fate/base/text/number
+  find to-fixed, name profile-loop-to-fixed
+
+load @fate/command/exception
+  find command-resource-absence
+
+load @fate/command/work/build/emit-machine
+  find compile-term-file-to-machine
+  find machine-emit-request
+
+load @fate/command/work/inspect/size-memory
+  find analyze-source-memory
+  find source-memory-report
+
+load @fate/command/work/output/printer
+  find print-data
+  find set-exit-code
+
+load @fate/compiler/compile/metrics
+  find create-compile-metrics
+  find end-phase
+  find format-timings
+  find start-phase
+  find timings-json
+  find total-phase-microseconds
+
+load @fate/compiler/compile/minting
+  find mill, name profile-loop-mill
+
+load @fate/compiler/compile/node
+  find statement
+
+load @fate/compiler/compile/proof-elide
+  find compute-elision-facts
+  find elision-facts
+
+load @fate/compiler/compile/templates
+  find expand-templates, name profile-loop-expand-templates
+  find template-problem
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse, name profile-loop-parse-tree
+
+# ---- Public forms ----
+
+form profile-loop-request
+  link root, like text
+  link file, like text
+
+  link lines, like boolean
+    fall false
+
+  link allocations, like boolean
+    fall false
+
+  link heap-live, like boolean
+    fall false
+
+  link prove, like boolean
+    fall false
+
+  link assembly, like boolean
+    fall false
+
+  link save-tag, like text
+    fall ''
+
+  link compare-tag, like text
+    fall ''
+
+  link regression-threshold-percent, like number
+    fall 5
+
+  link against-command, like text
+    fall ''
+
+  link paired-rounds, like number
+    fall 3
+
+  link self-profile, like boolean
+    fall false
+
+  link snapshot-directory, like text
+    fall ''
+
+  link json-output, like boolean
+    fall false
+
+form profile-line-hotspot
+  link line, like number
+  link task-name, like text
+  link statement-count, like number
+
+form profile-proof-summary
+  link elided-arithmetic, like number
+  link elided-index, like number
+  link elided-divisor, like number
+  link unproved-arithmetic, like number
+  link unproved-index, like number
+  link unproved-divisor, like number
+  link total-unproved-traps, like number
+  link unproved-locations, like list text
+
+form profile-snapshot
+  link tag, like text
+  link file, like text
+  link compile-microseconds, like number
+  link heap-sites, like number
+  link live-heap-sites, like number
+  link unproved-traps, like number
+  link code-size-bytes, like number
+
+form profile-comparison-result
+  link baseline-tag, like text
+  link regressed, like boolean
+  link exit-code, like number
+  link threshold-percent, like number
+  link compile-delta-percent, like float
+  link heap-delta, like number
+  link trap-delta, like number
+  link summary, like text
+
+form profile-paired-against-result
+  link primary-command, like text
+  link against-command, like text
+  link rounds, like number
+  link primary-nanoseconds, like number
+  link against-nanoseconds, like number
+  link primary-stdout-sha256, like text
+  link against-stdout-sha256, like text
+  link checksum-matched, like boolean
+  link speedup-ratio, like float
+
+form profile-loop-report
+  link file, like text
+  link ok, like boolean
+  link exit-code, like number
+  link compile-microseconds, like number
+  link lines-hotspots, like list profile-line-hotspot
+  link alloc-zero-proven, like boolean
+  link heap-sites, like number
+  link live-heap-sites, like number
+  link proof-summary, like profile-proof-summary
+  link assembly-code-size, like number
+  link assembly-text, like text
+  link self-profile-text, like text
+  link self-profile-json, like text
+  link saved-snapshot-path, like text
+  link comparison, like maybe profile-comparison-result
+  link against-result, like maybe profile-paired-against-result
+  link diagnostics, like list text
+
+# ---- Helpers ----
+
+task empty-proof-summary, mark private
+  like profile-proof-summary
+
+  back
+    make profile-proof-summary
+      bind elided-arithmetic, 0
+      bind elided-index, 0
+      bind elided-divisor, 0
+      bind unproved-arithmetic, 0
+      bind unproved-index, 0
+      bind unproved-divisor, 0
+      bind total-unproved-traps, 0
+      bind unproved-locations, make list
+
+task snapshot-path-for, mark private
+  take root, like text
+  take snapshot-directory, like text
+  take tag, like text
+  like text
+
+  flex base-dir, snapshot-directory
+
+  case is-absent(base-dir)
+    save base-dir, profile-loop-path-join(root, '.base/@fate/profile')
+
+  back profile-loop-path-join(base-dir, '{tag}.json')
+
+task serialize-profile-snapshot
+  take snap, like profile-snapshot
+  like text
+
+  firm obj, profile-loop-json-object()
+
+  profile-loop-json-set
+    bind value, obj
+    bind key, 'schema_version'
+    bind field, profile-loop-json-number(1)
+
+  profile-loop-json-set
+    bind value, obj
+    bind key, 'tag'
+    bind field, profile-loop-json-text(snap.tag)
+
+  profile-loop-json-set
+    bind value, obj
+    bind key, 'file'
+    bind field, profile-loop-json-text(snap.file)
+
+  profile-loop-json-set
+    bind value, obj
+    bind key, 'compile_microseconds'
+    bind field, profile-loop-json-number(snap.compile-microseconds)
+
+  profile-loop-json-set
+    bind value, obj
+    bind key, 'heap_sites'
+    bind field, profile-loop-json-number(snap.heap-sites)
+
+  profile-loop-json-set
+    bind value, obj
+    bind key, 'live_heap_sites'
+    bind field, profile-loop-json-number(snap.live-heap-sites)
+
+  profile-loop-json-set
+    bind value, obj
+    bind key, 'unproved_traps'
+    bind field, profile-loop-json-number(snap.unproved-traps)
+
+  profile-loop-json-set
+    bind value, obj
+    bind key, 'code_size_bytes'
+    bind field, profile-loop-json-number(snap.code-size-bytes)
+
+  back profile-loop-json-format(obj)
+
+task parse-profile-snapshot
+  take raw-json, like text
+  like profile-snapshot
+
+  firm parsed, profile-loop-json-parse(raw-json)
+
+  back
+    make profile-snapshot
+      bind tag, profile-loop-json-field-text(parsed, 'tag')
+      bind file, profile-loop-json-field-text(parsed, 'file')
+      bind compile-microseconds
+        profile-loop-to-number
+          profile-loop-json-field-number(parsed, 'compile_microseconds')
+      bind heap-sites
+        profile-loop-to-number
+          profile-loop-json-field-number(parsed, 'heap_sites')
+      bind live-heap-sites
+        profile-loop-to-number
+          profile-loop-json-field-number(parsed, 'live_heap_sites')
+      bind unproved-traps
+        profile-loop-to-number
+          profile-loop-json-field-number(parsed, 'unproved_traps')
+      bind code-size-bytes
+        profile-loop-to-number
+          profile-loop-json-field-number(parsed, 'code_size_bytes')
+
+# Compare `current` profile snapshot against `baseline` using
+# `threshold-percent`. Returns `exit-code: 2` whenever compile
+# time regresses beyond `threshold-percent` or heap sites /
+# unproved traps increase strictly over the baseline.
+task evaluate-profile-comparison
+  take baseline, like profile-snapshot
+  take current, like profile-snapshot
+  take threshold-percent, like number
+  like profile-comparison-result
+
+  flex delta-percent, 0.0
+
+  case is-above(baseline.compile-microseconds, 0)
+    firm diff
+      subtract(current.compile-microseconds, baseline.compile-microseconds)
+
+    save delta-percent
+      divide multiply(profile-loop-to-decimal(diff), 100.0)
+        profile-loop-to-decimal(baseline.compile-microseconds)
+
+  firm heap-delta, subtract(current.heap-sites, baseline.heap-sites)
+
+  firm trap-delta
+    subtract(current.unproved-traps, baseline.unproved-traps)
+
+  firm time-regressed
+    is-above(delta-percent, profile-loop-to-decimal(threshold-percent))
+
+  firm heap-regressed, is-above(heap-delta, 0)
+  firm trap-regressed, is-above(trap-delta, 0)
+  firm regressed, or(time-regressed, heap-regressed, trap-regressed)
+
+  flex exit-code, 0
+
+  flex summary
+    'within threshold ({profile-loop-to-fixed(delta-percent, 2)}% time, {heap-delta} heap, {trap-delta} traps)'
+
+  case regressed
+    save exit-code, 2
+
+    save summary
+      'regression beyond {threshold-percent}% threshold ({profile-loop-to-fixed(delta-percent, 2)}% time, {heap-delta} heap, {trap-delta} traps)'
+
+  back
+    make profile-comparison-result
+      bind baseline-tag, baseline.tag
+      bind regressed
+      bind exit-code
+      bind threshold-percent
+      bind compile-delta-percent, delta-percent
+      bind heap-delta
+      bind trap-delta
+      bind summary
+
+task split-command-words, mark private
+  take raw-command, like text
+  like list text
+
+  flex words, like list text
+    make list
+
+  walk profile-loop-text-split(profile-loop-text-trim(raw-command), ' ')
+    take part
+
+    firm cleaned, profile-loop-text-trim(part)
+
+    case is-present(cleaned)
+      words.push(cleaned)
+
+  back words
+
+task run-single-command-timed, mark private
+  take command-line, like text
+  take directory, like text
+  like list text
+
+  flex pair, like list text
+    make list
+
+  firm words, split-command-words(command-line)
+
+  case is-equal(words.length, 0)
+    pair.push('0')
+    pair.push('')
+
+    back pair
+
+  firm executable, words.get(0)
+
+  flex arguments, like list text
+    make list
+
+  flex index, 1
+
+  walk case, is-below(index, words.length)
+    arguments.push(words.get(index))
+
+    save index, add(index, 1)
+
+  firm started, profile-loop-read-nanoseconds()
+
+  firm outcome
+    profile-loop-run-wait
+      bind command, executable
+      bind argument-list, arguments
+      bind input, ''
+      bind directory
+      bind environment, make hash
+
+  firm finished, profile-loop-read-nanoseconds()
+  flex elapsed, subtract(finished, started)
+
+  case is-below(elapsed, 0)
+    save elapsed, 0
+
+  firm stdout-text, profile-loop-bytes-to-text(outcome.output)
+  firm digest, profile-loop-sha256-text(stdout-text)
+
+  pair.push('{elapsed}')
+  pair.push(digest)
+
+  back pair
+
+# Paired interleaved execution (`primary`, `against`, `primary`,
+# `against`, ...) verifying exact stdout SHA-256 checksum parity
+# on every round.
+task run-paired-against
+  take primary-command, like text
+  take against-command, like text
+  take directory, like text
+  take rounds, like number
+  like profile-paired-against-result
+
+  flex total-rounds, rounds
+
+  case is-below(total-rounds, 1)
+    save total-rounds, 1
+
+  flex primary-total-ns, 0
+  flex against-total-ns, 0
+  flex primary-digest, ''
+  flex against-digest, ''
+  flex checksum-matched, true
+  flex round-index, 0
+
+  walk case, is-below(round-index, total-rounds)
+    firm primary-run, run-single-command-timed(primary-command, directory)
+    firm against-run, run-single-command-timed(against-command, directory)
+    firm p-digest, primary-run.get(1)
+    firm a-digest, against-run.get(1)
+    save primary-digest, p-digest
+    save against-digest, a-digest
+
+    case is-unequal(p-digest, a-digest)
+      save checksum-matched, false
+
+    firm p-words, split-command-words(primary-command)
+    firm a-words, split-command-words(against-command)
+
+    case
+      and
+        is-above(p-words.length, 0)
+        is-above(a-words.length, 0)
+
+      firm started-p, profile-loop-read-nanoseconds()
+      firm res-p, run-single-command-timed(primary-command, directory)
+      firm ended-p, profile-loop-read-nanoseconds()
+
+      save primary-total-ns
+        add(primary-total-ns, subtract(ended-p, started-p))
+
+      firm started-a, profile-loop-read-nanoseconds()
+      firm res-a, run-single-command-timed(against-command, directory)
+      firm ended-a, profile-loop-read-nanoseconds()
+
+      save against-total-ns
+        add(against-total-ns, subtract(ended-a, started-a))
+
+      case is-unequal(res-p.get(1), res-a.get(1))
+        save checksum-matched, false
+
+    save round-index, add(round-index, 1)
+
+  flex speedup, 1.0
+
+  case is-above(primary-total-ns, 0)
+    save speedup
+      divide profile-loop-to-decimal(against-total-ns)
+        profile-loop-to-decimal(primary-total-ns)
+
+  back
+    make profile-paired-against-result
+      bind primary-command
+      bind against-command
+      bind rounds, total-rounds
+      bind primary-nanoseconds, primary-total-ns
+      bind against-nanoseconds, against-total-ns
+      bind primary-stdout-sha256, primary-digest
+      bind against-stdout-sha256, against-digest
+      bind checksum-matched
+      bind speedup-ratio, speedup
+
+task summarize-elision-facts, mark private
+  take facts, like elision-facts
+  like profile-proof-summary
+
+  flex locations, like list text
+    make list
+
+  walk facts.missed-arith-keys
+    take key
+
+    locations.push('arith:{key}')
+
+  walk facts.missed-index-keys
+    take key
+
+    locations.push('index:{key}')
+
+  walk facts.missed-div-keys
+    take key
+
+    locations.push('div:{key}')
+
+  firm total-unproved
+    add facts.missed-arith-keys.length
+      add(facts.missed-index-keys.length, facts.missed-div-keys.length)
+
+  back
+    make profile-proof-summary
+      bind elided-arithmetic, facts.elided-arith-count
+      bind elided-index, facts.elided-index-count
+      bind elided-divisor, facts.elided-div-count
+      bind unproved-arithmetic, facts.missed-arith-keys.length
+      bind unproved-index, facts.missed-index-keys.length
+      bind unproved-divisor, facts.missed-div-keys.length
+      bind total-unproved-traps, total-unproved
+      bind unproved-locations, locations
+
+task collect-line-hotspots, mark private
+  take program, like list statement
+  like list profile-line-hotspot
+
+  flex hotspots, like list profile-line-hotspot
+    make list
+
+  walk program
+    take stmt
+
+    sift stmt
+      case function
+        take name, name fn-name
+        take body, name fn-body
+        take span, name fn-span
+
+        hotspots.push
+          make profile-line-hotspot
+            bind line, fn-span.start.line
+            bind task-name, fn-name
+            bind statement-count, fn-body.length
+
+      miss firm non-function-stmt, 0
+
+  back hotspots
+
+# ---- Core `fate profile` execution ----
+
+task run-profile-loop
+  take request, like profile-loop-request
+  like profile-loop-report
+
+  flex diagnostics, like list text
+    make list
+
+  firm resolved, profile-loop-resolve-path(request.root, request.file)
+
+  case not(profile-loop-path-exists(resolved))
+    halt command-resource-absence
+      bind resource, 'profile'
+      bind path, resolved
+
+  firm source-text, profile-loop-read-file(resolved)
+  firm metrics, create-compile-metrics(true)
+  firm maybe-metrics, make some, metrics
+
+  # Phase 1: parse
+  firm parse-token, start-phase(maybe-metrics, 'parse')
+
+  firm source-input
+    make token-source
+      bind file, resolved
+      bind text, source-text
+
+  firm parsed, profile-loop-parse-tree(source-input)
+  firm parse-us, end-phase(maybe-metrics, parse-token)
+
+  # Phase 2: template expansion & mill
+  flex milled-program, like list statement
+    make list
+
+  fork
+    case parsed.ok
+      firm expand-token, start-phase(maybe-metrics, 'expand-templates')
+
+      flex template-problems, like list template-problem
+        make list
+
+      firm expanded
+        profile-loop-expand-templates
+          bind tree, parsed.tree
+          bind external-templates, make hash
+          bind external-enums, make hash
+          bind problems, template-problems
+
+      firm expand-us, end-phase(maybe-metrics, expand-token)
+      firm mill-token, start-phase(maybe-metrics, 'mill')
+
+      firm milled
+        profile-loop-mill
+          bind tree, expanded
+          bind file, resolved
+          bind role, make none
+          bind lean, false
+          bind recover, true
+
+      firm mill-us, end-phase(maybe-metrics, mill-token)
+      save milled-program, milled.program
+
+      walk milled.diagnostics
+        take diag
+
+        diagnostics.push '{diag.span.start.line}:{diag.span.start.column} {diag.message}'
+    miss
+      walk parsed.diagnostics
+        take diag
+
+        diagnostics.push '{diag.span.start.line}:{diag.span.start.column} {diag.message}'
+
+  # Phase 3: allocations & live heap analysis
+  firm mem-token, start-phase(maybe-metrics, 'memory-audit')
+  firm memory-report, analyze-source-memory(resolved, source-text)
+  firm mem-us, end-phase(maybe-metrics, mem-token)
+
+  # Phase 4: proof-driven trap elision analysis (--prove)
+  firm prove-token, start-phase(maybe-metrics, 'proof-elide')
+  flex proof-summary, empty-proof-summary()
+
+  case is-above(milled-program.length, 0)
+    firm facts, compute-elision-facts(milled-program)
+    save proof-summary, summarize-elision-facts(facts)
+
+  firm prove-us, end-phase(maybe-metrics, prove-token)
+
+  # Phase 5: line hotspots (--lines)
+  firm line-hotspots, collect-line-hotspots(milled-program)
+
+  # Phase 6: assembly emission (--assembly)
+  flex assembly-code-size, 0
+  flex assembly-text, ''
+
+  case request.assembly
+    firm asm-token, start-phase(maybe-metrics, 'emit-assembly')
+
+    firm emit-outcome
+      compile-term-file-to-machine
+        make machine-emit-request
+          bind root, request.root
+          bind file, resolved
+          bind mode, 'asm'
+          bind emit-assembly, true
+          bind use-cache, false
+
+    firm asm-us, end-phase(maybe-metrics, asm-token)
+    save assembly-code-size, emit-outcome.code-size
+    save assembly-text, emit-outcome.assembly
+
+    walk emit-outcome.errors
+      take err-text
+
+      diagnostics.push('assembly: {err-text}')
+
+  firm total-us, total-phase-microseconds(metrics)
+  firm self-text, format-timings(metrics, 12)
+  firm self-json, timings-json(metrics, 12)
+
+  # Save snapshot (--save <tag>)
+  flex saved-path, ''
+
+  firm current-snapshot
+    make profile-snapshot
+      bind tag, request.save-tag
+      bind file, resolved
+      bind compile-microseconds, total-us
+      bind heap-sites, memory-report.heap-sites.length
+      bind live-heap-sites, memory-report.rc-refcell-sites.length
+      bind unproved-traps, proof-summary.total-unproved-traps
+      bind code-size-bytes, assembly-code-size
+
+  case is-present(request.save-tag)
+    flex snap-dir, request.snapshot-directory
+
+    case is-absent(snap-dir)
+      save snap-dir
+        profile-loop-path-join(request.root, '.base/@fate/profile')
+
+    case not(profile-loop-folder-exists(snap-dir))
+      profile-loop-make-folder(snap-dir)
+
+    save saved-path
+      snapshot-path-for
+        bind root, request.root
+        bind snapshot-directory, request.snapshot-directory
+        bind tag, request.save-tag
+
+    profile-loop-write-path saved-path
+      serialize-profile-snapshot(current-snapshot)
+
+  # Compare against saved snapshot (--compare <tag>)
+  flex exit-code, 0
+
+  flex comparison-maybe, like maybe profile-comparison-result
+    make none
+
+  case is-present(request.compare-tag)
+    firm baseline-path
+      snapshot-path-for
+        bind root, request.root
+        bind snapshot-directory, request.snapshot-directory
+        bind tag, request.compare-tag
+
+    fork
+      case profile-loop-path-exists(baseline-path)
+        firm baseline
+          parse-profile-snapshot(profile-loop-read-file(baseline-path))
+
+        firm compared
+          evaluate-profile-comparison
+            bind baseline
+            bind current, current-snapshot
+            bind threshold-percent, request.regression-threshold-percent
+
+        save comparison-maybe, make some, compared
+
+        case is-unequal(compared.exit-code, 0)
+          save exit-code, compared.exit-code
+      miss
+        diagnostics.push 'baseline snapshot not found for tag "{request.compare-tag}"'
+
+        save exit-code, 1
+
+  # Paired interleaved execution (--against <command>)
+  flex against-maybe, like maybe profile-paired-against-result
+    make none
+
+  case is-present(request.against-command)
+    firm paired
+      run-paired-against
+        bind primary-command, 'fate run {resolved}'
+        bind against-command, request.against-command
+        bind directory, request.root
+        bind rounds, request.paired-rounds
+
+    save against-maybe, make some, paired
+
+    case not(paired.checksum-matched)
+      diagnostics.push 'stdout SHA-256 parity mismatch against "{request.against-command}"'
+
+      save exit-code, 2
+
+  back
+    make profile-loop-report
+      bind file, resolved
+      bind ok
+        and
+          is-equal(diagnostics.length, 0)
+          is-equal(exit-code, 0)
+      bind exit-code
+      bind compile-microseconds, total-us
+      bind lines-hotspots, line-hotspots
+      bind alloc-zero-proven, memory-report.alloc-zero-proven
+      bind heap-sites, memory-report.heap-sites.length
+      bind live-heap-sites, memory-report.rc-refcell-sites.length
+      bind proof-summary
+      bind assembly-code-size
+      bind assembly-text
+      bind self-profile-text, self-text
+      bind self-profile-json, self-json
+      bind saved-snapshot-path, saved-path
+      bind comparison, comparison-maybe
+      bind against-result, against-maybe
+      bind diagnostics
+
+# ---- Declarative `lace` formatter & JSON serializer ----
+
+lace profile-loop-text-lace
+  mark private
+  mark indent, 2
+  take report, like profile-loop-report
+  take show-lines, like boolean
+  take show-allocations, like boolean
+  take show-prove, like boolean
+  take show-assembly, like boolean
+  take show-self-profile, like boolean
+
+  'Profile Report: {report.file}'
+  line
+  'Status: ok={report.ok} | exit_code={report.exit-code} | compile_us={report.compile-microseconds}'
+  line
+  case show-allocations
+    'Allocations: alloc_zero_proven={report.alloc-zero-proven} | heap_sites={report.heap-sites} | live_heap_sites={report.live-heap-sites}'
+    line
+  case show-prove
+    'Proof Traps: unproved_total={report.proof-summary.total-unproved-traps} (arith={report.proof-summary.unproved-arithmetic}, index={report.proof-summary.unproved-index}, div={report.proof-summary.unproved-divisor}) | elided=(arith={report.proof-summary.elided-arithmetic}, index={report.proof-summary.elided-index}, div={report.proof-summary.elided-divisor})'
+    line
+
+    case is-above(report.proof-summary.unproved-locations.length, 0)
+      indent
+        walk report.proof-summary.unproved-locations
+          take loc
+
+          '- unproved trap: {loc}'
+          line
+  case
+    and
+      show-lines
+      is-above(report.lines-hotspots.length, 0)
+
+    line
+    'Line Attribution:'
+    line
+
+    indent
+      walk report.lines-hotspots
+        take spot
+
+        '- line {spot.line}: {spot.task-name} ({spot.statement-count} statements)'
+        line
+  case show-assembly
+    line
+    'Assembly: code_size={report.assembly-code-size} bytes'
+    line
+
+    case is-present(report.assembly-text)
+      '{report.assembly-text}'
+      line
+  case show-self-profile
+    line
+    '{report.self-profile-text}'
+    line
+  case is-present(report.saved-snapshot-path)
+    'Saved snapshot: {report.saved-snapshot-path}'
+    line
+  sift report.comparison
+    case some
+      take cmp
+
+      'Compare ({cmp.baseline-tag}): regressed={cmp.regressed} | exit_code={cmp.exit-code} | {cmp.summary}'
+      line
+
+    case none
+      ''
+  sift report.against-result
+    case some
+      take paired
+
+      'Against ({paired.against-command}): checksum_matched={paired.checksum-matched} | primary_sha256={paired.primary-stdout-sha256} | against_sha256={paired.against-stdout-sha256}'
+      line
+
+    case none
+      ''
+
+task format-profile-loop-text
+  take report, like profile-loop-report
+  take request, like profile-loop-request
+  like text
+
+  firm rendered
+    lace profile-loop-text-lace
+      bind report, report
+      bind show-lines, request.lines
+      bind show-allocations, or(request.allocations, request.heap-live)
+      bind show-prove, request.prove
+      bind show-assembly, request.assembly
+      bind show-self-profile, request.self-profile
+
+  back rendered
+
+task profile-loop-report-to-json
+  take report, like profile-loop-report
+  like text
+
+  firm root, profile-loop-json-object()
+
+  profile-loop-json-set
+    bind value, root
+    bind key, 'file'
+    bind field, profile-loop-json-text(report.file)
+
+  profile-loop-json-set
+    bind value, root
+    bind key, 'ok'
+    bind field, profile-loop-json-boolean(report.ok)
+
+  profile-loop-json-set
+    bind value, root
+    bind key, 'exit_code'
+    bind field, profile-loop-json-number(report.exit-code)
+
+  profile-loop-json-set
+    bind value, root
+    bind key, 'compile_microseconds'
+    bind field, profile-loop-json-number(report.compile-microseconds)
+
+  profile-loop-json-set
+    bind value, root
+    bind key, 'alloc_zero_proven'
+    bind field, profile-loop-json-boolean(report.alloc-zero-proven)
+
+  profile-loop-json-set
+    bind value, root
+    bind key, 'heap_sites'
+    bind field, profile-loop-json-number(report.heap-sites)
+
+  profile-loop-json-set
+    bind value, root
+    bind key, 'live_heap_sites'
+    bind field, profile-loop-json-number(report.live-heap-sites)
+
+  profile-loop-json-set
+    bind value, root
+    bind key, 'unproved_traps'
+    bind field
+      profile-loop-json-number(report.proof-summary.total-unproved-traps)
+
+  profile-loop-json-set
+    bind value, root
+    bind key, 'assembly_code_size'
+    bind field, profile-loop-json-number(report.assembly-code-size)
+
+  sift report.comparison
+    case some
+      take cmp
+
+      firm cmp-obj, profile-loop-json-object()
+
+      profile-loop-json-set
+        bind value, cmp-obj
+        bind key, 'baseline_tag'
+        bind field, profile-loop-json-text(cmp.baseline-tag)
+
+      profile-loop-json-set
+        bind value, cmp-obj
+        bind key, 'regressed'
+        bind field, profile-loop-json-boolean(cmp.regressed)
+
+      profile-loop-json-set
+        bind value, cmp-obj
+        bind key, 'exit_code'
+        bind field, profile-loop-json-number(cmp.exit-code)
+
+      profile-loop-json-set
+        bind value, cmp-obj
+        bind key, 'summary'
+        bind field, profile-loop-json-text(cmp.summary)
+
+      profile-loop-json-set
+        bind value, root
+        bind key, 'comparison'
+        bind field, cmp-obj
+
+    case none
+      firm no-cmp, 0
+
+  back profile-loop-json-format(root)
+
+# ---- CLI dispatch entry ----
+
+task call-profile-loop
+  take request, like profile-loop-request
+
+  firm report, run-profile-loop(request)
+
+  fork
+    case request.json-output
+      print-data('{profile-loop-report-to-json(report)}\n')
+    miss
+      print-data(format-profile-loop-text(report, request))
+
+  case is-unequal(report.exit-code, 0)
+    set-exit-code(report.exit-code)

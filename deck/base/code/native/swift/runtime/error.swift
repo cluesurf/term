@@ -3,11 +3,11 @@ import Foundation
 // Thin Swift exception downcast shim for `@fate/base/error`.
 // Label formatting and cycle checks run in pure Term (`@fate/base/error/inspect`).
 enum error {
-    static func readExceptionFlow(_ raised: TermException) -> [String] {
+    static func readExceptionFlow(_ raised: FateException) -> [String] {
         return raised.flow
     }
 
-    static func exceptionBase(_ raised: TermException) -> Any {
+    static func exceptionBase(_ raised: FateException) -> Any {
         return raised.base ?? (() as Any)
     }
 
@@ -16,15 +16,15 @@ enum error {
     }
 
     static func causeNext(_ value: Any) -> Any {
-        return (value as? TermException)?.base ?? (() as Any)
+        return (value as? FateException)?.base ?? (() as Any)
     }
 
     static func causeForm(_ value: Any) -> String {
-        return (value as? TermException)?.form ?? ""
+        return (value as? FateException)?.form ?? ""
     }
 
     static func causeNote(_ value: Any) -> String {
-        if let entry = value as? TermException { return entry.note }
+        if let entry = value as? FateException { return entry.note }
         return (value as? String) ?? ""
     }
 }

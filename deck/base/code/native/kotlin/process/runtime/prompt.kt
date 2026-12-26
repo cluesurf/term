@@ -1,5 +1,5 @@
 // Line reading for the kotlin target, over a buffered reader on standard input, each blocking read HANDED BACK to the
-// runtime's pool (`termLoop.handBack`, the design notes), so the
+// runtime's pool (`fateLoop.handBack`, the design notes), so the
 // waiting coroutine resumes on the loop. No kotlinx. The reader is held rather than rebuilt per call, because a
 // BufferedReader keeps whatever it read past the newline: build a new one each time and the second line is the one
 // the first read already swallowed.
@@ -16,12 +16,12 @@ object prompt {
     var ended = false
   }
 
-  suspend fun lineOpen(): Tool = termLoop.handBack {
+  suspend fun lineOpen(): Tool = fateLoop.handBack {
     Tool(System.`in`.bufferedReader())
   }
 
   suspend fun lineAsk(tool: Tool, prompt: String): String {
-    termLoop.handBack {
+    fateLoop.handBack {
       kotlin.io.print(prompt)
       System.out.flush()
     }
@@ -35,7 +35,7 @@ object prompt {
       return ""
     }
 
-    val line: String? = termLoop.handBack {
+    val line: String? = fateLoop.handBack {
       try {
         tool.reader.readLine()
       } catch (error: kotlin.Exception) {

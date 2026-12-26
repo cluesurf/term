@@ -1,0 +1,489 @@
+# Deterministic pure-Fate in-memory filesystem capability layer
+# with zero ambient I/O, path traversal rejection, stat queries,
+# sorted directory listing, and snapshot/restore.
+mark stable
+
+load @fate/base/bytes
+  find from-text, name memory-fs-bytes-from-text
+  find length, name memory-fs-bytes-length
+
+load @fate/base/effect
+  find filesystem-effect
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+  find join
+  find sort
+
+load @fate/base/mask
+  find io-error
+
+load @fate/base/ordering
+  find from-texts
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find contains
+  find index-of
+  find replace-all
+  find rune-count
+  find split
+  find starts-with
+  find substring
+  find trim
+
+# File metadata returned by `memory-fs-layer.stat`.
+form memory-file-stat
+  link path, like text
+  link size-bytes, like number
+  link is-directory, like boolean
+  link modified-revision, like number
+  link exists, like boolean
+
+# Immutable point-in-time snapshot of a `memory-fs-layer`.
+form memory-fs-snapshot
+  link files, like hash text, text
+  link revisions, like hash text, number
+  link next-revision, like number
+
+task copy-text-hash, mark private
+  take source, like hash text, text
+  like hash text, text
+
+  flex copied, like hash text, text
+    make hash
+
+  walk source.keys()
+    take key
+
+    save copied.{key}, source.get(key)
+
+  back copied
+
+task copy-number-hash, mark private
+  take source, like hash text, number
+  like hash text, number
+
+  flex copied, like hash text, number
+    make hash
+
+  walk source.keys()
+    take key
+
+    save copied.{key}, source.get(key)
+
+  back copied
+
+task normalize-memory-path, mark private
+  take raw-path, like text
+  like result text, io-error
+
+  firm cleaned, trim(raw-path)
+
+  case contains(cleaned, '\0')
+    back
+      make error
+        bind value
+          make invalid-input
+            bind message, 'path cannot contain null byte'
+
+  firm slashed
+    replace-all
+      bind value, cleaned
+      bind search, '\\'
+      bind replacement, '/'
+
+  flex segments, like list text
+    make list
+
+  walk split(slashed, '/')
+    take segment
+
+    case or(is-absent(segment), is-same(segment, '.'))
+      turn next
+
+    case is-same(segment, '..')
+      back
+        make error
+          bind value
+            make permission-denied
+              bind path, raw-path
+
+    segments.push(segment)
+
+  back
+    make okay
+      bind value, join(segments, '/')
+
+task utf8-byte-length, mark private
+  take content, like text
+  like number
+
+  firm encoded, memory-fs-bytes-from-text(content)
+  back memory-fs-bytes-length(encoded)
+
+# Pure-Fate in-memory filesystem capability layer.
+form memory-fs-layer, mark shared
+  link files, like hash text, text
+  link revisions, like hash text, number
+  link next-revision, like number
+  link read-count, like number
+  link write-count, like number
+
+  task stat
+    take self
+    take path, like text
+    like result memory-file-stat, io-error
+
+    firm normalized, normalize-memory-path(path)
+
+    sift normalized
+      case error
+        take value, name path-error
+
+        back
+          make error
+            bind value, path-error
+
+      case okay
+        take value, name clean-path
+
+        case self.files.has(clean-path)
+          firm content, self.files.get(clean-path)
+          flex revision, 0
+
+          case self.revisions.has(clean-path)
+            save revision, self.revisions.get(clean-path)
+
+          back
+            make okay
+              bind value
+                make memory-file-stat
+                  bind path, clean-path
+                  bind size-bytes, utf8-byte-length(content)
+                  bind is-directory, false
+                  bind modified-revision, revision
+                  bind exists, true
+
+        case is-absent(clean-path)
+          back
+            make okay
+              bind value
+                make memory-file-stat
+                  bind path, ''
+                  bind size-bytes, 0
+                  bind is-directory, true
+                  bind modified-revision, self.next-revision
+                  bind exists, true
+
+        firm prefix, '{clean-path}/'
+        flex found-child, false
+        flex newest-revision, 0
+
+        walk self.files.keys()
+          take key
+
+          case starts-with(key, prefix)
+            save found-child, true
+
+            case self.revisions.has(key)
+              firm child-revision, self.revisions.get(key)
+
+              case is-above(child-revision, newest-revision)
+                save newest-revision, child-revision
+
+        case found-child
+          back
+            make okay
+              bind value
+                make memory-file-stat
+                  bind path, clean-path
+                  bind size-bytes, 0
+                  bind is-directory, true
+                  bind modified-revision, newest-revision
+                  bind exists, true
+
+        back
+          make error
+            bind value
+              make not-found
+                bind path
+
+  task total-bytes
+    take self
+    like number
+
+    flex total, 0
+
+    walk self.files.keys()
+      take key
+
+      save total, add(total, utf8-byte-length(self.files.get(key)))
+
+    back total
+
+  task snapshot
+    take self
+    like memory-fs-snapshot
+
+    back
+      make memory-fs-snapshot
+        bind files, copy-text-hash(self.files)
+        bind revisions, copy-number-hash(self.revisions)
+        bind next-revision, self.next-revision
+
+  task restore
+    take self
+    take saved, like memory-fs-snapshot
+
+    save self.files, copy-text-hash(saved.files)
+    save self.revisions, copy-number-hash(saved.revisions)
+    save self.next-revision, saved.next-revision
+
+  task reset
+    take self
+
+    flex empty-files, like hash text, text
+      make hash
+
+    flex empty-revisions, like hash text, number
+      make hash
+
+    save self.files, empty-files
+    save self.revisions, empty-revisions
+    save self.next-revision, 0
+    save self.read-count, 0
+    save self.write-count, 0
+
+  wear filesystem-effect
+    task read-text
+      take self
+      take path, like text
+      like result text, io-error
+
+      firm normalized, normalize-memory-path(path)
+
+      sift normalized
+        case error
+          take value, name path-error
+
+          back
+            make error
+              bind value, path-error
+
+        case okay
+          take value, name clean-path
+
+          save self.read-count, add(self.read-count, 1)
+
+          case not(self.files.has(clean-path))
+            back
+              make error
+                bind value
+                  make not-found
+                    bind path
+
+          back
+            make okay
+              bind value, self.files.get(clean-path)
+    task write-text
+      take self
+      take path, like text
+      take content, like text
+      like result number, io-error
+
+      firm normalized, normalize-memory-path(path)
+
+      sift normalized
+        case error
+          take value, name path-error
+
+          back
+            make error
+              bind value, path-error
+
+        case okay
+          take value, name clean-path
+
+          case is-absent(clean-path)
+            back
+              make error
+                bind value
+                  make invalid-input
+                    bind message, 'cannot write file at root directory path'
+
+          firm revision, add(self.next-revision, 1)
+          save self.next-revision, revision
+          save self.write-count, add(self.write-count, 1)
+          flex updated-files, copy-text-hash(self.files)
+          save updated-files.{clean-path}, content
+          save self.files, updated-files
+          flex updated-revisions, copy-number-hash(self.revisions)
+          save updated-revisions.{clean-path}, revision
+          save self.revisions, updated-revisions
+
+          back
+            make okay
+              bind value, utf8-byte-length(content)
+    task exists
+      take self
+      take path, like text
+      like boolean
+
+      firm normalized, normalize-memory-path(path)
+
+      sift normalized
+        case error
+          back false
+
+        case okay
+          take value, name clean-path
+
+          case is-absent(clean-path)
+            back true
+          case self.files.has(clean-path)
+            back true
+
+          firm prefix, '{clean-path}/'
+
+          walk self.files.keys()
+            take key
+
+            case starts-with(key, prefix)
+              back true
+
+          back false
+    task list-entries
+      take self
+      take directory-path, like text
+        fall '.'
+      like result list(text), io-error
+
+      firm normalized, normalize-memory-path(directory-path)
+
+      sift normalized
+        case error
+          take value, name path-error
+
+          back
+            make error
+              bind value, path-error
+
+        case okay
+          take value, name clean-directory
+
+          flex entries, like list text
+            make list
+
+          flex seen, like hash text, boolean
+            make hash
+
+          flex prefix, ''
+          flex prefix-length, 0
+
+          case is-present(clean-directory)
+            save prefix, '{clean-directory}/'
+            save prefix-length, rune-count(prefix)
+
+          walk self.files.keys()
+            take key
+
+            case
+              and
+                is-present(prefix)
+                not(starts-with(key, prefix))
+
+              turn next
+
+            firm relative
+              substring
+                bind value, key
+                bind start-index, prefix-length
+                bind end-index, rune-count(key)
+
+            case is-absent(relative)
+              turn next
+
+            firm slash-index, index-of(relative, '/')
+            flex child-name, relative
+
+            case is-minimum(slash-index, 0)
+              save child-name
+                substring
+                  bind value, relative
+                  bind start-index, 0
+                  bind end-index, slash-index
+
+            case
+              and
+                is-present(child-name)
+                not(seen.has(child-name))
+
+              save seen.{child-name}, true
+
+              entries.push(child-name)
+
+          back
+            make okay
+              bind value, sort(entries, from-texts)
+    task delete-entry
+      take self
+      take path, like text
+      like result boolean, io-error
+
+      firm normalized, normalize-memory-path(path)
+
+      sift normalized
+        case error
+          take value, name path-error
+
+          back
+            make error
+              bind value, path-error
+
+        case okay
+          take value, name clean-path
+
+          case not(self.files.has(clean-path))
+            back
+              make okay
+                bind value, false
+
+          flex updated-files, copy-text-hash(self.files)
+
+          updated-files.remove(clean-path)
+
+          save self.files, updated-files
+          flex updated-revisions, copy-number-hash(self.revisions)
+
+          updated-revisions.remove(clean-path)
+
+          save self.revisions, updated-revisions
+          save self.next-revision, add(self.next-revision, 1)
+
+          back
+            make okay
+              bind value, true
+
+# Create an empty deterministic in-memory filesystem layer.
+task make-memory-fs
+  like memory-fs-layer
+
+  flex empty-files, like hash text, text
+    make hash
+
+  flex empty-revisions, like hash text, number
+    make hash
+
+  back
+    make memory-fs-layer
+      bind files, empty-files
+      bind revisions, empty-revisions
+      bind next-revision, 0
+      bind read-count, 0
+      bind write-count, 0

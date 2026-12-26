@@ -1,7 +1,7 @@
 # HTTP client. One primitive per backend (fetch, reqwest,
-# URLSession, java.net.http) answers the status, the body and the
-# headers; this module builds the response from them, so every
-# backend gives the same one. Async on every target.
+# URLSession, java.net.http) answers the status, the body and
+# the headers; this module builds the response from them, so
+# every backend gives the same one. Async on every target.
 #
 # `header` is a map of name to value, and may be empty. WITHOUT
 # IT NOTHING AUTHENTICATED CAN BE CALLED: every API worth
@@ -39,9 +39,11 @@ load @fate/base/native/{platform}/network/http
   find exchange-cancel
 
 load @fate/base/network/http/safety
+  find default-http-maximum-body-bytes
   find http-url-check
   find is-blocked-http-host
   find is-loopback-http-host
+  find is-loopback-http-url
   find validate-pinned-http-url
 
 load @fate/base/network/response
@@ -59,6 +61,7 @@ load @fate/base/list
 load @fate/base/bytes
   find from-text, name bytes-from-text
   find length, name bytes-length
+  find to-text, name bytes-to-text
   find utf8-stream-decoder
   find make-utf8-stream-decoder
 
@@ -89,11 +92,9 @@ load @fate/base/exception
 # server sent twice is one entry, the values joined with ", ";
 # then the names in code point order
 task headers-of, mark private
-  take got, like list, like text
+  take got, like list text
   take from, like number
-  like hash
-    like text
-    like text
+  like hash text, text
 
   flex seen, make hash
   flex names, make list
@@ -104,10 +105,16 @@ task headers-of, mark private
   firm count, length(got)
   flex k, from
 
-  walk case, and(is-below(add(k, 1), count), is-below(add(k, 1), got.length))
-    fall call subtract, read(count), read k
+  walk case
+    and
+      is-below(add(k, 1), count)
+      is-below(add(k, 1), got.length)
+
+    fall subtract(count, k)
+
     firm name, get(got, k)
     firm value, get(got, add(k, 1))
+
     fork
       case seen.has(read name)
         firm before, seen.get(read name)
@@ -116,12 +123,14 @@ task headers-of, mark private
       miss
         seen.set(read(name), value)
         names.push(read name)
+
     save k, add(k, 2)
 
   flex headers, make hash
 
   walk sort(names, from-texts)
     take site, name name
+
     headers.set(read(name), seen.get(read name))
 
   back headers
@@ -140,71 +149,54 @@ task request, mark async
   take method, like text
   take url, like text
   take body, like text
-  take header
-    like hash
-      like text
-      like text
+  take header, like hash text, text
     need false
   take timeout, like number
     fall 30000
+  take maximum-body-bytes, like number
+    fall 16777216
   like http-response
 
-  firm got, send-request(method, url, body, header, timeout, wait true)
-  flex outcome, 'outage'
+  firm allow-loopback, is-loopback-http-url(url)
 
-  case is-above(length(got), 0)
-    save outcome, get(got, 0)
-
-  case is-equal(outcome, 'timeout')
-    halt timeout
-      bind thing, url
-      bind waited, timeout
-  case is-equal(outcome, 'refused')
-    flex reason-text, 'request blocked by SSRF or DNS-pinning policy'
-
-    case is-above(length(got), 1)
-      save reason-text, get(got, 1)
-
-    halt refusal
-      bind thing, url
-      bind reason, reason-text
-  case or(is-unequal(outcome, 'ok'), is-below(length(got), 3))
-    halt outage, bind thing, url
-
-  # the status and the body, read while the three places are
-  # known to be there
-  firm status-text, get(got, 1)
-  save body, get(got, 2)
-  firm headers, headers-of(got, 3)
-
-  # the host reports the status as digits; read without a raise,
-  # so a caller's `fork case` names only timeout and outage
   back
-    make http-response
-      bind status, digits-of(status-text)
-      bind body, body
-      bind headers, headers
+    request-pinned
+      bind method
+      bind url
+      bind body
+      bind header
+      bind timeout
+      bind allow-loopback
+      bind maximum-body-bytes
+      wait true
+      halt kink
 
 # Send an HTTP(S) request with post-DNS-resolution canonical IP
 # validation and resolved-IP socket pinning so DNS rebinding is
 # structurally impossible. Rejects private, loopback, metadata,
-# CGNAT, ULA, link-local, multicast, IPv4-mapped IPv6, and
-# obfuscated IPv4 targets fail-closed by default; loopback is
-# permitted ONLY when `allow-loopback` is explicitly true.
+# CGNAT, ULA, link-local, multicast, IPv4-mapped IPv6, Teredo,
+# and obfuscated IPv4 targets fail-closed by default; loopback
+# is permitted ONLY when `allow-loopback` is explicitly true.
+# Enforces `maximum-body-bytes` (default 16 MiB) so malicious
+# servers cannot exhaust process memory.
 task request-pinned, mark async
   take method, like text
   take url, like text
   take body, like text
-  take header
-    like hash
-      like text
-      like text
+  take header, like hash text, text
     need false
   take timeout, like number
     fall 30000
   take allow-loopback, like boolean
     fall false
+  take maximum-body-bytes, like number
+    fall 16777216
   like http-response
+
+  case is-below(maximum-body-bytes, 0)
+    halt exclusion
+      bind thing, 'maximum-body-bytes'
+      bind value, '{maximum-body-bytes}'
 
   firm checked, validate-pinned-http-url(url, allow-loopback)
 
@@ -213,25 +205,67 @@ task request-pinned, mark async
       bind thing, url
       bind reason, checked.error
 
+  case is-different(maximum-body-bytes, default-http-maximum-body-bytes)
+    firm opened
+      open-exchange-pinned
+        bind method
+        bind url, checked.url
+        bind body, bytes-from-text(body)
+        bind header
+        bind timeout
+        bind redirect, 'follow'
+        bind allow-loopback
+        wait true
+        halt kink
+
+    firm raw-body
+      read-exchange
+        bind exchange, opened
+        bind limit, maximum-body-bytes
+        wait true
+        halt kink
+
+    back
+      make http-response
+        bind status, opened.status
+        bind body, bytes-to-text(raw-body)
+        bind headers, opened.headers
+
   firm got
     send-request-pinned
-      bind method, method
+      bind method
       bind url, checked.url
-      bind body, body
-      bind header, header
-      bind timeout, timeout
-      bind allow-loopback, allow-loopback
+      bind body
+      bind header
+      bind timeout
+      bind allow-loopback
       wait true
+
   flex outcome, 'outage'
 
   case is-above(length(got), 0)
     save outcome, get(got, 0)
 
-  case is-equal(outcome, 'timeout')
+  case is-same(outcome, 'timeout')
     halt timeout
       bind thing, url
       bind waited, timeout
-  case is-equal(outcome, 'refused')
+
+  case is-same(outcome, 'excess')
+    flex actual-bytes, add(maximum-body-bytes, 1)
+
+    case is-above(length(got), 1)
+      firm parsed-actual, digits-of(get(got, 1))
+
+      case is-above(parsed-actual, 0)
+        save actual-bytes, parsed-actual
+
+    halt excess
+      bind thing, url
+      bind limit, maximum-body-bytes
+      bind actual, actual-bytes
+
+  case is-same(outcome, 'refused')
     flex reason-text, 'request blocked by SSRF or DNS-pinning policy'
 
     case is-above(length(got), 1)
@@ -240,7 +274,12 @@ task request-pinned, mark async
     halt refusal
       bind thing, url
       bind reason, reason-text
-  case or(is-unequal(outcome, 'ok'), is-below(length(got), 3))
+
+  case
+    or
+      is-different(outcome, 'ok')
+      is-below(length(got), 3)
+
     halt outage
       bind thing, url
 
@@ -252,32 +291,32 @@ task request-pinned, mark async
     make http-response
       bind status, digits-of(status-text)
       bind body, response-body
-      bind headers, headers
+      bind headers
 
 # DNS-pinned GET request failing closed on private, loopback,
 # and metadata targets by default (`allow-loopback` defaults to
 # false).
 task fetch-pinned, mark async
   take url, like text
-  take header
-    like hash
-      like text
-      like text
+  take header, like hash text, text
     need false
   take timeout, like number
     fall 30000
   take allow-loopback, like boolean
     fall false
+  take maximum-body-bytes, like number
+    fall 16777216
   like http-response
 
   back
     request-pinned
       bind method, 'GET'
-      bind url, url
+      bind url
       bind body, ''
-      bind header, header
-      bind timeout, timeout
-      bind allow-loopback, allow-loopback
+      bind header
+      bind timeout
+      bind allow-loopback
+      bind maximum-body-bytes
       wait true
       halt kink
 
@@ -286,84 +325,132 @@ task fetch-pinned, mark async
 # this module
 task fetch, mark async
   take url, like text
-  take header
-    like hash
-      like text
-      like text
+  take header, like hash text, text
     need false
   take timeout, like number
     fall 30000
+  take maximum-body-bytes, like number
+    fall 16777216
   like http-response
 
-  back request('GET', url, '', header, timeout, halt kink)
+  back
+    request
+      bind method, 'GET'
+      bind url
+      bind body, ''
+      bind header
+      bind timeout
+      bind maximum-body-bytes
+      wait true
+      halt kink
 
 task post, mark async
   take url, like text
   take body, like text
-  take header
-    like hash
-      like text
-      like text
+  take header, like hash text, text
     need false
   take timeout, like number
     fall 30000
+  take maximum-body-bytes, like number
+    fall 16777216
   like http-response
 
-  back request('POST', url, body, header, timeout, halt kink)
+  back
+    request
+      bind method, 'POST'
+      bind url
+      bind body
+      bind header
+      bind timeout
+      bind maximum-body-bytes
+      wait true
+      halt kink
 
 task put, mark async
   take url, like text
   take body, like text
-  take header
-    like hash
-      like text
-      like text
+  take header, like hash text, text
     need false
   take timeout, like number
     fall 30000
+  take maximum-body-bytes, like number
+    fall 16777216
   like http-response
 
-  back request('PUT', url, body, header, timeout, halt kink)
+  back
+    request
+      bind method, 'PUT'
+      bind url
+      bind body
+      bind header
+      bind timeout
+      bind maximum-body-bytes
+      wait true
+      halt kink
 
 task patch, mark async
   take url, like text
   take body, like text
-  take header
-    like hash
-      like text
-      like text
+  take header, like hash text, text
     need false
   take timeout, like number
     fall 30000
+  take maximum-body-bytes, like number
+    fall 16777216
   like http-response
 
-  back request('PATCH', url, body, header, timeout, halt kink)
+  back
+    request
+      bind method, 'PATCH'
+      bind url
+      bind body
+      bind header
+      bind timeout
+      bind maximum-body-bytes
+      wait true
+      halt kink
 
 task delete, mark async
   take url, like text
-  take header
-    like hash
-      like text
-      like text
+  take header, like hash text, text
     need false
   take timeout, like number
     fall 30000
+  take maximum-body-bytes, like number
+    fall 16777216
   like http-response
 
-  back request('DELETE', url, '', header, timeout, halt kink)
+  back
+    request
+      bind method, 'DELETE'
+      bind url
+      bind body, ''
+      bind header
+      bind timeout
+      bind maximum-body-bytes
+      wait true
+      halt kink
 
 task head, mark async
   take url, like text
-  take header
-    like hash
-      like text
-      like text
+  take header, like hash text, text
     need false
   take timeout, like number
     fall 30000
+  take maximum-body-bytes, like number
+    fall 16777216
   like http-response
 
-  back request('HEAD', url, '', header, timeout, halt kink)
+  back
+    request
+      bind method, 'HEAD'
+      bind url
+      bind body, ''
+      bind header
+      bind timeout
+      bind maximum-body-bytes
+      wait true
+      halt kink
 
 form http-method
   case get
@@ -416,10 +503,7 @@ form response
 # its connection.
 form http-exchange
   link status, like number
-  link headers
-    like hash
-      like text
-      like text
+  link headers, like hash text, text
   link url, like text
   link timeout, like number
   link ticket, like number
@@ -449,10 +533,7 @@ task open-exchange, mark async
   take method, like text
   take url, like text
   take body, like bytes
-  take header
-    like hash
-      like text
-      like text
+  take header, like hash text, text
     need false
   take timeout, like number
     fall 30000
@@ -478,6 +559,7 @@ task open-exchange, mark async
       timeout
       is-equal(redirect, 'follow')
       wait true
+
   flex outcome, 'outage'
 
   case is-above(length(got), 0)
@@ -487,6 +569,7 @@ task open-exchange, mark async
     halt timeout
       bind thing, url
       bind waited, timeout
+
   case is-equal(outcome, 'refused')
     flex reason-text, 'request blocked by SSRF or DNS-pinning policy'
 
@@ -496,22 +579,33 @@ task open-exchange, mark async
     halt refusal
       bind thing, url
       bind reason, reason-text
-  case or(is-unequal(outcome, 'ok'), is-below(length(got), 3))
-    halt outage, bind thing, url
+
+  case
+    or
+      is-unequal(outcome, 'ok')
+      is-below(length(got), 3)
+
+    halt outage
+      bind thing, url
 
   # the ticket and the status, read while the three places are
   # known to be there
   firm ticket-text, get(got, 1)
   firm status-text, get(got, 2)
+
   firm opened
     make http-exchange
       bind status, digits-of(status-text)
       bind headers, headers-of(got, 3)
-      bind url, url
-      bind timeout, timeout
+      bind url
+      bind timeout
       bind ticket, digits-of(ticket-text)
 
-  case and(is-equal(redirect, 'refuse'), is-redirect-status(opened.status))
+  case
+    and
+      is-equal(redirect, 'refuse')
+      is-redirect-status(opened.status)
+
     exchange-cancel(opened.ticket)
 
     halt refusal
@@ -530,10 +624,7 @@ task open-exchange-pinned, mark async
   take method, like text
   take url, like text
   take body, like bytes
-  take header
-    like hash
-      like text
-      like text
+  take header, like hash text, text
     need false
   take timeout, like number
     fall 30000
@@ -563,14 +654,15 @@ task open-exchange-pinned, mark async
 
   firm got
     exchange-open-pinned
-      bind method, method
+      bind method
       bind url, checked.url
-      bind body, body
-      bind header, header
-      bind timeout, timeout
+      bind body
+      bind header
+      bind timeout
       bind follow, is-equal(redirect, 'follow')
-      bind allow-loopback, allow-loopback
+      bind allow-loopback
       wait true
+
   flex outcome, 'outage'
 
   case is-above(length(got), 0)
@@ -580,6 +672,7 @@ task open-exchange-pinned, mark async
     halt timeout
       bind thing, url
       bind waited, timeout
+
   case is-equal(outcome, 'refused')
     flex reason-text, 'request blocked by SSRF or DNS-pinning policy'
 
@@ -589,21 +682,31 @@ task open-exchange-pinned, mark async
     halt refusal
       bind thing, url
       bind reason, reason-text
-  case or(is-unequal(outcome, 'ok'), is-below(length(got), 3))
+
+  case
+    or
+      is-unequal(outcome, 'ok')
+      is-below(length(got), 3)
+
     halt outage
       bind thing, url
 
   firm ticket-text, get(got, 1)
   firm status-text, get(got, 2)
+
   firm opened
     make http-exchange
       bind status, digits-of(status-text)
       bind headers, headers-of(got, 3)
       bind url, checked.url
-      bind timeout, timeout
+      bind timeout
       bind ticket, digits-of(ticket-text)
 
-  case and(is-equal(redirect, 'refuse'), is-redirect-status(opened.status))
+  case
+    and
+      is-equal(redirect, 'refuse')
+      is-redirect-status(opened.status)
+
     exchange-cancel(opened.ticket)
 
     halt refusal
@@ -632,7 +735,7 @@ task read-exchange, mark async
 
       halt excess
         bind thing, exchange.url
-        bind limit, limit
+        bind limit
         bind actual, declared
 
   firm got, exchange-read(exchange.ticket, add(limit, 1), wait true)
@@ -643,13 +746,17 @@ task read-exchange, mark async
     save kind, get(fault, 0)
 
   case is-equal(kind, 'gone')
-    halt absence, bind thing, exchange.url
+    halt absence
+      bind thing, exchange.url
+
   case is-equal(kind, 'timeout')
     halt timeout
       bind thing, exchange.url
       bind waited, exchange.timeout
+
   case is-present(kind)
-    halt outage, bind thing, exchange.url
+    halt outage
+      bind thing, exchange.url
 
   firm size, bytes-length(got)
 
@@ -658,7 +765,7 @@ task read-exchange, mark async
 
     halt excess
       bind thing, exchange.url
-      bind limit, limit
+      bind limit
       bind actual, read size
 
   back got
@@ -685,7 +792,9 @@ task read-exchange-part, mark async
       bind thing, 'size'
       bind value, '{size}'
 
-  firm got, exchange-read-part(exchange.ticket, read(size), timeout, wait true)
+  firm got
+    exchange-read-part(exchange.ticket, read(size), timeout, wait true)
+
   firm fault, exchange-fault(exchange.ticket)
   flex kind, 'gone'
 
@@ -693,17 +802,22 @@ task read-exchange-part, mark async
     save kind, get(fault, 0)
 
   case is-equal(kind, 'gone')
-    halt absence, bind thing, exchange.url
+    halt absence
+      bind thing, exchange.url
+
   case is-equal(kind, 'timeout-part')
     halt timeout
       bind thing, exchange.url
       bind waited, timeout
+
   case is-equal(kind, 'timeout')
     halt timeout
       bind thing, exchange.url
       bind waited, exchange.timeout
+
   case is-present(kind)
-    halt outage, bind thing, exchange.url
+    halt outage
+      bind thing, exchange.url
 
   back got
 
@@ -723,12 +837,16 @@ task cancel-exchange
 form http-stream-options
   link high-water-mark, like number
     fall 65536
+
   link chunk-timeout-milliseconds, like number
     fall -1
+
   link overall-timeout-milliseconds, like number
     fall 30000
+
   link redirect, like text
     fall text 'follow'
+
   link strict-utf8, like boolean
     fall false
 
@@ -768,7 +886,7 @@ form http-text-stream, mark shared
     take self
     take chunk-timeout, like number
       fall -2
-    like maybe, like text
+    like maybe text
 
     case self.closed
       back make none
@@ -784,6 +902,7 @@ form http-text-stream, mark shared
           self.high-water-mark
           effective-timeout
           halt kink
+
       firm count, bytes-length(piece)
 
       case is-equal(count, 0)
@@ -796,7 +915,9 @@ form http-text-stream, mark shared
                 take trailing
 
                 case is-present(trailing)
-                  back make some, bind value, trailing
+                  back
+                    make some
+                      bind value, trailing
 
                 back make none
 
@@ -808,7 +929,9 @@ form http-text-stream, mark shared
             firm trailing, self.decoder.finish-lossy()
 
             case is-present(trailing)
-              back make some, bind value, trailing
+              back
+                make some
+                  bind value, trailing
 
             back make none
 
@@ -821,7 +944,9 @@ form http-text-stream, mark shared
               take decoded
 
               case is-present(decoded)
-                back make some, bind value, decoded
+                back
+                  make some
+                    bind value, decoded
 
             case none
               cancel-exchange(self.exchange)
@@ -835,7 +960,9 @@ form http-text-stream, mark shared
           firm decoded, self.decoder.push-lossy(piece)
 
           case is-present(decoded)
-            back make some, bind value, decoded
+            back
+              make some
+                bind value, decoded
 
     back make none
 
@@ -866,10 +993,7 @@ task open-text-stream, mark async
   take url, like text
   take body, like text
     fall text ''
-  take header
-    like hash
-      like text
-      like text
+  take header, like hash text, text
     need false
   take options, like http-stream-options
     fall default-http-stream-options()
@@ -905,7 +1029,7 @@ task read-text-stream-chunk, mark async
   take stream, like http-text-stream
   take chunk-timeout, like number
     fall -2
-  like maybe, like text
+  like maybe text
 
   back
     stream.read-chunk chunk-timeout
@@ -915,6 +1039,5 @@ task read-text-stream-chunk, mark async
 # Cancel and close an open `http-text-stream` idempotently.
 task cancel-text-stream
   take stream, like http-text-stream
-  like void
 
   stream.cancel()

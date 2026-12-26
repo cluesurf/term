@@ -1,5 +1,5 @@
 // Minimal single-level asynchronous directory wrapper for Kotlin over `java.nio.file`
-// handed back through `termLoop.handBack`. Recursive traversal and depth limits live
+// handed back through `fateLoop.handBack`. Recursive traversal and depth limits live
 // once in pure Term (`@fate/base/file/asynchronous/walk`).
 import java.nio.file.Files
 import java.nio.file.LinkOption
@@ -7,7 +7,7 @@ import java.nio.file.Paths
 
 object walkFile {
   suspend fun dirMake(path: String) {
-    termLoop.handBack {
+    fateLoop.handBack {
       try {
         Files.createDirectories(Paths.get(path))
       } catch (_: kotlin.Exception) {
@@ -17,7 +17,7 @@ object walkFile {
   }
 
   suspend fun dirEntries(path: String): MutableList<String> =
-    termLoop.handBack {
+    fateLoop.handBack {
       val out = kotlin.collections.mutableListOf<String>()
       try {
         Files.newDirectoryStream(Paths.get(path)).use { entries ->

@@ -1,0 +1,945 @@
+# Linear-consumption typed resource handle wrappers backed by
+# `mark sole` + `mark hide` ownership and fail-closed state
+# ledgers.
+#
+# Provides five linear resource handles:
+#
+# - `linear-file-handle` (`open-linear-file` / `close-linear-file` / `with-linear-file`)
+# - `linear-socket-handle` (`open-linear-socket` / `close-linear-socket` / `with-linear-socket`)
+# - `linear-transaction-handle` (`begin-linear-transaction` / `commit-linear-transaction`
+#   / `rollback-linear-transaction` / `commit-or-rollback-transaction` / `with-linear-transaction`)
+# - `linear-lock-handle` (`acquire-linear-lock` / `release-linear-lock` / `with-linear-lock`)
+# - `linear-arena-handle` (`create-linear-arena` / `release-linear-arena` / `with-linear-arena`)
+#
+# Compile-time `mark sole` + `mark hide` prevents handle
+# forgery, double-close, and use-after-consume statically; the
+# shared `handle-ledger` and per-handle state cell enforce
+# fail-closed runtime double-close rejection and zero-leak
+# audits.
+
+mark stable
+
+load @fate/base/exception
+  find defect
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find join
+  find list
+
+load @fate/base/loan
+  find loan
+  find loan-mutable
+
+load @fate/base/maybe
+  find maybe
+
+# Structured exception raised on any linear handle protocol
+# violation.
+mold linear-handle-violation, like defect
+  bind note, 'linear resource handle protocol violation'
+  bind mark, 500
+  link violation-kind, like text
+  link handle-kind, like text
+  link handle-label, like text
+  link detail, like text
+
+# Shared ledger recording every live handle so leaks and double
+# closes are detected deterministically.
+form handle-ledger, mark shared
+  link next-id, like number
+  link active-handles, like hash number, text
+  link active-locks, like hash text, number
+  link opened-count, like number
+  link closed-count, like number
+  link committed-count, like number
+  link rolled-back-count, like number
+  link double-close-attempts, like number
+
+# Shared mutable state cell owned inside a single linear handle.
+form handle-state-cell, mark shared
+  link status, like text
+  link buffer, like text
+  link operations, like list text
+  link allocation-count, like number
+
+# Result of auditing a `handle-ledger` for unconsumed handles.
+form handle-leak-report
+  link clean, like boolean
+  link active-count, like number
+  link opened-count, like number
+  link closed-count, like number
+  link committed-count, like number
+  link rolled-back-count, like number
+  link leaked-handles, like list text
+
+# Final disposition of a consumed `linear-transaction-handle`.
+form transaction-outcome
+  case transaction-committed
+    link operation-count, like number
+  case transaction-rolled-back
+    link operation-count, like number
+
+# Linear file handle (`mark sole` + `mark hide`).
+form linear-file-handle
+  mark sole
+  mark private
+  link handle-id, like number
+  link path, like text
+  link writable, like boolean
+  link ledger, like handle-ledger
+  link state, like handle-state-cell
+
+# Linear socket handle (`mark sole` + `mark hide`).
+form linear-socket-handle
+  mark sole
+  mark private
+  link handle-id, like number
+  link endpoint, like text
+  link ledger, like handle-ledger
+  link state, like handle-state-cell
+
+# Linear transaction handle (`mark sole` + `mark hide`).
+form linear-transaction-handle
+  mark sole
+  mark private
+  link handle-id, like number
+  link label, like text
+  link ledger, like handle-ledger
+  link state, like handle-state-cell
+
+# Linear lock handle (`mark sole` + `mark hide`).
+form linear-lock-handle
+  mark sole
+  mark private
+  link handle-id, like number
+  link lock-name, like text
+  link ledger, like handle-ledger
+  link state, like handle-state-cell
+
+# Linear arena handle (`mark sole` + `mark hide`).
+form linear-arena-handle
+  mark sole
+  mark private
+  link handle-id, like number
+  link arena-name, like text
+  link capacity, like number
+  link ledger, like handle-ledger
+  link state, like handle-state-cell
+
+# ---- 1. Ledger lifecycle & leak auditing ----
+
+# Construct an empty `handle-ledger`.
+task make-handle-ledger
+  like handle-ledger
+
+  firm empty-handles, like hash number, text
+    make hash
+
+  firm empty-locks, like hash text, number
+    make hash
+
+  back
+    make handle-ledger
+      bind next-id, 1
+      bind active-handles, empty-handles
+      bind active-locks, empty-locks
+      bind opened-count, 0
+      bind closed-count, 0
+      bind committed-count, 0
+      bind rolled-back-count, 0
+      bind double-close-attempts, 0
+
+task register-handle, mark private
+  take ledger, like handle-ledger
+  take handle-kind, like text
+  take handle-label, like text
+  like number
+
+  firm assigned, ledger.next-id
+
+  save ledger.next-id, add(assigned, 1)
+  save ledger.opened-count, add(ledger.opened-count, 1)
+
+  ledger.active-handles.set(assigned, '{handle-kind}:{handle-label}')
+  back assigned
+
+task make-open-state-cell, mark private
+  like handle-state-cell
+
+  firm empty-operations, like list text
+    make list
+
+  back
+    make handle-state-cell
+      bind status, 'open'
+      bind buffer, ''
+      bind operations, empty-operations
+      bind allocation-count, 0
+
+task require-open-state, mark private
+  take state, like handle-state-cell
+  take handle-kind, like text
+  take handle-label, like text
+
+  case is-different(state.status, 'open')
+    halt linear-handle-violation
+      bind violation-kind, 'use-after-consume'
+      bind handle-kind
+      bind handle-label
+      bind detail
+        '{handle-kind} "{handle-label}" already in state "{state.status}"'
+
+task transition-consume-state, mark private
+  take ledger, like handle-ledger
+  take handle-id, like number
+  take state, like handle-state-cell
+  take handle-kind, like text
+  take handle-label, like text
+  take target-status, like text
+
+  case is-different(state.status, 'open')
+    save ledger.double-close-attempts, add(ledger.double-close-attempts, 1)
+
+    halt linear-handle-violation
+      bind violation-kind, 'double-close'
+      bind handle-kind
+      bind handle-label
+      bind detail
+        '{handle-kind} "{handle-label}" already finalized as "{state.status}"'
+
+  case not(ledger.active-handles.has(handle-id))
+    save ledger.double-close-attempts, add(ledger.double-close-attempts, 1)
+
+    halt linear-handle-violation
+      bind violation-kind, 'double-close'
+      bind handle-kind
+      bind handle-label
+      bind detail
+        '{handle-kind} "{handle-label}" is no longer active in ledger'
+
+  save state.status, target-status
+
+  ledger.active-handles.remove(handle-id)
+
+  save ledger.closed-count, add(ledger.closed-count, 1)
+
+# Audit `ledger` and return every unclosed/leaked handle.
+task audit-handle-ledger
+  take ledger, like handle-ledger
+  like handle-leak-report
+
+  flex leaked, like list text
+    make list
+
+  walk ledger.active-handles.values()
+    take entry
+
+    leaked.push(entry)
+
+  back
+    make handle-leak-report
+      bind clean, is-same(leaked.length, 0)
+      bind active-count, leaked.length
+      bind opened-count, ledger.opened-count
+      bind closed-count, ledger.closed-count
+      bind committed-count, ledger.committed-count
+      bind rolled-back-count, ledger.rolled-back-count
+      bind leaked-handles, leaked
+
+# Fail closed with `linear-handle-violation` if any handle
+# remains open.
+task assert-no-handle-leaks
+  take ledger, like handle-ledger
+
+  firm report, audit-handle-ledger(ledger)
+
+  case not(report.clean)
+    firm summary, join(report.leaked-handles, ', ')
+
+    halt linear-handle-violation
+      bind violation-kind, 'leaked-handle'
+      bind handle-kind, 'ledger'
+      bind handle-label, 'active-handles'
+      bind detail
+        '{report.active-count} unconsumed handle(s) leaked: {summary}'
+
+# Explicitly attempt to close a handle id in the ledger (fails
+# closed on already-closed or unknown handle ids).
+task consume-ledger-handle-id
+  take ledger, like handle-ledger
+  take handle-id, like number
+  take handle-kind, like text
+  take handle-label, like text
+
+  case not(ledger.active-handles.has(handle-id))
+    save ledger.double-close-attempts, add(ledger.double-close-attempts, 1)
+
+    halt linear-handle-violation
+      bind violation-kind, 'double-close'
+      bind handle-kind
+      bind handle-label
+      bind detail
+        'handle id {handle-id} ({handle-kind}:{handle-label}) was already closed or never opened'
+
+  ledger.active-handles.remove(handle-id)
+
+  save ledger.closed-count, add(ledger.closed-count, 1)
+
+# ---- 2. `linear-file-handle` ----
+
+task open-linear-file
+  take ledger, like handle-ledger
+  take path, like text
+  take writable, like boolean
+    fall false
+  like linear-file-handle
+
+  firm assigned
+    register-handle
+      bind ledger
+      bind handle-kind, 'file'
+      bind handle-label, path
+
+  back
+    make linear-file-handle
+      bind handle-id, assigned
+      bind path
+      bind writable
+      bind ledger
+      bind state, make-open-state-cell()
+
+task linear-file-id
+  take borrowed, like loan, like linear-file-handle
+  like number
+
+  back borrowed.value.handle-id
+
+task linear-file-path
+  take borrowed, like loan, like linear-file-handle
+  like text
+
+  back borrowed.value.path
+
+task read-linear-file
+  take borrowed, like loan, like linear-file-handle
+  like text
+
+  require-open-state
+    bind state, borrowed.value.state
+    bind handle-kind, 'file'
+    bind handle-label, borrowed.value.path
+
+  back borrowed.value.state.buffer
+
+task write-linear-file
+  take borrowed, like loan-mutable linear-file-handle
+  take content, like text
+  like number
+
+  require-open-state
+    bind state, borrowed.value.state
+    bind handle-kind, 'file'
+    bind handle-label, borrowed.value.path
+
+  case not(borrowed.value.writable)
+    halt linear-handle-violation
+      bind violation-kind, 'read-only-write'
+      bind handle-kind, 'file'
+      bind handle-label, borrowed.value.path
+      bind detail
+        'cannot write to read-only linear file handle "{borrowed.value.path}"'
+
+  save borrowed.value.state.buffer, content
+
+  borrowed.value.state.operations.push('write')
+  back borrowed.value.state.operations.length
+
+task close-linear-file
+  take handle, like linear-file-handle
+
+  transition-consume-state
+    bind ledger, handle.ledger
+    bind handle-id, handle.handle-id
+    bind state, handle.state
+    bind handle-kind, 'file'
+    bind handle-label, handle.path
+    bind target-status, 'closed'
+
+# Open a linear file handle, lend it mutably to `work`, and
+# always consume it via `close-linear-file` even if `work`
+# raises.
+task with-linear-file
+  suit t
+  take ledger, like handle-ledger
+  take path, like text
+  take writable, like boolean
+  take work
+    like task
+      take borrowed, like loan-mutable linear-file-handle
+      like t
+      halt exception
+  like t
+
+  firm handle
+    open-linear-file
+      bind ledger
+      bind path
+      bind writable
+
+  flex failed, false
+  flex error-detail, ''
+
+  flex outcome, like maybe t
+    make none
+
+  fork
+    mark unsafe
+    firm borrowed
+      make loan-mutable
+        bind value, handle
+
+    firm produced, work(borrowed)
+    save outcome, make some, produced
+
+  halt take
+    take problem
+
+    save failed, true
+    save error-detail, problem.note
+
+  close-linear-file(handle)
+
+  case failed
+    halt linear-handle-violation
+      bind violation-kind, 'scoped-work-failed'
+      bind handle-kind, 'file'
+      bind handle-label, path
+      bind detail, error-detail
+
+  sift outcome
+    case some
+      take value
+      back value
+
+    case none
+      halt linear-handle-violation
+        bind violation-kind, 'missing-outcome'
+        bind handle-kind, 'file'
+        bind handle-label, path
+        bind detail, 'scoped file callback produced no value'
+
+# ---- 3. `linear-socket-handle` ----
+
+task open-linear-socket
+  take ledger, like handle-ledger
+  take endpoint, like text
+  like linear-socket-handle
+
+  firm assigned
+    register-handle
+      bind ledger
+      bind handle-kind, 'socket'
+      bind handle-label, endpoint
+
+  back
+    make linear-socket-handle
+      bind handle-id, assigned
+      bind endpoint
+      bind ledger
+      bind state, make-open-state-cell()
+
+task linear-socket-endpoint
+  take borrowed, like loan, like linear-socket-handle
+  like text
+
+  back borrowed.value.endpoint
+
+task send-linear-socket
+  take borrowed, like loan-mutable linear-socket-handle
+  take payload, like text
+  like number
+
+  require-open-state
+    bind state, borrowed.value.state
+    bind handle-kind, 'socket'
+    bind handle-label, borrowed.value.endpoint
+
+  save borrowed.value.state.buffer, payload
+
+  borrowed.value.state.operations.push('send')
+  back borrowed.value.state.operations.length
+
+task receive-linear-socket
+  take borrowed, like loan, like linear-socket-handle
+  like text
+
+  require-open-state
+    bind state, borrowed.value.state
+    bind handle-kind, 'socket'
+    bind handle-label, borrowed.value.endpoint
+
+  back borrowed.value.state.buffer
+
+task close-linear-socket
+  take handle, like linear-socket-handle
+
+  transition-consume-state
+    bind ledger, handle.ledger
+    bind handle-id, handle.handle-id
+    bind state, handle.state
+    bind handle-kind, 'socket'
+    bind handle-label, handle.endpoint
+    bind target-status, 'closed'
+
+# Open a linear socket handle, lend it mutably to `work`, and
+# always close it cleanly on exit or failure.
+task with-linear-socket
+  suit t
+  take ledger, like handle-ledger
+  take endpoint, like text
+  take work
+    like task
+      take borrowed, like loan-mutable linear-socket-handle
+      like t
+      halt exception
+  like t
+
+  firm handle, open-linear-socket(ledger, endpoint)
+
+  flex failed, false
+  flex error-detail, ''
+
+  flex outcome, like maybe t
+    make none
+
+  fork
+    mark unsafe
+    firm borrowed
+      make loan-mutable
+        bind value, handle
+
+    firm produced, work(borrowed)
+    save outcome, make some, produced
+
+  halt take
+    take problem
+
+    save failed, true
+    save error-detail, problem.note
+
+  close-linear-socket(handle)
+
+  case failed
+    halt linear-handle-violation
+      bind violation-kind, 'scoped-work-failed'
+      bind handle-kind, 'socket'
+      bind handle-label, endpoint
+      bind detail, error-detail
+
+  sift outcome
+    case some
+      take value
+      back value
+
+    case none
+      halt linear-handle-violation
+        bind violation-kind, 'missing-outcome'
+        bind handle-kind, 'socket'
+        bind handle-label, endpoint
+        bind detail, 'scoped socket callback produced no value'
+
+# ---- 4. `linear-transaction-handle` ----
+
+task begin-linear-transaction
+  take ledger, like handle-ledger
+  take label, like text
+  like linear-transaction-handle
+
+  firm assigned
+    register-handle
+      bind ledger
+      bind handle-kind, 'transaction'
+      bind handle-label, label
+
+  back
+    make linear-transaction-handle
+      bind handle-id, assigned
+      bind label
+      bind ledger
+      bind state, make-open-state-cell()
+
+task record-transaction-step
+  take borrowed, like loan-mutable linear-transaction-handle
+  take operation, like text
+  like number
+
+  require-open-state
+    bind state, borrowed.value.state
+    bind handle-kind, 'transaction'
+    bind handle-label, borrowed.value.label
+
+  borrowed.value.state.operations.push(operation)
+  back borrowed.value.state.operations.length
+
+task commit-linear-transaction
+  take handle, like linear-transaction-handle
+  like transaction-outcome
+
+  firm count, handle.state.operations.length
+
+  transition-consume-state
+    bind ledger, handle.ledger
+    bind handle-id, handle.handle-id
+    bind state, handle.state
+    bind handle-kind, 'transaction'
+    bind handle-label, handle.label
+    bind target-status, 'committed'
+
+  save handle.ledger.committed-count
+    add(handle.ledger.committed-count, 1)
+
+  back
+    make transaction-outcome.transaction-committed
+      bind operation-count, count
+
+task rollback-linear-transaction
+  take handle, like linear-transaction-handle
+  like transaction-outcome
+
+  firm count, handle.state.operations.length
+
+  transition-consume-state
+    bind ledger, handle.ledger
+    bind handle-id, handle.handle-id
+    bind state, handle.state
+    bind handle-kind, 'transaction'
+    bind handle-label, handle.label
+    bind target-status, 'rolled-back'
+
+  save handle.ledger.rolled-back-count
+    add(handle.ledger.rolled-back-count, 1)
+
+  back
+    make transaction-outcome.transaction-rolled-back
+      bind operation-count, count
+
+# Consume a `linear-transaction-handle` cleanly as either
+# committed (`should-commit == true`) or rolled back
+# (`should-commit == false`).
+task commit-or-rollback-transaction
+  take handle, like linear-transaction-handle
+  take should-commit, like boolean
+  like transaction-outcome
+
+  fork
+    case should-commit
+      back commit-linear-transaction(handle)
+    miss back rollback-linear-transaction(handle)
+
+# Begin a linear transaction, lend it mutably to `work`, commit
+# on normal completion, or roll back automatically on any
+# failure.
+task with-linear-transaction
+  suit t
+  take ledger, like handle-ledger
+  take label, like text
+  take work
+    like task
+      take borrowed, like loan-mutable linear-transaction-handle
+      like t
+      halt exception
+  like t
+
+  firm handle, begin-linear-transaction(ledger, label)
+
+  flex failed, false
+  flex error-detail, ''
+
+  flex outcome, like maybe t
+    make none
+
+  fork
+    mark unsafe
+    firm borrowed
+      make loan-mutable
+        bind value, handle
+
+    firm produced, work(borrowed)
+    save outcome, make some, produced
+
+  halt take
+    take problem
+
+    save failed, true
+    save error-detail, problem.note
+
+  commit-or-rollback-transaction(handle, not(failed))
+
+  case failed
+    halt linear-handle-violation
+      bind violation-kind, 'transaction-rolled-back'
+      bind handle-kind, 'transaction'
+      bind handle-label, label
+      bind detail, error-detail
+
+  sift outcome
+    case some
+      take value
+      back value
+
+    case none
+      halt linear-handle-violation
+        bind violation-kind, 'missing-outcome'
+        bind handle-kind, 'transaction'
+        bind handle-label, label
+        bind detail, 'scoped transaction callback produced no value'
+
+# ---- 5. `linear-lock-handle` ----
+
+task acquire-linear-lock
+  take ledger, like handle-ledger
+  take lock-name, like text
+  like linear-lock-handle
+
+  case ledger.active-locks.has(lock-name)
+    halt linear-handle-violation
+      bind violation-kind, 'lock-already-held'
+      bind handle-kind, 'lock'
+      bind handle-label, lock-name
+      bind detail, 'lock "{lock-name}" is already held'
+
+  firm assigned
+    register-handle
+      bind ledger
+      bind handle-kind, 'lock'
+      bind handle-label, lock-name
+
+  ledger.active-locks.set(lock-name, assigned)
+
+  back
+    make linear-lock-handle
+      bind handle-id, assigned
+      bind lock-name
+      bind ledger
+      bind state, make-open-state-cell()
+
+task linear-lock-name
+  take borrowed, like loan, like linear-lock-handle
+  like text
+
+  back borrowed.value.lock-name
+
+task release-linear-lock
+  take handle, like linear-lock-handle
+
+  transition-consume-state
+    bind ledger, handle.ledger
+    bind handle-id, handle.handle-id
+    bind state, handle.state
+    bind handle-kind, 'lock'
+    bind handle-label, handle.lock-name
+    bind target-status, 'released'
+
+  handle.ledger.active-locks.remove(handle.lock-name)
+
+# Acquire a linear lock, run `work` while borrowed, and always
+# release it cleanly on exit or failure.
+task with-linear-lock
+  suit t
+  take ledger, like handle-ledger
+  take lock-name, like text
+  take work
+    like task
+      take borrowed, like loan, like linear-lock-handle
+      like t
+      halt exception
+  like t
+
+  firm handle, acquire-linear-lock(ledger, lock-name)
+
+  flex failed, false
+  flex error-detail, ''
+
+  flex outcome, like maybe t
+    make none
+
+  fork
+    mark unsafe
+    firm borrowed
+      make loan
+        bind value, handle
+
+    firm produced, work(borrowed)
+    save outcome, make some, produced
+
+  halt take
+    take problem
+
+    save failed, true
+    save error-detail, problem.note
+
+  release-linear-lock(handle)
+
+  case failed
+    halt linear-handle-violation
+      bind violation-kind, 'scoped-work-failed'
+      bind handle-kind, 'lock'
+      bind handle-label, lock-name
+      bind detail, error-detail
+
+  sift outcome
+    case some
+      take value
+      back value
+
+    case none
+      halt linear-handle-violation
+        bind violation-kind, 'missing-outcome'
+        bind handle-kind, 'lock'
+        bind handle-label, lock-name
+        bind detail, 'scoped lock callback produced no value'
+
+# ---- 6. `linear-arena-handle` ----
+
+task create-linear-arena
+  take ledger, like handle-ledger
+  take arena-name, like text
+  take capacity, like number
+  like linear-arena-handle
+
+  case is-maximum(capacity, 0)
+    halt linear-handle-violation
+      bind violation-kind, 'invalid-capacity'
+      bind handle-kind, 'arena'
+      bind handle-label, arena-name
+      bind detail, 'arena "{arena-name}" capacity must be positive'
+
+  firm assigned
+    register-handle
+      bind ledger
+      bind handle-kind, 'arena'
+      bind handle-label, arena-name
+
+  back
+    make linear-arena-handle
+      bind handle-id, assigned
+      bind arena-name
+      bind capacity
+      bind ledger
+      bind state, make-open-state-cell()
+
+task allocate-linear-arena-slot
+  take borrowed, like loan-mutable linear-arena-handle
+  take label, like text
+  like number
+
+  require-open-state
+    bind state, borrowed.value.state
+    bind handle-kind, 'arena'
+    bind handle-label, borrowed.value.arena-name
+
+  case
+    is-minimum borrowed.value.state.allocation-count
+      borrowed.value.capacity
+
+    halt linear-handle-violation
+      bind violation-kind, 'arena-exhausted'
+      bind handle-kind, 'arena'
+      bind handle-label, borrowed.value.arena-name
+      bind detail
+        'arena "{borrowed.value.arena-name}" exceeded capacity {borrowed.value.capacity}'
+
+  firm slot, borrowed.value.state.allocation-count
+  save borrowed.value.state.allocation-count, add(slot, 1)
+
+  borrowed.value.state.operations.push(label)
+  back slot
+
+task linear-arena-allocated
+  take borrowed, like loan, like linear-arena-handle
+  like number
+
+  require-open-state
+    bind state, borrowed.value.state
+    bind handle-kind, 'arena'
+    bind handle-label, borrowed.value.arena-name
+
+  back borrowed.value.state.allocation-count
+
+task release-linear-arena
+  take handle, like linear-arena-handle
+
+  transition-consume-state
+    bind ledger, handle.ledger
+    bind handle-id, handle.handle-id
+    bind state, handle.state
+    bind handle-kind, 'arena'
+    bind handle-label, handle.arena-name
+    bind target-status, 'released'
+
+  save handle.state.allocation-count, 0
+
+# Create a linear arena, lend it mutably to `work`, and always
+# release it cleanly on exit or failure.
+task with-linear-arena
+  suit t
+  take ledger, like handle-ledger
+  take arena-name, like text
+  take capacity, like number
+  take work
+    like task
+      take borrowed, like loan-mutable linear-arena-handle
+      like t
+      halt exception
+  like t
+
+  firm handle
+    create-linear-arena
+      bind ledger
+      bind arena-name
+      bind capacity
+
+  flex failed, false
+  flex error-detail, ''
+
+  flex outcome, like maybe t
+    make none
+
+  fork
+    mark unsafe
+    firm borrowed
+      make loan-mutable
+        bind value, handle
+
+    firm produced, work(borrowed)
+    save outcome, make some, produced
+
+  halt take
+    take problem
+
+    save failed, true
+    save error-detail, problem.note
+
+  release-linear-arena(handle)
+
+  case failed
+    halt linear-handle-violation
+      bind violation-kind, 'scoped-work-failed'
+      bind handle-kind, 'arena'
+      bind handle-label, arena-name
+      bind detail, error-detail
+
+  sift outcome
+    case some
+      take value
+      back value
+
+    case none
+      halt linear-handle-violation
+        bind violation-kind, 'missing-outcome'
+        bind handle-kind, 'arena'
+        bind handle-label, arena-name
+        bind detail, 'scoped arena callback produced no value'

@@ -106,7 +106,7 @@ function settle(message: Reply): void {
 }
 
 // the cask's exception as the page's own: the carrier the TypeScript backend raises (compile/typescript.ts,
-// `TermException`), so a handler reads `error/form` and `error/note` off a refused command as off any raise. The cask
+// `FateException`), so a handler reads `error/form` and `error/note` off a refused command as off any raise. The cask
 // writes `<form>: <note>` (`out-of-scope: file_read /etc/passwd`), or a bare form (`command-not-allowed`). It was the
 // bare text, which a handler read no field of
 function exceptionOf(text: string): Error {
@@ -119,7 +119,7 @@ function exceptionOf(text: string): Error {
   const note = split ? split[2]! : text
 
   return Object.assign(new Error(note), {
-    name: 'TermException',
+    name: 'FateException',
     host: '',
     form,
     note,

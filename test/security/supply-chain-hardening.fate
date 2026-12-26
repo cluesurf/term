@@ -1,0 +1,1109 @@
+# Paired positive and negative-control supply-chain hardening
+# suite covering SC-4, SC-5, and SC-6:
+#
+# - SC-4 (`deck/command/code/work/need/version/install.fate`):
+#   1. `is-installed` verifies `expect` digest before short-circuiting.
+#   2. `extract-shared` unpacks in pure Fate via `oci/archive`
+#      `unpack-archive` with zero `tar` shellout.
+#   3. Every path in `hash.fate` is validated and confined beneath
+#      the install root (rejecting `..`, leading `/`, `\`, `:`,
+#      control characters, and symlink escapes).
+# - SC-5 (`deck/package/code/registry/fetching.fate`,
+#   `deck/package/code/linking.fate`):
+#   1. Enforces HTTPS (`https://`), rejecting `http://`, `file://`,
+#      `data:`, userinfo `@`, fragments `#`, and loopback/private
+#      hosts unless explicit local test mode.
+#   2. Routes through DNS-pinned `open-exchange-pinned` with manual
+#      redirects stripping `Authorization` and `Cookie` cross-origin.
+#   3. Never leaks raw upstream HTTP error bodies into diagnostics.
+# - SC-6 (`deck/package/code/oci/key-trust.fate`,
+#   `deck/command/code/work/need/installer.fate`):
+#   1. Fails closed when `FATE_TRUSTED_KEYS` is present but malformed
+#      (never falls back to unpinned TOFU).
+#   2. Embeds canonical `@fate` root Ed25519 public key with explicit
+#      key-rotation chain verification.
+#   3. `finish-load` / `verify-load-disk-integrity` re-hashes unpacked
+#      files on disk against `hash.fate` to eliminate TOCTOU tampering.
+
+load @fate/base/boolean
+  find not
+
+load @fate/base/bytes
+  find from-text, name supply-bytes-from-text
+  find to-text, name supply-bytes-to-text
+
+load @fate/base/environment
+  find has-variable, name supply-has-variable
+  find remove-variable, name supply-remove-variable
+  find set-variable, name supply-set-variable
+  find variable, name supply-variable
+
+load @fate/base/file
+  find write-bytes, name supply-write-bytes
+
+load @fate/base/file/blocking
+  find exists, name supply-path-exists
+  find read, name supply-read-text
+  find write-path, name supply-write-text
+
+load @fate/base/file/link
+  find make, name supply-make-link
+
+load @fate/base/file/create
+  find make-folder, name supply-make-folder
+
+load @fate/base/file/remove
+  find remove-all, name supply-remove-all
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/json
+  find from-text, name supply-json-text
+  find make-null, name supply-json-null
+  find make-object, name supply-json-object
+  find set-field, name supply-json-set
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/network/server
+  find start, name supply-start-server
+  find stop, name supply-stop-server
+
+load @fate/base/network/server/request
+  find request, name supply-server-request
+
+load @fate/base/network/server/response
+  find make, name supply-make-response
+  find make-ok, name supply-make-ok
+  find make-status, name supply-make-status
+  find response, name supply-server-response
+  find with-header, name supply-with-header
+
+load @fate/base/path
+  find join, name supply-path-join
+
+load @fate/base/test/temp
+  find temp-folder
+
+load @fate/base/text
+  find contains, name supply-text-contains
+
+load @fate/base/text/unicode
+  find rune-to-text, name supply-rune-to-text
+
+load @fate/command/need/files
+  find install-text
+
+load @fate/command/work/need/installer
+  find verify-load-disk-integrity
+
+load @fate/command/work/need/version/install
+  find confine-install-path
+  find extract-ask
+  find extract-shared
+  find is-installed
+  find is-safe-confined-relative-path
+  find read-file-list
+  find write-file-list
+
+load @fate/package/config-shape
+  find fetch-config
+
+load @fate/package/object/id-signing
+  find generate-keypair
+
+load @fate/package/oci/archive
+  find archive-entry
+  find pack-archive
+
+load @fate/package/oci/key-trust
+  find canonical-fate-root-key
+  find embedded-root-keys
+  find ensure-publisher
+  find is-valid-ed25519-public-key
+  find parse-trusted-keys-spec
+  find rotate-keys
+  find trusted-keys
+  find verify-scope-key-rotation
+
+load @fate/package/oci/registry/transport
+  find blob-query
+  find blob-request
+  find blob-upload
+  find fetched-manifest
+  find manifest-receipt
+  find manifest-request
+  find manifest-upload
+  find oci-transport
+  find referrer-request
+  find sha256-digest
+  find tag-request
+
+load @fate/package/registry/fetching
+  find fetch-tarball
+  find fetch-tarball-with-headers
+  find make-default-fetch-config
+  find registry-allows-loopback
+  find safe-http-status-reason
+  find strip-cross-origin-headers
+  find validate-registry-url
+
+# ---- Shared Test Fixtures ----
+
+form supply-mock-store, mark shared
+  link blobs, like hash text, bytes
+  link manifests, like hash text, fetched-manifest
+
+task make-supply-mock-transport, mark private
+  take store, like supply-mock-store
+  like oci-transport
+
+  firm has-blob
+    task
+      mark async
+      take asked, like blob-query
+      like boolean
+
+      back store.blobs.has(asked.digest)
+
+  firm get-blob
+    task
+      mark async
+      take asked, like blob-request
+      like bytes
+
+      back store.blobs.get(asked.digest)
+
+  firm put-blob
+    task
+      mark async
+      take asked, like blob-upload
+      like text
+
+      store.blobs.set(asked.digest, asked.bytes)
+      back 'uploaded'
+
+  firm get-manifest
+    task
+      mark async
+      take asked, like manifest-request
+      like maybe fetched-manifest
+
+      firm lookup-key, '{asked.repository}:{asked.reference}'
+
+      case store.manifests.has(lookup-key)
+        back make some, store.manifests.get(lookup-key)
+
+      back make none
+
+  firm put-manifest
+    task
+      mark async
+      take asked, like manifest-upload
+      like manifest-receipt
+
+      firm digest, sha256-digest(asked.bytes)
+
+      firm entry
+        make fetched-manifest
+          bind digest
+          bind media-type, asked.media-type
+          bind bytes, asked.bytes
+
+      store.manifests.set('{asked.repository}:{asked.reference}', entry)
+      store.manifests.set('{asked.repository}:{digest}', entry)
+
+      back
+        make manifest-receipt
+          bind digest
+          bind subject-accepted, false
+
+  firm list-tags
+    task
+      mark async
+      take asked, like tag-request
+      like list text
+
+      flex empty, like list text
+        make list
+
+      back empty
+
+  firm referrers
+    task
+      mark async
+      take asked, like referrer-request
+      like maybe list(unknown)
+
+      back make none
+
+  back
+    make oci-transport
+      bind label, 'registry.test'
+      bind has-blob
+      bind get-blob
+      bind put-blob
+      bind get-manifest
+      bind put-manifest
+      bind list-tags
+      bind referrers
+
+task make-empty-mock-store, mark private
+  like supply-mock-store
+
+  flex blobs, like hash text, bytes
+    make hash
+
+  flex manifests, like hash text, fetched-manifest
+    make hash
+
+  back
+    make supply-mock-store
+      bind blobs
+      bind manifests
+
+task make-file-entry, mark private
+  take path, like text
+  take content, like text
+  take executable, like boolean
+  like archive-entry
+
+  firm entry-bytes, supply-bytes-from-text(content)
+
+  back
+    make archive-entry
+      bind path
+      bind kind, 'file'
+      bind executable
+      bind bytes, entry-bytes
+
+task parse-spec-halts, mark private
+  take scope, like text
+  take specification, like text
+  like boolean
+
+  flex halted, false
+
+  fork
+    mark unsafe
+    firm ignored
+      parse-trusted-keys-spec
+        bind scope
+        bind raw, specification
+        bind variable-name, 'FATE_TRUSTED_KEYS'
+
+    case is-above(ignored.length, 0)
+      void
+
+  halt take
+    take _problem
+
+    save halted, true
+
+  back halted
+
+task read-file-list-halts, mark private
+  take file-path, like text
+  like boolean
+
+  flex halted, false
+
+  fork
+    mark unsafe
+    firm ignored, read-file-list(file-path)
+
+    sift ignored
+      case some
+        take _value
+        void
+      case none
+        void
+
+  halt take
+    take _problem
+
+    save halted, true
+
+  back halted
+
+task confine-path-halts, mark private
+  take root, like text
+  take relative-path, like text
+  like boolean
+
+  flex halted, false
+
+  fork
+    mark unsafe
+    firm ignored, confine-install-path(root, relative-path)
+
+    case is-present(ignored)
+      void
+
+  halt take
+    take _problem
+
+    save halted, true
+
+  back halted
+
+# ---- SC-4: Digest Verification, Pure-Fate Unpack, and `hash.fate` Confinement ----
+
+test 'SC-4: is-installed verifies expect digest before short-circuiting on install.fate'
+  firm scratch-home, temp-folder('sc4-installed-home-')
+  firm had-home, supply-has-variable('HOME')
+  firm previous-home, supply-variable('HOME')
+
+  supply-set-variable('HOME', scratch-home)
+
+  firm version, '0.9.1'
+
+  firm recorded-layer
+    'sha256:1111111111111111111111111111111111111111111111111111111111111111'
+
+  firm wrong-digest
+    'sha256:2222222222222222222222222222222222222222222222222222222222222222'
+
+  firm recorded-index
+    'sha256:3333333333333333333333333333333333333333333333333333333333333333'
+
+  firm version-directory
+    supply-path-join(scratch-home, '.base/@fate/code/code/{version}')
+
+  firm manifest-path, supply-path-join(version-directory, 'install.fate')
+  firm index-path, supply-path-join(version-directory, 'index.digest')
+
+  supply-make-folder(version-directory)
+
+  supply-write-text manifest-path
+    install-text
+      bind version
+      bind platform, 'darwin-arm64'
+      bind hash, recorded-layer
+
+  # Positive controls: unpinned check and matching digest
+  # succeed.
+  firm unpinned-ok, is-installed(version)
+
+  firm matching-layer-ok
+    is-installed version, make some, recorded-layer
+
+  # Negative control: mismatched expect digest MUST return false
+  # so reinstall runs.
+  firm mismatched-expect-ok
+    is-installed version, make some, wrong-digest
+
+  # Index pin recorded alongside install.fate matches its own
+  # digest only.
+  supply-write-text(index-path, '{recorded-index}\n')
+
+  firm matching-index-ok
+    is-installed version, make some, recorded-index
+
+  firm wrong-index-ok
+    is-installed version, make some, wrong-digest
+
+  # Negative control: version mismatch inside install.fate fails
+  # pinned check.
+  supply-write-text manifest-path
+    install-text
+      bind version, '0.8.0'
+      bind platform, 'darwin-arm64'
+      bind hash, recorded-layer
+
+  firm wrong-version-ok
+    is-installed version, make some, recorded-layer
+
+  fork
+    case had-home
+      supply-set-variable('HOME', previous-home)
+    miss
+      supply-remove-variable('HOME')
+
+  want unpinned-ok
+  want matching-layer-ok
+  want not(mismatched-expect-ok)
+  want matching-index-ok
+  want not(wrong-index-ok)
+  want not(wrong-version-ok)
+
+test 'SC-4: hash.fate path validation rejects traversal, absolute, backslash, drive, control, and symlink escapes'
+  firm scratch-root, temp-folder('sc4-confinement-')
+  firm inside-directory, supply-path-join(scratch-root, 'install-root')
+  firm outside-file, supply-path-join(scratch-root, 'outside-secret.txt')
+
+  supply-make-folder(inside-directory)
+  supply-write-text(outside-file, 'secret-outside')
+
+  # Positive controls: clean relative paths pass validation and
+  # confinement.
+  want is-safe-confined-relative-path('call/fate')
+  want is-safe-confined-relative-path('deck/base/code/list.fate')
+  want not(confine-path-halts(inside-directory, 'call/fate'))
+
+  # Negative controls: traversal, absolute path, backslash,
+  # drive colon, control bytes.
+  firm newline-character, supply-rune-to-text(10)
+  firm nul-character, supply-rune-to-text(0)
+
+  want not(is-safe-confined-relative-path('../escape.txt'))
+  want not(is-safe-confined-relative-path('a/../../escape.txt'))
+  want not(is-safe-confined-relative-path('/etc/passwd'))
+  want not(is-safe-confined-relative-path('sub\\evil.txt'))
+  want not(is-safe-confined-relative-path('C:evil.txt'))
+  want not(is-safe-confined-relative-path('bad{newline-character}path'))
+  want not(is-safe-confined-relative-path('bad{nul-character}path'))
+  want not(is-safe-confined-relative-path('./call/fate'))
+  want not(is-safe-confined-relative-path(''))
+
+  # Negative control: symlink escaping install root is rejected.
+  firm escape-link, supply-path-join(inside-directory, 'escape-link')
+
+  supply-make-link(outside-file, escape-link)
+
+  want confine-path-halts(inside-directory, 'escape-link')
+
+  # Negative control: `read-file-list` fails closed on `../`
+  # path inside `hash.fate`.
+  firm hostile-hash-file, supply-path-join(inside-directory, 'hash.fate')
+
+  firm hostile-manifest
+    text
+      file '../outside-secret.txt'
+        hash 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+        mode '644'
+
+  supply-write-text(hostile-hash-file, hostile-manifest)
+
+  want read-file-list-halts(hostile-hash-file)
+
+test 'SC-4: pure-Fate extract-shared unpacks valid archives and rejects hostile hash.fate traversal'
+  firm scratch-root, temp-folder('sc4-extract-')
+  firm archive-path, supply-path-join(scratch-root, 'release.tar.gz')
+  firm destination-directory, supply-path-join(scratch-root, 'unpacked')
+  firm source-directory, supply-path-join(scratch-root, 'staged/fate')
+
+  supply-make-folder(supply-path-join(source-directory, 'call'))
+  supply-make-folder(destination-directory)
+
+  supply-write-text supply-path-join(source-directory, 'call/fate')
+    '#!/bin/sh\necho ok\n'
+
+  write-file-list(source-directory)
+
+  firm hash-manifest-text
+    supply-read-text(supply-path-join(source-directory, 'hash.fate'))
+
+  flex entries, like list archive-entry
+    make list
+
+  entries.push
+    make-file-entry
+      bind path, 'fate/call/fate'
+      bind content, '#!/bin/sh\necho ok\n'
+      bind executable, true
+
+  entries.push
+    make-file-entry
+      bind path, 'fate/hash.fate'
+      bind content, hash-manifest-text
+      bind executable, false
+
+  firm packed-bytes, pack-archive(entries)
+
+  supply-write-bytes(archive-path, packed-bytes)
+
+  flex empty-others, like list text
+    make list
+
+  firm shared-outcome
+    extract-shared
+      make extract-ask
+        bind archive, archive-path
+        bind into, destination-directory
+        bind others, empty-others
+
+  want is-same(shared-outcome.files, 0)
+  want
+    supply-path-exists
+      supply-path-join(destination-directory, 'fate/call/fate')
+  want
+    is-same
+      supply-read-text(supply-path-join(destination-directory, 'fate/call/fate'))
+      '#!/bin/sh\necho ok\n'
+
+  # Negative control: archive whose `hash.fate` names
+  # `../outside.txt` halts fail-closed.
+  firm hostile-archive-path
+    supply-path-join(scratch-root, 'hostile.tar.gz')
+
+  firm hostile-destination, supply-path-join(scratch-root, 'hostile-out')
+
+  supply-make-folder(hostile-destination)
+
+  flex hostile-entries, like list archive-entry
+    make list
+
+  firm hostile-hash-body
+    text
+      file '../outside.txt'
+        hash 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+        mode '644'
+
+  hostile-entries.push
+    make-file-entry
+      bind path, 'fate/hash.fate'
+      bind content, hostile-hash-body
+      bind executable, false
+
+  supply-write-bytes(hostile-archive-path, pack-archive(hostile-entries))
+
+  flex extract-halted, false
+
+  fork
+    mark unsafe
+    firm ignored
+      extract-shared
+        make extract-ask
+          bind archive, hostile-archive-path
+          bind into, hostile-destination
+          bind others, empty-others
+
+    case is-above(ignored.files, -1)
+      void
+
+  halt take
+    take _problem
+
+    save extract-halted, true
+
+  want extract-halted
+  want
+    not(supply-path-exists(supply-path-join(scratch-root, 'outside.txt')))
+
+# ---- SC-5: Registry HTTPS, SSRF, Cross-Origin Auth Stripping, and Error Scrubbing ----
+
+test 'SC-5: registry URL validator enforces HTTPS and blocks http, file, data, userinfo, fragment, and SSRF targets'
+  # Positive control: clean HTTPS public registry URL passes.
+  firm valid-url
+    validate-registry-url 'https://registry.npmjs.org/@fate/base/-/base-1.0.0.tgz'
+      false
+
+  want valid-url.okay
+  want is-same(valid-url.scheme, 'https')
+  want is-same(valid-url.host, 'registry.npmjs.org')
+
+  # Negative controls under default production policy
+  # (`allow-loopback = false`).
+  want
+    not validate-registry-url('http://registry.npmjs.org/pkg.tgz', false).okay
+  want not(validate-registry-url('file:///etc/passwd', false).okay)
+  want
+    not validate-registry-url('data:application/octet-stream;base64,AAAA', false).okay
+  want
+    not validate-registry-url('https://user:secret@registry.npmjs.org/pkg.tgz', false).okay
+  want
+    not validate-registry-url('https://registry.npmjs.org/pkg.tgz#fragment', false).okay
+  want
+    not validate-registry-url('https://169.254.169.254#registry.npmjs.org', false).okay
+  want
+    not validate-registry-url('https://169.254.169.254/latest/meta-data/', false).okay
+  want not(validate-registry-url('https://10.0.0.1/pkg.tgz', false).okay)
+  want
+    not(validate-registry-url('http://127.0.0.1:8080/pkg.tgz', false).okay)
+  want not(validate-registry-url('https://127.0.0.1/pkg.tgz', false).okay)
+  want
+    not(validate-registry-url('http://localhost:8080/pkg.tgz', false).okay)
+  want not(validate-registry-url('http://[::1]:8080/pkg.tgz', false).okay)
+
+  # Even in explicit local test mode (`allow-loopback = true`),
+  # non-loopback HTTP, fragments, userinfo, file:, data:, and
+  # metadata endpoints remain blocked.
+  want validate-registry-url('http://127.0.0.1:8080/pkg.tgz', true).okay
+  want
+    not validate-registry-url('http://registry.npmjs.org/pkg.tgz', true).okay
+  want
+    not validate-registry-url('https://169.254.169.254/latest/meta-data/', true).okay
+  want
+    not validate-registry-url('http://127.0.0.1:8080/pkg.tgz#frag', true).okay
+  want
+    not validate-registry-url('http://user@127.0.0.1:8080/pkg.tgz', true).okay
+  want not(validate-registry-url('file:///etc/passwd', true).okay)
+
+  # Default fetch configuration keeps loopback disabled and
+  # rejects loopback tarball URLs.
+  firm default-configuration, make-default-fetch-config()
+
+  want not(registry-allows-loopback(default-configuration))
+
+  flex tarball-halted, false
+
+  fork
+    mark unsafe
+    firm ignored
+      fetch-tarball('http://127.0.0.1:9/pkg.tgz', default-configuration)
+
+    case is-present(supply-bytes-to-text(ignored))
+      void
+
+  halt take
+    take _problem
+
+    save tarball-halted, true
+
+  want tarball-halted
+
+  # Cross-origin header stripping unit check.
+  flex raw-headers, like hash text, text
+    make hash
+
+  raw-headers.set('Authorization', 'Bearer secret-token')
+  raw-headers.set('Cookie', 'session=secret')
+  raw-headers.set('Accept', 'application/octet-stream')
+
+  firm same-origin-headers
+    strip-cross-origin-headers
+      bind headers, raw-headers
+      bind current-origin, 'https://registry.example'
+      bind next-origin, 'https://registry.example'
+
+  firm cross-origin-headers
+    strip-cross-origin-headers
+      bind headers, raw-headers
+      bind current-origin, 'https://registry.example'
+      bind next-origin, 'https://storage.example'
+
+  want same-origin-headers.has('Authorization')
+  want same-origin-headers.has('Cookie')
+  want not(cross-origin-headers.has('Authorization'))
+  want not(cross-origin-headers.has('Cookie'))
+  want cross-origin-headers.has('Accept')
+  want is-same(safe-http-status-reason(500), 'internal server error')
+
+test 'SC-5: live fetch-tarball strips Authorization cross-origin and scrubs raw HTTP error bodies'
+  firm target-handler
+    task
+      take asked, like supply-server-request
+      like supply-server-response
+
+      case is-same(asked.path, '/check-auth')
+        case asked.headers.has('authorization')
+          back supply-make-ok('leaked-auth')
+
+        back supply-make-ok('stripped-ok')
+
+      back supply-make-status(404)
+
+  firm secondary-server
+    supply-start-server
+      bind port, 0
+      bind host, '127.0.0.1'
+      bind handler, target-handler
+
+  firm secondary-port, secondary-server.port
+
+  firm primary-handler
+    task
+      take asked, like supply-server-request
+      like supply-server-response
+
+      case is-same(asked.path, '/redirect-cross-origin')
+        back
+          supply-with-header
+            bind response, supply-make-status(302)
+            bind name, 'location'
+            bind value, 'http://127.0.0.1:{secondary-port}/check-auth'
+
+      case is-same(asked.path, '/redirect-metadata')
+        back
+          supply-with-header
+            bind response, supply-make-status(302)
+            bind name, 'location'
+            bind value, 'http://169.254.169.254/latest/meta-data/'
+
+      case is-same(asked.path, '/secret-error')
+        back supply-make-response(500, 'TOP_SECRET_UPSTREAM_BODY_CANARY_9911')
+
+      back supply-make-status(404)
+
+  firm primary-server
+    supply-start-server
+      bind port, 0
+      bind host, '127.0.0.1'
+      bind handler, primary-handler
+
+  firm primary-port, primary-server.port
+  flex local-configuration, make-default-fetch-config()
+  save local-configuration.registry, 'http://127.0.0.1:{primary-port}'
+
+  # Positive security control: cross-origin redirect strips
+  # Authorization header.
+  flex auth-headers, like hash text, text
+    make hash
+
+  auth-headers.set('Authorization', 'Bearer super-secret-registry-token')
+
+  firm redirect-bytes
+    fetch-tarball-with-headers
+      bind url, 'http://127.0.0.1:{primary-port}/redirect-cross-origin'
+      bind headers, auth-headers
+      bind config, local-configuration
+
+  firm redirect-body, supply-bytes-to-text(redirect-bytes)
+
+  # Negative control 1: non-2xx upstream response NEVER leaks
+  # raw error body into diagnostics.
+  flex error-detail, ''
+  flex error-status, 0
+
+  fork
+    mark unsafe
+    firm ignored
+      fetch-tarball 'http://127.0.0.1:{primary-port}/secret-error'
+        local-configuration
+
+    case is-present(supply-bytes-to-text(ignored))
+      void
+
+  halt take
+    take problem
+
+    save error-detail, '{problem.link.detail}'
+    save error-status, problem.link.status
+
+  # Negative control 2: redirect to cloud metadata endpoint is
+  # blocked.
+  flex metadata-redirect-blocked, false
+
+  fork
+    mark unsafe
+    firm ignored
+      fetch-tarball 'http://127.0.0.1:{primary-port}/redirect-metadata'
+        local-configuration
+
+    case is-present(supply-bytes-to-text(ignored))
+      void
+
+  halt take
+    take _problem
+
+    save metadata-redirect-blocked, true
+
+  supply-stop-server(primary-server)
+  supply-stop-server(secondary-server)
+
+  want is-same(redirect-body, 'stripped-ok')
+  want is-same(error-status, 500)
+  want supply-text-contains(error-detail, 'HTTP 500')
+  want
+    not
+      supply-text-contains(error-detail, 'TOP_SECRET_UPSTREAM_BODY_CANARY_9911')
+  want metadata-redirect-blocked
+
+# ---- SC-6: Fail-Closed `FATE_TRUSTED_KEYS`, Embedded `@fate` Root Key, and On-Disk Re-Hashing ----
+
+test 'SC-6: malformed FATE_TRUSTED_KEYS fails closed and embedded @fate root key anchors rotation'
+  firm canonical-key, canonical-fate-root-key()
+  firm fate-roots, embedded-root-keys('@fate')
+  firm other-roots, embedded-root-keys('@other')
+
+  # Embedded canonical `@fate` root Ed25519 public key matches
+  # `fate.surf/load`.
+  want
+    is-same canonical-key
+      'MCowBQYDK2VwAyEA/zp/moGhIiplcN5yUkud3b1ejlmwDIk77GKN2rYmxYA='
+  want is-valid-ed25519-public-key(canonical-key)
+  want is-same(fate-roots.length, 1)
+  want is-same(other-roots.length, 0)
+
+  # Positive control: well-formed `FATE_TRUSTED_KEYS` parses
+  # cleanly.
+  firm parsed-valid
+    parse-trusted-keys-spec
+      bind scope, '@fate'
+      bind raw, '@fate={canonical-key}'
+      bind variable-name, 'FATE_TRUSTED_KEYS'
+
+  want is-same(parsed-valid.length, 1)
+  want is-same(parsed-valid.get(0), canonical-key)
+
+  # Negative controls: malformed `FATE_TRUSTED_KEYS` MUST halt
+  # fail-closed (never TOFU).
+  want parse-spec-halts('@fate', '@fate=not-a-valid-key')
+  want parse-spec-halts('@fate', 'garbage-without-equals')
+  want parse-spec-halts('@fate', '@fate=')
+  want parse-spec-halts('@fate', '   ')
+  want
+    parse-spec-halts('@fate', '@fate={canonical-key},corrupt-second-key')
+
+  # Negative control on `trusted-keys`: malformed env object
+  # fails closed instead of falling back.
+  firm empty-store, make-empty-mock-store()
+  firm empty-transport, make-supply-mock-transport(empty-store)
+  firm trust-directory, temp-folder('sc6-trust-')
+  flex malformed-env, supply-json-object()
+
+  supply-json-set malformed-env
+    'FATE_TRUSTED_KEYS'
+    supply-json-text('@fate=not-a-valid-key')
+
+  flex malformed-env-halted, false
+
+  fork
+    mark unsafe
+    firm ignored
+      trusted-keys
+        bind transport, empty-transport
+        bind repository, 'cluesurf/fate/name'
+        bind scope, '@fate'
+        bind host, 'ghcr.io'
+        bind trust-dir, trust-directory
+        bind env, malformed-env
+
+    sift ignored
+      case some
+        take _value
+        void
+      case none
+        void
+
+  halt take
+    take _problem
+
+    save malformed-env-halted, true
+
+  want malformed-env-halted
+
+  # Positive control: `@fate` with empty registry falls back to
+  # embedded canonical root key.
+  firm root-trust
+    trusted-keys
+      bind transport, empty-transport
+      bind repository, 'cluesurf/fate/name'
+      bind scope, '@fate'
+      bind host, 'ghcr.io'
+      bind trust-dir, trust-directory
+      bind env, supply-json-null()
+
+  flex root-trust-ok, false
+
+  sift root-trust
+    case some
+      take result
+
+      save root-trust-ok
+        and
+          is-same(result.source, 'embedded-root')
+          is-same(result.keys.length, 1)
+          is-same(result.keys.get(0), canonical-key)
+
+    case none
+      save root-trust-ok, false
+
+  want root-trust-ok
+
+  # Negative control: rogue self-signed `@fate` key set on first
+  # use is REJECTED (no TOFU).
+  firm rogue-store, make-empty-mock-store()
+  firm rogue-transport, make-supply-mock-transport(rogue-store)
+  firm rogue-trust-directory, temp-folder('sc6-rogue-trust-')
+  firm rogue-pair, generate-keypair()
+
+  ensure-publisher
+    bind transport, rogue-transport
+    bind repository, 'cluesurf/fate/name'
+    bind scope, '@fate'
+    bind keypair, rogue-pair
+
+  flex rogue-rejected, false
+
+  fork
+    mark unsafe
+    firm ignored
+      trusted-keys
+        bind transport, rogue-transport
+        bind repository, 'cluesurf/fate/name'
+        bind scope, '@fate'
+        bind host, 'ghcr.io'
+        bind trust-dir, rogue-trust-directory
+        bind env, supply-json-null()
+
+    sift ignored
+      case some
+        take _value
+        void
+      case none
+        void
+
+  halt take
+    take _problem
+
+    save rogue-rejected, true
+
+  want rogue-rejected
+  want
+    not
+      supply-path-exists(supply-path-join(rogue-trust-directory, 'ghcr.io/cluesurf_fate_name._fate.json'))
+
+  # Positive and negative rotation chain controls anchored to a
+  # root key.
+  firm rotation-store, make-empty-mock-store()
+  firm rotation-transport, make-supply-mock-transport(rotation-store)
+  firm root-pair, generate-keypair()
+  firm rotated-pair, generate-keypair()
+
+  flex empty-keys, like list text
+    make list
+
+  flex added-keys, like list text
+    make list
+
+  flex removed-keys, like list text
+    make list
+
+  added-keys.push(rotated-pair.public-key)
+  removed-keys.push(root-pair.public-key)
+
+  ensure-publisher
+    bind transport, rotation-transport
+    bind repository, 'acme/name'
+    bind scope, '@acme'
+    bind keypair, root-pair
+
+  rotate-keys
+    bind transport, rotation-transport
+    bind repository, 'acme/name'
+    bind scope, '@acme'
+    bind keypair, root-pair
+    bind add, added-keys
+    bind remove, empty-keys
+
+  rotate-keys
+    bind transport, rotation-transport
+    bind repository, 'acme/name'
+    bind scope, '@acme'
+    bind keypair, rotated-pair
+    bind add, empty-keys
+    bind remove, removed-keys
+
+  flex expected-roots, like list text
+    make list
+
+  expected-roots.push(root-pair.public-key)
+
+  firm valid-rotation-ok
+    verify-scope-key-rotation
+      bind transport, rotation-transport
+      bind repository, 'acme/name'
+      bind scope, '@acme'
+      bind root-keys, expected-roots
+
+  want valid-rotation-ok
+
+  flex wrong-roots, like list text
+    make list
+
+  wrong-roots.push(rogue-pair.public-key)
+
+  flex unanchored-rotation-halted, false
+
+  fork
+    mark unsafe
+    firm ignored
+      verify-scope-key-rotation
+        bind transport, rotation-transport
+        bind repository, 'acme/name'
+        bind scope, '@acme'
+        bind root-keys, wrong-roots
+
+    case ignored
+      void
+
+  halt take
+    take _problem
+
+    save unanchored-rotation-halted, true
+
+  want unanchored-rotation-halted
+
+test 'SC-6: finish-load disk integrity verifier detects tampered, missing, symlinked, and traversal files'
+  firm scratch-root, temp-folder('sc6-disk-verify-')
+  firm fake-home, supply-path-join(scratch-root, 'home')
+  firm version, '0.9.2'
+  firm payload-root, supply-path-join(fake-home, 'code/{version}/fate')
+  firm binary-path, supply-path-join(payload-root, 'call/fate')
+
+  firm module-path
+    supply-path-join(payload-root, 'deck/base/code/list.fate')
+
+  firm hash-file-path, supply-path-join(payload-root, 'hash.fate')
+
+  supply-make-folder(supply-path-join(payload-root, 'call'))
+  supply-make-folder(supply-path-join(payload-root, 'deck/base/code'))
+  supply-write-text(binary-path, '#!/bin/sh\necho fate-binary\n')
+  supply-write-text(module-path, 'task zero\n  like number\n  back 0\n')
+  write-file-list(payload-root)
+
+  # Positive control: untouched unpacked payload verifies
+  # cleanly.
+  firm clean-check, verify-load-disk-integrity(fake-home, version)
+
+  want clean-check.ok
+  want is-same(clean-check.verified-files, 2)
+
+  # Negative control 1 (TOCTOU): tampering with one byte of an
+  # unpacked file fails verification.
+  supply-write-text(binary-path, '#!/bin/sh\necho tampered-binary\n')
+
+  firm tampered-check, verify-load-disk-integrity(fake-home, version)
+
+  want not(tampered-check.ok)
+  want supply-text-contains(tampered-check.reason, 'digest mismatch')
+
+  # Restore binary and verify symlink swap is rejected.
+  supply-remove-all(binary-path)
+
+  firm outside-payload, supply-path-join(scratch-root, 'outside.sh')
+
+  supply-write-text(outside-payload, '#!/bin/sh\necho fate-binary\n')
+  supply-make-link(outside-payload, binary-path)
+
+  firm symlink-check, verify-load-disk-integrity(fake-home, version)
+
+  want not(symlink-check.ok)
+
+  # Negative control 3: missing unpacked file listed in
+  # `hash.fate` fails verification.
+  supply-remove-all(binary-path)
+
+  firm missing-check, verify-load-disk-integrity(fake-home, version)
+
+  want not(missing-check.ok)
+  want supply-text-contains(missing-check.reason, 'missing')
+
+  # Negative control 4: traversal entry inside `hash.fate` fails
+  # closed.
+  firm traversal-manifest
+    text
+      file '../outside.sh'
+        hash 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc'
+        mode '755'
+
+  supply-write-text(hash-file-path, traversal-manifest)
+
+  firm traversal-check, verify-load-disk-integrity(fake-home, version)
+
+  want not(traversal-check.ok)
+
+  # Negative control 5: missing `hash.fate` fails closed.
+  supply-remove-all(hash-file-path)
+
+  firm missing-manifest-check
+    verify-load-disk-integrity(fake-home, version)
+
+  want not(missing-manifest-check.ok)

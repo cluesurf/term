@@ -10,7 +10,7 @@
 // to its end on a daemon thread of its own into a buffer that `line`, `anyLine` and `rest` take from, and every line a
 // reader completes takes the next number of the child's count, its mark, so `anyLine` answers the lines of both streams
 // in the order they arrived. A last line with no newline arrives when its stream ends. Every wait here is a poll beside
-// `termSleep`, a timer of the program's loop, so the program's other jobs run while one waits on a child. `limit`
+// `fateSleep`, a timer of the program's loop, so the program's other jobs run while one waits on a child. `limit`
 // (milliseconds, 0 or below none) ends the child with TERM, then KILL 2000 ms later, from a daemon thread that sleeps
 // until then, and `group` makes the child lead a new session and process group (POSIX_SPAWN_SETSID, as node's
 // `detached`), so the limit and `stop` signal the whole group. A group child not yet reaped is sent KILL, its whole
@@ -554,7 +554,7 @@ object childProcess {
             if (got != null) {
                 return got
             }
-            termSleep(2L)
+            fateSleep(2L)
         }
     }
 
@@ -587,7 +587,7 @@ object childProcess {
             if (got != null) {
                 return got
             }
-            termSleep(2L)
+            fateSleep(2L)
         }
     }
 
@@ -603,7 +603,7 @@ object childProcess {
             if (got != null) {
                 return got
             }
-            termSleep(2L)
+            fateSleep(2L)
         }
     }
 
@@ -621,7 +621,7 @@ object childProcess {
             if (deadline >= 0L && System.nanoTime() >= deadline) {
                 return ByteArray(0)
             }
-            termSleep(2L)
+            fateSleep(2L)
         }
     }
 
@@ -707,7 +707,7 @@ object childProcess {
                 closeFd(fd)
                 return answer
             }
-            termSleep(5L)
+            fateSleep(5L)
         }
     }
 

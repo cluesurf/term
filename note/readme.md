@@ -1,115 +1,97 @@
-# Term Reference for AI Agents
+# Fate Reference for AI Agents
 
-**Term** is a statically typed, formally verified language written in
-`.term` files that compiles to readable TypeScript (`node`), Rust
-(`rust`), Swift (`swift`), and Kotlin (`kotlin`) with no virtual machine
-or custom rendering engine.
+**Fate** is a self-hosted, statically typed, formally verified language written in `.fate` files that compiles to readable TypeScript (`node`), Rust (`rust`), Swift (`swift`), and Kotlin (`kotlin`) with no virtual machine or custom rendering engine.
 
 Canonical URL:
 `https://github.com/cluesurf/fate/blob/make/note/readme.md`
 
+See also [SKILL.md](../SKILL.md) for the compact quick-reference, [THREAT_MODEL.md](../THREAT_MODEL.md) for the three-tier verification and TCB specification, and [SECURITY.md](../SECURITY.md) for vulnerability disclosure.
+
 ## 30-second mental model
 
-- **One indentation tree everywhere**: code, manifests (`deck.term`),
-  roles (`role.term`), lockfiles (`lock.term`), data, UI views, and
-  grammars all parse into the same generic tree before dialect lowering
-  (`mine`/`mint`).
-- **Three syntax layout rules**: a space nests one level, a comma pops
-  one level (never past the line head or enclosing `(...)`), and 2-space
-  indentation nests children beneath a line. Literals (`'...'`, `42`)
-  and closed calls `f(a, b)` open no level.
-- **No infix operators in ordinary code**: `+`, `<`, `&&` are named
-  built-in calls (`add(a, b)`, `is-below(a, b)`, `and(a, b)`). No
-  precedence ambiguity. Use `role note, a + b * c` when infix math
-  notation is clearer.
-- **Consistent cross-backend semantics**: `number` truncates integer
-  division toward zero and halts uncatchably on overflow (`±(2^53 - 1)`
-  TS, signed `i64` native). Hashes preserve insertion order. `is-equal`
-  compares forms structurally by default (`mark shared` opts into
-  identity equality).
-- **Checked exceptions and automatic async**: `halt <form>` raises typed
-  exceptions checked over the call graph (`halt <form>` on signatures),
-  caught via `fork` + `mark unsafe` + `halt take`. Tasks with
-  `mark async` await automatically at call sites (`tick` spawns without
-  waiting).
-- **Incremental formal proofs**: `term build` enforces types,
-  `have`/`must` contracts, `mark sole` ownership, `mark hide`
-  construction caps, and `rule` theorems. `term prove` gates automatic
-  list-bounds, non-zero divisor, and loop-termination obligations
-  (`--lean` re-checks pure claims in Lean 4).
+- **One indentation tree everywhere**: code, manifests (`deck.fate`), roles (`base/role.fate`), lockfiles (`lock.fate`), data, UI views, stylesheets (`look`), serializers (`lace`), and grammars (`mine`/`mint`) all parse into the same generic tree before dialect lowering.
+- **Three syntax layout rules**: a space nests one level, a comma closes one level to a sibling (never past the line head or enclosing `(...)`), and 2-space indentation nests children beneath a line. Literals (`'...'`, `42`) and closed calls `f(a, b)` open no level.
+- **No infix operators in ordinary code**: arithmetic, comparison, and boolean logic are named calls (`add(a, b)`, `is-below(a, b)`, `and(a, b)`). Use `math(...)` or `role note` when infix math notation is clearer.
+- **Consistent cross-backend semantics**: `number` truncates integer division toward zero and halts uncatchably on overflow (`±(2^53 - 1)` on TS, signed `i64` on native targets). Hashes preserve insertion order. `is-equal` compares forms structurally by default (`mark shared` opts into identity equality).
+- **Typed effects and checked exceptions**: `mask` and `need` declare explicit effect capabilities (`@fate/base/effect`, deterministic test layers under `@fate/base/capability/*`). `mold` and `halt <form>` raise typed exceptions tracked across call graphs and caught via `fork` + `mark unsafe` + `halt take`. Tasks marked `mark async` await automatically at call sites (`tick` spawns concurrently).
+- **Incremental formal proofs**: `fate build` enforces types, strict `unknown` narrowing, `lead`/`land`/`hold`/`fall` contracts, `mark sole` ownership, `@fate/base/loan` borrows, `mark hide` encapsulation, and `rule` theorems. `fate prove` gates automatic list-bounds, non-zero divisor, fixed-width range, and termination obligations, with exact-BigInt certificate replay (`cert-tcb.fate`), dual micro-kernel checking, and optional Lean 4 export (`fate prove --lean`).
 
-| Concept               | Term syntax                                    | Notes                                      |
-| --------------------- | ---------------------------------------------- | ------------------------------------------ |
-| Function & return     | `task`, `take`, `like`, `back`                 | Bare `like T` is the return type           |
-| Binding & mutation    | `firm`, `flex`, `save`                         | `firm` immutable, `flex` mutable, `save` reassigns `flex` |
-| Record / tagged union | `form` with `link` / `case`                    | Construct with `make`, `bind`, `slot`      |
-| Pattern match         | `sift`, `case`, `link`, `miss`                 | Exhaustive on `form` and caught errors     |
-| Branching             | `fork test`, `hold`, `hook test`, `miss`       | Conditions must be `boolean`               |
-| Loops                 | `walk xs`, `walk size`, `walk test`            | `turn next` continues, `halt` breaks       |
-| Exceptions            | `halt`, `fork` (`mark unsafe`), `halt take`    | Stops (`__TermStop`/panic) are uncatchable |
-| Modules               | `load <path>`, `find <sym>, name <alias>`      | Module-scoped resolution, `mark private`   |
-| Generics & traits     | `head t, need <mask>`, `mask`, `wear`, `suit`  | Nominal masks, dict-passed on TS           |
-| Contracts & proofs    | `have`, `must`, `down`, `rule`, `seat`, `show` | Proved ahead of time and erased            |
-
-## Declarative first (never fall back to imperative boilerplate)
-
-Term ships built-in declarative DSLs for CLIs, web/native UI, CSS styling, macros, and parsers. Always use them instead of falling back to Python/JS/Go string-concat or manual loops:
-
-| Task | Always use in Term | Never write |
+| Concept | Fate 4.0+ syntax | Notes |
 | --- | --- | --- |
-| CLI commands, flags, and `--help` | Declarative `hook` / `slot` / `take` with `#` doc comments ([applications.md](./applications.md)) | Hand-rolled `argv` loops or manual `print-usage` functions |
-| Web pages, REST routes, and native UI | Declarative `view` and `@fate/application` `hook /path` routes (`task get`/`post`/`patch`/`delete`) ([applications.md](./applications.md)) | Manual `if path == ...` dispatch or raw HTML string concatenation |
-| CSS and component styling | Term's declarative `style` DSL ([applications.md](./applications.md)) | Raw `<style>` CSS strings |
+| Function and return | `task`, `take`, `like`, `back` | Bare `like T` declares the return type |
+| Binding and mutation | `firm`, `flex`, `save` | `firm` immutable, `flex` mutable, `save` reassigns `flex` |
+| Record or tagged union | `form` with `link` / `case` | Construct with `make` over stacked `bind` lines |
+| Pattern match | `sift`, `case`, `take`, `miss` | Exhaustive on `form`, `unknown`, and caught errors |
+| Branching | `case <cond>` or `fork` / `case <cond>` / `miss` | Conditions require `boolean` |
+| Loops | `walk xs`, `walk size`, `walk case, <cond>` | `turn next` continues, `halt` breaks |
+| Exceptions | `mold`, `halt`, `fork` (`mark unsafe`), `halt take` | Overflow stops (`__FateStop`/panic) are uncatchable |
+| Modules | `load <path>`, `find <sym>, name <alias>`, `bear` | Module-scoped resolution, `mark private` |
+| Generics, traits, effects | `suit t, need <mask>`, `mask`, `wear`, `need` | Nominal masks, zero-vtable Rust lowering |
+| Contracts and proofs | `lead`, `land`, `hold`, `fall`, `rule`, `mark base`, `show` | Verified ahead of time and erased |
+| Tests | `test '<desc>'`, `want <bool>`, `want snapshot, <text>` | Native-default execution, `--deterministic` mode |
+
+## Declarative first
+
+Fate ships built-in declarative DSLs for CLIs, web and native UI, styling, templates, parsers, and serializers. Always use them rather than imperative boilerplate:
+
+| Task | Always use in Fate | Avoid |
+| --- | --- | --- |
+| CLI commands, flags, and `--help` | Declarative `hook` / `slot` / `take` with `#` doc comments ([applications.md](./applications.md)) | Hand-rolled `argv` loops or manual usage printers |
+| Web pages, REST routes, and native UI | Declarative `view` and `hook /path` routes via `@tool/web` and `@tool/view` ([applications.md](./applications.md)) | Manual path dispatch or raw HTML string concatenation |
+| Component styling | Declarative `look` stylesheet DSL ([applications.md](./applications.md)) | Raw `<style>` CSS strings |
 | Repeated declarations or helpers | Compile-time `tree` and `fuse` templates ([syntax.md](./syntax.md)) | Copy-pasted boilerplate blocks |
-| Structured text or binary formats | Declarative `mine` / `mint` grammars ([parsers.md](./parsers.md)) | Ad-hoc regex splitting over nested formats |
+| Structured text or binary formats | Single-grammar multi-mode `mine` / `mint` grammars ([parsers.md](./parsers.md)) | Ad-hoc character loops or regex splitting |
+| Text or binary serialization | Declarative `lace` (`mark layout` / `mark bytes`) ([parsers.md](./parsers.md)) | String-join loops or ad-hoc byte builders |
 
 ## Complete specification index
 
-Read only the spec needed for the task at hand:
+Read only the specification needed for the task at hand:
 
-| File                                 | Covers                                                                                                                    |
-| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
-| [readme.md](./readme.md)             | 30-second mental model, declarative-first rules, starter skeleton, 6-step agent loop                                      |
-| [syntax.md](./syntax.md)             | `.term` layout rules, concise default vs `mark base`, all constructs, `tree`/`fuse` templates, top 15 gotchas             |
-| [types.md](./types.md)               | Inference, generics, `form`, `mask`/`suit`, `maybe`/`result`, `unknown`, `mark sole`/`hide`, numeric bounds, kernel       |
-| [proofs.md](./proofs.md)             | `term prove`, tier-0 obligations, accessor lifting, contracts, `rule`, `hold.json`, `mark roam`, `--lean`, trust boundary |
-| [stdlib.md](./stdlib.md)             | Standard library (`@fate/base`) modules, collections, math, text, files, time, concurrency                                |
-| [applications.md](./applications.md) | Declarative `hook` CLIs, HTTP/REST servers, SSR web `view` + `style` DSL, reactive UI, native desktop/mobile targets      |
-| [parsers.md](./parsers.md)           | Custom dialects, `mine.term` and `mint.term` mills, text and binary format grammars                                       |
-| [interop.md](./interop.md)           | Host platform FFI (`dock load`, `dock type`, `bind` native blocks)                                                        |
-| [testing.md](./testing.md)           | `test` blocks, `want hold`/`miss`/`snapshot`, property laws, controls, `term fuzz`, `term benchmark`                      |
-| [style-guide.md](./style-guide.md)   | Idiomatic Term style: declarative DSLs, project layout, whitespace grouping, focused tests, clear human naming            |
-| [practices/security.md](./practices/security.md) | Security engineering rules, reference Rust/TS oracles, and mandatory differential permutation matrices |
-| [cli.md](./cli.md)                   | Term 0.4.0 commands, hidden aliases, global flags, exit codes, manifests, `term teach`                                    |
+| File | Covers |
+| --- | --- |
+| [readme.md](./readme.md) | 30-second mental model, declarative-first rules, starter skeleton, 6-step agent loop |
+| [syntax.md](./syntax.md) | `.fate` layout rules, concise default vs `mark base`, all constructs, `tree`/`fuse`, top 15 gotchas |
+| [types.md](./types.md) | Inference, `suit` generics, `form`, `mask`/`need` effects, `maybe`/`result`, strict `unknown`, `mark sole`/`loan`/`hide`, numeric bounds, kernel |
+| [proofs.md](./proofs.md) | `fate prove`, tier-0 obligations, accessor lifting, contracts, `rule`, `cert-tcb.fate`, `hold.json`, `mark roam`, `--lean`, trust boundary |
+| [stdlib.md](./stdlib.md) | Standard library (`@fate/base`) modules, collections, effects, capability layers, math, text, files, time, concurrency |
+| [applications.md](./applications.md) | Declarative `hook` CLIs, portable HTTP servers, `@tool/*` SSR web `view` + `look` DSL, reactive UI, native desktop/mobile targets |
+| [parsers.md](./parsers.md) | Custom dialects, single-grammar multi-mode `mine`/`mint` mills, `lace` serializers, cursors |
+| [interop.md](./interop.md) | Host platform FFI (`bind` host imports, opaque `mark type` handles, `{platform}` slots, library emission) |
+| [testing.md](./testing.md) | `test` blocks, `want <bool>`, `want snapshot`, property checks, deterministic worlds, `fate fuzz`, `fate benchmark`, `fate profile` |
+| [style-guide.md](./style-guide.md) | Idiomatic Fate style: declarative DSLs, project layout, whitespace grouping, focused tests, clear naming |
+| [security-matrix.md](./security-matrix.md) | CWE Top 25 and OWASP Top 10 (2025) posture mapping with repository citations |
+| [practices/security.md](./practices/security.md) | Security engineering rules, reference Rust/TS oracles, and differential permutation matrices |
+| [cli.md](./cli.md) | Fate 0.4.2 CLI verbs, global flags, exit codes, manifests, `fate teach` |
+| [wontfix.md](./wontfix.md) | Deliberate language non-goals and trade-offs |
 
 Complete runnable reference apps in this repository ([case/](../case/readme.md)):
-- [case/note](../case/note) (like TodoMVC / Todoist plus a full REST API, declarative views and `style` DSL, proofs, multi-target)
-- [case/seek](../case/seek) (simplified `grep` / `ripgrep` CLI built with declarative `hook`/`slot`/`take`)
-- [case/flux](../case/flux) (Conway's Game of Life cellular automata with proven 2D grid bounds, declarative views/styles, 4-target parity)
+- [case/note](../case/note) (Todo app with full REST API, declarative views and `look` styles, proofs, multi-target)
+- [case/seek](../case/seek) (grep CLI built with declarative `hook`/`slot`/`take`)
+- [case/flux](../case/flux) (Conway's Game of Life with proven 2D grid bounds and 4-target parity)
 
 ## Minimal project skeleton
 
-`deck.term` is the ONLY top-level `.term` file in a project. Role config goes in `base/role.term` (Term's default location, read automatically without a `role` line in `deck.term`), all code and UI files go in `code/`, and tests go in `test/`.
+`deck.fate` is the only top-level `.fate` file in a project. Optional role config lives in `base/role.fate` (read automatically without a `role` entry in `deck.fate`), code and UI files live under `code/`, and tests live under `test/`. Standalone scripts also run directly via `fate run ./script.fate` with no manifest.
 
-`deck.term`
+`deck.fate`
 
-```term
+```fate
 deck hello
   mark '0.0.1'
   boot ./code/boot
 ```
 
-`base/role.term` (optional, since concise `role code` is the default everywhere)
+`base/role.fate` (optional, since concise `role code` is the default everywhere)
 
-```term
+```fate
 role code
-  take @/code/**/*.term
-  take @/test/**/*.term
+  take @/code/**/*.fate
+  take @/test/**/*.fate
 ```
 
-`code/boot.term`
+`code/boot.fate`
 
-```term
+```fate
 load @fate/base/console
   find log
 
@@ -122,115 +104,87 @@ task greet
 
 task boot
   mark async
-  log 'hello from term'
+  log 'hello from fate'
   log greet('ada')
 ```
 
-`test/boot.term`
+`test/boot.fate`
 
-```term
+```fate
 load ../code/boot
   find greet
 
 test 'greet formats a name'
-  want hold, is-equal(greet('ada'), 'hello, ada')
+  want is-equal(greet('ada'), 'hello, ada')
 ```
 
-Run `term run` to execute `boot`, `term test` to run tests, `term build`
-to emit `host/`, and `term prove` to verify safety obligations.
+Run `fate run` to execute `boot`, `fate test` to run tests, `fate build` to emit `host/`, and `fate prove` to verify safety obligations.
 
 ## The 6-step AI agent loop
 
-Every compiler diagnostic carries a stable error code, `file:line:col`
-span, and structured `fixes` array (`--format json`). Follow this loop
-for reliable edits:
+Every compiler diagnostic carries a stable error code, `file:line:col` span, and structured `fixes` array (`--format json`). Follow this loop for reliable edits (or drive the same steps directly over `fate serve mcp` using `fate_context`, `fate_speculate`, `fate_patch`, and `fate_prove`):
 
 1. **Snapshot surface baseline and inspect symbols**
 
 ```sh
-term list --json > tmp/before.json
-term show symbol <name> --format json
-term inspect <module> --json
+fate list --json > tmp/before.json
+fate show symbol <name> --format json
+fate inspect <module> --map --json
 ```
 
-`term show symbol` returns the definition, doc comment, signature forms,
-call sites, and callees bounded by `--budget <tokens>`.
+`fate show symbol` returns the definition, doc comment, signature forms, call sites, and callees bounded by `--budget <tokens>`. `fate inspect <file> --map --json` extracts dependencies, signatures, effects, callers, and outlines.
 
 2. **Draft edits with typed holes when uncertain**
 
-Write `hole` in any value expression where the right local or call is
-unknown. The checker reports `typed-hole` with the expected type and
-lists matching in-scope values and returning tasks.
+Write `hole` in any value expression where the right local or call is unknown. The checker reports `typed-hole` with the expected type and lists matching in-scope values and returning tasks.
 
 3. **Fast single-file check and machine autofix**
 
 ```sh
-term check code/boot.term --format json
-term check code/boot.term --fix
-term format
-term lint --fix
+fate check code/boot.fate --format json
+fate check code/boot.fate --fix
+fate format
+fate lint --fix
 ```
 
-`term check --format json` returns `{ ok, diagnostics }` with
-zero-indexed `span` ranges and machine `fixes`. `--fix` applies only
-`sure: true` edits (up to 4 passes). For `sure: false` suggestions
-(spelling guesses, multi-home imports, `typed-hole` candidates), inspect
-`edits` (`was` must still match at `span`) and apply directly.
+`fate check --format json` returns `{ ok, diagnostics }` with zero-indexed `span` ranges and machine `fixes`. `--fix` applies only `sure: true` edits (up to 4 passes). For `sure: false` suggestions, inspect `edits` (`was` matches at `span`) and apply directly.
 
 4. **Whole-project build**
 
 ```sh
-term build
+fate build
 ```
 
-`term check` checks one file against imported stubs, whereas
-`term build` verifies the full module graph, raise bounds, `have`/`must`
-contracts, `mark sole` linearity, and `mark hide` construction rules. To
-check another backend immediately, run
-`term build --emit rust code/boot.term --run`.
+`fate check` checks one file against imported stubs, whereas `fate build` verifies the full module graph, raise bounds, `lead`/`land`/`hold`/`fall` contracts, `mark sole` ownership, `@fate/base/loan` lifetimes, and `mark hide` rules. To check another backend immediately, run `fate build --emit rust code/boot.fate --run`.
 
 5. **Test and prove**
 
 ```sh
-term test
-term prove
+fate test
+fate prove
 ```
 
-`term prove` gates tier-0 list bounds, integer divisors, loop
-termination, and ensures zero `mark open` claims remain. Add `--lean` to
-re-check standalone pure kernel claims in Lean 4, or
-`--environment rust` on `term test` for native execution.
+`fate prove` gates tier-0 list bounds, integer divisors, fixed-width ranges, loop and recursive termination, and ensures zero `mark open` claims remain. Add `--lean` to cross-check exported claims and `show` theorems in Lean 4, or `--environment rust` on `fate test` for native execution.
 
-6. **Verify reach and raise surface before finishing**
+6. **Verify capability and raise surface before finishing**
 
 ```sh
-term list --diff tmp/before.json --strict
+fate audit --capabilities --unsafe --format json
+fate list --diff tmp/before.json --strict
 ```
 
-Reports every task whose native host module reach (`dock`) or raised
-exceptions changed since step 1, failing under `--strict` if a task
-gained new native capability.
+Reports every task whose native host reach or raised exceptions changed since step 1, failing under `--strict` if a task gained new native capability.
 
 ## Module and file resolution
 
-- **Relative load (`./foo/bar`)**: tries `bar.term`, `bar/base.term`,
-  then `bar/note.term`.
-- **Package load (`@scope/pkg/sub`)**: checks the package's code root
-  (`./code` default) first (`code/sub.term`, `code/sub/base.term`,
-  `code/sub/note.term`), then the package root. Add `base <dir>` under
-  `load` to start from the package root.
-- **Standard library (`@fate/base`)**: bundled with the compiler, needs
-  no `link` entry in `deck.term`.
-- **Skipped by `term build`**: `host/`, `link/`, `tmp/`,
-  `node_modules/`, dot folders (`.git/`, `.base/`), manifests
-  (`deck.term`, `role.term`, `lock.term`), nested packages, non-matching
-  `native/<platform>/` folders, and `mark draft` files or `draft.term`
-  folders.
+- **Relative load (`./foo/bar`)**: tries `bar.fate`, `bar/base.fate`, then `bar/note.fate`.
+- **Package load (`@scope/pkg/sub`)**: checks the package's code folder (`./code` default) first (`code/sub.fate`, `code/sub/base.fate`, `code/sub/note.fate`), then the package root. Add `base <dir>` under `load` to start from the package root.
+- **Standard library (`@fate/base`)**: bundled with the compiler, needs no `link` entry in `deck.fate`.
+- **Skipped by `fate build`**: `host/`, `link/`, `tmp/`, `node_modules/`, dot folders (`.git/`, `.base/`), manifests (`deck.fate`, `role.fate`, `lock.fate`), nested packages, non-matching `native/<platform>/` folders, and `mark draft` files or `draft.fate` folders.
 
-## Diagnostic JSON schema (`term check --format json`)
+## Diagnostic JSON schema (`fate check --format json`)
 
-`term check <file> --format json` outputs one JSON object on stdout
-(lines and columns are zero-based in JSON, one-based in human frames):
+`fate check <file> --format json` outputs one JSON object on stdout (lines and columns are zero-based in JSON, one-based in human frames):
 
 ```json
 {
@@ -242,9 +196,9 @@ gained new native capability.
       "severity": "error",
       "message": "the name \"scale\" is not defined",
       "hint": "define it, import it, or check the spelling",
-      "file": "code/missing.term",
+      "file": "code/missing.fate",
       "span": { "start": { "line": 5, "column": 7 }, "end": { "line": 5, "column": 12 } },
-      "fixes": [{ "title": "...", "sure": true, "edits": [{ "span": {...}, "was": "...", "text": "..." }] }]
+      "fixes": [{ "title": "...", "sure": true, "edits": [{ "span": {}, "was": "...", "text": "..." }] }]
     }
   ]
 }
@@ -252,23 +206,19 @@ gained new native capability.
 
 ## Key boundaries and compiler switches
 
-- **Install coding-agent skill directly**: run `term teach` in any
-  project to write `.claude/skills/term/SKILL.md` for the installed
-  `term` version.
-- **No Node required for the CLI**: `term` runs as a standalone native
-  binary. Node.js 22.3+ is only needed to execute `--emit node`
-  JavaScript/TypeScript output.
-- **Single-use handles (`mark sole`)**: cannot yet be captured in
-  closures or stored in generic collections like `list`.
-- **No `decimal` or `null` literals**: use `like maybe` or `need false`
-  for optionality, `like float` for IEEE-754 floats, and
-  `@fate/base/decimal` (`big-decimal`) for exact base-10 arithmetic.
+- **Offline compiler-pinned guides**: run `fate teach` to write `.claude/skills/fate/SKILL.md`, `fate teach --print` for the full authoring spec, or `fate teach --guide` and `fate teach --api-reference` for compact offline references.
+- **No Node required for the CLI**: `fate` runs as a standalone native binary. Node.js 22.3+ is only needed to execute `--emit node` JavaScript/TypeScript output.
+- **Strict `unknown` boundary**: `unknown` is unconditionally a strict top type and requires explicit narrowing before entering typed positions.
+- **Single-use ownership (`mark sole`)**: supports affine single-use values, one-shot closures capturing sole bindings, scoped borrows via `@fate/base/loan`, and ownership-propagating generic containers (`list`, `maybe`, `pair`, `result`, `hash` values). Storing sole values inside `mark shared` containers, `hash` keys, or `unknown`/`dynamic` is refused.
+- **No `decimal` or `null` literals**: use `like maybe` or `need false` for optionality, `like float` for IEEE-754 floats, and `@fate/base/decimal` (`big-decimal`) for exact base-10 arithmetic.
 
-| Environment variable    | Effect                                                               |
-| ----------------------- | -------------------------------------------------------------------- |
-| `TERM_UNKNOWN_SEAM=1`   | Refuse unnarrowed scalar `unknown` at typed boundaries               |
-| `TERM_INFER_STRICT=1`   | Reject unannotated parameters on uncalled tasks                      |
-| `TERM_WIDTH_RANGES=1`   | Verify `u8`-`u32`, `i8`-`i32`, and `u64 >= 0` bounds in `term prove` |
-| `TERM_NEED=local`       | Forbid automatic toolchain downloads in CI or offline builds         |
-| `TERM_LEAN=<path>`      | Override `lean` binary used by `term prove --lean`                   |
-| `TERM_PROOF_BUDGET=<n>` | Override deterministic product-solver work budget (`10^10` default)  |
+| Environment variable | Effect |
+| --- | --- |
+| `FATE_WIDTH_RANGES=0` | Opt out of default-ON fixed-width integer bounds (`u8`-`u32`, `i8`-`i32`, runtime-capped `i64`/`u64`) |
+| `FATE_INFER_AMBIGUOUS=0` | Opt out of default-ON refusal when two overloads fit equally |
+| `FATE_INFER_STRICT=1` | Reject unannotated parameters on uncalled tasks |
+| `FATE_STRICT_TERMINATION=1` | Upgrade non-termination checks to strict mode |
+| `FATE_STRICT=1` | Enable all strict checker gates together |
+| `FATE_NEED=local` | Forbid automatic toolchain downloads in CI or offline builds |
+| `FATE_LEAN=<path>` | Override `lean` binary used by `fate prove --lean` |
+| `FATE_PROOF_BUDGET=<n>` | Override deterministic product-solver work budget (`10^10` default) |

@@ -13,7 +13,7 @@
 //
 // THE STOP. Swift has no executor loop that knows when nothing is left: a wait that nothing will ever end just hangs
 // there. Rust's
-// `__term_block_on` and Kotlin's `termLoop.block` stop instead, with "the program waits on work that nothing can
+// `__fate_block_on` and Kotlin's `fateLoop.block` stop instead, with "the program waits on work that nothing can
 // finish", when nothing is ready to run, no timer is set and nothing is handed out. This counts the same three things
 // so Swift stops the same way:
 //
@@ -34,7 +34,7 @@
 // Docked as `<global:loop>, name term-loop` by every swift module whose shim waits through it (channel, job, clock,
 // mutex, and the file modules that dock `aio`): the alias is the namespace's name, and a program's own `loop` task
 // would redeclare a bare `loop`. Reached only through those shims and the main (compile/main-entry.tree, which wraps
-// an asynchronous entry in `termLoop.entry` when the program defines `__termLoopEntry`).
+// an asynchronous entry in `fateLoop.entry` when the program defines `__fateLoopEntry`).
 import Foundation
 
 // the program's one thread: the jobs enqueued on it run there one at a time, in the order they were enqueued, and it
@@ -134,7 +134,7 @@ actor TermLegacyLoopActor {
   }
 }
 
-enum termLoop {
+enum fateLoop {
   @TaskLocal static var counted = false
 
   private static let lock = NSLock()

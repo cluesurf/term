@@ -1,5 +1,5 @@
 // Structured-concurrency runtime for kotlin. A job is a coroutine started at once on the caller's thread: it runs to its
-// first wait, and the rest of it runs on the program's event loop (`termLoop`) while its caller waits on something else,
+// first wait, and the rest of it runs on the program's event loop (`fateLoop`) while its caller waits on something else,
 // so two jobs that each wait wait at the same time, as on node. Every coroutine runs on that one loop, so a job's state
 // is read and written by one thread. A raise inside `work` is caught and kept whole, so the job is `failed` and
 // code/task.tree's `wait` raises the same exception. A cancelled job stops at its next wait (`SeedJobGate`). Every settle
@@ -144,7 +144,7 @@ object job {
                 if (!woken) {
                     childToken = job.onSettled(wake)
                     if (!woken) {
-                        termLoop.after(milliseconds, wake)
+                        fateLoop.after(milliseconds, wake)
                     }
                 }
             }

@@ -1,6 +1,6 @@
 // Android-safe RFC 6455 WebSocket client over java.net.Socket / javax.net.ssl.SSLSocketFactory
 // (zero java.net.http.WebSocket references, avoiding NoClassDefFoundError on Android at every API level).
-// Every async operation awaits a CompletableFuture or hands blocking I/O to `termLoop.handBack`.
+// Every async operation awaits a CompletableFuture or hands blocking I/O to `fateLoop.handBack`.
 class SeedWebSocketInbox {
     private val lock = Any()
     private val messages = java.util.ArrayDeque<Message>()
@@ -191,7 +191,7 @@ object websocket {
         reader.start()
     }
 
-    suspend fun connect(url: String): SeedWebSocketHolder = termLoop.handBack {
+    suspend fun connect(url: String): SeedWebSocketHolder = fateLoop.handBack {
         val uri = java.net.URI.create(url)
         val secure = uri.scheme.equals("wss", ignoreCase = true) || uri.scheme.equals("https", ignoreCase = true)
         val host = uri.host ?: "localhost"
@@ -250,16 +250,16 @@ object websocket {
     }
 
     suspend fun send(holder: SeedWebSocketHolder, data: String) {
-        termLoop.handBack {
+        fateLoop.handBack {
             writeFrame(holder.output, holder.writeLock, 0x1, data.toByteArray(Charsets.UTF_8))
         }
     }
 
     suspend fun receive(holder: SeedWebSocketHolder): Message =
-        termLoop.await(holder.inbox.next())
+        fateLoop.await(holder.inbox.next())
 
     suspend fun close(holder: SeedWebSocketHolder) {
-        termLoop.handBack {
+        fateLoop.handBack {
             try {
                 writeFrame(holder.output, holder.writeLock, 0x8, ByteArray(0))
             } catch (_: Throwable) {

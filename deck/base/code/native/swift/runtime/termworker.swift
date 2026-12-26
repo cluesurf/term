@@ -1,11 +1,11 @@
 // Worker runtime for swift (ruling 1747): a worker is a Thread of its own, started for an entry the program marked
-// `worker` and found by name through the compiler's `__termWorkerEntry` (compile/worker-dispatch.tree), whose closure
+// `worker` and found by name through the compiler's `__fateWorkerEntry` (compile/worker-dispatch.tree), whose closure
 // is built and called on the worker thread and nowhere else. Its inbox and its outbox are lock-guarded queues of text
 // (one NSCondition each side), so the two sides share no Term value, and the entry is synchronous and never touches
 // the program's loop, which stays the starter's.
 //
 // A starter's `receive` and `join` wait, so each waits on a global queue's thread and is pending on the program's loop
-// while it lasts (`termLoop.hold` / `release`, runtime/loop.swift, as `aio.handBack` is), so the loop never reads a
+// while it lasts (`fateLoop.hold` / `release`, runtime/loop.swift, as `aio.handBack` is), so the loop never reads a
 // worker it waits on as a stall. Ending a worker puts a marker after every message sent before it. The worker is
 // `ended` once its entry has returned, after its last message, so the starter reads every message before it reads the
 // end. A raise is read for its form (the carrier's `form`, by reflection, since a program that raises nothing has no
@@ -92,7 +92,7 @@ final class SeedWorker: @unchecked Sendable {
 // (`term.worker` in its dictionary, set by `start`) the value lives in the thread's dictionary under this box's own
 // key, made from `initial` the first time that worker reads it. Anywhere else it is the program's one value, as a
 // plain global was: the program's asynchronous tasks move between Swift's pool threads, and they share it
-final class TermThreadLocalBox<T>: @unchecked Sendable {
+final class FateThreadLocalBox<T>: @unchecked Sendable {
   private let key = "term.module." + UUID().uuidString
   private let initial: () -> T
   private var main: TermThreadLocalHeld<T>? = nil
@@ -158,7 +158,7 @@ enum termworker {
     let thread = Thread {
       Thread.current.threadDictionary[key] = worker
       var raised = ""
-      if let run = __termWorkerEntry(entry) {
+      if let run = __fateWorkerEntry(entry) {
         do { try run() } catch { raised = formOf(error) }
       } else {
         raised = "absence"
@@ -193,11 +193,11 @@ enum termworker {
       source.taken = message
       return true
     }
-    let held = termLoop.hold()
+    let held = fateLoop.hold()
     let got = await withCheckedContinuation { (waiting: CheckedContinuation<String?, Never>) in
       DispatchQueue.global().async { waiting.resume(returning: source.waitTake()) }
     }
-    termLoop.release(held)
+    fateLoop.release(held)
     guard let message = got else { return false }
     source.taken = message
     return true
@@ -207,11 +207,11 @@ enum termworker {
 
   // the worker's outcome once its entry has returned: empty, or the form of what it raised
   static func join(_ source: SeedWorker) async -> String {
-    let held = termLoop.hold()
+    let held = fateLoop.hold()
     let form = await withCheckedContinuation { (waiting: CheckedContinuation<String, Never>) in
       DispatchQueue.global().async { waiting.resume(returning: source.waitEnded()) }
     }
-    termLoop.release(held)
+    fateLoop.release(held)
     return form
   }
 

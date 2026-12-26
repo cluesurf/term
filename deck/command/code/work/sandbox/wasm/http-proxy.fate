@@ -31,10 +31,19 @@ load @fate/base/maybe
 load @fate/base/bytes
   find bytes
   find byte-at-or, name proxy-byte-at-or
+  find decode-utf8, name proxy-bytes-decode-utf8
   find from-text, name proxy-bytes-from-text
+  find join-bytes, name proxy-bytes-join
   find length, name proxy-bytes-length
+  find slice, name proxy-bytes-slice
   find to-hex, name proxy-bytes-to-hex
   find to-text, name proxy-bytes-to-text
+
+load @fate/base/clock
+  find read-nanoseconds, name proxy-read-nanoseconds
+
+load @fate/base/task
+  find handle, name proxy-task-handle
 
 load @fate/base/text
   find index-of, name proxy-text-index-of
@@ -95,6 +104,10 @@ form wasi-proxy-configuration
     fall 5
   link allow-loopback, like boolean
     fall false
+  link maximum-connections, like number
+    fall 16
+  link maximum-header-bytes, like number
+    fall 16384
 
 # Outcome of checking a target URL against SSRF and host
 # allowlist rules.
@@ -126,6 +139,10 @@ form wasi-http-proxy-state, mark shared
   link closed, like boolean
   link requests-handled, like number
   link requests-denied, like number
+  link active-connections, like number
+    fall 0
+  link rejected-connections, like number
+    fall 0
 
 # Running host-side WASI-HTTP proxy handle bound strictly to
 # `127.0.0.1:<ephemeral-port>`.
@@ -140,9 +157,8 @@ form wasi-http-proxy-handle
   link code, like text
   link error, like text
 
-# ---- Internal Forms ----
-
-form parsed-proxy-wire-request, mark hide
+# Parsed HTTP/1.1 loopback proxy request wire frame.
+form parsed-proxy-wire-request
   link okay, like boolean
   link method, like text
   link target-url, like text
@@ -154,6 +170,16 @@ form parsed-proxy-wire-request, mark hide
   link status, like number
   link code, like text
   link error, like text
+  link has-content-length, like boolean
+    fall false
+  link declared-content-length, like number
+    fall 0
+
+# ---- Internal Forms ----
+
+form proxy-chunk-read, mark hide
+  link status, like text
+  link chunk, like text
 
 form wasi-proxy-server-context, mark hide
   link configuration, like wasi-proxy-configuration
@@ -251,14 +277,20 @@ task proxy-status-reason, mark private
       back 'Method Not Allowed'
     case 407
       back 'Proxy Authentication Required'
+    case 408
+      back 'Request Timeout'
     case 413
       back 'Payload Too Large'
+    case 431
+      back 'Request Header Fields Too Large'
     case 500
       back 'Internal Server Error'
     case 501
       back 'Not Implemented'
     case 502
       back 'Bad Gateway'
+    case 503
+      back 'Service Unavailable'
     case 504
       back 'Gateway Timeout'
     miss
@@ -396,6 +428,8 @@ task make-empty-proxy-state, mark private
       bind closed, true
       bind requests-handled, 0
       bind requests-denied, 0
+      bind active-connections, 0
+      bind rejected-connections, 0
 
 task failed-proxy-handle, mark private
   take error-code, like text
@@ -430,6 +464,10 @@ task make-wasi-proxy-configuration
     fall 5
   take allow-loopback, like boolean
     fall false
+  take maximum-connections, like number
+    fall 16
+  take maximum-header-bytes, like number
+    fall 16384
   like wasi-proxy-configuration
 
   flex copied-entries, like list, like wasi-proxy-allow-entry
@@ -466,6 +504,22 @@ task make-wasi-proxy-configuration
   case is-above(effective-redirects, 10)
     save effective-redirects, 10
 
+  flex effective-connections, maximum-connections
+
+  case is-below(effective-connections, 1)
+    save effective-connections, 1
+
+  case is-above(effective-connections, 128)
+    save effective-connections, 128
+
+  flex effective-header-bytes, maximum-header-bytes
+
+  case is-below(effective-header-bytes, 1024)
+    save effective-header-bytes, 1024
+
+  case is-above(effective-header-bytes, 65536)
+    save effective-header-bytes, 65536
+
   back
     make wasi-proxy-configuration
       bind allowed-entries, copied-entries
@@ -473,6 +527,75 @@ task make-wasi-proxy-configuration
       bind timeout-milliseconds, effective-timeout
       bind maximum-redirects, effective-redirects
       bind allow-loopback, allow-loopback
+      bind maximum-connections, effective-connections
+      bind maximum-header-bytes, effective-header-bytes
+
+# Return true when following a redirect from `current-scheme` to
+# `next-scheme` downgrades transport security (`https` -> `http`).
+task is-proxy-redirect-downgrade
+  take current-scheme, like text
+  take next-scheme, like text
+  like boolean
+
+  firm from-scheme, proxy-text-lower(proxy-text-trim(current-scheme))
+  firm to-scheme, proxy-text-lower(proxy-text-trim(next-scheme))
+
+  back and(is-equal(from-scheme, 'https'), is-equal(to-scheme, 'http'))
+
+# Report whether an environment variable name is a dangerous
+# dynamic-linker, compiler-wrapper, or interpreter-injection
+# variable that MUST never enter a sandboxed child.
+task is-dangerous-sandbox-environment-key
+  take raw-key, like text
+  like boolean
+
+  firm upper, proxy-text-upper(proxy-text-trim(raw-key))
+
+  case is-absent(upper)
+    back true
+
+  back
+    or
+      proxy-text-starts-with(upper, 'DYLD_')
+      proxy-text-starts-with(upper, 'LD_')
+      proxy-text-starts-with(upper, 'PYTHON')
+      proxy-text-starts-with(upper, 'NODE_')
+      proxy-text-starts-with(upper, 'CARGO_ENCODED_')
+      is-same(upper, 'RUSTC_WRAPPER')
+      is-same(upper, 'RUSTC_WORKSPACE_WRAPPER')
+      is-same(upper, 'RUSTFLAGS')
+      is-same(upper, 'BASH_ENV')
+      is-same(upper, 'ENV')
+      is-same(upper, 'ZDOTDIR')
+      is-same(upper, 'CDPATH')
+      is-same(upper, 'IFS')
+      is-same(upper, 'GLOBIGNORE')
+      is-same(upper, 'PROMPT_COMMAND')
+      is-same(upper, 'SHELLOPTS')
+      is-same(upper, 'BASHOPTS')
+      is-same(upper, 'PERL5OPT')
+      is-same(upper, 'PERL5LIB')
+      is-same(upper, 'RUBYOPT')
+      is-same(upper, 'RUBYLIB')
+      is-same(upper, 'JAVA_TOOL_OPTIONS')
+      is-same(upper, '_JAVA_OPTIONS')
+      is-same(upper, 'JDK_JAVA_OPTIONS')
+      is-same(upper, 'GCONV_PATH')
+      is-same(upper, 'LOCPATH')
+      is-same(upper, 'HOSTALIASES')
+      is-same(upper, 'RES_OPTIONS')
+
+task proxy-extract-url-scheme, mark private
+  take raw-url, like text
+  like text
+
+  firm lowered, proxy-text-lower(proxy-text-trim(raw-url))
+  firm separator, proxy-text-index-of(lowered, '://')
+
+  case is-below(separator, 1)
+    back ''
+
+  back lowered.substring(0, separator)
 
 # Generate a fresh 256-bit cryptographically secure ephemeral
 # proxy bearer token (64 lowercase hex characters).
@@ -659,6 +782,7 @@ task forward-wasi-proxy-request, mark async
       forward-headers.set(lower-name, raw-value)
 
   flex current-url, initial-check.url
+  flex current-scheme, initial-check.scheme
   flex current-origin, initial-check.origin
   flex current-method, normalized-method
   flex current-body, body-bytes
@@ -711,6 +835,15 @@ task forward-wasi-proxy-request, mark async
 
           firm resolved-url, proxy-make-url(location-value, current-url)
           firm next-url-text, proxy-url-href(resolved-url)
+          firm resolved-scheme, proxy-extract-url-scheme(next-url-text)
+
+          case is-proxy-redirect-downgrade(current-scheme, resolved-scheme)
+            back
+              proxy-error-response
+                bind status-code, 403
+                bind error-code, 'sandbox/proxy-downgrade-denied'
+                bind message, 'HTTPS to HTTP redirect downgrade is denied by WASI HTTP proxy policy'
+
           firm next-check, validate-wasi-proxy-target(configuration, next-url-text)
 
           case not(next-check.okay)
@@ -719,6 +852,13 @@ task forward-wasi-proxy-request, mark async
                 bind status-code, 403
                 bind error-code, 'sandbox/proxy-redirect-denied'
                 bind message, 'redirect blocked by WASI HTTP allowlist or SSRF policy: {next-check.error}'
+
+          case is-proxy-redirect-downgrade(current-scheme, next-check.scheme)
+            back
+              proxy-error-response
+                bind status-code, 403
+                bind error-code, 'sandbox/proxy-downgrade-denied'
+                bind message, 'HTTPS to HTTP redirect downgrade is denied by WASI HTTP proxy policy'
 
           # Strip credentials on cross-origin redirect.
           case is-unequal(next-check.origin, current-origin)
@@ -746,6 +886,7 @@ task forward-wasi-proxy-request, mark async
             save current-body, proxy-bytes-from-text('')
 
           save current-url, next-check.url
+          save current-scheme, next-check.scheme
           save current-origin, next-check.origin
           save hops, add(hops, 1)
         miss
@@ -830,9 +971,10 @@ task forward-wasi-proxy-request, mark async
 
 # ---- HTTP/1.1 Loopback Wire Framing ----
 
-task parse-proxy-wire-head, mark private
-  take head-text, like text
-  take maximum-body-bytes, like number
+task proxy-failed-wire-parse, mark private
+  take status-code, like number
+  take error-code, like text
+  take message, like text
   like parsed-proxy-wire-request
 
   flex empty-headers
@@ -841,43 +983,166 @@ task parse-proxy-wire-head, mark private
       like text
     make hash
 
-  firm normalized-head, head-text.replace-all('\r\n', '\n')
-  firm lines, proxy-text-split(normalized-head, '\n')
+  back
+    make parsed-proxy-wire-request
+      bind okay, false
+      bind method, ''
+      bind target-url, ''
+      bind headers, empty-headers
+      bind body, ''
+      bind status, status-code
+      bind code, error-code
+      bind error, message
+      bind has-content-length, false
+      bind declared-content-length, 0
+
+# Scan raw wire bytes strictly for the exact 4-byte CRLF CRLF
+# sequence (`0x0d 0x0a 0x0d 0x0a`). Never accepts bare LF LF.
+task proxy-find-crlf-crlf-offset, mark private
+  take data, like bytes
+  like number
+
+  firm total, proxy-bytes-length(data)
+
+  case is-below(total, 4)
+    back -1
+
+  firm limit, subtract(total, 3)
+  flex index, 0
+
+  walk case, is-below(index, limit)
+    case
+      and
+        is-equal(proxy-octet-at(data, index), 13)
+        is-equal(proxy-octet-at(data, add(index, 1)), 10)
+        is-equal(proxy-octet-at(data, add(index, 2)), 13)
+        is-equal(proxy-octet-at(data, add(index, 3)), 10)
+
+      back index
+
+    save index, add(index, 1)
+
+  back -1
+
+task proxy-has-bare-line-break-or-nul, mark private
+  take raw-line, like text
+  like boolean
+
+  firm raw-bytes, proxy-bytes-from-text(raw-line)
+  firm total, proxy-bytes-length(raw-bytes)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet, proxy-octet-at(raw-bytes, index)
+
+    case or(is-equal(octet, 13), is-equal(octet, 10), is-equal(octet, 0))
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+# Validate RFC 9110 HTTP token syntax (`tchar+`), rejecting any
+# whitespace, colon, control octet, or non-ASCII byte.
+task proxy-is-valid-http-token, mark private
+  take raw-token, like text
+  like boolean
+
+  firm raw-bytes, proxy-bytes-from-text(raw-token)
+  firm total, proxy-bytes-length(raw-bytes)
+
+  case is-equal(total, 0)
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet, proxy-octet-at(raw-bytes, index)
+    firm is-upper, and(is-minimum(octet, 65), is-maximum(octet, 90))
+    firm is-lower, and(is-minimum(octet, 97), is-maximum(octet, 122))
+    firm is-digit, and(is-minimum(octet, 48), is-maximum(octet, 57))
+    firm is-punct
+      or
+        is-equal(octet, 33)
+        is-equal(octet, 35)
+        is-equal(octet, 36)
+        is-equal(octet, 37)
+        is-equal(octet, 38)
+        is-equal(octet, 39)
+        is-equal(octet, 42)
+        is-equal(octet, 43)
+        is-equal(octet, 45)
+        is-equal(octet, 46)
+        is-equal(octet, 94)
+        is-equal(octet, 95)
+        is-equal(octet, 96)
+        is-equal(octet, 124)
+        is-equal(octet, 126)
+
+    case not(or(is-upper, is-lower, is-digit, is-punct))
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+task parse-proxy-wire-head, mark private
+  take head-text, like text
+  take maximum-body-bytes, like number
+  like parsed-proxy-wire-request
+
+  case is-absent(head-text)
+    back
+      proxy-failed-wire-parse
+        bind status-code, 400
+        bind error-code, 'sandbox/proxy-bad-request'
+        bind message, 'empty HTTP request line'
+
+  firm lines, proxy-text-split(head-text, '\r\n')
 
   case is-equal(lines.length, 0)
     back
-      make parsed-proxy-wire-request
-        bind okay, false
-        bind method, ''
-        bind target-url, ''
-        bind headers, empty-headers
-        bind body, ''
-        bind status, 400
-        bind code, 'sandbox/proxy-bad-request'
-        bind error, 'empty HTTP request line'
+      proxy-failed-wire-parse
+        bind status-code, 400
+        bind error-code, 'sandbox/proxy-bad-request'
+        bind message, 'empty HTTP request line'
 
-  firm request-line, proxy-text-trim(lines.get(0))
-  firm first-space, proxy-text-index-of(request-line, ' ')
+  firm request-line, lines.get(0)
 
-  case is-below(first-space, 1)
+  case or(is-absent(request-line), proxy-has-bare-line-break-or-nul(request-line))
     back
-      make parsed-proxy-wire-request
-        bind okay, false
-        bind method, ''
-        bind target-url, ''
-        bind headers, empty-headers
-        bind body, ''
-        bind status, 400
-        bind code, 'sandbox/proxy-bad-request'
-        bind error, 'malformed HTTP request line'
+      proxy-failed-wire-parse
+        bind status-code, 400
+        bind error-code, 'sandbox/proxy-smuggling-denied'
+        bind message, 'bare CR, bare LF, or NUL byte in HTTP request line denied'
 
-  firm method-part, proxy-text-upper(request-line.substring(0, first-space))
-  firm rest-line, proxy-text-trim(request-line.substring(add(first-space, 1), request-line.length))
-  firm second-space, proxy-text-index-of(rest-line, ' ')
-  flex request-target, rest-line
+  firm request-parts, proxy-text-split(request-line, ' ')
 
-  case is-above(second-space, 0)
-    save request-target, rest-line.substring(0, second-space)
+  case is-unequal(request-parts.length, 3)
+    back
+      proxy-failed-wire-parse
+        bind status-code, 400
+        bind error-code, 'sandbox/proxy-bad-request'
+        bind message, 'malformed HTTP request line'
+
+  firm raw-method, request-parts.get(0)
+  firm request-target, request-parts.get(1)
+  firm http-version, request-parts.get(2)
+
+  case
+    or
+      not(proxy-is-valid-http-token(raw-method))
+      is-absent(request-target)
+      proxy-has-control-octet(request-target)
+      and(is-unequal(http-version, 'HTTP/1.1'), is-unequal(http-version, 'HTTP/1.0'))
+
+    back
+      proxy-failed-wire-parse
+        bind status-code, 400
+        bind error-code, 'sandbox/proxy-bad-request'
+        bind message, 'invalid HTTP request line method, target, or protocol version'
+
+  firm method-part, proxy-text-upper(raw-method)
 
   flex headers
     like hash
@@ -885,88 +1150,115 @@ task parse-proxy-wire-head, mark private
       like text
     make hash
   flex seen-content-length, false
+  flex seen-host, false
+  flex declared-content-length, 0
   flex line-index, 1
 
   walk case, is-below(line-index, lines.length)
     firm raw-line, lines.get(line-index)
-    firm trimmed-line, proxy-text-trim(raw-line)
 
-    case is-present(trimmed-line)
-      firm colon-position, proxy-text-index-of(raw-line, ':')
+    case is-absent(raw-line)
+      back
+        proxy-failed-wire-parse
+          bind status-code, 400
+          bind error-code, 'sandbox/proxy-smuggling-denied'
+          bind message, 'unexpected empty line inside HTTP header section'
 
-      case is-below(colon-position, 1)
+    case proxy-has-bare-line-break-or-nul(raw-line)
+      back
+        proxy-failed-wire-parse
+          bind status-code, 400
+          bind error-code, 'sandbox/proxy-smuggling-denied'
+          bind message, 'bare CR, bare LF, or NUL byte in HTTP header line denied'
+
+    firm line-bytes, proxy-bytes-from-text(raw-line)
+    firm first-octet, proxy-octet-at(line-bytes, 0)
+
+    case or(is-equal(first-octet, 32), is-equal(first-octet, 9))
+      back
+        proxy-failed-wire-parse
+          bind status-code, 400
+          bind error-code, 'sandbox/proxy-smuggling-denied'
+          bind message, 'obsolete HTTP header line folding is denied'
+
+    firm colon-position, proxy-text-index-of(raw-line, ':')
+
+    case is-below(colon-position, 1)
+      back
+        proxy-failed-wire-parse
+          bind status-code, 400
+          bind error-code, 'sandbox/proxy-bad-request'
+          bind message, 'malformed HTTP header line'
+
+    firm raw-header-name, raw-line.substring(0, colon-position)
+
+    case not(proxy-is-valid-http-token(raw-header-name))
+      back
+        proxy-failed-wire-parse
+          bind status-code, 400
+          bind error-code, 'sandbox/proxy-smuggling-denied'
+          bind message, 'invalid HTTP header name or whitespace before colon denied'
+
+    firm header-name, proxy-text-lower(raw-header-name)
+    firm header-value, proxy-text-trim(raw-line.substring(add(colon-position, 1), raw-line.length))
+
+    case proxy-has-control-octet(header-value)
+      back
+        proxy-failed-wire-parse
+          bind status-code, 400
+          bind error-code, 'sandbox/proxy-smuggling-denied'
+          bind message, 'control octet in HTTP header value denied'
+
+    case is-equal(header-name, 'transfer-encoding')
+      back
+        proxy-failed-wire-parse
+          bind status-code, 501
+          bind error-code, 'sandbox/proxy-chunked-unsupported'
+          bind message, 'transfer-encoding is not supported by the WASI HTTP proxy'
+
+    case is-equal(header-name, 'host')
+      case seen-host
         back
-          make parsed-proxy-wire-request
-            bind okay, false
-            bind method, ''
-            bind target-url, ''
-            bind headers, empty-headers
-            bind body, ''
-            bind status, 400
-            bind code, 'sandbox/proxy-bad-request'
-            bind error, 'malformed HTTP header line'
+          proxy-failed-wire-parse
+            bind status-code, 400
+            bind error-code, 'sandbox/proxy-smuggling-denied'
+            bind message, 'duplicate host header denied'
 
-      firm header-name, proxy-text-lower(proxy-text-trim(raw-line.substring(0, colon-position)))
-      firm header-value, proxy-text-trim(raw-line.substring(add(colon-position, 1), raw-line.length))
+      save seen-host, true
 
-      case is-equal(header-name, 'transfer-encoding')
+    case is-equal(header-name, 'content-length')
+      case seen-content-length
         back
-          make parsed-proxy-wire-request
-            bind okay, false
-            bind method, ''
-            bind target-url, ''
-            bind headers, empty-headers
-            bind body, ''
-            bind status, 501
-            bind code, 'sandbox/proxy-chunked-unsupported'
-            bind error, 'transfer-encoding is not supported by the WASI HTTP proxy'
+          proxy-failed-wire-parse
+            bind status-code, 400
+            bind error-code, 'sandbox/proxy-smuggling-denied'
+            bind message, 'duplicate content-length header denied'
 
-      case is-equal(header-name, 'content-length')
-        case seen-content-length
-          back
-            make parsed-proxy-wire-request
-              bind okay, false
-              bind method, ''
-              bind target-url, ''
-              bind headers, empty-headers
-              bind body, ''
-              bind status, 400
-              bind code, 'sandbox/proxy-smuggling-denied'
-              bind error, 'duplicate content-length header denied'
+      save seen-content-length, true
+      firm declared-length, proxy-parse-non-negative-integer(header-value)
 
-        save seen-content-length, true
-        firm declared-length, proxy-parse-non-negative-integer(header-value)
+      case is-below(declared-length, 0)
+        back
+          proxy-failed-wire-parse
+            bind status-code, 400
+            bind error-code, 'sandbox/proxy-bad-request'
+            bind message, 'invalid content-length header'
 
-        case is-below(declared-length, 0)
-          back
-            make parsed-proxy-wire-request
-              bind okay, false
-              bind method, ''
-              bind target-url, ''
-              bind headers, empty-headers
-              bind body, ''
-              bind status, 400
-              bind code, 'sandbox/proxy-bad-request'
-              bind error, 'invalid content-length header'
+      case is-above(declared-length, maximum-body-bytes)
+        back
+          proxy-failed-wire-parse
+            bind status-code, 413
+            bind error-code, 'sandbox/proxy-body-too-large'
+            bind message, 'request content-length exceeds proxy maximum-body-bytes'
 
-        case is-above(declared-length, maximum-body-bytes)
-          back
-            make parsed-proxy-wire-request
-              bind okay, false
-              bind method, ''
-              bind target-url, ''
-              bind headers, empty-headers
-              bind body, ''
-              bind status, 413
-              bind code, 'sandbox/proxy-body-too-large'
-              bind error, 'request content-length exceeds proxy maximum-body-bytes'
+      save declared-content-length, declared-length
 
-      fork
-        case headers.has(header-name)
-          firm existing, headers.get(header-name)
-          headers.set(header-name, '{existing}, {header-value}')
-        miss
-          headers.set(header-name, header-value)
+    fork
+      case headers.has(header-name)
+        firm existing, headers.get(header-name)
+        headers.set(header-name, '{existing}, {header-value}')
+      miss
+        headers.set(header-name, header-value)
 
     save line-index, add(line-index, 1)
 
@@ -981,6 +1273,8 @@ task parse-proxy-wire-head, mark private
         bind status, 405
         bind code, 'sandbox/proxy-connect-denied'
         bind error, 'CONNECT tunneling is denied by the WASI HTTP allowlist proxy'
+        bind has-content-length, seen-content-length
+        bind declared-content-length, declared-content-length
 
   flex resolved-target, ''
 
@@ -1001,6 +1295,8 @@ task parse-proxy-wire-head, mark private
         bind status, 400
         bind code, 'sandbox/proxy-missing-target'
         bind error, 'proxy request must specify an absolute HTTP(S) target URI or x-fate-proxy-target header'
+        bind has-content-length, seen-content-length
+        bind declared-content-length, declared-content-length
 
   back
     make parsed-proxy-wire-request
@@ -1012,6 +1308,119 @@ task parse-proxy-wire-head, mark private
       bind status, 200
       bind code, 'okay'
       bind error, ''
+      bind has-content-length, seen-content-length
+      bind declared-content-length, declared-content-length
+
+# Parse a complete raw HTTP/1.1 request byte buffer using strict
+# byte-offset `\r\n\r\n` header termination, UTF-8 header
+# validation, header-byte capping, and exact `Content-Length`
+# framing to eliminate HTTP request smuggling.
+task parse-proxy-wire-message-bytes
+  take raw-bytes, like bytes
+  take maximum-body-bytes, like number
+  take maximum-header-bytes, like number
+    fall 16384
+  like parsed-proxy-wire-request
+
+  firm total-bytes, proxy-bytes-length(raw-bytes)
+  firm separator-offset, proxy-find-crlf-crlf-offset(raw-bytes)
+
+  case is-below(separator-offset, 0)
+    case is-above(total-bytes, maximum-header-bytes)
+      back
+        proxy-failed-wire-parse
+          bind status-code, 431
+          bind error-code, 'sandbox/proxy-headers-too-large'
+          bind message, 'HTTP request headers exceed proxy maximum-header-bytes'
+
+    back
+      proxy-failed-wire-parse
+        bind status-code, 400
+        bind error-code, 'sandbox/proxy-smuggling-denied'
+        bind message, 'HTTP request header must terminate strictly with CRLF CRLF'
+
+  case is-above(separator-offset, maximum-header-bytes)
+    back
+      proxy-failed-wire-parse
+        bind status-code, 431
+        bind error-code, 'sandbox/proxy-headers-too-large'
+        bind message, 'HTTP request headers exceed proxy maximum-header-bytes'
+
+  firm head-bytes
+    proxy-bytes-slice
+      bind value, raw-bytes
+      bind start, 0
+      bind end, separator-offset
+  firm body-bytes
+    proxy-bytes-slice
+      bind value, raw-bytes
+      bind start, add(separator-offset, 4)
+      bind end, total-bytes
+  firm decoded-head, proxy-bytes-decode-utf8(head-bytes)
+
+  flex head-text, ''
+
+  sift decoded-head
+    case some
+      take valid-head
+      save head-text, valid-head
+    case none
+      back
+        proxy-failed-wire-parse
+          bind status-code, 400
+          bind error-code, 'sandbox/proxy-bad-request'
+          bind message, 'HTTP request headers must be valid UTF-8'
+
+  firm parsed, parse-proxy-wire-head(head-text, maximum-body-bytes)
+
+  case not(parsed.okay)
+    back parsed
+
+  firm actual-body-length, proxy-bytes-length(body-bytes)
+
+  case and(not(parsed.has-content-length), is-above(actual-body-length, 0))
+    back
+      proxy-failed-wire-parse
+        bind status-code, 400
+        bind error-code, 'sandbox/proxy-smuggling-denied'
+        bind message, 'unsolicited request body without content-length denied'
+
+  case is-above(actual-body-length, maximum-body-bytes)
+    back
+      proxy-failed-wire-parse
+        bind status-code, 413
+        bind error-code, 'sandbox/proxy-body-too-large'
+        bind message, 'request body exceeds proxy maximum-body-bytes'
+
+  case parsed.has-content-length
+    case is-above(actual-body-length, parsed.declared-content-length)
+      back
+        proxy-failed-wire-parse
+          bind status-code, 400
+          bind error-code, 'sandbox/proxy-smuggling-denied'
+          bind message, 'request body exceeded declared content-length'
+
+    case is-below(actual-body-length, parsed.declared-content-length)
+      back
+        proxy-failed-wire-parse
+          bind status-code, 400
+          bind error-code, 'sandbox/proxy-incomplete-body'
+          bind message, 'request body truncated before declared content-length'
+
+  firm body-text, proxy-bytes-to-text(body-bytes)
+
+  back
+    make parsed-proxy-wire-request
+      bind okay, true
+      bind method, parsed.method
+      bind target-url, parsed.target-url
+      bind headers, parsed.headers
+      bind body, body-text
+      bind status, 200
+      bind code, 'okay'
+      bind error, ''
+      bind has-content-length, parsed.has-content-length
+      bind declared-content-length, parsed.declared-content-length
 
 task format-wasi-proxy-http-response, mark private
   take response, like wasi-proxy-response
@@ -1034,7 +1443,96 @@ task format-wasi-proxy-http-response, mark private
   firm head-block, header-lines.join('\r\n')
   back '{head-block}\r\n\r\n{response.body}'
 
-task handle-wasi-proxy-connection
+task proxy-remaining-milliseconds, mark private
+  take deadline-nanoseconds, like number
+  like number
+
+  firm remaining-nanoseconds, subtract(deadline-nanoseconds, proxy-read-nanoseconds())
+
+  case is-maximum(remaining-nanoseconds, 0)
+    back 0
+
+  firm remaining-milliseconds, divide(remaining-nanoseconds, 1000000)
+
+  case is-below(remaining-milliseconds, 1)
+    back 1
+
+  back remaining-milliseconds
+
+task read-peer-once
+  mark async
+  mark private
+  take peer, like connection
+  like text
+
+  back peer.read(wait true)
+
+task read-peer-chunk-within
+  mark async
+  mark private
+  take peer, like connection
+  take remaining-milliseconds, like number
+  like proxy-chunk-read
+
+  case is-maximum(remaining-milliseconds, 0)
+    back
+      make proxy-chunk-read
+        bind status, 'timeout'
+        bind chunk, ''
+
+  fork
+    mark unsafe
+    firm read-job, tick read-peer-once(peer)
+    firm data, read-job.wait-within(remaining-milliseconds, wait true)
+
+    back
+      make proxy-chunk-read
+        bind status, 'ok'
+        bind chunk, data
+
+  halt take
+    take problem
+
+    sift problem
+      case timeout
+        back
+          make proxy-chunk-read
+            bind status, 'timeout'
+            bind chunk, ''
+      miss
+        back
+          make proxy-chunk-read
+            bind status, 'error'
+            bind chunk, ''
+
+task send-proxy-error-and-close
+  mark async
+  mark private
+  take peer, like connection
+  take proxy-state, like wasi-http-proxy-state
+  take status-code, like number
+  take error-code, like text
+  take message, like text
+
+  save proxy-state.requests-denied, add(proxy-state.requests-denied, 1)
+
+  firm error-response
+    proxy-error-response
+      bind status-code, status-code
+      bind error-code, error-code
+      bind message, message
+  firm wire-response, format-wasi-proxy-http-response(error-response)
+
+  peer.write(wire-response, wait true)
+  peer.close(wait true)
+
+task release-proxy-connection-slot, mark private
+  take proxy-state, like wasi-http-proxy-state
+
+  case is-above(proxy-state.active-connections, 0)
+    save proxy-state.active-connections, subtract(proxy-state.active-connections, 1)
+
+task process-wasi-proxy-connection
   mark async
   mark private
   take peer, like connection
@@ -1043,118 +1541,296 @@ task handle-wasi-proxy-connection
   firm configuration, context.configuration
   firm expected-token, context.expected-token
   firm proxy-state, context.proxy-state
+  firm deadline-nanoseconds
+    add(proxy-read-nanoseconds(), multiply(configuration.timeout-milliseconds, 1000000))
+  firm maximum-total-bytes
+    add(add(configuration.maximum-header-bytes, 4), configuration.maximum-body-bytes)
+
+  flex incoming-byte-chunks, like list, like bytes
+    make list
+  flex total-read-bytes, 0
+  flex header-separator-offset, -1
+  flex accumulated-bytes, proxy-bytes-from-text('')
+  flex read-step, 0
+
+  walk case, and(is-below(header-separator-offset, 0), is-below(read-step, 64))
+    save read-step, add(read-step, 1)
+    firm remaining-milliseconds, proxy-remaining-milliseconds(deadline-nanoseconds)
+    firm read-outcome
+      read-peer-chunk-within
+        bind peer, peer
+        bind remaining-milliseconds, remaining-milliseconds
+        wait true
+
+    case is-equal(read-outcome.status, 'timeout')
+      send-proxy-error-and-close
+        bind peer, peer
+        bind proxy-state, proxy-state
+        bind status-code, 408
+        bind error-code, 'sandbox/proxy-read-timeout'
+        bind message, 'client request exceeded proxy read deadline'
+        wait true
+      back
+
+    case is-unequal(read-outcome.status, 'ok')
+      peer.close(wait true)
+      back
+
+    case is-absent(read-outcome.chunk)
+      halt
+
+    firm chunk-bytes, proxy-bytes-from-text(read-outcome.chunk)
+    firm chunk-size, proxy-bytes-length(chunk-bytes)
+    save total-read-bytes, add(total-read-bytes, chunk-size)
+
+    case is-above(total-read-bytes, maximum-total-bytes)
+      send-proxy-error-and-close
+        bind peer, peer
+        bind proxy-state, proxy-state
+        bind status-code, 413
+        bind error-code, 'sandbox/proxy-body-too-large'
+        bind message, 'request exceeds proxy byte cap'
+        wait true
+      back
+
+    incoming-byte-chunks.push(chunk-bytes)
+    save accumulated-bytes, proxy-bytes-join(incoming-byte-chunks)
+    save header-separator-offset, proxy-find-crlf-crlf-offset(accumulated-bytes)
+
+    case and(is-below(header-separator-offset, 0), is-above(total-read-bytes, configuration.maximum-header-bytes))
+      send-proxy-error-and-close
+        bind peer, peer
+        bind proxy-state, proxy-state
+        bind status-code, 431
+        bind error-code, 'sandbox/proxy-headers-too-large'
+        bind message, 'HTTP request headers exceed proxy maximum-header-bytes'
+        wait true
+      back
+
+  case is-below(header-separator-offset, 0)
+    case is-above(total-read-bytes, 0)
+      send-proxy-error-and-close
+        bind peer, peer
+        bind proxy-state, proxy-state
+        bind status-code, 400
+        bind error-code, 'sandbox/proxy-smuggling-denied'
+        bind message, 'HTTP request header must terminate strictly with CRLF CRLF'
+        wait true
+      back
+
+    peer.close(wait true)
+    back
+
+  case is-above(header-separator-offset, configuration.maximum-header-bytes)
+    send-proxy-error-and-close
+      bind peer, peer
+      bind proxy-state, proxy-state
+      bind status-code, 431
+      bind error-code, 'sandbox/proxy-headers-too-large'
+      bind message, 'HTTP request headers exceed proxy maximum-header-bytes'
+      wait true
+    back
+
+  firm accumulated-length, proxy-bytes-length(accumulated-bytes)
+  firm head-bytes
+    proxy-bytes-slice
+      bind value, accumulated-bytes
+      bind start, 0
+      bind end, header-separator-offset
+  firm initial-body-bytes
+    proxy-bytes-slice
+      bind value, accumulated-bytes
+      bind start, add(header-separator-offset, 4)
+      bind end, accumulated-length
+  firm decoded-head, proxy-bytes-decode-utf8(head-bytes)
+
+  flex head-text, ''
+
+  sift decoded-head
+    case some
+      take valid-head
+      save head-text, valid-head
+    case none
+      send-proxy-error-and-close
+        bind peer, peer
+        bind proxy-state, proxy-state
+        bind status-code, 400
+        bind error-code, 'sandbox/proxy-bad-request'
+        bind message, 'HTTP request headers must be valid UTF-8'
+        wait true
+      back
+
+  firm parsed, parse-proxy-wire-head(head-text, configuration.maximum-body-bytes)
+
+  case not(parsed.okay)
+    send-proxy-error-and-close
+      bind peer, peer
+      bind proxy-state, proxy-state
+      bind status-code, parsed.status
+      bind error-code, parsed.code
+      bind message, parsed.error
+      wait true
+    back
+
+  firm initial-body-length, proxy-bytes-length(initial-body-bytes)
+
+  case and(not(parsed.has-content-length), is-above(initial-body-length, 0))
+    send-proxy-error-and-close
+      bind peer, peer
+      bind proxy-state, proxy-state
+      bind status-code, 400
+      bind error-code, 'sandbox/proxy-smuggling-denied'
+      bind message, 'unsolicited request body without content-length denied'
+      wait true
+    back
+
+  firm expected-body-bytes, parsed.declared-content-length
+
+  case is-above(initial-body-length, configuration.maximum-body-bytes)
+    send-proxy-error-and-close
+      bind peer, peer
+      bind proxy-state, proxy-state
+      bind status-code, 413
+      bind error-code, 'sandbox/proxy-body-too-large'
+      bind message, 'request body exceeds proxy maximum-body-bytes'
+      wait true
+    back
+
+  case and(parsed.has-content-length, is-above(initial-body-length, expected-body-bytes))
+    send-proxy-error-and-close
+      bind peer, peer
+      bind proxy-state, proxy-state
+      bind status-code, 400
+      bind error-code, 'sandbox/proxy-smuggling-denied'
+      bind message, 'request body exceeded declared content-length'
+      wait true
+    back
+
+  flex body-byte-chunks, like list, like bytes
+    make list
+  flex body-bytes-read, initial-body-length
+
+  case is-above(initial-body-length, 0)
+    body-byte-chunks.push(initial-body-bytes)
+
+  flex body-step, 0
+
+  walk case, and(is-below(body-bytes-read, expected-body-bytes), is-below(body-step, 256))
+    save body-step, add(body-step, 1)
+    firm remaining-milliseconds, proxy-remaining-milliseconds(deadline-nanoseconds)
+    firm piece-outcome
+      read-peer-chunk-within
+        bind peer, peer
+        bind remaining-milliseconds, remaining-milliseconds
+        wait true
+
+    case is-equal(piece-outcome.status, 'timeout')
+      send-proxy-error-and-close
+        bind peer, peer
+        bind proxy-state, proxy-state
+        bind status-code, 408
+        bind error-code, 'sandbox/proxy-read-timeout'
+        bind message, 'client request body exceeded proxy read deadline'
+        wait true
+      back
+
+    case is-unequal(piece-outcome.status, 'ok')
+      peer.close(wait true)
+      back
+
+    case is-absent(piece-outcome.chunk)
+      halt
+
+    firm piece-bytes, proxy-bytes-from-text(piece-outcome.chunk)
+    firm piece-size, proxy-bytes-length(piece-bytes)
+    save body-bytes-read, add(body-bytes-read, piece-size)
+
+    case is-above(body-bytes-read, configuration.maximum-body-bytes)
+      send-proxy-error-and-close
+        bind peer, peer
+        bind proxy-state, proxy-state
+        bind status-code, 413
+        bind error-code, 'sandbox/proxy-body-too-large'
+        bind message, 'request body exceeds proxy maximum-body-bytes'
+        wait true
+      back
+
+    case is-above(body-bytes-read, expected-body-bytes)
+      send-proxy-error-and-close
+        bind peer, peer
+        bind proxy-state, proxy-state
+        bind status-code, 400
+        bind error-code, 'sandbox/proxy-smuggling-denied'
+        bind message, 'request body exceeded declared content-length'
+        wait true
+      back
+
+    body-byte-chunks.push(piece-bytes)
+
+  case and(parsed.has-content-length, is-below(body-bytes-read, expected-body-bytes))
+    send-proxy-error-and-close
+      bind peer, peer
+      bind proxy-state, proxy-state
+      bind status-code, 400
+      bind error-code, 'sandbox/proxy-incomplete-body'
+      bind message, 'request body truncated before declared content-length'
+      wait true
+    back
+
+  firm remaining-for-upstream, proxy-remaining-milliseconds(deadline-nanoseconds)
+
+  case is-maximum(remaining-for-upstream, 0)
+    send-proxy-error-and-close
+      bind peer, peer
+      bind proxy-state, proxy-state
+      bind status-code, 408
+      bind error-code, 'sandbox/proxy-read-timeout'
+      bind message, 'request exceeded proxy deadline before upstream dispatch'
+      wait true
+    back
+
+  firm bounded-configuration
+    make wasi-proxy-configuration
+      bind allowed-entries, configuration.allowed-entries
+      bind maximum-body-bytes, configuration.maximum-body-bytes
+      bind timeout-milliseconds, remaining-for-upstream
+      bind maximum-redirects, configuration.maximum-redirects
+      bind allow-loopback, configuration.allow-loopback
+      bind maximum-connections, configuration.maximum-connections
+      bind maximum-header-bytes, configuration.maximum-header-bytes
+  firm full-body-bytes, proxy-bytes-join(body-byte-chunks)
+  firm full-body, proxy-bytes-to-text(full-body-bytes)
+  firm forwarded
+    forward-wasi-proxy-request
+      bind configuration, bounded-configuration
+      bind expected-token, expected-token
+      bind method, parsed.method
+      bind target-url, parsed.target-url
+      bind request-headers, parsed.headers
+      bind request-body, full-body
+      wait true
+
+  save proxy-state.requests-handled, add(proxy-state.requests-handled, 1)
+
+  case is-unequal(forwarded.code, 'okay')
+    save proxy-state.requests-denied, add(proxy-state.requests-denied, 1)
+
+  firm response-wire, format-wasi-proxy-http-response(forwarded)
+  peer.write(response-wire, wait true)
+  peer.close(wait true)
+
+task handle-wasi-proxy-connection
+  mark async
+  mark private
+  take peer, like connection
+  take context, like wasi-proxy-server-context
 
   fork
     mark unsafe
-    flex head-chunks, like list, like text
-      make list
-    flex total-head-bytes, 0
-    flex header-separator-index, -1
-    flex separator-length, 4
-    flex raw-accumulated, ''
-    flex read-step, 0
-
-    walk case, and(is-below(header-separator-index, 0), is-below(read-step, 64))
-      save read-step, add(read-step, 1)
-      firm chunk, peer.read(wait true)
-
-      case is-absent(chunk)
-        halt
-
-      firm chunk-bytes, proxy-bytes-length(proxy-bytes-from-text(chunk))
-      save total-head-bytes, add(total-head-bytes, chunk-bytes)
-
-      case is-above(total-head-bytes, add(65536, configuration.maximum-body-bytes))
-        firm too-large
-          proxy-error-response
-            bind status-code, 413
-            bind error-code, 'sandbox/proxy-body-too-large'
-            bind message, 'request exceeds proxy byte cap'
-        firm wire-too-large, format-wasi-proxy-http-response(too-large)
-        peer.write(wire-too-large, wait true)
-        peer.close(wait true)
-        back
-
-      head-chunks.push(chunk)
-      save raw-accumulated, head-chunks.join('')
-      firm crlf-end, proxy-text-index-of(raw-accumulated, '\r\n\r\n')
-
-      fork
-        case is-minimum(crlf-end, 0)
-          save header-separator-index, crlf-end
-          save separator-length, 4
-        miss
-          firm lf-end, proxy-text-index-of(raw-accumulated, '\n\n')
-
-          case is-minimum(lf-end, 0)
-            save header-separator-index, lf-end
-            save separator-length, 2
-
-    case is-below(header-separator-index, 0)
-      peer.close(wait true)
-      back
-
-    firm head-text, raw-accumulated.substring(0, header-separator-index)
-    firm initial-body
-      raw-accumulated.substring(add(header-separator-index, separator-length), raw-accumulated.length)
-    firm parsed, parse-proxy-wire-head(head-text, configuration.maximum-body-bytes)
-
-    case not(parsed.okay)
-      save proxy-state.requests-denied, add(proxy-state.requests-denied, 1)
-      firm denied-response
-        proxy-error-response
-          bind status-code, parsed.status
-          bind error-code, parsed.code
-          bind message, parsed.error
-      firm denied-wire, format-wasi-proxy-http-response(denied-response)
-      peer.write(denied-wire, wait true)
-      peer.close(wait true)
-      back
-
-    flex expected-body-bytes, 0
-
-    case parsed.headers.has('content-length')
-      save expected-body-bytes, proxy-parse-non-negative-integer(parsed.headers.get('content-length'))
-
-    flex body-chunks, like list, like text
-      make list
-    flex body-bytes-read, proxy-bytes-length(proxy-bytes-from-text(initial-body))
-
-    case is-present(initial-body)
-      body-chunks.push(initial-body)
-
-    flex body-step, 0
-
-    walk case, and(is-below(body-bytes-read, expected-body-bytes), is-below(body-step, 256))
-      save body-step, add(body-step, 1)
-      firm piece, peer.read(wait true)
-
-      case is-absent(piece)
-        halt
-
-      firm piece-size, proxy-bytes-length(proxy-bytes-from-text(piece))
-      save body-bytes-read, add(body-bytes-read, piece-size)
-      body-chunks.push(piece)
-
-    firm full-body, body-chunks.join('')
-    firm forwarded
-      forward-wasi-proxy-request
-        bind configuration, configuration
-        bind expected-token, expected-token
-        bind method, parsed.method
-        bind target-url, parsed.target-url
-        bind request-headers, parsed.headers
-        bind request-body, full-body
-        wait true
-
-    save proxy-state.requests-handled, add(proxy-state.requests-handled, 1)
-
-    case is-unequal(forwarded.code, 'okay')
-      save proxy-state.requests-denied, add(proxy-state.requests-denied, 1)
-
-    firm response-wire, format-wasi-proxy-http-response(forwarded)
-    peer.write(response-wire, wait true)
-    peer.close(wait true)
+    process-wasi-proxy-connection
+      bind peer, peer
+      bind context, context
+      wait true
 
   halt take
     take problem
@@ -1165,6 +1841,8 @@ task handle-wasi-proxy-connection
     halt take
       take close-problem
 
+  release-proxy-connection-slot(context.proxy-state)
+
 task serve-wasi-proxy-loop
   mark async
   mark private
@@ -1172,6 +1850,7 @@ task serve-wasi-proxy-loop
   take context, like wasi-proxy-server-context
 
   firm proxy-state, context.proxy-state
+  firm maximum-connections, context.configuration.maximum-connections
 
   walk case, not(proxy-state.closed)
     fork
@@ -1182,6 +1861,30 @@ task serve-wasi-proxy-loop
         incoming.close(wait true)
         halt
 
+      case is-minimum(proxy-state.active-connections, maximum-connections)
+        save proxy-state.rejected-connections, add(proxy-state.rejected-connections, 1)
+        fork
+          mark unsafe
+          send-proxy-error-and-close
+            bind peer, incoming
+            bind proxy-state, proxy-state
+            bind status-code, 503
+            bind error-code, 'sandbox/proxy-too-many-connections'
+            bind message, 'WASI HTTP proxy concurrent connection limit reached'
+            wait true
+
+        halt take
+          take reject-problem
+          fork
+            mark unsafe
+            incoming.close(wait true)
+
+          halt take
+            take close-problem
+
+        turn next
+
+      save proxy-state.active-connections, add(proxy-state.active-connections, 1)
       tick handle-wasi-proxy-connection(incoming, context)
 
     halt take
@@ -1254,6 +1957,8 @@ task start-wasi-http-proxy, mark async
         bind closed, false
         bind requests-handled, 0
         bind requests-denied, 0
+        bind active-connections, 0
+        bind rejected-connections, 0
     firm server-context
       make wasi-proxy-server-context
         bind configuration, configuration

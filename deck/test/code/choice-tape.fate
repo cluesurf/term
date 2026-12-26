@@ -1,0 +1,1588 @@
+# Unified choice-tape property-based testing engine.
+#
+# Every random choice in property tests and deterministic
+# simulations flows through a single recorded choice tape:
+#
+# - Probe-start all-zeros on the first iteration to hit minimal
+#   zero/empty corner cases immediately.
+# - 1-in-8 boundary-edge snapping (`0, 1, 2, 127, 128, 255, ...`)
+#   to expose off-by-one and width-boundary defects quickly.
+# - Compact versioned `ft1_` URL-safe base64 replay tokens.
+# - Fail-closed `strict-replay` that rejects unexpected EOF,
+#   draw-width mismatch, or unread trailing draws as
+#   `unknown(drifted-replay)`.
+# - Identity-locked ShortLex shrinking that shrinks strictly
+#   toward the original `failure-identity` while harvesting any
+#   distinct `secondary-bug` discovered along the way.
+# - `reach-tracker` anti-vacuity expectations (`always`,
+#   `sometimes`, `reachable`) so unreached branches fail loudly.
+
+mark stable
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+  find unsigned-shift-right
+
+load @fate/base/bytes
+  find bytes
+  find from-byte-list
+  find parse-base64-url
+  find to-base64-url
+  find to-byte-list
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find join
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find rune-count
+  find starts-with
+  find substring
+
+load @fate/test/proof-verdict
+  find make-all-rejected-verdict
+  find make-budget-exceeded-verdict
+  find make-drifted-replay-verdict
+  find make-sampled-verdict
+  find make-violated-verdict
+  find test-proof-verdict
+
+load @fate/test/seeded-random
+  find low-32
+  find next-random
+  find seed-state
+
+firm replay-token-prefix, 'ft1_'
+
+# One recorded choice draw: bit width (`1..32`) and unsigned
+# value.
+form tape-draw
+  link width, like number
+  link value, like number
+
+# Execution mode of a choice tape.
+form tape-mode
+  case generate
+  case strict-replay
+  case shrink-replay
+
+# Closed drift reasons for fail-closed `strict-replay`.
+form replay-drift-kind
+  case unexpected-eof
+    link draw-index, like number
+    link expected-width, like number
+  case width-mismatch
+    link draw-index, like number
+    link expected-width, like number
+    link actual-width, like number
+  case trailing-unread
+    link consumed-count, like number
+    link total-count, like number
+  case invalid-token
+    link detail, like text
+
+# Shared mutable choice tape passed through generators and
+# runners.
+form choice-tape, mark shared
+  link mode, like tape-mode
+  link random-state, like list number
+  link probe-zero, like boolean
+  link edge-snap-divisor, like number
+  link replay-draws, like list tape-draw
+  link cursor, like number
+  link recorded, like list tape-draw
+  link drift, like maybe replay-drift-kind
+  link draw-budget, like number
+
+# Result of drawing one bit-width choice from a tape.
+form tape-draw-result
+  case drawn
+    link value, like number
+  case drifted
+    link reason, like replay-drift-kind
+
+# Result of decoding an `ft1_` replay token.
+form decoded-replay-token
+  case valid-token
+    link draws, like list tape-draw
+  case invalid-replay-token
+    link detail, like text
+
+# Outcome returned by a tape-driven property subject.
+form tape-evaluation
+  case evaluation-passed
+  case evaluation-rejected
+  case evaluation-failed
+    link failure-identity, like text
+    link detail, like text
+  case evaluation-drifted
+    link reason, like replay-drift-kind
+
+# Distinct secondary bug harvested during identity-locked
+# shrinking.
+form secondary-bug
+  link failure-identity, like text
+  link detail, like text
+  link replay-token, like text
+  link draw-count, like number
+
+# Result of identity-locked ShortLex shrinking.
+form shrink-tape-report
+  link failure-identity, like text
+  link detail, like text
+  link minimal-draws, like list tape-draw
+  link replay-token, like text
+  link shrink-steps, like number
+  link candidates-tried, like number
+  link secondary-bugs, like list secondary-bug
+  link verified-strict-replay, like boolean
+
+# Kind of anti-vacuity expectation tracked during a campaign.
+form reach-expectation-kind
+  case always-expectation
+  case sometimes-expectation
+  case reachable-expectation
+
+# Per-label observation counters inside `reach-tracker`.
+form reach-counter
+  link label, like text
+  link kind, like reach-expectation-kind
+  link true-count, like number
+  link false-count, like number
+  link visit-count, like number
+
+# Shared anti-vacuity expectation tracker.
+form reach-tracker, mark shared
+  link labels, like list text
+  link counters, like hash text, reach-counter
+
+# Final anti-vacuity audit report.
+form reach-audit-report
+  link passed, like boolean
+  link total-expectations, like number
+  link violations, like list text
+  link verdict, like test-proof-verdict
+
+# Options for running a choice-tape property campaign.
+form choice-tape-run-options
+  link iterations, like number
+    fall 100
+
+  link seed, like number
+    fall 42
+
+  link shrink-budget, like number
+    fall 200
+
+  link draw-budget, like number
+    fall 4096
+
+# Complete report from a choice-tape property campaign.
+form choice-tape-run-report
+  link verdict, like test-proof-verdict
+  link iterations-run, like number
+  link samples-accepted, like number
+  link rejected-count, like number
+  link replay-token, like text
+  link shrink-steps, like number
+  link secondary-bugs, like list secondary-bug
+  link reach-report, like reach-audit-report
+
+# Shared state bag for secondary-bug harvesting during
+# shrinking.
+form secondary-harvest-bag, mark shared
+  link seen-identities, like hash text, boolean
+  link bugs, like list secondary-bug
+
+# Internal result of probing one shrink candidate tape.
+form shrink-probe-outcome
+  link matched-target, like boolean
+  link consumed-draws, like list tape-draw
+  link detail, like text
+
+# ---- 1. Bit-width helpers and boundary-edge catalog ----
+
+# Maximum unsigned integer representable in `width` bits
+# (`1..32`).
+task max-value-for-width
+  take width, like number
+  like number
+
+  case is-maximum(width, 0)
+    back 0
+  case is-minimum(width, 32)
+    back 4294967295
+
+  back subtract(shift-left(1, width), 1)
+
+# Minimum bit width (`1..32`) required to represent values in
+# `[0, span]`.
+task bits-required-for-span
+  take span, like number
+  like number
+
+  case is-maximum(span, 1)
+    back 1
+
+  flex width, 1
+  flex limit, 1
+
+  walk case, and(is-below(width, 32), is-below(limit, span))
+    save width, add(width, 1)
+    save limit, add(multiply(limit, 2), 1)
+
+  back width
+
+# Number of payload bytes (`1..4`) required to serialize `width`
+# bits.
+task byte-width-for-bits, mark private
+  take width, like number
+  like number
+
+  case is-maximum(width, 8)
+    back 1
+  case is-maximum(width, 16)
+    back 2
+  case is-maximum(width, 24)
+    back 3
+
+  back 4
+
+# Canonical boundary edge values valid within `[0, max-value]`.
+task boundary-edges-for-width
+  take width, like number
+  like list number
+
+  firm maximum, max-value-for-width(width)
+
+  flex candidates, like list number
+    make list
+
+  candidates.push(0)
+  candidates.push(1)
+  candidates.push(2)
+  candidates.push(127)
+  candidates.push(128)
+  candidates.push(255)
+  candidates.push(256)
+  candidates.push(32767)
+  candidates.push(32768)
+  candidates.push(65535)
+  candidates.push(65536)
+  candidates.push(2147483647)
+
+  case is-above(maximum, 0)
+    candidates.push(subtract(maximum, 1))
+
+  candidates.push(maximum)
+
+  flex filtered, like list number
+    make list
+
+  flex seen, like hash number, boolean
+    make hash
+
+  walk candidates
+    take edge
+
+    case
+      and
+        is-maximum(edge, maximum)
+        not(seen.has(edge))
+
+      seen.set(edge, true)
+      filtered.push(edge)
+
+  back filtered
+
+# ---- 2. Choice-tape construction and drawing ----
+
+# Construct a generating choice tape with optional probe-zero
+# mode.
+task make-generate-tape
+  take seed, like number
+  take probe-zero, like boolean
+    fall false
+  take draw-budget, like number
+    fall 4096
+  like choice-tape
+
+  firm empty-replay, like list tape-draw
+    make list
+
+  firm empty-recorded, like list tape-draw
+    make list
+
+  firm no-drift, like maybe replay-drift-kind
+    make none
+
+  back
+    make choice-tape
+      bind mode, make tape-mode.generate
+      bind random-state, seed-state(seed)
+      bind probe-zero
+      bind edge-snap-divisor, 8
+      bind replay-draws, empty-replay
+      bind cursor, 0
+      bind recorded, empty-recorded
+      bind drift, no-drift
+      bind draw-budget
+
+# Construct a fail-closed `strict-replay` choice tape from
+# draws.
+task make-strict-replay-tape
+  take draws, like list tape-draw
+  like choice-tape
+
+  firm empty-recorded, like list tape-draw
+    make list
+
+  firm no-drift, like maybe replay-drift-kind
+    make none
+
+  back
+    make choice-tape
+      bind mode, make tape-mode.strict-replay
+      bind random-state, seed-state(0)
+      bind probe-zero, false
+      bind edge-snap-divisor, 8
+      bind replay-draws, draws
+      bind cursor, 0
+      bind recorded, empty-recorded
+      bind drift, no-drift
+      bind draw-budget, add(draws.length, 64)
+
+# Construct a shrink-replay tape that falls back to `0` on EOF
+# so shortened candidate tapes can be evaluated without
+# drifting.
+task make-shrink-replay-tape, mark private
+  take draws, like list tape-draw
+  take draw-budget, like number
+  like choice-tape
+
+  firm empty-recorded, like list tape-draw
+    make list
+
+  firm no-drift, like maybe replay-drift-kind
+    make none
+
+  back
+    make choice-tape
+      bind mode, make tape-mode.shrink-replay
+      bind random-state, seed-state(0)
+      bind probe-zero, false
+      bind edge-snap-divisor, 8
+      bind replay-draws, draws
+      bind cursor, 0
+      bind recorded, empty-recorded
+      bind drift, no-drift
+      bind draw-budget
+
+# Draw one raw unsigned 32-bit word from `random-state`.
+task next-word-32, mark private
+  take random-state, like list number
+  like number
+
+  firm stepped, low-32(add(random-state.get(0), 1831565813))
+
+  random-state.set(0, stepped)
+
+  firm high-part
+    bitwise-exclusive-or(stepped, unsigned-shift-right(stepped, 15))
+
+  firm mixed, low-32(add(multiply(high-part, 2246822519), stepped))
+
+  firm folded
+    low-32(bitwise-exclusive-or(mixed, unsigned-shift-right(mixed, 13)))
+
+  back
+    low-32(bitwise-exclusive-or(folded, unsigned-shift-right(folded, 16)))
+
+# Draw a `width`-bit unsigned value (`1..32`) from `tape`.
+#
+# In `generate` mode:
+#
+# - returns `0` when `probe-zero` is enabled
+# - snaps 1-in-8 draws to canonical boundary edges for `width`
+# - otherwise draws uniformly in `[0, 2^width - 1]`
+#
+# In `strict-replay` mode:
+#
+# - fails closed on EOF or width mismatch, setting `tape.drift`.
+task tape-draw-bits
+  take tape, like choice-tape
+  take width, like number
+  like tape-draw-result
+
+  flex clamped-width, width
+
+  case is-below(clamped-width, 1)
+    save clamped-width, 1
+
+  case is-above(clamped-width, 32)
+    save clamped-width, 32
+
+  sift tape.drift
+    case some
+      take existing
+
+      back
+        make tape-draw-result.drifted
+          bind reason, existing
+
+    case none
+      save clamped-width, clamped-width
+
+  firm maximum, max-value-for-width(clamped-width)
+
+  sift tape.mode
+    case strict-replay
+      case is-minimum(tape.cursor, tape.replay-draws.length)
+        firm eof-drift
+          make replay-drift-kind.unexpected-eof
+            bind draw-index, tape.cursor
+            bind expected-width, clamped-width
+
+        save tape.drift, make some, eof-drift
+
+        back
+          make tape-draw-result.drifted
+            bind reason, eof-drift
+
+      firm entry, tape.replay-draws.get(tape.cursor)
+
+      case is-different(entry.width, clamped-width)
+        firm mismatch-drift
+          make replay-drift-kind.width-mismatch
+            bind draw-index, tape.cursor
+            bind expected-width, clamped-width
+            bind actual-width, entry.width
+
+        save tape.drift, make some, mismatch-drift
+
+        back
+          make tape-draw-result.drifted
+            bind reason, mismatch-drift
+
+      save tape.cursor, add(tape.cursor, 1)
+
+      tape.recorded.push(entry)
+
+      back
+        make tape-draw-result.drawn
+          bind value, entry.value
+
+    case shrink-replay
+      flex chosen-value, 0
+
+      case is-below(tape.cursor, tape.replay-draws.length)
+        firm entry, tape.replay-draws.get(tape.cursor)
+        save tape.cursor, add(tape.cursor, 1)
+
+        fork
+          case is-maximum(entry.value, maximum)
+            save chosen-value, entry.value
+          miss
+            save chosen-value, bitwise-and(entry.value, maximum)
+
+      tape.recorded.push
+        make tape-draw
+          bind width, clamped-width
+          bind value, chosen-value
+
+      back
+        make tape-draw-result.drawn
+          bind value, chosen-value
+
+    case generate
+      flex drawn-value, 0
+
+      case not(tape.probe-zero)
+        firm selector, next-word-32(tape.random-state)
+        firm payload-word, next-word-32(tape.random-state)
+
+        fork
+          case is-same(modulo(selector, tape.edge-snap-divisor), 0)
+            firm edges, boundary-edges-for-width(clamped-width)
+            firm edge-index, modulo(payload-word, edges.length)
+            save drawn-value, edges.get(edge-index)
+          miss
+            save drawn-value, bitwise-and(payload-word, maximum)
+
+      tape.recorded.push
+        make tape-draw
+          bind width, clamped-width
+          bind value, drawn-value
+
+      back
+        make tape-draw-result.drawn
+          bind value, drawn-value
+
+# Draw a boolean from `tape` (1-bit choice).
+task tape-draw-boolean
+  take tape, like choice-tape
+  like maybe boolean
+
+  sift tape-draw-bits(tape, 1)
+    case drawn
+      take value
+      back make some, is-same(value, 1)
+    case drifted
+      back make none
+
+# Draw a bounded integer in `[minimum, maximum]` from `tape`.
+task tape-draw-bounded
+  take tape, like choice-tape
+  take minimum, like number
+  take maximum, like number
+  like maybe number
+
+  case is-maximum(maximum, minimum)
+    sift tape-draw-bits(tape, 1)
+      case drawn
+        back make some, minimum
+      case drifted
+        back make none
+
+  firm span, subtract(maximum, minimum)
+  firm width, bits-required-for-span(span)
+
+  sift tape-draw-bits(tape, width)
+    case drawn
+      take value
+
+      firm offset, modulo(value, add(span, 1))
+      back make some, add(minimum, offset)
+
+    case drifted
+      back make none
+
+# Finalize a `strict-replay` run: fails closed if any drift
+# occurred or if trailing recorded draws were left unread.
+task finish-strict-replay
+  take tape, like choice-tape
+  like maybe replay-drift-kind
+
+  sift tape.drift
+    case some
+      take existing
+      back make some, existing
+
+    case none
+      sift tape.mode
+        case strict-replay
+          case is-below(tape.cursor, tape.replay-draws.length)
+            firm trailing
+              make replay-drift-kind.trailing-unread
+                bind consumed-count, tape.cursor
+                bind total-count, tape.replay-draws.length
+
+            save tape.drift, make some, trailing
+            back make some, trailing
+
+          back make none
+
+        miss back make none
+
+# Format a `replay-drift-kind` into a clear diagnostic line.
+task format-replay-drift
+  take reason, like replay-drift-kind
+  like text
+
+  sift reason
+    case unexpected-eof
+      take draw-index
+      take expected-width
+      back 'strict-replay EOF at draw {draw-index} (expected {expected-width}-bit draw)'
+
+    case width-mismatch
+      take draw-index
+      take expected-width
+      take actual-width
+      back 'strict-replay width mismatch at draw {draw-index}: expected {expected-width} bits, token has {actual-width} bits'
+
+    case trailing-unread
+      take consumed-count
+      take total-count
+      back 'strict-replay trailing unread draws: consumed {consumed-count} of {total-count}'
+
+    case invalid-token
+      take detail
+      back 'invalid replay token: {detail}'
+
+# Convert a replay drift reason into an honest
+# `unknown(drifted-replay)` verdict.
+task replay-drift-to-verdict
+  take reason, like replay-drift-kind
+  like test-proof-verdict
+
+  back make-drifted-replay-verdict(format-replay-drift(reason))
+
+# ---- 3. Versioned `ft1_` replay token codec ----
+
+# Encode a draw list into a compact versioned `ft1_` token.
+task encode-replay-token
+  take draws, like list tape-draw
+  like text
+
+  flex octets, like list number
+    make list
+
+  firm count, draws.length
+
+  octets.push(bitwise-and(unsigned-shift-right(count, 8), 255))
+  octets.push(bitwise-and(count, 255))
+
+  walk draws
+    take entry
+
+    firm width, entry.width
+    firm value, entry.value
+    firm byte-count, byte-width-for-bits(width)
+
+    octets.push(bitwise-and(width, 255))
+
+    flex shift-step, subtract(byte-count, 1)
+
+    walk case, is-minimum(shift-step, 0)
+      firm shift-bits, multiply(shift-step, 8)
+      firm shifted, unsigned-shift-right(value, shift-bits)
+
+      octets.push(bitwise-and(shifted, 255))
+
+      save shift-step, subtract(shift-step, 1)
+
+  firm encoded-bytes, from-byte-list(octets)
+  firm body, to-base64-url(encoded-bytes)
+
+  back '{replay-token-prefix}{body}'
+
+# Encode the draws recorded so far on `tape` as an `ft1_` token.
+task encode-tape-token
+  take tape, like choice-tape
+  like text
+
+  back encode-replay-token(tape.recorded)
+
+# Strictly decode a versioned `ft1_` replay token. Rejects
+# unknown prefixes, malformed base64url, truncated streams,
+# out-of-range widths/values, or trailing garbage bytes.
+task decode-replay-token
+  take token, like text
+  like decoded-replay-token
+
+  case not(starts-with(token, replay-token-prefix))
+    back
+      make decoded-replay-token.invalid-replay-token
+        bind detail, 'replay token must start with ft1_'
+
+  firm body, substring(token, 4, rune-count(token))
+
+  sift parse-base64-url(body)
+    case none
+      back
+        make decoded-replay-token.invalid-replay-token
+          bind detail, 'replay token payload is not valid base64url'
+
+    case some
+      take raw-bytes
+
+      firm octets, to-byte-list(raw-bytes)
+
+      case is-below(octets.length, 2)
+        back
+          make decoded-replay-token.invalid-replay-token
+            bind detail, 'replay token header truncated'
+
+      firm count, bitwise-or(shift-left(octets.get(0), 8), octets.get(1))
+
+      flex draws, like list tape-draw
+        make list
+
+      flex position, 2
+      flex draw-index, 0
+
+      walk case, is-below(draw-index, count)
+        case is-minimum(position, octets.length)
+          back
+            make decoded-replay-token.invalid-replay-token
+              bind detail, 'replay token truncated before draw {draw-index}'
+
+        firm width, octets.get(position)
+        save position, add(position, 1)
+
+        case or(is-below(width, 1), is-above(width, 32))
+          back
+            make decoded-replay-token.invalid-replay-token
+              bind detail, 'invalid draw width {width} at draw {draw-index}'
+
+        firm byte-count, byte-width-for-bits(width)
+
+        case is-above(add(position, byte-count), octets.length)
+          back
+            make decoded-replay-token.invalid-replay-token
+              bind detail, 'replay token truncated inside draw {draw-index}'
+
+        flex value, 0
+        flex byte-step, 0
+
+        walk case, is-below(byte-step, byte-count)
+          save value
+            add(multiply(value, 256), octets.get(add(position, byte-step)))
+
+          save byte-step, add(byte-step, 1)
+
+        save position, add(position, byte-count)
+
+        case is-above(value, max-value-for-width(width))
+          back
+            make decoded-replay-token.invalid-replay-token
+              bind detail
+                'draw value {value} exceeds {width}-bit range at draw {draw-index}'
+
+        draws.push
+          make tape-draw
+            bind width
+            bind value
+
+        save draw-index, add(draw-index, 1)
+
+      case is-different(position, octets.length)
+        back
+          make decoded-replay-token.invalid-replay-token
+            bind detail, 'replay token has trailing unparsed bytes'
+
+      back
+        make decoded-replay-token.valid-token
+          bind draws
+
+# ---- 4. StrictReplay execution ----
+
+# Evaluate `subject` safely against `tape`, converting raised
+# exceptions into explicit `evaluation-failed` outcomes.
+task evaluate-tape-safe, mark private
+  take tape, like choice-tape
+  take subject
+    like task
+      take input-tape, like choice-tape
+      like tape-evaluation
+      halt exception
+  like tape-evaluation
+
+  fork
+    mark unsafe
+    back subject(tape)
+
+  halt take
+    take problem
+
+    back
+      make tape-evaluation.evaluation-failed
+        bind failure-identity, 'exception:{problem.form}'
+        bind detail, problem.note
+
+# Replay an `ft1_` token strictly against `subject`. Any token
+# error, EOF, width mismatch, or trailing unread draw fails
+# closed as `unknown(drifted-replay)`.
+task run-strict-replay
+  take token, like text
+  take subject
+    like task
+      take input-tape, like choice-tape
+      like tape-evaluation
+      halt exception
+  like test-proof-verdict
+
+  sift decode-replay-token(token)
+    case invalid-replay-token
+      take detail
+
+      firm reason
+        make replay-drift-kind.invalid-token
+          bind detail
+
+      back replay-drift-to-verdict(reason)
+
+    case valid-token
+      take draws
+
+      firm tape, make-strict-replay-tape(draws)
+      firm outcome, evaluate-tape-safe(tape, subject)
+
+      sift finish-strict-replay(tape)
+        case some
+          take drift-reason
+          back replay-drift-to-verdict(drift-reason)
+
+        case none
+          sift outcome
+            case evaluation-drifted
+              take reason
+              back replay-drift-to-verdict(reason)
+
+            case evaluation-failed
+              take failure-identity
+              take detail
+
+              back
+                make-violated-verdict
+                  bind failure-identity
+                  bind replay-token, token
+                  bind detail
+
+            case evaluation-rejected
+              back make-all-rejected-verdict('strict replay sample was rejected')
+
+            case evaluation-passed
+              back
+                make-sampled-verdict
+                  bind samples-run, 1
+                  bind seed, 0
+
+# ---- 5. Identity-locked ShortLex shrinking + secondary harvesting ----
+
+# True iff `left` is strictly smaller than `right` in ShortLex
+# order (shorter tape first, then smaller value at first
+# differing index).
+task shortlex-is-smaller
+  take left, like list tape-draw
+  take right, like list tape-draw
+  like boolean
+
+  case is-below(left.length, right.length)
+    back true
+  case is-above(left.length, right.length)
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, left.length)
+    firm left-val, left.get(index).value
+    firm right-val, right.get(index).value
+
+    case is-below(left-val, right-val)
+      back true
+    case is-above(left-val, right-val)
+      back false
+
+    save index, add(index, 1)
+
+  back false
+
+task copy-draws, mark private
+  take source, like list tape-draw
+  like list tape-draw
+
+  flex out, like list tape-draw
+    make list
+
+  walk source
+    take entry
+
+    out.push(entry)
+
+  back out
+
+task omit-draw-range, mark private
+  take source, like list tape-draw
+  take drop-start, like number
+  take drop-end, like number
+  like list tape-draw
+
+  flex out, like list tape-draw
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, source.length)
+    case
+      or
+        is-below(index, drop-start)
+        is-minimum(index, drop-end)
+
+      out.push(source.get(index))
+
+    save index, add(index, 1)
+
+  back out
+
+task replace-draw-value, mark private
+  take source, like list tape-draw
+  take target-index, like number
+  take new-value, like number
+  like list tape-draw
+
+  flex out, like list tape-draw
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, source.length)
+    firm entry, source.get(index)
+
+    fork
+      case is-same(index, target-index)
+        out.push
+          make tape-draw
+            bind width, entry.width
+            bind value, new-value
+      miss
+        out.push(entry)
+
+    save index, add(index, 1)
+
+  back out
+
+task swap-adjacent-draws, mark private
+  take source, like list tape-draw
+  take first-index, like number
+  like list tape-draw
+
+  flex out, like list tape-draw
+    make list
+
+  firm second-index, add(first-index, 1)
+  flex index, 0
+
+  walk case, is-below(index, source.length)
+    fork
+      case is-same(index, first-index)
+        out.push(source.get(second-index))
+      case is-same(index, second-index)
+        out.push(source.get(first-index))
+      miss
+        out.push(source.get(index))
+
+    save index, add(index, 1)
+
+  back out
+
+# Probe one candidate draw tape while preserving
+# `target-identity` and harvesting any distinct secondary
+# failure identity into `harvest`.
+task probe-shrink-candidate, mark private
+  take candidate, like list tape-draw
+  take target-identity, like text
+  take draw-budget, like number
+  take subject
+    like task
+      take input-tape, like choice-tape
+      like tape-evaluation
+      halt exception
+  take harvest, like secondary-harvest-bag
+  like shrink-probe-outcome
+
+  firm tape, make-shrink-replay-tape(candidate, draw-budget)
+  firm outcome, evaluate-tape-safe(tape, subject)
+
+  firm empty-draws, like list tape-draw
+    make list
+
+  sift outcome
+    case evaluation-failed
+      take failure-identity
+      take detail
+
+      firm consumed, copy-draws(tape.recorded)
+
+      fork
+        case is-same(failure-identity, target-identity)
+          back
+            make shrink-probe-outcome
+              bind matched-target, true
+              bind consumed-draws, consumed
+              bind detail
+        miss
+          case not(harvest.seen-identities.has(failure-identity))
+            harvest.seen-identities.set(failure-identity, true)
+
+            harvest.bugs.push
+              make secondary-bug
+                bind failure-identity
+                bind detail
+                bind replay-token, encode-replay-token(consumed)
+                bind draw-count, consumed.length
+
+          back
+            make shrink-probe-outcome
+              bind matched-target, false
+              bind consumed-draws, empty-draws
+              bind detail, ''
+
+    miss
+      back
+        make shrink-probe-outcome
+          bind matched-target, false
+          bind consumed-draws, empty-draws
+          bind detail, ''
+
+# Identity-locked ShortLex shrinker with secondary-bug
+# harvesting and post-shrink strict-replay verification.
+task shrink-failing-tape
+  take initial-draws, like list tape-draw
+  take target-identity, like text
+  take initial-detail, like text
+  take shrink-budget, like number
+  take draw-budget, like number
+  take subject
+    like task
+      take input-tape, like choice-tape
+      like tape-evaluation
+      halt exception
+  like shrink-tape-report
+
+  flex best, copy-draws(initial-draws)
+  flex best-detail, initial-detail
+  flex steps, 0
+  flex tried, 0
+  flex progressed, true
+
+  flex seen-map, like hash text, boolean
+    make hash
+
+  flex harvested-list, like list secondary-bug
+    make list
+
+  firm harvest
+    make secondary-harvest-bag
+      bind seen-identities, seen-map
+      bind bugs, harvested-list
+
+  # Bound outer passes strictly by `shrink-budget` so shrinking
+  # always terminates deterministically.
+  flex round, 0
+
+  walk case, is-below(round, shrink-budget)
+    case
+      or
+        not(progressed)
+        is-minimum(tried, shrink-budget)
+
+      halt
+
+    save progressed, false
+    save round, add(round, 1)
+
+    # Pass 1: delete single draws to shorten tape length first.
+    firm pass-one-limit, best.length
+    flex delete-index, 0
+
+    walk case, is-below(delete-index, pass-one-limit)
+      case or(progressed, is-minimum(tried, shrink-budget))
+        halt
+
+      firm candidate
+        omit-draw-range
+          bind source, best
+          bind drop-start, delete-index
+          bind drop-end, add(delete-index, 1)
+
+      save tried, add(tried, 1)
+
+      firm probe
+        probe-shrink-candidate
+          bind candidate
+          bind target-identity
+          bind draw-budget
+          bind subject
+          bind harvest
+
+      case
+        and
+          probe.matched-target
+          shortlex-is-smaller(probe.consumed-draws, best)
+
+        save best, probe.consumed-draws
+        save best-detail, probe.detail
+        save steps, add(steps, 1)
+        save progressed, true
+
+      save delete-index, add(delete-index, 1)
+
+    # Pass 2: binary-reduce non-zero draw values toward 0.
+    firm pass-two-limit, best.length
+    flex value-index, 0
+
+    walk case, is-below(value-index, pass-two-limit)
+      case or(progressed, is-minimum(tried, shrink-budget))
+        halt
+
+      firm current-value, best.get(value-index).value
+
+      case is-above(current-value, 0)
+        flex reductions, like list number
+          make list
+
+        reductions.push(0)
+
+        firm halved, divide(current-value, 2)
+
+        case
+          and
+            is-above(halved, 0)
+            is-below(halved, current-value)
+
+          reductions.push(halved)
+
+        firm decremented, subtract(current-value, 1)
+
+        case
+          and
+            is-above(decremented, 0)
+            is-different(decremented, halved)
+
+          reductions.push(decremented)
+
+        firm reduction-limit, reductions.length
+        flex reduction-cursor, 0
+
+        walk case, is-below(reduction-cursor, reduction-limit)
+          case or(progressed, is-minimum(tried, shrink-budget))
+            halt
+
+          firm next-val, reductions.get(reduction-cursor)
+
+          firm candidate
+            replace-draw-value
+              bind source, best
+              bind target-index, value-index
+              bind new-value, next-val
+
+          save tried, add(tried, 1)
+
+          firm probe
+            probe-shrink-candidate
+              bind candidate
+              bind target-identity
+              bind draw-budget
+              bind subject
+              bind harvest
+
+          case
+            and
+              probe.matched-target
+              shortlex-is-smaller(probe.consumed-draws, best)
+
+            save best, probe.consumed-draws
+            save best-detail, probe.detail
+            save steps, add(steps, 1)
+            save progressed, true
+
+          save reduction-cursor, add(reduction-cursor, 1)
+
+      save value-index, add(value-index, 1)
+
+    # Pass 3: swap out-of-order adjacent draws of equal width.
+    firm pass-three-limit, subtract(best.length, 1)
+    flex swap-index, 0
+
+    walk case, is-below(swap-index, pass-three-limit)
+      case or(progressed, is-minimum(tried, shrink-budget))
+        halt
+
+      firm left-draw, best.get(swap-index)
+      firm right-draw, best.get(add(swap-index, 1))
+
+      case
+        and
+          is-same(left-draw.width, right-draw.width)
+          is-above(left-draw.value, right-draw.value)
+
+        firm candidate, swap-adjacent-draws(best, swap-index)
+        save tried, add(tried, 1)
+
+        firm probe
+          probe-shrink-candidate
+            bind candidate
+            bind target-identity
+            bind draw-budget
+            bind subject
+            bind harvest
+
+        case
+          and
+            probe.matched-target
+            shortlex-is-smaller(probe.consumed-draws, best)
+
+          save best, probe.consumed-draws
+          save best-detail, probe.detail
+          save steps, add(steps, 1)
+          save progressed, true
+
+      save swap-index, add(swap-index, 1)
+
+  firm final-token, encode-replay-token(best)
+  firm verified-verdict, run-strict-replay(final-token, subject)
+  flex verified-ok, false
+
+  sift verified-verdict
+    case violated
+      take failure-identity, name replay-id
+      save verified-ok, is-same(replay-id, target-identity)
+    miss save verified-ok, false
+
+  back
+    make shrink-tape-report
+      bind failure-identity, target-identity
+      bind detail, best-detail
+      bind minimal-draws, best
+      bind replay-token, final-token
+      bind shrink-steps, steps
+      bind candidates-tried, tried
+      bind secondary-bugs, harvest.bugs
+      bind verified-strict-replay, verified-ok
+
+# ---- 6. Anti-vacuity reach-tracker (`always`, `sometimes`, `reachable`) ----
+
+# Create a fresh shared `reach-tracker`.
+task make-reach-tracker
+  like reach-tracker
+
+  firm empty-labels, like list text
+    make list
+
+  firm empty-counters, like hash text, reach-counter
+    make hash
+
+  back
+    make reach-tracker
+      bind labels, empty-labels
+      bind counters, empty-counters
+
+task ensure-reach-counter, mark private
+  take tracker, like reach-tracker
+  take label, like text
+  take kind, like reach-expectation-kind
+  like reach-counter
+
+  case tracker.counters.has(label)
+    back tracker.counters.get(label)
+
+  firm fresh
+    make reach-counter
+      bind label
+      bind kind
+      bind true-count, 0
+      bind false-count, 0
+      bind visit-count, 0
+
+  tracker.labels.push(label)
+  tracker.counters.set(label, fresh)
+
+  back fresh
+
+# Declare a reachable checkpoint up front so 0 visits fails the
+# audit.
+task reach-expect-reachable
+  take tracker, like reach-tracker
+  take label, like text
+
+  ensure-reach-counter
+    bind tracker
+    bind label
+    bind kind, make reach-expectation-kind.reachable-expectation
+
+# Declare a `sometimes` expectation up front so 0 hits fails the
+# audit.
+task reach-expect-sometimes
+  take tracker, like reach-tracker
+  take label, like text
+
+  ensure-reach-counter
+    bind tracker
+    bind label
+    bind kind, make reach-expectation-kind.sometimes-expectation
+
+# Record one observation of an `always` invariant (`condition`
+# must hold every time AND be checked at least once).
+task reach-always
+  take tracker, like reach-tracker
+  take label, like text
+  take condition, like boolean
+
+  firm existing
+    ensure-reach-counter
+      bind tracker
+      bind label
+      bind kind, make reach-expectation-kind.always-expectation
+
+  flex next-true, existing.true-count
+  flex next-false, existing.false-count
+
+  fork
+    case condition
+      save next-true, add(next-true, 1)
+    miss
+      save next-false, add(next-false, 1)
+
+  tracker.counters.set label
+    make reach-counter
+      bind label
+      bind kind, existing.kind
+      bind true-count, next-true
+      bind false-count, next-false
+      bind visit-count, add(existing.visit-count, 1)
+
+# Record one observation of a `sometimes` property (must hold at
+# least once).
+task reach-sometimes
+  take tracker, like reach-tracker
+  take label, like text
+  take condition, like boolean
+
+  firm existing
+    ensure-reach-counter
+      bind tracker
+      bind label
+      bind kind, make reach-expectation-kind.sometimes-expectation
+
+  flex next-true, existing.true-count
+  flex next-false, existing.false-count
+
+  fork
+    case condition
+      save next-true, add(next-true, 1)
+    miss
+      save next-false, add(next-false, 1)
+
+  tracker.counters.set label
+    make reach-counter
+      bind label
+      bind kind, existing.kind
+      bind true-count, next-true
+      bind false-count, next-false
+      bind visit-count, add(existing.visit-count, 1)
+
+# Mark a `reachable` checkpoint as visited.
+task reach-hit
+  take tracker, like reach-tracker
+  take label, like text
+
+  firm existing
+    ensure-reach-counter
+      bind tracker
+      bind label
+      bind kind, make reach-expectation-kind.reachable-expectation
+
+  tracker.counters.set label
+    make reach-counter
+      bind label
+      bind kind, existing.kind
+      bind true-count, add(existing.true-count, 1)
+      bind false-count, existing.false-count
+      bind visit-count, add(existing.visit-count, 1)
+
+# Audit all registered `always`, `sometimes`, and `reachable`
+# expectations after a campaign finishes.
+task evaluate-reach-tracker
+  take tracker, like reach-tracker
+  take samples-run, like number
+  take seed, like number
+  like reach-audit-report
+
+  flex violations, like list text
+    make list
+
+  walk tracker.labels
+    take label
+
+    firm counter, tracker.counters.get(label)
+
+    sift counter.kind
+      case always-expectation
+        case is-above(counter.false-count, 0)
+          violations.push 'always("{label}") failed {counter.false-count} time(s)'
+
+        case is-same(counter.visit-count, 0)
+          violations.push('always("{label}") was never evaluated (vacuous)')
+
+      case sometimes-expectation
+        case is-same(counter.true-count, 0)
+          violations.push 'sometimes("{label}") was never satisfied across {counter.visit-count} check(s)'
+      case reachable-expectation
+        case is-same(counter.visit-count, 0)
+          violations.push('reachable("{label}") was never reached')
+
+  case is-above(violations.length, 0)
+    firm joined, join(violations, '; ')
+
+    firm failed-verdict
+      make-violated-verdict
+        bind failure-identity, 'reach-expectation-unmet'
+        bind replay-token, ''
+        bind detail, joined
+
+    back
+      make reach-audit-report
+        bind passed, false
+        bind total-expectations, tracker.labels.length
+        bind violations
+        bind verdict, failed-verdict
+
+  back
+    make reach-audit-report
+      bind passed, true
+      bind total-expectations, tracker.labels.length
+      bind violations
+      bind verdict, make-sampled-verdict(samples-run, seed)
+
+# ---- 7. Unified choice-tape campaign runner ----
+
+# Default options for choice-tape property testing.
+task default-choice-tape-options
+  like choice-tape-run-options
+
+  back
+    make choice-tape-run-options
+      bind iterations, 100
+      bind seed, 42
+      bind shrink-budget, 200
+      bind draw-budget, 4096
+
+# Run a choice-tape property campaign with probe-zero iteration
+# 0, 1-in-8 boundary-edge snapping, ShortLex shrinking,
+# secondary-bug harvesting, anti-vacuity reach auditing, and
+# honest 5-state verdicts.
+task run-choice-tape-property
+  take options, like choice-tape-run-options
+  take tracker, like reach-tracker
+  take subject
+    like task
+      take input-tape, like choice-tape
+      like tape-evaluation
+      halt exception
+  like choice-tape-run-report
+
+  flex accepted, 0
+  flex rejected, 0
+  flex iteration, 0
+
+  firm empty-secondary, like list secondary-bug
+    make list
+
+  firm total-iterations, options.iterations
+
+  walk case, is-below(iteration, total-iterations)
+    firm is-probe, is-same(iteration, 0)
+    firm iteration-seed, add(options.seed, multiply(iteration, 1000003))
+
+    firm tape
+      make-generate-tape
+        bind seed, iteration-seed
+        bind probe-zero, is-probe
+        bind draw-budget, options.draw-budget
+
+    firm outcome, evaluate-tape-safe(tape, subject)
+
+    sift outcome
+      case evaluation-passed
+        save accepted, add(accepted, 1)
+      case evaluation-rejected
+        save rejected, add(rejected, 1)
+
+      case evaluation-drifted
+        take reason
+
+        firm drift-verdict, replay-drift-to-verdict(reason)
+
+        firm reach-now
+          evaluate-reach-tracker
+            bind tracker
+            bind samples-run, accepted
+            bind seed, options.seed
+
+        back
+          make choice-tape-run-report
+            bind verdict, drift-verdict
+            bind iterations-run, add(iteration, 1)
+            bind samples-accepted, accepted
+            bind rejected-count, rejected
+            bind replay-token, encode-tape-token(tape)
+            bind shrink-steps, 0
+            bind secondary-bugs, empty-secondary
+            bind reach-report, reach-now
+
+      case evaluation-failed
+        take failure-identity
+        take detail
+
+        firm shrunk
+          shrink-failing-tape
+            bind initial-draws, tape.recorded
+            bind target-identity, failure-identity
+            bind initial-detail, detail
+            bind shrink-budget, options.shrink-budget
+            bind draw-budget, options.draw-budget
+            bind subject
+
+        firm reach-now
+          evaluate-reach-tracker
+            bind tracker
+            bind samples-run, add(accepted, 1)
+            bind seed, options.seed
+
+        firm violated-verdict
+          make-violated-verdict
+            bind failure-identity, shrunk.failure-identity
+            bind replay-token, shrunk.replay-token
+            bind detail, shrunk.detail
+
+        back
+          make choice-tape-run-report
+            bind verdict, violated-verdict
+            bind iterations-run, add(iteration, 1)
+            bind samples-accepted, add(accepted, 1)
+            bind rejected-count, rejected
+            bind replay-token, shrunk.replay-token
+            bind shrink-steps, shrunk.shrink-steps
+            bind secondary-bugs, shrunk.secondary-bugs
+            bind reach-report, reach-now
+
+    save iteration, add(iteration, 1)
+
+  firm reach-final
+    evaluate-reach-tracker
+      bind tracker
+      bind samples-run, accepted
+      bind seed, options.seed
+
+  case is-same(accepted, 0)
+    firm all-rejected-verdict
+      make-all-rejected-verdict
+        bind detail
+          'all {rejected} iterations rejected before any accepted sample'
+
+    back
+      make choice-tape-run-report
+        bind verdict, all-rejected-verdict
+        bind iterations-run, options.iterations
+        bind samples-accepted, 0
+        bind rejected-count, rejected
+        bind replay-token, ''
+        bind shrink-steps, 0
+        bind secondary-bugs, empty-secondary
+        bind reach-report, reach-final
+
+  firm base-verdict, make-sampled-verdict(accepted, options.seed)
+
+  firm final-verdict
+    join-proof-verdicts(base-verdict, reach-final.verdict)
+
+  back
+    make choice-tape-run-report
+      bind verdict, final-verdict
+      bind iterations-run, options.iterations
+      bind samples-accepted, accepted
+      bind rejected-count, rejected
+      bind replay-token, ''
+      bind shrink-steps, 0
+      bind secondary-bugs, empty-secondary
+      bind reach-report, reach-final

@@ -1,10 +1,11 @@
 # Installing a version of `term`, verified, beside the others.
 # Ported from call/code/need-load.ts, whole: the registry, the
-# checks, the download, the unpack and the install lock. The texts
-# it writes and its decisions about a payload's files were already
-# Term, call/code/need-files.term, and stay there. The ONE path
-# every install takes: `term fetch`, `use`, `pin` and `update`,
-# and dispatch when a project needs a version that is not here.
+# checks, the download, the unpack and the install lock. The
+# texts it writes and its decisions about a payload's files were
+# already Term, call/code/need-files.term, and stay there. The
+# ONE path every install takes: `term fetch`, `use`, `pin` and
+# `update`, and dispatch when a project needs a version that is
+# not here.
 #
 # 1 the release's image index, under the version tag. A
 # lock.term pin's digest must equal it, or nothing installs 2
@@ -20,23 +21,24 @@
 #
 # The registry is @fate/package's ports, loaded (where
 # @cluesurf/deck.term's faces were docked): toolchain-release,
-# toolchain-pin, oci-routing, registry-transport, oci-failure and
-# key-trust. Every registry input and answer is typed: oci-route,
-# oci-transport, manifest-request, blob-request, release-read,
-# release-config, trusted-key-set and version.term's code-hold.
-# key-trust's trusted-keys, toolchain-release's current-platform,
-# toolchain-pin's newest-matching and the transport's get-manifest
-# each answer a maybe, sifted here. A registry refusal is
-# oci-failure, read through oci-failure-message. What this module
-# answers keeps the original's shapes: a field the original left
-# out is a need-false maybe.
+# toolchain-pin, oci-routing, registry-transport, oci-failure
+# and key-trust. Every registry input and answer is typed:
+# oci-route, oci-transport, manifest-request, blob-request,
+# release-read, release-config, trusted-key-set and
+# version.term's code-hold. key-trust's trusted-keys,
+# toolchain-release's current-platform, toolchain-pin's
+# newest-matching and the transport's get-manifest each answer a
+# maybe, sifted here. A registry refusal is oci-failure, read
+# through oci-failure-message. What this module answers keeps
+# the original's shapes: a field the original left out is a
+# need-false maybe.
 #
-# THE HOST IS @TERM/BASE, with no dock and no bind (items 2031 and
-# 2032): path, file/blocking, file/create (the lock folder's one
-# atomic make), file/remove, file/link (the hard links), file and
-# file/permission (a payload file's bytes and mode),
-# process/run-wait (tar), cryptography/digest (sha256), uuid,
-# time, clock, machine, json and environment.
+# THE HOST IS @TERM/BASE, with no dock and no bind (items 2031
+# and 2032): path, file/blocking, file/create (the lock folder's
+# one atomic make), file/remove, file/link (the hard links),
+# file and file/permission (a payload file's bytes and mode),
+# process/run-wait (warm-binary), cryptography/digest (sha256),
+# uuid, time, clock, machine, json and environment.
 load @fate/base/list
   find list
   find get
@@ -53,6 +55,8 @@ load @fate/base/task
 
 load @fate/base/text
   find split
+  find starts-with
+  find trim, name install-trim
 
 load @fate/base/exception
   find failure
@@ -70,11 +74,15 @@ load @fate/base/path
 load @fate/base/file/blocking
   find exists, name path-exists
   find read, name read-path
+  find read-bytes, name install-read-bytes-blocking
   find stat, name stat-path
   find path-kind
   find rename-path
   find make-folder-link
   find write-path
+
+load @fate/base/file/confined
+  find resolve-confined-strict
 
 # mkdirSync with `recursive`, and without it the one atomic make
 # of the install lock
@@ -92,6 +100,7 @@ load @fate/base/file
 
 load @fate/base/file/permission
   find read, name read-mode
+  find write, name install-write-mode
 
 # fs.promises.link: a hard link
 load @fate/base/file/link
@@ -107,6 +116,8 @@ load @fate/base/process/run-wait
 
 load @fate/base/bytes
   find to-text, name bytes-text
+  find from-text, name install-bytes-from-text
+  find byte-at-or
   find length, name byte-length
 
 load @fate/base/cryptography/digest
@@ -153,7 +164,6 @@ load @fate/command/need/files
   find installed-list
   find shared-file
   find shared-files
-  find rest-entries
   find payload-launcher-folder
 
 load @fate/command/work/need/version/choice
@@ -170,6 +180,10 @@ load @fate/command/work/small/home-folder
   find release-folder
 
 # the registry: @fate/package's ports
+load @fate/package/oci/archive
+  find archive-entry
+  find unpack-archive
+
 load @fate/package/oci/toolchain/release
   find release-route
   find read-release
@@ -250,51 +264,143 @@ task mode-text, mark private
 # the toolchain's package name (09, "The name"), PACKAGE
 task release-package
   like text
-
   back '@fate/code'
 
 # the list of every file in a release payload, FILE_LIST
 task file-list-name
   like text
-
   back 'hash.fate'
 
-# On Windows the system's own tar.exe, by its full path: Git for
-# Windows puts GNU tar on PATH, which reads the `C:` of
-# `-C C:\...` as a remote host name and fails
-task tar-path, mark private
+# Maximum unpacked payload bytes (512 MiB) and entry count
+# accepted when extracting a release tarball in pure Fate.
+firm release-unpacked-limit, 536870912
+
+firm release-maximum-entries, 65536
+
+# Validate that a relative path from `hash.fate` or a release
+# archive holds no control bytes (including NUL, CR, LF, TAB),
+# no leading slash, no backslash, no colon/drive prefix, and no
+# empty, `.`, or `..` segments.
+task is-safe-confined-relative-path
+  take relative-path, like text
+  like boolean
+
+  case is-absent(relative-path)
+    back false
+
+  firm raw-bytes, install-bytes-from-text(relative-path)
+  firm total-bytes, byte-length(raw-bytes)
+
+  case
+    or
+      is-same(total-bytes, 0)
+      is-above(total-bytes, 4096)
+
+    back false
+
+  flex byte-index, 0
+
+  walk case, is-below(byte-index, total-bytes)
+    firm octet
+      byte-at-or
+        bind value, raw-bytes
+        bind index, byte-index
+        bind fallback, -1
+
+    case
+      or
+        is-below(octet, 32)
+        is-same(octet, 127)
+        is-same(octet, 92)
+        is-same(octet, 58)
+
+      back false
+
+    save byte-index, add(byte-index, 1)
+
+  case starts-with(relative-path, '/')
+    back false
+
+  walk split(relative-path, '/')
+    take segment
+
+    case
+      or
+        is-absent(segment)
+        is-same(segment, '.')
+        is-same(segment, '..')
+
+      back false
+
+  back true
+
+# Reserved top-level install markers that no archive entry may
+# forge.
+task is-reserved-install-marker, mark private
+  take relative-path, like text
+  like boolean
+
+  back
+    or
+      is-same(relative-path, '.term-digest')
+      is-same(relative-path, '.integrity')
+      is-same(relative-path, '.digest')
+      is-same(relative-path, 'install.fate')
+      is-same(relative-path, 'install.term')
+      is-same(relative-path, 'install.tree')
+      is-same(relative-path, 'index.digest')
+
+# Confine `relative-path` strictly beneath existing directory
+# `root`, rejecting traversal, absolute paths, backslashes,
+# drive prefixes, control bytes, and symlink escapes.
+task confine-install-path
+  take root, like text
+  take relative-path, like text
   like text
 
-  case is-unequal(read-platform(), 'win32')
-    back 'tar'
+  case not(is-safe-confined-relative-path(relative-path))
+    halt failure
+      bind thing, 'install path is unsafe or escapes root: {relative-path}'
 
-  # `process.env.SystemRoot ?? 'C:\\Windows'`
-  flex root, 'C:\\Windows'
+  firm checked
+    resolve-confined-strict
+      bind root
+      bind relative, relative-path
+      bind allow-root-dot, false
 
-  case has-variable('SystemRoot')
-    save root, variable-of('SystemRoot')
+  case not(checked.ok)
+    firm reason, checked.message
 
-  back join-path(join-path(root, 'System32'), 'tar.exe')
+    halt failure
+      bind thing
+        'install path failed confinement ({relative-path}): {reason}'
 
-# tar run to its end, as node's execFileSync ran it: one that
-# cannot start raises (process/run-wait's command-absence), and
-# one that exits with a code raises failure, its thing node's
-# own `Command failed: <command>` and what tar wrote to standard
-# error
-task run-tar, mark private
-  take tar, like text
-  take arguments, like list, like text
-  like wait-result
+  back checked.path
 
-  firm done, run-wait(tar, arguments)
+# True only when `file-path` exists on disk as a regular file
+# (never a symbolic link, directory, or special file).
+task is-regular-disk-file, mark private
+  take file-path, like text
+  like boolean
 
-  case is-unequal(done.code, 0)
-    flex shown, join(arguments, ' ')
-    firm said, bytes-text(done.error)
+  fork
+    mark unsafe
+    firm kind, path-kind(file-path)
 
-    halt failure, bind thing, 'Command failed: {tar} {shown}\n{said}'
+    sift kind
+      case file
+        back true
+      case directory
+        back false
+      case link
+        back false
+      case other
+        back false
 
-  back done
+  halt take
+    take _problem
+
+    back false
 
 # ---- the shapes ----
 # a version and the platform it is for
@@ -318,81 +424,105 @@ form shared-count
 # a release verified in full, or why not
 form verified
   link ok, like boolean
-  link layer, like maybe, like text
+
+  link layer, like maybe text
     need false
-  link size, like maybe, like number
+
+  link size, like maybe number
     need false
-  link keys, like maybe, like text
+
+  link keys, like maybe text
     need false
-  link config, like maybe, like release-config
+
+  link config, like maybe release-config
     need false
-  link reason, like maybe, like text
+
+  link reason, like maybe text
     need false
 
 # a version installed (fresh, or here already), or why not
 form loaded
   link ok, like boolean
-  link version, like maybe, like text
+
+  link version, like maybe text
     need false
-  link platform, like maybe, like text
+
+  link platform, like maybe text
     need false
-  link layer, like maybe, like text
+
+  link layer, like maybe text
     need false
-  link keys, like maybe, like text
+
+  link keys, like maybe text
     need false
-  link bytes, like maybe, like number
+
+  link bytes, like maybe number
     need false
-  link duration, like maybe, like number
+
+  link duration, like maybe number
     need false
-  link fresh, like maybe, like boolean
+
+  link fresh, like maybe boolean
     need false
-  link shared, like maybe, like shared-count
+
+  link shared, like maybe shared-count
     need false
-  link reason, like maybe, like text
+
+  link reason, like maybe text
     need false
 
 # loadVersion's input: an exact version, or a range (`hold`,
 # version.term's code-hold), the pin's digest, the platform.
 # Each absent field is a need-false maybe
 form load-ask
-  link version, like maybe, like text
+  link version, like maybe text
     need false
-  link hold, like maybe, like code-hold
+
+  link hold, like maybe code-hold
     need false
-  link expect, like maybe, like text
+
+  link expect, like maybe text
     need false
-  link platform, like maybe, like text
+
+  link platform, like maybe text
     need false
 
 form install-ask
   link version, like text
   link platform, like text
-  link expect, like maybe, like text
+
+  link expect, like maybe text
     need false
+
   link route, like oci-route
   link transport, like oci-transport
 
 form extract-ask
   link archive, like text
   link into, like text
-  link others, like list, like text
+  link others, like list text
 
 form link-plan
   link from, like text
   link to, like text
   link path, like text
+  link entry, like text
+
+# Outcome of re-hashing unpacked release files on disk against
+# `hash.fate`.
+form payload-verify-result
+  link ok, like boolean
+  link verified-files, like number
+  link reason, like text
 
 # the links still to make and what the linking made, shared by
 # the LINK_WIDTH workers that take them in turn
 form link-run, mark shared
-  link links, like list, like link-plan
+  link links, like list link-plan
   link next, like number
   link files, like number
   link bytes, like number
-  link linked
-    like hash
-      like text
-      like boolean
+  link linked, like hash text, boolean
 
 # ---- answers ----
 task none-shared, mark private
@@ -447,7 +577,7 @@ task not-verified, mark private
 # a text value present and not empty, as the original's `!value`
 # tested it
 task filled, mark private
-  take value, like maybe, like text
+  take value, like maybe text
   like text
 
   sift value
@@ -462,15 +592,15 @@ task filled, mark private
 # TERM_RELEASE_REGISTRY (release.ts `releaseRoute`)
 task route-of
   like oci-route
-
   back release-route(release-package())
 
 # every released version, newest first (toolchain-pin's
 # released-versions, typed)
 task list-releases
-  like list, like text
+  like list text
 
   firm route, route-of()
+
   firm transport
     transport-for
       bind host, route.registry.host
@@ -486,37 +616,44 @@ task verify-release
   like verified
 
   firm route, route-of()
+
   firm transport
     transport-for
       bind host, route.registry.host
       bind offline, false
+
   flex answer, not-verified('')
 
   fork
     mark unsafe
     firm release
       read-release
-        bind transport, transport
+        bind transport
         bind repository, route.repository.name
         bind package-name, release-package()
         bind version, input.version
         bind platform, input.platform
+
     firm trusted-at, trust-dir()
+
     # trusted-keys answers a maybe, sifted here; json-null reads
     # the process environment
     firm found-trust
       trusted-keys
-        bind transport, transport
+        bind transport
         bind repository, route.keys-repository
         bind scope, route.scope
         bind host, route.registry.host
         bind trust-dir, trusted-at
         bind env, json-null()
+
     firm scope, route.scope
+
     sift found-trust
       case none
         firm host, route.registry.host
         firm keys-repository, route.keys-repository
+
         save answer
           not-verified('{scope} publishes no key set at {host}/{keys-repository}')
 
@@ -527,12 +664,14 @@ task verify-release
           case not(trusted.keys.contains(release.config.key))
             flex version, input.version
             firm package, release-package()
+
             save answer
               not-verified '{package}@{version} is signed by a key outside the key set of {scope}'
           miss
             flex layer, release.layer
             firm source, trusted.source
             firm keys, 'the key set of {scope} ({source})'
+
             save answer
               make verified
                 bind ok, true
@@ -543,6 +682,7 @@ task verify-release
 
   halt take
     take problem
+
     save answer, not-verified(oci-failure-message(problem))
 
   back answer
@@ -577,10 +717,12 @@ task load-version
     back not-loaded('No release is built for {os}-{arch}')
 
   firm route, route-of()
+
   firm transport
     transport-for
       bind host, route.registry.host
       bind offline, false
+
   flex version, filled(input.version)
 
   case is-absent(version)
@@ -590,8 +732,10 @@ task load-version
 
       case some
         take asked-hold
-        flex versions, like list, like text
+
+        flex versions, like list text
           make list
+
         flex unread, ''
 
         fork
@@ -600,6 +744,7 @@ task load-version
 
         halt take
           take problem
+
           firm host, route.registry.host
           flex name, route.repository.name
           firm said, oci-failure-message(problem)
@@ -627,7 +772,7 @@ task load-version
             firm package, release-package()
             back not-loaded('{package} has no release in that range{tail}')
 
-  case is-installed(version)
+  case is-installed(version, input.expect)
     flex layer, ''
 
     sift read-install(install-file(version))
@@ -638,9 +783,9 @@ task load-version
 
     back
       was-loaded
-        bind version, version
-        bind platform, platform
-        bind layer, layer
+        bind version
+        bind platform
+        bind layer
         bind keys, ''
         bind bytes, 0
         bind duration, 0
@@ -650,17 +795,17 @@ task load-version
   back
     with-install-lock
       make install-ask
-        bind version, version
-        bind platform, platform
+        bind version
+        bind platform
         bind expect, input.expect
-        bind route, route
-        bind transport, transport
+        bind route
+        bind transport
 
 # `2,104 files shared, 37.9 MB`: what a new version did not
 # cost, by linking to a version already installed
 task shared-facts
   take shared, like shared-count
-  like list, like text
+  like list text
 
   flex facts, make list
 
@@ -672,20 +817,65 @@ task shared-facts
 
   back facts
 
-# Is this version unpacked here, with its install.term?
+# Is this version unpacked here, with its install.fate and
+# matching `expect` digest whenever a lockfile or caller pins
+# one?
 task is-installed
   take version, like text
+  take expect, like maybe text
+    fall make none
   like boolean
 
-  back path-exists(install-file(version))
+  firm manifest-file, install-file(version)
 
-# `install.term` / `install.tree`, through the one `.term` reader
-# with legacy `<=3.3.x` `<...>` fallback. The parse is not named
-# `read`: an aliased load is emitted under its own name, so a
-# local `read` would shadow file/blocking's
+  case not(path-exists(manifest-file))
+    back false
+
+  firm expected, filled(expect)
+
+  case is-absent(expected)
+    back true
+
+  sift read-install(manifest-file)
+    case none
+      back false
+
+    case some
+      take record
+
+      case is-different(record.version, version)
+        back false
+      case is-same(record.hash, expected)
+        back true
+
+      firm release-directory, release-folder(user-home(make list), version)
+      firm index-file, join-path(release-directory, 'index.digest')
+
+      case path-exists(index-file)
+        flex recorded-index, ''
+
+        fork
+          mark unsafe
+          firm raw-index, read-path(index-file)
+          save recorded-index, install-trim(raw-index)
+
+        halt take
+          take _problem
+
+          save recorded-index, ''
+
+        case is-same(recorded-index, expected)
+          back true
+
+      back false
+
+# `install.term` / `install.tree`, through the one `.term`
+# reader with legacy `<=3.3.x` `<...>` fallback. The parse is
+# not named `read`: an aliased load is emitted under its own
+# name, so a local `read` would shadow file/blocking's
 task read-install
   take file, like text
-  like maybe, like install-record
+  like maybe install-record
 
   case not(path-exists(file))
     back make none
@@ -714,9 +904,9 @@ task read-install
 
       firm record
         make install-record
-          bind version, version
-          bind platform, platform
-          bind hash, hash
+          bind version
+          bind platform
+          bind hash
 
       back make some, record
 
@@ -745,8 +935,8 @@ task install-file
 # atomically: a new link beside it, renamed over the old one. On
 # Windows `call\fate.cmd` is a one-line shim instead
 # (`need/files.fate` `front-shim-text`). Falls back to legacy
-# `term/{payload-folder}/term(.exe)` only when no `fate/`
-# binary exists and a pre-0.4 payload is present.
+# `term/{payload-folder}/term(.exe)` only when no `fate/` binary
+# exists and a pre-0.4 payload is present.
 task link-front-in
   take home, like text
   take version, like text
@@ -763,15 +953,27 @@ task link-front-in
     save legacy-binary-name, 'term.exe'
 
   firm release-directory, release-folder(home, version)
-  firm payload-folder, payload-launcher-folder(release-directory, binary-name)
+
+  firm payload-folder
+    payload-launcher-folder(release-directory, binary-name)
+
   firm fate-binary
-    join-path(join-path(join-path(release-directory, 'fate'), payload-folder), binary-name)
+    join-path
+      join-path(join-path(release-directory, 'fate'), payload-folder)
+      binary-name
+
   firm legacy-binary
-    join-path(join-path(join-path(release-directory, 'term'), payload-folder), legacy-binary-name)
+    join-path
+      join-path(join-path(release-directory, 'term'), payload-folder)
+      legacy-binary-name
 
   flex payload-root, 'fate'
 
-  case and(not(path-exists(fate-binary)), path-exists(legacy-binary))
+  case
+    and
+      not(path-exists(fate-binary))
+      path-exists(legacy-binary)
+
     save payload-root, 'term'
 
   # `call/`, or `bin/` while Windows holds it (home.ts
@@ -789,23 +991,27 @@ task link-front-in
     case windows
       firm shim
         front-shim-text
-          bind version, version
-          bind payload-folder, payload-folder
-          bind payload-root, payload-root
+          bind version
+          bind payload-folder
+          bind payload-root
 
       case not(write-path(next, shim))
-        halt failure, bind thing, '{next} could not be written'
+        halt failure
+          bind thing, '{next} could not be written'
     miss
       # Relative symlink from `call/fate` into
       # `code/<version>/fate/<folder>/fate` (or legacy
       # `term/<folder>/term` for pre-0.4 installs).
-      firm target, '../code/{version}/{payload-root}/{payload-folder}/{payload-root}'
+      firm target
+        '../code/{version}/{payload-root}/{payload-folder}/{payload-root}'
 
       case not(make-folder-link(target, next))
-        halt failure, bind thing, '{next} could not be linked'
+        halt failure
+          bind thing, '{next} could not be linked'
 
   case not(rename-path(next, front))
-    halt failure, bind thing, '{next} could not be renamed to {front}'
+    halt failure
+      bind thing, '{next} could not be renamed to {front}'
 
 # Point the user front (`call/fate`) at a version, atomically.
 task link-front
@@ -816,8 +1022,7 @@ task link-front
 # The version the front points at, or none when there is no
 # front here
 task front-version
-  like maybe, like text
-
+  like maybe text
   back front-of(user-home(make list))
 
 # When a command last ran on a version, or when it was installed
@@ -826,7 +1031,7 @@ task front-version
 # file can be read
 task last-used
   take version, like text
-  like maybe, like float
+  like maybe float
 
   flex files, make list
 
@@ -835,7 +1040,8 @@ task last-used
 
   walk files
     take file
-    flex stamp, like maybe, like float
+
+    flex stamp, like maybe float
       make none
 
     fork
@@ -862,7 +1068,7 @@ task install, mark private
 
   # another install may have finished while this one waited for
   # the lock
-  case is-installed(input.version)
+  case is-installed(input.version, input.expect)
     flex layer, ''
 
     sift read-install(install-file(input.version))
@@ -875,7 +1081,7 @@ task install, mark private
       was-loaded
         bind version, input.version
         bind platform, input.platform
-        bind layer, layer
+        bind layer
         bind keys, ''
         bind bytes, 0
         bind duration, 0
@@ -888,6 +1094,7 @@ task install, mark private
   firm repository, input.route.repository.name
   firm transport, input.transport
   firm expect, filled(input.expect)
+  flex verified-index, ''
 
   case is-present(expect)
     # get-manifest answers a maybe, none when the version is not
@@ -895,7 +1102,7 @@ task install, mark private
     firm index-found
       transport.get-manifest
         make manifest-request
-          bind repository, repository
+          bind repository
           bind reference, version
 
     sift index-found
@@ -908,61 +1115,76 @@ task install, mark private
           back
             not-loaded 'lock.fate pins {package}@{version} as {expect}, and the registry now serves {served}. Nothing ran'
 
+        save verified-index, index.digest
+
       case none
         back not-loaded('{package}@{version} is not released')
 
   firm verified
     verify-release
       make release-pick
-        bind version, version
+        bind version
         bind platform, input.platform
 
   case not(verified.ok)
     back not-loaded(filled(verified.reason))
 
   flex layer, filled(verified.layer)
+
   firm bytes
     transport.get-blob
       make blob-request
-        bind repository, repository
+        bind repository
         bind digest, layer
         bind size, verified.size
         bind limit, 536870912
+
   firm hex, digest-sha256-bytes-text(bytes)
   firm digest, 'sha256:{hex}'
 
   case is-unequal(digest, layer)
-    back not-loaded('The download hashes to {digest}, not the signed {layer}')
+    back
+      not-loaded('The download hashes to {digest}, not the signed {layer}')
 
   flex shared
-    unpack version
-      bytes
-      make install-record
-        bind version, version
-        bind platform, input.platform
-        bind hash, layer
+    unpack
+      bind version
+      bind bytes
+      bind record
+        make install-record
+          bind version
+          bind platform, input.platform
+          bind hash, layer
+      bind verified-index
+
   firm took, subtract(now-instant().to-epoch-milliseconds(), started)
 
   back
     was-loaded
-      bind version, version
+      bind version
       bind platform, input.platform
-      bind layer, layer
+      bind layer
       bind keys, filled(verified.keys)
       bind bytes, byte-length(bytes)
       bind duration, took
       bind fresh, true
-      bind shared, shared
+      bind shared
 
 task write-install, mark private
   take file, like text
   take record, like install-record
-  like void
 
-  case not(write-path(file, install-text(record.version, record.platform, record.hash)))
-    halt failure, bind thing, '{file} could not be written'
+  firm rendered
+    install-text
+      bind version, record.version
+      bind platform, record.platform
+      bind hash, record.hash
 
-# Unpack a payload beside the others and write its install.term.
+  case not(write-path(file, rendered))
+    halt failure
+      bind thing, '{file} could not be written'
+
+# Unpack a payload beside the others and write its install.fate.
 # Into a temporary directory first, renamed into place whole, so
 # a failed unpack never leaves a half-written version that
 # anything could later run
@@ -970,6 +1192,8 @@ task unpack, mark private
   take version, like text
   take bytes, like bytes
   take record, like install-record
+  take verified-index, like text
+    fall ''
   like shared-count
 
   firm code, user-home(home-parts('code'))
@@ -988,23 +1212,46 @@ task unpack, mark private
   fork
     mark unsafe
     write-bytes(archive, bytes)
+
     flex others, make list
+
     walk installed-versions(user-home(make list))
       take other
-      others.push(join-path(join-path(code, other), 'term'))
+
+      firm other-fate, join-path(join-path(code, other), 'fate')
+      firm other-term, join-path(join-path(code, other), 'term')
+
+      case path-exists(other-fate)
+        others.push(other-fate)
+
+      case path-exists(other-term)
+        others.push(other-term)
+
     save shared
       extract-shared
         make extract-ask
-          bind archive, archive
+          bind archive
           bind into, staging
-          bind others, others
+          bind others
+
     write-install(join-path(staging, 'install.fate'), record)
+
+    case is-present(verified-index)
+      firm index-marker, join-path(staging, 'index.digest')
+
+      case not(write-path(index-marker, '{verified-index}\n'))
+        halt failure
+          bind thing, '{index-marker} could not be written'
+
     remove-all(target)
+
     case not(rename-path(staging, target))
-      halt failure, bind thing, '{staging} could not be renamed to {target}'
+      halt failure
+        bind thing, '{staging} could not be renamed to {target}'
 
   halt take
     take problem
+
     remove-all(archive)
     remove-all(staging)
 
@@ -1035,10 +1282,14 @@ task warm-binary
     save legacy-name, 'term.exe'
 
   firm payload-folder, payload-launcher-folder(target, name)
-  flex binary, join-path(join-path(join-path(target, 'fate'), payload-folder), name)
+
+  flex binary
+    join-path(join-path(join-path(target, 'fate'), payload-folder), name)
 
   case not(path-exists(binary))
-    save binary, join-path(join-path(join-path(target, 'term'), payload-folder), legacy-name)
+    save binary
+      join-path join-path(join-path(target, 'term'), payload-folder)
+        legacy-name
 
   case not(path-exists(binary))
     back
@@ -1058,7 +1309,7 @@ task warm-binary
 # and directories are not files to share
 task files-under, mark private
   take dir, like text
-  like list, like text
+  like list text
 
   flex found, make list
 
@@ -1082,7 +1333,7 @@ task files-under, mark private
 # so the list travels inside the signed layer
 task write-file-list
   take root, like text
-  like list, like listed-file
+  like list listed-file
 
   flex paths, make list
 
@@ -1102,6 +1353,7 @@ task write-file-list
 
   walk sorted-paths(paths)
     take path
+
     firm file, join-path(root, path)
 
     # the list names a path by `/` on every platform: node's
@@ -1120,34 +1372,25 @@ task write-file-list
     listed.push
       make listed-file
         bind path, shown
-        bind hash, hash
-        bind mode, mode
+        bind hash
+        bind mode
 
   firm list-path, join-path(root, file-list-name())
 
   case not(write-path(list-path, file-list-text(listed)))
-    halt failure, bind thing, '{list-path} could not be written'
+    halt failure
+      bind thing, '{list-path} could not be written'
 
   back listed
 
-# A payload's file list, through the one `.term` reader, keyed
-# by path. None when the payload has none
-task read-file-list
+# Parse a payload's file list text (`hash.fate`, `hash.term`, or
+# `hash.tree`), rejecting any entry path that attempts
+# traversal, absolute paths, backslashes, drive prefixes, or
+# control bytes.
+task parse-file-list-text, mark private
   take file, like text
-  like maybe
-    like hash
-      like text
-      like listed-file
-
-  flex body, ''
-
-  fork
-    mark unsafe
-    save body, read-path(file)
-
-  halt take
-    take problem
-    back make none
+  take body, like text
+  like maybe hash(text, listed-file)
 
   firm parsed, read-tree-upgrade-safe(file, body)
 
@@ -1158,9 +1401,16 @@ task read-file-list
 
   walk parsed.forms
     take form
+
     flex path, ''
-    case is-equal(form.head, 'file')
+
+    case is-same(form.head, 'file')
       save path, filled(form.value)
+
+    case is-present(path)
+      case not(is-safe-confined-relative-path(path))
+        halt failure
+          bind thing, 'hash.fate entry path escapes install root: {path}'
 
     firm hash, filled(value-of(form, 'hash'))
     firm mode, filled(value-of(form, 'mode'))
@@ -1173,11 +1423,236 @@ task read-file-list
 
       save listed.{path}
         make listed-file
-          bind path, path
-          bind hash, hash
-          bind mode, mode
+          bind path
+          bind hash
+          bind mode
 
   back make some, listed
+
+# A payload's file list, through the one `.fate` reader, keyed
+# by path. Returns none when the manifest file is absent, and
+# halts fail-closed if any listed entry path violates root
+# confinement.
+task read-file-list
+  take file, like text
+  like maybe hash(text, listed-file)
+
+  flex body, ''
+  flex missing, false
+
+  fork
+    mark unsafe
+    save body, read-path(file)
+
+  halt take
+    take _problem
+
+    save missing, true
+
+  case missing
+    back make none
+
+  back parse-file-list-text(file, body)
+
+# Re-hash every unpacked file on disk under `release-directory`
+# against `hash.fate` (or legacy `hash.term` / `hash.tree`),
+# rejecting missing manifests, path escapes, symlinks, missing
+# files, and digest mismatches.
+task verify-unpacked-files
+  take release-directory, like text
+  like payload-verify-result
+
+  flex manifest-relative, ''
+  flex payload-folder, ''
+  flex candidate-paths, make list
+
+  candidate-paths.push('fate/hash.fate')
+  candidate-paths.push('term/hash.fate')
+  candidate-paths.push('term/hash.term')
+  candidate-paths.push('term/hash.tree')
+
+  walk candidate-paths
+    take candidate
+
+    firm checked-candidate
+      resolve-confined-strict
+        bind root, release-directory
+        bind relative, candidate
+        bind allow-root-dot, false
+
+    case
+      and
+        checked-candidate.ok
+        is-regular-disk-file(checked-candidate.path)
+
+      save manifest-relative, candidate
+
+      fork
+        case starts-with(candidate, 'fate/')
+          save payload-folder, 'fate'
+        miss
+          save payload-folder, 'term'
+
+      halt
+
+  case is-absent(manifest-relative)
+    back
+      make payload-verify-result
+        bind ok, false
+        bind verified-files, 0
+        bind reason
+          'unpacked payload is missing a confined regular hash.fate manifest'
+
+  firm manifest-check
+    resolve-confined-strict
+      bind root, release-directory
+      bind relative, manifest-relative
+      bind allow-root-dot, false
+
+  case not(manifest-check.ok)
+    back
+      make payload-verify-result
+        bind ok, false
+        bind verified-files, 0
+        bind reason
+          'hash.fate manifest path failed confinement: {manifest-check.message}'
+
+  firm payload-check
+    resolve-confined-strict
+      bind root, release-directory
+      bind relative, payload-folder
+      bind allow-root-dot, false
+
+  case not(payload-check.ok)
+    back
+      make payload-verify-result
+        bind ok, false
+        bind verified-files, 0
+        bind reason
+          'unpacked payload root failed confinement: {payload-check.message}'
+
+  firm payload-root, payload-check.path
+
+  flex parsed-list, like maybe hash(text, listed-file)
+    make none
+
+  flex parse-error, ''
+
+  fork
+    mark unsafe
+    save parsed-list, read-file-list(manifest-check.path)
+
+  halt take
+    take problem
+
+    save parse-error, 'hash.fate failed validation: {problem.note}'
+
+    case is-same(problem.form, 'failure')
+      save parse-error, '{problem.link.thing}'
+
+  case is-present(parse-error)
+    back
+      make payload-verify-result
+        bind ok, false
+        bind verified-files, 0
+        bind reason, parse-error
+
+  sift parsed-list
+    case none
+      back
+        make payload-verify-result
+          bind ok, false
+          bind verified-files, 0
+          bind reason, 'unpacked payload hash.fate manifest could not be parsed'
+
+    case some
+      take listed
+
+      firm entries, listed.values()
+
+      case is-same(entries.length, 0)
+        back
+          make payload-verify-result
+            bind ok, false
+            bind verified-files, 0
+            bind reason
+              'unpacked payload hash.fate manifest contains zero file entries'
+
+      flex verified-count, 0
+
+      walk entries
+        take entry
+
+        case not(is-safe-confined-relative-path(entry.path))
+          back
+            make payload-verify-result
+              bind ok, false
+              bind verified-files, verified-count
+              bind reason, 'hash.fate entry escapes install root: {entry.path}'
+
+        firm entry-check
+          resolve-confined-strict
+            bind root, payload-root
+            bind relative, entry.path
+            bind allow-root-dot, false
+
+        case not(entry-check.ok)
+          back
+            make payload-verify-result
+              bind ok, false
+              bind verified-files, verified-count
+              bind reason
+                'hash.fate entry failed confinement ({entry.path}): {entry-check.message}'
+
+        case not(path-exists(entry-check.path))
+          back
+            make payload-verify-result
+              bind ok, false
+              bind verified-files, verified-count
+              bind reason, 'unpacked file is missing on disk: {entry.path}'
+
+        case not(is-regular-disk-file(entry-check.path))
+          back
+            make payload-verify-result
+              bind ok, false
+              bind verified-files, verified-count
+              bind reason, 'unpacked entry is not a regular file: {entry.path}'
+
+        flex actual-hash, ''
+        flex read-failed, false
+
+        fork
+          mark unsafe
+          firm raw-file-bytes, install-read-bytes-blocking(entry-check.path)
+          save actual-hash, digest-sha256-bytes-text(raw-file-bytes)
+
+        halt take
+          take _problem
+
+          save read-failed, true
+
+        case read-failed
+          back
+            make payload-verify-result
+              bind ok, false
+              bind verified-files, verified-count
+              bind reason, 'unpacked file could not be read on disk: {entry.path}'
+
+        case is-different(actual-hash, entry.hash)
+          back
+            make payload-verify-result
+              bind ok, false
+              bind verified-files, verified-count
+              bind reason
+                'unpacked file digest mismatch for {entry.path}: expected {entry.hash}, got {actual-hash}'
+
+        save verified-count, add(verified-count, 1)
+
+      back
+        make payload-verify-result
+          bind ok, true
+          bind verified-files, verified-count
+          bind reason, ''
 
 # One worker of the linking: take the next link, make it, count
 # it, until none are left. A link that fails (the file is gone
@@ -1193,18 +1668,20 @@ task link-some
     firm plan, get(run.links, run.next)
     save run.next, add(run.next, 1)
 
+    case not(is-regular-disk-file(plan.from))
+      turn next
+
     fork
       mark unsafe
-      # its size, then a hard link (fs.promises' lstat and
-      # link): a version's listed file is a regular file, so
-      # stat answers what lstat did
       firm from-stat, stat-path(plan.from)
       firm size, from-stat.size
+
       make-link
         bind from, plan.from
         bind to, plan.to
         bind hard, true
-      firm entry, 'term/{plan.path}'
+
+      firm entry, plan.entry
       save run.linked.{entry}, true
       save run.files, add(run.files, 1)
       save run.bytes, add(run.bytes, size)
@@ -1224,83 +1701,106 @@ task make-link-worker, mark private
     task
       mark async
       like boolean
-
       back link-some(run)
 
-# Unpack a payload into `into`, hard-linking every file a version
-# already installed holds alike instead of writing it again. THE
-# LISTS DECIDE, not the disk: the new payload's `hash.term` comes
-# out first and alone; a file whose path, sha256 and mode match an
-# installed version's own `hash.term` is linked, and tar extracts
-# only the rest, by name. A payload without a list, or a version
-# without one, shares nothing and unpacks whole. Answers how many
-# files and bytes are shared
+# Unpack a release payload into `into` strictly in pure Fate
+# using `@fate/package/oci/archive` (`unpack-archive`), with
+# zero `tar` subprocess shellout. Every archive entry and every
+# `hash.fate` path is validated and confined beneath `into`
+# (blocking `..`, leading `/`, backslashes, drive prefixes,
+# control characters, symlinks, hardlinks, devices, and reserved
+# markers). Files whose path, sha256, and mode match an
+# installed version's list are hard-linked from confined regular
+# files; every remaining entry is materialized directly from the
+# verified archive bytes.
 task extract-shared
   take input, like extract-ask
   like shared-count
 
-  firm tar, tar-path()
-  firm fate-list-file, join-path(join-path(input.into, 'fate'), file-list-name())
-  firm list-file, join-path(join-path(input.into, 'term'), 'hash.term')
+  firm archive-bytes, install-read-bytes-blocking(input.archive)
+  firm entries, unpack-archive(archive-bytes, release-unpacked-limit)
 
-  fork
-    mark unsafe
-    flex fate-args, make list
-    fate-args.push('-xzf')
-    fate-args.push(input.archive)
-    fate-args.push('-C')
-    fate-args.push(input.into)
-    fate-args.push('fate/{file-list-name()}')
-    run-tar(tar, fate-args)
+  case is-above(entries.length, release-maximum-entries)
+    halt failure
+      bind thing
+        'release archive holds {entries.length} entries, over the limit of {release-maximum-entries}'
 
-  halt take
-    take _problem
+  flex archive-file-set, like hash text, boolean
+    make hash
 
-  flex mine, read-file-list(fate-list-file)
+  flex payload-prefix, 'fate'
+  flex manifest-label, ''
+  flex manifest-body, ''
 
-  sift mine
-    case some
+  # Pass 1: validate every unpacked entry path, kind, and
+  # confinement BEFORE writing or linking a single file on disk.
+  walk entries
+    take entry, like archive-entry
 
-    case none
-      fork
-        mark unsafe
-        flex first-args, make list
-        first-args.push('-xzf')
-        first-args.push(input.archive)
-        first-args.push('-C')
-        first-args.push(input.into)
-        first-args.push('term/hash.term')
-        # what tar writes is kept, never shown, as the original's
-        # `stdio: 'ignore'`
-        run-tar(tar, first-args)
+    case not(is-safe-confined-relative-path(entry.path))
+      halt failure
+        bind thing, 'release archive entry path is unsafe: {entry.path}'
 
-      halt take
-        # an older payload may carry `hash.tree` instead of
-        # `hash.term`, or no list at all
-        take _problem
+    case is-reserved-install-marker(entry.path)
+      halt failure
+        bind thing
+          'release archive entry attempts to forge a reserved install marker: {entry.path}'
 
-      save mine, read-file-list(list-file)
+    case
+      and
+        is-different(entry.kind, 'file')
+        is-different(entry.kind, 'directory')
 
-  sift mine
-    case some
+      halt failure
+        bind thing
+          'release archive entry has disallowed kind ({entry.kind}): {entry.path}'
 
-    case none
-      firm fallback-list-file, join-path(join-path(input.into, 'term'), 'hash.tree')
+    firm confined-entry, confine-install-path(input.into, entry.path)
 
-      fork
-        mark unsafe
-        flex fallback-args, make list
-        fallback-args.push('-xzf')
-        fallback-args.push(input.archive)
-        fallback-args.push('-C')
-        fallback-args.push(input.into)
-        fallback-args.push('term/hash.tree')
-        run-tar(tar, fallback-args)
+    case is-absent(confined-entry)
+      halt failure
+        bind thing, 'release archive entry failed confinement: {entry.path}'
 
-      halt take
-        take _problem
+    case is-same(entry.kind, 'file')
+      archive-file-set.set(entry.path, true)
 
-      save mine, read-file-list(fallback-list-file)
+      case is-same(entry.path, 'fate/hash.fate')
+        save payload-prefix, 'fate'
+        save manifest-label, entry.path
+        save manifest-body, bytes-text(entry.bytes)
+
+      case
+        and
+          is-absent(manifest-label)
+          is-same(entry.path, 'term/hash.fate')
+
+        save payload-prefix, 'term'
+        save manifest-label, entry.path
+        save manifest-body, bytes-text(entry.bytes)
+
+      case
+        and
+          is-absent(manifest-label)
+          is-same(entry.path, 'term/hash.term')
+
+        save payload-prefix, 'term'
+        save manifest-label, entry.path
+        save manifest-body, bytes-text(entry.bytes)
+
+      case
+        and
+          is-absent(manifest-label)
+          is-same(entry.path, 'term/hash.tree')
+
+        save payload-prefix, 'term'
+        save manifest-label, entry.path
+        save manifest-body, bytes-text(entry.bytes)
+
+  flex mine, like maybe hash(text, listed-file)
+    make none
+
+  case is-present(manifest-label)
+    save mine, parse-file-list-text(manifest-label, manifest-body)
 
   flex mine-files, make list
   flex theirs, make list
@@ -1312,134 +1812,157 @@ task extract-shared
 
       walk my-list.values()
         take one
+
         mine-files.push(one)
 
       walk input.others
         take root
+
         flex their-file, join-path(root, 'hash.fate')
+
         case not(path-exists(their-file))
           save their-file, join-path(root, 'hash.term')
+
         case not(path-exists(their-file))
           save their-file, join-path(root, 'hash.tree')
 
-        firm listed, read-file-list(their-file)
+        flex their-listed, like maybe hash(text, listed-file)
+          make none
 
-        sift listed
+        fork
+          mark unsafe
+          save their-listed, read-file-list(their-file)
+
+        halt take
+          take _problem
+
+          save their-listed, make none
+
+        sift their-listed
           case some
             take their-list
+
             firm at, theirs.length
 
             roots.push(root)
+
             theirs.push
               make installed-list
-                bind at, at
+                bind at
                 bind listed, their-list
 
           case none
 
     case none
 
-  # which files are linked, and from which version, is
-  # need-files.term `shared-files`
+  # Build confined hard-link plans for matching files present in
+  # the verified archive and strictly confined inside both
+  # source and target.
   flex links, make list
 
   walk shared-files(mine-files, theirs)
     take file
-    firm from, join-path(get(roots, file.at), file.path)
-    firm to, join-path(join-path(input.into, 'term'), file.path)
+
+    firm archive-key, '{payload-prefix}/{file.path}'
+
+    case not(archive-file-set.has(archive-key))
+      turn next
+
+    firm source-root, get(roots, file.at)
+
+    firm source-check
+      resolve-confined-strict
+        bind root, source-root
+        bind relative, file.path
+        bind allow-root-dot, false
+
+    case
+      or
+        not(source-check.ok)
+        not(is-regular-disk-file(source-check.path))
+
+      turn next
+
+    firm target-path, confine-install-path(input.into, archive-key)
 
     links.push
       make link-plan
-        bind from, from
-        bind to, to
+        bind from, source-check.path
+        bind to, target-path
         bind path, file.path
+        bind entry, archive-key
 
-  case is-equal(links.length, 0)
-    flex whole-args, make list
+  flex linked-map, like hash text, boolean
+    make hash
 
-    whole-args.push('-xzf')
-    whole-args.push(input.archive)
-    whole-args.push('-C')
-    whole-args.push(input.into)
-    run-tar(tar, whole-args)
+  flex shared-file-count, 0
+  flex shared-byte-count, 0
 
-    back none-shared()
+  case is-above(links.length, 0)
+    flex made, make hash
 
-  # the directories first, once each, then the links four at a
-  # time: a link is a metadata write, and on APFS four in flight
-  # took 4,649 links from 2.6 s to 1.6 s where sixteen or
-  # sixty-four did no better
-  flex made, make hash
+    walk links
+      take one
 
-  walk links
-    take one
-    firm parent, path-parent(one.to)
-    case not(made.has(parent))
-      make-folder(parent)
+      firm parent, path-parent(one.to)
 
-      save made.{parent}, true
+      case not(made.has(parent))
+        make-folder(parent)
 
-  firm run
-    make link-run
-      bind links, links
-      bind next, 0
-      bind files, 0
-      bind bytes, 0
-      bind linked, make hash
-  flex workers, make list
+        save made.{parent}, true
 
-  workers.push(make-link-worker(run))
-  workers.push(make-link-worker(run))
-  workers.push(make-link-worker(run))
-  workers.push(make-link-worker(run))
-  gather(workers)
+    firm run
+      make link-run
+        bind links
+        bind next, 0
+        bind files, 0
+        bind bytes, 0
+        bind linked, linked-map
 
-  # EVERY OTHER ENTRY, from tar's own listing rather than the
-  # file list, so a symlink or anything else the list does not
-  # name still arrives. Named with `-T`, never excluded with
-  # `-X`
-  flex list-args, make list
+    flex workers, make list
 
-  list-args.push('-tzf')
-  list-args.push(input.archive)
+    workers.push(make-link-worker(run))
+    workers.push(make-link-worker(run))
+    workers.push(make-link-worker(run))
+    workers.push(make-link-worker(run))
+    gather(workers)
 
-  firm listed-run, run-tar(tar, list-args)
-  firm listing, bytes-text(listed-run.output)
-  flex rest, rest-entries(listing, run.linked)
+    save linked-map, run.linked
+    save shared-file-count, run.files
+    save shared-byte-count, run.bytes
 
-  case is-above(rest.length, 0)
-    firm names, '{input.archive}.names'
-    flex lines, make list
-    walk rest
-      take entry
-      lines.push('{entry}\n')
+  # Materialize every directory and every archive file not
+  # already hard-linked, preserving executable permission bits
+  # (`0o755` vs `0o644`).
+  walk entries
+    take entry, like archive-entry
 
-    case not(write-path(names, join(lines, '')))
-      halt failure, bind thing, '{names} could not be written'
+    firm destination, confine-install-path(input.into, entry.path)
 
     fork
-      mark unsafe
-      flex rest-args, make list
-      rest-args.push('-xzf')
-      rest-args.push(input.archive)
-      rest-args.push('-C')
-      rest-args.push(input.into)
-      rest-args.push('-T')
-      rest-args.push(names)
-      run-tar(tar, rest-args)
+      case is-same(entry.kind, 'directory')
+        make-folder(destination)
+      miss
+        case linked-map.has(entry.path)
+          turn next
 
-    halt take
-      take problem
-      remove-all(names)
+        make-folder(path-parent(destination))
 
-      halt kink, problem
+        firm verified-destination, confine-install-path(input.into, entry.path)
 
-    remove-all(names)
+        write-bytes(verified-destination, entry.bytes)
+
+        flex mode, 420
+
+        case entry.executable
+          save mode, 493
+
+        install-write-mode(verified-destination, mode)
 
   back
     make shared-count
-      bind files, run.files
-      bind bytes, run.bytes
+      bind files, shared-file-count
+      bind bytes, shared-byte-count
 
 # ---- the install lock ----
 # One install of a version at a time on this machine: an atomic
@@ -1459,8 +1982,8 @@ task with-install-lock
   make-folder(user-home(home-parts('code')))
 
   walk case, true
-    # one atomic mkdir: true for the one maker that made it, false
-    # when it was there
+    # one atomic mkdir: true for the one maker that made it,
+    # false when it was there
     flex taken, false
 
     fork
@@ -1478,8 +2001,10 @@ task with-install-lock
     fork
       mark unsafe
       firm lock-stat, stat-path(lock)
+
       case
-        is-above subtract(now-instant().to-epoch-milliseconds(), lock-stat.changed)
+        is-above
+          subtract(now-instant().to-epoch-milliseconds(), lock-stat.changed)
           300000
 
         remove-all(lock)
@@ -1488,10 +2013,14 @@ task with-install-lock
 
     halt take
       take problem
+
       save again, true
 
     case not(again)
-      case is-above(subtract(now-instant().to-epoch-milliseconds(), started), 300000)
+      case
+        is-above subtract(now-instant().to-epoch-milliseconds(), started)
+          300000
+
         firm package, release-package()
 
         back
@@ -1507,6 +2036,7 @@ task with-install-lock
 
   halt take
     take problem
+
     remove-all(lock)
 
     halt kink, problem
@@ -1522,7 +2052,7 @@ task home-parts, mark private
   take first, like text, fall ''
   take second, like text, fall ''
   take third, like text, fall ''
-  like list, like text
+  like list text
 
   flex parts, make list
 

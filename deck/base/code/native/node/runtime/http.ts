@@ -1,13 +1,4 @@
-// minimal-shim-ok: irreducible node:http/node:https/node:dns socket lookup hook for post-DNS IP pinning
-// DNS-pinned HTTP(S) client over node:http and node:https.
-//
-// Every HTTP/HTTPS connection resolves DNS once via `dns.lookup(..., { all: true, verbatim: true })`, validates
-// EVERY returned IPv4/IPv6 address against canonical private/loopback/unspecified/RFC1918/CGNAT/link-local/ULA/
-// NAT64/6to4/multicast/IPv4-mapped/cloud-metadata rules BEFORE opening the TCP socket, and pins the exact validated
-// IP directly into the socket `lookup` hook while preserving the original `Host` header and TLS `servername` SNI.
-// Every redirect hop is manually re-validated (scheme, credentials, host, DNS-pinned IP) with cross-origin
-// `Authorization` / `Cookie` / `Proxy-Authorization` header stripping.
-
+// DNS-pinned HTTP(S) client over node:http and node:https with canonical IPv4/IPv6 SSRF checks and 16 MiB body cap.
 import * as httpPinHttp from 'node:http'
 import * as httpPinHttps from 'node:https'
 import { lookup as httpPinDnsLookup } from 'node:dns'
@@ -52,12 +43,8 @@ class HttpPinRefusalError extends Error {
 
 const HTTP_STREAM_COMPACT_THRESHOLD = 65536
 const HTTP_PIN_MAX_REDIRECTS = 10
-const HTTP_PIN_SENSITIVE_HEADERS = new Set([
-  'authorization',
-  'proxy-authorization',
-  'cookie',
-  'cookie2',
-])
+const HTTP_PIN_MAX_BODY_BYTES = 16 * 1024 * 1024
+const HTTP_PIN_SENSITIVE_HEADERS = new Set(['host', 'authorization', 'proxy-authorization', 'cookie', 'cookie2'])
 const httpStreamsHeld = new Map<number, HttpStreamHeld>()
 let httpStreamNext = 0
 
@@ -211,9 +198,11 @@ const httpPinIsBlockedIpv6 = (groups: number[], allowLoopback: boolean): boolean
   if (firstFiveZero && g5 === 0 && g6 === 0 && g7 === 0) return true
   if (firstFiveZero && g5 === 0 && g6 === 0 && g7 === 1) return !allowLoopback
   if (firstFiveZero && g5 === 0) return true
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0) return true
   if (firstFiveZero && g5 === 0xffff) {
     return httpPinIsBlockedIpv4([g6 >> 8, g6 & 255, g7 >> 8, g7 & 255], false)
   }
+  if (g0 === 0x2001 && (g1 === 0 || g1 === 0x0db8)) return true
   if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0x0001) return true
   if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
     return httpPinIsBlockedIpv4([g6 >> 8, g6 & 255, g7 >> 8, g7 & 255], false)
@@ -655,6 +644,9 @@ const httpPinOpenPinned = async (
       } catch {
         throw new HttpPinRefusalError(`SSRF blocked: invalid redirect location ${location}`)
       }
+      if (parsed.protocol === 'https:' && nextUrl.protocol !== 'https:') {
+        throw new HttpPinRefusalError(`SSRF blocked: redirect downgraded scheme to ${nextUrl.protocol}`)
+      }
       if (nextUrl.origin !== parsed.origin) {
         for (const key of Array.from(outgoing.keys())) {
           if (HTTP_PIN_SENSITIVE_HEADERS.has(key.toLowerCase())) {
@@ -743,26 +735,6 @@ const http = {
     timeout: number,
   ): Promise<Array<string>> => {
     const trimmed = url.trim()
-    if (trimmed.toLowerCase().startsWith('data:')) {
-      try {
-        const response = await fetch(trimmed, {
-          method,
-          signal: AbortSignal.timeout(Math.max(0, timeout)),
-        })
-        const text = await response.text()
-        const out = ['ok', String(response.status), text]
-        response.headers.forEach((value, name) => {
-          out.push(name.toLowerCase(), value)
-        })
-        return out
-      } catch (error) {
-        const name = (error as { name?: string }).name
-        return [
-          name === 'TimeoutError' || name === 'AbortError' ? 'timeout' : 'outage',
-          String(error),
-        ]
-      }
-    }
     const allowLoopback = httpPinDefaultAllowLoopback(trimmed)
     return http.requestPinned(method, trimmed, body, header, timeout, allowLoopback)
   },
@@ -794,6 +766,15 @@ const http = {
         controller.signal,
         65536,
       )
+      for (let i = 0; i + 1 < response.rawHeaders.length; i += 2) {
+        if (response.rawHeaders[i]!.toLowerCase() === 'content-length') {
+          const declared = Number(response.rawHeaders[i + 1])
+          if (Number.isFinite(declared) && declared > HTTP_PIN_MAX_BODY_BYTES) {
+            response.stream.cancel().catch(() => undefined)
+            return ['excess', String(Math.floor(declared))]
+          }
+        }
+      }
       const reader = response.stream.getReader()
       const parts: Uint8Array[] = []
       let total = 0
@@ -801,8 +782,12 @@ const http = {
         const { done, value } = await reader.read()
         if (done) break
         if (value !== undefined && value.byteLength > 0) {
-          parts.push(value)
           total += value.byteLength
+          if (total > HTTP_PIN_MAX_BODY_BYTES) {
+            reader.cancel().catch(() => undefined)
+            return ['excess', String(total)]
+          }
+          parts.push(value)
         }
       }
       const joined = new Uint8Array(total)

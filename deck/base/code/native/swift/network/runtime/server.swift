@@ -145,7 +145,7 @@ enum runtime {
     }
     // listening, it holds the program's loop open until `stop` (item 1810): a wait on what a handler will send is no
     // stall. Its handlers run in tasks the program did not start, which the loop does not count
-    running.kept = termLoop.open()
+    running.kept = fateLoop.open()
 
     return running
   }
@@ -172,7 +172,7 @@ enum runtime {
     // the loop's hold is let go once the port is closed, once
     let kept = server.kept
     server.kept = false
-    termLoop.close(kept)
+    fateLoop.close(kept)
   }
 
   // THE EVENT STREAMS (network/server `open-stream`, item term-self-host-001-1048). A stream is an AsyncStream of

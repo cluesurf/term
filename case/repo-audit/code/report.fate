@@ -1,0 +1,326 @@
+# Declarative streaming Markdown and JSON report renderers built
+# with Fate's `lace` DSL. Contains zero hand-rolled string
+# concatenation loops and zero hardcoded indentation literals.
+
+load @fate/base/list
+  find list
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find replace-all
+
+load ./scan
+  find audit-failure
+  find audit-report
+  find file-inventory
+  find make-audit-failure
+  find policy-finding
+  find severity-label
+
+# Output representation selected by the CLI or caller.
+form output-format
+  case markdown
+  case json
+
+# Parse a user-supplied format string into a typed
+# `output-format`.
+task parse-output-format
+  take raw-format, like text
+  like result output-format, audit-failure
+
+  sift raw-format
+    case 'markdown'
+      back
+        make okay
+          bind value, make markdown
+
+    case 'json'
+      back
+        make okay
+          bind value, make json
+
+    miss
+      back
+        make error
+          bind value
+            make-audit-failure
+              bind reason-code, 'unknown-output-format'
+              bind target-path, raw-format
+              bind detail, 'supported output formats are markdown and json'
+
+# Escape a text string for RFC 8259 JSON string literals.
+task escape-json-text
+  take value, like text
+  like text
+
+  firm escaped-backslash
+    replace-all
+      bind value
+      bind search, '\\'
+      bind replacement, '\\\\'
+
+  firm escaped-quote
+    replace-all
+      bind value, escaped-backslash
+      bind search, '"'
+      bind replacement, '\\"'
+
+  firm escaped-newline
+    replace-all
+      bind value, escaped-quote
+      bind search, '\n'
+      bind replacement, '\\n'
+
+  firm escaped-carriage
+    replace-all
+      bind value, escaped-newline
+      bind search, '\r'
+      bind replacement, '\\r'
+
+  back
+    replace-all
+      bind value, escaped-carriage
+      bind search, '\t'
+      bind replacement, '\\t'
+
+# Render a Markdown bullet list for string items, or `- none`
+# when the list is empty.
+lace markdown-text-bullets
+  take items, like list text
+
+  fork
+    case is-absent(items)
+      '- none'
+      line
+    miss
+      walk items
+        take item
+
+        '- `{item}`'
+        line
+
+# Render one audited file section in Markdown.
+lace markdown-file-section
+  take inventory, like file-inventory
+
+  '### `{inventory.path}`'
+  line
+  '- Lines: {inventory.line-count}'
+  line
+  '- Declarations: {inventory.declarations.length}'
+  line
+  '- Imports: {inventory.imports.length}'
+  line
+  '- Required capabilities: {inventory.required-effects.length}'
+  line
+  '- Checked defects: {inventory.checked-defects.length}'
+  line
+  '- Policy findings: {inventory.findings.length}'
+  line
+  case is-present(inventory.findings)
+    line
+
+    walk inventory.findings
+      take finding
+
+      '- [{severity-label(finding.severity)}] {finding.rule-code}'
+      ' (line {finding.line-number}): {finding.summary}'
+      line
+
+# Render a complete human-readable Markdown audit report.
+lace markdown-audit-report
+  take report, like audit-report
+
+  '# Repository Capability Audit'
+  line
+  line
+  '- Root: `{report.root-path}`'
+  line
+  '- Files scanned: {report.scanned-file-count}'
+  line
+  '- Files skipped by budget: {report.skipped-file-count}'
+  line
+  '- Total lines: {report.total-line-count}'
+  line
+  '- Declarations: {report.declaration-count}'
+  line
+  '- Violations: {report.violation-count}'
+  line
+  '- Warnings: {report.warning-count}'
+  line
+  line
+  '## Capabilities Required'
+  line
+  line
+  lace
+    markdown-text-bullets(report.unique-capabilities)
+  line
+  '## Audited Files'
+  line
+  walk report.files
+    take inventory
+
+    line
+
+    lace
+      markdown-file-section(inventory)
+
+# Render a deterministic JSON array of escaped text values.
+lace json-text-array
+  mark indent, 2
+  mark braces, 2
+  take items, like list text
+
+  '['
+  flex index, 0
+  walk items
+    take item
+
+    case is-above(index, 0)
+      ', '
+
+    '"{{escape-json-text(item)}}"'
+
+    save index, add(index, 1)
+  ']'
+
+# Render one `policy-finding` as a deterministic JSON object.
+lace json-finding-object
+  mark indent, 2
+  mark braces, 2
+  take finding, like policy-finding
+
+  '{'
+  line
+  indent '"filePath": "{{escape-json-text(finding.file-path)}}",'
+    line
+    '"lineNumber": {{finding.line-number}},'
+    line
+    '"ruleCode": "{{escape-json-text(finding.rule-code)}}",'
+    line
+    '"severity": "{{severity-label(finding.severity)}}",'
+    line
+    '"summary": "{{escape-json-text(finding.summary)}}"'
+    line
+  '}'
+
+# Render one `file-inventory` as a deterministic JSON object.
+lace json-file-object
+  mark indent, 2
+  mark braces, 2
+  take inventory, like file-inventory
+
+  '{'
+  line
+  indent '"filePath": "{{escape-json-text(inventory.path)}}",', line
+    '"lineCount": {{inventory.line-count}},'
+    line
+    '"declarations": '
+    lace
+      json-text-array(inventory.declarations)
+    ','
+    line
+    '"imports": '
+    lace
+      json-text-array(inventory.imports)
+    ','
+    line
+    '"requiredEffects": '
+    lace
+      json-text-array(inventory.required-effects)
+    ','
+    line
+    '"checkedDefects": '
+    lace
+      json-text-array(inventory.checked-defects)
+    ','
+    line
+    '"findings": ['
+    case is-present(inventory.findings)
+      line
+
+      indent
+        flex finding-index, 0
+        walk inventory.findings
+          take finding
+
+          case is-above(finding-index, 0)
+            ','
+            line
+
+          lace
+            json-finding-object(finding)
+
+          save finding-index, add(finding-index, 1)
+        line
+    ']'
+    line
+  '}'
+
+# Render a complete deterministic JSON audit report.
+lace json-audit-report
+  mark indent, 2
+  mark braces, 2
+  take report, like audit-report
+
+  '{'
+  line
+  indent '"rootPath": "{{escape-json-text(report.root-path)}}",', line
+    '"scannedFileCount": {{report.scanned-file-count}},'
+    line
+    '"skippedFileCount": {{report.skipped-file-count}},'
+    line
+    '"totalLineCount": {{report.total-line-count}},'
+    line
+    '"declarationCount": {{report.declaration-count}},'
+    line
+    '"violationCount": {{report.violation-count}},'
+    line
+    '"warningCount": {{report.warning-count}},'
+    line
+    '"uniqueCapabilities": '
+    lace
+      json-text-array(report.unique-capabilities)
+    ','
+    line
+    '"files": ['
+    case is-present(report.files)
+      line
+
+      indent
+        flex file-index, 0
+        walk report.files
+          take inventory
+
+          case is-above(file-index, 0)
+            ','
+            line
+
+          lace
+            json-file-object(inventory)
+
+          save file-index, add(file-index, 1)
+        line
+    ']'
+    line
+  '}'
+  line
+
+# Render `report` using the selected declarative `lace` format.
+task render-audit-report
+  take report, like audit-report
+  take format, like output-format
+  like text
+
+  sift format
+    case markdown
+      back
+        lace
+          markdown-audit-report(report)
+
+    case json
+      back
+        lace
+          json-audit-report(report)

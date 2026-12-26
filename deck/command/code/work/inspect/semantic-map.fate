@@ -1,0 +1,1660 @@
+# Live semantic query
+# (`fate inspect --map [--signatures] [--dependencies]
+# [--effects] [--callers]
+# [--outline]`) and compile-time macro expansion view
+# (`fate show --expanded` / `fate show expanded <file>`).
+#
+# Uses the canonical parser, template expander, scope expander,
+# and code mill so callers, effects, signatures, dependencies,
+# and expanded `tree`/`fuse`/ `mine`/`mint`/`lace` structures
+# match live compiler state with zero drift.
+
+load @fate/base/file/blocking
+  find exists, name semantic-map-path-exists
+  find read, name semantic-map-read-file
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/json
+  find format, name semantic-map-json-format
+  find from-boolean, name semantic-map-json-boolean
+  find from-number, name semantic-map-json-number
+  find from-text, name semantic-map-json-text
+  find make-array, name semantic-map-json-array
+  find make-object, name semantic-map-json-object
+  find push-item, name semantic-map-json-push
+  find set-field, name semantic-map-json-set
+
+load @fate/base/list
+  find join, name semantic-map-list-join
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/path
+  find resolve-path, name semantic-map-resolve-path
+
+load @fate/base/text
+  find trim, name semantic-map-text-trim
+
+load @fate/command/exception
+  find command-resource-absence
+
+load @fate/command/work/output/printer
+  find print-data
+
+load @fate/compiler/compile/minting
+  find mill, name semantic-map-mill
+
+load @fate/compiler/compile/node
+  find expression
+  find function-param
+  find statement
+  find type
+
+load @fate/compiler/compile/scope
+  find expand-scopes, name semantic-map-expand-scopes
+
+load @fate/compiler/compile/templates
+  find expand-templates, name semantic-map-expand-templates
+  find template-problem
+  find tree-template
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find node
+  find parse, name semantic-map-parse-tree
+  find print-tree, name semantic-map-print-tree
+  find render-head, name semantic-map-render-head
+  find root-node
+
+# ---- Public forms ----
+
+form semantic-map-request
+  link root, like text
+  link target, like text
+
+  link show-signatures, like boolean
+    fall false
+
+  link show-dependencies, like boolean
+    fall false
+
+  link show-effects, like boolean
+    fall false
+
+  link show-callers, like boolean
+    fall false
+
+  link show-outline, like boolean
+    fall false
+
+  link json-output, like boolean
+    fall false
+
+form semantic-task-entry
+  link name, like text
+  link line, like number
+  link signature, like text
+  link effects, like list text
+  link raises, like list text
+  link callers, like list text
+  link is-private, like boolean
+  link is-async, like boolean
+  link is-pure, like boolean
+  link is-unsafe, like boolean
+  link is-lace, like boolean
+
+form semantic-form-entry
+  link name, like text
+  link line, like number
+  link field-count, like number
+  link variant-count, like number
+  link is-shared, like boolean
+
+form semantic-outline-entry
+  link kind, like text
+  link name, like text
+  link line, like number
+  link detail, like text
+
+form semantic-map-report
+  link file, like text
+  link ok, like boolean
+  link diagnostics, like list text
+  link dependencies, like list text
+  link forms, like list semantic-form-entry
+  link tasks, like list semantic-task-entry
+  link effects, like list text
+  link outline, like list semantic-outline-entry
+
+form macro-expansion-site
+  link kind, like text
+  link name, like text
+  link line, like number
+  link callers, like list text
+
+form macro-expansion-report
+  link file, like text
+  link ok, like boolean
+  link templates-found, like number
+  link fuses-expanded, like number
+  link mills-found, like number
+  link laces-found, like number
+  link sites, like list macro-expansion-site
+  link expanded-tree, like text
+  link diagnostics, like list text
+
+# ---- Type formatting and CST helpers ----
+
+task format-surface-type, mark private
+  take given, like type
+  take depth, like number
+  like text
+
+  case is-above(depth, 16)
+    back '...'
+
+  sift given
+    case number
+      back 'number'
+    case float
+      back 'float'
+    case boolean
+      back 'boolean'
+    case string
+      back 'text'
+    case unit
+      back 'void'
+    case unknown
+      back 'unknown'
+    case error
+      back 'error'
+    case dynamic
+      back 'dynamic'
+    case bytes
+      back 'bytes'
+
+    case array
+      take element
+
+      firm inner, format-surface-type(element, add(depth, 1))
+      back 'list<{inner}>'
+
+    case map
+      take key, name map-key
+      take value, name map-value
+
+      firm key-text, format-surface-type(map-key, add(depth, 1))
+      firm value-text, format-surface-type(map-value, add(depth, 1))
+
+      back 'hash<{key-text}, {value-text}>'
+
+    case named
+      take name, name type-name
+      take args, name type-args
+
+      case is-equal(type-args.length, 0)
+        back type-name
+
+      flex rendered-args, like list text
+        make list
+
+      walk type-args
+        take arg-type
+
+        rendered-args.push(format-surface-type(arg-type, add(depth, 1)))
+
+      back '{type-name}<{semantic-map-list-join(rendered-args, ', ')}>'
+
+    case function
+      take params, name fn-params
+      take result, name fn-result
+
+      flex rendered-params, like list text
+        make list
+
+      walk fn-params
+        take param-type
+
+        rendered-params.push(format-surface-type(param-type, add(depth, 1)))
+
+      firm result-text, format-surface-type(fn-result, add(depth, 1))
+      back 'task({semantic-map-list-join(rendered-params, ', ')}) -> {result-text}'
+
+    case variable
+      take id
+      back 't{id}'
+
+task format-function-signature, mark private
+  take name, like text
+  take params, like list function-param
+  take return-type, like maybe, like type
+  like text
+
+  flex rendered-params, like list text
+    make list
+
+  walk params
+    take param
+
+    flex type-label, 'unknown'
+
+    sift param.type
+      case some
+        take param-type
+        save type-label, format-surface-type(param-type, 0)
+      case none
+        save type-label, 'unknown'
+
+    rendered-params.push('{param.name}: {type-label}')
+
+  flex return-label, 'void'
+
+  sift return-type
+    case some
+      take chosen-return
+      save return-label, format-surface-type(chosen-return, 0)
+    case none
+      save return-label, 'void'
+
+  back 'task {name}({semantic-map-list-join(rendered-params, ', ')}) -> {return-label}'
+
+task cst-node-line, mark private
+  take item, like node
+  like number
+
+  sift item
+    case group
+      take nodes
+
+      case is-above(nodes.length, 0)
+        back cst-node-line(nodes.get(0))
+
+      back 1
+
+    case name
+      take parts
+
+      case is-above(parts.length, 0)
+        back cst-node-line(parts.get(0))
+
+      back 1
+
+    case chunk
+      take span, name chunk-span
+      back chunk-span.start.line
+    case integer
+      take span, name int-span
+      back int-span.start.line
+    case decimal
+      take span, name dec-span
+      back dec-span.start.line
+    case radix
+      take span, name rad-span
+      back rad-span.start.line
+
+    case text
+      take span, name text-span
+
+      sift text-span
+        case some
+          take present-span
+          back present-span.start.line
+        case none
+          back 1
+
+    miss back 1
+
+task cst-head-and-target, mark private
+  take item, like node
+  like list text
+
+  flex out, like list text
+    make list
+
+  sift item
+    case group
+      take nodes
+
+      flex head-word, ''
+      flex second-word, ''
+
+      case is-above(nodes.length, 0)
+        save head-word, semantic-map-render-head(nodes.get(0))
+
+      case is-above(nodes.length, 1)
+        firm second, nodes.get(1)
+
+        sift second
+          case group
+            take nodes, name inner
+
+            case is-above(inner.length, 0)
+              save second-word, semantic-map-render-head(inner.get(0))
+
+          miss save second-word, semantic-map-render-head(second)
+
+      out.push(head-word)
+      out.push(second-word)
+
+      back out
+
+    miss out.push(''), out.push(''), back out
+
+# ---- Call-graph caller extraction (bounded stack, O(N)) ----
+
+task record-caller-edge, mark private
+  take callers-by-callee, like hash text, list(text)
+  take caller-seen, like hash text, boolean
+  take caller-name, like text
+  take callee-name, like text
+  like hash text, list(text)
+
+  case
+    or
+      is-absent(callee-name)
+      is-absent(caller-name)
+
+    back callers-by-callee
+
+  firm edge-key, '{callee-name}<-{caller-name}'
+
+  case caller-seen.has(edge-key)
+    back callers-by-callee
+
+  save caller-seen.{edge-key}, true
+
+  fork
+    case callers-by-callee.has(callee-name)
+      firm existing, callers-by-callee.get(callee-name)
+
+      existing.push(caller-name)
+      callers-by-callee.set(callee-name, existing)
+    miss
+      flex fresh, like list text
+        make list
+
+      fresh.push(caller-name)
+      callers-by-callee.set(callee-name, fresh)
+
+  back callers-by-callee
+
+task push-expression-children, mark private
+  take expr, like expression
+  take expr-stack, like list expression
+  take stmt-stack, like list statement
+  take callees, like list text
+
+  sift expr
+    case call
+      take callee, name call-callee
+      take args, name call-args
+
+      sift call-callee
+        case variable
+          take name, name callee-name
+          callees.push(callee-name)
+
+        case member
+          take name, name member-property
+          take target, name member-object
+
+          callees.push(member-property)
+          expr-stack.push(member-object)
+
+        miss expr-stack.push(call-callee)
+
+      walk call-args
+        take arg-expr
+
+        expr-stack.push(arg-expr)
+
+    case binary
+      take left
+      take right
+
+      expr-stack.push(left)
+      expr-stack.push(right)
+
+    case unary
+      take operand
+      expr-stack.push(operand)
+
+    case template
+      take parts
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            take value, name part-expr
+            expr-stack.push(part-expr)
+          case chunk
+            firm skipped-chunk, 0
+
+    case array
+      take items
+
+      walk items
+        take elem
+
+        expr-stack.push(elem)
+
+    case map
+      take entries
+
+      walk entries
+        take entry
+
+        expr-stack.push(entry.key)
+        expr-stack.push(entry.value)
+
+    case record
+      take fields
+
+      walk fields
+        take field-item
+
+        expr-stack.push(field-item.value)
+
+    case member
+      take target, name member-target
+      expr-stack.push(member-target)
+    case await
+      take expr, name awaited-expr
+      expr-stack.push(awaited-expr)
+
+    case closure
+      take body, name closure-body
+
+      walk closure-body
+        take nested-stmt
+
+        stmt-stack.push(nested-stmt)
+
+    case conditional
+      take branches, name cond-branches
+      take otherwise, name cond-otherwise
+
+      walk cond-branches
+        take branch
+
+        expr-stack.push(branch.cond)
+        expr-stack.push(branch.value)
+
+      sift cond-otherwise
+        case some
+          take alt-expr
+          expr-stack.push(alt-expr)
+        case none
+          firm no-otherwise, 0
+
+    miss firm leaf-expr, 0
+
+task collect-callees-in-body, mark private
+  take body, like list statement
+  like list text
+
+  flex callees, like list text
+    make list
+
+  flex stmt-stack, like list statement
+    make list
+
+  flex expr-stack, like list expression
+    make list
+
+  walk body
+    take top-stmt
+
+    stmt-stack.push(top-stmt)
+
+  flex steps, 0
+  firm maximum-steps, 32768
+
+  walk case
+    and
+      or
+        is-above(stmt-stack.length, 0)
+        is-above(expr-stack.length, 0)
+      is-below(steps, maximum-steps)
+
+    save steps, add(steps, 1)
+
+    fork
+      case is-above(expr-stack.length, 0)
+        firm next-expr, expr-stack.pop()
+
+        push-expression-children
+          bind expr, next-expr
+          bind expr-stack
+          bind stmt-stack
+          bind callees
+      miss
+        firm next-stmt, stmt-stack.pop()
+
+        sift next-stmt
+          case let
+            take init
+            expr-stack.push(init)
+
+          case assign
+            take target
+            take value
+
+            expr-stack.push(target)
+            expr-stack.push(value)
+
+          case expression
+            take expr, name stmt-expr
+            expr-stack.push(stmt-expr)
+
+          case if
+            take branches
+            take otherwise
+
+            walk branches
+              take branch
+
+              expr-stack.push(branch.cond)
+
+              walk branch.body
+                take nested
+
+                stmt-stack.push(nested)
+
+            sift otherwise
+              case some
+                take else-body
+
+                walk else-body
+                  take nested
+
+                  stmt-stack.push(nested)
+
+              case none
+                firm no-if-else, 0
+
+          case while
+            take cond
+            take body, name loop-body
+
+            expr-stack.push(cond)
+
+            walk loop-body
+              take nested
+
+              stmt-stack.push(nested)
+
+          case match
+            take subject
+            take cases
+            take otherwise
+
+            expr-stack.push(subject)
+
+            walk cases
+              take arm
+
+              walk arm.body
+                take nested
+
+                stmt-stack.push(nested)
+
+            sift otherwise
+              case some
+                take match-else
+
+                walk match-else
+                  take nested
+
+                  stmt-stack.push(nested)
+
+              case none
+                firm no-match-else, 0
+
+          case for-each
+            take iterable
+            take body, name each-body
+
+            expr-stack.push(iterable)
+
+            walk each-body
+              take nested
+
+              stmt-stack.push(nested)
+
+          case return
+            take value
+
+            sift value
+              case some
+                take ret-expr
+                expr-stack.push(ret-expr)
+              case none
+                firm void-ret, 0
+
+          case guard
+            take body, name guard-body
+            take catches
+
+            walk guard-body
+              take nested
+
+              stmt-stack.push(nested)
+
+            walk catches
+              take clause
+
+              walk clause.body
+                take nested
+
+                stmt-stack.push(nested)
+
+          case throw
+            take value
+            expr-stack.push(value)
+
+          case function
+            take body, name inner-body
+
+            walk inner-body
+              take nested
+
+              stmt-stack.push(nested)
+
+          miss firm skipped-stmt, 0
+
+  back callees
+
+# ---- Core semantic map analysis ----
+
+task extract-cst-dependencies, mark private
+  take tree, like root-node
+  like list text
+
+  flex deps, like list text
+    make list
+
+  flex seen, like hash text, boolean
+    make hash
+
+  sift tree
+    case root
+      take nodes
+
+      walk nodes
+        take item
+
+        firm pair, cst-head-and-target(item)
+        firm head-word, pair.get(0)
+        firm target-path, semantic-map-text-trim(pair.get(1))
+
+        case
+          and
+            is-equal(head-word, 'load')
+            is-present(target-path)
+            not(seen.has(target-path))
+
+          save seen.{target-path}, true
+
+          deps.push(target-path)
+
+  back deps
+
+# Analyze one `.fate` source text into a complete live semantic
+# map containing dependencies, forms, task signatures, declared
+# effects, caller edges, and outline entries.
+task analyze-semantic-map-source
+  take file-path, like text
+  take source-text, like text
+  like semantic-map-report
+
+  flex diagnostics, like list text
+    make list
+
+  flex forms, like list semantic-form-entry
+    make list
+
+  flex tasks, like list semantic-task-entry
+    make list
+
+  flex all-effects, like list text
+    make list
+
+  flex outline, like list semantic-outline-entry
+    make list
+
+  firm source-input
+    make token-source
+      bind file, file-path
+      bind text, source-text
+
+  firm parsed, semantic-map-parse-tree(source-input)
+
+  case not(parsed.ok)
+    walk parsed.diagnostics
+      take diag
+
+      diagnostics.push '{diag.span.start.line}:{diag.span.start.column} {diag.message}'
+
+    back
+      make semantic-map-report
+        bind file, file-path
+        bind ok, false
+        bind diagnostics
+        bind dependencies, make list
+        bind forms
+        bind tasks
+        bind effects, all-effects
+        bind outline
+
+  firm dependencies, extract-cst-dependencies(parsed.tree)
+
+  flex template-problems, like list template-problem
+    make list
+
+  firm expanded-tree
+    semantic-map-expand-templates
+      bind tree, parsed.tree
+      bind external-templates, make hash
+      bind external-enums, make hash
+      bind problems, template-problems
+
+  firm milled
+    semantic-map-mill
+      bind tree, expanded-tree
+      bind file, file-path
+      bind role, make none
+      bind lean, false
+      bind recover, true
+
+  walk milled.diagnostics
+    take diag
+
+    diagnostics.push '{diag.span.start.line}:{diag.span.start.column} {diag.message}'
+
+  flex callers-by-callee, like hash text, list(text)
+    make hash
+
+  flex caller-seen, like hash text, boolean
+    make hash
+
+  flex effect-seen, like hash text, boolean
+    make hash
+
+  # Pass 1: build caller graph across all tasks in the module.
+  walk milled.program
+    take stmt
+
+    sift stmt
+      case function
+        take name, name fn-name
+        take body, name fn-body
+
+        firm callees, collect-callees-in-body(fn-body)
+
+        walk callees
+          take callee-name
+
+          save callers-by-callee
+            record-caller-edge
+              bind callers-by-callee
+              bind caller-seen
+              bind caller-name, fn-name
+              bind callee-name
+
+      miss firm pass1-skip, 0
+
+  # Pass 2: collect forms, tasks, signatures, effects, callers,
+  # outline.
+  walk milled.program
+    take stmt
+
+    sift stmt
+      case record-type
+        take name, name form-name
+        take fields, name form-fields
+        take variants, name form-variants
+        take shared, name form-shared
+        take span, name form-span
+
+        forms.push
+          make semantic-form-entry
+            bind name, form-name
+            bind line, form-span.start.line
+            bind field-count, form-fields.length
+            bind variant-count, form-variants.length
+            bind is-shared, form-shared
+
+        outline.push
+          make semantic-outline-entry
+            bind kind, 'form'
+            bind name, form-name
+            bind line, form-span.start.line
+            bind detail, '{form-fields.length} links, {form-variants.length} cases'
+
+      case function
+        take name, name fn-name
+        take params, name fn-params
+        take result, name fn-return
+        take async, name fn-async
+        take private, name fn-private
+        take declared-pure, name fn-pure
+        take declared-unsafe, name fn-unsafe
+        take declared-capabilities, name fn-capabilities
+        take raises, name fn-raises
+        take lace-spec, name fn-lace
+        take span, name fn-span
+
+        firm signature
+          format-function-signature
+            bind name, fn-name
+            bind params, fn-params
+            bind return-type, fn-return
+
+        flex task-effects, like list text
+          make list
+
+        walk fn-capabilities
+          take cap
+
+          task-effects.push(cap)
+
+          case not(effect-seen.has(cap))
+            save effect-seen.{cap}, true
+
+            all-effects.push(cap)
+
+        case fn-async
+          task-effects.push('async')
+
+          case not(effect-seen.has('async'))
+            effect-seen.set('async', true)
+            all-effects.push('async')
+
+        case fn-unsafe
+          task-effects.push('unsafe')
+
+          case not(effect-seen.has('unsafe'))
+            effect-seen.set('unsafe', true)
+            all-effects.push('unsafe')
+
+        case and(fn-pure, is-equal(task-effects.length, 0))
+          task-effects.push('pure')
+
+        flex is-lace-fn, false
+
+        sift fn-lace
+          case some
+            save is-lace-fn, true
+          case none
+            save is-lace-fn, false
+
+        flex task-callers, like list text
+          make list
+
+        case callers-by-callee.has(fn-name)
+          save task-callers, callers-by-callee.get(fn-name)
+
+        tasks.push
+          make semantic-task-entry
+            bind name, fn-name
+            bind line, fn-span.start.line
+            bind signature
+            bind effects, task-effects
+            bind raises, fn-raises
+            bind callers, task-callers
+            bind is-private, fn-private
+            bind is-async, fn-async
+            bind is-pure, fn-pure
+            bind is-unsafe, fn-unsafe
+            bind is-lace, is-lace-fn
+
+        flex outline-kind, 'task'
+
+        case is-lace-fn
+          save outline-kind, 'lace'
+
+        outline.push
+          make semantic-outline-entry
+            bind kind, outline-kind
+            bind name, fn-name
+            bind line, fn-span.start.line
+            bind detail, signature
+
+      case mask
+        take name, name mask-name
+        take methods, name mask-methods
+        take span, name mask-span
+
+        outline.push
+          make semantic-outline-entry
+            bind kind, 'mask'
+            bind name, mask-name
+            bind line, mask-span.start.line
+            bind detail, '{mask-methods.length} methods'
+
+      case native
+        take alias, name native-alias
+        take module, name native-module
+        take span, name native-span
+
+        outline.push
+          make semantic-outline-entry
+            bind kind, 'native'
+            bind name, native-alias
+            bind line, native-span.start.line
+            bind detail, native-module
+
+      miss firm pass2-skip, 0
+
+  back
+    make semantic-map-report
+      bind file, file-path
+      bind ok, is-equal(diagnostics.length, 0)
+      bind diagnostics
+      bind dependencies
+      bind forms
+      bind tasks
+      bind effects, all-effects
+      bind outline
+
+# ---- Macro & DSL expansion view (`fate show --expanded`) ----
+
+task scan-cst-macro-sites, mark private
+  take tree, like root-node
+  take sites, like list macro-expansion-site
+  take fuse-callers, like hash text, list(text)
+  like list number
+
+  flex counts, like list number
+    make list
+
+  flex templates-found, 0
+  flex fuses-expanded, 0
+  flex mills-found, 0
+  flex laces-found, 0
+
+  flex stack, like list node
+    make list
+
+  sift tree
+    case root
+      take nodes
+
+      walk nodes
+        take top-node
+
+        stack.push(top-node)
+
+  flex steps, 0
+  firm maximum-steps, 32768
+
+  walk case
+    and
+      is-above(stack.length, 0)
+      is-below(steps, maximum-steps)
+
+    save steps, add(steps, 1)
+    firm current, stack.pop()
+    firm pair, cst-head-and-target(current)
+    firm head-word, pair.get(0)
+    firm target-name, semantic-map-text-trim(pair.get(1))
+    firm line-number, cst-node-line(current)
+
+    sift head-word
+      case 'tree'
+        save templates-found, add(templates-found, 1)
+
+        sites.push
+          make macro-expansion-site
+            bind kind, 'tree'
+            bind name, target-name
+            bind line, line-number
+            bind callers, make list
+
+      case 'fuse'
+        save fuses-expanded, add(fuses-expanded, 1)
+
+        sites.push
+          make macro-expansion-site
+            bind kind, 'fuse'
+            bind name, target-name
+            bind line, line-number
+            bind callers, make list
+
+        fork
+          case fuse-callers.has(target-name)
+            firm existing, fuse-callers.get(target-name)
+
+            existing.push('line:{line-number}')
+            fuse-callers.set(target-name, existing)
+          miss
+            flex fresh, like list text
+              make list
+
+            fresh.push('line:{line-number}')
+            fuse-callers.set(target-name, fresh)
+
+      case 'mine'
+        save mills-found, add(mills-found, 1)
+
+        sites.push
+          make macro-expansion-site
+            bind kind, 'mine'
+            bind name, target-name
+            bind line, line-number
+            bind callers, make list
+
+      case 'mint'
+        save mills-found, add(mills-found, 1)
+
+        sites.push
+          make macro-expansion-site
+            bind kind, 'mint'
+            bind name, target-name
+            bind line, line-number
+            bind callers, make list
+
+      case 'lace'
+        save laces-found, add(laces-found, 1)
+
+        sites.push
+          make macro-expansion-site
+            bind kind, 'lace'
+            bind name, target-name
+            bind line, line-number
+            bind callers, make list
+
+      miss firm non-macro-head, 0
+
+    sift current
+      case group
+        take nodes, name children
+
+        walk children
+          take child
+
+          sift child
+            case group
+              stack.push(child)
+            miss firm non-group-child, 0
+
+      miss firm leaf-cst-node, 0
+
+  counts.push(templates-found)
+  counts.push(fuses-expanded)
+  counts.push(mills-found)
+  counts.push(laces-found)
+
+  back counts
+
+# Expand compile-time `tree`/`fuse` templates and grammar scopes
+# for one `.fate` source text and record every
+# `tree`/`fuse`/`mine`/`mint`/ `lace` site plus its callers.
+task expand-source-macros
+  take file-path, like text
+  take source-text, like text
+  like macro-expansion-report
+
+  flex diagnostics, like list text
+    make list
+
+  flex raw-sites, like list macro-expansion-site
+    make list
+
+  firm source-input
+    make token-source
+      bind file, file-path
+      bind text, source-text
+
+  firm parsed, semantic-map-parse-tree(source-input)
+
+  case not(parsed.ok)
+    walk parsed.diagnostics
+      take diag
+
+      diagnostics.push '{diag.span.start.line}:{diag.span.start.column} {diag.message}'
+
+    back
+      make macro-expansion-report
+        bind file, file-path
+        bind ok, false
+        bind templates-found, 0
+        bind fuses-expanded, 0
+        bind mills-found, 0
+        bind laces-found, 0
+        bind sites, raw-sites
+        bind expanded-tree, ''
+        bind diagnostics
+
+  flex fuse-callers, like hash text, list(text)
+    make hash
+
+  firm counts
+    scan-cst-macro-sites
+      bind tree, parsed.tree
+      bind sites, raw-sites
+      bind fuse-callers
+
+  flex template-problems, like list template-problem
+    make list
+
+  firm after-templates
+    semantic-map-expand-templates
+      bind tree, parsed.tree
+      bind external-templates, make hash
+      bind external-enums, make hash
+      bind problems, template-problems
+
+  walk template-problems
+    take problem
+
+    diagnostics.push('{problem.code}: {problem.message}')
+
+  firm scoped, semantic-map-expand-scopes(after-templates, file-path)
+
+  walk scoped.diagnostics
+    take diag
+
+    diagnostics.push '{diag.span.start.line}:{diag.span.start.column} {diag.message}'
+
+  firm expanded-tree-text, semantic-map-print-tree(scoped.tree)
+
+  flex enriched-sites, like list macro-expansion-site
+    make list
+
+  walk raw-sites
+    take site
+
+    flex callers, site.callers
+
+    case
+      and
+        is-equal(site.kind, 'tree')
+        fuse-callers.has(site.name)
+
+      save callers, fuse-callers.get(site.name)
+
+    enriched-sites.push
+      make macro-expansion-site
+        bind kind, site.kind
+        bind name, site.name
+        bind line, site.line
+        bind callers
+
+  back
+    make macro-expansion-report
+      bind file, file-path
+      bind ok, is-equal(diagnostics.length, 0)
+      bind templates-found, counts.get(0)
+      bind fuses-expanded, counts.get(1)
+      bind mills-found, counts.get(2)
+      bind laces-found, counts.get(3)
+      bind sites, enriched-sites
+      bind expanded-tree, expanded-tree-text
+      bind diagnostics
+
+# ---- Declarative `lace` renderers and JSON serializers ----
+
+lace semantic-map-text-lace
+  mark private
+  mark indent, 2
+  take report, like semantic-map-report
+  take show-signatures, like boolean
+  take show-dependencies, like boolean
+  take show-effects, like boolean
+  take show-callers, like boolean
+  take show-outline, like boolean
+
+  'Semantic Map: {report.file}'
+  line
+  'Status: ok={report.ok} | dependencies={report.dependencies.length} | forms={report.forms.length} | tasks={report.tasks.length} | effects={report.effects.length}'
+  line
+  case
+    and
+      show-dependencies
+      is-above(report.dependencies.length, 0)
+
+    line
+    'Dependencies:'
+    line
+
+    indent
+      walk report.dependencies
+        take dep
+
+        '- {dep}'
+        line
+  case
+    and
+      show-effects
+      is-above(report.effects.length, 0)
+
+    line
+    'Effects:'
+    line
+
+    indent
+      walk report.effects
+        take eff
+
+        '- {eff}'
+        line
+  case
+    and
+      show-outline
+      is-above(report.outline.length, 0)
+
+    line
+    'Outline:'
+    line
+
+    indent
+      walk report.outline
+        take entry
+
+        '- [{entry.kind}] {entry.name} (line {entry.line}) {entry.detail}'
+        line
+  case
+    and
+      show-signatures
+      is-above(report.tasks.length, 0)
+
+    line
+    'Signatures:'
+    line
+
+    indent
+      walk report.tasks
+        take item
+
+        '- line {item.line}: {item.signature}'
+        line
+  case
+    and
+      show-callers
+      is-above(report.tasks.length, 0)
+
+    line
+    'Callers:'
+    line
+
+    indent
+      walk report.tasks
+        take item
+
+        case is-above(item.callers.length, 0)
+          '- {item.name} <- {semantic-map-list-join(item.callers, ', ')}'
+          line
+
+task format-semantic-map-text
+  take report, like semantic-map-report
+  take request, like semantic-map-request
+  like text
+
+  firm any-filter
+    or
+      request.show-signatures
+      request.show-dependencies
+      request.show-effects
+      request.show-callers
+      request.show-outline
+
+  firm show-signatures, or(not(any-filter), request.show-signatures)
+  firm show-dependencies, or(not(any-filter), request.show-dependencies)
+  firm show-effects, or(not(any-filter), request.show-effects)
+  firm show-callers, or(not(any-filter), request.show-callers)
+  firm show-outline, or(not(any-filter), request.show-outline)
+
+  firm rendered
+    lace semantic-map-text-lace
+      bind report, report
+      bind show-signatures, show-signatures
+      bind show-dependencies, show-dependencies
+      bind show-effects, show-effects
+      bind show-callers, show-callers
+      bind show-outline, show-outline
+
+  back rendered
+
+task semantic-map-report-to-json
+  take report, like semantic-map-report
+  like text
+
+  firm root, semantic-map-json-object()
+
+  semantic-map-json-set
+    bind value, root
+    bind key, 'file'
+    bind field, semantic-map-json-text(report.file)
+
+  semantic-map-json-set
+    bind value, root
+    bind key, 'ok'
+    bind field, semantic-map-json-boolean(report.ok)
+
+  firm deps-array, semantic-map-json-array()
+
+  walk report.dependencies
+    take dep
+
+    semantic-map-json-push(deps-array, semantic-map-json-text(dep))
+
+  semantic-map-json-set
+    bind value, root
+    bind key, 'dependencies'
+    bind field, deps-array
+
+  firm effects-array, semantic-map-json-array()
+
+  walk report.effects
+    take eff
+
+    semantic-map-json-push(effects-array, semantic-map-json-text(eff))
+
+  semantic-map-json-set
+    bind value, root
+    bind key, 'effects'
+    bind field, effects-array
+
+  firm forms-array, semantic-map-json-array()
+
+  walk report.forms
+    take item
+
+    firm obj, semantic-map-json-object()
+
+    semantic-map-json-set
+      bind value, obj
+      bind key, 'name'
+      bind field, semantic-map-json-text(item.name)
+
+    semantic-map-json-set
+      bind value, obj
+      bind key, 'line'
+      bind field, semantic-map-json-number(item.line)
+
+    semantic-map-json-set
+      bind value, obj
+      bind key, 'field_count'
+      bind field, semantic-map-json-number(item.field-count)
+
+    semantic-map-json-set
+      bind value, obj
+      bind key, 'variant_count'
+      bind field, semantic-map-json-number(item.variant-count)
+
+    semantic-map-json-set
+      bind value, obj
+      bind key, 'shared'
+      bind field, semantic-map-json-boolean(item.is-shared)
+
+    semantic-map-json-push(forms-array, obj)
+
+  semantic-map-json-set
+    bind value, root
+    bind key, 'forms'
+    bind field, forms-array
+
+  firm tasks-array, semantic-map-json-array()
+
+  walk report.tasks
+    take item
+
+    firm obj, semantic-map-json-object()
+
+    semantic-map-json-set
+      bind value, obj
+      bind key, 'name'
+      bind field, semantic-map-json-text(item.name)
+
+    semantic-map-json-set
+      bind value, obj
+      bind key, 'line'
+      bind field, semantic-map-json-number(item.line)
+
+    semantic-map-json-set
+      bind value, obj
+      bind key, 'signature'
+      bind field, semantic-map-json-text(item.signature)
+
+    firm item-effects, semantic-map-json-array()
+
+    walk item.effects
+      take eff
+
+      semantic-map-json-push(item-effects, semantic-map-json-text(eff))
+
+    semantic-map-json-set
+      bind value, obj
+      bind key, 'effects'
+      bind field, item-effects
+
+    firm item-callers, semantic-map-json-array()
+
+    walk item.callers
+      take caller
+
+      semantic-map-json-push(item-callers, semantic-map-json-text(caller))
+
+    semantic-map-json-set
+      bind value, obj
+      bind key, 'callers'
+      bind field, item-callers
+
+    semantic-map-json-push(tasks-array, obj)
+
+  semantic-map-json-set
+    bind value, root
+    bind key, 'tasks'
+    bind field, tasks-array
+
+  firm outline-array, semantic-map-json-array()
+
+  walk report.outline
+    take entry
+
+    firm obj, semantic-map-json-object()
+
+    semantic-map-json-set
+      bind value, obj
+      bind key, 'kind'
+      bind field, semantic-map-json-text(entry.kind)
+
+    semantic-map-json-set
+      bind value, obj
+      bind key, 'name'
+      bind field, semantic-map-json-text(entry.name)
+
+    semantic-map-json-set
+      bind value, obj
+      bind key, 'line'
+      bind field, semantic-map-json-number(entry.line)
+
+    semantic-map-json-set
+      bind value, obj
+      bind key, 'detail'
+      bind field, semantic-map-json-text(entry.detail)
+
+    semantic-map-json-push(outline-array, obj)
+
+  semantic-map-json-set
+    bind value, root
+    bind key, 'outline'
+    bind field, outline-array
+
+  back semantic-map-json-format(root)
+
+lace macro-expansion-text-lace
+  mark private
+  mark indent, 2
+  take report, like macro-expansion-report
+
+  'Expanded Macro View: {report.file}'
+  line
+  'Summary: ok={report.ok} | templates={report.templates-found} | fuses={report.fuses-expanded} | mills={report.mills-found} | laces={report.laces-found}'
+  line
+  case is-above(report.sites.length, 0)
+    line
+    'Sites:'
+    line
+
+    indent
+      walk report.sites
+        take site
+
+        '- [{site.kind}] {site.name} (line {site.line})'
+
+        case is-above(site.callers.length, 0)
+          ' callers: {semantic-map-list-join(site.callers, ', ')}'
+
+        line
+  line
+  'Expanded Tree:'
+  line
+  '{report.expanded-tree}'
+  line
+
+task format-macro-expansion-text
+  take report, like macro-expansion-report
+  like text
+
+  firm rendered
+    lace
+      macro-expansion-text-lace(report)
+
+  back rendered
+
+task macro-expansion-report-to-json
+  take report, like macro-expansion-report
+  like text
+
+  firm root, semantic-map-json-object()
+
+  semantic-map-json-set
+    bind value, root
+    bind key, 'file'
+    bind field, semantic-map-json-text(report.file)
+
+  semantic-map-json-set
+    bind value, root
+    bind key, 'ok'
+    bind field, semantic-map-json-boolean(report.ok)
+
+  semantic-map-json-set
+    bind value, root
+    bind key, 'templates_found'
+    bind field, semantic-map-json-number(report.templates-found)
+
+  semantic-map-json-set
+    bind value, root
+    bind key, 'fuses_expanded'
+    bind field, semantic-map-json-number(report.fuses-expanded)
+
+  semantic-map-json-set
+    bind value, root
+    bind key, 'mills_found'
+    bind field, semantic-map-json-number(report.mills-found)
+
+  semantic-map-json-set
+    bind value, root
+    bind key, 'laces_found'
+    bind field, semantic-map-json-number(report.laces-found)
+
+  firm sites-array, semantic-map-json-array()
+
+  walk report.sites
+    take site
+
+    firm obj, semantic-map-json-object()
+
+    semantic-map-json-set
+      bind value, obj
+      bind key, 'kind'
+      bind field, semantic-map-json-text(site.kind)
+
+    semantic-map-json-set
+      bind value, obj
+      bind key, 'name'
+      bind field, semantic-map-json-text(site.name)
+
+    semantic-map-json-set
+      bind value, obj
+      bind key, 'line'
+      bind field, semantic-map-json-number(site.line)
+
+    firm callers-array, semantic-map-json-array()
+
+    walk site.callers
+      take caller
+
+      semantic-map-json-push(callers-array, semantic-map-json-text(caller))
+
+    semantic-map-json-set
+      bind value, obj
+      bind key, 'callers'
+      bind field, callers-array
+
+    semantic-map-json-push(sites-array, obj)
+
+  semantic-map-json-set
+    bind value, root
+    bind key, 'sites'
+    bind field, sites-array
+
+  semantic-map-json-set
+    bind value, root
+    bind key, 'expanded_tree'
+    bind field, semantic-map-json-text(report.expanded-tree)
+
+  back semantic-map-json-format(root)
+
+# ---- CLI dispatch entry points ----
+
+task call-semantic-map
+  take request, like semantic-map-request
+
+  firm resolved, semantic-map-resolve-path(request.root, request.target)
+
+  case not(semantic-map-path-exists(resolved))
+    halt command-resource-absence
+      bind resource, 'inspect-map'
+      bind path, resolved
+
+  firm source-text, semantic-map-read-file(resolved)
+  firm report, analyze-semantic-map-source(resolved, source-text)
+
+  fork
+    case request.json-output
+      print-data('{semantic-map-report-to-json(report)}\n')
+    miss
+      print-data(format-semantic-map-text(report, request))
+
+task call-show-expanded
+  take root, like text
+  take target, like text
+  take json-output, like boolean
+
+  firm resolved, semantic-map-resolve-path(root, target)
+
+  case not(semantic-map-path-exists(resolved))
+    halt command-resource-absence
+      bind resource, 'show-expanded'
+      bind path, resolved
+
+  firm source-text, semantic-map-read-file(resolved)
+  firm report, expand-source-macros(resolved, source-text)
+
+  fork
+    case json-output
+      print-data('{macro-expansion-report-to-json(report)}\n')
+    miss
+      print-data(format-macro-expansion-text(report))

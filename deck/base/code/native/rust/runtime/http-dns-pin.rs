@@ -1,88 +1,53 @@
-// minimal-shim-ok: irreducible reqwest::dns::Resolve post-DNS IP pinning and redirect-policy hook
-// Included inside `mod http` (`runtime/http.rs`) and `mod http_exchange` (`network/runtime/http-exchange.rs`)
-// via `// runtime-include:` so both Rust HTTP clients enforce identical post-DNS canonical IP validation,
-// single-lookup resolved-IP connection pinning (zero DNS rebinding TOCTOU), and safe redirect policies.
+// Shared reqwest post-DNS IP pinning, canonical SSRF checks, safe redirect policy, and 16 MiB body cap.
+    const DEFAULT_MAX_BODY_BYTES: u64 = 16 * 1024 * 1024;
+
+    fn read_bounded_text(mut response: ::reqwest::blocking::Response, limit: u64) -> Result<String, Vec<String>> {
+        if let Some(declared) = response.content_length() {
+            if declared > limit { return Err(vec!["excess".to_string(), declared.to_string()]); }
+        }
+        let mut buf = Vec::new();
+        let cap = limit.saturating_add(1);
+        if let Err(err) = std::io::Read::read_to_end(&mut std::io::Read::take(&mut response, cap), &mut buf) {
+            let kind = if err.kind() == std::io::ErrorKind::TimedOut { "timeout" } else { "outage" };
+            return Err(vec![kind.to_string(), err.to_string()]);
+        }
+        if (buf.len() as u64) > limit { return Err(vec!["excess".to_string(), buf.len().to_string()]); }
+        Ok(String::from_utf8_lossy(&buf).into_owned())
+    }
+
     fn is_blocked_ipv4_octets(octets: [u8; 4], allow_loopback: bool) -> bool {
         let [a, b, c, _d] = octets;
-        if a == 127 {
-            return !allow_loopback;
-        }
-        if a == 0 || a == 10 || a >= 224 {
-            return true;
-        }
-        if a == 100 && (64..=127).contains(&b) {
-            return true;
-        }
-        if a == 169 && b == 254 {
-            return true;
-        }
-        if a == 172 && (16..=31).contains(&b) {
-            return true;
-        }
-        if a == 192 && (b == 168 || (b == 0 && c == 0)) {
-            return true;
-        }
-        if a == 198 && (b == 18 || b == 19) {
-            return true;
-        }
-        false
+        if a == 127 { return !allow_loopback; }
+        if a == 0 || a == 10 || a >= 224 { return true; }
+        if a == 100 && (64..=127).contains(&b) { return true; }
+        if a == 169 && b == 254 { return true; }
+        if a == 172 && (16..=31).contains(&b) { return true; }
+        if a == 192 && (b == 168 || (b == 0 && c == 0)) { return true; }
+        a == 198 && (b == 18 || b == 19)
     }
 
     fn is_blocked_ip(ip: ::std::net::IpAddr, allow_loopback: bool) -> bool {
         match ip {
             ::std::net::IpAddr::V4(v4) => is_blocked_ipv4_octets(v4.octets(), allow_loopback),
             ::std::net::IpAddr::V6(v6) => {
-                if v6.is_unspecified() {
-                    return true;
-                }
-                if v6.is_loopback() {
-                    return !allow_loopback;
-                }
+                if v6.is_unspecified() { return true; }
+                if v6.is_loopback() { return !allow_loopback; }
                 let s = v6.segments();
                 let first_five_zero = s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0;
-                // IPv4-compatible `::/96`
-                if first_five_zero && s[5] == 0 {
-                    return true;
-                }
-                // IPv4-mapped `::ffff:0:0/96` (never bypasses loopback/private checks)
+                if first_five_zero && s[5] == 0 { return true; }
+                if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0xffff && s[5] == 0 { return true; }
                 if first_five_zero && s[5] == 0xffff {
-                    let octets = [
-                        (s[6] >> 8) as u8,
-                        (s[6] & 0xff) as u8,
-                        (s[7] >> 8) as u8,
-                        (s[7] & 0xff) as u8,
-                    ];
-                    return is_blocked_ipv4_octets(octets, false);
+                    return is_blocked_ipv4_octets([(s[6] >> 8) as u8, (s[6] & 0xff) as u8, (s[7] >> 8) as u8, (s[7] & 0xff) as u8], false);
                 }
-                // NAT64 local-use `64:ff9b:1::/48`
-                if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001 {
-                    return true;
-                }
-                // NAT64 well-known `64:ff9b::/96`
+                if s[0] == 0x2001 && (s[1] == 0 || s[1] == 0x0db8) { return true; }
+                if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001 { return true; }
                 if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
-                    let octets = [
-                        (s[6] >> 8) as u8,
-                        (s[6] & 0xff) as u8,
-                        (s[7] >> 8) as u8,
-                        (s[7] & 0xff) as u8,
-                    ];
-                    return is_blocked_ipv4_octets(octets, false);
+                    return is_blocked_ipv4_octets([(s[6] >> 8) as u8, (s[6] & 0xff) as u8, (s[7] >> 8) as u8, (s[7] & 0xff) as u8], false);
                 }
-                // 6to4 `2002::/16`
                 if s[0] == 0x2002 {
-                    let octets = [
-                        (s[1] >> 8) as u8,
-                        (s[1] & 0xff) as u8,
-                        (s[2] >> 8) as u8,
-                        (s[2] & 0xff) as u8,
-                    ];
-                    return is_blocked_ipv4_octets(octets, false);
+                    return is_blocked_ipv4_octets([(s[1] >> 8) as u8, (s[1] & 0xff) as u8, (s[2] >> 8) as u8, (s[2] & 0xff) as u8], false);
                 }
-                // Discard-only `100::/64`
-                if s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0 {
-                    return true;
-                }
-                // ULA `fc00::/7`, link-local `fe80::/10`, site-local `fec0::/10`, multicast `ff00::/8`
+                if s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0 { return true; }
                 s[0] >= 0xfc00
             }
         }
@@ -350,8 +315,9 @@
 
     fn safe_redirect_policy(allow_loopback: bool) -> ::reqwest::redirect::Policy {
         ::reqwest::redirect::Policy::custom(move |attempt| {
-            if attempt.previous().len() > 10 {
-                return attempt.error("too many redirects");
+            if attempt.previous().len() > 10 { return attempt.error("too many redirects"); }
+            if attempt.previous().last().is_some_and(|p| p.scheme() == "https") && attempt.url().scheme() != "https" {
+                return attempt.error("SSRF blocked: redirect downgraded scheme from https");
             }
             if let Err(reason) = validate_url_target(attempt.url().as_str(), allow_loopback) {
                 return attempt.error(reason);

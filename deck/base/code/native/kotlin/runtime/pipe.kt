@@ -1,6 +1,6 @@
 // Pipe runtime for the kotlin target: stream one child's standard output into another child's standard input
 // until the source closes. Each dock handle carries the platform process as a java.lang.Process; a handle of the
-// wrong shape is a no-op. The copy blocks, so it is HANDED BACK to the runtime's pool (`termLoop.handBack`,
+// wrong shape is a no-op. The copy blocks, so it is HANDED BACK to the runtime's pool (`fateLoop.handBack`,
 // the design notes) and the waiting coroutine resumes on the
 // loop. No kotlinx. Reached only through the public process API.
 
@@ -8,7 +8,7 @@ object pipeRuntime {
   private fun of(dock: Any?): Process? = dock as? Process
 
   suspend fun connect(from: Any?, to: Any?) {
-    termLoop.handBack {
+    fateLoop.handBack {
       val out = of(from)?.inputStream ?: return@handBack
       val into = of(to)?.outputStream ?: return@handBack
       val buffer = ByteArray(8192)

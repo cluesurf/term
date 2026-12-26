@@ -1,0 +1,2036 @@
+# Definition-addressed semantic Merkle cache with split facets and
+# early-cutoff invalidation.
+#
+# Normalizes Fate source modules and milled AST statements into stable
+# `definition-id` keys (`module-key::kind::name`) while stripping all
+# comments, blank lines, formatting whitespace, and byte/line spans
+# into a separate `source-map-table`.
+#
+# Every definition is hashed into four independent SHA-256 facets:
+#
+# - `signature-facet`: declaration kind, name, visibility, generics,
+#   parameters, return type, and identity-only foreign edges
+# - `fields-facet`: form/mold/mask layout fields, variants, defaults
+# - `effects-and-loans-facet`: capability rows (`need`), raised
+#   exceptions (`halt`), purity/async/sole/shared/mutate/loan summary
+# - `body-facet`: normalized executable body statements and expressions
+#
+# Comment/formatting edits produce identical `definition-content-hash`
+# values (`0` invalidations). Private body edits that preserve
+# `signature-facet`, `fields-facet`, and `effects-and-loans-facet`
+# trigger early cutoff (`0` downstream callers invalidated).
+mark stable
+
+load @fate/base/bytes
+  find from-text, name merkle-bytes-from-text
+  find length, name merkle-bytes-length
+
+load @fate/base/cryptography/digest
+  find digest-sha256-text, name merkle-sha256-text
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+  find sort, name merkle-sort
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/ordering
+  find from-texts, name merkle-compare-texts
+
+load @fate/base/text
+  find ends-with, name merkle-ends-with
+  find replace-all, name merkle-replace-all
+  find split, name merkle-split
+  find starts-with, name merkle-starts-with
+  find substring, name merkle-substring
+  find trim, name merkle-trim
+
+load @fate/compiler/compile/cache/negative-deps
+  find candidate-bucket
+  find clear-definition-negative-lookups
+  find make-candidate-bucket
+  find make-negative-dependency-index
+  find negative-bucket-kind
+  find negative-dependency-index
+  find negative-dependency-invalidation
+  find presence-state
+  find publish-bucket-absent
+  find publish-bucket-present
+  find record-negative-lookup
+
+load @fate/compiler/compile/node
+  find form-field
+  find form-variant
+  find function-param
+  find generic-param
+  find mask-task
+  find statement
+  find type
+
+load @fate/compiler/parser/token
+  find token
+  find token-kind
+  find token-source
+  find tokenize
+
+# Exact source location of one definition stored separately from
+# semantic hashes so line shifts never perturb content digests.
+form source-span-record
+  link definition-id, like text
+  link start-line, like number
+  link end-line, like number
+  link start-byte, like number
+  link end-byte, like number
+
+# Sidecar table mapping every `definition-id` in a module to its
+# current byte and line offsets.
+form source-map-table
+  link module-key, like text
+  link raw-source-hash, like text
+  link entries
+    like hash
+      like text
+      like source-span-record
+  link ordered-ids, like list, like text
+
+# Four-facet SHA-256 semantic fingerprint for one top-level definition.
+form semantic-definition-facets
+  link definition-id, like text
+  link module-key, like text
+  link kind, like text
+  link name, like text
+  link is-private, like boolean
+  link signature-facet, like text
+  link fields-facet, like text
+  link effects-and-loans-facet, like text
+  link body-facet, like text
+  link definition-content-hash, like text
+  link referenced-identities, like list, like text
+
+# Complete definition-addressed semantic Merkle summary for one module.
+form semantic-module-merkle
+  link module-key, like text
+  link canonical-source-hash, like text
+  link module-interface-root, like text
+  link module-merkle-root, like text
+  link definitions
+    like hash
+      like text
+      like semantic-definition-facets
+  link ordered-definition-ids, like list, like text
+  link source-map, like source-map-table
+
+# Per-definition facet delta computed by the early-cutoff comparator.
+form semantic-facet-diff
+  link definition-id, like text
+  link signature-changed, like boolean
+  link fields-changed, like boolean
+  link effects-and-loans-changed, like boolean
+  link body-changed, like boolean
+  link content-changed, like boolean
+  link propagates-to-callers, like boolean
+
+# Exact invalidation summary produced when one module updates.
+form semantic-cutoff-report
+  link module-key, like text
+  link trivia-only-edit, like boolean
+  link added-definitions, like list, like text
+  link removed-definitions, like list, like text
+  link body-only-definitions, like list, like text
+  link interface-changed-definitions, like list, like text
+  link invalidated-callers, like list, like text
+  link facet-diffs, like list, like semantic-facet-diff
+
+# Shared incremental semantic Merkle cache holding per-module Merkle
+# summaries, definition-level caller edges, and negative-dependency
+# lookup buckets.
+form semantic-merkle-cache, mark shared
+  link modules
+    like hash
+      like text
+      like semantic-module-merkle
+  link reverse-callers
+    like hash
+      like text
+      like list, like text
+  link forward-edges
+    like hash
+      like text
+      like list, like text
+  link negative-index, like negative-dependency-index
+  link hits, like number
+  link misses, like number
+  link early-cutoffs, like number
+
+# Internal parsed canonical token line extracted from `tokenize`.
+form canonical-code-line
+  mark private
+  link line-number, like number
+  link indent, like number
+  link words, like list, like text
+  link canonical-text, like text
+
+# ---- Stable key and sorting helpers ----
+
+# Build the stable definition key `module-key::kind::name`.
+task make-definition-id
+  take module-key, like text
+  take kind, like text
+  take name, like text
+  like text
+
+  back '{module-key}::{kind}::{name}'
+
+# Create a fresh empty `semantic-merkle-cache`.
+task make-semantic-merkle-cache
+  like semantic-merkle-cache
+
+  flex empty-modules
+    like hash
+      like text
+      like semantic-module-merkle
+    make hash
+  flex empty-reverse
+    like hash
+      like text
+      like list, like text
+    make hash
+  flex empty-forward
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  back
+    make semantic-merkle-cache
+      bind modules, empty-modules
+      bind reverse-callers, empty-reverse
+      bind forward-edges, empty-forward
+      bind negative-index, make-negative-dependency-index()
+      bind hits, 0
+      bind misses, 0
+      bind early-cutoffs, 0
+
+task unique-sorted-merkle-texts
+  mark private
+  take items, like list, like text
+  like list, like text
+
+  case is-maximum(items.length, 1)
+    back items
+
+  firm ordered, merkle-sort(items, merkle-compare-texts)
+  flex result, like list, like text
+    make list
+  flex previous, ''
+  flex has-previous, false
+
+  walk ordered
+    take item
+
+    flex include-item, true
+
+    case has-previous
+      case is-same(item, previous)
+        save include-item, false
+
+    case include-item
+      result.push(item)
+      save previous, item
+      save has-previous, true
+
+  back result
+
+task append-unique-merkle-text
+  mark private
+  take items, like list, like text
+  take value, like text
+  like list, like text
+
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+  flex updated, like list, like text
+    make list
+
+  walk items
+    take existing
+
+    case not(seen.has(existing))
+      seen.set(existing, true)
+      updated.push(existing)
+
+  case not(seen.has(value))
+    updated.push(value)
+
+  back updated
+
+task remove-merkle-text
+  mark private
+  take items, like list, like text
+  take target, like text
+  like list, like text
+
+  flex updated, like list, like text
+    make list
+
+  walk items
+    take existing
+
+    case is-different(existing, target)
+      updated.push(existing)
+
+  back updated
+
+# ---- Token-stream canonical normalization (trivia-free, span-free) ----
+
+task is-declaration-keyword
+  mark private
+  take keyword, like text
+  like boolean
+
+  sift keyword
+    case 'task'
+      back true
+    case 'form'
+      back true
+    case 'mold'
+      back true
+    case 'mask'
+      back true
+    case 'wear'
+      back true
+    case 'firm'
+      back true
+    case 'flex'
+      back true
+    case 'rule'
+      back true
+    case 'lace'
+      back true
+    case 'view'
+      back true
+    case 'look'
+      back true
+    case 'dock'
+      back true
+    case 'bind'
+      back true
+    case 'tell'
+      back true
+    case 'roll'
+      back true
+    case 'tree'
+      back true
+    miss
+      back false
+
+task is-effect-or-loan-mark
+  mark private
+  take mark-name, like text
+  like boolean
+
+  sift mark-name
+    case 'pure'
+      back true
+    case 'async'
+      back true
+    case 'risk'
+      back true
+    case 'mutate'
+      back true
+    case 'sole'
+      back true
+    case 'shared'
+      back true
+    case 'unsafe'
+      back true
+    case 'worker'
+      back true
+    case 'roam'
+      back true
+    case 'flex'
+      back true
+    case 'flow'
+      back true
+    miss
+      back false
+
+task is-signature-clause-head
+  mark private
+  take head-word, like text
+  like boolean
+
+  sift head-word
+    case 'suit'
+      back true
+    case 'take'
+      back true
+    case 'slot'
+      back true
+    case 'like'
+      back true
+    case 'lead'
+      back true
+    case 'land'
+      back true
+    case 'hold'
+      back true
+    case 'fall'
+      back true
+    case 'name'
+      back true
+    case 'code'
+      back true
+    miss
+      back false
+
+task is-field-clause-head
+  mark private
+  take head-word, like text
+  like boolean
+
+  sift head-word
+    case 'link'
+      back true
+    case 'case'
+      back true
+    case 'site'
+      back true
+    case 'bind'
+      back true
+    miss
+      back false
+
+task is-effect-clause-head
+  mark private
+  take head-word, like text
+  like boolean
+
+  sift head-word
+    case 'need'
+      back true
+    case 'loan'
+      back true
+    case 'feed'
+      back true
+    miss
+      back false
+
+task is-fate-reserved-word
+  mark private
+  take word, like text
+  like boolean
+
+  sift word
+    case 'task'
+      back true
+    case 'form'
+      back true
+    case 'mold'
+      back true
+    case 'mask'
+      back true
+    case 'wear'
+      back true
+    case 'firm'
+      back true
+    case 'flex'
+      back true
+    case 'save'
+      back true
+    case 'take'
+      back true
+    case 'slot'
+      back true
+    case 'like'
+      back true
+    case 'link'
+      back true
+    case 'bind'
+      back true
+    case 'mark'
+      back true
+    case 'load'
+      back true
+    case 'find'
+      back true
+    case 'bear'
+      back true
+    case 'back'
+      back true
+    case 'make'
+      back true
+    case 'sift'
+      back true
+    case 'fork'
+      back true
+    case 'case'
+      back true
+    case 'miss'
+      back true
+    case 'walk'
+      back true
+    case 'halt'
+      back true
+    case 'need'
+      back true
+    case 'loan'
+      back true
+    case 'feed'
+      back true
+    case 'suit'
+      back true
+    case 'fall'
+      back true
+    case 'name'
+      back true
+    case 'true'
+      back true
+    case 'false'
+      back true
+    case 'none'
+      back true
+    case 'some'
+      back true
+    case 'self'
+      back true
+    case 'text'
+      back true
+    case 'number'
+      back true
+    case 'integer'
+      back true
+    case 'float'
+      back true
+    case 'boolean'
+      back true
+    case 'bytes'
+      back true
+    case 'list'
+      back true
+    case 'hash'
+      back true
+    case 'maybe'
+      back true
+    case 'result'
+      back true
+    case 'void'
+      back true
+    case 'unknown'
+      back true
+    case 'and'
+      back true
+    case 'or'
+      back true
+    case 'not'
+      back true
+    case 'add'
+      back true
+    case 'subtract'
+      back true
+    case 'multiply'
+      back true
+    case 'divide'
+      back true
+    case 'modulo'
+      back true
+    case 'is-same'
+      back true
+    case 'is-different'
+      back true
+    case 'is-equal'
+      back true
+    case 'is-unequal'
+      back true
+    case 'is-below'
+      back true
+    case 'is-above'
+      back true
+    case 'is-minimum'
+      back true
+    case 'is-maximum'
+      back true
+    case 'is-present'
+      back true
+    case 'is-absent'
+      back true
+    miss
+      back false
+
+# Compute 0-based byte offsets for the start and end of every line in `lf`.
+task build-line-byte-offsets
+  mark private
+  take raw-lines, like list, like text
+  like list, like number
+
+  flex starts, like list, like number
+    make list
+  flex cursor, 0
+
+  walk raw-lines
+    take line-text
+
+    starts.push(cursor)
+    save cursor, add(add(cursor, merkle-bytes-length(merkle-bytes-from-text(line-text))), 1)
+
+  starts.push(cursor)
+
+  back starts
+
+# Extract trivia-free canonical lines from the real Fate lexer (`tokenize`).
+# Comments, blank lines, and redundant horizontal whitespace outside
+# string literals are stripped while preserving indentation structure and
+# recording exact 0-based line numbers for the separate `source-map-table`.
+task extract-canonical-lines
+  mark private
+  take module-key, like text
+  take lf, like text
+  like list, like canonical-code-line
+
+  firm source
+    make token-source
+      bind file, module-key
+      bind text, lf
+  firm lexed, tokenize(source)
+  flex result, like list, like canonical-code-line
+    make list
+  flex current-line, 0
+  flex current-indent, 0
+  flex saw-non-space, false
+  flex in-string, false
+  flex line-parts, like list, like text
+    make list
+  flex line-words, like list, like text
+    make list
+
+  walk lexed.tokens.list
+    take one
+
+    sift one.kind
+      case hash-comment
+        turn next
+
+      case newline
+        case is-above(line-parts.length, 0)
+          firm joined, line-parts.join(' ')
+
+          result.push
+            make canonical-code-line
+              bind line-number, current-line
+              bind indent, current-indent
+              bind words, line-words
+              bind canonical-text, '{current-indent}:{joined}'
+
+        save current-line, add(one.span.start.line, 1)
+        save current-indent, 0
+        save saw-non-space, false
+        save in-string, false
+        save line-parts, make list
+        save line-words, make list
+
+      case space
+        case not(saw-non-space)
+          save current-indent, add(current-indent, one.text.length)
+
+      case open-angle
+        case not(saw-non-space)
+          save current-line, one.span.start.line
+          save saw-non-space, true
+
+        save in-string, true
+        line-parts.push('STR<')
+
+      case close-angle
+        save in-string, false
+        line-parts.push('>STR')
+
+      case text-chunk
+        case not(saw-non-space)
+          save current-line, one.span.start.line
+          save saw-non-space, true
+
+        line-parts.push('TXT:{one.text.length}:{one.text}')
+
+      case word
+        case not(saw-non-space)
+          save current-line, one.span.start.line
+          save saw-non-space, true
+
+        case not(in-string)
+          line-words.push(one.text)
+
+        line-parts.push('W:{one.text}')
+
+      case comma
+        case not(saw-non-space)
+          save current-line, one.span.start.line
+          save saw-non-space, true
+
+        line-parts.push('C')
+
+      case whole-number
+        case not(saw-non-space)
+          save current-line, one.span.start.line
+          save saw-non-space, true
+
+        line-parts.push('I:{one.text}')
+
+      case decimal-number
+        case not(saw-non-space)
+          save current-line, one.span.start.line
+          save saw-non-space, true
+
+        line-parts.push('D:{one.text}')
+
+      case radix-number
+        case not(saw-non-space)
+          save current-line, one.span.start.line
+          save saw-non-space, true
+
+        line-parts.push('R:{one.text}')
+
+      case open-paren
+        case not(saw-non-space)
+          save current-line, one.span.start.line
+          save saw-non-space, true
+
+        line-parts.push('LP')
+
+      case close-paren
+        case not(saw-non-space)
+          save current-line, one.span.start.line
+          save saw-non-space, true
+
+        line-parts.push('RP')
+
+      case open-brace
+        case not(saw-non-space)
+          save current-line, one.span.start.line
+          save saw-non-space, true
+
+        line-parts.push('LB:{one.text.length}')
+
+      case close-brace
+        case not(saw-non-space)
+          save current-line, one.span.start.line
+          save saw-non-space, true
+
+        line-parts.push('RB:{one.text.length}')
+
+  case is-above(line-parts.length, 0)
+    firm trailing-joined, line-parts.join(' ')
+
+    result.push
+      make canonical-code-line
+        bind line-number, current-line
+        bind indent, current-indent
+        bind words, line-words
+        bind canonical-text, '{current-indent}:{trailing-joined}'
+
+  back result
+
+# Collect `local-name -> foreign-module::original-name` import bindings
+# so signature facets embed identity-only foreign edges without depending
+# on foreign bodies.
+task collect-import-identities
+  mark private
+  take lines, like list, like canonical-code-line
+  like hash
+    like text
+    like text
+
+  flex imported
+    like hash
+      like text
+      like text
+    make hash
+  flex current-module, ''
+
+  walk lines
+    take line
+    firm word-count, line.words.length
+
+    case is-same(word-count, 0)
+      turn next
+
+    firm head-word, line.words.get(0)
+
+    case and(is-same(line.indent, 0), is-same(head-word, 'load'))
+      fork
+        case is-above(word-count, 1)
+          save current-module, line.words.get(1)
+        miss
+          save current-module, ''
+
+      turn next
+
+    case is-same(line.indent, 0)
+      save current-module, ''
+      turn next
+
+    case and(is-present(current-module), is-same(head-word, 'find'))
+      case is-above(word-count, 1)
+        firm original, line.words.get(1)
+        flex local-alias, original
+
+        case and(is-above(word-count, 3), is-same(line.words.get(2), 'name'))
+          save local-alias, line.words.get(3)
+
+        imported.set(local-alias, '{current-module}::{original}')
+
+  back imported
+
+# Resolve any imported symbol names on a canonical line to identity-only
+# foreign edges (`module::symbol`) for signature hashing.
+task canonicalize-line-foreign-edges
+  mark private
+  take line, like canonical-code-line
+  take imported
+    like hash
+      like text
+      like text
+  like text
+
+  flex edge-tags, like list, like text
+    make list
+
+  walk line.words
+    take word
+
+    case imported.has(word)
+      firm target, imported.get-or(word, word)
+
+      edge-tags.push('{word}=>{target}')
+
+  case is-same(edge-tags.length, 0)
+    back line.canonical-text
+
+  firm edges-text, unique-sorted-merkle-texts(edge-tags).join(',')
+
+  back '{line.canonical-text}|edges[{edges-text}]'
+
+# Collect all non-reserved symbol references inside a definition's lines
+# resolved through `imported` (or qualified with `module-key` when local).
+task collect-definition-references
+  mark private
+  take module-key, like text
+  take self-name, like text
+  take block-lines, like list, like canonical-code-line
+  take imported
+    like hash
+      like text
+      like text
+  like list, like text
+
+  flex references, like list, like text
+    make list
+
+  walk block-lines
+    take line
+
+    walk line.words
+      take word
+
+      case is-fate-reserved-word(word)
+        turn next
+
+      case is-same(word, self-name)
+        turn next
+
+      fork
+        case imported.has(word)
+          references.push(imported.get-or(word, word))
+        miss
+          references.push('{module-key}::{word}')
+
+  back unique-sorted-merkle-texts(references)
+
+# Partition one top-level declaration block into its four semantic facets
+# and compute its SHA-256 `definition-content-hash`.
+task build-definition-facets-from-block
+  mark private
+  take module-key, like text
+  take kind, like text
+  take name, like text
+  take block-lines, like list, like canonical-code-line
+  take imported
+    like hash
+      like text
+      like text
+  like semantic-definition-facets
+
+  firm definition-id
+    make-definition-id
+      bind module-key, module-key
+      bind kind, kind
+      bind name, name
+  flex signature-lines, like list, like text
+    make list
+  flex fields-lines, like list, like text
+    make list
+  flex effects-lines, like list, like text
+    make list
+  flex body-lines, like list, like text
+    make list
+  flex is-private, false
+  flex in-task-header, is-same(kind, 'task')
+  flex in-nested-method-header, false
+  flex nested-method-indent, -1
+  flex line-index, 0
+
+  walk block-lines
+    take line
+    firm words, line.words
+    firm word-count, words.length
+    flex head-word, ''
+
+    case is-above(word-count, 0)
+      save head-word, words.get(0)
+
+    # Header line at index 0.
+    case is-same(line-index, 0)
+      flex header-signature-words, like list, like text
+        make list
+      flex header-effect-marks, like list, like text
+        make list
+      flex word-cursor, 0
+
+      walk case, is-below(word-cursor, word-count)
+        firm token-word, words.get(word-cursor)
+
+        case and(is-same(token-word, 'mark'), is-below(add(word-cursor, 1), word-count))
+          firm mark-value, words.get(add(word-cursor, 1))
+
+          case is-same(mark-value, 'private')
+            save is-private, true
+
+          fork
+            case is-effect-or-loan-mark(mark-value)
+              header-effect-marks.push('mark:{mark-value}')
+            miss
+              header-signature-words.push('mark:{mark-value}')
+
+          save word-cursor, add(word-cursor, 2)
+          turn next
+
+        header-signature-words.push(token-word)
+        save word-cursor, add(word-cursor, 1)
+
+      signature-lines.push('header:{header-signature-words.join(' ')}')
+
+      case is-above(header-effect-marks.length, 0)
+        effects-lines.push('header-effects:{unique-sorted-merkle-texts(header-effect-marks).join(',')}')
+
+      # Module-level `firm`/`flex` inline initializer goes into body-facet.
+      case or(is-same(kind, 'firm'), is-same(kind, 'flex'))
+        case is-same(kind, 'flex')
+          effects-lines.push('mutable-binding')
+
+        body-lines.push(line.canonical-text)
+
+      save line-index, add(line-index, 1)
+      turn next
+
+    # Indented lines inside the declaration block.
+    firm with-edges, canonicalize-line-foreign-edges(line, imported)
+
+    fork
+      # `task` / `rule` / `lace` / `bind` / `view` / `dock`
+      case or(is-same(kind, 'task'), is-same(kind, 'rule'), is-same(kind, 'lace'), is-same(kind, 'bind'))
+        case and(in-task-header, is-same(line.indent, 2))
+          case is-same(head-word, 'mark')
+            case is-above(word-count, 1)
+              firm mark-value, words.get(1)
+
+              case is-same(mark-value, 'private')
+                save is-private, true
+
+              fork
+                case is-effect-or-loan-mark(mark-value)
+                  effects-lines.push(with-edges)
+                miss
+                  signature-lines.push(with-edges)
+
+            save line-index, add(line-index, 1)
+            turn next
+
+          case is-effect-clause-head(head-word)
+            effects-lines.push(with-edges)
+            save line-index, add(line-index, 1)
+            turn next
+
+          case is-same(head-word, 'halt')
+            effects-lines.push('declared-halt:{with-edges}')
+            save line-index, add(line-index, 1)
+            turn next
+
+          case is-signature-clause-head(head-word)
+            signature-lines.push(with-edges)
+            save line-index, add(line-index, 1)
+            turn next
+
+          case is-field-clause-head(head-word)
+            fields-lines.push(with-edges)
+            save line-index, add(line-index, 1)
+            turn next
+
+          save in-task-header, false
+
+        # Nested type/default continuations directly under a signature clause (indent >= 4 while still in header).
+        case and(in-task-header, is-above(line.indent, 2))
+          fork
+            case is-effect-clause-head(head-word)
+              effects-lines.push(with-edges)
+            miss
+              signature-lines.push(with-edges)
+
+          save line-index, add(line-index, 1)
+          turn next
+
+        body-lines.push(line.canonical-text)
+
+      # `form` / `mold` / `mask`
+      case or(is-same(kind, 'form'), is-same(kind, 'mold'), is-same(kind, 'mask'))
+        case and(is-minimum(nested-method-indent, 0), is-maximum(line.indent, nested-method-indent))
+          save in-nested-method-header, false
+          save nested-method-indent, -1
+
+        case is-same(head-word, 'task')
+          save nested-method-indent, line.indent
+          save in-nested-method-header, true
+          signature-lines.push(with-edges)
+          save line-index, add(line-index, 1)
+          turn next
+
+        case is-minimum(nested-method-indent, 0)
+          firm header-child-indent, add(nested-method-indent, 2)
+
+          case and(in-nested-method-header, is-same(line.indent, header-child-indent))
+            case is-same(head-word, 'mark')
+              case is-above(word-count, 1)
+                firm mark-value, words.get(1)
+
+                fork
+                  case is-effect-or-loan-mark(mark-value)
+                    effects-lines.push(with-edges)
+                  miss
+                    signature-lines.push(with-edges)
+
+              save line-index, add(line-index, 1)
+              turn next
+
+            case or(is-effect-clause-head(head-word), is-same(head-word, 'halt'))
+              effects-lines.push(with-edges)
+              save line-index, add(line-index, 1)
+              turn next
+
+            case is-signature-clause-head(head-word)
+              signature-lines.push(with-edges)
+              save line-index, add(line-index, 1)
+              turn next
+
+            save in-nested-method-header, false
+
+          body-lines.push(line.canonical-text)
+          save line-index, add(line-index, 1)
+          turn next
+
+        case is-same(head-word, 'mark')
+          case is-above(word-count, 1)
+            firm mark-value, words.get(1)
+
+            case is-same(mark-value, 'private')
+              save is-private, true
+
+            fork
+              case is-effect-or-loan-mark(mark-value)
+                effects-lines.push(with-edges)
+              miss
+                signature-lines.push(with-edges)
+
+          save line-index, add(line-index, 1)
+          turn next
+
+        case is-same(head-word, 'wear')
+          save nested-method-indent, line.indent
+          save in-nested-method-header, false
+          signature-lines.push(with-edges)
+          save line-index, add(line-index, 1)
+          turn next
+
+        fork
+          case is-field-clause-head(head-word)
+            fields-lines.push(with-edges)
+          case is-signature-clause-head(head-word)
+            signature-lines.push(with-edges)
+          case is-effect-clause-head(head-word)
+            effects-lines.push(with-edges)
+          miss
+            body-lines.push(line.canonical-text)
+
+      # `firm` / `flex` / `wear` / `tell` / `roll` / `tree` / `view` / `look` / `dock`
+      miss
+        case is-same(head-word, 'mark')
+          case is-above(word-count, 1)
+            firm mark-value, words.get(1)
+
+            case is-same(mark-value, 'private')
+              save is-private, true
+
+            fork
+              case is-effect-or-loan-mark(mark-value)
+                effects-lines.push(with-edges)
+              miss
+                signature-lines.push(with-edges)
+
+          save line-index, add(line-index, 1)
+          turn next
+
+        fork
+          case and(is-same(line.indent, 2), is-same(head-word, 'like'))
+            signature-lines.push(with-edges)
+          miss
+            body-lines.push(line.canonical-text)
+
+    save line-index, add(line-index, 1)
+
+  firm sig-payload, signature-lines.join('\n')
+  firm fld-payload, fields-lines.join('\n')
+  firm eff-payload, effects-lines.join('\n')
+  firm bdy-payload, body-lines.join('\n')
+  firm signature-digest
+    merkle-sha256-text('sig-v1|{definition-id}|{sig-payload}')
+  firm fields-digest
+    merkle-sha256-text('fld-v1|{definition-id}|{fld-payload}')
+  firm effects-digest
+    merkle-sha256-text('eff-v1|{definition-id}|{eff-payload}')
+  firm body-digest
+    merkle-sha256-text('bdy-v1|{definition-id}|{bdy-payload}')
+  firm content-digest
+    merkle-sha256-text('def-v1|{definition-id}|{signature-digest}|{fields-digest}|{effects-digest}|{body-digest}')
+  firm references
+    collect-definition-references
+      bind module-key, module-key
+      bind self-name, name
+      bind block-lines, block-lines
+      bind imported, imported
+
+  back
+    make semantic-definition-facets
+      bind definition-id, definition-id
+      bind module-key, module-key
+      bind kind, kind
+      bind name, name
+      bind is-private, is-private
+      bind signature-facet, signature-digest
+      bind fields-facet, fields-digest
+      bind effects-and-loans-facet, effects-digest
+      bind body-facet, body-digest
+      bind definition-content-hash, content-digest
+      bind referenced-identities, references
+
+# Finalize `semantic-module-merkle` roots from a map of definitions.
+task assemble-module-merkle
+  mark private
+  take module-key, like text
+  take canonical-source-hash, like text
+  take definitions
+    like hash
+      like text
+      like semantic-definition-facets
+  take source-map, like source-map-table
+  like semantic-module-merkle
+
+  firm ordered-ids, merkle-sort(definitions.keys(), merkle-compare-texts)
+  flex interface-parts, like list, like text
+    make list
+  flex merkle-parts, like list, like text
+    make list
+
+  walk ordered-ids
+    take definition-id
+
+    case definitions.has(definition-id)
+      firm facets, definitions.get(definition-id)
+
+      merkle-parts.push('{definition-id}={facets.definition-content-hash}')
+
+      case not(facets.is-private)
+        interface-parts.push('{definition-id}={facets.signature-facet}|{facets.fields-facet}|{facets.effects-and-loans-facet}')
+
+  firm interface-root
+    merkle-sha256-text('mod-interface-v1|{module-key}|{interface-parts.join('\n')}')
+  firm merkle-root
+    merkle-sha256-text('mod-merkle-v1|{module-key}|{merkle-parts.join('\n')}')
+
+  back
+    make semantic-module-merkle
+      bind module-key, module-key
+      bind canonical-source-hash, canonical-source-hash
+      bind module-interface-root, interface-root
+      bind module-merkle-root, merkle-root
+      bind definitions, definitions
+      bind ordered-definition-ids, ordered-ids
+      bind source-map, source-map
+
+# Normalize and hash a Fate source file into a `semantic-module-merkle`
+# with split facets and a separate `source-map-table`.
+task index-module-source
+  take module-key, like text
+  take raw-source, like text
+  like semantic-module-merkle
+
+  firm lf
+    merkle-replace-all
+      bind value
+        merkle-replace-all
+          bind value, raw-source
+          bind search, '\r\n'
+          bind replacement, '\n'
+      bind search, '\r'
+      bind replacement, '\n'
+  firm raw-lines, merkle-split(lf, '\n')
+  firm byte-offsets, build-line-byte-offsets(raw-lines)
+  firm canonical-lines, extract-canonical-lines(module-key, lf)
+  firm imported, collect-import-identities(canonical-lines)
+  flex canonical-stream, like list, like text
+    make list
+
+  walk canonical-lines
+    take line
+
+    canonical-stream.push(line.canonical-text)
+
+  firm canonical-source-hash
+    merkle-sha256-text('canon-src-v1\n{canonical-stream.join('\n')}')
+  firm raw-source-hash, merkle-sha256-text(raw-source)
+  flex definitions
+    like hash
+      like text
+      like semantic-definition-facets
+    make hash
+  flex span-entries
+    like hash
+      like text
+      like source-span-record
+    make hash
+  flex span-order, like list, like text
+    make list
+  flex current-kind, ''
+  flex current-name, ''
+  flex current-block, like list, like canonical-code-line
+    make list
+  flex current-start-line, 0
+  flex current-end-line, 0
+  flex anonymous-index, 0
+
+  walk canonical-lines
+    take line
+    firm word-count, line.words.length
+    flex head-word, ''
+
+    case is-above(word-count, 0)
+      save head-word, line.words.get(0)
+
+    case is-same(line.indent, 0)
+      # Flush previous declaration block if active.
+      case is-present(current-kind)
+        firm built
+          build-definition-facets-from-block
+            bind module-key, module-key
+            bind kind, current-kind
+            bind name, current-name
+            bind block-lines, current-block
+            bind imported, imported
+
+        definitions.set(built.definition-id, built)
+
+        flex start-byte, 0
+        flex end-byte, 0
+
+        case is-below(current-start-line, byte-offsets.length)
+          save start-byte, byte-offsets.get(current-start-line)
+
+        firm end-offset-index, add(current-end-line, 1)
+
+        case is-below(end-offset-index, byte-offsets.length)
+          save end-byte, byte-offsets.get(end-offset-index)
+
+        span-entries.set
+          built.definition-id
+          make source-span-record
+            bind definition-id, built.definition-id
+            bind start-line, current-start-line
+            bind end-line, current-end-line
+            bind start-byte, start-byte
+            bind end-byte, end-byte
+        span-order.push(built.definition-id)
+
+        save current-kind, ''
+        save current-name, ''
+        save current-block, make list
+
+      case is-declaration-keyword(head-word)
+        flex decl-name, ''
+
+        fork
+          case is-above(word-count, 1)
+            save decl-name, line.words.get(1)
+          miss
+            save anonymous-index, add(anonymous-index, 1)
+            save decl-name, 'anonymous-{anonymous-index}'
+
+        case and(is-same(head-word, 'wear'), is-above(word-count, 3))
+          firm base-wear-name, decl-name
+          firm target-part, line.words.get(3)
+          save decl-name, '{base-wear-name}-on-{target-part}'
+
+        save current-kind, head-word
+        save current-name, decl-name
+        save current-start-line, line.line-number
+        save current-end-line, line.line-number
+
+        flex started-block, like list, like canonical-code-line
+          make list
+
+        started-block.push(line)
+        save current-block, started-block
+
+      turn next
+
+    case is-present(current-kind)
+      current-block.push(line)
+      save current-end-line, line.line-number
+
+  # Flush final declaration block.
+  case is-present(current-kind)
+    firm final-built
+      build-definition-facets-from-block
+        bind module-key, module-key
+        bind kind, current-kind
+        bind name, current-name
+        bind block-lines, current-block
+        bind imported, imported
+
+    definitions.set(final-built.definition-id, final-built)
+
+    flex final-start-byte, 0
+    flex final-end-byte, 0
+
+    case is-below(current-start-line, byte-offsets.length)
+      save final-start-byte, byte-offsets.get(current-start-line)
+
+    firm final-end-index, add(current-end-line, 1)
+
+    case is-below(final-end-index, byte-offsets.length)
+      save final-end-byte, byte-offsets.get(final-end-index)
+
+    span-entries.set
+      final-built.definition-id
+      make source-span-record
+        bind definition-id, final-built.definition-id
+        bind start-line, current-start-line
+        bind end-line, current-end-line
+        bind start-byte, final-start-byte
+        bind end-byte, final-end-byte
+    span-order.push(final-built.definition-id)
+
+  firm source-map
+    make source-map-table
+      bind module-key, module-key
+      bind raw-source-hash, raw-source-hash
+      bind entries, span-entries
+      bind ordered-ids, span-order
+
+  back
+    assemble-module-merkle
+      bind module-key, module-key
+      bind canonical-source-hash, canonical-source-hash
+      bind definitions, definitions
+      bind source-map, source-map
+
+# ---- Direct milled-AST faceted indexing (`list statement`) ----
+
+task encode-ast-type-identity
+  mark private
+  take given, like type
+  like text
+
+  sift given
+    case number
+      take width
+      back 'num:{width}'
+    case float
+      back 'flt'
+    case boolean
+      back 'bool'
+    case string
+      back 'str'
+    case unit
+      back 'unit'
+    case bytes
+      back 'bytes'
+    case dynamic
+      back 'dyn'
+    case unknown
+      back 'unk'
+    case error
+      back 'err'
+    case variable
+      take id
+      back 'var:{id}'
+    case array
+      back 'list'
+    case map
+      back 'hash'
+    case named
+      take name
+      back 'named:{name}'
+    case function
+      take effects
+      firm sorted-effects, merkle-sort(effects, merkle-compare-texts).join(',')
+      back 'fn:{sorted-effects}'
+
+task encode-ast-maybe-type
+  mark private
+  take maybe-type, like maybe, like type
+  like text
+
+  sift maybe-type
+    case some
+      take present
+      back encode-ast-type-identity(present)
+    case none
+      back '?'
+
+# Index milled compiler AST statements (`list statement`) directly into
+# split semantic facets, separating signature, layout fields, effects
+# and loans summary, and body span-free.
+task index-module-statements
+  take module-key, like text
+  take statements, like list, like statement
+  take raw-source-hash, like text
+  like semantic-module-merkle
+
+  flex definitions
+    like hash
+      like text
+      like semantic-definition-facets
+    make hash
+  flex span-entries
+    like hash
+      like text
+      like source-span-record
+    make hash
+  flex span-order, like list, like text
+    make list
+  flex canonical-parts, like list, like text
+    make list
+
+  walk statements
+    take one
+
+    sift one
+      case function
+        take name, name task-name
+        take params, name task-params
+        take body, name task-body
+        take result, name task-result
+        take generics, name task-generics
+        take async, name task-async
+        take private, name task-private
+        take declared-pure, name task-pure
+        take declared-capabilities, name task-capabilities
+        take raises, name task-raises
+        take stub-raises, name task-stub-raises
+        take is-mutate, name task-mutate
+        take is-risk, name task-risk
+        take span, name task-span
+
+        firm definition-id
+          make-definition-id
+            bind module-key, module-key
+            bind kind, 'task'
+            bind name, task-name
+        flex param-parts, like list, like text
+          make list
+
+        walk task-params
+          take param
+
+          param-parts.push('{param.name}:{encode-ast-maybe-type(param.type)}:{param.optional}:{param.rest}')
+
+        flex generic-parts, like list, like text
+          make list
+
+        walk task-generics
+          take generic-item
+
+          generic-parts.push('{generic-item.name}:{generic-item.need}:{generic-item.mode}')
+
+        firm sig-text
+          'task:{task-name}|g=[{generic-parts.join(',')}]|p=[{param-parts.join(',')}]|r={encode-ast-maybe-type(task-result)}|priv={task-private}'
+        flex effect-parts, like list, like text
+          make list
+
+        effect-parts.push('async={task-async}')
+        effect-parts.push('pure={task-pure}')
+        effect-parts.push('mutate={task-mutate}')
+        effect-parts.push('risk={task-risk}')
+        effect-parts.push('caps={merkle-sort(task-capabilities, merkle-compare-texts).join(',')}')
+        effect-parts.push('raises={merkle-sort(task-raises, merkle-compare-texts).join(',')}')
+
+        sift task-stub-raises
+          case some
+            take closed-raises
+            effect-parts.push('closed-raises={merkle-sort(closed-raises, merkle-compare-texts).join(',')}')
+          case none
+            effect-parts.push('closed-raises=none')
+
+        firm eff-text, effect-parts.join('|')
+        firm body-text, 'stmt-count={task-body.length}'
+        firm sig-digest, merkle-sha256-text('sig-v1|{definition-id}|{sig-text}')
+        firm fld-digest, merkle-sha256-text('fld-v1|{definition-id}|')
+        firm eff-digest, merkle-sha256-text('eff-v1|{definition-id}|{eff-text}')
+        firm bdy-digest, merkle-sha256-text('bdy-v1|{definition-id}|{body-text}')
+        firm content-digest
+          merkle-sha256-text('def-v1|{definition-id}|{sig-digest}|{fld-digest}|{eff-digest}|{bdy-digest}')
+        flex empty-refs, like list, like text
+          make list
+
+        definitions.set
+          definition-id
+          make semantic-definition-facets
+            bind definition-id, definition-id
+            bind module-key, module-key
+            bind kind, 'task'
+            bind name, task-name
+            bind is-private, task-private
+            bind signature-facet, sig-digest
+            bind fields-facet, fld-digest
+            bind effects-and-loans-facet, eff-digest
+            bind body-facet, bdy-digest
+            bind definition-content-hash, content-digest
+            bind referenced-identities, empty-refs
+        span-entries.set
+          definition-id
+          make source-span-record
+            bind definition-id, definition-id
+            bind start-line, task-span.start.line
+            bind end-line, task-span.end.line
+            bind start-byte, 0
+            bind end-byte, 0
+        span-order.push(definition-id)
+        canonical-parts.push('{definition-id}:{content-digest}')
+
+      case record-type
+        take name, name form-name
+        take params, name form-params
+        take fields, name form-fields
+        take variants, name form-variants
+        take shared, name form-shared
+        take sole, name form-sole
+        take hide, name form-hide
+        take span, name form-span
+
+        firm definition-id
+          make-definition-id
+            bind module-key, module-key
+            bind kind, 'form'
+            bind name, form-name
+        firm sig-text
+          'form:{form-name}|g=[{form-params.join(',')}]|hide={form-hide}'
+        flex field-parts, like list, like text
+          make list
+
+        walk form-fields
+          take field-item
+
+          field-parts.push('{field-item.name}:{encode-ast-type-identity(field-item.type)}:{field-item.optional}:{field-item.mutable}')
+
+        walk form-variants
+          take variant-item
+
+          field-parts.push('case:{variant-item.name}:{variant-item.fields.length}')
+
+        firm fld-text, field-parts.join('|')
+        firm eff-text, 'shared={form-shared}|sole={form-sole}'
+        firm sig-digest, merkle-sha256-text('sig-v1|{definition-id}|{sig-text}')
+        firm fld-digest, merkle-sha256-text('fld-v1|{definition-id}|{fld-text}')
+        firm eff-digest, merkle-sha256-text('eff-v1|{definition-id}|{eff-text}')
+        firm bdy-digest, merkle-sha256-text('bdy-v1|{definition-id}|')
+        firm content-digest
+          merkle-sha256-text('def-v1|{definition-id}|{sig-digest}|{fld-digest}|{eff-digest}|{bdy-digest}')
+        flex empty-refs, like list, like text
+          make list
+
+        definitions.set
+          definition-id
+          make semantic-definition-facets
+            bind definition-id, definition-id
+            bind module-key, module-key
+            bind kind, 'form'
+            bind name, form-name
+            bind is-private, false
+            bind signature-facet, sig-digest
+            bind fields-facet, fld-digest
+            bind effects-and-loans-facet, eff-digest
+            bind body-facet, bdy-digest
+            bind definition-content-hash, content-digest
+            bind referenced-identities, empty-refs
+        span-entries.set
+          definition-id
+          make source-span-record
+            bind definition-id, definition-id
+            bind start-line, form-span.start.line
+            bind end-line, form-span.end.line
+            bind start-byte, 0
+            bind end-byte, 0
+        span-order.push(definition-id)
+        canonical-parts.push('{definition-id}:{content-digest}')
+
+      case mask
+        take name, name mask-name
+        take methods, name mask-methods
+        take fields, name mask-fields
+        take span, name mask-span
+
+        firm definition-id
+          make-definition-id
+            bind module-key, module-key
+            bind kind, 'mask'
+            bind name, mask-name
+        firm sig-text
+          'mask:{mask-name}|methods=[{merkle-sort(mask-methods, merkle-compare-texts).join(',')}]'
+        flex field-parts, like list, like text
+          make list
+
+        walk mask-fields
+          take field-item
+
+          field-parts.push('{field-item.name}:{encode-ast-type-identity(field-item.type)}')
+
+        firm sig-digest, merkle-sha256-text('sig-v1|{definition-id}|{sig-text}')
+        firm fld-digest, merkle-sha256-text('fld-v1|{definition-id}|{field-parts.join('|')}')
+        firm eff-digest, merkle-sha256-text('eff-v1|{definition-id}|')
+        firm bdy-digest, merkle-sha256-text('bdy-v1|{definition-id}|')
+        firm content-digest
+          merkle-sha256-text('def-v1|{definition-id}|{sig-digest}|{fld-digest}|{eff-digest}|{bdy-digest}')
+        flex empty-refs, like list, like text
+          make list
+
+        definitions.set
+          definition-id
+          make semantic-definition-facets
+            bind definition-id, definition-id
+            bind module-key, module-key
+            bind kind, 'mask'
+            bind name, mask-name
+            bind is-private, false
+            bind signature-facet, sig-digest
+            bind fields-facet, fld-digest
+            bind effects-and-loans-facet, eff-digest
+            bind body-facet, bdy-digest
+            bind definition-content-hash, content-digest
+            bind referenced-identities, empty-refs
+        span-entries.set
+          definition-id
+          make source-span-record
+            bind definition-id, definition-id
+            bind start-line, mask-span.start.line
+            bind end-line, mask-span.end.line
+            bind start-byte, 0
+            bind end-byte, 0
+        span-order.push(definition-id)
+        canonical-parts.push('{definition-id}:{content-digest}')
+
+      miss
+        save canonical-parts, canonical-parts
+
+  firm canonical-hash
+    merkle-sha256-text('ast-mod-v1|{module-key}|{merkle-sort(canonical-parts, merkle-compare-texts).join('\n')}')
+  firm source-map
+    make source-map-table
+      bind module-key, module-key
+      bind raw-source-hash, raw-source-hash
+      bind entries, span-entries
+      bind ordered-ids, span-order
+
+  back
+    assemble-module-merkle
+      bind module-key, module-key
+      bind canonical-source-hash, canonical-hash
+      bind definitions, definitions
+      bind source-map, source-map
+
+# ---- Caller-graph management & early-cutoff comparator ----
+
+# Register a single definition-level dependency edge (`caller -> callee`).
+task register-caller-edge
+  take cache, like semantic-merkle-cache
+  take caller-definition-id, like text
+  take callee-definition-id, like text
+  like boolean
+
+  flex empty-list, like list, like text
+    make list
+  firm old-callees, cache.forward-edges.get-or(caller-definition-id, empty-list)
+  firm next-callees, append-unique-merkle-text(old-callees, callee-definition-id)
+
+  cache.forward-edges.set(caller-definition-id, next-callees)
+
+  firm old-callers, cache.reverse-callers.get-or(callee-definition-id, empty-list)
+  firm next-callers, append-unique-merkle-text(old-callers, caller-definition-id)
+
+  cache.reverse-callers.set(callee-definition-id, next-callers)
+
+  back is-above(next-callers.length, old-callers.length)
+
+# Replace the full callee edge list for `caller-definition-id` cleanly.
+task replace-caller-edges
+  take cache, like semantic-merkle-cache
+  take caller-definition-id, like text
+  take callee-definition-ids, like list, like text
+
+  flex empty-list, like list, like text
+    make list
+  firm previous-callees
+    cache.forward-edges.get-or(caller-definition-id, empty-list)
+
+  walk previous-callees
+    take old-callee
+    firm existing-callers, cache.reverse-callers.get-or(old-callee, empty-list)
+    firm remaining-callers, remove-merkle-text(existing-callers, caller-definition-id)
+
+    cache.reverse-callers.set(old-callee, remaining-callers)
+
+  firm unique-callees, unique-sorted-merkle-texts(callee-definition-ids)
+
+  cache.forward-edges.set(caller-definition-id, unique-callees)
+
+  walk unique-callees
+    take callee-id
+    firm current-callers, cache.reverse-callers.get-or(callee-id, empty-list)
+    firm updated-callers, append-unique-merkle-text(current-callers, caller-definition-id)
+
+    cache.reverse-callers.set(callee-id, updated-callers)
+
+# Compare two facets records for the same `definition-id` and decide
+# whether callers must be invalidated.
+task diff-definition-facets
+  take previous, like semantic-definition-facets
+  take next, like semantic-definition-facets
+  like semantic-facet-diff
+
+  firm signature-changed, is-different(previous.signature-facet, next.signature-facet)
+  firm fields-changed, is-different(previous.fields-facet, next.fields-facet)
+  firm effects-changed
+    is-different(previous.effects-and-loans-facet, next.effects-and-loans-facet)
+  firm body-changed, is-different(previous.body-facet, next.body-facet)
+  firm content-changed
+    is-different(previous.definition-content-hash, next.definition-content-hash)
+  firm propagates
+    or
+      signature-changed
+      fields-changed
+      effects-changed
+
+  back
+    make semantic-facet-diff
+      bind definition-id, next.definition-id
+      bind signature-changed, signature-changed
+      bind fields-changed, fields-changed
+      bind effects-and-loans-changed, effects-changed
+      bind body-changed, body-changed
+      bind content-changed, content-changed
+      bind propagates-to-callers, propagates
+
+# Collect all transitive reverse callers of `seed-definition-ids` using
+# an O(V + E) index-cursor BFS (cycle-safe, zero quadratic operations).
+task collect-transitive-callers
+  take cache, like semantic-merkle-cache
+  take seed-definition-ids, like list, like text
+  like list, like text
+
+  flex queue, like list, like text
+    make list
+  flex visited
+    like hash
+      like text
+      like boolean
+    make hash
+  flex callers-found, like list, like text
+    make list
+
+  walk seed-definition-ids
+    take seed-id
+
+    case not(visited.has(seed-id))
+      visited.set(seed-id, true)
+      queue.push(seed-id)
+
+  flex cursor, 0
+
+  walk case, is-below(cursor, queue.length)
+    firm current-id, queue.get(cursor)
+
+    save cursor, add(cursor, 1)
+
+    flex empty-list, like list, like text
+      make list
+    firm direct-callers, cache.reverse-callers.get-or(current-id, empty-list)
+
+    walk direct-callers
+      take caller-id
+
+      case not(visited.has(caller-id))
+        visited.set(caller-id, true)
+        queue.push(caller-id)
+        callers-found.push(caller-id)
+
+  back unique-sorted-merkle-texts(callers-found)
+
+# Compare `previous-module` and `next-module` under the early-cutoff rule:
+#
+# - Trivia-only edits (comments/blank lines/formatting): `0` invalidations.
+# - Body-only edits preserving `signature-facet`, `fields-facet`, and
+#   `effects-and-loans-facet`: `0` downstream caller invalidations.
+# - Signature, field layout, or effect/loan changes: exact transitive
+#   reverse callers invalidated.
+task compare-module-merkle
+  take cache, like semantic-merkle-cache
+  take previous-module, like semantic-module-merkle
+  take next-module, like semantic-module-merkle
+  like semantic-cutoff-report
+
+  flex empty-texts, like list, like text
+    make list
+  flex empty-diffs, like list, like semantic-facet-diff
+    make list
+
+  case is-same(previous-module.canonical-source-hash, next-module.canonical-source-hash)
+    save cache.hits, add(cache.hits, 1)
+
+    back
+      make semantic-cutoff-report
+        bind module-key, next-module.module-key
+        bind trivia-only-edit, true
+        bind added-definitions, empty-texts
+        bind removed-definitions, empty-texts
+        bind body-only-definitions, empty-texts
+        bind interface-changed-definitions, empty-texts
+        bind invalidated-callers, empty-texts
+        bind facet-diffs, empty-diffs
+
+  save cache.misses, add(cache.misses, 1)
+
+  flex added, like list, like text
+    make list
+  flex removed, like list, like text
+    make list
+  flex body-only, like list, like text
+    make list
+  flex interface-changed, like list, like text
+    make list
+  flex propagation-seeds, like list, like text
+    make list
+  flex diffs, like list, like semantic-facet-diff
+    make list
+
+  walk previous-module.ordered-definition-ids
+    take old-id
+
+    case not(next-module.definitions.has(old-id))
+      removed.push(old-id)
+      propagation-seeds.push(old-id)
+
+  walk next-module.ordered-definition-ids
+    take next-id
+
+    case not(next-module.definitions.has(next-id))
+      turn next
+
+    firm next-facets, next-module.definitions.get(next-id)
+
+    fork
+      case not(previous-module.definitions.has(next-id))
+        added.push(next-id)
+
+      miss
+        firm old-facets, previous-module.definitions.get(next-id)
+        firm diff, diff-definition-facets(old-facets, next-facets)
+
+        case diff.content-changed
+          diffs.push(diff)
+
+          fork
+            case diff.propagates-to-callers
+              interface-changed.push(next-id)
+              propagation-seeds.push(next-id)
+            miss
+              body-only.push(next-id)
+              save cache.early-cutoffs, add(cache.early-cutoffs, 1)
+
+  firm invalidated-callers, collect-transitive-callers(cache, propagation-seeds)
+
+  back
+    make semantic-cutoff-report
+      bind module-key, next-module.module-key
+      bind trivia-only-edit, false
+      bind added-definitions, unique-sorted-merkle-texts(added)
+      bind removed-definitions, unique-sorted-merkle-texts(removed)
+      bind body-only-definitions, unique-sorted-merkle-texts(body-only)
+      bind interface-changed-definitions, unique-sorted-merkle-texts(interface-changed)
+      bind invalidated-callers, invalidated-callers
+      bind facet-diffs, diffs
+
+# Index `raw-source` for `module-key`, store it in `cache`, and return
+# the exact early-cutoff invalidation report against the prior snapshot.
+task update-semantic-merkle-module
+  take cache, like semantic-merkle-cache
+  take module-key, like text
+  take raw-source, like text
+  like semantic-cutoff-report
+
+  firm next-merkle, index-module-source(module-key, raw-source)
+  firm had-previous, cache.modules.has(module-key)
+
+  case not(had-previous)
+    cache.modules.set(module-key, next-merkle)
+    save cache.misses, add(cache.misses, 1)
+    flex empty-texts, like list, like text
+      make list
+    flex empty-diffs, like list, like semantic-facet-diff
+      make list
+
+    back
+      make semantic-cutoff-report
+        bind module-key, module-key
+        bind trivia-only-edit, false
+        bind added-definitions, next-merkle.ordered-definition-ids
+        bind removed-definitions, empty-texts
+        bind body-only-definitions, empty-texts
+        bind interface-changed-definitions, empty-texts
+        bind invalidated-callers, empty-texts
+        bind facet-diffs, empty-diffs
+
+  firm previous-merkle, cache.modules.get(module-key)
+  cache.modules.set(module-key, next-merkle)
+
+  back
+    compare-module-merkle
+      bind cache, cache
+      bind previous-module, previous-merkle
+      bind next-module, next-merkle
+
+# Remove `module-key` from `cache`, clean up its forward/negative edges,
+# and return all transitive callers invalidated by its removal.
+task remove-semantic-merkle-module
+  take cache, like semantic-merkle-cache
+  take module-key, like text
+  like list, like text
+
+  case not(cache.modules.has(module-key))
+    flex empty-list, like list, like text
+      make list
+    back empty-list
+
+  firm existing, cache.modules.get(module-key)
+  firm invalidated, collect-transitive-callers(cache, existing.ordered-definition-ids)
+
+  walk existing.ordered-definition-ids
+    take definition-id
+    flex no-edges, like list, like text
+      make list
+
+    replace-caller-edges
+      bind cache, cache
+      bind caller-definition-id, definition-id
+      bind callee-definition-ids, no-edges
+    clear-definition-negative-lookups(cache.negative-index, definition-id)
+
+  cache.modules.remove(module-key)
+  back invalidated
+
+# Look up one named facet digest (`'signature'`, `'fields'`,
+# `'effects-and-loans'`, `'body'`, `'content'`) for `definition-id`.
+task query-definition-facet
+  take cache, like semantic-merkle-cache
+  take definition-id, like text
+  take facet-name, like text
+  like maybe, like text
+
+  firm parts, merkle-split(definition-id, '::')
+
+  case is-below(parts.length, 3)
+    back make none
+
+  firm module-key, parts.get(0)
+
+  case not(cache.modules.has(module-key))
+    back make none
+
+  firm module-merkle, cache.modules.get(module-key)
+
+  case not(module-merkle.definitions.has(definition-id))
+    back make none
+
+  firm facets, module-merkle.definitions.get(definition-id)
+
+  sift facet-name
+    case 'signature'
+      back make some, facets.signature-facet
+    case 'fields'
+      back make some, facets.fields-facet
+    case 'effects-and-loans'
+      back make some, facets.effects-and-loans-facet
+    case 'body'
+      back make some, facets.body-facet
+    case 'content'
+      back make some, facets.definition-content-hash
+    miss
+      back make none
+
+# Record a negative-dependency lookup inside `cache.negative-index`.
+task cache-record-negative-lookup
+  take cache, like semantic-merkle-cache
+  take definition-id, like text
+  take bucket, like candidate-bucket
+  take observed-state, like presence-state
+  like boolean
+
+  back
+    record-negative-lookup
+      bind index, cache.negative-index
+      bind definition-id, definition-id
+      bind bucket, bucket
+      bind observed-state, observed-state
+
+# Publish a newly present bucket inside `cache.negative-index` and return
+# the exact woken definitions.
+task cache-publish-bucket-present
+  take cache, like semantic-merkle-cache
+  take bucket, like candidate-bucket
+  take digest, like text
+  like negative-dependency-invalidation
+
+  back
+    publish-bucket-present
+      bind index, cache.negative-index
+      bind bucket, bucket
+      bind digest, digest
+
+# Publish a removed bucket inside `cache.negative-index`.
+task cache-publish-bucket-absent
+  take cache, like semantic-merkle-cache
+  take bucket, like candidate-bucket
+  like negative-dependency-invalidation
+
+  back publish-bucket-absent(cache.negative-index, bucket)

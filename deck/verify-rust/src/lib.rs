@@ -776,6 +776,30 @@ impl Checker {
         Ok(false)
     }
 
+    fn eta_matches_lambda(&mut self, lam: &Expr, other: &Expr, lam_on_left: bool) -> Result<bool, &'static str> {
+        let other_ty = match self.infer_type(other) {
+            Ok(ty) => match self.whnf(&ty) {
+                Ok(pi) => pi,
+                Err("step-budget-exhausted") => return Err("step-budget-exhausted"),
+                Err(_) => return Ok(false),
+            },
+            Err("step-budget-exhausted") => return Err("step-budget-exhausted"),
+            Err(_) => return Ok(false),
+        };
+        if other_ty.tag != 3 || lam.data != other_ty.data {
+            return Ok(false);
+        }
+        if !self.defeq(&lam.children[0], &other_ty.children[0])? {
+            return Ok(false);
+        }
+        let applied = shift_up(other, 1).apply(Expr::var(0));
+        if lam_on_left {
+            self.equal_under(&lam.children[0], &lam.children[1], &applied)
+        } else {
+            self.equal_under(&lam.children[0], &applied, &lam.children[1])
+        }
+    }
+
     fn defeq_head(&mut self, left: &Expr, right: &Expr) -> Result<bool, &'static str> {
         if left.tag == 4 {
             return if right.tag == 4 {
@@ -783,11 +807,11 @@ impl Checker {
                     && self.defeq(&left.children[0], &right.children[0])?
                     && self.equal_under(&left.children[0], &left.children[1], &right.children[1])?)
             } else {
-                self.equal_under(&left.children[0], &left.children[1], &shift_up(right, 1).apply(Expr::var(0)))
+                self.eta_matches_lambda(left, right, true)
             };
         }
         if right.tag == 4 {
-            return self.equal_under(&right.children[0], &shift_up(left, 1).apply(Expr::var(0)), &right.children[1]);
+            return self.eta_matches_lambda(right, left, false);
         }
         if left.tag == 7 {
             return if right.tag == 7 {
@@ -1649,5 +1673,79 @@ mod tests {
         let m3 = verify_tproof_min(&e3.finish(), &VerifyPolicy::default());
         assert!(!m3.ok);
         assert_eq!(m3.error_code, "open-claims-forbidden");
+    }
+
+    #[test]
+    fn negative_qtt_eta_multiplicity_mismatch_rejected() {
+        // Paired negative control for PS-3: eta-conversion MUST enforce exact QTT multiplicity
+        // equality between lambda and the inferred Pi type of the other term.
+        // Here `m1 : Pi(1, Unit, Type 1)` is linear while `m2 = \2 x. m1 x` is unrestricted.
+        // Both `UnitElim(m1, base, u)` and `UnitElim(m2, base, u)` have type `m1 u`, so
+        // `Id (m1 u) e1 e2` is well-typed, and `Refl` attempts to equate `m1` with `\2 x. m1 x`
+        // via eta-conversion in both argument orders.
+        let build_eta_check = |lam_qty: u8, lam_on_left: bool| {
+            let e = Encoder::new(default_lock_bytes());
+            let unit = e.node(12, &[]);
+            let star = e.node(13, &[]);
+            let type1 = e.sort(e.lv_succ(e.lv_zero()));
+            let pi_lin = e.pi(1, unit, type1);
+            // Context inside outer lambdas:
+            // v2 = u : Unit
+            // v1 = m1 : Pi(1, Unit, Type 1)
+            // v0 = base : m1 star
+            let m1_star = e.node(5, &[e.var(0), star]);
+            let m1_u = e.node(5, &[e.var(1), e.var(2)]);
+            // Inside `lam(lam_qty, Unit, body)`, v2 is m1 and v0 is x : Unit.
+            let lam_m = e.lam(lam_qty, unit, e.node(5, &[e.var(2), e.var(0)]));
+            let elim_m1 = e.node(14, &[e.var(1), e.var(0), e.var(2)]);
+            let elim_lam = e.node(14, &[lam_m, e.var(0), e.var(2)]);
+            let (lhs, rhs) = if lam_on_left { (elim_lam, elim_m1) } else { (elim_m1, elim_lam) };
+            let id_ty = e.node(22, &[m1_u, lhs, rhs]);
+            let refl = e.node(23, &[m1_u, lhs]);
+            let thm_ty = e.pi(2, unit, e.pi(2, pi_lin, e.pi(2, m1_star, id_ty)));
+            let thm_body = e.lam(2, unit, e.lam(2, pi_lin, e.lam(2, m1_star, refl)));
+            e.add_decl(1, "eta-multiplicity-check", thm_ty, Some(thm_body), 0);
+            verify_tproof_min(&e.finish(), &VerifyPolicy::default())
+        };
+
+        // 1. Negative control (lambda on right): linear m1 vs unrestricted \2 x. m1 x MUST FAIL.
+        let neg_right = build_eta_check(2, false);
+        assert!(
+            !neg_right.ok,
+            "expected linear-vs-unrestricted eta conversion (lambda on right) to fail, got {:?}",
+            neg_right
+        );
+        assert_eq!(neg_right.error_code, "type-mismatch");
+
+        // 2. Negative control (lambda on left): unrestricted \2 x. m1 x vs linear m1 MUST FAIL.
+        let neg_left = build_eta_check(2, true);
+        assert!(
+            !neg_left.ok,
+            "expected unrestricted-vs-linear eta conversion (lambda on left) to fail, got {:?}",
+            neg_left
+        );
+        assert_eq!(neg_left.error_code, "type-mismatch");
+
+        // 3. Negative control (erased vs linear): linear m1 vs erased \0 x. m1 x MUST FAIL.
+        let neg_erased = build_eta_check(0, false);
+        assert!(
+            !neg_erased.ok,
+            "expected linear-vs-erased eta conversion to fail, got {:?}",
+            neg_erased
+        );
+
+        // 4. Positive control: matching linear multiplicity `lam(1, Unit, m1 v0)` PASSES in both orders.
+        let pos_right = build_eta_check(1, false);
+        assert!(
+            pos_right.ok,
+            "expected matching linear eta conversion (lambda on right) to pass, got {:?}",
+            pos_right
+        );
+        let pos_left = build_eta_check(1, true);
+        assert!(
+            pos_left.ok,
+            "expected matching linear eta conversion (lambda on left) to pass, got {:?}",
+            pos_left
+        );
     }
 }

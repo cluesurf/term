@@ -1,17 +1,25 @@
 # Compile-time literal-origin guard against SQL and shell
 # command injection.
 #
-# Refuses dynamically constructed strings (template
-# interpolation, string concatenation, join/format calls, or
-# locals tainted by them) passed into SQL query sinks
+# Refuses non-literal strings (template interpolation, string
+# concatenation, join/format calls, function parameters, or
+# unknown AST expressions) passed into SQL query sinks
 # (`injection/sql-dynamic`) or process/shell command sinks
 # (`injection/shell-dynamic`).
 #
 # Tasks explicitly annotated with `mark unsafe` opt out of this
-# check.
+# check; `fork mark unsafe` (`guard`) blocks NEVER exempt code
+# inside a task.
+load @fate/base/bytes
+  find byte-at-or, name origin-byte-at-or
+  find from-text, name origin-bytes-from-text
+  find length, name origin-bytes-length
+
+load @fate/base/environment
+  find directory, name origin-current-directory
+
 load @fate/base/list
   find list
-  find get
 
 load @fate/base/maybe
   find maybe
@@ -21,7 +29,12 @@ load @fate/base/hash
 
 load @fate/base/text
   find contains
+  find ends-with
   find index-of
+  find last-index-of
+  find replace-all
+  find rune-count
+  find starts-with
   find substring
   find to-lower-case
 
@@ -33,6 +46,7 @@ load @fate/compiler/parser/diagnostic
 
 load @fate/compiler/compile/node
   find statement
+  find statement-span
   find expression
   find template-part
   find binary-op
@@ -42,6 +56,17 @@ load @fate/compiler/parser/span-files
 
 load @fate/compiler/compile/node/query
   find variable-name-of
+
+load @fate/compiler/package/paths
+  find join-two
+
+load @fate/compiler/package/paths-disk
+  find path-exists, name origin-path-exists
+  find real-of, name origin-real-of
+  find is-within-root, name origin-is-within-root
+  find is-absolute-disk-path, name origin-is-absolute-disk-path
+  find canonical-stdlib-code-root, name origin-stdlib-code-root
+  find canonical-toolchain-deck-root, name origin-toolchain-deck-root
 
 form origin-tracker, mark shared
   link origins
@@ -59,20 +84,201 @@ form origin-tracker, mark shared
       like text
       like boolean
 
+  link list-expecting-eval-argument
+    like hash
+      like text
+      like boolean
+
+  link list-has-non-literal-eval
+    like hash
+      like text
+      like boolean
+
+  link list-has-nested-shell
+    like hash
+      like text
+      like boolean
+
   link diagnostics, like list, like diagnostic
+
+task origin-has-control-octet, mark private
+  take value, like text
+  like boolean
+
+  firm raw-bytes, origin-bytes-from-text(value)
+  firm total, origin-bytes-length(raw-bytes)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet
+      origin-byte-at-or
+        bind value, raw-bytes
+        bind index, index
+        bind fallback, -1
+
+    case or(is-below(octet, 32), is-same(octet, 127))
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+task origin-has-unsafe-path, mark private
+  take normalized, like text
+  like boolean
+
+  back
+    or
+      origin-has-control-octet(normalized)
+      contains(normalized, '..')
+      contains(normalized, '//')
+      contains(normalized, '/./')
+      starts-with(normalized, './')
+      starts-with(normalized, 'link/')
+      starts-with(normalized, 'node_modules/')
+      contains(normalized, '/link/')
+      contains(normalized, '/node_modules/')
+
+task origin-safe-real-path, mark private
+  take file-path, like text
+  like text
+
+  case is-absent(file-path)
+    back ''
+
+  firm normalized
+    replace-all
+      bind value, file-path
+      bind search, '\\'
+      bind replacement, '/'
+
+  case origin-has-unsafe-path(normalized)
+    back ''
+
+  flex disk-path, normalized
+
+  case not(origin-is-absolute-disk-path(normalized))
+    firm working-directory
+      replace-all
+        bind value, origin-current-directory()
+        bind search, '\\'
+        bind replacement, '/'
+
+    case is-absent(working-directory)
+      back ''
+
+    save disk-path, join-two(working-directory, normalized)
+
+  case not(origin-path-exists(disk-path))
+    back ''
+
+  fork
+    mark unsafe
+    firm resolved
+      replace-all
+        bind value, origin-real-of(disk-path)
+        bind search, '\\'
+        bind replacement, '/'
+
+    case origin-has-unsafe-path(resolved)
+      back ''
+
+    back resolved
+
+  halt take
+    take problem
+    back ''
 
 task is-standard-sink-implementation, mark private
   take file-path, like text
   like boolean
 
+  case is-absent(file-path)
+    back false
+
+  firm normalized
+    replace-all
+      bind value, file-path
+      bind search, '\\'
+      bind replacement, '/'
+
+  case origin-has-unsafe-path(normalized)
+    back false
+
+  # Virtual canonical stdlib sink implementations only when not
+  # shadowed by a local disk file outside the installed root.
+  case
+    and
+      not(origin-path-exists(normalized))
+      or
+        starts-with(normalized, '@fate/base/database/')
+        starts-with(normalized, '@fate/base/process/')
+        starts-with(normalized, '@fate/base/native/')
+        starts-with(normalized, '@term/base/database/')
+        starts-with(normalized, '@term/base/process/')
+        starts-with(normalized, '@term/base/native/')
+
+    back true
+
+  firm real-path, origin-safe-real-path(file-path)
+
+  case is-absent(real-path)
+    back false
+
+  firm stdlib-code, origin-stdlib-code-root()
+
+  case is-present(stdlib-code)
+    firm stdlib-database, join-two(stdlib-code, 'database')
+    firm stdlib-process, join-two(stdlib-code, 'process')
+    firm stdlib-native, join-two(stdlib-code, 'native')
+
+    case
+      or
+        origin-is-within-root(real-path, stdlib-database)
+        origin-is-within-root(real-path, stdlib-process)
+        origin-is-within-root(real-path, stdlib-native)
+
+      back true
+
+  firm toolchain-deck, origin-toolchain-deck-root()
+
+  case is-present(toolchain-deck)
+    firm database-code, join-two(join-two(toolchain-deck, 'database'), 'code')
+    firm application-native
+      join-two
+        bind a, join-two(join-two(toolchain-deck, 'application'), 'code')
+        bind b, 'base/native'
+
+    case
+      or
+        origin-is-within-root(real-path, database-code)
+        origin-is-within-root(real-path, application-native)
+
+      back true
+
+  back false
+
+task is-canonical-toolchain-process-file, mark private
+  take file-path, like text
+  like boolean
+
+  firm real-path, origin-safe-real-path(file-path)
+
+  case is-absent(real-path)
+    back false
+
+  firm toolchain-deck, origin-toolchain-deck-root()
+
+  case is-absent(toolchain-deck)
+    back false
+
+  firm command-code, join-two(join-two(toolchain-deck, 'command'), 'code')
+  firm compiler-code, join-two(join-two(toolchain-deck, 'compiler'), 'code')
+
   back
     or
-      contains(file-path, 'deck/database/code/')
-      contains(file-path, 'deck/base/code/database/')
-      contains(file-path, 'base/code/database/')
-      contains(file-path, 'deck/base/code/process/')
-      contains(file-path, 'base/code/process/')
-      contains(file-path, 'deck/application/code/base/native/')
+      origin-is-within-root(real-path, command-code)
+      origin-is-within-root(real-path, compiler-code)
 
 task strip-suffix-name, mark private
   take name, like text
@@ -127,24 +333,109 @@ task is-process-sink, mark private
       is-equal(bare, 'run-wait')
       is-equal(bare, 'start-child')
 
+task command-basename-lower, mark private
+  take command, like text
+  like text
+
+  firm normalized
+    replace-all
+      bind value, command
+      bind search, '\\'
+      bind replacement, '/'
+
+  firm last-slash, last-index-of(normalized, '/')
+
+  case is-minimum(last-slash, 0)
+    firm tail, normalized.substring(add(last-slash, 1), rune-count(normalized))
+    back to-lower-case(tail)
+
+  back to-lower-case(normalized)
+
+task is-env-wrapper-binary, mark private
+  take command, like text
+  like boolean
+
+  back is-same(command-basename-lower(command), 'env')
+
 task is-shell-binary-name, mark private
   take command, like text
   like boolean
 
-  firm lowered, to-lower-case(command)
+  firm lowered, command-basename-lower(command)
 
   back
     or
-      is-equal(lowered, 'sh')
-      is-equal(lowered, '/bin/sh')
-      is-equal(lowered, 'bash')
-      is-equal(lowered, '/bin/bash')
-      is-equal(lowered, 'zsh')
-      is-equal(lowered, '/bin/zsh')
-      is-equal(lowered, 'cmd')
-      is-equal(lowered, 'cmd.exe')
-      is-equal(lowered, 'powershell')
-      is-equal(lowered, 'pwsh')
+      is-same(lowered, 'sh')
+      is-same(lowered, 'bash')
+      is-same(lowered, 'zsh')
+      is-same(lowered, 'dash')
+      is-same(lowered, 'ash')
+      is-same(lowered, 'ksh')
+      is-same(lowered, 'mksh')
+      is-same(lowered, 'csh')
+      is-same(lowered, 'tcsh')
+      is-same(lowered, 'fish')
+      is-same(lowered, 'busybox')
+      is-same(lowered, 'cmd')
+      is-same(lowered, 'cmd.exe')
+      is-same(lowered, 'powershell')
+      is-same(lowered, 'powershell.exe')
+      is-same(lowered, 'pwsh')
+      is-same(lowered, 'pwsh.exe')
+      is-same(lowered, 'env')
+      is-same(lowered, 'python')
+      is-same(lowered, 'python2')
+      is-same(lowered, 'python3')
+      is-same(lowered, 'node')
+      is-same(lowered, 'nodejs')
+      is-same(lowered, 'deno')
+      is-same(lowered, 'bun')
+      is-same(lowered, 'ruby')
+      is-same(lowered, 'perl')
+      is-same(lowered, 'php')
+      is-same(lowered, 'lua')
+      is-same(lowered, 'awk')
+      is-same(lowered, 'gawk')
+      is-same(lowered, 'osascript')
+
+task is-combined-short-shell-c-flag, mark private
+  take lowered, like text
+  like boolean
+
+  firm raw-bytes, origin-bytes-from-text(lowered)
+  firm total, origin-bytes-length(raw-bytes)
+
+  case or(is-below(total, 2), is-above(total, 6))
+    back false
+
+  firm first-octet
+    origin-byte-at-or
+      bind value, raw-bytes
+      bind index, 0
+      bind fallback, -1
+
+  case is-different(first-octet, 45)
+    back false
+
+  flex saw-c, false
+  flex index, 1
+
+  walk case, is-below(index, total)
+    firm octet
+      origin-byte-at-or
+        bind value, raw-bytes
+        bind index, index
+        bind fallback, -1
+
+    case or(is-below(octet, 97), is-above(octet, 122))
+      back false
+
+    case is-same(octet, 99)
+      save saw-c, true
+
+    save index, add(index, 1)
+
+  back saw-c
 
 task is-shell-eval-flag, mark private
   take flag-text, like text
@@ -154,8 +445,24 @@ task is-shell-eval-flag, mark private
 
   back
     or
-      is-equal(lowered, '-c')
-      is-equal(lowered, '/c')
+      is-same(lowered, '-c')
+      is-same(lowered, '/c')
+      is-same(lowered, '-lc')
+      is-same(lowered, '-ic')
+      is-same(lowered, '-xc')
+      is-same(lowered, '-ec')
+      is-same(lowered, '-sc')
+      is-same(lowered, '-e')
+      is-same(lowered, '--eval')
+      is-same(lowered, '-p')
+      is-same(lowered, '--print')
+      is-same(lowered, '-r')
+      is-same(lowered, '-command')
+      is-same(lowered, '-encodedcommand')
+      is-same(lowered, '-enc')
+      is-same(lowered, '-s')
+      is-same(lowered, '--split-string')
+      is-combined-short-shell-c-flag(lowered)
 
 task is-string-builder-call, mark private
   take callee-name, like text
@@ -165,11 +472,15 @@ task is-string-builder-call, mark private
 
   back
     or
-      is-equal(bare, 'concat')
-      is-equal(bare, 'join')
-      is-equal(bare, 'format')
-      is-equal(bare, 'replace')
-      is-equal(bare, 'replace-all')
+      is-same(bare, 'concat')
+      is-same(bare, 'join')
+      is-same(bare, 'format')
+      is-same(bare, 'replace')
+      is-same(bare, 'replace-all')
+      is-same(bare, 'substring')
+      is-same(bare, 'trim')
+      is-same(bare, 'to-lower-case')
+      is-same(bare, 'to-upper-case')
 
 task string-literal-of, mark private
   take value-expression, like expression
@@ -198,7 +509,40 @@ task string-literal-of, mark private
 
       back make some, joined
 
-    miss back make none
+    case integer
+      back make none
+    case float
+      back make none
+    case boolean
+      back make none
+    case unit
+      back make none
+    case null
+      back make none
+    case variable
+      back make none
+    case binary
+      back make none
+    case unary
+      back make none
+    case call
+      back make none
+    case array
+      back make none
+    case map
+      back make none
+    case record
+      back make none
+    case member
+      back make none
+    case await
+      back make none
+    case closure
+      back make none
+    case conditional
+      back make none
+    case hole
+      back make none
 
 task template-has-interpolation, mark private
   take parts, like list, like template-part
@@ -222,10 +566,12 @@ task is-plus-operator, mark private
   sift operator
     case plus
       back true
+    # miss-safe: only binary-op.plus concatenates text
     miss back false
 
 # Classify an expression's origin as `'literal'`, `'dynamic'`,
-# or `'variable'`.
+# `'variable'`, or `'unknown'` (default-deny for every unknown
+# AST expression node).
 task classify-expression, mark private
   take value-expression, like expression
   take tracker, like origin-tracker
@@ -262,21 +608,21 @@ task classify-expression, mark private
 
         case
           and
-            is-equal(left-origin, 'literal')
-            is-equal(right-origin, 'literal')
+            is-same(left-origin, 'literal')
+            is-same(right-origin, 'literal')
 
           back 'literal'
 
         case
           or
-            is-equal(left-origin, 'dynamic')
-            is-equal(right-origin, 'dynamic')
-            is-equal(left-origin, 'literal')
-            is-equal(right-origin, 'literal')
+            is-same(left-origin, 'dynamic')
+            is-same(right-origin, 'dynamic')
+            is-same(left-origin, 'literal')
+            is-same(right-origin, 'literal')
 
           back 'dynamic'
 
-      back 'variable'
+      back 'unknown'
 
     case call
       take callee, name call-callee
@@ -290,7 +636,7 @@ task classify-expression, mark private
         walk call-arguments
           take argument
 
-          case is-unequal(classify-expression(argument, tracker), 'literal')
+          case is-different(classify-expression(argument, tracker), 'literal')
             save all-literal, false
 
         case all-literal
@@ -298,9 +644,98 @@ task classify-expression, mark private
 
         back 'dynamic'
 
-      back 'variable'
+      sift call-callee
+        case member
+          take target, name receiver-target
+          take name, name receiver-member
 
-    miss back 'variable'
+          case is-string-builder-call(receiver-member)
+            flex member-all-literal, is-same(classify-expression(receiver-target, tracker), 'literal')
+
+            walk call-arguments
+              take argument
+
+              case is-different(classify-expression(argument, tracker), 'literal')
+                save member-all-literal, false
+
+            case member-all-literal
+              back 'literal'
+
+            back 'dynamic'
+
+        # miss-safe: non-member callees are handled above or default-denied below
+        miss firm ignored-callee, 0
+
+      back 'unknown'
+
+    case conditional
+      take branches, name conditional-branches
+      take otherwise, name conditional-otherwise
+
+      case is-same(conditional-branches.length, 0)
+        back 'unknown'
+
+      flex all-literal, true
+      flex any-dynamic, false
+
+      walk conditional-branches
+        take branch
+
+        firm branch-origin, classify-expression(branch.value, tracker)
+
+        case is-same(branch-origin, 'dynamic')
+          save any-dynamic, true
+
+        case is-different(branch-origin, 'literal')
+          save all-literal, false
+
+      sift conditional-otherwise
+        case some
+          take miss-expression
+          firm miss-origin, classify-expression(miss-expression, tracker)
+
+          case is-same(miss-origin, 'dynamic')
+            save any-dynamic, true
+
+          case is-different(miss-origin, 'literal')
+            save all-literal, false
+        case none
+          save all-literal, false
+
+      case all-literal
+        back 'literal'
+
+      case any-dynamic
+        back 'dynamic'
+
+      back 'unknown'
+
+    case integer
+      back 'unknown'
+    case float
+      back 'unknown'
+    case boolean
+      back 'unknown'
+    case unit
+      back 'unknown'
+    case null
+      back 'unknown'
+    case unary
+      back 'unknown'
+    case array
+      back 'unknown'
+    case map
+      back 'unknown'
+    case record
+      back 'unknown'
+    case member
+      back 'unknown'
+    case await
+      back 'unknown'
+    case closure
+      back 'unknown'
+    case hole
+      back 'unknown'
 
 task make-injection-diagnostic, mark private
   take diagnostic-name, like text
@@ -343,8 +778,8 @@ task find-call-argument, mark private
       is-below(index, argument-names.length)
       is-below(index, arguments.length)
 
-    case is-equal(get(argument-names, index), wanted-name)
-      firm matched-argument, get(arguments, index)
+    case is-same(argument-names.get(index), wanted-name)
+      firm matched-argument, arguments.get(index)
       back make some, matched-argument
 
     save index, add(index, 1)
@@ -354,7 +789,7 @@ task find-call-argument, mark private
       is-minimum(fallback-index, 0)
       is-below(fallback-index, arguments.length)
 
-    firm fallback-argument, get(arguments, fallback-index)
+    firm fallback-argument, arguments.get(fallback-index)
     back make some, fallback-argument
 
   back make none
@@ -372,46 +807,151 @@ task array-items-of, mark private
       take name, name record-name
       take positional, name record-positional
 
-      case is-equal(record-name, 'list')
+      case is-same(record-name, 'list')
         back make some, record-positional
 
       back make none
 
+    # miss-safe: non-array expressions are inspected as tracked list variables
     miss back make none
 
 task array-has-dynamic-shell-eval, mark private
+  take binary-name, like text
   take items, like list, like expression
   take tracker, like origin-tracker
   like boolean
 
+  firm is-env, is-env-wrapper-binary(binary-name)
+  flex saw-nested-shell, not(is-env)
+  flex expecting-eval-argument, false
   flex saw-eval-flag, false
   flex index, 0
 
   walk case, is-below(index, items.length)
-    firm item, get(items, index)
+    firm item, items.get(index)
+    firm literal-item, string-literal-of(item, tracker)
 
-    sift string-literal-of(item, tracker)
+    sift literal-item
       case some
         take text-value
 
-        case is-shell-eval-flag(text-value)
-          save saw-eval-flag, true
+        case expecting-eval-argument
+          save expecting-eval-argument, false
           save index, add(index, 1)
+          turn next
 
+        case and(is-env, not(saw-nested-shell))
+          firm lowered-env-flag, to-lower-case(text-value)
+
+          case or(is-same(lowered-env-flag, '-s'), is-same(lowered-env-flag, '--split-string'))
+            save saw-nested-shell, true
+            save saw-eval-flag, true
+            save expecting-eval-argument, true
+            save index, add(index, 1)
+            turn next
+
+          case is-shell-binary-name(text-value)
+            save saw-nested-shell, true
+            save index, add(index, 1)
+            turn next
+
+        case and(saw-nested-shell, is-shell-eval-flag(text-value))
+          save saw-eval-flag, true
+          save expecting-eval-argument, true
+          save index, add(index, 1)
           turn next
 
       case none
-        firm nothing, 0
+        case expecting-eval-argument
+          back true
 
-    case saw-eval-flag
-      firm item-origin, classify-expression(item, tracker)
+        case and(is-env, not(saw-nested-shell))
+          firm env-item-origin, classify-expression(item, tracker)
 
-      case is-equal(item-origin, 'dynamic')
-        back true
+          case is-different(env-item-origin, 'literal')
+            back true
+
+        case saw-eval-flag
+          firm item-origin, classify-expression(item, tracker)
+
+          case is-same(item-origin, 'dynamic')
+            back true
 
     save index, add(index, 1)
 
   back false
+
+task track-pushed-argument, mark private
+  take list-variable, like text
+  take pushed-item, like expression
+  take tracker, like origin-tracker
+
+  firm literal-pushed, string-literal-of(pushed-item, tracker)
+  firm expecting-eval
+    and
+      tracker.list-expecting-eval-argument.has(list-variable)
+      tracker.list-expecting-eval-argument.get(list-variable)
+
+  fork
+    case expecting-eval
+      save tracker.list-expecting-eval-argument.{list-variable}, false
+
+      case is-different(classify-expression(pushed-item, tracker), 'literal')
+        save tracker.list-has-non-literal-eval.{list-variable}, true
+        save tracker.list-has-dynamic.{list-variable}, true
+    miss
+      sift literal-pushed
+        case some
+          take pushed-text
+
+          case is-shell-binary-name(pushed-text)
+            save tracker.list-has-nested-shell.{list-variable}, true
+
+          case is-shell-eval-flag(pushed-text)
+            save tracker.list-has-shell-flag.{list-variable}, true
+            save tracker.list-expecting-eval-argument.{list-variable}, true
+
+        case none
+          firm pushed-origin, classify-expression(pushed-item, tracker)
+
+          case is-same(pushed-origin, 'dynamic')
+            save tracker.list-has-dynamic.{list-variable}, true
+
+task find-process-arguments-expression, mark private
+  take arguments, like list, like expression
+  take argument-names, like list, like text
+  like maybe, like expression
+
+  firm by-canonical
+    find-call-argument
+      bind arguments, arguments
+      bind argument-names, argument-names
+      bind wanted-name, 'argument-list'
+      bind fallback-index, -1
+
+  sift by-canonical
+    case some
+      take found
+      back make some, found
+    case none
+      firm by-long
+        find-call-argument
+          bind arguments, arguments
+          bind argument-names, argument-names
+          bind wanted-name, 'arguments'
+          bind fallback-index, -1
+
+      sift by-long
+        case some
+          take found
+          back make some, found
+        case none
+          back
+            find-call-argument
+              bind arguments, arguments
+              bind argument-names, argument-names
+              bind wanted-name, 'args'
+              bind fallback-index, 1
 
 task check-call-expression, mark private
   take callee, like expression
@@ -419,9 +959,7 @@ task check-call-expression, mark private
   take argument-names, like list, like text
   take call-span, like span
   take file-name, like text
-  take inside-guard, like boolean
   take tracker, like origin-tracker
-  like void
 
   firm direct-name, variable-name-of(callee)
 
@@ -431,79 +969,84 @@ task check-call-expression, mark private
       # lists
       case
         and
-          is-equal(strip-suffix-name(direct-name), 'push')
+          is-same(strip-suffix-name(direct-name), 'push')
           is-minimum(arguments.length, 2)
 
-        firm list-variable, variable-name-of(get(arguments, 0))
+        firm list-variable, variable-name-of(arguments.get(0))
 
         case is-present(list-variable)
-          firm pushed-item, get(arguments, 1)
+          track-pushed-argument
+            bind list-variable, list-variable
+            bind pushed-item, arguments.get(1)
+            bind tracker, tracker
 
-          sift string-literal-of(pushed-item, tracker)
-            case some
-              take pushed-text
-
-              case is-shell-eval-flag(pushed-text)
-                save tracker.list-has-shell-flag.{list-variable}, true
-
-            case none
-              firm nothing, 0
-
-          case is-equal(classify-expression(pushed-item, tracker), 'dynamic')
-            save tracker.list-has-dynamic.{list-variable}, true
-
-      # 1. Direct SQL sinks
+      # 1. Direct SQL sinks (default-deny every non-literal origin)
       case is-sql-direct-sink(direct-name)
         flex fallback-index, 1
 
-        case is-equal(arguments.length, 1)
+        case is-same(arguments.length, 1)
           save fallback-index, 0
 
-        sift
-          find-call-argument(arguments, argument-names, 'sql', fallback-index)
+        firm sql-argument-found
+          find-call-argument
+            bind arguments, arguments
+            bind argument-names, argument-names
+            bind wanted-name, 'sql'
+            bind fallback-index, fallback-index
 
+        sift sql-argument-found
           case some
             take sql-argument
 
             firm sql-origin, classify-expression(sql-argument, tracker)
 
-            case is-unequal(sql-origin, 'literal')
+            case is-different(sql-origin, 'literal')
               tracker.diagnostics.push
-                make-injection-diagnostic 'injection/sql-dynamic'
-                  'SQL query passed to "{direct-name}" is not a compile-time literal (origin: {sql-origin})'
-                  file-name
-                  call-span
-                  'pass a static SQL string literal with `?` or `$1` placeholders and bind dynamic values through `params`, or mark the task `mark unsafe`'
+                make-injection-diagnostic
+                  bind diagnostic-name, 'injection/sql-dynamic'
+                  bind message
+                    'SQL query passed to "{direct-name}" is not a compile-time literal (origin: {sql-origin})'
+                  bind file-name, file-name
+                  bind location, call-span
+                  bind hint
+                    'pass a static SQL string literal with `?` or `$1` placeholders and bind dynamic values through `params`, or mark the task `mark unsafe`'
 
           case none
             firm nothing, 0
 
-      # 1b. Direct `query(...)` sink (flags dynamically
-      # interpolated/concatenated SQL)
-      case is-equal(strip-suffix-name(direct-name), 'query')
+      # 1b. Direct `query(...)` sink (default-deny non-literal origins)
+      case is-same(strip-suffix-name(direct-name), 'query')
         flex query-fallback, 0
 
         case is-minimum(arguments.length, 2)
-          firm first-origin, classify-expression(get(arguments, 0), tracker)
+          firm first-origin, classify-expression(arguments.get(0), tracker)
 
-          case is-equal(first-origin, 'variable')
+          case is-different(first-origin, 'literal')
             save query-fallback, 1
 
-        sift
-          find-call-argument(arguments, argument-names, 'sql', query-fallback)
+        firm query-argument-found
+          find-call-argument
+            bind arguments, arguments
+            bind argument-names, argument-names
+            bind wanted-name, 'sql'
+            bind fallback-index, query-fallback
 
+        sift query-argument-found
           case some
             take sql-argument
 
             firm sql-origin, classify-expression(sql-argument, tracker)
 
-            case is-equal(sql-origin, 'dynamic')
+            case is-different(sql-origin, 'literal')
               tracker.diagnostics.push
-                make-injection-diagnostic 'injection/sql-dynamic'
-                  'SQL query passed to "{direct-name}" is dynamically constructed (potential SQL injection)'
-                  file-name
-                  call-span
-                  'pass a static SQL string literal with `?` or `$1` placeholders and bind dynamic values through `params`, or mark the task `mark unsafe`'
+                make-injection-diagnostic
+                  bind diagnostic-name, 'injection/sql-dynamic'
+                  bind message
+                    'SQL query passed to "{direct-name}" is not a compile-time literal (origin: {sql-origin})'
+                  bind file-name, file-name
+                  bind location, call-span
+                  bind hint
+                    'pass a static SQL string literal with `?` or `$1` placeholders and bind dynamic values through `params`, or mark the task `mark unsafe`'
 
           case none
             firm nothing, 0
@@ -511,12 +1054,20 @@ task check-call-expression, mark private
       # 2. Direct process / shell sinks
       case is-process-sink(direct-name)
         flex command-argument
-          find-call-argument(arguments, argument-names, 'command', 0)
+          find-call-argument
+            bind arguments, arguments
+            bind argument-names, argument-names
+            bind wanted-name, 'command'
+            bind fallback-index, -1
 
         sift command-argument
           case none
             save command-argument
-              find-call-argument(arguments, argument-names, 'program', 0)
+              find-call-argument
+                bind arguments, arguments
+                bind argument-names, argument-names
+                bind wanted-name, 'program'
+                bind fallback-index, 0
           case some
             firm nothing, 0
 
@@ -525,29 +1076,29 @@ task check-call-expression, mark private
             take command-expression
 
             firm command-origin, classify-expression(command-expression, tracker)
+            firm disallow-non-literal-command
+              or
+                is-same(command-origin, 'dynamic')
+                and is-different(command-origin, 'literal'), not(is-canonical-toolchain-process-file(file-name))
 
-            case is-equal(command-origin, 'dynamic')
+            case disallow-non-literal-command
               tracker.diagnostics.push
-                make-injection-diagnostic 'injection/shell-dynamic'
-                  'command passed to "{direct-name}" is dynamically constructed (potential command injection)'
-                  file-name
-                  call-span
-                  'pass a static executable name literal with separate argument elements, or mark the task `mark unsafe`'
+                make-injection-diagnostic
+                  bind diagnostic-name, 'injection/shell-dynamic'
+                  bind message
+                    'command passed to "{direct-name}" is not a compile-time literal (origin: {command-origin})'
+                  bind file-name, file-name
+                  bind location, call-span
+                  bind hint
+                    'pass a static executable name literal with separate argument elements, or mark the task `mark unsafe`'
 
             sift string-literal-of(command-expression, tracker)
               case some
                 take binary-name
 
                 case is-shell-binary-name(binary-name)
-                  flex arguments-parameter
-                    find-call-argument(arguments, argument-names, 'arguments', 1)
-
-                  sift arguments-parameter
-                    case none
-                      save arguments-parameter
-                        find-call-argument(arguments, argument-names, 'args', 1)
-                    case some
-                      firm nothing, 0
+                  firm arguments-parameter
+                    find-process-arguments-expression(arguments, argument-names)
 
                   sift arguments-parameter
                     case some
@@ -557,30 +1108,42 @@ task check-call-expression, mark private
                         case some
                           take items
 
-                          case array-has-dynamic-shell-eval(items, tracker)
+                          firm has-bad-eval
+                            array-has-dynamic-shell-eval
+                              bind binary-name, binary-name
+                              bind items, items
+                              bind tracker, tracker
+
+                          case has-bad-eval
                             tracker.diagnostics.push
-                              make-injection-diagnostic 'injection/shell-dynamic'
-                                'shell invocation "{binary-name}" evaluates a dynamically constructed `-c` / `/c` command string'
-                                file-name
-                                call-span
-                                'invoke the target program directly with a literal command and separate argument list instead of interpolating a shell string, or mark the task `mark unsafe`'
+                              make-injection-diagnostic
+                                bind diagnostic-name, 'injection/shell-dynamic'
+                                bind message
+                                  'shell invocation "{binary-name}" evaluates a non-literal command string'
+                                bind file-name, file-name
+                                bind location, call-span
+                                bind hint
+                                  'invoke the target program directly with a literal command and separate argument list instead of evaluating non-literal code strings, or mark the task `mark unsafe`'
 
                         case none
                           firm list-name, variable-name-of(arguments-expression)
 
                           case
                             and
-                              not(inside-guard)
                               is-present(list-name)
-                              tracker.list-has-shell-flag.has(list-name)
-                              tracker.list-has-dynamic.has(list-name)
+                              or
+                                tracker.list-has-non-literal-eval.has(list-name)
+                                and tracker.list-has-shell-flag.has(list-name), tracker.list-has-dynamic.has(list-name)
 
                             tracker.diagnostics.push
-                              make-injection-diagnostic 'injection/shell-dynamic'
-                                'shell invocation "{binary-name}" passes dynamic `-c` / `/c` arguments in "{list-name}"'
-                                file-name
-                                call-span
-                                'invoke the target program directly with a literal command and separate argument list, or mark the task `mark unsafe`'
+                              make-injection-diagnostic
+                                bind diagnostic-name, 'injection/shell-dynamic'
+                                bind message
+                                  'shell invocation "{binary-name}" passes non-literal eval arguments in "{list-name}"'
+                                bind file-name, file-name
+                                bind location, call-span
+                                bind hint
+                                  'invoke the target program directly with a literal command and separate argument list instead of evaluating non-literal code strings, or mark the task `mark unsafe`'
 
                     case none
                       firm nothing, 0
@@ -600,53 +1163,52 @@ task check-call-expression, mark private
 
           case
             and
-              is-equal(member-name, 'push')
+              is-same(member-name, 'push')
               is-minimum(arguments.length, 1)
 
             firm list-variable, variable-name-of(member-target)
 
             case is-present(list-variable)
-              firm pushed-item, get(arguments, 0)
-
-              sift string-literal-of(pushed-item, tracker)
-                case some
-                  take pushed-text
-
-                  case is-shell-eval-flag(pushed-text)
-                    save tracker.list-has-shell-flag.{list-variable}, true
-
-                case none
-                  firm nothing, 0
-
-              case is-equal(classify-expression(pushed-item, tracker), 'dynamic')
-                save tracker.list-has-dynamic.{list-variable}, true
+              track-pushed-argument
+                bind list-variable, list-variable
+                bind pushed-item, arguments.get(0)
+                bind tracker, tracker
 
           case is-sql-member-sink(member-name)
-            sift find-call-argument(arguments, argument-names, 'sql', 0)
+            firm member-sql-found
+              find-call-argument
+                bind arguments, arguments
+                bind argument-names, argument-names
+                bind wanted-name, 'sql'
+                bind fallback-index, 0
+
+            sift member-sql-found
               case some
                 take sql-argument
 
                 firm sql-origin, classify-expression(sql-argument, tracker)
 
-                case is-equal(sql-origin, 'dynamic')
+                case is-different(sql-origin, 'literal')
                   tracker.diagnostics.push
-                    make-injection-diagnostic 'injection/sql-dynamic'
-                      'SQL query passed to ".{member-name}" is dynamically constructed (potential SQL injection)'
-                      file-name
-                      call-span
-                      'use a static SQL string literal with bound parameters instead of interpolating values, or mark the task `mark unsafe`'
+                    make-injection-diagnostic
+                      bind diagnostic-name, 'injection/sql-dynamic'
+                      bind message
+                        'SQL query passed to ".{member-name}" is not a compile-time literal (origin: {sql-origin})'
+                      bind file-name, file-name
+                      bind location, call-span
+                      bind hint
+                        'use a static SQL string literal with bound parameters instead of non-literal queries, or mark the task `mark unsafe`'
 
               case none
                 firm nothing, 0
 
+        # miss-safe: non-member non-variable callees are walked as expressions
         miss firm nothing, 0
 
 task walk-expression, mark private
   take value-expression, like expression
   take file-name, like text
-  take inside-guard, like boolean
   take tracker, like origin-tracker
-  like void
 
   sift value-expression
     case call
@@ -654,32 +1216,58 @@ task walk-expression, mark private
       take args, name call-arguments
       take names, name call-names
       take span, name call-span
+      take lace-into, name call-lace-into
 
-      walk-expression(call-callee, file-name, inside-guard, tracker)
+      walk-expression
+        bind value-expression, call-callee
+        bind file-name, file-name
+        bind tracker, tracker
 
       walk call-arguments
         take argument
 
-        walk-expression(argument, file-name, inside-guard, tracker)
+        walk-expression
+          bind value-expression, argument
+          bind file-name, file-name
+          bind tracker, tracker
 
-      check-call-expression call-callee
-        call-arguments
-        call-names
-        call-span
-        file-name
-        inside-guard
-        tracker
+      sift call-lace-into
+        case some
+          take writer-expression
+          walk-expression
+            bind value-expression, writer-expression
+            bind file-name, file-name
+            bind tracker, tracker
+        case none
+          firm nothing, 0
+
+      check-call-expression
+        bind callee, call-callee
+        bind arguments, call-arguments
+        bind argument-names, call-names
+        bind call-span, call-span
+        bind file-name, file-name
+        bind tracker, tracker
 
     case binary
       take left, name left-expression
       take right, name right-expression
 
-      walk-expression(left-expression, file-name, inside-guard, tracker)
-      walk-expression(right-expression, file-name, inside-guard, tracker)
+      walk-expression
+        bind value-expression, left-expression
+        bind file-name, file-name
+        bind tracker, tracker
+      walk-expression
+        bind value-expression, right-expression
+        bind file-name, file-name
+        bind tracker, tracker
 
     case unary
       take operand, name operand-expression
-      walk-expression(operand-expression, file-name, inside-guard, tracker)
+      walk-expression
+        bind value-expression, operand-expression
+        bind file-name, file-name
+        bind tracker, tracker
 
     case template
       take parts, name template-parts
@@ -690,7 +1278,10 @@ task walk-expression, mark private
         sift part
           case value
             take value, name inner-expression
-            walk-expression(inner-expression, file-name, inside-guard, tracker)
+            walk-expression
+              bind value-expression, inner-expression
+              bind file-name, file-name
+              bind tracker, tracker
           case chunk
             firm nothing, 0
 
@@ -700,7 +1291,10 @@ task walk-expression, mark private
       walk array-items
         take item
 
-        walk-expression(item, file-name, inside-guard, tracker)
+        walk-expression
+          bind value-expression, item
+          bind file-name, file-name
+          bind tracker, tracker
 
     case map
       take entries, name map-entries
@@ -708,42 +1302,86 @@ task walk-expression, mark private
       walk map-entries
         take entry
 
-        walk-expression(entry.key, file-name, inside-guard, tracker)
-        walk-expression(entry.value, file-name, inside-guard, tracker)
+        walk-expression
+          bind value-expression, entry.key
+          bind file-name, file-name
+          bind tracker, tracker
+        walk-expression
+          bind value-expression, entry.value
+          bind file-name, file-name
+          bind tracker, tracker
 
     case record
       take fields, name record-fields
       take positional, name record-positional
+      take base, name record-base
 
       walk record-fields
         take field
 
-        walk-expression(field.value, file-name, inside-guard, tracker)
+        walk-expression
+          bind value-expression, field.value
+          bind file-name, file-name
+          bind tracker, tracker
 
       walk record-positional
         take item
 
-        walk-expression(item, file-name, inside-guard, tracker)
+        walk-expression
+          bind value-expression, item
+          bind file-name, file-name
+          bind tracker, tracker
+
+      sift record-base
+        case some
+          take base-expression
+          walk-expression
+            bind value-expression, base-expression
+            bind file-name, file-name
+            bind tracker, tracker
+        case none
+          firm nothing, 0
 
     case member
       take target, name member-target
       take index, name member-index
 
-      walk-expression(member-target, file-name, inside-guard, tracker)
+      walk-expression
+        bind value-expression, member-target
+        bind file-name, file-name
+        bind tracker, tracker
 
       sift member-index
         case some
           take index-expression
-          walk-expression(index-expression, file-name, inside-guard, tracker)
+          walk-expression
+            bind value-expression, index-expression
+            bind file-name, file-name
+            bind tracker, tracker
         case none
           firm nothing, 0
 
     case await
       take expr, name awaited-expression
-      walk-expression(awaited-expression, file-name, inside-guard, tracker)
+      walk-expression
+        bind value-expression, awaited-expression
+        bind file-name, file-name
+        bind tracker, tracker
+
     case closure
+      take params, name closure-parameters
       take body, name closure-body
-      walk-statements(closure-body, file-name, inside-guard, tracker)
+
+      firm closure-tracker, clone-tracker-for-scope(tracker)
+
+      walk closure-parameters
+        take parameter
+        save closure-tracker.origins.{parameter.name}, 'variable'
+
+      walk-statements
+        bind statements, closure-body
+        bind file-name, file-name
+        bind tracker, closure-tracker
 
     case conditional
       take branches, name value-branches
@@ -752,163 +1390,362 @@ task walk-expression, mark private
       walk value-branches
         take branch
 
-        walk-expression(branch.cond, file-name, inside-guard, tracker)
-        walk-expression(branch.value, file-name, inside-guard, tracker)
+        walk-expression
+          bind value-expression, branch.cond
+          bind file-name, file-name
+          bind tracker, tracker
+        walk-expression
+          bind value-expression, branch.value
+          bind file-name, file-name
+          bind tracker, tracker
 
       sift value-otherwise
         case some
           take miss-expression
-          walk-expression(miss-expression, file-name, inside-guard, tracker)
+          walk-expression
+            bind value-expression, miss-expression
+            bind file-name, file-name
+            bind tracker, tracker
         case none
           firm nothing, 0
 
-    miss firm nothing, 0
+    case integer
+      firm nothing, 0
+    case float
+      firm nothing, 0
+    case boolean
+      firm nothing, 0
+    case string
+      firm nothing, 0
+    case unit
+      firm nothing, 0
+    case null
+      firm nothing, 0
+    case variable
+      firm nothing, 0
+    case hole
+      firm nothing, 0
 
-task walk-statements, mark private
-  take statements, like list, like statement
+task clone-tracker-for-scope, mark private
+  take parent, like origin-tracker
+  like origin-tracker
+
+  flex copied-origins
+    like hash
+      like text
+      like text
+    make hash
+
+  walk parent.origins.keys()
+    take key
+    save copied-origins.{key}, parent.origins.get(key)
+
+  back
+    make origin-tracker
+      bind origins, copied-origins
+      bind list-has-shell-flag, make hash
+      bind list-has-dynamic, make hash
+      bind list-expecting-eval-argument, make hash
+      bind list-has-non-literal-eval, make hash
+      bind list-has-nested-shell, make hash
+      bind diagnostics, parent.diagnostics
+
+task walk-one-statement, mark private
+  take one, like statement
   take file-name, like text
-  take inside-guard, like boolean
   take tracker, like origin-tracker
-  like void
 
-  walk statements
-    take one
+  sift one
+    case let
+      take name, name binding-name
+      take init, name initial-expression
 
-    sift one
-      case let
-        take name, name binding-name
-        take init, name initial-expression
+      walk-expression
+        bind value-expression, initial-expression
+        bind file-name, file-name
+        bind tracker, tracker
 
-        walk-expression(initial-expression, file-name, inside-guard, tracker)
+      save tracker.origins.{binding-name}
+        classify-expression(initial-expression, tracker)
 
-        save tracker.origins.{binding-name}
-          classify-expression(initial-expression, tracker)
+    case assign
+      take target, name target-expression
+      take value, name value-expression
 
-      case assign
-        take target, name target-expression
-        take value, name value-expression
+      walk-expression
+        bind value-expression, target-expression
+        bind file-name, file-name
+        bind tracker, tracker
+      walk-expression
+        bind value-expression, value-expression
+        bind file-name, file-name
+        bind tracker, tracker
 
-        walk-expression(target-expression, file-name, inside-guard, tracker)
-        walk-expression(value-expression, file-name, inside-guard, tracker)
+      firm target-name, variable-name-of(target-expression)
 
-        firm target-name, variable-name-of(target-expression)
+      case is-present(target-name)
+        save tracker.origins.{target-name}
+          classify-expression(value-expression, tracker)
 
-        case is-present(target-name)
-          save tracker.origins.{target-name}
-            classify-expression(value-expression, tracker)
+    case expression
+      take expr, name body-expression
+      walk-expression
+        bind value-expression, body-expression
+        bind file-name, file-name
+        bind tracker, tracker
 
-      case expression
-        take expr, name body-expression
-        walk-expression(body-expression, file-name, inside-guard, tracker)
+    case return
+      take value, name return-value
 
-      case return
-        take value, name return-value
-
-        sift return-value
-          case some
-            take inner-expression
-            walk-expression(inner-expression, file-name, inside-guard, tracker)
-          case none
-            firm nothing, 0
-
-      case throw
-        take value, name throw-value
-        walk-expression(throw-value, file-name, inside-guard, tracker)
-
-      case if
-        take branches, name statement-branches
-        take otherwise, name statement-otherwise
-
-        walk statement-branches
-          take branch
-
-          walk-expression(branch.cond, file-name, inside-guard, tracker)
-          walk-statements(branch.body, file-name, inside-guard, tracker)
-
-        sift statement-otherwise
-          case some
-            take miss-body
-            walk-statements(miss-body, file-name, inside-guard, tracker)
-          case none
-            firm nothing, 0
-
-      case while
-        take cond, name loop-condition
-        take body, name loop-body
-
-        walk-expression(loop-condition, file-name, inside-guard, tracker)
-        walk-statements(loop-body, file-name, inside-guard, tracker)
-
-      case for-each
-        take iterable, name loop-iterable
-        take body, name loop-body
-
-        walk-expression(loop-iterable, file-name, inside-guard, tracker)
-        walk-statements(loop-body, file-name, inside-guard, tracker)
-
-      case match
-        take subject, name match-subject
-        take cases, name match-cases
-        take otherwise, name match-otherwise
-
-        walk-expression(match-subject, file-name, inside-guard, tracker)
-
-        walk match-cases
-          take arm
-
-          walk-statements(arm.body, file-name, inside-guard, tracker)
-
-        sift match-otherwise
-          case some
-            take miss-body
-            walk-statements(miss-body, file-name, inside-guard, tracker)
-          case none
-            firm nothing, 0
-
-      case guard
-        take body, name guard-body
-        take catches, name guard-catches
-        take finally, name guard-finally
-
-        walk-statements(guard-body, file-name, true, tracker)
-
-        walk guard-catches
-          take clause
-          walk-statements
-            bind statements, clause.body
+      sift return-value
+        case some
+          take inner-expression
+          walk-expression
+            bind value-expression, inner-expression
             bind file-name, file-name
-            bind inside-guard, inside-guard
             bind tracker, tracker
+        case none
+          firm nothing, 0
 
-        sift guard-finally
+    case throw
+      take value, name throw-value
+      walk-expression
+        bind value-expression, throw-value
+        bind file-name, file-name
+        bind tracker, tracker
+
+    case hold
+      take expr, name hold-expression
+      walk-expression
+        bind value-expression, hold-expression
+        bind file-name, file-name
+        bind tracker, tracker
+
+    case if
+      take branches, name statement-branches
+      take otherwise, name statement-otherwise
+
+      walk statement-branches
+        take branch
+
+        walk-expression
+          bind value-expression, branch.cond
+          bind file-name, file-name
+          bind tracker, tracker
+        walk-statements
+          bind statements, branch.body
+          bind file-name, file-name
+          bind tracker, tracker
+
+      sift statement-otherwise
+        case some
+          take miss-body
+          walk-statements
+            bind statements, miss-body
+            bind file-name, file-name
+            bind tracker, tracker
+        case none
+          firm nothing, 0
+
+    case while
+      take cond, name loop-condition
+      take body, name loop-body
+
+      walk-expression
+        bind value-expression, loop-condition
+        bind file-name, file-name
+        bind tracker, tracker
+      walk-statements
+        bind statements, loop-body
+        bind file-name, file-name
+        bind tracker, tracker
+
+    case for-each
+      take item, name loop-item-name
+      take iterable, name loop-iterable
+      take body, name loop-body
+
+      walk-expression
+        bind value-expression, loop-iterable
+        bind file-name, file-name
+        bind tracker, tracker
+
+      case is-present(loop-item-name)
+        save tracker.origins.{loop-item-name}, 'variable'
+
+      walk-statements
+        bind statements, loop-body
+        bind file-name, file-name
+        bind tracker, tracker
+
+    case match
+      take subject, name match-subject
+      take cases, name match-cases
+      take otherwise, name match-otherwise
+
+      walk-expression
+        bind value-expression, match-subject
+        bind file-name, file-name
+        bind tracker, tracker
+
+      walk match-cases
+        take arm
+
+        sift arm.guard
           case some
-            take finally-body
-            walk-statements
-              bind statements, finally-body
+            take guard-expression
+            walk-expression
+              bind value-expression, guard-expression
               bind file-name, file-name
-              bind inside-guard, inside-guard
               bind tracker, tracker
           case none
             firm nothing, 0
 
-      case function
-        take body, name nested-body
-        take declared-unsafe, name nested-unsafe
-        take stub, name nested-stub
+        walk-statements
+          bind statements, arm.body
+          bind file-name, file-name
+          bind tracker, tracker
 
-        case
-          and
-            not(is-equal(nested-unsafe, true))
-            not(is-equal(nested-stub, true))
+      sift match-otherwise
+        case some
+          take miss-body
+          walk-statements
+            bind statements, miss-body
+            bind file-name, file-name
+            bind tracker, tracker
+        case none
+          firm nothing, 0
 
-          walk-statements(nested-body, file-name, inside-guard, tracker)
+    case guard
+      take body, name guard-body
+      take catches, name guard-catches
+      take finally, name guard-finally
 
-      miss firm nothing, 0
+      # `fork mark unsafe` / `risk` guards NEVER exempt code from
+      # literal-origin SQL or shell injection enforcement.
+      walk-statements
+        bind statements, guard-body
+        bind file-name, file-name
+        bind tracker, tracker
+
+      walk guard-catches
+        take clause
+        walk-statements
+          bind statements, clause.body
+          bind file-name, file-name
+          bind tracker, tracker
+
+      sift guard-finally
+        case some
+          take finally-body
+          walk-statements
+            bind statements, finally-body
+            bind file-name, file-name
+            bind tracker, tracker
+        case none
+          firm nothing, 0
+
+    case function
+      take params, name nested-parameters
+      take body, name nested-body
+      take declared-unsafe, name nested-unsafe
+      take stub, name nested-stub
+
+      case
+        and
+          not(is-same(nested-unsafe, true))
+          not(is-same(nested-stub, true))
+
+        firm nested-tracker, clone-tracker-for-scope(tracker)
+
+        walk nested-parameters
+          take parameter
+          save nested-tracker.origins.{parameter.name}, 'variable'
+
+        walk-statements
+          bind statements, nested-body
+          bind file-name, file-name
+          bind tracker, nested-tracker
+
+    case record-type
+      take fields, name record-fields
+      take lazy-pins, name record-lazy-pins
+      take invariants, name record-invariants
+
+      walk record-fields
+        take field
+
+        sift field.fallback
+          case some
+            take fallback-expression
+            walk-expression
+              bind value-expression, fallback-expression
+              bind file-name, file-name
+              bind tracker, tracker
+          case none
+            firm nothing, 0
+
+      walk record-lazy-pins
+        take pin
+        walk-expression
+          bind value-expression, pin.value
+          bind file-name, file-name
+          bind tracker, tracker
+
+      walk record-invariants
+        take invariant-expression
+        walk-expression
+          bind value-expression, invariant-expression
+          bind file-name, file-name
+          bind tracker, tracker
+
+    case break
+      firm nothing, 0
+    case continue
+      firm nothing, 0
+    case exit
+      firm nothing, 0
+    case debug
+      firm nothing, 0
+    case probe
+      firm nothing, 0
+    case mask
+      firm nothing, 0
+    case instance
+      firm nothing, 0
+    case native
+      firm nothing, 0
+    case
+      bind
+      firm nothing, 0
+    case view
+      firm nothing, 0
+    case dock
+      firm nothing, 0
+    case roll
+      firm nothing, 0
+    case tell
+      firm nothing, 0
+
+task walk-statements, mark private
+  take statements, like list, like statement
+  take file-name, like text
+  take tracker, like origin-tracker
+
+  walk statements
+    take one
+
+    walk-one-statement
+      bind one, one
+      bind file-name, file-name
+      bind tracker, tracker
 
 # Run compile-time literal-origin SQL and shell injection checks
-# over `program`. When `file` is non-empty, checks functions
+# over `program`. Checks functions, form methods, nested
+# closures, record defaults/invariants, and top-level module
+# statements. When `file` is non-empty, checks statements
 # belonging to `file`; when `file` is empty, checks every
-# non-stub, non-`mark unsafe` function in `program`.
+# non-stub, non-`mark unsafe` statement in `program`.
 task check-literal-origin
   take program, like list, like statement
   take file, like text
@@ -917,48 +1754,60 @@ task check-literal-origin
   flex diagnostics, like list, like diagnostic
     make list
 
+  firm module-tracker
+    make origin-tracker
+      bind origins, make hash
+      bind list-has-shell-flag, make hash
+      bind list-has-dynamic, make hash
+      bind list-expecting-eval-argument, make hash
+      bind list-has-non-literal-eval, make hash
+      bind list-has-nested-shell, make hash
+      bind diagnostics, diagnostics
+
+  # First seed immutable top-level static string literal bindings
+  # so module constants remain recognized as `'literal'` inside
+  # functions while never overriding shadowed parameters.
   walk program
     take one
 
     sift one
-      case function
-        take body, name function-body
-        take span, name function-span
-        take stub, name function-stub
-        take declared-unsafe, name function-unsafe
+      case let
+        take name, name binding-name
+        take init, name initial-expression
+        take mutable, name is-mutable
 
-        case
-          or
-            is-equal(function-stub, true)
-            is-equal(function-unsafe, true)
+        case not(is-mutable)
+          firm initial-origin, classify-expression(initial-expression, module-tracker)
 
-          turn next
+          case is-same(initial-origin, 'literal')
+            save module-tracker.origins.{binding-name}, 'literal'
 
-        flex function-file, span-file-text(function-span)
+      # miss-safe: only immutable top-level bindings seed module-level literal origins
+      miss firm nothing, 0
 
-        case is-absent(function-file)
-          save function-file, file
+  walk program
+    take one
 
-        case
-          and
-            is-present(file)
-            is-unequal(function-file, file)
+    firm current-span, statement-span(one)
+    flex statement-file, span-file-text(current-span)
 
-          turn next
+    case is-absent(statement-file)
+      save statement-file, file
 
-        case is-standard-sink-implementation(function-file)
-          turn next
+    case
+      and
+        is-present(file)
+        is-different(statement-file, file)
 
-        firm tracker
-          make origin-tracker
-            bind origins, make hash
-            bind list-has-shell-flag, make hash
-            bind list-has-dynamic, make hash
-            bind diagnostics, diagnostics
+      turn next
 
-        walk-statements(function-body, function-file, false, tracker)
+    case is-standard-sink-implementation(statement-file)
+      turn next
 
-      miss turn next
+    walk-one-statement
+      bind one, one
+      bind file-name, statement-file
+      bind tracker, module-tracker
 
   back diagnostics
 
@@ -975,6 +1824,9 @@ task make-origin-tracker
       bind origins, make hash
       bind list-has-shell-flag, make hash
       bind list-has-dynamic, make hash
+      bind list-expecting-eval-argument, make hash
+      bind list-has-non-literal-eval, make hash
+      bind list-has-nested-shell, make hash
       bind diagnostics, diagnostics
 
 # Report whether `name` is a recognized direct SQL query sink

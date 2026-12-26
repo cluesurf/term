@@ -1,22 +1,5 @@
-// minimal-shim-ok: java.net.http.HttpClient exchange with InetAddress post-DNS SSRF validation and manual safe redirect loop
-// HTTP over java.net.http: whole requests, and exchanges held by number. `request` sends a text body and answers `ok`,
-// the status, the body as text, then each response header as a lower-case name and its value. `open` sends the
-// request, its body as bytes (none when empty), redirects followed only under `follow` (`Redirect.ALWAYS`, as node's
-// fetch follows any; else `NEVER`, which answers the redirect as it is), and answers `ok`, the exchange's number, the
-// status, then each response header the same way. Either answers `timeout` / `outage` and the host's message instead.
-// An exchange's body is backed by a backpressured BodySubscriber whose FIFO chunk queue keeps every received byte
-// ahead of any drop error: `read` drains up to `room` bytes of it, `readPart` takes the next available bytes as they
-// arrive (at most `room`, waiting at most `pieceTimeout` ms when non-negative), `fault` says after each read whether
-// it broke off (and lets go of an exchange whose body ended), `cancel` cancels its subscription unread.
-//
-// Shared HttpClient singletons (plain/secure x follow/no-follow) are cached lazily so requests reuse their selector
-// and worker pools instead of spinning up a fresh HttpClient per call.
-//
-// The timeout is one deadline over the whole answer, from the call to the body's last byte, as on node and rust
-// (decision 179 rule 7, item term-self-host-001-1585). The client's own request timeout holds only until the headers,
-// so the deadline is the answer future's `orTimeout` from the call, and each read of an exchange is given only what is
-// left of it (or `pieceTimeout` when shorter). All waits go through `termLoop.await` (decision 001). The public http
-// module (base/code/network/http.tree) raises from these, so every backend answers alike.
+// HTTP over java.net.http: whole requests and streaming exchanges with fail-closed DNS SSRF pinning,
+// manual redirect downgrade/credential guards, and a 16 MiB default body cap. All waits use fateLoop.await.
 class HttpExchangeBody : java.net.http.HttpResponse.BodySubscriber<HttpExchangeBody> {
     private val lock = Any()
     private var subscription: java.util.concurrent.Flow.Subscription? = null
@@ -152,7 +135,7 @@ class HttpExchangeBody : java.net.http.HttpResponse.BodySubscriber<HttpExchangeB
                 throw java.util.concurrent.TimeoutException("timed out after $timeoutMs ms")
             }
             try {
-                termLoop.await(future!!.orTimeout(leftMs, java.util.concurrent.TimeUnit.MILLISECONDS))
+                fateLoop.await(future!!.orTimeout(leftMs, java.util.concurrent.TimeUnit.MILLISECONDS))
             } catch (err: Throwable) {
                 synchronized(lock) {
                     if (waiter === future) waiter = null
@@ -225,9 +208,10 @@ class HttpExchangeHeld(val body: HttpExchangeBody, val deadline: Long, val timeo
 }
 
 object httpExchange {
+    private const val MAX_BODY_BYTES = 16 * 1024 * 1024
     private val held = java.util.concurrent.ConcurrentHashMap<Long, HttpExchangeHeld>()
     private val next = java.util.concurrent.atomic.AtomicLong(0)
-    private val sensitiveHeaders = setOf("authorization", "proxy-authorization", "cookie", "cookie2")
+    private val sensitiveHeaders = setOf("host", "authorization", "proxy-authorization", "cookie", "cookie2")
 
     private val plainNoFollowClient: java.net.http.HttpClient by kotlin.lazy {
         java.net.http.HttpClient.newBuilder()
@@ -258,13 +242,13 @@ object httpExchange {
         }
         if (bytes.size != 16) return true
         val s = IntArray(8) { i -> ((bytes[i * 2].toInt() and 0xff) shl 8) or (bytes[i * 2 + 1].toInt() and 0xff) }
-        val firstFiveZero = s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0
-        if (firstFiveZero && s[5] == 0 && s[6] == 0 && s[7] == 0) return true
-        if (firstFiveZero && s[5] == 0 && s[6] == 0 && s[7] == 1) return !allowLoopback
-        if (firstFiveZero && s[5] == 0) return true
-        if (firstFiveZero && s[5] == 0xffff) {
-            return isBlockedIpv4(bytes[12].toInt() and 0xff, bytes[13].toInt() and 0xff, bytes[14].toInt() and 0xff, false)
-        }
+        val z5 = s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0
+        if (z5 && s[5] == 0 && s[6] == 0 && s[7] == 0) return true
+        if (z5 && s[5] == 0 && s[6] == 0 && s[7] == 1) return !allowLoopback
+        if (z5 && s[5] == 0) return true
+        if (s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0xffff && s[5] == 0) return true
+        if (z5 && s[5] == 0xffff) return isBlockedIpv4(bytes[12].toInt() and 0xff, bytes[13].toInt() and 0xff, bytes[14].toInt() and 0xff, false)
+        if (s[0] == 0x2001 && (s[1] == 0 || s[1] == 0x0db8)) return true
         if (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001) return true
         if (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0) {
             return isBlockedIpv4(bytes[12].toInt() and 0xff, bytes[13].toInt() and 0xff, bytes[14].toInt() and 0xff, false)
@@ -303,49 +287,55 @@ object httpExchange {
         }
     }
 
-    private fun validateAndResolve(rawUrl: String, allowLoopback: Boolean): String? {
+    private fun isIpLiteral(host: String): Boolean {
+        if (host.contains(':')) return true
+        val p = host.split('.')
+        return p.size == 4 && p.all { it.isNotEmpty() && !(it.length > 1 && it.startsWith("0")) && it.toIntOrNull() in 0..255 }
+    }
+
+    private fun validateAndPin(rawUrl: String, allowLoopback: Boolean): Pair<String?, String?> {
         val cleaned = rawUrl.trim()
         if (cleaned.isEmpty() || cleaned.any { it.code < 32 || it.code == 127 }) {
-            return "SSRF blocked: URL is empty or contains control characters"
+            return Pair(null, "SSRF blocked: URL is empty or contains control characters")
         }
-        val uri = try { java.net.URI.create(cleaned) } catch (_: Throwable) {
-            return "SSRF blocked: invalid URL"
-        }
+        val uri = try { java.net.URI.create(cleaned) } catch (_: Throwable) { return Pair(null, "SSRF blocked: invalid URL") }
         val scheme = uri.scheme?.lowercase() ?: ""
-        if (scheme != "http" && scheme != "https") {
-            return "SSRF blocked: disallowed scheme $scheme"
-        }
-        if (uri.rawUserInfo != null || uri.userInfo != null) {
-            return "SSRF blocked: URL credentials are disallowed"
-        }
-        val rawHost = uri.host ?: return "SSRF blocked: URL has no host"
+        if (scheme != "http" && scheme != "https") return Pair(null, "SSRF blocked: disallowed scheme $scheme")
+        if (uri.rawUserInfo != null || uri.userInfo != null) return Pair(null, "SSRF blocked: URL credentials are disallowed")
+        val rawHost = uri.host ?: return Pair(null, "SSRF blocked: URL has no host")
         val host = normalizeHost(rawHost)
-        if (host.isEmpty() || host.startsWith("-") || host == "metadata.google.internal"
-            || host == "metadata.goog" || host == "metadata" || host == "instance-data"
-            || host.endsWith(".local") || host.endsWith(".internal")) {
-            return "SSRF blocked: host $rawHost is disallowed"
+        if (host.isEmpty() || host.startsWith("-") || host == "metadata.google.internal" || host == "metadata.goog"
+            || host == "metadata" || host == "instance-data" || host.endsWith(".local") || host.endsWith(".internal")) {
+            return Pair(null, "SSRF blocked: host $rawHost is disallowed")
         }
         if ((host == "localhost" || host.endsWith(".localhost") || host == "localhost.localdomain"
             || host == "ip6-localhost" || host == "ip6-loopback") && !allowLoopback) {
-            return "SSRF blocked: loopback host $rawHost is disallowed"
+            return Pair(null, "SSRF blocked: loopback host $rawHost is disallowed")
         }
         if (host.contains(":ffff:") || host.startsWith("0x") || host.toLongOrNull() != null) {
-            return "SSRF blocked: IPv4-mapped or obfuscated IP host $rawHost is disallowed"
+            return Pair(null, "SSRF blocked: IPv4-mapped or obfuscated IP host $rawHost is disallowed")
         }
         val dotParts = host.split('.')
         if (dotParts.size in 2..4 && dotParts.all { it.isNotEmpty() && (it.startsWith("0x") || it.all(Char::isDigit)) }) {
-            val isStrictCanonical = dotParts.size == 4 && dotParts.all { !(it.length > 1 && it.startsWith("0")) && it.toIntOrNull() in 0..255 }
-            if (!isStrictCanonical) {
-                return "SSRF blocked: obfuscated IPv4 host $rawHost is disallowed"
-            }
+            val strict = dotParts.size == 4 && dotParts.all { !(it.length > 1 && it.startsWith("0")) && it.toIntOrNull() in 0..255 }
+            if (!strict) return Pair(null, "SSRF blocked: obfuscated IPv4 host $rawHost is disallowed")
         }
-        val resolved = try { java.net.InetAddress.getAllByName(host) } catch (_: Throwable) { return null }
+        val resolved = try { java.net.InetAddress.getAllByName(host) } catch (_: Throwable) {
+            return Pair(null, "SSRF blocked: DNS resolution failed for $host")
+        }
+        if (resolved.isEmpty()) return Pair(null, "SSRF blocked: DNS resolution returned no addresses for $host")
         for (addr in resolved) {
             if (isBlockedAddressBytes(addr.address, allowLoopback)) {
-                return "SSRF blocked: $host resolved to disallowed IP ${addr.hostAddress}"
+                return Pair(null, "SSRF blocked: $host resolved to disallowed IP ${addr.hostAddress}")
             }
         }
-        return null
+        val ip = resolved[0].hostAddress
+        val ipLit = if (ip.contains(':')) "[$ip]" else ip
+        if (isIpLiteral(host)) return Pair(cleaned, null)
+        if (scheme == "http" && allowLoopback && isExplicitLoopback(cleaned)) {
+            return Pair(java.net.URI(scheme, null, ipLit, uri.port, uri.rawPath, uri.rawQuery, null).toString(), null)
+        }
+        return Pair(null, "SSRF blocked: java.net.http.HttpClient cannot pin resolved IP for hostname $host")
     }
 
     private fun originOf(uri: java.net.URI): String {
@@ -381,7 +371,7 @@ object httpExchange {
 
     private suspend fun <T> within(future: java.util.concurrent.CompletableFuture<T>, limit: Long): T {
         return try {
-            termLoop.await(future.orTimeout(limit, java.util.concurrent.TimeUnit.MILLISECONDS))
+            fateLoop.await(future.orTimeout(limit, java.util.concurrent.TimeUnit.MILLISECONDS))
         } catch (error: Throwable) {
             future.cancel(true)
             throw error
@@ -394,82 +384,51 @@ object httpExchange {
     }
 
     suspend fun requestPinned(
-        method: String,
-        url: String,
-        body: String,
-        header: Map<String, String>,
-        timeout: Long,
-        allowLoopback: Boolean,
+        method: String, url: String, body: String, header: Map<String, String>, timeout: Long, allowLoopback: Boolean,
     ): MutableList<String> {
-        return try {
-            val refusal = termLoop.handBack { validateAndResolve(url, allowLoopback) }
-            if (refusal != null) return kotlin.collections.mutableListOf("refused", refusal)
-            val limit = kotlin.comparisons.maxOf(1L, timeout)
-            val wait = java.time.Duration.ofMillis(limit)
-            val publisher =
-                if (body.isEmpty()) java.net.http.HttpRequest.BodyPublishers.noBody()
-                else java.net.http.HttpRequest.BodyPublishers.ofString(body)
-            val asked = client(url).sendAsync(made(method, url, publisher, header, wait), java.net.http.HttpResponse.BodyHandlers.ofString())
-            val response = within(asked, limit)
-            val out = kotlin.collections.mutableListOf("ok", response.statusCode().toString(), response.body())
-            for ((name, values) in response.headers().map()) {
-                out.add(name.lowercase())
-                out.add(values.joinToString(", "))
-            }
-            out
-        } catch (error: Throwable) {
-            failed(error)
+        val opened = openPinned(method, url, body.toByteArray(Charsets.UTF_8), header, timeout, true, allowLoopback)
+        if (opened.size < 3 || opened[0] != "ok") return opened
+        val ticket = opened[1].toLongOrNull() ?: return kotlin.collections.mutableListOf("outage", "invalid exchange ticket")
+        val bodyBytes = read(ticket, (MAX_BODY_BYTES + 1).toLong())
+        if (bodyBytes.size > MAX_BODY_BYTES) {
+            cancel(ticket)
+            return kotlin.collections.mutableListOf("excess", bodyBytes.size.toString())
         }
+        val err = fault(ticket)
+        if (err.isNotEmpty() && err[0].isNotEmpty()) { cancel(ticket); return err }
+        cancel(ticket)
+        val out = kotlin.collections.mutableListOf("ok", opened[2], String(bodyBytes, Charsets.UTF_8))
+        for (i in 3 until opened.size) out.add(opened[i])
+        return out
     }
 
     suspend fun open(method: String, url: String, body: ByteArray, header: Map<String, String>, timeout: Long, follow: Boolean): MutableList<String> {
-        val allowLoopback = isExplicitLoopback(url)
-        return openPinned(method, url, body, header, timeout, follow, allowLoopback)
+        return openPinned(method, url, body, header, timeout, follow, isExplicitLoopback(url))
     }
 
     suspend fun openPinned(
-        method: String,
-        url: String,
-        body: ByteArray,
-        header: Map<String, String>,
-        timeout: Long,
-        follow: Boolean,
-        allowLoopback: Boolean,
-    ): MutableList<String> {
-        return try {
-            send(method, url, body, header, timeout, follow, allowLoopback)
-        } catch (error: Throwable) {
-            failed(error)
-        }
-    }
+        method: String, url: String, body: ByteArray, header: Map<String, String>, timeout: Long, follow: Boolean, allowLoopback: Boolean,
+    ): MutableList<String> = try {
+        send(method, url, body, header, timeout, follow, allowLoopback)
+    } catch (error: Throwable) { failed(error) }
 
     private suspend fun send(
-        method: String,
-        url: String,
-        body: ByteArray,
-        header: Map<String, String>,
-        timeout: Long,
-        follow: Boolean,
-        allowLoopback: Boolean,
+        method: String, url: String, body: ByteArray, header: Map<String, String>, timeout: Long, follow: Boolean, allowLoopback: Boolean,
     ): MutableList<String> {
         val limit = kotlin.comparisons.maxOf(1L, timeout)
         val deadline = System.nanoTime() + limit * 1_000_000L
-        var currentUrl = url
-        var currentMethod = method.uppercase()
-        var currentBody = body
+        var currentUrl = url; var currentMethod = method.uppercase(); var currentBody = body
         val outgoing = kotlin.collections.LinkedHashMap<String, String>(header)
-
         for (hop in 0..10) {
-            val refusal = termLoop.handBack { validateAndResolve(currentUrl, allowLoopback) }
-            if (refusal != null) return kotlin.collections.mutableListOf("refused", refusal)
+            val (pinnedUrl, refusal) = fateLoop.handBack { validateAndPin(currentUrl, allowLoopback) }
+            if (refusal != null || pinnedUrl == null) return kotlin.collections.mutableListOf("refused", refusal ?: "SSRF blocked")
             val leftMs = (deadline - System.nanoTime()) / 1_000_000L
             if (leftMs <= 0L) return late(limit)
             val wait = java.time.Duration.ofMillis(leftMs)
-            val publisher =
-                if (currentBody.isEmpty()) java.net.http.HttpRequest.BodyPublishers.noBody()
+            val publisher = if (currentBody.isEmpty()) java.net.http.HttpRequest.BodyPublishers.noBody()
                 else java.net.http.HttpRequest.BodyPublishers.ofByteArray(currentBody)
-            val asked = client(currentUrl).sendAsync(
-                made(currentMethod, currentUrl, publisher, outgoing, wait),
+            val asked = client(pinnedUrl).sendAsync(
+                made(currentMethod, pinnedUrl, publisher, outgoing, wait),
                 java.net.http.HttpResponse.BodyHandler { HttpExchangeBody() }
             )
             val response = within(asked, leftMs)
@@ -481,24 +440,21 @@ object httpExchange {
                 if (hop >= 10) return kotlin.collections.mutableListOf("outage", "too many redirects")
                 val prevUri = java.net.URI.create(currentUrl)
                 val nextUri = prevUri.resolve(location)
+                if ((prevUri.scheme?.lowercase() ?: "") == "https" && (nextUri.scheme?.lowercase() ?: "") != "https") {
+                    return kotlin.collections.mutableListOf("refused", "SSRF blocked: redirect downgraded scheme from https")
+                }
                 if (originOf(nextUri) != originOf(prevUri)) {
-                    val toStrip = outgoing.keys.filter { sensitiveHeaders.contains(it.lowercase()) }
-                    for (k in toStrip) outgoing.remove(k)
+                    for (k in outgoing.keys.filter { sensitiveHeaders.contains(it.lowercase()) }) outgoing.remove(k)
                 }
                 if (status == 303 || ((status == 301 || status == 302) && currentMethod == "POST")) {
-                    currentMethod = "GET"
-                    currentBody = ByteArray(0)
+                    currentMethod = "GET"; currentBody = ByteArray(0)
                 }
-                currentUrl = nextUri.toString()
-                continue
+                currentUrl = nextUri.toString(); continue
             }
             val ticket = next.incrementAndGet()
             held[ticket] = HttpExchangeHeld(response.body(), deadline, limit)
             val out = kotlin.collections.mutableListOf("ok", ticket.toString(), status.toString())
-            for ((name, values) in response.headers().map()) {
-                out.add(name.lowercase())
-                out.add(values.joinToString(", "))
-            }
+            for ((name, values) in response.headers().map()) { out.add(name.lowercase()); out.add(values.joinToString(", ")) }
             return out
         }
         return kotlin.collections.mutableListOf("outage", "too many redirects")

@@ -8,9 +8,26 @@
 # caps. Under the `pure` profile, zero directories, zero
 # environment variables, zero `--inherit-env`, and zero
 # `--inherit-network` are ever granted.
+load @fate/base/hash
+  find hash
+
 load @fate/base/list
   find list
   find get
+
+load @fate/base/environment
+  find variable, name runner-env-variable
+
+load @fate/base/file
+  find remove, name runner-remove-file
+  find remove-options, name runner-remove-options
+  find write, name runner-write-file
+
+load @fate/base/file/permission
+  find write, name runner-write-permission
+
+load @fate/base/file/temporary
+  find make, name runner-make-temporary
 
 load @fate/base/text
   find contains
@@ -42,7 +59,8 @@ load @fate/base/process/run
   find command-absence
   find command-timeout
 
-load @fate/command/work/sandbox/wasm/http-proxy
+load ./http-proxy
+  find is-dangerous-sandbox-environment-key, name runner-is-dangerous-env-key
   find make-wasi-proxy-configuration
   find start-wasi-http-proxy
   find stop-wasi-http-proxy
@@ -401,7 +419,8 @@ task is-valid-wasm-env-key, mark private
   back true
 
 # Validate an `--env` specification (`NAME` or `NAME=VALUE`) without
-# control characters or option-flag injection.
+# control characters, option-flag injection, or dangerous loader/runtime
+# environment keys.
 task is-safe-wasm-env-spec
   take raw-spec, like text
   like boolean
@@ -416,10 +435,18 @@ task is-safe-wasm-env-spec
   case is-equal(equals-index, 0)
     back false
 
-  case is-above(equals-index, 0)
-    back is-valid-wasm-env-key(substring(cleaned, 0, equals-index))
+  flex key-part, cleaned
 
-  back is-valid-wasm-env-key(cleaned)
+  case is-above(equals-index, 0)
+    save key-part, cleaned.substring(0, equals-index)
+
+  case not(is-valid-wasm-env-key(key-part))
+    back false
+
+  case runner-is-dangerous-env-key(key-part)
+    back false
+
+  back true
 
 task runner-has-control-octet, mark private
   take raw-value, like text
@@ -612,20 +639,53 @@ task is-valid-runner-proxy-url, mark private
   firm port-number, runner-parse-port(cleaned.substring(17, cleaned.length))
   back is-above(port-number, 0)
 
+# Build a scrubbed child process environment for `wasmtime`
+# (`clear-environment: true`) carrying ONLY a safe `PATH` and, when
+# non-empty, the ephemeral `FATE_WASI_HTTP_PROXY_TOKEN` so the secret
+# never appears in process `argv` (`ps` / `/proc/cmdline`).
+task build-wasmtime-proxy-environment
+  take proxy-token, like text
+  like hash
+    like text
+    like text
+
+  flex child-environment
+    like hash
+      like text
+      like text
+    make hash
+
+  firm host-path, trim(runner-env-variable('PATH'))
+
+  fork
+    case and(is-present(host-path), not(runner-has-control-octet(host-path)))
+      child-environment.set('PATH', host-path)
+    miss
+      child-environment.set('PATH', '/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin')
+
+  firm cleaned-token, trim(proxy-token)
+
+  case and(is-present(cleaned-token), not(runner-has-control-octet(cleaned-token)))
+    child-environment.set('FATE_WASI_HTTP_PROXY_TOKEN', cleaned-token)
+
+  back child-environment
+
 # ---- argv builders ----
 # Construct hardened `wasmtime run` CLI arguments enforcing
 # deterministic fuel, linear memory cap (`max-memory-size`),
 # epoch interruption, and explicit scoped grants. Never emits
-# `--inherit-env`, `--inherit-network`, or `-S http=y`,
-# preserves `::ro` on read-only directory grants, defaults bare
-# directory paths to `::ro`, and emits zero `--dir`/`--env`
-# under `pure`.
+# `--inherit-env`, `--inherit-network`, `-S http=y`, or raw
+# proxy secret tokens in `argv`; passes `FATE_WASI_HTTP_PROXY_TOKEN`
+# solely via bare-name env forwarding from the scrubbed `envp`
+# (and an optional `0700`/`0600` read-only mounted token file).
 task build-wasmtime-args-with-proxy
   take wasm-path, like text
   take policy, like wasm-policy
   take program-args, like list, like text
   take proxy-url, like text
   take proxy-token, like text
+  take proxy-token-directory, like text
+    fall ''
   like list, like text
 
   flex fuel, policy.fuel-limit
@@ -671,6 +731,7 @@ task build-wasmtime-args-with-proxy
 
     firm cleaned-proxy-url, trim(proxy-url)
     firm cleaned-proxy-token, trim(proxy-token)
+    firm cleaned-token-directory, trim(proxy-token-directory)
 
     case
       and
@@ -692,7 +753,14 @@ task build-wasmtime-args-with-proxy
       args.push('--env')
       args.push('FATE_WASI_HTTP_PROXY={cleaned-proxy-url}')
       args.push('--env')
-      args.push('FATE_WASI_HTTP_PROXY_TOKEN={cleaned-proxy-token}')
+      args.push('FATE_WASI_HTTP_PROXY_TOKEN')
+
+      case and(is-present(cleaned-token-directory), is-safe-wasm-path(cleaned-token-directory))
+        args.push('--dir')
+        args.push('{cleaned-token-directory}::/run/fate-proxy::ro')
+        args.push('--env')
+        args.push('FATE_WASI_HTTP_PROXY_TOKEN_FILE=/run/fate-proxy/token')
+
       args.push('--env')
       args.push('TERM_SANDBOX_ALLOWED_NETWORK={allowed-endpoints.join(',')}')
 
@@ -747,11 +815,70 @@ task build-cargo-wasm-args
 
 # ---- runtime execution ----
 
+task prepare-runner-proxy-token-directory
+  mark async
+  mark private
+  take proxy-token, like text
+  like text
+
+  fork
+    mark unsafe
+    firm token-directory
+      runner-make-temporary
+        bind kind, 'directory'
+        bind prefix, 'fate-proxy-token-'
+        bind suffix, ''
+        wait true
+    runner-write-permission
+      bind path, token-directory
+      bind mode, 448
+      wait true
+    firm token-file, '{token-directory}/token'
+    runner-write-file
+      bind path, token-file
+      bind data, proxy-token
+      wait true
+    runner-write-permission
+      bind path, token-file
+      bind mode, 384
+      wait true
+    back token-directory
+
+  halt take
+    take problem
+    back ''
+
+task cleanup-runner-proxy-token-directory
+  mark async
+  mark private
+  take token-directory, like text
+
+  case is-absent(token-directory)
+    back
+
+  fork
+    mark unsafe
+    firm removal-options
+      make runner-remove-options
+        bind recursive, true
+        bind force, true
+    runner-remove-file
+      bind path, token-directory
+      bind options, removal-options
+      wait true
+
+  halt take
+    take problem
+
 task execute-wasmtime-process
   mark async
   mark private
   take tool-path, like text
   take argv, like list, like text
+  take child-environment
+    like hash
+      like text
+      like text
   take timeout-ms, like number
   take out-cap, like number
   like wasm-run-result
@@ -759,12 +886,14 @@ task execute-wasmtime-process
   fork
     mark unsafe
     firm res
-      call run-process
+      run-process
         bind command, tool-path
         bind argument-list, argv
         bind directory, ''
+        bind environment, child-environment
         bind limit, timeout-ms
         bind group, true
+        bind clear-environment, true
         wait true
     firm capped-out, cap-text-bytes(res.output, out-cap)
     firm capped-err, cap-text-bytes(res.error, out-cap)
@@ -948,11 +1077,13 @@ task run-wasm-sandboxed, mark async
         bind wasm-path, wasm-path
         bind policy, policy
         bind program-args, program-args
+    firm direct-environment, build-wasmtime-proxy-environment('')
 
     back
       execute-wasmtime-process
         bind tool-path, tool-path
         bind argv, direct-argv
+        bind child-environment, direct-environment
         bind timeout-ms, timeout-ms
         bind out-cap, out-cap
         wait true
@@ -978,6 +1109,22 @@ task run-wasm-sandboxed, mark async
         bind code, proxy-handle.code
         bind error, proxy-handle.error
 
+  firm token-directory, prepare-runner-proxy-token-directory(proxy-handle.token, wait true)
+
+  case is-absent(token-directory)
+    stop-wasi-http-proxy proxy-handle, wait true
+
+    back
+      make wasm-run-result
+        bind ok, false
+        bind exit-code, 2
+        bind stdout, ''
+        bind stderr, ''
+        bind truncated, false
+        bind timed-out, false
+        bind code, 'sandbox/proxy-token-channel-failed'
+        bind error, 'failed to create private 0700/0600 proxy token channel'
+
   firm proxy-argv
     build-wasmtime-args-with-proxy
       bind wasm-path, wasm-path
@@ -985,13 +1132,17 @@ task run-wasm-sandboxed, mark async
       bind program-args, program-args
       bind proxy-url, proxy-handle.proxy-url
       bind proxy-token, proxy-handle.token
+      bind proxy-token-directory, token-directory
+  firm proxy-environment, build-wasmtime-proxy-environment(proxy-handle.token)
   firm outcome
     execute-wasmtime-process
       bind tool-path, tool-path
       bind argv, proxy-argv
+      bind child-environment, proxy-environment
       bind timeout-ms, timeout-ms
       bind out-cap, out-cap
       wait true
 
+  cleanup-runner-proxy-token-directory token-directory, wait true
   stop-wasi-http-proxy proxy-handle, wait true
   back outcome

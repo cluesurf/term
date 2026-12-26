@@ -1,0 +1,474 @@
+# Negative-dependency bucket tracking for incremental
+# compilation.
+#
+# Tracks `presence-state` (`absent` or `present(digest)`) keyed
+# by a canonical SHA-256 `candidate-bucket` hash covering four
+# lookup namespaces:
+#
+# - `implementation`: trait/mask conformance implementations for a type
+# - `method`: receiver methods declared on a form
+# - `mask-member`: method or field members declared on a mask
+# - `public-export`: exported definitions exposed by a module
+#
+# Recording a negative lookup (`absent`) binds only the exact
+# querying `definition-id` to that hashed bucket. Adding a new
+# implementation, method, mask member, or export wakes ONLY the
+# prior lookups whose bucket transitioned from `absent` to
+# `present(digest)` (or changed its published digest), leaving
+# every unrelated definition untouched.
+mark stable
+
+load @fate/base/cryptography/digest
+  find digest-sha256-text, name negative-bucket-sha256-text
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+  find sort, name negative-bucket-sort
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/ordering
+  find from-texts, name negative-bucket-compare-texts
+
+# Lookup namespace for a negative-dependency candidate bucket.
+form negative-bucket-kind, mark text
+  case implementation
+  case method
+  case mask-member
+  case public-export
+
+# Observed or published presence state for one candidate bucket.
+form presence-state
+  case absent
+  case present
+    link digest, like text
+
+# Canonical content-addressed bucket key for negative lookups.
+form candidate-bucket
+  link kind, like negative-bucket-kind
+  link scope-key, like text
+  link member-name, like text
+  link bucket-hash, like text
+
+# Tracked state and dependent subscribers for one candidate
+# bucket.
+form negative-dependency-entry
+  link bucket, like candidate-bucket
+  link state, like presence-state
+  link subscribers, like list text
+
+# Exact wakeup set emitted when a candidate bucket changes
+# state.
+form negative-dependency-invalidation
+  link bucket-hash, like text
+  link state-changed, like boolean
+  link transitioned-from-absent, like boolean
+  link transitioned-to-absent, like boolean
+  link woken-definitions, like list text
+
+# Shared index mapping hashed candidate buckets to presence
+# states and subscribed `definition-id` keys, plus reverse
+# per-definition lookup tables for O(K) subscription cleanup.
+form negative-dependency-index, mark shared
+  link entries, like hash text, negative-dependency-entry
+  link definition-buckets, like hash text, list(text)
+  link total-lookups, like number
+  link total-wakeups, like number
+
+# Canonical text label for one `negative-bucket-kind`.
+task bucket-kind-label
+  take kind, like negative-bucket-kind
+  like text
+
+  sift kind
+    case implementation
+      back 'implementation'
+    case method
+      back 'method'
+    case mask-member
+      back 'mask-member'
+    case public-export
+      back 'public-export'
+
+# Compute the deterministic SHA-256 hash of a candidate bucket
+# triple.
+task make-candidate-bucket
+  take kind, like negative-bucket-kind
+  take scope-key, like text
+  take member-name, like text
+  like candidate-bucket
+
+  firm kind-text, bucket-kind-label(kind)
+  firm scope-length, scope-key.length
+  firm member-length, member-name.length
+
+  firm composite
+    'negative-bucket-v1|{kind-text}|{scope-length}:{scope-key}|{member-length}:{member-name}'
+
+  firm digest, negative-bucket-sha256-text(composite)
+
+  back
+    make candidate-bucket
+      bind kind
+      bind scope-key
+      bind member-name
+      bind bucket-hash, digest
+
+# Construct an `absent` presence state.
+task make-absent-presence
+  like presence-state
+  back make presence-state.absent
+
+# Construct a `present(digest)` presence state.
+task make-present-presence
+  take digest, like text
+  like presence-state
+
+  back
+    make presence-state.present
+      bind digest
+
+# Return true when `state` is `absent`.
+task is-presence-absent
+  take state, like presence-state
+  like boolean
+
+  sift state
+    case absent
+      back true
+    case present
+      back false
+
+# Structural equality for two `presence-state` values.
+task presence-states-same
+  take left, like presence-state
+  take right, like presence-state
+  like boolean
+
+  sift left
+    case absent
+      sift right
+        case absent
+          back true
+        case present
+          back false
+
+    case present
+      take digest, name left-digest
+
+      sift right
+        case absent
+          back false
+        case present
+          take digest, name right-digest
+          back is-same(left-digest, right-digest)
+
+# Create an empty shared `negative-dependency-index`.
+task make-negative-dependency-index
+  like negative-dependency-index
+
+  flex empty-entries, like hash text, negative-dependency-entry
+    make hash
+
+  flex empty-buckets, like hash text, list(text)
+    make hash
+
+  back
+    make negative-dependency-index
+      bind entries, empty-entries
+      bind definition-buckets, empty-buckets
+      bind total-lookups, 0
+      bind total-wakeups, 0
+
+# Sort and deduplicate a text list in O(N log N) with zero
+# quadratic scans.
+task unique-sorted-bucket-texts, mark private
+  take items, like list text
+  like list text
+
+  case is-maximum(items.length, 1)
+    back items
+
+  firm ordered, negative-bucket-sort(items, negative-bucket-compare-texts)
+
+  flex result, like list text
+    make list
+
+  flex previous, ''
+  flex has-previous, false
+
+  walk ordered
+    take item
+
+    flex include-item, true
+
+    case has-previous
+      case is-same(item, previous)
+        save include-item, false
+
+    case include-item
+      result.push(item)
+
+      save previous, item
+      save has-previous, true
+
+  back result
+
+# Append `value` to `items` only when absent, using a hash set
+# for O(N) dedup.
+task append-unique-text, mark private
+  take items, like list text
+  take value, like text
+  like list text
+
+  flex seen, like hash text, boolean
+    make hash
+
+  flex updated, like list text
+    make list
+
+  walk items
+    take existing
+
+    case not(seen.has(existing))
+      seen.set(existing, true)
+      updated.push(existing)
+
+  case not(seen.has(value))
+    updated.push(value)
+
+  back updated
+
+# Remove every occurrence of `target` from `items` in O(N).
+task remove-matching-text, mark private
+  take items, like list text
+  take target, like text
+  like list text
+
+  flex filtered, like list text
+    make list
+
+  walk items
+    take existing
+
+    case is-different(existing, target)
+      filtered.push(existing)
+
+  back filtered
+
+# Record that `definition-id` observed `observed-state` for
+# `bucket`. Returns true when a new subscription edge was
+# registered.
+task record-negative-lookup
+  take index, like negative-dependency-index
+  take definition-id, like text
+  take bucket, like candidate-bucket
+  take observed-state, like presence-state
+  like boolean
+
+  save index.total-lookups, add(index.total-lookups, 1)
+  firm key, bucket.bucket-hash
+
+  flex previous-subscribers, like list text
+    make list
+
+  flex current-state, observed-state
+
+  case index.entries.has(key)
+    firm found, index.entries.get(key)
+    save previous-subscribers, found.subscribers
+    save current-state, found.state
+
+  firm next-subscribers
+    append-unique-text(previous-subscribers, definition-id)
+
+  firm added-subscriber
+    is-above(next-subscribers.length, previous-subscribers.length)
+
+  firm updated-entry
+    make negative-dependency-entry
+      bind bucket
+      bind state, current-state
+      bind subscribers, next-subscribers
+
+  index.entries.set(key, updated-entry)
+
+  flex empty-bucket-list, like list text
+    make list
+
+  firm existing-buckets
+    index.definition-buckets.get-or(definition-id, empty-bucket-list)
+
+  firm next-buckets, append-unique-text(existing-buckets, key)
+
+  index.definition-buckets.set(definition-id, next-buckets)
+  back added-subscriber
+
+# Publish a new `presence-state` for `bucket` and return ONLY
+# the exact subscribed definitions that must wake because the
+# bucket changed state.
+task publish-bucket-state
+  take index, like negative-dependency-index
+  take bucket, like candidate-bucket
+  take next-state, like presence-state
+  like negative-dependency-invalidation
+
+  firm key, bucket.bucket-hash
+
+  flex empty-woken, like list text
+    make list
+
+  case not(index.entries.has(key))
+    firm fresh-entry
+      make negative-dependency-entry
+        bind bucket
+        bind state, next-state
+        bind subscribers, empty-woken
+
+    index.entries.set(key, fresh-entry)
+
+    back
+      make negative-dependency-invalidation
+        bind bucket-hash, key
+        bind state-changed, false
+        bind transitioned-from-absent, false
+        bind transitioned-to-absent, false
+        bind woken-definitions, empty-woken
+
+  firm existing, index.entries.get(key)
+  firm previous-state, existing.state
+
+  case presence-states-same(previous-state, next-state)
+    back
+      make negative-dependency-invalidation
+        bind bucket-hash, key
+        bind state-changed, false
+        bind transitioned-from-absent, false
+        bind transitioned-to-absent, false
+        bind woken-definitions, empty-woken
+
+  firm updated-entry
+    make negative-dependency-entry
+      bind bucket, existing.bucket
+      bind state, next-state
+      bind subscribers, existing.subscribers
+
+  index.entries.set(key, updated-entry)
+
+  firm woken, unique-sorted-bucket-texts(existing.subscribers)
+
+  firm from-absent
+    and
+      is-presence-absent(previous-state)
+      not(is-presence-absent(next-state))
+
+  firm to-absent
+    and
+      not(is-presence-absent(previous-state))
+      is-presence-absent(next-state)
+
+  save index.total-wakeups, add(index.total-wakeups, woken.length)
+
+  back
+    make negative-dependency-invalidation
+      bind bucket-hash, key
+      bind state-changed, true
+      bind transitioned-from-absent, from-absent
+      bind transitioned-to-absent, to-absent
+      bind woken-definitions, woken
+
+# Publish a `present(digest)` transition for `bucket`.
+task publish-bucket-present
+  take index, like negative-dependency-index
+  take bucket, like candidate-bucket
+  take digest, like text
+  like negative-dependency-invalidation
+
+  back
+    publish-bucket-state
+      bind index
+      bind bucket
+      bind next-state, make-present-presence(digest)
+
+# Publish an `absent` transition for `bucket`.
+task publish-bucket-absent
+  take index, like negative-dependency-index
+  take bucket, like candidate-bucket
+  like negative-dependency-invalidation
+
+  back
+    publish-bucket-state
+      bind index
+      bind bucket
+      bind next-state, make-absent-presence()
+
+# Unsubscribe `definition-id` from every candidate bucket it
+# previously queried (used before re-checking or when removing a
+# definition).
+task clear-definition-negative-lookups
+  take index, like negative-dependency-index
+  take definition-id, like text
+  like number
+
+  case not(index.definition-buckets.has(definition-id))
+    back 0
+
+  flex empty-list, like list text
+    make list
+
+  firm bucket-keys
+    index.definition-buckets.get-or(definition-id, empty-list)
+
+  flex cleared-count, 0
+
+  walk bucket-keys
+    take key
+
+    case index.entries.has(key)
+      firm existing, index.entries.get(key)
+
+      firm remaining
+        remove-matching-text(existing.subscribers, definition-id)
+
+      firm updated-entry
+        make negative-dependency-entry
+          bind bucket, existing.bucket
+          bind state, existing.state
+          bind subscribers, remaining
+
+      index.entries.set(key, updated-entry)
+
+      save cleared-count, add(cleared-count, 1)
+
+  index.definition-buckets.remove(definition-id)
+  back cleared-count
+
+# Look up the current `presence-state` of a hashed candidate
+# bucket.
+task lookup-bucket-presence
+  take index, like negative-dependency-index
+  take bucket-hash, like text
+  like maybe presence-state
+
+  case index.entries.has(bucket-hash)
+    firm existing, index.entries.get(bucket-hash)
+    back make some, existing.state
+
+  back make none
+
+# Count how many definitions currently subscribe to
+# `bucket-hash`.
+task negative-bucket-subscriber-count
+  take index, like negative-dependency-index
+  take bucket-hash, like text
+  like number
+
+  case index.entries.has(bucket-hash)
+    firm existing, index.entries.get(bucket-hash)
+    back existing.subscribers.length
+
+  back 0

@@ -1,5 +1,9 @@
-// minimal-shim-ok: thin Apple CryptoKit/CommonCrypto/Security (and Linux swift-crypto) bindings returning non-trapping outcomes
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 #if canImport(CryptoKit)
 import CryptoKit
 #elseif canImport(Crypto)
@@ -12,50 +16,22 @@ import CommonCrypto
 import Security
 #endif
 
-// Extended cryptographic primitives over Apple CryptoKit, CommonCrypto, and Security
-// (with portable #if canImport guards for Linux Swift). Zero try!, precondition, or
-// fatalError traps on untrusted inputs. Reached only through @fate/base/cryptography/*.
+// Extended cryptographic primitives over CryptoKit, CommonCrypto, and Security (zero traps).
 enum cryptography {
     struct BytesOutcome {
-        let failed: Bool
-        let message: String
-        let value: Data
-
-        static func ok(_ value: Data) -> BytesOutcome {
-            return BytesOutcome(failed: false, message: "", value: value)
-        }
-
-        static func err(_ message: String) -> BytesOutcome {
-            return BytesOutcome(failed: true, message: message, value: Data())
-        }
+        let failed: Bool; let message: String; let value: Data
+        static func ok(_ value: Data) -> BytesOutcome { BytesOutcome(failed: false, message: "", value: value) }
+        static func err(_ message: String) -> BytesOutcome { BytesOutcome(failed: true, message: message, value: Data()) }
     }
-
     struct TextOutcome {
-        let failed: Bool
-        let message: String
-        let value: String
-
-        static func ok(_ value: String) -> TextOutcome {
-            return TextOutcome(failed: false, message: "", value: value)
-        }
-
-        static func err(_ message: String) -> TextOutcome {
-            return TextOutcome(failed: true, message: message, value: "")
-        }
+        let failed: Bool; let message: String; let value: String
+        static func ok(_ value: String) -> TextOutcome { TextOutcome(failed: false, message: "", value: value) }
+        static func err(_ message: String) -> TextOutcome { TextOutcome(failed: true, message: message, value: "") }
     }
-
     struct TextListOutcome {
-        let failed: Bool
-        let message: String
-        let value: [String]
-
-        static func ok(_ value: [String]) -> TextListOutcome {
-            return TextListOutcome(failed: false, message: "", value: value)
-        }
-
-        static func err(_ message: String) -> TextListOutcome {
-            return TextListOutcome(failed: true, message: message, value: [])
-        }
+        let failed: Bool; let message: String; let value: [String]
+        static func ok(_ value: [String]) -> TextListOutcome { TextListOutcome(failed: false, message: "", value: value) }
+        static func err(_ message: String) -> TextListOutcome { TextListOutcome(failed: true, message: message, value: []) }
     }
 
     static func isError(_ outcome: BytesOutcome) -> Bool { return outcome.failed }
@@ -481,9 +457,24 @@ enum cryptography {
         return .err("scrypt is not provided by Apple CryptoKit/CommonCrypto; use PBKDF2 or link libscrypt")
     }
 
+    static func zeroizeBytesInPlace(_ buffer: inout Data) {
+        let count = buffer.count
+        guard count > 0 else { return }
+        buffer.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            #if canImport(Darwin)
+            _ = memset_s(base, count, 0, count)
+            #elseif canImport(Glibc)
+            explicit_bzero(base, count)
+            #else
+            base.initializeMemory(as: UInt8.self, repeating: 0, count: count)
+            #endif
+        }
+    }
+
     static func zeroizeBytes(_ buffer: Data) -> Data {
         var target = buffer
-        if !target.isEmpty { target.resetBytes(in: 0..<target.count) }
+        zeroizeBytesInPlace(&target)
         return target
     }
 

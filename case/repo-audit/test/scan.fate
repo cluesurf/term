@@ -1,0 +1,376 @@
+# Deterministic test suite for `repo-audit`.
+#
+# Injects a pure in-memory `source-reader` capability so every
+# test runs with zero filesystem I/O and identical output across
+# all backends.
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+  find sort
+
+load @fate/base/ordering
+  find from-texts
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find contains
+
+load @/report
+  find parse-output-format
+  find render-audit-report
+
+load @/scan
+  find audit-failure
+  find audit-repository
+  find clamp-file-budget
+  find compute-relative-depth
+  find default-audit-policy
+  find make-audit-failure
+  find make-audit-policy
+  find source-reader
+  find validate-audit-policy
+
+# Pure in-memory `source-reader` test double with zero disk I/O.
+form memory-source-reader
+  link files, like hash text, text
+  wear source-reader
+    task list-source-paths
+      take self
+      take root-path, like text
+      take maximum-depth, like number
+      like result list(text), audit-failure
+
+      case is-absent(root-path)
+        back
+          make error
+            bind value
+              make-audit-failure
+                bind reason-code, 'missing-root-path'
+                bind target-path, root-path
+                bind detail, 'root-path cannot be empty'
+
+      case is-below(maximum-depth, 0)
+        back
+          make error
+            bind value
+              make-audit-failure
+                bind reason-code, 'invalid-maximum-depth'
+                bind target-path, root-path
+                bind detail, 'maximum-depth cannot be negative'
+
+      flex paths, like list text
+        make list
+
+      walk self.files.keys()
+        take key
+
+        paths.push(key)
+
+      back
+        make okay
+          bind value, sort(paths, from-texts)
+    task read-source-text
+      take self
+      take file-path, like text
+      like result text, audit-failure
+
+      case not(self.files.has(file-path))
+        back
+          make error
+            bind value
+              make-audit-failure
+                bind reason-code, 'missing-memory-file'
+                bind target-path, file-path
+                bind detail, 'file is absent from in-memory fixture'
+
+      back
+        make okay
+          bind value, self.files.get(file-path)
+
+task make-fixture-reader, mark private
+  take entries, like hash text, text
+  like memory-source-reader
+
+  back
+    make memory-source-reader
+      bind files, entries
+
+firm clean-service-source
+  text
+    load @fate/base/list
+      find list
+
+    mold missing-record, like defect
+      bind note, 'record does not exist'
+      bind mark, 404
+      link key, like text
+
+    mask storage-reader
+      task fetch-item
+        take self
+        take key, like text
+        like text
+
+    task load-greeting
+      need storage-reader
+      take key, like text
+      like text
+
+      back key
+
+firm risky-module-source
+  text
+    load @fate/base/text
+      find trim
+
+    task bypass-checks
+      mark unsafe
+      need raw-socket
+      take payload, like dynamic
+      like text
+
+      feed host
+        halt 'raw string failure'
+
+    task host-escape
+      like text
+
+      role rust
+        "escaped"
+
+firm deep-helper-source
+  text
+    task double-count
+      take value, like number
+      like number
+
+      back multiply(value, 2)
+
+test 'audits a clean capability-scoped codebase with zero disk access'
+  flex files, like hash text, text
+    make hash
+
+  files.set('code/service.fate', clean-service-source)
+  files.set('code/helper.fate', deep-helper-source)
+  files.set('readme.md', '# ignored non-fate file')
+
+  firm reader, make-fixture-reader(files)
+  firm policy, default-audit-policy()
+
+  firm outcome
+    audit-repository
+      bind reader
+      bind root-path, 'memory://clean-repo'
+      bind policy
+
+  sift outcome
+    case error
+      want false
+
+    case okay
+      take value, name report
+
+      want
+        and
+          is-same(report.scanned-file-count, 2)
+          is-same(report.skipped-file-count, 0)
+          is-same(report.violation-count, 0)
+          is-same(report.warning-count, 0)
+          is-same(report.unique-capabilities.length, 1)
+          is-same(report.unique-capabilities.get(0), 'storage-reader')
+
+test 'detects unsafe, inline host, bare halt, and disallowed capabilities'
+  flex files, like hash text, text
+    make hash
+
+  files.set('code/risky.fate', risky-module-source)
+
+  flex allowed, like list text
+    make list
+
+  allowed.push('storage-reader')
+
+  firm policy
+    make-audit-policy
+      bind maximum-files, 50
+      bind maximum-depth, 4
+      bind forbid-unsafe, true
+      bind forbid-inline-host, true
+      bind require-structured-halt, true
+      bind allowed-capabilities, allowed
+
+  firm reader, make-fixture-reader(files)
+
+  firm outcome
+    audit-repository
+      bind reader
+      bind root-path, 'memory://risky-repo'
+      bind policy
+
+  sift outcome
+    case error
+      want false
+
+    case okay
+      take value, name report
+
+      want
+        and
+          is-same(report.scanned-file-count, 1)
+          is-same(report.violation-count, 4)
+          is-same(report.warning-count, 2)
+
+      firm rendered-json, render-audit-report(report, make json)
+
+      want
+        and
+          contains(rendered-json, '"ruleCode": "CAP001"')
+          contains(rendered-json, '"ruleCode": "CAP002"')
+          contains(rendered-json, '"ruleCode": "CAP003"')
+          contains(rendered-json, '"ruleCode": "CAP004"')
+          contains(rendered-json, '"ruleCode": "CAP005"')
+          contains(rendered-json, '"ruleCode": "CAP006"')
+
+test 'enforces maximum-files budget and maximum-depth bounds deterministically'
+  flex files, like hash text, text
+    make hash
+
+  files.set('alpha.fate', deep-helper-source)
+  files.set('beta.fate', deep-helper-source)
+  files.set('nested/gamma.fate', deep-helper-source)
+  files.set('a/b/c/too-deep.fate', deep-helper-source)
+
+  flex empty-allowed, like list text
+    make list
+
+  firm policy
+    make-audit-policy
+      bind maximum-files, 2
+      bind maximum-depth, 1
+      bind forbid-unsafe, true
+      bind forbid-inline-host, true
+      bind require-structured-halt, true
+      bind allowed-capabilities, empty-allowed
+
+  firm reader, make-fixture-reader(files)
+
+  firm outcome
+    audit-repository
+      bind reader
+      bind root-path, 'memory://bounded-repo'
+      bind policy
+
+  sift outcome
+    case error
+      want false
+
+    case okay
+      take value, name report
+
+      want
+        and
+          is-same(report.scanned-file-count, 2)
+          is-same(report.skipped-file-count, 1)
+          is-same(report.files.get(0).path, 'alpha.fate')
+          is-same(report.files.get(1).path, 'beta.fate')
+
+test 'rejects invalid policy bounds with structured audit-failure'
+  flex empty-allowed, like list text
+    make list
+
+  firm bad-files-policy
+    make-audit-policy
+      bind maximum-files, 0
+      bind maximum-depth, 2
+      bind forbid-unsafe, true
+      bind forbid-inline-host, true
+      bind require-structured-halt, true
+      bind allowed-capabilities, empty-allowed
+
+  sift validate-audit-policy(bad-files-policy)
+    case okay
+      want false
+    case error
+      take value, name failure
+      want is-same(failure.reason-code, 'invalid-maximum-files')
+
+  firm bad-depth-policy
+    make-audit-policy
+      bind maximum-files, 10
+      bind maximum-depth, -1
+      bind forbid-unsafe, true
+      bind forbid-inline-host, true
+      bind require-structured-halt, true
+      bind allowed-capabilities, empty-allowed
+
+  sift validate-audit-policy(bad-depth-policy)
+    case okay
+      want false
+    case error
+      take value, name failure
+      want is-same(failure.reason-code, 'invalid-maximum-depth')
+
+test 'renders deterministic Markdown and JSON reports through lace'
+  flex files, like hash text, text
+    make hash
+
+  files.set('code/service.fate', clean-service-source)
+
+  firm reader, make-fixture-reader(files)
+  firm policy, default-audit-policy()
+
+  firm outcome
+    audit-repository
+      bind reader
+      bind root-path, 'memory://demo'
+      bind policy
+
+  sift outcome
+    case error
+      want false
+
+    case okay
+      take value, name report
+
+      firm markdown-text, render-audit-report(report, make markdown)
+      firm json-text, render-audit-report(report, make json)
+
+      want
+        and
+          contains(markdown-text, '# Repository Capability Audit')
+          contains(markdown-text, '- `storage-reader`')
+          contains(markdown-text, '### `code/service.fate`')
+          contains(json-text, '"rootPath": "memory://demo"')
+          contains(json-text, '"uniqueCapabilities": ["storage-reader"]')
+          contains(json-text, '"violationCount": 0')
+
+  sift parse-output-format('xml')
+    case okay
+      want false
+    case error
+      take value, name format-failure
+      want is-same(format-failure.reason-code, 'unknown-output-format')
+
+test 'clamp-file-budget and compute-relative-depth satisfy boundary invariants'
+  firm within-budget
+    clamp-file-budget
+      bind discovered-count, 3
+      bind maximum-files, 10
+
+  firm over-budget
+    clamp-file-budget
+      bind discovered-count, 25
+      bind maximum-files, 10
+
+  want
+    and
+      is-same(within-budget, 3)
+      is-same(over-budget, 10)
+      is-same(compute-relative-depth('main.fate'), 0)
+      is-same(compute-relative-depth('code/scan.fate'), 1)
+      is-same(compute-relative-depth('code/nested/scan.fate'), 2)

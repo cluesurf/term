@@ -16,11 +16,28 @@
 #   granted capabilities, command arguments, virtual clock ticks, exit code,
 #   fuel consumed, and SHA-256 digests of standard output and standard error.
 
+load @fate/base/hash
+  find hash
+
 load @fate/base/list
   find list
 
 load @fate/base/boolean
   find not
+
+load @fate/base/environment
+  find variable, name sandbox-env-variable
+
+load @fate/base/file
+  find remove, name sandbox-remove-file
+  find remove-options, name sandbox-remove-options
+  find write, name sandbox-write-file
+
+load @fate/base/file/permission
+  find write, name sandbox-write-permission
+
+load @fate/base/file/temporary
+  find make, name sandbox-make-temporary
 
 load @fate/base/float
   find to-decimal
@@ -63,7 +80,8 @@ load @fate/base/process/run
   find command-absence
   find command-timeout
 
-load @fate/command/work/sandbox/wasm/http-proxy
+load ./http-proxy
+  find is-dangerous-sandbox-environment-key, name sandbox-is-dangerous-env-key
   find make-wasi-proxy-configuration
   find start-wasi-http-proxy
   find stop-wasi-http-proxy
@@ -137,6 +155,11 @@ form wasm-sandbox-command
   link code, like text
   link error, like text
   link violations, like list, like wasm-sandbox-violation
+  link environment
+    like hash
+      like text
+      like text
+    fall make hash
 
 # Stage 5 cryptographic execution transcript for deterministic
 # replay.
@@ -1521,6 +1544,14 @@ task validate-wasm-sandbox-policy
         bind field-name, 'environment-grants.name'
         bind message, 'environment variable name "{grant.name}" is invalid'
 
+    case sandbox-is-dangerous-env-key(grant.name)
+      push-violation
+        bind violations, violations
+        bind violation-code, 'sandbox/dangerous-environment-name'
+        bind stage-number, 4
+        bind field-name, 'environment-grants.name'
+        bind message, 'dangerous loader or runtime environment variable "{grant.name}" is denied'
+
     case has-control-rune(grant.value)
       push-violation
         bind violations, violations
@@ -1969,6 +2000,7 @@ task build-wasm-sandbox-command
       bind policy, policy
       bind program-arguments, program-arguments
   firm capabilities, collect-granted-capabilities(policy)
+  firm child-environment, build-wasm-sandbox-environment('')
 
   back
     make wasm-sandbox-command
@@ -1979,6 +2011,7 @@ task build-wasm-sandbox-command
       bind code, 'okay'
       bind error, ''
       bind violations, violations
+      bind environment, child-environment
 
 task sandbox-has-control-octet, mark private
   take raw-value, like text
@@ -2048,16 +2081,51 @@ task redact-wasm-proxy-arguments, mark private
 
   back redacted
 
+# Build a scrubbed child environment for `wasmtime` (`clear-environment: true`)
+# carrying ONLY a safe `PATH` and, when non-empty, `FATE_WASI_HTTP_PROXY_TOKEN`
+# so the ephemeral secret never appears in process `argv` (`ps` / `/proc/cmdline`).
+task build-wasm-sandbox-environment
+  take proxy-token, like text
+  like hash
+    like text
+    like text
+
+  flex child-environment
+    like hash
+      like text
+      like text
+    make hash
+
+  firm host-path, trim(sandbox-env-variable('PATH'))
+
+  fork
+    case and(is-present(host-path), not(sandbox-has-control-octet(host-path)))
+      child-environment.set('PATH', host-path)
+    miss
+      child-environment.set('PATH', '/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin')
+
+  firm cleaned-token, trim(proxy-token)
+
+  case and(is-present(cleaned-token), is-valid-proxy-token(cleaned-token))
+    child-environment.set('FATE_WASI_HTTP_PROXY_TOKEN', cleaned-token)
+
+  back child-environment
+
 # Build the hardened `wasmtime` CLI argv array wired to a
 # host-side loopback WASI-HTTP allowlist proxy (`127.0.0.1:<port>`)
 # and ephemeral per-run bearer token. NEVER emits `-S http=y`,
-# `--inherit-network`, or `--inherit-env`.
+# `--inherit-network`, `--inherit-env`, or raw proxy secret
+# tokens in `argv`; passes `FATE_WASI_HTTP_PROXY_TOKEN` solely
+# via bare-name env forwarding from the scrubbed `envp` (and an
+# optional `0700`/`0600` read-only mounted token file).
 task build-wasm-sandbox-arguments-with-proxy
   take module-path, like text
   take policy, like wasm-sandbox-policy
   take program-arguments, like list, like text
   take proxy-url, like text
   take proxy-token, like text
+  take proxy-token-directory, like text
+    fall ''
   like list, like text
 
   flex arguments, like list, like text
@@ -2108,12 +2176,19 @@ task build-wasm-sandbox-arguments-with-proxy
       allowed-endpoints.push('{grant.protocol}://{grant.host}:{grant.port}')
 
     firm cleaned-proxy-url, trim(proxy-url)
-    firm cleaned-proxy-token, trim(proxy-token)
+    firm cleaned-token-directory, trim(proxy-token-directory)
 
     arguments.push('--env')
     arguments.push('FATE_WASI_HTTP_PROXY={cleaned-proxy-url}')
     arguments.push('--env')
-    arguments.push('FATE_WASI_HTTP_PROXY_TOKEN={cleaned-proxy-token}')
+    arguments.push('FATE_WASI_HTTP_PROXY_TOKEN')
+
+    case and(is-present(cleaned-token-directory), is-safe-wasi-path(cleaned-token-directory, true))
+      arguments.push('--dir')
+      arguments.push('{cleaned-token-directory}::/run/fate-proxy::ro')
+      arguments.push('--env')
+      arguments.push('FATE_WASI_HTTP_PROXY_TOKEN_FILE=/run/fate-proxy/token')
+
     arguments.push('--env')
     arguments.push('TERM_SANDBOX_ALLOWED_NETWORK={allowed-endpoints.join(',')}')
 
@@ -2147,6 +2222,8 @@ task build-wasm-sandbox-command-with-proxy
   take runtime-path, like text
   take proxy-url, like text
   take proxy-token, like text
+  take proxy-token-directory, like text
+    fall ''
   like wasm-sandbox-command
 
   flex empty-arguments, like list, like text
@@ -2261,7 +2338,9 @@ task build-wasm-sandbox-command-with-proxy
       bind program-arguments, program-arguments
       bind proxy-url, proxy-url
       bind proxy-token, proxy-token
+      bind proxy-token-directory, proxy-token-directory
   firm capabilities, collect-granted-capabilities(policy)
+  firm child-environment, build-wasm-sandbox-environment(proxy-token)
 
   back
     make wasm-sandbox-command
@@ -2272,6 +2351,7 @@ task build-wasm-sandbox-command-with-proxy
       bind code, 'okay'
       bind error, ''
       bind violations, violations
+      bind environment, child-environment
 
 # ---- Stage 5 Execution Transcript ----
 
@@ -2487,6 +2567,61 @@ task failed-sandbox-outcome, mark private
       bind transcript, fail-transcript
       bind violations, violations
 
+task prepare-sandbox-proxy-token-directory
+  mark async
+  mark private
+  take proxy-token, like text
+  like text
+
+  fork
+    mark unsafe
+    firm token-directory
+      sandbox-make-temporary
+        bind kind, 'directory'
+        bind prefix, 'fate-wasm-proxy-token-'
+        bind suffix, ''
+        wait true
+    sandbox-write-permission
+      bind path, token-directory
+      bind mode, 448
+      wait true
+    firm token-file, '{token-directory}/token'
+    sandbox-write-file
+      bind path, token-file
+      bind data, proxy-token
+      wait true
+    sandbox-write-permission
+      bind path, token-file
+      bind mode, 384
+      wait true
+    back token-directory
+
+  halt take
+    take problem
+    back ''
+
+task cleanup-sandbox-proxy-token-directory
+  mark async
+  mark private
+  take token-directory, like text
+
+  case is-absent(token-directory)
+    back
+
+  fork
+    mark unsafe
+    firm removal-options
+      make sandbox-remove-options
+        bind recursive, true
+        bind force, true
+    sandbox-remove-file
+      bind path, token-directory
+      bind options, removal-options
+      wait true
+
+  halt take
+    take problem
+
 task execute-wasm-sandbox-command
   mark async
   mark private
@@ -2503,12 +2638,14 @@ task execute-wasm-sandbox-command
   fork
     mark unsafe
     firm process-result
-      call run-process
+      run-process
         bind command, command.executable
         bind argument-list, command.arguments
         bind directory, ''
+        bind environment, command.environment
         bind limit, policy.timeout-milliseconds
         bind group, true
+        bind clear-environment, true
         wait true
     firm capped-output
       cap-stream-bytes(process-result.output, policy.maximum-output-bytes)
@@ -2793,6 +2930,34 @@ task run-wasm-sandbox, mark async
         bind error-message, proxy-handle.error
         bind violations, bind-violations
 
+  firm token-directory, prepare-sandbox-proxy-token-directory(proxy-handle.token, wait true)
+
+  case is-absent(token-directory)
+    stop-wasi-http-proxy proxy-handle, wait true
+
+    flex channel-violations, like list, like wasm-sandbox-violation
+      make list
+    flex empty-channel-arguments, like list, like text
+      make list
+
+    push-violation
+      bind violations, channel-violations
+      bind violation-code, 'sandbox/proxy-token-channel-failed'
+      bind stage-number, 4
+      bind field-name, 'network-grants'
+      bind message, 'failed to create private 0700/0600 proxy token channel'
+
+    back
+      failed-sandbox-outcome
+        bind module-path, module-path
+        bind policy, policy
+        bind command-arguments, empty-channel-arguments
+        bind program-arguments, program-arguments
+        bind exit-code, 2
+        bind error-code, 'sandbox/proxy-token-channel-failed'
+        bind error-message, 'failed to create private 0700/0600 proxy token channel'
+        bind violations, channel-violations
+
   firm proxy-command
     build-wasm-sandbox-command-with-proxy
       bind module-path, module-path
@@ -2801,8 +2966,10 @@ task run-wasm-sandbox, mark async
       bind runtime-path, runtime-path
       bind proxy-url, proxy-handle.proxy-url
       bind proxy-token, proxy-handle.token
+      bind proxy-token-directory, token-directory
 
   case not(proxy-command.okay)
+    cleanup-sandbox-proxy-token-directory token-directory, wait true
     stop-wasi-http-proxy proxy-handle, wait true
 
     back
@@ -2826,5 +2993,6 @@ task run-wasm-sandbox, mark async
       bind program-arguments, program-arguments
       wait true
 
+  cleanup-sandbox-proxy-token-directory token-directory, wait true
   stop-wasi-http-proxy proxy-handle, wait true
   back outcome

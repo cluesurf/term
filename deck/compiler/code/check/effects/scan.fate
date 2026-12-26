@@ -1,0 +1,1593 @@
+# AST capability graph extraction for typed effects (`mask`,
+# `need`, `feed`, `host`, row-polymorphic callback arguments,
+# parallel shareability boundaries, and lexical scope escape
+# detection).
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains
+  find ends-with
+  find index-of
+  find starts-with
+  find substring
+  find to-lower-case
+
+load @fate/compiler/compile/node
+  find expression
+  find statement
+  find type
+
+load @fate/compiler/compile/node/children
+  find node-children
+  find node-handle
+  find skip-carried
+
+load @fate/compiler/parser/diagnostic
+  find position
+  find span
+
+load ./cut-wire
+  find build-cut-wire-report
+  find cut-wire-frame
+  find cut-wire-report
+  find make-cut-wire-frame
+
+# Static descriptor of one declared effect `mask`.
+form capability-mask-spec
+  link name, like text
+  link operations, like list text
+  link shareable, like boolean
+  link scoped, like boolean
+  link span, like span
+
+# Static descriptor of one capability layer provider (`feed`
+# source or middleware wrapper).
+form capability-layer-spec
+  link name, like text
+  link provides, like text
+  link requires, like list text
+  link shareable, like boolean
+  link scoped, like boolean
+  link has-cleanup, like boolean
+  link order-index, like number
+  link span, like span
+
+# Scoped call edge recorded from a task to a callee together
+# with the active `feed` providers and parallel context at the
+# call.
+form capability-call-site
+  link callee, like text
+  link span, like span
+  link provided, like hash text, text
+  link uses-host, like boolean
+  link in-parallel, like boolean
+  link parallel-label, like text
+  link via-callback, like text
+
+# Recorded `host` authority reference inside a task body.
+form capability-host-site
+  link task-name, like text
+  link capability, like text
+  link file, like text
+  link span, like span
+
+# Per-program capability graph collected before reachability and
+# monomorphization planning.
+form capability-graph-summary
+  link masks, like hash text, capability-mask-spec
+  link layers, like hash text, capability-layer-spec
+  link layer-order, like list text
+  link direct-needs, like hash text, list(text)
+  link call-sites, like hash text, list(capability-call-site)
+  link host-sites, like list capability-host-site
+  link scoped-escapes, like list cut-wire-report
+  link callback-params, like hash text, list(text)
+  link task-spans, like hash text, span
+  link task-files, like hash text, text
+  link task-names, like list text
+
+# Mutable scan state used while walking one task body.
+form capability-body-scan, mark shared
+  link task-name, like text
+  link file, like text
+  link known-tasks, like hash text, boolean
+  link masks, like hash text, capability-mask-spec
+  link layers-by-name, like hash text, capability-layer-spec
+  link callback-params, like hash text, list(text)
+  link skip, like list text
+  link call-sites, like list capability-call-site
+  link host-sites, like list capability-host-site
+  link scoped-escapes, like list cut-wire-report
+  link direct-needs, like list text
+  link direct-need-index, like hash text, boolean
+
+# Build a `capability-layer-spec` for programmatic layer
+# planning and testing.
+task make-capability-layer-spec
+  take name, like text
+  take provides, like text
+  take requires, like list text
+  take shareable, like boolean
+    fall true
+  take scoped, like boolean
+    fall false
+  take has-cleanup, like boolean
+    fall true
+  take order-index, like number
+    fall -1
+  like capability-layer-spec
+
+  firm origin
+    make position
+      bind line, 0
+      bind column, 0
+
+  firm empty-span
+    make span
+      bind start, origin
+      bind end, origin
+
+  back
+    make capability-layer-spec
+      bind name
+      bind provides
+      bind requires
+      bind shareable
+      bind scoped
+      bind has-cleanup
+      bind order-index
+      bind span, empty-span
+
+# Whether a capability name is lexically scoped (such as an
+# arena or transaction handle) and forbidden from escaping its
+# `feed` block or crossing `spawn` / parallel `walk`.
+task is-scoped-capability-name
+  take capability-name, like text
+  like boolean
+
+  firm lowered, to-lower-case(capability-name)
+
+  back
+    or
+      is-same(lowered, 'arena')
+      is-same(lowered, 'transaction')
+      is-same(lowered, 'tx')
+      is-same(lowered, 'cursor')
+      is-same(lowered, 'session')
+      is-same(lowered, 'db-transaction')
+      starts-with(lowered, 'scoped-')
+      starts-with(lowered, 'scoped/')
+      ends-with(lowered, '-arena')
+      ends-with(lowered, '-transaction')
+      ends-with(lowered, '-cursor')
+      ends-with(lowered, '-lock')
+
+# Whether a capability is safe to share across `spawn` and
+# parallel `walk` boundaries given declared masks and layers.
+task is-capability-shareable
+  take capability-name, like text
+  take masks, like hash text, capability-mask-spec
+  take layers, like hash text, capability-layer-spec
+  like boolean
+
+  case is-scoped-capability-name(capability-name)
+    back false
+
+  case masks.has(capability-name)
+    firm mask-spec, masks.get(capability-name)
+    back and(mask-spec.shareable, not(mask-spec.scoped))
+
+  walk layers.keys()
+    take layer-key
+
+    firm layer-spec, layers.get(layer-key)
+
+    case is-same(layer-spec.provides, capability-name)
+      back and(layer-spec.shareable, not(layer-spec.scoped))
+
+  firm lowered, to-lower-case(capability-name)
+
+  case
+    or
+      contains(lowered, 'mutable')
+      contains(lowered, 'exclusive')
+      contains(lowered, 'non-shareable')
+
+    back false
+
+  back true
+
+# Whether a capability is lexically scoped given declared masks
+# and layers.
+task is-capability-scoped
+  take capability-name, like text
+  take masks, like hash text, capability-mask-spec
+  take layers, like hash text, capability-layer-spec
+  like boolean
+
+  case is-scoped-capability-name(capability-name)
+    back true
+  case masks.has(capability-name)
+    back masks.get(capability-name).scoped
+
+  walk layers.keys()
+    take layer-key
+
+    firm layer-spec, layers.get(layer-key)
+
+    case is-same(layer-spec.provides, capability-name)
+      back layer-spec.scoped
+
+  back false
+
+# Whether `task-name` is a root entry point allowed to supply
+# live `host` authority.
+task is-capability-entry-root
+  take task-name, like text
+  take explicit-entries, like list text
+  like boolean
+
+  walk explicit-entries
+    take entry-name
+
+    case is-same(entry-name, task-name)
+      back true
+
+  back
+    or
+      is-same(task-name, 'main')
+      is-same(task-name, 'test')
+      is-same(task-name, 'entry')
+      is-same(task-name, 'boot')
+      is-same(task-name, 'start')
+      starts-with(task-name, 'test-')
+      ends-with(task-name, '-test')
+
+# Copy a text-to-text hash map cleanly for cross-backend value
+# semantics.
+task copy-capability-text-map
+  take source, like hash text, text
+  like hash text, text
+
+  flex copied, like hash text, text
+    make hash
+
+  walk source.keys()
+    take key
+
+    save copied.{key}, source.get(key)
+
+  back copied
+
+task copy-capability-bool-map, mark private
+  take source, like hash text, boolean
+  like hash text, boolean
+
+  flex copied, like hash text, boolean
+    make hash
+
+  walk source.keys()
+    take key
+
+    save copied.{key}, source.get(key)
+
+  back copied
+
+task span-file-or-fallback, mark private
+  take at, like span
+  take fallback, like text
+  like text
+
+  sift at.file
+    case some
+      take written
+      back written
+    case none
+      back fallback
+
+task add-unique-need, mark private
+  take scan, like capability-body-scan
+  take capability, like text
+
+  case
+    or
+      is-absent(capability)
+      scan.direct-need-index.has(capability)
+
+    back
+
+  flex next-index, copy-capability-bool-map(scan.direct-need-index)
+  save next-index.{capability}, true
+  save scan.direct-need-index, next-index
+
+  scan.direct-needs.push(capability)
+
+task extract-capability-name-from-expression, mark private
+  take node, like expression
+  like text
+
+  sift node
+    case string
+      take value
+      back value
+    case variable
+      take name
+      back name
+
+    case member
+      take target
+      take name, name member-name
+
+      sift target
+        case variable
+          take name, name owner-name
+          back '{owner-name}.{member-name}'
+
+        # miss-safe: nested member targets degrade to the leaf
+        # member name for capability lookup
+        miss back member-name
+
+    # miss-safe: non-literal, non-variable expressions cannot
+    # statically name a capability tag
+    miss back ''
+
+task is-host-expression, mark private
+  take node, like expression
+  like boolean
+
+  sift node
+    case variable
+      take name
+
+      back
+        or
+          is-same(name, 'host')
+          is-same(name, 'ambient-host')
+
+    case member
+      take target
+
+      sift target
+        case variable
+          take name
+          back is-same(name, 'host')
+
+        # miss-safe: only direct `host.<cap>` targets denote
+        # host authority
+        miss back false
+
+    case call
+      take callee
+
+      sift callee
+        case variable
+          take name
+
+          back
+            or
+              is-same(name, 'host')
+              is-same(name, 'provide-host')
+              is-same(name, 'live-host')
+
+        # miss-safe: only named host constructors denote host
+        # authority
+        miss back false
+
+    # miss-safe: other expression forms cannot supply host
+    # authority
+    miss back false
+
+task is-scoped-handle-init, mark private
+  take init-expression, like expression
+  take capability-name, like text
+  like boolean
+
+  firm lowered-cap, to-lower-case(capability-name)
+
+  sift init-expression
+    case call
+      take callee
+
+      firm callee-text
+        to-lower-case(extract-capability-name-from-expression(callee))
+
+      back
+        or
+          contains(callee-text, lowered-cap)
+          starts-with(callee-text, 'acquire')
+          starts-with(callee-text, 'open-')
+          starts-with(callee-text, 'begin-')
+
+    case record
+      take name, name record-name
+      back contains(to-lower-case(record-name), lowered-cap)
+
+    # miss-safe: only calls or record constructors allocate
+    # scoped handles
+    miss back false
+
+task expression-references-any, mark private
+  take node, like expression
+  take watched, like hash text, boolean
+  like text
+
+  flex queue, like list node-handle
+    make list
+
+  queue.push
+    make node-handle.expression-handle
+      bind node
+
+  firm skip, skip-carried(make list)
+  firm limit, 8192
+  flex cursor, 0
+
+  walk case
+    and
+      is-below(cursor, queue.length)
+      is-below(cursor, limit)
+
+    firm current, queue.get(cursor)
+    save cursor, add(cursor, 1)
+
+    sift current
+      case expression-handle
+        take held
+
+        sift held
+          case variable
+            take name, name variable-name
+
+            case watched.has(variable-name)
+              back variable-name
+
+          # miss-safe: only variable references match watched
+          # scoped handle names; all children descend below
+          miss 0
+
+      # miss-safe: non-expression handles still descend via
+      # node-children
+      miss 0
+
+    walk node-children(current, skip)
+      take child
+
+      queue.push(child)
+
+  back ''
+
+task emit-scope-escape-report, mark private
+  take scan, like capability-body-scan
+  take capability-name, like text
+  take target-label, like text
+  take feed-span, like span
+  take escape-span, like span
+  take escape-note, like text
+  take summary, like text
+  take hint, like text
+
+  flex frames, like list cut-wire-frame
+    make list
+
+  frames.push
+    make-cut-wire-frame
+      bind task-name, scan.task-name
+      bind role, 'provider'
+      bind capability, capability-name
+      bind file, scan.file
+      bind at, feed-span
+      bind note, 'scoped `feed` opens "{capability-name}"'
+
+  frames.push
+    make-cut-wire-frame
+      bind task-name, target-label
+      bind role, 'scope-escape'
+      bind capability, capability-name
+      bind file, scan.file
+      bind at, escape-span
+      bind note, escape-note
+
+  firm report
+    build-cut-wire-report
+      bind code, 'effect/scoped-escape'
+      bind capability, capability-name
+      bind summary
+      bind frames
+      bind hint
+
+  scan.scoped-escapes.push(report)
+
+task check-scoped-feed-escape, mark private
+  take scan, like capability-body-scan
+  take capability-name, like text
+  take body-expression, like expression
+  take outer-locals, like hash text, boolean
+  take feed-span, like span
+
+  flex watched, like hash text, boolean
+    make hash
+
+  flex body-statements, like list statement
+    make list
+
+  sift body-expression
+    case closure
+      take params, name closure-params
+      take body, name closure-body
+
+      walk closure-params
+        take param
+
+        save watched.{param.name}, true
+
+      walk closure-body
+        take inner-statement
+
+        body-statements.push(inner-statement)
+
+    # miss-safe: non-closure feed body expressions cannot bind
+    # scoped handle parameters directly
+    miss back
+
+  flex queue, like list node-handle
+    make list
+
+  walk body-statements
+    take one
+
+    queue.push
+      make node-handle.statement-handle
+        bind node, one
+
+  firm skip, skip-carried(make list)
+  firm limit, 8192
+  flex cursor, 0
+
+  walk case
+    and
+      is-below(cursor, queue.length)
+      is-below(cursor, limit)
+
+    firm current, queue.get(cursor)
+    save cursor, add(cursor, 1)
+
+    sift current
+      case statement-handle
+        take held
+
+        sift held
+          case let
+            take name, name bound-name
+            take init, name bound-init
+
+            firm leaked-init, expression-references-any(bound-init, watched)
+
+            case
+              or
+                is-present(leaked-init)
+                is-scoped-handle-init(bound-init, capability-name)
+
+              save watched.{bound-name}, true
+
+          case return
+            take value, name return-value
+            take span, name return-span
+
+            sift return-value
+              case some
+                take returned-expression
+
+                firm escaped-name
+                  expression-references-any(returned-expression, watched)
+
+                case is-present(escaped-name)
+                  emit-scope-escape-report
+                    bind scan
+                    bind capability-name
+                    bind target-label, escaped-name
+                    bind feed-span
+                    bind escape-span, return-span
+                    bind escape-note
+                      'scoped handle "{escaped-name}" escapes `feed` via `back`'
+                    bind summary
+                      'scoped capability "{capability-name}" handle "{escaped-name}" cannot escape its `feed` block in task "{scan.task-name}"'
+                    bind hint
+                      'consume "{escaped-name}" inside the `feed` block and return only plain copied values'
+
+              case none
+                0
+
+          case assign
+            take target, name assign-target
+            take value, name assign-value
+            take span, name assign-span
+
+            firm escaped-value, expression-references-any(assign-value, watched)
+
+            case is-present(escaped-value)
+              firm target-name, extract-capability-name-from-expression(assign-target)
+
+              case outer-locals.has(target-name)
+                emit-scope-escape-report
+                  bind scan
+                  bind capability-name
+                  bind target-label, target-name
+                  bind feed-span
+                  bind escape-span, assign-span
+                  bind escape-note
+                    'scoped handle "{escaped-value}" stored into outer binding "{target-name}"'
+                  bind summary
+                    'scoped capability "{capability-name}" handle "{escaped-value}" cannot escape its `feed` block into outer binding "{target-name}"'
+                  bind hint
+                    'keep "{escaped-value}" strictly inside its `feed` scope instead of assigning it to outer binding "{target-name}"'
+
+          # miss-safe: remaining statement variants cannot
+          # directly return or assign into outer bindings;
+          # children descend below
+          miss 0
+
+      case expression-handle
+        take held
+
+        sift held
+          case call
+            take callee, name call-target
+            take args, name call-args
+            take span, name call-span
+
+            sift call-target
+              case member
+                take target, name receiver
+                take name, name method-name
+
+                case
+                  or
+                    is-same(method-name, 'push')
+                    is-same(method-name, 'set')
+
+                  firm receiver-name, extract-capability-name-from-expression(receiver)
+
+                  case outer-locals.has(receiver-name)
+                    walk call-args
+                      take call-arg
+
+                      firm escaped-arg, expression-references-any(call-arg, watched)
+
+                      case is-present(escaped-arg)
+                        emit-scope-escape-report
+                          bind scan
+                          bind capability-name
+                          bind target-label, receiver-name
+                          bind feed-span
+                          bind escape-span, call-span
+                          bind escape-note
+                            'scoped handle "{escaped-arg}" pushed into outer container "{receiver-name}"'
+                          bind summary
+                            'scoped capability "{capability-name}" handle "{escaped-arg}" cannot escape its `feed` block into outer container "{receiver-name}"'
+                          bind hint
+                            'extract plain data inside the `feed` scope instead of storing "{escaped-arg}" in "{receiver-name}"'
+
+              # miss-safe: only member mutator calls on outer
+              # containers can capture scoped handles
+              miss 0
+
+          # miss-safe: non-call expressions cannot mutate outer
+          # containers; children descend below
+          miss 0
+
+      # miss-safe: non-statement, non-expression handles still
+      # descend via node-children
+      miss 0
+
+    walk node-children(current, skip)
+      take child
+
+      queue.push(child)
+
+task scan-capability-layer-block
+  mark private
+  # roam-reason: mutually recursive with
+  # scan-capability-layer-handle over finite AST statement
+  # blocks
+  mark roam
+  take scan, like capability-body-scan
+  take statements, like list statement
+  take outer-locals, like hash text, boolean
+  take provided, like hash text, text
+  take uses-host, like boolean
+  take in-parallel, like boolean
+  take parallel-label, like text
+
+  flex locals, copy-capability-bool-map(outer-locals)
+
+  walk statements
+    take one
+
+    sift one
+      case let
+        take name, name let-name
+        take init, name let-init
+
+        firm init-handle
+          make node-handle.expression-handle
+            bind node, let-init
+
+        scan-capability-layer-handle
+          bind scan
+          bind handle, init-handle
+          bind locals
+          bind provided
+          bind uses-host
+          bind in-parallel
+          bind parallel-label
+
+        save locals.{let-name}, true
+
+      case function
+        take name, name nested-name
+        save locals.{nested-name}, true
+
+      # miss-safe: non-let, non-function statements delegate
+      # directly to scan-capability-layer-handle
+      miss
+        firm stmt-handle
+          make node-handle.statement-handle
+            bind node, one
+
+        scan-capability-layer-handle
+          bind scan
+          bind handle, stmt-handle
+          bind locals
+          bind provided
+          bind uses-host
+          bind in-parallel
+          bind parallel-label
+
+task scan-capability-layer-handle
+  mark private
+  # roam-reason: mutually recursive with
+  # scan-capability-layer-block over finite AST node-children
+  # subtrees
+  mark roam
+  take scan, like capability-body-scan
+  take handle, like node-handle
+  take locals, like hash text, boolean
+  take provided, like hash text, text
+  take uses-host, like boolean
+  take in-parallel, like boolean
+  take parallel-label, like text
+
+  sift handle
+    case statement-handle
+      take held
+
+      sift held
+        case for-each
+          take item, name loop-item
+          take index, name loop-index
+          take iterable, name loop-iterable
+          take body, name loop-body
+          take parallel, name is-parallel-loop
+
+          scan-capability-layer-handle
+            bind scan
+            bind handle
+              make node-handle.expression-handle
+                bind node, loop-iterable
+            bind locals
+            bind provided
+            bind uses-host
+            bind in-parallel
+            bind parallel-label
+
+          flex inner-locals, copy-capability-bool-map(locals)
+          save inner-locals.{loop-item}, true
+
+          case is-present(loop-index)
+            save inner-locals.{loop-index}, true
+
+          flex next-parallel, or(in-parallel, is-parallel-loop)
+          flex next-label, parallel-label
+
+          case and(is-parallel-loop, is-absent(next-label))
+            save next-label, 'walk mark parallel'
+
+          scan-capability-layer-block
+            bind scan
+            bind statements, loop-body
+            bind outer-locals, inner-locals
+            bind provided
+            bind uses-host
+            bind in-parallel, next-parallel
+            bind parallel-label, next-label
+
+          back
+
+        case if
+          take branches, name if-branches
+          take otherwise, name if-otherwise
+
+          walk if-branches
+            take branch
+
+            scan-capability-layer-handle
+              bind scan
+              bind handle
+                make node-handle.expression-handle
+                  bind node, branch.cond
+              bind locals
+              bind provided
+              bind uses-host
+              bind in-parallel
+              bind parallel-label
+
+            scan-capability-layer-block
+              bind scan
+              bind statements, branch.body
+              bind outer-locals, locals
+              bind provided
+              bind uses-host
+              bind in-parallel
+              bind parallel-label
+
+          sift if-otherwise
+            case some
+              take other-body
+
+              scan-capability-layer-block
+                bind scan
+                bind statements, other-body
+                bind outer-locals, locals
+                bind provided
+                bind uses-host
+                bind in-parallel
+                bind parallel-label
+
+            case none
+              0
+
+          back
+
+        case while
+          take cond, name loop-cond
+          take body, name loop-body
+
+          scan-capability-layer-handle
+            bind scan
+            bind handle
+              make node-handle.expression-handle
+                bind node, loop-cond
+            bind locals
+            bind provided
+            bind uses-host
+            bind in-parallel
+            bind parallel-label
+
+          scan-capability-layer-block
+            bind scan
+            bind statements, loop-body
+            bind outer-locals, locals
+            bind provided
+            bind uses-host
+            bind in-parallel
+            bind parallel-label
+
+          back
+
+        case match
+          take subject, name match-subject
+          take cases, name match-cases
+          take otherwise, name match-otherwise
+
+          scan-capability-layer-handle
+            bind scan
+            bind handle
+              make node-handle.expression-handle
+                bind node, match-subject
+            bind locals
+            bind provided
+            bind uses-host
+            bind in-parallel
+            bind parallel-label
+
+          walk match-cases
+            take arm
+
+            flex arm-locals, copy-capability-bool-map(locals)
+
+            walk arm.binds
+              take bound-name
+
+              save arm-locals.{bound-name}, true
+
+            scan-capability-layer-block
+              bind scan
+              bind statements, arm.body
+              bind outer-locals, arm-locals
+              bind provided
+              bind uses-host
+              bind in-parallel
+              bind parallel-label
+
+          sift match-otherwise
+            case some
+              take other-body
+
+              scan-capability-layer-block
+                bind scan
+                bind statements, other-body
+                bind outer-locals, locals
+                bind provided
+                bind uses-host
+                bind in-parallel
+                bind parallel-label
+
+            case none
+              0
+
+          back
+
+        case guard
+          take body, name guard-body
+          take catches, name guard-catches
+          take finally, name guard-finally
+
+          scan-capability-layer-block
+            bind scan
+            bind statements, guard-body
+            bind outer-locals, locals
+            bind provided
+            bind uses-host
+            bind in-parallel
+            bind parallel-label
+
+          walk guard-catches
+            take catch-entry
+
+            flex catch-locals, copy-capability-bool-map(locals)
+
+            case is-present(catch-entry.name)
+              save catch-locals.{catch-entry.name}, true
+
+            scan-capability-layer-block
+              bind scan
+              bind statements, catch-entry.body
+              bind outer-locals, catch-locals
+              bind provided
+              bind uses-host
+              bind in-parallel
+              bind parallel-label
+
+          sift guard-finally
+            case some
+              take finally-body
+
+              scan-capability-layer-block
+                bind scan
+                bind statements, finally-body
+                bind outer-locals, locals
+                bind provided
+                bind uses-host
+                bind in-parallel
+                bind parallel-label
+
+            case none
+              0
+
+          back
+
+        # miss-safe: remaining statement variants introduce no
+        # nested scopes and descend via node-children
+        miss 0
+
+    case expression-handle
+      take held
+
+      sift held
+        case closure
+          take params, name closure-params
+          take body, name closure-body
+
+          flex closure-locals, copy-capability-bool-map(locals)
+
+          walk closure-params
+            take closure-param
+
+            save closure-locals.{closure-param.name}, true
+
+          scan-capability-layer-block
+            bind scan
+            bind statements, closure-body
+            bind outer-locals, closure-locals
+            bind provided
+            bind uses-host
+            bind in-parallel
+            bind parallel-label
+
+          back
+
+        case call
+          take callee, name call-target
+          take args, name call-args
+          take span, name call-span
+
+          sift call-target
+            case variable
+              take name, name callee-name
+
+              case
+                and
+                  not(locals.has(callee-name))
+                  or
+                    is-same(callee-name, 'feed')
+                    is-same(callee-name, 'with-layer')
+                  is-minimum(call-args.length, 2)
+
+                flex fed-capability, ''
+                flex provider-name, ''
+                flex next-uses-host, uses-host
+                flex body-start-index, 1
+
+                fork
+                  case is-minimum(call-args.length, 3)
+                    save fed-capability
+                      extract-capability-name-from-expression(call-args.get(0))
+
+                    save provider-name
+                      extract-capability-name-from-expression(call-args.get(1))
+
+                    save body-start-index, 2
+
+                    case is-host-expression(call-args.get(1))
+                      save provider-name, 'host'
+
+                      case is-same(fed-capability, 'host')
+                        save next-uses-host, true
+
+                      scan.host-sites.push
+                        make capability-host-site
+                          bind task-name, scan.task-name
+                          bind capability, fed-capability
+                          bind file, scan.file
+                          bind span, call-span
+                  miss
+                    save provider-name
+                      extract-capability-name-from-expression(call-args.get(0))
+
+                    save body-start-index, 1
+
+                    fork
+                      case is-host-expression(call-args.get(0))
+                        save fed-capability, 'host'
+                        save provider-name, 'host'
+                        save next-uses-host, true
+
+                        scan.host-sites.push
+                          make capability-host-site
+                            bind task-name, scan.task-name
+                            bind capability, 'host'
+                            bind file, scan.file
+                            bind span, call-span
+                      case scan.layers-by-name.has(provider-name)
+                        save fed-capability
+                          scan.layers-by-name.get(provider-name).provides
+                      miss
+                        save fed-capability, provider-name
+
+                flex inner-provided, copy-capability-text-map(provided)
+
+                case
+                  and
+                    is-present(fed-capability)
+                    is-different(fed-capability, 'host')
+
+                  flex resolved-provider, provider-name
+
+                  case is-absent(resolved-provider)
+                    save resolved-provider, fed-capability
+
+                  save inner-provided.{fed-capability}, resolved-provider
+
+                case
+                  and
+                    is-present(fed-capability)
+                    is-capability-scoped
+                      bind capability-name, fed-capability
+                      bind masks, scan.masks
+                      bind layers, scan.layers-by-name
+
+                  flex escape-cursor, body-start-index
+
+                  walk case, is-below(escape-cursor, call-args.length)
+                    check-scoped-feed-escape
+                      bind scan
+                      bind capability-name, fed-capability
+                      bind body-expression, call-args.get(escape-cursor)
+                      bind outer-locals, locals
+                      bind feed-span, call-span
+
+                    save escape-cursor, add(escape-cursor, 1)
+
+                flex argument-cursor, body-start-index
+
+                walk case, is-below(argument-cursor, call-args.length)
+                  scan-capability-layer-handle
+                    bind scan
+                    bind handle
+                      make node-handle.expression-handle
+                        bind node, call-args.get(argument-cursor)
+                    bind locals
+                    bind provided, inner-provided
+                    bind uses-host, next-uses-host
+                    bind in-parallel
+                    bind parallel-label
+
+                  save argument-cursor, add(argument-cursor, 1)
+
+                back
+
+              case
+                and
+                  not(locals.has(callee-name))
+                  or
+                    is-same(callee-name, 'host')
+                    is-same(callee-name, 'provide-host')
+                    is-same(callee-name, 'live-host')
+
+                flex host-cap, 'host'
+
+                case is-above(call-args.length, 0)
+                  firm arg-cap
+                    extract-capability-name-from-expression(call-args.get(0))
+
+                  case is-present(arg-cap)
+                    save host-cap, arg-cap
+
+                scan.host-sites.push
+                  make capability-host-site
+                    bind task-name, scan.task-name
+                    bind capability, host-cap
+                    bind file, scan.file
+                    bind span, call-span
+
+                walk call-args
+                  take arg-expr
+
+                  scan-capability-layer-handle
+                    bind scan
+                    bind handle
+                      make node-handle.expression-handle
+                        bind node, arg-expr
+                    bind locals
+                    bind provided
+                    bind uses-host, true
+                    bind in-parallel
+                    bind parallel-label
+
+                back
+
+              case
+                and
+                  not(locals.has(callee-name))
+                  or
+                    is-same(callee-name, 'spawn')
+                    is-same(callee-name, 'group-spawn')
+
+                walk call-args
+                  take spawn-arg
+
+                  scan-capability-layer-handle
+                    bind scan
+                    bind handle
+                      make node-handle.expression-handle
+                        bind node, spawn-arg
+                    bind locals
+                    bind provided
+                    bind uses-host
+                    bind in-parallel, true
+                    bind parallel-label, callee-name
+
+                back
+
+              case
+                and
+                  not(locals.has(callee-name))
+                  scan.known-tasks.has(callee-name)
+
+                scan.call-sites.push
+                  make capability-call-site
+                    bind callee, callee-name
+                    bind span, call-span
+                    bind provided, copy-capability-text-map(provided)
+                    bind uses-host
+                    bind in-parallel
+                    bind parallel-label
+                    bind via-callback, ''
+
+                case scan.callback-params.has(callee-name)
+                  firm cb-names, scan.callback-params.get(callee-name)
+
+                  walk call-args
+                    take arg-expr
+
+                    sift arg-expr
+                      case variable
+                        take name, name cb-task-name
+
+                        case
+                          and
+                            not(locals.has(cb-task-name))
+                            scan.known-tasks.has(cb-task-name)
+
+                          flex cb-label, callee-name
+
+                          case is-above(cb-names.length, 0)
+                            save cb-label, '{callee-name}.{cb-names.get(0)}'
+
+                          scan.call-sites.push
+                            make capability-call-site
+                              bind callee, cb-task-name
+                              bind span, call-span
+                              bind provided, copy-capability-text-map(provided)
+                              bind uses-host
+                              bind in-parallel
+                              bind parallel-label
+                              bind via-callback, cb-label
+
+                      # miss-safe: inline closures are walked
+                      # directly below in the active scope
+                      miss 0
+
+              case
+                and
+                  not(locals.has(callee-name))
+                  is-same(callee-name, 'perform')
+                  is-above(call-args.length, 0)
+
+                firm op-name, extract-capability-name-from-expression(call-args.get(0))
+
+                case is-present(op-name)
+                  firm dot-index, index-of(op-name, '.')
+                  flex owner-cap, op-name
+
+                  case is-above(dot-index, 0)
+                    save owner-cap
+                      substring
+                        bind value, op-name
+                        bind start-index, 0
+                        bind end-index, dot-index
+
+                  case and(not(provided.has(owner-cap)), not(uses-host))
+                    add-unique-need(scan, owner-cap)
+
+            case member
+              take target, name member-target
+              take name, name member-op
+
+              sift member-target
+                case variable
+                  take name, name owner-name
+
+                  case
+                    and
+                      not(locals.has(owner-name))
+                      is-same(owner-name, 'host')
+
+                    scan.host-sites.push
+                      make capability-host-site
+                        bind task-name, scan.task-name
+                        bind capability, member-op
+                        bind file, scan.file
+                        bind span, call-span
+
+                  case
+                    and
+                      not(locals.has(owner-name))
+                      scan.masks.has(owner-name)
+
+                    case
+                      and
+                        not(provided.has(owner-name))
+                        not(uses-host)
+
+                      add-unique-need(scan, owner-name)
+
+                # miss-safe: nested member receivers still
+                # descend via node-children
+                miss 0
+
+            # miss-safe: other callee expressions still descend
+            # via node-children
+            miss 0
+
+        case variable
+          take name, name variable-name
+          take span, name variable-span
+
+          case
+            and
+              not(locals.has(variable-name))
+              or
+                is-same(variable-name, 'host')
+                is-same(variable-name, 'ambient-host')
+
+            scan.host-sites.push
+              make capability-host-site
+                bind task-name, scan.task-name
+                bind capability, 'host'
+                bind file, scan.file
+                bind span, variable-span
+
+        # miss-safe: remaining expression variants introduce no
+        # lexical scopes and descend via node-children
+        miss 0
+
+    # miss-safe: type/view handles contain no runtime capability
+    # calls
+    miss back
+
+  walk node-children(handle, scan.skip)
+    take child
+
+    scan-capability-layer-handle
+      bind scan
+      bind handle, child
+      bind locals
+      bind provided
+      bind uses-host
+      bind in-parallel
+      bind parallel-label
+
+# Collect masks, declared `need` rows, `feed` scopes, callback
+# row-polymorphic parameters, `host` usages, parallel
+# boundaries, and scoped handle escapes across `program`.
+task collect-capability-graph
+  # roam-reason: calls recursive finite-AST walk
+  # scan-capability-layer-block over program function bodies
+  mark roam
+  take program, like list statement
+  take file, like text
+  take explicit-layers, like list capability-layer-spec
+  like capability-graph-summary
+
+  flex masks, like hash text, capability-mask-spec
+    make hash
+
+  flex layers, like hash text, capability-layer-spec
+    make hash
+
+  flex layer-order, like list text
+    make list
+
+  walk explicit-layers
+    take spec
+
+    save layers.{spec.name}, spec
+
+    layer-order.push(spec.name)
+
+  flex known-tasks, like hash text, boolean
+    make hash
+
+  flex task-names, like list text
+    make list
+
+  flex task-spans, like hash text, span
+    make hash
+
+  flex task-files, like hash text, text
+    make hash
+
+  flex callback-params, like hash text, list(text)
+    make hash
+
+  flex direct-needs, like hash text, list(text)
+    make hash
+
+  flex call-sites, like hash text, list(capability-call-site)
+    make hash
+
+  flex host-sites, like list capability-host-site
+    make list
+
+  flex scoped-escapes, like list cut-wire-report
+    make list
+
+  walk program
+    take one
+
+    sift one
+      case mask
+        take name, name mask-name
+        take methods, name mask-methods
+        take parents, name mask-parents
+        take span, name mask-span
+
+        flex is-scoped, is-scoped-capability-name(mask-name)
+        flex is-shareable, not(is-scoped)
+
+        walk mask-parents
+          take parent-entry
+
+          case is-same(parent-entry.mask, 'shareable')
+            save is-shareable, true
+            save is-scoped, false
+
+          case
+            or
+              is-same(parent-entry.mask, 'scoped')
+              is-same(parent-entry.mask, 'exclusive')
+
+            save is-scoped, true
+            save is-shareable, false
+
+        save masks.{mask-name}
+          make capability-mask-spec
+            bind name, mask-name
+            bind operations, mask-methods
+            bind shareable, is-shareable
+            bind scoped, is-scoped
+            bind span, mask-span
+
+      case function
+        take name, name fn-name
+        take params, name fn-params
+        take span, name fn-span
+        take stub, name fn-stub
+
+        case not(fn-stub)
+          case not(known-tasks.has(fn-name))
+            save known-tasks.{fn-name}, true
+
+            task-names.push(fn-name)
+
+            save task-spans.{fn-name}, fn-span
+            save task-files.{fn-name}, span-file-or-fallback(fn-span, file)
+
+          flex fn-callbacks, like list text
+            make list
+
+          walk fn-params
+            take param
+
+            sift param.type
+              case some
+                take written-type
+
+                sift written-type
+                  case function
+                    fn-callbacks.push(param.name)
+
+                  # miss-safe: only function-typed parameters
+                  # carry callback row tails
+                  miss 0
+
+              case none
+                0
+
+          save callback-params.{fn-name}, fn-callbacks
+
+      # miss-safe: only top-level mask and function declarations
+      # register capability masks and tasks
+      miss 0
+
+  firm skip, skip-carried(make list)
+
+  walk program
+    take one
+
+    sift one
+      case function
+        take name, name fn-name
+        take params, name fn-params
+        take body, name fn-body
+        take declared-capabilities, name fn-needs
+        take span, name fn-span
+        take stub, name fn-stub
+
+        case fn-stub
+          turn next
+
+        firm fn-file, span-file-or-fallback(fn-span, file)
+
+        flex initial-locals, like hash text, boolean
+          make hash
+
+        walk fn-params
+          take param
+
+          save initial-locals.{param.name}, true
+
+        flex initial-needs, like list text
+          make list
+
+        flex initial-need-index, like hash text, boolean
+          make hash
+
+        walk fn-needs
+          take declared-cap
+
+          case
+            and
+              is-present(declared-cap)
+              is-different(declared-cap, 'pure')
+
+            case not(initial-need-index.has(declared-cap))
+              save initial-need-index.{declared-cap}, true
+
+              initial-needs.push(declared-cap)
+
+        flex empty-calls, like list capability-call-site
+          make list
+
+        flex empty-hosts, like list capability-host-site
+          make list
+
+        flex empty-escapes, like list cut-wire-report
+          make list
+
+        firm scan
+          make capability-body-scan
+            bind task-name, fn-name
+            bind file, fn-file
+            bind known-tasks
+            bind masks
+            bind layers-by-name, layers
+            bind callback-params
+            bind skip
+            bind call-sites, empty-calls
+            bind host-sites, empty-hosts
+            bind scoped-escapes, empty-escapes
+            bind direct-needs, initial-needs
+            bind direct-need-index, initial-need-index
+
+        flex empty-provided, like hash text, text
+          make hash
+
+        scan-capability-layer-block
+          bind scan
+          bind statements, fn-body
+          bind outer-locals, initial-locals
+          bind provided, empty-provided
+          bind uses-host, false
+          bind in-parallel, false
+          bind parallel-label, ''
+
+        save direct-needs.{fn-name}, scan.direct-needs
+        save call-sites.{fn-name}, scan.call-sites
+
+        walk scan.host-sites
+          take host-site
+
+          host-sites.push(host-site)
+
+        walk scan.scoped-escapes
+          take escape-report
+
+          scoped-escapes.push(escape-report)
+
+      # miss-safe: only function bodies execute runtime calls
+      # and `feed` scopes
+      miss 0
+
+  back
+    make capability-graph-summary
+      bind masks
+      bind layers
+      bind layer-order
+      bind direct-needs
+      bind call-sites
+      bind host-sites
+      bind scoped-escapes
+      bind callback-params
+      bind task-spans
+      bind task-files
+      bind task-names

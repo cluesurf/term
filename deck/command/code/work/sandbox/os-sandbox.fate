@@ -15,6 +15,13 @@
 #
 # - Unsupported platforms: fails closed with an actionable error (never runs
 # unsandboxed).
+load @fate/base/bytes
+  find byte-at-or, name os-sandbox-byte-at-or
+  find from-text, name os-sandbox-bytes-from-text
+  find length, name os-sandbox-bytes-length
+  find slice, name os-sandbox-bytes-slice
+  find to-text, name os-sandbox-bytes-to-text
+
 load @fate/base/list
   find list
   find get
@@ -31,8 +38,10 @@ load @fate/base/text
   find rune-count
   find rune-code-at
   find index-of
+  find split
   find trim
   find to-lower-case
+  find to-upper-case
   find replace-all
 
 load @fate/base/path
@@ -54,9 +63,12 @@ load @fate/base/file
   find remove, name remove-file
 
 load @fate/base/file/blocking
+  find entry-kind
   find exists, name path-exists
+  find list, name os-sandbox-list-directory
   find resolve-real
   find remove-empty-folder
+  find try-path-kind-name
 
 load @fate/base/file/create
   find write-new
@@ -76,6 +88,9 @@ load @fate/base/process/run
   find run-result
   find command-absence
   find command-timeout
+
+load ./wasm/http-proxy
+  find is-dangerous-sandbox-environment-key, name os-sandbox-dangerous-env-key
 
 load ./wasm/runner
   find wasm-policy
@@ -110,6 +125,8 @@ form os-sandbox-policy
   link work-dir, like text
   link max-output-bytes, like number
     fall 1048576
+  link max-processes, like number
+    fall 64
 
 # Concrete host command produced by the OS sandbox builder
 # before execution.
@@ -226,6 +243,7 @@ task default-os-sandbox-policy
       bind max-memory-mb, 256
       bind work-dir, ''
       bind max-output-bytes, 1048576
+      bind max-processes, 64
 
 task os-sandbox-policy-with-roots
   take policy, like os-sandbox-policy
@@ -244,6 +262,7 @@ task os-sandbox-policy-with-roots
       bind max-memory-mb, policy.max-memory-mb
       bind work-dir, policy.work-dir
       bind max-output-bytes, policy.max-output-bytes
+      bind max-processes, policy.max-processes
 
 task os-sandbox-policy-with-network
   take policy, like os-sandbox-policy
@@ -261,6 +280,31 @@ task os-sandbox-policy-with-network
       bind max-memory-mb, policy.max-memory-mb
       bind work-dir, policy.work-dir
       bind max-output-bytes, policy.max-output-bytes
+      bind max-processes, policy.max-processes
+
+# Return a copy of `policy` with explicit resource ceilings
+# (timeout, virtual memory, captured output bytes, and process
+# count).
+task os-sandbox-policy-with-limits
+  take policy, like os-sandbox-policy
+  take timeout-milliseconds, like number
+  take maximum-memory-megabytes, like number
+  take maximum-output-bytes, like number
+  take maximum-processes, like number
+  like os-sandbox-policy
+
+  back
+    make os-sandbox-policy
+      bind mode, policy.mode
+      bind read-roots, copy-texts(policy.read-roots)
+      bind write-roots, copy-texts(policy.write-roots)
+      bind allow-net, policy.allow-net
+      bind allow-env, copy-texts(policy.allow-env)
+      bind timeout-ms, timeout-milliseconds
+      bind max-memory-mb, maximum-memory-megabytes
+      bind work-dir, policy.work-dir
+      bind max-output-bytes, maximum-output-bytes
+      bind max-processes, maximum-processes
 
 # Parsed `--allow <capability[:scope]>` grant token.
 form capability-grant
@@ -316,6 +360,7 @@ task os-sandbox-policy-with-environment
       bind max-memory-mb, policy.max-memory-mb
       bind work-dir, policy.work-dir
       bind max-output-bytes, policy.max-output-bytes
+      bind max-processes, policy.max-processes
 
 # Translate `--allow <cap[:scope]>` grants into OS sandbox
 # read/write roots, network allowance, and
@@ -401,8 +446,40 @@ task os-sandbox-policy-with-capabilities
       bind max-memory-mb, policy.max-memory-mb
       bind work-dir, policy.work-dir
       bind max-output-bytes, policy.max-output-bytes
+      bind max-processes, policy.max-processes
 
-# ---- path validation and Seatbelt escaping ----
+# ---- path validation, symlink rejection, and loader-var stripping ----
+# Report whether an environment variable name is a dangerous
+# dynamic-linker, compiler-wrapper, or interpreter-injection
+# variable that MUST never enter a sandboxed child.
+task is-dangerous-sandbox-env-key
+  take raw-key, like text
+  like boolean
+
+  back os-sandbox-dangerous-env-key(raw-key)
+
+task has-sandbox-control-octet, mark private
+  take raw, like text
+  like boolean
+
+  firm raw-bytes, os-sandbox-bytes-from-text(raw)
+  firm total, os-sandbox-bytes-length(raw-bytes)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet
+      os-sandbox-byte-at-or
+        bind value, raw-bytes
+        bind index, index
+        bind fallback, -1
+
+    case or(is-below(octet, 32), is-same(octet, 127))
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
 # Reject control characters (NUL, LF, CR, etc.), leading `-`
 # option injection, and `::` WASI delimiter smuggling so paths
 # can never inject S-expressions or CLI flags.
@@ -417,20 +494,9 @@ task is-safe-sandbox-path
       is-absent(cleaned)
       starts-with(cleaned, '-')
       contains(cleaned, '::')
+      has-sandbox-control-octet(cleaned)
 
     back false
-
-  firm total, rune-count(cleaned)
-  flex idx, 0
-
-  walk case, is-below(idx, total)
-    fall subtract(total, idx)
-    firm code, rune-code-at(cleaned, idx)
-
-    case or(is-below(code, 32), is-equal(code, 127))
-      back false
-
-    save idx, add(idx, 1)
 
   back true
 
@@ -440,45 +506,42 @@ task is-safe-sandbox-env-entry, mark private
 
   firm cleaned, trim(raw)
 
-  case or(is-absent(cleaned), starts-with(cleaned, '-'))
+  case or(is-absent(cleaned), starts-with(cleaned, '-'), has-sandbox-control-octet(cleaned))
     back false
-
-  firm total, rune-count(cleaned)
-  flex index, 0
-
-  walk case, is-below(index, total)
-    firm code, rune-code-at(cleaned, index)
-
-    case or(is-below(code, 32), is-equal(code, 127))
-      back false
-
-    save index, add(index, 1)
 
   firm equals-index, index-of(cleaned, '=')
 
-  case is-equal(equals-index, 0)
+  case is-same(equals-index, 0)
     back false
 
   flex key-part, cleaned
 
   case is-above(equals-index, 0)
-    save key-part, substring(cleaned, 0, equals-index)
+    save key-part, cleaned.substring(0, equals-index)
 
-  firm key-length, rune-count(key-part)
+  case is-dangerous-sandbox-env-key(key-part)
+    back false
 
-  case is-equal(key-length, 0)
+  firm key-bytes, os-sandbox-bytes-from-text(key-part)
+  firm key-length, os-sandbox-bytes-length(key-bytes)
+
+  case is-same(key-length, 0)
     back false
 
   flex key-index, 0
 
   walk case, is-below(key-index, key-length)
-    firm code, rune-code-at(key-part, key-index)
-    firm is-upper, and(is-minimum(code, 65), is-maximum(code, 90))
-    firm is-lower, and(is-minimum(code, 97), is-maximum(code, 122))
-    firm is-digit, and(is-minimum(code, 48), is-maximum(code, 57))
-    firm is-underscore, is-equal(code, 95)
+    firm octet
+      os-sandbox-byte-at-or
+        bind value, key-bytes
+        bind index, key-index
+        bind fallback, -1
+    firm is-upper, and(is-minimum(octet, 65), is-maximum(octet, 90))
+    firm is-lower, and(is-minimum(octet, 97), is-maximum(octet, 122))
+    firm is-digit, and(is-minimum(octet, 48), is-maximum(octet, 57))
+    firm is-underscore, is-same(octet, 95)
 
-    case is-equal(key-index, 0)
+    case is-same(key-index, 0)
       case not(or(is-upper, is-lower, is-underscore))
         back false
 
@@ -507,8 +570,16 @@ task escape-seatbelt-string
   take raw, like text
   like text
 
-  firm slash-safe, replace-all(raw, '\\', '\\\\')
-  back replace-all(slash-safe, '"', '\\"')
+  firm slash-safe
+    replace-all
+      bind value, raw
+      bind search, '\\'
+      bind replacement, '\\\\'
+  back
+    replace-all
+      bind value, slash-safe
+      bind search, '"'
+      bind replacement, '\\"'
 
 # Return the first unsafe path in `policy`, or empty text when
 # every path is valid.
@@ -539,16 +610,167 @@ task clean-root-path, mark private
   take raw, like text
   like text
 
-  firm p, trim(raw)
+  firm cleaned, trim(raw)
 
-  case and(is-above(rune-count(p), 1), ends-with(p, '/'))
-    back substring(p, 0, subtract(rune-count(p), 1))
+  case and(is-above(rune-count(cleaned), 1), ends-with(cleaned, '/'))
+    back cleaned.substring(0, subtract(rune-count(cleaned), 1))
 
-  back p
+  back cleaned
 
-# On macOS, `/tmp` and `/var` are symlinks into `/private/tmp`
-# and `/private/var`. Include both spellings (and the realpath
-# when the path exists) so kernel checks match.
+task is-macos-system-alias-prefix, mark private
+  take candidate, like text
+  like boolean
+
+  back
+    or
+      is-same(candidate, '/tmp')
+      is-same(candidate, '/var')
+      is-same(candidate, '/etc')
+
+task is-link-entry-kind, mark private
+  take kind, like entry-kind
+  like boolean
+
+  sift kind
+    case link
+      back true
+    miss back false
+
+task is-directory-entry-kind, mark private
+  take kind, like entry-kind
+  like boolean
+
+  sift kind
+    case directory
+      back true
+    miss back false
+
+# Fail-closed symlink audit for a granted sandbox root: rejects
+# if the root itself, any non-system ancestor component, or any
+# descendant entry within the root (bounded depth/count) is a
+# symbolic link.
+task sandbox-root-contains-symlink
+  take raw-root, like text
+  like boolean
+
+  firm cleaned, clean-root-path(raw-root)
+
+  case is-absent(cleaned)
+    back false
+
+  # 1. Check every path prefix component (skipping only macOS
+  # top-level system aliases `/tmp`, `/var`, `/etc`).
+  firm segments, split(cleaned, '/')
+  firm is-absolute, starts-with(cleaned, '/')
+  flex prefix-segments, like list, like text
+    make list
+
+  walk segments
+    take segment
+
+    case is-present(segment)
+      prefix-segments.push(segment)
+      firm joined-prefix, prefix-segments.join('/')
+      flex current-prefix, joined-prefix
+
+      case is-absolute
+        save current-prefix, '/{joined-prefix}'
+
+      case not(is-macos-system-alias-prefix(current-prefix))
+        firm prefix-kind, try-path-kind-name(current-prefix)
+
+        case is-same(prefix-kind, 'link')
+          back true
+
+  # 2. If the root exists on disk, verify its realpath did not
+  # escape via a symlink (allowing only `/tmp` -> `/private/tmp`
+  # and `/var` -> `/private/var`).
+  case path-exists(cleaned)
+    flex resolved-real, ''
+
+    fork
+      mark unsafe
+      save resolved-real, clean-root-path(resolve-real(cleaned))
+    halt take
+      take problem
+      back true
+
+    firm allowed-darwin-alias
+      and
+        or(starts-with(cleaned, '/tmp/'), is-same(cleaned, '/tmp'), starts-with(cleaned, '/var/'), is-same(cleaned, '/var'))
+        is-same(resolved-real, '/private{cleaned}')
+
+    case and(is-different(resolved-real, cleaned), not(allowed-darwin-alias))
+      back true
+
+  # 3. Walk existing directory entries (bounded BFS, links not
+  # followed) to reject any symlink inside the granted root.
+  case is-same(try-path-kind-name(cleaned), 'directory')
+    flex pending-directories, like list, like text
+      make list
+    flex pending-depths, like list, like number
+      make list
+
+    pending-directories.push(cleaned)
+    pending-depths.push(0)
+
+    flex cursor, 0
+    flex scanned-entries, 0
+
+    walk case, and(is-below(cursor, pending-directories.length), is-below(scanned-entries, 4096))
+      firm directory-path, pending-directories.get(cursor)
+      firm depth, pending-depths.get(cursor)
+      save cursor, add(cursor, 1)
+
+      fork
+        mark unsafe
+        walk os-sandbox-list-directory(directory-path)
+          take entry
+          save scanned-entries, add(scanned-entries, 1)
+
+          case is-link-entry-kind(entry.kind)
+            back true
+
+          case and(is-directory-entry-kind(entry.kind), is-below(depth, 8))
+            firm child-path, path-join(directory-path, entry.name)
+            pending-directories.push(child-path)
+            pending-depths.push(add(depth, 1))
+
+          case is-minimum(scanned-entries, 4096)
+            halt
+
+      halt take
+        take problem
+        back true
+
+  back false
+
+task first-symlink-policy-path, mark private
+  take policy, like os-sandbox-policy
+  like text
+
+  walk policy.read-roots
+    take one, like text
+
+    case sandbox-root-contains-symlink(one)
+      back one
+
+  walk policy.write-roots
+    take one, like text
+
+    case sandbox-root-contains-symlink(one)
+      back one
+
+  case and(is-present(policy.work-dir), sandbox-root-contains-symlink(policy.work-dir))
+    back policy.work-dir
+
+  back ''
+
+# On macOS, `/tmp` and `/var` are system aliases into
+# `/private/tmp` and `/private/var`. Emit ONLY the validated
+# path plus its `/private` alias when under `/tmp` or `/var`;
+# NEVER follow user symlinks with `resolve-real` into Seatbelt
+# allow rules.
 task expand-darwin-paths, mark private
   take roots, like list, like text
   like list, like text
@@ -557,39 +779,50 @@ task expand-darwin-paths, mark private
 
   walk roots
     take raw, like text
-    firm p, clean-root-path(raw)
-    case is-absent(p)
+    firm cleaned, clean-root-path(raw)
+    case is-absent(cleaned)
       turn next
 
-    save out, add-unique-text(out, p)
+    save out, add-unique-text(out, cleaned)
 
     case
       or
-        starts-with(p, '/tmp/')
-        is-equal(p, '/tmp')
-        starts-with(p, '/var/')
-        is-equal(p, '/var')
+        starts-with(cleaned, '/tmp/')
+        is-same(cleaned, '/tmp')
+        starts-with(cleaned, '/var/')
+        is-same(cleaned, '/var')
 
-      save out, add-unique-text(out, '/private{p}')
-
-    case path-exists(p)
-      fork
-        mark unsafe
-        firm real, resolve-real(p)
-        case is-safe-sandbox-path(real)
-          save out, add-unique-text(out, clean-root-path(real))
-
-      halt take
-        take problem
-
-        case is-present(problem.note)
-          save out, out
+      save out, add-unique-text(out, '/private{cleaned}')
 
   back out
 
+task sanitize-sandbox-path-variable, mark private
+  take raw-path, like text
+  like text
+
+  flex safe-entries, like list, like text
+    make list
+
+  walk split(raw-path, ':')
+    take segment
+    firm cleaned, trim(segment)
+
+    case
+      and
+        starts-with(cleaned, '/')
+        not(contains(cleaned, '..'))
+        not(has-sandbox-control-octet(cleaned))
+
+      save safe-entries, add-unique-text(safe-entries, cleaned)
+
+  case is-same(safe-entries.length, 0)
+    back '/usr/bin:/bin'
+
+  back join(safe-entries, ':')
+
 # ---- scrubbed environment ----
 # Build a minimal scrubbed environment hash containing only safe
-# defaults plus `policy/allow-env`.
+# defaults plus non-dangerous `policy/allow-env` entries.
 task build-sandbox-env
   take policy, like os-sandbox-policy
   like hash
@@ -607,7 +840,7 @@ task build-sandbox-env
     firm host-path, env-variable('PATH')
 
     case is-present(host-path)
-      save default-path, host-path
+      save default-path, sanitize-sandbox-path-variable(host-path)
 
   firm key-path, 'PATH'
   firm key-lang, 'LANG'
@@ -620,29 +853,32 @@ task build-sandbox-env
   walk policy.allow-env
     take entry, like text
     firm cleaned, trim(entry)
-    case is-absent(cleaned)
+    case or(is-absent(cleaned), not(is-safe-sandbox-env-entry(cleaned)))
       turn next
 
-    firm eq, index-of(cleaned, '=')
+    firm equals-index, index-of(cleaned, '=')
 
     fork
-      case is-above(eq, 0)
-        firm key, substring(cleaned, 0, eq)
-        firm val, substring(cleaned, add(eq, 1))
-        save env.{key}, val
+      case is-above(equals-index, 0)
+        firm key, cleaned.substring(0, equals-index)
+        firm value-text, cleaned.substring(add(equals-index, 1), rune-count(cleaned))
+
+        case not(is-dangerous-sandbox-env-key(key))
+          save env.{key}, value-text
       miss
-        case has-env-variable(cleaned)
+        case and(not(is-dangerous-sandbox-env-key(cleaned)), has-env-variable(cleaned))
           save env.{cleaned}, env-variable(cleaned)
 
   back env
 
 # ---- macOS Seatbelt profile generator ----
 # Generate a strict macOS Seatbelt (`.sb`) profile for `policy`.
-# Starts from `(version 1)` and `(deny default)`, allows minimal
-# dyld/system execution and read-only system libraries,
-# explicitly grants only `read-roots` and `write-roots`, and
-# denies all network operations unless `policy/allow-net` is
-# true.
+# Starts from `(version 1)` and `(deny default)`, restricts read
+# access to minimal dyld/framework/timezone system paths (never
+# granting broad `/Library` or `/private/var/db`), explicitly
+# grants only validated symlink-free `read-roots` and
+# `write-roots`, and denies all network operations unless
+# `policy/allow-net` is true.
 task build-seatbelt-profile
   take policy, like os-sandbox-policy
   like text
@@ -653,7 +889,13 @@ task build-seatbelt-profile
   lines.push('(version 1)')
   lines.push('(deny default)')
   lines.push('(allow process-exec)')
-  lines.push('(allow process-fork)')
+
+  fork
+    case is-same(policy.max-processes, 0)
+      lines.push('(deny process-fork)')
+    miss
+      lines.push('(allow process-fork)')
+
   lines.push('(allow process-info* (target self))')
   lines.push('(allow signal (target self))')
   lines.push('(allow sysctl-read)')
@@ -671,19 +913,42 @@ task build-seatbelt-profile
 
   lines.push('(allow file-read-metadata)')
   lines.push('(allow file-map-executable)')
-  lines.push('(allow file-read*')
-  lines.push('  (literal "/")')
-  lines.push('  (subpath "/usr")')
-  lines.push('  (subpath "/bin")')
-  lines.push('  (subpath "/System")')
-  lines.push('  (subpath "/Library")')
-  lines.push('  (subpath "/private/var/db")')
-  lines.push('  (literal "/dev/null")')
-  lines.push('  (literal "/dev/urandom")')
-  lines.push('  (literal "/dev/random")')
-  lines.push('  (literal "/dev/dtracehelper"))')
-  lines.push('(allow file-write*')
-  lines.push('  (literal "/dev/null"))')
+
+  firm system-read-subpaths
+    make list
+      '/usr/lib'
+      '/usr/bin'
+      '/usr/share/zoneinfo'
+      '/bin'
+      '/System/Library/Frameworks'
+      '/System/Library/PrivateFrameworks'
+      '/System/Library/CoreServices'
+      '/System/Cryptexes'
+      '/Library/Preferences/Logging'
+      '/private/var/db/timezone'
+
+  firm system-read-literals
+    make list
+      '/'
+      '/dev/null'
+      '/dev/urandom'
+      '/dev/random'
+      '/dev/dtracehelper'
+
+  flex read-rules, like list, like text
+    make list
+
+  walk system-read-literals
+    take item
+    read-rules.push('  (literal "{item}")')
+
+  walk system-read-subpaths
+    take item
+    read-rules.push('  (subpath "{item}")')
+
+  firm joined-read-rules, read-rules.join('\n')
+  lines.push('(allow file-read*\n{joined-read-rules})')
+  lines.push('(allow file-write*\n  (literal "/dev/null"))')
 
   # Combine explicit read-roots, write-roots (writable implies
   # readable), and work-dir.
@@ -697,7 +962,7 @@ task build-seatbelt-profile
     take one, like text
     save all-reads, add-unique-text(all-reads, one)
 
-  case is-unequal(trim(policy.work-dir), '')
+  case is-different(trim(policy.work-dir), '')
     save all-reads, add-unique-text(all-reads, policy.work-dir)
 
   firm expanded-reads, expand-darwin-paths(all-reads)
@@ -724,10 +989,39 @@ task build-seatbelt-profile
 
   back join(lines, '\n')
 
+task push-bwrap-unset-loader-vars, mark private
+  take args, like list, like text
+
+  firm blocked-vars
+    make list
+      'LD_PRELOAD'
+      'LD_LIBRARY_PATH'
+      'LD_AUDIT'
+      'DYLD_INSERT_LIBRARIES'
+      'DYLD_LIBRARY_PATH'
+      'NODE_OPTIONS'
+      'RUSTC_WRAPPER'
+      'RUSTC_WORKSPACE_WRAPPER'
+      'PYTHONPATH'
+      'PYTHONSTARTUP'
+      'BASH_ENV'
+      'ENV'
+      'PERL5OPT'
+      'RUBYOPT'
+
+  walk blocked-vars
+    take variable-name
+    args.push('--unsetenv')
+    args.push(variable-name)
+
 # ---- Linux bubblewrap (`bwrap`) argument builder ----
 # Construct a strict `bwrap` argument vector enforcing namespace
-# isolation, `--clearenv`, read-only system binds, explicit
-# `--ro-bind` / `--bind` mounts, and network deny by default.
+# isolation, cleared environment (`--clearenv` when no secret
+# grants exist, or cleared `envp` via `clear-environment: true`
+# plus explicit `--unsetenv` of loader vars so secret values are
+# NEVER exposed via `--setenv` in `/proc/cmdline`), read-only
+# system binds, explicit `--ro-bind` / `--bind` mounts,
+# RLIMIT_NPROC + RLIMIT_AS caps, and network deny by default.
 task build-bwrap-args
   take executable, like text
   take program-args, like list, like text
@@ -744,35 +1038,25 @@ task build-bwrap-args
 
   args.push('--die-with-parent')
   args.push('--new-session')
-  args.push('--clearenv')
-  args.push('--setenv')
-  args.push('PATH')
-  args.push('/usr/bin:/bin')
-  args.push('--setenv')
-  args.push('LANG')
-  args.push('C.UTF-8')
-  args.push('--setenv')
-  args.push('TERM')
-  args.push('dumb')
 
-  walk policy.allow-env
-    take entry, like text
-    firm cleaned, trim(entry)
-    case is-absent(cleaned)
-      turn next
-
-    firm eq, index-of(cleaned, '=')
-
-    fork
-      case is-above(eq, 0)
-        args.push('--setenv')
-        args.push(substring(cleaned, 0, eq))
-        args.push(substring(cleaned, add(eq, 1)))
-      miss
-        case has-env-variable(cleaned)
-          args.push('--setenv')
-          args.push(cleaned)
-          args.push(env-variable(cleaned))
+  fork
+    case is-same(policy.allow-env.length, 0)
+      args.push('--clearenv')
+      args.push('--setenv')
+      args.push('PATH')
+      args.push('/usr/bin:/bin')
+      args.push('--setenv')
+      args.push('LANG')
+      args.push('C.UTF-8')
+      args.push('--setenv')
+      args.push('TERM')
+      args.push('dumb')
+    miss
+      # Secrets in `policy.allow-env` are passed exclusively via
+      # cleared `envp` (`clear-environment: true`) rather than
+      # `--setenv` argv, and dangerous loader vars are explicitly
+      # unset inside the sandbox.
+      push-bwrap-unset-loader-vars(args)
 
   args.push('--proc')
   args.push('/proc')
@@ -806,36 +1090,43 @@ task build-bwrap-args
 
   walk policy.write-roots
     take one, like text
-    firm p, clean-root-path(one)
-    case is-present(p)
-      save seen-writes, add-unique-text(seen-writes, p)
+    firm cleaned, clean-root-path(one)
+    case is-present(cleaned)
+      save seen-writes, add-unique-text(seen-writes, cleaned)
 
   walk policy.read-roots
     take one, like text
-    firm p, clean-root-path(one)
-    case and(is-present(p), not(has-text(seen-writes, p)))
+    firm cleaned, clean-root-path(one)
+    case and(is-present(cleaned), not(has-text(seen-writes, cleaned)))
       args.push('--ro-bind')
-      args.push(p)
-      args.push(p)
+      args.push(cleaned)
+      args.push(cleaned)
 
   walk seen-writes
-    take p, like text
+    take cleaned, like text
     args.push('--bind')
-    args.push(p)
-    args.push(p)
+    args.push(cleaned)
+    args.push(cleaned)
 
-  firm cwd, clean-root-path(policy.work-dir)
+  firm working-directory, clean-root-path(policy.work-dir)
 
-  case is-present(cwd)
-    case and(not(has-text(seen-writes, cwd)), not(has-text(policy.read-roots, cwd)))
+  case is-present(working-directory)
+    case and(not(has-text(seen-writes, working-directory)), not(has-text(policy.read-roots, working-directory)))
       args.push('--ro-bind')
-      args.push(cwd)
-      args.push(cwd)
+      args.push(working-directory)
+      args.push(working-directory)
 
     args.push('--chdir')
-    args.push(cwd)
+    args.push(working-directory)
 
   args.push('--')
+
+  case is-above(policy.max-processes, 0)
+    args.push('/bin/sh')
+    args.push('-c')
+    args.push('ulimit -u "$1" && shift && exec "$@"')
+    args.push('fate-sandbox-nproc')
+    args.push('{policy.max-processes}')
 
   case is-above(policy.max-memory-mb, 0)
     firm memory-limit-kilobytes, multiply(policy.max-memory-mb, 1024)
@@ -897,6 +1188,18 @@ task build-os-sandbox-command
         'sandbox/invalid-memory-limit'
         'sandbox max-memory-mb must be non-negative'
 
+  case is-below(policy.max-output-bytes, 0)
+    back
+      refused-command 'unsupported'
+        'sandbox/invalid-output-limit'
+        'sandbox max-output-bytes must be non-negative'
+
+  case is-below(policy.max-processes, 0)
+    back
+      refused-command 'unsupported'
+        'sandbox/invalid-process-limit'
+        'sandbox max-processes must be non-negative'
+
   firm bad-path, first-unsafe-policy-path(policy)
 
   case is-present(bad-path)
@@ -905,13 +1208,21 @@ task build-os-sandbox-command
         'sandbox/invalid-path'
         'sandbox path contains disallowed control characters, leading hyphen, or is empty'
 
+  firm symlink-path, first-symlink-policy-path(policy)
+
+  case is-present(symlink-path)
+    back
+      refused-command 'unsupported'
+        'sandbox/symlink-denied'
+        'sandbox root "{symlink-path}" is or contains a symbolic link; refusing to widen confinement'
+
   firm bad-env, first-unsafe-policy-env(policy)
 
   case is-present(bad-env)
     back
       refused-command 'unsupported'
         'sandbox/invalid-env'
-        'sandbox environment entry contains invalid characters or starts with a leading hyphen'
+        'sandbox environment entry contains invalid characters, dangerous loader variable, or leading hyphen'
 
   firm mode, parse-sandbox-mode(policy.mode)
 
@@ -951,6 +1262,13 @@ task build-os-sandbox-command
 
     sb-args.push('-f')
     sb-args.push(profile-path)
+
+    case is-above(policy.max-processes, 0)
+      sb-args.push('/bin/sh')
+      sb-args.push('-c')
+      sb-args.push('ulimit -u "$1" && shift && exec "$@"')
+      sb-args.push('fate-sandbox-nproc')
+      sb-args.push('{policy.max-processes}')
 
     case is-above(policy.max-memory-mb, 0)
       firm memory-limit-kilobytes, multiply(policy.max-memory-mb, 1024)
@@ -1202,8 +1520,33 @@ task cleanup-seatbelt-profile
       case is-present(problem.note)
         save profile-file, profile-file
 
+task os-sandbox-cap-output-bytes, mark private
+  take raw-text, like text
+  take limit-bytes, like number
+  like text
+
+  flex cap, limit-bytes
+
+  case is-below(cap, 1)
+    save cap, 1048576
+
+  firm raw-bytes, os-sandbox-bytes-from-text(raw-text)
+  firm total-bytes, os-sandbox-bytes-length(raw-bytes)
+
+  case is-maximum(total-bytes, cap)
+    back raw-text
+
+  firm sliced
+    os-sandbox-bytes-slice
+      bind value, raw-bytes
+      bind start, 0
+      bind end, cap
+
+  back os-sandbox-bytes-to-text(sliced)
+
 # Run a command inside the OS sandbox (or `wasmtime` for
-# `--sandbox=wasm`) with captured stdout/stderr.
+# `--sandbox=wasm`) with captured stdout/stderr bounded by
+# `policy.max-output-bytes`.
 task run-os-sandboxed, mark async
   take executable, like text
   take program-args, like list, like text
@@ -1230,7 +1573,7 @@ task run-os-sandboxed, mark async
   fork
     mark unsafe
     firm res
-      call run-process
+      run-process
         bind command, cmd.executable
         bind argument-list, cmd.args
         bind directory, policy.work-dir
@@ -1240,7 +1583,9 @@ task run-os-sandboxed, mark async
         bind clear-environment, true
         wait true
     cleanup-seatbelt-profile(cmd)
-    firm passed, is-equal(res.code, 0)
+    firm capped-stdout, os-sandbox-cap-output-bytes(res.output, policy.max-output-bytes)
+    firm capped-stderr, os-sandbox-cap-output-bytes(res.error, policy.max-output-bytes)
+    firm passed, is-same(res.code, 0)
     flex status-code, 'ok'
     flex status-err, ''
     case not(passed)
@@ -1250,8 +1595,8 @@ task run-os-sandboxed, mark async
       make os-sandbox-result
         bind ok, passed
         bind exit-code, res.code
-        bind stdout, res.output
-        bind stderr, res.error
+        bind stdout, capped-stdout
+        bind stderr, capped-stderr
         bind timed-out, false
         bind backend, cmd.backend
         bind code, status-code
@@ -1263,12 +1608,15 @@ task run-os-sandboxed, mark async
 
     sift problem
       case command-timeout
+        firm capped-timeout-stdout, os-sandbox-cap-output-bytes(output, policy.max-output-bytes)
+        firm capped-timeout-stderr, os-sandbox-cap-output-bytes(error, policy.max-output-bytes)
+
         back
           make os-sandbox-result
             bind ok, false
             bind exit-code, 124
-            bind stdout, output
-            bind stderr, error
+            bind stdout, capped-timeout-stdout
+            bind stderr, capped-timeout-stderr
             bind timed-out, true
             bind backend, cmd.backend
             bind code, 'sandbox/timeout'
@@ -1452,6 +1800,7 @@ task os-sandbox-policy-from-need-rows
       bind max-memory-mb, populated.max-memory-mb
       bind work-dir, work-directory
       bind max-output-bytes, populated.max-output-bytes
+      bind max-processes, populated.max-processes
 
 # Derive a deterministic Linux `seccomp-bpf` policy directly
 # from an `os-sandbox-policy`.

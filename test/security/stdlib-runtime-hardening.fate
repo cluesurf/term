@@ -1,0 +1,515 @@
+# Paired positive and negative-control security regression suite
+# for standard library runtime hardening:
+#
+# 1. RT-1: HTTP SSRF IPv6 CIDR blocklist (IPv4-mapped, IPv4-translated
+#    RFC 2765, Teredo, RFC 3849 doc, IPv4-compatible, NAT64), scheme
+#    guards (data:/file:), HTTPS-to-HTTP redirect downgrade detection,
+#    cross-origin Host/credential stripping, and response body byte caps
+# 2. RT-2: Dirfd-backed confined-directory raw binary round-trip without
+#    UTF-8 loss, intermediate symlink refusal, and non-recursive symlink
+#    unlink in remove-confined leaving external targets intact
+# 3. RT-3: Cryptographic zeroize scrubbing every byte to zero and
+#    native Rust/Swift in-place scrubbing + memory-barrier invariants
+
+load @fate/base/boolean
+  find not
+
+load @fate/base/bytes
+  find from-byte-list
+  find length, name bytes-length
+  find to-hex
+
+load @fate/base/cryptography/random
+  find zeroize
+
+load @fate/base/environment
+  find directory, name current-directory
+
+load @fate/base/exception
+  find excess
+  find outage
+  find refusal
+  find timeout
+
+load @fate/base/file
+  find remove-options
+  find write-options
+
+load @fate/base/file/blocking
+  find exists, name blocking-exists
+  find make-folder-link
+  find read, name blocking-read-text
+  find try-path-kind-name
+  find write-path
+
+load @fate/base/file/confined
+  find open, name open-confined
+  find read-confined-bytes
+  find remove-confined
+  find write-confined-bytes
+
+load @fate/base/file/directory
+  find make, name make-directory-sync
+
+load @fate/base/list
+  find list
+
+load @fate/base/network/http
+  find fetch
+  find fetch-pinned
+
+load @fate/base/network/http/safety
+  find default-http-maximum-body-bytes
+  find is-blocked-http-host
+  find is-https-redirect-downgrade
+  find is-sensitive-redirect-header
+  find validate-pinned-http-url
+
+load @fate/base/network/server
+  find start, name start-test-server
+  find stop, name stop-test-server
+
+load @fate/base/network/server/request
+  find request, name server-request
+
+load @fate/base/network/server/response
+  find make-ok
+  find make-status
+  find response, name server-response
+  find with-header
+
+load @fate/base/path
+  find join, name path-join
+
+load @fate/base/test/temp
+  find temp-folder
+
+load @fate/base/text
+  find contains, name text-contains
+
+task binary-non-utf8-fixture, mark private
+  like bytes
+
+  flex octets, like list number
+    make list
+
+  octets.push(0)
+  octets.push(255)
+  octets.push(254)
+  octets.push(128)
+  octets.push(1)
+  octets.push(2)
+  octets.push(222)
+  octets.push(173)
+  octets.push(190)
+  octets.push(239)
+
+  back from-byte-list(octets)
+
+task secret-key-fixture, mark private
+  like bytes
+
+  flex octets, like list number
+    make list
+
+  flex value, 1
+
+  walk case, is-maximum(value, 16)
+    hold is-minimum(value, 1)
+    fall subtract(17, value)
+    octets.push(value)
+
+    save value, add(value, 1)
+
+  back from-byte-list(octets)
+
+task fetch-outcome-label, mark async
+  take target-url, like text
+  take allow-loopback, like boolean
+  take maximum-body-bytes, like number
+  like text
+
+  fork
+    mark unsafe
+    firm answered
+      fetch-pinned
+        bind url, target-url
+        bind timeout, 5000
+        bind allow-loopback
+        bind maximum-body-bytes
+        wait true
+
+    back 'ok:{answered.status}:{answered.body}'
+
+  halt take
+    take problem
+
+    sift problem
+      case refusal
+        back 'refusal'
+      case excess
+        back 'excess'
+      case timeout
+        back 'timeout'
+      case outage
+        back 'outage'
+      miss back 'other'
+
+task plain-fetch-outcome-label, mark async
+  take target-url, like text
+  like text
+
+  fork
+    mark unsafe
+    firm answered
+      fetch
+        bind url, target-url
+        bind timeout, 5000
+        wait true
+
+    back 'ok:{answered.status}:{answered.body}'
+
+  halt take
+    take problem
+
+    sift problem
+      case refusal
+        back 'refusal'
+      case excess
+        back 'excess'
+      case timeout
+        back 'timeout'
+      case outage
+        back 'outage'
+      miss back 'other'
+
+# ---- RT-1: HTTP SSRF IPv6 blocklist, schemes, downgrades, and body cap ----
+
+test 'RT-1: IPv6 special ranges, schemes, redirect downgrades, and sensitive headers'
+  # Negative controls: blocked IPv6 ranges.
+  want is-blocked-http-host('::ffff:127.0.0.1')
+  want is-blocked-http-host('::ffff:169.254.169.254')
+  want is-blocked-http-host('::ffff:0:127.0.0.1')
+  want is-blocked-http-host('::ffff:0:1.1.1.1')
+  want is-blocked-http-host('2001::1')
+  want is-blocked-http-host('2001:db8::1')
+  want is-blocked-http-host('::127.0.0.1')
+  want is-blocked-http-host('64:ff9b::169.254.169.254')
+
+  # Positive controls: public IPv6 and IPv4 remain permitted.
+  want not(is-blocked-http-host('2606:4700:4700::1111'))
+  want not(is-blocked-http-host('93.184.216.34'))
+
+  # Negative controls: disallowed schemes rejected even with
+  # loopback enabled.
+  firm data-check
+    validate-pinned-http-url('data:text/plain,secret', true)
+
+  firm file-check, validate-pinned-http-url('file:///etc/passwd', true)
+
+  want not(data-check.okay)
+  want not(file-check.okay)
+
+  # Redirect downgrade and cross-origin sensitive header guards.
+  want is-https-redirect-downgrade('https', 'http')
+  want is-https-redirect-downgrade('HTTPS', 'http')
+  want not(is-https-redirect-downgrade('https', 'https'))
+  want not(is-https-redirect-downgrade('http', 'https'))
+  want is-sensitive-redirect-header('Host')
+  want is-sensitive-redirect-header('Authorization')
+  want is-sensitive-redirect-header('Proxy-Authorization')
+  want is-sensitive-redirect-header('Cookie')
+  want not(is-sensitive-redirect-header('Accept'))
+  want is-equal(default-http-maximum-body-bytes, 16777216)
+
+test 'RT-1: live fetch rejects data URLs, blocked IPv6 targets, unsafe redirects, and oversized bodies'
+  # Direct scheme and IPv6 SSRF negative controls.
+  firm data-result
+    plain-fetch-outcome-label('data:text/plain,hello', wait true)
+
+  firm mapped-result
+    plain-fetch-outcome-label('http://[::ffff:127.0.0.1]/', wait true)
+
+  firm teredo-result
+    plain-fetch-outcome-label('http://[2001::1]/', wait true)
+
+  want is-equal(data-result, 'refusal')
+  want is-equal(mapped-result, 'refusal')
+  want is-equal(teredo-result, 'refusal')
+
+  # Loopback server verifying body byte cap and redirect SSRF
+  # defense.
+  task handle-test-request
+    take incoming, like server-request
+    like server-response
+
+    fork
+      case is-equal(incoming.path, '/small')
+        back make-ok('eight-ok')
+      case is-equal(incoming.path, '/large')
+        back
+          make-ok '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+      case is-equal(incoming.path, '/redirect-ok')
+        firm base, make-status(302, '')
+
+        back
+          with-header
+            bind response, base
+            bind name, 'Location'
+            bind value, '/small'
+      case is-equal(incoming.path, '/redirect-ssrf')
+        firm base, make-status(302, '')
+
+        back
+          with-header
+            bind response, base
+            bind name, 'Location'
+            bind value, 'http://[::ffff:127.0.0.1]/secret'
+      miss back make-status(404, 'missing')
+
+  firm server
+    start-test-server
+      bind port, 0
+      bind host, '127.0.0.1'
+      bind handler, handle-test-request
+      wait true
+
+  firm base-url, 'http://127.0.0.1:{server.port}'
+
+  firm small-outcome
+    fetch-outcome-label
+      bind target-url, '{base-url}/small'
+      bind allow-loopback, true
+      bind maximum-body-bytes, 16
+      wait true
+
+  firm large-outcome
+    fetch-outcome-label
+      bind target-url, '{base-url}/large'
+      bind allow-loopback, true
+      bind maximum-body-bytes, 16
+      wait true
+
+  firm redirect-ok-outcome
+    fetch-outcome-label
+      bind target-url, '{base-url}/redirect-ok'
+      bind allow-loopback, true
+      bind maximum-body-bytes, 16
+      wait true
+
+  firm redirect-ssrf-outcome
+    fetch-outcome-label
+      bind target-url, '{base-url}/redirect-ssrf'
+      bind allow-loopback, true
+      bind maximum-body-bytes, 16
+      wait true
+
+  stop-test-server(server, wait true)
+
+  want is-equal(small-outcome, 'ok:200:eight-ok')
+  want is-equal(large-outcome, 'excess')
+  want is-equal(redirect-ok-outcome, 'ok:200:eight-ok')
+  want is-equal(redirect-ssrf-outcome, 'refusal')
+
+# ---- RT-2: Dirfd confined binary I/O, symlink guards, and non-recursive unlink ----
+
+test 'RT-2: confined-directory preserves non-UTF-8 binary bytes without lossy round-trip'
+  firm base, temp-folder('rt2-binary-')
+  firm sandbox, path-join(base, 'sandbox')
+
+  make-directory-sync(sandbox)
+
+  firm payload, binary-non-utf8-fixture()
+
+  firm wrote
+    write-confined-bytes
+      bind root, sandbox
+      bind relative, 'raw.bin'
+      bind data, payload
+      bind maximum-bytes, 64
+      bind allow-interior-parent, false
+
+  want wrote.ok
+  want is-equal(wrote.bytes-written, 10)
+
+  firm loaded
+    read-confined-bytes
+      bind root, sandbox
+      bind relative, 'raw.bin'
+      bind allow-interior-parent, false
+
+  want loaded.ok
+  want is-equal(bytes-length(loaded.value), 10)
+  want is-equal(to-hex(loaded.value), '00fffe800102deadbeef')
+
+  # Handle method parity (`confined-directory.write` and
+  # `.read`).
+  firm opened, open-confined(sandbox, 64)
+
+  want opened.is-okay()
+
+  firm handle, opened.unwrap()
+
+  firm handle-wrote
+    handle.write
+      bind relative, 'handle.bin'
+      bind data, payload
+      bind options, make write-options
+
+  want handle-wrote.is-okay()
+  want is-equal(handle-wrote.unwrap(), 10)
+
+  firm handle-read, handle.read('handle.bin')
+
+  want handle-read.is-okay()
+  want is-equal(to-hex(handle-read.unwrap()), '00fffe800102deadbeef')
+
+  # Quota negative control on binary write.
+  firm over-quota
+    write-confined-bytes
+      bind root, sandbox
+      bind relative, 'too-large.bin'
+      bind data, payload
+      bind maximum-bytes, 4
+      bind allow-interior-parent, false
+
+  want not(over-quota.ok)
+  want is-equal(over-quota.code, 'quota-exceeded')
+  want not(blocking-exists(path-join(sandbox, 'too-large.bin')))
+
+test 'RT-2: remove-confined never follows symlinks and blocks intermediate symlink escape'
+  firm base, temp-folder('rt2-symlink-')
+  firm sandbox, path-join(base, 'sandbox')
+  firm sub-dir, path-join(sandbox, 'sub')
+  firm tree-dir, path-join(sandbox, 'tree')
+  firm outside, path-join(base, 'outside')
+
+  make-directory-sync(sub-dir)
+  make-directory-sync(tree-dir)
+  make-directory-sync(outside)
+
+  firm outside-secret, path-join(outside, 'secret.txt')
+  firm inside-nested, path-join(sub-dir, 'nested.txt')
+
+  write-path(outside-secret, 'OUTSIDE_CANARY')
+  write-path(inside-nested, 'INSIDE_KEEP')
+  write-path(path-join(tree-dir, 'local.txt'), 'local')
+
+  # Symlinks pointing outside root and inside root.
+  make-folder-link(outside, path-join(sandbox, 'escape-dir-link'))
+  make-folder-link(outside, path-join(tree-dir, 'inner-escape-link'))
+  make-folder-link(sub-dir, path-join(sandbox, 'sub-link'))
+
+  # Negative controls: reading or writing through symlink to
+  # outside fails closed.
+  firm escape-read
+    read-confined-bytes
+      bind root, sandbox
+      bind relative, 'escape-dir-link/secret.txt'
+      bind allow-interior-parent, false
+
+  want not(escape-read.ok)
+
+  firm escape-write
+    write-confined-bytes
+      bind root, sandbox
+      bind relative, 'escape-dir-link/pwned.bin'
+      bind data, binary-non-utf8-fixture()
+      bind maximum-bytes, 64
+      bind allow-interior-parent, false
+
+  want not(escape-write.ok)
+  want not(blocking-exists(path-join(outside, 'pwned.bin')))
+
+  # Intermediate symlink write and removal must be refused
+  # without touching target.
+  firm sub-link-write
+    write-confined-bytes
+      bind root, sandbox
+      bind relative, 'sub-link/blocked.bin'
+      bind data, binary-non-utf8-fixture()
+      bind maximum-bytes, 64
+      bind allow-interior-parent, false
+
+  want not(sub-link-write.ok)
+  want not(blocking-exists(path-join(sub-dir, 'blocked.bin')))
+
+  firm sub-link-remove
+    remove-confined
+      bind root, sandbox
+      bind relative, 'sub-link/nested.txt'
+      bind recursive, false
+      bind force, false
+
+  want sub-link-remove.is-error()
+  want blocking-exists(inside-nested)
+
+  # Removing a symlink to an outside directory (even with
+  # recursive: true) must unlink only the symlink and leave
+  # outside/secret.txt untouched.
+  firm remove-link-outcome
+    remove-confined
+      bind root, sandbox
+      bind relative, 'escape-dir-link'
+      bind recursive, true
+      bind force, false
+
+  want remove-link-outcome.is-okay()
+  want
+    is-equal(try-path-kind-name(path-join(sandbox, 'escape-dir-link')), '')
+  want blocking-exists(outside-secret)
+  want is-equal(blocking-read-text(outside-secret), 'OUTSIDE_CANARY')
+
+  # Recursive removal of a real directory containing a symlink
+  # to outside must unlink the symlink without descending into
+  # outside.
+  firm remove-tree-outcome
+    remove-confined
+      bind root, sandbox
+      bind relative, 'tree'
+      bind recursive, true
+      bind force, false
+
+  want remove-tree-outcome.is-okay()
+  want not(blocking-exists(tree-dir))
+  want blocking-exists(outside-secret)
+  want is-equal(blocking-read-text(outside-secret), 'OUTSIDE_CANARY')
+
+# ---- RT-3: zeroize scrubs every byte and native Rust/Swift shims scrub in place ----
+
+test 'RT-3: zeroize overwrites every byte to zero and native shims expose in-place scrubbers'
+  firm secret, secret-key-fixture()
+
+  # Negative control: original buffer is non-zero before
+  # scrubbing.
+  want is-equal(bytes-length(secret), 16)
+  want is-equal(to-hex(secret), '0102030405060708090a0b0c0d0e0f10')
+
+  # Positive control: zeroize clears every byte to 00 preserving
+  # length.
+  firm scrubbed, zeroize(secret)
+
+  want is-equal(bytes-length(scrubbed), 16)
+  want is-equal(to-hex(scrubbed), '00000000000000000000000000000000')
+
+  # Native Rust and Swift cryptography shims enforce in-place
+  # scrubbing and fences.
+  firm workspace, current-directory()
+
+  firm rust-crypto
+    blocking-read-text
+      path-join(workspace, 'deck/base/code/native/rust/runtime/cryptography.rs')
+
+  firm swift-crypto
+    blocking-read-text
+      path-join(workspace, 'deck/base/code/native/swift/runtime/cryptography.swift')
+
+  want text-contains(rust-crypto, 'zeroize_in_place')
+  want text-contains(rust-crypto, 'buffer: &mut Vec<u8>')
+  want text-contains(rust-crypto, 'zeroize::Zeroize')
+  want text-contains(rust-crypto, 'compiler_fence')
+  want not(text-contains(rust-crypto, 'unsafe'))
+  want text-contains(swift-crypto, 'zeroizeBytesInPlace')
+  want text-contains(swift-crypto, 'inout Data')
+  want text-contains(swift-crypto, 'withUnsafeMutableBytes')
+  want text-contains(swift-crypto, 'memset_s')

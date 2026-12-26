@@ -1,0 +1,749 @@
+# Shared lint rule result types, facts, caches, UTF-16 slicing,
+# and span helpers.
+
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/hash
+  find hash
+
+load @fate/compiler/parser/diagnostic
+  find span
+  find position
+  find severity
+
+load @fate/compiler/compile/node
+  find expression
+  find statement
+  find binary-op
+
+load @fate/compiler/parser/tree
+  find node
+
+load @fate/compiler/compile/node/walk
+  find statements-in
+  find expressions-in
+
+load @fate/base/text/unicode
+  find to-runes
+  find from-runes
+
+load @fate/compiler/base/collection-helpers
+  find join-texts
+
+# ---- what a rule answers ----
+# a source replacement: the text in `span` becomes `text`, or
+# becomes the source text at `from`
+form rule-fix
+  case put
+    link span, like span
+    link text, like text
+  # the text in `span` becomes `text`, offered only where the
+  # source there reads `written`
+  case put-where
+    link span, like span
+    link text, like text
+    link written, like text
+  # `prefix` then the source text at `from`
+  case copy
+    link span, like span
+    link from, like span
+    link prefix, like text
+
+form rule-report
+  link message, like text
+  link span, like span
+
+  link fix, like maybe rule-fix
+    need false
+
+# what the driver knows about the whole program, once per lint
+# call
+
+form lint-facts
+  # every name read anywhere, closure bodies included
+  # (no-unused-load)
+  link referenced, like list text
+  # every native module loaded more than once
+  # (no-duplicate-load)
+  link duplicate-loads, like list text
+  # every name a `save` writes after binding it
+  # (prefer-host-for-constant)
+  link reassigned, like list text
+  # the whole program, and the exceptions each task can raise,
+  # computed the first time a rule asks (unhandled-raise)
+  link program, like list statement
+  link raises, like raise-cache
+  # the tell advice's view of the program, computed the first
+  # time a rule asks (tell-missing, tell-of-failure,
+  # tell-reveals)
+  link tells, like tell-cache
+  # the linted file path, for path-scoped rules
+  # (no-algorithmic-bind)
+  link file, like text
+  # the source lines of the linted file, for exact arm spans
+  link lines, like list text
+
+# what the tell advice reads of a program: whether it makes
+# decisions (declares a `tell` or a `dock`), each exception's
+# root among the seventeen, the exceptions its own tasks and
+# routes can raise, and the bare names its tells name
+
+form tell-cache, mark shared
+  link filled, like boolean
+  link decides, like boolean
+  link root-of, like hash text, text
+  link reachable, like hash text, boolean
+  link told, like hash text, boolean
+
+# the raise sets of a lint call's program, filled on first use
+# and shared by every node after
+
+form raise-cache, mark shared
+  link filled, like boolean
+  link sets, like hash text, list(text)
+
+form rule-meta
+  link name, like text
+  link code, like text
+  link severity, like severity
+  link docs, like text
+  link fixable, like boolean
+
+task report
+  take message, like text
+  take span, like span
+  like rule-report
+
+  back
+    make rule-report
+      bind message
+      bind span
+
+task fixed-report
+  take message, like text
+  take span, like span
+  take fix, like rule-fix
+  like rule-report
+
+  back
+    make rule-report
+      bind message
+      bind span
+      bind fix, make some, fix
+
+task one
+  take value, like rule-report
+  like list rule-report
+
+  flex out, make list
+  out.push(value)
+
+  back out
+
+task none-reported
+  like list rule-report
+  back make list
+
+# UTF-16 code units matching parser/token column offsets
+# (surrogate pairs count as 2)
+
+task utf16-units
+  take value, like text
+  like list number
+
+  flex units, make list
+
+  walk to-runes(value)
+    take rune
+
+    fork
+      case is-above(rune, 65535)
+        firm rest, subtract(rune, 65536)
+        firm low, modulo(rest, 1024)
+
+        units.push(add(55296, divide(subtract(rest, low), 1024)))
+        units.push(add(56320, low))
+      miss
+        units.push(rune)
+
+  back units
+
+task utf16-is-whitespace
+  take code, like number
+  like boolean
+
+  back
+    or
+      is-same(code, 32)
+      is-same(code, 9)
+      is-same(code, 10)
+      is-same(code, 13)
+      is-same(code, 11)
+      is-same(code, 12)
+      is-same(code, 160)
+      is-same(code, 65279)
+
+task utf16-slice-units
+  take units, like list number
+  take start, like number
+  take stop, like number
+  like text
+
+  flex from, start
+
+  case is-below(from, 0)
+    save from, 0
+
+  case is-above(from, units.length)
+    save from, units.length
+
+  flex end, stop
+
+  case is-below(end, 0)
+    save end, 0
+
+  case is-above(end, units.length)
+    save end, units.length
+
+  case is-maximum(end, from)
+    back ''
+
+  flex runes, make list
+  flex index, from
+
+  walk case, is-below(index, end)
+    firm unit, units.get(index)
+    flex paired, false
+
+    case
+      and
+        is-minimum(unit, 55296)
+        is-maximum(unit, 56319)
+        is-below(add(index, 1), end)
+
+      flex next, units.get(add(index, 1))
+
+      case
+        and
+          is-minimum(next, 56320)
+          is-maximum(next, 57343)
+
+        runes.push
+          add 65536
+            add(multiply(subtract(unit, 55296), 1024), subtract(next, 56320))
+
+        save index, add(index, 2)
+        save paired, true
+
+    case not(paired)
+      runes.push(unit)
+
+      save index, add(index, 1)
+
+  back from-runes(runes)
+
+# slice a line using UTF-16 code-unit column offsets matching
+# parser/token spans
+
+task slice-utf16
+  take line, like text
+  take start, like number
+  take end, like number
+  like text
+
+  back
+    utf16-slice-units
+      bind units, utf16-units(line)
+      bind start
+      bind stop, end
+
+task slice-utf16-from
+  take line, like text
+  take start, like number
+  like text
+
+  flex units, utf16-units(line)
+
+  back
+    utf16-slice-units
+      bind units
+      bind start
+      bind stop, units.length
+
+# whether a statement span owns its entire start-to-end line
+# range: only whitespace before `start/column` on its start
+# line, and only whitespace after `end/column` on its end line.
+# Prevents `whole-lines(span)` deletion from wiping enclosing
+# single-line headers (`miss`, `hold`, `task`, `walk`) or
+# trailing siblings.
+
+task span-owns-whole-lines, mark private
+  take lines, like list text
+  take of, like span
+  like boolean
+
+  firm start-line, of.start.line
+  firm end-line, of.end.line
+
+  case
+    or
+      is-below(start-line, 0)
+      is-below(end-line, start-line)
+      is-minimum(end-line, lines.length)
+
+    back false
+
+  firm first-units, utf16-units(lines.get(start-line))
+  firm start-column, of.start.column
+
+  case
+    or
+      is-below(start-column, 0)
+      is-above(start-column, first-units.length)
+
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, start-column)
+    case not(utf16-is-whitespace(first-units.get(index)))
+      back false
+
+    save index, add(index, 1)
+
+  firm last-units, utf16-units(lines.get(end-line))
+  firm end-column, of.end.column
+
+  case
+    or
+      is-below(end-column, 0)
+      is-above(end-column, last-units.length)
+
+    back false
+
+  flex trailing, end-column
+
+  walk case, is-below(trailing, last-units.length)
+    case not(utf16-is-whitespace(last-units.get(trailing)))
+      back false
+
+    save trailing, add(trailing, 1)
+
+  back true
+
+# the whole lines a span covers, through the start of the next:
+# a fix that deletes a statement deletes its line
+
+task whole-lines, mark private
+  take of, like span
+  like span
+
+  back
+    make span
+      bind start
+        make position
+          bind line, of.start.line
+          bind column, 0
+      bind end
+        make position
+          bind line, add(of.end.line, 1)
+          bind column, 0
+
+task is-comparison
+  take op, like binary-op
+  like boolean
+
+  sift op
+    case equal
+      back true
+    case unequal
+      back true
+    case below
+      back true
+    case at-most
+      back true
+    case above
+      back true
+    case at-least
+      back true
+    miss back false
+
+# ---- statement rules ----
+# L024: the same native module is loaded (`dock load`) more than
+# once. The extra loads are redundant -- collapse them to one.
+# The driver precomputes the set of modules that appear more
+# than once.
+
+task code-line-indent, mark private
+  take line, like text
+  like number
+
+  flex units, utf16-units(line)
+  flex index, 0
+
+  walk case, is-below(index, units.length)
+    case not(utf16-is-whitespace(units.get(index)))
+      # `#` is code unit 35
+      case is-same(units.get(index), 35)
+        back -1
+
+      back index
+
+    save index, add(index, 1)
+
+  back -1
+
+# whether deleting `of` would leave its enclosing indented block
+# (`hold`, `miss`, `case`, `hook hold`, `halt take`, `task`)
+# with zero statements.
+
+task is-sole-statement-in-block, mark private
+  take lines, like list text
+  take of, like span
+  like boolean
+
+  firm start-line, of.start.line
+  firm end-line, of.end.line
+
+  case
+    or
+      is-below(start-line, 0)
+      is-below(end-line, start-line)
+      is-minimum(end-line, lines.length)
+
+    back false
+
+  firm own-indent, code-line-indent(lines.get(start-line))
+
+  case is-maximum(own-indent, 0)
+    back false
+
+  flex prev-is-parent, false
+  flex prev, subtract(start-line, 1)
+
+  walk case, is-minimum(prev, 0)
+    firm indent, code-line-indent(lines.get(prev))
+
+    case is-minimum(indent, 0)
+      save prev-is-parent, is-below(indent, own-indent)
+
+      halt
+
+    save prev, subtract(prev, 1)
+
+  case not(prev-is-parent)
+    back false
+
+  flex next-is-dedent, true
+  flex next, add(end-line, 1)
+
+  walk case, is-below(next, lines.length)
+    firm indent, code-line-indent(lines.get(next))
+
+    case is-minimum(indent, 0)
+      save next-is-dedent, is-below(indent, own-indent)
+
+      halt
+
+    save next, add(next, 1)
+
+  back next-is-dedent
+
+task delete-line-report
+  take message, like text
+  take at, like span
+  take lines, like list text
+  like rule-report
+
+  case
+    and
+      span-owns-whole-lines(lines, at)
+      not(is-sole-statement-in-block(lines, at))
+
+    back
+      fixed-report
+        bind message
+        bind span, at
+        bind fix, put-text(whole-lines(at), '')
+
+  back report(message, at)
+
+# L028: a value-less `send back` as the very last statement of a
+# function does nothing -- the function returns at the end
+# anyway. Keep it when it is the sole statement in the body,
+# otherwise removing it turns the task into a bodiless
+# declaration stub.
+
+task put-text
+  take at, like span
+  take text, like text
+  like rule-fix
+
+  back
+    make put
+      bind span, at
+      bind text
+
+task copy-span
+  take at, like span
+  take from, like span
+  like rule-fix
+
+  back
+    make copy
+      bind span, at
+      bind from
+      bind prefix, ''
+
+# the last statement of a loop body is `turn next`
+
+task cond-span
+  take value, like expression
+  like span
+
+  sift value
+    case integer
+      back span
+    case float
+      back span
+    case boolean
+      back span
+    case string
+      back span
+    case template
+      back span
+    case unit
+      back span
+    case null
+      back span
+    case variable
+      back span
+    case binary
+      back span
+    case unary
+      back span
+    case call
+      back span
+    case array
+      back span
+    case map
+      back span
+    case record
+      back span
+    case member
+      back span
+    case await
+      back span
+    case closure
+      back span
+    case conditional
+      back span
+    case hole
+      back span
+
+# L009: two branches of one `fork test` chain with structurally
+# identical conditions. The later branch can never run (the
+# earlier identical condition always wins), so it is dead code,
+# almost always a copy-paste where a different condition was
+# meant. Only stable conditions are compared, so a chain of
+# distinct effectful checks is never flagged.
+
+task statement-span
+  take value, like statement
+  like span
+
+  sift value
+    case let
+      back span
+    case assign
+      back span
+    case expression
+      back span
+    case if
+      back span
+    case while
+      back span
+    case match
+      back span
+    case for-each
+      back span
+    case break
+      back span
+    case continue
+      back span
+    case return
+      back span
+    case exit
+      back span
+    case debug
+      back span
+    case probe
+      back span
+    case guard
+      back span
+    case throw
+      back span
+    case hold
+      back span
+    case function
+      back span
+    case record-type
+      back span
+    case mask
+      back span
+    case instance
+      back span
+    case native
+      back span
+    case
+      bind
+      back span
+    case view
+      back span
+    case dock
+      back span
+    case roll
+      back span
+    case tell
+      back span
+
+# ---- the rules over blocks ----
+# every block a statement holds directly: a task's, a loop's,
+# each branch's and arm's, and an `otherwise`
+
+# `count` spaces, the indent a fix writes
+task spaces
+  take count, like number
+  like text
+
+  flex out-parts, make list
+  flex at, 0
+
+  walk case, is-below(at, count)
+    out-parts.push(' ')
+
+    save at, add(at, 1)
+
+  back join-texts(out-parts, '')
+
+task has-name
+  take values, like list text
+  take value, like text
+  like boolean
+
+  walk values
+    take one
+
+    case is-same(one, value)
+      back true
+
+  back false
+
+# every parameter and local name in the program, any of which
+# shadows a task of the same name where it is bound
+
+task bound-names
+  take program, like list statement
+  like list text
+
+  flex out, make list
+
+  walk statements-in(program)
+    take one
+
+    sift one
+      case let
+        out.push(name)
+
+      case function
+        walk params
+          take param
+
+          out.push(param.name)
+
+      miss turn next
+
+  walk expressions-in(program)
+    take one
+
+    sift one
+      case closure
+        walk params
+          take param
+
+          out.push(param.name)
+
+      miss turn next
+
+  back out
+
+# L042: in a lean file, `fork case, <value>` is written
+# `sift <value>`. The two mill to the same `fork-case` form and
+# emit the same code on every backend
+# (test/compile/lean-second.ts), so the fix only respells the
+# head.
+
+form plain-chunk
+  link text, like text
+  link span, like span
+
+task plain-word
+  take one, like node
+  like maybe plain-chunk
+
+  sift one
+    case name
+      case is-different(parts.length, 1)
+        back make none
+
+      firm part, parts.get(0)
+
+      sift part
+        case chunk
+          take text, name written
+          take span, name at
+
+          firm found
+            make plain-chunk
+              bind text, written
+              bind span, at
+
+          back make some, found
+
+        miss back make none
+
+    miss back make none
+
+# L043: an interpolation in a text literal is written `{x}`, not
+# `{{x}}`. There is one brace syntax and the compiler decides
+# when it is filled (compile time for a module constant that
+# folds, run time for anything else), so the double brace is the
+# older spelling of the same thing and the fix only drops a
+# brace on each side.
+
+task style-leading-indent
+  take line, like text
+  like text
+
+  flex units, utf16-units(line)
+  flex at, 0
+
+  walk case
+    and
+      is-below(at, units.length)
+      or
+        is-same(units.get(at), 32)
+        is-same(units.get(at), 9)
+
+    save at, add(at, 1)
+
+  back
+    slice-utf16
+      bind line
+      bind start, 0
+      bind end, at

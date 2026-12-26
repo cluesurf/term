@@ -487,23 +487,99 @@ task pass-cert-verify-arity-preservation, mark roam
 
 # ---- 4. Transactional certify-and-rollback wrapper ----
 
-# Return true when full IR certification (deep AST snapshots,
-# before/after structural SHA-256 hashing, and full invariant
-# validation) is explicitly requested via `TERM_VERIFY_IR`.
-task pass-cert-verify-ir-enabled
+task pass-cert-is-truthy-token, mark private
+  take raw, like text
   like boolean
 
-  case not(has-variable('TERM_VERIFY_IR'))
-    back false
-
-  firm raw, to-lower-case(trim(variable('TERM_VERIFY_IR')))
+  firm lowered, to-lower-case(trim(raw))
 
   back
     or
-      is-equal(raw, '1')
-      is-equal(raw, 'true')
-      is-equal(raw, 'yes')
-      is-equal(raw, 'on')
+      is-same(lowered, '1')
+      is-same(lowered, 'true')
+      is-same(lowered, 'yes')
+      is-same(lowered, 'on')
+
+task pass-cert-is-falsy-token, mark private
+  take raw, like text
+  like boolean
+
+  firm lowered, to-lower-case(trim(raw))
+
+  back
+    or
+      is-same(lowered, '0')
+      is-same(lowered, 'false')
+      is-same(lowered, 'no')
+      is-same(lowered, 'off')
+
+# Return true when the compiler is running in a release or
+# audit profile where Stage 4 memory-plan/Perceus checks and
+# IR SHA-256 verification cannot be bypassed.
+task pass-cert-is-release-or-audit-build
+  like boolean
+
+  case
+    or
+      and has-variable('FATE_RELEASE'), pass-cert-is-truthy-token(variable('FATE_RELEASE'))
+      and has-variable('TERM_RELEASE'), pass-cert-is-truthy-token(variable('TERM_RELEASE'))
+      and has-variable('FATE_AUDIT'), pass-cert-is-truthy-token(variable('FATE_AUDIT'))
+      and has-variable('TERM_AUDIT'), pass-cert-is-truthy-token(variable('TERM_AUDIT'))
+
+    back true
+
+  case has-variable('FATE_BUILD_PROFILE')
+    firm profile, to-lower-case(trim(variable('FATE_BUILD_PROFILE')))
+
+    case or(is-same(profile, 'release'), is-same(profile, 'audit'))
+      back true
+
+  case has-variable('TERM_BUILD_PROFILE')
+    firm legacy-profile, to-lower-case(trim(variable('TERM_BUILD_PROFILE')))
+
+    case or(is-same(legacy-profile, 'release'), is-same(legacy-profile, 'audit'))
+      back true
+
+  back false
+
+# Return true when full IR certification (deep AST snapshots,
+# before/after structural SHA-256 hashing, and full invariant
+# validation) is active. Defaults to `true` (fail-closed) and
+# is always forced on in release and audit builds.
+task pass-cert-verify-ir-enabled
+  like boolean
+
+  case pass-cert-is-release-or-audit-build()
+    back true
+
+  case has-variable('FATE_VERIFY_IR')
+    back not(pass-cert-is-falsy-token(variable('FATE_VERIFY_IR')))
+
+  case has-variable('TERM_VERIFY_IR')
+    back not(pass-cert-is-falsy-token(variable('TERM_VERIFY_IR')))
+
+  back true
+
+# Return true when Stage 4 static `memory-plan` and `perceus`
+# RC-balance verification runs during `pass-cert-optimize-program`.
+# Defaults to `true` and is always forced on in release and
+# audit builds.
+task pass-cert-memory-plan-enabled
+  like boolean
+
+  case pass-cert-is-release-or-audit-build()
+    back true
+
+  case has-variable('FATE_VERIFY_MEMORY_PLAN')
+    back not(pass-cert-is-falsy-token(variable('FATE_VERIFY_MEMORY_PLAN')))
+
+  case has-variable('FATE_VERIFY_IR')
+    back not(pass-cert-is-falsy-token(variable('FATE_VERIFY_IR')))
+
+  case has-variable('TERM_VERIFY_IR')
+    back not(pass-cert-is-falsy-token(variable('TERM_VERIFY_IR')))
+
+  back true
 
 task pass-cert-empty-validation, mark private
   take statement-count, like number
@@ -1273,21 +1349,18 @@ task pass-cert-optimize-program-with-memory, mark roam
       bind module-name, module-name
       bind debug-assertions-enabled, debug-assertions-enabled
 
-# Fast shared compiler entrypoint invoked by
-# `compile/program/emit.term` for every backend (`ts`, `rust`,
-# `swift`, `kotlin`, `llvm`, `@fate/machine`). Runs the three
-# statement-transforming optimization passes (`cross-fusion`,
-# `collection-fusion`, `hoist-lengths`) without paying for
-# discarded Stage 4 memory-plan lowering. Full AST snapshot
-# cloning and SHA-256 verification activate explicitly when
-# `TERM_VERIFY_IR=1` is set; normal builds enforce lightweight
-# O(functions) arity-preservation guards with zero deep AST
-# clones and zero full-program SHA-256 hashes.
+# Shared certified compiler optimization entrypoint invoked by
+# `compile/program/emit.fate` for every backend (`ts`, `rust`,
+# `swift`, `kotlin`, `llvm`, `@fate/machine`). Enforces full
+# SHA-256 structural IR integrity verification and Stage 4
+# `memory-plan` + `perceus` RC-balance verification by default
+# (and unconditionally in release and audit builds).
 task pass-cert-optimize-program, mark roam
   take program, like list, like statement
   like list, like statement
 
   firm verify-ir, pass-cert-verify-ir-enabled()
+  firm verify-memory, pass-cert-memory-plan-enabled()
   flex empty-functions, like list, like memory-ir-function
     make list
 
@@ -1325,4 +1398,33 @@ task pass-cert-optimize-program, mark roam
       bind strip-uniqueness, false
       bind verify-ir, verify-ir
 
-  back stage-constants.module.statements
+  case not(verify-memory)
+    back stage-constants.module.statements
+
+  firm lowered-functions
+    lower-program-functions-to-memory-ir
+      bind program, stage-constants.module.statements
+      bind debug-assertions-enabled, false
+
+  firm ambient, pass-cert-collect-ambient(stage-constants.module.statements)
+
+  firm memory-input
+    make ir-module
+      bind module-name, stage-constants.module.module-name
+      bind statements, stage-constants.module.statements
+      bind functions, lowered-functions
+      bind uniqueness-flags, stage-constants.module.uniqueness-flags
+      bind memory-plans, stage-constants.module.memory-plans
+      bind certificates, stage-constants.module.certificates
+      bind ambient-bindings, ambient
+      bind verify-rc-balance, false
+
+  firm stage-memory
+    pass-cert-certify-and-rollback
+      bind pass-name, 'memory-plan'
+      bind module, memory-input
+      bind runner, pass-cert-exec-memory-plan
+      bind strip-uniqueness, true
+      bind verify-ir, verify-ir
+
+  back stage-memory.module.statements

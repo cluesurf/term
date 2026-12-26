@@ -26,20 +26,20 @@ type TermWorkerThreadsModule = {
 }
 
 type TermWorkerInboxData = {
-  __termWorker?: string
-  __termWorkerIn?: TermWorkerPort
-  __termWorkerSignal?: Int32Array
-  __termWorkerClosed?: boolean
-  __termWorkerTaken?: string
+  __fateWorker?: string
+  __fateWorkerIn?: TermWorkerPort
+  __fateWorkerSignal?: Int32Array
+  __fateWorkerClosed?: boolean
+  __fateWorkerTaken?: string
 }
 
 type TermWorkerEndPacket = {
-  __termWorkerEnd?: boolean
+  __fateWorkerEnd?: boolean
   form?: unknown
 }
 
 type TermWorkerClosePacket = {
-  __termWorkerClose?: boolean
+  __fateWorkerClose?: boolean
 }
 
 type TermWorkerHandle = {
@@ -68,9 +68,9 @@ const termworker = {
     const counter = new Int32Array(new SharedArrayBuffer(4))
     const options = {
       workerData: {
-        __termWorker: entry,
-        __termWorkerIn: inbox.port2,
-        __termWorkerSignal: counter,
+        __fateWorker: entry,
+        __fateWorkerIn: inbox.port2,
+        __fateWorkerSignal: counter,
       },
       transferList: [inbox.port2],
     }
@@ -95,7 +95,7 @@ const termworker = {
       if (
         said !== null &&
         typeof said === 'object' &&
-        (said as TermWorkerEndPacket).__termWorkerEnd === true
+        (said as TermWorkerEndPacket).__fateWorkerEnd === true
       ) {
         held.ended = true
         held.form = String((said as TermWorkerEndPacket).form)
@@ -127,7 +127,7 @@ const termworker = {
   },
 
   close: (held: TermWorkerHandle): void => {
-    held.port.postMessage({ __termWorkerClose: true })
+    held.port.postMessage({ __fateWorkerClose: true })
     Atomics.add(held.counter, 0, 1)
     Atomics.notify(held.counter, 0)
   },
@@ -164,37 +164,37 @@ const termworker = {
       data === null ||
       data === undefined ||
       typeof data !== 'object' ||
-      data.__termWorkerIn === undefined ||
-      data.__termWorkerSignal === undefined
+      data.__fateWorkerIn === undefined ||
+      data.__fateWorkerSignal === undefined
     ) {
       return false
     }
     for (;;) {
-      if (data.__termWorkerClosed === true) {
+      if (data.__fateWorkerClosed === true) {
         return false
       }
-      const seen = Atomics.load(data.__termWorkerSignal, 0)
-      const got = threads.receiveMessageOnPort(data.__termWorkerIn)
+      const seen = Atomics.load(data.__fateWorkerSignal, 0)
+      const got = threads.receiveMessageOnPort(data.__fateWorkerIn)
       if (got !== undefined) {
         const said = got.message
         if (
           said !== null &&
           typeof said === 'object' &&
-          (said as TermWorkerClosePacket).__termWorkerClose === true
+          (said as TermWorkerClosePacket).__fateWorkerClose === true
         ) {
-          data.__termWorkerClosed = true
+          data.__fateWorkerClosed = true
           return false
         }
-        data.__termWorkerTaken = String(said)
+        data.__fateWorkerTaken = String(said)
         return true
       }
-      Atomics.wait(data.__termWorkerSignal, 0, seen)
+      Atomics.wait(data.__fateWorkerSignal, 0, seen)
     }
   },
 
   ownTaken: (): string => {
     const threads = getTermWorkerThreads()
-    return String(threads.workerData?.__termWorkerTaken)
+    return String(threads.workerData?.__fateWorkerTaken)
   },
 
   ownPost: (message: string): void => {

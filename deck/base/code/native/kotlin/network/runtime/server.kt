@@ -50,10 +50,10 @@ object runtime {
 
   // A LISTENING SERVER KEEPS THE LOOP OPEN, as a listening server keeps node's (item term-self-host-001-1810): a
   // flow that waits on what a handler will send (a channel receive) is waiting on work the server can still finish.
-  // The hold is a wait on `closed` through `termLoop.await`, counted with the timers and the hand-backs, so the loop
+  // The hold is a wait on `closed` through `fateLoop.await`, counted with the timers and the hand-backs, so the loop
   // sleeps until a handler posts to it rather than stopping with "waits on work that nothing can finish"
   private fun hold(closed: java.util.concurrent.CompletableFuture<Unit>) {
-    val held: suspend () -> Unit = { termLoop.await(closed) }
+    val held: suspend () -> Unit = { fateLoop.await(closed) }
     held.startCoroutine(kotlin.coroutines.Continuation<Unit>(kotlin.coroutines.EmptyCoroutineContext) {})
   }
 

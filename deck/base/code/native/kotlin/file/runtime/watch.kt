@@ -3,7 +3,7 @@
 //
 // The API is PULL, not callback: `watchOpen` registers the watch, `watchNext` awaits the next change, and
 // `watchClose` stops it. WatchService is already pull-shaped (`take()` blocks until a change), so the whole shim
-// is that call HANDED BACK to the runtime's pool (`termLoop.handBack`,
+// is that call HANDED BACK to the runtime's pool (`fateLoop.handBack`,
 // the design notes), the waiting coroutine resumed on the loop,
 // and the JDK's three event kinds renamed to the four the Term API uses. No kotlinx. A `watchNext` waiting holds one
 // pool worker and counts as pending work, so the loop waits for the change rather than calling it a stall.
@@ -64,7 +64,7 @@ object watchFile {
       error
     }
 
-  suspend fun watchOpen(path: String, deep: Boolean): Watcher = termLoop.handBack {
+  suspend fun watchOpen(path: String, deep: Boolean): Watcher = fateLoop.handBack {
     try {
       val root = Paths.get(path)
       val probe = watchProbe(root)
@@ -137,7 +137,7 @@ object watchFile {
 
   // the next change. A closed watcher answers with the empty event rather than waiting forever, so a loop over
   // `watchNext` ends after `watchClose`.
-  suspend fun watchNext(watcher: Watcher): WatchEvent = termLoop.handBack {
+  suspend fun watchNext(watcher: Watcher): WatchEvent = fateLoop.handBack {
     val service = watcher.service
 
     if (service == null || watcher.closed) {
@@ -191,7 +191,7 @@ object watchFile {
   }
 
   suspend fun watchClose(watcher: Watcher) {
-    termLoop.handBack {
+    fateLoop.handBack {
       watcher.closed = true
 
       try {
