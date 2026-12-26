@@ -44,7 +44,7 @@ export const mapLit = (pairs: [string, Value][]): Value => {
   // the contents in a shared cell (engine/value `map-cell`), marked as the port marks a `mark shared` record, so it is
   // compared and keyed by identity like one the interpreter made
   const cell = { map: m }
-  Object.defineProperty(cell, Symbol.for('term.shared'), {
+  Object.defineProperty(cell, Symbol.for('fate.shared'), {
     value: true,
   })
 

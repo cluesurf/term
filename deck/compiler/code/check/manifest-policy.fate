@@ -1,0 +1,485 @@
+# Static fail-closed enforcement for package manifest capability
+# declarations and foreign-function interface allowlists.
+#
+# Every package can declare upfront in `deck.fate` which host
+# capabilities and foreign module specifiers it is allowed to
+# use. Enforcement fails closed: undeclared capabilities are
+# rejected when capabilities are declared, foreign bindings are
+# denied unless explicitly permitted, wildcard tokens are never
+# honored for silent escalation, and dependency policies are
+# intersected with the parent workspace policy so transitive
+# dependencies can never escalate privileges.
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find contains, name manifest-policy-contains
+  find index-of, name manifest-policy-index-of
+  find substring, name manifest-policy-substring
+  find trim, name manifest-policy-trim
+
+load @fate/compiler/manifest-read
+  find manifest-policy
+  find read-manifest-policy
+
+# One manifest capability or foreign-binding policy violation.
+form manifest-policy-finding
+  link code, like text
+  link package-name, like text
+  link file, like text
+  link item-name, like text
+  link message, like text
+  link hint, like text
+
+# Build an O(1) lookup table of explicitly allowed non-wildcard
+# names from a policy list.
+task build-allowed-table, mark private
+  take entries, like list text
+  like hash text, boolean
+
+  flex table, like hash text, boolean
+    make hash
+
+  walk entries
+    take entry
+
+    firm cleaned, manifest-policy-trim(entry)
+
+    case is-absent(cleaned)
+      turn next
+    case manifest-policy-contains(cleaned, '*')
+      turn next
+
+    table.set(cleaned, true)
+
+  back table
+
+# Copy and deduplicate sanitized non-wildcard entries in order.
+task copy-sanitized-entries, mark private
+  take entries, like list text
+  like list text
+
+  flex copied, like list text
+    make list
+
+  flex seen, like hash text, boolean
+    make hash
+
+  walk entries
+    take entry
+
+    firm cleaned, manifest-policy-trim(entry)
+
+    case is-absent(cleaned)
+      turn next
+    case manifest-policy-contains(cleaned, '*')
+      turn next
+    case seen.has(cleaned)
+      turn next
+
+    seen.set(cleaned, true)
+    copied.push(cleaned)
+
+  back copied
+
+# Check whether `requested` is permitted by `allowed-table` via
+# exact match or explicit narrow-under-broad parent match (for
+# example, `file/read` or `file-read` when `file` is explicitly
+# listed). Wildcard tokens are never accepted.
+task is-capability-permitted, mark private
+  take allowed-table, like hash text, boolean
+  take requested, like text
+  like boolean
+
+  case
+    or
+      is-absent(requested)
+      manifest-policy-contains(requested, '*')
+
+    back false
+
+  case allowed-table.has(requested)
+    back true
+
+  firm slash-index, manifest-policy-index-of(requested, '/')
+
+  case is-above(slash-index, 0)
+    firm broad-slash
+      manifest-policy-substring
+        bind value, requested
+        bind start-index, 0
+        bind end-index, slash-index
+
+    case
+      and
+        is-present(broad-slash)
+        allowed-table.has(broad-slash)
+
+      back true
+
+  firm dash-index, manifest-policy-index-of(requested, '-')
+
+  case is-above(dash-index, 0)
+    firm broad-dash
+      manifest-policy-substring
+        bind value, requested
+        bind start-index, 0
+        bind end-index, dash-index
+
+    case
+      and
+        is-present(broad-dash)
+        allowed-table.has(broad-dash)
+
+      back true
+
+  back false
+
+task capability-denied-message, mark private
+  take package-name, like text
+  take capability, like text
+  like text
+
+  case is-present(package-name)
+    back 'package "{package-name}" uses undeclared capability "{capability}"'
+
+  back 'module uses undeclared capability "{capability}"'
+
+task foreign-denied-message, mark private
+  take package-name, like text
+  take specifier, like text
+  like text
+
+  case is-present(package-name)
+    back 'package "{package-name}" uses undeclared foreign binding "{specifier}"'
+
+  back 'module uses undeclared foreign binding "{specifier}"'
+
+# Verify that every requested host capability is explicitly
+# allowed by `policy` whenever the manifest declares
+# capabilities. Rejects wildcard escalation and emits
+# `manifest/capability-denied` with an actionable hint.
+task check-manifest-capabilities
+  take policy, like manifest-policy
+  take file, like text
+  take requested-capabilities, like list text
+  like list manifest-policy-finding
+
+  flex findings, like list manifest-policy-finding
+    make list
+
+  case not(policy.capabilities-declared)
+    back findings
+
+  firm allowed-table, build-allowed-table(policy.allowed-capabilities)
+
+  flex reported, like hash text, boolean
+    make hash
+
+  walk requested-capabilities
+    take requested
+
+    firm capability, manifest-policy-trim(requested)
+
+    case is-absent(capability)
+      turn next
+    case reported.has(capability)
+      turn next
+    case is-capability-permitted(allowed-table, capability)
+      turn next
+
+    reported.set(capability, true)
+
+    firm message, capability-denied-message(policy.package-name, capability)
+
+    firm finding
+      make manifest-policy-finding
+        bind code, 'manifest/capability-denied'
+        bind package-name, policy.package-name
+        bind file
+        bind item-name, capability
+        bind message
+        bind hint, 'add \'capabilities {capability}\' to deck.fate'
+
+    findings.push(finding)
+
+  back findings
+
+# Verify that every foreign binding specifier is permitted by
+# `policy`. Fails closed by default (`require-explicit-foreign`
+# defaults to `true`), rejecting foreign bindings when
+# `allow-foreign` is `false` or when a specifier is missing from
+# `allowed-foreign-modules`.
+task check-manifest-foreign
+  take policy, like manifest-policy
+  take file, like text
+  take foreign-bindings, like list text
+  take require-explicit-foreign, like boolean
+    fall true
+  like list manifest-policy-finding
+
+  flex findings, like list manifest-policy-finding
+    make list
+
+  case is-absent(foreign-bindings)
+    back findings
+
+  firm has-allowlist, is-present(policy.allowed-foreign-modules)
+
+  case
+    and
+      not(require-explicit-foreign)
+      not(policy.foreign-declared)
+      not(has-allowlist)
+
+    back findings
+
+  firm allowed-modules
+    build-allowed-table(policy.allowed-foreign-modules)
+
+  flex reported, like hash text, boolean
+    make hash
+
+  walk foreign-bindings
+    take binding
+
+    firm specifier, manifest-policy-trim(binding)
+
+    case is-absent(specifier)
+      turn next
+    case reported.has(specifier)
+      turn next
+
+    flex permitted, false
+
+    case policy.allow-foreign
+      fork
+        case has-allowlist
+          save permitted
+            and
+              not(manifest-policy-contains(specifier, '*'))
+              allowed-modules.has(specifier)
+        miss
+          save permitted, not(manifest-policy-contains(specifier, '*'))
+
+    case permitted
+      turn next
+
+    reported.set(specifier, true)
+
+    firm message, foreign-denied-message(policy.package-name, specifier)
+
+    firm finding
+      make manifest-policy-finding
+        bind code, 'manifest/foreign-denied'
+        bind package-name, policy.package-name
+        bind file
+        bind item-name, specifier
+        bind message
+        bind hint, 'declare allow-foreign \'{specifier}\' in deck.fate'
+
+    findings.push(finding)
+
+  back findings
+
+# Single entry point parsing a `deck.fate` manifest and auditing
+# both requested host capabilities and foreign bindings.
+task audit-manifest-policy
+  take manifest-text, like text
+  take manifest-file, like text
+  take unit-file, like text
+  take requested-capabilities, like list text
+  take foreign-bindings, like list text
+  take require-explicit-foreign, like boolean
+    fall true
+  like list manifest-policy-finding
+
+  firm policy, read-manifest-policy(manifest-text, manifest-file)
+
+  firm capability-findings
+    check-manifest-capabilities
+      bind policy
+      bind file, unit-file
+      bind requested-capabilities
+
+  firm foreign-findings
+    check-manifest-foreign
+      bind policy
+      bind file, unit-file
+      bind foreign-bindings
+      bind require-explicit-foreign
+
+  flex combined, like list manifest-policy-finding
+    make list
+
+  walk capability-findings
+    take finding
+
+    combined.push(finding)
+
+  walk foreign-findings
+    take finding
+
+    combined.push(finding)
+
+  back combined
+
+task intersect-capability-lists, mark private
+  take parent-capabilities, like list text
+  take dependency-capabilities, like list text
+  like list text
+
+  firm parent-table, build-allowed-table(parent-capabilities)
+  firm dependency-table, build-allowed-table(dependency-capabilities)
+
+  flex intersected, like list text
+    make list
+
+  flex seen, like hash text, boolean
+    make hash
+
+  walk dependency-capabilities
+    take entry
+
+    firm cleaned, manifest-policy-trim(entry)
+
+    case seen.has(cleaned)
+      turn next
+
+    case is-capability-permitted(parent-table, cleaned)
+      seen.set(cleaned, true)
+      intersected.push(cleaned)
+
+  walk parent-capabilities
+    take entry
+
+    firm cleaned, manifest-policy-trim(entry)
+
+    case seen.has(cleaned)
+      turn next
+
+    case is-capability-permitted(dependency-table, cleaned)
+      seen.set(cleaned, true)
+      intersected.push(cleaned)
+
+  back intersected
+
+task intersect-foreign-lists, mark private
+  take parent-modules, like list text
+  take dependency-modules, like list text
+  like list text
+
+  firm parent-table, build-allowed-table(parent-modules)
+
+  flex intersected, like list text
+    make list
+
+  flex seen, like hash text, boolean
+    make hash
+
+  walk dependency-modules
+    take entry
+
+    firm cleaned, manifest-policy-trim(entry)
+
+    case is-absent(cleaned)
+      turn next
+    case manifest-policy-contains(cleaned, '*')
+      turn next
+    case seen.has(cleaned)
+      turn next
+
+    case parent-table.has(cleaned)
+      seen.set(cleaned, true)
+      intersected.push(cleaned)
+
+  back intersected
+
+# Compute the strict privilege intersection between a parent
+# workspace manifest policy and a dependency manifest policy so
+# a transitive dependency can never escalate capabilities or
+# foreign-binding permissions beyond what the root workspace
+# allows.
+task intersect-dependency-policy
+  take parent-policy, like manifest-policy
+  take dependency-policy, like manifest-policy
+  like manifest-policy
+
+  flex resolved-package, dependency-policy.package-name
+
+  case is-absent(resolved-package)
+    save resolved-package, parent-policy.package-name
+
+  firm capabilities-declared
+    or
+      parent-policy.capabilities-declared
+      dependency-policy.capabilities-declared
+
+  flex allowed-capabilities, like list text
+    make list
+
+  fork
+    case
+      and
+        parent-policy.capabilities-declared
+        dependency-policy.capabilities-declared
+
+      save allowed-capabilities
+        intersect-capability-lists parent-policy.allowed-capabilities
+          dependency-policy.allowed-capabilities
+    case parent-policy.capabilities-declared
+      save allowed-capabilities
+        copy-sanitized-entries(parent-policy.allowed-capabilities)
+    case dependency-policy.capabilities-declared
+      save allowed-capabilities
+        copy-sanitized-entries(dependency-policy.allowed-capabilities)
+
+  firm foreign-declared
+    or(parent-policy.foreign-declared, dependency-policy.foreign-declared)
+
+  flex allow-foreign, false
+
+  flex allowed-foreign-modules, like list text
+    make list
+
+  case and(parent-policy.allow-foreign, dependency-policy.allow-foreign)
+    firm parent-has-list, is-present(parent-policy.allowed-foreign-modules)
+
+    firm dependency-has-list
+      is-present(dependency-policy.allowed-foreign-modules)
+
+    fork
+      case and(parent-has-list, dependency-has-list)
+        save allowed-foreign-modules
+          intersect-foreign-lists parent-policy.allowed-foreign-modules
+            dependency-policy.allowed-foreign-modules
+
+        case is-present(allowed-foreign-modules)
+          save allow-foreign, true
+      case parent-has-list
+        save allowed-foreign-modules
+          copy-sanitized-entries(parent-policy.allowed-foreign-modules)
+
+        case is-present(allowed-foreign-modules)
+          save allow-foreign, true
+      case dependency-has-list
+        save allowed-foreign-modules
+          copy-sanitized-entries(dependency-policy.allowed-foreign-modules)
+
+        case is-present(allowed-foreign-modules)
+          save allow-foreign, true
+      miss
+        save allow-foreign, true
+
+  back
+    make manifest-policy
+      bind package-name, resolved-package
+      bind capabilities-declared
+      bind allowed-capabilities
+      bind foreign-declared
+      bind allow-foreign
+      bind allowed-foreign-modules

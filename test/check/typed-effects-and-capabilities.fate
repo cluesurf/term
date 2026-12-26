@@ -1,0 +1,950 @@
+# Comprehensive verification suite for zero-cost typed effects,
+# capability layers, topological provider ordering, LIFO cleanup,
+# root-only `host` authority with lazy charging, parallel
+# shareability, lexical scope confinement, scalpel cut-wire
+# diagnostics, row-polymorphic callback propagation, and
+# deterministic stdlib capability layers.
+
+load @fate/base/capability/deterministic-tasks
+  find deterministic-race-outcome
+  find deterministic-task-scheduler
+  find make-deterministic-scheduler
+
+load @fate/base/capability/fault-disk
+  find fault-disk-error
+  find fault-disk-layer
+  find make-fault-disk
+
+load @fate/base/capability/fixed-clock
+  find fixed-clock-layer
+  find make-fixed-clock-layer
+
+load @fate/base/capability/loopback-http
+  find loopback-http-layer
+  find make-loopback-http
+  find make-loopback-json-response
+  find make-loopback-text-response
+
+load @fate/base/capability/memory-fs
+  find make-memory-fs
+  find memory-fs-layer
+
+load @fate/base/capability/seeded-random
+  find make-seeded-random
+  find seeded-random-layer
+
+load @fate/base/duration
+  find from-seconds
+
+load @fate/base/effect
+  find capability-locality
+  find effect-http-request
+  find effect-http-response
+  find is-exclusive-locality
+  find is-scoped-locality
+  find is-shareable-locality
+  find make-capability-descriptor
+  find make-effect-layer-binding
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains, name text-contains
+
+load @fate/compiler/check/effects
+  find capability-layer-spec
+  find check-capability-layers
+  find cut-wire-report
+  find effect-row
+  find make-capability-layer-spec
+  find plan-capability-monomorphization
+  find propagate-callback-effect-row
+  find resolve-capability-layers
+
+load @fate/compiler/check/sandbox
+  find capabilities-for-load
+  find check-task-capability-rows
+  find is-deterministic-capability-module
+
+load @fate/compiler/compile/minting
+  find mill, name mill-program
+
+load @fate/compiler/compile/node
+  find statement
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse, name parse-program
+
+task has-text-item
+  take items, like list, like text
+  take wanted, like text
+  like boolean
+
+  walk items
+    take item
+
+    case is-same(item, wanted)
+      back true
+
+  back false
+
+task index-of-text-item
+  take items, like list, like text
+  take wanted, like text
+  like number
+
+  flex index, 0
+
+  walk items
+    take item
+
+    case is-same(item, wanted)
+      back index
+
+    save index, add(index, 1)
+
+  back -1
+
+task mill-source
+  take source-text, like text
+  take file-name, like text
+  like list, like statement
+
+  firm parsed
+    parse-program
+      make token-source
+        bind file, file-name
+        bind text, source-text
+
+  case not(parsed.ok)
+    halt 'parse failed for {file-name}'
+
+  firm no-role, like maybe, like text
+    make none
+  firm milled
+    mill-program
+      bind tree, parsed.tree
+      bind file, file-name
+      bind role, no-role
+      bind lean, true
+
+  case not(milled.ok)
+    halt 'mill failed for {file-name}'
+
+  back milled.program
+
+task empty-layers
+  like list, like capability-layer-spec
+
+  flex out, like list, like capability-layer-spec
+    make list
+
+  back out
+
+task empty-entries
+  like list, like text
+
+  flex out, like list, like text
+    make list
+
+  back out
+
+# ---- 1. Missing `need` rejected with exact cut-wire trace + positive control ----
+
+firm missing-need-source
+  role fate
+    mask database
+      task query
+        take self
+        take key, like text
+        like text
+
+    task load-user
+      need database
+      take id, like text
+      like text
+      back id
+
+    task handle-request
+      take id, like text
+      like text
+      back load-user(id)
+
+    task main
+      like text
+      back handle-request('user-1')
+
+firm fed-need-source
+  role fate
+    mask database
+      task query
+        take self
+        take key, like text
+        like text
+
+    task load-user
+      need database
+      take id, like text
+      like text
+      back id
+
+    task handle-request
+      take id, like text
+      like text
+      back load-user(id)
+
+    task main
+      like text
+      back
+        feed 'database', memory-db
+          task
+            like text
+            back handle-request('user-1')
+
+test 'missing need is rejected with exact scalpel cut-wire trace while fed provider monomorphizes cleanly'
+  firm missing-program, mill-source(missing-need-source, 'app.fate')
+  firm missing-plan
+    plan-capability-monomorphization
+      bind program, missing-program
+      bind file, 'app.fate'
+      bind explicit-layers, empty-layers()
+      bind explicit-entries, empty-entries()
+
+  want is-same(missing-plan.diagnostics.length, 1)
+  want is-same(missing-plan.cut-wires.length, 1)
+
+  firm wire, missing-plan.cut-wires.get(0)
+
+  want is-same(wire.code, 'effect/missing-need')
+  want is-same(wire.capability, 'database')
+  want is-same(wire.frames.length, 3)
+  want is-same(wire.frames.get(0).task-name, 'main')
+  want is-same(wire.frames.get(0).role, 'entry')
+  want is-same(wire.frames.get(1).task-name, 'handle-request')
+  want is-same(wire.frames.get(1).role, 'caller')
+  want is-same(wire.frames.get(2).task-name, 'load-user')
+  want is-same(wire.frames.get(2).role, 'missing-leaf')
+  want text-contains(wire.diagram, '[cut-wire: effect/missing-need]')
+  want text-contains(wire.diagram, '[entry] main')
+  want text-contains(wire.diagram, '[via] handle-request')
+  want text-contains(wire.diagram, '[X missing need] load-user')
+
+  # Paired positive control: enclosing `feed` satisfies `need` and
+  # produces a zero-vtable monomorphization specialization entry.
+  firm fed-program, mill-source(fed-need-source, 'app-fed.fate')
+  firm fed-plan
+    plan-capability-monomorphization
+      bind program, fed-program
+      bind file, 'app-fed.fate'
+      bind explicit-layers, empty-layers()
+      bind explicit-entries, empty-entries()
+
+  want is-same(fed-plan.diagnostics.length, 0)
+  want is-same(fed-plan.cut-wires.length, 0)
+
+  flex found-specialized, false
+
+  walk fed-plan.entries
+    take entry
+
+    case is-same(entry.task-name, 'load-user')
+      want is-same(entry.specialized-name, 'load-user__cap_database_memory-db')
+      want entry.zero-vtable
+      want entry.reachable-from-entry
+      want is-same(entry.slots.length, 1)
+      want is-same(entry.slots.get(0).capability, 'database')
+      want is-same(entry.slots.get(0).provider-layer, 'memory-db')
+      want not(entry.slots.get(0).is-host)
+      save found-specialized, true
+
+  want found-specialized
+
+# ---- 2. Topological layer ordering, middleware stacking, LIFO cleanup, and cycle rejection ----
+
+test 'resolve-capability-layers orders dependencies topologically, stacks middleware left-to-right, and cleans up LIFO'
+  flex no-deps, like list, like text
+    make list
+
+  flex logger-deps, like list, like text
+    make list
+  logger-deps.push('config')
+
+  flex http-deps, like list, like text
+    make list
+  http-deps.push('logger')
+
+  flex middleware-deps, like list, like text
+    make list
+  middleware-deps.push('http')
+  middleware-deps.push('logger')
+
+  flex repo-deps, like list, like text
+    make list
+  repo-deps.push('http')
+  repo-deps.push('config')
+
+  flex layers, like list, like capability-layer-spec
+    make list
+
+  layers.push
+    make-capability-layer-spec
+      bind name, 'repo-layer'
+      bind provides, 'repository'
+      bind requires, repo-deps
+
+  layers.push
+    make-capability-layer-spec
+      bind name, 'base-http'
+      bind provides, 'http'
+      bind requires, http-deps
+
+  layers.push
+    make-capability-layer-spec
+      bind name, 'logging-http'
+      bind provides, 'http'
+      bind requires, middleware-deps
+
+  layers.push
+    make-capability-layer-spec
+      bind name, 'logger-layer'
+      bind provides, 'logger'
+      bind requires, logger-deps
+
+  layers.push
+    make-capability-layer-spec
+      bind name, 'config-layer'
+      bind provides, 'config'
+      bind requires, no-deps
+
+  firm plan, resolve-capability-layers(layers, 'layers.fate')
+
+  want plan.ok
+  want is-same(plan.diagnostics.length, 0)
+  want is-same(plan.initialization-order.length, 5)
+
+  firm config-pos, index-of-text-item(plan.initialization-order, 'config-layer')
+  firm logger-pos, index-of-text-item(plan.initialization-order, 'logger-layer')
+  firm base-http-pos, index-of-text-item(plan.initialization-order, 'base-http')
+  firm logging-http-pos, index-of-text-item(plan.initialization-order, 'logging-http')
+  firm repo-pos, index-of-text-item(plan.initialization-order, 'repo-layer')
+
+  want is-below(config-pos, logger-pos)
+  want is-below(logger-pos, base-http-pos)
+  want is-below(base-http-pos, logging-http-pos)
+  want is-below(logging-http-pos, repo-pos)
+
+  # Left-to-right middleware stack preserves outer wrapping order.
+  firm http-stack, plan.middleware-stack.get('http')
+
+  want is-same(http-stack.length, 2)
+  want is-same(http-stack.get(0), 'base-http')
+  want is-same(http-stack.get(1), 'logging-http')
+
+  # Cleanup order is exact LIFO reverse of initialization order.
+  want is-same(plan.cleanup-order.length, 5)
+  want is-same(plan.cleanup-order.get(0), plan.initialization-order.get(4))
+  want is-same(plan.cleanup-order.get(4), plan.initialization-order.get(0))
+
+test 'resolve-capability-layers rejects provider cycles deterministically with cut-wire diagnostic'
+  flex auth-deps, like list, like text
+    make list
+  auth-deps.push('session-store')
+
+  flex session-deps, like list, like text
+    make list
+  session-deps.push('auth-service')
+
+  flex cyclic-layers, like list, like capability-layer-spec
+    make list
+
+  cyclic-layers.push
+    make-capability-layer-spec
+      bind name, 'auth-layer'
+      bind provides, 'auth-service'
+      bind requires, auth-deps
+
+  cyclic-layers.push
+    make-capability-layer-spec
+      bind name, 'session-layer'
+      bind provides, 'session-store'
+      bind requires, session-deps
+
+  firm plan, resolve-capability-layers(cyclic-layers, 'cycle.fate')
+
+  want not(plan.ok)
+  want is-same(plan.diagnostics.length, 1)
+  want is-same(plan.diagnostics.get(0).name, 'effect/provider-cycle')
+  want is-minimum(plan.cycle-path.length, 3)
+  want text-contains(plan.cut-wires.get(0).diagram, '[! provider cycle]')
+
+# ---- 3. Root-only `host` authority and lazy capability charging ----
+
+firm smuggled-host-source
+  role fate
+    task read-secret
+      need file/read
+      like text
+      back 'secret'
+
+    task smuggle-host
+      like text
+      back
+        feed 'file/read', host
+          task
+            like text
+            back read-secret()
+
+    task main
+      like text
+      back smuggle-host()
+
+firm root-host-lazy-source
+  role fate
+    task read-config
+      need file/read
+      like text
+      back 'config'
+
+    task unused-shell
+      need host/process
+      like text
+      back 'never-called'
+
+    task main
+      like text
+      back
+        feed host
+          task
+            like text
+            back read-config()
+
+test 'non-root host smuggling is rejected while root host lazily charges only reachable capabilities'
+  firm smuggled-program, mill-source(smuggled-host-source, 'smuggle.fate')
+  firm smuggled-diags
+    check-capability-layers
+      bind program, smuggled-program
+      bind file, 'smuggle.fate'
+      bind explicit-layers, empty-layers()
+      bind explicit-entries, empty-entries()
+
+  flex saw-non-root-host, false
+
+  walk smuggled-diags
+    take diag
+
+    case is-same(diag.name, 'effect/non-root-host')
+      want text-contains(diag.message, '[! non-root host]')
+      save saw-non-root-host, true
+
+  want saw-non-root-host
+
+  # Paired positive control: root `main` feeds `host` and only
+  # `file/read` (reachable) is charged, never `host/process`.
+  firm lazy-program, mill-source(root-host-lazy-source, 'lazy-host.fate')
+  firm lazy-plan
+    plan-capability-monomorphization
+      bind program, lazy-program
+      bind file, 'lazy-host.fate'
+      bind explicit-layers, empty-layers()
+      bind explicit-entries, empty-entries()
+
+  want is-same(lazy-plan.diagnostics.length, 0)
+  want is-same(lazy-plan.charged-host-capabilities.length, 1)
+  want has-text-item(lazy-plan.charged-host-capabilities, 'file/read')
+  want not(has-text-item(lazy-plan.charged-host-capabilities, 'host/process'))
+
+# ---- 4. Parallel shareability (`spawn` / parallel `walk`) ----
+
+firm non-shareable-spawn-source
+  role fate
+    task write-ledger
+      need db-transaction
+      take amount, like number
+      like number
+      back amount
+
+    task main
+      like number
+      back
+        feed 'db-transaction', local-tx
+          task
+            like number
+            back
+              spawn
+                task
+                  like number
+                  back write-ledger(10)
+
+firm shareable-spawn-source
+  role fate
+    mask clock-effect
+      task now-epoch-milliseconds
+        take self
+        like number
+
+    task stamp-event
+      need clock-effect
+      take value, like number
+      like number
+      back value
+
+    task main
+      like number
+      back
+        feed 'clock-effect', fixed-clock
+          task
+            like number
+            back
+              spawn
+                task
+                  like number
+                  back stamp-event(7)
+
+test 'spawn rejects non-shareable capabilities and permits shareable capabilities'
+  firm bad-program, mill-source(non-shareable-spawn-source, 'bad-spawn.fate')
+  firm bad-diags
+    check-capability-layers
+      bind program, bad-program
+      bind file, 'bad-spawn.fate'
+      bind explicit-layers, empty-layers()
+      bind explicit-entries, empty-entries()
+
+  flex saw-non-shareable, false
+
+  walk bad-diags
+    take diag
+
+    case is-same(diag.name, 'effect/non-shareable-spawn')
+      want text-contains(diag.message, '[! non-shareable spawn]')
+      save saw-non-shareable, true
+
+  want saw-non-shareable
+
+  firm good-program, mill-source(shareable-spawn-source, 'good-spawn.fate')
+  firm good-diags
+    check-capability-layers
+      bind program, good-program
+      bind file, 'good-spawn.fate'
+      bind explicit-layers, empty-layers()
+      bind explicit-entries, empty-entries()
+
+  want is-same(good-diags.length, 0)
+
+# ---- 5. Lexical scope confinement (arena / transaction escaping `feed`) ----
+
+firm arena-escape-source
+  role fate
+    task main
+      like number
+      back
+        feed 'arena', local-arena-layer
+          task
+            take local-arena
+            like number
+            back local-arena
+
+firm arena-outer-assign-escape-source
+  role fate
+    task main
+      like number
+      flex leaked, 0
+      feed 'transaction', local-tx-layer
+        task
+          take tx-handle
+          like number
+          save leaked, tx-handle
+          back 1
+      back leaked
+
+firm arena-safe-source
+  role fate
+    task main
+      like number
+      back
+        feed 'arena', local-arena-layer
+          task
+            take local-arena
+            like number
+            firm result-count, 42
+            back result-count
+
+test 'scoped arena and transaction handles cannot escape feed via return or outer assignment'
+  firm return-escape-program, mill-source(arena-escape-source, 'escape-ret.fate')
+  firm return-escape-diags
+    check-capability-layers
+      bind program, return-escape-program
+      bind file, 'escape-ret.fate'
+      bind explicit-layers, empty-layers()
+      bind explicit-entries, empty-entries()
+
+  want is-same(return-escape-diags.length, 1)
+  want is-same(return-escape-diags.get(0).name, 'effect/scoped-escape')
+  want text-contains(return-escape-diags.get(0).message, '[! scope escape]')
+
+  firm assign-escape-program, mill-source(arena-outer-assign-escape-source, 'escape-save.fate')
+  firm assign-escape-diags
+    check-capability-layers
+      bind program, assign-escape-program
+      bind file, 'escape-save.fate'
+      bind explicit-layers, empty-layers()
+      bind explicit-entries, empty-entries()
+
+  want is-same(assign-escape-diags.length, 1)
+  want is-same(assign-escape-diags.get(0).name, 'effect/scoped-escape')
+
+  # Paired positive control: handle stays confined and plain value returns.
+  firm safe-program, mill-source(arena-safe-source, 'escape-safe.fate')
+  firm safe-diags
+    check-capability-layers
+      bind program, safe-program
+      bind file, 'escape-safe.fate'
+      bind explicit-layers, empty-layers()
+      bind explicit-entries, empty-entries()
+
+  want is-same(safe-diags.length, 0)
+
+# ---- 6. Row-polymorphic callback propagation ----
+
+firm callback-row-source
+  role fate
+    mask audit-log
+      task record
+        take self
+        take entry, like text
+        like number
+
+    task save-audit
+      need audit-log
+      take item, like number
+      like number
+      back item
+
+    task apply-transform
+      take value, like number
+      take transform
+        like task
+          take item, like number
+          like number
+      like number
+      back transform(value)
+
+    task main
+      like number
+      back apply-transform(9, save-audit)
+
+test 'row-polymorphic higher-order callbacks propagate missing capability requirements'
+  flex base-atoms, like list, like text
+    make list
+  flex base-tails, like list, like text
+    make list
+  base-tails.push('transform')
+
+  firm open-row
+    make effect-row
+      bind atoms, base-atoms
+      bind tails, base-tails
+
+  flex callback-atoms, like list, like text
+    make list
+  callback-atoms.push('cap:audit-log')
+
+  flex empty-tails, like list, like text
+    make list
+
+  firm callback-row
+    make effect-row
+      bind atoms, callback-atoms
+      bind tails, empty-tails
+
+  firm instantiated
+    propagate-callback-effect-row
+      bind callee-row, open-row
+      bind parameter-name, 'transform'
+      bind callback-row, callback-row
+
+  want has-text-item(instantiated.atoms, 'cap:audit-log')
+  want is-same(instantiated.tails.length, 0)
+
+  firm program, mill-source(callback-row-source, 'callback-row.fate')
+  firm plan
+    plan-capability-monomorphization
+      bind program, program
+      bind file, 'callback-row.fate'
+      bind explicit-layers, empty-layers()
+      bind explicit-entries, empty-entries()
+
+  want is-same(plan.diagnostics.length, 1)
+  want is-same(plan.diagnostics.get(0).name, 'effect/missing-need')
+  want text-contains(plan.cut-wires.get(0).diagram, 'save-audit')
+  want text-contains(plan.cut-wires.get(0).diagram, 'apply-transform.transform')
+
+# ---- 7. Sandbox deterministic capability classification and mask recognition ----
+
+firm custom-mask-need-source
+  role fate
+    mask custom-clock
+      task now
+        take self
+        like number
+
+    task good-mask-task
+      need custom-clock
+      like number
+      back 1
+
+    task bad-unknown-task
+      need nonexistent/power
+      like number
+      back 2
+
+test 'sandbox classifies deterministic capability layers as pure and accepts declared effect masks in need'
+  flex empty-symbols, like list, like text
+    make list
+
+  want is-deterministic-capability-module('memory-fs')
+  want is-deterministic-capability-module('fixed-clock')
+  want is-deterministic-capability-module('seeded-random')
+  want is-deterministic-capability-module('fault-disk')
+  want is-deterministic-capability-module('loopback-http')
+  want is-deterministic-capability-module('deterministic-tasks')
+  want not(is-deterministic-capability-module('folder'))
+  want not(is-deterministic-capability-module('http'))
+
+  want is-same(capabilities-for-load('@fate/base/effect', empty-symbols).length, 0)
+  want is-same(capabilities-for-load('@fate/base/capability/memory-fs', empty-symbols).length, 0)
+  want is-same(capabilities-for-load('@fate/base/capability/fixed-clock', empty-symbols).length, 0)
+  want is-same(capabilities-for-load('@fate/base/capability/seeded-random', empty-symbols).length, 0)
+  want is-same(capabilities-for-load('@fate/base/capability/fault-disk', empty-symbols).length, 0)
+  want is-same(capabilities-for-load('@fate/base/capability/loopback-http', empty-symbols).length, 0)
+  want is-same(capabilities-for-load('@fate/base/capability/deterministic-tasks', empty-symbols).length, 0)
+
+  firm folder-caps, capabilities-for-load('@fate/base/capability/folder', empty-symbols)
+  want has-text-item(folder-caps, 'file/read')
+  want has-text-item(folder-caps, 'file/write')
+
+  firm program, mill-source(custom-mask-need-source, 'custom-mask.fate')
+  flex empty-module-caps
+    like hash
+      like text
+      like list, like text
+    make hash
+  firm diags, check-task-capability-rows(program, empty-module-caps)
+
+  want is-same(diags.length, 1)
+  want is-same(diags.get(0).name, 'sandbox/unknown-capability')
+  want text-contains(diags.get(0).message, 'nonexistent/power')
+
+# ---- 8. Deterministic stdlib capability layers and end-to-end replay ----
+
+task ping-route-handler
+  take request, like effect-http-request
+  like effect-http-response
+
+  back make-loopback-json-response(200, '\{"ok":true,"path":"{request.path}"\}')
+
+task echo-route-handler
+  take request, like effect-http-request
+  like effect-http-response
+
+  back make-loopback-text-response(201, 'echo:{request.body}')
+
+task fast-job-work
+  like text
+
+  back 'fast-result'
+
+task slow-job-work
+  like text
+
+  back 'slow-result'
+
+task run-deterministic-replay-scenario
+  take seed, like number
+  like text
+
+  firm filesystem, make-memory-fs()
+  firm clock, make-fixed-clock-layer(1700000000000, 1000)
+  firm random, make-seeded-random(seed)
+  firm http, make-loopback-http()
+  firm scheduler, make-deterministic-scheduler(clock)
+
+  http.register-route
+    bind method, 'GET'
+    bind path-pattern, '/api/*'
+    bind handler, ping-route-handler
+
+  http.register-route
+    bind method, 'POST'
+    bind path-pattern, '/records'
+    bind handler, echo-route-handler
+
+  firm token-stream, random.fork-stream('request-tokens')
+  firm request-id, token-stream.next-in-range(1000, 9999)
+
+  firm race-result
+    scheduler.race-two
+      bind first-label, 'slow'
+      bind first-delay-milliseconds, 50
+      bind first-work, slow-job-work
+      bind second-label, 'fast'
+      bind second-delay-milliseconds, 15
+      bind second-work, fast-job-work
+
+  firm response, http.post('/records', 'id={request-id};winner={race-result.winner-label}')
+  firm write-outcome, filesystem.write-text('logs/run.txt', '{response.body}@{clock.now-epoch-milliseconds()}')
+
+  case not(write-outcome.is-okay())
+    back 'write-failed'
+
+  firm stored, filesystem.read-text('logs/run.txt')
+
+  back stored.unwrap-or('')
+
+test 'effect descriptors and locality predicates classify shareable, scoped, and exclusive capabilities'
+  flex deps, like list, like text
+    make list
+  deps.push('clock')
+
+  firm descriptor
+    make-capability-descriptor
+      bind name, 'logger'
+      bind locality, make capability-locality.shareable
+      bind dependencies, deps
+      bind cleanup-order, 1
+      bind is-host-authority, false
+
+  firm binding
+    make-effect-layer-binding
+      bind effect-name, 'arena'
+      bind provider-name, 'frame-arena'
+      bind dependencies, deps
+      bind locality, make capability-locality.scoped
+      bind cleanup-hook, 'release-arena'
+
+  want is-shareable-locality(descriptor.locality)
+  want not(is-scoped-locality(descriptor.locality))
+  want is-scoped-locality(binding.locality)
+  want is-exclusive-locality(make capability-locality.exclusive)
+
+test 'memory-fs supports read, write, stat, sorted list, delete, traversal refusal, snapshot, and reset'
+  firm filesystem, make-memory-fs()
+
+  want filesystem.write-text('data/b.txt', 'beta').is-okay()
+  want filesystem.write-text('data/a.txt', 'alpha').is-okay()
+  want filesystem.exists('data/a.txt')
+  want filesystem.exists('data')
+  want is-same(filesystem.read-text('data/a.txt').unwrap-or(''), 'alpha')
+
+  # Path traversal fails closed.
+  want filesystem.write-text('../escape.txt', 'bad').is-error()
+  want not(filesystem.exists('../escape.txt'))
+
+  firm listed, filesystem.list-entries('data')
+  want listed.is-okay()
+  firm entries, listed.unwrap-or(make list)
+  want is-same(entries.length, 2)
+  want is-same(entries.get(0), 'a.txt')
+  want is-same(entries.get(1), 'b.txt')
+
+  firm stat-outcome, filesystem.stat('data/a.txt')
+  want stat-outcome.is-okay()
+
+  firm saved, filesystem.snapshot()
+  want filesystem.delete-entry('data/a.txt').unwrap-or(false)
+  want not(filesystem.exists('data/a.txt'))
+
+  filesystem.restore(saved)
+  want filesystem.exists('data/a.txt')
+
+  filesystem.reset()
+  want not(filesystem.exists('data/a.txt'))
+
+test 'fixed-clock advances deterministically and refuses negative checked steps'
+  firm clock, make-fixed-clock-layer(1000, 5000000)
+
+  want is-same(clock.now-epoch-milliseconds(), 1000)
+  want is-same(clock.monotonic-nanoseconds(), 5000000)
+
+  clock.advance(250)
+  want is-same(clock.now-epoch-milliseconds(), 1250)
+  want is-same(clock.monotonic-nanoseconds(), 255000000)
+
+  want clock.advance-checked(-10).is-error()
+  want is-same(clock.now-epoch-milliseconds(), 1250)
+
+  clock.advance-duration(from-seconds(2))
+  want is-same(clock.now-epoch-milliseconds(), 3250)
+
+  clock.record-sleep(100)
+  want is-same(clock.now-epoch-milliseconds(), 3350)
+  want is-same(clock.sleep-log.length, 1)
+
+  clock.reset()
+  want is-same(clock.now-epoch-milliseconds(), 1000)
+  want is-same(clock.sleep-log.length, 0)
+
+test 'seeded-random is deterministic across identical seeds and forkable child streams'
+  firm first, make-seeded-random(424242)
+  firm second, make-seeded-random(424242)
+
+  want is-same(first.next-u32(), second.next-u32())
+  want is-same(first.next-integer(), second.next-integer())
+  want is-same(first.next-in-range(10, 99), second.next-in-range(10, 99))
+
+  firm fork-a1, first.fork-stream('worker-a')
+  firm fork-a2, second.fork-stream('worker-a')
+  firm fork-b1, first.fork-stream('worker-b')
+
+  firm draw-a1, fork-a1.next-u32()
+  firm draw-a2, fork-a2.next-u32()
+  firm draw-b1, fork-b1.next-u32()
+
+  want is-same(draw-a1, draw-a2)
+  want is-different(draw-a1, draw-b1)
+
+test 'fault-disk injects Nth write failure, torn partial write, ENOSPC, and snapshot recovery'
+  firm disk, make-fault-disk(make-memory-fs())
+
+  want disk.write-text('wal.log', 'commit-1').is-okay()
+  firm clean-checkpoint, disk.crash-snapshot()
+
+  # Fail cleanly on 2nd write without altering stored data.
+  disk.arm-fail-on-write(2)
+  firm second-write, disk.write-text('wal.log', 'commit-2')
+  want second-write.is-error()
+  want is-same(disk.read-text('wal.log').unwrap-or(''), 'commit-1')
+
+  # Inject torn partial write on 3rd write (only first 4 runes persisted).
+  disk.arm-partial-write(3, 4)
+  firm third-write, disk.write-text('wal.log', 'commit-3-full')
+  want third-write.is-error()
+  want is-same(disk.read-text('wal.log').unwrap-or(''), 'comm')
+
+  # Crash recovery restores pre-fault checkpoint.
+  disk.recover-from-snapshot(clean-checkpoint)
+  want is-same(disk.read-text('wal.log').unwrap-or(''), 'commit-1')
+
+  # Simulate ENOSPC capacity cap.
+  disk.clear-faults()
+  disk.arm-out-of-space(10)
+  firm over-cap, disk.write-text('big.bin', '0123456789ABCDEF')
+  want over-cap.is-error()
+
+test 'loopback-http and deterministic-tasks produce bit-identical multi-layer replay'
+  firm first-run, run-deterministic-replay-scenario(9001)
+  firm second-run, run-deterministic-replay-scenario(9001)
+  firm different-seed-run, run-deterministic-replay-scenario(9002)
+
+  want is-same(first-run, second-run)
+  want is-different(first-run, different-seed-run)
+  want text-contains(first-run, 'winner=fast@1700000000015')

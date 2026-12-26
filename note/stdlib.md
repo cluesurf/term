@@ -1,25 +1,40 @@
 # Standard Library (`@fate/base`)
 
-`@fate/base` ships with the compiler and needs no external install. Import items with `load @fate/base/<module>` and `find <symbol>`. Alias keyword collisions (`find read, name read-text`) or shared names (`find get, name hash-get`) with `, name <alias>`. Unless noted `mark unstable`, modules below carry `mark stable`. Pure data, math, text, byte, crypto, and cooperative concurrency modules run with uniform semantics across Node, browser, Rust, Swift, and Kotlin; OS-bound and host-specific modules document their target availability below.
+`@fate/base` ships with the compiler and needs no external install. Import items with `load @fate/base/<module>` and `find <symbol>`. Alias keyword collisions (`find read, name read-text`) or shared names (`find get, name hash-get`) with `, name <alias>`. Unless noted `mark unstable`, modules below carry `mark stable`. Pure data, math, text, byte, crypto, effect, loan, and cooperative concurrency modules run with uniform semantics across Node, browser, Rust, Swift, and Kotlin. OS-bound and host-specific modules document their target availability below.
 
 ## Collections and Algebraic Types
 
-`hash` and `set` preserve first-insertion order on every backend. List reads (`get`, `xs.i`) trap out of bounds unless guarded by `term prove`.
+`hash` and `set` preserve first-insertion order on every backend. List reads (`xs.get(i)`, `xs.i`) trap out of bounds unless guarded by `fate prove`.
 
 | module | forms and exports |
 | --- | --- |
 | `@fate/base/maybe` | `form maybe` (`case some` `value`, `case none`). Methods `is-some(self) -> boolean`, `is-none(self) -> boolean`, `unwrap-or(self, fallback) -> t`, `map(self, call) -> maybe s`, `and-then(self, call) -> maybe s`, `or-else(self, fallback) -> maybe t`, `filter(self, test) -> maybe t`, `get-or-else(self, fallback) -> t`, `unwrap(self) -> t` |
 | `@fate/base/result` | `form result` (`case okay` `value`, `case error` `value`). Methods `to-maybe(self) -> maybe t`, `is-okay(self) -> boolean`, `is-error(self) -> boolean`, `unwrap-or(self, fallback) -> t`, `map(self, call) -> result s e`, `map-error(self, call) -> result t f`, `and-then(self, call) -> result s e`, `unwrap-or-else(self, call) -> t` |
 | `@fate/base/list` | `form list` methods `length`, `is-empty`, `push(item) -> number`, `pop -> t`, `get(index) -> t`, `set(index, item) -> list t`, `clear -> list t`, `copy -> list t`, `contains(item) -> boolean`, `find-index(test) -> number`, `join(sep) -> text`, `reverse -> list t`, `concat(other) -> list t`, `slice(start, end) -> list t`, `map(call) -> list s`, `filter(test) -> list t`, `any(test) -> boolean`, `all(test) -> boolean`, `reduce(call, initial) -> s`, `first -> maybe t`, `last -> maybe t`, `index-of(item) -> number`, `last-index-of(item) -> number`, `take-first(count)`, `drop-first(count)`, `take-last(count)`, `drop-last(count)`, `take(count, side)`, `drop(count, side)`, `sum -> number`, `product -> number`, `unique -> list t`, `find(test) -> maybe t`. Free tasks `flatten(lists)`, `sort(items, compare)`, `sort-by(items, key)`, `zip(left, right)`, `enumerate(items)`, `chunk(items, count)`, `window(items, count)`, `group-by(items, key-of)`, `partition(items, test)`, `flat-map(items, call)`, `insert-at(items, at, item)`, `remove-at(items, at)`, `min-by(items, compare) -> maybe t`, `max-by(items, compare) -> maybe t`, `binary-search(items, target, compare) -> maybe number` |
-| `@fate/base/hash` | `form hash` (`head k, v`). Methods `get(key) -> maybe v`, `set(key, value) -> hash`, `has(key) -> boolean`, `remove(key) -> boolean`, `length -> number`, `is-empty -> boolean`, `keys -> list k`, `values -> list v`, `get-or-default(key, fallback) -> v`, `clear -> hash`, `entries -> list (pair k v)`, `change(key, fallback, call) -> v`, `map-values(call) -> hash k w`, `merge(other) -> hash` |
-| `@fate/base/set` | `form set` (`head t`). Methods `insert(item) -> set t`, `has(item) -> boolean`, `remove(item) -> boolean`, `length -> number`, `is-empty -> boolean`, `to-list -> list t`, `union(other)`, `intersect(other)`, `intersection(other)`, `difference(other)`, `symmetric-difference(other)`, `is-subset(other) -> boolean`, `is-superset(other) -> boolean`, `clear -> set t`. Free task `make-set(items) -> set t` |
+| `@fate/base/hash` | `form hash` (`suit k`, `suit v`). Methods `get(key) -> maybe v`, `set(key, value) -> hash`, `has(key) -> boolean`, `remove(key) -> boolean`, `length -> number`, `is-empty -> boolean`, `keys -> list k`, `values -> list v`, `get-or-default(key, fallback) -> v`, `clear -> hash`, `entries -> list (pair k v)`, `change(key, fallback, call) -> v`, `map-values(call) -> hash k w`, `merge(other) -> hash` |
+| `@fate/base/set` | `form set` (`suit t`). Methods `insert(item) -> set t`, `has(item) -> boolean`, `remove(item) -> boolean`, `length -> number`, `is-empty -> boolean`, `to-list -> list t`, `union(other)`, `intersect(other)`, `intersection(other)`, `difference(other)`, `symmetric-difference(other)`, `is-subset(other) -> boolean`, `is-superset(other) -> boolean`, `clear -> set t`. Free task `make-set(items) -> set t` |
 | `@fate/base/arena` | `form arena`, `form frozen-arena`, `form arena-handle`. Tasks `create-arena`, `allocate`, `read-handle`, `replace-handle`, `arena-length`, `is-frozen`, `freeze-arena` (seals and detaches `source` in O(1)), `has-frozen-handle`, `read-frozen`, `frozen-length`, `equal-arena-handle` |
 
 Supporting `mark stable` modules in this group include `@fate/base/pair` (`pair`), `@fate/base/ordering` (`from-numbers`, `from-texts`, `is-less`, `is-greater`), `@fate/base/walk` (lazy pipelines), `@fate/base/range`, `@fate/base/bitset`, `@fate/base/sorted/map`, `@fate/base/sorted/set`, `@fate/base/pool`, and `@fate/base/list/{deque,queue,stack,heap,bag,linked-list}`. The directional selector `@fate/base/side` (`start`, `end`, `both`) is `mark unstable`.
 
+## Typed Effects, Loans, and Deterministic Capability Layers
+
+| module | forms and exports |
+| --- | --- |
+| `@fate/base/effect` | `form capability-locality` (`shareable`, `scoped`, `exclusive`), `form capability-descriptor`, `form effect-layer-binding`, `form effect-http-request`, `form effect-http-response`, masks `filesystem-effect`, `clock-effect`, `random-effect`, `http-effect` |
+| `@fate/base/loan` | Scoped borrows for `mark sole` handles: `form loan`, `form loan-mutable`, `reborrow`, and `@fate/base/loan/downgrade` (`downgrade-loan`) |
+| `@fate/base/capability/memory-fs` | Deterministic in-memory `filesystem-effect` layer (`make-memory-fs`, `memory-fs-layer`) |
+| `@fate/base/capability/fixed-clock` | Deterministic controllable `clock-effect` layer (`make-fixed-clock-layer`, `fixed-clock-layer`) |
+| `@fate/base/capability/seeded-random` | Deterministic seeded `random-effect` layer (`make-seeded-random`, `seeded-random-layer`) |
+| `@fate/base/capability/loopback-http` | Deterministic in-process `http-effect` layer (`make-loopback-http`, `make-loopback-json-response`, `make-loopback-text-response`) |
+| `@fate/base/capability/fault-disk` | Fault-injecting `filesystem-effect` layer (`make-fault-disk`, `fault-disk-layer`, `fault-disk-error`) |
+| `@fate/base/capability/deterministic-tasks` | Deterministic task scheduler (`make-deterministic-scheduler`, `deterministic-task-scheduler`, `deterministic-race-outcome`) |
+| `@fate/base/capability/folder`, `@fate/base/confined-directory` | Path-traversal and symlink-escape-proof confined directory handles |
+| `@fate/base/capability/http` | Origin-allowlisted, private-IP-blocking, redirect-revalidating HTTP capability handle |
+
 ## Text, Patterns, and Bytes
 
-`text` indices and counts use Unicode scalar values (`rune-count`, `rune-at`, `rune-code-at`, `substring`), not UTF-16 units or UTF-8 bytes. Deprecated `char-count`, `char-at`, and `char-code-at` aliases forward to `rune-*`.
+`text` indices and counts use Unicode scalar values (`rune-count`, `rune-at`, `rune-code-at`, `substring`), not UTF-16 units or UTF-8 bytes.
 
 | module | exports and signatures |
 | --- | --- |
@@ -48,7 +63,7 @@ Also available are `@fate/base/bit`, `@fate/base/integer/{8,16,32,64}`, `@fate/b
 
 | module | exports and signatures |
 | --- | --- |
-| `@fate/base/json` | `parse(text) -> dynamic` (raises `json-mismatch`), `stringify(value: dynamic) -> text`, `get-field(value, key) -> dynamic`, `get-item(value, index) -> dynamic`, `json-kind(value) -> text`, `as-number(value) -> float`, `as-text(value) -> text`, `as-boolean(value) -> boolean`, `is-null(value) -> boolean`, `field-text(value, key) -> text`, `field-number(value, key) -> float`, `field-boolean(value, key) -> boolean`, `make-object() -> dynamic`, `set-field(value, key, field) -> dynamic`, `make-array() -> dynamic`, `push-item(value, item) -> dynamic`, `from-text(value) -> dynamic`, `from-number(value) -> dynamic`, `from-boolean(value) -> dynamic`, `make-null() -> dynamic`, `is-array`, `is-object`, `is-text`, `is-boolean`, `array-size(value) -> number`, `array-item(value, index) -> dynamic`, `object-keys(value) -> list text` |
+| `@fate/base/json` | `parse(text) -> dynamic` (raises `json-mismatch`), `format(value: dynamic) -> text`, `stringify(value: dynamic) -> text`, `get-field(value, key) -> dynamic`, `get-item(value, index) -> dynamic`, `json-kind(value) -> text`, `as-number(value) -> float`, `as-text(value) -> text`, `as-boolean(value) -> boolean`, `is-null(value) -> boolean`, `field-text(value, key) -> text`, `field-number(value, key) -> float`, `field-boolean(value, key) -> boolean`, `make-object() -> dynamic`, `set-field(value, key, field) -> dynamic`, `make-array() -> dynamic`, `push-item(value, item) -> dynamic`, `from-text(value) -> dynamic`, `from-number(value) -> dynamic`, `from-boolean(value) -> dynamic`, `make-null() -> dynamic`, `is-array`, `is-object`, `is-text`, `is-boolean`, `array-size(value) -> number`, `array-item(value, index) -> dynamic`, `object-keys(value) -> list text` |
 | `@fate/base/json/indent` | `mark unstable`. `stringify-indented(value: dynamic, indent: number) -> text`, `indent-json(text, indent: number) -> text` (matches JS `JSON.stringify(value, null, indent)` byte for byte across targets) |
 | `@fate/base/csv` | `parse(input) -> list (list text)`, `parse-with(input, delimiter)`, `stringify(rows) -> text`, `stringify-with(rows, delimiter)`, `csv-mismatch` |
 | `@fate/base/toml` | `parse-toml(text) -> toml`, `stringify-toml(value: toml) -> text`, `toml-field(value, name) -> maybe toml`, `toml-mismatch` (`form toml` cases `toml-table`, `toml-array`, `toml-text`, `toml-integer`, `toml-float`, `toml-boolean`, `toml-date-time`) |
@@ -62,12 +77,12 @@ Related `mark stable` format modules are `@fate/base/json/check` (`check-json`, 
 
 | module | state | exports and signatures |
 | --- | --- | --- |
-| `@fate/base/path` | `stable` | Pure-Term POSIX `/` operations `join(base, name) -> text`, `directory(target) -> text`, `file-name(target) -> text`, `file-extension(target) -> text`, `is-absolute(target) -> boolean`, `path-segments(target) -> list text`, `path-of-segments(segments, absolute) -> text`, `normalize-path(target) -> text`, `resolve-path(base, target) -> text`, `relative-path(from, target) -> text` |
+| `@fate/base/path` | `stable` | Pure-Fate POSIX `/` operations `join(base, name) -> text`, `directory(target) -> text`, `file-name(target) -> text`, `file-extension(target) -> text`, `is-absolute(target) -> boolean`, `path-segments(target) -> list text`, `path-of-segments(segments, absolute) -> text`, `normalize-path(target) -> text`, `resolve-path(base, target) -> text`, `relative-path(from, target) -> text` |
 | `@fate/base/file` | `stable` | Async tasks `read(path) -> text`, `write(path, data)`, `read-bytes(path) -> bytes`, `write-bytes(path, data)`, `append(path, data)`, `remove(path)`, `copy(from, to)`, `move(from, to)`, `exists(path) -> boolean`, `test(path) -> boolean`, `stat(path) -> path-info`. Missing paths raise `absence`, OS permission or type errors raise `failure` |
-| `@fate/base/file/blocking` | `unstable` | Synchronous with no browser target `read(path) -> text`, `exists(path) -> boolean`, `stat(path) -> path-stat`, `list(path) -> list path-entry`, `resolve-real(path) -> text`, `path-kind(path) -> entry-kind`, `rename-path(from, to) -> boolean`, `remove-empty-folder(path) -> boolean`, `make-folder-link(target, at) -> boolean`, `write-path(path, body) -> boolean`, `link-target(path) -> text`, `read-bytes(path) -> bytes`, `read-input() -> bytes`. Forms `entry-kind`, `path-stat`, `path-entry` |
-| `@fate/base/file/create` | `unstable` | Synchronous with no browser target `make-folder(path) -> void` (recursive), `write-new(path, body) -> boolean` (`O_EXCL` atomic create, false on `EEXIST`), `make-new-folder(path) -> boolean` (single-level atomic `mkdir`, false on `EEXIST`) |
+| `@fate/base/file/blocking` | `unstable` | Synchronous (no browser target) `read(path) -> text`, `exists(path) -> boolean`, `stat(path) -> path-stat`, `list(path) -> list path-entry`, `resolve-real(path) -> text`, `path-kind(path) -> entry-kind`, `rename-path(from, to) -> boolean`, `remove-empty-folder(path) -> boolean`, `make-folder-link(target, at) -> boolean`, `write-path(path, body) -> boolean`, `link-target(path) -> text`, `read-bytes(path) -> bytes`, `read-input() -> bytes`. Forms `entry-kind`, `path-stat`, `path-entry` |
+| `@fate/base/file/create` | `unstable` | Synchronous (no browser target) `make-folder(path) -> void` (recursive), `write-new(path, body) -> boolean` (`O_EXCL` atomic create, false on `EEXIST`), `make-new-folder(path) -> boolean` (single-level atomic `mkdir`, false on `EEXIST`) |
 
-Other file modules are `@fate/base/file/directory` (`mark stable`, Node, Rust, Swift, Kotlin; no browser target) and `@fate/base/file/{handle,synchronous,stream,watch,temporary,link,permission,owner}` (`mark unstable`).
+Other file modules are `@fate/base/file/directory` (`mark stable`, Node, Rust, Swift, Kotlin, no browser target) and `@fate/base/file/{handle,synchronous,stream,watch,temporary,link,permission,owner}` (`mark unstable`, with `sole-file` in `file/handle`).
 
 ## Processes, Environment, Console, and Time
 
@@ -79,9 +94,9 @@ Other file modules are `@fate/base/file/directory` (`mark stable`, Node, Rust, S
 | `@fate/base/process/ending` | `unstable` | `set-exit-code(code: size) -> void` (sets process exit status on normal return without truncating output) |
 | `@fate/base/environment` | `stable` | `directory() -> text`, `change-directory(path)`, `variable(name) -> text`, `has-variable(name) -> boolean`, `set-variable(name, value)`, `remove-variable(name)`, `variables() -> hash text text`, `locale() -> locale`, `locales() -> list text` |
 | `@fate/base/console` | `stable` | `write(message) -> void` (no newline, flushed), `write-bytes(data: bytes) -> void`, `log(message) -> void`, `error(message) -> void` |
-| `@fate/base/time` | `stable` | `now() -> number` (wall-clock epoch milliseconds) |
+| `@fate/base/time` | `stable` | `now() -> number` (wall-clock epoch milliseconds), `instant`, `now-instant()`, `from-epoch-milliseconds(ms)` |
 
-Related `mark stable` modules cover `@fate/base/log` (`info`, `warn`, `error`, `debug`), `@fate/base/command`, `@fate/base/terminal`, `@fate/base/clock` (monotonic `now`, `sleep`), `@fate/base/clock/timer`, `@fate/base/duration`, `@fate/base/calendar`, `@fate/base/plain-date`, and `@fate/base/timezone`. Stack-trace helpers in `@fate/base/error/trace` (`capture-trace`, `format-trace`) and driver transport in `@fate/base/find/send` (Node driver host only) are `mark unstable`.
+Related `mark stable` modules cover `@fate/base/log` (`info`, `warn`, `error`, `debug`), `@fate/base/command`, `@fate/base/terminal`, `@fate/base/clock` (monotonic `now-monotonic`, `sleep`, `system-clock`, `fixed-clock`), `@fate/base/clock/timer`, `@fate/base/duration`, `@fate/base/calendar`, `@fate/base/plain-date`, and `@fate/base/timezone`. Stack-trace helpers in `@fate/base/error/trace` (`capture-trace`, `format-trace`) and driver transport in `@fate/base/find/send` (Node driver host only) are `mark unstable`.
 
 ## Network
 
@@ -94,20 +109,20 @@ Related `mark stable` modules cover `@fate/base/log` (`info`, `warn`, `error`, `
 | `@fate/base/network/server/request` | Node, Rust, Swift, Kotlin | `mark unstable`. `form request` (`method`, `url`, `path`, `query`, `headers`, `body`, `dock`), `read(request) -> text` |
 | `@fate/base/network/server/response` | Node, Rust, Swift, Kotlin | `mark unstable`. `form response`, `form header`, `form event-stream`, `make-ok(body)`, `make-bytes(data, status?)`, `make-stream(stream)`, `make-status(status)`, `make(status?, body?)`, `with-header(response, name, value)`, `with-content-type(response, kind)` |
 
-Other `mark stable` network modules are `@fate/base/network/websocket` (Node, browser, Rust, Swift, Kotlin), `@fate/base/network/dns`, and the OS-socket modules `@fate/base/network/tcp` and `@fate/base/network/udp` (Node, Rust, Swift, Kotlin; no browser target). Server-side WebSocket helpers (`@fate/base/websocket`, `mark unstable`) have narrower host availability (Node for WebSocket server listening and broadcast) and refuse unsupported targets explicitly rather than acting as silent no-ops. SQL database drivers (`@tool/database/sqlite`, `@tool/database/postgres`, `@tool/database/mysql`, `@tool/database/d1`) live in the `@tool/database` package.
+Other `mark stable` network modules are `@fate/base/network/websocket` (Node, browser, Rust, Swift, Kotlin), `@fate/base/network/dns`, and the OS-socket modules `@fate/base/network/tcp` and `@fate/base/network/udp` (Node, Rust, Swift, Kotlin, no browser target). Server-side WebSocket helpers (`@fate/base/websocket`, `mark unstable`) target Node and refuse unsupported targets explicitly. SQL database drivers (`@tool/database/sqlite`, `@tool/database/postgres`, `@tool/database/mysql`, `@tool/database/d1`) live in the companion `@tool/database` package.
 
 ## Cryptography and UUID
 
-All `@fate/base/cryptography/*` and `@fate/base/uuid` modules are `mark stable` and operate on `bytes` and `text`.
+All `@fate/base/cryptography/*` and `@fate/base/uuid` modules are `mark stable` and delegate to audited platform crypto libraries (`rustls`, `RustCrypto`, `node:crypto`, Apple `CryptoKit`, JVM `javax.crypto`) over `bytes` and `text`.
 
 | module | exports and signatures |
 | --- | --- |
-| `@fate/base/cryptography/digest` | Async `digest(input, algorithm: digest-algorithm) -> bytes`, `sha256(input) -> bytes`, `sha512(input) -> bytes`, `md5(input) -> bytes`. Sync hex `digest-sha256-text(input: text) -> text`, `digest-sha256-bytes-text(input: bytes) -> text`. `form digest-algorithm` (`sha-256`, `sha-512`, `md5`) |
+| `@fate/base/cryptography/digest` | Async `digest(input, algorithm: digest-algorithm) -> bytes`, `sha256(input) -> bytes`, `sha512(input) -> bytes`, `md5(input) -> bytes`. Sync hex `digest-sha256-text(input: text) -> text`, `digest-sha256-bytes-text(input: bytes) -> text`, `constant-time-equal(a, b) -> boolean`. `form digest-algorithm` (`sha-256`, `sha-512`, `md5`) |
 | `@fate/base/cryptography/hmac` | Async `hmac(key, data, algorithm: hmac-algorithm) -> bytes`, `sha256(key, data) -> bytes`, `sha512(key, data) -> bytes`, `verify-hmac(key, data, tag, algorithm) -> boolean`. Sync constant-time `is-equal-secret(left, right) -> boolean`. `form hmac-algorithm` (`sha-256`, `sha-512`) |
 | `@fate/base/cryptography/derive` | Async `pbkdf2(password, salt, iterations, length) -> bytes`, `hkdf(secret, salt, info, length) -> bytes`, `hash-password(password, rounds?) -> text` (default 600,000 PBKDF2-SHA256), `verify-password(password, stored) -> boolean` |
 | `@fate/base/cryptography/cipher` | Async AES-256-GCM `encrypt(key, nonce, plain, extra) -> bytes`, `decrypt(key, nonce, sealed, extra) -> bytes` (required `extra` AAD, where failed tag raises `refusal`) |
 | `@fate/base/cryptography/signature` | Async host Ed25519 `make-key-pair() -> key-pair` (`private-key`, `public-key`), `sign(private-key, message) -> bytes`, `verify(public-key, message, signature) -> boolean` |
-| `@fate/base/cryptography/ed25519` | Sync deterministic pure-Term Ed25519 + SHA-512 (never raises) `public-key-of-seed(seed) -> bytes`, `sign-with-seed(seed, message) -> bytes`, `verify-signature(public-key, message, signature) -> boolean`, `sha512-of(value) -> bytes` |
+| `@fate/base/cryptography/ed25519` | Sync deterministic pure-Fate Ed25519 + SHA-512 (never raises) `public-key-of-seed(seed) -> bytes`, `sign-with-seed(seed, message) -> bytes`, `verify-signature(public-key, message, signature) -> boolean`, `sha512-of(value) -> bytes` |
 | `@fate/base/cryptography/key-agreement` | Async X25519 `make-key-pair() -> exchange-pair` (`private-key`, `public-key`), `shared-secret(private-key, public-key) -> bytes` |
 | `@fate/base/cryptography/random` | Sync CSPRNG `bytes(size: number) -> bytes` |
 | `@fate/base/uuid` | Sync `version4() -> text` |
@@ -145,7 +160,7 @@ The cooperative concurrency modules below are `mark stable` and run cooperativel
 | module | exports and signatures |
 | --- | --- |
 | `@fate/base/task` | `spawn(job: async () -> r) -> handle r`, async `gather(works: list (async () -> r)) -> list r` (cancels siblings immediately on first raise), async `wait-all(jobs: list (handle r)) -> list r` (waits all, raises first error in list order). `form handle` methods are async `wait(self) -> r`, async `wait-within(self, ms) -> r` (cancels and raises `timeout` on expiry), `cancel(self) -> void` (waiters raise `outage`), `alive(self) -> boolean` |
-| `@fate/base/channel` | `make-channel() -> channel t`, `make-text-channel() -> channel text`. `form channel` (`head t`) methods: async `send(self, item: t) -> void`, `try-send(self, item: t) -> boolean`, async `receive(self) -> t`, async `receive-maybe(self) -> maybe t`, `try-receive(self) -> maybe t`, async `close(self) -> void`, `is-closed(self) -> boolean` |
+| `@fate/base/channel` | `make-channel() -> channel t`, `make-text-channel() -> channel text`. `form channel` (`suit t`) methods: async `send(self, item: t) -> void`, `try-send(self, item: t) -> boolean`, async `receive(self) -> t`, async `receive-maybe(self) -> maybe t`, `try-receive(self) -> maybe t`, async `close(self) -> void`, `is-closed(self) -> boolean` |
 | `@fate/base/concurrency/channel` | `split-channel() -> channel-pair t` (`sender t`, `receiver t`), async `make-bounded-channel(capacity: number) -> bounded-channel t` (O(1) init, single-queue backpressure, `send`, `try-send`, `receive`, `receive-maybe`, `try-receive`, `close`, `is-closed`) |
 | `@fate/base/concurrency/scope` | `make-task-group() -> task-group`, `group-spawn`, `cancel-group`, `group-cancelled`, `group-closed`, `group-count`, async `settle-group`, async `with-scope` (cancels and awaits settlement of all child tasks before surfacing errors) |
 | `@fate/base/mutex` | `make-mutex() -> mutex`. `form mutex` async methods `lock(self) -> void`, `unlock(self) -> void` |
@@ -153,11 +168,11 @@ The cooperative concurrency modules below are `mark stable` and run cooperativel
 
 ## Target Availability Summary
 
-Modules that bind OS sockets, native processes, worker threads, or native database drivers have explicit target boundaries instead of silent browser or native no-ops:
+Modules that bind OS sockets, native processes, worker threads, or native database drivers declare explicit target boundaries instead of silent no-ops:
 
 | module group | Node | Browser | Rust | Swift | Kotlin |
 | --- | --- | --- | --- | --- | --- |
-| Pure data, math, text, regex, bytes, wire, crypto, cooperative concurrency | yes | yes | yes | yes | yes |
+| Pure data, math, text, regex, bytes, wire, effects, loans, crypto, cooperative concurrency | yes | yes | yes | yes | yes |
 | `@fate/base/file`, `@fate/base/network/http`, `@fate/base/network/websocket` | yes | yes | yes | yes | yes |
 | `@fate/base/file/directory`, `@fate/base/file/{blocking,create}`, `@fate/base/network/{server,tcp,udp}`, `@fate/base/process/run`, `@fate/base/task/worker` | yes | no | yes | yes | yes |
 | `@fate/base/websocket` server listening/broadcast (`mark unstable`) | yes | no | no | no | no |
@@ -167,7 +182,7 @@ Modules that bind OS sockets, native processes, worker threads, or native databa
 
 ### File Read, JSON Field Access, and Exception Guard
 
-```term
+```fate
 load @fate/base/file
   find read, name read-file
 load @fate/base/json
@@ -177,9 +192,11 @@ load @fate/base/console
   find log
 
 task boot
+  mark async
+
   fork
     mark unsafe
-    save doc, parse(read-file('config.json'))
+    firm doc, parse(read-file('configuration.json'))
     log field-text(doc, 'name')
   halt take
     take problem
@@ -188,7 +205,7 @@ task boot
 
 ### Exact Decimals and Cooperative Concurrent Fetch
 
-```term
+```fate
 load @fate/base/decimal
   find make-big-decimal
   find decimal-divide
@@ -204,23 +221,33 @@ load @fate/base/list
 task fetch-pair
   mark async
   like list, like text
-  save a
+
+  firm first-job
     spawn
       task job-a
         like text
         back get-body('https://example.com/a')
-  save b
+
+  firm second-job
     spawn
       task job-b
         like text
         back get-body('https://example.com/b')
-  save unit, decimal-divide(make-big-decimal('10.00'), make-big-decimal('3'), 4, make(half-even))
-  back wait-all(make list, a, b)
+
+  firm unit
+    decimal-divide
+      bind left, make-big-decimal('10.00')
+      bind right, make-big-decimal('3')
+      bind scale, 4
+      bind mode, make half-even
+
+  back wait-all(make list, first-job, second-job)
 
 task get-body
   take url, like text
   mark async
   like text
-  save res, fetch(url)
-  back res.body
+
+  firm response, fetch(url)
+  back response.body
 ```

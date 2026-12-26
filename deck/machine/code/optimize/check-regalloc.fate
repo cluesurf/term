@@ -1,0 +1,796 @@
+# Compact Register Allocation Translation-Validation Checker for
+# `@fate/machine`.
+#
+# Independently validates register allocation (`alloc-result`)
+# against the pre-allocation `lir-function` and `target-spec`:
+#
+#   1. Sweep-line O(N log N) live-range interference verification
+#      over sorted sub-range start/end events ensuring zero
+#      overlapping live virtual registers share a physical
+#      register or stack spill slot.
+#   2. Symbolic def-use value-equivalence propagation tracking
+#      which original virtual register currently resides in every
+#      physical register and spill slot across spill-stores,
+#      spill-loads, register copies, rematerialized immediates,
+#      call clobbers, and instruction defs/uses.
+#   3. Full register-class, allocatable-pool, fixed-pin, clobber,
+#      and stack-frame alignment verification delegating to
+#      `optimize/check-alloc`.
+#
+# Returns a canonical `validation-verdict` (`valid` or
+# `mismatch(reason, block-id, instruction-index)`).
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/machine/lir/form
+  find is-call-op
+  find lir-block
+  find lir-function
+  find lir-inst
+  find lir-op
+  find operand
+  find target-spec
+  find vreg
+
+load @fate/machine/optimize/check-alloc
+  find alloc-check-result
+  find verify-allocation-result
+
+load @fate/machine/optimize/validation
+  find make-mismatch-verdict
+  find make-valid-verdict
+  find validation-verdict
+  find validation-verdict-is-valid
+
+load @fate/machine/regalloc/linear-scan
+  find alloc-result
+  find register-assignment
+
+load @fate/machine/regalloc/liveness
+  find block-liveness
+  find compute-liveness
+  find live-interval
+  find live-range
+  find liveness-result
+
+# Sweep-line endpoint event for O(N log N) live-range
+# interference checking.
+form regalloc-point-event, mark private
+  link point, like number
+  link is-start, like boolean
+  link vreg-id, like number
+  link resource-key, like number
+
+# Detailed report emitted alongside the compact
+# `validation-verdict`.
+form regalloc-validation-report
+  link verdict, like validation-verdict
+  link checked-intervals, like number
+  link checked-instructions, like number
+  link checked-def-uses, like number
+
+# ---- Private Helpers ----
+
+task lir-op-label, mark private
+  take op, like lir-op
+  like text
+
+  sift op
+    case mov
+      back 'mov'
+    case mov-imm
+      back 'mov-imm'
+    case mem-load
+      back 'mem-load'
+    case mem-store
+      back 'mem-store'
+    case lea
+      back 'lea'
+    case zero-extend
+      back 'zero-extend'
+    case sign-extend
+      back 'sign-extend'
+    case trunc
+      back 'trunc'
+    case add
+      back 'add'
+    case sub
+      back 'sub'
+    case adc
+      back 'adc'
+    case sbc
+      back 'sbc'
+    case mul
+      back 'mul'
+    case mul-lo
+      back 'mul-lo'
+    case mul-hi
+      back 'mul-hi'
+    case div-signed
+      back 'div-signed'
+    case div-unsigned
+      back 'div-unsigned'
+    case rem-signed
+      back 'rem-signed'
+    case rem-unsigned
+      back 'rem-unsigned'
+    case neg
+      back 'neg'
+    case bit-and
+      back 'bit-and'
+    case bit-or
+      back 'bit-or'
+    case bit-xor
+      back 'bit-xor'
+    case bit-not
+      back 'bit-not'
+    case shl
+      back 'shl'
+    case shr-logical
+      back 'shr-logical'
+    case shr-arith
+      back 'shr-arith'
+    case cmp
+      back 'cmp'
+    case set-cond
+      back 'set-cond'
+    case select
+      back 'select'
+    case add-checked
+      back 'add-checked'
+    case sub-checked
+      back 'sub-checked'
+    case mul-checked
+      back 'mul-checked'
+    case bounds-check
+      back 'bounds-check'
+    case fadd
+      back 'fadd'
+    case fsub
+      back 'fsub'
+    case fmul
+      back 'fmul'
+    case fdiv
+      back 'fdiv'
+    case fneg
+      back 'fneg'
+    case fcmp
+      back 'fcmp'
+    case itof
+      back 'itof'
+    case ftoi
+      back 'ftoi'
+    case call-direct
+      back 'call-direct'
+    case call-indirect
+      back 'call-indirect'
+    case ret
+      back 'ret'
+    case jmp
+      back 'jmp'
+    case br-cond
+      back 'br-cond'
+    case trap
+      back 'trap'
+    case nop
+      back 'nop'
+    case spill-store
+      back 'spill-store'
+    case spill-load
+      back 'spill-load'
+    case frame-setup
+      back 'frame-setup'
+    case frame-teardown
+      back 'frame-teardown'
+    case copy-fixed
+      back 'copy-fixed'
+
+# Deterministic bottom-up iterative merge sort (O(N log N), zero
+# recursion so zero `mark roam` needed) ordering sweep-line
+# events by `(point, is-start)` with end events (`is-start ==
+# false`) before start events at the exact same program point so
+# half-open reuse at def/use boundaries never false-positives.
+task event-precedes, mark private
+  take left, like regalloc-point-event
+  take right, like regalloc-point-event
+  like boolean
+
+  case is-below(left.point, right.point)
+    back true
+  case is-above(left.point, right.point)
+    back false
+
+  # At equal point, process END events before START events.
+  case and(not(left.is-start), right.is-start)
+    back true
+  case and(left.is-start, not(right.is-start))
+    back false
+
+  back is-maximum(left.vreg-id, right.vreg-id)
+
+task sort-point-events, mark private
+  take events, like list regalloc-point-event
+  like list regalloc-point-event
+
+  firm total, events.length
+
+  case is-maximum(total, 1)
+    back events
+
+  flex current, like list regalloc-point-event
+    make list
+
+  walk events
+    take item
+
+    current.push(item)
+
+  flex width, 1
+
+  walk case, is-below(width, total)
+    flex next, like list regalloc-point-event
+      make list
+
+    flex left-start, 0
+
+    walk case, is-below(left-start, total)
+      firm raw-mid, add(left-start, width)
+
+      firm mid
+        fork
+          case is-below(raw-mid, total)
+            raw-mid
+          miss
+            total
+
+      firm raw-end, add(left-start, multiply(width, 2))
+
+      firm right-end
+        fork
+          case is-below(raw-end, total)
+            raw-end
+          miss
+            total
+
+      flex left-cursor, left-start
+      flex right-cursor, mid
+
+      walk case
+        and
+          is-below(left-cursor, mid)
+          is-below(right-cursor, right-end)
+
+        firm left-item, current.get(left-cursor)
+        firm right-item, current.get(right-cursor)
+
+        fork
+          case event-precedes(left-item, right-item)
+            next.push(left-item)
+
+            save left-cursor, add(left-cursor, 1)
+          miss
+            next.push(right-item)
+
+            save right-cursor, add(right-cursor, 1)
+
+      walk case, is-below(left-cursor, mid)
+        next.push(current.get(left-cursor))
+
+        save left-cursor, add(left-cursor, 1)
+
+      walk case, is-below(right-cursor, right-end)
+        next.push(current.get(right-cursor))
+
+        save right-cursor, add(right-cursor, 1)
+
+      save left-start, right-end
+
+    save current, next
+    save width, multiply(width, 2)
+
+  back current
+
+# O(N log N) sweep-line interference check over live-range
+# intervals for both physical registers (key >= 0) and spill
+# slots (key = -1 - slot).
+task check-sweep-line-interference, mark private
+  take intervals, like list live-interval
+  take assignments, like hash number, register-assignment
+  like validation-verdict
+
+  flex events, like list regalloc-point-event
+    make list
+
+  firm fallback-assignment
+    make register-assignment.assigned-slot
+      bind slot, subtract(0, 1)
+
+  walk intervals
+    take interval
+
+    case assignments.has(interval.vreg-id)
+      firm entry, assignments.get-or(interval.vreg-id, fallback-assignment)
+      flex has-resource, false
+      flex resource-key, 0
+
+      sift entry
+        case assigned-register
+          take register
+
+          save has-resource, true
+          save resource-key, register
+
+        case assigned-slot
+          take slot
+
+          save has-resource, true
+          save resource-key, subtract(subtract(0, 1), slot)
+
+        case assigned-rematerialized
+          save has-resource, false
+
+      case has-resource
+        walk interval.ranges
+          take span
+
+          # Only ranges with strictly positive length (or exact
+          # overlapping points) occupy the physical location.
+          firm end-point
+            fork
+              case is-above(span.finish, span.start)
+                span.finish
+              miss
+                add(span.start, 1)
+
+          events.push
+            make regalloc-point-event
+              bind point, span.start
+              bind is-start, true
+              bind vreg-id, interval.vreg-id
+              bind resource-key
+
+          events.push
+            make regalloc-point-event
+              bind point, end-point
+              bind is-start, false
+              bind vreg-id, interval.vreg-id
+              bind resource-key
+
+  firm sorted, sort-point-events(events)
+
+  flex active-owner, like hash number, number
+    make hash
+
+  walk sorted
+    take event
+
+    fork
+      case event.is-start
+        case active-owner.has(event.resource-key)
+          firm incumbent, active-owner.get-or(event.resource-key, subtract(0, 1))
+
+          case is-different(incumbent, event.vreg-id)
+            firm kind-label
+              fork
+                case is-minimum(event.resource-key, 0)
+                  'physical register {event.resource-key}'
+                miss
+                  'spill slot {subtract(subtract(0, 1), event.resource-key)}'
+
+            back
+              make-mismatch-verdict
+                bind reason
+                  'live-range interference: vregs {incumbent} and {event.vreg-id} collide on {kind-label} at point {event.point}'
+                bind block-id, 0
+                bind instruction-index, event.point
+
+        active-owner.set(event.resource-key, event.vreg-id)
+      miss
+        case
+          is-same active-owner.get-or(event.resource-key, subtract(0, 1))
+            event.vreg-id
+
+          active-owner.remove(event.resource-key)
+
+  back make-valid-verdict()
+
+task vreg-preg-id, mark private
+  take reg, like vreg
+  like number
+
+  sift reg.fixed-preg
+    case some
+      take value
+      back value
+    case none
+      back subtract(0, 1)
+
+task first-stack-slot-index, mark private
+  take operands, like list operand
+  like number
+
+  walk operands
+    take item
+
+    sift item
+      case stack-slot
+        take index
+        back index
+      miss turn next
+
+  back subtract(0, 1)
+
+# Symbolic def-use value-equivalence verification across every
+# basic block of `original-function` vs `alloc.function`.
+task check-def-use-equivalence, mark private
+  take original-function, like lir-function
+  take alloc, like alloc-result
+  take liveness, like liveness-result
+  take target, like target-spec
+  like validation-verdict
+
+  firm allocated-function, alloc.function
+
+  case
+    is-different original-function.blocks.length
+      allocated-function.blocks.length
+
+    back
+      make-mismatch-verdict
+        bind reason
+          'block count changed during register allocation: {original-function.blocks.length} -> {allocated-function.blocks.length}'
+        bind block-id, 0
+        bind instruction-index, 0
+
+  flex liveness-by-block, like hash number, block-liveness
+    make hash
+
+  walk liveness.blocks
+    take bl
+
+    liveness-by-block.set(bl.block-id, bl)
+
+  firm fallback-assignment
+    make register-assignment.assigned-slot
+      bind slot, subtract(0, 1)
+
+  flex block-index, 0
+
+  walk case, is-below(block-index, original-function.blocks.length)
+    firm orig-block, original-function.blocks.get(block-index)
+    firm alloc-block, allocated-function.blocks.get(block-index)
+
+    # Physical register -> original vreg ID currently held.
+    flex reg-holds, like hash number, number
+      make hash
+
+    # Stack spill slot -> original vreg ID currently stored.
+    flex slot-holds, like hash number, number
+      make hash
+
+    # Seed entry symbolic state from parameters (entry block 0)
+    # and block live-in assignments.
+    case is-same(block-index, 0)
+      walk original-function.params
+        take param
+
+        firm pid, param.vreg.id
+
+        case alloc.assignments.has(pid)
+          firm entry, alloc.assignments.get-or(pid, fallback-assignment)
+
+          sift entry
+            case assigned-register
+              take register
+              reg-holds.set(register, pid)
+            case assigned-slot
+              take slot
+              slot-holds.set(slot, pid)
+            case assigned-rematerialized
+              turn next
+
+    case liveness-by-block.has(orig-block.id)
+      firm empty-bl
+        make block-liveness
+          bind block-id, orig-block.id
+          bind use-set, make list
+          bind def-set, make list
+          bind live-in, make list
+          bind live-out, make list
+          bind start-point, 0
+          bind end-point, 0
+
+      firm bl, liveness-by-block.get-or(orig-block.id, empty-bl)
+
+      walk bl.live-in
+        take live-vreg-id
+
+        case alloc.assignments.has(live-vreg-id)
+          firm entry, alloc.assignments.get-or(live-vreg-id, fallback-assignment)
+
+          sift entry
+            case assigned-register
+              take register
+              reg-holds.set(register, live-vreg-id)
+            case assigned-slot
+              take slot
+              slot-holds.set(slot, live-vreg-id)
+            case assigned-rematerialized
+              turn next
+
+    # Walk original instructions and allocated instructions in
+    # lockstep, interpreting inserted spill/reload/copy/remat
+    # rewrites symbolically.
+    flex orig-cursor, 0
+    flex alloc-cursor, 0
+    firm orig-count, orig-block.insts.length
+    firm alloc-count, alloc-block.insts.length
+
+    walk case, is-below(alloc-cursor, alloc-count)
+      firm alloc-inst, alloc-block.insts.get(alloc-cursor)
+
+      # Check if this allocated instruction matches the current
+      # original instruction (not an allocator-inserted
+      # rewrite).
+      flex matched-original, false
+
+      case is-below(orig-cursor, orig-count)
+        firm orig-inst, orig-block.insts.get(orig-cursor)
+
+        case is-same(lir-op-label(orig-inst.op), lir-op-label(alloc-inst.op))
+          case is-same(orig-inst.uses.length, alloc-inst.uses.length)
+            case is-same(orig-inst.defs.length, alloc-inst.defs.length)
+              save matched-original, true
+
+              # Verify every original use resolves to the exact
+              # same original vreg ID in its assigned physical
+              # register.
+              flex use-idx, 0
+
+              walk case, is-below(use-idx, orig-inst.uses.length)
+                firm orig-use, orig-inst.uses.get(use-idx)
+                firm alloc-use, alloc-inst.uses.get(use-idx)
+                firm use-preg, vreg-preg-id(alloc-use)
+
+                case is-below(use-preg, 0)
+                  back
+                    make-mismatch-verdict
+                      bind reason
+                        'unassigned physical register for use vreg {orig-use.id} at block {alloc-block.id} inst {alloc-cursor}'
+                      bind block-id, alloc-block.id
+                      bind instruction-index, alloc-cursor
+
+                case reg-holds.has(use-preg)
+                  firm actual-vreg, reg-holds.get-or(use-preg, subtract(0, 1))
+
+                  case is-different(actual-vreg, orig-use.id)
+                    back
+                      make-mismatch-verdict
+                        bind reason
+                          'def-use value equivalence broken: preg {use-preg} holds vreg {actual-vreg}, expected vreg {orig-use.id}'
+                        bind block-id, alloc-block.id
+                        bind instruction-index, alloc-cursor
+
+                save use-idx, add(use-idx, 1)
+
+              # Apply clobbers before recording defs.
+              walk alloc-inst.clobbers
+                take clobbered-preg
+
+                reg-holds.remove(clobbered-preg)
+
+              case is-call-op(alloc-inst.op)
+                walk target.caller-saved-gprs
+                  take cs-gpr
+
+                  reg-holds.remove(cs-gpr)
+
+                walk target.caller-saved-fprs
+                  take cs-fpr
+
+                  reg-holds.remove(cs-fpr)
+
+              # Record every def into physical register state.
+              flex def-idx, 0
+
+              walk case, is-below(def-idx, orig-inst.defs.length)
+                firm orig-def, orig-inst.defs.get(def-idx)
+                firm alloc-def, alloc-inst.defs.get(def-idx)
+                firm def-preg, vreg-preg-id(alloc-def)
+
+                case is-below(def-preg, 0)
+                  back
+                    make-mismatch-verdict
+                      bind reason
+                        'unassigned physical register for def vreg {orig-def.id} at block {alloc-block.id} inst {alloc-cursor}'
+                      bind block-id, alloc-block.id
+                      bind instruction-index, alloc-cursor
+
+                reg-holds.set(def-preg, orig-def.id)
+
+                save def-idx, add(def-idx, 1)
+
+              save orig-cursor, add(orig-cursor, 1)
+
+      case not(matched-original)
+        # Interpret allocator-inserted spill/reload/copy/remat
+        # instructions.
+        sift alloc-inst.op
+          case spill-store
+            firm slot-idx, first-stack-slot-index(alloc-inst.operands)
+
+            case
+              and
+                is-minimum(slot-idx, 0)
+                is-above(alloc-inst.uses.length, 0)
+
+              firm src-preg, vreg-preg-id(alloc-inst.uses.get(0))
+              firm stored-vreg, reg-holds.get-or(src-preg, alloc-inst.uses.get(0).id)
+
+              slot-holds.set(slot-idx, stored-vreg)
+
+          case spill-load
+            firm slot-idx, first-stack-slot-index(alloc-inst.operands)
+
+            case
+              and
+                is-minimum(slot-idx, 0)
+                is-above(alloc-inst.defs.length, 0)
+
+              firm dst-preg, vreg-preg-id(alloc-inst.defs.get(0))
+
+              case slot-holds.has(slot-idx)
+                reg-holds.set dst-preg
+                  slot-holds.get-or(slot-idx, alloc-inst.defs.get(0).id)
+
+              case not(slot-holds.has(slot-idx))
+                reg-holds.set(dst-preg, alloc-inst.defs.get(0).id)
+
+          case mov
+            case
+              and
+                is-above(alloc-inst.defs.length, 0)
+                is-above(alloc-inst.uses.length, 0)
+
+              firm src-preg, vreg-preg-id(alloc-inst.uses.get(0))
+              firm dst-preg, vreg-preg-id(alloc-inst.defs.get(0))
+              firm moved-vreg, reg-holds.get-or(src-preg, alloc-inst.uses.get(0).id)
+
+              reg-holds.set(dst-preg, moved-vreg)
+
+          case copy-fixed
+            case
+              and
+                is-above(alloc-inst.defs.length, 0)
+                is-above(alloc-inst.uses.length, 0)
+
+              firm src-preg, vreg-preg-id(alloc-inst.uses.get(0))
+              firm dst-preg, vreg-preg-id(alloc-inst.defs.get(0))
+              firm moved-vreg, reg-holds.get-or(src-preg, alloc-inst.uses.get(0).id)
+
+              reg-holds.set(dst-preg, moved-vreg)
+
+          case mov-imm
+            case is-above(alloc-inst.defs.length, 0)
+              firm dst-reg, alloc-inst.defs.get(0)
+              firm dst-preg, vreg-preg-id(dst-reg)
+
+              reg-holds.set(dst-preg, dst-reg.id)
+
+          miss
+            # Handle coalesced redundant move elimination on
+            # `orig-cursor` when allocator elided a self-move.
+            case is-below(orig-cursor, orig-count)
+              firm skipped-orig, orig-block.insts.get(orig-cursor)
+
+              case skipped-orig.is-copy
+                save orig-cursor, add(orig-cursor, 1)
+                save alloc-cursor, subtract(alloc-cursor, 1)
+
+      save alloc-cursor, add(alloc-cursor, 1)
+
+    # Skip any trailing coalesced redundant copies in
+    # `orig-block`.
+    walk case, is-below(orig-cursor, orig-count)
+      firm trailing, orig-block.insts.get(orig-cursor)
+
+      case not(trailing.is-copy)
+        back
+          make-mismatch-verdict
+            bind reason
+              'register allocation dropped non-copy instruction {trailing.id} in block {orig-block.id}'
+            bind block-id, orig-block.id
+            bind instruction-index, orig-cursor
+
+      save orig-cursor, add(orig-cursor, 1)
+
+    save block-index, add(block-index, 1)
+
+  back make-valid-verdict()
+
+# ---- Public Compact Regalloc Checker Entry Points ----
+
+# Independently validate `alloc` against `original-function` and
+# `target`, returning a compact `validation-verdict` (`valid` or
+# `mismatch(reason, block-id, instruction-index)`).
+task check-regalloc-allocation
+  take original-function, like lir-function
+  take alloc, like alloc-result
+  take target, like target-spec
+  like validation-verdict
+
+  firm liveness, compute-liveness(original-function, target)
+
+  # 1. O(N log N) sweep-line interference check.
+  firm sweep-verdict
+    check-sweep-line-interference(liveness.intervals, alloc.assignments)
+
+  case not(validation-verdict-is-valid(sweep-verdict))
+    back sweep-verdict
+
+  # 2. Structural physical-register, class, pin, clobber, and
+  #    frame alignment validation.
+  firm structural
+    verify-allocation-result
+      bind original-func, original-function
+      bind alloc
+      bind target
+
+  case not(structural.ok)
+    firm first-issue, structural.violations.get(0)
+
+    back
+      make-mismatch-verdict
+        bind reason, 'regalloc ({first-issue.kind}): {first-issue.message}'
+        bind block-id, 0
+        bind instruction-index, first-issue.vreg-id
+
+  # 3. Symbolic def-use value-equivalence verification across
+  #    all blocks and rewrite instructions.
+  back
+    check-def-use-equivalence
+      bind original-function
+      bind alloc
+      bind liveness
+      bind target
+
+# Validate `alloc` and return both the compact
+# `validation-verdict` and telemetry counts.
+task check-regalloc-detailed
+  take original-function, like lir-function
+  take alloc, like alloc-result
+  take target, like target-spec
+  like regalloc-validation-report
+
+  firm liveness, compute-liveness(original-function, target)
+
+  firm verdict
+    check-regalloc-allocation
+      bind original-function
+      bind alloc
+      bind target
+
+  flex instruction-count, 0
+  flex def-use-count, 0
+
+  walk alloc.function.blocks
+    take block
+
+    save instruction-count, add(instruction-count, block.insts.length)
+
+    walk block.insts
+      take inst
+
+      save def-use-count
+        add(def-use-count, add(inst.defs.length, inst.uses.length))
+
+  back
+    make regalloc-validation-report
+      bind verdict
+      bind checked-intervals, liveness.intervals.length
+      bind checked-instructions, instruction-count
+      bind checked-def-uses, def-use-count

@@ -1,5 +1,5 @@
 // Swift standard input as bytes read on a detached thread while held on the
-// program loop (`termLoop.hold` / `termLoop.release`). Retries on `EINTR` and
+// program loop (`fateLoop.hold` / `fateLoop.release`). Retries on `EINTR` and
 // returns empty `Data` on EOF or error. Reached only through
 // `@fate/base/process/input`.
 import Foundation
@@ -11,7 +11,7 @@ import Darwin
 
 enum processInput {
     static func readChunk() async -> Data {
-        let held = termLoop.hold()
+        let held = fateLoop.hold()
         let readBytes = await withCheckedContinuation { (waiting: CheckedContinuation<Data, Never>) in
             Thread.detachNewThread {
                 var bytes = [UInt8](repeating: 0, count: 65536)
@@ -23,7 +23,7 @@ enum processInput {
                 waiting.resume(returning: result)
             }
         }
-        termLoop.release(held)
+        fateLoop.release(held)
         return readBytes
     }
 }

@@ -1,0 +1,1759 @@
+# AST statement, block, naming, unused-binding, and shadowing
+# lint rules.
+
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/hash
+  find hash
+  find keys
+
+load @fate/base/text
+  find contains
+  find rune-at
+  find rune-count
+  find substring
+  find index-of
+  find last-index-of
+  find starts-with
+  find trim
+  find trim-end
+
+load @fate/compiler/parser/diagnostic
+  find span
+  find position
+
+load @fate/compiler/compile/node
+  find expression
+  find statement
+
+load @fate/compiler/parser/tree
+  find node
+
+load @fate/compiler/compile/node/walk
+  find statements-in
+  find expressions-in
+
+load @fate/compiler/compile/expr-equal
+  find expressions-equal
+  find statement-lists-equal
+  find is-stable
+
+load @fate/compiler/base/collection-helpers
+  find has-text
+
+load ./check-support
+  find cond-span
+  find delete-line-report
+  find fixed-report
+  find lint-facts
+  find none-reported
+  find one
+  find report
+  find rule-fix
+  find rule-report
+  find statement-span
+  find style-leading-indent
+  find utf16-units
+
+load ./check-expressions
+  find is-proven-boolean
+
+task no-duplicate-load
+  take node, like statement
+  take facts, like lint-facts
+  like list rule-report
+
+  sift node
+    case native
+      case has-text(facts.duplicate-loads, module)
+        back one(report('the module "{module}" is loaded more than once', span))
+    miss back none-reported()
+
+  back none-reported()
+
+# L006: a `fork test` whose condition is a boolean literal is
+# dead control flow -- the branch is always (or never) taken.
+# `fork test / hook test, wave true` should be the body itself;
+# `wave false` should be dropped. Report only, since the right
+# fix (collapse the fork, or correct the condition) is the
+# author's call.
+
+task no-constant-condition
+  take node, like statement
+  like list rule-report
+
+  flex out, make list
+
+  sift node
+    case if
+      walk branches
+        take branch
+
+        firm branch-cond, branch.cond
+
+        sift branch-cond
+          case boolean
+            out.push
+              report('this condition is always {value}; the fork is constant', span)
+          miss turn next
+
+    miss back out
+
+  back out
+
+# L035: a `fork case` with no arms (`case` children) and no
+# `otherwise` matches a value but handles nothing, so it is dead
+# scaffolding or an unfinished match. Report only: filling in
+# the arms (or removing the empty fork) is the author's call.
+# This is more specific than no-empty-block, which does not
+# cover a match with zero cases.
+
+task no-empty-fork-case
+  take node, like statement
+  like list rule-report
+
+  sift node
+    case match
+      case is-absent(cases)
+        sift otherwise
+          case none
+            back
+              one
+                report('this fork case has no arms; it matches a value but handles nothing', span)
+
+          miss back none-reported()
+
+    miss back none-reported()
+
+  back none-reported()
+
+# L004: a mutable binding (`flex`) that is never reassigned
+# should be an immutable one (`firm`). The driver computes the
+# set of reassigned names once and hands it in via the context.
+# Fixable: swap the leading `flex` keyword for `firm`, verified
+# by slicing the source so the edit is only offered when the
+# keyword is exactly where expected.
+
+task prefer-host-for-constant
+  take node, like statement
+  take facts, like lint-facts
+  like list rule-report
+
+  sift node
+    case let
+      case
+        or
+          not(mutable)
+          has-text(facts.reassigned, name)
+
+        back none-reported()
+
+      # an EMPTY list or hash is filled after it is bound
+      # (`flex out, make list` then `push(out, x)`): never
+      # reassigned, and still not a constant. A `firm` binding
+      # is generalized, so the empty collection never learns its
+      # element from the pushes that follow, and on Rust it
+      # comes out a boxed `Vec<Rc<dyn Any>>` where `Vec<T>` was
+      # wanted: the `--fix` turned six compiling ports into
+      # `rustc` errors (self-hosting, 2026-10-04). Held by
+      # test/lint/run.term
+      case is-empty-collection(init)
+        back none-reported()
+
+      firm keyword, keyword-span(span)
+
+      firm fix
+        make put-where
+          bind span, keyword
+          bind text, 'firm'
+          bind written, 'flex'
+
+      back
+        one
+          fixed-report
+            bind message
+              '"{name}" is never reassigned; use `firm` instead of `flex`'
+            bind span
+            bind fix
+
+    miss back none-reported()
+
+# `make list` mills to an empty array literal, and `make hash`
+# to a construction of the stdlib's `hash` form
+
+task is-empty-collection, mark private
+  take value, like expression
+  like boolean
+
+  sift value
+    case array
+      back is-absent(items)
+    case map
+      back is-absent(entries)
+    case record
+      back and(is-same(name, 'hash'), is-absent(fields))
+    miss back false
+
+# the four characters a statement's keyword takes, from its
+# start
+
+task keyword-span, mark private
+  take of, like span
+  like span
+
+  firm end
+    make position
+      bind line, of.start.line
+      bind column, add(of.start.column, 4)
+
+  back
+    make span
+      bind start, of.start
+      bind end
+
+# L008: a native module binding
+# (`dock load / load <node:fs/promises>, name fs`) whose alias
+# is never referenced is dead weight, and on a strict backend it
+# can pull in a module that need not be linked at all. The
+# driver collects every name read anywhere in the program
+# (including inside callback bodies) once and hands it in as
+# `context.referenced`; if the alias is absent, nothing uses the
+# import. Report only: the safe fix (delete the line, and the
+# enclosing `dock load` if it becomes empty) is the author's
+# call.
+
+task no-unused-load
+  take node, like statement
+  take facts, like lint-facts
+  like list rule-report
+
+  sift node
+    case native
+      case has-text(facts.referenced, alias)
+        back none-reported()
+
+      back one(report('the import "{alias}" ({module}) is never used', span))
+
+    miss back none-reported()
+
+# L012: a `fork test` whose then-branch (`hook hold`) and
+# else-branch (`hook miss`) run exactly the same statements. The
+# condition then changes nothing -- a copy-paste bug, or a
+# leftover after the two branches were meant to diverge. Only
+# fires on a simple two-way fork with fully, structurally
+# identical bodies.
+
+task no-identical-branches
+  take node, like statement
+  like list rule-report
+
+  sift node
+    case if
+      case is-different(branches.length, 1)
+        back none-reported()
+
+      sift otherwise
+        case some
+          take miss-body
+
+          firm first, branches.get(0)
+
+          case statement-lists-equal(first.body, miss-body)
+            back
+              one
+                report('both branches of this fork run the same statements; the condition has no effect', span)
+
+        case none
+          back none-reported()
+
+    miss back none-reported()
+
+  back none-reported()
+
+# L013: two arms of a `fork case` with the same label. The
+# earlier arm always matches first, so the later one can never
+# run -- dead code, usually a typo or a copy-paste that should
+# have named a different variant.
+
+task no-duplicate-case
+  take node, like statement
+  like list rule-report
+
+  flex out, make list
+
+  sift node
+    case match
+      flex seen, make list
+
+      walk cases
+        take arm
+
+        fork
+          case has-text(seen, arm.label)
+            flex at, span
+
+            case is-present(arm.body)
+              save at, statement-span(arm.body.get(0))
+
+            out.push
+              report('the case "{arm.label}" repeats an earlier arm; it can never run', at)
+          miss
+            seen.push(arm.label)
+
+    miss back out
+
+  back out
+
+# leading whitespace count of a single line, or -1 if blank or
+# comment-only
+
+task no-useless-return-with-lines
+  take node, like statement
+  take lines, like list text
+  like list rule-report
+
+  sift node
+    case function
+      case is-below(body.length, 2)
+        back none-reported()
+
+      sift body.get(subtract(body.length, 1))
+        case return
+          take value, name returned
+          take span, name at
+
+          sift returned
+            case none
+              back
+                one
+                  delete-line-report
+                    bind message
+                      'this `send back` has no value and is the last statement, so it does nothing'
+                    bind at
+                    bind lines
+
+            miss back none-reported()
+
+        miss back none-reported()
+
+    miss back none-reported()
+
+  back none-reported()
+
+task no-useless-return
+  take node, like statement
+  like list rule-report
+
+  back no-useless-return-with-lines(node, make list)
+
+task ends-in-continue, mark private
+  take body, like list statement
+  take loop-span, like span
+  take lines, like list text
+  like list rule-report
+
+  case is-absent(body)
+    back none-reported()
+
+  sift body.get(subtract(body.length, 1))
+    case continue
+      back
+        one
+          delete-line-report
+            bind message
+              'this `turn next` is the last statement in the loop, so it does nothing'
+            bind at, span
+            bind lines
+
+    miss back none-reported()
+
+# L022: a `turn next` (continue) as the last statement of a loop
+# body does nothing -- the loop would advance anyway. Remove it.
+
+task no-redundant-continue-with-lines
+  take node, like statement
+  take lines, like list text
+  like list rule-report
+
+  sift node
+    case while
+      back
+        ends-in-continue
+          bind body
+          bind loop-span, span
+          bind lines
+
+    case for-each
+      back
+        ends-in-continue
+          bind body
+          bind loop-span, span
+          bind lines
+
+    miss back none-reported()
+
+task no-redundant-continue
+  take node, like statement
+  like list rule-report
+
+  back no-redundant-continue-with-lines(node, make list)
+
+# L025: a `fork test` whose condition is a negation
+# (`fork lack ...`) and which also has a `hook miss` (else)
+# reads backward -- the reader parses the negative case first.
+# Invert the condition and swap the branches for clarity.
+
+task no-negated-condition
+  take node, like statement
+  like list rule-report
+
+  sift node
+    case if
+      case is-different(branches.length, 1)
+        back none-reported()
+
+      sift otherwise
+        case some
+          take miss-body
+
+          case is-absent(miss-body)
+            back none-reported()
+
+        case none
+          back none-reported()
+
+      firm first, branches.get(0)
+      firm cond, first.cond
+
+      case is-negation(cond)
+        back
+          one
+            report('this fork tests a negative and has an else; invert the condition and swap the branches', cond-span(cond))
+
+    miss back none-reported()
+
+  back none-reported()
+
+task is-negation, mark private
+  take cond, like expression
+  like boolean
+
+  sift cond
+    case unary
+      sift op
+        case not
+          back true
+        miss back false
+
+    case binary
+      sift op
+        case unequal
+          back true
+        miss back false
+
+    miss back false
+
+# an expression's span
+
+task no-duplicate-branch-condition
+  take node, like statement
+  like list rule-report
+
+  flex out, make list
+
+  sift node
+    case if
+      walk branches
+        take branch
+        take at
+
+        case is-same(at, 0)
+          turn next
+        case not(is-stable(branch.cond))
+          turn next
+
+        flex earlier, 0
+
+        walk case, is-below(earlier, at)
+          firm before, branches.get(earlier)
+
+          case expressions-equal(branch.cond, before.cond)
+            out.push
+              report('this condition repeats an earlier branch in the same fork; it can never run', cond-span(branch.cond))
+
+            halt
+
+          save earlier, add(earlier, 1)
+
+    miss back out
+
+  back out
+
+# L010: an assignment whose target and value are the same place
+# (`save x, read x`, `save p/x, read p/x`). It has no effect and
+# is almost always a mistake (a wrong operand, or a change that
+# was forgotten). Restricted to the plain `=` form and stable
+# places, so a compound `x += x` (which doubles x) and an
+# effectful target are never misreported.
+
+task no-self-assignment-with-lines
+  take node, like statement
+  take lines, like list text
+  like list rule-report
+
+  sift node
+    case assign
+      sift op
+        case set
+          case
+            and
+              is-stable(target)
+              is-stable(value)
+              expressions-equal(target, value)
+
+            back
+              one
+                delete-line-report
+                  bind message
+                    'this assigns a value to itself; the statement has no effect'
+                  bind at, span
+                  bind lines
+
+        miss back none-reported()
+
+    miss back none-reported()
+
+  back none-reported()
+
+task no-self-assignment
+  take node, like statement
+  like list rule-report
+
+  back no-self-assignment-with-lines(node, make list)
+
+# L026: a `hook miss` (else) whose only statement is another
+# `fork test` should be an else-if (`hook test`) arm of the same
+# fork instead, flattening a needless level of nesting.
+
+task no-lonely-if
+  take node, like statement
+  like list rule-report
+
+  sift node
+    case if
+      sift otherwise
+        case some
+          take miss-body
+
+          case is-same(miss-body.length, 1)
+            sift miss-body.get(0)
+              case if
+                take branches, name inner-branches
+                take otherwise, name inner-otherwise
+                take span, name inner-span
+
+                back
+                  one
+                    report('this else holds only a fork; make it an else-if arm of the outer fork', inner-span)
+
+              miss back none-reported()
+
+        case none
+          back none-reported()
+
+    miss back none-reported()
+
+  back none-reported()
+
+# a block ends in `send back`, `halt`, a throw, `turn next` or a
+# process exit
+
+task ends-in-exit, mark private
+  take body, like list statement
+  like boolean
+
+  case is-absent(body)
+    back false
+
+  sift body.get(subtract(body.length, 1))
+    case return
+      back true
+    case throw
+      back true
+    case break
+      back true
+    case continue
+      back true
+    case exit
+      back true
+    miss back false
+
+# L023: when every branch of a `fork test` already exits
+# (`send back` / `halt` / `throw`), the `hook miss` (else) is
+# unnecessary -- its body can be unindented to follow the fork.
+# Reduces nesting.
+
+task no-else-return
+  take node, like statement
+  like list rule-report
+
+  sift node
+    case if
+      sift otherwise
+        case some
+          take miss-body
+
+          case is-absent(miss-body)
+            back none-reported()
+
+        case none
+          back none-reported()
+
+      case is-absent(branches)
+        back none-reported()
+
+      walk branches
+        take branch
+
+        case not(ends-in-exit(branch.body))
+          back none-reported()
+
+      back
+        one
+          report('every branch already exits, so this else is unnecessary; unindent its body', span)
+
+    miss back none-reported()
+
+# an `otherwise` written with no body
+
+task is-empty-block, mark private
+  take block, like maybe list(statement)
+  like boolean
+
+  sift block
+    case some
+      take body
+      back is-absent(body)
+    case none
+      back false
+
+# a single-line span over the trimmed content of `line-number`
+
+task empty-block-line-span, mark private
+  take lines, like list text
+  take line-number, like number
+  like span
+
+  firm line-text, lines.get(line-number)
+  firm start-column, utf16-units(style-leading-indent(line-text)).length
+  firm end-column, utf16-units(trim-end(line-text)).length
+
+  back
+    make span
+      bind start
+        make position
+          bind line, line-number
+          bind column, start-column
+      bind end
+        make position
+          bind line, line-number
+          bind column, end-column
+
+task is-case-arm-line, mark private
+  take trimmed, like text
+  like boolean
+
+  back
+    or
+      is-same(trimmed, 'case')
+      starts-with(trimmed, 'case ')
+
+task is-miss-arm-line, mark private
+  take trimmed, like text
+  like boolean
+
+  back
+    or
+      is-same(trimmed, 'miss')
+      starts-with(trimmed, 'miss ')
+      is-same(trimmed, 'hook miss')
+      starts-with(trimmed, 'hook miss ')
+
+# indentation column of direct `case` / `miss` arms of a `sift`
+
+task match-arm-indent, mark private
+  take lines, like list text
+  take match-span, like span
+  like number
+
+  case is-absent(lines)
+    back -1
+
+  flex sift-indent, 0
+
+  case is-below(match-span.start.line, lines.length)
+    save sift-indent
+      utf16-units(style-leading-indent(get(lines, match-span.start.line))).length
+
+  flex last-line, match-span.end.line
+
+  case is-minimum(last-line, lines.length)
+    save last-line, subtract(lines.length, 1)
+
+  flex row, add(match-span.start.line, 1)
+
+  walk case, is-maximum(row, last-line)
+    firm line-text, lines.get(row)
+    firm trimmed, line-text.trim()
+
+    case
+      and
+        is-present(trimmed)
+        not(starts-with(trimmed, '#'))
+
+      firm indent, utf16-units(style-leading-indent(line-text)).length
+
+      case
+        and
+          is-above(indent, sift-indent)
+          or
+            is-case-arm-line(trimmed)
+            is-miss-arm-line(trimmed)
+
+        back indent
+
+    save row, add(row, 1)
+
+  back -1
+
+# 0-based line indices of every direct `case` arm of a `sift`
+
+task collect-direct-case-lines, mark private
+  take lines, like list text
+  take match-span, like span
+  take arm-indent, like number
+  like list number
+
+  flex found, like list number
+    make list
+
+  case or(is-below(arm-indent, 0), is-absent(lines))
+    back found
+
+  flex last-line, match-span.end.line
+
+  case is-minimum(last-line, lines.length)
+    save last-line, subtract(lines.length, 1)
+
+  flex row, add(match-span.start.line, 1)
+
+  walk case, is-maximum(row, last-line)
+    firm line-text, lines.get(row)
+    firm trimmed, line-text.trim()
+
+    case is-case-arm-line(trimmed)
+      firm indent, utf16-units(style-leading-indent(line-text)).length
+
+      case is-same(indent, arm-indent)
+        found.push(row)
+
+    save row, add(row, 1)
+
+  back found
+
+# 0-based line index of the direct `miss` arm of a `sift`, or -1
+
+task find-direct-miss-line, mark private
+  take lines, like list text
+  take match-span, like span
+  take arm-indent, like number
+  like number
+
+  case or(is-below(arm-indent, 0), is-absent(lines))
+    back -1
+
+  flex last-line, match-span.end.line
+
+  case is-minimum(last-line, lines.length)
+    save last-line, subtract(lines.length, 1)
+
+  flex found, -1
+  flex row, add(match-span.start.line, 1)
+
+  walk case, is-maximum(row, last-line)
+    firm line-text, lines.get(row)
+    firm trimmed, line-text.trim()
+
+    case is-miss-arm-line(trimmed)
+      firm indent, utf16-units(style-leading-indent(line-text)).length
+
+      case is-same(indent, arm-indent)
+        save found, row
+
+    save row, add(row, 1)
+
+  back found
+
+# L005: a control-flow block with no body (an empty `fork`
+# branch or `walk` loop) is almost always a mistake or dead
+# scaffolding. Report only: the right fix (fill it in or delete
+# it) is the author's call.
+
+task no-empty-block
+  take node, like statement
+  take facts, like lint-facts
+  like list rule-report
+
+  flex empty, false
+
+  sift node
+    case if
+      flex has-otherwise, false
+
+      sift otherwise
+        case some
+          take body
+
+          fork
+            case is-present(body)
+              save has-otherwise, true
+            miss
+              save empty, true
+
+        case none
+          save has-otherwise, false
+
+      # A single-branch `fork test` with only `hook miss` (no
+      # `hook hold`) lowers to one empty branch paired with a
+      # non-empty `otherwise`: that is a valid negative guard
+      # (`unless`), not an empty block.
+      case not(and(is-same(branches.length, 1), has-otherwise))
+        walk branches
+          take branch
+
+          case is-absent(branch.body)
+            save empty, true
+
+    case while
+      save empty, is-absent(body)
+    case for-each
+      save empty, is-absent(body)
+
+    case match
+      firm match-span, statement-span(node)
+      firm arm-indent, match-arm-indent(facts.lines, match-span)
+
+      firm case-lines
+        collect-direct-case-lines
+          bind lines, facts.lines
+          bind match-span
+          bind arm-indent
+
+      flex reports, like list rule-report
+        make list
+
+      flex arm-index, 0
+
+      walk cases
+        take arm
+
+        case is-absent(arm.body)
+          fork
+            case is-below(arm-index, case-lines.length)
+              firm arm-span
+                empty-block-line-span(facts.lines, case-lines.get(arm-index))
+
+              reports.push(report('this block has no body', arm-span))
+            miss
+              reports.push(report('this block has no body', match-span))
+
+        save arm-index, add(arm-index, 1)
+
+      case is-empty-block(otherwise)
+        firm miss-line
+          find-direct-miss-line
+            bind lines, facts.lines
+            bind match-span
+            bind arm-indent
+
+        fork
+          case is-minimum(miss-line, 0)
+            firm miss-span, empty-block-line-span(facts.lines, miss-line)
+
+            reports.push(report('this block has no body', miss-span))
+          miss
+            reports.push(report('this block has no body', match-span))
+
+      back reports
+
+    case guard
+      case is-absent(body)
+        save empty, true
+
+      walk catches
+        take clause
+
+        case is-absent(clause.body)
+          save empty, true
+
+      sift finally
+        case some
+          take final-body
+
+          case is-absent(final-body)
+            save empty, true
+
+        case none
+          firm nothing, 0
+
+    miss back none-reported()
+
+  case empty
+    back one(report('this block has no body', statement-span(node)))
+
+  back none-reported()
+
+# ---- expression rules ----
+# L015: a record literal (`make <form>`) that sets the same
+# field twice. The later value silently wins, so the earlier one
+# is dead -- almost always a copy-paste or a typo.
+
+task bodies-of, mark private
+  take node, like statement
+  like list list(statement)
+
+  flex out, make list
+
+  sift node
+    case function
+      out.push(body)
+    case while
+      out.push(body)
+    case for-each
+      out.push(body)
+
+    case if
+      walk branches
+        take branch
+
+        out.push(branch.body)
+
+      sift otherwise
+        case some
+          take miss-body
+          out.push(miss-body)
+        case none
+          back out
+
+    case match
+      walk cases
+        take arm
+
+        out.push(arm.body)
+
+      sift otherwise
+        case some
+          take miss-body
+          out.push(miss-body)
+        case none
+          back out
+
+    case guard
+      out.push(body)
+
+      walk catches
+        take clause
+
+        out.push(clause.body)
+
+      sift finally
+        case some
+          take final-body
+          out.push(final-body)
+        case none
+          back out
+
+    miss back out
+
+  back out
+
+# a statement that ends its block: `send back`, `halt`,
+# `turn next`, a throw, a process exit
+
+task is-terminator, mark private
+  take value, like statement
+  like boolean
+
+  sift value
+    case return
+      back true
+    case break
+      back true
+    case continue
+      back true
+    case throw
+      back true
+    case exit
+      back true
+    miss back false
+
+# L018: a binding that exists only to be returned on the very
+# next line (`save x, <e>` then `send back, read x`). Return the
+# expression directly. A common leftover that adds a needless
+# name.
+
+task prefer-direct-return
+  take node, like statement
+  like list rule-report
+
+  flex out, make list
+
+  walk bodies-of(node)
+    take body
+
+    flex at, 0
+
+    walk case, is-below(add(at, 1), body.length)
+      firm declared, body.get(at)
+      firm returned, body.get(add(at, 1))
+
+      sift declared
+        case let
+          take name, name bound
+          take init
+          take mutable
+          take span, name let-span
+
+          sift returned
+            case return
+              take value
+
+              sift value
+                case some
+                  take given
+
+                  sift given
+                    case variable
+                      take name, name read-name
+
+                      case is-same(read-name, bound)
+                        out.push
+                          report('"{bound}" is bound only to be returned next; return the value directly', let-span)
+
+                    miss save at, at
+
+                case none
+                  save at, at
+
+            miss save at, at
+
+        miss save at, at
+
+      save at, add(at, 1)
+
+  back out
+
+# L011: a statement that directly follows a terminator
+# (`send back`, `halt`, `turn next`, `throw`, exit) in the same
+# block can never run. The IR pass drops it silently; this
+# surfaces it to the author, who usually left it by mistake (a
+# stray line after an early return, or a misindented statement).
+# Only the unambiguous case is flagged -- a terminator and its
+# sibling in one block -- never cross-branch flow, so there are
+# no false positives.
+
+task no-unreachable-code
+  take node, like statement
+  like list rule-report
+
+  flex out, make list
+
+  walk bodies-of(node)
+    take body
+
+    flex at, 0
+
+    walk case, is-below(at, subtract(body.length, 1))
+      case is-terminator(body.get(at))
+        out.push
+          report('this statement is unreachable: the previous statement in this block always exits', statement-span(body.get(add(at, 1))))
+
+        halt
+
+      save at, add(at, 1)
+
+  back out
+
+# the boolean a block returns when it is exactly one `send back`
+# of a boolean literal: `yes` or `no`, else empty
+
+task returned-boolean, mark private
+  take body, like list statement
+  like text
+
+  case is-different(body.length, 1)
+    back ''
+
+  sift body.get(0)
+    case return
+      take value
+
+      sift value
+        case some
+          take given
+
+          sift given
+            case boolean
+              take value, name literal
+
+              case literal
+                back 'yes'
+
+              back 'no'
+
+            miss back ''
+
+        case none
+          back ''
+
+    miss back ''
+
+# L031: a `fork test` that returns `wave true` from its only
+# branch and `wave false` from its else (or the reverse) is just
+# the condition itself (or its negation). Return the boolean
+# condition directly. The classic `if cond { return true } else
+# { return false
+# }` verbosity. Fixable only on the non-negating shape, where
+# the result is the bare condition sliced verbatim; the negating
+# shape (`true` in the else) is reported without a fix because
+# the rewrite needs a `fork lack` wrapper.
+
+task no-redundant-boolean
+  take node, like statement
+  take facts, like lint-facts
+  like list rule-report
+
+  sift node
+    case if
+      case is-different(branches.length, 1)
+        back none-reported()
+
+      sift otherwise
+        case some
+          take miss-body
+
+          firm branch, branches.get(0)
+          firm then-value, returned-boolean(branch.body)
+          firm else-value, returned-boolean(miss-body)
+
+          case
+            or
+              is-absent(then-value)
+              is-absent(else-value)
+              is-same(then-value, else-value)
+
+            back none-reported()
+
+          firm message
+            'each branch returns a boolean literal; return the condition directly'
+
+          firm cond-at, cond-span(branch.cond)
+
+          # `back <cond>` is valid only for a proven-boolean
+          # single-line condition
+          case
+            and
+              is-same(then-value, 'yes')
+              is-same(cond-at.start.line, cond-at.end.line)
+              is-proven-boolean(branch.cond, facts)
+
+            back
+              one
+                fixed-report
+                  bind message
+                  bind span
+                  bind fix
+                    copy-after
+                      bind at, span
+                      bind from, cond-at
+                      bind prefix, 'back '
+
+          back one(report(message, span))
+
+        case none
+          back none-reported()
+
+    miss back none-reported()
+
+task copy-after, mark private
+  take at, like span
+  take from, like span
+  take prefix, like text
+  like rule-fix
+
+  back
+    make copy
+      bind span, at
+      bind from
+      bind prefix
+
+# a function's own returns, split by whether they carry a value:
+# each step adds to the one record the walk holds, so it is
+# `mark shared` (D1), a reference rather than a value copied
+# into each call
+
+form returns-found, mark shared
+  link with-value, like list span
+  link without-value, like list span
+
+# a function's own returns, split by whether they carry a value:
+# nested tasks and closures have their own contract
+
+task collect-returns, mark private
+  take body, like list statement
+  take returns, like returns-found
+
+  walk body
+    take one-statement
+
+    sift one-statement
+      case return
+        sift value
+          case some
+            returns.with-value.push(span)
+          case none
+            returns.without-value.push(span)
+
+      case if
+        walk branches
+          take branch
+
+          collect-returns(branch.body, returns)
+
+        sift otherwise
+          case some
+            take miss-body
+            collect-returns(miss-body, returns)
+          case none
+            turn next
+
+      case while
+        collect-returns(body, returns)
+      case for-each
+        collect-returns(body, returns)
+
+      case match
+        walk cases
+          take arm
+
+          collect-returns(arm.body, returns)
+
+        sift otherwise
+          case some
+            take miss-body
+            collect-returns(miss-body, returns)
+          case none
+            turn next
+
+      case guard
+        collect-returns(body, returns)
+
+        walk catches
+          take clause
+
+          collect-returns(clause.body, returns)
+
+        sift finally
+          case some
+            take final-body
+            collect-returns(final-body, returns)
+          case none
+            turn next
+
+      miss turn next
+
+# L027: a function that returns a value on some paths
+# (`send back x`) but nothing on others (`send back`) is usually
+# a bug -- a path that forgot its value. Either every
+# `send back` carries a value or none does.
+
+task consistent-return
+  take node, like statement
+  like list rule-report
+
+  sift node
+    case function
+      flex returns
+        make returns-found
+          bind with-value, make list
+          bind without-value, make list
+
+      collect-returns(body, returns)
+
+      case
+        and
+          is-present(returns.with-value)
+          is-present(returns.without-value)
+
+        back
+          one
+            report('this function returns a value on some paths and nothing on others', returns.without-value.get(0))
+
+    miss back none-reported()
+
+  back none-reported()
+
+# ---- names ----
+
+firm lower-letters, 'abcdefghijklmnopqrstuvwxyz'
+
+firm name-digits, '0123456789'
+
+# lower-case words of letters and digits joined by single
+# dashes, starting with a letter
+
+task is-kebab, mark private
+  take name, like text
+  like boolean
+
+  firm size, rune-count(name)
+
+  case is-same(size, 0)
+    back false
+  case not(contains(lower-letters, rune-at(name, 0)))
+    back false
+
+  flex previous, ''
+  flex at, 0
+
+  walk case, is-below(at, size)
+    firm one-char, rune-at(name, at)
+
+    fork
+      case is-same(one-char, '-')
+        case is-same(previous, '-')
+          back false
+      miss
+        case
+          and
+            not(contains(lower-letters, one-char))
+            not(contains(name-digits, one-char))
+
+          back false
+
+    save previous, one-char
+    save at, add(at, 1)
+
+  back is-different(previous, '-')
+
+task is-digits, mark private
+  take value, like text
+  like boolean
+
+  case is-same(rune-count(value), 0)
+    back false
+
+  flex at, 0
+
+  walk case, is-below(at, rune-count(value))
+    case not(contains(name-digits, rune-at(value, at)))
+      back false
+
+    save at, add(at, 1)
+
+  back true
+
+# a name without one trailing `__<digits>`, or the name as it is
+
+task strip-counter, mark private
+  take name, like text
+  like text
+
+  flex at, last-index-of(name, '__')
+
+  case is-below(at, 0)
+    back name
+
+  case is-digits(substring(name, add(at, 2)))
+    back
+      substring
+        bind value, name
+        bind start-index, 0
+        bind end-index, at
+
+  back name
+
+# a name as written: without the checker's `__<arity>__<index>`
+# or `__<n>`, which separate same-named definitions
+
+task written-name, mark private
+  take name, like text
+  like text
+
+  firm once, strip-counter(name)
+
+  case is-same(once, name)
+    back name
+
+  back strip-counter(once)
+
+# L001: declared names are kebab-case (lowercase words joined by
+# single dashes), the house identifier convention. No camelCase,
+# no underscores, no abbreviations enforced here (that needs a
+# dictionary) but the shape is. Report only: a rename fix would
+# have to update every reference, which is a refactor, not a
+# local edit.
+
+task kebab-names
+  take node, like statement
+  like list rule-report
+
+  flex names, make list
+
+  sift node
+    case let
+      names.push(written-name(name))
+
+    case function
+      sift method
+        case some
+          take of
+          names.push(written-name(of.name))
+        case none
+          names.push(written-name(name))
+
+      walk params
+        take param
+
+        names.push(written-name(param.name))
+
+    case record-type
+      names.push(written-name(name))
+    miss back none-reported()
+
+  flex out, make list
+  flex at, statement-span(node)
+
+  walk names
+    take one-name
+
+    case
+      or
+        is-same(rune-count(one-name), 0)
+        starts-with-two(one-name)
+
+      turn next
+
+    case not(is-kebab(one-name))
+      out.push(report('the name "{one-name}" should be kebab-case', at))
+
+  back out
+
+task starts-with-two, mark private
+  take name, like text
+  like boolean
+
+  case is-below(rune-count(name), 2)
+    back false
+
+  firm prefix
+    substring
+      bind value, name
+      bind start-index, 0
+      bind end-index, 2
+
+  back is-same(prefix, '__')
+
+# ---- unused bindings and shadowing ----
+
+task collect-read-names-in-block, mark private
+  take body, like list statement
+  like hash text, boolean
+
+  flex used, make hash
+
+  walk expressions-in(body)
+    take expr
+
+    sift expr
+      case variable
+        take name
+        used.set(name, true)
+      miss firm nothing, 0
+
+  back used
+
+task no-unused-variable
+  take node, like statement
+  like list rule-report
+
+  flex out, make list
+
+  sift node
+    case function
+      take body
+
+      firm used, collect-read-names-in-block(body)
+
+      walk statements-in(body)
+        take stmt
+
+        sift stmt
+          case let
+            take name
+            take span, name at
+
+            case
+              and
+                not(starts-with(name, '_'))
+                not(used.has(name))
+
+              out.push
+                report('local binding "{name}" is declared but never read; remove it or prefix with `_`', at)
+
+          miss firm nothing, 0
+
+    miss back out
+
+  back out
+
+task no-unused-parameter
+  take node, like statement
+  like list rule-report
+
+  flex out, make list
+
+  sift node
+    case function
+      take params
+      take body
+      take span, name fn-span
+      take lace-spec
+
+      # skip lace declarations (parameters are consumed inside
+      # `lace-spec`, while `body` holds only a minimal
+      # type-checking stub)
+      sift lace-spec
+        case some
+          back out
+        case none
+          void
+
+      # skip empty / draft / stub bodies
+      case is-absent(body)
+        back out
+
+      firm used, collect-read-names-in-block(body)
+
+      walk params
+        take param
+
+        case
+          and
+            is-different(param.name, 'self')
+            not(starts-with(param.name, '_'))
+            not(used.has(param.name))
+
+          out.push
+            report('parameter "{param.name}" is never used in this task; remove it or prefix with `_`', fn-span)
+
+    miss back out
+
+  back out
+
+task base-shadow-name, mark private
+  take name, like text
+  like text
+
+  firm sep, index-of(name, '__')
+
+  case is-above(sep, 0)
+    back
+      substring
+        bind value, name
+        bind start-index, 0
+        bind end-index, sep
+
+  back name
+
+task walk-shadow-block, mark private
+  take body, like list statement
+  take outer, like hash text, boolean
+  take out, like list rule-report
+
+  flex local-seen, make hash
+
+  walk body
+    take stmt
+
+    sift stmt
+      case let
+        take name
+        take span, name at
+
+        firm raw-name, base-shadow-name(name)
+
+        case
+          and
+            not(starts-with(raw-name, '_'))
+            or outer.has(raw-name), local-seen.has(raw-name)
+
+          out.push
+            report('binding "{raw-name}" shadows an enclosing binding or parameter of the same name', at)
+
+        local-seen.set(raw-name, true)
+
+      case if
+        take branches
+        take otherwise
+
+        firm next-outer, merge-name-sets(outer, local-seen)
+
+        walk branches
+          take branch
+
+          walk-shadow-block
+            bind body, branch.body
+            bind outer, next-outer
+            bind out
+
+        sift otherwise
+          case some
+            take miss-body
+
+            walk-shadow-block
+              bind body, miss-body
+              bind outer, next-outer
+              bind out
+
+          case none
+            firm nothing, 0
+
+      case while
+        take body, name loop-body
+
+        walk-shadow-block
+          bind body, loop-body
+          bind outer, merge-name-sets(outer, local-seen)
+          bind out
+
+      case for-each
+        take body, name loop-body
+
+        walk-shadow-block
+          bind body, loop-body
+          bind outer, merge-name-sets(outer, local-seen)
+          bind out
+
+      case match
+        take cases
+        take otherwise
+
+        firm next-outer, merge-name-sets(outer, local-seen)
+
+        walk cases
+          take arm
+
+          walk-shadow-block
+            bind body, arm.body
+            bind outer, next-outer
+            bind out
+
+        sift otherwise
+          case some
+            take miss-body
+
+            walk-shadow-block
+              bind body, miss-body
+              bind outer, next-outer
+              bind out
+
+          case none
+            firm nothing, 0
+
+      case guard
+        take body, name guard-body
+        take catches
+        take finally
+
+        firm next-outer, merge-name-sets(outer, local-seen)
+
+        walk-shadow-block
+          bind body, guard-body
+          bind outer, next-outer
+          bind out
+
+        walk catches
+          take clause
+
+          walk-shadow-block
+            bind body, clause.body
+            bind outer, next-outer
+            bind out
+
+        sift finally
+          case some
+            take final-body
+
+            walk-shadow-block
+              bind body, final-body
+              bind outer, next-outer
+              bind out
+
+          case none
+            firm nothing, 0
+
+      miss firm nothing, 0
+
+task merge-name-sets, mark private
+  take first, like hash text, boolean
+  take second, like hash text, boolean
+  like hash text, boolean
+
+  flex merged, make hash
+
+  walk keys(first)
+    take key
+
+    merged.set(key, true)
+
+  walk keys(second)
+    take key
+
+    merged.set(key, true)
+
+  back merged
+
+task no-shadow
+  take node, like statement
+  like list rule-report
+
+  flex out, make list
+
+  sift node
+    case function
+      take params
+      take body
+
+      flex outer, make hash
+
+      walk params
+        take param
+
+        outer.set(param.name, true)
+
+      walk-shadow-block
+        bind body
+        bind outer
+        bind out
+
+    miss back out
+
+  back out
+
+# ---- L068 / L069 / L070: no-algorithmic-bind, no-manual-parser, no-string-halt ----

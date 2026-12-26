@@ -105,6 +105,13 @@ load @fate/compiler/check/eliminate
 load @fate/compiler/compile/cache/store
   find cache-epoch
   find read-only-store
+  find read-only-store-from-sealed-base
+
+load @fate/compiler/compile/cache/base-store
+  find make-sealed-base-store-pin
+  find mount-sealed-base-store-file
+  find sealed-base-store-mount-result
+  find sealed-base-store-schema-version
 
 load @fate/compiler/compile/cache/generated/scope
   find cache-scope
@@ -1032,10 +1039,126 @@ task stdlib-fallback-store
     case none
       back make none
 
+# Path to a sealed `@fate/base` prefix store bundled beside an install root.
+task sealed-base-store-path
+  take install-root, like text
+  like text
+
+  back path-join(path-join(install-root, 'cache'), 'base-store.beam')
+
+# Path to the JSON pin sidecar pairing a bundled `base-store.beam` with its
+# `stdlib-merkle-root` and `schema-version`.
+task sealed-base-store-pin-path
+  take install-root, like text
+  like text
+
+  back path-join(path-join(install-root, 'cache'), 'base-store.pin.json')
+
+# Mount and cryptographically verify a bundled sealed `@fate/base` prefix
+# store pinned to `(compiler-digest, stdlib-merkle-root, schema-version)`.
+task mount-sealed-base-store-at
+  take install-root, like text
+  take compiler-digest, like text
+  take stdlib-merkle-root, like text
+  like sealed-base-store-mount-result
+
+  firm pin
+    make-sealed-base-store-pin
+      bind compiler-digest, compiler-digest
+      bind stdlib-merkle-root, stdlib-merkle-root
+      bind schema-version, sealed-base-store-schema-version
+  firm store-file, sealed-base-store-path(install-root)
+
+  back mount-sealed-base-store-file(store-file, pin)
+
+# Build a verified read-only fallback store over a bundled sealed
+# `@fate/base` prefix store, or return `none` fail-closed on mismatch or
+# corruption so compilation falls back seamlessly.
+task sealed-base-fallback-store
+  take install-root, like text
+  take compiler-digest, like text
+  take stdlib-merkle-root, like text
+  like maybe, like read-only-store
+
+  firm mounted
+    mount-sealed-base-store-at
+      bind install-root, install-root
+      bind compiler-digest, compiler-digest
+      bind stdlib-merkle-root, stdlib-merkle-root
+
+  case not(mounted.mounted)
+    back make none
+
+  firm wrapped, read-only-store-from-sealed-base(mounted.store)
+
+  back make some, wrapped
+
+task try-mount-bundled-sealed-base
+  mark private
+  take root-directory, like text
+  take version-of
+    like task
+      take kind, like text
+      like text
+  like maybe, like read-only-store
+
+  case is-absent(root-directory)
+    back make none
+
+  firm store-file, sealed-base-store-path(root-directory)
+  firm pin-file, sealed-base-store-pin-path(root-directory)
+
+  case or(not(path-exists(store-file)), not(path-exists(pin-file)))
+    back make none
+
+  fork
+    mark unsafe
+    firm raw-pin, read-path(pin-file)
+    firm parsed-pin, parse-json(raw-pin)
+    firm stdlib-root, field-text(parsed-pin, 'stdlib_merkle_root')
+
+    case is-absent(stdlib-root)
+      back make none
+
+    firm expected-compiler-digest, version-of('unit')
+
+    back
+      sealed-base-fallback-store
+        bind install-root, root-directory
+        bind compiler-digest, expected-compiler-digest
+        bind stdlib-merkle-root, stdlib-root
+
+  halt take
+    take problem
+    back make none
+
+task try-mount-any-sealed-base, mark private
+  take version-of
+    like task
+      take kind, like text
+      like text
+  like maybe, like read-only-store
+
+  firm package-directory, package-root()
+  firm package-sealed
+    try-mount-bundled-sealed-base(package-directory, version-of)
+
+  sift package-sealed
+    case some
+      take mounted-store
+      back make some, mounted-store
+    case none
+      firm install-root, find-install-root()
+
+      case is-equal(install-root, package-directory)
+        back make none
+
+      back try-mount-bundled-sealed-base(install-root, version-of)
+
 # Build the list of read-only fallback stores for shared kinds
-# (`mill` and `unit`), reading from the install-bundled
-# pre-warmed stdlib cache without ever calling `sweep`, writing
-# `.budget`, or mutating the install directory.
+# (`mill` and `unit`), mounting any verified sealed `@fate/base` prefix
+# store ahead of loose install-bundled stdlib JSON entries without ever
+# mutating the install directory.
 task bundled-stdlib-fallbacks, mark private
   take version-of
     like task
@@ -1045,6 +1168,13 @@ task bundled-stdlib-fallbacks, mark private
 
   flex fallbacks, like list, like read-only-store
     make list
+
+  sift try-mount-any-sealed-base(version-of)
+    case some
+      take mounted-store
+      fallbacks.push(mounted-store)
+    case none
+      fallbacks
 
   sift bundled-stdlib-dir()
     case some

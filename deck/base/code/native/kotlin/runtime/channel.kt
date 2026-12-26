@@ -30,7 +30,7 @@ class TermChannel {
         if (first.thread === Thread.currentThread()) {
             first.receiver.resumeWith(Result.success(delivery))
         } else {
-            termLoop.post { first.receiver.resumeWith(Result.success(delivery)) }
+            fateLoop.post { first.receiver.resumeWith(Result.success(delivery)) }
         }
         return true
     }
@@ -80,7 +80,7 @@ class TermChannel {
             if (waiter.thread === current) {
                 waiter.receiver.resumeWith(Result.success(CLOSED_DELIVERY))
             } else {
-                termLoop.post { waiter.receiver.resumeWith(Result.success(CLOSED_DELIVERY)) }
+                fateLoop.post { waiter.receiver.resumeWith(Result.success(CLOSED_DELIVERY)) }
             }
         }
     }

@@ -1,0 +1,339 @@
+# Compiler-pinned CLI drift, offline compact guide caps, live
+# semantic query / macro expansion, capability-unsafe audit
+# receipts, machine-verified benchmark receipts, and
+# `fate profile --compare` regression exit-code 2.
+
+load @fate/base/file/blocking
+  find read, name dx-test-read-file
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find contains, name dx-test-text-contains
+
+load @fate/command/work/docs/compact-guide
+  find build-compact-guide-bundle
+  find compact-base-api-byte-cap
+  find compact-syntax-byte-cap
+  find verify-cli-verb-parity
+
+load @fate/command/work/inspect/semantic-map
+  find analyze-semantic-map-source
+  find expand-source-macros
+
+load @fate/command/work/tool/capability-audit-receipt
+  find audit-source-capabilities-and-unsafe
+
+load @fate/command/work/tool/profile-loop
+  find evaluate-profile-comparison
+  find profile-snapshot
+
+load @fate/test/bench/receipts
+  find benchmark-receipt-workload
+  find check-liveness-linearity
+  find make-benchmark-receipt-v1
+  find parse-benchmark-receipt-json
+  find render-benchmark-markdown-table
+  find scan-receipt-privacy-leaks
+  find sync-markdown-benchmark-table
+  find verify-benchmark-receipt-and-table
+  find write-benchmark-receipt-json
+
+test 'offline compact syntax guide stays within 2500 UTF-8 bytes and base API within 5120 bytes'
+  firm bundle, build-compact-guide-bundle('0.4.2')
+
+  want bundle.within-budget
+  want is-maximum(bundle.syntax-bytes, compact-syntax-byte-cap())
+  want is-maximum(bundle.base-api-bytes, compact-base-api-byte-cap())
+  want is-above(bundle.syntax-bytes, 200)
+  want is-above(bundle.base-api-bytes, 400)
+
+test 'single-source CLI verb table matches deck/command/code/line/base.fate with zero drift'
+  firm console-source
+    dx-test-read-file('deck/command/code/line/base.fate')
+
+  firm parity, verify-cli-verb-parity(console-source)
+
+  want parity.ok
+  want is-equal(parity.missing-from-guide.length, 0)
+  want is-equal(parity.extra-in-guide.length, 0)
+  want is-equal(parity.expected-count, parity.console-count)
+
+test 'semantic map extracts dependencies, signatures, effects, callers, and outline'
+  firm sample
+    text
+      load @fate/base/list
+        find list
+
+      form point
+        link x, like number
+        link y, like number
+
+      task helper
+        take value, like number
+        like number
+
+        back add(value, 1)
+
+      task compute
+        take value, like number
+        like number
+        need clock
+
+        back helper(value)
+
+  firm report, analyze-semantic-map-source('sample.fate', sample)
+
+  want report.ok
+  want is-equal(report.dependencies.length, 1)
+  want is-equal(report.forms.length, 1)
+  want is-equal(report.tasks.length, 2)
+  want is-above(report.outline.length, 2)
+  want is-equal(report.tasks.get(0).callers.length, 1)
+  want
+    is-equal
+      report.tasks.get(0).callers.get(0)
+      'compute'
+
+test 'macro expansion reports tree, fuse, and lace sites and expands fused definitions'
+  firm sample
+    text
+      tree make-adder
+        take fn-name
+        task {fn-name}
+          take x, like number
+          like number
+
+          back add(x, 1)
+
+      fuse make-adder
+        bind fn-name, add-one
+
+      lace greet-template
+        take who, like text
+
+        'hello {who}'
+        line
+
+  firm expanded, expand-source-macros('macro-sample.fate', sample)
+
+  want expanded.ok
+  want is-equal(expanded.templates-found, 1)
+  want is-equal(expanded.fuses-expanded, 1)
+  want is-equal(expanded.laces-found, 1)
+  want dx-test-text-contains(expanded.expanded-tree, 'add-one')
+
+test 'capability and unsafe audit receipt proves clean pure code and flags native bind or unsafe escapes'
+  firm clean-source
+    text
+      task pure-sum
+        take a, like number
+        take b, like number
+        like number
+
+        back add(a, b)
+
+  firm clean-receipt
+    audit-source-capabilities-and-unsafe('clean.fate', clean-source)
+
+  want clean-receipt.passed
+  want clean-receipt.zero-untrusted-native-escapes
+  want is-equal(clean-receipt.native-escapes.length, 0)
+  want is-equal(clean-receipt.unsafe-tasks.length, 0)
+  want is-present(clean-receipt.digest-sha256)
+
+  firm unsafe-source
+    text
+      load @fate/base/file/blocking
+        find read
+
+      task risky-step
+        mark unsafe
+        take x, like number
+        like number
+
+        back x
+
+  firm unsafe-receipt
+    audit-source-capabilities-and-unsafe('risky.fate', unsafe-source)
+
+  want not(unsafe-receipt.passed)
+  want is-equal(unsafe-receipt.unsafe-tasks.length, 1)
+  want is-above(unsafe-receipt.capability-names.length, 0)
+
+test 'benchmark receipt scanner rejects planted local user path leaks'
+  firm slash, '/'
+  firm users-root, '{slash}Users'
+
+  firm planted-path
+    '{users-root}{slash}alice{slash}work{slash}bench.fate'
+
+  firm leaks, scan-receipt-privacy-leaks(planted-path)
+
+  want is-above(leaks.length, 0)
+
+  flex workloads, like list benchmark-receipt-workload
+    make list
+
+  workloads.push
+    make benchmark-receipt-workload
+      bind name, 'parse-tree'
+      bind iterations, 100
+      bind base-nanoseconds, 100000
+      bind ten-x-nanoseconds, 1005000
+      bind median-milliseconds, 1.0
+      bind ops-per-second, 1000.0
+      bind stdout-sha256, 'abc123def456'
+
+  firm leaked-receipt
+    make-benchmark-receipt-v1
+      bind suite-id, planted-path
+      bind toolchain-version, '0.4.2'
+      bind target-triple, 'aarch64-darwin'
+      bind workloads
+
+  firm table, render-benchmark-markdown-table(leaked-receipt)
+
+  firm verification
+    verify-benchmark-receipt-and-table(leaked-receipt, table)
+
+  want not(verification.ok)
+  want not(verification.privacy-clean)
+
+test 'benchmark receipt verifier rejects dead-code-eliminated linearity failures and cherry-picked table omissions'
+  firm dce-linearity
+    check-liveness-linearity
+      bind workload, 'dce-dummy'
+      bind base-nanoseconds, 100000
+      bind ten-x-nanoseconds, 105000
+
+  want not(dce-linearity.ok)
+
+  firm good-linearity
+    check-liveness-linearity
+      bind workload, 'real-work'
+      bind base-nanoseconds, 100000
+      bind ten-x-nanoseconds, 1010000
+
+  want good-linearity.ok
+
+  flex workloads, like list benchmark-receipt-workload
+    make list
+
+  workloads.push
+    make benchmark-receipt-workload
+      bind name, 'fast-path'
+      bind iterations, 100
+      bind base-nanoseconds, 100000
+      bind ten-x-nanoseconds, 990000
+      bind median-milliseconds, 1.0
+      bind ops-per-second, 1000.0
+      bind stdout-sha256, '111111222222'
+
+  workloads.push
+    make benchmark-receipt-workload
+      bind name, 'slow-path'
+      bind iterations, 100
+      bind base-nanoseconds, 500000
+      bind ten-x-nanoseconds, 5100000
+      bind median-milliseconds, 5.0
+      bind ops-per-second, 200.0
+      bind stdout-sha256, '333333444444'
+
+  firm receipt
+    make-benchmark-receipt-v1
+      bind suite-id, 'core-compiler'
+      bind toolchain-version, '0.4.2'
+      bind target-triple, 'aarch64-darwin'
+      bind workloads
+
+  # Round-trip JSON schema v1 serialization
+  firm parsed-back
+    parse-benchmark-receipt-json(write-benchmark-receipt-json(receipt))
+
+  want is-equal(parsed-back.schema-version, 1)
+  want is-equal(parsed-back.workloads.length, 2)
+
+  # Marker sync renders every workload cleanly and passes full
+  # verification
+  firm doc-template
+    text
+      # Benchmarks
+      <!-- bench:begin core-compiler -->
+      old
+      <!-- bench:end core-compiler -->
+
+  firm synced
+    sync-markdown-benchmark-table
+      bind markdown, doc-template
+      bind table-id, 'core-compiler'
+      bind receipt
+
+  firm full-check, verify-benchmark-receipt-and-table(receipt, synced)
+
+  want full-check.ok
+  want full-check.privacy-clean
+  want full-check.linearity-valid
+  want full-check.completeness-valid
+
+  # Cherry-picking only the winning workload fails completeness
+  firm cherry-picked
+    '| fast-path | 100 | 1.000 | 1000.0 | 9.90x | `111111222222` |'
+
+  firm cherry-check
+    verify-benchmark-receipt-and-table(receipt, cherry-picked)
+
+  want not(cherry-check.ok)
+  want not(cherry-check.completeness-valid)
+  want is-equal(cherry-check.omitted-workloads.length, 1)
+  want is-equal(cherry-check.omitted-workloads.get(0), 'slow-path')
+
+test 'profile --compare returns exit code 2 when compile time or heap sites regress beyond threshold'
+  firm baseline
+    make profile-snapshot
+      bind tag, 'baseline'
+      bind file, 'app.fate'
+      bind compile-microseconds, 1000
+      bind heap-sites, 2
+      bind live-heap-sites, 0
+      bind unproved-traps, 0
+      bind code-size-bytes, 512
+
+  firm regressed
+    make profile-snapshot
+      bind tag, 'candidate'
+      bind file, 'app.fate'
+      bind compile-microseconds, 1250
+      bind heap-sites, 2
+      bind live-heap-sites, 0
+      bind unproved-traps, 0
+      bind code-size-bytes, 512
+
+  firm regressed-outcome
+    evaluate-profile-comparison
+      bind baseline
+      bind current, regressed
+      bind threshold-percent, 5
+
+  want regressed-outcome.regressed
+  want is-equal(regressed-outcome.exit-code, 2)
+
+  firm stable-candidate
+    make profile-snapshot
+      bind tag, 'candidate'
+      bind file, 'app.fate'
+      bind compile-microseconds, 1020
+      bind heap-sites, 2
+      bind live-heap-sites, 0
+      bind unproved-traps, 0
+      bind code-size-bytes, 512
+
+  firm stable-outcome
+    evaluate-profile-comparison
+      bind baseline
+      bind current, stable-candidate
+      bind threshold-percent, 5
+
+  want not(stable-outcome.regressed)
+  want is-equal(stable-outcome.exit-code, 0)

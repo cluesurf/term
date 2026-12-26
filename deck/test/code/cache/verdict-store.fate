@@ -1,0 +1,1067 @@
+# Effect-Tiered Persistent Test Verdict Store for `@fate/test`.
+#
+# Classifies every test into one of four strict effect tiers:
+#
+#   - `pure`: target-independent deterministic test; pass verdicts
+#     replay across any target with matching compiler/cone/shim
+#     digests, seed span, and timeout.
+#   - `target-pure`: deterministic test sensitive to target ABI or
+#     layout; pass verdicts are keyed per target.
+#   - `sandboxed`: test using virtual filesystem, clock, or
+#     network layers with `ambient-capabilities == 0`; pass
+#     verdicts are safely cached per target and shim digest.
+#   - `host-effectful`: test holding any ambient capability or
+#     host I/O effect; NEVER cached and NEVER replayed from cache.
+#
+# Sharded immutable pass verdicts are keyed by:
+#   `(compiler-digest, target, transitive-cone-digests,
+#     shim-digests, seed-span, timeout)`.
+#
+# Fail-closed revocation law (`revoke-only`):
+#   - Failures are NEVER stored in the cache.
+#   - Observing a failure for a test actively revokes any prior
+#     cached pass verdict (both in memory and on disk via a
+#     canonical `.revoked` shard tombstone).
+
+mark stable
+
+load @fate/base/bytes
+  find bytes
+  find from-hex
+  find from-text, name verdict-bytes-from-text
+  find length, name bytes-length
+  find to-hex
+
+load @fate/base/cryptography/digest
+  find digest-sha256-text
+
+load @fate/base/file/blocking
+  find exists, name verdict-path-exists
+  find rename-path
+  find try-read
+  find write-path
+
+load @fate/base/file/directory
+  find make, name make-verdict-directory
+
+load @fate/base/format/beam
+  find beam-map
+  find beam-map-entry
+  find beam-map-value
+  find beam-signed
+  find beam-signed-value
+  find beam-text
+  find beam-text-value
+  find beam-unsigned
+  find beam-value
+  find canonical-beam-codec-options
+  find decode-beam-value
+  find encode-beam-canonical
+  find make-beam-table-state
+
+load @fate/base/format/common
+  find compare-bytes-lex
+  find word-64-to-safe-number
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find join
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/path
+  find join, name verdict-path-join
+
+load @fate/base/text
+  find substring, name verdict-text-slice
+  find to-lower-case
+
+# Four-tier effect classification determining test cacheability.
+form test-effect-tier
+  case pure
+  case target-pure
+  case sandboxed
+  case host-effectful
+
+# Observable effect and capability metadata for one test unit.
+form test-effect-profile
+  link test-identifier, like text
+  link declared-effects, like list text
+  link uses-target-layout, like boolean
+  link uses-virtual-sandbox, like boolean
+  link ambient-capabilities, like number
+
+# Complete content-addressed cache key input for a test run.
+form verdict-cache-key-input
+  link test-identifier, like text
+  link effect-tier, like test-effect-tier
+  link compiler-digest, like text
+  link target, like text
+  link transitive-cone-digests, like list text
+  link shim-digests, like list text
+  link seed-span, like text
+  link timeout-milliseconds, like number
+
+# Immutable pass-only verdict stored in a content-addressed
+# shard.
+form persisted-pass-verdict
+  link cache-key, like text
+  link shard-prefix, like text
+  link test-identifier, like text
+  link effect-tier, like test-effect-tier
+  link compiler-digest, like text
+  link target, like text
+  link passed-count, like number
+  link duration-milliseconds, like number
+  link recorded-epoch-milliseconds, like number
+
+# In-memory index mirroring the sharded persistent verdict store
+# (returned by value on mutations for cross-backend safety).
+form persistent-verdict-store
+  link root-directory, like text
+  link passes-by-key, like hash text, persisted-pass-verdict
+  link active-key-by-test, like hash text, text
+  link revoked-keys, like hash text, boolean
+  link cache-hits, like number
+  link cache-misses, like number
+  link revocations, like number
+
+# Outcome of recording one test execution into the store.
+form verdict-store-mutation-outcome
+  link action, like text
+  link cache-key, like text
+  link shard-relative-path, like text
+  link store, like persistent-verdict-store
+
+# Outcome of querying the verdict store for a replayable pass.
+form verdict-lookup-outcome
+  link hit, like boolean
+  link reason, like text
+  link verdict, like maybe persisted-pass-verdict
+  link store, like persistent-verdict-store
+
+# ---- Effect Classification ----
+
+task is-host-effect-name, mark private
+  take raw-name, like text
+  like boolean
+
+  firm normalized, to-lower-case(raw-name)
+
+  sift normalized
+    case 'host-fs'
+      back true
+    case 'host-filesystem'
+      back true
+    case 'filesystem'
+      back true
+    case 'host-net'
+      back true
+    case 'host-network'
+      back true
+    case 'network'
+      back true
+    case 'host-process'
+      back true
+    case 'subprocess'
+      back true
+    case 'host-clock'
+      back true
+    case 'host-env'
+      back true
+    case 'host-environment'
+      back true
+    case 'host-random'
+      back true
+    case 'ambient'
+      back true
+    case 'io'
+      back true
+    case 'ffi-host'
+      back true
+    miss back false
+
+task is-sandbox-effect-name, mark private
+  take raw-name, like text
+  like boolean
+
+  firm normalized, to-lower-case(raw-name)
+
+  sift normalized
+    case 'virtual-fs'
+      back true
+    case 'virtual-filesystem'
+      back true
+    case 'virtual-clock'
+      back true
+    case 'virtual-net'
+      back true
+    case 'virtual-network'
+      back true
+    case 'sandbox'
+      back true
+    case 'sandboxed'
+      back true
+    miss back false
+
+task is-target-effect-name, mark private
+  take raw-name, like text
+  like boolean
+
+  firm normalized, to-lower-case(raw-name)
+
+  sift normalized
+    case 'target'
+      back true
+    case 'target-abi'
+      back true
+    case 'target-layout'
+      back true
+    case 'ffi-layout'
+      back true
+    miss back false
+
+# Classify a test into `pure`, `target-pure`, `sandboxed`, or
+# `host-effectful` fail-closed. Any nonzero ambient capability
+# count or host effect unconditionally forces `host-effectful`.
+task classify-test-effect-tier
+  take profile, like test-effect-profile
+  like test-effect-tier
+
+  case is-above(profile.ambient-capabilities, 0)
+    back make test-effect-tier.host-effectful
+
+  flex has-sandbox-effect, profile.uses-virtual-sandbox
+  flex has-target-effect, profile.uses-target-layout
+
+  walk profile.declared-effects
+    take effect-name
+
+    case is-host-effect-name(effect-name)
+      back make test-effect-tier.host-effectful
+
+    case is-sandbox-effect-name(effect-name)
+      save has-sandbox-effect, true
+
+    case is-target-effect-name(effect-name)
+      save has-target-effect, true
+
+  case has-sandbox-effect
+    back make test-effect-tier.sandboxed
+  case has-target-effect
+    back make test-effect-tier.target-pure
+
+  back make test-effect-tier.pure
+
+# Return the canonical label for a `test-effect-tier`.
+task test-effect-tier-name
+  take tier, like test-effect-tier
+  like text
+
+  sift tier
+    case pure
+      back 'pure'
+    case target-pure
+      back 'target-pure'
+    case sandboxed
+      back 'sandboxed'
+    case host-effectful
+      back 'host-effectful'
+
+# Parse a canonical tier label back into `test-effect-tier`
+# (failing closed to `host-effectful` on any unknown label).
+task test-effect-tier-from-name
+  take label, like text
+  like test-effect-tier
+
+  sift label
+    case 'pure'
+      back make test-effect-tier.pure
+    case 'target-pure'
+      back make test-effect-tier.target-pure
+    case 'sandboxed'
+      back make test-effect-tier.sandboxed
+    miss back make test-effect-tier.host-effectful
+
+# Return `true` only when `tier` is eligible for pass-verdict
+# caching (`host-effectful` always returns `false`).
+task effect-tier-is-cacheable
+  take tier, like test-effect-tier
+  like boolean
+
+  sift tier
+    case pure
+      back true
+    case target-pure
+      back true
+    case sandboxed
+      back true
+    case host-effectful
+      back false
+
+# ---- Deterministic Sorting & Content-Addressed Keying ----
+
+task compare-texts-lex, mark private
+  take left, like text
+  take right, like text
+  like number
+
+  firm left-bytes, verdict-bytes-from-text(left)
+  firm right-bytes, verdict-bytes-from-text(right)
+
+  back compare-bytes-lex(left-bytes, right-bytes)
+
+# Iterative bottom-up O(N log N) merge sort for canonicalizing
+# digest lists before hashing.
+task sort-text-list, mark private
+  take items, like list text
+  like list text
+
+  firm total, items.length
+
+  case is-maximum(total, 1)
+    back items
+
+  flex current, like list text
+    make list
+
+  walk items
+    take item
+
+    current.push(item)
+
+  flex width, 1
+
+  walk case, is-below(width, total)
+    flex next, like list text
+      make list
+
+    flex left-start, 0
+
+    walk case, is-below(left-start, total)
+      firm raw-mid, add(left-start, width)
+
+      firm mid
+        fork
+          case is-below(raw-mid, total)
+            raw-mid
+          miss
+            total
+
+      firm raw-end, add(left-start, multiply(width, 2))
+
+      firm right-end
+        fork
+          case is-below(raw-end, total)
+            raw-end
+          miss
+            total
+
+      flex left-cursor, left-start
+      flex right-cursor, mid
+
+      walk case
+        and
+          is-below(left-cursor, mid)
+          is-below(right-cursor, right-end)
+
+        firm left-item, current.get(left-cursor)
+        firm right-item, current.get(right-cursor)
+
+        fork
+          case is-maximum(compare-texts-lex(left-item, right-item), 0)
+            next.push(left-item)
+
+            save left-cursor, add(left-cursor, 1)
+          miss
+            next.push(right-item)
+
+            save right-cursor, add(right-cursor, 1)
+
+      walk case, is-below(left-cursor, mid)
+        next.push(current.get(left-cursor))
+
+        save left-cursor, add(left-cursor, 1)
+
+      walk case, is-below(right-cursor, right-end)
+        next.push(current.get(right-cursor))
+
+        save right-cursor, add(right-cursor, 1)
+
+      save left-start, right-end
+
+    save current, next
+    save width, multiply(width, 2)
+
+  back current
+
+task effective-target-for-key, mark private
+  take tier, like test-effect-tier
+  take target, like text
+  like text
+
+  sift tier
+    case pure
+      back 'target-independent'
+    miss back target
+
+# Compute the canonical 64-hex SHA-256 verdict key over
+# `(compiler-digest, target, transitive-cone-digests,
+# shim-digests, seed-span, timeout)`. `pure` tests normalize
+# `target` to `'target-independent'` so their pass verdicts
+# transfer across platforms.
+task compute-verdict-cache-key
+  take key-input, like verdict-cache-key-input
+  like text
+
+  firm tier-label, test-effect-tier-name(key-input.effect-tier)
+
+  firm effective-target
+    effective-target-for-key(key-input.effect-tier, key-input.target)
+
+  firm sorted-cone, sort-text-list(key-input.transitive-cone-digests)
+  firm sorted-shims, sort-text-list(key-input.shim-digests)
+
+  flex parts, like list text
+    make list
+
+  parts.push('verdict-key-v1')
+  parts.push('tier={tier-label}')
+  parts.push('test={key-input.test-identifier}')
+  parts.push('compiler={key-input.compiler-digest}')
+  parts.push('target={effective-target}')
+  parts.push('cone-count={sorted-cone.length}')
+
+  walk sorted-cone
+    take digest
+
+    parts.push('cone={digest}')
+
+  parts.push('shim-count={sorted-shims.length}')
+
+  walk sorted-shims
+    take digest
+
+    parts.push('shim={digest}')
+
+  parts.push('seed={key-input.seed-span}')
+  parts.push('timeout={key-input.timeout-milliseconds}')
+
+  firm canonical-body, join(parts, '\n')
+  back digest-sha256-text(canonical-body)
+
+# Compute the 2-hex-character shard directory prefix for
+# `cache-key`.
+task verdict-shard-prefix
+  take cache-key, like text
+  like text
+
+  back
+    verdict-text-slice
+      bind value, cache-key
+      bind start-index, 0
+      bind end-index, 2
+
+# Return the sharded immutable relative path
+# `shards/<prefix>/<cache-key>.beam` for `cache-key`.
+task verdict-shard-relative-path
+  take cache-key, like text
+  like text
+
+  firm prefix, verdict-shard-prefix(cache-key)
+  back 'shards/{prefix}/{cache-key}.beam'
+
+# Return the sharded revocation tombstone relative path
+# `shards/<prefix>/<cache-key>.revoked` for `cache-key`.
+task verdict-revocation-relative-path
+  take cache-key, like text
+  like text
+
+  firm prefix, verdict-shard-prefix(cache-key)
+  back 'shards/{prefix}/{cache-key}.revoked'
+
+# ---- Store Construction, Lookup, Recording, & Revocation ----
+
+task clone-pass-map, mark private
+  take source, like hash text, persisted-pass-verdict
+  like hash text, persisted-pass-verdict
+
+  flex copy, like hash text, persisted-pass-verdict
+    make hash
+
+  firm fallback
+    make persisted-pass-verdict
+      bind cache-key, ''
+      bind shard-prefix, ''
+      bind test-identifier, ''
+      bind effect-tier, make test-effect-tier.host-effectful
+      bind compiler-digest, ''
+      bind target, ''
+      bind passed-count, 0
+      bind duration-milliseconds, 0
+      bind recorded-epoch-milliseconds, 0
+
+  walk source.keys()
+    take key
+
+    copy.set(key, source.get-or(key, fallback))
+
+  back copy
+
+task clone-text-map, mark private
+  take source, like hash text, text
+  like hash text, text
+
+  flex copy, like hash text, text
+    make hash
+
+  walk source.keys()
+    take key
+
+    copy.set(key, source.get-or(key, ''))
+
+  back copy
+
+task clone-revoked-map, mark private
+  take source, like hash text, boolean
+  like hash text, boolean
+
+  flex copy, like hash text, boolean
+    make hash
+
+  walk source.keys()
+    take key
+
+    copy.set(key, source.get-or(key, false))
+
+  back copy
+
+# Construct a fresh empty `persistent-verdict-store` rooted at
+# `root-directory`.
+task make-persistent-verdict-store
+  take root-directory, like text
+  like persistent-verdict-store
+
+  flex empty-passes, like hash text, persisted-pass-verdict
+    make hash
+
+  flex empty-active, like hash text, text
+    make hash
+
+  flex empty-revoked, like hash text, boolean
+    make hash
+
+  back
+    make persistent-verdict-store
+      bind root-directory
+      bind passes-by-key, empty-passes
+      bind active-key-by-test, empty-active
+      bind revoked-keys, empty-revoked
+      bind cache-hits, 0
+      bind cache-misses, 0
+      bind revocations, 0
+
+# Query `store` for a replayable cached pass verdict matching
+# `key-input`. `host-effectful` tests and revoked keys ALWAYS
+# miss fail-closed.
+task lookup-cached-pass-verdict
+  take store, like persistent-verdict-store
+  take key-input, like verdict-cache-key-input
+  like verdict-lookup-outcome
+
+  firm no-verdict, like maybe persisted-pass-verdict
+    make none
+
+  case not(effect-tier-is-cacheable(key-input.effect-tier))
+    firm next-store
+      make persistent-verdict-store
+        bind root-directory, store.root-directory
+        bind passes-by-key, store.passes-by-key
+        bind active-key-by-test, store.active-key-by-test
+        bind revoked-keys, store.revoked-keys
+        bind cache-hits, store.cache-hits
+        bind cache-misses, add(store.cache-misses, 1)
+        bind revocations, store.revocations
+
+    back
+      make verdict-lookup-outcome
+        bind hit, false
+        bind reason, 'host-effectful-never-cached'
+        bind verdict, no-verdict
+        bind store, next-store
+
+  firm cache-key, compute-verdict-cache-key(key-input)
+
+  case store.revoked-keys.has(cache-key)
+    firm next-store
+      make persistent-verdict-store
+        bind root-directory, store.root-directory
+        bind passes-by-key, store.passes-by-key
+        bind active-key-by-test, store.active-key-by-test
+        bind revoked-keys, store.revoked-keys
+        bind cache-hits, store.cache-hits
+        bind cache-misses, add(store.cache-misses, 1)
+        bind revocations, store.revocations
+
+    back
+      make verdict-lookup-outcome
+        bind hit, false
+        bind reason, 'revoked'
+        bind verdict, no-verdict
+        bind store, next-store
+
+  case store.passes-by-key.has(cache-key)
+    firm fallback
+      make persisted-pass-verdict
+        bind cache-key
+        bind shard-prefix, verdict-shard-prefix(cache-key)
+        bind test-identifier, key-input.test-identifier
+        bind effect-tier, key-input.effect-tier
+        bind compiler-digest, key-input.compiler-digest
+        bind target, key-input.target
+        bind passed-count, 0
+        bind duration-milliseconds, 0
+        bind recorded-epoch-milliseconds, 0
+
+    firm found, store.passes-by-key.get-or(cache-key, fallback)
+
+    firm next-store
+      make persistent-verdict-store
+        bind root-directory, store.root-directory
+        bind passes-by-key, store.passes-by-key
+        bind active-key-by-test, store.active-key-by-test
+        bind revoked-keys, store.revoked-keys
+        bind cache-hits, add(store.cache-hits, 1)
+        bind cache-misses, store.cache-misses
+        bind revocations, store.revocations
+
+    back
+      make verdict-lookup-outcome
+        bind hit, true
+        bind reason, 'hit'
+        bind verdict, make some, found
+        bind store, next-store
+
+  firm miss-store
+    make persistent-verdict-store
+      bind root-directory, store.root-directory
+      bind passes-by-key, store.passes-by-key
+      bind active-key-by-test, store.active-key-by-test
+      bind revoked-keys, store.revoked-keys
+      bind cache-hits, store.cache-hits
+      bind cache-misses, add(store.cache-misses, 1)
+      bind revocations, store.revocations
+
+  back
+    make verdict-lookup-outcome
+      bind hit, false
+      bind reason, 'miss'
+      bind verdict, no-verdict
+      bind store, miss-store
+
+# Record the outcome of executing one test into `store`:
+#
+# - `host-effectful` is NEVER cached (and revokes any stale entry
+#   recorded under an earlier classification).
+# - Any failure (`passed == false`) is NEVER cached and actively
+#   revokes (`revoke-only`) any prior cached pass for either the
+#   exact key or `test-identifier`.
+# - Passing `pure`, `target-pure`, or `sandboxed` runs persist an
+#   immutable pass verdict under the sharded cache key.
+task record-test-execution-verdict
+  take store, like persistent-verdict-store
+  take key-input, like verdict-cache-key-input
+  take passed, like boolean
+  take passed-count, like number
+  take duration-milliseconds, like number
+  take recorded-epoch-milliseconds, like number
+  like verdict-store-mutation-outcome
+
+  firm cache-key, compute-verdict-cache-key(key-input)
+  firm shard-rel, verdict-shard-relative-path(cache-key)
+
+  flex passes, clone-pass-map(store.passes-by-key)
+  flex active, clone-text-map(store.active-key-by-test)
+  flex revoked, clone-revoked-map(store.revoked-keys)
+  flex rev-count, store.revocations
+
+  # Never cache `host-effectful` tests.
+  case not(effect-tier-is-cacheable(key-input.effect-tier))
+    case active.has(key-input.test-identifier)
+      firm prior-key, active.get-or(key-input.test-identifier, '')
+
+      passes.remove(prior-key)
+      revoked.set(prior-key, true)
+      active.remove(key-input.test-identifier)
+
+      save rev-count, add(rev-count, 1)
+
+    firm next-store
+      make persistent-verdict-store
+        bind root-directory, store.root-directory
+        bind passes-by-key, passes
+        bind active-key-by-test, active
+        bind revoked-keys, revoked
+        bind cache-hits, store.cache-hits
+        bind cache-misses, store.cache-misses
+        bind revocations, rev-count
+
+    back
+      make verdict-store-mutation-outcome
+        bind action, 'skipped-host-effectful'
+        bind cache-key
+        bind shard-relative-path, shard-rel
+        bind store, next-store
+
+  # Never cache failures; actively revoke any stale pass.
+  case not(passed)
+    flex did-revoke, false
+
+    case passes.has(cache-key)
+      passes.remove(cache-key)
+      revoked.set(cache-key, true)
+
+      save did-revoke, true
+
+    case active.has(key-input.test-identifier)
+      firm prior-key, active.get-or(key-input.test-identifier, '')
+
+      case passes.has(prior-key)
+        passes.remove(prior-key)
+
+        save did-revoke, true
+
+      revoked.set(prior-key, true)
+      active.remove(key-input.test-identifier)
+
+    case did-revoke
+      save rev-count, add(rev-count, 1)
+
+    firm fail-action
+      fork
+        case did-revoke
+          'revoked-stale-pass'
+        miss
+          'ignored-uncached-failure'
+
+    firm next-store
+      make persistent-verdict-store
+        bind root-directory, store.root-directory
+        bind passes-by-key, passes
+        bind active-key-by-test, active
+        bind revoked-keys, revoked
+        bind cache-hits, store.cache-hits
+        bind cache-misses, store.cache-misses
+        bind revocations, rev-count
+
+    back
+      make verdict-store-mutation-outcome
+        bind action, fail-action
+        bind cache-key
+        bind shard-relative-path, shard-rel
+        bind store, next-store
+
+  # Cache passing `pure`, `target-pure`, or `sandboxed` verdict.
+  firm effective-target
+    effective-target-for-key(key-input.effect-tier, key-input.target)
+
+  firm entry
+    make persisted-pass-verdict
+      bind cache-key
+      bind shard-prefix, verdict-shard-prefix(cache-key)
+      bind test-identifier, key-input.test-identifier
+      bind effect-tier, key-input.effect-tier
+      bind compiler-digest, key-input.compiler-digest
+      bind target, effective-target
+      bind passed-count
+      bind duration-milliseconds
+      bind recorded-epoch-milliseconds
+
+  passes.set(cache-key, entry)
+  active.set(key-input.test-identifier, cache-key)
+  revoked.remove(cache-key)
+
+  firm next-store
+    make persistent-verdict-store
+      bind root-directory, store.root-directory
+      bind passes-by-key, passes
+      bind active-key-by-test, active
+      bind revoked-keys, revoked
+      bind cache-hits, store.cache-hits
+      bind cache-misses, store.cache-misses
+      bind revocations, rev-count
+
+  back
+    make verdict-store-mutation-outcome
+      bind action, 'cached-pass'
+      bind cache-key
+      bind shard-relative-path, shard-rel
+      bind store, next-store
+
+# ---- Canonical `.beam` Shard Serialization & Disk Persistence ----
+
+task make-beam-field, mark private
+  take name, like text
+  take value, like beam-value
+  like beam-map-entry
+
+  back
+    make beam-map-entry
+      bind key, beam-text-value(name)
+      bind value
+
+task beam-entry-key, mark private
+  take entry, like beam-map-entry
+  like text
+
+  sift entry.key
+    case beam-text
+      take value
+      back value
+    miss back ''
+
+task beam-value-as-text, mark private
+  take value, like beam-value
+  like text
+
+  sift value
+    case beam-text
+      take text-value
+      back text-value
+    miss back ''
+
+task beam-value-as-number, mark private
+  take value, like beam-value
+  like number
+
+  sift value
+    case beam-signed
+      take signed-value
+      back signed-value
+    case beam-unsigned
+      take unsigned-value
+      back word-64-to-safe-number(unsigned-value)
+    miss back 0
+
+# Encode a `persisted-pass-verdict` as canonical `.beam` bytes.
+task encode-pass-verdict-beam
+  take verdict, like persisted-pass-verdict
+  like bytes
+
+  flex entries, like list beam-map-entry
+    make list
+
+  entries.push
+    make-beam-field('cache-key', beam-text-value(verdict.cache-key))
+
+  entries.push
+    make-beam-field('compiler-digest', beam-text-value(verdict.compiler-digest))
+
+  entries.push
+    make-beam-field('duration-milliseconds', beam-signed-value(verdict.duration-milliseconds))
+
+  entries.push
+    make-beam-field('effect-tier', beam-text-value(test-effect-tier-name(verdict.effect-tier)))
+
+  entries.push
+    make-beam-field('passed-count', beam-signed-value(verdict.passed-count))
+
+  entries.push
+    make-beam-field('recorded-epoch-milliseconds', beam-signed-value(verdict.recorded-epoch-milliseconds))
+
+  entries.push
+    make-beam-field('shard-prefix', beam-text-value(verdict.shard-prefix))
+
+  entries.push(make-beam-field('target', beam-text-value(verdict.target)))
+
+  entries.push
+    make-beam-field('test-identifier', beam-text-value(verdict.test-identifier))
+
+  firm encoded, encode-beam-canonical(beam-map-value(entries))
+
+  case not(encoded.valid)
+    back from-hex('')
+
+  back encoded.encoded
+
+# Decode canonical `.beam` bytes back into a
+# `persisted-pass-verdict` (rejecting malformed or non-cacheable
+# tiers fail-closed).
+task decode-pass-verdict-beam
+  take raw, like bytes
+  like maybe persisted-pass-verdict
+
+  firm no-verdict, like maybe persisted-pass-verdict
+    make none
+
+  firm total, bytes-length(raw)
+
+  case is-same(total, 0)
+    back no-verdict
+
+  firm decoded
+    decode-beam-value
+      bind data, raw
+      bind start, 0
+      bind limit, total
+      bind tables, make-beam-table-state()
+      bind options, canonical-beam-codec-options()
+
+  case
+    or
+      not(decoded.valid)
+      is-different(decoded.next-offset, total)
+
+    back no-verdict
+
+  sift decoded.value
+    case beam-map
+      take entries
+
+      flex cache-key, ''
+      flex shard-prefix, ''
+      flex test-identifier, ''
+      flex tier-name, ''
+      flex compiler-digest, ''
+      flex target, ''
+      flex passed-count, 0
+      flex duration-milliseconds, 0
+      flex recorded-epoch-milliseconds, 0
+
+      walk entries
+        take entry
+
+        firm field-name, beam-entry-key(entry)
+
+        sift field-name
+          case 'cache-key'
+            save cache-key, beam-value-as-text(entry.value)
+          case 'shard-prefix'
+            save shard-prefix, beam-value-as-text(entry.value)
+          case 'test-identifier'
+            save test-identifier, beam-value-as-text(entry.value)
+          case 'effect-tier'
+            save tier-name, beam-value-as-text(entry.value)
+          case 'compiler-digest'
+            save compiler-digest, beam-value-as-text(entry.value)
+          case 'target'
+            save target, beam-value-as-text(entry.value)
+          case 'passed-count'
+            save passed-count, beam-value-as-number(entry.value)
+          case 'duration-milliseconds'
+            save duration-milliseconds, beam-value-as-number(entry.value)
+          case 'recorded-epoch-milliseconds'
+            save recorded-epoch-milliseconds, beam-value-as-number(entry.value)
+          miss turn next
+
+      firm tier, test-effect-tier-from-name(tier-name)
+
+      case
+        or
+          is-absent(cache-key)
+          not(effect-tier-is-cacheable(tier))
+
+        back no-verdict
+
+      firm record
+        make persisted-pass-verdict
+          bind cache-key
+          bind shard-prefix
+          bind test-identifier
+          bind effect-tier, tier
+          bind compiler-digest
+          bind target
+          bind passed-count
+          bind duration-milliseconds
+          bind recorded-epoch-milliseconds
+
+      back make some, record
+
+    miss back no-verdict
+
+# Atomically persist an immutable pass verdict shard onto disk
+# under `<root-directory>/shards/<prefix>/<cache-key>.beam`.
+task persist-pass-verdict-on-disk
+  take root-directory, like text
+  take verdict, like persisted-pass-verdict
+  like boolean
+
+  case not(effect-tier-is-cacheable(verdict.effect-tier))
+    back false
+
+  firm shard-dir
+    verdict-path-join verdict-path-join(root-directory, 'shards')
+      verdict.shard-prefix
+
+  make-verdict-directory(shard-dir)
+
+  firm target-path
+    verdict-path-join root-directory
+      verdict-shard-relative-path(verdict.cache-key)
+
+  firm temporary-path, '{target-path}.tmp'
+  firm hex-body, to-hex(encode-pass-verdict-beam(verdict))
+
+  case not(write-path(temporary-path, hex-body))
+    back false
+
+  back rename-path(temporary-path, target-path)
+
+# Persist a `revoke-only` tombstone on disk for `cache-key` so
+# subsequent reads reject the revoked shard fail-closed without
+# relying on non-atomic deletes.
+task revoke-verdict-on-disk
+  take root-directory, like text
+  take cache-key, like text
+  like boolean
+
+  firm prefix, verdict-shard-prefix(cache-key)
+
+  firm shard-dir
+    verdict-path-join(verdict-path-join(root-directory, 'shards'), prefix)
+
+  make-verdict-directory(shard-dir)
+
+  firm tombstone-path
+    verdict-path-join root-directory
+      verdict-revocation-relative-path(cache-key)
+
+  firm temporary-path, '{tombstone-path}.tmp'
+
+  case not(write-path(temporary-path, 'revoked:{cache-key}'))
+    back false
+
+  back rename-path(temporary-path, tombstone-path)
+
+# Read one sharded pass verdict from disk, returning `none` if
+# missing, revoked, or malformed.
+task read-pass-verdict-from-disk
+  take root-directory, like text
+  take cache-key, like text
+  like maybe persisted-pass-verdict
+
+  firm no-verdict, like maybe persisted-pass-verdict
+    make none
+
+  firm tombstone-path
+    verdict-path-join root-directory
+      verdict-revocation-relative-path(cache-key)
+
+  case verdict-path-exists(tombstone-path)
+    back no-verdict
+
+  firm target-path
+    verdict-path-join root-directory, verdict-shard-relative-path(cache-key)
+
+  firm maybe-hex, try-read(target-path)
+
+  sift maybe-hex
+    case none
+      back no-verdict
+    case some
+      take value, name hex-body
+      back decode-pass-verdict-beam(from-hex(hex-body))

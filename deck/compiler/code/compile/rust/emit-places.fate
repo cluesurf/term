@@ -219,8 +219,9 @@ task count-clone
     miss flex nothing, 0
 
 # held by value here: not a cell, a borrowed reference, a lent
-# or owned list, a text slice or a shared handle, and a named
-# type that is no `Copy` one
+# or owned list, a text slice or a shared handle, and a non-Copy
+# value (`named` record/variant, owned `String`, or owned
+# `bytes`)
 task held-by-value, mark private
   take value, like expression
   take name, like text
@@ -229,10 +230,19 @@ task held-by-value, mark private
   like boolean
 
   flex given, expression-type(value)
+  firm value-kind, kind-of(given)
+
+  firm movable-kind
+    or
+      is-same(value-kind, 'named')
+      and
+        is-same(value-kind, 'string')
+        not(st.static-str-locals.has(name))
+      is-same(value-kind, 'bytes')
 
   back
     and
-      is-equal(kind-of(given), 'named')
+      movable-kind
       not(copy-type(given))
       not(is-shared(given, facts))
       not(st.cell-vars.has(name))
@@ -240,6 +250,51 @@ task held-by-value, mark private
       not(st.lent-names.has(name))
       not(st.owned-names.has(name))
       not(st.slice-names.has(name))
+
+# True when a variable read at a call or ownership boundary may
+# move directly without `.clone()`: single-use locals in
+# `st.move-args` or proven last-use moves, excluding cells,
+# borrowed parameters, lent collections, and slice views.
+task can-move-at-last-use
+  take value, like expression
+  take name, like text
+  take st, like rust-state
+  take facts, like rust-facts
+  like boolean
+
+  case is-above(st.closure-depth, 0)
+    back false
+
+  case
+    or
+      st.cell-vars.has(name)
+      st.borrowed-names.has(name)
+      st.lent-names.has(name)
+      st.slice-names.has(name)
+      st.static-str-locals.has(name)
+
+    back false
+
+  case st.move-args.has(name)
+    back true
+
+  case
+    last-move
+      bind value
+      bind st
+      bind facts
+
+    back true
+
+  case
+    last-of-many-move
+      bind value
+      bind st
+      bind facts
+
+    back true
+
+  back facts.owns-inner-item(value)
 
 # a read that is its name's last (`lastReads`), of a record or
 # variant held by value here, not inside a closure or guard
@@ -1625,7 +1680,7 @@ task wrap-list
   back 'std::rc::Rc::new(std::cell::RefCell::new({vec}))'
 
 # raise a catchable runtime `defect` exception in the current
-# context (matching TS `__termStop` semantics)
+# context (matching TS `__fateStop` semantics)
 task defect-raise
   take err, like text
   take st, like rust-state
@@ -1644,9 +1699,9 @@ task defect-raise
     back 'return std::result::Result::Err({err})'
 
   case st.current-async
-    back 'match __term_unhandled_async({err}).await \{\}'
+    back 'match __fate_unhandled_async({err}).await \{\}'
 
-  back '__term_unhandled({err})'
+  back '__fate_unhandled({err})'
 
 # whether an expression must be bound once into a temp before a
 # multi-use collection op or loop
@@ -1669,6 +1724,49 @@ task needs-target-temp
       facts.module-consts.has(target-name)
       not(st.local-names.has(target-name))
 
+# Emit a direct field-disjoint stack borrow (`&x` or `&mut x`)
+# for a non-escaping stack-owned local record or value.
+task emit-stack-record-borrow
+  take variable-name, like text
+  take mutable, like boolean
+  like text
+
+  fork
+    case mutable
+      back '&mut {vname(variable-name)}'
+    miss back '&{vname(variable-name)}'
+
+# Emit a zero-allocation slice view (`&x[..]` or `x.as_str()`)
+# for a read-only local list or text binding.
+task emit-slice-view-borrow
+  take variable-name, like text
+  take is-text-view, like boolean
+  like text
+
+  fork
+    case is-text-view
+      back '{vname(variable-name)}.as_str()'
+    miss back '&{vname(variable-name)}[..]'
+
+# Proof-verified checked-free slice read emitted ONLY when
+# `proof-elide` (`0 <= idx < len`) or a hoisted loop guard
+# mathematically proves the index is in bounds. Emits an
+# explicit proof-verified marker + debug assertion +
+# checked-free access.
+task proof-elided-list-read
+  take data, like text
+  take index-expr, like text
+  take suffix, like text
+  like text
+
+  firm index-usize, as-usize(index-expr)
+
+  fork
+    case is-absent(suffix)
+      back '/* proof-verified: 0 <= idx < len */ (\{ let __idx: usize = ({index-usize}); match &({data}) \{ __r => \{ let __slice = &__r[..]; debug_assert!(__idx < __slice.len()); unsafe \{ *__slice.get_unchecked(__idx) \} \} \} \})'
+    miss
+      back '/* proof-verified: 0 <= idx < len */ (\{ let __idx: usize = ({index-usize}); match &({data}) \{ __r => \{ let __slice = &__r[..]; debug_assert!(__idx < __slice.len()); unsafe \{ __slice.get_unchecked(__idx) \}{suffix} \} \} \})'
+
 # a guarded list read expression returning the cloned/copied
 # item in bounds, or raising a catchable `defect`
 task guarded-list-read
@@ -1679,7 +1777,7 @@ task guarded-list-read
   like text
 
   flex on-oob
-    defect-raise('term_defect_at("a list read at", __i, __n)', st)
+    defect-raise('fate_defect_at("a list read at", __i, __n)', st)
 
   back '(\{ let __i: i64 = ({index-expr}) as i64; let __got = match &({data}) \{ __r => \{ let __d = &**__r; if __i >= 0 && (__i as usize) < __d.len() \{ std::result::Result::Ok(__d[__i as usize]{suffix}) \} else \{ std::result::Result::Err(__d.len()) \} \} \}; match __got \{ std::result::Result::Ok(__v) => __v, std::result::Result::Err(__n) => {on-oob} \} \})'
 
@@ -1728,7 +1826,7 @@ task module-read
 # field or raising call slot in the current body, so a
 # `save f, task ...` local closure is emitted raising natively
 # (propagating errors cleanly instead of aborting via
-# `__term_unhandled`)
+# `__fate_unhandled`)
 task collect-local-raising-slots
   take body, like list statement
   take facts, like rust-facts
@@ -2170,7 +2268,7 @@ task slot-adapter
           flex spelled-answer, answer
 
           case to-raising
-            save spelled-answer, 'std::result::Result<{answer}, TermException>'
+            save spelled-answer, 'std::result::Result<{answer}, FateException>'
 
           flex held-value, '({rendered}).clone()'
 
@@ -2183,7 +2281,7 @@ task slot-adapter
 
           case is-async
             flex inner
-              'match __slot_inner({args}).await \{ std::result::Result::Ok(__v) => __v, std::result::Result::Err(e) => match __term_unhandled_async(e).await \{\} \}'
+              'match __slot_inner({args}).await \{ std::result::Result::Ok(__v) => __v, std::result::Result::Err(e) => match __fate_unhandled_async(e).await \{\} \}'
 
             case to-raising
               save inner, 'std::result::Result::Ok(__slot_inner({args}).await)'
@@ -2191,7 +2289,7 @@ task slot-adapter
             back '\{ let __slot_value = {held-value}; std::rc::Rc::new(move |{params}| -> std::pin::Pin<std::boxed::Box<dyn std::future::Future<Output = {spelled-answer}\>\>\> \{ let __slot_inner = __slot_value.clone(); std::boxed::Box::pin(async move \{ {inner} \}) \}) \}'
 
           flex inner
-            '__slot_value({args}).unwrap_or_else(|e| __term_unhandled(e))'
+            '__slot_value({args}).unwrap_or_else(|e| __fate_unhandled(e))'
 
           case to-raising
             save inner, 'std::result::Result::Ok(__slot_value({args}))'
@@ -2361,7 +2459,7 @@ task left-out-empty
     save built, '{pascal(name)} \{ {join-texts(parts, ', ')} \}'
 
   case facts.context.shared-forms.has(name)
-    back 'TermShared::new({built})'
+    back 'FateShared::new({built})'
 
   back built
 

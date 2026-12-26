@@ -1,28 +1,10 @@
-// minimal-shim-ok: thin RustCrypto bindings returning fallible Result outcomes with zero panics on untrusted input
-// Extended cryptographic primitives over RustCrypto crates (aes-gcm, chacha20poly1305,
-// aes, cbc, ctr, sha2, sha3, blake2, sha1, md5, hmac, hkdf, pbkdf2, scrypt, zeroize,
-// ed25519-dalek, x25519-dalek, p256, p384, p521, k256, rsa). Reached only through
-// @fate/base/cryptography/*.
+// Extended cryptographic primitives over RustCrypto crates returning fallible Results.
 mod cryptography {
-    pub fn is_error<T>(outcome: Result<T, String>) -> bool {
-        outcome.is_err()
-    }
-
-    pub fn error_message<T>(outcome: Result<T, String>) -> String {
-        outcome.err().unwrap_or_default()
-    }
-
-    pub fn unwrap_bytes(outcome: Result<Vec<u8>, String>) -> Vec<u8> {
-        outcome.unwrap_or_default()
-    }
-
-    pub fn unwrap_text(outcome: Result<String, String>) -> String {
-        outcome.unwrap_or_default()
-    }
-
-    pub fn unwrap_text_list(outcome: Result<Vec<String>, String>) -> Vec<String> {
-        outcome.unwrap_or_default()
-    }
+    pub fn is_error<T>(outcome: Result<T, String>) -> bool { outcome.is_err() }
+    pub fn error_message<T>(outcome: Result<T, String>) -> String { outcome.err().unwrap_or_default() }
+    pub fn unwrap_bytes(outcome: Result<Vec<u8>, String>) -> Vec<u8> { outcome.unwrap_or_default() }
+    pub fn unwrap_text(outcome: Result<String, String>) -> String { outcome.unwrap_or_default() }
+    pub fn unwrap_text_list(outcome: Result<Vec<String>, String>) -> Vec<String> { outcome.unwrap_or_default() }
 
     pub fn seal_aes_gcm(
         key: Vec<u8>,
@@ -384,9 +366,17 @@ mod cryptography {
         Ok(out)
     }
 
-    pub fn zeroize_bytes(mut buffer: Vec<u8>) -> Vec<u8> {
+    pub fn zeroize_in_place(buffer: &mut Vec<u8>) {
         use zeroize::Zeroize as _;
-        buffer.as_mut_slice().zeroize(); buffer
+        let len = buffer.len();
+        buffer.zeroize();
+        ::std::sync::atomic::compiler_fence(::std::sync::atomic::Ordering::SeqCst);
+        buffer.resize(len, 0u8);
+    }
+
+    pub fn zeroize_bytes(mut buffer: Vec<u8>) -> Vec<u8> {
+        zeroize_in_place(&mut buffer);
+        buffer
     }
 
     pub fn derive_ed25519_public_key(seed: Vec<u8>) -> Result<Vec<u8>, String> {

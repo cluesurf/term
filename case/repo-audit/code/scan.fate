@@ -1,0 +1,750 @@
+# Pure capability-checked codebase policy auditor.
+#
+# Performs deterministic static auditing of `.fate` source trees
+# through a narrow read-only `source-reader` capability mask.
+# This module imports zero filesystem, network, clock, or
+# process modules and enforces refinement bounds on file count
+# and depth.
+
+load @fate/base/exception
+  find defect
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+  find sort
+
+load @fate/base/ordering
+  find from-texts
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find contains
+  find ends-with
+  find index-of
+  find rune-count
+  find split
+  find starts-with
+  find substring
+  find trim
+
+# Structured checked defect raised on policy bounds violations
+# via `halt audit-defect`.
+mold audit-defect, like defect
+  bind note, 'repository audit policy or source read failure'
+  bind mark, 400
+  link reason-code, like text
+  link target-path, like text
+  link detail, like text
+
+# Typed failure value carried inside `result` outcomes across
+# capability readers and CLI boundaries.
+form audit-failure
+  link reason-code, like text
+  link target-path, like text
+  link detail, like text
+
+# Narrow read-only capability interface for traversing and
+# reading `.fate` source files. Grants zero write, delete,
+# network, or subprocess authority.
+mask source-reader
+  task list-source-paths
+    take self
+    take root-path, like text
+    take maximum-depth, like number
+    like result list(text), audit-failure
+  task read-source-text
+    take self
+    take file-path, like text
+    like result text, audit-failure
+
+# Severity classification for one policy finding.
+form finding-severity
+  case violation
+  case warning
+  case notice
+
+# One deterministic policy finding located at a source file
+# line.
+form policy-finding
+  link file-path, like text
+  link line-number, like number
+  link rule-code, like text
+  link severity, like finding-severity
+  link summary, like text
+
+# Extracted declaration, import, capability, defect, and finding
+# summary for one audited `.fate` file.
+form file-inventory
+  link path, like text
+  link line-count, like number
+  link declarations, like list text
+  link imports, like list text
+  link required-effects, like list text
+  link checked-defects, like list text
+  link findings, like list policy-finding
+
+# Bounded policy configuration controlling an audit pass.
+form audit-policy
+  link maximum-files, like number
+  link maximum-depth, like number
+  link forbid-unsafe, like boolean
+  link forbid-inline-host, like boolean
+  link require-structured-halt, like boolean
+  link allowed-capabilities, like list text
+
+# Complete deterministic audit result across a source tree.
+form audit-report
+  link root-path, like text
+  link scanned-file-count, like number
+  link skipped-file-count, like number
+  link total-line-count, like number
+  link declaration-count, like number
+  link violation-count, like number
+  link warning-count, like number
+  link unique-capabilities, like list text
+  link files, like list file-inventory
+
+# Build a default audit policy that forbids unsafe escapes,
+# inline host blocks, and bare string halts.
+task default-audit-policy
+  like audit-policy
+  land is-above(back.maximum-files, 0)
+  land is-minimum(back.maximum-depth, 0)
+
+  flex empty-allowed, like list text
+    make list
+
+  back
+    make audit-policy
+      bind maximum-files, 500
+      bind maximum-depth, 8
+      bind forbid-unsafe, true
+      bind forbid-inline-host, true
+      bind require-structured-halt, true
+      bind allowed-capabilities, empty-allowed
+
+# Build a custom `audit-policy` record with explicit bounds.
+task make-audit-policy
+  take maximum-files, like number
+  take maximum-depth, like number
+  take forbid-unsafe, like boolean
+  take forbid-inline-host, like boolean
+  take require-structured-halt, like boolean
+  take allowed-capabilities, like list text
+  like audit-policy
+  land is-same(back.maximum-files, maximum-files)
+  land is-same(back.maximum-depth, maximum-depth)
+
+  back
+    make audit-policy
+      bind maximum-files
+      bind maximum-depth
+      bind forbid-unsafe
+      bind forbid-inline-host
+      bind require-structured-halt
+      bind allowed-capabilities
+
+# Build a typed `audit-failure` value.
+task make-audit-failure
+  take reason-code, like text
+  take target-path, like text
+  take detail, like text
+  like audit-failure
+
+  back
+    make audit-failure
+      bind reason-code
+      bind target-path
+      bind detail
+
+# Human-readable lowercase severity label via exhaustive `sift`.
+task severity-label
+  take severity, like finding-severity
+  like text
+
+  sift severity
+    case violation
+      back 'violation'
+    case warning
+      back 'warning'
+    case notice
+      back 'notice'
+
+# Validate refinement bounds on an `audit-policy`, returning a
+# typed `result` so callers can handle failures cleanly.
+task validate-audit-policy
+  take policy, like audit-policy
+  like result audit-policy, audit-failure
+
+  case is-maximum(policy.maximum-files, 0)
+    back
+      make error
+        bind value
+          make-audit-failure
+            bind reason-code, 'invalid-maximum-files'
+            bind target-path, ''
+            bind detail, 'maximum-files must be greater than zero'
+
+  case is-below(policy.maximum-depth, 0)
+    back
+      make error
+        bind value
+          make-audit-failure
+            bind reason-code, 'invalid-maximum-depth'
+            bind target-path, ''
+            bind detail, 'maximum-depth must be zero or greater'
+
+  back
+    make okay
+      bind value, policy
+
+# Validate policy bounds and halt with a structured checked
+# `audit-defect` if either refinement bound fails.
+task require-valid-policy
+  take policy, like audit-policy
+  like audit-policy
+
+  halt audit-defect
+
+  land is-above(back.maximum-files, 0)
+  land is-minimum(back.maximum-depth, 0)
+
+  case is-maximum(policy.maximum-files, 0)
+    halt audit-defect
+      bind reason-code, 'invalid-maximum-files'
+      bind target-path, ''
+      bind detail, 'maximum-files must be greater than zero'
+
+  case is-below(policy.maximum-depth, 0)
+    halt audit-defect
+      bind reason-code, 'invalid-maximum-depth'
+      bind target-path, ''
+      bind detail, 'maximum-depth must be zero or greater'
+
+  back policy
+
+# Clamp a discovered file count to the proven
+# `[0, maximum-files]` budget interval.
+task clamp-file-budget
+  take discovered-count, like number
+  take maximum-files, like number
+  lead is-minimum(discovered-count, 0)
+  lead is-above(maximum-files, 0)
+  like number
+  land is-minimum(back, 0)
+  land is-maximum(back, maximum-files)
+  land is-maximum(back, discovered-count)
+
+  case is-above(discovered-count, maximum-files)
+    back maximum-files
+
+  back discovered-count
+
+# Compute directory nesting depth for a normalized relative
+# path.
+task compute-relative-depth
+  take relative-path, like text
+  like number
+  land is-minimum(back, 0)
+
+  firm cleaned, relative-path.trim()
+
+  case is-absent(cleaned)
+    back 0
+
+  firm segments, split(cleaned, '/')
+  flex depth, 0
+
+  walk segments
+    take segment
+
+    firm keep-segment
+      and
+        is-present(segment)
+        is-different(segment, '.')
+
+    case keep-segment
+      save depth, add(depth, 1)
+
+  case is-above(depth, 0)
+    back subtract(depth, 1)
+
+  back 0
+
+task leading-spaces, mark private
+  take raw-line, like text
+  like number
+
+  firm trimmed, raw-line.trim()
+
+  case is-absent(trimmed)
+    back 0
+
+  firm offset, index-of(raw-line, trimmed)
+
+  case is-below(offset, 0)
+    back 0
+
+  back offset
+
+task extract-second-token, mark private
+  take trimmed-line, like text
+  like text
+
+  firm first-space, index-of(trimmed-line, ' ')
+
+  case is-below(first-space, 0)
+    back ''
+
+  firm tail
+    substring
+      bind value, trimmed-line
+      bind start-index, add(first-space, 1)
+      bind end-index, rune-count(trimmed-line)
+
+  firm cleaned, tail.trim()
+
+  case is-absent(cleaned)
+    back ''
+
+  firm parts, split(cleaned, ' ')
+  firm raw-token, parts.get(0)
+  firm comma-index, index-of(raw-token, ',')
+
+  case is-minimum(comma-index, 0)
+    back
+      substring
+        bind value, raw-token
+        bind start-index, 0
+        bind end-index, comma-index
+
+  back raw-token
+
+task is-declaration-head, mark private
+  take head-word, like text
+  like boolean
+
+  back
+    or
+      is-same(head-word, 'task')
+      is-same(head-word, 'form')
+      is-same(head-word, 'mold')
+      is-same(head-word, 'mask')
+      is-same(head-word, 'lace')
+      is-same(head-word, 'mine')
+      is-same(head-word, 'mint')
+      is-same(head-word, 'rule')
+
+task is-inline-host-line, mark private
+  take trimmed-line, like text
+  like boolean
+
+  back
+    or
+      is-same(trimmed-line, 'role rust')
+      is-same(trimmed-line, 'role typescript')
+      is-same(trimmed-line, 'role javascript')
+      is-same(trimmed-line, 'role swift')
+      is-same(trimmed-line, 'role kotlin')
+      is-same(trimmed-line, 'case node')
+      is-same(trimmed-line, 'case rust')
+      is-same(trimmed-line, 'case swift')
+      is-same(trimmed-line, 'case kotlin')
+
+task is-entry-task-name, mark private
+  take task-name, like text
+  like boolean
+
+  back
+    or
+      is-same(task-name, 'main')
+      is-same(task-name, 'boot')
+      is-same(task-name, 'start')
+      is-same(task-name, 'entry')
+
+task build-allowlist-table, mark private
+  take allowed-capabilities, like list text
+  like hash text, boolean
+
+  flex table, like hash text, boolean
+    make hash
+
+  walk allowed-capabilities
+    take capability
+
+    firm cleaned, capability.trim()
+
+    case is-present(cleaned)
+      save table.{cleaned}, true
+
+  back table
+
+# Shared O(1) insertion-order deduplicating text list safe under
+# Fate value semantics.
+form unique-text-bag, mark shared
+  link items, like list text
+  link seen, like hash text, boolean
+
+  task add
+    take self
+    take item, like text
+
+    firm is-new, and(is-present(item), not(self.seen.has(item)))
+
+    case is-new
+      self.seen.set(item, true)
+      self.items.push(item)
+
+task make-unique-text-bag, mark private
+  like unique-text-bag
+
+  flex items, like list text
+    make list
+
+  flex seen, like hash text, boolean
+    make hash
+
+  back
+    make unique-text-bag
+      bind items
+      bind seen
+
+task make-policy-finding, mark private
+  take file-path, like text
+  take line-number, like number
+  take rule-code, like text
+  take severity, like finding-severity
+  take summary, like text
+  like policy-finding
+
+  back
+    make policy-finding
+      bind file-path
+      bind line-number
+      bind rule-code
+      bind severity
+      bind summary
+
+# Analyze one `.fate` source file in a single linear O(N) pass
+# over its lines, extracting declarations, imports, required
+# capabilities, checked defects, and policy violations.
+task analyze-source-file
+  take file-path, like text
+  take source-text, like text
+  take policy, like audit-policy
+  like file-inventory
+
+  firm declarations, make-unique-text-bag()
+  firm imports, make-unique-text-bag()
+  firm required-effects, make-unique-text-bag()
+  firm checked-defects, make-unique-text-bag()
+
+  flex findings, like list policy-finding
+    make list
+
+  firm allowlist, build-allowlist-table(policy.allowed-capabilities)
+  firm enforce-allowlist, is-present(policy.allowed-capabilities)
+  firm source-lines, split(source-text, '\n')
+
+  flex line-number, 0
+  flex current-task, ''
+  flex in-mask-declaration, false
+
+  walk source-lines
+    take raw-line
+
+    save line-number, add(line-number, 1)
+    firm trimmed, raw-line.trim()
+
+    case or(is-absent(trimmed), starts-with(trimmed, '#'))
+      turn next
+
+    firm indent-width, leading-spaces(raw-line)
+    firm words, split(trimmed, ' ')
+    firm head-word, words.get(0)
+
+    case is-same(indent-width, 0)
+      save in-mask-declaration, is-same(head-word, 'mask')
+
+      fork
+        case is-same(head-word, 'task')
+          save current-task, extract-second-token(trimmed)
+        miss
+          save current-task, ''
+
+      case is-declaration-head(head-word)
+        firm declared-name, extract-second-token(trimmed)
+
+        case is-present(declared-name)
+          declarations.add('{head-word} {declared-name}')
+
+        firm is-defect-mold
+          and
+            is-same(head-word, 'mold')
+            contains(trimmed, 'like defect')
+
+        case is-defect-mold
+          checked-defects.add(declared-name)
+
+      case is-same(head-word, 'load')
+        firm module-path, extract-second-token(trimmed)
+
+        imports.add(module-path)
+
+    firm is-need-effect
+      and
+        is-above(indent-width, 0)
+        is-same(head-word, 'need')
+        not(in-mask-declaration)
+
+    case is-need-effect
+      firm capability-name, extract-second-token(trimmed)
+
+      firm is-real-capability
+        and
+          is-present(capability-name)
+          is-different(capability-name, 'true')
+          is-different(capability-name, 'false')
+
+      case is-real-capability
+        required-effects.add(capability-name)
+
+        firm disallowed-capability
+          and
+            enforce-allowlist
+            not(allowlist.has(capability-name))
+
+        case disallowed-capability
+          findings.push
+            make-policy-finding
+              bind file-path
+              bind line-number
+              bind rule-code, 'CAP004'
+              bind severity, make violation
+              bind summary
+                'capability "{capability-name}" is outside the allowed policy list'
+
+    case is-same(head-word, 'halt')
+      firm halt-target, extract-second-token(trimmed)
+
+      fork
+        case starts-with(halt-target, '\'')
+          case policy.require-structured-halt
+            findings.push
+              make-policy-finding
+                bind file-path
+                bind line-number
+                bind rule-code, 'CAP003'
+                bind severity, make violation
+                bind summary
+                  'bare string halt detected; declare a typed mold like defect instead'
+        miss
+          checked-defects.add(halt-target)
+
+    firm unsafe-violation
+      and
+        policy.forbid-unsafe
+        contains(trimmed, 'mark unsafe')
+
+    case unsafe-violation
+      findings.push
+        make-policy-finding
+          bind file-path
+          bind line-number
+          bind rule-code, 'CAP001'
+          bind severity, make violation
+          bind summary
+            'mark unsafe is forbidden by the active zero-unsafe audit policy'
+
+    firm inline-host-violation
+      and
+        policy.forbid-inline-host
+        is-inline-host-line(trimmed)
+
+    case inline-host-violation
+      findings.push
+        make-policy-finding
+          bind file-path
+          bind line-number
+          bind rule-code, 'CAP002'
+          bind severity, make violation
+          bind summary
+            'inline host escape "{trimmed}" is forbidden outside native runtime shims'
+
+    firm ambient-host-warning
+      and
+        starts-with(trimmed, 'feed host')
+        is-present(current-task)
+        not(is-entry-task-name(current-task))
+
+    case ambient-host-warning
+      findings.push
+        make-policy-finding
+          bind file-path
+          bind line-number
+          bind rule-code, 'CAP005'
+          bind severity, make warning
+          bind summary
+            'feed host belongs at entry points, not in task "{current-task}"'
+
+    case contains(trimmed, 'like dynamic')
+      findings.push
+        make-policy-finding
+          bind file-path
+          bind line-number
+          bind rule-code, 'CAP006'
+          bind severity, make warning
+          bind summary
+            'unchecked like dynamic weakens static capability and type guarantees'
+
+  back
+    make file-inventory
+      bind path, file-path
+      bind line-count, source-lines.length
+      bind declarations, declarations.items
+      bind imports, imports.items
+      bind required-effects, required-effects.items
+      bind checked-defects, checked-defects.items
+      bind findings
+
+# Walk and audit every `.fate` file supplied by the narrow
+# `source-reader` capability under the bounded `audit-policy`.
+task audit-repository
+  suit reader-type, need source-reader
+
+  need file/read
+
+  take reader, like reader-type
+  take root-path, like text
+  take policy, like audit-policy
+  lead is-above(policy.maximum-files, 0)
+  lead is-minimum(policy.maximum-depth, 0)
+  like result audit-report, audit-failure
+
+  firm listed
+    reader.list-source-paths
+      bind root-path
+      bind maximum-depth, policy.maximum-depth
+
+  sift listed
+    case error
+      take value, name list-defect
+
+      back
+        make error
+          bind value, list-defect
+
+    case okay
+      take value, name raw-paths
+
+      flex eligible-paths, like list text
+        make list
+
+      walk raw-paths
+        take candidate-path
+
+        firm within-policy
+          and
+            ends-with(candidate-path, '.fate')
+            is-maximum(compute-relative-depth(candidate-path), policy.maximum-depth)
+
+        case within-policy
+          eligible-paths.push(candidate-path)
+
+      firm sorted-paths, sort(eligible-paths, from-texts)
+      firm maximum-file-limit, policy.maximum-files
+
+      case is-maximum(maximum-file-limit, 0)
+        back
+          make error
+            bind value
+              make-audit-failure
+                bind reason-code, 'invalid-maximum-files'
+                bind target-path, root-path
+                bind detail, 'maximum-files must be greater than zero'
+
+      firm scan-budget
+        clamp-file-budget
+          bind discovered-count, sorted-paths.length
+          bind maximum-files, maximum-file-limit
+
+      firm skipped-file-count, subtract(sorted-paths.length, scan-budget)
+
+      flex files, like list file-inventory
+        make list
+
+      firm unique-capabilities, make-unique-text-bag()
+      flex total-line-count, 0
+      flex declaration-count, 0
+      flex violation-count, 0
+      flex warning-count, 0
+      flex index, 0
+
+      walk case, is-below(index, scan-budget)
+        hold is-minimum(index, 0)
+        hold is-maximum(index, scan-budget)
+        fall subtract(scan-budget, index)
+
+        firm current-path, sorted-paths.get(index)
+        firm source-outcome, reader.read-source-text(current-path)
+
+        sift source-outcome
+          case error
+            take value, name read-defect
+
+            back
+              make error
+                bind value, read-defect
+
+          case okay
+            take value, name source-text
+
+            firm inventory
+              analyze-source-file
+                bind file-path, current-path
+                bind source-text
+                bind policy
+
+            files.push(inventory)
+
+            save total-line-count, add(total-line-count, inventory.line-count)
+
+            save declaration-count
+              add(declaration-count, inventory.declarations.length)
+
+            walk inventory.required-effects
+              take capability
+
+              unique-capabilities.add(capability)
+
+            walk inventory.findings
+              take finding
+
+              sift finding.severity
+                case violation
+                  save violation-count, add(violation-count, 1)
+                case warning
+                  save warning-count, add(warning-count, 1)
+                case notice
+                  turn next
+
+        save index, add(index, 1)
+
+      back
+        make okay
+          bind value
+            make audit-report
+              bind root-path
+              bind scanned-file-count, files.length
+              bind skipped-file-count
+              bind total-line-count
+              bind declaration-count
+              bind violation-count
+              bind warning-count
+              bind unique-capabilities, sort(unique-capabilities.items, from-texts)
+              bind files

@@ -1,0 +1,526 @@
+# Machine-verified benchmark receipts (schema v1).
+#
+# Serializes and validates JSON benchmark receipts, synchronizes
+# `<!-- bench:begin <id> -->` Markdown tables, enforces
+# fail-closed privacy leak scanning (rejecting local home paths,
+# hostnames, and usernames), verifies liveness linearity
+# `T(10*iterations)/T(iterations) in [8.5, 11.5]` to catch
+# dead-code-eliminated dummy benchmarks, and rejects
+# cherry-picked table omissions.
+
+load @fate/base/cryptography/digest
+  find digest-sha256-text, name bench-receipt-sha256
+
+load @fate/base/float
+  find to-decimal, name bench-receipt-to-decimal
+  find to-number, name bench-receipt-to-number
+
+load @fate/base/json
+  find array-item, name bench-receipt-json-array-item
+  find array-size, name bench-receipt-json-array-size
+  find field-number, name bench-receipt-json-field-number
+  find field-text, name bench-receipt-json-field-text
+  find format, name bench-receipt-json-format
+  find from-number, name bench-receipt-json-number
+  find from-text, name bench-receipt-json-text
+  find get-field, name bench-receipt-json-get-field
+  find is-array, name bench-receipt-json-is-array
+  find make-array, name bench-receipt-json-array
+  find make-object, name bench-receipt-json-object
+  find parse, name bench-receipt-json-parse
+  find push-item, name bench-receipt-json-push
+  find set-field, name bench-receipt-json-set
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find contains, name bench-receipt-text-contains
+  find index-of, name bench-receipt-index-of
+  find rune-count, name bench-receipt-rune-count
+  find substring, name bench-receipt-substring
+  find to-lower-case, name bench-receipt-to-lower
+
+load @fate/base/text/number
+  find to-fixed, name bench-receipt-to-fixed
+
+# ---- Public forms ----
+
+form benchmark-receipt-workload
+  link name, like text
+  link iterations, like number
+  link base-nanoseconds, like number
+  link ten-x-nanoseconds, like number
+  link median-milliseconds, like float
+  link ops-per-second, like float
+  link stdout-sha256, like text
+
+form benchmark-receipt-v1
+  link schema-version, like number
+  link suite-id, like text
+  link toolchain-version, like text
+  link target-triple, like text
+  link workloads, like list benchmark-receipt-workload
+  link receipt-sha256, like text
+
+form benchmark-linearity-result
+  link workload, like text
+  link ratio, like float
+  link ok, like boolean
+  link reason, like text
+
+form benchmark-receipt-verification
+  link ok, like boolean
+  link schema-valid, like boolean
+  link privacy-clean, like boolean
+  link linearity-valid, like boolean
+  link completeness-valid, like boolean
+  link privacy-violations, like list text
+  link linearity-failures, like list benchmark-linearity-result
+  link omitted-workloads, like list text
+
+form benchmark-table-row-view, mark private
+  link name, like text
+  link iterations-text, like text
+  link median-text, like text
+  link ops-text, like text
+  link ratio-text, like text
+  link checksum-short, like text
+
+# ---- Liveness linearity gate ----
+
+# Verify `T(10 * iterations) / T(iterations) in [8.5, 11.5]`.
+# Dead-code-eliminated dummy benchmarks stay near 1.0x and fail
+# closed.
+task check-liveness-linearity
+  take workload, like text
+  take base-nanoseconds, like number
+  take ten-x-nanoseconds, like number
+  like benchmark-linearity-result
+
+  case is-maximum(base-nanoseconds, 0)
+    back
+      make benchmark-linearity-result
+        bind workload
+        bind ratio, 0.0
+        bind ok, false
+        bind reason, 'base timing must be strictly positive'
+
+  firm ratio
+    divide bench-receipt-to-decimal(ten-x-nanoseconds)
+      bench-receipt-to-decimal(base-nanoseconds)
+
+  firm ok
+    and
+      is-minimum(ratio, 8.5)
+      is-maximum(ratio, 11.5)
+
+  flex reason, 'ok'
+
+  case not(ok)
+    save reason
+      'linearity ratio {bench-receipt-to-fixed(ratio, 2)} outside [8.50, 11.50]'
+
+  back
+    make benchmark-linearity-result
+      bind workload
+      bind ratio
+      bind ok
+      bind reason
+
+# ---- Fail-closed privacy leak scanner ----
+
+# Scan a serialized receipt or Markdown table for local home
+# directories, hostnames, usernames, or private worktree paths.
+# Patterns are assembled cleanly so the detector itself never
+# embeds literal local paths.
+task scan-receipt-privacy-leaks
+  take content, like text
+  like list text
+
+  flex violations, like list text
+    make list
+
+  firm lowered, bench-receipt-to-lower(content)
+  firm slash, '/'
+  firm backslash, '\\'
+  firm mac-users-prefix, '{slash}users{slash}'
+  firm linux-home-prefix, '{slash}home{slash}'
+  firm win-users-prefix, ':{backslash}users{backslash}'
+  firm local-mdns-suffix, '.local'
+  firm macbook-token, 'macbook-pro'
+  firm macmini-token, 'mac-mini'
+  firm worktree-token, '.worktree{slash}'
+  firm user-env-token, 'user='
+  firm username-env-token, 'username='
+
+  case bench-receipt-text-contains(lowered, mac-users-prefix)
+    violations.push('detected macOS user home path')
+
+  case bench-receipt-text-contains(lowered, linux-home-prefix)
+    violations.push('detected Linux user home path')
+
+  case bench-receipt-text-contains(lowered, win-users-prefix)
+    violations.push('detected Windows user home path')
+
+  case bench-receipt-text-contains(lowered, local-mdns-suffix)
+    violations.push('detected local mDNS hostname')
+
+  case bench-receipt-text-contains(lowered, macbook-token)
+    violations.push('detected local laptop hostname')
+
+  case bench-receipt-text-contains(lowered, macmini-token)
+    violations.push('detected local build-host hostname')
+
+  case bench-receipt-text-contains(lowered, worktree-token)
+    violations.push('detected local git worktree path')
+
+  case
+    or
+      bench-receipt-text-contains(lowered, user-env-token)
+      bench-receipt-text-contains(lowered, username-env-token)
+
+    violations.push('detected environment username leak')
+
+  back violations
+
+# ---- Schema-v1 JSON writer and reader ----
+
+task compute-receipt-digest, mark private
+  take suite-id, like text
+  take toolchain-version, like text
+  take target-triple, like text
+  take workloads, like list benchmark-receipt-workload
+  like text
+
+  flex summary-parts, like list text
+    make list
+
+  walk workloads
+    take item
+
+    summary-parts.push '{item.name}:{item.iterations}:{item.base-nanoseconds}:{item.ten-x-nanoseconds}:{item.stdout-sha256}'
+
+  firm payload
+    'v1|{suite-id}|{toolchain-version}|{target-triple}|{summary-parts.length}'
+
+  back bench-receipt-sha256(payload)
+
+task make-benchmark-receipt-v1
+  take suite-id, like text
+  take toolchain-version, like text
+  take target-triple, like text
+  take workloads, like list benchmark-receipt-workload
+  like benchmark-receipt-v1
+
+  firm digest
+    compute-receipt-digest
+      bind suite-id
+      bind toolchain-version
+      bind target-triple
+      bind workloads
+
+  back
+    make benchmark-receipt-v1
+      bind schema-version, 1
+      bind suite-id
+      bind toolchain-version
+      bind target-triple
+      bind workloads
+      bind receipt-sha256, digest
+
+task write-benchmark-receipt-json
+  take receipt, like benchmark-receipt-v1
+  like text
+
+  firm root, bench-receipt-json-object()
+
+  bench-receipt-json-set
+    bind value, root
+    bind key, 'schema_version'
+    bind field, bench-receipt-json-number(receipt.schema-version)
+
+  bench-receipt-json-set
+    bind value, root
+    bind key, 'suite_id'
+    bind field, bench-receipt-json-text(receipt.suite-id)
+
+  bench-receipt-json-set
+    bind value, root
+    bind key, 'toolchain_version'
+    bind field, bench-receipt-json-text(receipt.toolchain-version)
+
+  bench-receipt-json-set
+    bind value, root
+    bind key, 'target_triple'
+    bind field, bench-receipt-json-text(receipt.target-triple)
+
+  bench-receipt-json-set
+    bind value, root
+    bind key, 'receipt_sha256'
+    bind field, bench-receipt-json-text(receipt.receipt-sha256)
+
+  firm arr, bench-receipt-json-array()
+
+  walk receipt.workloads
+    take item
+
+    firm obj, bench-receipt-json-object()
+
+    bench-receipt-json-set
+      bind value, obj
+      bind key, 'name'
+      bind field, bench-receipt-json-text(item.name)
+
+    bench-receipt-json-set
+      bind value, obj
+      bind key, 'iterations'
+      bind field, bench-receipt-json-number(item.iterations)
+
+    bench-receipt-json-set
+      bind value, obj
+      bind key, 'base_nanoseconds'
+      bind field, bench-receipt-json-number(item.base-nanoseconds)
+
+    bench-receipt-json-set
+      bind value, obj
+      bind key, 'ten_x_nanoseconds'
+      bind field, bench-receipt-json-number(item.ten-x-nanoseconds)
+
+    bench-receipt-json-set
+      bind value, obj
+      bind key, 'median_milliseconds'
+      bind field, bench-receipt-json-number(item.median-milliseconds)
+
+    bench-receipt-json-set
+      bind value, obj
+      bind key, 'ops_per_second'
+      bind field, bench-receipt-json-number(item.ops-per-second)
+
+    bench-receipt-json-set
+      bind value, obj
+      bind key, 'stdout_sha256'
+      bind field, bench-receipt-json-text(item.stdout-sha256)
+
+    bench-receipt-json-push(arr, obj)
+
+  bench-receipt-json-set
+    bind value, root
+    bind key, 'workloads'
+    bind field, arr
+
+  back bench-receipt-json-format(root)
+
+task parse-benchmark-receipt-json
+  take raw-json, like text
+  like benchmark-receipt-v1
+
+  firm parsed, bench-receipt-json-parse(raw-json)
+  firm raw-workloads, bench-receipt-json-get-field(parsed, 'workloads')
+
+  flex workloads, like list benchmark-receipt-workload
+    make list
+
+  case bench-receipt-json-is-array(raw-workloads)
+    firm count, bench-receipt-json-array-size(raw-workloads)
+    flex index, 0
+
+    walk case, is-below(index, count)
+      firm node, bench-receipt-json-array-item(raw-workloads, index)
+
+      workloads.push
+        make benchmark-receipt-workload
+          bind name, bench-receipt-json-field-text(node, 'name')
+          bind iterations
+            bench-receipt-to-number
+              bench-receipt-json-field-number(node, 'iterations')
+          bind base-nanoseconds
+            bench-receipt-to-number
+              bench-receipt-json-field-number(node, 'base_nanoseconds')
+          bind ten-x-nanoseconds
+            bench-receipt-to-number
+              bench-receipt-json-field-number(node, 'ten_x_nanoseconds')
+          bind median-milliseconds
+            bench-receipt-json-field-number(node, 'median_milliseconds')
+          bind ops-per-second
+            bench-receipt-json-field-number(node, 'ops_per_second')
+          bind stdout-sha256, bench-receipt-json-field-text(node, 'stdout_sha256')
+
+      save index, add(index, 1)
+
+  back
+    make benchmark-receipt-v1
+      bind schema-version
+        bench-receipt-to-number
+          bench-receipt-json-field-number(parsed, 'schema_version')
+      bind suite-id, bench-receipt-json-field-text(parsed, 'suite_id')
+      bind toolchain-version
+        bench-receipt-json-field-text(parsed, 'toolchain_version')
+      bind target-triple
+        bench-receipt-json-field-text(parsed, 'target_triple')
+      bind workloads
+      bind receipt-sha256
+        bench-receipt-json-field-text(parsed, 'receipt_sha256')
+
+# ---- Declarative `lace` Markdown table renderer & marker sync ----
+
+lace benchmark-markdown-table-lace, mark private
+  take rows, like list benchmark-table-row-view
+
+  '| Workload | Iterations | Median (ms) | Ops/sec | 10x Linearity | Stdout SHA-256 |'
+  line
+  '| --- | ---: | ---: | ---: | ---: | --- |'
+  line
+  walk rows
+    take row
+
+    '| {row.name} | {row.iterations-text} | {row.median-text} | {row.ops-text} | {row.ratio-text}x | `{row.checksum-short}` |'
+    line
+
+task render-benchmark-markdown-table
+  take receipt, like benchmark-receipt-v1
+  like text
+
+  flex rows, like list benchmark-table-row-view
+    make list
+
+  walk receipt.workloads
+    take item
+
+    firm linearity
+      check-liveness-linearity
+        bind workload, item.name
+        bind base-nanoseconds, item.base-nanoseconds
+        bind ten-x-nanoseconds, item.ten-x-nanoseconds
+
+    flex short-hash, item.stdout-sha256
+
+    case is-above(bench-receipt-rune-count(short-hash), 12)
+      save short-hash
+        bench-receipt-substring
+          bind value, short-hash
+          bind start-index, 0
+          bind end-index, 12
+
+    rows.push
+      make benchmark-table-row-view
+        bind name, item.name
+        bind iterations-text, '{item.iterations}'
+        bind median-text, bench-receipt-to-fixed(item.median-milliseconds, 3)
+        bind ops-text, bench-receipt-to-fixed(item.ops-per-second, 1)
+        bind ratio-text, bench-receipt-to-fixed(linearity.ratio, 2)
+        bind checksum-short, short-hash
+
+  firm rendered
+    lace
+      benchmark-markdown-table-lace(rows)
+
+  back rendered
+
+# Synchronize the table strictly between
+# `<!-- bench:begin <table-id> -->` and
+# `<!-- bench:end <table-id> -->` markers inside `markdown`.
+task sync-markdown-benchmark-table
+  take markdown, like text
+  take table-id, like text
+  take receipt, like benchmark-receipt-v1
+  like text
+
+  firm begin-marker, '<!-- bench:begin {table-id} -->'
+  firm end-marker, '<!-- bench:end {table-id} -->'
+  firm begin-index, bench-receipt-index-of(markdown, begin-marker)
+  firm end-index, bench-receipt-index-of(markdown, end-marker)
+
+  case
+    or
+      is-below(begin-index, 0)
+      is-below(end-index, begin-index)
+
+    back markdown
+
+  firm after-begin
+    add(begin-index, bench-receipt-rune-count(begin-marker))
+
+  firm prefix
+    bench-receipt-substring
+      bind value, markdown
+      bind start-index, 0
+      bind end-index, after-begin
+
+  firm suffix, bench-receipt-substring(markdown, end-index)
+  firm table, render-benchmark-markdown-table(receipt)
+
+  back '{prefix}\n{table}{suffix}'
+
+# ---- End-to-end receipt & anti-cherry-pick verifier ----
+
+# Verify schema v1, privacy cleanliness, liveness linearity on
+# every workload, and anti-cherry-picking (every measured
+# workload in `receipt` MUST appear in `rendered-markdown`).
+task verify-benchmark-receipt-and-table
+  take receipt, like benchmark-receipt-v1
+  take rendered-markdown, like text
+  like benchmark-receipt-verification
+
+  firm schema-valid
+    and
+      is-equal(receipt.schema-version, 1)
+      is-present(receipt.suite-id)
+      is-above(receipt.workloads.length, 0)
+
+  firm serialized, write-benchmark-receipt-json(receipt)
+  firm receipt-leaks, scan-receipt-privacy-leaks(serialized)
+  firm table-leaks, scan-receipt-privacy-leaks(rendered-markdown)
+
+  flex privacy-violations, like list text
+    make list
+
+  walk receipt-leaks
+    take leak
+
+    privacy-violations.push('receipt: {leak}')
+
+  walk table-leaks
+    take leak
+
+    privacy-violations.push('markdown: {leak}')
+
+  flex linearity-failures, like list benchmark-linearity-result
+    make list
+
+  flex omitted-workloads, like list text
+    make list
+
+  walk receipt.workloads
+    take item
+
+    firm lin
+      check-liveness-linearity
+        bind workload, item.name
+        bind base-nanoseconds, item.base-nanoseconds
+        bind ten-x-nanoseconds, item.ten-x-nanoseconds
+
+    case not(lin.ok)
+      linearity-failures.push(lin)
+
+    case
+      not(bench-receipt-text-contains(rendered-markdown, '| {item.name} |'))
+      omitted-workloads.push(item.name)
+
+  firm privacy-clean, is-equal(privacy-violations.length, 0)
+  firm linearity-valid, is-equal(linearity-failures.length, 0)
+  firm completeness-valid, is-equal(omitted-workloads.length, 0)
+
+  firm ok
+    and(schema-valid, privacy-clean, linearity-valid, completeness-valid)
+
+  back
+    make benchmark-receipt-verification
+      bind ok
+      bind schema-valid
+      bind privacy-clean
+      bind linearity-valid
+      bind completeness-valid
+      bind privacy-violations
+      bind linearity-failures
+      bind omitted-workloads

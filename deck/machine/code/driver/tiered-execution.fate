@@ -1,0 +1,739 @@
+# Three-Tier Native Execution Ladder for `@fate/machine`.
+#
+# Unifies instant IR evaluation, fast direct-native development
+# compilation, and full optimizing release compilation under one
+# canonical ABI contract:
+#
+#   1. `tier-zero-vm`: instant Region-SSA TIR interpretation for
+#      pure, compile-time, and unit verification with zero native
+#      compilation latency.
+#   2. `tier-one-dev-native`: fast direct-native AArch64 / x86-64
+#      compilation (`compile-mode.fast`, Tier 0 LSRA) linked
+#      against a precompiled content-addressed
+#      `libfate_base_dev-<digest>.{dylib,so}` standard-library
+#      cache, bypassing external toolchain rebuilds on dev edits.
+#   3. `tier-two-optimizing`: full Region-SSA optimization and
+#      Tier 1 coalescing register allocation gated by all four
+#      independent translation-validation checkers
+#      (`verify-ir-ownership`, `check-rename`, `check-reshape`,
+#      `check-regalloc`). Any checker `mismatch` automatically
+#      falls back fail-closed to `tier-one-dev-native` on the
+#      unoptimized baseline module sharing the identical ABI.
+
+load @fate/base/cryptography/digest
+  find digest-sha256-text
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/path
+  find join, name tiered-path-join
+
+load @fate/base/text
+  find contains, name tiered-text-contains
+  find substring, name tiered-text-slice
+
+load @fate/machine/driver/compile
+  find compile-tir-to-machine
+  find fast-machine-compile-options
+  find machine-compile-options
+  find machine-compile-result
+  find release-machine-compile-options
+
+load @fate/machine/lir/form
+  find target-by-name
+  find target-spec
+
+load @fate/machine/optimize/check-rename
+  find verify-ssa-renaming-module
+
+load @fate/machine/optimize/check-reshape
+  find check-cfg-reshape-module
+
+load @fate/machine/optimize/validation
+  find combine-validation-verdicts
+  find make-mismatch-verdict
+  find make-valid-verdict
+  find validation-verdict
+  find validation-verdict-is-valid
+  find validation-verdict-reason
+
+load @fate/machine/optimize/verify-ir-ownership
+  find verify-tir-ownership-module
+
+load @fate/machine/tir/eval
+  find eval-tir-module-with-limits
+  find tir-eval-result
+  find tir-runtime-value
+
+load @fate/machine/tir/form
+  find tir-module
+
+load @fate/machine/tir/pass
+  find optimize-tir-module-with-report
+
+# The three execution tiers sharing one canonical ABI.
+form execution-tier
+  case tier-zero-vm
+  case tier-one-dev-native
+  case tier-two-optimizing
+
+# Canonical ABI identity shared across `tier-zero-vm`,
+# `tier-one-dev-native`, and `tier-two-optimizing`.
+form canonical-abi-contract
+  link target-name, like text
+  link pointer-width, like number
+  link stack-alignment, like number
+  link calling-convention-label, like text
+  link dynamic-library-extension, like text
+  link abi-digest, like text
+
+# One content-addressed precompiled development stdlib artifact
+# (`libfate_base_dev-<digest>.{dylib,so}`).
+form base-dev-library-entry
+  link digest, like text
+  link file-name, like text
+  link cache-relative-path, like text
+  link target-name, like text
+  link abi-digest, like text
+  link cache-hit, like boolean
+
+# Persistent content-addressed registry of precompiled
+# development standard-library dynamic artifacts.
+form base-dev-library-cache
+  link cache-directory, like text
+  link entries, like hash text, base-dev-library-entry
+  link hit-count, like number
+  link miss-count, like number
+
+# Return value of resolving or populating one dev stdlib cache
+# entry (returns updated cache by value for value semantics).
+form dev-stdlib-lookup-result
+  link entry, like base-dev-library-entry
+  link cache, like base-dev-library-cache
+
+# Input request describing how to plan or execute one TIR module
+# on the three-tier ladder.
+form tiered-execution-request
+  link requested-tier, like execution-tier
+  link target-name, like text
+  link entry-name, like text
+  link is-pure-unit, like boolean
+  link is-comptime, like boolean
+  link stdlib-source-digest, like text
+  link compiler-digest, like text
+  link enable-translation-validation, like boolean
+  link vm-arguments, like list tir-runtime-value
+  link vm-step-limit, like number
+  link vm-depth-limit, like number
+
+# Deterministic execution plan emitted before execution.
+form tiered-execution-plan
+  link selected-tier, like execution-tier
+  link abi, like canonical-abi-contract
+  link base-library, like maybe base-dev-library-entry
+  link bypasses-external-toolchain, like boolean
+  link validation-enabled, like boolean
+  link rationale, like text
+
+# Full outcome of executing a module through the three-tier
+# ladder, including automatic fail-closed fallback provenance.
+form tiered-execution-outcome
+  link ok, like boolean
+  link requested-tier, like execution-tier
+  link executed-tier, like execution-tier
+  link fell-back-to-baseline, like boolean
+  link fallback-reason, like text
+  link abi, like canonical-abi-contract
+  link base-library, like maybe base-dev-library-entry
+  link validation-verdict, like validation-verdict
+  link vm-result, like maybe tir-eval-result
+  link native-result, like maybe machine-compile-result
+  link updated-cache, like base-dev-library-cache
+  link diagnostics, like list text
+
+# ---- Canonical ABI & Dev Stdlib Cache Helpers ----
+
+# Return the canonical label for an `execution-tier`.
+task execution-tier-name
+  take tier, like execution-tier
+  like text
+
+  sift tier
+    case tier-zero-vm
+      back 'tier-zero-vm'
+    case tier-one-dev-native
+      back 'tier-one-dev-native'
+    case tier-two-optimizing
+      back 'tier-two-optimizing'
+
+# Return the platform dynamic-library suffix (`dylib`, `so`, or
+# `dll`) for `target-name`.
+task dev-stdlib-extension-for-target
+  take target-name, like text
+  like text
+
+  case tiered-text-contains(target-name, 'darwin')
+    back 'dylib'
+  case tiered-text-contains(target-name, 'windows')
+    back 'dll'
+
+  back 'so'
+
+task calling-convention-for-target, mark private
+  take target-name, like text
+  like text
+
+  sift target-name
+    case 'aarch64-darwin'
+      back 'apple-arm64'
+    case 'aarch64-linux'
+      back 'aapcs64'
+    case 'x86-64-linux'
+      back 'sysv-amd64'
+    case 'x86-64-darwin'
+      back 'sysv-amd64'
+    case 'x86-64-windows'
+      back 'win64'
+    case 'wasm32'
+      back 'wasm-c'
+    miss back 'sysv-amd64'
+
+# Build the single canonical ABI contract shared across all
+# three tiers for `target-name`.
+task canonical-abi-for-target
+  take target-name, like text
+  like canonical-abi-contract
+
+  flex pointer-width, 64
+  flex stack-alignment, 16
+  firm maybe-target, target-by-name(target-name)
+
+  sift maybe-target
+    case some
+      take value, name spec
+
+      save pointer-width, spec.pointer-width
+      save stack-alignment, spec.stack-alignment
+
+    case none
+      save pointer-width, 64
+      save stack-alignment, 16
+
+  firm cc-label, calling-convention-for-target(target-name)
+  firm extension, dev-stdlib-extension-for-target(target-name)
+
+  firm digest-payload
+    'fate-abi-v1|{target-name}|{pointer-width}|{stack-alignment}|{cc-label}'
+
+  firm full-digest, digest-sha256-text(digest-payload)
+
+  firm short-digest
+    tiered-text-slice
+      bind value, full-digest
+      bind start-index, 0
+      bind end-index, 16
+
+  back
+    make canonical-abi-contract
+      bind target-name
+      bind pointer-width
+      bind stack-alignment
+      bind calling-convention-label, cc-label
+      bind dynamic-library-extension, extension
+      bind abi-digest, short-digest
+
+# Compute the deterministic 16-hex content digest for the
+# precompiled `libfate_base_dev-<digest>.{dylib,so}` artifact.
+task compute-dev-stdlib-digest
+  take stdlib-source-digest, like text
+  take compiler-digest, like text
+  take abi, like canonical-abi-contract
+  like text
+
+  firm payload
+    'fate-base-dev-v1|{stdlib-source-digest}|{compiler-digest}|{abi.target-name}|{abi.abi-digest}'
+
+  firm full-hash, digest-sha256-text(payload)
+
+  back
+    tiered-text-slice
+      bind value, full-hash
+      bind start-index, 0
+      bind end-index, 16
+
+# Construct an empty `base-dev-library-cache` rooted at
+# `cache-directory`.
+task make-base-dev-library-cache
+  take cache-directory, like text
+  like base-dev-library-cache
+
+  flex empty-entries, like hash text, base-dev-library-entry
+    make hash
+
+  back
+    make base-dev-library-cache
+      bind cache-directory
+      bind entries, empty-entries
+      bind hit-count, 0
+      bind miss-count, 0
+
+# Resolve (or register on miss) the content-addressed
+# `libfate_base_dev-<digest>.{dylib,so}` stdlib cache artifact.
+task resolve-dev-stdlib-library
+  take cache, like base-dev-library-cache
+  take target-name, like text
+  take stdlib-source-digest, like text
+  take compiler-digest, like text
+  like dev-stdlib-lookup-result
+
+  firm abi, canonical-abi-for-target(target-name)
+
+  firm digest
+    compute-dev-stdlib-digest
+      bind stdlib-source-digest
+      bind compiler-digest
+      bind abi
+
+  firm file-name
+    'libfate_base_dev-{digest}.{abi.dynamic-library-extension}'
+
+  firm relative-path, tiered-path-join(cache.cache-directory, file-name)
+
+  flex updated-entries, like hash text, base-dev-library-entry
+    make hash
+
+  walk cache.entries.keys()
+    take key
+
+    firm fallback-entry
+      make base-dev-library-entry
+        bind digest, ''
+        bind file-name, ''
+        bind cache-relative-path, ''
+        bind target-name, ''
+        bind abi-digest, ''
+        bind cache-hit, false
+
+    updated-entries.set(key, cache.entries.get-or(key, fallback-entry))
+
+  case updated-entries.has(digest)
+    firm fallback-hit
+      make base-dev-library-entry
+        bind digest
+        bind file-name
+        bind cache-relative-path, relative-path
+        bind target-name
+        bind abi-digest, abi.abi-digest
+        bind cache-hit, true
+
+    firm existing, updated-entries.get-or(digest, fallback-hit)
+
+    firm hit-entry
+      make base-dev-library-entry
+        bind digest, existing.digest
+        bind file-name, existing.file-name
+        bind cache-relative-path, existing.cache-relative-path
+        bind target-name, existing.target-name
+        bind abi-digest, existing.abi-digest
+        bind cache-hit, true
+
+    firm next-cache
+      make base-dev-library-cache
+        bind cache-directory, cache.cache-directory
+        bind entries, updated-entries
+        bind hit-count, add(cache.hit-count, 1)
+        bind miss-count, cache.miss-count
+
+    back
+      make dev-stdlib-lookup-result
+        bind entry, hit-entry
+        bind cache, next-cache
+
+  firm fresh-entry
+    make base-dev-library-entry
+      bind digest
+      bind file-name
+      bind cache-relative-path, relative-path
+      bind target-name
+      bind abi-digest, abi.abi-digest
+      bind cache-hit, false
+
+  updated-entries.set(digest, fresh-entry)
+
+  firm next-cache
+    make base-dev-library-cache
+      bind cache-directory, cache.cache-directory
+      bind entries, updated-entries
+      bind hit-count, cache.hit-count
+      bind miss-count, add(cache.miss-count, 1)
+
+  back
+    make dev-stdlib-lookup-result
+      bind entry, fresh-entry
+      bind cache, next-cache
+
+# Construct a default `tiered-execution-request` for one tier
+# and target triple.
+task default-tiered-execution-request
+  take tier, like execution-tier
+  take target-name, like text
+  take entry-name, like text
+  like tiered-execution-request
+
+  flex empty-args, like list tir-runtime-value
+    make list
+
+  back
+    make tiered-execution-request
+      bind requested-tier, tier
+      bind target-name
+      bind entry-name
+      bind is-pure-unit, false
+      bind is-comptime, false
+      bind stdlib-source-digest, 'base-stdlib-v1'
+      bind compiler-digest, 'fate-compiler-v1'
+      bind enable-translation-validation, true
+      bind vm-arguments, empty-args
+      bind vm-step-limit, 200000
+      bind vm-depth-limit, 256
+
+# ---- Planner & Fail-Closed Validation Gate ----
+
+# Plan execution across the three-tier ladder sharing one
+# canonical ABI contract. Pure compile-time checks automatically
+# route to `tier-zero-vm`; direct dev native links against the
+# precompiled content-addressed `libfate_base_dev` cache;
+# optimizing builds activate full translation validation.
+task plan-tiered-execution
+  take request, like tiered-execution-request
+  take cache, like base-dev-library-cache
+  like tiered-execution-plan
+
+  firm abi, canonical-abi-for-target(request.target-name)
+
+  firm no-lib, like maybe base-dev-library-entry
+    make none
+
+  case request.is-comptime
+    back
+      make tiered-execution-plan
+        bind selected-tier, make execution-tier.tier-zero-vm
+        bind abi
+        bind base-library, no-lib
+        bind bypasses-external-toolchain, true
+        bind validation-enabled, request.enable-translation-validation
+        bind rationale, 'comptime evaluation routed to instant tier-zero-vm'
+
+  sift request.requested-tier
+    case tier-zero-vm
+      back
+        make tiered-execution-plan
+          bind selected-tier, make execution-tier.tier-zero-vm
+          bind abi
+          bind base-library, no-lib
+          bind bypasses-external-toolchain, true
+          bind validation-enabled, request.enable-translation-validation
+          bind rationale, 'pure unit check routed to instant tier-zero-vm'
+
+    case tier-one-dev-native
+      firm lookup
+        resolve-dev-stdlib-library
+          bind cache
+          bind target-name, request.target-name
+          bind stdlib-source-digest, request.stdlib-source-digest
+          bind compiler-digest, request.compiler-digest
+
+      back
+        make tiered-execution-plan
+          bind selected-tier, make execution-tier.tier-one-dev-native
+          bind abi
+          bind base-library, make some, lookup.entry
+          bind bypasses-external-toolchain, true
+          bind validation-enabled, request.enable-translation-validation
+          bind rationale
+            'direct-native dev tier linked against {lookup.entry.file-name}'
+
+    case tier-two-optimizing
+      firm lookup
+        resolve-dev-stdlib-library
+          bind cache
+          bind target-name, request.target-name
+          bind stdlib-source-digest, request.stdlib-source-digest
+          bind compiler-digest, request.compiler-digest
+
+      back
+        make tiered-execution-plan
+          bind selected-tier, make execution-tier.tier-two-optimizing
+          bind abi
+          bind base-library, make some, lookup.entry
+          bind bypasses-external-toolchain, true
+          bind validation-enabled, request.enable-translation-validation
+          bind rationale
+            'optimizing tier with fail-closed translation validation and baseline fallback'
+
+# Run all TIR-level translation-validation and IR ownership
+# checkers on `(before-module, after-module)` fail-closed.
+task validate-optimized-tir-pipeline
+  take before-module, like tir-module
+  take after-module, like tir-module
+  like validation-verdict
+
+  firm ownership-verdict, verify-tir-ownership-module(after-module)
+  firm rename-verdict, verify-ssa-renaming-module(after-module)
+
+  firm reshape-verdict
+    check-cfg-reshape-module(before-module, after-module)
+
+  firm partial
+    combine-validation-verdicts(ownership-verdict, rename-verdict)
+
+  back combine-validation-verdicts(partial, reshape-verdict)
+
+task build-dev-native-options, mark private
+  take target-name, like text
+  take entry-name, like text
+  like machine-compile-options
+
+  firm base-opts, fast-machine-compile-options(target-name)
+
+  back
+    make machine-compile-options
+      bind target-name
+      bind tier, 0
+      bind entry-name
+      bind emit-asm, base-opts.emit-asm
+      bind hot-patch-slots, base-opts.hot-patch-slots
+      bind tiny-elf, base-opts.tiny-elf
+      bind profile, base-opts.profile
+      bind mode, base-opts.mode
+
+task build-release-native-options, mark private
+  take target-name, like text
+  take entry-name, like text
+  like machine-compile-options
+
+  firm base-opts, release-machine-compile-options(target-name)
+
+  back
+    make machine-compile-options
+      bind target-name
+      bind tier, 1
+      bind entry-name
+      bind emit-asm, base-opts.emit-asm
+      bind hot-patch-slots, base-opts.hot-patch-slots
+      bind tiny-elf, base-opts.tiny-elf
+      bind profile, base-opts.profile
+      bind mode, base-opts.mode
+
+# Execute a `tier-two-optimizing` candidate `(baseline-module,
+# candidate-optimized-module)` through the full validation gate:
+# if any checker returns `mismatch`, automatically fall back to
+# `tier-one-dev-native` compiling `baseline-module` under the
+# exact same canonical ABI.
+task execute-tiered-with-candidate
+  take baseline-module, like tir-module
+  take candidate-optimized-module, like tir-module
+  take request, like tiered-execution-request
+  take cache, like base-dev-library-cache
+  like tiered-execution-outcome
+
+  firm abi, canonical-abi-for-target(request.target-name)
+
+  firm no-vm, like maybe tir-eval-result
+    make none
+
+  firm lookup
+    resolve-dev-stdlib-library
+      bind cache
+      bind target-name, request.target-name
+      bind stdlib-source-digest, request.stdlib-source-digest
+      bind compiler-digest, request.compiler-digest
+
+  flex diagnostics, like list text
+    make list
+
+  flex verdict, make-valid-verdict()
+
+  case request.enable-translation-validation
+    save verdict
+      validate-optimized-tir-pipeline baseline-module
+        candidate-optimized-module
+
+  case not(validation-verdict-is-valid(verdict))
+    firm reason, validation-verdict-reason(verdict)
+
+    diagnostics.push 'translation-validation mismatch: {reason}; falling back to tier-one-dev-native baseline'
+
+    firm dev-opts
+      build-dev-native-options(request.target-name, request.entry-name)
+
+    firm baseline-result, compile-tir-to-machine(baseline-module, dev-opts)
+
+    walk baseline-result.diagnostics
+      take item
+
+      diagnostics.push(item)
+
+    back
+      make tiered-execution-outcome
+        bind ok, baseline-result.ok
+        bind requested-tier, make execution-tier.tier-two-optimizing
+        bind executed-tier, make execution-tier.tier-one-dev-native
+        bind fell-back-to-baseline, true
+        bind fallback-reason, reason
+        bind abi
+        bind base-library, make some, lookup.entry
+        bind validation-verdict, verdict
+        bind vm-result, no-vm
+        bind native-result, make some, baseline-result
+        bind updated-cache, lookup.cache
+        bind diagnostics
+
+  firm opt-opts
+    build-release-native-options(request.target-name, request.entry-name)
+
+  firm opt-result
+    compile-tir-to-machine(candidate-optimized-module, opt-opts)
+
+  walk opt-result.diagnostics
+    take item
+
+    diagnostics.push(item)
+
+  back
+    make tiered-execution-outcome
+      bind ok, opt-result.ok
+      bind requested-tier, make execution-tier.tier-two-optimizing
+      bind executed-tier, make execution-tier.tier-two-optimizing
+      bind fell-back-to-baseline, false
+      bind fallback-reason, ''
+      bind abi
+      bind base-library, make some, lookup.entry
+      bind validation-verdict, verdict
+      bind vm-result, no-vm
+      bind native-result, make some, opt-result
+      bind updated-cache, lookup.cache
+      bind diagnostics
+
+# Execute `module` end to end through the selected tier on the
+# three-tier execution ladder (`tier-zero-vm`,
+# `tier-one-dev-native`, or `tier-two-optimizing`).
+task execute-tiered-module
+  take module, like tir-module
+  take request, like tiered-execution-request
+  take cache, like base-dev-library-cache
+  like tiered-execution-outcome
+
+  firm plan, plan-tiered-execution(request, cache)
+
+  firm no-vm, like maybe tir-eval-result
+    make none
+
+  firm no-native, like maybe machine-compile-result
+    make none
+
+  firm no-lib, like maybe base-dev-library-entry
+    make none
+
+  flex diagnostics, like list text
+    make list
+
+  sift plan.selected-tier
+    case tier-zero-vm
+      firm vm-out
+        eval-tir-module-with-limits
+          bind module
+          bind entry-function, request.entry-name
+          bind call-arguments, request.vm-arguments
+          bind step-limit, request.vm-step-limit
+          bind depth-limit, request.vm-depth-limit
+
+      case vm-out.trapped
+        diagnostics.push 'tier-zero-vm trap ({vm-out.trap-code}): {vm-out.trap-message}'
+
+      back
+        make tiered-execution-outcome
+          bind ok, vm-out.ok
+          bind requested-tier, request.requested-tier
+          bind executed-tier, make execution-tier.tier-zero-vm
+          bind fell-back-to-baseline, false
+          bind fallback-reason, ''
+          bind abi, plan.abi
+          bind base-library, no-lib
+          bind validation-verdict, make-valid-verdict()
+          bind vm-result, make some, vm-out
+          bind native-result, no-native
+          bind updated-cache, cache
+          bind diagnostics
+
+    case tier-one-dev-native
+      firm lookup
+        resolve-dev-stdlib-library
+          bind cache
+          bind target-name, request.target-name
+          bind stdlib-source-digest, request.stdlib-source-digest
+          bind compiler-digest, request.compiler-digest
+
+      firm pre-verdict, verify-tir-ownership-module(module)
+
+      case not(validation-verdict-is-valid(pre-verdict))
+        firm reason, validation-verdict-reason(pre-verdict)
+
+        diagnostics.push('pre-codegen IR ownership mismatch: {reason}')
+
+        back
+          make tiered-execution-outcome
+            bind ok, false
+            bind requested-tier, request.requested-tier
+            bind executed-tier, make execution-tier.tier-one-dev-native
+            bind fell-back-to-baseline, false
+            bind fallback-reason, reason
+            bind abi, plan.abi
+            bind base-library, make some, lookup.entry
+            bind validation-verdict, pre-verdict
+            bind vm-result, no-vm
+            bind native-result, no-native
+            bind updated-cache, lookup.cache
+            bind diagnostics
+
+      firm dev-opts
+        build-dev-native-options(request.target-name, request.entry-name)
+
+      firm native-out, compile-tir-to-machine(module, dev-opts)
+
+      walk native-out.diagnostics
+        take item
+
+        diagnostics.push(item)
+
+      back
+        make tiered-execution-outcome
+          bind ok, native-out.ok
+          bind requested-tier, request.requested-tier
+          bind executed-tier, make execution-tier.tier-one-dev-native
+          bind fell-back-to-baseline, false
+          bind fallback-reason, ''
+          bind abi, plan.abi
+          bind base-library, make some, lookup.entry
+          bind validation-verdict, pre-verdict
+          bind vm-result, no-vm
+          bind native-result, make some, native-out
+          bind updated-cache, lookup.cache
+          bind diagnostics
+
+    case tier-two-optimizing
+      firm opt-report, optimize-tir-module-with-report(module)
+
+      back
+        execute-tiered-with-candidate
+          bind baseline-module, module
+          bind candidate-optimized-module, opt-report.module
+          bind request
+          bind cache

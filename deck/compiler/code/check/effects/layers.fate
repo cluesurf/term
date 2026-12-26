@@ -1,0 +1,1123 @@
+# Compile-time capability layer planner: topological provider
+# ordering, deterministic `provider-cycle` rejection,
+# left-to-right middleware stacking, LIFO cleanup ordering,
+# root-only `host` authority with lazy charging, parallel
+# shareability, lexical scope confinement, and zero-vtable
+# `capability-monomorph-plan` generation.
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+  find join
+  find sort
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/ordering
+  find from-texts
+
+load @fate/compiler/compile/node
+  find statement
+
+load @fate/compiler/parser/diagnostic
+  find diagnostic
+  find position
+  find span
+
+load ./cut-wire
+  find build-cut-wire-report
+  find cut-wire-frame
+  find cut-wire-report
+  find cut-wire-report-to-diagnostic
+  find make-cut-wire-frame
+
+load ./scan
+  find capability-call-site
+  find capability-graph-summary
+  find capability-host-site
+  find capability-layer-spec
+  find capability-mask-spec
+  find collect-capability-graph
+  find copy-capability-text-map
+  find is-capability-entry-root
+  find is-capability-scoped
+  find is-capability-shareable
+  find is-scoped-capability-name
+  find make-capability-layer-spec
+
+bear capability-call-site
+bear capability-graph-summary
+bear capability-host-site
+bear capability-layer-spec
+bear capability-mask-spec
+bear collect-capability-graph
+bear is-capability-entry-root
+bear is-capability-scoped
+bear is-capability-shareable
+bear is-scoped-capability-name
+bear make-capability-layer-spec
+
+# Resolved topological initialization order, LIFO cleanup order,
+# left-to-right middleware stacks, and cycle findings for a set
+# of capability layers.
+form capability-layer-plan
+  link ok, like boolean
+  link initialization-order, like list text
+  link cleanup-order, like list text
+  link middleware-stack, like hash text, list(text)
+  link cycle-path, like list text
+  link diagnostics, like list diagnostic
+  link cut-wires, like list cut-wire-report
+
+# One static monomorphized capability slot passed to a task with
+# zero runtime vtable dispatch.
+form capability-monomorph-slot
+  link capability, like text
+  link provider-layer, like text
+  link is-host, like boolean
+  link is-shareable, like boolean
+  link is-scoped, like boolean
+  link cleanup-rank, like number
+
+# Monomorphization specialization entry for one reachable task.
+form capability-monomorph-entry
+  link task-name, like text
+  link specialized-name, like text
+  link slots, like list capability-monomorph-slot
+  link zero-vtable, like boolean
+  link reachable-from-entry, like boolean
+
+# Complete compile-time capability verification and zero-vtable
+# monomorphization plan consumed by native backends.
+form capability-monomorph-plan
+  link entry-points, like list text
+  link charged-host-capabilities, like list text
+  link layer-initialization-order, like list text
+  link layer-cleanup-order, like list text
+  link entries, like list capability-monomorph-entry
+  link diagnostics, like list diagnostic
+  link cut-wires, like list cut-wire-report
+
+form capability-walk-frame
+  link task-name, like text
+  link provided, like hash text, text
+  link uses-host, like boolean
+  link in-parallel, like boolean
+  link parallel-label, like text
+  link frames, like list cut-wire-frame
+
+task zero-layer-span, mark private
+  take file, like text
+  like span
+
+  firm origin
+    make position
+      bind line, 0
+      bind column, 0
+
+  back
+    make span
+      bind start, origin
+      bind end, origin
+      bind file, make some, file
+
+task layer-span-file, mark private
+  take at, like span
+  take fallback, like text
+  like text
+
+  sift at.file
+    case some
+      take written
+      back written
+    case none
+      back fallback
+
+task copy-cut-wire-frames, mark private
+  take source, like list cut-wire-frame
+  like list cut-wire-frame
+
+  flex out, like list cut-wire-frame
+    make list
+
+  walk source
+    take one
+
+    out.push(one)
+
+  back out
+
+task merge-provider-maps, mark private
+  take outer, like hash text, text
+  take inner, like hash text, text
+  like hash text, text
+
+  flex merged, copy-capability-text-map(outer)
+
+  walk inner.keys()
+    take key
+
+    save merged.{key}, inner.get(key)
+
+  back merged
+
+task build-provider-signature, mark private
+  take provided, like hash text, text
+  take uses-host, like boolean
+  take in-parallel, like boolean
+  like text
+
+  firm keys, sort(provided.keys(), from-texts)
+
+  flex parts, like list text
+    make list
+
+  walk keys
+    take key
+
+    parts.push('{key}={provided.get(key)}')
+
+  case uses-host
+    parts.push('host=1')
+
+  case in-parallel
+    parts.push('parallel=1')
+
+  back join(parts, ';')
+
+task build-specialized-task-name, mark private
+  take task-name, like text
+  take slots, like list capability-monomorph-slot
+  like text
+
+  case is-same(slots.length, 0)
+    back task-name
+
+  flex parts, like list text
+    make list
+
+  walk slots
+    take slot
+
+    parts.push('{slot.capability}_{slot.provider-layer}')
+
+  back '{task-name}__cap_{join(parts, '__')}'
+
+task push-min-heap-index, mark private
+  take heap, like list number
+  take priorities, like list number
+  take node-index, like number
+  like list number
+
+  heap.push(node-index)
+
+  flex current, subtract(heap.length, 1)
+  firm max-steps, add(heap.length, 1)
+  flex step, 0
+
+  walk case
+    and
+      is-above(current, 0)
+      is-below(step, max-steps)
+
+    save step, add(step, 1)
+    firm parent, divide(subtract(current, 1), 2)
+    firm parent-node, heap.get(parent)
+    firm current-node, heap.get(current)
+
+    fork
+      case is-below(priorities.get(current-node), priorities.get(parent-node))
+        save heap.{parent}, current-node
+        save heap.{current}, parent-node
+        save current, parent
+      miss halt
+
+  back heap
+
+task pop-min-heap-index, mark private
+  take heap, like list number
+  take priorities, like list number
+  like number
+
+  firm top, heap.get(0)
+  firm last, heap.pop()
+
+  case is-same(heap.length, 0)
+    back top
+
+  save heap.0, last
+  flex current, 0
+  firm count, heap.length
+  firm max-steps, add(count, 1)
+  flex step, 0
+
+  walk case, is-below(step, max-steps)
+    save step, add(step, 1)
+    firm left, add(multiply(current, 2), 1)
+
+    case not(is-below(left, count))
+      halt
+
+    flex smallest, left
+    firm right, add(left, 1)
+
+    case is-below(right, count)
+      case
+        is-below priorities.get(heap.get(right)), priorities.get(heap.get(left))
+
+        save smallest, right
+
+    firm current-node, heap.get(current)
+    firm smallest-node, heap.get(smallest)
+
+    fork
+      case
+        is-below(priorities.get(smallest-node), priorities.get(current-node))
+
+        save heap.{current}, smallest-node
+        save heap.{smallest}, current-node
+        save current, smallest
+      miss halt
+
+  back top
+
+task find-provider-cycle-path, mark private
+  take node-count, like number
+  take adjacency, like list list(number)
+  take names, like list text
+  take remaining-mask, like list boolean
+  like list text
+
+  flex color, like list number
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, node-count)
+    color.push(0)
+
+    save index, add(index, 1)
+
+  firm dfs-limit, add(multiply(node-count, add(node-count, 2)), 4)
+  flex start-node, 0
+
+  walk case, is-below(start-node, node-count)
+    case
+      and
+        remaining-mask.get(start-node)
+        is-same(color.get(start-node), 0)
+
+      flex stack-node, like list number
+        make list
+
+      flex stack-edge, like list number
+        make list
+
+      flex path-nodes, like list number
+        make list
+
+      stack-node.push(start-node)
+      stack-edge.push(0)
+      path-nodes.push(start-node)
+
+      save color.{start-node}, 1
+      flex dfs-step, 0
+
+      walk case
+        and
+          is-above(stack-node.length, 0)
+          is-below(dfs-step, dfs-limit)
+
+        save dfs-step, add(dfs-step, 1)
+        firm top-position, subtract(stack-node.length, 1)
+        firm current, stack-node.get(top-position)
+        firm edge-cursor, stack-edge.get(top-position)
+        firm neighbors, adjacency.get(current)
+
+        fork
+          case is-below(edge-cursor, neighbors.length)
+            save stack-edge.{top-position}, add(edge-cursor, 1)
+            firm target, neighbors.get(edge-cursor)
+
+            case not(remaining-mask.get(target))
+              turn next
+
+            case is-same(color.get(target), 1)
+              flex cycle, like list text
+                make list
+
+              flex copy-started, false
+
+              walk path-nodes
+                take path-node
+
+                case is-same(path-node, target)
+                  save copy-started, true
+
+                case copy-started
+                  cycle.push(names.get(path-node))
+
+              cycle.push(names.get(target))
+              back cycle
+
+            case is-same(color.get(target), 0)
+              save color.{target}, 1
+
+              stack-node.push(target)
+              stack-edge.push(0)
+              path-nodes.push(target)
+          miss
+            save color.{current}, 2
+
+            stack-node.pop()
+            stack-edge.pop()
+            path-nodes.pop()
+
+    save start-node, add(start-node, 1)
+
+  flex fallback, like list text
+    make list
+
+  flex fallback-index, 0
+
+  walk case, is-below(fallback-index, node-count)
+    case remaining-mask.get(fallback-index)
+      fallback.push(names.get(fallback-index))
+
+    save fallback-index, add(fallback-index, 1)
+
+  back fallback
+
+# Resolve capability layer dependencies into a deterministic
+# topological initialization order, exact LIFO cleanup order,
+# and left-to-right middleware stacks. Rejects dependency cycles
+# deterministically with an `effect/provider-cycle` cut-wire
+# diagnostic.
+task resolve-capability-layers
+  take layers, like list capability-layer-spec
+  take file, like text
+    fall 'layers.fate'
+  like capability-layer-plan
+
+  firm count, layers.length
+
+  flex names, like list text
+    make list
+
+  flex priorities, like list number
+    make list
+
+  flex adjacency, like list list(number)
+    make list
+
+  flex in-degree, like list number
+    make list
+
+  flex middleware-stack, like hash text, list(text)
+    make hash
+
+  flex providers-by-capability, like hash text, list(number)
+    make hash
+
+  flex index-by-name, like hash text, number
+    make hash
+
+  flex index, 0
+
+  walk layers
+    take spec
+
+    names.push(spec.name)
+
+    flex effective-order, spec.order-index
+
+    case is-below(effective-order, 0)
+      save effective-order, index
+
+    priorities.push(effective-order)
+
+    save index-by-name.{spec.name}, index
+
+    flex empty-edges, like list number
+      make list
+
+    adjacency.push(empty-edges)
+    in-degree.push(0)
+
+    fork
+      case providers-by-capability.has(spec.provides)
+        flex existing-indices, providers-by-capability.get(spec.provides)
+
+        existing-indices.push(index)
+
+        save providers-by-capability.{spec.provides}, existing-indices
+      miss
+        flex fresh-indices, like list number
+          make list
+
+        fresh-indices.push(index)
+
+        save providers-by-capability.{spec.provides}, fresh-indices
+
+    fork
+      case middleware-stack.has(spec.provides)
+        flex existing-stack, middleware-stack.get(spec.provides)
+
+        existing-stack.push(spec.name)
+
+        save middleware-stack.{spec.provides}, existing-stack
+      miss
+        flex fresh-stack, like list text
+          make list
+
+        fresh-stack.push(spec.name)
+
+        save middleware-stack.{spec.provides}, fresh-stack
+
+    save index, add(index, 1)
+
+  flex edge-seen, like hash text, boolean
+    make hash
+
+  walk providers-by-capability.keys()
+    take capability-key
+
+    firm provider-indices, providers-by-capability.get(capability-key)
+    firm provider-count, provider-indices.length
+    flex position-index, 1
+
+    walk case, is-below(position-index, provider-count)
+      firm previous-index, provider-indices.get(subtract(position-index, 1))
+      firm current-index, provider-indices.get(position-index)
+      firm edge-key, '{previous-index}->{current-index}'
+
+      case not(edge-seen.has(edge-key))
+        save edge-seen.{edge-key}, true
+        firm out-list, adjacency.get(previous-index)
+
+        out-list.push(current-index)
+
+        save in-degree.{current-index}, add(in-degree.get(current-index), 1)
+
+      save position-index, add(position-index, 1)
+
+  flex consumer-index, 0
+
+  walk layers
+    take consumer
+
+    walk consumer.requires
+      take required-capability
+
+      flex resolved-provider, -1
+
+      case index-by-name.has(required-capability)
+        save resolved-provider, index-by-name.get(required-capability)
+
+      case
+        and
+          is-below(resolved-provider, 0)
+          providers-by-capability.has(required-capability)
+
+        firm candidates, providers-by-capability.get(required-capability)
+
+        fork
+          case is-same(required-capability, consumer.provides)
+            flex previous-provider, -1
+
+            walk candidates
+              take candidate-index
+
+              case is-below(candidate-index, consumer-index)
+                save previous-provider, candidate-index
+
+            fork
+              case is-minimum(previous-provider, 0)
+                save resolved-provider, previous-provider
+              miss
+                save resolved-provider, consumer-index
+          miss
+            save resolved-provider, candidates.get(subtract(candidates.length, 1))
+
+      case is-minimum(resolved-provider, 0)
+        firm edge-key, '{resolved-provider}->{consumer-index}'
+
+        case not(edge-seen.has(edge-key))
+          save edge-seen.{edge-key}, true
+          firm out-list, adjacency.get(resolved-provider)
+
+          out-list.push(consumer-index)
+
+          save in-degree.{consumer-index}, add(in-degree.get(consumer-index), 1)
+
+    save consumer-index, add(consumer-index, 1)
+
+  flex ready-heap, like list number
+    make list
+
+  flex seed-index, 0
+
+  walk case, is-below(seed-index, count)
+    case is-same(in-degree.get(seed-index), 0)
+      save ready-heap
+        push-min-heap-index
+          bind heap, ready-heap
+          bind priorities
+          bind node-index, seed-index
+
+    save seed-index, add(seed-index, 1)
+
+  flex initialized-indices, like list number
+    make list
+
+  flex visited-mask, like list boolean
+    make list
+
+  flex mask-init, 0
+
+  walk case, is-below(mask-init, count)
+    visited-mask.push(false)
+
+    save mask-init, add(mask-init, 1)
+
+  flex topo-step, 0
+
+  walk case
+    and
+      is-above(ready-heap.length, 0)
+      is-below(topo-step, count)
+
+    save topo-step, add(topo-step, 1)
+    firm next-node, pop-min-heap-index(ready-heap, priorities)
+    save visited-mask.{next-node}, true
+
+    initialized-indices.push(next-node)
+
+    walk adjacency.get(next-node)
+      take dependent
+
+      firm next-degree, subtract(in-degree.get(dependent), 1)
+      save in-degree.{dependent}, next-degree
+
+      case is-same(next-degree, 0)
+        save ready-heap
+          push-min-heap-index
+            bind heap, ready-heap
+            bind priorities
+            bind node-index, dependent
+
+  flex initialization-order, like list text
+    make list
+
+  walk initialized-indices
+    take resolved-index
+
+    initialization-order.push(names.get(resolved-index))
+
+  flex cleanup-order, like list text
+    make list
+
+  flex cleanup-cursor, subtract(initialized-indices.length, 1)
+
+  walk case, is-minimum(cleanup-cursor, 0)
+    firm resolved-index, initialized-indices.get(cleanup-cursor)
+    firm spec, layers.get(resolved-index)
+
+    case spec.has-cleanup
+      cleanup-order.push(spec.name)
+
+    save cleanup-cursor, subtract(cleanup-cursor, 1)
+
+  flex diagnostics, like list diagnostic
+    make list
+
+  flex cut-wires, like list cut-wire-report
+    make list
+
+  flex cycle-path, like list text
+    make list
+
+  case is-below(initialized-indices.length, count)
+    flex remaining-mask, like list boolean
+      make list
+
+    flex check-index, 0
+
+    walk case, is-below(check-index, count)
+      remaining-mask.push(not(visited-mask.get(check-index)))
+
+      save check-index, add(check-index, 1)
+
+    save cycle-path
+      find-provider-cycle-path
+        bind node-count, count
+        bind adjacency
+        bind names
+        bind remaining-mask
+
+    flex frames, like list cut-wire-frame
+      make list
+
+    flex cycle-capability, ''
+
+    walk cycle-path
+      take layer-name
+
+      flex frame-span, zero-layer-span(file)
+      flex frame-capability, layer-name
+
+      case index-by-name.has(layer-name)
+        firm spec, layers.get(index-by-name.get(layer-name))
+        save frame-span, spec.span
+        save frame-capability, spec.provides
+
+        case is-absent(cycle-capability)
+          save cycle-capability, spec.provides
+
+      frames.push
+        make-cut-wire-frame
+          bind task-name, layer-name
+          bind role, 'cycle-node'
+          bind capability, frame-capability
+          bind file, layer-span-file(frame-span, file)
+          bind at, frame-span
+          bind note, 'provides "{frame-capability}" in dependency cycle'
+
+    firm cycle-text, join(cycle-path, ' -> ')
+
+    firm report
+      build-cut-wire-report
+        bind code, 'effect/provider-cycle'
+        bind capability, cycle-capability
+        bind summary, 'capability provider cycle detected: {cycle-text}'
+        bind frames
+        bind hint
+          'break the circular `need` dependency between layered providers or split shared state into a lower base layer'
+
+    cut-wires.push(report)
+    diagnostics.push(cut-wire-report-to-diagnostic(report, file))
+
+  back
+    make capability-layer-plan
+      bind ok, is-same(diagnostics.length, 0)
+      bind initialization-order
+      bind cleanup-order
+      bind middleware-stack
+      bind cycle-path
+      bind diagnostics
+      bind cut-wires
+
+# Run full compile-time capability layer verification and
+# produce a zero-vtable `capability-monomorph-plan` ready for
+# native Rust/TS/Swift/Kotlin lowering.
+task plan-capability-monomorphization
+  # roam-reason: calls collect-capability-graph which walks
+  # finite AST statement blocks
+  mark roam
+  take program, like list statement
+  take file, like text
+  take explicit-layers, like list capability-layer-spec
+  take explicit-entries, like list text
+  like capability-monomorph-plan
+
+  firm layer-plan, resolve-capability-layers(explicit-layers, file)
+
+  firm graph
+    collect-capability-graph
+      bind program
+      bind file
+      bind explicit-layers
+
+  flex diagnostics, like list diagnostic
+    make list
+
+  flex cut-wires, like list cut-wire-report
+    make list
+
+  flex reported-keys, like hash text, boolean
+    make hash
+
+  walk layer-plan.cut-wires
+    take cycle-wire
+
+    cut-wires.push(cycle-wire)
+
+  walk layer-plan.diagnostics
+    take cycle-diag
+
+    diagnostics.push(cycle-diag)
+
+  walk graph.scoped-escapes
+    take escape-wire
+
+    cut-wires.push(escape-wire)
+    diagnostics.push(cut-wire-report-to-diagnostic(escape-wire, file))
+
+  walk graph.host-sites
+    take host-site
+
+    case
+      not(is-capability-entry-root(host-site.task-name, explicit-entries))
+
+      firm dedup-key
+        'non-root-host|{host-site.task-name}|{host-site.capability}'
+
+      case not(reported-keys.has(dedup-key))
+        save reported-keys.{dedup-key}, true
+
+        flex frames, like list cut-wire-frame
+          make list
+
+        frames.push
+          make-cut-wire-frame
+            bind task-name, host-site.task-name
+            bind role, 'host-smuggle'
+            bind capability, host-site.capability
+            bind file, host-site.file
+            bind at, host-site.span
+            bind note, 'non-root task attempts to supply live `host` authority'
+
+        firm report
+          build-cut-wire-report
+            bind code, 'effect/non-root-host'
+            bind capability, host-site.capability
+            bind summary
+              'task "{host-site.task-name}" cannot supply live `host` authority outside an entry root'
+            bind frames
+            bind hint
+              'declare `need {host-site.capability}` on "{host-site.task-name}" and feed live `host` only inside an entry root (`main` or `test`)'
+
+        cut-wires.push(report)
+        diagnostics.push(cut-wire-report-to-diagnostic(report, file))
+
+  flex cleanup-ranks, like hash text, number
+    make hash
+
+  flex rank-index, 0
+
+  walk layer-plan.cleanup-order
+    take layer-name
+
+    save cleanup-ranks.{layer-name}, rank-index
+    save rank-index, add(rank-index, 1)
+
+  flex entry-points, like list text
+    make list
+
+  walk graph.task-names
+    take fn-name
+
+    case is-capability-entry-root(fn-name, explicit-entries)
+      entry-points.push(fn-name)
+
+  flex queue, like list capability-walk-frame
+    make list
+
+  flex visited-states, like hash text, boolean
+    make hash
+
+  flex charged-host-list, like list text
+    make list
+
+  flex charged-host-index, like hash text, boolean
+    make hash
+
+  flex entries, like list capability-monomorph-entry
+    make list
+
+  flex emitted-specializations, like hash text, boolean
+    make hash
+
+  walk entry-points
+    take entry-name
+
+    flex empty-provided, like hash text, text
+      make hash
+
+    flex root-frames, like list cut-wire-frame
+      make list
+
+    firm entry-span, graph.task-spans.get(entry-name)
+    firm entry-file, graph.task-files.get(entry-name)
+
+    root-frames.push
+      make-cut-wire-frame
+        bind task-name, entry-name
+        bind role, 'entry'
+        bind capability, ''
+        bind file, entry-file
+        bind at, entry-span
+        bind note, 'entry root'
+
+    queue.push
+      make capability-walk-frame
+        bind task-name, entry-name
+        bind provided, empty-provided
+        bind uses-host, false
+        bind in-parallel, false
+        bind parallel-label, ''
+        bind frames, root-frames
+
+  flex cursor, 0
+  firm maximum-visits, 4096
+
+  walk case
+    and
+      is-below(cursor, queue.length)
+      is-below(cursor, maximum-visits)
+
+    firm current, queue.get(cursor)
+    save cursor, add(cursor, 1)
+
+    firm state-sig
+      build-provider-signature
+        bind provided, current.provided
+        bind uses-host, current.uses-host
+        bind in-parallel, current.in-parallel
+
+    firm visit-key, '{current.task-name}|{state-sig}'
+
+    case visited-states.has(visit-key)
+      turn next
+
+    save visited-states.{visit-key}, true
+    firm current-span, graph.task-spans.get(current.task-name)
+    firm current-file, graph.task-files.get(current.task-name)
+
+    flex task-slots, like list capability-monomorph-slot
+      make list
+
+    case graph.direct-needs.has(current.task-name)
+      firm sorted-needs
+        sort(graph.direct-needs.get(current.task-name), from-texts)
+
+      walk sorted-needs
+        take required-cap
+
+        firm cap-shareable
+          is-capability-shareable
+            bind capability-name, required-cap
+            bind masks, graph.masks
+            bind layers, graph.layers
+
+        firm cap-scoped
+          is-capability-scoped
+            bind capability-name, required-cap
+            bind masks, graph.masks
+            bind layers, graph.layers
+
+        case and(current.in-parallel, not(cap-shareable))
+          firm parallel-key
+            'non-shareable|{current.task-name}|{required-cap}|{current.parallel-label}'
+
+          case not(reported-keys.has(parallel-key))
+            save reported-keys.{parallel-key}, true
+            flex parallel-frames, copy-cut-wire-frames(current.frames)
+
+            parallel-frames.push
+              make-cut-wire-frame
+                bind task-name, current.task-name
+                bind role, 'parallel-boundary'
+                bind capability, required-cap
+                bind file, current-file
+                bind at, current-span
+                bind note
+                  'requires non-shareable capability "{required-cap}" inside `{current.parallel-label}`'
+
+            firm parallel-report
+              build-cut-wire-report
+                bind code, 'effect/non-shareable-spawn'
+                bind capability, required-cap
+                bind summary
+                  'non-shareable capability "{required-cap}" cannot cross `{current.parallel-label}` boundary into "{current.task-name}"'
+                bind frames, parallel-frames
+                bind hint
+                  'use a `shareable` capability inside `{current.parallel-label}` or run "{current.task-name}" outside parallel execution'
+
+            cut-wires.push(parallel-report)
+            diagnostics.push(cut-wire-report-to-diagnostic(parallel-report, file))
+
+        fork
+          case current.provided.has(required-cap)
+            firm provider-name, current.provided.get(required-cap)
+            firm provider-is-host, is-same(provider-name, 'host')
+
+            case provider-is-host
+              case not(charged-host-index.has(required-cap))
+                save charged-host-index.{required-cap}, true
+
+                charged-host-list.push(required-cap)
+
+            flex rank, -1
+
+            case cleanup-ranks.has(provider-name)
+              save rank, cleanup-ranks.get(provider-name)
+
+            task-slots.push
+              make capability-monomorph-slot
+                bind capability, required-cap
+                bind provider-layer, provider-name
+                bind is-host, provider-is-host
+                bind is-shareable, cap-shareable
+                bind is-scoped, cap-scoped
+                bind cleanup-rank, rank
+          case current.uses-host
+            case not(charged-host-index.has(required-cap))
+              save charged-host-index.{required-cap}, true
+
+              charged-host-list.push(required-cap)
+
+            task-slots.push
+              make capability-monomorph-slot
+                bind capability, required-cap
+                bind provider-layer, 'host'
+                bind is-host, true
+                bind is-shareable, cap-shareable
+                bind is-scoped, cap-scoped
+                bind cleanup-rank, -1
+          miss
+            firm missing-key, 'missing-need|{current.task-name}|{required-cap}'
+
+            case not(reported-keys.has(missing-key))
+              save reported-keys.{missing-key}, true
+              flex missing-frames, copy-cut-wire-frames(current.frames)
+
+              case
+                and
+                  is-same(missing-frames.length, 1)
+                  is-same(missing-frames.get(0).task-name, current.task-name)
+
+                missing-frames.pop()
+
+              missing-frames.push
+                make-cut-wire-frame
+                  bind task-name, current.task-name
+                  bind role, 'missing-leaf'
+                  bind capability, required-cap
+                  bind file, current-file
+                  bind at, current-span
+                  bind note
+                    'requires `need {required-cap}` with no enclosing `feed` provider'
+
+              firm missing-report
+                build-cut-wire-report
+                  bind code, 'effect/missing-need'
+                  bind capability, required-cap
+                  bind summary
+                    'missing provider for capability "{required-cap}" required by "{current.task-name}"'
+                  bind frames, missing-frames
+                  bind hint
+                    'provide "{required-cap}" with `feed(\'{required-cap}\', <layer>, ...)` or supply live `host` in the entry root'
+
+              cut-wires.push(missing-report)
+              diagnostics.push(cut-wire-report-to-diagnostic(missing-report, file))
+
+    firm spec-name
+      build-specialized-task-name(current.task-name, task-slots)
+
+    case not(emitted-specializations.has(spec-name))
+      save emitted-specializations.{spec-name}, true
+
+      entries.push
+        make capability-monomorph-entry
+          bind task-name, current.task-name
+          bind specialized-name, spec-name
+          bind slots, task-slots
+          bind zero-vtable, true
+          bind reachable-from-entry, true
+
+    case graph.call-sites.has(current.task-name)
+      walk graph.call-sites.get(current.task-name)
+        take site
+
+        firm next-provided, merge-provider-maps(current.provided, site.provided)
+        firm next-uses-host, or(current.uses-host, site.uses-host)
+        firm next-parallel, or(current.in-parallel, site.in-parallel)
+        flex next-parallel-label, current.parallel-label
+
+        case
+          and
+            site.in-parallel
+            is-absent(next-parallel-label)
+
+          save next-parallel-label, site.parallel-label
+
+        flex next-frames, copy-cut-wire-frames(current.frames)
+        flex call-note, 'calls "{site.callee}"'
+
+        case is-present(site.via-callback)
+          save call-note
+            'passes callback "{site.callee}" through "{site.via-callback}"'
+
+        case site.in-parallel
+          save call-note, 'crosses `{site.parallel-label}` into "{site.callee}"'
+
+        fork
+          case
+            and
+              is-same(next-frames.length, 1)
+              is-same(next-frames.get(0).task-name, current.task-name)
+
+            next-frames.pop()
+
+            next-frames.push
+              make-cut-wire-frame
+                bind task-name, current.task-name
+                bind role, 'entry'
+                bind capability, ''
+                bind file, current-file
+                bind at, site.span
+                bind note, call-note
+          miss
+            next-frames.push
+              make-cut-wire-frame
+                bind task-name, current.task-name
+                bind role, 'caller'
+                bind capability, ''
+                bind file, current-file
+                bind at, site.span
+                bind note, call-note
+
+        queue.push
+          make capability-walk-frame
+            bind task-name, site.callee
+            bind provided, next-provided
+            bind uses-host, next-uses-host
+            bind in-parallel, next-parallel
+            bind parallel-label, next-parallel-label
+            bind frames, next-frames
+
+  back
+    make capability-monomorph-plan
+      bind entry-points
+      bind charged-host-capabilities, sort(charged-host-list, from-texts)
+      bind layer-initialization-order, layer-plan.initialization-order
+      bind layer-cleanup-order, layer-plan.cleanup-order
+      bind entries
+      bind diagnostics
+      bind cut-wires
+
+# Convenience checker returning all capability layer diagnostics
+# (missing `need` cut-wires, provider cycles, non-root `host`,
+# non-shareable `spawn`, and scoped handle escapes).
+task check-capability-layers
+  # roam-reason: delegates to plan-capability-monomorphization
+  # over finite program AST
+  mark roam
+  take program, like list statement
+  take file, like text
+  take explicit-layers, like list capability-layer-spec
+  take explicit-entries, like list text
+  like list diagnostic
+
+  firm plan
+    plan-capability-monomorphization
+      bind program
+      bind file
+      bind explicit-layers
+      bind explicit-entries
+
+  back plan.diagnostics

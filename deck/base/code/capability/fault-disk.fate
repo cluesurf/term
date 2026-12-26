@@ -1,0 +1,417 @@
+# Deterministic fault-injecting storage capability layer for
+# crash-recovery testing: fails on the Nth write, simulates
+# partial/torn writes, enforces byte capacity (`ENOSPC`), and
+# records an auditable storage event journal over `memory-fs`.
+mark stable
+
+load @fate/base/bytes
+  find from-text, name fault-disk-bytes-from-text
+  find length, name fault-disk-bytes-length
+
+load @fate/base/list
+  find list
+
+load @fate/base/mask
+  find io-error
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find rune-count
+  find substring
+
+load ./memory-fs
+  find memory-fs-layer
+  find memory-fs-snapshot
+  find make-memory-fs
+
+# Typed error returned by `fault-disk-layer` operations.
+form fault-disk-error
+  case disk-full
+    link path, like text
+    link attempted-bytes, like number
+    link capacity-bytes, like number
+  case injected-write-failure
+    link path, like text
+    link write-number, like number
+    link reason, like text
+  case torn-write
+    link path, like text
+    link written-bytes, like number
+    link attempted-bytes, like number
+  case storage-io
+    link inner, like io-error
+
+# Single recorded storage event in a `fault-disk-layer` journal.
+form fault-disk-event
+  link sequence, like number
+  link operation, like text
+  link path, like text
+  link outcome, like text
+  link bytes-affected, like number
+
+task fault-disk-utf8-length, mark private
+  take content, like text
+  like number
+
+  firm encoded, fault-disk-bytes-from-text(content)
+  back fault-disk-bytes-length(encoded)
+
+# Fault-injecting wrapper over `memory-fs-layer` for
+# deterministic crash-recovery and `ENOSPC` testing.
+form fault-disk-layer, mark shared
+  link backing, like memory-fs-layer
+  link fail-on-write-number, like number
+  link partial-write-number, like number
+  link partial-write-runes, like number
+  link capacity-bytes, like number
+  link write-attempts, like number
+  link faults-triggered, like number
+  link events, like list fault-disk-event
+
+  task record-event, mark private
+    take self
+    take operation, like text
+    take path, like text
+    take outcome, like text
+    take bytes-affected, like number
+
+    firm next-sequence, add(self.events.length, 1)
+
+    self.events.push
+      make fault-disk-event
+        bind sequence, next-sequence
+        bind operation
+        bind path
+        bind outcome
+        bind bytes-affected
+
+  # Arm a deterministic failure on the Nth write (`1`-indexed).
+  task arm-fail-on-write
+    take self
+    take target-write-number, like number
+
+    save self.fail-on-write-number, target-write-number
+
+  # Arm a deterministic torn/partial write on the Nth write
+  # (`1`-indexed), persisting only `prefix-runes` characters
+  # before returning `fault-disk-error.torn-write`.
+  task arm-partial-write
+    take self
+    take target-write-number, like number
+    take prefix-runes, like number
+
+    save self.partial-write-number, target-write-number
+    save self.partial-write-runes, prefix-runes
+
+  # Arm an `ENOSPC` capacity limit in UTF-8 bytes (`-1`
+  # disables).
+  task arm-out-of-space
+    take self
+    take capacity-bytes, like number
+
+    save self.capacity-bytes, capacity-bytes
+
+  # Disarm all fault triggers while keeping stored files intact.
+  task clear-faults
+    take self
+
+    save self.fail-on-write-number, 0
+    save self.partial-write-number, 0
+    save self.partial-write-runes, 0
+    save self.capacity-bytes, -1
+
+  task total-stored-bytes
+    take self
+    like number
+
+    back self.backing.total-bytes()
+
+  task write-text
+    take self
+    take path, like text
+    take content, like text
+    like result number, fault-disk-error
+
+    firm attempt, add(self.write-attempts, 1)
+    save self.write-attempts, attempt
+    firm attempted-bytes, fault-disk-utf8-length(content)
+
+    case
+      and
+        is-above(self.fail-on-write-number, 0)
+        is-same(attempt, self.fail-on-write-number)
+
+      save self.faults-triggered, add(self.faults-triggered, 1)
+
+      self.record-event
+        bind operation, 'write'
+        bind path
+        bind outcome, 'injected-write-failure'
+        bind bytes-affected, 0
+
+      back
+        make error
+          bind value
+            make injected-write-failure
+              bind path
+              bind write-number, attempt
+              bind reason, 'injected failure on scheduled write'
+
+    case
+      and
+        is-above(self.partial-write-number, 0)
+        is-same(attempt, self.partial-write-number)
+
+      save self.faults-triggered, add(self.faults-triggered, 1)
+      firm total-runes, rune-count(content)
+      flex keep-runes, self.partial-write-runes
+
+      case is-below(keep-runes, 0)
+        save keep-runes, 0
+
+      case is-above(keep-runes, total-runes)
+        save keep-runes, total-runes
+
+      firm partial-content
+        substring
+          bind value, content
+          bind start-index, 0
+          bind end-index, keep-runes
+
+      firm partial-bytes, fault-disk-utf8-length(partial-content)
+      firm partial-outcome, self.backing.write-text(path, partial-content)
+
+      sift partial-outcome
+        case error
+          take value, name inner-error
+
+          self.record-event
+            bind operation, 'write'
+            bind path
+            bind outcome, 'storage-io'
+            bind bytes-affected, 0
+
+          back
+            make error
+              bind value
+                make storage-io
+                  bind inner, inner-error
+
+        case okay
+          self.record-event
+            bind operation, 'write'
+            bind path
+            bind outcome, 'torn-write'
+            bind bytes-affected, partial-bytes
+
+          back
+            make error
+              bind value
+                make torn-write
+                  bind path
+                  bind written-bytes, partial-bytes
+                  bind attempted-bytes
+
+    case is-minimum(self.capacity-bytes, 0)
+      flex existing-bytes, 0
+      firm existing-stat, self.backing.stat(path)
+
+      sift existing-stat
+        case okay
+          take value, name stat-record
+
+          case not(stat-record.is-directory)
+            save existing-bytes, stat-record.size-bytes
+
+        case error
+          save existing-bytes, 0
+
+      firm projected-bytes
+        add subtract(self.backing.total-bytes(), existing-bytes)
+          attempted-bytes
+
+      case is-above(projected-bytes, self.capacity-bytes)
+        save self.faults-triggered, add(self.faults-triggered, 1)
+
+        self.record-event
+          bind operation, 'write'
+          bind path
+          bind outcome, 'disk-full'
+          bind bytes-affected, 0
+
+        back
+          make error
+            bind value
+              make disk-full
+                bind path
+                bind attempted-bytes
+                bind capacity-bytes, self.capacity-bytes
+
+    firm written, self.backing.write-text(path, content)
+
+    sift written
+      case okay
+        take value, name written-bytes
+
+        self.record-event
+          bind operation, 'write'
+          bind path
+          bind outcome, 'okay'
+          bind bytes-affected, written-bytes
+
+        back
+          make okay
+            bind value, written-bytes
+
+      case error
+        take value, name inner-error
+
+        self.record-event
+          bind operation, 'write'
+          bind path
+          bind outcome, 'storage-io'
+          bind bytes-affected, 0
+
+        back
+          make error
+            bind value
+              make storage-io
+                bind inner, inner-error
+
+  task read-text
+    take self
+    take path, like text
+    like result text, fault-disk-error
+
+    firm read-result, self.backing.read-text(path)
+
+    sift read-result
+      case okay
+        take value, name text-value
+
+        self.record-event
+          bind operation, 'read'
+          bind path
+          bind outcome, 'okay'
+          bind bytes-affected, fault-disk-utf8-length(text-value)
+
+        back
+          make okay
+            bind value, text-value
+
+      case error
+        take value, name inner-error
+
+        self.record-event
+          bind operation, 'read'
+          bind path
+          bind outcome, 'storage-io'
+          bind bytes-affected, 0
+
+        back
+          make error
+            bind value
+              make storage-io
+                bind inner, inner-error
+
+  task exists
+    take self
+    take path, like text
+    like boolean
+
+    back self.backing.exists(path)
+
+  task list-entries
+    take self
+    take directory-path, like text
+      fall '.'
+    like result list(text), fault-disk-error
+
+    firm listed, self.backing.list-entries(directory-path)
+
+    sift listed
+      case okay
+        take value, name entries
+
+        back
+          make okay
+            bind value, entries
+
+      case error
+        take value, name inner-error
+
+        back
+          make error
+            bind value
+              make storage-io
+                bind inner, inner-error
+
+  task delete-entry
+    take self
+    take path, like text
+    like result boolean, fault-disk-error
+
+    firm deleted, self.backing.delete-entry(path)
+
+    sift deleted
+      case okay
+        take value, name removed
+
+        self.record-event
+          bind operation, 'delete'
+          bind path
+          bind outcome, 'okay'
+          bind bytes-affected, 0
+
+        back
+          make okay
+            bind value, removed
+
+      case error
+        take value, name inner-error
+
+        back
+          make error
+            bind value
+              make storage-io
+                bind inner, inner-error
+
+  task crash-snapshot
+    take self
+    like memory-fs-snapshot
+
+    back self.backing.snapshot()
+
+  task recover-from-snapshot
+    take self
+    take saved, like memory-fs-snapshot
+
+    self.backing.restore(saved)
+
+# Wrap an existing `memory-fs-layer` with deterministic fault
+# injection.
+task make-fault-disk
+  take backing, like memory-fs-layer
+  like fault-disk-layer
+
+  flex empty-events, like list fault-disk-event
+    make list
+
+  back
+    make fault-disk-layer
+      bind backing
+      bind fail-on-write-number, 0
+      bind partial-write-number, 0
+      bind partial-write-runes, 0
+      bind capacity-bytes, -1
+      bind write-attempts, 0
+      bind faults-triggered, 0
+      bind events, empty-events
+
+# Create a fresh `fault-disk-layer` backed by a new empty
+# `memory-fs-layer`.
+task make-fresh-fault-disk
+  like fault-disk-layer
+  back make-fault-disk(make-memory-fs())

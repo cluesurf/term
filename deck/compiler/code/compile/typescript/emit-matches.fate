@@ -1,0 +1,1402 @@
+# TypeScript emission for risk/guard catch dispatch and pattern
+# matches.
+
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find substring
+  find index-of
+  find starts-with
+
+load @fate/compiler/compile/node
+  find catch-clause
+  find type
+  find expression
+  find statement
+  find expression-type
+
+load ./names
+  find to-camel
+  find to-member
+  find ts-empty-of
+  find empty-stored
+  find arm-only-reads
+  find ts-field
+
+load @fate/compiler/compile/backend/names
+  find names-in
+
+load @fate/compiler/compile/node/children
+  find block-handles
+
+load @fate/compiler/check/arm
+  find arm-locals-mapped
+
+load @fate/compiler/term/quote
+  find json-quote
+
+load @fate/compiler/base/collection-helpers
+  find has-text
+  find join-texts
+
+load @fate/compiler/compile/node/query
+  find arm-binds
+  find arm-bind-fields
+
+load ./emit-types
+  find dispatch-emit-block
+  find dispatch-emit-expression
+  find dispatch-statement-lines
+  find emit-state
+  find note-runtime-symbol
+  find tested
+  find ts-is-erased-maybe-type
+  find typescript-emit-dispatch
+  find typescript-emit-facts
+
+load ./emit-support
+  find fieldless-owner
+  find guard-for
+  find holds-type
+  find is-dotted-name
+  find is-identifier
+  find kind-of
+  find maybe-field
+  find maybe-read
+  find named-of
+  find pad
+  find root-text
+  find tag-for
+  find text-for
+
+# ---- matches ----
+# the fields of a case of the subject's form, else of any form's
+# case of that name
+task case-fields, mark private
+  take label, like text
+  take subject, like expression
+  take facts, like typescript-emit-facts
+  like list ts-field
+
+  flex owner, named-of(expression-type(subject))
+
+  case
+    and
+      is-present(owner)
+      facts.variant-fields-by-owner.has(owner)
+
+    flex cases, facts.variant-fields-by-owner.get(owner)
+
+    case cases.has(label)
+      back cases.get(label)
+
+  case facts.variant-fields.has(label)
+    back facts.variant-fields.get(label)
+
+  back make list
+
+task field-names, mark private
+  take fields, like list ts-field
+  like list text
+
+  flex out, make list
+
+  walk fields
+    take field
+
+    out.push(field.name)
+
+  back out
+
+task ts-is-untyped-catch, mark private
+  take clause, like catch-clause
+  like boolean
+
+  firm type-label, named-of(clause.type)
+
+  back
+    or
+      is-absent(type-label)
+      is-equal(type-label, 'exception')
+
+task emit-ts-guard
+  take dispatch, like typescript-emit-dispatch
+  take node, like statement
+  take depth, like number
+  take st, like emit-state
+  take facts, like typescript-emit-facts
+  like text
+
+  sift node
+    case guard
+      take body, name guard-body
+      take catches, name guard-catches
+      take finally, name guard-finally
+
+      firm body-text
+        dispatch-emit-block
+          bind dispatch
+          bind body, guard-body
+          bind depth
+          bind st
+          bind facts
+
+      flex has-finally, false
+      flex finally-statements, make list
+
+      sift guard-finally
+        case some
+          take known
+
+          save has-finally, true
+          save finally-statements, known
+
+        case none
+          flex nothing, 0
+
+      # Catch-less `risk` with `hook end`: emit
+      # `try { ... } finally { ... }` with no catch clause so
+      # exceptions propagate after cleanup.
+      case
+        and
+          is-equal(guard-catches.length, 0)
+          has-finally
+
+        firm finally-block
+          dispatch-emit-block
+            bind dispatch
+            bind body, finally-statements
+            bind depth
+            bind st
+            bind facts
+
+        back 'try {body-text} finally {finally-block}'
+
+      # An integer overflow is a stop (D15): every catch passes
+      # a stop on first. It is told by its name, never by
+      # instanceof (term/compiler decision 017), because each
+      # unit carries its own `__FateStop` class.
+      save st.int-used, true
+
+      # Legacy `fork / mark unsafe` without `halt take` or
+      # `hook end`
+      case is-equal(guard-catches.length, 0)
+        back 'try {body-text} catch (__stop: any) \{ if (__stop?.name === "__FateStop") throw __stop \}'
+
+      # Single untyped (or `like exception`) catch: direct
+      # binding with no redundant `if` dispatch.
+      case is-equal(guard-catches.length, 1)
+        firm only-clause, guard-catches.get(0)
+
+        case ts-is-untyped-catch(only-clause)
+          flex single-handler, ''
+
+          fork
+            case is-absent(only-clause.name)
+              firm catch-block
+                dispatch-emit-block
+                  bind dispatch
+                  bind body, only-clause.body
+                  bind depth
+                  bind st
+                  bind facts
+
+              save single-handler
+                ' catch (__caught: any) \{ if (__caught?.name === "__FateStop") throw __caught;{substring(catch-block, 1)}'
+            miss
+              firm caught, to-camel(only-clause.name)
+              save st.flow-used, true
+
+              note-runtime-symbol(st, '__fateCaught')
+
+              flex appended, ' {caught} = __fateCaught({caught});'
+
+              case st.site-local
+                note-runtime-symbol(st, '__fateFrame')
+
+                firm framed-appended, '{appended} __fateFrame({caught}, __site);'
+                save appended, framed-appended
+
+              firm catch-block
+                dispatch-emit-block
+                  bind dispatch
+                  bind body, only-clause.body
+                  bind depth
+                  bind st
+                  bind facts
+
+              save single-handler
+                ' catch ({caught}: any) \{ if ({caught}?.name === "__FateStop") throw {caught};{appended}{substring(catch-block, 1)}'
+
+          flex single-finally, ''
+
+          case has-finally
+            firm finally-block
+              dispatch-emit-block
+                bind dispatch
+                bind body, finally-statements
+                bind depth
+                bind st
+                bind facts
+
+            save single-finally, ' finally {finally-block}'
+
+          back 'try {body-text}{single-handler}{single-finally}'
+
+      # Typed catch or multi-catch dispatch in source order.
+      save st.flow-used, true
+
+      note-runtime-symbol(st, '__fateCaught')
+
+      firm inner-depth, add(depth, 1)
+      firm inner-pad, pad(inner-depth)
+      firm branch-pad, pad(add(inner-depth, 1))
+      flex header-rows, make list
+
+      header-rows.push '{inner-pad}if (__caught?.name === "__FateStop") throw __caught'
+      header-rows.push '{inner-pad}const __fateErr: any = __fateCaught(__caught)'
+
+      case st.site-local
+        note-runtime-symbol(st, '__fateFrame')
+        header-rows.push('{inner-pad}__fateFrame(__fateErr, __site)')
+
+      flex chain-parts, like list text
+        make list
+
+      flex branch-index, 0
+      flex has-catch-all, false
+
+      walk guard-catches
+        take clause
+
+        case has-catch-all
+          halt
+
+        firm type-label, named-of(clause.type)
+
+        firm is-typed
+          and
+            is-present(type-label)
+            is-unequal(type-label, 'exception')
+
+        fork
+          case is-typed
+            flex typed-rows, make list
+
+            case is-present(clause.name)
+              flex bind-word, 'const'
+
+              case st.assigned-set.has(clause.name)
+                save bind-word, 'let'
+
+              typed-rows.push '{branch-pad}{bind-word} {to-camel(clause.name)} = __fateErr'
+
+            firm clause-lines
+              dispatch-statement-lines
+                bind dispatch
+                bind body, clause.body
+                bind depth, inner-depth
+                bind st
+                bind facts
+
+            walk clause-lines
+              take line
+
+              typed-rows.push(line)
+
+            firm condition
+              '(__fateErr as any).form === {json-quote(ts-raised-form(type-label))}{ts-identity-guard('__fateErr', clause.identity)}'
+
+            flex opener, 'if ({condition})'
+
+            case is-above(branch-index, 0)
+              save opener, ' else if ({condition})'
+
+            fork
+              case is-equal(typed-rows.length, 0)
+                chain-parts.push('{opener} \{\}')
+              miss
+                chain-parts.push '{opener} \{\n{join-texts(typed-rows, '\n')}\n{inner-pad}\}'
+          miss
+            save has-catch-all, true
+
+            fork
+              case is-equal(branch-index, 0)
+                flex direct-rows, make list
+
+                case is-present(clause.name)
+                  flex bind-word, 'const'
+
+                  case st.assigned-set.has(clause.name)
+                    save bind-word, 'let'
+
+                  direct-rows.push '{inner-pad}{bind-word} {to-camel(clause.name)} = __fateErr'
+
+                firm direct-body-lines
+                  dispatch-statement-lines
+                    bind dispatch
+                    bind body, clause.body
+                    bind depth
+                    bind st
+                    bind facts
+
+                walk direct-body-lines
+                  take line
+
+                  direct-rows.push(line)
+
+                chain-parts.push(join-texts(direct-rows, '\n'))
+              miss
+                flex else-rows, make list
+
+                case is-present(clause.name)
+                  flex bind-word, 'const'
+
+                  case st.assigned-set.has(clause.name)
+                    save bind-word, 'let'
+
+                  else-rows.push '{branch-pad}{bind-word} {to-camel(clause.name)} = __fateErr'
+
+                firm else-body-lines
+                  dispatch-statement-lines
+                    bind dispatch
+                    bind body, clause.body
+                    bind depth, inner-depth
+                    bind st
+                    bind facts
+
+                walk else-body-lines
+                  take line
+
+                  else-rows.push(line)
+
+                fork
+                  case is-equal(else-rows.length, 0)
+                    chain-parts.push(' else \{\}')
+                  miss
+                    chain-parts.push ' else \{\n{join-texts(else-rows, '\n')}\n{inner-pad}\}'
+
+        save branch-index, add(branch-index, 1)
+
+      case not(has-catch-all)
+        chain-parts.push(' else \{\n{branch-pad}throw __fateErr\n{inner-pad}\}')
+
+      firm chain, join-texts(chain-parts, '')
+      flex catch-rows, make list
+
+      walk header-rows
+        take line
+
+        catch-rows.push(line)
+
+      case is-present(chain)
+        fork
+          case and(has-catch-all, is-equal(branch-index, 1))
+            catch-rows.push(chain)
+          miss
+            catch-rows.push('{inner-pad}{chain}')
+
+      flex finally-part, ''
+
+      case has-finally
+        firm finally-block
+          dispatch-emit-block
+            bind dispatch
+            bind body, finally-statements
+            bind depth
+            bind st
+            bind facts
+
+        save finally-part, ' finally {finally-block}'
+
+      back 'try {body-text} catch (__caught: any) \{\n{join-texts(catch-rows, '\n')}\n{pad(depth)}\}{finally-part}'
+
+    miss back ''
+
+# the `form` a raise of the arm's form carries: the written name
+# (check/extend `written-form`), where the program may have
+# split it by file (`refusal__in0_1`, check/scope)
+task ts-raised-form, mark private
+  take label, like text
+  like text
+
+  flex at
+    index-of
+      bind value, label
+      bind search, '__in'
+      bind start-index, 0
+
+  case is-below(at, 0)
+    back label
+
+  back
+    substring
+      bind value, label
+      bind start-index, 0
+      bind end-index, at
+
+# WHICH FORM (rulings 1950 and 1956, item
+# term-self-host-001-1942): an arm naming a declared form
+# matches a raise of that form alone, told by the identity both
+# carry, which no unit's split name is: each file is a unit of
+# its own here, and every unit's entry keeps the plain name. A
+# raise with no identity (a text raised as `failure`, a host
+# error a guard decorated, a prelude's raise) is told by `form`
+# alone, and so is an arm whose name no declared form has
+task ts-identity-guard, mark private
+  take subject, like text
+  take identity, like text
+  like text
+
+  case is-absent(identity)
+    back ''
+
+  back ' && (!({subject} as any).kind || ({subject} as any).kind === {json-quote(identity)})'
+
+# the raised form's identity, `''` for a raise that names no
+# declared form (item term-self-host-001-1942)
+task ts-raise-identity
+  take node, like statement
+  like text
+
+  sift node
+    case throw
+      back identity
+    miss back ''
+
+# whether statements contain an unlabeled `break` outside nested
+# loops (so a JS `switch` would hijack it)
+task ts-has-unlabeled-break, mark private
+  take body, like list statement
+  like boolean
+
+  walk body
+    take one
+
+    sift one
+      case break
+        take label, name br-label
+
+        case is-absent(br-label)
+          back true
+
+      case if
+        take branches, name br-branches
+        take otherwise, name br-otherwise
+
+        walk br-branches
+          take branch
+
+          case ts-has-unlabeled-break(branch.body)
+            back true
+
+        sift br-otherwise
+          case some
+            take other
+
+            case ts-has-unlabeled-break(other)
+              back true
+
+          case none
+            flex nothing, 0
+
+      case match
+        take subject, name m-subject
+        take cases, name m-cases
+        take otherwise, name m-otherwise
+
+        walk m-cases
+          take arm
+
+          case ts-has-unlabeled-break(arm.body)
+            back true
+
+        sift m-otherwise
+          case some
+            take other
+
+            case ts-has-unlabeled-break(other)
+              back true
+
+          case none
+            flex nothing, 0
+
+      case guard
+        take body, name guard-body
+        take catches, name guard-catches
+        take finally, name guard-finally
+
+        case ts-has-unlabeled-break(guard-body)
+          back true
+
+        walk guard-catches
+          take clause
+
+          case ts-has-unlabeled-break(clause.body)
+            back true
+
+        sift guard-finally
+          case some
+            take finally-body
+
+            case ts-has-unlabeled-break(finally-body)
+              back true
+
+          case none
+            flex nothing, 0
+
+      miss flex nothing, 0
+
+  back false
+
+# whether an arm's final statement leaves the switch on its own
+# (`return`, `throw`, or `continue`)
+task ts-arm-exits, mark private
+  take body, like list statement
+  like boolean
+
+  case is-equal(body.length, 0)
+    back false
+
+  flex last, get(body, subtract(body.length, 1))
+
+  sift last
+    case return
+      back true
+    case throw
+      back true
+    case continue
+      back true
+    miss back false
+
+task emit-match
+  take dispatch, like typescript-emit-dispatch
+  take node, like statement
+  take depth, like number
+  take st, like emit-state
+  take facts, like typescript-emit-facts
+  like text
+
+  sift node
+    case match
+      take subject, name match-subject
+      take cases, name match-cases
+      take otherwise, name match-otherwise
+
+      # zero-cost proof erasure: subsingleton / empty-Prop
+      # elimination on an erased subject
+      case
+        ts-is-erased-maybe-type expression-type(match-subject)
+          facts.inspect-forms
+          st.erased-vars
+
+        case is-equal(match-cases.length, 0)
+          sift match-otherwise
+            case some
+              take other
+
+              back
+                dispatch-emit-block
+                  bind dispatch
+                  bind body, other
+                  bind depth
+                  bind st
+                  bind facts
+
+            case none
+              back 'throw new Error("unreachable")'
+
+        case is-equal(match-cases.length, 1)
+          flex only-arm, get(match-cases, 0)
+
+          back
+            dispatch-emit-block
+              bind dispatch
+              bind body, only-arm.body
+              bind depth
+              bind st
+              bind facts
+
+        back 'throw new Error("unreachable")'
+
+      flex raw
+        dispatch-emit-expression
+          bind dispatch
+          bind node, match-subject
+          bind parent, 0
+          bind st
+          bind facts
+
+      flex inner-pad, pad(add(depth, 1))
+
+      # an `unknown` narrowed by type: `typeof`, and a `number`
+      # is a whole one
+      case type-arms
+        flex named, is-identifier(raw)
+        flex held, raw
+
+        case not(named)
+          save held, '__at{depth}'
+
+        flex chain, ''
+        flex at, 0
+
+        walk match-cases
+          take arm
+
+          flex lines, make list
+          flex binds, arm-binds(arm)
+
+          case is-above(binds.length, 0)
+            lines.push('{inner-pad}const {to-camel(get(binds, 0))} = {held}')
+
+          firm arm-body-lines
+            dispatch-statement-lines
+              bind dispatch
+              bind body, arm.body
+              bind depth
+              bind st
+              bind facts
+
+          walk arm-body-lines
+            take line
+
+            lines.push(line)
+
+          flex test, 'false'
+
+          case is-equal(arm.label, 'number')
+            save test, 'typeof {held} === "number" && Number.isInteger({held})'
+
+          case is-equal(arm.label, 'float')
+            save test, 'typeof {held} === "number"'
+
+          case is-equal(arm.label, 'text')
+            save test, 'typeof {held} === "string"'
+
+          case is-equal(arm.label, 'boolean')
+            save test, 'typeof {held} === "boolean"'
+
+          # a form, a list or a hash: the checker wrote the type
+          # the arm tests for
+          flex arm-type, arm.type
+
+          sift arm-type
+            case some
+              take tested
+
+              save test
+                holds-type
+                  bind held
+                  bind given, tested
+                  bind depth
+                  bind facts
+
+            case none
+              flex nothing, 0
+
+          flex opener, ''
+
+          case is-above(at, 0)
+            save opener, ' else '
+
+          save chain
+            '{chain}{opener}if ({test}) \{\n{join-texts(lines, '\n')}\n{pad(depth)}\}'
+
+          save at, add(at, 1)
+
+        sift match-otherwise
+          case some
+            take other
+
+            firm else-chain
+              '{chain} else {dispatch-emit-block(dispatch, other, depth, st, facts)}'
+
+            save chain, else-chain
+
+          case none
+            flex nothing, 0
+
+        case named
+          back chain
+
+        back ';\{\n{inner-pad}const {held} = {raw}\n{inner-pad}{chain}\n{pad(depth)}\}'
+
+      # a match over a caught exception: `form` is the
+      # discriminant
+      flex caught-arms, make list
+
+      walk exception-arms
+        take one
+
+        caught-arms.push(one)
+
+      case is-above(caught-arms.length, 0)
+        # Always evaluate non-identifier (or shadowed) exception
+        # match subjects once into a fresh temporary so
+        # side-effecting expressions never run per arm.
+        flex exception-shadowed, false
+
+        walk match-cases
+          take arm
+
+          flex matched-arm, get(caught-arms, 0)
+
+          walk caught-arms
+            take one
+
+            case is-equal(one.label, arm.label)
+              save matched-arm, one
+
+              halt
+
+          flex check-fields, make list
+
+          walk matched-arm.shared
+            take field
+
+            check-fields.push(field)
+
+          walk matched-arm.link
+            take field
+
+            check-fields.push(field)
+
+          walk
+            arm-locals-mapped(check-fields, arm-binds(arm), arm-bind-fields(arm))
+            take pair
+
+            case is-equal(to-camel(pair.local), raw)
+              save exception-shadowed, true
+
+        flex bind-caught, or(not(is-identifier(raw)), exception-shadowed)
+        flex caught-depth, depth
+        flex caught-pad, inner-pad
+        flex subject, raw
+        flex caught-temp, ''
+
+        case bind-caught
+          save caught-temp, '__caught{st.tested-count}'
+          save st.tested-count, add(st.tested-count, 1)
+          save subject, caught-temp
+          save caught-depth, add(depth, 1)
+          save caught-pad, pad(add(caught-depth, 1))
+
+        flex out, ''
+        flex at, 0
+
+        walk match-cases
+          take arm
+
+          flex exception-arm, get(caught-arms, 0)
+
+          walk caught-arms
+            take one
+
+            case is-equal(one.label, arm.label)
+              save exception-arm, one
+
+              halt
+
+          flex read-names, names-in(block-handles(arm.body))
+          flex all-fields, make list
+
+          walk exception-arm.shared
+            take field
+
+            all-fields.push(field)
+
+          walk exception-arm.link
+            take field
+
+            all-fields.push(field)
+
+          flex lines, make list
+
+          walk arm-locals-mapped(all-fields, arm-binds(arm), arm-bind-fields(arm))
+            take pair
+
+            case has-text(read-names, pair.local)
+              flex reached, to-member(pair.field)
+
+              case has-text(exception-arm.link, pair.field)
+                save reached, 'link.{to-member(pair.field)}'
+
+              lines.push '{caught-pad}const {to-camel(pair.local)} = {subject}.{reached}'
+
+          firm caught-body-lines
+            dispatch-statement-lines
+              bind dispatch
+              bind body, arm.body
+              bind depth, caught-depth
+              bind st
+              bind facts
+
+          walk caught-body-lines
+            take line
+
+            lines.push(line)
+
+          flex opener, ''
+
+          case is-above(at, 0)
+            save opener, ' else '
+
+          flex arm-lines, make list
+
+          arm-lines.push '{out}{opener}if ({subject}.form === {json-quote(ts-raised-form(arm.label))}{ts-identity-guard(subject, exception-arm.identity)}) \{'
+          arm-lines.push(join-texts(lines, '\n'))
+          arm-lines.push('{pad(caught-depth)}\}')
+
+          save out, join-texts(arm-lines, '\n')
+          save at, add(at, 1)
+
+        sift match-otherwise
+          case some
+            take other
+
+            firm else-out
+              '{out} else {dispatch-emit-block(dispatch, other, caught-depth, st, facts)}'
+
+            save out, else-out
+
+          case none
+            firm fallback-out
+              '{out} else \{\n{caught-pad}throw {subject}\n{pad(caught-depth)}\}'
+
+            save out, fallback-out
+
+        case bind-caught
+          back ';\{\n{inner-pad}const {caught-temp} = {raw}\n{inner-pad}{out}\n{pad(depth)}\}'
+
+        back out
+
+      # THE SUBJECT IS EVALUATED ONCE, and a subject that is not
+      # already a NAME is bound to one first
+      flex match-subject-type, expression-type(match-subject)
+
+      sift match-subject
+        case await
+          take expr, name awaited-subject
+
+          sift match-subject-type
+            case none
+              save match-subject-type, expression-type(awaited-subject)
+            case some
+              flex nothing, 0
+
+        miss flex nothing, 0
+
+      flex subject-kind, kind-of(match-subject-type)
+
+      flex is-scalar-kind
+        or
+          is-equal(subject-kind, 'string')
+          is-equal(subject-kind, 'number')
+          is-equal(subject-kind, 'boolean')
+
+      flex is-name, is-dotted-name(raw)
+      flex root, root-text(raw)
+      flex shadowed, false
+
+      case not(is-scalar-kind)
+        walk match-cases
+          take arm
+
+          walk
+            arm-locals-mapped
+              field-names
+                case-fields
+                  bind label, arm.label
+                  bind subject, match-subject
+                  bind facts
+              arm-binds(arm)
+              arm-bind-fields(arm)
+            take pair
+
+            case is-equal(to-camel(pair.local), root)
+              save shadowed, true
+
+      flex held, ''
+
+      case or(not(is-name), shadowed)
+        save held, '__at{depth}'
+
+      flex subject, raw
+
+      case is-present(held)
+        save subject, held
+
+      flex labels, make list
+
+      walk match-cases
+        take arm
+
+        labels.push(arm.label)
+
+      # scalar text or number literal match: emit clean `switch`
+      # (falling back to `if`/`else if` only when an arm
+      # contains an unlabeled loop `break`)
+      case
+        and
+          is-above(labels.length, 0)
+          or
+            is-equal(subject-kind, 'string')
+            is-equal(subject-kind, 'number')
+
+        flex use-if, false
+
+        walk match-cases
+          take arm
+
+          case ts-has-unlabeled-break(arm.body)
+            save use-if, true
+
+        sift match-otherwise
+          case some
+            take other-check
+
+            case ts-has-unlabeled-break(other-check)
+              save use-if, true
+
+          case none
+            flex nothing, 0
+
+        flex is-num, is-equal(subject-kind, 'number')
+
+        case use-if
+          flex out, ''
+          flex at, 0
+
+          walk match-cases
+            take arm
+
+            flex case-lit, json-quote(arm.label)
+
+            case is-num
+              save case-lit, arm.label
+
+            flex opener, ''
+
+            case is-above(at, 0)
+              save opener, ' else '
+
+            save out
+              '{out}{opener}if ({subject} === {case-lit}) {dispatch-emit-block(dispatch, arm.body, depth, st, facts)}'
+
+            save at, add(at, 1)
+
+          sift match-otherwise
+            case some
+              take other
+
+              firm else-out
+                '{out} else {dispatch-emit-block(dispatch, other, depth, st, facts)}'
+
+              save out, else-out
+
+            case none
+              flex nothing, 0
+
+          back
+            wrap-held
+              bind chain, out
+              bind held
+              bind raw
+              bind depth
+
+        flex switch-arms, make list
+        flex arm-body-pad, pad(add(depth, 2))
+
+        walk match-cases
+          take arm
+
+          flex case-lit, json-quote(arm.label)
+
+          case is-num
+            save case-lit, arm.label
+
+          flex arm-lines
+            dispatch-statement-lines
+              bind dispatch
+              bind body, arm.body
+              bind depth, add(depth, 1)
+              bind st
+              bind facts
+
+          case not(ts-arm-exits(arm.body))
+            arm-lines.push('{arm-body-pad}break')
+
+          fork
+            case is-equal(arm-lines.length, 0)
+              switch-arms.push('{inner-pad}case {case-lit}: \{\}')
+            miss
+              switch-arms.push '{inner-pad}case {case-lit}: \{\n{join-texts(arm-lines, '\n')}\n{inner-pad}\}'
+
+        sift match-otherwise
+          case some
+            take other
+
+            flex def-lines
+              dispatch-statement-lines
+                bind dispatch
+                bind body, other
+                bind depth, add(depth, 1)
+                bind st
+                bind facts
+
+            fork
+              case is-equal(def-lines.length, 0)
+                switch-arms.push('{inner-pad}default: \{\}')
+              miss
+                switch-arms.push '{inner-pad}default: \{\n{join-texts(def-lines, '\n')}\n{inner-pad}\}'
+
+          case none
+            flex nothing, 0
+
+        flex out
+          'switch ({subject}) \{\n{join-texts(switch-arms, '\n')}\n{pad(depth)}\}'
+
+        back
+          wrap-held
+            bind chain, out
+            bind held
+            bind raw
+            bind depth
+
+      flex booleans, is-above(labels.length, 0)
+
+      walk labels
+        take label
+
+        case
+          and
+            is-unequal(label, 'true')
+            is-unequal(label, 'false')
+
+          save booleans, false
+
+      case booleans
+        flex closed, false
+
+        sift match-otherwise
+          case none
+            case
+              and
+                is-equal(match-cases.length, 2)
+                is-unequal(get(labels, 0), get(labels, 1))
+
+              save closed, true
+
+          case some
+            flex nothing, 0
+
+        flex out-parts, make list
+        flex at, 0
+
+        walk match-cases
+          take arm
+
+          flex cond, '!{subject}'
+
+          case is-equal(arm.label, 'true')
+            save cond, subject
+
+          fork
+            case and(closed, is-equal(at, 1))
+              out-parts.push ' else {dispatch-emit-block(dispatch, arm.body, depth, st, facts)}'
+            miss
+              flex opener, ''
+
+              case is-above(at, 0)
+                save opener, ' else '
+
+              out-parts.push '{opener}if ({cond}) {dispatch-emit-block(dispatch, arm.body, depth, st, facts)}'
+
+          save at, add(at, 1)
+
+        sift match-otherwise
+          case some
+            take other
+            out-parts.push ' else {dispatch-emit-block(dispatch, other, depth, st, facts)}'
+          case none
+            flex nothing, 0
+
+        firm out, join-texts(out-parts, '')
+
+        back
+          wrap-held
+            bind chain, out
+            bind held
+            bind raw
+            bind depth
+
+      flex values, is-above(labels.length, 0)
+
+      walk labels
+        take label
+
+        case facts.variants.has(label)
+          save values, false
+
+      case values
+        flex out, ''
+        flex at, 0
+
+        walk match-cases
+          take arm
+
+          flex opener, ''
+
+          case is-above(at, 0)
+            save opener, ' else '
+
+          save out
+            '{out}{opener}if ({subject} === {json-quote(arm.label)}) {dispatch-emit-block(dispatch, arm.body, depth, st, facts)}'
+
+          save at, add(at, 1)
+
+        sift match-otherwise
+          case some
+            take other
+
+            firm else-out
+              '{out} else {dispatch-emit-block(dispatch, other, depth, st, facts)}'
+
+            save out, else-out
+
+          case none
+            flex nothing, 0
+
+        back
+          wrap-held
+            bind chain, out
+            bind held
+            bind raw
+            bind depth
+
+      flex subject-type, expression-type(match-subject)
+      flex owner, named-of(subject-type)
+      flex out-parts, make list
+      flex at, 0
+
+      walk match-cases
+        take arm
+
+        flex declared-case
+          case-fields
+            bind label, arm.label
+            bind subject, match-subject
+            bind facts
+
+        flex read-names, names-in(block-handles(arm.body))
+        flex declares, make list
+
+        walk arm.body
+          take one
+
+          sift one
+            case let
+              take name, name declared-name
+              declares.push(declared-name)
+            miss flex nothing, 0
+
+        flex locals, make list
+
+        walk
+          arm-locals-mapped field-names(declared-case)
+            arm-binds(arm)
+            arm-bind-fields(arm)
+          take pair
+
+          case
+            and
+              has-text(read-names, pair.local)
+              not(has-text(declares, pair.local))
+
+            flex declared-one, make none
+
+            walk declared-case
+              take field
+
+              case is-equal(field.name, pair.field)
+                save declared-one, make some, field
+
+                halt
+
+            flex local, to-camel(pair.local)
+            flex member, '{subject}.{to-member(pair.field)}'
+
+            fork
+              case maybe-field(declared-one)
+                locals.push '{inner-pad}const {local} = {maybe-read(member, declared-one, st, facts)}'
+              miss
+                flex done, false
+
+                sift declared-one
+                  case some
+                    take known
+
+                    flex empty, ts-empty-of make some, known.type
+
+                    case
+                      and
+                        known.optional
+                        not(starts-with(empty, 'undefined'))
+
+                      flex operator, '??'
+
+                      case
+                        and
+                          empty-stored(known.type)
+                          not(arm-only-reads(arm.body, pair.local))
+
+                        save operator, '??='
+
+                      locals.push '{inner-pad}const {local} = ({member} {operator} {empty})'
+
+                      save done, true
+
+                  case none
+                    flex nothing, 0
+
+                case not(done)
+                  locals.push('{inner-pad}const {local} = {member}')
+
+        # the subject read through a path in this arm is
+        # narrowed to the case, restored after
+        flex narrowed-name, ''
+
+        case is-absent(held)
+          sift match-subject
+            case variable
+              take name, name subject-name
+              save narrowed-name, subject-name
+            miss flex nothing, 0
+
+        flex outer-case, ''
+        flex had-outer, false
+
+        case is-present(narrowed-name)
+          case st.arm-cases.has(narrowed-name)
+            save had-outer, true
+            save outer-case, st.arm-cases.get(narrowed-name)
+
+          save st.arm-cases.{narrowed-name}, arm.label
+
+        flex body, ''
+
+        fork
+          case is-equal(locals.length, 0)
+            save body
+              dispatch-emit-block
+                bind dispatch
+                bind body, arm.body
+                bind depth
+                bind st
+                bind facts
+          miss
+            save body
+              '\{\n{join-texts(locals, '\n')}\n{join-texts(dispatch-statement-lines(dispatch, arm.body, depth, st, facts), '\n')}\n{pad(depth)}\}'
+
+        case is-present(narrowed-name)
+          fork
+            case had-outer
+              save st.arm-cases.{narrowed-name}, outer-case
+            miss
+              st.arm-cases.delete(narrowed-name)
+
+        # THE LAST ARM OF AN EXHAUSTIVE MATCH IS A PLAIN `else`
+        flex last, false
+
+        sift match-otherwise
+          case none
+            save last
+              and
+                closed
+                is-equal(at, subtract(match-cases.length, 1))
+
+          case some
+            flex nothing, 0
+
+        # a field-less case only ever its constant is tested by
+        # identity, through its guard
+        flex test, ''
+
+        firm arm-text
+          text-for
+            bind variant, arm.label
+            bind given, subject-type
+            bind facts
+
+        sift arm-text
+          case some
+            take text
+            save test, '{subject} === {json-quote(text)}'
+
+          case none
+            fork
+              case facts.identity.has('{owner}/{arm.label}')
+                save test
+                  '{guard-for(arm.label, fieldless-owner(arm.label, subject-type, facts), st, facts)}({subject})'
+              miss
+                save test
+                  '{subject}.{tag-for(arm.label, subject-type, facts)} === {json-quote(arm.label)}'
+
+        fork
+          case and(last, is-equal(at, 0))
+            fork
+              case starts-with(body, '\{')
+                out-parts.push(';{body}')
+              miss
+                out-parts.push(body)
+          miss
+            fork
+              case last
+                out-parts.push(' else {body}')
+              miss
+                flex opener, ''
+
+                case is-above(at, 0)
+                  save opener, ' else '
+
+                out-parts.push('{opener}if ({test}) {body}')
+
+        save at, add(at, 1)
+
+      sift match-otherwise
+        case some
+          take other
+          out-parts.push ' else {dispatch-emit-block(dispatch, other, depth, st, facts)}'
+        case none
+          flex nothing, 0
+
+      firm out, join-texts(out-parts, '')
+
+      back
+        wrap-held
+          bind chain, out
+          bind held
+          bind raw
+          bind depth
+
+    miss back ''
+
+# the chain, wrapped in a block that holds the subject where one
+# was bound
+task wrap-held, mark private
+  take chain, like text
+  take held, like text
+  take raw, like text
+  take depth, like number
+  like text
+
+  case is-absent(held)
+    back chain
+
+  back ';\{\n{pad(add(depth, 1))}const {held} = {raw}\n{pad(add(depth, 1))}{chain}\n{pad(depth)}\}'

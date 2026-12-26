@@ -1,0 +1,1016 @@
+# Incremental oracle and negative-control suite for:
+#
+# - Definition-addressed semantic Merkle cache with split facets
+# - Negative-dependency candidate buckets
+# - Sealed `@fate/base` prefix store and tamper fail-closed controls
+# - Resident compiler daemon NDJSON protocol, fail-open fallback, and
+#   3-step resident memory eviction ladder
+
+load @fate/base/bytes
+  find byte-at-or, name merkle-test-byte-at-or
+  find from-byte-list, name merkle-test-from-byte-list
+  find length, name merkle-test-bytes-length
+  find to-byte-list, name merkle-test-to-byte-list
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/system/ipc
+  find make-memory-ipc-pair
+
+load @fate/base/text
+  find contains, name merkle-test-contains
+
+load @fate/compiler/compile/cache/base-store
+  find build-sealed-base-store
+  find compute-stdlib-merkle-root
+  find encode-sealed-base-store
+  find make-sealed-base-reader
+  find make-sealed-base-store-entry
+  find make-sealed-base-store-pin
+  find mount-sealed-base-store-bytes
+  find mount-sealed-base-store-file
+  find sealed-base-store-entry-count
+  find sealed-base-store-is-mounted
+  find sealed-base-store-module-key
+  find sealed-base-store-read
+  find sealed-base-store-schema-version
+
+load @fate/compiler/compile/cache/negative-deps
+  find clear-definition-negative-lookups
+  find lookup-bucket-presence
+  find make-absent-presence
+  find make-candidate-bucket
+  find make-negative-dependency-index
+  find make-present-presence
+  find negative-bucket-kind
+  find negative-bucket-subscriber-count
+  find presence-states-same
+  find publish-bucket-absent
+  find publish-bucket-present
+  find record-negative-lookup
+
+load @fate/compiler/compile/cache/semantic-merkle
+  find index-module-source
+  find make-definition-id
+  find make-semantic-merkle-cache
+  find register-caller-edge
+  find update-semantic-merkle-module
+
+load @fate/command/work/serve/daemon/base
+  find daemon-enforce-memory-budget
+  find daemon-eviction-tier
+  find daemon-query-facet
+  find daemon-register-module
+  find daemon-status
+  find make-daemon-memory-budget
+  find make-resident-daemon-state
+
+load @fate/command/work/serve/daemon/protocol
+  find decode-daemon-ndjson-response
+  find dispatch-daemon-ndjson-line
+  find encode-check-request-line
+  find encode-evict-request-line
+  find encode-invalidate-request-line
+  find encode-query-facet-request-line
+  find encode-shutdown-request-line
+  find encode-status-request-line
+
+load @fate/command/work/serve/daemon/transport
+  find check-with-daemon-or-fallback
+  find make-daemon-client-configuration
+  find serve-memory-daemon-exchange
+
+# ---- Local test helpers ----
+
+task list-has-item, mark private
+  take items, like list text
+  take target, like text
+  like boolean
+
+  walk items
+    take item
+
+    case is-same(item, target)
+      back true
+
+  back false
+
+task flip-one-byte, mark private
+  take original, like bytes
+  take offset, like number
+  like bytes
+
+  firm total, merkle-test-bytes-length(original)
+  flex octets, merkle-test-to-byte-list(original)
+
+  case
+    and
+      is-minimum(offset, 0)
+      is-below(offset, total)
+
+    firm existing
+      merkle-test-byte-at-or
+        bind value, original
+        bind index, offset
+        bind fallback, 0
+
+    flex mutated, add(existing, 1)
+
+    case is-above(mutated, 255)
+      save mutated, 0
+
+    octets.set(offset, mutated)
+
+  back merkle-test-from-byte-list(octets)
+
+# ---- 1. Semantic Merkle trivia invariance & separate source-map-table ----
+
+test 'comment, blank-line, and formatting edits produce identical definition-content-hash and zero invalidations'
+  firm source-v1
+    text
+      task compute-total
+        mark pure
+        take price, like number
+        take tax, like number
+        like number
+
+        back add(price, tax)
+
+  firm source-v2
+    text
+      # Leading documentation comment that shifts every line number.
+      # Second comment line with extra notes.
+
+      task compute-total
+        mark pure
+        take price,   like number
+        take tax, like number
+        like number
+
+        # Inline body comment and extra blank lines.
+
+        back add(price,   tax)
+
+  firm cache, make-semantic-merkle-cache()
+
+  firm initial
+    update-semantic-merkle-module
+      bind cache
+      bind module-key, 'billing/calc'
+      bind raw-source, source-v1
+
+  want is-same(initial.added-definitions.length, 1)
+
+  firm def-id
+    make-definition-id
+      bind module-key, 'billing/calc'
+      bind kind, 'task'
+      bind name, 'compute-total'
+
+  firm merkle-v1, index-module-source('billing/calc', source-v1)
+  firm merkle-v2, index-module-source('billing/calc', source-v2)
+
+  want merkle-v1.definitions.has(def-id)
+  want merkle-v2.definitions.has(def-id)
+
+  firm facets-v1, merkle-v1.definitions.get(def-id)
+  firm facets-v2, merkle-v2.definitions.get(def-id)
+
+  want is-same(facets-v1.signature-facet, facets-v2.signature-facet)
+  want is-same(facets-v1.fields-facet, facets-v2.fields-facet)
+  want
+    is-same facets-v1.effects-and-loans-facet
+      facets-v2.effects-and-loans-facet
+  want is-same(facets-v1.body-facet, facets-v2.body-facet)
+  want
+    is-same facets-v1.definition-content-hash
+      facets-v2.definition-content-hash
+  want is-same(merkle-v1.module-merkle-root, merkle-v2.module-merkle-root)
+  want
+    is-same merkle-v1.module-interface-root, merkle-v2.module-interface-root
+
+  # Separate source-map-table reflects shifted lines without
+  # altering hashes.
+  want merkle-v1.source-map.entries.has(def-id)
+  want merkle-v2.source-map.entries.has(def-id)
+
+  firm span-v1, merkle-v1.source-map.entries.get(def-id)
+  firm span-v2, merkle-v2.source-map.entries.get(def-id)
+
+  want is-above(span-v2.start-line, span-v1.start-line)
+  want is-above(span-v2.start-byte, span-v1.start-byte)
+
+  firm update-report
+    update-semantic-merkle-module
+      bind cache
+      bind module-key, 'billing/calc'
+      bind raw-source, source-v2
+
+  want update-report.trivia-only-edit
+  want is-same(update-report.invalidated-callers.length, 0)
+  want is-same(update-report.body-only-definitions.length, 0)
+  want is-same(update-report.interface-changed-definitions.length, 0)
+
+# ---- 2. Body-only early cutoff vs signature/fields/effects propagation ----
+
+test 'private body edit preserving signature and effects invalidates zero downstream callers'
+  firm leaf-v1
+    text
+      task compute-price
+        mark pure
+        take amount, like number
+        like number
+
+        back add(amount, 1)
+
+  firm leaf-v2
+    text
+      task compute-price
+        mark pure
+        take amount, like number
+        like number
+
+        firm doubled, multiply(amount, 2)
+        back add(doubled, 5)
+
+  firm middle-source
+    text
+      task format-total
+        mark pure
+        take amount, like number
+        like number
+
+        back compute-price(amount)
+
+  firm app-source
+    text
+      task run-app
+        take amount, like number
+        like number
+
+        back format-total(amount)
+
+  firm cache, make-semantic-merkle-cache()
+
+  update-semantic-merkle-module
+    bind cache
+    bind module-key, 'shop/leaf'
+    bind raw-source, leaf-v1
+
+  update-semantic-merkle-module
+    bind cache
+    bind module-key, 'shop/middle'
+    bind raw-source, middle-source
+
+  update-semantic-merkle-module
+    bind cache
+    bind module-key, 'shop/app'
+    bind raw-source, app-source
+
+  firm leaf-id
+    make-definition-id
+      bind module-key, 'shop/leaf'
+      bind kind, 'task'
+      bind name, 'compute-price'
+
+  firm middle-id
+    make-definition-id
+      bind module-key, 'shop/middle'
+      bind kind, 'task'
+      bind name, 'format-total'
+
+  firm app-id
+    make-definition-id
+      bind module-key, 'shop/app'
+      bind kind, 'task'
+      bind name, 'run-app'
+
+  register-caller-edge
+    bind cache
+    bind caller-definition-id, middle-id
+    bind callee-definition-id, leaf-id
+
+  register-caller-edge
+    bind cache
+    bind caller-definition-id, app-id
+    bind callee-definition-id, middle-id
+
+  firm body-report
+    update-semantic-merkle-module
+      bind cache
+      bind module-key, 'shop/leaf'
+      bind raw-source, leaf-v2
+
+  want not(body-report.trivia-only-edit)
+  want is-same(body-report.body-only-definitions.length, 1)
+  want list-has-item(body-report.body-only-definitions, leaf-id)
+  want is-same(body-report.interface-changed-definitions.length, 0)
+  want is-same(body-report.invalidated-callers.length, 0)
+  want is-same(cache.early-cutoffs, 1)
+
+test 'signature, field layout, and effects-and-loans changes invalidate exact transitive dependents'
+  firm leaf-base
+    text
+      form invoice
+        link amount, like number
+
+      task compute-price
+        mark pure
+        take amount, like number
+        like number
+
+        back add(amount, 1)
+
+  firm leaf-sig-changed
+    text
+      form invoice
+        link amount, like number
+
+      task compute-price
+        mark pure
+        take amount, like float
+        like number
+
+        back add(amount, 1)
+
+  firm leaf-effects-changed
+    text
+      form invoice
+        link amount, like number
+
+      task compute-price
+        need network
+        take amount, like float
+        like number
+
+        back add(amount, 1)
+
+  firm leaf-fields-changed
+    text
+      form invoice
+        link amount, like number
+        link currency, like text
+
+      task compute-price
+        need network
+        take amount, like float
+        like number
+
+        back add(amount, 1)
+
+  firm cache, make-semantic-merkle-cache()
+
+  update-semantic-merkle-module
+    bind cache
+    bind module-key, 'shop/leaf'
+    bind raw-source, leaf-base
+
+  firm price-id
+    make-definition-id
+      bind module-key, 'shop/leaf'
+      bind kind, 'task'
+      bind name, 'compute-price'
+
+  firm invoice-id
+    make-definition-id
+      bind module-key, 'shop/leaf'
+      bind kind, 'form'
+      bind name, 'invoice'
+
+  firm middle-id
+    make-definition-id
+      bind module-key, 'shop/middle'
+      bind kind, 'task'
+      bind name, 'format-total'
+
+  firm app-id
+    make-definition-id
+      bind module-key, 'shop/app'
+      bind kind, 'task'
+      bind name, 'run-app'
+
+  firm renderer-id
+    make-definition-id
+      bind module-key, 'shop/render'
+      bind kind, 'task'
+      bind name, 'print-invoice'
+
+  register-caller-edge
+    bind cache
+    bind caller-definition-id, middle-id
+    bind callee-definition-id, price-id
+
+  register-caller-edge
+    bind cache
+    bind caller-definition-id, app-id
+    bind callee-definition-id, middle-id
+
+  register-caller-edge
+    bind cache
+    bind caller-definition-id, renderer-id
+    bind callee-definition-id, invoice-id
+
+  # Signature change wakes middle + app, NOT unrelated renderer.
+  firm sig-report
+    update-semantic-merkle-module
+      bind cache
+      bind module-key, 'shop/leaf'
+      bind raw-source, leaf-sig-changed
+
+  want list-has-item(sig-report.interface-changed-definitions, price-id)
+  want is-same(sig-report.invalidated-callers.length, 2)
+  want list-has-item(sig-report.invalidated-callers, middle-id)
+  want list-has-item(sig-report.invalidated-callers, app-id)
+  want not(list-has-item(sig-report.invalidated-callers, renderer-id))
+
+  # Effects-and-loans change (`mark pure` -> `need network`)
+  # wakes exact callers.
+  firm eff-report
+    update-semantic-merkle-module
+      bind cache
+      bind module-key, 'shop/leaf'
+      bind raw-source, leaf-effects-changed
+
+  want is-same(eff-report.facet-diffs.length, 1)
+  want eff-report.facet-diffs.get(0).effects-and-loans-changed
+  want is-same(eff-report.invalidated-callers.length, 2)
+  want list-has-item(eff-report.invalidated-callers, middle-id)
+  want list-has-item(eff-report.invalidated-callers, app-id)
+
+  # Fields layout change on `invoice` wakes ONLY renderer, NOT
+  # price callers.
+  firm fld-report
+    update-semantic-merkle-module
+      bind cache
+      bind module-key, 'shop/leaf'
+      bind raw-source, leaf-fields-changed
+
+  want list-has-item(fld-report.interface-changed-definitions, invoice-id)
+  want is-same(fld-report.invalidated-callers.length, 1)
+  want list-has-item(fld-report.invalidated-callers, renderer-id)
+  want not(list-has-item(fld-report.invalidated-callers, app-id))
+
+# ---- 3. Negative-dependency candidate buckets ----
+
+test 'adding a new implementation wakes only prior absent lookups matching that bucket'
+  firm index, make-negative-dependency-index()
+
+  firm impl-bucket
+    make-candidate-bucket
+      bind kind, make negative-bucket-kind.implementation
+      bind scope-key, 'widget'
+      bind member-name, 'display'
+
+  firm method-bucket
+    make-candidate-bucket
+      bind kind, make negative-bucket-kind.method
+      bind scope-key, 'widget'
+      bind member-name, 'render'
+
+  firm mask-bucket
+    make-candidate-bucket
+      bind kind, make negative-bucket-kind.mask-member
+      bind scope-key, 'serializable'
+      bind member-name, 'encode'
+
+  firm export-bucket
+    make-candidate-bucket
+      bind kind, make negative-bucket-kind.public-export
+      bind scope-key, 'math/trig'
+      bind member-name, 'cosine'
+
+  firm caller-a, 'ui/page::task::show-widget'
+  firm caller-b, 'ui/canvas::task::draw-widget'
+  firm caller-c, 'io/wire::task::serialize-item'
+  firm caller-d, 'math/app::task::compute-angle'
+
+  record-negative-lookup
+    bind index
+    bind definition-id, caller-a
+    bind bucket, impl-bucket
+    bind observed-state, make-absent-presence()
+
+  record-negative-lookup
+    bind index
+    bind definition-id, caller-b
+    bind bucket, method-bucket
+    bind observed-state, make-absent-presence()
+
+  record-negative-lookup
+    bind index
+    bind definition-id, caller-c
+    bind bucket, mask-bucket
+    bind observed-state, make-absent-presence()
+
+  record-negative-lookup
+    bind index
+    bind definition-id, caller-d
+    bind bucket, export-bucket
+    bind observed-state, make-absent-presence()
+
+  want
+    is-same negative-bucket-subscriber-count(index, impl-bucket.bucket-hash)
+      1
+
+  # Adding `display` implementation for `widget` wakes ONLY
+  # `caller-a`.
+  firm wakeup
+    publish-bucket-present
+      bind index
+      bind bucket, impl-bucket
+      bind digest, 'sha256-impl-v1'
+
+  want wakeup.state-changed
+  want wakeup.transitioned-from-absent
+  want not(wakeup.transitioned-to-absent)
+  want is-same(wakeup.woken-definitions.length, 1)
+  want list-has-item(wakeup.woken-definitions, caller-a)
+  want not(list-has-item(wakeup.woken-definitions, caller-b))
+  want not(list-has-item(wakeup.woken-definitions, caller-c))
+  want not(list-has-item(wakeup.woken-definitions, caller-d))
+
+  # Re-publishing the same digest wakes 0 definitions.
+  firm duplicate-publish
+    publish-bucket-present
+      bind index
+      bind bucket, impl-bucket
+      bind digest, 'sha256-impl-v1'
+
+  want not(duplicate-publish.state-changed)
+  want is-same(duplicate-publish.woken-definitions.length, 0)
+
+  # Verify presence state updated to
+  # `present('sha256-impl-v1')`.
+  sift lookup-bucket-presence(index, impl-bucket.bucket-hash)
+    case some
+      take current
+
+      want
+        presence-states-same(current, make-present-presence('sha256-impl-v1'))
+
+    case none
+      want false
+
+  # Clearing `caller-a` subscriptions prevents further wakeups
+  # on removal.
+  firm cleared, clear-definition-negative-lookups(index, caller-a)
+
+  want is-same(cleared, 1)
+
+  firm removed, publish-bucket-absent(index, impl-bucket)
+
+  want removed.state-changed
+  want removed.transitioned-to-absent
+  want is-same(removed.woken-definitions.length, 0)
+
+# ---- 4. Sealed `@fate/base` prefix store round-trip & tamper controls ----
+
+test 'sealed base-store round-trips cleanly and fails closed on tamper or pin mismatch'
+  flex module-digests, like hash text, text
+    make hash
+
+  module-digests.set('@fate/base/list', 'digest-list-v1')
+  module-digests.set('@fate/base/text', 'digest-text-v1')
+
+  firm stdlib-root, compute-stdlib-merkle-root(module-digests)
+  firm compiler-digest, '29:0.4.2:compiler-sha256-abc'
+
+  firm pin
+    make-sealed-base-store-pin
+      bind compiler-digest
+      bind stdlib-merkle-root, stdlib-root
+      bind schema-version, sealed-base-store-schema-version
+
+  flex entries, like list sealed-base-store-entry
+    make list
+
+  firm list-payload, '\{"unit":"list","ok":true\}'
+  firm text-payload, '\{"mill":"text","ok":true\}'
+
+  entries.push
+    make-sealed-base-store-entry
+      bind kind, 'unit'
+      bind content-key, 'key-list-001'
+      bind module-key, '@fate/base/list'
+      bind payload-text, list-payload
+
+  entries.push
+    make-sealed-base-store-entry
+      bind kind, 'mill'
+      bind content-key, 'key-text-002'
+      bind module-key, '@fate/base/text'
+      bind payload-text, text-payload
+
+  firm built, build-sealed-base-store(pin, entries)
+
+  want sealed-base-store-is-mounted(built)
+  want is-same(sealed-base-store-entry-count(built), 2)
+
+  firm encoded, encode-sealed-base-store(built)
+
+  want is-above(merkle-test-bytes-length(encoded), 32)
+
+  firm mounted, mount-sealed-base-store-bytes(encoded, pin)
+
+  want mounted.mounted
+  want not(mounted.fell-back)
+  want is-same(sealed-base-store-entry-count(mounted.store), 2)
+
+  firm read-list
+    sealed-base-store-read
+      bind store, mounted.store
+      bind kind, 'unit'
+      bind content-key, 'key-list-001'
+
+  sift read-list
+    case some
+      take payload
+      want is-same(payload, list-payload)
+    case none
+      want false
+
+  # Verify read-only reader closure adapter used by `store.fate`
+  # and module key index lookup.
+  firm sealed-reader, make-sealed-base-reader(mounted.store)
+
+  sift sealed-reader('mill', 'key-text-002')
+    case some
+      take payload
+      want is-same(payload, text-payload)
+    case none
+      want false
+
+  sift sealed-base-store-module-key(mounted.store, '@fate/base/list')
+    case some
+      take found-key
+      want is-same(found-key, 'key-list-001')
+    case none
+      want false
+
+  # Negative control 1: 1-byte tamper in sealed payload fails
+  # closed.
+  firm tamper-offset, divide(merkle-test-bytes-length(encoded), 2)
+  firm tampered-bytes, flip-one-byte(encoded, tamper-offset)
+  firm tampered-mount, mount-sealed-base-store-bytes(tampered-bytes, pin)
+
+  want not(tampered-mount.mounted)
+  want tampered-mount.fell-back
+  want is-present(tampered-mount.reason)
+
+  firm read-tampered
+    sealed-base-store-read
+      bind store, tampered-mount.store
+      bind kind, 'unit'
+      bind content-key, 'key-list-001'
+
+  sift read-tampered
+    case none
+      want true
+    case some
+      want false
+
+  # Negative control 2: compiler-digest mismatch fails closed.
+  firm wrong-compiler-pin
+    make-sealed-base-store-pin
+      bind compiler-digest, '29:0.4.2:compiler-sha256-other'
+      bind stdlib-merkle-root, stdlib-root
+      bind schema-version, sealed-base-store-schema-version
+
+  firm compiler-mismatch
+    mount-sealed-base-store-bytes(encoded, wrong-compiler-pin)
+
+  want not(compiler-mismatch.mounted)
+  want compiler-mismatch.fell-back
+  want is-same(compiler-mismatch.reason, 'compiler-digest-mismatch')
+
+  # Negative control 3: stdlib-merkle-root mismatch fails
+  # closed.
+  firm wrong-stdlib-pin
+    make-sealed-base-store-pin
+      bind compiler-digest
+      bind stdlib-merkle-root, 'wrong-stdlib-root'
+      bind schema-version, sealed-base-store-schema-version
+
+  firm stdlib-mismatch
+    mount-sealed-base-store-bytes(encoded, wrong-stdlib-pin)
+
+  want not(stdlib-mismatch.mounted)
+  want stdlib-mismatch.fell-back
+  want is-same(stdlib-mismatch.reason, 'stdlib-merkle-root-mismatch')
+
+  # Negative control 4: schema-version mismatch fails closed.
+  firm wrong-schema-pin
+    make-sealed-base-store-pin
+      bind compiler-digest
+      bind stdlib-merkle-root, stdlib-root
+      bind schema-version, 99
+
+  firm schema-mismatch
+    mount-sealed-base-store-bytes(encoded, wrong-schema-pin)
+
+  want not(schema-mismatch.mounted)
+  want schema-mismatch.fell-back
+  want is-same(schema-mismatch.reason, 'schema-version-mismatch')
+
+  # Negative control 5: missing file fails closed cleanly.
+  firm missing-mount
+    mount-sealed-base-store-file('/nonexistent/fate/base-store.beam', pin)
+
+  want not(missing-mount.mounted)
+  want missing-mount.fell-back
+
+# ---- 5. Resident daemon 3-step RSS eviction ladder & NDJSON protocol ----
+
+test 'resident daemon executes 3-step RSS eviction ladder while preserving facets and sealed base'
+  firm budget
+    make-daemon-memory-budget
+      bind soft-evict-bytes, 2000
+      bind cold-evict-bytes, 5000
+      bind sealed-only-bytes, 10000
+      bind cold-module-age-revisions, 3
+
+  firm state
+    make-resident-daemon-state
+      bind project-root, '/workspace/demo'
+      bind compiler-digest, '29:0.4.2:demo'
+      bind socket-path, '/tmp/fate-test-evict.sock'
+      bind budget
+
+  firm base-source
+    text
+      task base-identity
+        mark pure
+        take value, like number
+        like number
+
+        back value
+
+  firm cold-source
+    text
+      task cold-helper
+        mark pure
+        take x, like number
+        like number
+
+        back add(x, 10)
+
+  firm hot-source
+    text
+      task hot-handler
+        mark pure
+        take x, like number
+        like number
+
+        back add(x, 1)
+
+  # Register sealed `@fate/base` module (rev 1), cold user
+  # module (rev 2), then hot module (rev 3..6).
+  daemon-register-module
+    bind state
+    bind module-key, '@fate/base/core-util'
+    bind raw-source, base-source
+    bind is-sealed-base, true
+
+  daemon-register-module
+    bind state
+    bind module-key, 'app/cold'
+    bind raw-source, cold-source
+    bind is-sealed-base, false
+
+  daemon-register-module
+    bind state
+    bind module-key, 'app/hot'
+    bind raw-source, hot-source
+    bind is-sealed-base, false
+
+  daemon-register-module
+    bind state
+    bind module-key, 'app/hot'
+    bind raw-source, hot-source
+    bind is-sealed-base, false
+
+  daemon-register-module
+    bind state
+    bind module-key, 'app/hot'
+    bind raw-source, hot-source
+    bind is-sealed-base, false
+
+  daemon-register-module
+    bind state
+    bind module-key, 'app/hot'
+    bind raw-source, hot-source
+    bind is-sealed-base, false
+
+  # Step 1: `soft-evict-bodies` drops non-base bodies while
+  # preserving facet digests.
+  firm step-1, daemon-enforce-memory-budget(state, 2500)
+
+  want
+    is-same step-1.tier-applied, make daemon-eviction-tier.soft-evict-bodies
+  want is-same(step-1.evicted-bodies-count, 2)
+  want is-same(step-1.evicted-modules-count, 0)
+  want is-same(step-1.retained-sealed-base-count, 1)
+
+  firm cold-def-id
+    make-definition-id
+      bind module-key, 'app/cold'
+      bind kind, 'task'
+      bind name, 'cold-helper'
+
+  firm cold-facet
+    daemon-query-facet
+      bind state
+      bind definition-id, cold-def-id
+      bind facet-name, 'signature'
+
+  want cold-facet.found
+  want is-present(cold-facet.facet-digest)
+
+  # Step 2: `evict-cold-modules` drops `app/cold` (age >= 3),
+  # keeps `app/hot` and sealed base.
+  firm step-2, daemon-enforce-memory-budget(state, 6000)
+
+  want
+    is-same step-2.tier-applied
+      make daemon-eviction-tier.evict-cold-modules
+  want is-minimum(step-2.evicted-modules-count, 1)
+  want not(state.modules.has('app/cold'))
+  want state.modules.has('@fate/base/core-util')
+
+  # Step 3: `retain-sealed-base-only` drops all remaining
+  # non-base modules.
+  firm step-3, daemon-enforce-memory-budget(state, 12000)
+
+  want
+    is-same step-3.tier-applied
+      make daemon-eviction-tier.retain-sealed-base-only
+  want is-same(step-3.retained-sealed-base-count, 1)
+  want state.modules.has('@fate/base/core-util')
+  want not(state.modules.has('app/hot'))
+
+  firm final-status, daemon-status(state)
+
+  want is-same(final-status.resident-module-count, 1)
+
+test 'resident daemon NDJSON protocol handles all 6 verbs over duplex IPC and fails open when stopped'
+  firm state
+    make-resident-daemon-state
+      bind project-root, '/workspace/proto'
+      bind compiler-digest, '29:0.4.2:proto'
+      bind socket-path, '/tmp/fate-nonexistent-daemon-test.sock'
+
+  firm pair, make-memory-ipc-pair()
+
+  firm sample-source
+    text
+      task greet
+        mark pure
+        take name, like text
+        like text
+
+        back name
+
+  # 1. `check` over duplex in-memory IPC channel.
+  firm check-req
+    encode-check-request-line
+      bind request-id, 'req-1'
+      bind module-key, 'app/greet'
+      bind raw-source, sample-source
+      bind is-sealed-base, false
+
+  pair.client.send-text(check-req)
+
+  want serve-memory-daemon-exchange(state, pair.server)
+
+  sift pair.client.receive-text()
+    case okay
+      take value, name check-reply
+
+      firm parsed, decode-daemon-ndjson-response(check-reply)
+
+      want parsed.ok
+      want is-same(parsed.request-id, 'req-1')
+      want is-same(parsed.action, 'check')
+
+    case error
+      want false
+
+  # 2. `query-facet`
+  firm greet-def-id
+    make-definition-id
+      bind module-key, 'app/greet'
+      bind kind, 'task'
+      bind name, 'greet'
+
+  firm facet-req
+    encode-query-facet-request-line
+      bind request-id, 'req-2'
+      bind definition-id, greet-def-id
+      bind facet-name, 'signature'
+
+  firm facet-resp
+    decode-daemon-ndjson-response
+      dispatch-daemon-ndjson-line(state, facet-req)
+
+  want facet-resp.ok
+  want is-same(facet-resp.action, 'query-facet')
+
+  # 3. `status`
+  firm status-req, encode-status-request-line('req-3')
+
+  firm status-resp
+    decode-daemon-ndjson-response
+      dispatch-daemon-ndjson-line(state, status-req)
+
+  want status-resp.ok
+  want is-same(status-resp.action, 'status')
+  want merkle-test-contains(status-resp.raw-json, '"resident_modules":1')
+
+  # 4. `evict`
+  firm evict-req
+    encode-evict-request-line
+      bind request-id, 'req-4'
+      bind tier-name, 'soft-evict-bodies'
+      bind resident-bytes, 4096
+
+  firm evict-resp
+    decode-daemon-ndjson-response
+      dispatch-daemon-ndjson-line(state, evict-req)
+
+  want evict-resp.ok
+  want is-same(evict-resp.action, 'evict')
+  want
+    merkle-test-contains(evict-resp.raw-json, '"tier":"soft-evict-bodies"')
+
+  # 5. `invalidate`
+  firm invalidate-req
+    encode-invalidate-request-line('req-5', 'app/greet')
+
+  firm invalidate-resp
+    decode-daemon-ndjson-response
+      dispatch-daemon-ndjson-line(state, invalidate-req)
+
+  want invalidate-resp.ok
+  want is-same(invalidate-resp.action, 'invalidate')
+  want merkle-test-contains(invalidate-resp.raw-json, '"removed":true')
+
+  # 6. `shutdown`
+  firm shutdown-req, encode-shutdown-request-line('req-6')
+
+  firm shutdown-resp
+    decode-daemon-ndjson-response
+      dispatch-daemon-ndjson-line(state, shutdown-req)
+
+  want shutdown-resp.ok
+  want is-same(shutdown-resp.action, 'shutdown')
+  want state.shutdown-requested
+
+  # Malformed JSON negative control returns structured error
+  # without crashing.
+  firm bad-resp
+    decode-daemon-ndjson-response
+      dispatch-daemon-ndjson-line(state, '\{not-json')
+
+  want not(bad-resp.ok)
+  want is-same(bad-resp.action, 'error')
+
+test 'daemon client fails open cleanly to direct in-process compilation when daemon is not running'
+  firm configuration
+    make-daemon-client-configuration
+      bind project-root, '/workspace/offline'
+      bind compiler-digest, '29:0.4.2:offline'
+      bind socket-path, '/tmp/fate-definitely-not-listening-99999.sock'
+      bind timeout-milliseconds, 100
+
+  firm direct-compiler
+    task
+      take module-key, like text
+      take raw-source, like text
+      like text
+
+      back 'direct:{module-key}:{raw-source.length}'
+
+  firm offline-source
+    text
+      task main
+        back 0
+
+  firm outcome
+    check-with-daemon-or-fallback
+      bind configuration
+      bind module-key, 'app/offline'
+      bind raw-source, offline-source
+      bind direct-compile, direct-compiler
+      wait true
+
+  want not(outcome.used-daemon)
+  want outcome.fell-back-in-process
+  want outcome.ok
+  want merkle-test-contains(outcome.response-line, 'direct:app/offline:')

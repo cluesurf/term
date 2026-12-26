@@ -1,0 +1,953 @@
+# AST expression, arithmetic, and structural formalize lint
+# rules.
+
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/text
+  find contains
+
+load @fate/compiler/parser/diagnostic
+  find span
+
+load @fate/compiler/compile/node
+  find expression
+  find statement
+  find type
+  find binary-op
+  find to-text, name op-text
+
+load @fate/compiler/parser/tree
+  find node
+
+load @fate/compiler/compile/expr-equal
+  find expressions-equal
+  find is-stable
+
+load ./formalize-check
+  find check-algorithmic-bind
+  find check-manual-parser
+  find check-string-halt
+  find check-sift-equality-chain
+
+load ./check-support
+  find cond-span
+  find copy-span
+  find fixed-report
+  find is-comparison
+  find lint-facts
+  find none-reported
+  find one
+  find put-text
+  find report
+  find rule-report
+
+task no-duplicate-keys
+  take node, like expression
+  like list rule-report
+
+  flex out, make list
+
+  sift node
+    case record
+      flex seen, like hash text, boolean
+        make hash
+
+      walk fields
+        take field
+
+        fork
+          case seen.has(field.name)
+            out.push
+              report('the field "{field.name}" is set twice; the later value wins', cond-span(field.value))
+          miss
+            seen.set(field.name, true)
+
+    miss back out
+
+  back out
+
+# L016: a double negation (`not(not(x))`) cancels out when `x`
+# is proven boolean. Report always; attach autofix only when
+# `inner-operand` is proven boolean so truthy coercions are
+# never silently broken.
+
+task no-double-negation
+  take node, like expression
+  take facts, like lint-facts
+  like list rule-report
+
+  sift node
+    case unary
+      take op
+      take operand
+      take span, name at
+
+      sift op
+        case not
+          sift operand
+            case unary
+              take op, name inner-op
+              take operand, name inner-operand
+
+              sift inner-op
+                case not
+                  case is-proven-boolean(inner-operand, facts)
+                    back
+                      one
+                        fixed-report
+                          bind message
+                            'double negation is redundant; use the value directly'
+                          bind span, at
+                          bind fix, copy-span(at, cond-span(inner-operand))
+
+                  back
+                    one
+                      report('double negation is redundant; use the value directly', at)
+
+                miss back none-reported()
+
+            miss back none-reported()
+
+        miss back none-reported()
+
+    miss back none-reported()
+
+# L021: concatenating two string literals (`'a'` + `'b'`) can
+# always be written as one literal. The split adds a runtime
+# concat and reads worse.
+
+task no-useless-concat
+  take node, like expression
+  like list rule-report
+
+  sift node
+    case binary
+      take op
+      take left
+      take right
+      take span, name at
+
+      sift op
+        case plus
+          sift left
+            case string
+              take value, name first
+
+              sift right
+                case string
+                  take value, name second
+
+                  firm merged, '{first}{second}'
+
+                  # bail out of autofix whenever the merged text
+                  # contains characters that could close the
+                  # single-quoted literal, inject live `{...}`
+                  # interpolation, or alter backslash/control
+                  # escapes
+                  case
+                    or
+                      contains(merged, '\'')
+                      contains(merged, '\n')
+                      contains(merged, '\r')
+                      contains(merged, '\t')
+                      contains(merged, '\\')
+                      contains(merged, '\{')
+                      contains(merged, '\}')
+
+                    back
+                      one(report('these two string literals can be written as one', at))
+
+                  back
+                    one
+                      fixed-report
+                        bind message, 'these two string literals can be written as one'
+                        bind span, at
+                        bind fix, put-text(at, '\'{merged}\'')
+
+                miss back none-reported()
+
+            miss back none-reported()
+
+        miss back none-reported()
+
+    miss back none-reported()
+
+# L033: a negation wrapped around an equality
+# (`not(is-equal(a, b))`) is clearer written as the opposite
+# comparison (`is-unequal(a, b)` or `is-equal(a, b)`). Report
+# only.
+
+task no-negated-equality
+  take node, like expression
+  like list rule-report
+
+  sift node
+    case unary
+      take op
+      take operand
+      take span, name at
+
+      sift op
+        case not
+          sift operand
+            case binary
+              take op, name inner-op
+
+              sift inner-op
+                case equal
+                  back
+                    one(report('negating an equality is clearer as `is-unequal`', at))
+                case unequal
+                  back one(report('negating an equality is clearer as `is-equal`', at))
+                miss back none-reported()
+
+            miss back none-reported()
+
+        miss back none-reported()
+
+    miss back none-reported()
+
+# L007: comparing an expression to itself (`is-equal(x, x)`,
+# `x is-below x`) is always true or always false. It is almost
+# always a typo for a different operand, or leftover dead code.
+# Report only; the fix is to correct the operand, which the
+# linter cannot guess.
+
+task no-self-comparison
+  take node, like expression
+  like list rule-report
+
+  sift node
+    case binary
+      case not(is-comparison(op))
+        back none-reported()
+      case not(is-stable(left))
+        back none-reported()
+
+      case expressions-equal(left, right)
+        back
+          one
+            report('both sides of this `{op-text(op)}` are the same expression; the result is constant', span)
+
+    miss back none-reported()
+
+  back none-reported()
+
+task is-literal, mark private
+  take value, like expression
+  like boolean
+
+  sift value
+    case integer
+      back true
+    case float
+      back true
+    case boolean
+      back true
+    case string
+      back true
+    case null
+      back true
+    miss back false
+
+# L014: a comparison whose BOTH operands are literals (`5 < 3`,
+# `text <a> == text <b>`) has a result fixed at compile time, so
+# the comparison is pointless -- usually a leftover debug value
+# or a typo for a variable operand.
+
+task no-constant-binary-expression
+  take node, like expression
+  like list rule-report
+
+  sift node
+    case binary
+      case
+        and
+          is-comparison(op)
+          is-literal(left)
+          is-literal(right)
+
+        back
+          one
+            report('both operands of this `{op-text(op)}` are constant; the result never changes', span)
+
+    miss back none-reported()
+
+  back none-reported()
+
+# a constant map key as the driver compared it, `s:<text>` or
+# `n:<number>`, else empty
+
+task map-key-text, mark private
+  take key, like expression
+  like text
+
+  sift key
+    case string
+      back 's:{value}'
+    case integer
+      back 'n:{value}'
+    miss back ''
+
+# L036: a map literal (`make hash`) that sets the same key
+# twice. As with a duplicate record field, the later value
+# silently wins, so the earlier entry is dead -- almost always a
+# copy-paste or a typo. The record-literal analog is
+# no-duplicate-keys (L015); this covers the map (`make hash`)
+# literal, whose keys are constant strings. Report only: the
+# author decides which entry to keep.
+
+task no-duplicate-map-key
+  take node, like expression
+  like list rule-report
+
+  flex out, make list
+
+  sift node
+    case map
+      flex seen, like hash text, boolean
+        make hash
+
+      walk entries
+        take entry
+
+        firm key, map-key-text(entry.key)
+
+        case is-absent(key)
+          turn next
+
+        fork
+          case seen.has(key)
+            out.push
+              report('this map key is set twice; the later value wins', cond-span(entry.value))
+          miss
+            seen.set(key, true)
+
+    miss back out
+
+  back out
+
+# a boolean literal that keeps the comparison's other side as it
+# is: `== true` and `!= false`
+
+task keeps-operand, mark private
+  take op, like binary-op
+  take literal, like expression
+  like boolean
+
+  sift literal
+    case boolean
+      sift op
+        case equal
+          back value
+        case unequal
+          back not(value)
+        miss back false
+
+    miss back false
+
+task is-boolean-literal, mark private
+  take value, like expression
+  like boolean
+
+  sift value
+    case boolean
+      back true
+    miss back false
+
+task is-boolean-type, mark private
+  take declared, like maybe, like type
+  like boolean
+
+  sift declared
+    case some
+      take resolved
+
+      sift resolved
+        case boolean
+          back true
+        miss back false
+
+    case none
+      back false
+
+task expression-type-of, mark private
+  take value, like expression
+  like maybe, like type
+
+  sift value
+    case integer
+      back type
+    case float
+      back type
+    case boolean
+      back type
+    case string
+      back type
+    case template
+      back type
+    case unit
+      back type
+    case null
+      back type
+    case variable
+      back type
+    case binary
+      back type
+    case unary
+      back type
+    case call
+      back type
+    case array
+      back type
+    case map
+      back type
+    case record
+      back type
+    case member
+      back type
+    case await
+      back type
+    case closure
+      back type
+    case conditional
+      back type
+    case hole
+      back type
+
+task span-contains-span, mark private
+  take outer, like span
+  take inner, like span
+  like boolean
+
+  firm starts-after
+    or
+      is-above(inner.start.line, outer.start.line)
+      and
+        is-same(inner.start.line, outer.start.line)
+        is-minimum(inner.start.column, outer.start.column)
+
+  firm ends-before
+    or
+      is-below(inner.end.line, outer.end.line)
+      and
+        is-same(inner.end.line, outer.end.line)
+        is-maximum(inner.end.column, outer.end.column)
+
+  back and(starts-after, ends-before)
+
+task declared-boolean-in-body, mark private
+  take body, like list statement
+  take target-name, like text
+  take at, like span
+  like boolean
+
+  flex proven, false
+
+  walk body
+    take one
+
+    sift one
+      case let
+        case is-same(name, target-name)
+          case
+            or
+              is-below(span.start.line, at.start.line)
+              and
+                is-same(span.start.line, at.start.line)
+                is-below(span.start.column, at.start.column)
+
+            save proven, is-boolean-type(type)
+
+      miss turn next
+
+  back proven
+
+task variable-declared-boolean, mark private
+  take target-name, like text
+  take at, like span
+  take program, like list statement
+  like boolean
+
+  flex top-boolean, false
+
+  walk program
+    take one
+
+    sift one
+      case function
+        case span-contains-span(span, at)
+          walk params
+            take param
+
+            case is-same(param.name, target-name)
+              back is-boolean-type(param.type)
+
+          case
+            declared-boolean-in-body
+              bind body
+              bind target-name
+              bind at
+
+            back true
+
+          back false
+
+      case let
+        case is-same(name, target-name)
+          save top-boolean, is-boolean-type(type)
+      miss turn next
+
+  back top-boolean
+
+# whether an expression is proven to have `type/boolean` (either
+# via the checker's attached type, syntactic boolean form, or
+# explicit `like boolean` declaration);
+# unknown/dynamic/unannotated values return false so L017 never
+# rewrites them
+
+task is-proven-boolean
+  take value, like expression
+  take facts, like lint-facts
+  like boolean
+
+  sift expression-type-of(value)
+    case some
+      take resolved
+
+      sift resolved
+        case boolean
+          back true
+        miss back false
+
+    case none
+      firm nothing, 0
+
+  sift value
+    case boolean
+      back true
+
+    case unary
+      sift op
+        case not
+          back true
+        miss back false
+
+    case binary
+      case is-comparison(op)
+        back true
+
+      sift op
+        case both
+          back
+            and
+              is-proven-boolean(left, facts)
+              is-proven-boolean(right, facts)
+
+        case either
+          back
+            and
+              is-proven-boolean(left, facts)
+              is-proven-boolean(right, facts)
+
+        miss back false
+
+    case variable
+      back
+        variable-declared-boolean
+          bind target-name, name
+          bind at, span
+          bind program, facts.program
+
+    miss back false
+
+# L017: comparing a value to a boolean literal
+# (`x == wave true`, `flag != wave
+# false`) is redundant -- the value is already a boolean. Use
+# `x` (or its negation) directly. A common verbosity, and `==
+# true` quietly differs from a truthiness check on non-boolean
+# values, so autofix is strictly gated on proven `type/boolean`
+# operands.
+
+task no-boolean-literal-comparison
+  take node, like expression
+  take facts, like lint-facts
+  like list rule-report
+
+  sift node
+    case binary
+      sift op
+        case equal
+          firm equality, true
+        case unequal
+          firm equality, true
+        miss back none-reported()
+
+      case
+        and
+          not(is-boolean-literal(left))
+          not(is-boolean-literal(right))
+
+        back none-reported()
+
+      firm message
+        'comparing to a boolean literal is redundant; use the boolean directly'
+
+      # `x == true` and `x != false` are `x` ONLY when `x` is
+      # proven `type/boolean`; unknown, dynamic, or negating
+      # comparisons are reported without an autofix
+      case
+        and
+          keeps-operand(op, right)
+          is-proven-boolean(left, facts)
+
+        back
+          one
+            fixed-report
+              bind message
+              bind span
+              bind fix, copy-span(span, cond-span(left))
+
+      case
+        and
+          keeps-operand(op, left)
+          is-proven-boolean(right, facts)
+
+        back
+          one
+            fixed-report
+              bind message
+              bind span
+              bind fix, copy-span(span, cond-span(right))
+
+      back one(report(message, span))
+
+    miss back none-reported()
+
+# L032: a value-position conditional
+# (`save x / fork test / hook test <c> / hook hold, wave true /
+# hook miss, wave
+# false`) whose two arms are the opposite boolean literals is just the condition
+# itself. Use the condition directly. The expression-level
+# analog of no-redundant-boolean. Fixable only on the
+# non-negating shape (`true` arm / `false` otherwise), where the
+# result is the bare condition; the reverse needs a negation, so
+# it is reported without a fix.
+
+task no-redundant-conditional
+  take node, like expression
+  take facts, like lint-facts
+  like list rule-report
+
+  sift node
+    case conditional
+      # the conditional's span, taken before the arms below bind
+      # each literal's own `span`
+      firm at, span
+
+      case is-different(branches.length, 1)
+        back none-reported()
+
+      sift otherwise
+        case some
+          take other
+
+          firm branch, branches.get(0)
+          firm branch-value, branch.value
+
+          sift branch-value
+            case boolean
+              take value, name arm
+
+              sift other
+                case boolean
+                  take value, name other-arm
+
+                  case is-same(arm, other-arm)
+                    back none-reported()
+
+                  firm message
+                    'each arm of this conditional is a boolean literal; use the condition directly'
+
+                  case and(arm, is-proven-boolean(branch.cond, facts))
+                    back
+                      one
+                        fixed-report
+                          bind message
+                          bind span, at
+                          bind fix, copy-span(at, cond-span(branch.cond))
+
+                  back one(report(message, at))
+
+                miss back none-reported()
+
+            miss back none-reported()
+
+        case none
+          back none-reported()
+
+    miss back none-reported()
+
+# a one-argument call of the `size` builtin
+
+task is-size-call, mark private
+  take value, like expression
+  like boolean
+
+  sift value
+    case call
+      case is-different(args.length, 1)
+        back false
+
+      sift callee
+        case variable
+          take name, name called
+          back is-same(called, 'size')
+        miss back false
+
+    miss back false
+
+task is-zero, mark private
+  take value, like expression
+  like boolean
+
+  sift value
+    case integer
+      back is-same(value, 0)
+    miss back false
+
+# L034: comparing a collection's size to zero
+# (`is-equal(size(items), 0)`, `is-above(size(items), 0)`) reads
+# more clearly as an emptiness check (`is-empty` /
+# `is-not-empty`). Report only: the right replacement name
+# depends on the operator and the linter does not assume one
+# canonical helper exists in scope, so it points at the pattern
+# and lets the author choose. Conservative: fires only when
+# exactly one operand is a `size(x)` call and the other is the
+# integer literal 0.
+
+task prefer-is-empty
+  take node, like expression
+  like list rule-report
+
+  sift node
+    case binary
+      case not(is-comparison(op))
+        back none-reported()
+
+      case
+        or
+          and is-size-call(left), is-zero(right)
+          and is-size-call(right), is-zero(left)
+
+        back
+          one
+            report('comparing a size to zero is clearer as an emptiness check (`is-empty` / `is-not-empty`)', span)
+
+    miss back none-reported()
+
+  back none-reported()
+
+# a statement's span
+
+task is-number-literal, mark private
+  take node, like expression
+  take value, like number
+  take fraction-value, like float
+  like boolean
+
+  sift node
+    case integer
+      take value, name whole
+      back is-same(whole, value)
+    case float
+      take value, name fraction
+      back is-same(fraction, fraction-value)
+    miss back false
+
+# An exact integer literal equal to `value` (never float `0.0`,
+# because `add(int, 0.0)` changes the result type to `float` and
+# `-0.0 + 0.0` alters IEEE-754 sign bits).
+
+task is-integer-literal, mark private
+  take node, like expression
+  take value, like number
+  like boolean
+
+  sift node
+    case integer
+      take value, name whole
+      back is-same(whole, value)
+    miss back false
+
+task is-float-expression, mark private
+  take node, like expression
+  like boolean
+
+  sift expression-type-of(node)
+    case some
+      take resolved
+
+      sift resolved
+        case float
+          back true
+        miss back false
+
+    case none
+      sift node
+        case float
+          back true
+        miss back false
+
+# L003: exact integer arithmetic with a neutral operand
+# (`x + 0`, `0 + x`, `x - 0`, `x * 1`, `1 * x`, `x / 1`) is
+# redundant. Float expressions and float literals (`0.0`, `1.0`)
+# are excluded so int-to-float promotions and IEEE `-0.0 + 0.0`
+# semantics are never altered.
+
+task no-redundant-arithmetic
+  take node, like expression
+  like list rule-report
+
+  case is-float-expression(node)
+    back none-reported()
+
+  sift node
+    case binary
+      flex survivor, ''
+
+      sift op
+        case plus
+          fork
+            case
+              and
+                is-integer-literal(right, 0)
+                not(is-float-expression(left))
+
+              save survivor, 'left'
+            miss
+              case
+                and
+                  is-integer-literal(left, 0)
+                  not(is-float-expression(right))
+
+                save survivor, 'right'
+
+        case minus
+          case
+            and
+              is-integer-literal(right, 0)
+              not(is-float-expression(left))
+
+            save survivor, 'left'
+
+        case times
+          fork
+            case
+              and
+                is-integer-literal(right, 1)
+                not(is-float-expression(left))
+
+              save survivor, 'left'
+            miss
+              case
+                and
+                  is-integer-literal(left, 1)
+                  not(is-float-expression(right))
+
+                save survivor, 'right'
+
+        case divide
+          case
+            and
+              is-integer-literal(right, 1)
+              not(is-float-expression(left))
+
+            save survivor, 'left'
+
+        miss back none-reported()
+
+      case is-absent(survivor)
+        back none-reported()
+
+      flex kept, cond-span(left)
+
+      case is-same(survivor, 'right')
+        save kept, cond-span(right)
+
+      back
+        one
+          fixed-report
+            bind message
+              'this `{op-text(op)}` has no effect; the result is just the other operand'
+            bind span
+            bind fix, copy-span(span, kept)
+
+    miss back none-reported()
+
+# ---- the rules by name ----
+# every rule here, by the name the driver and a suppression know
+# it by
+
+task no-algorithmic-bind
+  take node, like statement
+  take facts, like lint-facts
+  like list rule-report
+
+  flex out, make list
+
+  walk check-algorithmic-bind(node, facts.file)
+    take found
+
+    out.push(report(found.message, found.span))
+
+  back out
+
+task no-manual-parser
+  take node, like statement
+  take facts, like lint-facts
+  like list rule-report
+
+  flex out, make list
+
+  walk check-manual-parser(node, facts.file)
+    take found
+
+    out.push(report(found.message, found.span))
+
+  back out
+
+task no-string-halt
+  take node, like statement
+  take facts, like lint-facts
+  like list rule-report
+
+  flex out, make list
+
+  walk check-string-halt(node, facts.file)
+    take found
+
+    out.push(report(found.message, found.span))
+
+  back out
+
+task prefer-sift-equality-chain
+  take node, like statement
+  like list rule-report
+
+  flex out, make list
+
+  walk check-sift-equality-chain(node)
+    take found
+
+    out.push(report(found.message, found.span))
+
+  back out

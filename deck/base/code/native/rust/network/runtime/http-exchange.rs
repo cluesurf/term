@@ -1,11 +1,4 @@
-// minimal-shim-ok: reqwest::blocking HTTP exchange with PinnedSafeDnsResolver, safe redirect policy, and monotonic deadlines
-// HTTP over reqwest's blocking client: whole requests, and exchanges held by number on the program's one thread.
-// `request` sends a text body and answers `ok`, the status, the body as text, then each response header as a
-// lower-case name and its value. `open` sends the request, its body as bytes (none when empty), redirects followed
-// only under `follow` (else reqwest's `Policy::none`, which answers the redirect as it is), and answers `ok`, the
-// exchange's number, the status, then each response header the same way. Either answers `refused` / `timeout` / `outage`
-// and the host's message instead. All connections resolve DNS once through `PinnedSafeDnsResolver` and pin directly to
-// validated SocketAddrs so DNS rebinding is impossible.
+// HTTP exchange over reqwest::blocking with PinnedSafeDnsResolver, safe redirect policy, monotonic deadlines, and 16 MiB cap.
 #[allow(dead_code)]
 mod http_exchange {
     // runtime-include: ../../runtime/http-dns-pin.rs
@@ -174,13 +167,13 @@ mod http_exchange {
             Err(error) => return failed(&error),
         };
         let head = head_of(&response);
-        match response.text() {
+        match read_bounded_text(response, DEFAULT_MAX_BODY_BYTES) {
             Ok(text) => {
                 let mut out = vec!["ok".to_string(), head[0].clone(), text];
                 out.extend(head.into_iter().skip(1));
                 out
             }
-            Err(error) => failed(&error),
+            Err(error) => error,
         }
     }
 

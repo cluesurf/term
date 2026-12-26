@@ -1,10 +1,6 @@
-// minimal-shim-ok: reqwest::blocking HTTP client with PinnedSafeDnsResolver and safe redirect policy
 mod http {
     // runtime-include: http-dns-pin.rs
 
-    // The one HTTP primitive over reqwest with post-DNS canonical IP validation and resolved-IP pinning.
-    // Answers a flat list of text: `ok`, the status, the body, then each response header as a lower-case name and its
-    // value; or `refused` / `timeout` / `outage` and the host's message.
     static CLIENT_STRICT: ::std::sync::OnceLock<Result<::reqwest::blocking::Client, String>> =
         ::std::sync::OnceLock::new();
     static CLIENT_LOOPBACK: ::std::sync::OnceLock<Result<::reqwest::blocking::Client, String>> =
@@ -91,13 +87,13 @@ mod http {
             pairs.push(name.as_str().to_lowercase());
             pairs.push(String::from_utf8_lossy(value.as_bytes()).to_string());
         }
-        match response.text() {
+        match read_bounded_text(response, DEFAULT_MAX_BODY_BYTES) {
             Ok(text) => {
                 let mut out = vec!["ok".to_string(), status, text];
                 out.extend(pairs);
                 out
             }
-            Err(error) => failed(error),
+            Err(error) => error,
         }
     }
 }

@@ -1,0 +1,442 @@
+# Unix domain socket (UDS) server loop and fail-open local
+# client wrapper for the resident compiler daemon.
+#
+# Built 100% in pure Fate over `@fate/base/system/ipc` (Unix
+# domain sockets + deterministic in-memory duplex channels for
+# tests). Every client entry point is strictly fail-open: when
+# `FATE_NO_DAEMON=1`, the socket file is absent, the daemon is
+# stopped, or any IPC error occurs, the client seamlessly falls
+# back to direct in-process compilation with zero user-visible
+# failure.
+mark stable
+
+load @fate/base/bytes
+  find from-text, name daemon-ipc-bytes-from-text
+  find length, name daemon-ipc-bytes-length
+  find to-text, name daemon-ipc-bytes-to-text
+
+load @fate/base/cryptography/digest
+  find digest-sha256-text, name daemon-ipc-sha256-text
+
+load @fate/base/environment
+  find has-variable, name daemon-ipc-has-variable
+  find variable, name daemon-ipc-variable
+
+load @fate/base/file/blocking
+  find exists, name daemon-ipc-file-exists
+
+load @fate/base/file/create
+  find make-folder, name daemon-ipc-make-folder
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/path
+  find directory, name daemon-ipc-path-directory
+  find join, name daemon-ipc-path-join
+
+load @fate/base/result
+  find result
+
+load @fate/base/system/ipc
+  find ipc-accept
+  find ipc-close-connection
+  find ipc-close-server
+  find ipc-connect
+  find ipc-listen
+  find ipc-receive-frame
+  find ipc-send-frame
+  find ipc-server
+  find make-unix-socket-address
+  find memory-ipc-endpoint
+
+load @fate/base/text
+  find substring, name daemon-ipc-substring
+  find to-lower-case, name daemon-ipc-to-lower-case
+  find trim, name daemon-ipc-trim
+
+load ./base
+  find resident-daemon-state
+
+load ./protocol
+  find decode-daemon-ndjson-response
+  find dispatch-daemon-ndjson-line
+  find encode-check-request-line
+
+# Maximum POSIX `sun_path` safe byte budget for Unix domain
+# sockets.
+firm daemon-socket-path-byte-limit, 100
+
+# Client connection settings for talking to the local UDS
+# compiler daemon.
+form daemon-client-configuration
+  link project-root, like text
+  link socket-path, like text
+  link compiler-digest, like text
+  link timeout-milliseconds, like number
+
+# Outcome of a fail-open daemon check request (either answered
+# by the resident daemon or completed via direct in-process
+# fallback).
+form daemon-transport-outcome
+  link used-daemon, like boolean
+  link fell-back-in-process, like boolean
+  link ok, like boolean
+  link response-line, like text
+  link error-message, like text
+
+# Live handle to a listening Unix domain socket compiler daemon.
+form daemon-socket-server, mark shared
+  link state, like resident-daemon-state
+  link server, like ipc-server
+  link socket-path, like text
+  link running, like boolean
+
+# Compute a POSIX-safe Unix domain socket path for
+# `project-root`. Uses `<project-root>/.base/@fate/daemon.sock`
+# when within the 100-byte `sun_path` budget, otherwise hashes
+# `project-root` into a compact path.
+task default-daemon-socket-path
+  take project-root, like text
+  like text
+
+  firm preferred
+    daemon-ipc-path-join(project-root, '.base/@fate/daemon.sock')
+
+  firm byte-size
+    daemon-ipc-bytes-length(daemon-ipc-bytes-from-text(preferred))
+
+  case is-maximum(byte-size, daemon-socket-path-byte-limit)
+    back preferred
+
+  firm digest-prefix
+    daemon-ipc-substring
+      bind value, daemon-ipc-sha256-text(project-root)
+      bind start-index, 0
+      bind end-index, 16
+
+  back '/tmp/fate-d-{digest-prefix}.sock'
+
+# Construct a `daemon-client-configuration` for `project-root`.
+task make-daemon-client-configuration
+  take project-root, like text
+  take compiler-digest, like text
+  take socket-path, like text
+    fall ''
+  take timeout-milliseconds, like number
+    fall 2000
+  like daemon-client-configuration
+
+  flex resolved-socket, socket-path
+
+  case is-absent(resolved-socket)
+    save resolved-socket, default-daemon-socket-path(project-root)
+
+  back
+    make daemon-client-configuration
+      bind project-root
+      bind socket-path, resolved-socket
+      bind compiler-digest
+      bind timeout-milliseconds
+
+# Return true when `FATE_NO_DAEMON` or `TERM_NO_DAEMON` opts out
+# of the resident UDS daemon.
+task daemon-transport-disabled
+  like boolean
+
+  case daemon-ipc-has-variable('FATE_NO_DAEMON')
+    firm raw
+      daemon-ipc-to-lower-case
+        daemon-ipc-trim(daemon-ipc-variable('FATE_NO_DAEMON'))
+
+    case or(is-same(raw, '1'), is-same(raw, 'true'))
+      back true
+
+  case daemon-ipc-has-variable('TERM_NO_DAEMON')
+    firm raw
+      daemon-ipc-to-lower-case
+        daemon-ipc-trim(daemon-ipc-variable('TERM_NO_DAEMON'))
+
+    case or(is-same(raw, '1'), is-same(raw, 'true'))
+      back true
+
+  back false
+
+# Bind and start listening on the Unix domain socket in
+# `state.socket-path`.
+task start-daemon-socket-server, mark async
+  take state, like resident-daemon-state
+  like result daemon-socket-server, text
+
+  firm socket-path, state.socket-path
+  firm parent-directory, daemon-ipc-path-directory(socket-path)
+
+  fork
+    mark unsafe
+    daemon-ipc-make-folder(parent-directory)
+
+  halt take
+    take problem
+
+  firm address, make-unix-socket-address(socket-path)
+  firm listened, ipc-listen(address, wait true)
+
+  sift listened
+    case error
+      take value, name failure
+
+      firm description, failure.describe()
+      back make error, description
+
+    case okay
+      take value, name server-handle
+
+      firm started
+        make daemon-socket-server
+          bind state
+          bind server, server-handle
+          bind socket-path
+          bind running, true
+
+      back make okay, started
+
+# Accept and handle one NDJSON request/response exchange over
+# the UDS listener. Returns true when one client exchange
+# completed cleanly.
+task serve-one-daemon-connection, mark async
+  take socket-server, like daemon-socket-server
+  take timeout-milliseconds, like number
+    fall 5000
+  like boolean
+
+  case
+    or
+      not(socket-server.running)
+      socket-server.state.shutdown-requested
+
+    back false
+
+  firm accepted
+    ipc-accept
+      bind server, socket-server.server
+      bind timeout-milliseconds
+      wait true
+
+  sift accepted
+    case error
+      back false
+
+    case okay
+      take value, name connection
+
+      firm received
+        ipc-receive-frame
+          bind connection
+          bind timeout-milliseconds
+          wait true
+
+      sift received
+        case error
+          ipc-close-connection(connection, wait true)
+          back false
+
+        case okay
+          take value, name request-bytes
+
+          firm request-line, daemon-ipc-bytes-to-text(request-bytes)
+
+          firm response-line
+            dispatch-daemon-ndjson-line(socket-server.state, request-line)
+
+          firm response-bytes, daemon-ipc-bytes-from-text(response-line)
+
+          firm sent
+            ipc-send-frame
+              bind connection
+              bind payload, response-bytes
+              wait true
+
+          ipc-close-connection(connection, wait true)
+
+          case socket-server.state.shutdown-requested
+            save socket-server.running, false
+
+          sift sent
+            case okay
+              back true
+            case error
+              back false
+
+# Stop the listening UDS server cleanly.
+task stop-daemon-socket-server, mark async
+  take socket-server, like daemon-socket-server
+  like boolean
+
+  save socket-server.running, false
+  save socket-server.state.shutdown-requested, true
+
+  back ipc-close-server(socket-server.server, wait true)
+
+# Fail-open UDS client request: connects to
+# `configuration.socket-path`, sends one NDJSON request frame,
+# receives one NDJSON response frame, and returns `none` on ANY
+# unavailability or transport error.
+task try-daemon-socket-request, mark async
+  take configuration, like daemon-client-configuration
+  take request-line, like text
+  like maybe text
+
+  case daemon-transport-disabled()
+    back make none
+  case not(daemon-ipc-file-exists(configuration.socket-path))
+    back make none
+
+  firm address, make-unix-socket-address(configuration.socket-path)
+
+  firm connected
+    ipc-connect
+      bind address
+      bind timeout-milliseconds, configuration.timeout-milliseconds
+      wait true
+
+  sift connected
+    case error
+      back make none
+
+    case okay
+      take value, name connection
+
+      firm payload-bytes, daemon-ipc-bytes-from-text(request-line)
+
+      firm sent
+        ipc-send-frame
+          bind connection
+          bind payload, payload-bytes
+          wait true
+
+      sift sent
+        case error
+          ipc-close-connection(connection, wait true)
+          back make none
+
+        case okay
+          firm received
+            ipc-receive-frame
+              bind connection
+              bind timeout-milliseconds, configuration.timeout-milliseconds
+              wait true
+
+          ipc-close-connection(connection, wait true)
+
+          sift received
+            case error
+              back make none
+
+            case okay
+              take value, name response-bytes
+
+              firm response-text, daemon-ipc-bytes-to-text(response-bytes)
+              back make some, response-text
+
+# Check `module-key` via the resident UDS daemon when reachable,
+# or fall back transparently to
+# `direct-compile(module-key, raw-source)` in-process when no
+# daemon is running.
+task check-with-daemon-or-fallback, mark async
+  take configuration, like daemon-client-configuration
+  take module-key, like text
+  take raw-source, like text
+  take direct-compile
+    like task
+      take module-key, like text
+      take raw-source, like text
+      like text
+  like daemon-transport-outcome
+
+  firm request-line
+    encode-check-request-line
+      bind request-id, 'check-1'
+      bind module-key
+      bind raw-source
+      bind is-sealed-base, false
+
+  firm daemon-reply
+    try-daemon-socket-request
+      bind configuration
+      bind request-line
+      wait true
+
+  sift daemon-reply
+    case some
+      take response-line
+
+      firm decoded, decode-daemon-ndjson-response(response-line)
+
+      case decoded.ok
+        back
+          make daemon-transport-outcome
+            bind used-daemon, true
+            bind fell-back-in-process, false
+            bind ok, true
+            bind response-line
+            bind error-message, ''
+
+      firm fallback-output, direct-compile(module-key, raw-source)
+
+      back
+        make daemon-transport-outcome
+          bind used-daemon, false
+          bind fell-back-in-process, true
+          bind ok, true
+          bind response-line, fallback-output
+          bind error-message, ''
+
+    case none
+      firm direct-output, direct-compile(module-key, raw-source)
+
+      back
+        make daemon-transport-outcome
+          bind used-daemon, false
+          bind fell-back-in-process, true
+          bind ok, true
+          bind response-line, direct-output
+          bind error-message, ''
+
+# ---- Deterministic in-memory duplex IPC helpers (zero-socket tests) ----
+
+# Handle one framed NDJSON request/response exchange on an
+# in-memory server endpoint (`@fate/base/system/ipc`
+# `memory-ipc-endpoint`).
+task serve-memory-daemon-exchange
+  take state, like resident-daemon-state
+  take server-endpoint, like memory-ipc-endpoint
+  like boolean
+
+  sift server-endpoint.receive-text()
+    case error
+      back false
+
+    case okay
+      take value, name request-line
+
+      firm response-line, dispatch-daemon-ndjson-line(state, request-line)
+
+      sift server-endpoint.send-text(response-line)
+        case okay
+          back true
+        case error
+          back false
+
+# Send one framed NDJSON request over an in-memory client
+# endpoint and return the response line, or `none` if the
+# channel is closed or empty.
+task send-memory-daemon-request
+  take client-endpoint, like memory-ipc-endpoint
+  take request-line, like text
+  like maybe text
+
+  sift client-endpoint.send-text(request-line)
+    case error
+      back make none
+    case okay
+      back make some, request-line

@@ -75,6 +75,11 @@ load @fate/base/text
   find trim
   find to-lower-case, name gate-to-lower-case
 
+load @fate/base/bytes
+  find byte-at-or, name gate-byte-at-or
+  find from-text, name gate-bytes-from-text
+  find length, name gate-bytes-length
+
 load @fate/base/text/unicode
   find to-runes, name gate-to-runes
 
@@ -1138,6 +1143,9 @@ task gate-safe-real-path, mark private
   take path, like text
   like text
 
+  case or(is-absent(path), not(gate-path-exists(path)))
+    back ''
+
   fork
     mark unsafe
     back gate-replace-all(gate-real-of(path), '\\', '/')
@@ -1156,6 +1164,28 @@ task gate-canonical-workspace-deck-root, mark private
 
   back resolve-canonical-toolchain-deck-root()
 
+task gate-has-control-rune, mark private
+  take normalized, like text
+  like boolean
+
+  firm raw-bytes, gate-bytes-from-text(normalized)
+  firm total, gate-bytes-length(raw-bytes)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet
+      gate-byte-at-or
+        bind value, raw-bytes
+        bind index, index
+        bind fallback, -1
+
+    case or(is-below(octet, 32), is-same(octet, 127))
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
 task gate-is-canonical-first-party-file, mark private
   take file-path, like text
   take claimed-name, like text
@@ -1168,58 +1198,75 @@ task gate-is-canonical-first-party-file, mark private
 
   firm normalized, gate-replace-all(file-path, '\\', '/')
 
-  case or(gate-has-unsafe-path(normalized), gate-is-third-party-path(normalized))
-    back false
-
   case
     or
-      starts-with(normalized, '@fate/{slug}/')
-      starts-with(normalized, '@term/{slug}/')
-      starts-with(normalized, 'deck/{slug}/code/')
-      and(is-equal(slug, 'base'), starts-with(normalized, 'base/code/'))
-      and(is-equal(slug, 'code'), or(starts-with(normalized, 'test/'), starts-with(normalized, 'task/'), starts-with(normalized, 'deck/')))
+      gate-has-control-rune(normalized)
+      gate-has-unsafe-path(normalized)
+      gate-is-third-party-path(normalized)
+
+    back false
+
+  # Virtual module paths (`@fate/<slug>/...` or
+  # `@term/<slug>/...`) are accepted ONLY when they do not point
+  # to a local file on disk outside the installed toolchain root.
+  case
+    and
+      or(starts-with(normalized, '@fate/{slug}/'), starts-with(normalized, '@term/{slug}/'))
+      not(gate-path-exists(normalized))
 
     back true
 
-  case gate-is-absolute-disk-path(normalized)
-    firm real-path, gate-safe-real-path(normalized)
+  flex disk-path, normalized
 
-    case or(is-absent(real-path), gate-is-third-party-path(real-path))
+  case not(gate-is-absolute-disk-path(normalized))
+    firm working-directory, gate-replace-all(gate-current-directory(), '\\', '/')
+
+    case is-absent(working-directory)
       back false
 
-    case is-equal(slug, 'base')
-      firm stdlib-code, gate-canonical-stdlib-code-root()
+    save disk-path, join-two(working-directory, normalized)
 
-      case
-        and
-          is-present(stdlib-code)
-          gate-is-within-root(real-path, stdlib-code)
-          is-above(rune-count(real-path), add(rune-count(stdlib-code), 1))
+  firm real-path, gate-safe-real-path(disk-path)
 
-        back true
+  case or(is-absent(real-path), gate-is-third-party-path(real-path))
+    back false
 
-    firm workspace-deck, gate-canonical-workspace-deck-root()
+  case is-same(slug, 'base')
+    firm stdlib-code, gate-canonical-stdlib-code-root()
 
-    case is-present(workspace-deck)
-      case is-equal(slug, 'code')
-        firm workspace-root, dirname-of(workspace-deck)
+    case
+      and
+        is-present(stdlib-code)
+        gate-is-within-root(real-path, stdlib-code)
+        is-above(rune-count(real-path), add(rune-count(stdlib-code), 1))
+
+      back true
+
+  firm workspace-deck, gate-canonical-workspace-deck-root()
+
+  case is-present(workspace-deck)
+    case is-same(slug, 'code')
+      firm workspace-root, dirname-of(workspace-deck)
+
+      case is-present(workspace-root)
+        firm test-root, join-two(workspace-root, 'test')
+        firm task-root, join-two(workspace-root, 'task')
 
         case
-          and
-            is-present(workspace-root)
-            gate-is-within-root(real-path, workspace-root)
-            is-above(rune-count(real-path), add(rune-count(workspace-root), 1))
+          or
+            and gate-is-within-root(real-path, test-root), is-above(rune-count(real-path), add(rune-count(test-root), 1))
+            and gate-is-within-root(real-path, task-root), is-above(rune-count(real-path), add(rune-count(task-root), 1))
 
           back true
 
-      firm expected-code-dir, join-two(join-two(workspace-deck, slug), 'code')
+    firm expected-code-dir, join-two(join-two(workspace-deck, slug), 'code')
 
-      case
-        and
-          gate-is-within-root(real-path, expected-code-dir)
-          is-above(rune-count(real-path), add(rune-count(expected-code-dir), 1))
+    case
+      and
+        gate-is-within-root(real-path, expected-code-dir)
+        is-above(rune-count(real-path), add(rune-count(expected-code-dir), 1))
 
-        back true
+      back true
 
   back false
 
@@ -1276,10 +1323,23 @@ task is-described-deck, mark private
       case gate-is-third-party-path(deck.root)
         back false
 
+      firm workspace-deck, gate-canonical-workspace-deck-root()
+
+      case and(is-present(deck.root), is-present(workspace-deck))
+        firm resolved-deck-root, gate-safe-real-path(deck.root)
+        firm expected-platform-root, join-two(workspace-deck, 'platform')
+
+        case
+          or
+            is-absent(resolved-deck-root)
+            not(gate-is-within-root(resolved-deck-root, expected-platform-root))
+
+          back false
+
       back
         or
-          is-equal(deck.name, '@fate/platform')
-          is-equal(deck.name, '@term/platform')
+          is-same(deck.name, '@fate/platform')
+          is-same(deck.name, '@term/platform')
     case none
       back is-described-deck-on-disk(path, dirs)
 
@@ -1528,9 +1588,20 @@ task strict-unowned-foreign-gate, mark private
   sift gate-environment-value('FATE_STRICT_FOREIGN_GATE', 'TERM_STRICT_FOREIGN_GATE')
     case some
       take raw
-      back is-equal(trim(raw), '1')
+      firm lowered, gate-to-lower-case(trim(raw))
+
+      case
+        or
+          is-same(lowered, '0')
+          is-same(lowered, 'false')
+          is-same(lowered, 'no')
+          is-same(lowered, 'off')
+
+        back false
+
+      back true
     case none
-      back false
+      back true
 
 task gate-parse-positive-integer, mark private
   take raw, like text

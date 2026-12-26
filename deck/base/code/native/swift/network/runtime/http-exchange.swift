@@ -1,4 +1,3 @@
-// minimal-shim-ok: URLSessionDataDelegate HTTP exchange with canonical SSRF, POSIX getaddrinfo post-DNS check, and safe redirect hook
 import Foundation
 #if canImport(Darwin)
 import Darwin
@@ -7,6 +6,8 @@ import Glibc
 #endif
 
 private enum HttpExchangePinGuard {
+  static let maxBodyBytes = 16 * 1024 * 1024
+
   static func isBlockedIpv4(_ a: UInt8, _ b: UInt8, _ c: UInt8, _ allowLoopback: Bool) -> Bool {
     if a == 127 { return !allowLoopback }
     if a == 0 || a == 10 || a >= 224 { return true }
@@ -14,20 +15,19 @@ private enum HttpExchangePinGuard {
     if a == 169 && b == 254 { return true }
     if a == 172 && b >= 16 && b <= 31 { return true }
     if a == 192 && (b == 168 || (b == 0 && c == 0)) { return true }
-    if a == 198 && (b == 18 || b == 19) { return true }
-    return false
+    return a == 198 && (b == 18 || b == 19)
   }
 
   static func isBlockedIpv6Bytes(_ bytes: [UInt8], _ allowLoopback: Bool) -> Bool {
     guard bytes.count == 16 else { return true }
     let s: [UInt16] = (0..<8).map { (UInt16(bytes[$0 * 2]) << 8) | UInt16(bytes[$0 * 2 + 1]) }
-    let firstFiveZero = s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0
-    if firstFiveZero && s[5] == 0 && s[6] == 0 && s[7] == 0 { return true }
-    if firstFiveZero && s[5] == 0 && s[6] == 0 && s[7] == 1 { return !allowLoopback }
-    if firstFiveZero && s[5] == 0 { return true }
-    if firstFiveZero && s[5] == 0xffff {
-      return isBlockedIpv4(bytes[12], bytes[13], bytes[14], false)
-    }
+    let z5 = s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0
+    if z5 && s[5] == 0 && s[6] == 0 && s[7] == 0 { return true }
+    if z5 && s[5] == 0 && s[6] == 0 && s[7] == 1 { return !allowLoopback }
+    if z5 && s[5] == 0 { return true }
+    if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0xffff && s[5] == 0 { return true }
+    if z5 && s[5] == 0xffff { return isBlockedIpv4(bytes[12], bytes[13], bytes[14], false) }
+    if s[0] == 0x2001 && (s[1] == 0 || s[1] == 0x0db8) { return true }
     if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001 { return true }
     if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
       return isBlockedIpv4(bytes[12], bytes[13], bytes[14], false)
@@ -48,95 +48,91 @@ private enum HttpExchangePinGuard {
     return host
   }
 
+  static func isIpLiteral(_ host: String) -> Bool {
+    var v4 = in_addr(); var v6 = in6_addr()
+    return inet_pton(AF_INET, host, &v4) == 1 || inet_pton(AF_INET6, host, &v6) == 1
+  }
+
   static func isExplicitLoopback(_ raw: String) -> Bool {
     let host = normalizeHost(raw)
     if host.isEmpty { return false }
     if host == "localhost" || host.hasSuffix(".localhost") || host == "localhost.localdomain"
-      || host == "ip6-localhost" || host == "ip6-loopback" || host == "::1" {
-      return true
-    }
-    let parts = host.split(separator: ".", omittingEmptySubsequences: false)
-    if parts.count == 4, parts.allSatisfy({ !$0.isEmpty && !($0.count > 1 && $0.hasPrefix("0")) }),
-       let a = UInt8(parts[0]), UInt8(parts[1]) != nil, UInt8(parts[2]) != nil, UInt8(parts[3]) != nil {
-      return a == 127
-    }
-    return false
+      || host == "ip6-localhost" || host == "ip6-loopback" || host == "::1" { return true }
+    let p = host.split(separator: ".", omittingEmptySubsequences: false)
+    return p.count == 4 && p.allSatisfy({ !$0.isEmpty && !($0.count > 1 && $0.hasPrefix("0")) && UInt8($0) != nil }) && UInt8(p[0]) == 127
   }
 
-  static func validateAndResolve(_ rawUrl: String, allowLoopback: Bool) -> String? {
+  static func validateAndPin(_ rawUrl: String, allowLoopback: Bool) -> Result<(URL, String, String, String), String> {
     let cleaned = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !cleaned.isEmpty, !cleaned.utf8.contains(where: { $0 < 32 || $0 == 127 }) else {
-      return "SSRF blocked: URL is empty or contains control characters"
+      return .failure("SSRF blocked: URL is empty or contains control characters")
     }
-    if let range = cleaned.range(of: "://") {
-      let after = cleaned[range.upperBound...]
+    if let r = cleaned.range(of: "://") {
+      let after = cleaned[r.upperBound...]
       let end = after.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? after.endIndex
-      let authority = String(after[..<end])
-      if authority.contains("@") { return "SSRF blocked: URL credentials are disallowed" }
+      if after[..<end].contains("@") { return .failure("SSRF blocked: URL credentials are disallowed") }
     }
-    guard let address = URL(string: cleaned),
-          let scheme = address.scheme?.lowercased(),
-          scheme == "http" || scheme == "https",
-          let rawHost = address.host, !rawHost.isEmpty else {
-      return "SSRF blocked: invalid or disallowed HTTP URL"
+    guard let address = URL(string: cleaned), let scheme = address.scheme?.lowercased(),
+          scheme == "http" || scheme == "https", let rawHost = address.host, !rawHost.isEmpty else {
+      return .failure("SSRF blocked: invalid or disallowed HTTP URL")
     }
-    if address.user != nil || address.password != nil {
-      return "SSRF blocked: URL credentials are disallowed"
-    }
+    if address.user != nil || address.password != nil { return .failure("SSRF blocked: URL credentials are disallowed") }
     let host = normalizeHost(rawHost)
-    if host.isEmpty || host.hasPrefix("-") || host == "metadata.google.internal"
-      || host == "metadata.goog" || host == "metadata" || host == "instance-data"
-      || host.hasSuffix(".local") || host.hasSuffix(".internal") {
-      return "SSRF blocked: host \(rawHost) is disallowed"
+    if host.isEmpty || host.hasPrefix("-") || host == "metadata.google.internal" || host == "metadata.goog"
+      || host == "metadata" || host == "instance-data" || host.hasSuffix(".local") || host.hasSuffix(".internal") {
+      return .failure("SSRF blocked: host \(rawHost) is disallowed")
     }
     if (host == "localhost" || host.hasSuffix(".localhost") || host == "localhost.localdomain"
       || host == "ip6-localhost" || host == "ip6-loopback") && !allowLoopback {
-      return "SSRF blocked: loopback host \(rawHost) is disallowed"
+      return .failure("SSRF blocked: loopback host \(rawHost) is disallowed")
     }
-    var hints = addrinfo()
-    hints.ai_socktype = SOCK_STREAM
-    hints.ai_family = AF_UNSPEC
+    var hints = addrinfo(); hints.ai_socktype = SOCK_STREAM; hints.ai_family = AF_UNSPEC
     var resultPtr: UnsafeMutablePointer<addrinfo>? = nil
     let rc = getaddrinfo(host, nil, &hints, &resultPtr)
-    guard rc == 0, let head = resultPtr else { return nil }
+    guard rc == 0, let head = resultPtr else { return .failure("SSRF blocked: DNS resolution failed for \(host)") }
     defer { freeaddrinfo(head) }
+    var pinnedIp: String? = nil
     var cursor: UnsafeMutablePointer<addrinfo>? = head
-    while let current = cursor {
-      if current.pointee.ai_family == AF_INET, let sa = current.pointee.ai_addr {
-        let sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+    while let cur = cursor {
+      var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+      if cur.pointee.ai_family == AF_INET, let sa = cur.pointee.ai_addr {
+        var sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
         let ip = UInt32(bigEndian: sin.sin_addr.s_addr)
         if isBlockedIpv4(UInt8((ip >> 24) & 0xff), UInt8((ip >> 16) & 0xff), UInt8((ip >> 8) & 0xff), allowLoopback) {
-          return "SSRF blocked: \(host) resolved to disallowed IPv4 address"
+          return .failure("SSRF blocked: \(host) resolved to disallowed IPv4 address")
         }
-      } else if current.pointee.ai_family == AF_INET6, let sa = current.pointee.ai_addr {
-        let sin6 = sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
-        var addrCopy = sin6.sin6_addr
-        let bytes = withUnsafeBytes(of: &addrCopy) { Array($0) }
+        if pinnedIp == nil, inet_ntop(AF_INET, &sin.sin_addr, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil {
+          pinnedIp = String(cString: buf)
+        }
+      } else if cur.pointee.ai_family == AF_INET6, let sa = cur.pointee.ai_addr {
+        var sin6 = sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
+        let bytes = withUnsafeBytes(of: &sin6.sin6_addr) { Array($0) }
         if isBlockedIpv6Bytes(bytes, allowLoopback) {
-          return "SSRF blocked: \(host) resolved to disallowed IPv6 address"
+          return .failure("SSRF blocked: \(host) resolved to disallowed IPv6 address")
+        }
+        if pinnedIp == nil, inet_ntop(AF_INET6, &sin6.sin6_addr, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil {
+          pinnedIp = String(cString: buf)
         }
       }
-      cursor = current.pointee.ai_next
+      cursor = cur.pointee.ai_next
     }
-    return nil
+    guard let ip = pinnedIp else { return .failure("SSRF blocked: DNS resolution returned no addresses for \(host)") }
+    let port = address.port ?? (scheme == "https" ? 443 : 80)
+    let origin = "\(scheme)://\(host):\(port)"
+    let hostHeader = address.port != nil ? "\(rawHost):\(port)" : rawHost
+    if scheme == "https" && !isIpLiteral(host) {
+      return .failure("SSRF blocked: Swift URLSession cannot pin resolved IP for HTTPS hostname \(host)")
+    }
+    guard var comps = URLComponents(url: address, resolvingAgainstBaseURL: true) else {
+      return .failure("SSRF blocked: invalid URL components")
+    }
+    comps.host = ip.contains(":") ? "[\(ip)]" : ip
+    guard let pinnedUrl = comps.url else { return .failure("SSRF blocked: failed to pin resolved IP") }
+    return .success((pinnedUrl, hostHeader, scheme, origin))
   }
 }
 
-// HTTP over URLSession: whole requests, and exchanges held by number. `request` sends a text body and answers `ok`,
-// the status, the body as text, then each response header as a lower-case name and its value. `open` sends the
-// request, its body as bytes (none when empty), redirects followed only under `follow` (else declined by the shared
-// delegate, so the redirect is answered as it is), and answers `ok`, the exchange's number, the status, then each
-// response header the same way. Either answers `timeout` / `outage` and the host's message instead. An exchange's
-// body arrives chunk by chunk through URLSessionDataDelegate: `read` drains up to `room` bytes of it, `readPart`
-// takes the next available bytes as they arrive (at most `room`, waiting at most `pieceTimeout` ms when non-negative,
-// delivering all buffered bytes before any drop fault), `fault` says after each read whether it broke off (and lets
-// go of an exchange whose body ended), `cancel` cancels its task unread.
-//
-// The timeout is one deadline over the whole answer, from the call to the body's last byte, as on node and rust
-// (decision 179 rule 7, item term-self-host-001-1585): an `HttpDeadline` armed at the call, which cancels whatever is
-// still waiting when it passes, so each read gets only what is left of it. `readPart` additionally arms a per-piece
-// `HttpDeadline` when `pieceTimeout` is non-negative. The public http module (base/code/network/http.tree) raises
-// from these, so every backend answers alike.
+// HTTP over URLSession with DNS-pinned connections, manual safe redirects, monotonic deadlines, and 16 MiB body cap.
 
 // one deadline, armed when made: when it passes it marks itself passed and runs every cancel handed to it (each at
 // once when it has already passed). `stop` disarms it once the answer is whole or let go
@@ -484,32 +480,8 @@ final class HttpExchangeRouter: NSObject, URLSessionDataDelegate, @unchecked Sen
     willPerformHTTPRedirection response: HTTPURLResponse,
     newRequest request: URLRequest
   ) async -> URLRequest? {
-    guard let one = lookup(task), one.follow else { return nil }
-    one.redirectHops += 1
-    if one.redirectHops > 10 {
-      task.cancel()
-      return nil
-    }
-    guard let nextUrl = request.url else {
-      task.cancel()
-      return nil
-    }
-    if let reason = HttpExchangePinGuard.validateAndResolve(nextUrl.absoluteString, allowLoopback: one.allowLoopback) {
-      one.refusalReason = reason
-      task.cancel()
-      return nil
-    }
-    var adjusted = request
-    if let prevUrl = response.url,
-       prevUrl.scheme?.lowercased() != nextUrl.scheme?.lowercased()
-        || prevUrl.host?.lowercased() != nextUrl.host?.lowercased()
-        || prevUrl.port != nextUrl.port {
-      adjusted.setValue(nil, forHTTPHeaderField: "Authorization")
-      adjusted.setValue(nil, forHTTPHeaderField: "Proxy-Authorization")
-      adjusted.setValue(nil, forHTTPHeaderField: "Cookie")
-      adjusted.setValue(nil, forHTTPHeaderField: "Cookie2")
-    }
-    return adjusted
+    // Redirects are handled manually in openPinned/requestPinned so every hop is DNS-pinned.
+    return nil
   }
 
   func urlSession(
@@ -578,50 +550,90 @@ enum httpExchange {
     return await requestPinned(method, url, body, header, timeout, allowLoopback)
   }
 
-  static func requestPinned(_ method: String, _ url: String, _ body: String, _ header: SeedMap<String, String>, _ timeout: Int, _ allowLoopback: Bool) async -> [String] {
-    if let reason = HttpExchangePinGuard.validateAndResolve(url, allowLoopback: allowLoopback) {
-      return ["refused", reason]
-    }
-    guard let address = URL(string: url) else { return ["outage", "not a url: \(url)"] }
-    var request = made(method, address, header, timeout)
-    if !body.isEmpty { request.httpBody = body.data(using: .utf8) }
+  private static func openPinnedAttempt(_ method: String, _ url: String, _ body: Data, _ header: SeedMap<String, String>, _ timeout: Int, _ follow: Bool, _ allowLoopback: Bool) async -> Result<(HTTPURLResponse, HttpExchangeHeld), [String]> {
     let deadline = HttpDeadline(timeout)
-    let one = HttpExchangeRouter.shared.start(request, true, allowLoopback, deadline)
-    do {
-      let answer = try await one.awaitResponse()
-      var data = Data()
-      while true {
-        if let chunk = one.takeBuffered(upTo: 65536) {
-          data.append(chunk)
-          continue
-        }
-        let term = one.nextTerminal()
-        if term.ended {
-          let late = deadline.passed
-          deadline.stop()
-          if let reason = one.refusalReason { return ["refused", reason] }
-          if late { return deadline.answer }
-          if let err = term.error { return failed(err) }
-          var out = ["ok", String(answer.statusCode), String(decoding: data, as: UTF8.self)]
-          for (name, value) in answer.allHeaderFields {
-            out.append(String(describing: name).lowercased())
-            out.append(String(describing: value))
-          }
-          return out
-        }
-        if deadline.passed {
-          deadline.stop()
-          one.task?.cancel()
-          return deadline.answer
-        }
-        await one.waitForEvent(nil)
+    var curUrl = url; var curMethod = method.uppercased(); var curBody = body; var outgoing = header.data
+    for hop in 0...10 {
+      let pinned = HttpExchangePinGuard.validateAndPin(curUrl, allowLoopback: allowLoopback)
+      guard case .success(let (pinnedUrl, hostHdr, prevScheme, prevOrigin)) = pinned else {
+        deadline.stop()
+        if case .failure(let reason) = pinned { return .failure(["refused", reason]) }
+        return .failure(["refused", "SSRF blocked"])
       }
-    } catch {
-      let late = deadline.passed
-      deadline.stop()
-      one.task?.cancel()
-      if let reason = one.refusalReason { return ["refused", reason] }
-      return late ? deadline.answer : failed(error)
+      var req = URLRequest(url: pinnedUrl)
+      req.httpMethod = curMethod; req.timeoutInterval = Double(max(1, timeout)) / 1000
+      for (name, value) in outgoing { req.setValue(value, forHTTPHeaderField: name) }
+      if req.value(forHTTPHeaderField: "Host") == nil { req.setValue(hostHdr, forHTTPHeaderField: "Host") }
+      if !curBody.isEmpty { req.httpBody = curBody }
+      let one = HttpExchangeRouter.shared.start(req, false, allowLoopback, deadline)
+      do {
+        let answer = try await one.awaitResponse()
+        if deadline.passed { deadline.stop(); one.task?.cancel(); return .failure(deadline.answer) }
+        let st = answer.statusCode
+        if follow && (st == 301 || st == 302 || st == 303 || st == 307 || st == 308),
+           let loc = answer.value(forHTTPHeaderField: "Location"), !loc.isEmpty {
+          one.cancelBuffer()
+          if hop >= 10 { deadline.stop(); return .failure(["outage", "too many redirects"]) }
+          guard let base = URL(string: curUrl), let next = URL(string: loc, relativeTo: base)?.absoluteURL else {
+            deadline.stop(); return .failure(["refused", "SSRF blocked: invalid redirect location"])
+          }
+          let nextScheme = next.scheme?.lowercased() ?? ""
+          if prevScheme == "https" && nextScheme != "https" {
+            deadline.stop(); return .failure(["refused", "SSRF blocked: redirect downgraded scheme from https"])
+          }
+          let nextOrigin = "\(nextScheme)://\(HttpExchangePinGuard.normalizeHost(next.host ?? "")):\(next.port ?? (nextScheme == "https" ? 443 : 80))"
+          if nextOrigin != prevOrigin {
+            for k in outgoing.keys where ["host", "authorization", "proxy-authorization", "cookie", "cookie2"].contains(k.lowercased()) {
+              outgoing.removeValue(forKey: k)
+            }
+          }
+          if st == 303 || ((st == 301 || st == 302) && curMethod == "POST") { curMethod = "GET"; curBody = Data() }
+          curUrl = next.absoluteString; continue
+        }
+        return .success((answer, one))
+      } catch {
+        let late = deadline.passed; deadline.stop(); one.task?.cancel()
+        if let reason = one.refusalReason { return .failure(["refused", reason]) }
+        return .failure(late ? deadline.answer : failed(error))
+      }
+    }
+    deadline.stop(); return .failure(["outage", "too many redirects"])
+  }
+
+  static func requestPinned(_ method: String, _ url: String, _ body: String, _ header: SeedMap<String, String>, _ timeout: Int, _ allowLoopback: Bool) async -> [String] {
+    let bodyData = body.isEmpty ? Data() : (body.data(using: .utf8) ?? Data())
+    let opened = await openPinnedAttempt(method, url, bodyData, header, timeout, true, allowLoopback)
+    guard case .success(let (answer, one)) = opened else {
+      if case .failure(let err) = opened { return err }
+      return ["outage", "request failed"]
+    }
+    if answer.expectedContentLength > Int64(HttpExchangePinGuard.maxBodyBytes) {
+      one.deadline.stop(); one.cancelBuffer()
+      return ["excess", String(answer.expectedContentLength)]
+    }
+    var data = Data()
+    while true {
+      if let chunk = one.takeBuffered(upTo: 65536) {
+        if data.count + chunk.count > HttpExchangePinGuard.maxBodyBytes {
+          one.deadline.stop(); one.cancelBuffer()
+          return ["excess", String(data.count + chunk.count)]
+        }
+        data.append(chunk); continue
+      }
+      let term = one.nextTerminal()
+      if term.ended {
+        let late = one.deadline.passed; one.deadline.stop()
+        if let reason = one.refusalReason { return ["refused", reason] }
+        if late { return one.deadline.answer }
+        if let err = term.error { return failed(err) }
+        var out = ["ok", String(answer.statusCode), String(decoding: data, as: UTF8.self)]
+        for (name, value) in answer.allHeaderFields {
+          out.append(String(describing: name).lowercased()); out.append(String(describing: value))
+        }
+        return out
+      }
+      if one.deadline.passed { one.deadline.stop(); one.task?.cancel(); return one.deadline.answer }
+      await one.waitForEvent(nil)
     }
   }
 
@@ -631,40 +643,17 @@ enum httpExchange {
   }
 
   static func openPinned(_ method: String, _ url: String, _ body: Data, _ header: SeedMap<String, String>, _ timeout: Int, _ follow: Bool, _ allowLoopback: Bool) async -> [String] {
-    if let reason = HttpExchangePinGuard.validateAndResolve(url, allowLoopback: allowLoopback) {
-      return ["refused", reason]
+    let opened = await openPinnedAttempt(method, url, body, header, timeout, follow, allowLoopback)
+    guard case .success(let (answer, one)) = opened else {
+      if case .failure(let err) = opened { return err }
+      return ["outage", "open failed"]
     }
-    guard let address = URL(string: url) else { return ["outage", "not a url: \(url)"] }
-    var request = made(method, address, header, timeout)
-    if !body.isEmpty { request.httpBody = body }
-    let deadline = HttpDeadline(timeout)
-    let one = HttpExchangeRouter.shared.start(request, follow, allowLoopback, deadline)
-    do {
-      let answer = try await one.awaitResponse()
-      if let reason = one.refusalReason {
-        deadline.stop()
-        one.task?.cancel()
-        return ["refused", reason]
-      }
-      if deadline.passed {
-        deadline.stop()
-        one.task?.cancel()
-        return deadline.answer
-      }
-      let ticket = keep(one)
-      var out = ["ok", String(ticket), String(answer.statusCode)]
-      for (name, value) in answer.allHeaderFields {
-        out.append(String(describing: name).lowercased())
-        out.append(String(describing: value))
-      }
-      return out
-    } catch {
-      let late = deadline.passed
-      deadline.stop()
-      one.task?.cancel()
-      if let reason = one.refusalReason { return ["refused", reason] }
-      return late ? deadline.answer : failed(error)
+    let ticket = keep(one)
+    var out = ["ok", String(ticket), String(answer.statusCode)]
+    for (name, value) in answer.allHeaderFields {
+      out.append(String(describing: name).lowercased()); out.append(String(describing: value))
     }
+    return out
   }
 
   static func read(_ ticket: Int, _ room: Int) async -> Data {

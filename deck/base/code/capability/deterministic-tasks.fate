@@ -1,0 +1,379 @@
+# Deterministic cooperative task scheduler integrated with
+# `fixed-clock-layer` so `spawn`, delayed timers, and `race`
+# execute in bit-identical virtual-time order on native Rust and
+# TypeScript.
+mark stable
+
+load @fate/base/effect
+  find scheduler-effect
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load ./fixed-clock
+  find fixed-clock-layer
+
+# One queued cooperative task entry inside the deterministic
+# scheduler.
+form scheduled-task-entry
+  link task-id, like number
+  link label, like text
+  link wake-at-milliseconds, like number
+  link priority, like number
+  link completed, like boolean
+  link cancelled, like boolean
+  link result-value, like text
+  link work, like task, like text
+
+# One deterministic execution step recorded when a task runs.
+form scheduler-trace-entry
+  link step, like number
+  link task-id, like number
+  link label, like text
+  link virtual-milliseconds, like number
+  link outcome, like text
+
+# Outcome of racing two scheduled tasks under virtual time.
+form deterministic-race-outcome
+  link winner-id, like number
+  link winner-label, like text
+  link winner-value, like text
+  link completed-at-milliseconds, like number
+  link cancelled-ids, like list number
+
+task is-earlier-scheduled-entry, mark private
+  take candidate, like scheduled-task-entry
+  take incumbent, like scheduled-task-entry
+  like boolean
+
+  case
+    is-below(candidate.wake-at-milliseconds, incumbent.wake-at-milliseconds)
+    back true
+  case
+    is-above(candidate.wake-at-milliseconds, incumbent.wake-at-milliseconds)
+    back false
+  case is-below(candidate.priority, incumbent.priority)
+    back true
+  case is-above(candidate.priority, incumbent.priority)
+    back false
+
+  back is-below(candidate.task-id, incumbent.task-id)
+
+task noop-label-work, mark private
+  like text
+  back 'scheduled'
+
+# Deterministic virtual-time cooperative task scheduler.
+form deterministic-task-scheduler, mark shared
+  link clock, like fixed-clock-layer
+  link queue, like list scheduled-task-entry
+  link trace, like list scheduler-trace-entry
+  link next-task-id, like number
+  link step-count, like number
+
+  # Schedule a cooperative task to run after
+  # `delay-milliseconds` with deterministic tie-breaking by
+  # `(wake-at, priority, id)`.
+  task spawn-priority-task
+    take self
+    take label, like text
+    take delay-milliseconds, like number
+    take priority, like number
+    take work, like task, like text
+    like number
+
+    flex clamped-delay, delay-milliseconds
+
+    case is-below(clamped-delay, 0)
+      save clamped-delay, 0
+
+    firm assigned-id, add(self.next-task-id, 1)
+    save self.next-task-id, assigned-id
+    firm wake-at, add(self.clock.now-epoch-milliseconds(), clamped-delay)
+
+    self.queue.push
+      make scheduled-task-entry
+        bind task-id, assigned-id
+        bind label
+        bind wake-at-milliseconds, wake-at
+        bind priority
+        bind completed, false
+        bind cancelled, false
+        bind result-value, ''
+        bind work
+
+    back assigned-id
+
+  # Schedule a cooperative task at default priority `0`.
+  task spawn-task
+    take self
+    take label, like text
+    take delay-milliseconds, like number
+    take work, like task, like text
+    like number
+
+    back
+      self.spawn-priority-task
+        bind label
+        bind delay-milliseconds
+        bind priority, 0
+        bind work
+
+  # Cancel a pending task by id. Returns `true` if the task was
+  # pending and is now cancelled.
+  task cancel-task
+    take self
+    take task-id, like number
+    like boolean
+
+    flex updated, like list scheduled-task-entry
+      make list
+
+    flex cancelled-one, false
+
+    walk self.queue
+      take entry
+
+      fork
+        case
+          and
+            is-same(entry.task-id, task-id)
+            not(entry.completed)
+            not(entry.cancelled)
+
+          save cancelled-one, true
+
+          updated.push
+            make scheduled-task-entry
+              bind task-id, entry.task-id
+              bind label, entry.label
+              bind wake-at-milliseconds, entry.wake-at-milliseconds
+              bind priority, entry.priority
+              bind completed, false
+              bind cancelled, true
+              bind result-value, entry.result-value
+              bind work, entry.work
+        miss
+          updated.push(entry)
+
+    save self.queue, updated
+    back cancelled-one
+
+  # Count how many tasks remain pending (neither completed nor
+  # cancelled).
+  task pending-count
+    take self
+    like number
+
+    flex count, 0
+
+    walk self.queue
+      take entry
+
+      case and(not(entry.completed), not(entry.cancelled))
+        save count, add(count, 1)
+
+    back count
+
+  # Execute the next deterministic task in `(wake-at, priority,
+  # task-id)` order, advancing the virtual clock to its wake time.
+  task step-next
+    take self
+    like maybe scheduler-trace-entry
+
+    flex best-index, -1
+    flex index, 0
+
+    walk self.queue
+      take entry
+
+      case and(not(entry.completed), not(entry.cancelled))
+        fork
+          case is-below(best-index, 0)
+            save best-index, index
+          miss
+            firm incumbent, self.queue.get(best-index)
+
+            case is-earlier-scheduled-entry(entry, incumbent)
+              save best-index, index
+
+      save index, add(index, 1)
+
+    case is-below(best-index, 0)
+      back make none
+
+    firm chosen, self.queue.get(best-index)
+    firm current-milliseconds, self.clock.now-epoch-milliseconds()
+
+    case is-above(chosen.wake-at-milliseconds, current-milliseconds)
+      self.clock.advance
+        subtract(chosen.wake-at-milliseconds, current-milliseconds)
+
+    firm output, chosen.work()
+    firm executed-step, add(self.step-count, 1)
+
+    save self.step-count, executed-step
+
+    flex next-queue, like list scheduled-task-entry
+      make list
+
+    flex rewrite-index, 0
+
+    walk self.queue
+      take entry
+
+      fork
+        case is-same(rewrite-index, best-index)
+          next-queue.push
+            make scheduled-task-entry
+              bind task-id, entry.task-id
+              bind label, entry.label
+              bind wake-at-milliseconds, entry.wake-at-milliseconds
+              bind priority, entry.priority
+              bind completed, true
+              bind cancelled, false
+              bind result-value, output
+              bind work, entry.work
+        miss
+          next-queue.push(entry)
+
+      save rewrite-index, add(rewrite-index, 1)
+
+    save self.queue, next-queue
+
+    firm trace-entry
+      make scheduler-trace-entry
+        bind step, executed-step
+        bind task-id, chosen.task-id
+        bind label, chosen.label
+        bind virtual-milliseconds, self.clock.now-epoch-milliseconds()
+        bind outcome, output
+
+    self.trace.push(trace-entry)
+    back make some, trace-entry
+
+  # Drain all pending tasks up to `maximum-steps` steps (bounded
+  # fuel so termination is guaranteed).
+  task run-until-idle
+    take self
+    take maximum-steps, like number
+      fall 1024
+    like list scheduler-trace-entry
+
+    flex executed, like list scheduler-trace-entry
+      make list
+
+    flex remaining, maximum-steps
+
+    walk case, is-above(remaining, 0)
+      save remaining, subtract(remaining, 1)
+      firm stepped, self.step-next()
+
+      sift stepped
+        case some
+          take value, name trace-entry
+          executed.push(trace-entry)
+        case none
+          back executed
+
+    back executed
+
+  # Deterministically race two delayed tasks: executes the
+  # earliest-waking task (tie-broken by spawn order) and cancels
+  # the loser.
+  task race-two
+    take self
+    take first-label, like text
+    take first-delay-milliseconds, like number
+    take first-work, like task, like text
+    take second-label, like text
+    take second-delay-milliseconds, like number
+    take second-work, like task, like text
+    like deterministic-race-outcome
+
+    firm first-id
+      self.spawn-task
+        bind label, first-label
+        bind delay-milliseconds, first-delay-milliseconds
+        bind work, first-work
+
+    firm second-id
+      self.spawn-task
+        bind label, second-label
+        bind delay-milliseconds, second-delay-milliseconds
+        bind work, second-work
+
+    firm first-step, self.step-next()
+
+    flex cancelled-ids, like list number
+      make list
+
+    sift first-step
+      case some
+        take value, name winner-trace
+
+        fork
+          case is-same(winner-trace.task-id, first-id)
+            self.cancel-task(second-id)
+            cancelled-ids.push(second-id)
+          miss
+            self.cancel-task(first-id)
+            cancelled-ids.push(first-id)
+
+        back
+          make deterministic-race-outcome
+            bind winner-id, winner-trace.task-id
+            bind winner-label, winner-trace.label
+            bind winner-value, winner-trace.outcome
+            bind completed-at-milliseconds, winner-trace.virtual-milliseconds
+            bind cancelled-ids
+
+      case none
+        back
+          make deterministic-race-outcome
+            bind winner-id, 0
+            bind winner-label, ''
+            bind winner-value, ''
+            bind completed-at-milliseconds, self.clock.now-epoch-milliseconds()
+            bind cancelled-ids
+
+  wear scheduler-effect
+    task schedule-after
+      take self
+      take delay-milliseconds, like number
+      take label, like text
+      like number
+
+      back
+        self.spawn-task
+          bind label
+          bind delay-milliseconds
+          bind work, noop-label-work
+    task current-virtual-milliseconds
+      take self
+      like number
+
+      back self.clock.now-epoch-milliseconds()
+
+# Create a deterministic cooperative scheduler backed by
+# `clock`.
+task make-deterministic-scheduler
+  take clock, like fixed-clock-layer
+  like deterministic-task-scheduler
+
+  flex empty-queue, like list scheduled-task-entry
+    make list
+
+  flex empty-trace, like list scheduler-trace-entry
+    make list
+
+  back
+    make deterministic-task-scheduler
+      bind clock
+      bind queue, empty-queue
+      bind trace, empty-trace
+      bind next-task-id, 0
+      bind step-count, 0

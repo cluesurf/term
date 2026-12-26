@@ -1,0 +1,943 @@
+# C ABI library and C99 header emission (`--emit library`,
+# `--emit staticlib`, `--emit cdylib`, `--emit-header`) for
+# `@fate/command`.
+#
+# Compiles a Fate module through the canonical compiler frontend
+# for Rust, emits zero-Rc safe Rust plus
+# `#[no_mangle] pub extern
+# "C"` panic-guarded shims (requiring zero foreign-thread
+# registration), emits a Cargo library manifest
+# (`[lib] crate-type = ["cdylib",
+# "staticlib"]` or the requested single kind with
+# `panic = "unwind"`), and writes the matching C99 `.h` header
+# when `--emit-header` or `--header-output` is requested.
+
+load @fate/base/bytes
+  find from-text, name library-emit-bytes-from-text
+  find length, name library-emit-bytes-length
+
+load @fate/base/environment
+  find has-variable, name library-emit-has-variable
+  find remove-variable, name library-emit-remove-variable
+  find set-variable, name library-emit-set-variable
+  find variable, name library-emit-variable
+
+load @fate/base/exception
+  find failure
+
+load @fate/base/file/blocking
+  find exists, name library-emit-path-exists
+  find read, name library-emit-read-whole
+
+load @fate/base/file/create
+  find make-folder, name library-emit-make-folder
+
+load @fate/base/list
+  find join, name library-emit-list-join
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/path
+  find directory, name library-emit-directory
+  find file-name, name library-emit-file-name
+  find join, name library-emit-path-join
+  find resolve-path, name library-emit-resolve-path
+
+load @fate/base/process/current
+  find exit, name library-emit-exit-process
+
+load @fate/base/text
+  find ends-with, name library-emit-ends-with
+  find replace-all, name library-emit-replace-all
+  find rune-count, name library-emit-rune-count
+  find substring, name library-emit-substring
+  find to-lower-case, name library-emit-to-lower-case
+  find trim, name library-emit-trim
+
+load @fate/base/time
+  find now-instant
+
+load @fate/command/work/boot/entry-finding
+  find find-project-root
+
+load @fate/command/work/build/deck-finding
+  find enrich-standalone-diagnostic
+  find make-deck-finder
+  find standalone-root-for
+
+load @fate/command/work/build/project/compiling
+  find build-request
+
+load @fate/command/work/build/project/resolving
+  find make-project-resolver
+
+load @fate/command/work/build/role-reading
+  find make-role-reader
+
+load @fate/command/work/cache/compile-store
+  find process-cache
+
+load @fate/command/work/cache/node-compile-cache
+  find compile-cache-clean
+  find compile-cache-state
+
+load @fate/command/work/item/event
+  find event
+  find item-field
+
+load @fate/command/work/native/building
+  find write-text-if-changed
+
+load @fate/command/work/need/running-install
+  find find-install-root
+
+load @fate/command/work/output/agent-report
+  find agent-build-report
+  find agent-diagnostic
+  find render-agent-build-report
+
+load @fate/command/work/output/diagnostic-report
+  find problem-entry
+  find render-diagnostic
+  find report-problems
+
+load @fate/command/work/output/printer
+  find close-typed-run
+  find count
+  find field
+  find item-input
+  find location
+  find make-typed-item
+  find no-item-fields
+  find no-tallies
+  find print-data
+  find report-typed
+  find run-closing
+  find show-path
+
+load @fate/compiler/compile/program/entry
+  find compile-result
+  find compile-text
+
+load @fate/compiler/compile/program/warnings
+  find wake-group
+
+load @fate/compiler/compile/rust/c-abi
+  find c-abi-diagnostic
+
+load @fate/compiler/compile/rust/program
+  find emit-rust-library
+
+load @fate/compiler/parser/diagnostic
+  find diagnostic
+
+# ---- Public request, outcome, and CLI ask forms ----
+
+# Request for emitting a C ABI Rust library crate and optional
+# C99 header from one `.fate` source file.
+form library-emit-request
+  link root, like text
+  link file, like text
+
+  link mode, like text
+    fall 'library'
+
+  link output-directory, like text
+    fall ''
+
+  link emit-header, like boolean
+    fall false
+
+  link header-output-path, like text
+    fall ''
+
+  link symbol-prefix, like text
+    fall ''
+
+  link profile, like text
+    fall 'release'
+
+# Complete C ABI library emission outcome.
+form library-emit-outcome
+  link ok, like boolean
+  link mode, like text
+  link package-name, like text
+  link output-directory, like text
+  link cargo-manifest-path, like text
+  link rust-source-path, like text
+  link header-path, like text
+  link cargo-manifest-text, like text
+  link rust-source-text, like text
+  link header-source-text, like text
+  link exported-symbols, like list text
+  link exported-structs, like list text
+  link c-abi-diagnostics, like list c-abi-diagnostic
+  link errors, like list text
+  link problems, like list problem-entry
+
+# CLI ask dispatched from `deck/command/code/line/base.fate`.
+form library-cli-ask
+  link root, like text
+  link file, like maybe text
+
+  link mode, like text
+    fall 'library'
+
+  link output, like maybe text
+
+  link emit-header, like boolean
+    fall false
+
+  link header-output, like maybe text
+
+  link profile, like text
+    fall 'release'
+
+  link agent, like boolean
+    fall false
+
+# ---- Mode predicates and Cargo library manifest rendering ----
+
+# Whether an `--emit` mode selects C ABI Rust library emission.
+task is-library-emit-mode
+  take mode, like text
+  like boolean
+
+  firm normalized, library-emit-to-lower-case(library-emit-trim(mode))
+
+  back
+    or
+      is-equal(normalized, 'library')
+      is-equal(normalized, 'staticlib')
+      is-equal(normalized, 'cdylib')
+
+# Cargo `[lib] crate-type` list for `library`, `staticlib`, or
+# `cdylib`.
+task library-crate-types
+  take mode, like text
+  like list text
+
+  firm normalized, library-emit-to-lower-case(library-emit-trim(mode))
+
+  flex types, like list text
+    make list
+
+  sift normalized
+    case 'staticlib'
+      types.push('staticlib')
+    case 'cdylib'
+      types.push('cdylib')
+    miss types.push('cdylib'), types.push('staticlib')
+
+  back types
+
+task format-crate-type-array, mark private
+  take crate-types, like list text
+  like text
+
+  flex quoted, like list text
+    make list
+
+  walk crate-types
+    take entry
+
+    quoted.push('"{entry}"')
+
+  firm joined, library-emit-list-join(quoted, ', ')
+  back '[{joined}]'
+
+task sanitize-cargo-package-name, mark private
+  take raw, like text
+  like text
+
+  firm trimmed, library-emit-to-lower-case(library-emit-trim(raw))
+
+  case is-absent(trimmed)
+    back 'fate_library'
+
+  firm dashed
+    library-emit-replace-all
+      bind value, trimmed
+      bind search, '-'
+      bind replacement, '_'
+
+  firm dotted
+    library-emit-replace-all
+      bind value, dashed
+      bind search, '.'
+      bind replacement, '_'
+
+  firm spaced
+    library-emit-replace-all
+      bind value, dotted
+      bind search, ' '
+      bind replacement, '_'
+
+  back spaced
+
+lace library-cargo-manifest-lace
+  mark private
+  mark indent, 2
+  mark braces, 2
+  take package-name, like text
+  take crate-type-array, like text
+  take dependencies-block, like text
+  take is-dev-profile, like boolean
+
+  '[package]'
+  line
+  'name = "{{package-name}}"'
+  line
+  'version = "0.1.0"'
+  line
+  'edition = "2021"'
+  line
+  line
+  '[lib]'
+  line
+  'crate-type = {{crate-type-array}}'
+  line
+  line
+  '[dependencies]'
+  line
+  case is-present(dependencies-block)
+    '{{dependencies-block}}'
+    line
+  line
+  fork
+    case is-dev-profile
+      '[profile.dev]'
+      line
+      'opt-level = 0'
+      line
+      'lto = false'
+      line
+      'incremental = true'
+      line
+      'codegen-units = 16'
+      line
+      'panic = "unwind"'
+      line
+    miss
+      '[profile.release]'
+      line
+      'opt-level = 3'
+      line
+      'lto = "thin"'
+      line
+      'codegen-units = 16'
+      line
+      'panic = "unwind"'
+      line
+
+# Emit a Cargo.toml manifest for a C ABI Fate library crate via
+# declarative `lace`. Always sets `panic = "unwind"` so the
+# `extern "C"` `std::panic::catch_unwind` boundary returns an
+# explicit `FateStatus::Panic` code instead of aborting the host
+# process.
+task emit-library-cargo-manifest
+  take package-name, like text
+  take mode, like text
+    fall 'library'
+  take dependencies-block, like text
+    fall ''
+  take profile, like text
+    fall 'release'
+  like text
+
+  firm clean-name, sanitize-cargo-package-name(package-name)
+  firm crate-types, library-crate-types(mode)
+  firm crate-type-array, format-crate-type-array(crate-types)
+
+  firm lowered-profile
+    library-emit-to-lower-case(library-emit-trim(profile))
+
+  firm is-dev-profile
+    or
+      is-equal(lowered-profile, 'dev')
+      is-equal(lowered-profile, 'debug')
+
+  back
+    lace library-cargo-manifest-lace
+      bind package-name, clean-name
+      bind crate-type-array
+      bind dependencies-block
+      bind is-dev-profile
+
+# ---- Path and helper utilities ----
+
+task has-maybe-text, mark private
+  take value, like maybe text
+  like boolean
+
+  sift value
+    case some
+      take text-value
+      back is-present(library-emit-trim(text-value))
+    case none
+      back false
+
+task maybe-text-value, mark private
+  take value, like maybe text
+  like text
+
+  sift value
+    case some
+      take text-value
+      back library-emit-trim(text-value)
+    case none
+      back ''
+
+task file-stem-of, mark private
+  take file-path, like text
+  like text
+
+  firm base, library-emit-file-name(file-path)
+  firm count, library-emit-rune-count(base)
+
+  case
+    and
+      library-emit-ends-with(base, '.fate')
+      is-above(count, 5)
+
+    back
+      library-emit-substring
+        bind value, base
+        bind start-index, 0
+        bind end-index, subtract(count, 5)
+
+  case
+    and
+      library-emit-ends-with(base, '.term')
+      is-above(count, 5)
+
+    back
+      library-emit-substring
+        bind value, base
+        bind start-index, 0
+        bind end-index, subtract(count, 5)
+
+  case
+    and
+      library-emit-ends-with(base, '.tree')
+      is-above(count, 5)
+
+    back
+      library-emit-substring
+        bind value, base
+        bind start-index, 0
+        bind end-index, subtract(count, 5)
+
+  back base
+
+task library-emit-refused, mark private
+  take reason, like text
+  like boolean
+
+  halt failure
+
+  halt failure
+    bind thing, reason
+
+task make-failed-library-outcome, mark private
+  take mode, like text
+  take package-name, like text
+  take c-abi-diagnostics, like list c-abi-diagnostic
+  take errors, like list text
+  take problems, like list problem-entry
+  like library-emit-outcome
+
+  back
+    make library-emit-outcome
+      bind ok, false
+      bind mode
+      bind package-name
+      bind output-directory, ''
+      bind cargo-manifest-path, ''
+      bind rust-source-path, ''
+      bind header-path, ''
+      bind cargo-manifest-text, ''
+      bind rust-source-text, ''
+      bind header-source-text, ''
+      bind exported-symbols, make list
+      bind exported-structs, make list
+      bind c-abi-diagnostics
+      bind errors
+      bind problems
+
+task make-single-library-error, mark private
+  take mode, like text
+  take message, like text
+  like library-emit-outcome
+
+  flex errors, like list text
+    make list
+
+  errors.push(message)
+
+  back
+    make-failed-library-outcome
+      bind mode
+      bind package-name, ''
+      bind c-abi-diagnostics, make list
+      bind errors
+      bind problems, make list
+
+task compile-library-frontend, mark private
+  take root, like text
+  take file-path, like text
+  take source-text, like text
+  like compile-result
+
+  firm finder, make-deck-finder()
+
+  firm resolver-root
+    standalone-root-for
+      bind finder
+      bind working-root, root
+      bind target-file, file-path
+
+  firm install-root
+    find-project-root(library-emit-path-join(find-install-root(), 'host'))
+
+  firm reader, make-role-reader(resolver-root)
+  firm host-cache, process-cache(root)
+
+  firm project-resolver
+    make-project-resolver
+      bind root, resolver-root
+      bind env, 'rust'
+      bind fallback-link-root, install-root
+
+  flex request
+    build-request
+      bind file, file-path
+      bind text, source-text
+      bind resolver, project-resolver
+      bind reader
+      bind env, 'rust'
+      bind finder
+      bind cache, compile-cache-state(host-cache)
+      bind clean, compile-cache-clean(host-cache)
+      bind memo, make none
+
+  firm had-emit-flag, library-emit-has-variable('TERM_EMIT_BUILD')
+  flex previous-emit-flag, ''
+
+  case had-emit-flag
+    save previous-emit-flag, library-emit-variable('TERM_EMIT_BUILD')
+
+  library-emit-set-variable('TERM_EMIT_BUILD', '1')
+
+  firm compiled, compile-text(request)
+
+  fork
+    case had-emit-flag
+      library-emit-set-variable('TERM_EMIT_BUILD', previous-emit-flag)
+    miss
+      library-emit-remove-variable('TERM_EMIT_BUILD')
+
+  back compiled
+
+# ---- Core library compilation & artifact writer ----
+
+# Compile a `.fate` file into a C ABI Rust library crate
+# (`Cargo.toml` + `src/lib.rs`) and its C99 `.h` header without
+# writing to disk.
+task compile-fate-file-to-library
+  take request, like library-emit-request
+  like library-emit-outcome
+
+  firm normalized-mode
+    library-emit-to-lower-case(library-emit-trim(request.mode))
+
+  case not(is-library-emit-mode(normalized-mode))
+    back
+      make-single-library-error
+        bind mode, normalized-mode
+        bind message
+          'unsupported library emit mode "{request.mode}" (expected library, staticlib, or cdylib)'
+
+  firm file-path, library-emit-resolve-path(request.root, request.file)
+
+  case not(library-emit-path-exists(file-path))
+    back
+      make-single-library-error
+        bind mode, normalized-mode
+        bind message, 'no such file: {request.file}'
+
+  firm source-text, library-emit-read-whole(file-path)
+
+  firm compiled
+    compile-library-frontend
+      bind root, request.root
+      bind file-path
+      bind source-text
+
+  case not(compiled.ok)
+    firm finder, make-deck-finder()
+
+    flex errors, like list text
+      make list
+
+    flex problems, like list problem-entry
+      make list
+
+    walk compiled.diagnostics
+      take item, like diagnostic
+
+      firm enriched, enrich-standalone-diagnostic(item, finder)
+
+      errors.push(render-diagnostic(enriched, void))
+
+      problems.push
+        make problem-entry
+          bind diagnostic, enriched
+
+    back
+      make-failed-library-outcome
+        bind mode, normalized-mode
+        bind package-name, file-stem-of(file-path)
+        bind c-abi-diagnostics, make list
+        bind errors
+        bind problems
+
+  firm stem, file-stem-of(file-path)
+  firm package-name, sanitize-cargo-package-name(stem)
+
+  flex empty-wake, like list wake-group
+    make list
+
+  firm emitted
+    emit-rust-library
+      bind handed, compiled.program
+      bind wake, empty-wake
+      bind library-name, package-name
+      bind symbol-prefix, request.symbol-prefix
+      bind fail, library-emit-refused
+      bind format-output, true
+
+  case not(emitted.ok)
+    flex errors, like list text
+      make list
+
+    walk emitted.diagnostics
+      take diag
+
+      errors.push('[{diag.code}] {diag.message} ({diag.hint})')
+
+    back
+      make-failed-library-outcome
+        bind mode, normalized-mode
+        bind package-name
+        bind c-abi-diagnostics, emitted.diagnostics
+        bind errors
+        bind problems, make list
+
+  flex output-directory
+    library-emit-resolve-path request.root
+      library-emit-path-join(library-emit-path-join('host', normalized-mode), stem)
+
+  case is-present(library-emit-trim(request.output-directory))
+    save output-directory
+      library-emit-resolve-path(request.root, request.output-directory)
+
+  firm cargo-manifest-path
+    library-emit-path-join(output-directory, 'Cargo.toml')
+
+  firm src-directory, library-emit-path-join(output-directory, 'src')
+  firm rust-source-path, library-emit-path-join(src-directory, 'lib.rs')
+  flex header-path, ''
+
+  case
+    or
+      request.emit-header
+      is-present(library-emit-trim(request.header-output-path))
+
+    fork
+      case is-present(library-emit-trim(request.header-output-path))
+        save header-path
+          library-emit-resolve-path(request.root, request.header-output-path)
+      miss
+        save header-path
+          library-emit-path-join(output-directory, '{package-name}.h')
+
+  firm cargo-manifest-text
+    emit-library-cargo-manifest
+      bind package-name
+      bind mode, normalized-mode
+      bind dependencies-block, ''
+      bind profile, request.profile
+
+  back
+    make library-emit-outcome
+      bind ok, true
+      bind mode, normalized-mode
+      bind package-name
+      bind output-directory
+      bind cargo-manifest-path
+      bind rust-source-path
+      bind header-path
+      bind cargo-manifest-text
+      bind rust-source-text, emitted.rust-source
+      bind header-source-text, emitted.header-source
+      bind exported-symbols, emitted.exported-symbols
+      bind exported-structs, emitted.exported-structs
+      bind c-abi-diagnostics, make list
+      bind errors, make list
+      bind problems, make list
+
+# Write `Cargo.toml`, `src/lib.rs`, and (when requested) the C99
+# `.h` header to disk.
+task write-library-output
+  take outcome, like library-emit-outcome
+  like text
+
+  case is-absent(outcome.output-directory)
+    back ''
+
+  library-emit-make-folder(outcome.output-directory)
+
+  library-emit-make-folder
+    library-emit-directory(outcome.rust-source-path)
+
+  write-text-if-changed outcome.cargo-manifest-path
+    outcome.cargo-manifest-text
+
+  write-text-if-changed outcome.rust-source-path, outcome.rust-source-text
+
+  case
+    and
+      is-present(outcome.header-path)
+      is-present(outcome.header-source-text)
+
+    library-emit-make-folder(library-emit-directory(outcome.header-path))
+    write-text-if-changed(outcome.header-path, outcome.header-source-text)
+
+  back outcome.output-directory
+
+# ---- CLI entrypoint dispatched from `deck/command/code/line/base.fate` ----
+
+task make-library-cli-item, mark private
+  take glyph, like text
+  take kind, like text
+  take verb, like text
+  take subject, like text
+  take fields, like list item-field
+  like event
+
+  back
+    make-typed-item
+      make item-input
+        bind glyph
+        bind kind
+        bind verb
+        bind subject
+        bind fields
+        bind facts, make list
+
+# Execute
+# `fate build --emit library|staticlib|cdylib <file.fate> [--emit-header] [--header-output <path.h>]`.
+task call-emit-library, mark async
+  take ask, like library-cli-ask
+
+  firm mode, library-emit-to-lower-case(library-emit-trim(ask.mode))
+  firm agent-mode, ask.agent
+
+  case not(has-maybe-text(ask.file))
+    case agent-mode
+      flex missing-errors, like list agent-diagnostic
+        make list
+
+      missing-errors.push
+        make agent-diagnostic
+          bind file, ''
+          bind line, 0
+          bind column, 0
+          bind code, 'usage'
+          bind message, 'There is no file to emit'
+          bind hint
+            'fate build --emit {mode} <file.fate> [--emit-header] [--output <directory>]'
+
+      firm rendered
+        render-agent-build-report
+          make agent-build-report
+            bind ok, false
+            bind target, mode
+            bind output, ''
+            bind errors, missing-errors
+
+      print-data('{rendered}\n')
+      library-emit-exit-process(2)
+
+      back
+
+    report-typed
+      make-library-cli-item
+        bind glyph, 'failed'
+        bind kind, 'problem'
+        bind verb, ''
+        bind subject, 'There is no file to emit'
+        bind fields, no-item-fields()
+
+    firm exit-code
+      close-typed-run
+        make run-closing
+          bind verdict, 'Nothing emitted'
+          bind next
+            'fate build --emit {mode} <file.fate> [--emit-header] [--output <directory>]'
+          bind failure, 'usage'
+          bind counts, no-tallies()
+
+    library-emit-exit-process(exit-code)
+    back
+
+  firm started, now-instant().to-epoch-milliseconds()
+
+  firm request
+    make library-emit-request
+      bind root, ask.root
+      bind file, maybe-text-value(ask.file)
+      bind mode
+      bind output-directory, maybe-text-value(ask.output)
+      bind emit-header, ask.emit-header
+      bind header-output-path, maybe-text-value(ask.header-output)
+      bind symbol-prefix, ''
+      bind profile, ask.profile
+
+  firm outcome, compile-fate-file-to-library(request)
+
+  case not(outcome.ok)
+    case agent-mode
+      flex agent-errors, like list agent-diagnostic
+        make list
+
+      walk outcome.c-abi-diagnostics
+        take diag
+
+        agent-errors.push
+          make agent-diagnostic
+            bind file, maybe-text-value(ask.file)
+            bind line, 0
+            bind column, 0
+            bind code, diag.code
+            bind message, diag.message
+            bind hint, diag.hint
+
+      case is-equal(agent-errors.length, 0)
+        walk outcome.errors
+          take error-text
+
+          agent-errors.push
+            make agent-diagnostic
+              bind file, maybe-text-value(ask.file)
+              bind line, 0
+              bind column, 0
+              bind code, 'c-abi'
+              bind message, error-text
+              bind hint, ''
+
+      firm rendered
+        render-agent-build-report
+          make agent-build-report
+            bind ok, false
+            bind target, mode
+            bind output, ''
+            bind errors, agent-errors
+
+      print-data('{rendered}\n')
+      library-emit-exit-process(1)
+
+      back
+
+    fork
+      case is-above(outcome.problems.length, 0)
+        report-problems(outcome.problems, ask.root)
+      miss
+        walk outcome.errors
+          take error-text
+
+          report-typed
+            make-library-cli-item
+              bind glyph, 'failed'
+              bind kind, 'problem'
+              bind verb, 'check'
+              bind subject, error-text
+              bind fields, no-item-fields()
+
+    flex counts, make list
+
+    counts.push
+      count
+        bind amount, outcome.errors.length
+        bind noun, 'errors'
+        bind one, 'error'
+
+    firm fail-code
+      close-typed-run
+        make run-closing
+          bind verdict, 'Refused, nothing written'
+          bind counts
+
+    library-emit-exit-process(fail-code)
+    back
+
+  write-library-output(outcome)
+
+  case agent-mode
+    flex no-errors, like list agent-diagnostic
+      make list
+
+    firm rendered
+      render-agent-build-report
+        make agent-build-report
+          bind ok, true
+          bind target, mode
+          bind output, outcome.output-directory
+          bind errors, no-errors
+
+    print-data('{rendered}\n')
+    back
+
+  firm total-milliseconds
+    subtract(now-instant().to-epoch-milliseconds(), started)
+
+  flex fields, like list item-field
+    make list
+
+  fields.push(location(show-path(outcome.output-directory, ask.root)))
+
+  fields.push
+    field('manifest', show-path(outcome.cargo-manifest-path, ask.root))
+
+  fields.push
+    field('source', show-path(outcome.rust-source-path, ask.root))
+
+  case is-present(outcome.header-path)
+    fields.push(field('header', show-path(outcome.header-path, ask.root)))
+
+  fields.push(field('exports', '{outcome.exported-symbols.length}'))
+
+  firm step-item
+    make-library-cli-item
+      bind glyph, 'done'
+      bind kind, 'step'
+      bind verb, 'emit'
+      bind subject, mode
+      bind fields
+
+  save step-item.duration, total-milliseconds
+
+  save step-item.bytes
+    library-emit-bytes-length
+      library-emit-bytes-from-text(outcome.rust-source-text)
+
+  report-typed(step-item)
+
+  close-typed-run
+    make run-closing
+      bind verdict, 'Emitted {mode}'
+      bind next, outcome.output-directory
+      bind counts, no-tallies()

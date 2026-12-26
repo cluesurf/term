@@ -1,0 +1,1082 @@
+# Fail-closed OS/WASM-sandboxed test runner for `fate_test` in
+# `fate serve mcp`.
+#
+# Never executes workspace tests unconfined on the host. Every
+# test file passes transitive import-graph compile-time sandbox
+# verification and executes inside `run-os-sandboxed` (macOS
+# Seatbelt, Linux bubblewrap, or Wasmtime), failing closed if
+# the OS sandbox provider is unavailable.
+
+load @fate/base/boolean
+  find not
+
+load @fate/base/file/blocking
+  find exists, name mcp-test-path-exists
+  find read, name mcp-test-read-text
+  find resolve-real, name mcp-test-resolve-real
+  find write-path
+
+load @fate/base/file/temporary
+  find make, name mcp-test-make-temporary
+
+load @fate/base/float
+  find to-decimal
+  find to-number
+
+load @fate/base/json
+  find array-item, name mcp-test-json-array-item
+  find array-size, name mcp-test-json-array-size
+  find as-boolean, name mcp-test-json-as-boolean
+  find as-number, name mcp-test-json-as-number
+  find as-text, name mcp-test-json-as-text
+  find format, name mcp-test-json-stringify
+  find from-number, name mcp-test-json-number
+  find from-text, name mcp-test-json-text
+  find get-field, name mcp-test-json-field
+  find is-array, name mcp-test-json-is-array
+  find is-boolean, name mcp-test-json-is-boolean
+  find is-object, name mcp-test-json-is-object
+  find is-text, name mcp-test-json-is-text
+  find make-array, name mcp-test-json-array
+  find make-object, name mcp-test-json-object
+  find parse, name mcp-test-json-parse
+  find push-item, name mcp-test-json-push
+  find set-field, name mcp-test-json-set
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/path
+  find directory, name mcp-test-path-directory
+  find join, name mcp-test-path-join
+
+load @fate/base/process/tool
+  find find-tool
+
+load @fate/base/text
+  find split
+  find starts-with
+  find trim
+
+load @fate/command/boot-plan
+  find node-banner
+
+load @fate/command/work/boot/client-bundle
+  find boot-native-prelude
+
+load @fate/command/work/build/deck-finding
+  find make-deck-finder
+
+load @fate/command/work/build/project/compiling
+  find compile-in-project-for
+
+load @fate/command/work/build/project/resolving
+  find make-project-resolver
+
+load @fate/command/work/build/role-reading
+  find make-role-reader
+
+load @fate/command/work/context/emission
+  find emit-compiled-native
+
+load @fate/command/work/native/building
+  find build-native-typed
+  find native-build-ask
+
+load @fate/command/work/native/default-backend
+  find default-execution-backend
+  find is-native-execution-backend
+
+load @fate/command/work/preprocess/test-rewriting
+  find no-snapshots
+  find preprocess-tests
+  find rewrite-options
+
+load @fate/command/work/sandbox/os-sandbox
+  find default-os-sandbox-policy
+  find os-sandbox-policy
+  find os-sandbox-policy-with-network
+  find os-sandbox-policy-with-roots
+  find os-sandbox-result
+  find run-os-sandboxed
+
+load @fate/command/work/testing/running
+  find bundle-docks
+  find case-ask
+  find case-ask-matches
+  find discover-tests
+  find label-of
+  find link-install-modules
+
+load @fate/compiler/check/binds
+  find check-bind-targets
+
+load @fate/compiler/check/sandbox
+  find format-sandbox-finding
+  find sandbox-finding
+
+load @fate/compiler/compile/program/entry
+  find emit-typescript
+
+load @fate/compiler/compile/typescript/names
+  find to-camel
+
+load @fate/compiler/parser/diagnostic
+  find diagnostic
+
+load ./confinement
+  find check-mcp-sandbox-graph
+  find mcp-server-policy
+  find resolve-mcp-compile-sandbox-policy
+
+# ---- Public Forms ----
+
+# Single failing test or sandbox/compile refusal from
+# `run-mcp-sandboxed-test-file`.
+form mcp-sandbox-test-failure
+  link name, like text
+  link label, like text
+  link line, like number
+  link error, like text
+
+# Aggregated outcome for executing one workspace test file under
+# compile-time and OS/WASM sandbox confinement.
+form mcp-sandbox-test-outcome
+  link ok, like boolean
+  link passed, like number
+  link failed, like number
+  link skipped, like number
+  link sandbox-backend, like text
+  link failures, like list mcp-sandbox-test-failure
+
+# Selected test task metadata discovered from
+# `preprocess-tests`.
+form mcp-selected-test, mark private
+  link name, like text
+  link exported, like text
+  link label, like text
+  link line, like number
+
+# ---- Private Helpers ----
+
+task single-failure-outcome, mark private
+  take backend, like text
+  take name, like text
+  take label, like text
+  take line, like number
+  take error, like text
+  like mcp-sandbox-test-outcome
+
+  flex failures, like list mcp-sandbox-test-failure
+    make list
+
+  failures.push
+    make mcp-sandbox-test-failure
+      bind name
+      bind label
+      bind line
+      bind error
+
+  back
+    make mcp-sandbox-test-outcome
+      bind ok, false
+      bind passed, 0
+      bind failed, 1
+      bind skipped, 0
+      bind sandbox-backend, backend
+      bind failures
+
+task format-compile-diagnostics, mark private
+  take items, like list diagnostic
+  like text
+
+  flex lines, like list text
+    make list
+
+  walk items
+    take item
+
+    lines.push('{item.name}: {item.message}')
+
+  case is-same(lines.length, 0)
+    back 'Compilation failed'
+
+  back lines.join('\n')
+
+task collect-unproven-warning-lines, mark private
+  take warnings, like list diagnostic
+  like list text
+
+  flex lines, like list text
+    make list
+
+  walk warnings
+    take warning
+
+    case
+      or
+        is-same(warning.name, 'unproven-hold')
+        is-same(warning.name, 'unproven-obligation')
+        is-same(warning.name, 'open-claim')
+
+      lines.push('{warning.name}: {warning.message}')
+
+  back lines
+
+task selected-tests-json, mark private
+  take items, like list mcp-selected-test
+  like text
+
+  flex array, mcp-test-json-array()
+
+  walk items
+    take item
+
+    flex entry, mcp-test-json-object()
+
+    save entry
+      mcp-test-json-set
+        bind value, entry
+        bind key, 'name'
+        bind field, mcp-test-json-text(item.name)
+
+    save entry
+      mcp-test-json-set
+        bind value, entry
+        bind key, 'exported'
+        bind field, mcp-test-json-text(item.exported)
+
+    save entry
+      mcp-test-json-set
+        bind value, entry
+        bind key, 'label'
+        bind field, mcp-test-json-text(item.label)
+
+    save entry
+      mcp-test-json-set
+        bind value, entry
+        bind key, 'line'
+        bind field, mcp-test-json-number(to-decimal(item.line))
+
+    save array, mcp-test-json-push(array, entry)
+
+  back mcp-test-json-stringify(array)
+
+lace mcp-node-test-runner-lace
+  mark private
+  mark indent, 2
+  mark braces, 2
+  take selected-json, like text
+  take results-literal, like text
+
+  'import { writeFileSync } from \'node:fs\''
+  line
+  'import * as tests from \'./test-module.mjs\''
+  line
+  'const selected = {{selected-json}}'
+  line
+  'const results = []'
+  line
+  'for (const item of selected) {'
+  line
+  indent 'const fn = tests[item.exported]'
+    line
+    'if (typeof fn !== \'function\') {'
+    line
+    indent 'results.push({ name: item.name, label: item.label, line: item.line, held: false, skipped: false, error: \'Missing test export: \' + item.exported })'
+      line
+      'continue'
+      line
+    '}'
+    line
+    'try {'
+    line
+    indent 'const held = Boolean(await fn())'
+      line
+      'results.push({ name: item.name, label: item.label, line: item.line, held, skipped: false, error: held ? \'\' : \'Test returned false\' })'
+      line
+    '} catch (problem) {'
+    line
+    indent 'const note = problem && typeof problem === \'object\' && typeof problem.note === \'string\' ? problem.note : problem instanceof Error ? problem.message : String(problem)'
+      line
+      'const skipped = note.startsWith(\'skip:\')'
+      line
+      'results.push({ name: item.name, label: item.label, line: item.line, held: false, skipped, error: note })'
+      line
+    '}'
+    line
+  '}'
+  line
+  'writeFileSync({{results-literal}}, JSON.stringify(results), \'utf8\')'
+  line
+
+task build-node-test-runner-script, mark private
+  take selected-json, like text
+  take results-path, like text
+  like text
+
+  firm results-literal
+    mcp-test-json-stringify(mcp-test-json-text(results-path))
+
+  back
+    lace mcp-node-test-runner-lace
+      bind selected-json, selected-json
+      bind results-literal, results-literal
+
+lace mcp-native-test-harness-lace
+  mark private
+  mark indent, 2
+  mark braces, 2
+  take rewritten-source, like text
+  take selected, like list mcp-selected-test
+
+  'load @fate/base/console'
+  line
+  indent 'find write, name mcp-sandbox-test-write'
+  line
+  line
+  '{{rewritten-source}}'
+  line
+  line
+  'task main'
+  line
+  indent 'mark async'
+  line
+  indent
+    walk selected
+      take item
+
+      'fork'
+      line
+
+      indent 'mark unsafe'
+        line
+        'fork'
+        line
+        indent 'case {{item.name}}()'
+          line
+          indent 'mcp-sandbox-test-write(\'FATE_MCP_TEST|{{item.name}}|held|\\n\')'
+          line
+          'miss'
+          line
+          indent 'mcp-sandbox-test-write(\'FATE_MCP_TEST|{{item.name}}|missed|Test returned false\\n\')'
+          line
+
+      'halt take'
+      line
+
+      indent 'take problem'
+        line
+        'mcp-sandbox-test-write(\'FATE_MCP_TEST|{{item.name}}|raised|{problem.note}\\n\')'
+        line
+
+task build-native-test-harness, mark private
+  take rewritten-source, like text
+  take selected, like list mcp-selected-test
+  like text
+
+  back
+    lace mcp-native-test-harness-lace
+      bind rewritten-source, rewritten-source
+      bind selected, selected
+
+task resolve-node-test-binary
+  mark async
+  mark private
+  like text
+
+  firm found, find-tool('node')
+
+  case is-present(found)
+    back found
+
+  back 'node'
+
+task add-unique-root, mark private
+  take roots, like list text
+  take candidate, like text
+
+  case is-absent(candidate)
+    back
+
+  walk roots
+    take existing
+
+    case is-same(existing, candidate)
+      back
+
+  roots.push(candidate)
+
+task build-test-os-sandbox-policy, mark private
+  take server-policy, like mcp-server-policy
+  take temporary-directory, like text
+  take extra-read-roots, like list text
+  like os-sandbox-policy
+
+  flex read-roots, like list text
+    make list
+
+  add-unique-root(read-roots, temporary-directory)
+
+  walk server-policy.allowed-read-roots
+    take allowed-root
+
+    add-unique-root(read-roots, allowed-root)
+
+  walk extra-read-roots
+    take extra-root
+
+    add-unique-root(read-roots, extra-root)
+
+  flex write-roots, like list text
+    make list
+
+  write-roots.push(temporary-directory)
+
+  flex base-policy, default-os-sandbox-policy(server-policy.sandbox-mode)
+
+  save base-policy
+    os-sandbox-policy-with-roots
+      bind policy, base-policy
+      bind read-roots
+      bind write-roots
+
+  save base-policy
+    os-sandbox-policy-with-network(base-policy, server-policy.allow-network)
+
+  flex timeout-milliseconds, 10000
+
+  case
+    is-below server-policy.maximum-timeout-milliseconds
+      timeout-milliseconds
+
+    save timeout-milliseconds, server-policy.maximum-timeout-milliseconds
+
+  back
+    make os-sandbox-policy
+      bind mode, base-policy.mode
+      bind read-roots, base-policy.read-roots
+      bind write-roots, base-policy.write-roots
+      bind allow-net, base-policy.allow-net
+      bind allow-env, base-policy.allow-env
+      bind timeout-ms, timeout-milliseconds
+      bind max-memory-mb, base-policy.max-memory-mb
+      bind work-dir, temporary-directory
+      bind max-output-bytes, base-policy.max-output-bytes
+
+task parse-node-results-json, mark private
+  take backend, like text
+  take raw-json, like text
+  like mcp-sandbox-test-outcome
+
+  flex parsed, mcp-test-json-array()
+  flex parse-ok, false
+
+  fork
+    mark unsafe
+    save parsed, mcp-test-json-parse(raw-json)
+    save parse-ok, true
+
+  halt take
+    take problem
+
+    save parse-ok, false
+
+  case
+    or
+      not(parse-ok)
+      not(mcp-test-json-is-array(parsed))
+
+    back
+      single-failure-outcome
+        bind backend
+        bind name, 'sandbox'
+        bind label, 'sandbox'
+        bind line, 0
+        bind error, 'sandboxed test runner produced malformed JSON results'
+
+  flex passed-count, 0
+  flex failed-count, 0
+  flex skipped-count, 0
+
+  flex failures, like list mcp-sandbox-test-failure
+    make list
+
+  firm total, mcp-test-json-array-size(parsed)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm item, mcp-test-json-array-item(parsed, index)
+    save index, add(index, 1)
+
+    case not(mcp-test-json-is-object(item))
+      turn next
+
+    firm name-field, mcp-test-json-field(item, 'name')
+    firm label-field, mcp-test-json-field(item, 'label')
+    firm line-field, mcp-test-json-field(item, 'line')
+    firm held-field, mcp-test-json-field(item, 'held')
+    firm skipped-field, mcp-test-json-field(item, 'skipped')
+    firm error-field, mcp-test-json-field(item, 'error')
+    flex item-name, ''
+    flex item-label, ''
+    flex item-line, 0
+    flex item-held, false
+    flex item-skipped, false
+    flex item-error, ''
+
+    case mcp-test-json-is-text(name-field)
+      save item-name, mcp-test-json-as-text(name-field)
+
+    case mcp-test-json-is-text(label-field)
+      save item-label, mcp-test-json-as-text(label-field)
+
+    case mcp-test-json-is-boolean(held-field)
+      save item-held, mcp-test-json-as-boolean(held-field)
+
+    case mcp-test-json-is-boolean(skipped-field)
+      save item-skipped, mcp-test-json-as-boolean(skipped-field)
+
+    case mcp-test-json-is-text(error-field)
+      save item-error, mcp-test-json-as-text(error-field)
+
+    fork
+      mark unsafe
+      save item-line, to-number(mcp-test-json-as-number(line-field))
+
+    halt take
+      take problem
+
+      save item-line, 0
+
+    fork
+      case item-skipped
+        save skipped-count, add(skipped-count, 1)
+      case item-held
+        save passed-count, add(passed-count, 1)
+      miss
+        save failed-count, add(failed-count, 1)
+
+        failures.push
+          make mcp-sandbox-test-failure
+            bind name, item-name
+            bind label, item-label
+            bind line, item-line
+            bind error, item-error
+
+  back
+    make mcp-sandbox-test-outcome
+      bind ok, is-same(failed-count, 0)
+      bind passed, passed-count
+      bind failed, failed-count
+      bind skipped, skipped-count
+      bind sandbox-backend, backend
+      bind failures
+
+task parse-native-test-stdout, mark private
+  take backend, like text
+  take selected, like list mcp-selected-test
+  take stdout-text, like text
+  like mcp-sandbox-test-outcome
+
+  flex passed-count, 0
+  flex failed-count, 0
+  flex skipped-count, 0
+  flex seen-count, 0
+
+  flex failures, like list mcp-sandbox-test-failure
+    make list
+
+  walk split(stdout-text, '\n')
+    take raw-line
+
+    firm line-text, trim(raw-line)
+
+    case not(starts-with(line-text, 'FATE_MCP_TEST|'))
+      turn next
+
+    firm parts, split(line-text, '|')
+
+    case is-below(parts.length, 3)
+      turn next
+
+    firm item-name, parts.get(1)
+    firm verdict, parts.get(2)
+    flex item-error, ''
+
+    case is-above(parts.length, 3)
+      save item-error, parts.get(3)
+
+    flex item-label, item-name
+    flex item-line, 0
+
+    walk selected
+      take candidate
+
+      case is-same(candidate.name, item-name)
+        save item-label, candidate.label
+        save item-line, candidate.line
+
+    save seen-count, add(seen-count, 1)
+
+    fork
+      case is-same(verdict, 'held')
+        save passed-count, add(passed-count, 1)
+      case starts-with(item-error, 'skip:')
+        save skipped-count, add(skipped-count, 1)
+      miss
+        save failed-count, add(failed-count, 1)
+
+        failures.push
+          make mcp-sandbox-test-failure
+            bind name, item-name
+            bind label, item-label
+            bind line, item-line
+            bind error, item-error
+
+  case
+    and
+      is-above(selected.length, 0)
+      is-same(seen-count, 0)
+
+    back
+      single-failure-outcome
+        bind backend
+        bind name, 'sandbox'
+        bind label, 'sandbox'
+        bind line, 0
+        bind error, 'sandboxed native test binary produced no test results'
+
+  back
+    make mcp-sandbox-test-outcome
+      bind ok, is-same(failed-count, 0)
+      bind passed, passed-count
+      bind failed, failed-count
+      bind skipped, skipped-count
+      bind sandbox-backend, backend
+      bind failures
+
+# ---- Public Entry Point ----
+
+# Compile, transitively sandbox-verify, and run one confined
+# `.fate` test file strictly inside the OS/WASM sandbox.
+task run-mcp-sandboxed-test-file, mark async
+  take workspace-root, like text
+  take file, like text
+  take source-text, like text
+  take case-filter, like text
+  take server-policy, like mcp-server-policy
+  take requested-environment, like text
+    fall ''
+  like mcp-sandbox-test-outcome
+
+  firm execution-backend, default-execution-backend(requested-environment)
+  firm use-native, is-native-execution-backend(execution-backend)
+
+  firm rewrite-config
+    make rewrite-options
+      bind plain-wants, use-native
+      bind snapshots, no-snapshots()
+
+  firm made, preprocess-tests(source-text, rewrite-config)
+  firm rewritten, made.text
+  firm discovered, discover-tests(rewritten, file)
+
+  flex selected, like list mcp-selected-test
+    make list
+
+  walk discovered
+    take name
+
+    firm label, label-of(made.labels, name)
+    flex test-line, 0
+
+    case made.heads.has(name)
+      save test-line, add(made.heads.get(name), 1)
+
+    flex matches, true
+
+    case is-present(case-filter)
+      firm ask-item
+        make case-ask
+          bind name
+          bind label
+
+      save matches, case-ask-matches(case-filter, ask-item)
+
+    case matches
+      selected.push
+        make mcp-selected-test
+          bind name
+          bind exported, to-camel(name)
+          bind label
+          bind line, test-line
+
+  # 1. Transitive import-graph compile-time sandbox gate
+  flex empty-extras, like list text
+    make list
+
+  firm policy-check
+    resolve-mcp-compile-sandbox-policy
+      bind workspace-root
+      bind specification, server-policy.sandbox-profile
+      bind extra-capabilities, empty-extras
+      bind server-policy
+      bind enforce-ceiling, true
+
+  case not(policy-check.ok)
+    back
+      single-failure-outcome
+        bind backend, 'compile-gate'
+        bind name, 'sandbox'
+        bind label, 'sandbox'
+        bind line, 0
+        bind error, policy-check.error
+
+  firm sandbox-check
+    check-mcp-sandbox-graph
+      bind workspace-root
+      bind entry-file, file
+      bind entry-source, rewritten
+      bind policy, policy-check.policy
+
+  case not(sandbox-check.ok)
+    flex finding-lines, like list text
+      make list
+
+    walk sandbox-check.findings
+      take finding, like sandbox-finding
+
+      finding-lines.push(format-sandbox-finding(finding))
+
+    back
+      single-failure-outcome
+        bind backend, 'compile-gate'
+        bind name, 'sandbox'
+        bind label, 'sandbox'
+        bind line, 0
+        bind error, finding-lines.join('\n')
+
+  # 2. Compile in project context
+  firm reader, make-role-reader(workspace-root)
+
+  firm resolver
+    make-project-resolver
+      bind root, workspace-root
+      bind env, execution-backend
+      bind fallback-link-root, workspace-root
+
+  firm finder, make-deck-finder()
+  flex compile-source, rewritten
+
+  case and(use-native, is-above(selected.length, 0))
+    save compile-source, build-native-test-harness(rewritten, selected)
+
+  firm compiled
+    compile-in-project-for
+      bind file
+      bind text, compile-source
+      bind resolver
+      bind reader
+      bind env, execution-backend
+      bind finder
+
+  case not(compiled.ok)
+    back
+      single-failure-outcome
+        bind backend, 'compile'
+        bind name, 'compile'
+        bind label, 'compile'
+        bind line, 0
+        bind error, format-compile-diagnostics(compiled.diagnostics)
+
+  firm unproven-lines, collect-unproven-warning-lines(compiled.warnings)
+
+  case is-above(unproven-lines.length, 0)
+    back
+      single-failure-outcome
+        bind backend, 'compile'
+        bind name, 'prove'
+        bind label, 'prove'
+        bind line, 0
+        bind error, unproven-lines.join('\n')
+
+  case is-same(selected.length, 0)
+    back
+      make mcp-sandbox-test-outcome
+        bind ok, true
+        bind passed, 0
+        bind failed, 0
+        bind skipped, 0
+        bind sandbox-backend, 'compile-gate'
+        bind failures, make list
+
+  # 3. Emit and execute strictly inside OS/WASM sandbox
+  firm temporary-directory
+    mcp-test-make-temporary
+      bind kind, 'directory'
+      bind prefix, 'fate-mcp-test-'
+      bind suffix, ''
+
+  case use-native
+    firm checked-binds
+      check-bind-targets
+        bind program, compiled.program
+        bind file
+        bind env, execution-backend
+
+    case is-above(checked-binds.errors.length, 0)
+      back
+        single-failure-outcome
+          bind backend, 'compile'
+          bind name, 'compile'
+          bind label, 'compile'
+          bind line, 0
+          bind error, format-compile-diagnostics(checked-binds.errors)
+
+    flex native-source, ''
+    flex emit-error, ''
+
+    fork
+      mark unsafe
+      save native-source
+        emit-compiled-native(compiled.program, execution-backend)
+
+    halt take
+      take problem
+
+      save emit-error, '{problem}'
+
+    case is-present(emit-error)
+      back
+        single-failure-outcome
+          bind backend, 'compile'
+          bind name, 'compile'
+          bind label, 'compile'
+          bind line, 0
+          bind error, emit-error
+
+    firm native-built
+      build-native-typed
+        make native-build-ask
+          bind source, native-source
+          bind target, execution-backend
+          bind folder, temporary-directory
+          bind name, 'test-app'
+          bind profile, 'dev'
+
+    case not(native-built.ok)
+      flex reason, 'Native test build failed'
+
+      case is-present(native-built.reason)
+        save reason, native-built.reason
+
+      back
+        single-failure-outcome
+          bind backend, 'build'
+          bind name, 'compile'
+          bind label, 'compile'
+          bind line, 0
+          bind error, reason
+
+    firm native-executable, native-built.command.get(0)
+
+    flex native-arguments, like list text
+      make list
+
+    flex argument-index, 1
+
+    walk case, is-below(argument-index, native-built.command.length)
+      native-arguments.push(native-built.command.get(argument-index))
+
+      save argument-index, add(argument-index, 1)
+
+    flex native-extra-reads, like list text
+      make list
+
+    firm executable-prefix
+      mcp-test-path-directory(mcp-test-path-directory(native-executable))
+
+    case is-present(executable-prefix)
+      native-extra-reads.push(executable-prefix)
+
+    firm native-os-policy
+      build-test-os-sandbox-policy
+        bind server-policy
+        bind temporary-directory
+        bind extra-read-roots, native-extra-reads
+
+    firm native-outcome
+      run-os-sandboxed
+        bind executable, native-executable
+        bind program-args, native-arguments
+        bind policy, native-os-policy
+
+    case not(native-outcome.ok)
+      flex refusal-message, native-outcome.error
+
+      case is-present(native-outcome.stderr)
+        save refusal-message, native-outcome.stderr
+
+      back
+        single-failure-outcome
+          bind backend, native-outcome.backend
+          bind name, 'sandbox'
+          bind label, 'sandbox'
+          bind line, 0
+          bind error, refusal-message
+
+    back
+      parse-native-test-stdout
+        bind backend, native-outcome.backend
+        bind selected
+        bind stdout-text, native-outcome.stdout
+
+  # Node execution path under OS sandbox (never unconfined)
+  firm no-runtime-reader, like maybe text
+    make none
+
+  firm prelude
+    boot-native-prelude
+      bind program, compiled.program
+      bind env-name, 'node'
+      bind used-in, no-runtime-reader
+
+  firm emitted-typescript, emit-typescript(compiled)
+
+  firm entry-typescript
+    mcp-test-path-join(temporary-directory, 'test-entry.ts')
+
+  case
+    not(write-path(entry-typescript, '{prelude}\n{emitted-typescript}'))
+
+    back
+      single-failure-outcome
+        bind backend, 'build'
+        bind name, 'compile'
+        bind label, 'compile'
+        bind line, 0
+        bind error, 'Failed to write sandboxed test entry module'
+
+  firm index-placeholder, mcp-test-path-join(workspace-root, 'index.js')
+
+  firm banner
+    node-banner
+      mcp-test-json-stringify(mcp-test-json-text(index-placeholder))
+
+  firm bundled
+    bundle-docks
+      bind root, workspace-root
+      bind entry, entry-typescript
+      bind own, temporary-directory
+      bind banner
+      bind platform, 'node'
+
+  firm module-path
+    mcp-test-path-join(temporary-directory, 'test-module.mjs')
+
+  case not(write-path(module-path, bundled.text))
+    back
+      single-failure-outcome
+        bind backend, 'build'
+        bind name, 'compile'
+        bind label, 'compile'
+        bind line, 0
+        bind error, 'Failed to write sandboxed test bundle'
+
+  link-install-modules(temporary-directory)
+
+  firm results-path
+    mcp-test-path-join(temporary-directory, 'test-results.json')
+
+  firm runner-path
+    mcp-test-path-join(temporary-directory, 'test-runner.mjs')
+
+  firm runner-script
+    build-node-test-runner-script selected-tests-json(selected)
+      results-path
+
+  case not(write-path(runner-path, runner-script))
+    back
+      single-failure-outcome
+        bind backend, 'build'
+        bind name, 'compile'
+        bind label, 'compile'
+        bind line, 0
+        bind error, 'Failed to write sandboxed test runner script'
+
+  firm node-binary, resolve-node-test-binary()
+
+  flex extra-reads, like list text
+    make list
+
+  firm modules-link
+    mcp-test-path-join(temporary-directory, 'node_modules')
+
+  case mcp-test-path-exists(modules-link)
+    fork
+      mark unsafe
+      extra-reads.push(mcp-test-resolve-real(modules-link))
+
+    halt take
+      take problem
+
+      firm ignored, problem
+
+  case
+    and
+      is-present(node-binary)
+      is-different(node-binary, 'node')
+
+    firm node-prefix
+      mcp-test-path-directory(mcp-test-path-directory(node-binary))
+
+    case is-present(node-prefix)
+      extra-reads.push(node-prefix)
+
+  firm os-policy
+    build-test-os-sandbox-policy
+      bind server-policy
+      bind temporary-directory
+      bind extra-read-roots, extra-reads
+
+  flex node-arguments, like list text
+    make list
+
+  node-arguments.push(runner-path)
+
+  firm run-outcome
+    run-os-sandboxed
+      bind executable, node-binary
+      bind program-args, node-arguments
+      bind policy, os-policy
+
+  case not(run-outcome.ok)
+    flex failure-detail, run-outcome.error
+
+    case is-present(run-outcome.stderr)
+      save failure-detail, run-outcome.stderr
+
+    back
+      single-failure-outcome
+        bind backend, run-outcome.backend
+        bind name, 'sandbox'
+        bind label, 'sandbox'
+        bind line, 0
+        bind error, failure-detail
+
+  case not(mcp-test-path-exists(results-path))
+    back
+      single-failure-outcome
+        bind backend, run-outcome.backend
+        bind name, 'sandbox'
+        bind label, 'sandbox'
+        bind line, 0
+        bind error, 'sandboxed test process exited without writing results'
+
+  back
+    parse-node-results-json run-outcome.backend
+      mcp-test-read-text(results-path)

@@ -1,0 +1,998 @@
+# Paired positive and negative-control security regression tests
+# for codegen, sandbox, and IR integrity hardening:
+#
+# - CG-2: Fail-closed default `strict-unowned-foreign-gate()` and
+#   canonical realpath containment inside the installed stdlib and
+#   compiler roots (blocking path-substring and `..` spoofing)
+# - CG-3: Closing SQL/shell literal-origin injection bypasses
+#   (`fork / mark unsafe` removal, `'argument-list'` inspection,
+#   and default-deny on unknown AST origin nodes)
+# - CG-4: Zero `try!` / `precondition(` force-unwraps in Swift
+#   route wire codecs and throwing Swift bind propagation with
+#   typed `FateException` handling
+# - SB-3: OS sandbox symlink rejection inside granted roots,
+#   narrowed Seatbelt rules, dangerous loader/runtime env var
+#   stripping, Bubblewrap `--clearenv` / secret-free `argv`, and
+#   bounded memory / nproc / output limits
+# - SB-4: WASI proxy secret removal from `argv`, strict byte-offset
+#   `\r\n\r\n` framing and anti-smuggling, `https -> http` redirect
+#   downgrade denial, bounded concurrent sockets, and strict read
+#   deadlines
+# - INT-1: Default-on Stage 4 (`memory-plan` / `perceus`) and
+#   SHA-256 IR integrity verification (un-bypassable in release
+#   and audit builds) with atomic rollback on faulty passes
+
+load ../support/compiling
+  find compile-choice
+  find compile-text
+  find emit-text
+
+load @fate/base/boolean
+  find not
+
+load @fate/base/bytes
+  find from-text, name security-bytes-from-text
+
+load @fate/base/clock
+  find sleep, name security-sleep
+
+load @fate/base/environment
+  find remove-variable, name security-remove-env
+  find set-variable, name security-set-env
+
+load @fate/base/file/blocking
+  find make-folder-link, name security-make-link
+  find write-path, name security-write-path
+
+load @fate/base/file/create
+  find make-folder, name security-make-folder
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/network/tcp
+  find connect, name security-tcp-connect
+
+load @fate/base/path
+  find join, name security-path-join
+
+load @fate/base/test/temp
+  find temp-folder
+
+load @fate/base/text
+  find contains, name security-text-contains
+
+load @fate/command/work/sandbox/os-sandbox
+  find build-bwrap-args
+  find build-os-sandbox-command
+  find build-seatbelt-profile
+  find default-os-sandbox-policy
+  find is-dangerous-sandbox-env-key
+  find os-sandbox-policy-with-environment
+  find os-sandbox-policy-with-limits
+  find os-sandbox-policy-with-roots
+  find sandbox-root-contains-symlink
+
+load @fate/command/work/sandbox/wasm/http-proxy
+  find is-proxy-redirect-downgrade
+  find make-wasi-proxy-configuration
+  find parse-proxy-wire-message-bytes
+  find start-wasi-http-proxy
+  find stop-wasi-http-proxy
+  find wasi-proxy-allow-entry
+
+load @fate/command/work/sandbox/wasm/runner
+  find build-wasmtime-args-with-proxy
+  find build-wasmtime-proxy-environment
+  find default-wasm-policy
+  find is-safe-wasm-env-spec
+  find wasm-policy-with-hosts
+
+load @fate/command/work/sandbox/wasm/sandbox
+  find build-wasm-sandbox-command-with-proxy
+  find grant-wasm-environment
+  find grant-wasm-network
+  find make-wasm-sandbox-policy
+  find validate-wasm-sandbox-policy
+
+load @fate/compiler/check/literal-origin
+  find check-literal-origin
+
+load @fate/compiler/check/sandbox
+  find check-program-foreign-gate
+  find check-program-gate-foreign-boundary
+  find is-canonical-first-party-file
+  find strict-unowned-foreign-gate
+
+load @fate/compiler/compile/minting
+  find mill
+
+load @fate/compiler/compile/node
+  find bind-param
+  find bind-target
+  find form-field
+  find number-type
+  find statement
+  find type
+
+load @fate/compiler/compile/route-lower
+  find build-form-wire-codecs
+
+load @fate/compiler/ir/memory-plan
+  find memory-ir-function
+
+load @fate/compiler/ir/pass-cert
+  find pass-cert-certify-and-rollback
+  find pass-cert-is-release-or-audit-build
+  find pass-cert-memory-plan-enabled
+  find pass-cert-optimize-program
+  find pass-cert-run-pipeline
+  find pass-cert-verify-ir-enabled
+
+load @fate/compiler/ir/pass-guard
+  find ir-module
+  find make-ir-module
+  find pass-execution-outcome
+
+load @fate/compiler/package/paths-disk
+  find canonical-stdlib-code-root
+
+load @fate/compiler/parser/diagnostic
+  find position
+  find span
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse
+
+# ---- Shared Test Helpers ----
+
+task make-security-span
+  take file-path, like text
+  like span
+
+  firm origin
+    make position
+      bind line, 1
+      bind column, 0
+  firm file-option
+    make some
+      bind value, file-path
+
+  back
+    make span
+      bind start, origin
+      bind end, origin
+      bind file, file-option
+
+task mill-security-program
+  take source-text, like text
+  take file-path, like text
+  like list, like statement
+
+  firm source
+    make token-source
+      bind file, file-path
+      bind text, source-text
+  firm parsed, parse(source)
+
+  case not(parsed.ok)
+    halt 'parse failed for {file-path}'
+
+  firm no-source, make none
+  firm milled
+    mill
+      bind root, parsed.tree
+      bind file, file-path
+      bind source, no-source
+      bind skip-legacy-check, true
+
+  case is-above(milled.diagnostics.length, 0)
+    halt 'mill failed for {file-path}'
+
+  back milled.program
+
+task make-security-bind-statement
+  take bind-name, like text
+  take file-path, like text
+  like statement
+
+  flex parameters, like list, like bind-param
+    make list
+  firm param-type
+    make some
+      bind value, number-type()
+  parameters.push
+    make bind-param
+      bind name, 'value'
+      bind type, param-type
+
+  flex targets, like list, like bind-target
+    make list
+  flex empty-imports, make list
+  targets.push
+    make bind-target
+      bind env, 'node'
+      bind expression, '(\{value\})'
+      bind imports, empty-imports
+
+  flex empty-effects, like list, like text
+    make list
+  firm at, make-security-span(file-path)
+
+  back
+    make statement.bind
+      bind name, bind-name
+      bind params, parameters
+      bind result, param-type
+      bind targets, targets
+      bind effects, empty-effects
+      bind span, at
+
+task list-contains-exact
+  take items, like list, like text
+  take wanted, like text
+  like boolean
+
+  walk items
+    take item
+
+    case is-equal(item, wanted)
+      back true
+
+  back false
+
+task list-contains-substring
+  take items, like list, like text
+  take needle, like text
+  like boolean
+
+  walk items
+    take item
+
+    case security-text-contains(item, needle)
+      back true
+
+  back false
+
+task faulty-defect-pass-runner
+  take input, like ir-module
+  like pass-execution-outcome
+
+  back
+    make pass-execution-outcome
+      bind module, input
+      bind defect-reported, true
+      bind defect-reason, 'injected synthetic pass defect'
+
+task faulty-drop-function-pass-runner
+  take input, like ir-module
+  like pass-execution-outcome
+
+  flex empty-statements, like list, like statement
+    make list
+  firm broken-module
+    make ir-module
+      bind module-name, input.module-name
+      bind statements, empty-statements
+      bind functions, input.functions
+      bind uniqueness-flags, input.uniqueness-flags
+      bind memory-plans, input.memory-plans
+      bind certificates, input.certificates
+      bind ambient-bindings, input.ambient-bindings
+      bind verify-rc-balance, input.verify-rc-balance
+
+  back
+    make pass-execution-outcome
+      bind module, broken-module
+      bind defect-reported, false
+      bind defect-reason, ''
+
+# ---- CG-2: Fail-Closed Foreign Gate & Canonical Root Anchoring ----
+
+test 'CG-2 defaults unowned foreign gate to fail-closed and rejects spoofed first-party paths'
+  # Default policy MUST fail closed (`true`) when env overrides are unset.
+  security-remove-env('FATE_STRICT_FOREIGN_GATE')
+  security-remove-env('TERM_STRICT_FOREIGN_GATE')
+  want strict-unowned-foreign-gate()
+
+  # Negative control: unowned standalone `bind` fails closed by default.
+  flex standalone-program, like list, like statement
+    make list
+  standalone-program.push(make-security-bind-statement('unowned-native', '/tmp/standalone-script.fate'))
+
+  flex empty-file-decks
+    like hash
+      like text
+      like text
+    make hash
+  flex empty-trusted, like list, like text
+    make list
+
+  firm default-denied
+    check-program-gate-foreign-boundary
+      bind program, standalone-program
+      bind entry-file, '/tmp/standalone-script.fate'
+      bind file-decks, empty-file-decks
+      bind trusted-decks, empty-trusted
+  want is-above(default-denied.length, 0)
+
+  # Positive control: explicit `strict-unowned: false` permits standalone opt-out.
+  firm explicit-opt-out
+    check-program-gate-foreign-boundary
+      bind program, standalone-program
+      bind entry-file, '/tmp/standalone-script.fate'
+      bind file-decks, empty-file-decks
+      bind trusted-decks, empty-trusted
+      bind strict-unowned, false
+  want is-equal(explicit-opt-out.length, 0)
+
+  # Negative controls: relative prefix, substring, empty, and traversal spoofs MUST fail.
+  want not(is-canonical-first-party-file('deck/base/code/evil.fate', '@fate/base'))
+  want not(is-canonical-first-party-file('deck/platform/code/evil.fate', '@fate/platform'))
+  want not(is-canonical-first-party-file('base/code/evil.fate', '@fate/base'))
+  want not(is-canonical-first-party-file('test/evil.fate', '@fate/code'))
+  want not(is-canonical-first-party-file('/tmp/attacker/deck/base/code/evil.fate', '@fate/base'))
+  want not(is-canonical-first-party-file('/workspace/deck/base/code/bit.term', '@fate/base'))
+  want not(is-canonical-first-party-file('', '@fate/base'))
+  want not(is-canonical-first-party-file('@fate/base/../evil.fate', '@fate/base'))
+
+  firm stdlib-root, canonical-stdlib-code-root()
+  want is-present(stdlib-root)
+  want not(is-canonical-first-party-file('{stdlib-root}/../evil.fate', '@fate/base'))
+
+  # Negative control: spoofed file claiming `@fate/base` in `file-decks` is rejected.
+  flex spoofed-program, like list, like statement
+    make list
+  spoofed-program.push(make-security-bind-statement('spoof-base', '/tmp/attacker/deck/base/code/evil.fate'))
+  flex spoofed-decks
+    like hash
+      like text
+      like text
+    make hash
+  spoofed-decks.set('/tmp/attacker/deck/base/code/evil.fate', '@fate/base')
+
+  firm spoofed-diagnostics
+    check-program-foreign-gate
+      bind program, spoofed-program
+      bind entry-file, '/tmp/attacker/deck/base/code/evil.fate'
+      bind file-decks, spoofed-decks
+      bind trusted-decks, empty-trusted
+  want is-above(spoofed-diagnostics.length, 0)
+
+  # Positive controls: canonical virtual module and genuine file inside stdlib root pass.
+  want is-canonical-first-party-file('@fate/base/float.fate', '@fate/base')
+
+  firm genuine-stdlib-file, security-path-join(stdlib-root, 'float.fate')
+  want is-canonical-first-party-file(genuine-stdlib-file, '@fate/base')
+
+  flex genuine-program, like list, like statement
+    make list
+  genuine-program.push(make-security-bind-statement('genuine-base-bind', genuine-stdlib-file))
+  flex genuine-decks
+    like hash
+      like text
+      like text
+    make hash
+  genuine-decks.set(genuine-stdlib-file, '@fate/base')
+
+  firm genuine-diagnostics
+    check-program-foreign-gate
+      bind program, genuine-program
+      bind entry-file, genuine-stdlib-file
+      bind file-decks, genuine-decks
+      bind trusted-decks, empty-trusted
+  want is-equal(genuine-diagnostics.length, 0)
+
+# ---- CG-3: Literal-Origin Injection Hardening ----
+
+test 'CG-3 closes mark unsafe bypass, argument-list shell sinks, and unknown AST origin nodes'
+  # Negative control 1: `fork / mark unsafe` MUST NOT exempt SQL or shell injection.
+  firm unsafe-block-source
+    role fate
+      task guarded-bypass
+        take database, like dynamic
+        take user-input, like text
+        take parameters, like list, like dynamic
+        fork
+          mark unsafe
+          exec-sql(database, 'SELECT * FROM users WHERE name = \{user-input\}', parameters)
+          run('/bin/sh', make(list, '-c', user-input))
+  firm unsafe-block-program, mill-security-program(unsafe-block-source, '/tmp/app/code/unsafe-bypass.fate')
+  firm unsafe-block-diagnostics, check-literal-origin(unsafe-block-program, '/tmp/app/code/unsafe-bypass.fate')
+  want is-equal(unsafe-block-diagnostics.length, 2)
+
+  # Negative control 2: named `bind argument-list`, `/usr/bin/env`, and interpreter eval flags.
+  firm arglist-shell-source
+    role fate
+      task arglist-sinks
+        take payload, like text
+        run
+          bind command, '/bin/sh'
+          bind argument-list, make(list, '-c', payload)
+        run
+          bind command, '/usr/bin/env'
+          bind argument-list, make(list, 'bash', '-lc', payload)
+        run-wait
+          bind command, 'python3'
+          bind argument-list, make(list, '-c', payload)
+        run-wait
+          bind command, 'powershell'
+          bind argument-list, make(list, '-EncodedCommand', payload)
+  firm arglist-shell-program, mill-security-program(arglist-shell-source, '/tmp/app/code/arglist.fate')
+  firm arglist-shell-diagnostics, check-literal-origin(arglist-shell-program, '/tmp/app/code/arglist.fate')
+  want is-equal(arglist-shell-diagnostics.length, 4)
+
+  # Negative control 3: unknown AST origins (member access, function call, non-literal command)
+  # MUST default-deny instead of default-allow.
+  firm unknown-origin-source
+    role fate
+      task build-query
+        like text
+        back 'SELECT 1'
+
+      task unknown-sinks
+        take database, like dynamic
+        take request, like dynamic
+        take command-name, like text
+        take parameters, like list, like dynamic
+        exec-sql(database, request.raw-sql, parameters)
+        query-all(database, build-query(), parameters)
+        database.exec(request.statement)
+        run(command-name, make list)
+  firm unknown-origin-program, mill-security-program(unknown-origin-source, '/tmp/app/code/unknown-origin.fate')
+  firm unknown-origin-diagnostics, check-literal-origin(unknown-origin-program, '/tmp/app/code/unknown-origin.fate')
+  want is-equal(unknown-origin-diagnostics.length, 4)
+
+  # Negative control 4: spoofed relative stdlib path MUST NOT bypass literal-origin checks.
+  firm spoofed-path-diagnostics, check-literal-origin(unsafe-block-program, 'base/code/database/evil.fate')
+  want is-equal(spoofed-path-diagnostics.length, 2)
+
+  # Positive control: parameterized SQL, literal process command, and immutable top-level firm script pass.
+  firm safe-source
+    role fate
+      firm extract-script, 'console.log(1)'
+
+      task safe-caller
+        take database, like dynamic
+        take parameters, like list, like dynamic
+        exec-sql(database, 'SELECT * FROM items WHERE id = ?', parameters)
+        database.query('SELECT 1')
+        run-wait('git', make(list, 'status'))
+        run
+          bind command, 'node'
+          bind argument-list, make(list, '-e', extract-script)
+  firm safe-program, mill-security-program(safe-source, '/tmp/app/code/safe-caller.fate')
+  firm safe-diagnostics, check-literal-origin(safe-program, '/tmp/app/code/safe-caller.fate')
+  want is-equal(safe-diagnostics.length, 0)
+
+# ---- CG-4: Swift Route Wire Codec Zero Force-Unwrap Hardening ----
+
+test 'CG-4 Swift route codecs emit zero try! or precondition and propagate throwing FateException'
+  firm at, make-security-span('/tmp/app/code/routes.fate')
+  flex fields, like list, like form-field
+    make list
+
+  firm no-fallback, make none
+  fields.push
+    make form-field
+      bind name, 'email'
+      bind type, make type.text
+      bind optional, false
+      bind fallback, no-fallback
+      bind span, at
+
+  firm record-statement
+    make statement.record-type
+      bind name, 'account-request'
+      bind type-params, make list
+      bind fields, fields
+      bind methods, make list
+      bind fallback-fields, make list
+      bind lazy-pins, make list
+      bind invariants, make list
+      bind span, at
+
+  firm codec-statements, build-form-wire-codecs(record-statement, at)
+  want is-minimum(codec-statements.length, 2)
+
+  flex found-swift-encode, false
+  flex found-swift-decode, false
+  flex any-force-try, false
+  flex any-precondition, false
+
+  walk codec-statements
+    take codec-stmt
+
+    sift codec-stmt
+      case bind
+        take name
+        take targets
+
+        walk targets
+          take target
+
+          case is-equal(target.env, 'swift')
+            case security-text-contains(target.expression, 'try!')
+              save any-force-try, true
+            case security-text-contains(target.expression, 'precondition(')
+              save any-precondition, true
+
+            case is-equal(name, '__route-encode-account-request')
+              save found-swift-encode
+                and
+                  security-text-contains(target.expression, 'JSONSerialization.isValidJSONObject')
+                  security-text-contains(target.expression, 'throw FateException')
+                  security-text-contains(target.expression, 'do {')
+                  security-text-contains(target.expression, 'catch')
+
+            case is-equal(name, '__route-decode-account-request')
+              save found-swift-decode
+                and
+                  security-text-contains(target.expression, 'route/decode-not-object')
+                  security-text-contains(target.expression, 'route/missing-field')
+                  security-text-contains(target.expression, 'JSONSerialization.isValidJSONObject')
+                  security-text-contains(target.expression, 'throw FateException')
+
+      miss firm ignore-codec-stmt, 0
+
+  want found-swift-encode
+  want found-swift-decode
+  want not(any-force-try)
+  want not(any-precondition)
+
+  # Positive control: Swift emitter marks callers of throwing route binds `throws`
+  # and includes `struct FateException` in the emitted Swift prelude.
+  firm swift-throwing-source
+    role fate
+      bind decode-untrusted
+        take raw, like text
+        like text
+        role swift
+          (try ({ (__raw: String) throws -> String in throw FateException(host: "@fate/route", form: "data-mismatch", note: "bad input", code: "route/decode-failed", time: 0, link: nil, base: nil) })(\{raw\}))
+
+      task handle-payload
+        take raw, like text
+        like text
+        back decode-untrusted(raw)
+
+  firm swift-choice
+    make compile-choice
+      bind stdlib, 'swift'
+      bind skip-foreign-gate, true
+  firm compiled-swift, compile-text(swift-throwing-source, 'swift-route-test.fate', swift-choice)
+  want compiled-swift.ok
+
+  firm emitted-swift, emit-text(compiled-swift, 'swift')
+  want not(security-text-contains(emitted-swift, 'try!'))
+  want security-text-contains(emitted-swift, 'struct FateException')
+  want security-text-contains(emitted-swift, 'func handlePayload(raw: String) throws -> String')
+
+# ---- SB-3: OS Sandbox Symlink, Env Scrubbing, & Resource Limit Hardening ----
+
+test 'SB-3 rejects symlinks inside roots, strips loader env vars, clears bwrap env, and enforces limits'
+  firm scratch-root, temp-folder('sb3-hardening-')
+  firm clean-directory, security-path-join(scratch-root, 'clean')
+  firm poisoned-directory, security-path-join(scratch-root, 'poisoned')
+  firm outside-target, security-path-join(scratch-root, 'outside')
+
+  security-make-folder clean-directory, wait true
+  security-make-folder poisoned-directory, wait true
+  security-make-folder outside-target, wait true
+  want security-write-path(security-path-join(clean-directory, 'data.txt'), 'safe')
+
+  firm escape-link, security-path-join(poisoned-directory, 'escape-link')
+  want security-make-link(outside-target, escape-link)
+
+  # Negative control: symlink inside granted root is detected and rejected fail-closed.
+  want sandbox-root-contains-symlink(poisoned-directory)
+  want not(sandbox-root-contains-symlink(clean-directory))
+
+  flex poisoned-reads, like list, like text
+    make list
+  poisoned-reads.push(poisoned-directory)
+  flex empty-writes, like list, like text
+    make list
+
+  firm poisoned-policy
+    os-sandbox-policy-with-roots
+      bind policy, default-os-sandbox-policy()
+      bind read-roots, poisoned-reads
+      bind write-roots, empty-writes
+
+  flex command-args, like list, like text
+    make list
+  firm poisoned-command
+    build-os-sandbox-command
+      bind command, '/bin/echo'
+      bind args, command-args
+      bind policy, poisoned-policy
+  want not(poisoned-command.ok)
+  want is-equal(poisoned-command.code, 'sandbox/symlink-denied')
+
+  # Negative controls: dangerous loader/runtime env vars are rejected.
+  want is-dangerous-sandbox-env-key('DYLD_INSERT_LIBRARIES')
+  want is-dangerous-sandbox-env-key('DYLD_LIBRARY_PATH')
+  want is-dangerous-sandbox-env-key('LD_PRELOAD')
+  want is-dangerous-sandbox-env-key('LD_LIBRARY_PATH')
+  want is-dangerous-sandbox-env-key('NODE_OPTIONS')
+  want is-dangerous-sandbox-env-key('RUSTC_WRAPPER')
+  want is-dangerous-sandbox-env-key('PYTHONPATH')
+  want is-dangerous-sandbox-env-key('PYTHONSTARTUP')
+  want is-dangerous-sandbox-env-key('BASH_ENV')
+  want not(is-dangerous-sandbox-env-key('APP_MODE'))
+
+  flex clean-reads, like list, like text
+    make list
+  clean-reads.push(clean-directory)
+  firm clean-base-policy
+    os-sandbox-policy-with-roots
+      bind policy, default-os-sandbox-policy()
+      bind read-roots, clean-reads
+      bind write-roots, empty-writes
+
+  flex dangerous-env-list, like list, like text
+    make list
+  dangerous-env-list.push('DYLD_INSERT_LIBRARIES=/tmp/evil.dylib')
+  firm dangerous-env-policy, os-sandbox-policy-with-environment(clean-base-policy, dangerous-env-list)
+  firm dangerous-env-command
+    build-os-sandbox-command
+      bind command, '/bin/echo'
+      bind args, command-args
+      bind policy, dangerous-env-policy
+  want not(dangerous-env-command.ok)
+  want is-equal(dangerous-env-command.code, 'sandbox/unsafe-env')
+
+  # Seatbelt profile omits broad `/Library` and `/private/var/db` and denies fork when max-processes=0.
+  firm no-fork-policy
+    os-sandbox-policy-with-limits
+      bind policy, clean-base-policy
+      bind timeout-milliseconds, 5000
+      bind maximum-memory-megabytes, 128
+      bind maximum-output-bytes, 65536
+      bind maximum-processes, 0
+  firm seatbelt-profile, build-seatbelt-profile(no-fork-policy)
+  want not(security-text-contains(seatbelt-profile, '(subpath "/Library")'))
+  want not(security-text-contains(seatbelt-profile, '(subpath "/private/var/db")'))
+  want security-text-contains(seatbelt-profile, '(deny process-fork)')
+
+  # Bubblewrap args: `--clearenv` when allow-env empty, no `--setenv` secret leak in argv when non-empty,
+  # plus BOTH `ulimit -u` (nproc) and `ulimit -v` (memory) enforced.
+  firm bwrap-empty-env-args, build-bwrap-args('/bin/echo', command-args, clean-base-policy)
+  want list-contains-exact(bwrap-empty-env-args, '--clearenv')
+  want list-contains-substring(bwrap-empty-env-args, 'ulimit -u')
+  want list-contains-substring(bwrap-empty-env-args, 'ulimit -v')
+
+  flex secret-env-list, like list, like text
+    make list
+  secret-env-list.push('APP_SECRET=top-secret-bwrap-value')
+  firm secret-env-policy, os-sandbox-policy-with-environment(clean-base-policy, secret-env-list)
+  firm bwrap-secret-args, build-bwrap-args('/bin/echo', command-args, secret-env-policy)
+  want not(list-contains-substring(bwrap-secret-args, 'top-secret-bwrap-value'))
+  want not(list-contains-exact(bwrap-secret-args, '--setenv'))
+  want list-contains-exact(bwrap-secret-args, '--unsetenv')
+  want list-contains-exact(bwrap-secret-args, 'LD_PRELOAD')
+
+  # Positive control: clean symlink-free root and safe env var build cleanly.
+  flex safe-env-list, like list, like text
+    make list
+  safe-env-list.push('APP_MODE=production')
+  firm safe-os-policy, os-sandbox-policy-with-environment(clean-base-policy, safe-env-list)
+  firm safe-os-command
+    build-os-sandbox-command
+      bind command, '/bin/echo'
+      bind args, command-args
+      bind policy, safe-os-policy
+  want or(safe-os-command.ok, is-equal(safe-os-command.code, 'sandbox/backend-missing'))
+
+  case safe-os-command.ok
+    want safe-os-command.environment.has('APP_MODE')
+    want is-equal(safe-os-command.environment.get('APP_MODE'), 'production')
+    want not(safe-os-command.environment.has('DYLD_INSERT_LIBRARIES'))
+    want not(safe-os-command.environment.has('LD_PRELOAD'))
+
+# ---- SB-4: WASI Proxy Token Channel, Strict CRLF Framing, Downgrade, Limits ----
+
+test 'SB-4 removes proxy token from argv, blocks smuggling and HTTPS downgrade, and enforces deadlines and socket caps'
+  flex empty-arguments, like list, like text
+    make list
+
+  # 1. Proxy bearer token MUST NEVER appear in `wasmtime` CLI argv; delivered via private envp / token file.
+  firm secret-token, 'ephemeral-secret-token-0123456789abcdef'
+  firm stage4-policy
+    grant-wasm-network
+      bind policy, make-wasm-sandbox-policy(4)
+      bind host, 'api.example.com'
+      bind port, 443
+      bind protocol, 'https'
+  firm proxied-command
+    build-wasm-sandbox-command-with-proxy
+      bind module-path, 'plugin.wasm'
+      bind policy, stage4-policy
+      bind program-arguments, empty-arguments
+      bind runtime-path, '/usr/local/bin/wasmtime'
+      bind proxy-url, 'http://127.0.0.1:41234'
+      bind proxy-token, secret-token
+      bind proxy-token-directory, '/tmp/fate-token-channel'
+  want proxied-command.okay
+  want not(list-contains-substring(proxied-command.arguments, secret-token))
+  want list-contains-exact(proxied-command.arguments, 'FATE_WASI_HTTP_PROXY_TOKEN')
+  want list-contains-exact(proxied-command.arguments, 'FATE_WASI_HTTP_PROXY_TOKEN_FILE=/run/fate-proxy/token')
+  want list-contains-exact(proxied-command.arguments, '/tmp/fate-token-channel::/run/fate-proxy::ro')
+  want proxied-command.environment.has('FATE_WASI_HTTP_PROXY_TOKEN')
+  want is-equal(proxied-command.environment.get('FATE_WASI_HTTP_PROXY_TOKEN'), secret-token)
+
+  flex host-list, like list, like text
+    make list
+  host-list.push('https://api.example.com:443')
+  firm plugin-policy, wasm-policy-with-hosts(default-wasm-policy('plugin'), host-list)
+  firm runner-argv
+    build-wasmtime-args-with-proxy
+      bind wasm-path, 'plugin.wasm'
+      bind policy, plugin-policy
+      bind program-args, empty-arguments
+      bind proxy-url, 'http://127.0.0.1:41234'
+      bind proxy-token, secret-token
+      bind proxy-token-directory, '/tmp/fate-token-channel'
+  want not(list-contains-substring(runner-argv, secret-token))
+  want list-contains-exact(runner-argv, 'FATE_WASI_HTTP_PROXY_TOKEN')
+  want list-contains-exact(runner-argv, 'FATE_WASI_HTTP_PROXY_TOKEN_FILE=/run/fate-proxy/token')
+
+  firm runner-env, build-wasmtime-proxy-environment(secret-token)
+  want runner-env.has('FATE_WASI_HTTP_PROXY_TOKEN')
+  want is-equal(runner-env.get('FATE_WASI_HTTP_PROXY_TOKEN'), secret-token)
+
+  # Dangerous loader env vars are rejected by both WASM runner and sandbox policy validator.
+  want not(is-safe-wasm-env-spec('DYLD_INSERT_LIBRARIES=/tmp/evil.dylib'))
+  want not(is-safe-wasm-env-spec('LD_PRELOAD=/tmp/evil.so'))
+  want not(is-safe-wasm-env-spec('NODE_OPTIONS=--inspect'))
+  want not(is-safe-wasm-env-spec('RUSTC_WRAPPER=/tmp/evil'))
+  want not(is-safe-wasm-env-spec('BASH_ENV=/tmp/evil'))
+  want is-safe-wasm-env-spec('APP_MODE=safe')
+
+  firm bad-env-wasm-policy
+    grant-wasm-environment
+      bind policy, make-wasm-sandbox-policy(4)
+      bind variable-name, 'LD_PRELOAD'
+      bind variable-value, '/tmp/evil.so'
+  firm bad-env-validation, validate-wasm-sandbox-policy(bad-env-wasm-policy)
+  want not(bad-env-validation.okay)
+
+  # 2. Strict `\r\n\r\n` byte-offset framing and anti-smuggling unit checks.
+  firm bare-lflf
+    parse-proxy-wire-message-bytes
+      bind raw-bytes, security-bytes-from-text('GET http://example.com/ HTTP/1.1\nHost: example.com\n\n')
+      bind maximum-body-bytes, 4096
+  want not(bare-lflf.okay)
+  want is-equal(bare-lflf.code, 'sandbox/proxy-smuggling-denied')
+
+  firm bare-lf-inside-header
+    parse-proxy-wire-message-bytes
+      bind raw-bytes, security-bytes-from-text('GET http://example.com/ HTTP/1.1\r\nHost: example.com\nX-Smuggled: 1\r\n\r\n')
+      bind maximum-body-bytes, 4096
+  want not(bare-lf-inside-header.okay)
+  want is-equal(bare-lf-inside-header.code, 'sandbox/proxy-smuggling-denied')
+
+  firm space-before-colon
+    parse-proxy-wire-message-bytes
+      bind raw-bytes, security-bytes-from-text('POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nContent-Length : 4\r\n\r\ntest')
+      bind maximum-body-bytes, 4096
+  want not(space-before-colon.okay)
+  want is-equal(space-before-colon.code, 'sandbox/proxy-smuggling-denied')
+
+  firm unsolicited-body
+    parse-proxy-wire-message-bytes
+      bind raw-bytes, security-bytes-from-text('GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\nSMUGGLED')
+      bind maximum-body-bytes, 4096
+  want not(unsolicited-body.okay)
+  want is-equal(unsolicited-body.code, 'sandbox/proxy-smuggling-denied')
+
+  firm excess-body
+    parse-proxy-wire-message-bytes
+      bind raw-bytes, security-bytes-from-text('POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4\r\n\r\nabcdef')
+      bind maximum-body-bytes, 4096
+  want not(excess-body.okay)
+  want is-equal(excess-body.code, 'sandbox/proxy-smuggling-denied')
+
+  firm truncated-body
+    parse-proxy-wire-message-bytes
+      bind raw-bytes, security-bytes-from-text('POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nContent-Length: 10\r\n\r\nshort')
+      bind maximum-body-bytes, 4096
+  want not(truncated-body.okay)
+  want is-equal(truncated-body.code, 'sandbox/proxy-incomplete-body')
+
+  firm duplicate-content-length
+    parse-proxy-wire-message-bytes
+      bind raw-bytes, security-bytes-from-text('POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\ntest')
+      bind maximum-body-bytes, 4096
+  want not(duplicate-content-length.okay)
+  want is-equal(duplicate-content-length.code, 'sandbox/proxy-smuggling-denied')
+
+  firm chunked-rejected
+    parse-proxy-wire-message-bytes
+      bind raw-bytes, security-bytes-from-text('POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n')
+      bind maximum-body-bytes, 4096
+  want not(chunked-rejected.okay)
+  want is-equal(chunked-rejected.code, 'sandbox/proxy-chunked-unsupported')
+
+  # Positive control: multibyte UTF-8 header + exact byte-offset `\r\n\r\n` body slicing succeeds.
+  firm multibyte-valid
+    parse-proxy-wire-message-bytes
+      bind raw-bytes, security-bytes-from-text('POST http://example.com/items HTTP/1.1\r\nHost: example.com\r\nX-Note: cafe-ééé\r\nContent-Length: 5\r\n\r\nhello')
+      bind maximum-body-bytes, 4096
+  want multibyte-valid.okay
+  want is-equal(multibyte-valid.method, 'POST')
+  want is-equal(multibyte-valid.body, 'hello')
+
+  # 3. `https -> http` downgrade redirect detection.
+  want is-proxy-redirect-downgrade('https', 'http')
+  want is-proxy-redirect-downgrade('HTTPS', 'HTTP')
+  want not(is-proxy-redirect-downgrade('https', 'https'))
+  want not(is-proxy-redirect-downgrade('http', 'https'))
+
+  # 4. Live proxy: bounded concurrent sockets (`503`), read deadline (`408`), and bare `\n\n` denial (`400`).
+  flex proxy-entries, like list, like wasi-proxy-allow-entry
+    make list
+  proxy-entries.push
+    make wasi-proxy-allow-entry
+      bind host, '127.0.0.1'
+      bind port, 65530
+      bind protocol, 'http'
+  firm bounded-proxy-configuration
+    make-wasi-proxy-configuration
+      bind allowed-entries, proxy-entries
+      bind maximum-body-bytes, 4096
+      bind timeout-milliseconds, 250
+      bind maximum-redirects, 2
+      bind allow-loopback, true
+      bind maximum-connections, 1
+      bind maximum-header-bytes, 2048
+  firm live-proxy, start-wasi-http-proxy(bounded-proxy-configuration, wait true)
+  want live-proxy.okay
+
+  # Occupy the sole connection slot with a stalled partial request, then hit slot cap with a second socket.
+  firm slow-peer
+    security-tcp-connect
+      bind host, '127.0.0.1'
+      bind port, live-proxy.port
+      bind secure, false
+      wait true
+  slow-peer.write('GET http://127.0.0.1:65530/ HTTP/1.1\r\nHost: 127.0.0.1\r\n', wait true)
+  security-sleep(40, wait true)
+
+  firm overflow-peer
+    security-tcp-connect
+      bind host, '127.0.0.1'
+      bind port, live-proxy.port
+      bind secure, false
+      wait true
+  firm overflow-reply, overflow-peer.read(wait true)
+  overflow-peer.close(wait true)
+  want security-text-contains(overflow-reply, '503 Service Unavailable')
+  want security-text-contains(overflow-reply, 'sandbox/proxy-too-many-connections')
+
+  # Slow peer hits the strict 250ms read deadline and receives `408 Request Timeout`.
+  firm timeout-reply, slow-peer.read(wait true)
+  slow-peer.close(wait true)
+  want security-text-contains(timeout-reply, '408 Request Timeout')
+  want security-text-contains(timeout-reply, 'sandbox/proxy-read-timeout')
+
+  # Bare `\n` header injection over raw TCP fails closed with `400 Bad Request` / `sandbox/proxy-smuggling-denied`.
+  firm smuggle-peer
+    security-tcp-connect
+      bind host, '127.0.0.1'
+      bind port, live-proxy.port
+      bind secure, false
+      wait true
+  smuggle-peer.write('GET http://127.0.0.1:65530/ HTTP/1.1\r\nHost: 127.0.0.1\nX-Injected: 1\r\n\r\n', wait true)
+  firm smuggle-reply, smuggle-peer.read(wait true)
+  smuggle-peer.close(wait true)
+  want security-text-contains(smuggle-reply, '400 Bad Request')
+  want security-text-contains(smuggle-reply, 'sandbox/proxy-smuggling-denied')
+
+  stop-wasi-http-proxy live-proxy, wait true
+  want live-proxy.state.closed
+
+# ---- INT-1: Default-On Stage 4 Memory-Plan & SHA-256 IR Integrity ----
+
+test 'INT-1 enables Stage 4 memory-plan and SHA-256 IR verification by default and rolls back faulty passes'
+  security-remove-env('FATE_VERIFY_IR')
+  security-remove-env('TERM_VERIFY_IR')
+  security-remove-env('FATE_VERIFY_MEMORY_PLAN')
+  security-remove-env('FATE_RELEASE')
+  security-remove-env('TERM_RELEASE')
+  security-remove-env('FATE_AUDIT')
+  security-remove-env('TERM_AUDIT')
+  security-remove-env('FATE_BUILD_PROFILE')
+  security-remove-env('TERM_BUILD_PROFILE')
+
+  # Positive controls: both IR SHA-256 and Stage 4 memory-plan/Perceus verification default to ON.
+  want pass-cert-verify-ir-enabled()
+  want pass-cert-memory-plan-enabled()
+  want not(pass-cert-is-release-or-audit-build())
+
+  # Release / audit builds CANNOT disable verification even when `FATE_VERIFY_IR=0` is set.
+  security-set-env('FATE_RELEASE', '1')
+  security-set-env('FATE_VERIFY_IR', '0')
+  security-set-env('FATE_VERIFY_MEMORY_PLAN', '0')
+  want pass-cert-is-release-or-audit-build()
+  want pass-cert-verify-ir-enabled()
+  want pass-cert-memory-plan-enabled()
+  security-remove-env('FATE_RELEASE')
+  security-remove-env('FATE_VERIFY_IR')
+  security-remove-env('FATE_VERIFY_MEMORY_PLAN')
+
+  # Positive control: full certified pipeline + default `pass-cert-optimize-program` commit with SHA-256 digests.
+  firm sample-source
+    role fate
+      task add-pair
+        take left, like number
+        take right, like number
+        like number
+        back add(left, right)
+
+      task double-sum
+        take value, like number
+        like number
+        back add-pair(value, value)
+  firm sample-program, mill-security-program(sample-source, '/tmp/app/code/sample.fate')
+
+  firm report
+    pass-cert-run-pipeline
+      bind program, sample-program
+      bind module-name, 'sample'
+      bind debug-assertions-enabled, false
+  want report.all-committed
+  want is-equal(report.rolled-back-passes.length, 0)
+  want is-equal(report.certificates.length, 4)
+
+  flex found-memory-stage, false
+
+  walk report.certificates
+    take record
+    want record.committed
+    want is-equal(record.before-hash.length, 64)
+    want is-equal(record.after-hash.length, 64)
+    want is-equal(record.certificate-digest.length, 64)
+
+    case is-equal(record.pass-name, 'memory-plan')
+      save found-memory-stage, true
+
+  want found-memory-stage
+
+  firm optimized, pass-cert-optimize-program(sample-program)
+  want is-equal(optimized.length, sample-program.length)
+
+  # Negative controls: faulty pass defect AND public-function drop roll back atomically.
+  flex empty-functions, like list, like memory-ir-function
+    make list
+  firm input-module, make-ir-module('sample', sample-program, empty-functions)
+
+  firm defect-outcome
+    pass-cert-certify-and-rollback
+      bind pass-name, 'synthetic-defect'
+      bind module, input-module
+      bind runner, faulty-defect-pass-runner
+      bind strip-uniqueness, true
+      bind verify-ir, true
+  want not(defect-outcome.certificate.committed)
+  want is-equal(defect-outcome.program.length, sample-program.length)
+
+  firm arity-drop-outcome
+    pass-cert-certify-and-rollback
+      bind pass-name, 'synthetic-drop'
+      bind module, input-module
+      bind runner, faulty-drop-function-pass-runner
+      bind strip-uniqueness, true
+      bind verify-ir, true
+  want not(arity-drop-outcome.certificate.committed)
+  want not(arity-drop-outcome.certificate.arity-preserved)
+  want is-equal(arity-drop-outcome.program.length, sample-program.length)

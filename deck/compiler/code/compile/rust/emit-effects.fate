@@ -1,0 +1,302 @@
+# Zero-cost monomorphized capability lowering for the Rust
+# backend.
+#
+# Lowers specialized capability-bearing tasks into plain static
+# Rust functions taking flattened `&State` and `&mut State`
+# parameters and invoking capability operations as direct static
+# calls, with zero `Box<dyn ...>`, zero trait-object vtables,
+# and zero heap allocation across the capability boundary.
+
+load @fate/base/list
+  find join
+  find list
+
+load @fate/base/text
+  find contains
+
+load ./names
+  find snake
+
+# Borrow mode for a flattened capability state parameter.
+form rust-capability-mode, mark text
+  case immutable-borrow
+    text 'immutable'
+  case mutable-borrow
+    text 'mutable'
+
+# A single flattened capability state parameter lowered into a
+# specialized Rust function signature.
+form rust-capability-parameter
+  link parameter-name, like text
+  link state-type, like text
+  link mode, like rust-capability-mode
+
+# A direct static capability operation call lowered inside a
+# monomorphized capability task body.
+form rust-capability-operation
+  link implementation-function, like text
+  link state-parameter, like text
+  link mode, like rust-capability-mode
+  link arguments, like list text
+
+# Complete specification for a monomorphized
+# capability-specialized Rust task.
+form rust-monomorphized-capability-task
+  link function-name, like text
+  link specialized-suffix, like text
+  link value-parameters, like list text
+  link capability-parameters, like list rust-capability-parameter
+  link return-type, like text
+  link body-lines, like list text
+  link is-public, like boolean
+
+# Specification for a direct static call into a monomorphized
+# capability task.
+form rust-capability-call-site
+  link callee-name, like text
+  link specialized-suffix, like text
+  link value-arguments, like list text
+  link capability-arguments, like list rust-capability-parameter
+
+# Specification for a zero-cost scoped capability handler block
+# that stack-allocates concrete state and calls the
+# monomorphized task.
+form rust-capability-layer-block
+  link state-binding-name, like text
+  link state-initializer, like text
+  link mutable-state, like boolean
+  link call-expression, like text
+
+task is-mutable-capability-mode, mark private
+  take mode, like rust-capability-mode
+  like boolean
+
+  sift mode
+    case mutable-borrow
+      back true
+    case immutable-borrow
+      back false
+
+# Deterministic Rust symbol name for a monomorphized capability
+# specialization (`<function>__<suffix>`).
+task specialized-capability-symbol
+  take function-name, like text
+  take specialized-suffix, like text
+  like text
+
+  firm base-symbol, snake(function-name)
+
+  case is-absent(specialized-suffix)
+    back base-symbol
+
+  back '{base-symbol}__{snake(specialized-suffix)}'
+
+task format-capability-parameter, mark private
+  take parameter, like rust-capability-parameter
+  like text
+
+  firm rust-name, snake(parameter.parameter-name)
+
+  fork
+    case is-mutable-capability-mode(parameter.mode)
+      back '{rust-name}: &mut {parameter.state-type}'
+    miss back '{rust-name}: &{parameter.state-type}'
+
+task format-capability-argument, mark private
+  take parameter, like rust-capability-parameter
+  like text
+
+  firm rust-name, snake(parameter.parameter-name)
+
+  fork
+    case is-mutable-capability-mode(parameter.mode)
+      back '&mut {rust-name}'
+    miss back '&{rust-name}'
+
+lace rust-monomorphized-task-lace
+  mark private
+  mark indent, 2
+  mark braces, 2
+  take visibility, like text
+  take symbol-name, like text
+  take parameter-list, like text
+  take return-annotation, like text
+  take body-lines, like list text
+
+  '#[inline]'
+  line
+  '{{visibility}}fn {{symbol-name}}({{parameter-list}}){{return-annotation}} {'
+  line
+  indent
+    walk body-lines
+      take statement-line
+
+      statement-line
+      line
+  '}'
+
+lace rust-capability-call-lace
+  mark private
+  mark braces, 2
+  take symbol-name, like text
+  take argument-list, like text
+
+  '{{symbol-name}}({{argument-list}})'
+
+lace rust-capability-layer-block-lace
+  mark private
+  mark indent, 2
+  mark braces, 2
+  take mutability-prefix, like text
+  take state-name, like text
+  take state-initializer, like text
+  take call-expression, like text
+
+  '{'
+  line
+  indent 'let {{mutability-prefix}}{{state-name}} = {{state-initializer}};'
+    line
+    '{{call-expression}}'
+    line
+  '}'
+
+# Lower a monomorphized capability task into a static Rust
+# function with flattened `&State` / `&mut State` parameters and
+# zero vtables.
+task emit-rust-monomorphized-task
+  take specification, like rust-monomorphized-capability-task
+  like text
+
+  flex parameters, like list text
+    make list
+
+  walk specification.value-parameters
+    take value-parameter
+
+    parameters.push(value-parameter)
+
+  walk specification.capability-parameters
+    take capability-parameter
+
+    parameters.push(format-capability-parameter(capability-parameter))
+
+  flex visibility, ''
+
+  case specification.is-public
+    save visibility, 'pub '
+
+  flex return-annotation, ''
+
+  case is-present(specification.return-type)
+    save return-annotation, ' -> {specification.return-type}'
+
+  firm symbol-name
+    specialized-capability-symbol
+      bind function-name, specification.function-name
+      bind specialized-suffix, specification.specialized-suffix
+
+  firm parameter-list, join(parameters, ', ')
+
+  back
+    lace rust-monomorphized-task-lace
+      bind visibility, visibility
+      bind symbol-name, symbol-name
+      bind parameter-list, parameter-list
+      bind return-annotation, return-annotation
+      bind body-lines, specification.body-lines
+
+# Lower a direct static call to a monomorphized capability task,
+# threading `&state` / `&mut state` references directly with
+# zero dynamic dispatch.
+task emit-rust-capability-call
+  take call-site, like rust-capability-call-site
+  like text
+
+  flex arguments, like list text
+    make list
+
+  walk call-site.value-arguments
+    take value-argument
+
+    arguments.push(value-argument)
+
+  walk call-site.capability-arguments
+    take capability-argument
+
+    arguments.push(format-capability-argument(capability-argument))
+
+  firm symbol-name
+    specialized-capability-symbol
+      bind function-name, call-site.callee-name
+      bind specialized-suffix, call-site.specialized-suffix
+
+  firm argument-list, join(arguments, ', ')
+
+  back
+    lace rust-capability-call-lace
+      bind symbol-name, symbol-name
+      bind argument-list, argument-list
+
+# Lower a single capability operation invocation inside a
+# specialized body into a direct static Rust function call
+# passing `&state` or `&mut state`.
+task emit-rust-capability-operation-call
+  take operation, like rust-capability-operation
+  like text
+
+  flex arguments, like list text
+    make list
+
+  firm rust-state-name, snake(operation.state-parameter)
+
+  fork
+    case is-mutable-capability-mode(operation.mode)
+      arguments.push('&mut {rust-state-name}')
+    miss
+      arguments.push('&{rust-state-name}')
+
+  walk operation.arguments
+    take argument
+
+    arguments.push(argument)
+
+  firm symbol-name, snake(operation.implementation-function)
+  firm argument-list, join(arguments, ', ')
+
+  back
+    lace rust-capability-call-lace
+      bind symbol-name, symbol-name
+      bind argument-list, argument-list
+
+# Emit a zero-cost scoped capability handler block that
+# stack-allocates the concrete capability state and invokes the
+# specialized task.
+task emit-rust-capability-layer-block
+  take layer-block, like rust-capability-layer-block
+  like text
+
+  flex mutability-prefix, ''
+
+  case layer-block.mutable-state
+    save mutability-prefix, 'mut '
+
+  back
+    lace rust-capability-layer-block-lace
+      bind mutability-prefix, mutability-prefix
+      bind state-name, snake(layer-block.state-binding-name)
+      bind state-initializer, layer-block.state-initializer
+      bind call-expression, layer-block.call-expression
+
+# Verify that emitted capability-lowered Rust code contains zero
+# trait-object heap boxing or dynamic vtable dispatch.
+task verify-zero-vtable-rust-lowering
+  take emitted-rust, like text
+  like boolean
+
+  back
+    and
+      not(contains(emitted-rust, 'Box<dyn'))
+      not(contains(emitted-rust, 'Rc<dyn'))
+      not(contains(emitted-rust, 'Arc<dyn'))
+      not(contains(emitted-rust, '&dyn '))
+      not(contains(emitted-rust, 'vtable'))

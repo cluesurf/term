@@ -101,7 +101,7 @@ final class SeedJobOnce: @unchecked Sendable {
             cleanup()
         }
         if let resumed {
-            termLoop.wake(counted)
+            fateLoop.wake(counted)
             resumed.resume()
         }
     }
@@ -171,20 +171,20 @@ enum job {
 
     static func spawn(_ work: @escaping () async throws -> Any) -> SeedJob {
         let started = SeedJob()
-        let counted = termLoop.start()
+        let counted = fateLoop.start()
         let body: () async -> Void = {
-            await termLoop.$counted.withValue(counted) {
+            await fateLoop.$counted.withValue(counted) {
                 do { started.settle("done", try await work(), nil) } catch { started.settle("failed", (), error) }
             }
-            termLoop.end(counted)
+            fateLoop.end(counted)
         }
         // on the program's one thread (runtime/loop.swift): it runs at once to its first wait, and is resumed there
         if #available(macOS 26, iOS 26, tvOS 26, watchOS 26, visionOS 26, *) {
-            started.task = Task.immediate(executorPreference: termLoop.thread) { await body() }
+            started.task = Task.immediate(executorPreference: fateLoop.thread) { await body() }
         } else if #available(macOS 15, iOS 18, tvOS 18, watchOS 11, visionOS 2, *) {
-            started.task = Task(executorPreference: termLoop.thread) { await body() }
+            started.task = Task(executorPreference: fateLoop.thread) { await body() }
         } else {
-            started.task = Task { await termLoop.runLegacy(body) }
+            started.task = Task { await fateLoop.runLegacy(body) }
         }
         return started
     }
@@ -192,7 +192,7 @@ enum job {
     // a cancelled job's task stops at its wait: it is never resumed, so nothing after the wait runs
     private static func stopIfCancelled() async {
         if Task.isCancelled {
-            termLoop.end(termLoop.counted)
+            fateLoop.end(fateLoop.counted)
             await withUnsafeContinuation { (_: UnsafeContinuation<Void, Never>) in }
         }
     }
@@ -202,12 +202,12 @@ enum job {
             let cancelBox = SeedJobCancelBox()
             await withTaskCancellationHandler {
                 await withCheckedContinuation { (waiting: CheckedContinuation<Void, Never>) in
-                    let once = SeedJobOnce(waiting, counted: termLoop.counted)
+                    let once = SeedJobOnce(waiting, counted: fateLoop.counted)
                     cancelBox.bind(once)
                     if let token = job.onSettled({ once.fire() }) {
                         once.addCleanup { job.removeWatcher(token) }
                     }
-                    _ = termLoop.leave()
+                    _ = fateLoop.leave()
                 }
             } onCancel: {
                 cancelBox.cancel()
@@ -222,7 +222,7 @@ enum job {
             await stopIfCancelled()
             return true
         }
-        let held = termLoop.hold()
+        let held = fateLoop.hold()
         let cancelBox = SeedJobCancelBox()
         await withTaskCancellationHandler {
             await withCheckedContinuation { (waiting: CheckedContinuation<Void, Never>) in
@@ -240,7 +240,7 @@ enum job {
         } onCancel: {
             cancelBox.cancel()
         }
-        termLoop.release(held)
+        fateLoop.release(held)
         await stopIfCancelled()
         return job.state != "running"
     }
@@ -260,7 +260,7 @@ enum job {
         let cancelBox = SeedJobCancelBox()
         await withTaskCancellationHandler {
             await withCheckedContinuation { (waiting: CheckedContinuation<Void, Never>) in
-                let once = SeedJobOnce(waiting, counted: termLoop.counted)
+                let once = SeedJobOnce(waiting, counted: fateLoop.counted)
                 let gate = SeedJobGroupGate(remaining: running.count, once: once)
                 cancelBox.bind(once)
                 for item in running {
@@ -268,7 +268,7 @@ enum job {
                         once.addCleanup { item.removeWatcher(token) }
                     }
                 }
-                _ = termLoop.leave()
+                _ = fateLoop.leave()
             }
         } onCancel: {
             cancelBox.cancel()
@@ -286,14 +286,14 @@ enum job {
         let cancelBox = SeedJobCancelBox()
         await withTaskCancellationHandler {
             await withCheckedContinuation { (waiting: CheckedContinuation<Void, Never>) in
-                let once = SeedJobOnce(waiting, counted: termLoop.counted)
+                let once = SeedJobOnce(waiting, counted: fateLoop.counted)
                 cancelBox.bind(once)
                 for item in unique {
                     if let token = item.onSettled({ once.fire() }) {
                         once.addCleanup { item.removeWatcher(token) }
                     }
                 }
-                _ = termLoop.leave()
+                _ = fateLoop.leave()
             }
         } onCancel: {
             cancelBox.cancel()
@@ -314,11 +314,11 @@ enum job {
         job.error != nil
     }
 
-    static func raised(_ job: SeedJob) -> TermException {
+    static func raised(_ job: SeedJob) -> FateException {
         if let err = job.error {
-            return termException(err)
+            return fateException(err)
         }
-        return termException("a job that did not fail was asked for its raise")
+        return fateException("a job that did not fail was asked for its raise")
     }
 
     static func cancel(_ job: SeedJob) {

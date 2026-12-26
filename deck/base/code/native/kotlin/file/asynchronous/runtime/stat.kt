@@ -1,4 +1,4 @@
-// File metadata for the kotlin target, over java.nio.file's attribute views, handed back (`termLoop.handBack`). It builds
+// File metadata for the kotlin target, over java.nio.file's attribute views, handed back (`fateLoop.handBack`). It builds
 // the emitted `FileMetadata` record directly (the shim is prepended to the module that declares it, so the type is
 // in scope), which is what keeps one attribute read from becoming seven. Reached only through the public
 // file/metadata API.
@@ -9,7 +9,7 @@ import java.nio.file.attribute.PosixFileAttributes
 
 object stat {
   suspend fun metaRead(path: String, follow: Boolean): FileMetadata =
-    termLoop.handBack {
+    fateLoop.handBack {
       try {
         val at = Paths.get(path)
         val options =

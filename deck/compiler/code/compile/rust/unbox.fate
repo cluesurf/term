@@ -10,7 +10,7 @@
 #
 # The Rust emitter lowers qualifying local lists directly to
 # plain `Vec<T>` and qualifying local hashes directly to plain
-# `TermMap<K, V>` with zero `Rc::new(RefCell::new(...))`
+# `FateMap<K, V>` with zero `Rc::new(RefCell::new(...))`
 # allocation and zero `.borrow()` / `.borrow_mut()` overhead.
 load @fate/base/list
   find get
@@ -27,41 +27,38 @@ load @fate/compiler/compile/node
   find type
 
 form unboxed-collections
-  link lists
-    like hash
-      like text
-      like boolean
+  link lists, like hash text, boolean
+  link maps, like hash text, boolean
 
-  link maps
-    like hash
-      like text
-      like boolean
+# Full per-function escape, ownership, and stack-lowering plan
+# for the Rust backend: identifies non-escaping local lists,
+# maps, and records, single-owner mutable locals (`let mut`
+# without `Rc<RefCell>`), field-disjoint borrow modes (`ref`,
+# `mut-ref`, `stack`), and read-only slice views (`&[T]` /
+# `&str`).
+form rust-escape-plan
+  link lists, like hash text, boolean
+  link maps, like hash text, boolean
+  link records, like hash text, boolean
+  link single-owner-locals, like hash text, boolean
+  link field-borrows, like hash text, text
+  link slice-views, like hash text, boolean
 
 form unbox-scan-state, mark shared
-  link list-candidates
-    like hash
-      like text
-      like boolean
-
-  link map-candidates
-    like hash
-      like text
-      like boolean
-
-  link declared-counts
-    like hash
-      like text
-      like number
-
-  link disqualified
-    like hash
-      like text
-      like boolean
-
-  link written
-    like hash
-      like text
-      like boolean
+  link list-candidates, like hash text, boolean
+  link map-candidates, like hash text, boolean
+  link record-candidates, like hash text, boolean
+  link single-owner-candidates, like hash text, boolean
+  link text-candidates, like hash text, boolean
+  link declared-counts, like hash text, number
+  link disqualified, like hash text, boolean
+  link record-disqualified, like hash text, boolean
+  link slice-disqualified, like hash text, boolean
+  link captured-by-closure, like hash text, boolean
+  link written, like hash text, boolean
+  link field-read, like hash text, boolean
+  link field-written, like hash text, boolean
+  link whole-reassigned, like hash text, boolean
 
 task empty-unboxed-collections
   like unboxed-collections
@@ -70,6 +67,18 @@ task empty-unboxed-collections
     make unboxed-collections
       bind lists, make hash
       bind maps, make hash
+
+task empty-rust-escape-plan
+  like rust-escape-plan
+
+  back
+    make rust-escape-plan
+      bind lists, make hash
+      bind maps, make hash
+      bind records, make hash
+      bind single-owner-locals, make hash
+      bind field-borrows, make hash
+      bind slice-views, make hash
 
 task is-array-type, mark private
   take given, like maybe, like type
@@ -146,17 +155,42 @@ task is-map-read-method, mark private
       is-equal(method-name, 'size')
       is-equal(method-name, 'length')
 
+task is-text-read-method, mark private
+  take method-name, like text
+  like boolean
+
+  back
+    or
+      is-same(method-name, 'startsWith')
+      is-same(method-name, 'endsWith')
+      is-same(method-name, 'includes')
+      is-same(method-name, 'contains')
+      is-same(method-name, 'length')
+      is-same(method-name, 'size')
+      is-same(method-name, 'byteCount')
+      is-same(method-name, 'runeCount')
+
 task disqualify-name, mark private
   take name, like text
   take state, like unbox-scan-state
 
   state.disqualified.set(name, true)
+  state.record-disqualified.set(name, true)
+  state.slice-disqualified.set(name, true)
+
+task disqualify-captured, mark private
+  take name, like text
+  take state, like unbox-scan-state
+
+  disqualify-name(name, state)
+  state.captured-by-closure.set(name, true)
 
 task mark-written, mark private
   take name, like text
   take state, like unbox-scan-state
 
   state.written.set(name, true)
+  state.slice-disqualified.set(name, true)
 
 task increment-declared, mark private
   take name, like text
@@ -172,10 +206,13 @@ task increment-declared, mark private
   state.declared-counts.set(name, next-count)
 
   case is-above(next-count, 1)
-    disqualify-name(name, state)
+    disqualify-captured(name, state)
 
-task collect-candidates-in-block, mark private
-  take statements, like list, like statement
+task collect-candidates-in-block
+  mark private
+  # roam-reason: structural recursion over finite statement AST
+  mark roam
+  take statements, like list statement
   take state, like unbox-scan-state
 
   walk statements
@@ -183,7 +220,10 @@ task collect-candidates-in-block, mark private
 
     collect-candidates-in-statement(item, state)
 
-task collect-candidates-in-statement, mark private
+task collect-candidates-in-statement
+  mark private
+  # roam-reason: structural recursion over finite statement AST
+  mark roam
   take node, like statement
   take state, like unbox-scan-state
 
@@ -192,8 +232,12 @@ task collect-candidates-in-statement, mark private
       take name, name let-name
       take init, name let-init
       take type, name let-type
+      take mutable, name let-mutable
 
       increment-declared(let-name, state)
+
+      case let-mutable
+        state.single-owner-candidates.set(let-name, true)
 
       flex effective-type, expression-type(let-init)
 
@@ -214,10 +258,28 @@ task collect-candidates-in-statement, mark private
               miss
                 state.list-candidates.set(let-name, false)
 
+            state.single-owner-candidates.set(let-name, true)
+
         case map
           case is-map-type(effective-type)
             state.map-candidates.set(let-name, true)
+            state.single-owner-candidates.set(let-name, true)
 
+        case record
+          take name, name record-name
+
+          case
+            and
+              is-different(record-name, 'list')
+              is-different(record-name, 'hash')
+              is-different(record-name, 'void')
+
+            state.record-candidates.set(let-name, true)
+            state.single-owner-candidates.set(let-name, true)
+
+        case string
+          case not(let-mutable)
+            state.text-candidates.set(let-name, true)
         miss firm idle, 0
 
     case assign
@@ -226,7 +288,10 @@ task collect-candidates-in-statement, mark private
       sift assign-target
         case variable
           take name, name target-name
+
+          state.whole-reassigned.set(target-name, true)
           disqualify-name(target-name, state)
+
         miss firm idle, 0
 
     case if
@@ -307,14 +372,17 @@ task collect-candidates-in-statement, mark private
       disqualify-name(nested-name, state)
     miss firm idle, 0
 
-task disqualify-all-variables-in-expression, mark private
+task disqualify-all-variables-in-expression
+  mark private
+  # roam-reason: structural recursion over finite expression AST
+  mark roam
   take node, like expression
   take state, like unbox-scan-state
 
   sift node
     case variable
       take name, name variable-name
-      disqualify-name(variable-name, state)
+      disqualify-captured(variable-name, state)
 
     case binary
       take left
@@ -422,7 +490,7 @@ task disqualify-all-variables-in-expression, mark private
     miss firm idle, 0
 
 task disqualify-all-variables-in-block, mark private
-  take statements, like list, like statement
+  take statements, like list statement
   take state, like unbox-scan-state
 
   walk statements
@@ -523,6 +591,7 @@ task disqualify-all-variables-in-statement, mark private
 
       walk catches
         take handler
+
         disqualify-all-variables-in-block(handler.body, state)
 
       sift finally
@@ -594,6 +663,7 @@ task scan-expression-usage, mark private
     case record
       take fields
       take positional
+      take base
 
       walk fields
         take field
@@ -604,6 +674,18 @@ task scan-expression-usage, mark private
         take item
 
         scan-expression-usage(item, false, state)
+
+      sift base
+        case some
+          take base-expression
+
+          scan-expression-usage
+            bind node, base-expression
+            bind statement-level, false
+            bind state
+
+        case none
+          firm idle, 0
 
     case member
       take target
@@ -628,6 +710,10 @@ task scan-expression-usage, mark private
               back
 
             case none
+              case state.record-candidates.has(target-name)
+                state.field-read.set(target-name, true)
+                back
+
               case
                 and
                   state.list-candidates.has(target-name)
@@ -643,6 +729,17 @@ task scan-expression-usage, mark private
                   or
                     is-equal(member-name, 'length')
                     is-equal(member-name, 'size')
+
+                back
+
+              case
+                and
+                  state.text-candidates.has(target-name)
+                  or
+                    is-same(member-name, 'length')
+                    is-same(member-name, 'size')
+                    is-same(member-name, 'byte-count')
+                    is-same(member-name, 'byteCount')
 
                 back
 
@@ -757,6 +854,30 @@ task scan-expression-usage, mark private
 
                     back
 
+                  case state.text-candidates.has(receiver-name)
+                    case is-text-read-method(method-name)
+                      walk args
+                        take argument
+
+                        scan-expression-usage
+                          bind node, argument
+                          bind statement-level, false
+                          bind state
+
+                      back
+
+                    disqualify-name(receiver-name, state)
+
+                    walk args
+                      take argument
+
+                      scan-expression-usage
+                        bind node, argument
+                        bind statement-level, false
+                        bind state
+
+                    back
+
                 miss firm idle, 0
 
             case some
@@ -835,7 +956,7 @@ task scan-expression-usage, mark private
     miss firm idle, 0
 
 task scan-block-usage, mark private
-  take statements, like list, like statement
+  take statements, like list statement
   take state, like unbox-scan-state
 
   walk statements
@@ -894,10 +1015,20 @@ task scan-statement-usage, mark private
                   back
 
                 case none
+                  case state.record-candidates.has(container-name)
+                    state.field-written.set(container-name, true)
+                    back
+
                   disqualify-name(container-name, state)
                   back
 
             miss scan-expression-usage(assign-target, false, state)
+
+        case variable
+          take name, name assigned-name
+
+          state.whole-reassigned.set(assigned-name, true)
+          disqualify-name(assigned-name, state)
 
         miss scan-expression-usage(assign-target, false, state)
 
@@ -986,6 +1117,7 @@ task scan-statement-usage, mark private
 
       walk catches
         take handler
+
         scan-block-usage(handler.body, state)
 
       sift finally
@@ -1000,9 +1132,16 @@ task scan-statement-usage, mark private
       disqualify-all-variables-in-block(body, state)
     miss firm idle, 0
 
-task analyze-unboxed-collections
+# Analyze a function statement to compute its full zero-`Rc`
+# escape and stack-lowering plan: non-escaping lists, maps,
+# records, single-owner mutable locals, field-disjoint borrow
+# modes (`ref`, `mut-ref`, `stack`), and read-only slice views.
+task analyze-rust-escape-plan
+  # roam-reason: calls structural AST walkers over finite
+  # function body
+  mark roam
   take node, like statement
-  like unboxed-collections
+  like rust-escape-plan
 
   sift node
     case function
@@ -1011,26 +1150,39 @@ task analyze-unboxed-collections
       take async, name fn-async
 
       case fn-async
-        back empty-unboxed-collections()
+        back empty-rust-escape-plan()
 
       firm state
         make unbox-scan-state
           bind list-candidates, make hash
           bind map-candidates, make hash
+          bind record-candidates, make hash
+          bind single-owner-candidates, make hash
+          bind text-candidates, make hash
           bind declared-counts, make hash
           bind disqualified, make hash
+          bind record-disqualified, make hash
+          bind slice-disqualified, make hash
+          bind captured-by-closure, make hash
           bind written, make hash
+          bind field-read, make hash
+          bind field-written, make hash
+          bind whole-reassigned, make hash
 
       walk fn-params
         take parameter
 
-        disqualify-name(parameter.name, state)
+        disqualify-captured(parameter.name, state)
 
       collect-candidates-in-block(fn-body, state)
       scan-block-usage(fn-body, state)
 
       flex unboxed-lists, make hash
       flex unboxed-maps, make hash
+      flex unboxed-records, make hash
+      flex single-owners, make hash
+      flex field-borrows, make hash
+      flex slice-views, make hash
 
       walk state.list-candidates.keys()
         take candidate-name
@@ -1041,9 +1193,16 @@ task analyze-unboxed-collections
         case
           and
             not(state.disqualified.has(candidate-name))
-            or(starts-empty, not(is-written))
+            or starts-empty, not(is-written)
 
           unboxed-lists.set(candidate-name, is-written)
+
+          case
+            and
+              not(is-written)
+              not(state.slice-disqualified.has(candidate-name))
+
+            slice-views.set(candidate-name, true)
 
       walk state.map-candidates.keys()
         take candidate-name
@@ -1051,9 +1210,107 @@ task analyze-unboxed-collections
         case not(state.disqualified.has(candidate-name))
           unboxed-maps.set(candidate-name, state.written.has(candidate-name))
 
+      walk state.record-candidates.keys()
+        take candidate-name
+
+        case
+          and
+            not(state.record-disqualified.has(candidate-name))
+            not(state.disqualified.has(candidate-name))
+
+          firm mutates-fields, state.field-written.has(candidate-name)
+
+          unboxed-records.set(candidate-name, mutates-fields)
+
+          fork
+            case mutates-fields
+              field-borrows.set(candidate-name, 'mut-ref')
+            case state.field-read.has(candidate-name)
+              field-borrows.set(candidate-name, 'ref')
+            miss
+              field-borrows.set(candidate-name, 'stack')
+
+      walk state.single-owner-candidates.keys()
+        take candidate-name
+
+        firm count-ok
+          is-maximum(state.declared-counts.get-or(candidate-name, 0), 1)
+
+        case
+          and
+            count-ok
+            not(state.captured-by-closure.has(candidate-name))
+
+          firm is-mutated
+            or
+              state.whole-reassigned.has(candidate-name)
+              state.field-written.has(candidate-name)
+              state.written.has(candidate-name)
+
+          single-owners.set(candidate-name, is-mutated)
+
+      walk state.text-candidates.keys()
+        take candidate-name
+
+        case
+          and
+            not(state.slice-disqualified.has(candidate-name))
+            not(state.disqualified.has(candidate-name))
+            not(state.whole-reassigned.has(candidate-name))
+
+          slice-views.set(candidate-name, true)
+
       back
-        make unboxed-collections
+        make rust-escape-plan
           bind lists, unboxed-lists
           bind maps, unboxed-maps
+          bind records, unboxed-records
+          bind single-owner-locals, single-owners
+          bind field-borrows
+          bind slice-views
 
-    miss back empty-unboxed-collections()
+    miss back empty-rust-escape-plan()
+
+task is-non-escaping-record
+  take plan, like rust-escape-plan
+  take name, like text
+  like boolean
+
+  back plan.records.has(name)
+
+task is-single-owner-local
+  take plan, like rust-escape-plan
+  take name, like text
+  like boolean
+
+  back plan.single-owner-locals.has(name)
+
+task is-slice-view-local
+  take plan, like rust-escape-plan
+  take name, like text
+  like boolean
+
+  back plan.slice-views.has(name)
+
+task field-borrow-mode-of
+  take plan, like rust-escape-plan
+  take name, like text
+  like text
+
+  case plan.field-borrows.has(name)
+    back plan.field-borrows.get(name)
+
+  back 'shared'
+
+task analyze-unboxed-collections
+  # roam-reason: delegates to finite AST escape-plan analysis
+  mark roam
+  take node, like statement
+  like unboxed-collections
+
+  firm plan, analyze-rust-escape-plan(node)
+
+  back
+    make unboxed-collections
+      bind lists, plan.lists
+      bind maps, plan.maps

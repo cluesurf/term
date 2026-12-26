@@ -1,0 +1,1128 @@
+# Zero-Rc Rust escape analysis, proof-backed bounds-check
+# elision, zero-cost monomorphized capability lowering, 24-byte
+# inline SSO + FxHash helpers, safe portable `@fate/base/simd`,
+# and compact integer WASM trap encoding + demand-gated
+# allocator omission tests.
+load @fate/base/bytes
+  find from-byte-list
+  find from-text
+
+load @fate/base/list
+  find contains, name list-contains
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/simd
+  find compare-equal-mask-f64x4
+  find compare-equal-mask-i32x4
+  find compare-equal-mask-u8x16
+  find compare-equal-mask-u8x32
+  find dot-product
+  find dot-product-f64
+  find dot-product-i32
+  find f64x4-from-lanes
+  find f64x4-load-slice
+  find f64x4-splat
+  find find-first-byte
+  find i32x4-load-slice
+  find i32x4-splat
+  find load-bytes-slice
+  find splat-f64x4
+  find splat-i32x4
+  find splat-u8x16
+  find splat-u8x32
+  find sum-bytes
+  find sum-lanes-f64x4
+  find sum-lanes-i32x4
+  find sum-lanes-u8x16
+  find sum-lanes-u8x32
+  find u8x32-load-bytes-slice
+
+load @fate/base/simd/reference
+  find reference-dot-product-f64
+  find reference-dot-product-i32
+  find reference-find-first-byte
+  find reference-load-bytes-slice
+  find reference-sum-bytes
+
+load @fate/base/text
+  find contains, name text-contains
+
+load @fate/compiler/compile/hvm
+  find fragment-gap
+
+load @fate/compiler/compile/node
+  find assign-op
+  find binary-op
+  find bytes-type
+  find expression
+  find field-value
+  find function-param
+  find number-type
+  find statement
+  find statement-branch
+  find string-type
+  find type
+
+load @fate/compiler/compile/rust/emit-effects
+  find emit-rust-capability-call
+  find emit-rust-capability-layer-block
+  find emit-rust-capability-operation-call
+  find emit-rust-monomorphized-task
+  find rust-capability-call-site
+  find rust-capability-layer-block
+  find rust-capability-mode
+  find rust-capability-operation
+  find rust-capability-parameter
+  find rust-monomorphized-capability-task
+  find specialized-capability-symbol
+  find verify-zero-vtable-rust-lowering
+
+load @fate/compiler/compile/rust/emit-places
+  find emit-slice-view-borrow
+  find emit-stack-record-borrow
+  find proof-elided-list-read
+
+load @fate/compiler/compile/rust/emit-sso
+  find classify-inline-text-bytes
+  find default-rust-sso-options
+  find emit-rust-bounds-helper-runtime
+  find emit-rust-fx-hash-runtime
+  find emit-rust-inline-text-runtime
+  find emit-rust-sso-and-hash-runtime
+  find rust-inline-text-capacity
+  find rust-inline-text-size-bytes
+
+load @fate/compiler/compile/rust/names
+  find move-on-last-use
+
+load @fate/compiler/compile/rust/unbox
+  find analyze-rust-escape-plan
+  find field-borrow-mode-of
+  find is-non-escaping-record
+  find is-single-owner-local
+  find is-slice-view-local
+
+load @fate/compiler/compile/wasm
+  find compute-wasm-reachable-helpers
+  find decode-wasm-trap
+  find default-wasm-release-options
+  find emit-wasm-release
+  find fold-wasm-target-branches
+  find wasm-last-trap-slot-bytes
+  find wasm-last-trap-slot-offset
+
+load @fate/compiler/parser/diagnostic
+  find position
+  find span
+  find zero-span
+
+# ---- Typed AST builder helpers ----
+
+task sample-span, mark private
+  take file-name, like text
+  take line-number, like number
+  take column-number, like number
+  like span
+
+  firm start-pos
+    make position
+      bind line, line-number
+      bind column, column-number
+
+  back
+    make span
+      bind start, start-pos
+      bind end, start-pos
+      bind file
+        make some
+          bind value, file-name
+
+task var-expr, mark private
+  take name, like text
+  like expression
+
+  back
+    make expression.variable
+      bind name
+      bind span, zero-span()
+
+task int-expr, mark private
+  take value, like number
+  like expression
+
+  back
+    make expression.integer
+      bind value
+      bind span, zero-span()
+
+task str-expr, mark private
+  take value, like text
+  like expression
+
+  back
+    make expression.string
+      bind value
+      bind span, zero-span()
+
+task bin-expr, mark private
+  take op, like binary-op
+  take left, like expression
+  take right, like expression
+  like expression
+
+  back
+    make expression.binary
+      bind op
+      bind left
+      bind right
+      bind span, zero-span()
+
+task call-expr, mark private
+  take callee-name, like text
+  take arguments, like list expression
+  like expression
+
+  back
+    make expression.call
+      bind callee, var-expr(callee-name)
+      bind args, arguments
+      bind span, zero-span()
+
+task field-expr, mark private
+  take target, like expression
+  take field-name, like text
+  like expression
+
+  back
+    make expression.member
+      bind target
+      bind name, field-name
+      bind span, zero-span()
+
+task record-expr, mark private
+  take record-name, like text
+  take fields, like list field-value
+  like expression
+
+  back
+    make expression.record
+      bind name, record-name
+      bind fields
+      bind span, zero-span()
+
+task let-stmt, mark private
+  take name, like text
+  take init, like expression
+  take mutable, like boolean
+  take declared-type, like maybe type
+  like statement
+
+  back
+    make statement.let
+      bind name
+      bind init
+      bind mutable
+      bind span, zero-span()
+      bind type, declared-type
+
+task return-stmt, mark private
+  take value, like expression
+  like statement
+
+  back
+    make statement.return
+      bind value
+        make some
+          bind value
+      bind span, zero-span()
+
+# ---- 1. Rust zero-Rc escape analysis, field borrows, and negative controls ----
+
+test 'escape analysis classifies non-escaping local records, lists, maps, mutable locals, and slice views while disqualifying escaping values'
+  flex point-fields, like list field-value
+    make list
+
+  point-fields.push
+    make field-value
+      bind name, 'x'
+      bind value, int-expr(3)
+
+  point-fields.push
+    make field-value
+      bind name, 'y'
+      bind value, int-expr(4)
+
+  flex state-fields, like list field-value
+    make list
+
+  state-fields.push
+    make field-value
+      bind name, 'count'
+      bind value, int-expr(0)
+
+  flex list-items, like list expression
+    make list
+
+  list-items.push(int-expr(10))
+  list-items.push(int-expr(20))
+
+  flex non-escaping-body, like list statement
+    make list
+
+  non-escaping-body.push
+    let-stmt
+      bind name, 'origin'
+      bind init, record-expr('point', point-fields)
+      bind mutable, false
+      bind declared-type, make none
+
+  non-escaping-body.push
+    let-stmt
+      bind name, 'tracker'
+      bind init, record-expr('counter', state-fields)
+      bind mutable, true
+      bind declared-type, make none
+
+  non-escaping-body.push
+    make statement.assign
+      bind target, field-expr(var-expr('tracker'), 'count')
+      bind op, make assign-op.set
+      bind value, int-expr(5)
+      bind span, zero-span()
+
+  non-escaping-body.push
+    let-stmt
+      bind name, 'total'
+      bind init, int-expr(0)
+      bind mutable, true
+      bind declared-type
+        make some
+          bind value, number-type()
+
+  non-escaping-body.push
+    make statement.assign
+      bind target, var-expr('total')
+      bind op, make assign-op.set
+      bind value
+        bin-expr
+          bind op, make binary-op.plus
+          bind left, field-expr(var-expr('origin'), 'x')
+          bind right, field-expr(var-expr('tracker'), 'count')
+      bind span, zero-span()
+
+  non-escaping-body.push
+    let-stmt
+      bind name, 'items'
+      bind init
+        make expression.array
+          bind items, list-items
+          bind span, zero-span()
+      bind mutable, false
+      bind declared-type, make none
+
+  non-escaping-body.push
+    let-stmt
+      bind name, 'label'
+      bind init, str-expr('hello')
+      bind mutable, false
+      bind declared-type
+        make some
+          bind value, string-type()
+
+  non-escaping-body.push
+    let-stmt
+      bind name, 'size-sum'
+      bind init
+        bin-expr
+          bind op, make binary-op.plus
+          bind left, field-expr(var-expr('items'), 'length')
+          bind right, field-expr(var-expr('label'), 'length')
+      bind mutable, false
+      bind declared-type, make none
+
+  non-escaping-body.push
+    return-stmt
+      bin-expr
+        bind op, make binary-op.plus
+        bind left, var-expr('total')
+        bind right, var-expr('size-sum')
+
+  firm non-escaping-function
+    make statement.function
+      bind name, 'local-work'
+      bind params, make list
+      bind body, non-escaping-body
+      bind result
+        make some
+          bind value, number-type()
+      bind generics, make list
+      bind span, zero-span()
+
+  firm plan, analyze-rust-escape-plan(non-escaping-function)
+
+  want is-non-escaping-record(plan, 'origin')
+  want is-equal(field-borrow-mode-of(plan, 'origin'), 'ref')
+  want is-non-escaping-record(plan, 'tracker')
+  want is-equal(field-borrow-mode-of(plan, 'tracker'), 'mut-ref')
+  want is-single-owner-local(plan, 'total')
+  want plan.lists.has('items')
+  want is-slice-view-local(plan, 'items')
+  want is-slice-view-local(plan, 'label')
+
+  # Borrow and slice-view emitters match expected Rust syntax.
+  want is-equal(emit-stack-record-borrow('origin', false), '&origin')
+  want is-equal(emit-stack-record-borrow('tracker', true), '&mut tracker')
+  want is-equal(emit-slice-view-borrow('items', false), '&items[..]')
+  want is-equal(emit-slice-view-borrow('label', true), 'label.as_str()')
+
+  # Negative control 1: returning a local record causes it to
+  # escape.
+  flex escaping-body, like list statement
+    make list
+
+  escaping-body.push
+    let-stmt
+      bind name, 'leaked'
+      bind init, record-expr('point', point-fields)
+      bind mutable, false
+      bind declared-type, make none
+
+  escaping-body.push(return-stmt(var-expr('leaked')))
+
+  firm escaping-function
+    make statement.function
+      bind name, 'leaks-record'
+      bind params, make list
+      bind body, escaping-body
+      bind generics, make list
+      bind span, zero-span()
+
+  firm escaping-plan, analyze-rust-escape-plan(escaping-function)
+
+  want not(is-non-escaping-record(escaping-plan, 'leaked'))
+
+  # Negative control 2: closure capture disqualifies
+  # single-owner local.
+  flex closure-body, like list statement
+    make list
+
+  closure-body.push(return-stmt(var-expr('captured')))
+
+  flex captured-fn-body, like list statement
+    make list
+
+  captured-fn-body.push
+    let-stmt
+      bind name, 'captured'
+      bind init, int-expr(7)
+      bind mutable, true
+      bind declared-type
+        make some
+          bind value, number-type()
+
+  captured-fn-body.push
+    return-stmt
+      make expression.closure
+        bind params, make list
+        bind body, closure-body
+        bind span, zero-span()
+
+  firm closure-function
+    make statement.function
+      bind name, 'captures-local'
+      bind params, make list
+      bind body, captured-fn-body
+      bind generics, make list
+      bind span, zero-span()
+
+  firm closure-plan, analyze-rust-escape-plan(closure-function)
+
+  want not(is-single-owner-local(closure-plan, 'captured'))
+
+# ---- 2. Last-use move elision and proof-backed bounds-check elision ----
+
+test 'last-use move analysis tracks record spread base reads and proof-elided list read emits unchecked fast path'
+  firm first-use, var-expr('origin')
+  firm spread-base, var-expr('origin')
+
+  flex override-fields, like list field-value
+    make list
+
+  override-fields.push
+    make field-value
+      bind name, 'x'
+      bind value, int-expr(99)
+
+  firm spread-record
+    make expression.record
+      bind name, 'point'
+      bind fields, override-fields
+      bind base
+        make some
+          bind value, spread-base
+      bind span, zero-span()
+
+  flex body, like list statement
+    make list
+
+  body.push
+    let-stmt
+      bind name, 'first'
+      bind init, first-use
+      bind mutable, false
+      bind declared-type, make none
+
+  body.push(return-stmt(spread-record))
+
+  firm moves, move-on-last-use(body)
+
+  # `origin` is read twice (`first-use` and `spread-base`), so
+  # it must NOT be classified as a single-use move.
+  want not(list-contains(moves, 'origin'))
+
+  # Negative check: when `origin` is ONLY read as a record
+  # spread base, it IS classified as a single-use move.
+  flex single-spread-body, like list statement
+    make list
+
+  single-spread-body.push(return-stmt(spread-record))
+
+  firm single-moves, move-on-last-use(single-spread-body)
+
+  want list-contains(single-moves, 'origin')
+
+  # Proof-backed bounds-check elision emits verified comment +
+  # debug_assert + get_unchecked.
+  firm copy-read
+    proof-elided-list-read
+      bind data, 'values'
+      bind index-expr, 'index'
+      bind suffix, ''
+
+  firm owned-read
+    proof-elided-list-read
+      bind data, 'names'
+      bind index-expr, 'index'
+      bind suffix, '.clone()'
+
+  want text-contains(copy-read, 'proof-verified: 0 <= idx < len')
+  want text-contains(copy-read, 'debug_assert!(__idx < __slice.len())')
+  want text-contains(copy-read, 'get_unchecked(__idx)')
+  want not(text-contains(copy-read, 'fate_defect_at'))
+  want text-contains(owned-read, '.clone()')
+
+# ---- 3. Zero-cost monomorphized capability lowering ----
+
+test 'monomorphized capability lowering emits flattened static borrows with zero vtables or Box<dyn>'
+  firm symbol-name
+    specialized-capability-symbol
+      bind function-name, 'write-audit-entry'
+      bind specialized-suffix, 'memory-clock-logger'
+
+  want is-equal(symbol-name, 'write_audit_entry__memory_clock_logger')
+
+  flex value-params, like list text
+    make list
+
+  value-params.push('message: &str')
+
+  flex capability-params, like list rust-capability-parameter
+    make list
+
+  capability-params.push
+    make rust-capability-parameter
+      bind parameter-name, 'clock-state'
+      bind state-type, 'MonotonicClock'
+      bind mode, make rust-capability-mode.immutable-borrow
+
+  capability-params.push
+    make rust-capability-parameter
+      bind parameter-name, 'log-state'
+      bind state-type, 'RingBufferLog'
+      bind mode, make rust-capability-mode.mutable-borrow
+
+  flex op-args, like list text
+    make list
+
+  op-args.push('now')
+  op-args.push('message')
+
+  firm clock-call
+    emit-rust-capability-operation-call
+      make rust-capability-operation
+        bind implementation-function, 'clock-now-nanos'
+        bind state-parameter, 'clock-state'
+        bind mode, make rust-capability-mode.immutable-borrow
+        bind arguments, make list
+
+  firm log-call
+    emit-rust-capability-operation-call
+      make rust-capability-operation
+        bind implementation-function, 'log-append-record'
+        bind state-parameter, 'log-state'
+        bind mode, make rust-capability-mode.mutable-borrow
+        bind arguments, op-args
+
+  flex task-body, like list text
+    make list
+
+  task-body.push('let now = {clock-call};')
+  task-body.push('{log-call}')
+
+  firm emitted-task
+    emit-rust-monomorphized-task
+      make rust-monomorphized-capability-task
+        bind function-name, 'write-audit-entry'
+        bind specialized-suffix, 'memory-clock-logger'
+        bind value-parameters, value-params
+        bind capability-parameters, capability-params
+        bind return-type, 'i64'
+        bind body-lines, task-body
+        bind is-public, true
+
+  want
+    text-contains emitted-task
+      'pub fn write_audit_entry__memory_clock_logger(message: &str, clock_state: &MonotonicClock, log_state: &mut RingBufferLog) -> i64'
+  want text-contains(emitted-task, 'clock_now_nanos(&clock_state)')
+  want
+    text-contains emitted-task
+      'log_append_record(&mut log_state, now, message)'
+  want verify-zero-vtable-rust-lowering(emitted-task)
+
+  flex call-value-args, like list text
+    make list
+
+  call-value-args.push('"boot"')
+
+  firm emitted-call
+    emit-rust-capability-call
+      make rust-capability-call-site
+        bind callee-name, 'write-audit-entry'
+        bind specialized-suffix, 'memory-clock-logger'
+        bind value-arguments, call-value-args
+        bind capability-arguments, capability-params
+
+  want
+    is-equal emitted-call
+      'write_audit_entry__memory_clock_logger("boot", &clock_state, &mut log_state)'
+
+  firm emitted-block
+    emit-rust-capability-layer-block
+      make rust-capability-layer-block
+        bind state-binding-name, 'log-state'
+        bind state-initializer, 'RingBufferLog::new()'
+        bind mutable-state, true
+        bind call-expression, emitted-call
+
+  want
+    text-contains emitted-block, 'let mut log_state = RingBufferLog::new();'
+  want text-contains(emitted-block, emitted-call)
+  want verify-zero-vtable-rust-lowering(emitted-block)
+
+  # Negative control: trait-object dispatch fails the
+  # zero-vtable verifier.
+  want
+    not(verify-zero-vtable-rust-lowering('fn bad(h: Box<dyn Logger>) {}'))
+  want not(verify-zero-vtable-rust-lowering('fn bad(h: &dyn Logger) {}'))
+
+# ---- 4. Compact 24-byte inline SSO string and internal FxHash helpers ----
+
+test 'compact 24-byte FateInlineText classifies 23-byte inline vs 24-byte heap and emits SipHash boundary plus FxHash internal map'
+  want is-equal(rust-inline-text-capacity, 23)
+  want is-equal(rust-inline-text-size-bytes, 24)
+
+  firm empty-layout, classify-inline-text-bytes(0)
+  firm boundary-inline, classify-inline-text-bytes(23)
+  firm boundary-heap, classify-inline-text-bytes(24)
+
+  want empty-layout.inline-storage
+  want not(empty-layout.heap-allocated)
+  want boundary-inline.inline-storage
+  want not(boundary-inline.heap-allocated)
+  want is-equal(boundary-inline.total-bytes, 24)
+  want not(boundary-heap.inline-storage)
+  want boundary-heap.heap-allocated
+
+  firm inline-rust, emit-rust-inline-text-runtime()
+  firm hash-rust, emit-rust-fx-hash-runtime(true)
+  firm bounds-rust, emit-rust-bounds-helper-runtime()
+
+  firm bundle-rust
+    emit-rust-sso-and-hash-runtime(default-rust-sso-options())
+
+  want text-contains(inline-rust, 'pub enum FateInlineText')
+  want text-contains(inline-rust, 'Inline23([u8; 23]) = 23,')
+  want text-contains(inline-rust, 'Heap(std::boxed::Box<str>) = 24,')
+  want text-contains(inline-rust, 'std::mem::size_of::<FateInlineText>()')
+  want text-contains(hash-rust, 'pub struct FateFxHasher')
+  want text-contains(hash-rust, 'pub type FateInternalMap<K, V>')
+  want text-contains(hash-rust, 'pub type FateBoundaryMap<K, V>')
+  want text-contains(hash-rust, 'std::collections::hash_map::RandomState')
+  want text-contains(bounds-rust, 'pub fn fate_slice_get_proven')
+  want text-contains(bounds-rust, 'pub fn fate_slice_get_mut_proven')
+  want text-contains(bundle-rust, 'FateInlineText')
+  want text-contains(bundle-rust, 'FateFxHasher')
+  want text-contains(bundle-rust, 'fate_slice_get_proven')
+
+# ---- 5. Safe portable `@fate/base/simd` vs scalar reference parity ----
+
+test 'safe portable SIMD lane ops, byte search, and dot products match pure-Fate scalar reference fallbacks'
+  # Lane splats and sums.
+  want is-equal(sum-lanes-u8x16(splat-u8x16(5)), 80)
+  want is-equal(sum-lanes-u8x32(splat-u8x32(3)), 96)
+  want is-equal(sum-lanes-i32x4(splat-i32x4(7)), 28)
+  want is-equal(sum-lanes-f64x4(splat-f64x4(2.5)), 10.0)
+
+  # Equal-mask checks across u8x16, u8x32, i32x4, f64x4.
+  want
+    is-equal compare-equal-mask-u8x16(splat-u8x16(9), splat-u8x16(9)), 65535
+  want
+    is-equal compare-equal-mask-u8x32(splat-u8x32(9), splat-u8x32(9))
+      4294967295
+  want
+    is-equal(compare-equal-mask-i32x4(i32x4-splat(4), i32x4-splat(4)), 15)
+  want
+    is-equal compare-equal-mask-f64x4(f64x4-splat(1.5), f64x4-splat(1.5))
+      15
+
+  # Safe slice-indexed byte loading clamps past end with zero
+  # padding.
+  firm short-bytes, from-text('ABC')
+
+  firm loaded-16
+    load-bytes-slice
+      bind source, short-bytes
+      bind start-offset, 0
+      bind slice-length, 16
+
+  firm ref-loaded-16
+    reference-load-bytes-slice
+      bind source, short-bytes
+      bind start-offset, 0
+      bind slice-length, 16
+      bind lane-width, 16
+
+  want is-equal(ref-loaded-16.length, 16)
+  want is-equal(loaded-16.lane(0), 65)
+  want is-equal(loaded-16.lane(1), 66)
+  want is-equal(loaded-16.lane(2), 67)
+  want is-equal(loaded-16.lane(3), 0)
+  want is-equal(loaded-16.lane(15), ref-loaded-16.get(15))
+
+  firm clamped-u8x16
+    load-bytes-slice
+      bind source, short-bytes
+      bind start-offset, 1
+      bind slice-length, 16
+
+  want is-equal(clamped-u8x16.lane(0), 66)
+  want is-equal(clamped-u8x16.lane(1), 67)
+  want is-equal(clamped-u8x16.lane(2), 0)
+
+  firm clamped-u8x32
+    u8x32-load-bytes-slice
+      bind source, short-bytes
+      bind start-offset, 0
+      bind slice-length, 32
+
+  want is-equal(clamped-u8x32.lane(0), 65)
+  want is-equal(clamped-u8x32.lane(31), 0)
+
+  # 40-byte buffer exercising u8x32 + u8x16 + scalar tail in
+  # `find-first-byte` and `sum-bytes`.
+  flex raw-octets, like list number
+    make list
+
+  flex fill-index, 0
+
+  walk case, is-below(fill-index, 40)
+    raw-octets.push(add(fill-index, 10))
+
+    save fill-index, add(fill-index, 1)
+
+  firm haystack, from-byte-list(raw-octets)
+
+  # Verify exact parity at 0, 15, 16, 31, 32, 39, and absent
+  # (250).
+  flex probe-targets, like list number
+    make list
+
+  probe-targets.push(10)
+  probe-targets.push(25)
+  probe-targets.push(26)
+  probe-targets.push(41)
+  probe-targets.push(42)
+  probe-targets.push(49)
+  probe-targets.push(250)
+
+  walk probe-targets
+    take needle
+
+    firm simd-found, find-first-byte(haystack, needle)
+    firm scalar-found, reference-find-first-byte(haystack, needle)
+
+    want is-equal(simd-found.is-some(), scalar-found.is-some())
+    want is-equal(simd-found.unwrap-or(-1), scalar-found.unwrap-or(-1))
+
+  want
+    is-equal
+      find-first-byte(haystack, 10).unwrap-or(-1)
+      0
+  want
+    is-equal
+      find-first-byte(haystack, 25).unwrap-or(-1)
+      15
+  want
+    is-equal
+      find-first-byte(haystack, 26).unwrap-or(-1)
+      16
+  want
+    is-equal
+      find-first-byte(haystack, 41).unwrap-or(-1)
+      31
+  want
+    is-equal
+      find-first-byte(haystack, 42).unwrap-or(-1)
+      32
+  want
+    is-equal
+      find-first-byte(haystack, 49).unwrap-or(-1)
+      39
+  want not(find-first-byte(haystack, 250).is-some())
+  want is-equal(sum-bytes(haystack), reference-sum-bytes(haystack))
+
+  # Dot-product parity for f64 (9 elements = two f64x4 chunks +
+  # 1 tail) and i32 (9 elements).
+  flex left-floats, like list float
+    make list
+
+  flex right-floats, like list float
+    make list
+
+  flex left-ints, like list number
+    make list
+
+  flex right-ints, like list number
+    make list
+
+  flex vec-index, 1
+
+  walk case, is-maximum(vec-index, 9)
+    left-floats.push(multiply(vec-index, 1.5))
+    right-floats.push(add(vec-index, 0.5))
+    left-ints.push(vec-index)
+    right-ints.push(subtract(10, vec-index))
+
+    save vec-index, add(vec-index, 1)
+
+  firm simd-f64-dot, dot-product(left-floats, right-floats)
+  firm ref-f64-dot, reference-dot-product-f64(left-floats, right-floats)
+  firm simd-f64-explicit, dot-product-f64(left-floats, right-floats)
+
+  want is-equal(simd-f64-dot, ref-f64-dot)
+  want is-equal(simd-f64-explicit, ref-f64-dot)
+
+  firm simd-i32-dot, dot-product-i32(left-ints, right-ints)
+  firm ref-i32-dot, reference-dot-product-i32(left-ints, right-ints)
+
+  want is-equal(simd-i32-dot, ref-i32-dot)
+
+  # Direct lane vector load-slice and dot-product checks.
+  firm loaded-f64x4
+    f64x4-load-slice
+      bind source, left-floats
+      bind start-offset, 0
+      bind slice-length, 4
+
+  firm unit-f64x4
+    f64x4-from-lanes
+      bind lane-0, 1.0
+      bind lane-1, 1.0
+      bind lane-2, 1.0
+      bind lane-3, 1.0
+
+  want
+    is-equal(loaded-f64x4.dot-product(unit-f64x4), loaded-f64x4.sum-lanes())
+
+  firm loaded-i32x4
+    i32x4-load-slice
+      bind source, left-ints
+      bind start-offset, 0
+      bind slice-length, 4
+
+  want is-equal(loaded-i32x4.sum-lanes(), 10)
+
+# ---- 6. Compact integer WASM trap encoding, demand-gated allocator omission, and target folding ----
+
+test 'compact WASM release strips trap strings into offline JSON trap-map and omits allocator on non-allocating modules'
+  want is-equal(wasm-last-trap-slot-offset(), 0)
+  want is-equal(wasm-last-trap-slot-bytes(), 16)
+
+  firm trap-span
+    sample-span
+      bind file-name, 'math-kernel.fate'
+      bind line-number, 42
+      bind column-number, 8
+
+  flex params, like list function-param
+    make list
+
+  params.push
+    make function-param
+      bind name, 'numerator'
+      bind type
+        make some
+          bind value, number-type()
+
+  params.push
+    make function-param
+      bind name, 'denominator'
+      bind type
+        make some
+          bind value, number-type()
+
+  flex zero-branch-body, like list statement
+    make list
+
+  zero-branch-body.push
+    make statement.throw
+      bind value, str-expr('division by zero in scalar kernel')
+      bind span, trap-span
+
+  flex zero-branches, like list statement-branch
+    make list
+
+  zero-branches.push
+    make statement-branch
+      bind cond
+        bin-expr
+          bind op, make binary-op.equal
+          bind left, var-expr('denominator')
+          bind right, int-expr(0)
+      bind body, zero-branch-body
+
+  flex body, like list statement
+    make list
+
+  body.push
+    make statement.if
+      bind branches, zero-branches
+      bind otherwise, make none
+      bind span, trap-span
+
+  body.push
+    return-stmt
+      bin-expr
+        bind op, make binary-op.divide
+        bind left, var-expr('numerator')
+        bind right, var-expr('denominator')
+
+  flex program, like list statement
+    make list
+
+  program.push
+    make statement.function
+      bind name, 'safe-divide'
+      bind params
+      bind body
+      bind result
+        make some
+          bind value, number-type()
+      bind generics, make list
+      bind span, trap-span
+
+  flex gaps, like list fragment-gap
+    make list
+
+  firm artifact
+    emit-wasm-release
+      bind input, program
+      bind options, default-wasm-release-options()
+      bind gaps
+
+  want is-equal(gaps.length, 0)
+
+  # Compact trap stores function_id and expression_id into
+  # __fate_last_trap + unreachable.
+  want text-contains(artifact.wat, '__fate_last_trap')
+  want text-contains(artifact.wat, '(i32.store offset=0)')
+  want text-contains(artifact.wat, '(i32.store offset=4)')
+  want text-contains(artifact.wat, 'unreachable')
+
+  # Diagnostic trap string is stripped from WASM linear memory /
+  # WAT completely!
+  want
+    not(text-contains(artifact.wat, 'division by zero in scalar kernel'))
+  want is-above(artifact.trap-table.stripped-trap-bytes, 0)
+  want is-minimum(artifact.trap-table.entries.length, 2)
+
+  # Offline JSON trap-map decodes the exact trap entry.
+  want
+    text-contains artifact.trap-map-json
+      '"format": "fate-wasm-trap-map-v1"'
+  want
+    text-contains(artifact.trap-map-json, '"slot_name": "__fate_last_trap"')
+  want
+    text-contains artifact.trap-map-json
+      '"reason": "division by zero in scalar kernel"'
+  want text-contains(artifact.trap-map-json, '"file": "math-kernel.fate"')
+  want text-contains(artifact.trap-map-json, '"line": 42')
+
+  firm first-entry, artifact.trap-table.entries.get(0)
+
+  sift
+    decode-wasm-trap
+      bind table, artifact.trap-table
+      bind function-id, first-entry.function-id
+      bind expression-id, first-entry.expression-id
+
+    case some
+      take decoded
+
+      want is-equal(decoded.reason, 'division by zero in scalar kernel')
+      want is-equal(decoded.function-name, 'safe-divide')
+
+    case none
+      want false
+
+  # Demand-gated allocator omission: non-allocating scalar
+  # module omits $__alloc, cabi_realloc, and $__heap!
+  want not(artifact.helpers.uses-allocator)
+  want not(artifact.helpers.uses-cabi-realloc)
+  want not(text-contains(artifact.wat, '$__alloc'))
+  want not(text-contains(artifact.wat, 'cabi_realloc'))
+  want not(text-contains(artifact.wat, '$__heap'))
+
+  # Binary header is valid WebAssembly `\0asm\x01\0\0\0`.
+  want is-equal(artifact.octets.get(0), 0)
+  want is-equal(artifact.octets.get(1), 97)
+  want is-equal(artifact.octets.get(2), 115)
+  want is-equal(artifact.octets.get(3), 109)
+
+test 'target == wasm32 dead-branch constant folding prunes native allocating branches while allocating modules retain allocator'
+  flex wasm-branch-body, like list statement
+    make list
+
+  wasm-branch-body.push(return-stmt(int-expr(123)))
+
+  flex native-alloc-args, like list expression
+    make list
+
+  native-alloc-args.push(int-expr(64))
+
+  flex native-branch-body, like list statement
+    make list
+
+  native-branch-body.push
+    let-stmt
+      bind name, 'native-only-buffer'
+      bind init, call-expr('make-bytes', native-alloc-args)
+      bind mutable, false
+      bind declared-type
+        make some
+          bind value, bytes-type()
+
+  native-branch-body.push(return-stmt(int-expr(999)))
+
+  flex target-branches, like list statement-branch
+    make list
+
+  target-branches.push
+    make statement-branch
+      bind cond
+        bin-expr
+          bind op, make binary-op.equal
+          bind left, var-expr('target')
+          bind right, str-expr('wasm32')
+      bind body, wasm-branch-body
+
+  flex folded-fn-body, like list statement
+    make list
+
+  folded-fn-body.push
+    make statement.if
+      bind branches, target-branches
+      bind otherwise
+        make some
+          bind value, native-branch-body
+      bind span, zero-span()
+
+  flex folded-program, like list statement
+    make list
+
+  folded-program.push
+    make statement.function
+      bind name, 'target-tuned-constant'
+      bind params, make list
+      bind body, folded-fn-body
+      bind result
+        make some
+          bind value, number-type()
+      bind generics, make list
+      bind span, zero-span()
+
+  firm folded, fold-wasm-target-branches(folded-program, 'wasm32')
+
+  want is-minimum(folded.folded-count, 1)
+
+  firm folded-helpers
+    compute-wasm-reachable-helpers(folded.program, true)
+
+  want not(folded-helpers.uses-allocator)
+  want not(folded-helpers.uses-cabi-realloc)
+  want not(folded-helpers.uses-make-bytes)
+
+  firm folded-artifact
+    emit-wasm-release
+      bind input, folded-program
+      bind options, default-wasm-release-options()
+
+  want is-minimum(folded-artifact.folded-branch-count, 1)
+  want not(text-contains(folded-artifact.wat, '$__alloc'))
+  want not(text-contains(folded-artifact.wat, 'cabi_realloc'))
+  want not(text-contains(folded-artifact.wat, '__term_make_bytes'))
+  want not(text-contains(folded-artifact.wat, '(memory'))
+
+  # Negative control: module that actually allocates retains
+  # $__alloc, cabi_realloc, and $__heap.
+  flex alloc-fn-body, like list statement
+    make list
+
+  alloc-fn-body.push
+    let-stmt
+      bind name, 'allocated'
+      bind init, call-expr('make-bytes', native-alloc-args)
+      bind mutable, false
+      bind declared-type
+        make some
+          bind value, bytes-type()
+
+  alloc-fn-body.push(return-stmt(var-expr('allocated')))
+
+  flex alloc-program, like list statement
+    make list
+
+  alloc-program.push
+    make statement.function
+      bind name, 'allocate-buffer'
+      bind params, make list
+      bind body, alloc-fn-body
+      bind result
+        make some
+          bind value, bytes-type()
+      bind generics, make list
+      bind span, zero-span()
+
+  firm alloc-artifact
+    emit-wasm-release
+      bind input, alloc-program
+      bind options, default-wasm-release-options()
+
+  want alloc-artifact.helpers.uses-allocator
+  want alloc-artifact.helpers.uses-cabi-realloc
+  want text-contains(alloc-artifact.wat, '$__alloc')
+  want text-contains(alloc-artifact.wat, 'cabi_realloc')
+  want text-contains(alloc-artifact.wat, '$__heap')

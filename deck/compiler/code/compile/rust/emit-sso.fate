@@ -1,0 +1,427 @@
+# Compact 24-byte inline small-string optimization
+# (`FateInlineText`), internal non-cryptographic `FateFxHasher`
+# map helpers (preserving SipHash on untrusted boundaries), and
+# proof-verified slice bounds helpers for the Rust backend,
+# emitted declaratively via `lace`.
+
+load @fate/base/list
+  find list
+
+# Maximum UTF-8 byte length stored stack-inline inside the
+# 24-byte `FateInlineText` representation (23 inline bytes + 1
+# tag byte).
+firm rust-inline-text-capacity, 23
+
+# Total byte size of `FateInlineText` on 64-bit targets.
+firm rust-inline-text-size-bytes, 24
+
+# Compile-time storage classification for a UTF-8 text of a
+# given byte length under `FateInlineText`.
+form rust-inline-text-layout
+  link total-bytes, like number
+  link maximum-inline-bytes, like number
+  link byte-length, like number
+  link inline-storage, like boolean
+  link heap-allocated, like boolean
+
+# Options controlling which compact runtime helpers to emit.
+form rust-sso-options
+  link include-inline-text, like boolean
+  link include-fx-hash, like boolean
+  link include-siphash-boundary, like boolean
+  link include-bounds-helper, like boolean
+
+task default-rust-sso-options
+  like rust-sso-options
+
+  back
+    make rust-sso-options
+      bind include-inline-text, true
+      bind include-fx-hash, true
+      bind include-siphash-boundary, true
+      bind include-bounds-helper, true
+
+# Classify whether a UTF-8 string of `byte-length` bytes fits
+# stack-inline (`<= 23` bytes) or spills to the heap (`> 23`
+# bytes).
+task classify-inline-text-bytes
+  take byte-length, like number
+  like rust-inline-text-layout
+
+  firm fits-inline
+    and
+      is-minimum(byte-length, 0)
+      is-maximum(byte-length, rust-inline-text-capacity)
+
+  back
+    make rust-inline-text-layout
+      bind total-bytes, rust-inline-text-size-bytes
+      bind maximum-inline-bytes, rust-inline-text-capacity
+      bind byte-length
+      bind inline-storage, fits-inline
+      bind heap-allocated, not(fits-inline)
+
+task build-inline-lengths, mark private
+  like list number
+
+  flex lengths, like list number
+    make list
+
+  flex current, 1
+
+  walk case, is-maximum(current, rust-inline-text-capacity)
+    lengths.push(current)
+
+    save current, add(current, 1)
+
+  back lengths
+
+lace rust-inline-text-runtime-lace
+  mark private
+  mark indent, 2
+  mark braces, 2
+  take inline-lengths, like list number
+
+  '// Compact 24-byte UTF-8 text: <= 23 bytes inline on the stack, heap Box<str> above 23 bytes.'
+  line
+  '#[repr(u8)]'
+  line
+  '#[derive(Clone)]'
+  line
+  'pub enum FateInlineText {'
+  line
+  indent 'Inline0 = 0,', line
+    walk inline-lengths
+      take length-value
+
+      'Inline{{length-value}}([u8; {{length-value}}]) = {{length-value}},'
+      line
+    'Heap(std::boxed::Box<str>) = 24,'
+    line
+  '}'
+  line
+  '#[cfg(target_pointer_width = "64")]'
+  line
+  'const _: [(); 24] = [(); std::mem::size_of::<FateInlineText>()];'
+  line
+  'impl FateInlineText {'
+  line
+  indent 'pub const MAXIMUM_INLINE_BYTES: usize = 23;', line, '#[inline]'
+    line
+    'pub fn from_str_value(text: &str) -> Self {'
+    line
+    indent 'let bytes = text.as_bytes();', line, 'match bytes.len() {', line
+      indent '0 => Self::Inline0,', line
+        walk inline-lengths
+          take length-value
+
+          '{{length-value}} => { let mut slot = [0u8; {{length-value}}]; slot.copy_from_slice(bytes); Self::Inline{{length-value}}(slot) },'
+          line
+        '_ => Self::Heap(std::boxed::Box::<str>::from(text)),'
+        line
+      '}'
+      line
+    '}'
+    line
+    '#[inline]'
+    line
+    'pub fn as_str(&self) -> &str {'
+    line
+    indent 'let bytes: &[u8] = match self {', line
+      indent 'Self::Inline0 => &[],', line
+        walk inline-lengths
+          take length-value
+
+          'Self::Inline{{length-value}}(slot) => &slot[..],'
+          line
+        'Self::Heap(boxed) => return boxed.as_ref(),'
+        line
+      '};'
+      line
+      'std::str::from_utf8(bytes).expect("FateInlineText holds valid UTF-8")'
+      line
+    '}'
+    line
+    '#[inline]'
+    line
+    'pub fn is_inline(&self) -> bool {'
+    line
+    indent '!matches!(self, Self::Heap(_))', line
+    '}'
+    line
+    '#[inline]'
+    line
+    'pub fn len(&self) -> usize {'
+    line
+    indent 'self.as_str().len()', line
+    '}'
+    line
+    '#[inline]'
+    line
+    'pub fn is_empty(&self) -> bool {'
+    line
+    indent 'self.len() == 0', line
+    '}'
+    line
+  '}'
+  line
+  'impl std::ops::Deref for FateInlineText {'
+  line
+  indent 'type Target = str;'
+    line
+    '#[inline]'
+    line
+    'fn deref(&self) -> &str { self.as_str() }'
+    line
+  '}'
+  line
+  'impl std::convert::AsRef<str> for FateInlineText {'
+  line
+  indent '#[inline]'
+    line
+    'fn as_ref(&self) -> &str { self.as_str() }'
+    line
+  '}'
+  line
+  'impl std::convert::From<&str> for FateInlineText {'
+  line
+  indent '#[inline]'
+    line
+    'fn from(value: &str) -> Self { Self::from_str_value(value) }'
+    line
+  '}'
+  line
+  'impl std::convert::From<String> for FateInlineText {'
+  line
+  indent '#[inline]'
+    line
+    'fn from(value: String) -> Self {'
+    line
+    indent 'if value.len() <= Self::MAXIMUM_INLINE_BYTES { Self::from_str_value(value.as_str()) } else { Self::Heap(value.into_boxed_str()) }'
+      line
+    '}'
+    line
+  '}'
+  line
+  'impl std::cmp::PartialEq for FateInlineText {'
+  line
+  indent '#[inline]'
+    line
+    'fn eq(&self, other: &Self) -> bool { self.as_str() == other.as_str() }'
+    line
+  '}'
+  line
+  'impl std::cmp::Eq for FateInlineText {}'
+  line
+  'impl std::hash::Hash for FateInlineText {'
+  line
+  indent '#[inline]'
+    line
+    'fn hash<H: std::hash::Hasher>(&self, state: &mut H) { self.as_str().hash(state); }'
+    line
+  '}'
+  line
+  'impl std::fmt::Display for FateInlineText {'
+  line
+  indent 'fn fmt(&self, formatter: &mut std::fmt::Formatter<\'_>) -> std::fmt::Result { formatter.write_str(self.as_str()) }'
+    line
+  '}'
+  line
+  'impl std::fmt::Debug for FateInlineText {'
+  line
+  indent 'fn fmt(&self, formatter: &mut std::fmt::Formatter<\'_>) -> std::fmt::Result { std::fmt::Debug::fmt(self.as_str(), formatter) }'
+    line
+  '}'
+
+lace rust-fx-hash-runtime-lace
+  mark private
+  mark indent, 2
+  mark braces, 2
+  take include-siphash-boundary, like boolean
+
+  '// Fast non-cryptographic internal hasher for compiler and non-adversarial internal maps.'
+  line
+  '#[derive(Clone, Default)]'
+  line
+  'pub struct FateFxHasher { state: u64 }'
+  line
+  'impl FateFxHasher {'
+  line
+  indent 'const FACTOR: u64 = 0x517cc1b727220a95;'
+    line
+    '#[inline]'
+    line
+    'fn mix(&mut self, word: u64) {'
+    line
+    indent 'self.state = (self.state.rotate_left(5) ^ word).wrapping_mul(Self::FACTOR);'
+      line
+    '}'
+    line
+  '}'
+  line
+  'impl std::hash::Hasher for FateFxHasher {'
+  line
+  indent '#[inline]'
+    line
+    'fn write(&mut self, mut bytes: &[u8]) {'
+    line
+    indent 'while bytes.len() >= 8 {'
+      line
+      indent 'let word = u64::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]);'
+        line
+        'self.mix(word);'
+        line
+        'bytes = &bytes[8..];'
+        line
+      '}'
+      line
+      'if bytes.len() >= 4 {'
+      line
+      indent 'let word = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64;'
+        line
+        'self.mix(word);'
+        line
+        'bytes = &bytes[4..];'
+        line
+      '}'
+      line
+      'for &byte in bytes { self.mix(byte as u64); }'
+      line
+    '}'
+    line
+    '#[inline]'
+    line
+    'fn write_u64(&mut self, value: u64) { self.mix(value); }'
+    line
+    '#[inline]'
+    line
+    'fn write_usize(&mut self, value: usize) { self.mix(value as u64); }'
+    line
+    '#[inline]'
+    line
+    'fn finish(&self) -> u64 { self.state }'
+    line
+  '}'
+  line
+  'pub type FateFxBuildHasher = std::hash::BuildHasherDefault<FateFxHasher>;'
+  line
+  'pub type FateInternalMap<K, V> = std::collections::HashMap<K, V, FateFxBuildHasher>;'
+  line
+  '#[inline]'
+  line
+  'pub fn fate_internal_map_new<K, V>() -> FateInternalMap<K, V> {'
+  line
+  indent 'std::collections::HashMap::with_hasher(FateFxBuildHasher::default())'
+    line
+  '}'
+  case include-siphash-boundary
+    line
+    '// Untrusted external boundaries keep randomized SipHash (`RandomState`).'
+    line
+    'pub type FateBoundaryMap<K, V> = std::collections::HashMap<K, V, std::collections::hash_map::RandomState>;'
+    line
+    '#[inline]'
+    line
+    'pub fn fate_boundary_map_new<K, V>() -> FateBoundaryMap<K, V> {'
+    line
+
+    indent 'std::collections::HashMap::with_hasher(std::collections::hash_map::RandomState::new())'
+      line
+
+    '}'
+
+lace rust-bounds-helper-runtime-lace
+  mark private
+  mark indent, 2
+  mark braces, 2
+
+  '// Proof-verified checked-free slice indexing helpers (invoked only after static `0 <= idx < len` discharge).'
+  line
+  '#[inline(always)]'
+  line
+  'pub fn fate_slice_get_proven<T>(slice: &[T], index: usize) -> &T {'
+  line
+  indent 'debug_assert!(index < slice.len(), "proof-verified index out of bounds");'
+    line
+    'unsafe { slice.get_unchecked(index) }'
+    line
+  '}'
+  line
+  '#[inline(always)]'
+  line
+  'pub fn fate_slice_get_mut_proven<T>(slice: &mut [T], index: usize) -> &mut T {'
+  line
+  indent 'debug_assert!(index < slice.len(), "proof-verified index out of bounds");'
+    line
+    'unsafe { slice.get_unchecked_mut(index) }'
+    line
+  '}'
+
+lace rust-sso-bundle-lace
+  mark private
+  mark braces, 2
+  take include-inline-text, like boolean
+  take include-fx-hash, like boolean
+  take include-siphash-boundary, like boolean
+  take include-bounds-helper, like boolean
+  take inline-lengths, like list number
+
+  case include-inline-text
+    lace rust-inline-text-runtime-lace
+      bind inline-lengths, inline-lengths
+
+    line
+  case include-fx-hash
+    lace rust-fx-hash-runtime-lace
+      bind include-siphash-boundary, include-siphash-boundary
+
+    line
+  case include-bounds-helper
+    lace rust-bounds-helper-runtime-lace
+    line
+
+# Emit the 24-byte `FateInlineText` Rust type definition.
+task emit-rust-inline-text-runtime
+  like text
+
+  firm inline-lengths, build-inline-lengths()
+
+  back
+    lace rust-inline-text-runtime-lace
+      bind inline-lengths, inline-lengths
+
+# Emit the internal non-cryptographic `FateFxHasher` +
+# `FateInternalMap` helpers (plus optional `FateBoundaryMap`
+# SipHash alias).
+task emit-rust-fx-hash-runtime
+  take include-siphash-boundary, like boolean
+  like text
+
+  back
+    lace rust-fx-hash-runtime-lace
+      bind include-siphash-boundary, include-siphash-boundary
+
+# Emit the proof-verified checked-free slice indexing helpers.
+task emit-rust-bounds-helper-runtime
+  like text
+
+  back
+    lace rust-bounds-helper-runtime-lace
+
+# Emit the requested subset of compact 24-byte SSO
+# (`FateInlineText`), internal `FateFxHasher` maps, SipHash
+# boundary maps, and proof-verified bounds helpers as Rust
+# source text.
+task emit-rust-sso-and-hash-runtime
+  take options, like rust-sso-options
+  like text
+
+  firm inline-lengths, build-inline-lengths()
+
+  back
+    lace rust-sso-bundle-lace
+      bind include-inline-text, options.include-inline-text
+      bind include-fx-hash, options.include-fx-hash
+      bind include-siphash-boundary, options.include-siphash-boundary
+      bind include-bounds-helper, options.include-bounds-helper
+      bind inline-lengths, inline-lengths

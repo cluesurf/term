@@ -1,0 +1,538 @@
+# Fail-closed verification suite for `deck.fate` manifest
+# capability declarations, foreign-function interface
+# allowlists, and transitive dependency privilege intersection.
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find contains, name policy-test-contains
+
+load @fate/compiler/check/manifest-policy
+  find audit-manifest-policy
+  find check-manifest-capabilities
+  find check-manifest-foreign
+  find intersect-dependency-policy
+
+load @fate/compiler/manifest-read
+  find manifest-name
+  find manifest-value
+  find read-manifest-policy
+
+task text-list-one
+  take first, like text
+  like list text
+
+  back make list, first
+
+task text-list-two
+  take first, like text
+  take second, like text
+  like list text
+
+  back make list, first, second
+
+task empty-text-list
+  like list text
+  back make list
+
+task has-text
+  take items, like list text
+  take target, like text
+  like boolean
+
+  walk items
+    take item
+
+    case is-same(item, target)
+      back true
+
+  back false
+
+# ---- 1. Manifest parsing: inline, block, deck-nested, and top-level ----
+
+firm deck-inline-manifest
+  text
+    deck @acme/fetcher
+      head 'HTTP fetcher package'
+      capabilities file-read
+      caps network-fetch
+      allow capability clock-read
+      allow-foreign 'rust:ring'
+      allow-ffi 'node:crypto'
+
+firm deck-block-manifest
+  text
+    deck @acme/worker
+      capabilities
+        file-read
+        network-fetch
+      allow-foreign
+        'rust:ring'
+        'node:crypto'
+
+firm top-level-manifest
+  text
+    deck @acme/standalone
+    capabilities file-read, clock-read
+    allow-ffi false
+
+firm comment-and-string-manifest
+  text
+    deck @acme/pure-math
+      # capabilities file-write
+      # allow-ffi true
+      head 'capabilities file-write allow-ffi true'
+      capabilities
+        clock-read
+
+test 'parses inline and block capabilities and foreign allowlists'
+  firm inline-policy
+    read-manifest-policy(deck-inline-manifest, 'deck.fate')
+
+  want is-same(inline-policy.package-name, '@acme/fetcher')
+  want inline-policy.capabilities-declared
+  want is-same(inline-policy.allowed-capabilities.length, 3)
+  want has-text(inline-policy.allowed-capabilities, 'file-read')
+  want has-text(inline-policy.allowed-capabilities, 'network-fetch')
+  want has-text(inline-policy.allowed-capabilities, 'clock-read')
+  want inline-policy.foreign-declared
+  want inline-policy.allow-foreign
+  want is-same(inline-policy.allowed-foreign-modules.length, 2)
+  want has-text(inline-policy.allowed-foreign-modules, 'rust:ring')
+  want has-text(inline-policy.allowed-foreign-modules, 'node:crypto')
+
+  firm block-policy
+    read-manifest-policy(deck-block-manifest, 'deck.fate')
+
+  want is-same(block-policy.package-name, '@acme/worker')
+  want block-policy.capabilities-declared
+  want is-same(block-policy.allowed-capabilities.length, 2)
+  want has-text(block-policy.allowed-capabilities, 'file-read')
+  want has-text(block-policy.allowed-capabilities, 'network-fetch')
+  want block-policy.foreign-declared
+  want block-policy.allow-foreign
+  want is-same(block-policy.allowed-foreign-modules.length, 2)
+  want has-text(block-policy.allowed-foreign-modules, 'rust:ring')
+  want has-text(block-policy.allowed-foreign-modules, 'node:crypto')
+
+  firm top-policy, read-manifest-policy(top-level-manifest, 'deck.fate')
+
+  want is-same(top-policy.package-name, '@acme/standalone')
+  want top-policy.capabilities-declared
+  want is-same(top-policy.allowed-capabilities.length, 2)
+  want has-text(top-policy.allowed-capabilities, 'file-read')
+  want has-text(top-policy.allowed-capabilities, 'clock-read')
+  want top-policy.foreign-declared
+  want not(top-policy.allow-foreign)
+  want is-absent(top-policy.allowed-foreign-modules)
+
+  # Comments and literal text fields never forge manifest policy
+  # directives.
+  firm clean-policy
+    read-manifest-policy(comment-and-string-manifest, 'deck.fate')
+
+  want is-same(clean-policy.package-name, '@acme/pure-math')
+  want clean-policy.capabilities-declared
+  want is-same(clean-policy.allowed-capabilities.length, 1)
+  want has-text(clean-policy.allowed-capabilities, 'clock-read')
+  want not(clean-policy.foreign-declared)
+  want not(clean-policy.allow-foreign)
+
+  # Existing manifest-read API remains backwards compatible.
+  sift manifest-name(deck-inline-manifest, 'deck.fate')
+    case some
+      take found-name
+      want is-same(found-name, '@acme/fetcher')
+    case none
+      want false
+
+  firm capability-value
+    manifest-value
+      bind text, deck-inline-manifest
+      bind file, 'deck.fate'
+      bind head, 'capabilities'
+
+  sift capability-value
+    case some
+      take found-value
+      want is-same(found-value, 'file-read')
+    case none
+      want false
+
+# ---- 2. Capability enforcement: exact, narrow-under-broad, and fail-closed ----
+
+firm strict-capabilities-manifest
+  text
+    deck @acme/reader
+      capabilities
+        file-read
+        network
+
+firm wildcard-capabilities-manifest
+  text
+    deck @acme/wildcard-attempt
+      capabilities *
+
+test 'allowed capabilities pass while undeclared and wildcard capabilities fail closed'
+  firm policy
+    read-manifest-policy(strict-capabilities-manifest, 'deck.fate')
+
+  # Exact match and explicit narrow-under-broad (`network` ->
+  # `network-fetch`) pass.
+  firm permitted-findings
+    check-manifest-capabilities
+      bind policy
+      bind file, 'code/base.fate'
+      bind requested-capabilities, text-list-two('file-read', 'network-fetch')
+
+  want is-absent(permitted-findings)
+
+  # Undeclared capability and narrow-to-broad escalation
+  # (`file-read` -> `file`) fail closed.
+  firm denied-findings
+    check-manifest-capabilities
+      bind policy
+      bind file, 'code/base.fate'
+      bind requested-capabilities, text-list-two('file-write', 'file')
+
+  want is-same(denied-findings.length, 2)
+
+  firm first-finding, denied-findings.get(0)
+
+  want is-same(first-finding.code, 'manifest/capability-denied')
+  want is-same(first-finding.package-name, '@acme/reader')
+  want is-same(first-finding.file, 'code/base.fate')
+  want is-same(first-finding.item-name, 'file-write')
+  want policy-test-contains(first-finding.message, '@acme/reader')
+  want policy-test-contains(first-finding.message, 'file-write')
+  want
+    policy-test-contains first-finding.hint
+      'add \'capabilities file-write\' to deck.fate'
+
+  firm second-finding, denied-findings.get(1)
+
+  want is-same(second-finding.code, 'manifest/capability-denied')
+  want is-same(second-finding.item-name, 'file')
+
+  # Wildcard `*` is rejected and never silently escalates
+  # capabilities.
+  firm wildcard-policy
+    read-manifest-policy(wildcard-capabilities-manifest, 'deck.fate')
+
+  want wildcard-policy.capabilities-declared
+  want is-absent(wildcard-policy.allowed-capabilities)
+
+  firm wildcard-findings
+    check-manifest-capabilities
+      bind policy, wildcard-policy
+      bind file, 'code/base.fate'
+      bind requested-capabilities, text-list-one('file-read')
+
+  want is-same(wildcard-findings.length, 1)
+  want
+    is-same(wildcard-findings.get(0).code, 'manifest/capability-denied')
+
+# ---- 3. Foreign-binding enforcement and allowlists ----
+
+firm omitted-foreign-manifest
+  text
+    deck @acme/no-ffi
+      capabilities file-read
+
+firm explicit-deny-foreign-manifest
+  text
+    deck @acme/banned-ffi
+      allow-ffi false
+
+firm allowlist-foreign-manifest
+  text
+    deck @acme/crypto-only
+      allow-ffi 'node:crypto'
+
+firm wildcard-foreign-manifest
+  text
+    deck @acme/wildcard-ffi
+      allow-ffi '*'
+
+firm conflicting-foreign-manifest
+  text
+    deck @acme/conflict-ffi
+      allow-ffi 'node:crypto'
+      allow-ffi false
+
+test 'foreign bindings fail closed when omitted or false and enforce exact allowlists'
+  # Default when omitted fails closed in strict mode.
+  firm omitted-policy
+    read-manifest-policy(omitted-foreign-manifest, 'deck.fate')
+
+  want not(omitted-policy.foreign-declared)
+  want not(omitted-policy.allow-foreign)
+
+  firm omitted-findings
+    check-manifest-foreign
+      bind policy, omitted-policy
+      bind file, 'code/native.fate'
+      bind foreign-bindings, text-list-one('node:child_process')
+
+  want is-same(omitted-findings.length, 1)
+  want is-same(omitted-findings.get(0).code, 'manifest/foreign-denied')
+  want is-same(omitted-findings.get(0).package-name, '@acme/no-ffi')
+  want is-same(omitted-findings.get(0).item-name, 'node:child_process')
+  want
+    policy-test-contains omitted-findings.get(0).message
+      'node:child_process'
+
+  # Explicit `allow-ffi false` rejects bindings even when
+  # require-explicit-foreign is false.
+  firm deny-policy
+    read-manifest-policy(explicit-deny-foreign-manifest, 'deck.fate')
+
+  firm deny-findings
+    check-manifest-foreign
+      bind policy, deny-policy
+      bind file, 'code/native.fate'
+      bind foreign-bindings, text-list-one('node:crypto')
+      bind require-explicit-foreign, false
+
+  want is-same(deny-findings.length, 1)
+  want is-same(deny-findings.get(0).code, 'manifest/foreign-denied')
+  want is-same(deny-findings.get(0).package-name, '@acme/banned-ffi')
+
+  # Explicit module allowlist permits `'node:crypto'` and
+  # rejects `'node:child_process'`.
+  firm allowlist-policy
+    read-manifest-policy(allowlist-foreign-manifest, 'deck.fate')
+
+  firm allowed-foreign-findings
+    check-manifest-foreign
+      bind policy, allowlist-policy
+      bind file, 'code/crypto.fate'
+      bind foreign-bindings, text-list-one('node:crypto')
+
+  want is-absent(allowed-foreign-findings)
+
+  firm blocked-foreign-findings
+    check-manifest-foreign
+      bind policy, allowlist-policy
+      bind file, 'code/exec.fate'
+      bind foreign-bindings, text-list-one('node:child_process')
+
+  want is-same(blocked-foreign-findings.length, 1)
+  want
+    is-same(blocked-foreign-findings.get(0).code, 'manifest/foreign-denied')
+  want
+    is-same blocked-foreign-findings.get(0).package-name
+      '@acme/crypto-only'
+  want
+    is-same(blocked-foreign-findings.get(0).item-name, 'node:child_process')
+
+  # Wildcard `allow-ffi '*'` and conflicting `allow-ffi false`
+  # both fail closed.
+  firm wildcard-foreign-policy
+    read-manifest-policy(wildcard-foreign-manifest, 'deck.fate')
+
+  want wildcard-foreign-policy.foreign-declared
+  want not(wildcard-foreign-policy.allow-foreign)
+
+  firm wildcard-foreign-findings
+    check-manifest-foreign
+      bind policy, wildcard-foreign-policy
+      bind file, 'code/exec.fate'
+      bind foreign-bindings, text-list-one('node:crypto')
+
+  want is-same(wildcard-foreign-findings.length, 1)
+
+  firm conflict-policy
+    read-manifest-policy(conflicting-foreign-manifest, 'deck.fate')
+
+  want not(conflict-policy.allow-foreign)
+  want is-absent(conflict-policy.allowed-foreign-modules)
+
+# ---- 4. Combined audit entry point and malformed manifest fail-closed ----
+
+firm malformed-manifest
+  text
+    deck @acme/broken
+      capabilities 'unterminated
+
+test 'audit-manifest-policy checks capabilities and foreign bindings'
+  firm clean-findings
+    audit-manifest-policy
+      bind manifest-text, deck-inline-manifest
+      bind manifest-file, 'deck.fate'
+      bind unit-file, 'code/clean.fate'
+      bind requested-capabilities, text-list-one('file-read')
+      bind foreign-bindings, empty-text-list()
+      bind require-explicit-foreign, true
+
+  want is-absent(clean-findings)
+
+  firm combined-findings
+    audit-manifest-policy
+      bind manifest-text, deck-inline-manifest
+      bind manifest-file, 'deck.fate'
+      bind unit-file, 'code/main.fate'
+      bind requested-capabilities, text-list-two('file-read', 'process-spawn')
+      bind foreign-bindings
+        text-list-two('node:crypto', 'node:child_process')
+      bind require-explicit-foreign, true
+
+  want is-same(combined-findings.length, 2)
+  want
+    is-same(combined-findings.get(0).code, 'manifest/capability-denied')
+  want is-same(combined-findings.get(0).item-name, 'process-spawn')
+  want is-same(combined-findings.get(1).code, 'manifest/foreign-denied')
+  want is-same(combined-findings.get(1).item-name, 'node:child_process')
+
+  # Malformed manifest syntax fails closed for both capabilities
+  # and FFI.
+  firm malformed-findings
+    audit-manifest-policy
+      bind manifest-text, malformed-manifest
+      bind manifest-file, 'deck.fate'
+      bind unit-file, 'code/main.fate'
+      bind requested-capabilities, text-list-one('file-read')
+      bind foreign-bindings, text-list-one('node:crypto')
+      bind require-explicit-foreign, true
+
+  want is-same(malformed-findings.length, 2)
+  want
+    is-same(malformed-findings.get(0).code, 'manifest/capability-denied')
+  want is-same(malformed-findings.get(1).code, 'manifest/foreign-denied')
+
+# ---- 5. Transitive dependency policy intersection prevents privilege escalation ----
+
+firm workspace-root-manifest
+  text
+    deck @acme/workspace
+      capabilities
+        file-read
+        network
+      allow-foreign
+        'node:crypto'
+        'rust:ring'
+
+firm greedy-dependency-manifest
+  text
+    deck @third/greedy
+      capabilities
+        file
+        network-fetch
+        process-spawn
+      allow-foreign
+        'node:crypto'
+        'node:child_process'
+
+firm unrestricted-foreign-dependency-manifest
+  text
+    deck @third/unrestricted
+      capabilities file-read
+      allow-foreign true
+
+firm disjoint-foreign-dependency-manifest
+  text
+    deck @third/disjoint
+      capabilities file-read
+      allow-foreign 'node:fs'
+
+firm pure-workspace-manifest
+  text
+    deck @acme/pure-root
+      capabilities file-read
+
+test 'intersect-dependency-policy prevents transitive privilege escalation'
+  firm root-policy
+    read-manifest-policy(workspace-root-manifest, 'deck.fate')
+
+  firm greedy-policy
+    read-manifest-policy(greedy-dependency-manifest, 'dependency/deck.fate')
+
+  firm effective, intersect-dependency-policy(root-policy, greedy-policy)
+
+  want is-same(effective.package-name, '@third/greedy')
+  want effective.capabilities-declared
+
+  # Narrow intersection keeps `file-read` and `network-fetch`,
+  # drops `file` and `process-spawn`.
+  want has-text(effective.allowed-capabilities, 'file-read')
+  want has-text(effective.allowed-capabilities, 'network-fetch')
+  want not(has-text(effective.allowed-capabilities, 'file'))
+  want not(has-text(effective.allowed-capabilities, 'process-spawn'))
+
+  firm escalated-capability-findings
+    check-manifest-capabilities
+      bind policy, effective
+      bind file, 'dependency/code/base.fate'
+      bind requested-capabilities
+        text-list-two('file-write', 'process-spawn')
+
+  want is-same(escalated-capability-findings.length, 2)
+
+  # Foreign allowlist intersection keeps `'node:crypto'` and
+  # strips `'node:child_process'`.
+  want effective.allow-foreign
+  want is-same(effective.allowed-foreign-modules.length, 1)
+  want has-text(effective.allowed-foreign-modules, 'node:crypto')
+  want
+    not(has-text(effective.allowed-foreign-modules, 'node:child_process'))
+
+  firm escalated-foreign-findings
+    check-manifest-foreign
+      bind policy, effective
+      bind file, 'dependency/code/native.fate'
+      bind foreign-bindings
+        text-list-two('node:crypto', 'node:child_process')
+
+  want is-same(escalated-foreign-findings.length, 1)
+  want
+    is-same escalated-foreign-findings.get(0).item-name
+      'node:child_process'
+
+  # Dependency declaring `allow-foreign true` is still capped to
+  # the parent's module allowlist.
+  firm unrestricted-policy
+    read-manifest-policy unrestricted-foreign-dependency-manifest
+      'dependency/deck.fate'
+
+  firm capped-policy
+    intersect-dependency-policy(root-policy, unrestricted-policy)
+
+  want capped-policy.allow-foreign
+  want is-same(capped-policy.allowed-foreign-modules.length, 2)
+  want has-text(capped-policy.allowed-foreign-modules, 'node:crypto')
+  want has-text(capped-policy.allowed-foreign-modules, 'rust:ring')
+
+  # Disjoint foreign allowlists fail closed
+  # (`allow-foreign: false`), never falling open.
+  firm disjoint-policy
+    read-manifest-policy disjoint-foreign-dependency-manifest
+      'dependency/deck.fate'
+
+  firm disjoint-effective
+    intersect-dependency-policy(root-policy, disjoint-policy)
+
+  want not(disjoint-effective.allow-foreign)
+  want is-absent(disjoint-effective.allowed-foreign-modules)
+
+  firm disjoint-findings
+    check-manifest-foreign
+      bind policy, disjoint-effective
+      bind file, 'dependency/code/fs.fate'
+      bind foreign-bindings, text-list-one('node:fs')
+
+  want is-same(disjoint-findings.length, 1)
+  want is-same(disjoint-findings.get(0).code, 'manifest/foreign-denied')
+
+  # Workspace without FFI blocks a dependency that declares FFI.
+  firm pure-root-policy
+    read-manifest-policy(pure-workspace-manifest, 'deck.fate')
+
+  firm blocked-dependency-policy
+    intersect-dependency-policy(pure-root-policy, greedy-policy)
+
+  want not(blocked-dependency-policy.allow-foreign)
+  want is-absent(blocked-dependency-policy.allowed-foreign-modules)
+  want is-same(blocked-dependency-policy.allowed-capabilities.length, 1)
+  want
+    has-text(blocked-dependency-policy.allowed-capabilities, 'file-read')

@@ -1,0 +1,620 @@
+# Resident compiler daemon state manager and 3-step resident
+# memory eviction ladder (`soft-evict-bodies` ->
+# `evict-cold-modules` -> `retain-sealed-base-only`).
+#
+# Combines the definition-addressed semantic Merkle cache,
+# negative- dependency lookup buckets, and the read-only sealed
+# `@fate/base` prefix store inside a single long-lived process
+# state.
+mark stable
+
+load @fate/base/bytes
+  find from-text, name daemon-state-bytes-from-text
+  find length, name daemon-state-bytes-length
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+  find sort, name daemon-state-sort
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/ordering
+  find from-numbers, name daemon-state-compare-numbers
+  find from-texts, name daemon-state-compare-texts
+  find ordering
+
+load @fate/compiler/compile/cache/base-store
+  find make-unmounted-base-store
+  find sealed-base-store-entry-count
+  find sealed-base-store-is-mounted
+  find sealed-base-store-state
+
+load @fate/compiler/compile/cache/semantic-merkle
+  find make-semantic-merkle-cache
+  find query-definition-facet
+  find remove-semantic-merkle-module
+  find semantic-merkle-cache
+  find semantic-module-merkle
+  find update-semantic-merkle-module
+
+# Three-step resident memory eviction ladder applied by the
+# daemon.
+form daemon-eviction-tier, mark text
+  case none
+  case soft-evict-bodies
+  case evict-cold-modules
+  case retain-sealed-base-only
+
+# Configurable resident memory thresholds for the 3-step
+# eviction ladder.
+form daemon-memory-budget
+  link soft-evict-bytes, like number
+  link cold-evict-bytes, like number
+  link sealed-only-bytes, like number
+  link cold-module-age-revisions, like number
+
+# One module tracked inside the resident compiler daemon.
+form daemon-resident-module
+  link module-key, like text
+  link raw-source, like text
+  link source-bytes, like number
+  link body-bytes, like number
+  link facet-bytes, like number
+  link body-evicted, like boolean
+  link last-revision, like number
+  link is-sealed-base, like boolean
+  link merkle, like semantic-module-merkle
+
+# Deterministic audit report produced by each eviction pass.
+form daemon-eviction-report
+  link tier-applied, like daemon-eviction-tier
+  link resident-before-bytes, like number
+  link resident-after-bytes, like number
+  link evicted-bodies-count, like number
+  link evicted-modules-count, like number
+  link retained-sealed-base-count, like number
+
+# Live health and telemetry snapshot returned by the `status`
+# verb.
+form daemon-status-snapshot
+  link project-root, like text
+  link compiler-digest, like text
+  link socket-path, like text
+  link revision, like number
+  link resident-module-count, like number
+  link hot-body-count, like number
+  link sealed-base-mounted, like boolean
+  link sealed-base-entries, like number
+  link estimated-resident-bytes, like number
+  link cache-hits, like number
+  link cache-misses, like number
+  link early-cutoffs, like number
+  link eviction-count, like number
+  link shutdown-requested, like boolean
+
+# Incremental check summary returned by the `check` verb.
+form daemon-check-summary
+  link module-key, like text
+  link ok, like boolean
+  link trivia-only-edit, like boolean
+  link early-cutoff, like boolean
+  link invalidated-callers, like list text
+  link facet-count, like number
+  link revision, like number
+  link source-hash, like text
+  link module-merkle-root, like text
+
+# Facet query answer returned by the `query-facet` verb.
+form daemon-facet-answer
+  link found, like boolean
+  link definition-id, like text
+  link facet-name, like text
+  link facet-digest, like text
+
+# Invalidation summary returned by the `invalidate` verb.
+form daemon-invalidation-answer
+  link module-key, like text
+  link removed, like boolean
+  link invalidated-callers, like list text
+  link revision, like number
+
+# Resident compiler daemon state held in memory across requests.
+form resident-daemon-state, mark shared
+  link project-root, like text
+  link compiler-digest, like text
+  link socket-path, like text
+  link revision, like number
+  link merkle-cache, like semantic-merkle-cache
+  link base-store, like sealed-base-store-state
+  link modules, like hash text, daemon-resident-module
+  link budget, like daemon-memory-budget
+  link estimated-resident-bytes, like number
+  link eviction-count, like number
+  link shutdown-requested, like boolean
+
+# Default 3-step memory thresholds (256 MiB / 512 MiB / 768 MiB,
+# 8 revisions).
+task default-daemon-memory-budget
+  like daemon-memory-budget
+
+  back
+    make daemon-memory-budget
+      bind soft-evict-bytes, 268435456
+      bind cold-evict-bytes, 536870912
+      bind sealed-only-bytes, 805306368
+      bind cold-module-age-revisions, 8
+
+# Construct a custom `daemon-memory-budget` for production or
+# testing.
+task make-daemon-memory-budget
+  take soft-evict-bytes, like number
+  take cold-evict-bytes, like number
+  take sealed-only-bytes, like number
+  take cold-module-age-revisions, like number
+  like daemon-memory-budget
+
+  back
+    make daemon-memory-budget
+      bind soft-evict-bytes
+      bind cold-evict-bytes
+      bind sealed-only-bytes
+      bind cold-module-age-revisions
+
+# Canonical text name for a `daemon-eviction-tier`.
+task eviction-tier-label
+  take tier, like daemon-eviction-tier
+  like text
+
+  sift tier
+    case none
+      back 'none'
+    case soft-evict-bodies
+      back 'soft-evict-bodies'
+    case evict-cold-modules
+      back 'evict-cold-modules'
+    case retain-sealed-base-only
+      back 'retain-sealed-base-only'
+
+# Parse a text label into a `daemon-eviction-tier`.
+task parse-eviction-tier
+  take label, like text
+  like daemon-eviction-tier
+
+  sift label
+    case 'soft-evict-bodies'
+      back make daemon-eviction-tier.soft-evict-bodies
+    case 'evict-cold-modules'
+      back make daemon-eviction-tier.evict-cold-modules
+    case 'retain-sealed-base-only'
+      back make daemon-eviction-tier.retain-sealed-base-only
+    miss back make daemon-eviction-tier.none
+
+# Create a fresh resident compiler daemon state.
+task make-resident-daemon-state
+  take project-root, like text
+  take compiler-digest, like text
+  take socket-path, like text
+  take base-store, like sealed-base-store-state
+    fall make-unmounted-base-store('')
+  take budget, like daemon-memory-budget
+    fall default-daemon-memory-budget()
+  like resident-daemon-state
+
+  flex empty-modules, like hash text, daemon-resident-module
+    make hash
+
+  back
+    make resident-daemon-state
+      bind project-root
+      bind compiler-digest
+      bind socket-path
+      bind revision, 0
+      bind merkle-cache, make-semantic-merkle-cache()
+      bind base-store
+      bind modules, empty-modules
+      bind budget
+      bind estimated-resident-bytes, 0
+      bind eviction-count, 0
+      bind shutdown-requested, false
+
+task recalculate-resident-bytes, mark private
+  take state, like resident-daemon-state
+  like number
+
+  flex total, 0
+
+  walk state.modules.values()
+    take entry
+
+    save total, add(total, entry.facet-bytes)
+
+    case not(entry.body-evicted)
+      save total, add(total, entry.body-bytes)
+
+  save state.estimated-resident-bytes, total
+  back total
+
+task count-sealed-base-modules, mark private
+  take state, like resident-daemon-state
+  like number
+
+  flex count, 0
+
+  walk state.modules.values()
+    take entry
+
+    case entry.is-sealed-base
+      save count, add(count, 1)
+
+  back count
+
+task compare-resident-coldness, mark private
+  take left, like daemon-resident-module
+  take right, like daemon-resident-module
+  like ordering
+
+  firm rev-order
+    daemon-state-compare-numbers(left.last-revision, right.last-revision)
+
+  sift rev-order
+    case equal
+      back daemon-state-compare-texts(left.module-key, right.module-key)
+    case less
+      back make ordering.less
+    case greater
+      back make ordering.greater
+
+# Select the eviction tier required for
+# `observed-resident-bytes` against `budget`.
+task select-eviction-tier
+  take budget, like daemon-memory-budget
+  take observed-resident-bytes, like number
+  like daemon-eviction-tier
+
+  case is-minimum(observed-resident-bytes, budget.sealed-only-bytes)
+    back make daemon-eviction-tier.retain-sealed-base-only
+  case is-minimum(observed-resident-bytes, budget.cold-evict-bytes)
+    back make daemon-eviction-tier.evict-cold-modules
+  case is-minimum(observed-resident-bytes, budget.soft-evict-bytes)
+    back make daemon-eviction-tier.soft-evict-bodies
+
+  back make daemon-eviction-tier.none
+
+# Apply Step 1 (`soft-evict-bodies`): drop cached source/body
+# payloads from non-sealed modules while keeping compact facet
+# digests warm.
+task run-soft-evict-bodies, mark private
+  take state, like resident-daemon-state
+  like number
+
+  flex evicted-bodies, 0
+  firm keys, state.modules.keys()
+
+  walk keys
+    take module-key
+
+    case state.modules.has(module-key)
+      firm entry, state.modules.get(module-key)
+
+      case
+        and
+          not(entry.is-sealed-base)
+          not(entry.body-evicted)
+
+        firm trimmed
+          make daemon-resident-module
+            bind module-key, entry.module-key
+            bind raw-source, ''
+            bind source-bytes, entry.source-bytes
+            bind body-bytes, 0
+            bind facet-bytes, entry.facet-bytes
+            bind body-evicted, true
+            bind last-revision, entry.last-revision
+            bind is-sealed-base, false
+            bind merkle, entry.merkle
+
+        state.modules.set(module-key, trimmed)
+
+        save evicted-bodies, add(evicted-bodies, 1)
+
+  back evicted-bodies
+
+# Apply one explicit tier of the 3-step resident memory eviction
+# ladder:
+#
+# 1. `soft-evict-bodies`: drop raw source and body payloads from non-base
+#    modules while keeping all semantic facet digests and caller edges.
+# 2. `evict-cold-modules`: apply step 1, then evict non-base modules that
+#    are older than `cold-module-age-revisions` (or coldest non-base
+#    modules until resident bytes fall below `soft-evict-bytes`).
+# 3. `retain-sealed-base-only`: evict every non-sealed-base module and
+#    retain ONLY sealed `@fate/base` modules and the mounted `base-store`.
+task daemon-apply-eviction-tier
+  take state, like resident-daemon-state
+  take tier, like daemon-eviction-tier
+  take observed-resident-bytes, like number
+    fall -1
+  like daemon-eviction-report
+
+  flex before-bytes, recalculate-resident-bytes(state)
+
+  case is-minimum(observed-resident-bytes, 0)
+    save before-bytes, observed-resident-bytes
+
+  flex evicted-bodies, 0
+  flex evicted-modules, 0
+
+  sift tier
+    case none
+      back
+        make daemon-eviction-report
+          bind tier-applied, make daemon-eviction-tier.none
+          bind resident-before-bytes, before-bytes
+          bind resident-after-bytes, recalculate-resident-bytes(state)
+          bind evicted-bodies-count, 0
+          bind evicted-modules-count, 0
+          bind retained-sealed-base-count, count-sealed-base-modules(state)
+
+    case soft-evict-bodies
+      save evicted-bodies, run-soft-evict-bodies(state)
+      save state.eviction-count, add(state.eviction-count, 1)
+
+    case evict-cold-modules
+      save evicted-bodies, run-soft-evict-bodies(state)
+
+      flex candidates, like list daemon-resident-module
+        make list
+
+      walk state.modules.values()
+        take entry
+
+        case not(entry.is-sealed-base)
+          candidates.push(entry)
+
+      firm ordered-candidates
+        daemon-state-sort(candidates, compare-resident-coldness)
+
+      walk ordered-candidates
+        take candidate
+
+        firm age, subtract(state.revision, candidate.last-revision)
+        firm current-bytes, recalculate-resident-bytes(state)
+
+        firm should-evict
+          or
+            is-minimum(age, state.budget.cold-module-age-revisions)
+            is-minimum(current-bytes, state.budget.soft-evict-bytes)
+
+        case should-evict
+          state.modules.remove(candidate.module-key)
+          remove-semantic-merkle-module(state.merkle-cache, candidate.module-key)
+
+          save evicted-modules, add(evicted-modules, 1)
+
+      save state.eviction-count, add(state.eviction-count, 1)
+
+    case retain-sealed-base-only
+      flex to-drop, like list text
+        make list
+
+      walk state.modules.values()
+        take entry
+
+        case not(entry.is-sealed-base)
+          to-drop.push(entry.module-key)
+
+      walk to-drop
+        take drop-key
+
+        case state.modules.has(drop-key)
+          firm entry, state.modules.get(drop-key)
+
+          case not(entry.body-evicted)
+            save evicted-bodies, add(evicted-bodies, 1)
+
+        state.modules.remove(drop-key)
+        remove-semantic-merkle-module(state.merkle-cache, drop-key)
+
+        save evicted-modules, add(evicted-modules, 1)
+
+      save state.eviction-count, add(state.eviction-count, 1)
+
+  firm after-bytes, recalculate-resident-bytes(state)
+
+  back
+    make daemon-eviction-report
+      bind tier-applied, tier
+      bind resident-before-bytes, before-bytes
+      bind resident-after-bytes, after-bytes
+      bind evicted-bodies-count, evicted-bodies
+      bind evicted-modules-count, evicted-modules
+      bind retained-sealed-base-count, count-sealed-base-modules(state)
+
+# Automatically pick and apply the appropriate ladder tier for
+# `observed-resident-bytes` (defaulting to the daemon's
+# estimated RSS).
+task daemon-enforce-memory-budget
+  take state, like resident-daemon-state
+  take observed-resident-bytes, like number
+    fall -1
+  like daemon-eviction-report
+
+  flex measured, recalculate-resident-bytes(state)
+
+  case is-minimum(observed-resident-bytes, 0)
+    save measured, observed-resident-bytes
+
+  firm tier, select-eviction-tier(state.budget, measured)
+
+  back
+    daemon-apply-eviction-tier
+      bind state
+      bind tier
+      bind observed-resident-bytes, measured
+
+# Register or update a module in the resident daemon, run
+# incremental semantic Merkle cutoff, and enforce the memory
+# budget.
+task daemon-register-module
+  take state, like resident-daemon-state
+  take module-key, like text
+  take raw-source, like text
+  take is-sealed-base, like boolean
+    fall false
+  like daemon-check-summary
+
+  save state.revision, add(state.revision, 1)
+
+  firm report
+    update-semantic-merkle-module
+      bind cache, state.merkle-cache
+      bind module-key
+      bind raw-source
+
+  firm source-bytes
+    daemon-state-bytes-length(daemon-state-bytes-from-text(raw-source))
+
+  flex facet-count, 0
+  flex source-hash, ''
+  flex module-merkle-root, ''
+
+  case state.merkle-cache.modules.has(module-key)
+    firm merkle, state.merkle-cache.modules.get(module-key)
+    save facet-count, merkle.ordered-definition-ids.length
+    save source-hash, merkle.canonical-source-hash
+    save module-merkle-root, merkle.module-merkle-root
+    firm estimated-facet-bytes, add(128, multiply(facet-count, 256))
+    firm estimated-body-bytes, add(source-bytes, multiply(facet-count, 512))
+
+    firm entry
+      make daemon-resident-module
+        bind module-key
+        bind raw-source
+        bind source-bytes
+        bind body-bytes, estimated-body-bytes
+        bind facet-bytes, estimated-facet-bytes
+        bind body-evicted, false
+        bind last-revision, state.revision
+        bind is-sealed-base
+        bind merkle
+
+    state.modules.set(module-key, entry)
+
+  recalculate-resident-bytes(state)
+  daemon-enforce-memory-budget(state, -1)
+
+  firm early-cutoff
+    and
+      not(report.trivia-only-edit)
+      is-above(report.body-only-definitions.length, 0)
+      is-same(report.invalidated-callers.length, 0)
+
+  back
+    make daemon-check-summary
+      bind module-key
+      bind ok, true
+      bind trivia-only-edit, report.trivia-only-edit
+      bind early-cutoff
+      bind invalidated-callers, report.invalidated-callers
+      bind facet-count
+      bind revision, state.revision
+      bind source-hash
+      bind module-merkle-root
+
+# Query one split facet digest for a resident `definition-id`.
+task daemon-query-facet
+  take state, like resident-daemon-state
+  take definition-id, like text
+  take facet-name, like text
+  like daemon-facet-answer
+
+  firm found-digest
+    query-definition-facet
+      bind cache, state.merkle-cache
+      bind definition-id
+      bind facet-name
+
+  sift found-digest
+    case some
+      take digest
+
+      back
+        make daemon-facet-answer
+          bind found, true
+          bind definition-id
+          bind facet-name
+          bind facet-digest, digest
+
+    case none
+      back
+        make daemon-facet-answer
+          bind found, false
+          bind definition-id
+          bind facet-name
+          bind facet-digest, ''
+
+# Invalidate and evict one module from the resident daemon.
+task daemon-invalidate-module
+  take state, like resident-daemon-state
+  take module-key, like text
+  like daemon-invalidation-answer
+
+  save state.revision, add(state.revision, 1)
+  firm existed, state.modules.has(module-key)
+
+  state.modules.remove(module-key)
+
+  firm callers
+    remove-semantic-merkle-module(state.merkle-cache, module-key)
+
+  recalculate-resident-bytes(state)
+
+  back
+    make daemon-invalidation-answer
+      bind module-key
+      bind removed, existed
+      bind invalidated-callers, callers
+      bind revision, state.revision
+
+# Read a live `daemon-status-snapshot` of the resident daemon.
+task daemon-status
+  take state, like resident-daemon-state
+  like daemon-status-snapshot
+
+  flex hot-bodies, 0
+
+  walk state.modules.values()
+    take entry
+
+    case not(entry.body-evicted)
+      save hot-bodies, add(hot-bodies, 1)
+
+  back
+    make daemon-status-snapshot
+      bind project-root, state.project-root
+      bind compiler-digest, state.compiler-digest
+      bind socket-path, state.socket-path
+      bind revision, state.revision
+      bind resident-module-count, state.modules.length
+      bind hot-body-count, hot-bodies
+      bind sealed-base-mounted, sealed-base-store-is-mounted(state.base-store)
+      bind sealed-base-entries
+        sealed-base-store-entry-count(state.base-store)
+      bind estimated-resident-bytes, recalculate-resident-bytes(state)
+      bind cache-hits, state.merkle-cache.hits
+      bind cache-misses, state.merkle-cache.misses
+      bind early-cutoffs, state.merkle-cache.early-cutoffs
+      bind eviction-count, state.eviction-count
+      bind shutdown-requested, state.shutdown-requested
+
+# Request clean daemon shutdown.
+task daemon-request-shutdown
+  take state, like resident-daemon-state
+  like boolean
+
+  save state.shutdown-requested, true
+  back true

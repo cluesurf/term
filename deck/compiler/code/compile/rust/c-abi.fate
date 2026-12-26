@@ -1,0 +1,1772 @@
+# Declarative C99 header and Rust C ABI wrapper emitter.
+#
+# Maps exported Fate `task` signatures and flat value `form`
+# declarations into:
+#   1. `#[repr(C)]` Rust structs and `#[no_mangle] pub extern "C"`
+#      wrapper shims with `std::panic::catch_unwind` panic guards
+#      and explicit `FateStatus` return codes.
+#   2. A self-contained C99/C++ compatible `.h` header.
+#
+# Because Fate lowers to zero-Rc safe Rust using standard Rust
+# stack frames and allocator with no runtime garbage collector
+# or thread-local registration state, foreign C, C++, Swift,
+# Objective-C, and Python threads may invoke every exported
+# symbol directly with zero thread registration or runtime
+# startup calls.
+#
+# Non-FFI-safe signatures (closures, unboxed maps/lists,
+# `unknown`, `dynamic`, generics, `mark async`,
+# capability-requiring tasks, sum types, or recursive structs)
+# are rejected fail-closed with structured diagnostics rather
+# than emitting undefined behavior.
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find join
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find replace-all
+  find starts-with
+  find to-upper-case
+  find trim
+
+load @fate/compiler/compile/node
+  find form-field
+  find function-param
+  find method-of
+  find statement
+  find type
+
+load ./names
+  find pascal
+  find snake
+
+# ---- Public C ABI metadata and diagnostic forms ----
+
+# Fail-closed diagnostic reported when an exported symbol cannot
+# safely cross the C ABI boundary.
+form c-abi-diagnostic
+  link symbol, like text
+  link code, like text
+  link message, like text
+  link hint, like text
+
+# One validated field inside an exported `#[repr(C)]` struct.
+form c-abi-field
+  link fate-name, like text
+  link rust-name, like text
+  link c-name, like text
+  link c-type, like text
+  link rust-ffi-type, like text
+  link to-ffi-expression, like text
+  link from-ffi-expression, like text
+
+# One exported `#[repr(C)]` flat value struct.
+form c-abi-struct
+  link fate-name, like text
+  link c-name, like text
+  link rust-name, like text
+  link fields, like list c-abi-field
+
+# One validated parameter of an exported `extern "C"` function.
+form c-abi-parameter
+  link fate-name, like text
+  link c-name, like text
+  link rust-name, like text
+  link kind, like text
+  link c-type, like text
+  link rust-ffi-type, like text
+  link element-c-type, like text
+  link element-rust-type, like text
+  link call-expression, like text
+
+# One validated exported C ABI function signature and shim plan.
+form c-abi-function
+  link fate-name, like text
+  link rust-target-name, like text
+  link c-symbol, like text
+  link parameters, like list c-abi-parameter
+  link return-kind, like text
+  link return-c-type, like text
+  link return-rust-ffi-type, like text
+  link return-conversion, like text
+
+# Complete C ABI emission bundle: validation status, generated
+# C99 header text, generated Rust `c_abi` wrapper source, and
+# structured diagnostics on fail-closed rejection.
+form c-abi-bundle
+  link ok, like boolean
+  link library-name, like text
+  link header-guard, like text
+  link header-source, like text
+  link rust-wrapper-source, like text
+  link diagnostics, like list c-abi-diagnostic
+  link structs, like list c-abi-struct
+  link functions, like list c-abi-function
+  link uses-byte-slice, like boolean
+
+# ---- Private internal resolution records ----
+
+form c-abi-type-resolution, mark private
+  link ok, like boolean
+  link kind, like text
+  link c-type, like text
+  link rust-ffi-type, like text
+  link element-c-type, like text
+  link element-rust-type, like text
+  link input-cast-template, like text
+  link output-cast-template, like text
+  link error-code, like text
+  link error-message, like text
+  link error-hint, like text
+
+form c-abi-record-info, mark private
+  link name, like text
+  link fields, like list form-field
+  link is-generic, like boolean
+  link has-variants, like boolean
+
+form c-abi-render-parameter, mark private
+  link c-declaration, like text
+  link rust-declaration, like text
+
+# ---- Identifier and guard helpers ----
+
+task sanitize-c-identifier, mark private
+  take raw, like text
+  like text
+
+  firm trimmed, trim(raw)
+
+  case is-absent(trimmed)
+    back 'fate_library'
+
+  firm dashed
+    replace-all
+      bind value, trimmed
+      bind search, '-'
+      bind replacement, '_'
+
+  firm dotted
+    replace-all
+      bind value, dashed
+      bind search, '.'
+      bind replacement, '_'
+
+  firm slashed
+    replace-all
+      bind value, dotted
+      bind search, '/'
+      bind replacement, '_'
+
+  firm spaced
+    replace-all
+      bind value, slashed
+      bind search, ' '
+      bind replacement, '_'
+
+  back spaced
+
+task make-header-guard
+  take library-name, like text
+  like text
+
+  firm clean, sanitize-c-identifier(library-name)
+  firm upper, to-upper-case(clean)
+
+  back '{upper}_H'
+
+task make-c-symbol, mark private
+  take symbol-prefix, like text
+  take fate-name, like text
+  like text
+
+  firm base-symbol, snake(fate-name)
+  firm trimmed-prefix, trim(symbol-prefix)
+
+  case is-absent(trimmed-prefix)
+    back base-symbol
+
+  firm clean-prefix, sanitize-c-identifier(trimmed-prefix)
+  back '{clean-prefix}_{base-symbol}'
+
+task push-diagnostic, mark private
+  take diagnostics, like list c-abi-diagnostic
+  take symbol, like text
+  take code, like text
+  take message, like text
+  take hint, like text
+
+  diagnostics.push
+    make c-abi-diagnostic
+      bind symbol
+      bind code
+      bind message
+      bind hint
+
+task failed-type-resolution, mark private
+  take error-code, like text
+  take error-message, like text
+  take error-hint, like text
+  like c-abi-type-resolution
+
+  back
+    make c-abi-type-resolution
+      bind ok, false
+      bind kind, 'invalid'
+      bind c-type, ''
+      bind rust-ffi-type, ''
+      bind element-c-type, ''
+      bind element-rust-type, ''
+      bind input-cast-template, ''
+      bind output-cast-template, ''
+      bind error-code
+      bind error-message
+      bind error-hint
+
+task ok-scalar-resolution, mark private
+  take c-type, like text
+  take rust-ffi-type, like text
+  take input-cast-template, like text
+  take output-cast-template, like text
+  like c-abi-type-resolution
+
+  back
+    make c-abi-type-resolution
+      bind ok, true
+      bind kind, 'scalar'
+      bind c-type
+      bind rust-ffi-type
+      bind element-c-type, ''
+      bind element-rust-type, ''
+      bind input-cast-template
+      bind output-cast-template
+      bind error-code, ''
+      bind error-message, ''
+      bind error-hint, ''
+
+task apply-placeholder, mark private
+  take template, like text
+  take identifier, like text
+  like text
+
+  back
+    replace-all
+      bind value, template
+      bind search, '__VALUE__'
+      bind replacement, identifier
+
+# ---- Scalar width and FFI type classification ----
+
+task resolve-integer-width, mark private
+  take width-word, like text
+  like c-abi-type-resolution
+
+  sift width-word
+    case 'u8'
+      back
+        ok-scalar-resolution
+          bind c-type, 'uint8_t'
+          bind rust-ffi-type, 'u8'
+          bind input-cast-template, '(__VALUE__ as i64)'
+          bind output-cast-template, '(__VALUE__ as u8)'
+
+    case 'i8'
+      back
+        ok-scalar-resolution
+          bind c-type, 'int8_t'
+          bind rust-ffi-type, 'i8'
+          bind input-cast-template, '(__VALUE__ as i64)'
+          bind output-cast-template, '(__VALUE__ as i8)'
+
+    case 'u16'
+      back
+        ok-scalar-resolution
+          bind c-type, 'uint16_t'
+          bind rust-ffi-type, 'u16'
+          bind input-cast-template, '(__VALUE__ as i64)'
+          bind output-cast-template, '(__VALUE__ as u16)'
+
+    case 'i16'
+      back
+        ok-scalar-resolution
+          bind c-type, 'int16_t'
+          bind rust-ffi-type, 'i16'
+          bind input-cast-template, '(__VALUE__ as i64)'
+          bind output-cast-template, '(__VALUE__ as i16)'
+
+    case 'u32'
+      back
+        ok-scalar-resolution
+          bind c-type, 'uint32_t'
+          bind rust-ffi-type, 'u32'
+          bind input-cast-template, '(__VALUE__ as i64)'
+          bind output-cast-template, '(__VALUE__ as u32)'
+
+    case 'i32'
+      back
+        ok-scalar-resolution
+          bind c-type, 'int32_t'
+          bind rust-ffi-type, 'i32'
+          bind input-cast-template, '(__VALUE__ as i64)'
+          bind output-cast-template, '(__VALUE__ as i32)'
+
+    case 'u64'
+      back
+        ok-scalar-resolution
+          bind c-type, 'uint64_t'
+          bind rust-ffi-type, 'u64'
+          bind input-cast-template, '(__VALUE__ as i64)'
+          bind output-cast-template, '(__VALUE__ as u64)'
+
+    case 'usize'
+      back
+        ok-scalar-resolution
+          bind c-type, 'size_t'
+          bind rust-ffi-type, 'usize'
+          bind input-cast-template, '(__VALUE__ as i64)'
+          bind output-cast-template, '(__VALUE__ as usize)'
+
+    case 'isize'
+      back
+        ok-scalar-resolution
+          bind c-type, 'ptrdiff_t'
+          bind rust-ffi-type, 'isize'
+          bind input-cast-template, '(__VALUE__ as i64)'
+          bind output-cast-template, '(__VALUE__ as isize)'
+
+    case 'i64'
+
+    case ''
+      back
+        ok-scalar-resolution
+          bind c-type, 'int64_t'
+          bind rust-ffi-type, 'i64'
+          bind input-cast-template, '__VALUE__'
+          bind output-cast-template, '__VALUE__'
+
+    miss
+      back
+        failed-type-resolution
+          bind error-code, 'c-abi-unsupported-integer-width'
+          bind error-message
+            'integer width `{width-word}` has no portable C99 ABI mapping'
+          bind error-hint
+            'use u8, i8, u16, i16, u32, i32, u64, i64, or number across the C ABI boundary'
+
+task resolve-float-width, mark private
+  take width-word, like text
+  like c-abi-type-resolution
+
+  case is-equal(width-word, 'f32')
+    back
+      ok-scalar-resolution
+        bind c-type, 'float'
+        bind rust-ffi-type, 'f32'
+        bind input-cast-template, '(__VALUE__ as f64)'
+        bind output-cast-template, '(__VALUE__ as f32)'
+
+  back
+    ok-scalar-resolution
+      bind c-type, 'double'
+      bind rust-ffi-type, 'f64'
+      bind input-cast-template, '__VALUE__'
+      bind output-cast-template, '__VALUE__'
+
+task is-pointer-type-name, mark private
+  take name, like text
+  like boolean
+
+  back
+    or
+      is-equal(name, 'pointer')
+      is-equal(name, 'const-pointer')
+      is-equal(name, 'mut-pointer')
+
+task collect-program-records, mark private
+  take program, like list statement
+  like hash text, c-abi-record-info
+
+  flex records, like hash text, c-abi-record-info
+    make hash
+
+  walk program
+    take node
+
+    sift node
+      case record-type
+        take name
+        take params
+        take fields
+        take variants
+
+        records.set name
+          make c-abi-record-info
+            bind name
+            bind fields
+            bind is-generic, is-above(params.length, 0)
+            bind has-variants, is-above(variants.length, 0)
+
+      miss void
+
+  back records
+
+task resolve-ffi-type, mark private
+  take given, like type
+  take explicit-width, like text
+  take allow-compound-buffers, like boolean
+  take records, like hash text, c-abi-record-info
+  take emitted-structs, like hash text, c-abi-struct
+  take struct-order, like list text
+  take visiting, like hash text, boolean
+  like c-abi-type-resolution
+
+  sift given
+    case number
+      take width
+
+      flex chosen-width, explicit-width
+
+      case is-absent(chosen-width)
+        save chosen-width, width
+
+      back resolve-integer-width(chosen-width)
+
+    case float
+      back resolve-float-width(explicit-width)
+
+    case boolean
+      back
+        ok-scalar-resolution
+          bind c-type, 'bool'
+          bind rust-ffi-type, 'bool'
+          bind input-cast-template, '__VALUE__'
+          bind output-cast-template, '__VALUE__'
+
+    case string
+      case not(allow-compound-buffers)
+        back
+          failed-type-resolution
+            bind error-code, 'c-abi-struct-heap-text'
+            bind error-message
+              'heap-allocated `text` is not allowed inside a #[repr(C)] struct field'
+            bind error-hint
+              'pass `text` directly as a function parameter (lowered to const uint8_t* ptr, size_t len) or use fixed scalar fields'
+
+      back
+        make c-abi-type-resolution
+          bind ok, true
+          bind kind, 'text'
+          bind c-type, 'FateByteSlice'
+          bind rust-ffi-type, 'FateByteSlice'
+          bind element-c-type, 'uint8_t'
+          bind element-rust-type, 'u8'
+          bind input-cast-template, '__VALUE__'
+          bind output-cast-template, '__VALUE__'
+          bind error-code, ''
+          bind error-message, ''
+          bind error-hint, ''
+
+    case bytes
+      case not(allow-compound-buffers)
+        back
+          failed-type-resolution
+            bind error-code, 'c-abi-struct-heap-bytes'
+            bind error-message
+              'heap-allocated `bytes` is not allowed inside a #[repr(C)] struct field'
+            bind error-hint
+              'pass `bytes` directly as a function parameter (lowered to const uint8_t* ptr, size_t len)'
+
+      back
+        make c-abi-type-resolution
+          bind ok, true
+          bind kind, 'bytes'
+          bind c-type, 'FateByteSlice'
+          bind rust-ffi-type, 'FateByteSlice'
+          bind element-c-type, 'uint8_t'
+          bind element-rust-type, 'u8'
+          bind input-cast-template, '__VALUE__'
+          bind output-cast-template, '__VALUE__'
+          bind error-code, ''
+          bind error-message, ''
+          bind error-hint, ''
+
+    case unit
+      back
+        make c-abi-type-resolution
+          bind ok, true
+          bind kind, 'void'
+          bind c-type, 'void'
+          bind rust-ffi-type, '()'
+          bind element-c-type, ''
+          bind element-rust-type, ''
+          bind input-cast-template, ''
+          bind output-cast-template, ''
+          bind error-code, ''
+          bind error-message, ''
+          bind error-hint, ''
+
+    case function
+      back
+        failed-type-resolution
+          bind error-code, 'c-abi-closure-type'
+          bind error-message
+            'closure or function value cannot cross the C ABI boundary'
+          bind error-hint
+            'replace closures with plain scalar, pointer, slice, or flat #[repr(C)] struct parameters'
+
+    case map
+      back
+        failed-type-resolution
+          bind error-code, 'c-abi-dynamic-map'
+          bind error-message, 'unboxed `hash` map cannot cross the C ABI boundary'
+          bind error-hint
+            'flatten exported data into a `form` struct with FFI-safe fields or pass serialized bytes'
+
+    case array
+      back
+        failed-type-resolution
+          bind error-code, 'c-abi-unboxed-list'
+          bind error-message
+            'unboxed `list` cannot cross the C ABI boundary directly'
+          bind error-hint
+            'use a typed `slice` (const T* ptr, size_t len) or `bytes` buffer across the C ABI boundary'
+
+    case dynamic
+      back
+        failed-type-resolution
+          bind error-code, 'c-abi-dynamic-type'
+          bind error-message
+            'dynamic boxed value cannot cross the C ABI boundary'
+          bind error-hint
+            'replace `dynamic` with a concrete scalar or flat #[repr(C)] form type'
+
+    case unknown
+      back
+        failed-type-resolution
+          bind error-code, 'c-abi-unknown-type'
+          bind error-message
+            'untyped `unknown` value cannot cross the C ABI boundary'
+          bind error-hint
+            'annotate every exported parameter and return type with a concrete FFI-safe type'
+
+    case variable
+      back
+        failed-type-resolution
+          bind error-code, 'c-abi-type-variable'
+          bind error-message
+            'unresolved type variable cannot cross the C ABI boundary'
+          bind error-hint
+            'provide a concrete monomorphic FFI-safe type on every exported task'
+
+    case error
+      back
+        failed-type-resolution
+          bind error-code, 'c-abi-error-type'
+          bind error-message, 'erroneous type cannot cross the C ABI boundary'
+          bind error-hint, 'fix type errors before emitting a C ABI library'
+
+    case named
+      take name
+      take args
+
+      back
+        resolve-named-ffi-type
+          bind name
+          bind args
+          bind allow-compound-buffers
+          bind records
+          bind emitted-structs
+          bind struct-order
+          bind visiting
+
+task resolve-named-ffi-type, mark private
+  take name, like text
+  take args, like list type
+  take allow-compound-buffers, like boolean
+  take records, like hash text, c-abi-record-info
+  take emitted-structs, like hash text, c-abi-struct
+  take struct-order, like list text
+  take visiting, like hash text, boolean
+  like c-abi-type-resolution
+
+  sift name
+    case 'u8'
+    case 'i8'
+    case 'u16'
+    case 'i16'
+    case 'u32'
+    case 'i32'
+    case 'u64'
+    case 'i64'
+    case 'usize'
+    case 'isize'
+      back resolve-integer-width(name)
+    case 'number'
+    case 'integer'
+    case 'size'
+      back resolve-integer-width('i64')
+    case 'f32'
+    case 'f64'
+    case 'float'
+      back resolve-float-width(name)
+
+    case 'boolean'
+      back
+        ok-scalar-resolution
+          bind c-type, 'bool'
+          bind rust-ffi-type, 'bool'
+          bind input-cast-template, '__VALUE__'
+          bind output-cast-template, '__VALUE__'
+
+    case 'text'
+
+    case 'string'
+      back
+        resolve-ffi-type
+          bind given, make type.string
+          bind explicit-width, ''
+          bind allow-compound-buffers
+          bind records
+          bind emitted-structs
+          bind struct-order
+          bind visiting
+
+    case 'bytes'
+      back
+        resolve-ffi-type
+          bind given, make type.bytes
+          bind explicit-width, ''
+          bind allow-compound-buffers
+          bind records
+          bind emitted-structs
+          bind struct-order
+          bind visiting
+
+    case 'void'
+
+    case 'unit'
+      back
+        resolve-ffi-type
+          bind given, make type.unit
+          bind explicit-width, ''
+          bind allow-compound-buffers
+          bind records
+          bind emitted-structs
+          bind struct-order
+          bind visiting
+
+    case 'pointer'
+    case 'const-pointer'
+
+    case 'mut-pointer'
+      firm is-mutable, is-equal(name, 'mut-pointer')
+
+      case is-equal(args.length, 0)
+        fork
+          case is-mutable
+            back
+              make c-abi-type-resolution
+                bind ok, true
+                bind kind, 'pointer'
+                bind c-type, 'void*'
+                bind rust-ffi-type, '*mut std::ffi::c_void'
+                bind element-c-type, 'void'
+                bind element-rust-type, 'std::ffi::c_void'
+                bind input-cast-template, '__VALUE__'
+                bind output-cast-template, '__VALUE__'
+                bind error-code, ''
+                bind error-message, ''
+                bind error-hint, ''
+          miss
+            back
+              make c-abi-type-resolution
+                bind ok, true
+                bind kind, 'pointer'
+                bind c-type, 'const void*'
+                bind rust-ffi-type, '*const std::ffi::c_void'
+                bind element-c-type, 'void'
+                bind element-rust-type, 'std::ffi::c_void'
+                bind input-cast-template, '__VALUE__'
+                bind output-cast-template, '__VALUE__'
+                bind error-code, ''
+                bind error-message, ''
+                bind error-hint, ''
+
+      firm inner
+        resolve-ffi-type
+          bind given, args.get(0)
+          bind explicit-width, ''
+          bind allow-compound-buffers, false
+          bind records
+          bind emitted-structs
+          bind struct-order
+          bind visiting
+
+      case not(inner.ok)
+        back inner
+
+      fork
+        case is-mutable
+          back
+            make c-abi-type-resolution
+              bind ok, true
+              bind kind, 'pointer'
+              bind c-type, '{inner.c-type}*'
+              bind rust-ffi-type, '*mut {inner.rust-ffi-type}'
+              bind element-c-type, inner.c-type
+              bind element-rust-type, inner.rust-ffi-type
+              bind input-cast-template, '__VALUE__'
+              bind output-cast-template, '__VALUE__'
+              bind error-code, ''
+              bind error-message, ''
+              bind error-hint, ''
+        miss
+          back
+            make c-abi-type-resolution
+              bind ok, true
+              bind kind, 'pointer'
+              bind c-type, 'const {inner.c-type}*'
+              bind rust-ffi-type, '*const {inner.rust-ffi-type}'
+              bind element-c-type, inner.c-type
+              bind element-rust-type, inner.rust-ffi-type
+              bind input-cast-template, '__VALUE__'
+              bind output-cast-template, '__VALUE__'
+              bind error-code, ''
+              bind error-message, ''
+              bind error-hint, ''
+
+    case 'slice'
+      case not(allow-compound-buffers)
+        back
+          failed-type-resolution
+            bind error-code, 'c-abi-struct-slice'
+            bind error-message
+              '`slice` is not allowed directly inside a #[repr(C)] value struct field'
+            bind error-hint
+              'pass `slice` as a function parameter (lowered to const T* ptr, size_t len)'
+
+      case is-unequal(args.length, 1)
+        back
+          failed-type-resolution
+            bind error-code, 'c-abi-slice-arity'
+            bind error-message
+              '`slice` across C ABI requires exactly one FFI-safe element type'
+            bind error-hint, 'write `like slice, like u8` or `like slice, like f64`'
+
+      firm element
+        resolve-ffi-type
+          bind given, args.get(0)
+          bind explicit-width, ''
+          bind allow-compound-buffers, false
+          bind records
+          bind emitted-structs
+          bind struct-order
+          bind visiting
+
+      case not(element.ok)
+        back element
+
+      back
+        make c-abi-type-resolution
+          bind ok, true
+          bind kind, 'slice'
+          bind c-type, 'const {element.c-type}*'
+          bind rust-ffi-type, '*const {element.rust-ffi-type}'
+          bind element-c-type, element.c-type
+          bind element-rust-type, element.rust-ffi-type
+          bind input-cast-template, '__VALUE__'
+          bind output-cast-template, '__VALUE__'
+          bind error-code, ''
+          bind error-message, ''
+          bind error-hint, ''
+
+    miss
+      case not(records.has(name))
+        back
+          failed-type-resolution
+            bind error-code, 'c-abi-unsupported-named-type'
+            bind error-message
+              'named type `{name}` is not an FFI-safe C99 type or declared flat `form`'
+            bind error-hint
+              'declare a flat `form` with scalar/struct fields or use C99 scalar, pointer, slice, or text types'
+
+      case visiting.has(name)
+        back
+          failed-type-resolution
+            bind error-code, 'c-abi-recursive-struct'
+            bind error-message
+              'recursive `form` `{name}` has infinite by-value size in C99'
+            bind error-hint
+              'break recursive struct cycles behind an explicit pointer or flatten the exported data'
+
+      firm info, records.get(name)
+
+      case info.is-generic
+        back
+          failed-type-resolution
+            bind error-code, 'c-abi-generic-struct'
+            bind error-message
+              'generic `form` `{name}` cannot be exported directly as a C99 struct'
+            bind error-hint
+              'define a concrete non-generic `form` for the C ABI boundary'
+
+      case info.has-variants
+        back
+          failed-type-resolution
+            bind error-code, 'c-abi-tagged-union'
+            bind error-message
+              'tagged union `form` `{name}` has no automatic C99 ABI layout'
+            bind error-hint
+              'use a flat record `form` with scalar fields or an explicit integer tag plus flat payload'
+
+      case is-equal(info.fields.length, 0)
+        back
+          failed-type-resolution
+            bind error-code, 'c-abi-empty-struct'
+            bind error-message, 'empty `form` `{name}` is invalid in strict C99'
+            bind error-hint, 'add at least one scalar field or pass `void`'
+
+      firm rust-struct-name, pascal(name)
+      firm c-struct-name, rust-struct-name
+
+      case not(emitted-structs.has(name))
+        visiting.set(name, true)
+
+        flex resolved-fields, like list c-abi-field
+          make list
+
+        walk info.fields
+          take field
+
+          firm resolved-field
+            resolve-ffi-type
+              bind given, field.type
+              bind explicit-width, field.width
+              bind allow-compound-buffers, false
+              bind records
+              bind emitted-structs
+              bind struct-order
+              bind visiting
+
+          case not(resolved-field.ok)
+            visiting.remove(name)
+
+            back
+              failed-type-resolution
+                bind error-code, resolved-field.error-code
+                bind error-message
+                  'form `{name}` field `{field.name}`: {resolved-field.error-message}'
+                bind error-hint, resolved-field.error-hint
+
+          firm field-rust-name, snake(field.name)
+
+          firm to-ffi-expr
+            apply-placeholder
+              bind template, resolved-field.output-cast-template
+              bind identifier, 'value.{field-rust-name}'
+
+          firm from-ffi-expr
+            apply-placeholder
+              bind template, resolved-field.input-cast-template
+              bind identifier, 'value.{field-rust-name}'
+
+          resolved-fields.push
+            make c-abi-field
+              bind fate-name, field.name
+              bind rust-name, field-rust-name
+              bind c-name, field-rust-name
+              bind c-type, resolved-field.c-type
+              bind rust-ffi-type, resolved-field.rust-ffi-type
+              bind to-ffi-expression, to-ffi-expr
+              bind from-ffi-expression, from-ffi-expr
+
+        visiting.remove(name)
+
+        emitted-structs.set name
+          make c-abi-struct
+            bind fate-name, name
+            bind c-name, c-struct-name
+            bind rust-name, rust-struct-name
+            bind fields, resolved-fields
+
+        struct-order.push(name)
+
+      back
+        make c-abi-type-resolution
+          bind ok, true
+          bind kind, 'struct'
+          bind c-type, c-struct-name
+          bind rust-ffi-type, rust-struct-name
+          bind element-c-type, ''
+          bind element-rust-type, ''
+          bind input-cast-template, 'super::{rust-struct-name}::from(__VALUE__)'
+          bind output-cast-template, '{rust-struct-name}::from(__VALUE__)'
+          bind error-code, ''
+          bind error-message, ''
+          bind error-hint, ''
+
+# ---- Export signature planning ----
+
+task is-exported-c-abi-task, mark private
+  take is-private, like boolean
+  take is-internal, like boolean
+  take is-stub, like boolean
+  take is-axiom, like boolean
+  take is-theorem, like boolean
+  take is-claim, like boolean
+  take is-tactic, like boolean
+  take is-cast, like boolean
+  take has-method, like boolean
+  like boolean
+
+  back
+    and
+      not(is-private)
+      not(is-internal)
+      not(is-stub)
+      not(is-axiom)
+      not(is-theorem)
+      not(is-claim)
+      not(is-tactic)
+      not(is-cast)
+      not(has-method)
+
+task is-some-method, mark private
+  take given, like maybe method-of
+  like boolean
+
+  sift given
+    case some
+      back true
+    case none
+      back false
+
+task render-c-parameter-list, mark private
+  take fn-spec, like c-abi-function
+  like text
+
+  flex items, like list text
+    make list
+
+  walk fn-spec.parameters
+    take param
+
+    sift param.kind
+      case 'text'
+      case 'bytes'
+        items.push('const uint8_t* {param.c-name}_ptr')
+        items.push('size_t {param.c-name}_len')
+      case 'slice'
+        items.push('const {param.element-c-type}* {param.c-name}_ptr')
+        items.push('size_t {param.c-name}_len')
+      miss items.push('{param.c-type} {param.c-name}')
+
+  case is-unequal(fn-spec.return-kind, 'void')
+    items.push('{fn-spec.return-c-type}* out_result')
+
+  case is-equal(items.length, 0)
+    back 'void'
+
+  back join(items, ', ')
+
+task render-rust-parameter-list, mark private
+  take fn-spec, like c-abi-function
+  like text
+
+  flex items, like list text
+    make list
+
+  walk fn-spec.parameters
+    take param
+
+    sift param.kind
+      case 'text'
+      case 'bytes'
+        items.push('{param.rust-name}_ptr: *const u8')
+        items.push('{param.rust-name}_len: usize')
+      case 'slice'
+        items.push('{param.rust-name}_ptr: *const {param.element-rust-type}')
+        items.push('{param.rust-name}_len: usize')
+      miss items.push('{param.rust-name}: {param.rust-ffi-type}')
+
+  case is-unequal(fn-spec.return-kind, 'void')
+    items.push('out_result: *mut {fn-spec.return-rust-ffi-type}')
+
+  back join(items, ', ')
+
+task render-rust-call-arguments, mark private
+  take fn-spec, like c-abi-function
+  like text
+
+  flex args, like list text
+    make list
+
+  walk fn-spec.parameters
+    take param
+
+    args.push(param.call-expression)
+
+  back join(args, ', ')
+
+# ---- Declarative `lace` templates (C99 header and Rust FFI shims) ----
+
+lace c-abi-struct-header-lace
+  mark private
+  mark indent, 2
+  mark braces, 2
+  take struct-spec, like c-abi-struct
+
+  'typedef struct {{struct-spec.c-name}} {'
+  line
+  indent
+    walk struct-spec.fields
+      take field
+
+      '{{field.c-type}} {{field.c-name}};'
+      line
+  '} {{struct-spec.c-name}};'
+  line
+
+lace c-abi-header-lace
+  mark private
+  mark indent, 2
+  mark braces, 2
+  take library-name, like text
+  take header-guard, like text
+  take uses-byte-slice, like boolean
+  take structs, like list c-abi-struct
+  take functions, like list c-abi-function
+
+  '/* Generated by Fate C ABI library emitter for {{library-name}}. Do not edit manually. */'
+  line
+  '/* Zero-Rc safe Rust FFI boundary: foreign C, C++, Swift, Objective-C, and Python threads */'
+  line
+  '/* may call every exported symbol directly with zero thread registration or runtime init. */'
+  line
+  '#ifndef {{header-guard}}'
+  line
+  '#define {{header-guard}}'
+  line
+  line
+  '#include <stdbool.h>'
+  line
+  '#include <stddef.h>'
+  line
+  '#include <stdint.h>'
+  line
+  line
+  '#ifdef __cplusplus'
+  line
+  'extern "C" {'
+  line
+  '#endif'
+  line
+  line
+  'typedef enum FateStatus {'
+  line
+  indent 'FATE_STATUS_OK = 0,'
+    line
+    'FATE_STATUS_NULL_POINTER = 1,'
+    line
+    'FATE_STATUS_INVALID_UTF8 = 2,'
+    line
+    'FATE_STATUS_PANIC = 3'
+    line
+  '} FateStatus;'
+  line
+  case uses-byte-slice
+    line
+    'typedef struct FateByteSlice {'
+    line
+    indent 'const uint8_t* ptr;', line, 'size_t len;', line
+    '} FateByteSlice;'
+    line
+    line
+    'void fate_free_byte_slice(FateByteSlice slice);'
+    line
+  walk structs
+    take struct-spec
+
+    line
+
+    lace c-abi-struct-header-lace
+      bind struct-spec, struct-spec
+  walk functions
+    take fn-spec
+
+    line
+    'FateStatus {{fn-spec.c-symbol}}({{render-c-parameter-list(fn-spec)}});'
+    line
+  line
+  '#ifdef __cplusplus'
+  line
+  '}'
+  line
+  '#endif'
+  line
+  line
+  '#endif /* {{header-guard}} */'
+  line
+
+lace c-abi-rust-struct-lace
+  mark private
+  mark indent, 2
+  mark braces, 2
+  take struct-spec, like c-abi-struct
+
+  '#[repr(C)]'
+  line
+  '#[derive(Debug, Clone, Copy, PartialEq)]'
+  line
+  'pub struct {{struct-spec.rust-name}} {'
+  line
+  indent
+    walk struct-spec.fields
+      take field
+
+      'pub {{field.rust-name}}: {{field.rust-ffi-type}},'
+      line
+  '}'
+  line
+  'impl From<super::{{struct-spec.rust-name}}> for {{struct-spec.rust-name}} {'
+  line
+  indent 'fn from(value: super::{{struct-spec.rust-name}}) -> Self {'
+    line
+    indent 'Self {', line
+      indent
+        walk struct-spec.fields
+          take field
+
+          '{{field.rust-name}}: {{field.to-ffi-expression}},'
+          line
+      '}'
+      line
+    '}'
+    line
+  '}'
+  line
+  'impl From<{{struct-spec.rust-name}}> for super::{{struct-spec.rust-name}} {'
+  line
+  indent 'fn from(value: {{struct-spec.rust-name}}) -> Self {', line
+    indent 'Self {', line
+      indent
+        walk struct-spec.fields
+          take field
+
+          '{{field.rust-name}}: {{field.from-ffi-expression}},'
+          line
+      '}'
+      line
+    '}'
+    line
+  '}'
+  line
+
+lace c-abi-rust-parameter-prelude-lace
+  mark private
+  mark indent, 2
+  mark braces, 2
+  take param, like c-abi-parameter
+
+  case is-equal(param.kind, 'text')
+    'if {{param.rust-name}}_len > 0 && {{param.rust-name}}_ptr.is_null() {'
+    line
+    indent 'return FateStatus::NullPointer;', line
+    '}'
+    line
+    'let {{param.rust-name}}_slice: &[u8] = if {{param.rust-name}}_len == 0 {'
+    line
+    indent '&[]', line
+    '} else {'
+    line
+
+    indent 'unsafe { std::slice::from_raw_parts({{param.rust-name}}_ptr, {{param.rust-name}}_len) }'
+      line
+
+    '};'
+    line
+    'let {{param.rust-name}}_owned = match std::str::from_utf8({{param.rust-name}}_slice) {'
+    line
+
+    indent 'Ok(valid) => valid.to_owned(),'
+      line
+      'Err(_) => return FateStatus::InvalidUtf8,'
+      line
+
+    '};'
+    line
+  case is-equal(param.kind, 'bytes')
+    'if {{param.rust-name}}_len > 0 && {{param.rust-name}}_ptr.is_null() {'
+    line
+    indent 'return FateStatus::NullPointer;', line
+    '}'
+    line
+    'let {{param.rust-name}}_owned: Vec<u8> = if {{param.rust-name}}_len == 0 {'
+    line
+    indent 'Vec::new()', line
+    '} else {'
+    line
+
+    indent 'unsafe { std::slice::from_raw_parts({{param.rust-name}}_ptr, {{param.rust-name}}_len) }.to_vec()'
+      line
+
+    '};'
+    line
+  case is-equal(param.kind, 'slice')
+    'if {{param.rust-name}}_len > 0 && {{param.rust-name}}_ptr.is_null() {'
+    line
+    indent 'return FateStatus::NullPointer;', line
+    '}'
+    line
+    'let {{param.rust-name}}_slice: &[{{param.element-rust-type}}] = if {{param.rust-name}}_len == 0 {'
+    line
+    indent '&[]', line
+    '} else {'
+    line
+
+    indent 'unsafe { std::slice::from_raw_parts({{param.rust-name}}_ptr, {{param.rust-name}}_len) }'
+      line
+
+    '};'
+    line
+
+lace c-abi-rust-function-lace
+  mark private
+  mark indent, 2
+  mark braces, 2
+  take fn-spec, like c-abi-function
+
+  '#[no_mangle]'
+  line
+  'pub extern "C" fn {{fn-spec.c-symbol}}({{render-rust-parameter-list(fn-spec)}}) -> FateStatus {'
+  line
+  indent
+    case is-unequal(fn-spec.return-kind, 'void')
+      'if out_result.is_null() {'
+      line
+      indent 'return FateStatus::NullPointer;', line
+      '}'
+      line
+    walk fn-spec.parameters
+      take param
+
+      lace c-abi-rust-parameter-prelude-lace
+        bind param, param
+    'match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {'
+    line
+    indent 'super::{{fn-spec.rust-target-name}}({{render-rust-call-arguments(fn-spec)}})'
+      line
+    '})) {'
+    line
+    indent
+      fork
+        case is-equal(fn-spec.return-kind, 'void')
+          'Ok(_) => FateStatus::Ok,'
+          line
+        case is-equal(fn-spec.return-kind, 'text')
+          'Ok(value) => {'
+          line
+
+          indent 'let boxed = value.into_bytes().into_boxed_slice();'
+            line
+            'let len = boxed.len();'
+            line
+            'let ptr = Box::into_raw(boxed) as *const u8;'
+            line
+            'unsafe { *out_result = FateByteSlice {len}; }'
+            line
+            'FateStatus::Ok'
+            line
+
+          '}'
+          line
+        case is-equal(fn-spec.return-kind, 'bytes')
+          'Ok(value) => {'
+          line
+
+          indent 'let boxed = value.into_boxed_slice();'
+            line
+            'let len = boxed.len();'
+            line
+            'let ptr = Box::into_raw(boxed) as *const u8;'
+            line
+            'unsafe { *out_result = FateByteSlice {len}; }'
+            line
+            'FateStatus::Ok'
+            line
+
+          '}'
+          line
+        miss
+          'Ok(value) => {'
+          line
+
+          indent 'unsafe { *out_result = {{fn-spec.return-conversion}}; }'
+            line
+            'FateStatus::Ok'
+            line
+
+          '}'
+          line
+      'Err(_) => FateStatus::Panic,'
+      line
+    '}'
+    line
+  '}'
+  line
+
+lace c-abi-rust-wrapper-lace
+  mark private
+  mark indent, 2
+  mark braces, 2
+  take library-name, like text
+  take uses-byte-slice, like boolean
+  take structs, like list c-abi-struct
+  take functions, like list c-abi-function
+
+  '// Generated by Fate C ABI library emitter for {{library-name}}.'
+  line
+  '// Zero-Rc safe Rust FFI boundary: foreign threads may call exported symbols'
+  line
+  '// directly with zero thread registration or runtime initialization.'
+  line
+  '#[allow(dead_code, unused_imports, clippy::not_unsafe_ptr_arg_deref)]'
+  line
+  'pub mod c_abi {'
+  line
+  indent '#[repr(C)]', line
+    '#[derive(Debug, Clone, Copy, PartialEq, Eq)]'
+    line
+    'pub enum FateStatus {'
+    line
+    indent 'Ok = 0,'
+      line
+      'NullPointer = 1,'
+      line
+      'InvalidUtf8 = 2,'
+      line
+      'Panic = 3,'
+      line
+    '}'
+    line
+    case uses-byte-slice
+      line
+      '#[repr(C)]'
+      line
+      '#[derive(Debug, Clone, Copy)]'
+      line
+      'pub struct FateByteSlice {'
+      line
+      indent 'pub ptr: *const u8,', line, 'pub len: usize,', line
+      '}'
+      line
+      line
+      '#[no_mangle]'
+      line
+      'pub extern "C" fn fate_free_byte_slice(slice: FateByteSlice) {'
+      line
+
+      indent 'if !slice.ptr.is_null() {'
+        line
+        indent 'let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {'
+          line
+          indent 'unsafe {'
+            line
+            indent 'let raw = std::ptr::slice_from_raw_parts_mut(slice.ptr as *mut u8, slice.len);'
+              line
+              'drop(Box::from_raw(raw));'
+              line
+            '}'
+            line
+          '}));'
+          line
+        '}'
+        line
+
+      '}'
+      line
+    walk structs
+      take struct-spec
+
+      line
+
+      lace c-abi-rust-struct-lace
+        bind struct-spec, struct-spec
+    walk functions
+      take fn-spec
+
+      line
+
+      lace c-abi-rust-function-lace
+        bind fn-spec, fn-spec
+  '}'
+  line
+
+lace c-abi-combined-rust-library-lace
+  mark private
+  mark braces, 2
+  take base-rust-source, like text
+  take wrapper-rust-source, like text
+
+  '{{base-rust-source}}'
+  line
+  line
+  '{{wrapper-rust-source}}'
+
+# ---- Public emission entrypoints ----
+
+# Validate every exported task and referenced flat form in
+# `program` and emit both the C99 header and Rust `c_abi`
+# wrapper module via declarative `lace` templates. Fails closed
+# with explicit diagnostics when any exported signature is not C
+# ABI safe.
+task emit-c-abi-bundle
+  take program, like list statement
+  take library-name, like text
+  take symbol-prefix, like text
+    fall ''
+  like c-abi-bundle
+
+  firm clean-library, sanitize-c-identifier(library-name)
+  firm header-guard, make-header-guard(clean-library)
+  firm records, collect-program-records(program)
+
+  flex diagnostics, like list c-abi-diagnostic
+    make list
+
+  flex emitted-structs, like hash text, c-abi-struct
+    make hash
+
+  flex struct-order, like list text
+    make list
+
+  flex visiting, like hash text, boolean
+    make hash
+
+  flex functions, like list c-abi-function
+    make list
+
+  flex uses-byte-slice, false
+
+  walk program
+    take node
+
+    sift node
+      case function
+        take name
+        take params
+        take result
+        take result-width
+        take generics
+        take async, name is-async
+        take private, name is-private
+        take internal, name is-internal
+        take stub, name is-stub
+        take axiom, name is-axiom
+        take theorem, name is-theorem
+        take claim, name is-claim
+        take is-tactic
+        take is-cast
+        take method
+        take declared-capabilities
+
+        firm has-method, is-some-method(method)
+
+        firm exported
+          is-exported-c-abi-task
+            bind is-private
+            bind is-internal
+            bind is-stub
+            bind is-axiom
+            bind is-theorem
+            bind is-claim
+            bind is-tactic
+            bind is-cast
+            bind has-method
+
+        case not(exported)
+          turn next
+
+        flex function-ok, true
+
+        case is-above(generics.length, 0)
+          save function-ok, false
+
+          push-diagnostic
+            bind diagnostics
+            bind symbol, name
+            bind code, 'c-abi-generic-task'
+            bind message
+              'exported task `{name}` has generic type parameters and cannot cross the C ABI'
+            bind hint, 'export a concrete monomorphic wrapper task instead'
+
+        case is-async
+          save function-ok, false
+
+          push-diagnostic
+            bind diagnostics
+            bind symbol, name
+            bind code, 'c-abi-async-task'
+            bind message
+              'exported task `{name}` is `mark async` and cannot cross the synchronous C ABI'
+            bind hint
+              'export a synchronous task or drive async work inside an explicit runtime handle'
+
+        case is-above(declared-capabilities.length, 0)
+          save function-ok, false
+          firm capability-list, join(declared-capabilities, ', ')
+
+          push-diagnostic
+            bind diagnostics
+            bind symbol, name
+            bind code, 'c-abi-capability-task'
+            bind message
+              'exported task `{name}` requires capabilities ({capability-list}) and cannot be exported directly across the C ABI'
+            bind hint
+              'provide concrete capability handlers inside a pure wrapper task before exporting'
+
+        flex resolved-params, like list c-abi-parameter
+          make list
+
+        walk params
+          take param
+
+          case param.rest
+            save function-ok, false
+
+            push-diagnostic
+              bind diagnostics
+              bind symbol, name
+              bind code, 'c-abi-variadic-parameter'
+              bind message
+                'exported task `{name}` parameter `{param.name}` uses `mark rest` variadic list'
+              bind hint
+                'replace variadic parameters with an explicit `(ptr, len)` slice'
+
+            turn next
+
+          sift param.type
+            case none
+              save function-ok, false
+
+              push-diagnostic
+                bind diagnostics
+                bind symbol, name
+                bind code, 'c-abi-untyped-parameter'
+                bind message
+                  'exported task `{name}` parameter `{param.name}` lacks an explicit FFI-safe type'
+                bind hint
+                  'add `like <type>` to every parameter of an exported C ABI task'
+
+            case some
+              take param-type
+
+              firm resolved
+                resolve-ffi-type
+                  bind given, param-type
+                  bind explicit-width, param.width
+                  bind allow-compound-buffers, true
+                  bind records
+                  bind emitted-structs
+                  bind struct-order
+                  bind visiting
+
+              fork
+                case not(resolved.ok)
+                  save function-ok, false
+
+                  push-diagnostic
+                    bind diagnostics
+                    bind symbol, name
+                    bind code, resolved.error-code
+                    bind message
+                      'exported task `{name}` parameter `{param.name}`: {resolved.error-message}'
+                    bind hint, resolved.error-hint
+                miss
+                  firm param-rust-name, snake(param.name)
+
+                  flex call-expr
+                    apply-placeholder
+                      bind template, resolved.input-cast-template
+                      bind identifier, param-rust-name
+
+                  sift resolved.kind
+                    case 'text'
+                    case 'bytes'
+                      save call-expr, '{param-rust-name}_owned'
+                    case 'slice'
+                      save call-expr, '{param-rust-name}_slice'
+                    miss void
+
+                  resolved-params.push
+                    make c-abi-parameter
+                      bind fate-name, param.name
+                      bind c-name, param-rust-name
+                      bind rust-name, param-rust-name
+                      bind kind, resolved.kind
+                      bind c-type, resolved.c-type
+                      bind rust-ffi-type, resolved.rust-ffi-type
+                      bind element-c-type, resolved.element-c-type
+                      bind element-rust-type, resolved.element-rust-type
+                      bind call-expression, call-expr
+
+        flex resolved-return
+          make c-abi-type-resolution
+            bind ok, true
+            bind kind, 'void'
+            bind c-type, 'void'
+            bind rust-ffi-type, '()'
+            bind element-c-type, ''
+            bind element-rust-type, ''
+            bind input-cast-template, ''
+            bind output-cast-template, ''
+            bind error-code, ''
+            bind error-message, ''
+            bind error-hint, ''
+
+        sift result
+          case none
+            void
+
+          case some
+            take return-type
+
+            save resolved-return
+              resolve-ffi-type
+                bind given, return-type
+                bind explicit-width, result-width
+                bind allow-compound-buffers, true
+                bind records
+                bind emitted-structs
+                bind struct-order
+                bind visiting
+
+            case not(resolved-return.ok)
+              save function-ok, false
+
+              push-diagnostic
+                bind diagnostics
+                bind symbol, name
+                bind code, resolved-return.error-code
+                bind message
+                  'exported task `{name}` return type: {resolved-return.error-message}'
+                bind hint, resolved-return.error-hint
+
+            case is-equal(resolved-return.kind, 'slice')
+              save function-ok, false
+
+              push-diagnostic
+                bind diagnostics
+                bind symbol, name
+                bind code, 'c-abi-borrowed-slice-return'
+                bind message
+                  'exported task `{name}` cannot return a borrowed `slice` across C ABI'
+                bind hint
+                  'return `bytes`, `text`, a flat #[repr(C)] struct, or write into a caller-owned buffer'
+
+        case function-ok
+          case
+            or
+              is-equal(resolved-return.kind, 'text')
+              is-equal(resolved-return.kind, 'bytes')
+
+            save uses-byte-slice, true
+
+          firm return-conv
+            apply-placeholder
+              bind template, resolved-return.output-cast-template
+              bind identifier, 'value'
+
+          functions.push
+            make c-abi-function
+              bind fate-name, name
+              bind rust-target-name, snake(name)
+              bind c-symbol, make-c-symbol(symbol-prefix, name)
+              bind parameters, resolved-params
+              bind return-kind, resolved-return.kind
+              bind return-c-type, resolved-return.c-type
+              bind return-rust-ffi-type, resolved-return.rust-ffi-type
+              bind return-conversion, return-conv
+
+      miss void
+
+  case
+    and
+      is-equal(diagnostics.length, 0)
+      is-equal(functions.length, 0)
+
+    push-diagnostic
+      bind diagnostics
+      bind symbol, clean-library
+      bind code, 'c-abi-no-exports'
+      bind message
+        'library `{clean-library}` declares zero exported C ABI tasks'
+      bind hint
+        'declare at least one top-level non-private synchronous capability-free `task` with FFI-safe types'
+
+  case is-above(diagnostics.length, 0)
+    back
+      make c-abi-bundle
+        bind ok, false
+        bind library-name, clean-library
+        bind header-guard
+        bind header-source, ''
+        bind rust-wrapper-source, ''
+        bind diagnostics
+        bind structs, make list
+        bind functions, make list
+        bind uses-byte-slice, false
+
+  flex ordered-structs, like list c-abi-struct
+    make list
+
+  walk struct-order
+    take struct-name
+
+    ordered-structs.push(emitted-structs.get(struct-name))
+
+  firm header-source
+    lace c-abi-header-lace
+      bind library-name, clean-library
+      bind header-guard
+      bind uses-byte-slice
+      bind structs, ordered-structs
+      bind functions
+
+  firm rust-wrapper-source
+    lace c-abi-rust-wrapper-lace
+      bind library-name, clean-library
+      bind uses-byte-slice
+      bind structs, ordered-structs
+      bind functions
+
+  back
+    make c-abi-bundle
+      bind ok, true
+      bind library-name, clean-library
+      bind header-guard
+      bind header-source
+      bind rust-wrapper-source
+      bind diagnostics
+      bind structs, ordered-structs
+      bind functions
+      bind uses-byte-slice
+
+# Combine a base emitted Rust module with its `c_abi` wrapper
+# module via declarative `lace` (zero string-concat loops).
+task combine-rust-module-with-c-abi
+  take base-rust-source, like text
+  take wrapper-rust-source, like text
+  like text
+
+  back
+    lace c-abi-combined-rust-library-lace
+      bind base-rust-source
+      bind wrapper-rust-source

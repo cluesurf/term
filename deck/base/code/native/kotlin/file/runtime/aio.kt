@@ -1,5 +1,5 @@
 // Asynchronous filesystem runtime for the kotlin target: java.nio.file and java.nio.channels, each call HANDED BACK
-// (the design notes). `termLoop.handBack` runs the blocking call
+// (the design notes). `fateLoop.handBack` runs the blocking call
 // on the runtime's pool of 4 daemon threads and resumes the waiting coroutine ON THE LOOP THREAD with its answer, so
 // a read that blocks (a FIFO, a slow disk) stalls no other job, and no two jobs ever run at once. No kotlinx:
 // `Dispatchers.IO` resumed the coroutine on the IO thread, off the loop.
@@ -66,7 +66,7 @@ object aio {
   // the refusal first (refusal.kt), then the text, decoded as node's readFile decodes: a byte that is not UTF-8 is
   // U+FFFD. The channel's opening is the `open` step and the reads the `read` step, as node names them: a folder
   // opens and its read is refused
-  suspend fun fileRead(path: String): MutableList<String> = termLoop.handBack {
+  suspend fun fileRead(path: String): MutableList<String> = fateLoop.handBack {
     readWholeText(path)
   }
 
@@ -97,7 +97,7 @@ object aio {
     }
   }
 
-  suspend fun fileReadBytes(path: String): ByteArray = termLoop.handBack {
+  suspend fun fileReadBytes(path: String): ByteArray = fateLoop.handBack {
     try {
       Files.readAllBytes(at(path))
     } catch (error: kotlin.Exception) {
@@ -107,7 +107,7 @@ object aio {
 
   // runtime-include: refusal.kt
 
-  suspend fun fileWrite(path: String, data: String): MutableList<String> = termLoop.handBack {
+  suspend fun fileWrite(path: String, data: String): MutableList<String> = fateLoop.handBack {
     writeWhole(path, data.toByteArray(Charsets.UTF_8))
   }
 
@@ -140,7 +140,7 @@ object aio {
   }
 
   suspend fun fileWriteBytes(path: String, data: ByteArray) {
-    termLoop.handBack {
+    fateLoop.handBack {
       try {
         Files.write(at(path), data)
       } catch (error: kotlin.Exception) {
@@ -150,7 +150,7 @@ object aio {
   }
 
   suspend fun fileAppend(path: String, data: String) {
-    termLoop.handBack {
+    fateLoop.handBack {
       try {
         Files.write(
           at(path),
@@ -166,7 +166,7 @@ object aio {
 
   // `deep` copies a directory tree; without it this is the single-file copy node's copyFile means
   suspend fun fileCopy(from: String, to: String, deep: Boolean) {
-    termLoop.handBack {
+    fateLoop.handBack {
       try {
         if (deep) {
           copyTree(at(from), at(to))
@@ -195,7 +195,7 @@ object aio {
   }
 
   suspend fun fileMove(from: String, to: String) {
-    termLoop.handBack {
+    fateLoop.handBack {
       try {
         Files.move(at(from), at(to), StandardCopyOption.REPLACE_EXISTING)
       } catch (error: kotlin.Exception) {
@@ -207,7 +207,7 @@ object aio {
   // `deep` removes a directory tree. Without it a directory is still removed when empty, so `remove` means the
   // same thing on a file and on a directory, the way node's `rm` does.
   suspend fun fileRemove(path: String, deep: Boolean) {
-    termLoop.handBack {
+    fateLoop.handBack {
       try {
         if (deep) {
           removeTree(at(path))
@@ -233,7 +233,7 @@ object aio {
   }
 
   // an empty `kind` asks only whether the path exists; "file", "directory" and "link" ask what it is
-  suspend fun fileTest(path: String, kind: String): Boolean = termLoop.handBack {
+  suspend fun fileTest(path: String, kind: String): Boolean = fateLoop.handBack {
     try {
       when (kind) {
         "" -> Files.exists(at(path))
@@ -250,7 +250,7 @@ object aio {
   // ---- link ----
 
   suspend fun linkMake(from: String, to: String, hard: Boolean) {
-    termLoop.handBack {
+    fateLoop.handBack {
       try {
         if (hard) {
           Files.createLink(at(to), at(from))
@@ -263,7 +263,7 @@ object aio {
     }
   }
 
-  suspend fun linkRead(path: String): String = termLoop.handBack {
+  suspend fun linkRead(path: String): String = fateLoop.handBack {
     try {
       Files.readSymbolicLink(at(path)).toString()
     } catch (error: kotlin.Exception) {
@@ -274,7 +274,7 @@ object aio {
   // ---- permission and owner ----
 
   // the raw unix mode, falling back cleanly to java.io.File permission flags on Windows NTFS / Android storage
-  suspend fun permissionRead(path: String): Long = termLoop.handBack {
+  suspend fun permissionRead(path: String): Long = fateLoop.handBack {
     try {
       var mode = 0L
 
@@ -307,7 +307,7 @@ object aio {
   }
 
   suspend fun permissionWrite(path: String, mode: Long) {
-    termLoop.handBack {
+    fateLoop.handBack {
       try {
         // the low nine bits as the octal string PosixFilePermissions parses
         val octal = java.lang.Long.toOctalString(mode and 0x1ffL).padStart(3, '0')
@@ -337,7 +337,7 @@ object aio {
     return out.toString()
   }
 
-  suspend fun ownerUser(path: String): Long = termLoop.handBack {
+  suspend fun ownerUser(path: String): Long = fateLoop.handBack {
     try {
       (Files.getAttribute(at(path), "unix:uid") as Number).toLong()
     } catch (_: Throwable) {
@@ -345,7 +345,7 @@ object aio {
     }
   }
 
-  suspend fun ownerGroup(path: String): Long = termLoop.handBack {
+  suspend fun ownerGroup(path: String): Long = fateLoop.handBack {
     try {
       (Files.getAttribute(at(path), "unix:gid") as Number).toLong()
     } catch (_: Throwable) {
@@ -354,7 +354,7 @@ object aio {
   }
 
   suspend fun ownerWrite(path: String, user: Long, group: Long) {
-    termLoop.handBack {
+    fateLoop.handBack {
       try {
         Files.setAttribute(at(path), "unix:uid", user.toInt())
         Files.setAttribute(at(path), "unix:gid", group.toInt())
@@ -367,7 +367,7 @@ object aio {
   // ---- temporary ----
 
   suspend fun temporaryMake(kind: String, prefix: String, suffix: String): String =
-    termLoop.handBack {
+    fateLoop.handBack {
       try {
         if (kind == "directory") {
           Files.createTempDirectory(prefix).toString()
@@ -394,7 +394,7 @@ object aio {
     create: Boolean,
     append: Boolean,
     clear: Boolean,
-  ): Handle = termLoop.handBack {
+  ): Handle = fateLoop.handBack {
     if (!read && !write) {
       return@handBack Handle(null, 0L, false, refusal = invalidOpenRefusal("read or write must be true"))
     }
@@ -425,7 +425,7 @@ object aio {
   }
 
   suspend fun handleClose(file: Handle) {
-    termLoop.handBack {
+    fateLoop.handBack {
       val channel: FileChannel?
       synchronized(file) {
         file.refusal = carried()
@@ -445,7 +445,7 @@ object aio {
     }
   }
 
-  suspend fun handleRead(file: Handle, size: Long): String = termLoop.handBack {
+  suspend fun handleRead(file: Handle, size: Long): String = fateLoop.handBack {
     synchronized(file) {
       file.refusal = carried()
       val channel = file.channel
@@ -483,7 +483,7 @@ object aio {
     }
   }
 
-  suspend fun handleReadBytes(file: Handle, size: Long): ByteArray = termLoop.handBack {
+  suspend fun handleReadBytes(file: Handle, size: Long): ByteArray = fateLoop.handBack {
     synchronized(file) {
       file.refusal = carried()
       val channel = file.channel
@@ -506,7 +506,7 @@ object aio {
     }
   }
 
-  suspend fun handleWrite(file: Handle, data: String): Long = termLoop.handBack {
+  suspend fun handleWrite(file: Handle, data: String): Long = fateLoop.handBack {
     synchronized(file) {
       file.refusal = carried()
       val channel = file.channel
@@ -537,7 +537,7 @@ object aio {
 
   // `frame` is "start" (absolute), "relative" (from the cursor) or "end" (back from the end)
   suspend fun handleSeek(file: Handle, offset: Long, frame: String) {
-    termLoop.handBack {
+    fateLoop.handBack {
       synchronized(file) {
         file.refusal = carried()
         val channel = file.channel
@@ -561,7 +561,7 @@ object aio {
   }
 
   suspend fun handleFlush(file: Handle) {
-    termLoop.handBack {
+    fateLoop.handBack {
       synchronized(file) {
         file.refusal = carried()
         val channel = file.channel
@@ -579,7 +579,7 @@ object aio {
   }
 
   suspend fun handleClear(file: Handle, size: Long) {
-    termLoop.handBack {
+    fateLoop.handBack {
       synchronized(file) {
         file.refusal = carried()
         val channel = file.channel
@@ -602,7 +602,7 @@ object aio {
   // ---- streams ----
 
   suspend fun readerOpen(path: String, start: Long, size: Long): Reader =
-    termLoop.handBack {
+    fateLoop.handBack {
       val channel = try {
         FileChannel.open(at(path), kotlin.collections.setOf(StandardOpenOption.READ))
       } catch (error: Throwable) {
@@ -614,7 +614,7 @@ object aio {
   // the next chunk, or the empty text at the end of the stream (or of the window). A chunk ends before an incomplete
   // character, held in `tail` for the next one; at the end the held bytes are flushed (as U+FFFD, being incomplete).
   // A chunk that decoded to nothing while bytes were read reads on, so the empty text only ever means the end
-  suspend fun readerNext(stream: Reader): String = termLoop.handBack {
+  suspend fun readerNext(stream: Reader): String = fateLoop.handBack {
     synchronized(stream) {
       val channel = stream.channel ?: return@handBack ""
       try {
@@ -651,7 +651,7 @@ object aio {
     }
   }
 
-  suspend fun readerNextBytes(stream: Reader): ByteArray = termLoop.handBack {
+  suspend fun readerNextBytes(stream: Reader): ByteArray = fateLoop.handBack {
     synchronized(stream) {
       val channel = stream.channel ?: return@handBack ByteArray(0)
       try {
@@ -673,7 +673,7 @@ object aio {
   }
 
   suspend fun readerClose(stream: Reader) {
-    termLoop.handBack {
+    fateLoop.handBack {
       val channel: FileChannel?
       synchronized(stream) {
         channel = stream.channel
@@ -690,7 +690,7 @@ object aio {
     }
   }
 
-  suspend fun writerOpen(path: String, append: Boolean): Writer = termLoop.handBack {
+  suspend fun writerOpen(path: String, append: Boolean): Writer = fateLoop.handBack {
     val options = kotlin.collections.mutableSetOf(StandardOpenOption.WRITE, StandardOpenOption.CREATE)
 
     if (!append) options.add(StandardOpenOption.TRUNCATE_EXISTING)
@@ -700,7 +700,7 @@ object aio {
   }
 
   suspend fun writerPush(stream: Writer, data: String) {
-    termLoop.handBack {
+    fateLoop.handBack {
       try {
         val bytes = data.toByteArray(Charsets.UTF_8)
         val count = stream.channel.write(java.nio.ByteBuffer.wrap(bytes), stream.at)
@@ -712,7 +712,7 @@ object aio {
   }
 
   suspend fun writerClose(stream: Writer) {
-    termLoop.handBack {
+    fateLoop.handBack {
       try {
         stream.channel.close()
       } catch (error: kotlin.Exception) {

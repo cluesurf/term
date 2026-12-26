@@ -1,0 +1,305 @@
+# Native CLI entrypoint for `repo-audit`.
+#
+# This is the sole module in the project that wires read-only OS
+# filesystem access into the narrow `source-reader` capability.
+# Analysis (`scan.fate`) and reporting (`report.fate`) stay
+# pure.
+
+load @fate/base/console
+  find error
+  find log
+
+load @fate/base/file/blocking
+  find entry-kind
+  find exists, name path-exists
+  find list, name read-directory-entries
+  find path-entry
+  find read, name read-disk-text
+
+load @fate/base/list
+  find list
+  find sort
+
+load @fate/base/ordering
+  find from-texts
+
+load @fate/base/path
+  find join, name join-path
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find ends-with
+  find split
+
+load ./report
+  find output-format
+  find parse-output-format
+  find render-audit-report
+
+load ./scan
+  find audit-failure
+  find audit-policy
+  find audit-report
+  find audit-repository
+  find make-audit-failure
+  find make-audit-policy
+  find source-reader
+
+# Directory names skipped during deterministic read-only walks.
+task is-ignored-directory, mark private
+  take entry-name, like text
+  like boolean
+
+  back
+    or
+      is-same(entry-name, '.git')
+      is-same(entry-name, '.base')
+      is-same(entry-name, 'node_modules')
+      is-same(entry-name, 'target')
+      is-same(entry-name, 'host')
+      is-same(entry-name, 'tmp')
+
+task collect-disk-fate-paths, mark private
+  take root-directory, like text
+  take relative-prefix, like text
+  take remaining-depth, like number
+  lead is-minimum(remaining-depth, 0)
+  fall remaining-depth
+  like list text
+
+  flex collected, like list text
+    make list
+
+  flex current-directory, root-directory
+
+  case is-present(relative-prefix)
+    save current-directory, join-path(root-directory, relative-prefix)
+
+  firm entries, read-directory-entries(current-directory)
+
+  walk entries
+    take entry
+
+    firm child-relative
+      fork
+        case is-present(relative-prefix)
+          '{relative-prefix}/{entry.name}'
+        miss
+          entry.name
+
+    sift entry.kind
+      case file
+        case ends-with(entry.name, '.fate')
+          collected.push(child-relative)
+
+      case directory
+        case is-above(remaining-depth, 0)
+          case not(is-ignored-directory(entry.name))
+            firm nested-paths
+              collect-disk-fate-paths
+                bind root-directory
+                bind relative-prefix, child-relative
+                bind remaining-depth, subtract(remaining-depth, 1)
+
+            walk nested-paths
+              take nested-path
+
+              collected.push(nested-path)
+
+      case link
+        turn next
+      case other
+        turn next
+
+  back collected
+
+# Read-only OS filesystem adapter implementing `source-reader`.
+form disk-source-reader
+  link base-directory, like text
+  wear source-reader
+    task list-source-paths
+      take self
+      take root-path, like text
+      take maximum-depth, like number
+      like result list(text), audit-failure
+
+      case is-below(maximum-depth, 0)
+        back
+          make error
+            bind value
+              make-audit-failure
+                bind reason-code, 'invalid-maximum-depth'
+                bind target-path, root-path
+                bind detail, 'maximum-depth must be zero or greater'
+
+      case not(path-exists(root-path))
+        back
+          make error
+            bind value
+              make-audit-failure
+                bind reason-code, 'missing-root-path'
+                bind target-path, root-path
+                bind detail, 'target directory does not exist'
+
+      firm collected
+        collect-disk-fate-paths
+          bind root-directory, root-path
+          bind relative-prefix, ''
+          bind remaining-depth, maximum-depth
+
+      back
+        make okay
+          bind value, sort(collected, from-texts)
+    task read-source-text
+      take self
+      take file-path, like text
+      like result text, audit-failure
+
+      firm full-path, join-path(self.base-directory, file-path)
+
+      case not(path-exists(full-path))
+        back
+          make error
+            bind value
+              make-audit-failure
+                bind reason-code, 'missing-source-file'
+                bind target-path, file-path
+                bind detail, 'source file cannot be read'
+
+      back
+        make okay
+          bind value, read-disk-text(full-path)
+
+task parse-capability-list, mark private
+  take raw-capabilities, like text
+  like list text
+
+  flex parsed, like list text
+    make list
+
+  case is-absent(raw-capabilities)
+    back parsed
+
+  walk split(raw-capabilities, ',')
+    take segment
+
+    firm cleaned, segment.trim()
+
+    case is-present(cleaned)
+      parsed.push(cleaned)
+
+  back parsed
+
+# Execute the repository capability audit and print the chosen
+# `lace` report. Returns 0 when clean, 1 on strict policy
+# violations, and 2 on invalid arguments or read defects.
+task run-audit-command
+  take target-path, like text
+  take format, like text
+  take maximum-files, like number
+  take maximum-depth, like number
+  take strict, like boolean
+  take allowed-capabilities, like text
+  like number
+
+  firm format-outcome, parse-output-format(format)
+
+  sift format-outcome
+    case error
+      take value, name format-failure
+
+      error 'repo-audit [{format-failure.reason-code}]: {format-failure.detail}'
+      back 2
+
+    case okay
+      take value, name resolved-format
+
+      case is-maximum(maximum-files, 0)
+        error 'repo-audit [invalid-maximum-files]: maximum-files must exceed zero'
+        back 2
+
+      case is-below(maximum-depth, 0)
+        error 'repo-audit [invalid-maximum-depth]: maximum-depth cannot be negative'
+        back 2
+
+      firm policy
+        make-audit-policy
+          bind maximum-files
+          bind maximum-depth
+          bind forbid-unsafe, true
+          bind forbid-inline-host, true
+          bind require-structured-halt, true
+          bind allowed-capabilities, parse-capability-list(allowed-capabilities)
+
+      firm reader
+        make disk-source-reader
+          bind base-directory, target-path
+
+      firm outcome
+        audit-repository
+          bind reader
+          bind root-path, target-path
+          bind policy
+
+      sift outcome
+        case error
+          take value, name failure
+
+          firm reason, failure.reason-code
+          firm target, failure.target-path
+          firm detail, failure.detail
+
+          error 'repo-audit [{reason}] ({target}): {detail}'
+          back 2
+
+        case okay
+          take value, name report
+
+          log render-audit-report(report, resolved-format)
+
+          firm failed-strict, and(strict, is-above(report.violation-count, 0))
+
+          case failed-strict
+            back 1
+
+          back 0
+
+# Audit a Fate codebase for capabilities, contracts, and policy
+# rules
+hook repo-audit
+  # Directory containing `.fate` source files
+  slot target-path
+    like text
+    fall '.'
+
+  # Report output format
+  take format
+    code 'F'
+    like text
+    take markdown
+    take json
+    fall 'markdown'
+
+  # Maximum number of `.fate` files scanned in one run
+  take maximum-files
+    like number
+    fall 500
+
+  # Maximum nested directory depth below the target directory
+  take maximum-depth
+    like number
+    fall 8
+
+  # Exit with status code 1 when any policy violation is found
+  take strict
+    like boolean
+    fall false
+
+  # Comma-separated list of permitted capability names
+  take allowed-capabilities
+    like text
+    fall ''
+
+  task run-audit-command

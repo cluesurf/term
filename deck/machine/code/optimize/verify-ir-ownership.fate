@@ -1,0 +1,1713 @@
+# Independent Pre-Codegen IR Ownership, Lifetime, and Drop
+# Verifier for `@fate/machine`.
+#
+# Re-checks 14 low-level ownership, initialization, loan,
+# region, and drop invariants independently of the front-end
+# checker immediately before machine code generation:
+#
+#   1.  `initialized-before-read`: definite initialization across
+#       all reachable incoming paths before any read.
+#   2.  `no-use-after-move`: zero reads, moves, or loans after an
+#       owned slot has been moved without re-initialization.
+#   3.  `no-double-drop`: zero drops of already-dropped, moved, or
+#       uninitialized slots.
+#   4.  `no-drop-while-loaned`: zero drops or overwrites while any
+#       shared or exclusive loan targets the slot.
+#   5.  `exclusive-loan-disjointness`: exclusive mutable loans
+#       never overlap any shared or exclusive loan on the same
+#       slot.
+#   6.  `no-write-through-shared-loan`: zero mutations of a slot
+#       holding an active shared loan.
+#   7.  `loan-target-initialized`: every loan target must be live
+#       and definitely initialized.
+#   8.  `loan-end-matches-active`: every `end-loan` closes an
+#       active, currently open loan identifier.
+#   9.  `no-dangling-loan-at-exit`: zero loans left open when a
+#       block returns.
+#   10. `drop-order-lifo`: explicit drops within the same region
+#       preserve reverse-initialization (LIFO) order.
+#   11. `no-escaping-stack-region`: zero local stack-region
+#       references returned or stored into an outliving region.
+#   12. `no-owned-resource-leak`: every initialized non-copy owned
+#       slot is moved, returned, or dropped before function exit.
+#   13. `merge-state-compatibility`: CFG join points intersect
+#       definite initialization conservatively and reject
+#       conflicting exclusive loans.
+#   14. `region-nesting-well-formed`: balanced `enter-region` and
+#       `exit-region` nesting with valid per-slot region depths.
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/machine/optimize/validation
+  find combine-validation-verdicts
+  find make-mismatch-verdict
+  find make-valid-verdict
+  find validation-verdict
+
+load @fate/machine/tir/form
+  find tir-block
+  find tir-function
+  find tir-instruction
+  find tir-module
+  find tir-op
+  find tir-terminator
+  find tir-type
+
+# Copyability and ownership discipline of one IR slot.
+form ownership-slot-kind
+  case owned-resource
+  case copy-scalar
+  case stack-reference
+
+# Shared vs exclusive mutable loan discipline.
+form ownership-loan-kind
+  case shared-loan
+  case exclusive-loan
+
+# Declaration of one stack or value slot inside an ownership-IR
+# function.
+form ownership-ir-slot
+  link slot-id, like number
+  link name, like text
+  link slot-kind, like ownership-slot-kind
+  link region-depth, like number
+  link initially-initialized, like boolean
+  link points-to-stack-region, like boolean
+  link target-region-depth, like number
+
+# Low-level ownership-relevant IR operation.
+form ownership-ir-op
+  case initialize-slot
+    link slot-id, like number
+  case read-slot
+    link slot-id, like number
+  case write-slot
+    link slot-id, like number
+  case move-slot
+    link source-slot-id, like number
+    link destination-slot-id, like number
+  case drop-slot
+    link slot-id, like number
+  case begin-loan
+    link loan-id, like number
+    link slot-id, like number
+    link loan-kind, like ownership-loan-kind
+  case end-loan
+    link loan-id, like number
+  case enter-region
+    link region-depth, like number
+  case exit-region
+    link region-depth, like number
+  case store-reference-to-outer
+    link source-slot-id, like number
+    link target-region-depth, like number
+  case derive-stack-reference
+    link target-slot-id, like number
+    link source-slot-id, like number
+  case noop
+
+# Single instruction inside an ownership-IR basic block.
+form ownership-ir-instruction
+  link instruction-index, like number
+  link op, like ownership-ir-op
+
+# Control-flow terminator for an ownership-IR basic block.
+form ownership-ir-terminator
+  case return-void
+  case return-slot
+    link slot-id, like number
+  case jump-block
+    link target-block-id, like number
+  case branch-blocks
+    link then-block-id, like number
+    link else-block-id, like number
+  case switch-blocks
+    link target-block-ids, like list number
+  case unreachable-end
+
+# Basic block in an ownership-IR function.
+form ownership-ir-block
+  link block-id, like number
+  link label, like text
+  link instructions, like list ownership-ir-instruction
+  link terminator, like ownership-ir-terminator
+
+# Complete ownership-annotated CFG function for pre-codegen
+# verification.
+form ownership-ir-function
+  link name, like text
+  link slots, like list ownership-ir-slot
+  link blocks, like list ownership-ir-block
+  link enforce-lifo-drops, like boolean
+
+# Detailed diagnostic report returned alongside
+# `validation-verdict`.
+form ownership-verification-report
+  link verdict, like validation-verdict
+  link invariants-checked, like number
+  link failed-invariant, like text
+  link checked-blocks, like number
+  link checked-instructions, like number
+
+# Lifecycle state code for one slot: 0 = uninitialized, 1 =
+# live, 2 = moved, 3 = dropped.
+form ownership-block-state, mark private
+  link initialized-state, like hash number, number
+  link shared-loan-counts, like hash number, number
+  link exclusive-loan-counts, like hash number, number
+  link active-loan-slot, like hash number, number
+  link active-loan-exclusive, like hash number, boolean
+  link stack-reference-origin, like hash number, number
+  link live-init-order, like list number
+  link current-region-depth, like number
+
+# Step result carrying updated block state and fail-closed
+# verdict.
+form ownership-step-outcome, mark private
+  link state, like ownership-block-state
+  link verdict, like validation-verdict
+  link failed-invariant, like text
+
+# ---- Private Clone & State Helpers ----
+
+task clone-number-hash, mark private
+  take source, like hash number, number
+  like hash number, number
+
+  flex copy, like hash number, number
+    make hash
+
+  walk source.keys()
+    take key
+
+    copy.set(key, source.get-or(key, 0))
+
+  back copy
+
+task clone-boolean-hash, mark private
+  take source, like hash number, boolean
+  like hash number, boolean
+
+  flex copy, like hash number, boolean
+    make hash
+
+  walk source.keys()
+    take key
+
+    copy.set(key, source.get-or(key, false))
+
+  back copy
+
+task clone-number-list, mark private
+  take source, like list number
+  like list number
+
+  flex copy, like list number
+    make list
+
+  walk source
+    take value
+
+    copy.push(value)
+
+  back copy
+
+task remove-number-from-list, mark private
+  take source, like list number
+  take target, like number
+  like list number
+
+  flex updated, like list number
+    make list
+
+  walk source
+    take value
+
+    case is-different(value, target)
+      updated.push(value)
+
+  back updated
+
+task clone-block-state, mark private
+  take state, like ownership-block-state
+  like ownership-block-state
+
+  back
+    make ownership-block-state
+      bind initialized-state, clone-number-hash(state.initialized-state)
+      bind shared-loan-counts, clone-number-hash(state.shared-loan-counts)
+      bind exclusive-loan-counts
+        clone-number-hash(state.exclusive-loan-counts)
+      bind active-loan-slot, clone-number-hash(state.active-loan-slot)
+      bind active-loan-exclusive
+        clone-boolean-hash(state.active-loan-exclusive)
+      bind stack-reference-origin
+        clone-number-hash(state.stack-reference-origin)
+      bind live-init-order, clone-number-list(state.live-init-order)
+      bind current-region-depth, state.current-region-depth
+
+task slot-is-owned, mark private
+  take slot, like ownership-ir-slot
+  like boolean
+
+  sift slot.slot-kind
+    case owned-resource
+      back true
+    case copy-scalar
+      back false
+    case stack-reference
+      back false
+
+task build-entry-state, mark private
+  take slots, like list ownership-ir-slot
+  like ownership-block-state
+
+  flex init-state, like hash number, number
+    make hash
+
+  flex shared-counts, like hash number, number
+    make hash
+
+  flex exclusive-counts, like hash number, number
+    make hash
+
+  flex loan-slot, like hash number, number
+    make hash
+
+  flex loan-exclusive, like hash number, boolean
+    make hash
+
+  flex ref-origin, like hash number, number
+    make hash
+
+  flex init-order, like list number
+    make list
+
+  walk slots
+    take slot
+
+    shared-counts.set(slot.slot-id, 0)
+    exclusive-counts.set(slot.slot-id, 0)
+
+    fork
+      case slot.initially-initialized
+        init-state.set(slot.slot-id, 1)
+
+        case slot-is-owned(slot)
+          init-order.push(slot.slot-id)
+      miss
+        init-state.set(slot.slot-id, 0)
+
+    case slot.points-to-stack-region
+      ref-origin.set(slot.slot-id, slot.target-region-depth)
+
+  back
+    make ownership-block-state
+      bind initialized-state, init-state
+      bind shared-loan-counts, shared-counts
+      bind exclusive-loan-counts, exclusive-counts
+      bind active-loan-slot, loan-slot
+      bind active-loan-exclusive, loan-exclusive
+      bind stack-reference-origin, ref-origin
+      bind live-init-order, init-order
+      bind current-region-depth, 0
+
+task fail-step, mark private
+  take state, like ownership-block-state
+  take invariant-name, like text
+  take reason, like text
+  take block-id, like number
+  take instruction-index, like number
+  like ownership-step-outcome
+
+  firm verdict
+    make-mismatch-verdict
+      bind reason
+      bind block-id
+      bind instruction-index
+
+  back
+    make ownership-step-outcome
+      bind state
+      bind verdict
+      bind failed-invariant, invariant-name
+
+task pass-step, mark private
+  take state, like ownership-block-state
+  like ownership-step-outcome
+
+  back
+    make ownership-step-outcome
+      bind state
+      bind verdict, make-valid-verdict()
+      bind failed-invariant, ''
+
+# Compute conservative fail-closed join of two predecessor block
+# states (`merge-state-compatibility`, invariant #13).
+task merge-block-states, mark private
+  take first, like ownership-block-state
+  take second, like ownership-block-state
+  take slots, like list ownership-ir-slot
+  take block-id, like number
+  like ownership-step-outcome
+
+  case
+    is-different(first.current-region-depth, second.current-region-depth)
+
+    back
+      fail-step
+        bind state, first
+        bind invariant-name, 'region-nesting-well-formed'
+        bind reason
+          'region depth mismatch at join block {block-id}: {first.current-region-depth} vs {second.current-region-depth}'
+        bind block-id
+        bind instruction-index, 0
+
+  flex merged-init, like hash number, number
+    make hash
+
+  flex merged-shared, like hash number, number
+    make hash
+
+  flex merged-exclusive, like hash number, number
+    make hash
+
+  flex merged-ref-origin, like hash number, number
+    make hash
+
+  walk slots
+    take slot
+
+    firm sid, slot.slot-id
+    firm left-state, first.initialized-state.get-or(sid, 0)
+    firm right-state, second.initialized-state.get-or(sid, 0)
+
+    # Definite initialization requires live (1) on BOTH incoming
+    # paths; moved (2) dominates dropped (3) and uninitialized
+    # (0).
+    fork
+      case
+        and
+          is-same(left-state, 1)
+          is-same(right-state, 1)
+
+        merged-init.set(sid, 1)
+      case
+        or
+          is-same(left-state, 2)
+          is-same(right-state, 2)
+
+        merged-init.set(sid, 2)
+      case
+        or
+          is-same(left-state, 3)
+          is-same(right-state, 3)
+
+        merged-init.set(sid, 3)
+      miss
+        merged-init.set(sid, 0)
+
+    firm left-shared, first.shared-loan-counts.get-or(sid, 0)
+    firm right-shared, second.shared-loan-counts.get-or(sid, 0)
+    firm left-excl, first.exclusive-loan-counts.get-or(sid, 0)
+    firm right-excl, second.exclusive-loan-counts.get-or(sid, 0)
+
+    firm max-shared
+      fork
+        case is-above(left-shared, right-shared)
+          left-shared
+        miss
+          right-shared
+
+    firm max-excl
+      fork
+        case is-above(left-excl, right-excl)
+          left-excl
+        miss
+          right-excl
+
+    firm conflicting-exclusive
+      and
+        is-above(max-excl, 0)
+        or
+          is-above(max-shared, 0)
+          is-different(left-excl, right-excl)
+
+    case conflicting-exclusive
+      back
+        fail-step
+          bind state, first
+          bind invariant-name, 'merge-state-compatibility'
+          bind reason
+            'conflicting exclusive loan state on slot {sid} at join block {block-id}'
+          bind block-id
+          bind instruction-index, 0
+
+    merged-shared.set(sid, max-shared)
+    merged-exclusive.set(sid, max-excl)
+
+    firm left-origin, first.stack-reference-origin.get-or(sid, 0)
+    firm right-origin, second.stack-reference-origin.get-or(sid, 0)
+
+    firm deepest-origin
+      fork
+        case is-above(left-origin, right-origin)
+          left-origin
+        miss
+          right-origin
+
+    case is-above(deepest-origin, 0)
+      merged-ref-origin.set(sid, deepest-origin)
+
+  flex merged-loan-slot, clone-number-hash(first.active-loan-slot)
+  flex merged-loan-excl, clone-boolean-hash(first.active-loan-exclusive)
+
+  walk second.active-loan-slot.keys()
+    take loan-id
+
+    case not(merged-loan-slot.has(loan-id))
+      merged-loan-slot.set loan-id, second.active-loan-slot.get-or(loan-id, 0)
+
+      merged-loan-excl.set loan-id
+        second.active-loan-exclusive.get-or(loan-id, false)
+
+  flex merged-order, like list number
+    make list
+
+  walk first.live-init-order
+    take sid
+
+    case is-same(merged-init.get-or(sid, 0), 1)
+      merged-order.push(sid)
+
+  firm next-state
+    make ownership-block-state
+      bind initialized-state, merged-init
+      bind shared-loan-counts, merged-shared
+      bind exclusive-loan-counts, merged-exclusive
+      bind active-loan-slot, merged-loan-slot
+      bind active-loan-exclusive, merged-loan-excl
+      bind stack-reference-origin, merged-ref-origin
+      bind live-init-order, merged-order
+      bind current-region-depth, first.current-region-depth
+
+  back pass-step(next-state)
+
+task states-equal, mark private
+  take first, like ownership-block-state
+  take second, like ownership-block-state
+  take slots, like list ownership-ir-slot
+  like boolean
+
+  case
+    is-different(first.current-region-depth, second.current-region-depth)
+    back false
+
+  case
+    is-different first.active-loan-slot.length
+      second.active-loan-slot.length
+
+    back false
+
+  walk slots
+    take slot
+
+    firm sid, slot.slot-id
+
+    case
+      is-different first.initialized-state.get-or(sid, 0)
+        second.initialized-state.get-or(sid, 0)
+
+      back false
+
+    case
+      is-different first.shared-loan-counts.get-or(sid, 0)
+        second.shared-loan-counts.get-or(sid, 0)
+
+      back false
+
+    case
+      is-different first.exclusive-loan-counts.get-or(sid, 0)
+        second.exclusive-loan-counts.get-or(sid, 0)
+
+      back false
+
+    case
+      is-different first.stack-reference-origin.get-or(sid, 0)
+        second.stack-reference-origin.get-or(sid, 0)
+
+      back false
+
+  back true
+
+# Execute one ownership-IR instruction abstractly, checking
+# invariants #1 through #14 fail-closed.
+task step-ownership-instruction, mark private
+  take state, like ownership-block-state
+  take instruction, like ownership-ir-instruction
+  take slot-by-id, like hash number, ownership-ir-slot
+  take enforce-lifo-drops, like boolean
+  take block-id, like number
+  like ownership-step-outcome
+
+  firm next, clone-block-state(state)
+  firm idx, instruction.instruction-index
+
+  sift instruction.op
+    case initialize-slot
+      take slot-id
+
+      case not(slot-by-id.has(slot-id))
+        back
+          fail-step
+            bind state, next
+            bind invariant-name, 'region-nesting-well-formed'
+            bind reason, 'initialize-slot references unknown slot {slot-id}'
+            bind block-id
+            bind instruction-index, idx
+
+      firm shared-n, next.shared-loan-counts.get-or(slot-id, 0)
+      firm excl-n, next.exclusive-loan-counts.get-or(slot-id, 0)
+
+      case or(is-above(shared-n, 0), is-above(excl-n, 0))
+        back
+          fail-step
+            bind state, next
+            bind invariant-name, 'no-drop-while-loaned'
+            bind reason, 'cannot re-initialize loaned slot {slot-id}'
+            bind block-id
+            bind instruction-index, idx
+
+      firm slot-info
+        slot-by-id.get-or slot-id
+          make ownership-ir-slot
+            bind slot-id
+            bind name, ''
+            bind slot-kind, make ownership-slot-kind.copy-scalar
+            bind region-depth, 0
+            bind initially-initialized, false
+            bind points-to-stack-region, false
+            bind target-region-depth, 0
+
+      next.initialized-state.set(slot-id, 1)
+
+      flex updated-order
+        remove-number-from-list(next.live-init-order, slot-id)
+
+      case slot-is-owned(slot-info)
+        updated-order.push(slot-id)
+
+      firm updated-state
+        make ownership-block-state
+          bind initialized-state, next.initialized-state
+          bind shared-loan-counts, next.shared-loan-counts
+          bind exclusive-loan-counts, next.exclusive-loan-counts
+          bind active-loan-slot, next.active-loan-slot
+          bind active-loan-exclusive, next.active-loan-exclusive
+          bind stack-reference-origin, next.stack-reference-origin
+          bind live-init-order, updated-order
+          bind current-region-depth, next.current-region-depth
+
+      back pass-step(updated-state)
+
+    case read-slot
+      take slot-id
+
+      firm status, next.initialized-state.get-or(slot-id, 0)
+
+      case is-same(status, 2)
+        back
+          fail-step
+            bind state, next
+            bind invariant-name, 'no-use-after-move'
+            bind reason, 'use-after-move reading slot {slot-id} in block {block-id}'
+            bind block-id
+            bind instruction-index, idx
+
+      case is-same(status, 3)
+        back
+          fail-step
+            bind state, next
+            bind invariant-name, 'initialized-before-read'
+            bind reason, 'use-after-drop reading slot {slot-id} in block {block-id}'
+            bind block-id
+            bind instruction-index, idx
+
+      case is-different(status, 1)
+        back
+          fail-step
+            bind state, next
+            bind invariant-name, 'initialized-before-read'
+            bind reason, 'read of uninitialized slot {slot-id} in block {block-id}'
+            bind block-id
+            bind instruction-index, idx
+
+      back pass-step(next)
+
+    case write-slot
+      take slot-id
+
+      firm shared-n, next.shared-loan-counts.get-or(slot-id, 0)
+
+      case is-above(shared-n, 0)
+        back
+          fail-step
+            bind state, next
+            bind invariant-name, 'no-write-through-shared-loan'
+            bind reason, 'cannot mutate slot {slot-id} while shared loan is active'
+            bind block-id
+            bind instruction-index, idx
+
+      next.initialized-state.set(slot-id, 1)
+      back pass-step(next)
+
+    case move-slot
+      take source-slot-id
+      take destination-slot-id
+
+      firm src-status, next.initialized-state.get-or(source-slot-id, 0)
+
+      case is-same(src-status, 2)
+        back
+          fail-step
+            bind state, next
+            bind invariant-name, 'no-use-after-move'
+            bind reason, 'double move of already-moved slot {source-slot-id}'
+            bind block-id
+            bind instruction-index, idx
+
+      case is-different(src-status, 1)
+        back
+          fail-step
+            bind state, next
+            bind invariant-name, 'initialized-before-read'
+            bind reason
+              'cannot move uninitialized or dropped slot {source-slot-id}'
+            bind block-id
+            bind instruction-index, idx
+
+      firm src-shared, next.shared-loan-counts.get-or(source-slot-id, 0)
+      firm src-excl, next.exclusive-loan-counts.get-or(source-slot-id, 0)
+
+      case
+        or
+          is-above(src-shared, 0)
+          is-above(src-excl, 0)
+
+        back
+          fail-step
+            bind state, next
+            bind invariant-name, 'no-drop-while-loaned'
+            bind reason, 'cannot move loaned slot {source-slot-id}'
+            bind block-id
+            bind instruction-index, idx
+
+      next.initialized-state.set(source-slot-id, 2)
+      next.initialized-state.set(destination-slot-id, 1)
+
+      firm src-origin, next.stack-reference-origin.get-or(source-slot-id, 0)
+
+      case is-above(src-origin, 0)
+        next.stack-reference-origin.set(destination-slot-id, src-origin)
+
+      flex order-after
+        remove-number-from-list(next.live-init-order, source-slot-id)
+
+      case slot-by-id.has(destination-slot-id)
+        firm dest-info
+          slot-by-id.get-or destination-slot-id
+            make ownership-ir-slot
+              bind slot-id, destination-slot-id
+              bind name, ''
+              bind slot-kind, make ownership-slot-kind.copy-scalar
+              bind region-depth, 0
+              bind initially-initialized, false
+              bind points-to-stack-region, false
+              bind target-region-depth, 0
+
+        case slot-is-owned(dest-info)
+          save order-after
+            remove-number-from-list(order-after, destination-slot-id)
+
+          order-after.push(destination-slot-id)
+
+      firm moved-state
+        make ownership-block-state
+          bind initialized-state, next.initialized-state
+          bind shared-loan-counts, next.shared-loan-counts
+          bind exclusive-loan-counts, next.exclusive-loan-counts
+          bind active-loan-slot, next.active-loan-slot
+          bind active-loan-exclusive, next.active-loan-exclusive
+          bind stack-reference-origin, next.stack-reference-origin
+          bind live-init-order, order-after
+          bind current-region-depth, next.current-region-depth
+
+      back pass-step(moved-state)
+
+    case drop-slot
+      take slot-id
+
+      firm status, next.initialized-state.get-or(slot-id, 0)
+
+      case is-same(status, 3)
+        back
+          fail-step
+            bind state, next
+            bind invariant-name, 'no-double-drop'
+            bind reason
+              'double-drop detected on slot {slot-id} in block {block-id}'
+            bind block-id
+            bind instruction-index, idx
+
+      case is-same(status, 2)
+        back
+          fail-step
+            bind state, next
+            bind invariant-name, 'no-double-drop'
+            bind reason, 'drop of already-moved slot {slot-id} in block {block-id}'
+            bind block-id
+            bind instruction-index, idx
+
+      case is-different(status, 1)
+        back
+          fail-step
+            bind state, next
+            bind invariant-name, 'no-double-drop'
+            bind reason, 'drop of uninitialized slot {slot-id} in block {block-id}'
+            bind block-id
+            bind instruction-index, idx
+
+      firm drop-shared, next.shared-loan-counts.get-or(slot-id, 0)
+      firm drop-excl, next.exclusive-loan-counts.get-or(slot-id, 0)
+
+      case
+        or
+          is-above(drop-shared, 0)
+          is-above(drop-excl, 0)
+
+        back
+          fail-step
+            bind state, next
+            bind invariant-name, 'no-drop-while-loaned'
+            bind reason, 'cannot drop slot {slot-id} while active loans remain'
+            bind block-id
+            bind instruction-index, idx
+
+      # Invariant #10: LIFO drop order within the same region
+      # scope.
+      case
+        and
+          enforce-lifo-drops
+          is-above(next.live-init-order.length, 0)
+
+        firm expected-top
+          next.live-init-order.get(subtract(next.live-init-order.length, 1))
+
+        case is-different(expected-top, slot-id)
+          firm fallback-slot
+            make ownership-ir-slot
+              bind slot-id
+              bind name, ''
+              bind slot-kind, make ownership-slot-kind.owned-resource
+              bind region-depth, 0
+              bind initially-initialized, false
+              bind points-to-stack-region, false
+              bind target-region-depth, 0
+
+          firm top-info, slot-by-id.get-or(expected-top, fallback-slot)
+          firm cur-info, slot-by-id.get-or(slot-id, fallback-slot)
+
+          case is-same(top-info.region-depth, cur-info.region-depth)
+            back
+              fail-step
+                bind state, next
+                bind invariant-name, 'drop-order-lifo'
+                bind reason
+                  'non-LIFO drop of slot {slot-id}: expected younger live slot {expected-top} first'
+                bind block-id
+                bind instruction-index, idx
+
+      next.initialized-state.set(slot-id, 3)
+
+      firm order-after-drop
+        remove-number-from-list(next.live-init-order, slot-id)
+
+      firm dropped-state
+        make ownership-block-state
+          bind initialized-state, next.initialized-state
+          bind shared-loan-counts, next.shared-loan-counts
+          bind exclusive-loan-counts, next.exclusive-loan-counts
+          bind active-loan-slot, next.active-loan-slot
+          bind active-loan-exclusive, next.active-loan-exclusive
+          bind stack-reference-origin, next.stack-reference-origin
+          bind live-init-order, order-after-drop
+          bind current-region-depth, next.current-region-depth
+
+      back pass-step(dropped-state)
+
+    case begin-loan
+      take loan-id
+      take slot-id
+      take loan-kind
+
+      firm target-status, next.initialized-state.get-or(slot-id, 0)
+
+      case is-same(target-status, 2)
+        back
+          fail-step
+            bind state, next
+            bind invariant-name, 'no-use-after-move'
+            bind reason, 'cannot loan moved slot {slot-id}'
+            bind block-id
+            bind instruction-index, idx
+
+      case is-different(target-status, 1)
+        back
+          fail-step
+            bind state, next
+            bind invariant-name, 'loan-target-initialized'
+            bind reason, 'cannot loan uninitialized or dropped slot {slot-id}'
+            bind block-id
+            bind instruction-index, idx
+
+      case next.active-loan-slot.has(loan-id)
+        back
+          fail-step
+            bind state, next
+            bind invariant-name, 'loan-end-matches-active'
+            bind reason, 'duplicate active loan identifier {loan-id}'
+            bind block-id
+            bind instruction-index, idx
+
+      firm cur-shared, next.shared-loan-counts.get-or(slot-id, 0)
+      firm cur-excl, next.exclusive-loan-counts.get-or(slot-id, 0)
+
+      sift loan-kind
+        case exclusive-loan
+          case
+            or
+              is-above(cur-shared, 0)
+              is-above(cur-excl, 0)
+
+            back
+              fail-step
+                bind state, next
+                bind invariant-name, 'exclusive-loan-disjointness'
+                bind reason
+                  'exclusive mutable loan {loan-id} conflicts with active loan on slot {slot-id}'
+                bind block-id
+                bind instruction-index, idx
+
+          next.exclusive-loan-counts.set(slot-id, add(cur-excl, 1))
+          next.active-loan-slot.set(loan-id, slot-id)
+          next.active-loan-exclusive.set(loan-id, true)
+
+          back pass-step(next)
+
+        case shared-loan
+          case is-above(cur-excl, 0)
+            back
+              fail-step
+                bind state, next
+                bind invariant-name, 'exclusive-loan-disjointness'
+                bind reason
+                  'shared loan {loan-id} conflicts with active exclusive loan on slot {slot-id}'
+                bind block-id
+                bind instruction-index, idx
+
+          next.shared-loan-counts.set(slot-id, add(cur-shared, 1))
+          next.active-loan-slot.set(loan-id, slot-id)
+          next.active-loan-exclusive.set(loan-id, false)
+
+          back pass-step(next)
+
+    case end-loan
+      take loan-id
+
+      case not(next.active-loan-slot.has(loan-id))
+        back
+          fail-step
+            bind state, next
+            bind invariant-name, 'loan-end-matches-active'
+            bind reason, 'end-loan for inactive or unknown loan {loan-id}'
+            bind block-id
+            bind instruction-index, idx
+
+      firm owner-slot, next.active-loan-slot.get-or(loan-id, 0)
+      firm was-excl, next.active-loan-exclusive.get-or(loan-id, false)
+
+      next.active-loan-slot.remove(loan-id)
+      next.active-loan-exclusive.remove(loan-id)
+
+      fork
+        case was-excl
+          firm prev-e, next.exclusive-loan-counts.get-or(owner-slot, 1)
+
+          next.exclusive-loan-counts.set(owner-slot, subtract(prev-e, 1))
+        miss
+          firm prev-s, next.shared-loan-counts.get-or(owner-slot, 1)
+
+          next.shared-loan-counts.set(owner-slot, subtract(prev-s, 1))
+
+      back pass-step(next)
+
+    case enter-region
+      take region-depth
+
+      case is-different(region-depth, add(next.current-region-depth, 1))
+        back
+          fail-step
+            bind state, next
+            bind invariant-name, 'region-nesting-well-formed'
+            bind reason
+              'enter-region expected depth {add(next.current-region-depth, 1)}, got {region-depth}'
+            bind block-id
+            bind instruction-index, idx
+
+      firm entered-state
+        make ownership-block-state
+          bind initialized-state, next.initialized-state
+          bind shared-loan-counts, next.shared-loan-counts
+          bind exclusive-loan-counts, next.exclusive-loan-counts
+          bind active-loan-slot, next.active-loan-slot
+          bind active-loan-exclusive, next.active-loan-exclusive
+          bind stack-reference-origin, next.stack-reference-origin
+          bind live-init-order, next.live-init-order
+          bind current-region-depth, region-depth
+
+      back pass-step(entered-state)
+
+    case exit-region
+      take region-depth
+
+      case
+        or
+          is-maximum(next.current-region-depth, 0)
+          is-different(region-depth, next.current-region-depth)
+
+        back
+          fail-step
+            bind state, next
+            bind invariant-name, 'region-nesting-well-formed'
+            bind reason
+              'exit-region depth {region-depth} does not match open depth {next.current-region-depth}'
+            bind block-id
+            bind instruction-index, idx
+
+      firm exited-state
+        make ownership-block-state
+          bind initialized-state, next.initialized-state
+          bind shared-loan-counts, next.shared-loan-counts
+          bind exclusive-loan-counts, next.exclusive-loan-counts
+          bind active-loan-slot, next.active-loan-slot
+          bind active-loan-exclusive, next.active-loan-exclusive
+          bind stack-reference-origin, next.stack-reference-origin
+          bind live-init-order, next.live-init-order
+          bind current-region-depth, subtract(next.current-region-depth, 1)
+
+      back pass-step(exited-state)
+
+    case derive-stack-reference
+      take target-slot-id
+      take source-slot-id
+
+      firm src-status, next.initialized-state.get-or(source-slot-id, 0)
+
+      case is-different(src-status, 1)
+        back
+          fail-step
+            bind state, next
+            bind invariant-name, 'loan-target-initialized'
+            bind reason
+              'cannot derive stack reference from unlive slot {source-slot-id}'
+            bind block-id
+            bind instruction-index, idx
+
+      firm fallback-source
+        make ownership-ir-slot
+          bind slot-id, source-slot-id
+          bind name, ''
+          bind slot-kind, make ownership-slot-kind.copy-scalar
+          bind region-depth, 1
+          bind initially-initialized, true
+          bind points-to-stack-region, false
+          bind target-region-depth, 0
+
+      firm source-slot, slot-by-id.get-or(source-slot-id, fallback-source)
+
+      firm origin-depth
+        fork
+          case is-above(source-slot.region-depth, 0)
+            source-slot.region-depth
+          miss
+            1
+
+      next.initialized-state.set(target-slot-id, 1)
+      next.stack-reference-origin.set(target-slot-id, origin-depth)
+
+      back pass-step(next)
+
+    case store-reference-to-outer
+      take source-slot-id
+      take target-region-depth
+
+      firm origin-depth, next.stack-reference-origin.get-or(source-slot-id, 0)
+
+      case is-above(origin-depth, target-region-depth)
+        back
+          fail-step
+            bind state, next
+            bind invariant-name, 'no-escaping-stack-region'
+            bind reason
+              'stack reference in slot {source-slot-id} (region {origin-depth}) escapes into outer region {target-region-depth}'
+            bind block-id
+            bind instruction-index, idx
+
+      back pass-step(next)
+
+    case noop
+      back pass-step(next)
+
+task check-exit-invariants, mark private
+  take state, like ownership-block-state
+  take slots, like list ownership-ir-slot
+  take returned-slot-id, like number
+  take has-returned-slot, like boolean
+  take block-id, like number
+  take terminator-index, like number
+  like ownership-step-outcome
+
+  # Invariant #14: all regions closed before exit.
+  case is-above(state.current-region-depth, 0)
+    back
+      fail-step
+        bind state
+        bind invariant-name, 'region-nesting-well-formed'
+        bind reason
+          'function exits block {block-id} with unclosed region depth {state.current-region-depth}'
+        bind block-id
+        bind instruction-index, terminator-index
+
+  # Invariant #9: zero dangling active loans at exit.
+  case is-above(state.active-loan-slot.length, 0)
+    back
+      fail-step
+        bind state
+        bind invariant-name, 'no-dangling-loan-at-exit'
+        bind reason
+          'function exits block {block-id} with {state.active-loan-slot.length} active loans'
+        bind block-id
+        bind instruction-index, terminator-index
+
+  # Invariant #1, #2, #11 on returned slot.
+  case has-returned-slot
+    firm ret-status, state.initialized-state.get-or(returned-slot-id, 0)
+
+    case is-same(ret-status, 2)
+      back
+        fail-step
+          bind state
+          bind invariant-name, 'no-use-after-move'
+          bind reason, 'cannot return already-moved slot {returned-slot-id}'
+          bind block-id
+          bind instruction-index, terminator-index
+
+    case is-different(ret-status, 1)
+      back
+        fail-step
+          bind state
+          bind invariant-name, 'initialized-before-read'
+          bind reason
+            'cannot return uninitialized or dropped slot {returned-slot-id}'
+          bind block-id
+          bind instruction-index, terminator-index
+
+    firm ref-depth, state.stack-reference-origin.get-or(returned-slot-id, 0)
+
+    case is-above(ref-depth, 0)
+      back
+        fail-step
+          bind state
+          bind invariant-name, 'no-escaping-stack-region'
+          bind reason
+            'returning slot {returned-slot-id} leaks stack-region reference (depth {ref-depth})'
+          bind block-id
+          bind instruction-index, terminator-index
+
+  # Invariant #12: zero leaked owned resources on normal return.
+  walk slots
+    take slot
+
+    case slot-is-owned(slot)
+      firm is-returned
+        and
+          has-returned-slot
+          is-same(slot.slot-id, returned-slot-id)
+
+      firm status, state.initialized-state.get-or(slot.slot-id, 0)
+
+      case and(not(is-returned), is-same(status, 1))
+        back
+          fail-step
+            bind state
+            bind invariant-name, 'no-owned-resource-leak'
+            bind reason
+              'owned slot {slot.slot-id} ({slot.name}) leaked without drop or move at exit block {block-id}'
+            bind block-id
+            bind instruction-index, terminator-index
+
+  back pass-step(state)
+
+task terminator-successor-ids, mark private
+  take terminator, like ownership-ir-terminator
+  like list number
+
+  flex out, like list number
+    make list
+
+  sift terminator
+    case return-void
+      back out
+    case return-slot
+      back out
+    case unreachable-end
+      back out
+
+    case jump-block
+      take target-block-id
+
+      out.push(target-block-id)
+      back out
+
+    case branch-blocks
+      take then-block-id
+      take else-block-id
+
+      out.push(then-block-id)
+      out.push(else-block-id)
+
+      back out
+
+    case switch-blocks
+      take target-block-ids
+      back target-block-ids
+
+# ---- Public Pre-Codegen Ownership Verifier Entry Points ----
+
+# Independently verify all 14 low-level ownership,
+# initialization, loan, region, and drop invariants over an
+# `ownership-ir-function`, returning a full detailed report.
+task verify-ownership-ir-detailed
+  take function, like ownership-ir-function
+  like ownership-verification-report
+
+  firm block-count, function.blocks.length
+
+  case is-same(block-count, 0)
+    firm empty-verdict
+      make-mismatch-verdict
+        bind reason, 'ownership-ir function "{function.name}" has zero blocks'
+        bind block-id, subtract(0, 1)
+        bind instruction-index, 0
+
+    back
+      make ownership-verification-report
+        bind verdict, empty-verdict
+        bind invariants-checked, 14
+        bind failed-invariant, 'region-nesting-well-formed'
+        bind checked-blocks, 0
+        bind checked-instructions, 0
+
+  flex slot-by-id, like hash number, ownership-ir-slot
+    make hash
+
+  walk function.slots
+    take slot
+
+    case is-below(slot.region-depth, 0)
+      firm depth-verdict
+        make-mismatch-verdict
+          bind reason
+            'slot {slot.slot-id} has negative region depth {slot.region-depth}'
+          bind block-id, function.blocks.get(0).block-id
+          bind instruction-index, 0
+
+      back
+        make ownership-verification-report
+          bind verdict, depth-verdict
+          bind invariants-checked, 14
+          bind failed-invariant, 'region-nesting-well-formed'
+          bind checked-blocks, 0
+          bind checked-instructions, 0
+
+    slot-by-id.set(slot.slot-id, slot)
+
+  flex block-index-by-id, like hash number, number
+    make hash
+
+  flex index, 0
+
+  walk case, is-below(index, block-count)
+    firm block, function.blocks.get(index)
+
+    block-index-by-id.set(block.block-id, index)
+
+    save index, add(index, 1)
+
+  # Bounded forward worklist dataflow (max iterations = 4 * V +
+  # 8, fail-closed on non-convergence).
+  flex entry-states, like hash number, ownership-block-state
+    make hash
+
+  entry-states.set(0, build-entry-state(function.slots))
+
+  flex worklist, like list number
+    make list
+
+  worklist.push(0)
+
+  flex cursor, 0
+  firm max-visits, add(multiply(block-count, 4), 8)
+
+  flex checked-blocks, 0
+  flex checked-instructions, 0
+
+  walk case, is-below(cursor, worklist.length)
+    case is-above(cursor, max-visits)
+      firm diverge-verdict
+        make-mismatch-verdict
+          bind reason
+            'ownership dataflow exceeded bounded fixpoint limit ({max-visits}) in "{function.name}"'
+          bind block-id, function.blocks.get(0).block-id
+          bind instruction-index, 0
+
+      back
+        make ownership-verification-report
+          bind verdict, diverge-verdict
+          bind invariants-checked, 14
+          bind failed-invariant, 'merge-state-compatibility'
+          bind checked-blocks
+          bind checked-instructions
+
+    firm block-index, worklist.get(cursor)
+    save cursor, add(cursor, 1)
+    firm block, function.blocks.get(block-index)
+    firm fallback-state, build-entry-state(function.slots)
+    flex current-state, entry-states.get-or(block-index, fallback-state)
+    save checked-blocks, add(checked-blocks, 1)
+
+    walk block.instructions
+      take instruction
+
+      save checked-instructions, add(checked-instructions, 1)
+
+      firm step-result
+        step-ownership-instruction
+          bind state, current-state
+          bind instruction
+          bind slot-by-id
+          bind enforce-lifo-drops, function.enforce-lifo-drops
+          bind block-id, block.block-id
+
+      sift step-result.verdict
+        case mismatch
+          back
+            make ownership-verification-report
+              bind verdict, step-result.verdict
+              bind invariants-checked, 14
+              bind failed-invariant, step-result.failed-invariant
+              bind checked-blocks
+              bind checked-instructions
+
+        case valid
+          save current-state, step-result.state
+
+    firm term-index, block.instructions.length
+
+    sift block.terminator
+      case return-void
+        firm exit-check
+          check-exit-invariants
+            bind state, current-state
+            bind slots, function.slots
+            bind returned-slot-id, subtract(0, 1)
+            bind has-returned-slot, false
+            bind block-id, block.block-id
+            bind terminator-index, term-index
+
+        sift exit-check.verdict
+          case mismatch
+            back
+              make ownership-verification-report
+                bind verdict, exit-check.verdict
+                bind invariants-checked, 14
+                bind failed-invariant, exit-check.failed-invariant
+                bind checked-blocks
+                bind checked-instructions
+
+          case valid
+            save current-state, exit-check.state
+
+      case return-slot
+        take slot-id
+
+        firm exit-check
+          check-exit-invariants
+            bind state, current-state
+            bind slots, function.slots
+            bind returned-slot-id, slot-id
+            bind has-returned-slot, true
+            bind block-id, block.block-id
+            bind terminator-index, term-index
+
+        sift exit-check.verdict
+          case mismatch
+            back
+              make ownership-verification-report
+                bind verdict, exit-check.verdict
+                bind invariants-checked, 14
+                bind failed-invariant, exit-check.failed-invariant
+                bind checked-blocks
+                bind checked-instructions
+
+          case valid
+            save current-state, exit-check.state
+
+      miss
+        walk terminator-successor-ids(block.terminator)
+          take succ-id
+
+          case not(block-index-by-id.has(succ-id))
+            firm missing-verdict
+              make-mismatch-verdict
+                bind reason
+                  'edge from block {block.block-id} targets missing block {succ-id}'
+                bind block-id, block.block-id
+                bind instruction-index, term-index
+
+            back
+              make ownership-verification-report
+                bind verdict, missing-verdict
+                bind invariants-checked, 14
+                bind failed-invariant, 'merge-state-compatibility'
+                bind checked-blocks
+                bind checked-instructions
+
+          firm succ-index, block-index-by-id.get-or(succ-id, 0)
+
+          fork
+            case not(entry-states.has(succ-index))
+              entry-states.set(succ-index, clone-block-state(current-state))
+              worklist.push(succ-index)
+            miss
+              firm existing-succ, entry-states.get-or(succ-index, fallback-state)
+
+              firm merged
+                merge-block-states
+                  bind first, existing-succ
+                  bind second, current-state
+                  bind slots, function.slots
+                  bind block-id, succ-id
+
+              sift merged.verdict
+                case mismatch
+                  back
+                    make ownership-verification-report
+                      bind verdict, merged.verdict
+                      bind invariants-checked, 14
+                      bind failed-invariant, merged.failed-invariant
+                      bind checked-blocks
+                      bind checked-instructions
+
+                case valid
+                  firm unchanged
+                    states-equal
+                      bind first, existing-succ
+                      bind second, merged.state
+                      bind slots, function.slots
+
+                  case not(unchanged)
+                    entry-states.set(succ-index, merged.state)
+                    worklist.push(succ-index)
+
+  back
+    make ownership-verification-report
+      bind verdict, make-valid-verdict()
+      bind invariants-checked, 14
+      bind failed-invariant, ''
+      bind checked-blocks
+      bind checked-instructions
+
+# Verify an `ownership-ir-function` and return its compact
+# `validation-verdict`.
+task verify-ownership-ir-function
+  take function, like ownership-ir-function
+  like validation-verdict
+
+  firm report, verify-ownership-ir-detailed(function)
+  back report.verdict
+
+# ---- TIR-to-Ownership-IR Bridge ----
+
+# Extract stack allocation, initialization, pointer-derivation,
+# and escaping stack-pointer checks directly from a lowered or
+# optimized `tir-function`.
+task extract-ownership-ir-from-tir
+  take function, like tir-function
+  like ownership-ir-function
+
+  flex slots, like list ownership-ir-slot
+    make list
+
+  flex slot-seen, like hash number, boolean
+    make hash
+
+  flex stack-alloca-ids, like hash number, boolean
+    make hash
+
+  walk function.parameters
+    take param
+
+    slot-seen.set(param.value-id, true)
+
+    slots.push
+      make ownership-ir-slot
+        bind slot-id, param.value-id
+        bind name, param.name
+        bind slot-kind, make ownership-slot-kind.copy-scalar
+        bind region-depth, 0
+        bind initially-initialized, true
+        bind points-to-stack-region, false
+        bind target-region-depth, 0
+
+  walk function.blocks
+    take block
+
+    walk block.parameters
+      take bparam
+
+      case not(slot-seen.has(bparam.value-id))
+        slot-seen.set(bparam.value-id, true)
+
+        slots.push
+          make ownership-ir-slot
+            bind slot-id, bparam.value-id
+            bind name, bparam.name
+            bind slot-kind, make ownership-slot-kind.copy-scalar
+            bind region-depth, 0
+            bind initially-initialized, true
+            bind points-to-stack-region, false
+            bind target-region-depth, 0
+
+    walk block.instructions
+      take instruction
+
+      case is-minimum(instruction.result, 0)
+        flex is-stack-alloc, false
+
+        sift instruction.op
+          case alloca
+            save is-stack-alloc, true
+          miss save is-stack-alloc, false
+
+        case is-stack-alloc
+          stack-alloca-ids.set(instruction.result, true)
+
+        case not(slot-seen.has(instruction.result))
+          slot-seen.set(instruction.result, true)
+
+          firm slot-kind
+            fork
+              case is-stack-alloc
+                make ownership-slot-kind.stack-reference
+              miss
+                make ownership-slot-kind.copy-scalar
+
+          firm region-depth
+            fork
+              case is-stack-alloc
+                1
+              miss
+                0
+
+          slots.push
+            make ownership-ir-slot
+              bind slot-id, instruction.result
+              bind name, 'v{instruction.result}'
+              bind slot-kind
+              bind region-depth
+              bind initially-initialized, false
+              bind points-to-stack-region, is-stack-alloc
+              bind target-region-depth, region-depth
+
+  flex out-blocks, like list ownership-ir-block
+    make list
+
+  walk function.blocks
+    take block
+
+    flex out-insts, like list ownership-ir-instruction
+      make list
+
+    flex inst-index, 0
+
+    walk block.instructions
+      take instruction
+
+      flex mapped-op, make ownership-ir-op.noop
+
+      sift instruction.op
+        case alloca
+          case is-minimum(instruction.result, 0)
+            save mapped-op
+              make ownership-ir-op.initialize-slot
+                bind slot-id, instruction.result
+
+        case gep
+          take base
+
+          case
+            and
+              is-minimum(instruction.result, 0)
+              stack-alloca-ids.has(base)
+
+            save mapped-op
+              make ownership-ir-op.derive-stack-reference
+                bind target-slot-id, instruction.result
+                bind source-slot-id, base
+
+          case
+            and
+              is-minimum(instruction.result, 0)
+              not(stack-alloca-ids.has(base))
+
+            save mapped-op
+              make ownership-ir-op.initialize-slot
+                bind slot-id, instruction.result
+
+        case copy
+          take source
+
+          case
+            and
+              is-minimum(instruction.result, 0)
+              stack-alloca-ids.has(source)
+
+            save mapped-op
+              make ownership-ir-op.derive-stack-reference
+                bind target-slot-id, instruction.result
+                bind source-slot-id, source
+
+          case
+            and
+              is-minimum(instruction.result, 0)
+              not(stack-alloca-ids.has(source))
+
+            save mapped-op
+              make ownership-ir-op.initialize-slot
+                bind slot-id, instruction.result
+
+        miss
+          case is-minimum(instruction.result, 0)
+            save mapped-op
+              make ownership-ir-op.initialize-slot
+                bind slot-id, instruction.result
+
+      out-insts.push
+        make ownership-ir-instruction
+          bind instruction-index, inst-index
+          bind op, mapped-op
+
+      save inst-index, add(inst-index, 1)
+
+    flex mapped-term, make ownership-ir-terminator.return-void
+
+    sift block.terminator
+      case ret
+        take has-value
+        take value
+
+        case has-value
+          save mapped-term
+            make ownership-ir-terminator.return-slot
+              bind slot-id, value
+
+      case jump
+        take target
+
+        save mapped-term
+          make ownership-ir-terminator.jump-block
+            bind target-block-id, target
+
+      case branch
+        take then-target
+        take else-target
+
+        save mapped-term
+          make ownership-ir-terminator.branch-blocks
+            bind then-block-id, then-target
+            bind else-block-id, else-target
+
+      case switch
+        take arms
+        take default-target
+
+        flex targets, like list number
+          make list
+
+        walk arms
+          take arm
+
+          targets.push(arm.target-block)
+
+        targets.push(default-target)
+
+        save mapped-term
+          make ownership-ir-terminator.switch-blocks
+            bind target-block-ids, targets
+
+      case unreachable
+        save mapped-term, make ownership-ir-terminator.unreachable-end
+
+    out-blocks.push
+      make ownership-ir-block
+        bind block-id, block.id
+        bind label, block.label
+        bind instructions, out-insts
+        bind terminator, mapped-term
+
+  back
+    make ownership-ir-function
+      bind name, function.name
+      bind slots
+      bind blocks, out-blocks
+      bind enforce-lifo-drops, true
+
+# Independently verify ownership and stack-region escape safety
+# on a single `tir-function`.
+task verify-tir-ownership-function
+  take function, like tir-function
+  like validation-verdict
+
+  firm ownership-ir, extract-ownership-ir-from-tir(function)
+  back verify-ownership-ir-function(ownership-ir)
+
+# Independently verify ownership and stack-region escape safety
+# across every function in a `tir-module`.
+task verify-tir-ownership-module
+  take module, like tir-module
+  like validation-verdict
+
+  flex combined, make-valid-verdict()
+
+  walk module.functions
+    take function
+
+    firm fn-verdict, verify-tir-ownership-function(function)
+    save combined, combine-validation-verdicts(combined, fn-verdict)
+
+  back combined

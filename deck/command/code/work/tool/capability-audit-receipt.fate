@@ -1,0 +1,677 @@
+# Capability and unsafe native-escape audit receipt
+# (`fate audit --capabilities --unsafe`).
+#
+# Scans `.fate` source modules via the canonical parser and mill
+# to produce a cryptographically digested structured receipt
+# proving zero untrusted native `bind` / FFI escapes and listing
+# every reachable capability.
+
+load @fate/base/cryptography/digest
+  find digest-sha256-text, name capability-receipt-sha256
+
+load @fate/base/file/blocking
+  find exists, name capability-receipt-path-exists
+  find read, name capability-receipt-read-file
+
+load @fate/base/file/directory
+  find exists, name capability-receipt-dir-exists
+  find list, name capability-receipt-dir-list
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/json
+  find format, name capability-receipt-json-format
+  find from-boolean, name capability-receipt-json-boolean
+  find from-number, name capability-receipt-json-number
+  find from-text, name capability-receipt-json-text
+  find make-array, name capability-receipt-json-array
+  find make-object, name capability-receipt-json-object
+  find push-item, name capability-receipt-json-push
+  find set-field, name capability-receipt-json-set
+
+load @fate/base/list
+  find join, name capability-receipt-list-join
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/path
+  find join, name capability-receipt-path-join
+
+load @fate/base/text
+  find ends-with, name capability-receipt-ends-with
+  find starts-with, name capability-receipt-starts-with
+  find trim, name capability-receipt-trim
+
+load @fate/command/work/output/printer
+  find print-data
+  find set-exit-code
+
+load @fate/compiler/compile/minting
+  find mill, name capability-receipt-mill
+
+load @fate/compiler/compile/node
+  find statement
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find node
+  find parse, name capability-receipt-parse-tree
+  find render-head, name capability-receipt-render-head
+  find root-node
+
+# ---- Public forms ----
+
+form capability-escape-finding
+  link file, like text
+  link line, like number
+  link kind, like text
+  link symbol, like text
+  link detail, like text
+
+form capability-reach-entry
+  link capability, like text
+  link source-file, like text
+  link task-name, like text
+
+form capability-audit-receipt
+  link schema-version, like number
+  link passed, like boolean
+  link zero-untrusted-native-escapes, like boolean
+  link files-scanned, like number
+  link native-escapes, like list capability-escape-finding
+  link unsafe-tasks, like list capability-escape-finding
+  link reachable-capabilities, like list capability-reach-entry
+  link capability-names, like list text
+  link digest-sha256, like text
+
+# ---- Capability mapping from `@fate/base/*` loads ----
+
+task infer-load-capability, mark private
+  take load-path, like text
+  like text
+
+  case capability-receipt-starts-with(load-path, '@fate/base/file')
+    back 'filesystem'
+  case capability-receipt-starts-with(load-path, '@fate/base/network')
+    back 'network'
+  case capability-receipt-starts-with(load-path, '@fate/base/process')
+    back 'process'
+  case capability-receipt-starts-with(load-path, '@fate/base/environment')
+    back 'environment'
+  case capability-receipt-starts-with(load-path, '@fate/base/clock')
+    back 'clock'
+  case capability-receipt-starts-with(load-path, '@fate/base/time')
+    back 'clock'
+  case capability-receipt-starts-with(load-path, '@fate/base/native/')
+    back 'native-ffi'
+
+  back ''
+
+task extract-load-paths, mark private
+  take tree, like root-node
+  like list text
+
+  flex paths, like list text
+    make list
+
+  sift tree
+    case root
+      take nodes
+
+      walk nodes
+        take item
+
+        sift item
+          case group
+            take nodes, name children
+
+            case is-minimum(children.length, 2)
+              firm head-word, capability-receipt-render-head(children.get(0))
+
+              case is-equal(head-word, 'load')
+                firm second, children.get(1)
+                flex load-target, ''
+
+                sift second
+                  case group
+                    take nodes, name inner
+
+                    case is-above(inner.length, 0)
+                      save load-target, capability-receipt-render-head(inner.get(0))
+
+                  miss save load-target, capability-receipt-render-head(second)
+
+                firm cleaned, capability-receipt-trim(load-target)
+
+                case is-present(cleaned)
+                  paths.push(cleaned)
+
+          miss firm skipped-non-group, 0
+
+  back paths
+
+# ---- Source-level and directory-level audit ----
+
+task audit-single-source-into, mark private
+  take file-path, like text
+  take source-text, like text
+  take native-escapes, like list capability-escape-finding
+  take unsafe-tasks, like list capability-escape-finding
+  take reachable, like list capability-reach-entry
+  take capability-seen, like hash text, boolean
+  take capability-names, like list text
+  like hash text, boolean
+
+  firm source-input
+    make token-source
+      bind file, file-path
+      bind text, source-text
+
+  firm parsed, capability-receipt-parse-tree(source-input)
+
+  case not(parsed.ok)
+    back capability-seen
+
+  firm load-paths, extract-load-paths(parsed.tree)
+
+  walk load-paths
+    take load-path
+
+    firm inferred, infer-load-capability(load-path)
+
+    case is-present(inferred)
+      reachable.push
+        make capability-reach-entry
+          bind capability, inferred
+          bind source-file, file-path
+          bind task-name, 'load:{load-path}'
+
+      case not(capability-seen.has(inferred))
+        save capability-seen.{inferred}, true
+
+        capability-names.push(inferred)
+
+    case capability-receipt-starts-with(load-path, '@fate/base/native/')
+      native-escapes.push
+        make capability-escape-finding
+          bind file, file-path
+          bind line, 1
+          bind kind, 'native-load'
+          bind symbol, load-path
+          bind detail, 'direct native module load outside trusted stdlib boundary'
+
+  firm milled
+    capability-receipt-mill
+      bind tree, parsed.tree
+      bind file, file-path
+      bind role, make none
+      bind lean, false
+      bind recover, true
+
+  walk milled.program
+    take stmt
+
+    sift stmt
+      case native
+        take alias, name native-alias
+        take module, name native-module
+        take span, name native-span
+
+        native-escapes.push
+          make capability-escape-finding
+            bind file, file-path
+            bind line, native-span.start.line
+            bind kind, 'native-import'
+            bind symbol, native-alias
+            bind detail, 'native FFI module binding "{native-module}"'
+
+        case not(capability-seen.has('native-ffi'))
+          capability-seen.set('native-ffi', true)
+          capability-names.push('native-ffi')
+
+      case
+        bind
+        take name, name bind-name
+        take targets, name bind-targets
+        take span, name bind-span
+
+        native-escapes.push
+          make capability-escape-finding
+            bind file, file-path
+            bind line, bind-span.start.line
+            bind kind, 'native-bind'
+            bind symbol, bind-name
+            bind detail, 'inline host bind across {bind-targets.length} target(s)'
+
+        case not(capability-seen.has('native-ffi'))
+          capability-seen.set('native-ffi', true)
+          capability-names.push('native-ffi')
+
+      case function
+        take name, name fn-name
+        take declared-capabilities, name fn-caps
+        take declared-unsafe, name fn-unsafe
+        take host-name, name fn-host-name
+        take host-module, name fn-host-module
+        take span, name fn-span
+
+        walk fn-caps
+          take cap
+
+          reachable.push
+            make capability-reach-entry
+              bind capability, cap
+              bind source-file, file-path
+              bind task-name, fn-name
+
+          case not(capability-seen.has(cap))
+            save capability-seen.{cap}, true
+
+            capability-names.push(cap)
+
+        case fn-unsafe
+          unsafe-tasks.push
+            make capability-escape-finding
+              bind file, file-path
+              bind line, fn-span.start.line
+              bind kind, 'unsafe-task'
+              bind symbol, fn-name
+              bind detail, 'task opts out with mark unsafe'
+
+          case not(capability-seen.has('unsafe'))
+            capability-seen.set('unsafe', true)
+            capability-names.push('unsafe')
+
+        case
+          or
+            is-present(fn-host-name)
+            is-present(fn-host-module)
+
+          native-escapes.push
+            make capability-escape-finding
+              bind file, file-path
+              bind line, fn-span.start.line
+              bind kind, 'host-ffi'
+              bind symbol, fn-name
+              bind detail, 'host FFI anchor "{fn-host-module}:{fn-host-name}"'
+
+      miss firm ignored-stmt, 0
+
+  back capability-seen
+
+# Audit a single `.fate` source text in memory (ideal for
+# deterministic tests).
+task audit-source-capabilities-and-unsafe
+  take file-path, like text
+  take source-text, like text
+  like capability-audit-receipt
+
+  flex native-escapes, like list capability-escape-finding
+    make list
+
+  flex unsafe-tasks, like list capability-escape-finding
+    make list
+
+  flex reachable, like list capability-reach-entry
+    make list
+
+  flex capability-seen, like hash text, boolean
+    make hash
+
+  flex capability-names, like list text
+    make list
+
+  save capability-seen
+    audit-single-source-into
+      bind file-path
+      bind source-text
+      bind native-escapes
+      bind unsafe-tasks
+      bind reachable
+      bind capability-seen
+      bind capability-names
+
+  firm zero-escapes, is-equal(native-escapes.length, 0)
+
+  firm passed
+    and
+      zero-escapes
+      is-equal(unsafe-tasks.length, 0)
+
+  firm canonical-payload
+    'v1|files=1|escapes={native-escapes.length}|unsafe={unsafe-tasks.length}|caps={capability-receipt-list-join(capability-names, ',')}'
+
+  firm digest, capability-receipt-sha256(canonical-payload)
+
+  back
+    make capability-audit-receipt
+      bind schema-version, 1
+      bind passed
+      bind zero-untrusted-native-escapes, zero-escapes
+      bind files-scanned, 1
+      bind native-escapes
+      bind unsafe-tasks
+      bind reachable-capabilities, reachable
+      bind capability-names
+      bind digest-sha256, digest
+
+task collect-fate-files-under, mark private
+  take root, like text
+  like list text
+
+  flex files, like list text
+    make list
+
+  flex queue, like list text
+    make list
+
+  queue.push(root)
+
+  flex steps, 0
+  firm maximum-steps, 4096
+
+  walk case
+    and
+      is-above(queue.length, 0)
+      is-below(steps, maximum-steps)
+
+    save steps, add(steps, 1)
+    firm current, queue.pop()
+
+    case capability-receipt-dir-exists(current)
+      walk capability-receipt-dir-list(current)
+        take entry-name
+
+        case
+          and
+            is-unequal(entry-name, '.git')
+            is-unequal(entry-name, '.base')
+            is-unequal(entry-name, 'node_modules')
+            is-unequal(entry-name, 'host')
+            is-unequal(entry-name, 'tmp')
+
+          firm full-path, capability-receipt-path-join(current, entry-name)
+
+          fork
+            case capability-receipt-dir-exists(full-path)
+              queue.push(full-path)
+            case
+              or
+                capability-receipt-ends-with(entry-name, '.fate')
+                capability-receipt-ends-with(entry-name, '.term')
+
+              files.push(full-path)
+
+  back files
+
+# Audit all `.fate` sources under `root/code` (or `root` if
+# `code/` absent).
+task audit-project-capabilities-and-unsafe
+  take root, like text
+  like capability-audit-receipt
+
+  flex scan-root, capability-receipt-path-join(root, 'code')
+
+  case not(capability-receipt-dir-exists(scan-root))
+    save scan-root, root
+
+  firm files, collect-fate-files-under(scan-root)
+
+  flex native-escapes, like list capability-escape-finding
+    make list
+
+  flex unsafe-tasks, like list capability-escape-finding
+    make list
+
+  flex reachable, like list capability-reach-entry
+    make list
+
+  flex capability-seen, like hash text, boolean
+    make hash
+
+  flex capability-names, like list text
+    make list
+
+  walk files
+    take file-path
+
+    case capability-receipt-path-exists(file-path)
+      firm text-content, capability-receipt-read-file(file-path)
+
+      save capability-seen
+        audit-single-source-into
+          bind file-path
+          bind source-text, text-content
+          bind native-escapes
+          bind unsafe-tasks
+          bind reachable
+          bind capability-seen
+          bind capability-names
+
+  firm zero-escapes, is-equal(native-escapes.length, 0)
+
+  firm passed
+    and
+      zero-escapes
+      is-equal(unsafe-tasks.length, 0)
+
+  firm canonical-payload
+    'v1|files={files.length}|escapes={native-escapes.length}|unsafe={unsafe-tasks.length}|caps={capability-receipt-list-join(capability-names, ',')}'
+
+  firm digest, capability-receipt-sha256(canonical-payload)
+
+  back
+    make capability-audit-receipt
+      bind schema-version, 1
+      bind passed
+      bind zero-untrusted-native-escapes, zero-escapes
+      bind files-scanned, files.length
+      bind native-escapes
+      bind unsafe-tasks
+      bind reachable-capabilities, reachable
+      bind capability-names
+      bind digest-sha256, digest
+
+# ---- Declarative `lace` formatter & JSON serializer ----
+
+lace capability-audit-receipt-text-lace
+  mark private
+  mark indent, 2
+  take receipt, like capability-audit-receipt
+
+  'Capability & Unsafe Audit Receipt (schema v{receipt.schema-version})'
+  line
+  'Passed: {receipt.passed} | zero_untrusted_native_escapes={receipt.zero-untrusted-native-escapes} | files_scanned={receipt.files-scanned}'
+  line
+  'Receipt SHA-256: {receipt.digest-sha256}'
+  line
+  case is-above(receipt.capability-names.length, 0)
+    line
+    'Reachable Capabilities ({receipt.capability-names.length}):'
+    line
+
+    indent
+      walk receipt.reachable-capabilities
+        take entry
+
+        '- {entry.capability} via {entry.task-name} ({entry.source-file})'
+        line
+  case is-above(receipt.native-escapes.length, 0)
+    line
+    'Untrusted Native / FFI Escapes ({receipt.native-escapes.length}):'
+    line
+
+    indent
+      walk receipt.native-escapes
+        take finding
+
+        '- [{finding.kind}] {finding.file}:{finding.line} {finding.symbol}: {finding.detail}'
+        line
+  case is-above(receipt.unsafe-tasks.length, 0)
+    line
+    'Unsafe Opt-Out Tasks ({receipt.unsafe-tasks.length}):'
+    line
+
+    indent
+      walk receipt.unsafe-tasks
+        take finding
+
+        '- [{finding.kind}] {finding.file}:{finding.line} {finding.symbol}: {finding.detail}'
+        line
+
+task format-capability-audit-receipt-text
+  take receipt, like capability-audit-receipt
+  like text
+
+  firm rendered
+    lace
+      capability-audit-receipt-text-lace(receipt)
+
+  back rendered
+
+task capability-audit-receipt-to-json
+  take receipt, like capability-audit-receipt
+  like text
+
+  firm root, capability-receipt-json-object()
+
+  capability-receipt-json-set
+    bind value, root
+    bind key, 'schema_version'
+    bind field, capability-receipt-json-number(receipt.schema-version)
+
+  capability-receipt-json-set
+    bind value, root
+    bind key, 'passed'
+    bind field, capability-receipt-json-boolean(receipt.passed)
+
+  capability-receipt-json-set
+    bind value, root
+    bind key, 'zero_untrusted_native_escapes'
+    bind field
+      capability-receipt-json-boolean(receipt.zero-untrusted-native-escapes)
+
+  capability-receipt-json-set
+    bind value, root
+    bind key, 'files_scanned'
+    bind field, capability-receipt-json-number(receipt.files-scanned)
+
+  capability-receipt-json-set
+    bind value, root
+    bind key, 'digest_sha256'
+    bind field, capability-receipt-json-text(receipt.digest-sha256)
+
+  firm caps-array, capability-receipt-json-array()
+
+  walk receipt.capability-names
+    take cap
+
+    capability-receipt-json-push caps-array
+      capability-receipt-json-text(cap)
+
+  capability-receipt-json-set
+    bind value, root
+    bind key, 'capabilities'
+    bind field, caps-array
+
+  firm escapes-array, capability-receipt-json-array()
+
+  walk receipt.native-escapes
+    take finding
+
+    firm obj, capability-receipt-json-object()
+
+    capability-receipt-json-set
+      bind value, obj
+      bind key, 'file'
+      bind field, capability-receipt-json-text(finding.file)
+
+    capability-receipt-json-set
+      bind value, obj
+      bind key, 'line'
+      bind field, capability-receipt-json-number(finding.line)
+
+    capability-receipt-json-set
+      bind value, obj
+      bind key, 'kind'
+      bind field, capability-receipt-json-text(finding.kind)
+
+    capability-receipt-json-set
+      bind value, obj
+      bind key, 'symbol'
+      bind field, capability-receipt-json-text(finding.symbol)
+
+    capability-receipt-json-set
+      bind value, obj
+      bind key, 'detail'
+      bind field, capability-receipt-json-text(finding.detail)
+
+    capability-receipt-json-push(escapes-array, obj)
+
+  capability-receipt-json-set
+    bind value, root
+    bind key, 'native_escapes'
+    bind field, escapes-array
+
+  firm unsafe-array, capability-receipt-json-array()
+
+  walk receipt.unsafe-tasks
+    take finding
+
+    firm obj, capability-receipt-json-object()
+
+    capability-receipt-json-set
+      bind value, obj
+      bind key, 'file'
+      bind field, capability-receipt-json-text(finding.file)
+
+    capability-receipt-json-set
+      bind value, obj
+      bind key, 'line'
+      bind field, capability-receipt-json-number(finding.line)
+
+    capability-receipt-json-set
+      bind value, obj
+      bind key, 'kind'
+      bind field, capability-receipt-json-text(finding.kind)
+
+    capability-receipt-json-set
+      bind value, obj
+      bind key, 'symbol'
+      bind field, capability-receipt-json-text(finding.symbol)
+
+    capability-receipt-json-set
+      bind value, obj
+      bind key, 'detail'
+      bind field, capability-receipt-json-text(finding.detail)
+
+    capability-receipt-json-push(unsafe-array, obj)
+
+  capability-receipt-json-set
+    bind value, root
+    bind key, 'unsafe_tasks'
+    bind field, unsafe-array
+
+  back capability-receipt-json-format(root)
+
+# ---- CLI dispatch entry ----
+
+task call-capability-unsafe-audit
+  take root, like text
+  take format, like text
+
+  firm receipt, audit-project-capabilities-and-unsafe(root)
+
+  fork
+    case is-equal(format, 'json')
+      print-data('{capability-audit-receipt-to-json(receipt)}\n')
+    miss
+      print-data(format-capability-audit-receipt-text(receipt))
+
+  case not(receipt.passed)
+    set-exit-code(1)

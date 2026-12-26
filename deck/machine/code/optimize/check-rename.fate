@@ -1,0 +1,1234 @@
+# Compact SSA Renaming & Phi-Operand Correspondence Checker for
+# `@fate/machine`.
+#
+# Independently validates SSA renaming passes in two modes:
+#
+#   1. Single-function SSA & phi correspondence (`verify-ssa-renaming`):
+#      - Unique SSA definitions across function parameters, block
+#        parameters (phi nodes), and instruction results.
+#      - Zero block parameters on the entry block.
+#      - Strict same-block ordering and strict dominator-tree
+#        dominance across reachable blocks (bounded fixpoint,
+#        fail-closed on non-convergence).
+#      - Exact phi-operand arity, structural type agreement, and
+#        predecessor dominance for every jump/branch/switch edge.
+#   2. Before-vs-after alpha-renaming preservation
+#      (`check-ssa-rename-preservation`):
+#      - Verifies structural block & opcode preservation and
+#        consistent bijective value mapping across instruction
+#        definitions, uses, and incoming phi arguments.
+#
+# Returns a canonical `validation-verdict` (`valid` or
+# `mismatch(reason, block-id, instruction-index)`).
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/machine/optimize/validation
+  find combine-validation-verdicts
+  find make-mismatch-verdict
+  find make-valid-verdict
+  find validation-verdict
+  find validation-verdict-is-valid
+
+load @fate/machine/tir/form
+  find tir-block
+  find tir-block-param
+  find tir-function
+  find tir-instruction
+  find tir-module
+  find tir-op
+  find tir-op-uses
+  find tir-switch-arm
+  find tir-terminator
+  find tir-terminator-uses
+  find tir-type
+  find tir-type-equal
+
+# Detailed report produced alongside a rename
+# `validation-verdict`.
+form rename-validation-report
+  link verdict, like validation-verdict
+  link checked-blocks, like number
+  link checked-phi-edges, like number
+  link checked-value-mappings, like number
+
+# ---- Private Dominance & Operand Helpers ----
+
+task intersect-number-sets, mark private
+  take left, like list number
+  take right, like list number
+  like list number
+
+  flex right-membership, like hash number, boolean
+    make hash
+
+  walk right
+    take value
+
+    right-membership.set(value, true)
+
+  flex out, like list number
+    make list
+
+  walk left
+    take value
+
+    case right-membership.has(value)
+      out.push(value)
+
+  back out
+
+task number-sets-same, mark private
+  take left, like list number
+  take right, like list number
+  like boolean
+
+  case is-different(left.length, right.length)
+    back false
+
+  flex seen, like hash number, boolean
+    make hash
+
+  walk left
+    take value
+
+    seen.set(value, true)
+
+  walk right
+    take value
+
+    case not(seen.has(value))
+      back false
+
+  back true
+
+task build-block-dom-membership, mark private
+  take dom-list, like list number
+  like hash number, boolean
+
+  flex lookup, like hash number, boolean
+    make hash
+
+  walk dom-list
+    take block-index
+
+    lookup.set(block-index, true)
+
+  back lookup
+
+task verify-ssa-use-dominance, mark private
+  take used-id, like number
+  take block-id, like number
+  take block-index, like number
+  take use-order, like number
+  take is-reachable, like boolean
+  take def-block, like hash number, number
+  take def-order, like hash number, number
+  take dom-lookup, like hash number, boolean
+  like validation-verdict
+
+  case not(def-block.has(used-id))
+    back
+      make-mismatch-verdict
+        bind reason
+          'SSA value %{used-id} used in block {block-id} without definition'
+        bind block-id
+        bind instruction-index, use-order
+
+  firm defining-block, def-block.get-or(used-id, subtract(0, 1))
+  firm defining-order, def-order.get-or(used-id, subtract(0, 1))
+
+  # Function parameters (`defining-block == -1`) dominate the
+  # entire function.
+  case is-same(defining-block, subtract(0, 1))
+    back make-valid-verdict()
+
+  case is-same(defining-block, block-index)
+    case is-minimum(defining-order, use-order)
+      back
+        make-mismatch-verdict
+          bind reason
+            'SSA value %{used-id} used at {use-order} before definition at {defining-order} in block {block-id}'
+          bind block-id
+          bind instruction-index, use-order
+
+    back make-valid-verdict()
+
+  case is-reachable
+    case not(dom-lookup.has(defining-block))
+      back
+        make-mismatch-verdict
+          bind reason
+            'SSA value %{used-id} defined in block index {defining-block} does not dominate block {block-id}'
+          bind block-id
+          bind instruction-index, use-order
+
+  back make-valid-verdict()
+
+task check-phi-edge-correspondence, mark private
+  take source-block, like tir-block
+  take source-index, like number
+  take source-reachable, like boolean
+  take target-block-id, like number
+  take incoming-arguments, like list number
+  take blocks, like list tir-block
+  take block-index-by-id, like hash number, number
+  take def-block, like hash number, number
+  take def-order, like hash number, number
+  take value-types, like hash number, tir-type
+  take dom-lookup, like hash number, boolean
+  like validation-verdict
+
+  firm term-index, source-block.instructions.length
+
+  case not(block-index-by-id.has(target-block-id))
+    back
+      make-mismatch-verdict
+        bind reason
+          'edge from block {source-block.id} targets missing block {target-block-id}'
+        bind block-id, source-block.id
+        bind instruction-index, term-index
+
+  firm target-index, block-index-by-id.get-or(target-block-id, 0)
+  firm target-block, blocks.get(target-index)
+  firm expected-arity, target-block.parameters.length
+
+  case is-different(incoming-arguments.length, expected-arity)
+    back
+      make-mismatch-verdict
+        bind reason
+          'phi arity mismatch on edge {source-block.id}->{target-block-id}: got {incoming-arguments.length}, expected {expected-arity}'
+        bind block-id, source-block.id
+        bind instruction-index, term-index
+
+  flex arg-index, 0
+
+  walk case, is-below(arg-index, expected-arity)
+    firm incoming-id, incoming-arguments.get(arg-index)
+    firm target-param, target-block.parameters.get(arg-index)
+
+    firm dom-check
+      verify-ssa-use-dominance
+        bind used-id, incoming-id
+        bind block-id, source-block.id
+        bind block-index, source-index
+        bind use-order, term-index
+        bind is-reachable, source-reachable
+        bind def-block
+        bind def-order
+        bind dom-lookup
+
+    sift dom-check
+      case mismatch
+        back dom-check
+
+      case valid
+        firm incoming-type, value-types.get-or(incoming-id, make tir-type.void)
+
+        case not(tir-type-equal(incoming-type, target-param.param-type))
+          back
+            make-mismatch-verdict
+              bind reason
+                'phi operand type mismatch on edge {source-block.id}->{target-block-id} slot {arg-index} (%{incoming-id} -> %{target-param.value-id})'
+              bind block-id, source-block.id
+              bind instruction-index, term-index
+
+    save arg-index, add(arg-index, 1)
+
+  back make-valid-verdict()
+
+task tir-op-family-tag, mark private
+  take op, like tir-op
+  like text
+
+  sift op
+    case const-int
+      back 'const-int'
+    case const-float
+      back 'const-float'
+    case const-bool
+      back 'const-bool'
+    case const-rodata
+      back 'const-rodata'
+    case const-null
+      back 'const-null'
+    case add-checked
+      back 'add-checked'
+    case sub-checked
+      back 'sub-checked'
+    case mul-checked
+      back 'mul-checked'
+    case div-checked
+      back 'div-checked'
+    case rem-checked
+      back 'rem-checked'
+    case neg-checked
+      back 'neg-checked'
+    case add-unchecked
+      back 'add-unchecked'
+    case sub-unchecked
+      back 'sub-unchecked'
+    case mul-unchecked
+      back 'mul-unchecked'
+    case div-unchecked
+      back 'div-unchecked'
+    case rem-unchecked
+      back 'rem-unchecked'
+    case neg-unchecked
+      back 'neg-unchecked'
+    case fadd
+      back 'fadd'
+    case fsub
+      back 'fsub'
+    case fmul
+      back 'fmul'
+    case fdiv
+      back 'fdiv'
+    case fneg
+      back 'fneg'
+    case bit-and
+      back 'bit-and'
+    case bit-or
+      back 'bit-or'
+    case bit-xor
+      back 'bit-xor'
+    case bit-not
+      back 'bit-not'
+    case shl
+      back 'shl'
+    case shr-signed
+      back 'shr-signed'
+    case shr-unsigned
+      back 'shr-unsigned'
+    case bool-not
+      back 'bool-not'
+    case bool-and
+      back 'bool-and'
+    case bool-or
+      back 'bool-or'
+    case cmp-eq
+      back 'cmp-eq'
+    case cmp-ne
+      back 'cmp-ne'
+    case cmp-lt
+      back 'cmp-lt'
+    case cmp-le
+      back 'cmp-le'
+    case cmp-gt
+      back 'cmp-gt'
+    case cmp-ge
+      back 'cmp-ge'
+    case cmp-ult
+      back 'cmp-ult'
+    case cmp-ule
+      back 'cmp-ule'
+    case cmp-ugt
+      back 'cmp-ugt'
+    case cmp-uge
+      back 'cmp-uge'
+    case fcmp-eq
+      back 'fcmp-eq'
+    case fcmp-ne
+      back 'fcmp-ne'
+    case fcmp-lt
+      back 'fcmp-lt'
+    case fcmp-le
+      back 'fcmp-le'
+    case fcmp-gt
+      back 'fcmp-gt'
+    case fcmp-ge
+      back 'fcmp-ge'
+    case sext
+      back 'sext'
+    case zext
+      back 'zext'
+    case trunc
+      back 'trunc'
+    case int-to-float
+      back 'int-to-float'
+    case float-to-int
+      back 'float-to-int'
+    case bitcast
+      back 'bitcast'
+    case ptr-to-int
+      back 'ptr-to-int'
+    case int-to-ptr
+      back 'int-to-ptr'
+    case alloca
+      back 'alloca'
+    case arena-alloc
+      back 'arena-alloc'
+    case gep
+      back 'gep'
+    case bounds-check
+      back 'bounds-check'
+    case load
+      back 'load'
+    case store
+      back 'store'
+    case span-make
+      back 'span-make'
+    case span-ptr
+      back 'span-ptr'
+    case span-len
+      back 'span-len'
+    case copy
+      back 'copy'
+    case call
+      back 'call'
+    case call-indirect
+      back 'call-indirect'
+    case tail-call
+      back 'tail-call'
+    case simd-splat-f32x4
+      back 'simd-splat-f32x4'
+    case simd-add-f32x4
+      back 'simd-add-f32x4'
+    case simd-sub-f32x4
+      back 'simd-sub-f32x4'
+    case simd-mul-f32x4
+      back 'simd-mul-f32x4'
+    case simd-fma-f32x4
+      back 'simd-fma-f32x4'
+    case simd-load-f32x4
+      back 'simd-load-f32x4'
+    case simd-store-f32x4
+      back 'simd-store-f32x4'
+    case simd-add-u8x16
+      back 'simd-add-u8x16'
+    case simd-xor-u8x16
+      back 'simd-xor-u8x16'
+    case syscall
+      back 'syscall'
+    case trap
+      back 'trap'
+
+task tir-terminator-family-tag, mark private
+  take terminator, like tir-terminator
+  like text
+
+  sift terminator
+    case ret
+      back 'ret'
+    case jump
+      back 'jump'
+    case branch
+      back 'branch'
+    case switch
+      back 'switch'
+    case unreachable
+      back 'unreachable'
+
+# ---- Public SSA Renaming Checker Entry Points ----
+
+# Independently verify SSA definition uniqueness, strict
+# dominator dominance, and phi-operand arity/type/dominance
+# correspondence on one `tir-function`.
+task verify-ssa-renaming
+  take function, like tir-function
+  like validation-verdict
+
+  firm block-count, function.blocks.length
+
+  case is-same(block-count, 0)
+    back
+      make-mismatch-verdict
+        bind reason, 'function "{function.name}" has zero blocks'
+        bind block-id, subtract(0, 1)
+        bind instruction-index, 0
+
+  firm entry-block, function.blocks.get(0)
+
+  case is-above(entry-block.parameters.length, 0)
+    back
+      make-mismatch-verdict
+        bind reason, 'entry block {entry-block.id} has phi block parameters'
+        bind block-id, entry-block.id
+        bind instruction-index, 0
+
+  flex block-index-by-id, like hash number, number
+    make hash
+
+  flex predecessors, like list list(number)
+    make list
+
+  flex successors, like list list(number)
+    make list
+
+  flex block-index, 0
+
+  walk case, is-below(block-index, block-count)
+    firm block, function.blocks.get(block-index)
+
+    case block-index-by-id.has(block.id)
+      back
+        make-mismatch-verdict
+          bind reason, 'duplicate block id {block.id} in "{function.name}"'
+          bind block-id, block.id
+          bind instruction-index, 0
+
+    block-index-by-id.set(block.id, block-index)
+    predecessors.push(make list)
+    successors.push(make list)
+
+    save block-index, add(block-index, 1)
+
+  # Build predecessor/successor adjacency lists and check edge
+  # target existence.
+  flex edge-seen, like hash text, boolean
+    make hash
+
+  save block-index, 0
+
+  walk case, is-below(block-index, block-count)
+    firm block, function.blocks.get(block-index)
+
+    flex targets, like list number
+      make list
+
+    sift block.terminator
+      case jump
+        take target
+        targets.push(target)
+
+      case branch
+        take then-target
+        take else-target
+
+        targets.push(then-target)
+        targets.push(else-target)
+
+      case switch
+        take arms
+        take default-target
+
+        walk arms
+          take arm
+
+          targets.push(arm.target-block)
+
+        targets.push(default-target)
+
+      miss save block-index, block-index
+
+    walk targets
+      take target-id
+
+      case not(block-index-by-id.has(target-id))
+        back
+          make-mismatch-verdict
+            bind reason, 'block {block.id} targets missing block {target-id}'
+            bind block-id, block.id
+            bind instruction-index, block.instructions.length
+
+      firm target-index, block-index-by-id.get-or(target-id, 0)
+      firm edge-key, '{block-index}:{target-index}'
+
+      case not(edge-seen.has(edge-key))
+        edge-seen.set(edge-key, true)
+
+        firm pred-list, predecessors.get(target-index)
+
+        flex next-preds, like list number
+          make list
+
+        walk pred-list
+          take existing
+
+          next-preds.push(existing)
+
+        next-preds.push(block-index)
+        predecessors.set(target-index, next-preds)
+
+        firm succ-list, successors.get(block-index)
+
+        flex next-succs, like list number
+          make list
+
+        walk succ-list
+          take existing
+
+          next-succs.push(existing)
+
+        next-succs.push(target-index)
+        successors.set(block-index, next-succs)
+
+    save block-index, add(block-index, 1)
+
+  # Record every SSA definition (block index, instruction order,
+  # and static `tir-type`), failing on duplicates or negative
+  # IDs.
+  flex def-block, like hash number, number
+    make hash
+
+  flex def-order, like hash number, number
+    make hash
+
+  flex value-types, like hash number, tir-type
+    make hash
+
+  walk function.parameters
+    take param
+
+    case is-below(param.value-id, 0)
+      back
+        make-mismatch-verdict
+          bind reason, 'negative function parameter SSA id {param.value-id}'
+          bind block-id, entry-block.id
+          bind instruction-index, 0
+
+    case def-block.has(param.value-id)
+      back
+        make-mismatch-verdict
+          bind reason, 'duplicate SSA definition for parameter %{param.value-id}'
+          bind block-id, entry-block.id
+          bind instruction-index, 0
+
+    def-block.set(param.value-id, subtract(0, 1))
+    def-order.set(param.value-id, subtract(0, 1))
+    value-types.set(param.value-id, param.param-type)
+
+  save block-index, 0
+
+  walk case, is-below(block-index, block-count)
+    firm block, function.blocks.get(block-index)
+
+    walk block.parameters
+      take bparam
+
+      case is-below(bparam.value-id, 0)
+        back
+          make-mismatch-verdict
+            bind reason
+              'negative phi parameter SSA id {bparam.value-id} in block {block.id}'
+            bind block-id, block.id
+            bind instruction-index, 0
+
+      case def-block.has(bparam.value-id)
+        back
+          make-mismatch-verdict
+            bind reason
+              'duplicate SSA definition for phi parameter %{bparam.value-id}'
+            bind block-id, block.id
+            bind instruction-index, 0
+
+      def-block.set(bparam.value-id, block-index)
+      def-order.set(bparam.value-id, subtract(0, 1))
+      value-types.set(bparam.value-id, bparam.param-type)
+
+    flex inst-index, 0
+
+    walk case, is-below(inst-index, block.instructions.length)
+      firm inst, block.instructions.get(inst-index)
+
+      case is-minimum(inst.result, 0)
+        case def-block.has(inst.result)
+          back
+            make-mismatch-verdict
+              bind reason
+                'duplicate SSA definition %{inst.result} in block {block.id}'
+              bind block-id, block.id
+              bind instruction-index, inst-index
+
+        def-block.set(inst.result, block-index)
+        def-order.set(inst.result, inst-index)
+        value-types.set(inst.result, inst.result-type)
+
+      save inst-index, add(inst-index, 1)
+
+    save block-index, add(block-index, 1)
+
+  # Reachability from entry block 0 (O(V + E)).
+  flex reachable, like hash number, boolean
+    make hash
+
+  flex queue, like list number
+    make list
+
+  reachable.set(0, true)
+  queue.push(0)
+
+  flex cursor, 0
+
+  walk case, is-below(cursor, queue.length)
+    firm current, queue.get(cursor)
+    save cursor, add(cursor, 1)
+
+    walk successors.get(current)
+      take succ-idx
+
+      case not(reachable.has(succ-idx))
+        reachable.set(succ-idx, true)
+        queue.push(succ-idx)
+
+  flex all-reachable, like list number
+    make list
+
+  save block-index, 0
+
+  walk case, is-below(block-index, block-count)
+    case reachable.has(block-index)
+      all-reachable.push(block-index)
+
+    save block-index, add(block-index, 1)
+
+  # Iterative dominators (bounded fixpoint, fail-closed).
+  flex dom-sets, like list list(number)
+    make list
+
+  save block-index, 0
+
+  walk case, is-below(block-index, block-count)
+    fork
+      case is-same(block-index, 0)
+        flex entry-dom, like list number
+          make list
+
+        entry-dom.push(0)
+        dom-sets.push(entry-dom)
+      case reachable.has(block-index)
+        flex copy-reach, like list number
+          make list
+
+        walk all-reachable
+          take reachable-index
+
+          copy-reach.push(reachable-index)
+
+        dom-sets.push(copy-reach)
+      miss
+        dom-sets.push(make list)
+
+    save block-index, add(block-index, 1)
+
+  firm maximum-iterations, add(multiply(block-count, 4), 8)
+
+  flex iteration, 0
+  flex converged, false
+
+  walk case
+    and
+      not(converged)
+      is-below(iteration, maximum-iterations)
+
+    flex changed, false
+    save block-index, 1
+
+    walk case, is-below(block-index, block-count)
+      case reachable.has(block-index)
+        flex has-pred, false
+
+        flex next-dom, like list number
+          make list
+
+        walk predecessors.get(block-index)
+          take pred-idx
+
+          case reachable.has(pred-idx)
+            fork
+              case has-pred
+                save next-dom, intersect-number-sets(next-dom, dom-sets.get(pred-idx))
+              miss
+                save has-pred, true
+
+                walk dom-sets.get(pred-idx)
+                  take dom-member
+
+                  next-dom.push(dom-member)
+
+        firm dom-map, build-block-dom-membership(next-dom)
+
+        case not(dom-map.has(block-index))
+          next-dom.push(block-index)
+
+        case not(number-sets-same(dom-sets.get(block-index), next-dom))
+          dom-sets.set(block-index, next-dom)
+
+          save changed, true
+
+      save block-index, add(block-index, 1)
+
+    case not(changed)
+      save converged, true
+
+    save iteration, add(iteration, 1)
+
+  case not(converged)
+    back
+      make-mismatch-verdict
+        bind reason
+          'dominator computation failed to converge in "{function.name}"'
+        bind block-id, entry-block.id
+        bind instruction-index, 0
+
+  # Verify every instruction use, terminator use, and incoming
+  # phi argument correspondence.
+  save block-index, 0
+
+  walk case, is-below(block-index, block-count)
+    firm block, function.blocks.get(block-index)
+    firm is-reach, reachable.has(block-index)
+    firm dom-lookup, build-block-dom-membership(dom-sets.get(block-index))
+
+    # Every reachable block with phi parameters must have at
+    # least one reachable predecessor providing operands.
+    case
+      and
+        is-reach
+        is-above(block.parameters.length, 0)
+
+      flex has-reachable-pred, false
+
+      walk predecessors.get(block-index)
+        take pred-idx
+
+        case reachable.has(pred-idx)
+          save has-reachable-pred, true
+
+      case not(has-reachable-pred)
+        back
+          make-mismatch-verdict
+            bind reason
+              'reachable phi block {block.id} has zero reachable predecessors'
+            bind block-id, block.id
+            bind instruction-index, 0
+
+    flex inst-index, 0
+
+    walk case, is-below(inst-index, block.instructions.length)
+      firm inst, block.instructions.get(inst-index)
+
+      walk tir-op-uses(inst.op)
+        take used-id
+
+        firm use-check
+          verify-ssa-use-dominance
+            bind used-id
+            bind block-id, block.id
+            bind block-index
+            bind use-order, inst-index
+            bind is-reachable, is-reach
+            bind def-block
+            bind def-order
+            bind dom-lookup
+
+        case not(validation-verdict-is-valid(use-check))
+          back use-check
+
+      save inst-index, add(inst-index, 1)
+
+    firm term-index, block.instructions.length
+
+    walk tir-terminator-uses(block.terminator)
+      take term-used-id
+
+      firm term-check
+        verify-ssa-use-dominance
+          bind used-id, term-used-id
+          bind block-id, block.id
+          bind block-index
+          bind use-order, term-index
+          bind is-reachable, is-reach
+          bind def-block
+          bind def-order
+          bind dom-lookup
+
+      case not(validation-verdict-is-valid(term-check))
+        back term-check
+
+    sift block.terminator
+      case jump
+        take target
+        take arguments
+
+        firm edge-check
+          check-phi-edge-correspondence
+            bind source-block, block
+            bind source-index, block-index
+            bind source-reachable, is-reach
+            bind target-block-id, target
+            bind incoming-arguments, arguments
+            bind blocks, function.blocks
+            bind block-index-by-id
+            bind def-block
+            bind def-order
+            bind value-types
+            bind dom-lookup
+
+        case not(validation-verdict-is-valid(edge-check))
+          back edge-check
+
+      case branch
+        take then-target
+        take then-arguments
+        take else-target
+        take else-arguments
+
+        firm then-check
+          check-phi-edge-correspondence
+            bind source-block, block
+            bind source-index, block-index
+            bind source-reachable, is-reach
+            bind target-block-id, then-target
+            bind incoming-arguments, then-arguments
+            bind blocks, function.blocks
+            bind block-index-by-id
+            bind def-block
+            bind def-order
+            bind value-types
+            bind dom-lookup
+
+        case not(validation-verdict-is-valid(then-check))
+          back then-check
+
+        firm else-check
+          check-phi-edge-correspondence
+            bind source-block, block
+            bind source-index, block-index
+            bind source-reachable, is-reach
+            bind target-block-id, else-target
+            bind incoming-arguments, else-arguments
+            bind blocks, function.blocks
+            bind block-index-by-id
+            bind def-block
+            bind def-order
+            bind value-types
+            bind dom-lookup
+
+        case not(validation-verdict-is-valid(else-check))
+          back else-check
+
+      case switch
+        take arms
+        take default-target
+        take default-arguments
+
+        walk arms
+          take arm
+
+          firm arm-check
+            check-phi-edge-correspondence
+              bind source-block, block
+              bind source-index, block-index
+              bind source-reachable, is-reach
+              bind target-block-id, arm.target-block
+              bind incoming-arguments, arm.target-arguments
+              bind blocks, function.blocks
+              bind block-index-by-id
+              bind def-block
+              bind def-order
+              bind value-types
+              bind dom-lookup
+
+          case not(validation-verdict-is-valid(arm-check))
+            back arm-check
+
+        firm default-check
+          check-phi-edge-correspondence
+            bind source-block, block
+            bind source-index, block-index
+            bind source-reachable, is-reach
+            bind target-block-id, default-target
+            bind incoming-arguments, default-arguments
+            bind blocks, function.blocks
+            bind block-index-by-id
+            bind def-block
+            bind def-order
+            bind value-types
+            bind dom-lookup
+
+        case not(validation-verdict-is-valid(default-check))
+          back default-check
+
+      case ret
+        save block-index, block-index
+      case unreachable
+        save block-index, block-index
+
+    save block-index, add(block-index, 1)
+
+  back make-valid-verdict()
+
+# Verify that an SSA alpha-renaming pass from `before` to
+# `after` preserves dominance, phi operand correspondence, and a
+# consistent bijective value correspondence.
+task check-ssa-rename-preservation
+  take before, like tir-function
+  take after, like tir-function
+  like validation-verdict
+
+  firm self-check, verify-ssa-renaming(after)
+
+  case not(validation-verdict-is-valid(self-check))
+    back self-check
+
+  case is-different(before.parameters.length, after.parameters.length)
+    back
+      make-mismatch-verdict
+        bind reason
+          'parameter count changed during SSA rename: {before.parameters.length} -> {after.parameters.length}'
+        bind block-id, 0
+        bind instruction-index, 0
+
+  case is-different(before.blocks.length, after.blocks.length)
+    back
+      make-mismatch-verdict
+        bind reason
+          'block count changed during SSA rename: {before.blocks.length} -> {after.blocks.length}'
+        bind block-id, 0
+        bind instruction-index, 0
+
+  flex forward-map, like hash number, number
+    make hash
+
+  flex reverse-map, like hash number, number
+    make hash
+
+  # Bind function parameter correspondence.
+  flex param-index, 0
+
+  walk case, is-below(param-index, before.parameters.length)
+    firm b-param, before.parameters.get(param-index)
+    firm a-param, after.parameters.get(param-index)
+
+    case not(tir-type-equal(b-param.param-type, a-param.param-type))
+      back
+        make-mismatch-verdict
+          bind reason
+            'function parameter {param-index} type diverged during SSA rename'
+          bind block-id, 0
+          bind instruction-index, 0
+
+    forward-map.set(b-param.value-id, a-param.value-id)
+    reverse-map.set(a-param.value-id, b-param.value-id)
+
+    save param-index, add(param-index, 1)
+
+  # First pass: collect block-parameter and instruction-result
+  # bijective value mappings across blocks.
+  flex block-index, 0
+
+  walk case, is-below(block-index, before.blocks.length)
+    firm b-block, before.blocks.get(block-index)
+    firm a-block, after.blocks.get(block-index)
+
+    case is-different(b-block.parameters.length, a-block.parameters.length)
+      back
+        make-mismatch-verdict
+          bind reason, 'phi parameter count diverged in block {a-block.id}'
+          bind block-id, a-block.id
+          bind instruction-index, 0
+
+    flex phi-index, 0
+
+    walk case, is-below(phi-index, b-block.parameters.length)
+      firm b-phi, b-block.parameters.get(phi-index)
+      firm a-phi, a-block.parameters.get(phi-index)
+
+      case not(tir-type-equal(b-phi.param-type, a-phi.param-type))
+        back
+          make-mismatch-verdict
+            bind reason
+              'phi parameter {phi-index} type diverged in block {a-block.id}'
+            bind block-id, a-block.id
+            bind instruction-index, 0
+
+      case
+        and
+          forward-map.has(b-phi.value-id)
+          is-different(forward-map.get-or(b-phi.value-id, subtract(0, 1)), a-phi.value-id)
+
+        back
+          make-mismatch-verdict
+            bind reason, 'conflicting rename mapping for phi %{b-phi.value-id}'
+            bind block-id, a-block.id
+            bind instruction-index, 0
+
+      case
+        and
+          reverse-map.has(a-phi.value-id)
+          is-different(reverse-map.get-or(a-phi.value-id, subtract(0, 1)), b-phi.value-id)
+
+        back
+          make-mismatch-verdict
+            bind reason, 'non-injective rename collision onto phi %{a-phi.value-id}'
+            bind block-id, a-block.id
+            bind instruction-index, 0
+
+      forward-map.set(b-phi.value-id, a-phi.value-id)
+      reverse-map.set(a-phi.value-id, b-phi.value-id)
+
+      save phi-index, add(phi-index, 1)
+
+    case
+      is-different(b-block.instructions.length, a-block.instructions.length)
+
+      back
+        make-mismatch-verdict
+          bind reason
+            'instruction count diverged in block {a-block.id} during SSA rename'
+          bind block-id, a-block.id
+          bind instruction-index, 0
+
+    flex inst-index, 0
+
+    walk case, is-below(inst-index, b-block.instructions.length)
+      firm b-inst, b-block.instructions.get(inst-index)
+      firm a-inst, a-block.instructions.get(inst-index)
+
+      case
+        is-different(tir-op-family-tag(b-inst.op), tir-op-family-tag(a-inst.op))
+
+        back
+          make-mismatch-verdict
+            bind reason
+              'opcode changed during SSA rename at block {a-block.id} instruction {inst-index}'
+            bind block-id, a-block.id
+            bind instruction-index, inst-index
+
+      case is-minimum(b-inst.result, 0)
+        case is-below(a-inst.result, 0)
+          back
+            make-mismatch-verdict
+              bind reason
+                'renamed instruction lost SSA result at block {a-block.id} instruction {inst-index}'
+              bind block-id, a-block.id
+              bind instruction-index, inst-index
+
+        case
+          and
+            forward-map.has(b-inst.result)
+            is-different(forward-map.get-or(b-inst.result, subtract(0, 1)), a-inst.result)
+
+          back
+            make-mismatch-verdict
+              bind reason
+                'conflicting rename for %{b-inst.result} at block {a-block.id}'
+              bind block-id, a-block.id
+              bind instruction-index, inst-index
+
+        case
+          and
+            reverse-map.has(a-inst.result)
+            is-different(reverse-map.get-or(a-inst.result, subtract(0, 1)), b-inst.result)
+
+          back
+            make-mismatch-verdict
+              bind reason
+                'non-injective rename collision onto %{a-inst.result} at block {a-block.id}'
+              bind block-id, a-block.id
+              bind instruction-index, inst-index
+
+        forward-map.set(b-inst.result, a-inst.result)
+        reverse-map.set(a-inst.result, b-inst.result)
+
+      save inst-index, add(inst-index, 1)
+
+    save block-index, add(block-index, 1)
+
+  # Second pass: verify every instruction operand and terminator
+  # operand (including phi edge arguments) obeys `forward-map`.
+  save block-index, 0
+
+  walk case, is-below(block-index, before.blocks.length)
+    firm b-block, before.blocks.get(block-index)
+    firm a-block, after.blocks.get(block-index)
+    flex inst-index, 0
+
+    walk case, is-below(inst-index, b-block.instructions.length)
+      firm b-inst, b-block.instructions.get(inst-index)
+      firm a-inst, a-block.instructions.get(inst-index)
+      firm b-uses, tir-op-uses(b-inst.op)
+      firm a-uses, tir-op-uses(a-inst.op)
+
+      case is-different(b-uses.length, a-uses.length)
+        back
+          make-mismatch-verdict
+            bind reason
+              'operand count diverged at block {a-block.id} instruction {inst-index}'
+            bind block-id, a-block.id
+            bind instruction-index, inst-index
+
+      flex use-index, 0
+
+      walk case, is-below(use-index, b-uses.length)
+        firm b-used, b-uses.get(use-index)
+        firm a-used, a-uses.get(use-index)
+        firm expected-a, forward-map.get-or(b-used, subtract(0, 1))
+
+        case is-different(a-used, expected-a)
+          back
+            make-mismatch-verdict
+              bind reason
+                'renamed operand mismatch at block {a-block.id} inst {inst-index}: got %{a-used}, expected %{expected-a}'
+              bind block-id, a-block.id
+              bind instruction-index, inst-index
+
+        save use-index, add(use-index, 1)
+
+      save inst-index, add(inst-index, 1)
+
+    firm term-index, a-block.instructions.length
+
+    case
+      is-different tir-terminator-family-tag(b-block.terminator)
+        tir-terminator-family-tag(a-block.terminator)
+
+      back
+        make-mismatch-verdict
+          bind reason
+            'terminator kind changed during SSA rename at block {a-block.id}'
+          bind block-id, a-block.id
+          bind instruction-index, term-index
+
+    firm b-tuses, tir-terminator-uses(b-block.terminator)
+    firm a-tuses, tir-terminator-uses(a-block.terminator)
+
+    case is-different(b-tuses.length, a-tuses.length)
+      back
+        make-mismatch-verdict
+          bind reason
+            'terminator phi/operand count diverged at block {a-block.id}'
+          bind block-id, a-block.id
+          bind instruction-index, term-index
+
+    flex tuse-index, 0
+
+    walk case, is-below(tuse-index, b-tuses.length)
+      firm b-tu, b-tuses.get(tuse-index)
+      firm a-tu, a-tuses.get(tuse-index)
+      firm expected-ta, forward-map.get-or(b-tu, subtract(0, 1))
+
+      case is-different(a-tu, expected-ta)
+        back
+          make-mismatch-verdict
+            bind reason
+              'renamed terminator/phi operand mismatch at block {a-block.id}: got %{a-tu}, expected %{expected-ta}'
+            bind block-id, a-block.id
+            bind instruction-index, term-index
+
+      save tuse-index, add(tuse-index, 1)
+
+    save block-index, add(block-index, 1)
+
+  back make-valid-verdict()
+
+# Verify SSA renaming invariants across every function in a
+# `tir-module`.
+task verify-ssa-renaming-module
+  take module, like tir-module
+  like validation-verdict
+
+  flex combined, make-valid-verdict()
+
+  walk module.functions
+    take function
+
+    firm verdict, verify-ssa-renaming(function)
+    save combined, combine-validation-verdicts(combined, verdict)
+
+  back combined

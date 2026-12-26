@@ -1,0 +1,2248 @@
+# Compact integer WebAssembly trap encoding, offline JSON
+# trap-map generation, demand-gated allocator and helper
+# reachability, and pre-emission `target == wasm32` dead-branch
+# constant folding.
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/compiler/parser/diagnostic
+  find span
+
+load @fate/compiler/compile/node
+  find binary-op
+  find expression
+  find field-value
+  find map-entry
+  find match-case
+  find statement
+  find statement-branch
+  find template-part
+  find type
+  find unary-op
+  find value-branch
+
+load @fate/compiler/compile/node/rebuild
+  find node-rebuild-copy-expression
+  find node-rebuild-copy-statement
+
+load ./memory-runtime
+  find octet-buffer
+  find push-signed-leb128
+  find push-unsigned-leb128
+  find write-octet
+
+task wasm-noop, mark private
+  back
+
+# Fixed 16-byte `__fate_last_trap` slot at the start of linear
+# memory, strictly below the static Data Section offset
+# (`1024`).
+task wasm-last-trap-slot-offset
+  like number
+  back 0
+
+task wasm-last-trap-slot-bytes
+  like number
+  back 16
+
+form wasm-trap-entry
+  link function-id, like number
+  link expression-id, like number
+  link function-name, like text
+  link reason, like text
+  link file, like text
+  link line, like number
+  link column, like number
+
+form wasm-trap-table, mark shared
+  link slot-offset, like number
+  link slot-bytes, like number
+  link next-expression-id, like number
+  link entries, like list wasm-trap-entry
+  link stripped-trap-bytes, like number
+
+form wasm-reachable-helpers
+  link uses-memory, like boolean
+  link uses-allocator, like boolean
+  link uses-cabi-realloc, like boolean
+  link uses-trap-slot, like boolean
+  link uses-str-eq, like boolean
+  link uses-str-concat, like boolean
+  link uses-str-rune-count, like boolean
+  link uses-i64-to-str, like boolean
+  link uses-make-bytes, like boolean
+  link uses-bytes-at, like boolean
+  link uses-bytes-at-or, like boolean
+  link uses-bytes-set, like boolean
+  link uses-array-eq-i64, like boolean
+  link uses-array-eq-f64, like boolean
+  link uses-array-eq-i32, like boolean
+  link uses-array-get-i64, like boolean
+  link uses-array-get-f64, like boolean
+  link uses-array-get-i32, like boolean
+  link uses-array-slice, like boolean
+  link uses-array-push-i64, like boolean
+  link uses-array-push-f64, like boolean
+  link uses-array-push-i32, like boolean
+  link reachable-functions, like list text
+  link helper-names, like list text
+
+form wasm-release-options
+  link compact-traps, like boolean
+  link demand-gate-allocator, like boolean
+  link fold-target-branches, like boolean
+  link target-name, like text
+
+form wasm-target-fold-result
+  link program, like list statement
+  link folded-count, like number
+
+form wasm-release-artifact
+  link wat, like text
+  link octets, like list number
+  link trap-map-json, like text
+  link trap-table, like wasm-trap-table
+  link helpers, like wasm-reachable-helpers
+  link folded-branch-count, like number
+
+task default-wasm-release-options
+  like wasm-release-options
+
+  back
+    make wasm-release-options
+      bind compact-traps, true
+      bind demand-gate-allocator, true
+      bind fold-target-branches, true
+      bind target-name, 'wasm32'
+
+task make-wasm-trap-table
+  like wasm-trap-table
+
+  back
+    make wasm-trap-table
+      bind slot-offset, wasm-last-trap-slot-offset()
+      bind slot-bytes, wasm-last-trap-slot-bytes()
+      bind next-expression-id, 1
+      bind entries, make list
+      bind stripped-trap-bytes, 0
+
+# Register a compact `(function-id, expression-id)` trap entry
+# without interning the diagnostic string into linear memory.
+task register-compact-trap
+  take table, like wasm-trap-table
+  take function-id, like number
+  take function-name, like text
+  take reason, like text
+  take at, like span
+  like wasm-trap-entry
+
+  firm expression-id, table.next-expression-id
+
+  save table.next-expression-id, add(expression-id, 1)
+
+  save table.stripped-trap-bytes
+    add(table.stripped-trap-bytes, reason.length)
+
+  flex file-name, ''
+
+  sift at.file
+    case some
+      take known-file
+      save file-name, known-file
+    case none
+      wasm-noop()
+
+  firm entry
+    make wasm-trap-entry
+      bind function-id
+      bind expression-id
+      bind function-name
+      bind reason
+      bind file, file-name
+      bind line, at.start.line
+      bind column, at.start.column
+
+  table.entries.push(entry)
+  back entry
+
+# Decode a `(function-id, expression-id)` pair read from linear
+# memory slot `__fate_last_trap` back into its offline
+# trap-table entry.
+task decode-wasm-trap
+  take table, like wasm-trap-table
+  take function-id, like number
+  take expression-id, like number
+  like maybe wasm-trap-entry
+
+  walk table.entries
+    take entry
+
+    case
+      and
+        is-equal(entry.function-id, function-id)
+        is-equal(entry.expression-id, expression-id)
+
+      back
+        make some
+          bind value, entry
+
+  back make none
+
+task emit-trap-i32-const
+  mark private
+  # roam-reason: calls push-signed-leb128 which shifts a finite
+  # 64-bit integer to zero in at most 10 iterations
+  mark roam
+  take instructions, like list text
+  take bytecode, like octet-buffer
+  take value, like number
+  like list text
+
+  instructions.push('      i32.const {value}')
+  write-octet(bytecode, 65)
+  push-signed-leb128(bytecode, value)
+
+  back instructions
+
+task emit-trap-i32-store
+  mark private
+  # roam-reason: calls push-unsigned-leb128 which shifts a
+  # finite integer to zero in at most 10 iterations
+  mark roam
+  take instructions, like list text
+  take bytecode, like octet-buffer
+  take byte-offset, like number
+  like list text
+
+  instructions.push('      (i32.store offset={byte-offset})')
+  write-octet(bytecode, 54)
+  push-unsigned-leb128(bytecode, 2)
+  push-unsigned-leb128(bytecode, byte-offset)
+
+  back instructions
+
+# Emit the compact linear-memory trap store into
+# `__fate_last_trap` (`[slot-offset + 0] = function_id`,
+# `[slot-offset + 4] = expression_id`) followed by
+# `unreachable`, returning the updated instruction list.
+task emit-compact-trap-instructions
+  # roam-reason: emits a fixed 7-instruction WASM sequence using
+  # finite LEB128 helpers
+  mark roam
+  take instructions, like list text
+  take bytecode, like octet-buffer
+  take slot-offset, like number
+  take function-id, like number
+  take expression-id, like number
+  like list text
+
+  flex updated, instructions
+
+  save updated
+    emit-trap-i32-const
+      bind instructions, updated
+      bind bytecode
+      bind value, slot-offset
+
+  save updated
+    emit-trap-i32-const
+      bind instructions, updated
+      bind bytecode
+      bind value, function-id
+
+  save updated
+    emit-trap-i32-store
+      bind instructions, updated
+      bind bytecode
+      bind byte-offset, 0
+
+  save updated
+    emit-trap-i32-const
+      bind instructions, updated
+      bind bytecode
+      bind value, slot-offset
+
+  save updated
+    emit-trap-i32-const
+      bind instructions, updated
+      bind bytecode
+      bind value, expression-id
+
+  save updated
+    emit-trap-i32-store
+      bind instructions, updated
+      bind bytecode
+      bind byte-offset, 4
+
+  updated.push('      unreachable')
+  write-octet(bytecode, 0)
+
+  back updated
+
+task escape-wasm-json-text
+  take raw, like text
+  like text
+
+  flex escaped, raw.replace-all('\\', '\\\\')
+  save escaped, escaped.replace-all('"', '\\"')
+  save escaped, escaped.replace-all('\n', '\\n')
+  save escaped, escaped.replace-all('\r', '\\r')
+  save escaped, escaped.replace-all('\t', '\\t')
+
+  back escaped
+
+lace wasm-trap-map-json-lace
+  mark private
+  mark braces, 2
+  mark indent, 2
+  take table, like wasm-trap-table
+
+  line '{'
+  indent
+    line '"format": "fate-wasm-trap-map-v1",'
+    line '"slot_name": "__fate_last_trap",'
+    line '"slot_offset": {{table.slot-offset}},'
+    line '"slot_bytes": {{table.slot-bytes}},'
+    line '"stripped_trap_bytes": {{table.stripped-trap-bytes}},'
+    fork
+      case is-equal(table.entries.length, 0)
+        line '"traps": []'
+      miss
+        line '"traps": ['
+
+        indent
+          flex entry-index, 0
+          walk table.entries
+            take entry
+
+            firm has-next, is-below(add(entry-index, 1), table.entries.length)
+
+            line '{'
+
+            indent
+              line '"function_id": {{entry.function-id}},'
+              line '"expression_id": {{entry.expression-id}},'
+              line '"function_name": "{{escape-wasm-json-text(entry.function-name)}}",'
+              line '"reason": "{{escape-wasm-json-text(entry.reason)}}",'
+              line '"file": "{{escape-wasm-json-text(entry.file)}}",'
+              line '"line": {{entry.line}},'
+              line '"column": {{entry.column}}'
+
+            fork
+              case has-next
+                line '},'
+              miss
+                line '}'
+
+            save entry-index, add(entry-index, 1)
+
+        line ']'
+  line '}'
+
+# Render the offline JSON trap-map sidecar table for a compiled
+# module.
+task render-wasm-trap-map-json
+  take table, like wasm-trap-table
+  like text
+
+  back
+    lace
+      wasm-trap-map-json-lace(table)
+
+# ---- Pre-emission `target == wasm32` dead-branch constant folding ----
+
+form wasm-target-fold-counter, mark shared
+  link folded-count, like number
+
+task is-target-identifier-name, mark private
+  take name, like text
+  like boolean
+
+  sift name
+    case 'target'
+    case 'compile-target'
+    case 'platform'
+    case 'host-target'
+      back true
+    miss back false
+
+task matches-wasm-target-literal, mark private
+  take literal, like text
+  take target-name, like text
+  like boolean
+
+  case is-equal(literal, target-name)
+    back true
+
+  case
+    and
+      is-equal(target-name, 'wasm32')
+      is-equal(literal, 'wasm')
+
+    back true
+
+  back false
+
+task match-target-comparison-pair, mark private
+  take left, like expression
+  take right, like expression
+  take target-name, like text
+  like maybe boolean
+
+  sift left
+    case variable
+      take name, name left-name
+
+      case is-target-identifier-name(left-name)
+        sift right
+          case string
+            take value, name right-literal
+
+            back
+              make some
+                bind value, matches-wasm-target-literal(right-literal, target-name)
+
+          miss back make none
+
+    case string
+      take value, name left-literal
+
+      sift right
+        case variable
+          take name, name right-name
+
+          case is-target-identifier-name(right-name)
+            back
+              make some
+                bind value, matches-wasm-target-literal(left-literal, target-name)
+
+        miss back make none
+
+    miss back make none
+
+  back make none
+
+task evaluate-wasm-target-predicate
+  mark private
+  # roam-reason: recursive evaluation over finite compile-time
+  # boolean predicate expressions
+  mark roam
+  take node, like expression
+  take target-name, like text
+  like maybe boolean
+
+  sift node
+    case boolean
+      back
+        make some
+          bind value
+
+    case unary
+      sift op
+        case not
+          sift evaluate-wasm-target-predicate(operand, target-name)
+            case some
+              take inner
+
+              back
+                make some
+                  bind value, not(inner)
+
+            case none
+              back make none
+
+        case negate
+          back make none
+
+    case binary
+      sift op
+        case equal
+          back
+            match-target-comparison-pair
+              bind left
+              bind right
+              bind target-name
+
+        case unequal
+          sift
+            match-target-comparison-pair
+              bind left
+              bind right
+              bind target-name
+
+            case some
+              take matched
+
+              back
+                make some
+                  bind value, not(matched)
+
+            case none
+              back make none
+
+        case both
+          firm left-value, evaluate-wasm-target-predicate(left, target-name)
+          firm right-value, evaluate-wasm-target-predicate(right, target-name)
+
+          sift left-value
+            case some
+              take left-known
+
+              case not(left-known)
+                back
+                  make some
+                    bind value, false
+
+              back right-value
+
+            case none
+              sift right-value
+                case some
+                  take right-known
+
+                  case not(right-known)
+                    back
+                      make some
+                        bind value, false
+
+                  back make none
+
+                case none
+                  back make none
+
+        case either
+          firm left-value, evaluate-wasm-target-predicate(left, target-name)
+          firm right-value, evaluate-wasm-target-predicate(right, target-name)
+
+          sift left-value
+            case some
+              take left-known
+
+              case left-known
+                back
+                  make some
+                    bind value, true
+
+              back right-value
+
+            case none
+              sift right-value
+                case some
+                  take right-known
+
+                  case right-known
+                    back
+                      make some
+                        bind value, true
+
+                  back make none
+
+                case none
+                  back make none
+
+        miss back make none
+
+    case call
+      sift callee
+        case variable
+          take name, name callee-name
+
+          sift callee-name
+            case 'is-equal'
+
+            case 'is-same'
+              case is-equal(args.length, 2)
+                back
+                  match-target-comparison-pair
+                    bind left, args.get(0)
+                    bind right, args.get(1)
+                    bind target-name
+
+            case 'is-unequal'
+
+            case 'is-different'
+              case is-equal(args.length, 2)
+                sift
+                  match-target-comparison-pair
+                    bind left, args.get(0)
+                    bind right, args.get(1)
+                    bind target-name
+
+                  case some
+                    take matched
+
+                    back
+                      make some
+                        bind value, not(matched)
+
+                  case none
+                    back make none
+
+            case 'not'
+              case is-equal(args.length, 1)
+                sift evaluate-wasm-target-predicate(args.get(0), target-name)
+                  case some
+                    take inner
+
+                    back
+                      make some
+                        bind value, not(inner)
+
+                  case none
+                    back make none
+
+            case 'and'
+              case is-above(args.length, 0)
+                flex all-true, true
+
+                walk args
+                  take argument
+
+                  sift evaluate-wasm-target-predicate(argument, target-name)
+                    case some
+                      take known
+
+                      case not(known)
+                        back
+                          make some
+                            bind value, false
+
+                    case none
+                      save all-true, false
+
+                case all-true
+                  back
+                    make some
+                      bind value, true
+
+                back make none
+
+            case 'or'
+              case is-above(args.length, 0)
+                flex all-false, true
+
+                walk args
+                  take argument
+
+                  sift evaluate-wasm-target-predicate(argument, target-name)
+                    case some
+                      take known
+
+                      case known
+                        back
+                          make some
+                            bind value, true
+
+                    case none
+                      save all-false, false
+
+                case all-false
+                  back
+                    make some
+                      bind value, false
+
+                back make none
+
+            miss back make none
+
+        miss back make none
+
+    miss back make none
+
+  back make none
+
+task fold-target-expression
+  mark private
+  # roam-reason: recursive AST expression folding bounded by
+  # finite tree depth
+  mark roam
+  take node, like expression
+  take target-name, like text
+  take counter, like wasm-target-fold-counter
+  like expression
+
+  sift node
+    case conditional
+      flex kept-branches, like list value-branch
+        make list
+
+      flex resolved-otherwise, like maybe expression
+        make none
+
+      flex decided, false
+
+      flex unconditional-value, like maybe expression
+        make none
+
+      walk branches
+        take branch
+
+        case decided
+          save counter.folded-count, add(counter.folded-count, 1)
+          turn next
+
+        firm folded-cond
+          fold-target-expression
+            bind node, branch.cond
+            bind target-name
+            bind counter
+
+        firm known, evaluate-wasm-target-predicate(folded-cond, target-name)
+
+        sift known
+          case some
+            take cond-value
+
+            save counter.folded-count, add(counter.folded-count, 1)
+
+            case cond-value
+              firm folded-val
+                fold-target-expression
+                  bind node, branch.value
+                  bind target-name
+                  bind counter
+
+              fork
+                case is-equal(kept-branches.length, 0)
+                  save unconditional-value
+                    make some
+                      bind value, folded-val
+                miss
+                  save resolved-otherwise
+                    make some
+                      bind value, folded-val
+
+              save decided, true
+
+          case none
+            firm folded-val
+              fold-target-expression
+                bind node, branch.value
+                bind target-name
+                bind counter
+
+            kept-branches.push
+              make value-branch
+                bind cond, folded-cond
+                bind value, folded-val
+
+      sift unconditional-value
+        case some
+          take winning
+          back winning
+        case none
+          wasm-noop()
+
+      case not(decided)
+        sift otherwise
+          case some
+            take fallback
+
+            firm folded-fallback
+              fold-target-expression
+                bind node, fallback
+                bind target-name
+                bind counter
+
+            save resolved-otherwise
+              make some
+                bind value, folded-fallback
+
+          case none
+            wasm-noop()
+
+      case is-equal(kept-branches.length, 0)
+        sift resolved-otherwise
+          case some
+            take winning-fallback
+            back winning-fallback
+          case none
+            wasm-noop()
+
+      flex copied, node-rebuild-copy-expression(node)
+
+      sift copied
+        case conditional
+          save copied.branches, kept-branches
+          save copied.otherwise, resolved-otherwise
+        miss wasm-noop()
+
+      back copied
+
+    case binary
+      flex copied, node-rebuild-copy-expression(node)
+
+      firm folded-left
+        fold-target-expression
+          bind node, left
+          bind target-name
+          bind counter
+
+      firm folded-right
+        fold-target-expression
+          bind node, right
+          bind target-name
+          bind counter
+
+      sift copied
+        case binary
+          save copied.left, folded-left
+          save copied.right, folded-right
+        miss wasm-noop()
+
+      back copied
+
+    case unary
+      flex copied, node-rebuild-copy-expression(node)
+
+      firm folded-operand
+        fold-target-expression
+          bind node, operand
+          bind target-name
+          bind counter
+
+      sift copied
+        case unary
+          save copied.operand, folded-operand
+        miss wasm-noop()
+
+      back copied
+
+    case call
+      flex copied, node-rebuild-copy-expression(node)
+
+      firm folded-callee
+        fold-target-expression
+          bind node, callee
+          bind target-name
+          bind counter
+
+      flex folded-args, like list expression
+        make list
+
+      walk args
+        take argument
+
+        folded-args.push
+          fold-target-expression
+            bind node, argument
+            bind target-name
+            bind counter
+
+      sift copied
+        case call
+          save copied.callee, folded-callee
+          save copied.args, folded-args
+        miss wasm-noop()
+
+      back copied
+
+    case array
+      flex copied, node-rebuild-copy-expression(node)
+
+      flex folded-items, like list expression
+        make list
+
+      walk items
+        take item
+
+        folded-items.push
+          fold-target-expression
+            bind node, item
+            bind target-name
+            bind counter
+
+      sift copied
+        case array
+          save copied.items, folded-items
+        miss wasm-noop()
+
+      back copied
+
+    case map
+      flex copied, node-rebuild-copy-expression(node)
+
+      flex folded-entries, like list map-entry
+        make list
+
+      walk entries
+        take entry
+
+        folded-entries.push
+          make map-entry
+            bind key
+              fold-target-expression
+                bind node, entry.key
+                bind target-name
+                bind counter
+            bind value
+              fold-target-expression
+                bind node, entry.value
+                bind target-name
+                bind counter
+
+      sift copied
+        case map
+          save copied.entries, folded-entries
+        miss wasm-noop()
+
+      back copied
+
+    case record
+      flex copied, node-rebuild-copy-expression(node)
+
+      flex folded-fields, like list field-value
+        make list
+
+      flex folded-positional, like list expression
+        make list
+
+      walk fields
+        take field
+
+        folded-fields.push
+          make field-value
+            bind name, field.name
+            bind value
+              fold-target-expression
+                bind node, field.value
+                bind target-name
+                bind counter
+
+      walk positional
+        take item
+
+        folded-positional.push
+          fold-target-expression
+            bind node, item
+            bind target-name
+            bind counter
+
+      flex folded-base, like maybe expression
+        make none
+
+      sift base
+        case some
+          take source-base
+
+          firm folded-source
+            fold-target-expression
+              bind node, source-base
+              bind target-name
+              bind counter
+
+          save folded-base
+            make some
+              bind value, folded-source
+
+        case none
+          wasm-noop()
+
+      sift copied
+        case record
+          save copied.fields, folded-fields
+          save copied.positional, folded-positional
+          save copied.base, folded-base
+
+        miss wasm-noop()
+
+      back copied
+
+    case member
+      flex copied, node-rebuild-copy-expression(node)
+
+      firm folded-target
+        fold-target-expression
+          bind node, target
+          bind target-name
+          bind counter
+
+      flex folded-index, like maybe expression
+        make none
+
+      sift index
+        case some
+          take index-expr
+
+          firm next-index
+            fold-target-expression
+              bind node, index-expr
+              bind target-name
+              bind counter
+
+          save folded-index
+            make some
+              bind value, next-index
+
+        case none
+          wasm-noop()
+
+      sift copied
+        case member
+          save copied.target, folded-target
+          save copied.index, folded-index
+        miss wasm-noop()
+
+      back copied
+
+    case template
+      flex copied, node-rebuild-copy-expression(node)
+
+      flex folded-parts, like list template-part
+        make list
+
+      walk parts
+        take part
+
+        sift part
+          case chunk
+            folded-parts.push(part)
+
+          case value
+            folded-parts.push
+              make template-part.value
+                bind value
+                  fold-target-expression
+                    bind node, value
+                    bind target-name
+                    bind counter
+
+      sift copied
+        case template
+          save copied.parts, folded-parts
+        miss wasm-noop()
+
+      back copied
+
+    case closure
+      flex copied, node-rebuild-copy-expression(node)
+
+      firm folded-body
+        fold-target-statement-list
+          bind statements, body
+          bind target-name
+          bind counter
+
+      sift copied
+        case closure
+          save copied.body, folded-body
+        miss wasm-noop()
+
+      back copied
+
+    case await
+      flex copied, node-rebuild-copy-expression(node)
+
+      firm folded-inner
+        fold-target-expression
+          bind node, expr
+          bind target-name
+          bind counter
+
+      sift copied
+        case await
+          save copied.expr, folded-inner
+        miss wasm-noop()
+
+      back copied
+
+    miss back node
+
+task fold-target-statement-list
+  mark private
+  # roam-reason: recursive AST statement-list folding bounded by
+  # finite tree depth
+  mark roam
+  take statements, like list statement
+  take target-name, like text
+  take counter, like wasm-target-fold-counter
+  like list statement
+
+  flex out, like list statement
+    make list
+
+  walk statements
+    take current
+
+    sift current
+      case if
+        flex kept-branches, like list statement-branch
+          make list
+
+        flex resolved-otherwise, like maybe list(statement)
+          make none
+
+        flex decided, false
+
+        flex spliced-body, like maybe list(statement)
+          make none
+
+        walk branches
+          take branch
+
+          case decided
+            save counter.folded-count, add(counter.folded-count, 1)
+            turn next
+
+          firm folded-cond
+            fold-target-expression
+              bind node, branch.cond
+              bind target-name
+              bind counter
+
+          firm known, evaluate-wasm-target-predicate(folded-cond, target-name)
+
+          sift known
+            case some
+              take cond-value
+
+              save counter.folded-count, add(counter.folded-count, 1)
+
+              case cond-value
+                firm folded-branch-body
+                  fold-target-statement-list
+                    bind statements, branch.body
+                    bind target-name
+                    bind counter
+
+                fork
+                  case is-equal(kept-branches.length, 0)
+                    save spliced-body
+                      make some
+                        bind value, folded-branch-body
+                  miss
+                    save resolved-otherwise
+                      make some
+                        bind value, folded-branch-body
+
+                save decided, true
+
+            case none
+              firm folded-branch-body
+                fold-target-statement-list
+                  bind statements, branch.body
+                  bind target-name
+                  bind counter
+
+              kept-branches.push
+                make statement-branch
+                  bind cond, folded-cond
+                  bind body, folded-branch-body
+                  bind name, branch.name
+
+        sift spliced-body
+          case some
+            take active-body
+
+            walk active-body
+              take inner
+
+              out.push(inner)
+
+            turn next
+
+          case none
+            wasm-noop()
+
+        case not(decided)
+          sift otherwise
+            case some
+              take fallback-body
+
+              firm folded-fallback
+                fold-target-statement-list
+                  bind statements, fallback-body
+                  bind target-name
+                  bind counter
+
+              save resolved-otherwise
+                make some
+                  bind value, folded-fallback
+
+            case none
+              wasm-noop()
+
+        case is-equal(kept-branches.length, 0)
+          sift resolved-otherwise
+            case some
+              take fallback-only
+
+              walk fallback-only
+                take inner
+
+                out.push(inner)
+
+            case none
+              wasm-noop()
+
+          turn next
+
+        flex copied, node-rebuild-copy-statement(current)
+
+        sift copied
+          case if
+            save copied.branches, kept-branches
+            save copied.otherwise, resolved-otherwise
+          miss wasm-noop()
+
+        out.push(copied)
+
+      case function
+        flex copied, node-rebuild-copy-statement(current)
+
+        firm folded-body
+          fold-target-statement-list
+            bind statements, body
+            bind target-name
+            bind counter
+
+        sift copied
+          case function
+            save copied.body, folded-body
+          miss wasm-noop()
+
+        out.push(copied)
+
+      case let
+        flex copied, node-rebuild-copy-statement(current)
+
+        firm folded-init
+          fold-target-expression
+            bind node, init
+            bind target-name
+            bind counter
+
+        sift copied
+          case let
+            save copied.init, folded-init
+          miss wasm-noop()
+
+        out.push(copied)
+
+      case assign
+        flex copied, node-rebuild-copy-statement(current)
+
+        firm folded-target
+          fold-target-expression
+            bind node, target
+            bind target-name
+            bind counter
+
+        firm folded-value
+          fold-target-expression
+            bind node, value
+            bind target-name
+            bind counter
+
+        sift copied
+          case assign
+            save copied.target, folded-target
+            save copied.value, folded-value
+          miss wasm-noop()
+
+        out.push(copied)
+
+      case expression
+        flex copied, node-rebuild-copy-statement(current)
+
+        firm folded-expr
+          fold-target-expression
+            bind node, expr
+            bind target-name
+            bind counter
+
+        sift copied
+          case expression
+            save copied.expr, folded-expr
+          miss wasm-noop()
+
+        out.push(copied)
+
+      case while
+        flex copied, node-rebuild-copy-statement(current)
+
+        firm folded-cond
+          fold-target-expression
+            bind node, cond
+            bind target-name
+            bind counter
+
+        firm folded-body
+          fold-target-statement-list
+            bind statements, body
+            bind target-name
+            bind counter
+
+        sift copied
+          case while
+            save copied.cond, folded-cond
+            save copied.body, folded-body
+          miss wasm-noop()
+
+        out.push(copied)
+
+      case for-each
+        flex copied, node-rebuild-copy-statement(current)
+
+        firm folded-iter
+          fold-target-expression
+            bind node, iterable
+            bind target-name
+            bind counter
+
+        firm folded-body
+          fold-target-statement-list
+            bind statements, body
+            bind target-name
+            bind counter
+
+        sift copied
+          case for-each
+            save copied.iterable, folded-iter
+            save copied.body, folded-body
+          miss wasm-noop()
+
+        out.push(copied)
+
+      case match
+        flex copied, node-rebuild-copy-statement(current)
+
+        firm folded-subject
+          fold-target-expression
+            bind node, subject
+            bind target-name
+            bind counter
+
+        flex folded-cases, like list match-case
+          make list
+
+        walk cases
+          take arm
+
+          firm folded-arm-body
+            fold-target-statement-list
+              bind statements, arm.body
+              bind target-name
+              bind counter
+
+          folded-cases.push
+            make match-case
+              bind label, arm.label
+              bind body, folded-arm-body
+              bind binds, arm.binds
+              bind bind-fields, arm.bind-fields
+              bind bind-spans, arm.bind-spans
+              bind type, arm.type
+              bind guard, arm.guard
+
+        flex folded-otherwise, like maybe list(statement)
+          make none
+
+        sift otherwise
+          case some
+            take fallback-body
+
+            firm next-fallback
+              fold-target-statement-list
+                bind statements, fallback-body
+                bind target-name
+                bind counter
+
+            save folded-otherwise
+              make some
+                bind value, next-fallback
+
+          case none
+            wasm-noop()
+
+        sift copied
+          case match
+            save copied.subject, folded-subject
+            save copied.cases, folded-cases
+            save copied.otherwise, folded-otherwise
+
+          miss wasm-noop()
+
+        out.push(copied)
+
+      case return
+        flex copied, node-rebuild-copy-statement(current)
+
+        flex folded-return, like maybe expression
+          make none
+
+        sift value
+          case some
+            take returned
+
+            firm next-returned
+              fold-target-expression
+                bind node, returned
+                bind target-name
+                bind counter
+
+            save folded-return
+              make some
+                bind value, next-returned
+
+          case none
+            wasm-noop()
+
+        sift copied
+          case return
+            save copied.value, folded-return
+          miss wasm-noop()
+
+        out.push(copied)
+
+      case throw
+        flex copied, node-rebuild-copy-statement(current)
+
+        firm folded-thrown
+          fold-target-expression
+            bind node, value
+            bind target-name
+            bind counter
+
+        sift copied
+          case throw
+            save copied.value, folded-thrown
+          miss wasm-noop()
+
+        out.push(copied)
+
+      miss out.push(current)
+
+  back out
+
+# Constant-fold compile-time `target == 'wasm32'` branches
+# before helper prescanning and WASM code emission so dead
+# native branches cannot drag in linear-memory strings or the
+# bump allocator.
+task fold-wasm-target-branches
+  # roam-reason: walks a finite program AST once via recursive
+  # folding helpers
+  mark roam
+  take program, like list statement
+  take target-name, like text
+    fall 'wasm32'
+  like wasm-target-fold-result
+
+  firm counter
+    make wasm-target-fold-counter
+      bind folded-count, 0
+
+  firm folded
+    fold-target-statement-list
+      bind statements, program
+      bind target-name
+      bind counter
+
+  back
+    make wasm-target-fold-result
+      bind program, folded
+      bind folded-count, counter.folded-count
+
+# ---- Demand-gated reachability and helper analysis ----
+
+form wasm-callee-bag, mark shared
+  link callees, like list text
+
+form wasm-helper-scan-state, mark shared
+  link compact-traps, like boolean
+  link record-names, like hash text boolean
+  link uses-memory, like boolean
+  link uses-allocator, like boolean
+  link uses-trap-slot, like boolean
+  link has-any-string, like boolean
+  link uses-any-equality, like boolean
+  link has-array-i64, like boolean
+  link has-array-f64, like boolean
+  link has-array-i32, like boolean
+  link uses-any-array-get, like boolean
+  link uses-any-array-push, like boolean
+  link uses-str-concat, like boolean
+  link uses-str-rune-count, like boolean
+  link uses-i64-to-str, like boolean
+  link uses-make-bytes, like boolean
+  link uses-bytes-at, like boolean
+  link uses-bytes-at-or, like boolean
+  link uses-bytes-set, like boolean
+  link uses-array-slice, like boolean
+
+task collect-calls-in-expression
+  mark private
+  # roam-reason: recursive call-graph collection over finite
+  # expression trees
+  mark roam
+  take node, like expression
+  take bag, like wasm-callee-bag
+
+  sift node
+    case call
+      sift callee
+        case variable
+          take name, name callee-name
+          bag.callees.push(callee-name)
+        case member
+          take target, name receiver
+          collect-calls-in-expression(receiver, bag)
+        miss collect-calls-in-expression(callee, bag)
+
+      walk args
+        take argument
+
+        collect-calls-in-expression(argument, bag)
+
+    case binary
+      collect-calls-in-expression(left, bag)
+      collect-calls-in-expression(right, bag)
+    case unary
+      collect-calls-in-expression(operand, bag)
+
+    case array
+      walk items
+        take item
+
+        collect-calls-in-expression(item, bag)
+
+    case map
+      walk entries
+        take entry
+
+        collect-calls-in-expression(entry.key, bag)
+        collect-calls-in-expression(entry.value, bag)
+
+    case record
+      walk fields
+        take field
+
+        collect-calls-in-expression(field.value, bag)
+
+      walk positional
+        take item
+
+        collect-calls-in-expression(item, bag)
+
+      sift base
+        case some
+          take source-base
+          collect-calls-in-expression(source-base, bag)
+        case none
+          wasm-noop()
+
+    case member
+      collect-calls-in-expression(target, bag)
+
+      sift index
+        case some
+          take idx
+          collect-calls-in-expression(idx, bag)
+        case none
+          wasm-noop()
+
+    case template
+      walk parts
+        take part
+
+        sift part
+          case value
+            collect-calls-in-expression(value, bag)
+          case chunk
+            wasm-noop()
+
+    case conditional
+      walk branches
+        take branch
+
+        collect-calls-in-expression(branch.cond, bag)
+        collect-calls-in-expression(branch.value, bag)
+
+      sift otherwise
+        case some
+          take fallback
+          collect-calls-in-expression(fallback, bag)
+        case none
+          wasm-noop()
+
+    case closure
+      collect-calls-in-statements(body, bag)
+    case await
+      collect-calls-in-expression(expr, bag)
+    miss wasm-noop()
+
+task collect-calls-in-statements
+  mark private
+  # roam-reason: recursive call-graph collection over finite
+  # statement lists
+  mark roam
+  take statements, like list statement
+  take bag, like wasm-callee-bag
+
+  walk statements
+    take current
+
+    sift current
+      case let
+        collect-calls-in-expression(init, bag)
+      case assign
+        collect-calls-in-expression(target, bag)
+        collect-calls-in-expression(value, bag)
+      case expression
+        collect-calls-in-expression(expr, bag)
+
+      case if
+        walk branches
+          take branch
+
+          collect-calls-in-expression(branch.cond, bag)
+          collect-calls-in-statements(branch.body, bag)
+
+        sift otherwise
+          case some
+            take fallback
+            collect-calls-in-statements(fallback, bag)
+          case none
+            wasm-noop()
+
+      case while
+        collect-calls-in-expression(cond, bag)
+        collect-calls-in-statements(body, bag)
+      case for-each
+        collect-calls-in-expression(iterable, bag)
+        collect-calls-in-statements(body, bag)
+
+      case match
+        collect-calls-in-expression(subject, bag)
+
+        walk cases
+          take arm
+
+          collect-calls-in-statements(arm.body, bag)
+
+        sift otherwise
+          case some
+            take fallback
+            collect-calls-in-statements(fallback, bag)
+          case none
+            wasm-noop()
+
+      case return
+        sift value
+          case some
+            take returned
+            collect-calls-in-expression(returned, bag)
+          case none
+            wasm-noop()
+
+      case throw
+        collect-calls-in-expression(value, bag)
+      miss wasm-noop()
+
+task scan-type-usage, mark private
+  take maybe-type, like maybe type
+  take scan, like wasm-helper-scan-state
+
+  sift maybe-type
+    case some
+      take known
+
+      sift known
+        case string
+          save scan.uses-memory, true
+          save scan.has-any-string, true
+        case bytes
+          save scan.uses-memory, true
+
+        case array
+          save scan.uses-memory, true
+
+          sift element
+            case float
+              save scan.has-array-f64, true
+            case number
+              save scan.has-array-i64, true
+            miss save scan.has-array-i32, true
+
+        case named
+          sift name
+            case 'text'
+            case 'string'
+              save scan.uses-memory, true
+              save scan.has-any-string, true
+            case 'bytes'
+              save scan.uses-memory, true
+            case 'list'
+            case 'slice'
+              save scan.uses-memory, true
+              save scan.has-array-i64, true
+            miss
+              case scan.record-names.has(name)
+                save scan.uses-memory, true
+
+        miss wasm-noop()
+
+    case none
+      wasm-noop()
+
+task scan-builtin-usage, mark private
+  take builtin-name, like text
+  take scan, like wasm-helper-scan-state
+
+  sift builtin-name
+    case 'is-equal'
+    case 'is-same'
+    case 'is-unequal'
+    case 'is-different'
+      save scan.uses-any-equality, true
+
+    case 'concat'
+      save scan.uses-memory, true
+      save scan.uses-allocator, true
+      save scan.has-any-string, true
+      save scan.uses-str-concat, true
+
+    case 'to-text'
+      save scan.uses-memory, true
+      save scan.uses-allocator, true
+      save scan.has-any-string, true
+      save scan.uses-i64-to-str, true
+
+    case 'from-text'
+      save scan.uses-memory, true
+      save scan.has-any-string, true
+
+    case 'rune-count'
+      save scan.uses-memory, true
+      save scan.has-any-string, true
+      save scan.uses-str-rune-count, true
+
+    case 'byte-length'
+    case 'byte-count'
+    case 'bytes-length'
+    case 'list-length'
+    case 'length'
+      save scan.uses-memory, true
+
+    case 'make-bytes'
+      save scan.uses-memory, true
+      save scan.uses-allocator, true
+      save scan.uses-make-bytes, true
+
+    case 'byte-at'
+      save scan.uses-memory, true
+      save scan.uses-bytes-at, true
+    case 'byte-at-or'
+      save scan.uses-memory, true
+      save scan.uses-bytes-at-or, true
+    case 'set-byte'
+      save scan.uses-memory, true
+      save scan.uses-bytes-set, true
+    case 'get'
+      save scan.uses-memory, true
+      save scan.uses-any-array-get, true
+
+    case 'slice'
+      save scan.uses-memory, true
+      save scan.uses-allocator, true
+      save scan.uses-array-slice, true
+
+    case 'push'
+      save scan.uses-memory, true
+      save scan.uses-allocator, true
+      save scan.uses-any-array-push, true
+
+    miss wasm-noop()
+
+task scan-helper-expression
+  mark private
+  # roam-reason: recursive demand analysis over finite
+  # expression trees
+  mark roam
+  take node, like expression
+  take scan, like wasm-helper-scan-state
+
+  sift node
+    case string
+      save scan.uses-memory, true
+      save scan.has-any-string, true
+
+    case template
+      save scan.uses-memory, true
+      save scan.has-any-string, true
+
+      case is-above(parts.length, 1)
+        save scan.uses-allocator, true
+        save scan.uses-str-concat, true
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            scan-helper-expression(value, scan)
+          case chunk
+            wasm-noop()
+
+    case array
+      save scan.uses-memory, true
+      save scan.uses-allocator, true
+
+      scan-type-usage(type, scan)
+
+      case is-above(items.length, 0)
+        sift items.get(0)
+          case float
+            save scan.has-array-f64, true
+          case boolean
+          case string
+          case template
+          case record
+          case array
+            save scan.has-array-i32, true
+          miss save scan.has-array-i64, true
+
+      walk items
+        take item
+
+        scan-helper-expression(item, scan)
+
+    case binary
+      sift op
+        case equal
+        case unequal
+          save scan.uses-any-equality, true
+        case plus
+        case minus
+        case times
+        case divide
+
+        case remainder
+          case scan.compact-traps
+            save scan.uses-trap-slot, true
+            save scan.uses-memory, true
+
+        miss wasm-noop()
+
+      scan-helper-expression(left, scan)
+      scan-helper-expression(right, scan)
+
+    case unary
+      sift op
+        case negate
+          case scan.compact-traps
+            save scan.uses-trap-slot, true
+            save scan.uses-memory, true
+
+        case not
+          wasm-noop()
+
+      scan-helper-expression(operand, scan)
+
+    case call
+      sift callee
+        case variable
+          take name, name callee-name
+          scan-builtin-usage(callee-name, scan)
+
+        case member
+          take target, name receiver
+          take name, name method-name
+
+          scan-helper-expression(receiver, scan)
+          scan-builtin-usage(method-name, scan)
+
+        miss scan-helper-expression(callee, scan)
+
+      walk args
+        take argument
+
+        scan-helper-expression(argument, scan)
+
+    case conditional
+      walk branches
+        take branch
+
+        scan-helper-expression(branch.cond, scan)
+        scan-helper-expression(branch.value, scan)
+
+      sift otherwise
+        case some
+          take fallback
+          scan-helper-expression(fallback, scan)
+        case none
+          wasm-noop()
+
+    case record
+      save scan.uses-memory, true
+      save scan.uses-allocator, true
+
+      walk fields
+        take field
+
+        scan-helper-expression(field.value, scan)
+
+      walk positional
+        take item
+
+        scan-helper-expression(item, scan)
+
+    case member
+      save scan.uses-memory, true
+
+      scan-helper-expression(target, scan)
+
+      sift index
+        case some
+          take idx
+          scan-helper-expression(idx, scan)
+        case none
+          wasm-noop()
+
+    miss wasm-noop()
+
+task scan-helper-statements
+  mark private
+  # roam-reason: recursive demand analysis over finite statement
+  # lists
+  mark roam
+  take statements, like list statement
+  take scan, like wasm-helper-scan-state
+
+  walk statements
+    take current
+
+    sift current
+      case let
+        scan-type-usage(type, scan)
+        scan-helper-expression(init, scan)
+      case assign
+        scan-helper-expression(target, scan)
+        scan-helper-expression(value, scan)
+      case expression
+        scan-helper-expression(expr, scan)
+
+      case if
+        walk branches
+          take branch
+
+          scan-helper-expression(branch.cond, scan)
+          scan-helper-statements(branch.body, scan)
+
+        sift otherwise
+          case some
+            take fallback
+            scan-helper-statements(fallback, scan)
+          case none
+            wasm-noop()
+
+      case while
+        scan-helper-expression(cond, scan)
+        scan-helper-statements(body, scan)
+      case for-each
+        scan-helper-expression(iterable, scan)
+        scan-helper-statements(body, scan)
+
+      case match
+        save scan.uses-memory, true
+
+        scan-helper-expression(subject, scan)
+
+        walk cases
+          take arm
+
+          scan-helper-statements(arm.body, scan)
+
+        sift otherwise
+          case some
+            take fallback
+            scan-helper-statements(fallback, scan)
+          case none
+            wasm-noop()
+
+      case return
+        sift value
+          case some
+            take returned
+            scan-helper-expression(returned, scan)
+          case none
+            wasm-noop()
+
+      case throw
+        fork
+          case scan.compact-traps
+            save scan.uses-trap-slot, true
+            save scan.uses-memory, true
+          miss
+            scan-helper-expression(value, scan)
+
+      miss wasm-noop()
+
+# Compute the exact set of reachable functions and demanded WASM
+# runtime helpers. Non-allocating modules report
+# `uses-allocator: false` and `uses-cabi-realloc: false` so
+# allocator exports and free tables are omitted completely.
+task compute-wasm-reachable-helpers
+  # roam-reason: BFS worklist visits each finite function node
+  # at most once via visited set
+  mark roam
+  take program, like list statement
+  take compact-traps, like boolean
+    fall false
+  like wasm-reachable-helpers
+
+  flex record-names, like hash text boolean
+    make hash
+
+  flex functions-by-name, like hash text statement
+    make hash
+
+  flex root-names, like list text
+    make list
+
+  flex all-function-names, like list text
+    make list
+
+  walk program
+    take current
+
+    sift current
+      case record-type
+        record-names.set(name, true)
+
+      case function
+        case not(async)
+          functions-by-name.set(name, current)
+          all-function-names.push(name)
+
+          case not(private)
+            root-names.push(name)
+
+      miss wasm-noop()
+
+  case is-equal(root-names.length, 0)
+    walk all-function-names
+      take fallback-name
+
+      root-names.push(fallback-name)
+
+  flex visited, like hash text boolean
+    make hash
+
+  flex queue, like list text
+    make list
+
+  flex reachable-functions, like list text
+    make list
+
+  walk root-names
+    take root-name
+
+    case not(visited.has(root-name))
+      visited.set(root-name, true)
+      queue.push(root-name)
+
+  flex cursor, 0
+
+  walk case, is-below(cursor, queue.length)
+    firm active-name, queue.get(cursor)
+    save cursor, add(cursor, 1)
+
+    reachable-functions.push(active-name)
+
+    case functions-by-name.has(active-name)
+      firm function-node, functions-by-name.get(active-name)
+
+      sift function-node
+        case function
+          firm bag
+            make wasm-callee-bag
+              bind callees, make list
+
+          collect-calls-in-statements(body, bag)
+
+          walk bag.callees
+            take target-name
+
+            case
+              and
+                functions-by-name.has(target-name)
+                not(visited.has(target-name))
+
+              visited.set(target-name, true)
+              queue.push(target-name)
+
+        miss wasm-noop()
+
+  firm scan
+    make wasm-helper-scan-state
+      bind compact-traps
+      bind record-names
+      bind uses-memory, false
+      bind uses-allocator, false
+      bind uses-trap-slot, false
+      bind has-any-string, false
+      bind uses-any-equality, false
+      bind has-array-i64, false
+      bind has-array-f64, false
+      bind has-array-i32, false
+      bind uses-any-array-get, false
+      bind uses-any-array-push, false
+      bind uses-str-concat, false
+      bind uses-str-rune-count, false
+      bind uses-i64-to-str, false
+      bind uses-make-bytes, false
+      bind uses-bytes-at, false
+      bind uses-bytes-at-or, false
+      bind uses-bytes-set, false
+      bind uses-array-slice, false
+
+  walk reachable-functions
+    take reachable-name
+
+    case functions-by-name.has(reachable-name)
+      firm function-node, functions-by-name.get(reachable-name)
+
+      sift function-node
+        case function
+          walk params
+            take parameter
+
+            scan-type-usage(parameter.type, scan)
+
+          scan-type-usage(result, scan)
+          scan-helper-statements(body, scan)
+
+        miss wasm-noop()
+
+  firm uses-str-eq, and(scan.has-any-string, scan.uses-any-equality)
+  firm uses-array-eq-i64, and(scan.uses-any-equality, scan.has-array-i64)
+  firm uses-array-eq-f64, and(scan.uses-any-equality, scan.has-array-f64)
+  firm uses-array-eq-i32, and(scan.uses-any-equality, scan.has-array-i32)
+
+  firm no-typed-array
+    and
+      not(scan.has-array-i64)
+      not(scan.has-array-f64)
+      not(scan.has-array-i32)
+
+  firm uses-array-get-i64
+    and
+      scan.uses-any-array-get
+      or scan.has-array-i64, no-typed-array
+
+  firm uses-array-get-f64
+    and(scan.uses-any-array-get, scan.has-array-f64)
+
+  firm uses-array-get-i32
+    and(scan.uses-any-array-get, scan.has-array-i32)
+
+  firm uses-array-push-i64
+    and
+      scan.uses-any-array-push
+      or scan.has-array-i64, no-typed-array
+
+  firm uses-array-push-f64
+    and(scan.uses-any-array-push, scan.has-array-f64)
+
+  firm uses-array-push-i32
+    and(scan.uses-any-array-push, scan.has-array-i32)
+
+  firm uses-cabi-realloc, scan.uses-allocator
+
+  flex helper-names, like list text
+    make list
+
+  case scan.uses-allocator
+    helper-names.push('__alloc')
+
+  case uses-cabi-realloc
+    helper-names.push('cabi_realloc')
+
+  case uses-str-eq
+    helper-names.push('__term_str_eq')
+
+  case scan.uses-str-concat
+    helper-names.push('__term_str_concat')
+
+  case scan.uses-str-rune-count
+    helper-names.push('__term_str_rune_count')
+
+  case scan.uses-i64-to-str
+    helper-names.push('__term_i64_to_str')
+
+  case scan.uses-make-bytes
+    helper-names.push('__term_make_bytes')
+
+  case scan.uses-bytes-at
+    helper-names.push('__term_bytes_at')
+
+  case scan.uses-bytes-at-or
+    helper-names.push('__term_bytes_at_or')
+
+  case scan.uses-bytes-set
+    helper-names.push('__term_bytes_set')
+
+  case uses-array-eq-i64
+    helper-names.push('__term_array_eq_i64')
+
+  case uses-array-eq-f64
+    helper-names.push('__term_array_eq_f64')
+
+  case uses-array-eq-i32
+    helper-names.push('__term_array_eq_i32')
+
+  case uses-array-get-i64
+    helper-names.push('__term_array_get_i64')
+
+  case uses-array-get-f64
+    helper-names.push('__term_array_get_f64')
+
+  case uses-array-get-i32
+    helper-names.push('__term_array_get_i32')
+
+  case scan.uses-array-slice
+    helper-names.push('__term_array_slice')
+
+  case uses-array-push-i64
+    helper-names.push('__term_array_push_i64')
+
+  case uses-array-push-f64
+    helper-names.push('__term_array_push_f64')
+
+  case uses-array-push-i32
+    helper-names.push('__term_array_push_i32')
+
+  back
+    make wasm-reachable-helpers
+      bind uses-memory
+        or(scan.uses-memory, scan.uses-allocator, scan.uses-trap-slot)
+      bind uses-allocator, scan.uses-allocator
+      bind uses-cabi-realloc
+      bind uses-trap-slot, scan.uses-trap-slot
+      bind uses-str-eq
+      bind uses-str-concat, scan.uses-str-concat
+      bind uses-str-rune-count, scan.uses-str-rune-count
+      bind uses-i64-to-str, scan.uses-i64-to-str
+      bind uses-make-bytes, scan.uses-make-bytes
+      bind uses-bytes-at, scan.uses-bytes-at
+      bind uses-bytes-at-or, scan.uses-bytes-at-or
+      bind uses-bytes-set, scan.uses-bytes-set
+      bind uses-array-eq-i64
+      bind uses-array-eq-f64
+      bind uses-array-eq-i32
+      bind uses-array-get-i64
+      bind uses-array-get-f64
+      bind uses-array-get-i32
+      bind uses-array-slice, scan.uses-array-slice
+      bind uses-array-push-i64
+      bind uses-array-push-f64
+      bind uses-array-push-i32
+      bind reachable-functions
+      bind helper-names

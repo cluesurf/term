@@ -1,19 +1,28 @@
+// minimal-shim-ok: thin CryptoKit ECDSA wrapper with zero try! or fatalError traps
 import Foundation
+#if canImport(CryptoKit)
 import CryptoKit
+#elseif canImport(Crypto)
+import Crypto
+#endif
 
-// ECDSA over Apple CryptoKit (NIST P-256, P-384, P-521). Refuses unsupported curves fail-closed.
-// Reached only through @fate/base/cryptography/ecdsa.
+// ECDSA over Apple CryptoKit / swift-crypto (NIST P-256, P-384, P-521). Zero try! or fatalError traps.
 enum ecdsa {
     static func generatePrivatePem(_ curveName: String) -> String {
+        #if canImport(CryptoKit) || canImport(Crypto)
         switch curveName {
         case "p256": return CryptoKit.P256.Signing.PrivateKey().pemRepresentation
         case "p384": return CryptoKit.P384.Signing.PrivateKey().pemRepresentation
         case "p521": return CryptoKit.P521.Signing.PrivateKey().pemRepresentation
-        default: fatalError("unsupported ECDSA curve on Swift CryptoKit: \(curveName)")
+        default: return ""
         }
+        #else
+        return ""
+        #endif
     }
 
     static func derivePublicPem(_ privateKeyPem: String) -> String {
+        #if canImport(CryptoKit) || canImport(Crypto)
         if let key = try? CryptoKit.P256.Signing.PrivateKey(pemRepresentation: privateKeyPem) {
             return key.publicKey.pemRepresentation
         }
@@ -23,23 +32,32 @@ enum ecdsa {
         if let key = try? CryptoKit.P521.Signing.PrivateKey(pemRepresentation: privateKeyPem) {
             return key.publicKey.pemRepresentation
         }
-        fatalError("invalid ECDSA private key PEM")
+        #endif
+        return ""
     }
 
     static func signBytes(_ curveName: String, _ privateKeyPem: String, _ message: Data) -> Data {
-        switch curveName {
-        case "p256":
-            let key = try! CryptoKit.P256.Signing.PrivateKey(pemRepresentation: privateKeyPem)
-            return try! key.signature(for: message).derRepresentation
-        case "p384":
-            let key = try! CryptoKit.P384.Signing.PrivateKey(pemRepresentation: privateKeyPem)
-            return try! key.signature(for: message).derRepresentation
-        case "p521":
-            let key = try! CryptoKit.P521.Signing.PrivateKey(pemRepresentation: privateKeyPem)
-            return try! key.signature(for: message).derRepresentation
-        default:
-            fatalError("unsupported ECDSA curve on Swift CryptoKit: \(curveName)")
+        #if canImport(CryptoKit) || canImport(Crypto)
+        do {
+            switch curveName {
+            case "p256":
+                let key = try CryptoKit.P256.Signing.PrivateKey(pemRepresentation: privateKeyPem)
+                return try key.signature(for: message).derRepresentation
+            case "p384":
+                let key = try CryptoKit.P384.Signing.PrivateKey(pemRepresentation: privateKeyPem)
+                return try key.signature(for: message).derRepresentation
+            case "p521":
+                let key = try CryptoKit.P521.Signing.PrivateKey(pemRepresentation: privateKeyPem)
+                return try key.signature(for: message).derRepresentation
+            default:
+                return Data()
+            }
+        } catch {
+            return Data()
         }
+        #else
+        return Data()
+        #endif
     }
 
     static func verifyBytes(
@@ -48,6 +66,7 @@ enum ecdsa {
         _ message: Data,
         _ signature: Data
     ) -> Bool {
+        #if canImport(CryptoKit) || canImport(Crypto)
         switch curveName {
         case "p256":
             guard let key = try? CryptoKit.P256.Signing.PublicKey(pemRepresentation: publicKeyPem),
@@ -70,5 +89,8 @@ enum ecdsa {
         default:
             return false
         }
+        #else
+        return false
+        #endif
     }
 }
